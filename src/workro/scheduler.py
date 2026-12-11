@@ -783,7 +783,8 @@ def replay_lineage(events, upstreams=None):
                 if result == "failed":
                     live.pop(nid, None)
                 elif result == "done" and not state.get("receipt"):
-                    family = infer_family_from_model(ev.get("model", state.get("route_model")))
+                    submit_model = state["submit"].get("model", state.get("route_model"))
+                    family = infer_family_from_model(ev.get("model", submit_model))
                     if family != ev.get("family") or family != state.get("family"):
                         family = None
                     live[nid] = {**state, "family": family, "receipt": ev}
@@ -913,9 +914,12 @@ def resolve_review_exclusion(
                 return {"blocked": True, "reason": "unknown_writer_family", "excluded": frozenset(), "eligible": frozenset()}
             excluded = {actual_fam}
             eligible = pool - excluded
-            if review_node.get("risk") == "high" and review_node.get("review_role") != "security" and len(eligible) < 2:
+            needs_two = review_node.get("risk") == "high" and review_node.get("review_role") != "security"
+            if needs_two and len(eligible) < 2:
                 return {"blocked": True, "reason": "insufficient_distinct_reviewer_families", "excluded": frozenset(excluded), "eligible": frozenset()}
-            return {"blocked": not bool(eligible), "reason": "no_eligible_reviewer_family" if not eligible else None, "excluded": frozenset(excluded), "eligible": frozenset(eligible)}
+            return {"blocked": not bool(eligible), "reason": "no_eligible_reviewer_family" if not eligible else None,
+                    "required_reviewer_families": 2 if needs_two else 1,
+                    "excluded": frozenset(excluded), "eligible": frozenset(eligible)}
         return {
             "blocked": True,
             "reason": "unknown_writer_family",

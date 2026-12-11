@@ -1551,6 +1551,9 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         _, findings = dispatch.resume_rework(str(self.state_dir), rejection)
         self.assertIn("first finding", findings)
         self.assertIn("second finding", findings)
+        for path in ("verdict.json", "../outside/verdict.json", str(self.tmp / "outside/verdict.json")):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "invalid saved rejection"):
+                dispatch.resume_rework(str(self.state_dir), {**rejection, "review_rework_paths": [path]})
         accepted = next(ev for ev in events if ev.get("reason") == "remote_accept_ok")
         self.assertEqual(accepted["sha"], next_tip)
         self.assertEqual(accepted["review_nodes"], ["high-rev-attempt-2-blind_primary", "high-rev-attempt-2-blind_secondary"])

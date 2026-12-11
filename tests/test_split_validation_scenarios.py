@@ -428,7 +428,8 @@ class PlanCommandSplitScenarioTests(CliFlowMixin, unittest.TestCase):
         good = ("blind_primary", "blind_secondary", "security")
         cases = [(), (None, None), ("blind_primary", "blind_primary", "security"),
                  ("blind_primary", "blind_secondary", "security", "security"), (*good, "blind_primary"),
-                 ("BLIND_PRIMARY", "blind_secondary", "security"), good]
+                 ("BLIND_PRIMARY", "blind_secondary", "security"),
+                 ("blind_accept", "blind_secondary", "security"), good]
         for index, roles in enumerate(cases):
             with self.subTest(roles=roles):
                 writer = f"writer-{index}"
@@ -442,7 +443,7 @@ class PlanCommandSplitScenarioTests(CliFlowMixin, unittest.TestCase):
                     split[0]["review_role"] = "security"
                 item = f"shape-{index}"
                 intake, _, _ = self._write_and_intake_split(item, split, risk_tier="high")
-                if index >= len(cases) - 2:
+                if index >= len(cases) - 3:
                     self.assertEqual(intake, 2)
                 else:
                     self.assertEqual(intake, 0)

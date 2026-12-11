@@ -82,7 +82,7 @@ def _py(code: str) -> List[str]:
     return [PY, "-c", code]
 
 
-def _high_risk_evidence(ledger, writer, info, models, *, verdict_override=None, unrelated=False):
+def _high_risk_evidence(ledger, writer, info, models, *, verdict_override=None, unrelated=False, secondary_role="blind_secondary"):
     repo = "owner/demo-repo"
     writer_model = "gpt-5.4"
     ledger.append_many([
@@ -99,7 +99,7 @@ def _high_risk_evidence(ledger, writer, info, models, *, verdict_override=None, 
     complete(writer, writer_model, "openai", commit=info["tip"])
     for i, (model, family) in enumerate(models):
         nid = f"review-{i}"
-        role = ("blind_primary", "blind_secondary")[i]
+        role = ("blind_primary", secondary_role)[i]
         ledger.append_many([
             {"type": "handover", "node": nid, "node_type": "review", "repo": repo, "risk": "high",
              "graph": json.dumps({"item_ref": nid, "kind": "review", "review_role": role})},
@@ -124,6 +124,7 @@ _HIGH_RISK_CASES = (
     ("spoofed", [_ANTHROPIC, ("claude-opus-4-6", "google")], {}, "insufficient_high_risk_reviews"),
     ("unknown", [_ANTHROPIC, ("unmapped-model", "google")], {}, "insufficient_high_risk_reviews"),
     ("unrelated", [_ANTHROPIC, _GOOGLE], {"unrelated": True}, "insufficient_high_risk_reviews"),
+    ("security", [_ANTHROPIC, _GOOGLE], {"secondary_role": "security"}, "insufficient_high_risk_reviews"),
     ("repo", [_ANTHROPIC, _GOOGLE], {"verdict_override": {"repo": "other/repo"}}, "insufficient_high_risk_reviews"),
     ("base", [_ANTHROPIC, _GOOGLE], {"verdict_override": {"base": "f" * 40}}, "insufficient_high_risk_reviews"),
     ("tip", [_ANTHROPIC, _GOOGLE], {"verdict_override": {"tip": "f" * 40}}, "insufficient_high_risk_reviews"),
@@ -191,6 +192,33 @@ class RemoteAcceptGuardTests(unittest.TestCase):
                     event = ledger.read_events()[-1]
                     self.assertEqual(event["review_nodes"], ["review-0", "review-1"])
                     self.assertEqual(event["review_families"], ["anthropic", "google"])
+
+    def test_high_risk_handover_takes_precedence_over_submit_risk(self):
+        with tempfile.TemporaryDirectory() as state_dir:
+            ledger = Ledger(state_dir)
+            ledger.append_many([
+                {"type": "handover", "node": "writer", "risk": "high"},
+                {"type": "submit", "node": "writer", "risk": "normal"},
+            ])
+            self.assertEqual(accept.remote_high_risk_review_proof(
+                ledger, ledger.read_events(), node="writer", repo="owner/demo-repo",
+                base="a" * 40, tip="b" * 40, diff="c" * 64,
+            ), ({}, "insufficient_high_risk_reviews"))
+
+    def test_high_risk_rework_clears_old_reviews_even_on_same_tip(self):
+        _, info, _, ledger = self._setup()
+        _high_risk_evidence(ledger, "run-impl", info, [_ANTHROPIC, _GOOGLE])
+        old = ledger.read_events()
+        writer_records = [ev for ev in old if ev["node"] == "run-impl" and ev["type"] in ("route", "submit", "receipt")][-3:]
+        ledger.append_many([
+            {"type": "reject", "node": "run-impl", "reason": "review_rework", "attempt": 1, "fence": 1},
+            {"type": "claim", "node": "run-impl", "attempt": 2, "fence": 2},
+            *({**ev, "attempt": 2, "fence": 2} for ev in writer_records),
+        ])
+        self.assertEqual(accept.remote_high_risk_review_proof(
+            ledger, ledger.read_events(), node="run-impl", repo="owner/demo-repo",
+            base=info["base"], tip=info["tip"], diff=info["diff_sha"],
+        ), ({}, "insufficient_high_risk_reviews"))
 
     def test_happy_path_accepts_and_records_local_diff_sha(self) -> None:
         res, info, ledger, left = self._run_guard()

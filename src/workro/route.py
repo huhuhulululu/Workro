@@ -12,6 +12,7 @@ from .model_lineage import infer_family_from_model
 from .policy import (ConfigFileError, load_json_config, load_repo_policy, merge_repo_policies,
                      read_config_object, read_optional_config_object, resolve_config_dir,
                      validate_routing_catalog, _entry_explicitly_allows_egress)
+from .scheduler import _resolve_claimed_and_model
 from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, strict_reading_token, valid_launch_model
 from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, WORK_KINDS,
                      GROUPS, MEMBERS, PAID_REGISTER, WINDOWS, ACCOUNT, LANE, LANES,
@@ -421,19 +422,33 @@ def _writer_actual_verified(writer):
     return True
 
 
-def _resolve_forbidden_families(node, node_type, routing):
-    if node_type != "review":
-        return None, frozenset()
-    writer = node.get("writer")
+def _resolve_forbidden_families(writer, routing):
     if not isinstance(writer, dict):
         return "writer_group_unknown", None
+
     actual = writer.get("actual_family")
+    families = writer.get("actual_families", ())
+    if "actual_families" in writer and (
+        not isinstance(families, (list, tuple, set, frozenset)) or not families
+        or not all(_valid_family(family) for family in families)
+    ):
+        return "writer_group_unknown", None
+    inferred = None
+    if "served_model" in writer or "model" in writer:
+        model = writer.get("served_model", writer.get("model"))
+        inferred, error = _resolve_claimed_and_model(actual, model)
+        if error is not None:
+            return error, None
+        actual = inferred
+    if actual is not None and not _valid_family(actual):
+        return "writer_group_unknown", None
+    if actual is not None and families and actual not in families:
+        return "contradictory_writer_family", None
     if _writer_actual_verified(writer):
-        families = set(writer.get("actual_families", ()))
-        if _valid_family(actual):
-            families.add(actual)
-        if families and all(_valid_family(family) for family in families):
+        if families:
             return None, frozenset(families)
+        if actual is not None:
+            return None, frozenset({actual})
 
     group = writer.get("group")
     groups = routing.get("groups")
@@ -444,6 +459,8 @@ def _resolve_forbidden_families(node, node_type, routing):
         return "writer_group_unknown", None
 
     forbidden = set(group_families)
+    if inferred is not None:
+        forbidden.add(inferred)
     requested = writer.get("requested_family")
     if requested is not None and requested != "":
         if _valid_family(requested):
@@ -1253,7 +1270,7 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None):
     return None
 
 
-def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_families=(), required_reviewer_families=None):
+def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded_families=(), required_reviewer_families=None):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -1338,11 +1355,23 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_famili
     if invalid_work_kind_ratings:
         return blocked("invalid_work_kinds", invalid_work_kind_ratings, taken, task_id=task_id)
 
-    writer_err, forbidden = _resolve_forbidden_families(node, node_type, routing)
-    if writer_err is not None:
-        return blocked(writer_err, readings_at=taken, task_id=task_id)
+    if not isinstance(review_excluded_families, (list, tuple, set, frozenset)) or not all(
+        _valid_family(family) for family in review_excluded_families
+    ):
+        return blocked("invalid_review_excluded_families", readings_at=taken, task_id=task_id)
+    if required_reviewer_families is not None and (
+        type(required_reviewer_families) is not int or required_reviewer_families not in (1, 2)
+    ):
+        return blocked("invalid_required_reviewer_families", readings_at=taken, task_id=task_id)
+    forbidden = frozenset()
+    if node_type == "review":
+        # For graph reviews the scheduler can supply all writer families without a single writer record.
+        if "writer" in node or not review_excluded_families:
+            writer_err, forbidden = _resolve_forbidden_families(node.get("writer"), routing)
+            if writer_err is not None:
+                return blocked(writer_err, readings_at=taken, task_id=task_id)
+        forbidden = forbidden.union(review_excluded_families)
 
-    forbidden = forbidden.union(excluded_families)
     needs_two = node_type == "review" and (
         required_reviewer_families == 2 if required_reviewer_families is not None else node.get("risk") == "high"
     )

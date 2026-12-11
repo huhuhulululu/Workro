@@ -583,10 +583,11 @@ def _scheduler_for(events, ledger, handover_id=None):
                 if _valid_family(binding.get("family")):
                     writer = {"actual_family": binding["family"], "verified": True,
                               "verified_by": "ledger", "status": "verified"}
-                    if st.get("completed_family_error"):
-                        writer["actual_family"] = st["completed_raw_family"]
-                    if st.get("has_completed_model"):
-                        writer["model"] = st["completed_model"]
+                    if not st.get("unknown_submitted"):
+                        if st.get("completed_family_error"):
+                            writer["actual_family"] = st["completed_raw_family"]
+                        if st.get("has_completed_model"):
+                            writer["model"] = st["completed_model"]
                     node["writer"] = writer
                 if "risk" in binding:
                     node["risk"] = binding["risk"]
@@ -611,8 +612,8 @@ def _scheduler_for(events, ledger, handover_id=None):
             if not families:
                 continue
             actual_families = sorted(set(families))
-            writer = {"actual_families": actual_families, "verified": True,
-                      "verified_by": "ledger", "status": "verified"}
+            writer = {**scheduler.nodes[nid].get("writer", {}), "actual_families": actual_families,
+                      "verified": True, "verified_by": "ledger", "status": "verified"}
             if len(actual_families) == 1:
                 writer["actual_family"] = actual_families[0]
             scheduler.nodes[nid]["writer"] = writer
@@ -932,14 +933,15 @@ def main(argv=None, runner=None, gateway_runner=None):
                         return _route_excluded(writer_st["completed_family_error"])
                     if _writer_binding_mismatched(events, writer_node_id, binding.get("family")):
                         return _route_excluded("writer_family_mismatch")
-                route_options = {}
+                review_excluded_families = frozenset()
+                required_reviewer_families = None
                 if node.get("type") == "review":
                     detail = scheduler.review_exclusion(args.node_id, now=0)
                     if detail["blocked"]:
                         blocked = detail["reason"]
                         return _route_excluded(blocked, [{"cand": family, "reason": blocked} for family in sorted(detail["excluded"])])
-                    route_options = {"excluded_families": detail["excluded"],
-                                     "required_reviewer_families": detail.get("required_reviewer_families", 2 if node.get("risk") == "high" else 1)}
+                    review_excluded_families = detail["excluded"]
+                    required_reviewer_families = detail["required_reviewer_families"]
                 handover_record = _handover_record(target_handover, ledger.state_dir)
                 inherited_data_level = _review_inherited_data_level(
                     node,
@@ -988,14 +990,15 @@ def main(argv=None, runner=None, gateway_runner=None):
                 result = workro_dispatch.route_after_dispatch_failures(
                     route_node, route_input, config, snapshot, now, events=events,
                     fence=state["fence"], attempt=state["attempt"], node_id=args.node_id,
-                    route_options=route_options,
+                    review_excluded_families=review_excluded_families,
+                    required_reviewer_families=required_reviewer_families,
                 )
                 if not result.get("placement"):
                     excluded = result.get("excluded") if isinstance(result.get("excluded"), list) else None
                     return _route_excluded(result.get("reason", "blocked"), excluded)
-                if route_options:
+                if node.get("type") == "review":
                     family = infer_family_from_model(result.get("model"))
-                    if family in route_options["excluded_families"]:
+                    if family in review_excluded_families:
                         return _route_excluded("no_eligible_reviewer_family")
                     if family is None or family != result.get("family"):
                         return _route_excluded("no_legal_candidate")

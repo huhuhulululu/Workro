@@ -2195,7 +2195,7 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
         node["writer"]["actual_families"] = ["google", "openai"]
         first = route(node, config, snapshot, self.NOW, required_reviewer_families=2)
         self.assertEqual((first["family"], first["second_reviewer"]["family"]), ("cursor", "xai"))
-        second = route(node, config, snapshot, self.NOW, excluded_families={"cursor"}, required_reviewer_families=1)
+        second = route(node, config, snapshot, self.NOW, review_excluded_families={"cursor"}, required_reviewer_families=1)
         self.assertEqual(second["family"], "xai")
         config["routing"]["ratings"] = [ratings[0], ratings[2]]
         refused = route(node, config, snapshot, self.NOW, required_reviewer_families=2)

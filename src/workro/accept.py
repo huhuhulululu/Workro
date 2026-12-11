@@ -2781,12 +2781,12 @@ def remote_high_risk_review_proof(ledger, events, *, node, repo, base, tip, diff
     except (GraphError, LedgerError, OSError, ValueError, KeyError, TypeError):
         return {}, "insufficient_high_risk_reviews"
     writer = scheduler.nodes.get(node) if scheduler else None
-    lineage = replay_lineage(events)
+    lineage = replay_lineage(events, scheduler.review_upstreams if scheduler else None)
     writer_state = lineage.get(node, {})
     writer_submit = writer_state.get("submit", {})
     risk = writer.get("risk", "normal") if writer else next(
-        (ev["risk"] for ev in reversed(events) if ev.get("node") == node
-         and ev.get("type") in ("handover", "submit") and "risk" in ev), "normal"
+        (ev["risk"] for kind in ("handover", "submit") for ev in reversed(events)
+         if ev.get("node") == node and ev.get("type") == kind and "risk" in ev), "normal"
     )
     if risk != "high":
         return {}, None

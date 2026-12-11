@@ -119,6 +119,113 @@ class ModelLineageTests(unittest.TestCase):
         self.assertIn({"cand": "codex-local/gpt-5.4/acct-a5", "reason": "writer_family"}, result["excluded"])
         self.assertEqual(result.get("model"), "grok-4")
 
+    def test_non_bundle_review_excludes_verified_writer_model_family(self) -> None:
+        for writer_models in ({"model": "gpt-5.4"}, {"model": "composer-2", "served_model": "gpt-5.4"}):
+            with self.subTest(writer_models=writer_models):
+                case = load_replay_fixture("R1")
+                node = case["node"]
+                del node["writer"]["actual_family"]
+                node["writer"].update(writer_models)
+
+                result = route.route(node, case["config"], case["snapshot"], case["now"])
+
+                self.assertEqual(result.get("family"), "xai", result)
+                self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "writer_family"}, result["excluded"])
+
+    def test_unverified_review_excludes_model_and_gateway_families(self) -> None:
+        for field in ("model", "served_model"):
+            with self.subTest(field=field):
+                case = load_replay_fixture("R1")
+                case["node"]["writer"] = {"group": "xai", "verified": False, field: "gpt-5.4"}
+
+                result = route.route(case["node"], case["config"], case["snapshot"], case["now"])
+
+                self.assertEqual(result["family"], "google", result)
+                self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "writer_family"}, result["excluded"])
+                self.assertIn({"cand": "grok-local/grok-4", "reason": "writer_family"}, result["excluded"])
+
+    def test_direct_review_blocks_unknown_writer_model(self) -> None:
+        for verified in (True, False):
+            for model in (None, "", "mystery-model-v9"):
+                for field in ("model", "served_model"):
+                    with self.subTest(verified=verified, field=field, model=model):
+                        case = load_replay_fixture("R1")
+                        writer = case["node"]["writer"]
+                        writer.update(actual_family="xai", group="xai", verified=verified)
+                        if field == "served_model":
+                            writer["model"] = "grok-4"
+                        writer[field] = model
+
+                        result = route.route(case["node"], case["config"], case["snapshot"], case["now"])
+
+                        self.assertIsNone(result["placement"], result)
+                        self.assertEqual(result["reason"], "unknown_writer_family", result)
+
+    def test_direct_review_blocks_contradictory_writer_family_like_scheduler(self) -> None:
+        for family in ("anthropic", "unknown", "cursor"):
+            for verified in (True, False):
+                with self.subTest(family=family, verified=verified):
+                    case = load_replay_fixture("R1")
+                    node = case["node"]
+                    node["writer"].update(actual_family=family, group="xai", model="gpt-5.4")
+                    expected = resolve_review_exclusion(node, {node["id"]: node})
+                    self.assertEqual(expected["reason"], "contradictory_writer_family")
+                    node["writer"]["verified"] = verified
+
+                    result = route.route(node, case["config"], case["snapshot"], case["now"])
+
+                    self.assertIsNone(result["placement"], result)
+                    self.assertEqual(result["reason"], expected["reason"], result)
+
+    def test_direct_review_rejects_invalid_review_excluded_families(self) -> None:
+        case = load_replay_fixture("R1")
+        for excluded in (None, "openai", {"openai": True}, ["OpenAI"], ["unknown"], [False]):
+            with self.subTest(excluded=excluded):
+                result = route.route(
+                    case["node"], case["config"], case["snapshot"], case["now"],
+                    review_excluded_families=excluded,
+                )
+
+                self.assertIsNone(result["placement"], result)
+                self.assertEqual(result["reason"], "invalid_review_excluded_families", result)
+
+    def test_direct_review_rejects_invalid_writer_families_and_required_count(self) -> None:
+        case = load_replay_fixture("R1")
+        node = case["node"]
+        writer = node["writer"]
+        for extra, reason in (
+            ({"actual_families": None}, "writer_group_unknown"),
+            ({"actual_families": []}, "writer_group_unknown"),
+            ({"actual_families": "openai"}, "writer_group_unknown"),
+            ({"actual_families": [["openai"]]}, "writer_group_unknown"),
+            ({"actual_families": ["openai"], "actual_family": "bogus"}, "writer_group_unknown"),
+            ({"actual_families": ["google"], "actual_family": "openai"}, "contradictory_writer_family"),
+            ({"actual_families": ["google"], "actual_family": None, "served_model": "gpt-5.4"},
+             "contradictory_writer_family"),
+        ):
+            with self.subTest(extra=extra):
+                node["writer"] = {**writer, **extra}
+                result = route.route(node, case["config"], case["snapshot"], case["now"])
+                self.assertEqual((result["placement"], result["reason"]), (None, reason))
+        node["writer"] = writer
+        for count in (0, 3, "2", 2.0, True, []):
+            with self.subTest(count=count):
+                result = route.route(node, case["config"], case["snapshot"], case["now"],
+                                     required_reviewer_families=count)
+                self.assertEqual((result["placement"], result["reason"]), (None, "invalid_required_reviewer_families"))
+
+    def test_review_exclusions_do_not_bypass_explicit_writer_validation(self) -> None:
+        case = load_replay_fixture("R1")
+        case["node"]["writer"]["model"] = "mystery-model-v9"
+
+        result = route.route(
+            case["node"], case["config"], case["snapshot"], case["now"],
+            review_excluded_families={"google"},
+        )
+
+        self.assertIsNone(result["placement"], result)
+        self.assertEqual(result["reason"], "unknown_writer_family", result)
+
     def test_unverified_writer_cannot_claim_family_for_null_model(self) -> None:
         review = _make_node("review", typ="review", deps=["writer"])
         for field in ("route", "actual"):
@@ -827,7 +934,7 @@ class ModelLineageTests(unittest.TestCase):
                 {
                     "type": "receipt", "node": "w1", "graph": "g-lineage", "node_type": "implement",
                     "attempt": 1, "fence": 1, "timestamp": 102.0, "state": "completed", "status": "completed",
-                    "exit_code": 0, "sample_ref": "ctx_h3_w1", "model": "claude-sonnet-4-6", "family": "anthropic",
+                    "exit_code": 0, "sample_ref": "ctx_h3_w1", "family": "anthropic",
                 },
                 {
                     "type": "claim", "node": "rev-w1-blind-1", "graph": "g-lineage", "node_type": "review",

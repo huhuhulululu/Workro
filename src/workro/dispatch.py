@@ -641,7 +641,8 @@ def route_after_dispatch_failures(
     fence: int,
     attempt: int,
     node_id: Optional[str] = None,
-    route_options: Optional[Mapping[str, Any]] = None,
+    review_excluded_families: Sequence[str] | set[str] | frozenset[str] = (),
+    required_reviewer_families: Optional[int] = None,
 ) -> Dict[str, Any]:
     target_id = node_id if isinstance(node_id, str) and node_id else node.get("id")
     excluded = failed_lanes(events, target_id, fence, attempt) if isinstance(target_id, str) and target_id else set()
@@ -657,7 +658,12 @@ def route_after_dispatch_failures(
             else:
                 updated_lanes.append(lane)
         config = {**config, "lanes": {**lanes, "lanes": updated_lanes}}
-    result = router(node, config, snapshot, now, inflight_by_lane=count_inflight_dispatches_by_lane(events), **(route_options or {}))
+    result = router(
+        node, config, snapshot, now,
+        inflight_by_lane=count_inflight_dispatches_by_lane(events),
+        review_excluded_families=review_excluded_families,
+        required_reviewer_families=required_reviewer_families,
+    )
     if excluded:
         prior = [
             item for item in (result.get("excluded") or ())
@@ -1231,17 +1237,24 @@ def last_rework(events, writer):
 
 
 def resume_rework(state_dir, rejection):
-    path = Path(state_dir, rejection["report_path"])
-    doc, _, err, detail = accept._load_and_validate_verdict_file(path)
-    if err or doc["tip"] != rejection["commit"] or doc["verdict"].lower() in accept.PASSING_VERDICTS:
-        raise ValueError(f"invalid saved rejection {path}: {detail or err or 'binding_mismatch'}")
-    findings = review_feedback(state_dir, rejection["sample_ref"], doc["verdict"])
+    def load_rejection(relative_path):
+        if (not isinstance(relative_path, str) or len(relative_path.split("/")) < 2
+                or os.path.isabs(relative_path) or relative_path.startswith("~")):
+            raise ValueError(f"invalid saved rejection path: {relative_path!r}")
+        path, _, err, detail = accept._validate_verdict_path(
+            os.path.join(os.path.abspath(state_dir), relative_path), state_dir=state_dir,
+        )
+        if not err:
+            doc, _, err, detail = accept._load_and_validate_verdict_file(Path(path))
+        if err or doc["tip"] != rejection["commit"] or doc["verdict"].lower() in accept.PASSING_VERDICTS:
+            raise ValueError(f"invalid saved rejection {relative_path!r}: {detail or err or 'binding_mismatch'}")
+        return Path(relative_path).parts[-2], doc["verdict"]
+
+    _, decision = load_rejection(rejection["report_path"])
+    findings = review_feedback(state_dir, rejection["sample_ref"], decision)
     for relative_path in rejection.get("review_rework_paths", ()):
-        review = Path(relative_path).parts[-2]
-        other_doc, _, other_error, _ = accept._load_and_validate_verdict_file(Path(state_dir, relative_path))
-        if other_error or other_doc["tip"] != rejection["commit"] or other_doc["verdict"].lower() in accept.PASSING_VERDICTS:
-            raise ValueError(f"invalid saved rejection for {review}")
-        findings += "\n" + review_feedback(state_dir, review, other_doc["verdict"])
+        review, decision = load_rejection(relative_path)
+        findings += "\n" + review_feedback(state_dir, review, decision)
     return rejection["commit"], f"\nReview findings:\n{findings}"
 
 
