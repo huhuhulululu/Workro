@@ -1370,17 +1370,24 @@ class RouteBoundaryTest(unittest.TestCase):
         from workro.route import remote_dispatch_exclusion
 
         valid_orca = {
+            "enabled": True,
             "command": "orca",
             "environment": "remote-a-env",
             "repo_selectors": {"example/repo": "id:proj-remote-1"},
             "agents": ["codex", "grok"],
             "worker_identity": {"name": "Workro", "email": "workro@localhost"},
         }
+        disabled_orca = dict(valid_orca, enabled=False)
+        omitted_enabled_orca = {k: v for k, v in valid_orca.items() if k != "enabled"}
         # Direct exclusion checks
         self.assertIsNone(remote_dispatch_exclusion("agy", "remote-a"))
         self.assertIsNone(remote_dispatch_exclusion("agy", "remote-a", orca_config=valid_orca))
         self.assertEqual(remote_dispatch_exclusion("codex", "remote-a"), "remote_a_orca_unconfigured")
         self.assertEqual(remote_dispatch_exclusion("grok", "remote-a"), "remote_a_orca_unconfigured")
+        self.assertEqual(remote_dispatch_exclusion("codex", "remote-a", orca_config=disabled_orca), "remote_a_orca_unconfigured")
+        self.assertEqual(remote_dispatch_exclusion("grok", "remote-a", orca_config=disabled_orca), "remote_a_orca_unconfigured")
+        self.assertEqual(remote_dispatch_exclusion("codex", "remote-a", orca_config=omitted_enabled_orca), "remote_a_orca_unconfigured")
+        self.assertEqual(remote_dispatch_exclusion("grok", "remote-a", orca_config=omitted_enabled_orca), "remote_a_orca_unconfigured")
         self.assertIsNone(remote_dispatch_exclusion("codex", "remote-a", orca_config=valid_orca))
         self.assertIsNone(remote_dispatch_exclusion("grok", "remote-a", orca_config=valid_orca))
         self.assertEqual(remote_dispatch_exclusion("claude", "remote-a", orca_config=valid_orca), "remote_a_requires_agy")
@@ -1454,6 +1461,10 @@ class RouteBoundaryTest(unittest.TestCase):
             loaded_no_exec = load_config(config_dir=root)
             self.assertNotIn("reason", loaded_no_exec)
             self.assertIsNone(loaded_no_exec.get("orca_remote"))
+            (root / "local-exec.json").write_text(json.dumps({"orca": disabled_orca}), encoding="utf-8")
+            loaded_disabled = load_config(config_dir=root)
+            self.assertNotIn("reason", loaded_disabled)
+            self.assertIsNone(loaded_disabled.get("orca_remote"))
             (root / "local-exec.json").write_text(json.dumps({"orca": valid_orca}), encoding="utf-8")
             loaded_with_orca = load_config(config_dir=root)
             self.assertNotIn("reason", loaded_with_orca)

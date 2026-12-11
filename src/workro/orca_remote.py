@@ -44,6 +44,7 @@ PRE_SUBMIT_ERROR_CODES: FrozenSet[str] = orca_probe.PRE_SUBMIT_ERROR_CODES | fro
     "spec_file_not_found",
 })
 _ALLOWED_ORCA_KEYS = frozenset({
+    "enabled",
     "command",
     "environment",
     "repo_selector",
@@ -86,6 +87,7 @@ class OrcaRemoteConfig:
     repo_selectors: Mapping[str, str]
     agents: FrozenSet[str]
     worker_identity: WorkerIdentity
+    enabled: bool = False
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S
     timeouts: OrcaTimeouts = OrcaTimeouts()
     base: Optional[str] = None
@@ -252,6 +254,11 @@ def parse_orca_remote_config(
     if not set(raw.keys()).issubset(_ALLOWED_ORCA_KEYS):
         return None, "invalid_orca_config"
 
+    raw_enabled = raw.get("enabled", False)
+    if type(raw_enabled) is not bool:
+        return None, "invalid_orca_enabled"
+    enabled = raw_enabled
+
     command, cmd_err = validate_command(raw.get("command"), check_exec=check_exec)
     if cmd_err or command is None:
         return None, cmd_err
@@ -326,6 +333,7 @@ def parse_orca_remote_config(
         repo_selectors=sel_map,
         agents=frozenset(agents_set),
         worker_identity=identity,
+        enabled=enabled,
         poll_interval_s=poll_interval_s,
         timeouts=timeouts,
         base=base,
@@ -333,12 +341,12 @@ def parse_orca_remote_config(
 
 
 def coerce_valid_config(raw: Any) -> Optional[OrcaRemoteConfig]:
-    """Return a validated ``OrcaRemoteConfig`` or ``None`` (fail-closed)."""
+    """Return a validated, enabled ``OrcaRemoteConfig`` or ``None`` (fail-closed)."""
     if isinstance(raw, OrcaRemoteConfig):
-        return raw
+        return raw if raw.enabled else None
     if type(raw) is dict:
         cfg, err = parse_orca_remote_config(raw, check_exec=False)
-        return cfg if err is None else None
+        return cfg if (err is None and cfg is not None and cfg.enabled) else None
     return None
 
 
@@ -347,7 +355,10 @@ def load_orca_remote_config(
     *,
     check_exec: bool = False,
 ) -> Tuple[Optional[OrcaRemoteConfig], Optional[str]]:
-    """Load and validate the ``orca`` block strictly from WORKRO_CONFIG_DIR/local-exec.json."""
+    """Load and validate the ``orca`` block strictly from WORKRO_CONFIG_DIR/local-exec.json.
+
+    Requires ``"enabled": true`` (default false); otherwise returns ``(None, "remote_a_orca_unconfigured")``.
+    """
     try:
         doc = exec_local._read_regular_json(
             policy.resolve_config_dir(config_dir) / "local-exec.json",
@@ -356,7 +367,14 @@ def load_orca_remote_config(
         )
     except exec_local.ExecLocalError as exc:
         return None, exc.code
-    return parse_orca_remote_config(doc.get("orca"), check_exec=check_exec)
+    raw_orca = doc.get("orca")
+    eff_check_exec = bool(check_exec and type(raw_orca) is dict and raw_orca.get("enabled") is True)
+    cfg, err = parse_orca_remote_config(raw_orca, check_exec=eff_check_exec)
+    if err or cfg is None:
+        return None, err
+    if not cfg.enabled:
+        return None, "remote_a_orca_unconfigured"
+    return cfg, None
 
 
 def format_environment_binding(environment: str, *, attempt_id: int = 1) -> str:
@@ -445,6 +463,8 @@ def build_worker_start_argv(
     model: Optional[str] = None,
 ) -> List[str]:
     """Build exact argv list (no shell) for remote-a ``orca orchestration worker-start``."""
+    if not cfg.enabled:
+        raise ValueError("remote_a_orca_unconfigured")
     if agent not in SUPPORTED_AGENTS or agent not in cfg.agents:
         raise ValueError(f"unsupported or unconfigured remote-a Orca agent: {agent!r}")
     repo_selector = cfg.resolve_repo_selector(repo_key)
@@ -483,6 +503,8 @@ def build_worker_start_argv(
 
 
 def build_worker_show_argv(cfg: OrcaRemoteConfig, dispatch_id: str) -> List[str]:
+    if not cfg.enabled:
+        raise ValueError("remote_a_orca_unconfigured")
     if not is_valid_dispatch_id(dispatch_id):
         raise ValueError(f"invalid dispatch_id: {dispatch_id!r}")
     return _assert_safe_argv([
@@ -496,6 +518,8 @@ def build_worker_show_argv(cfg: OrcaRemoteConfig, dispatch_id: str) -> List[str]
 
 
 def build_worker_release_argv(cfg: OrcaRemoteConfig, dispatch_id: str) -> List[str]:
+    if not cfg.enabled:
+        raise ValueError("remote_a_orca_unconfigured")
     if not is_valid_dispatch_id(dispatch_id):
         raise ValueError(f"invalid dispatch_id: {dispatch_id!r}")
     return _assert_safe_argv([

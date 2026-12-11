@@ -14,6 +14,7 @@ _SYNTH_SECRET = "sk" + "-synthsecret1234567890"
 
 def _valid_orca_dict(**overrides):
     doc = {
+        "enabled": True,
         "command": "orca",
         "environment": "remote-a-env",
         "repo_selectors": {"org-x/repo-y": "id:proj-remote-1"},
@@ -36,6 +37,7 @@ class OrcaRemoteConfigTests(unittest.TestCase):
         cfg, err = orca_remote.parse_orca_remote_config(_valid_orca_dict())
         self.assertIsNone(err)
         assert cfg is not None
+        self.assertTrue(cfg.enabled)
         self.assertEqual(cfg.command, "orca")
         self.assertEqual(cfg.environment, "remote-a-env")
         self.assertEqual(cfg.agents, frozenset({"codex", "grok"}))
@@ -49,6 +51,8 @@ class OrcaRemoteConfigTests(unittest.TestCase):
         ex_cfg, ex_err = orca_remote.parse_orca_remote_config(example_doc.get("orca"))
         self.assertIsNone(ex_err)
         assert ex_cfg is not None
+        self.assertFalse(ex_cfg.enabled)
+        self.assertIsNone(orca_remote.coerce_valid_config(example_doc.get("orca")))
         self.assertEqual(ex_cfg.agents, frozenset({"codex", "grok"}))
         self.assertEqual(ex_cfg.resolve_repo_selector("owner/demo-repo"), "id:proj-remote-demo")
 
@@ -64,14 +68,32 @@ class OrcaRemoteConfigTests(unittest.TestCase):
             self.assertIsNone(cfg)
             self.assertEqual(err, "missing_orca_config")
 
+            disabled_doc = _valid_orca_dict(enabled=False)
+            (cfg_dir / "local-exec.json").write_text(json.dumps({"orca": disabled_doc}), encoding="utf-8")
+            cfg, err = orca_remote.load_orca_remote_config(config_dir=cfg_dir)
+            self.assertIsNone(cfg)
+            self.assertEqual(err, "remote_a_orca_unconfigured")
+
+            omitted_enabled = _valid_orca_dict()
+            omitted_enabled.pop("enabled")
+            (cfg_dir / "local-exec.json").write_text(json.dumps({"orca": omitted_enabled}), encoding="utf-8")
+            cfg, err = orca_remote.load_orca_remote_config(config_dir=cfg_dir)
+            self.assertIsNone(cfg)
+            self.assertEqual(err, "remote_a_orca_unconfigured")
+
             (cfg_dir / "local-exec.json").write_text(json.dumps({"orca": _valid_orca_dict()}), encoding="utf-8")
             cfg, err = orca_remote.load_orca_remote_config(config_dir=cfg_dir)
             self.assertIsNone(err)
             self.assertIsNotNone(cfg)
+            assert cfg is not None
+            self.assertTrue(cfg.enabled)
 
     def test_rejects_invalid_fields_and_unknown_keys(self) -> None:
         bad_cases = [
             ({"unexpected": 1}, "invalid_orca_config"),
+            ({"enabled": "true"}, "invalid_orca_enabled"),
+            ({"enabled": 1}, "invalid_orca_enabled"),
+            ({"enabled": None}, "invalid_orca_enabled"),
             ({"command": ""}, "missing_orca_command"),
             ({"command": "bash"}, "invalid_orca_command"),
             ({"command": "python3"}, "invalid_orca_command"),
@@ -207,6 +229,23 @@ class OrcaRemoteIdAndArgvTests(unittest.TestCase):
             orca_remote.build_worker_show_argv(cfg, "bad_id")
         with self.assertRaises(ValueError):
             orca_remote.build_worker_release_argv(cfg, "ctx_BAD")
+
+        disabled_cfg, d_err = orca_remote.parse_orca_remote_config(_valid_orca_dict(enabled=False))
+        self.assertIsNone(d_err)
+        assert disabled_cfg is not None
+        self.assertFalse(disabled_cfg.enabled)
+        with self.assertRaises(ValueError):
+            orca_remote.build_worker_start_argv(
+                disabled_cfg,
+                repo_key="org-x/repo-y",
+                agent="codex",
+                task_title="workro:task-1:node-1:a1",
+                spec_file="/tmp/spec.md",
+            )
+        with self.assertRaises(ValueError):
+            orca_remote.build_worker_show_argv(disabled_cfg, "ctx_abc123")
+        with self.assertRaises(ValueError):
+            orca_remote.build_worker_release_argv(disabled_cfg, "ctx_abc123")
 
     def test_compose_worker_spec_includes_identity_branch_and_sha_instruction(self) -> None:
         identity = orca_remote.WorkerIdentity(name="Workro Bot", email=mail_address("workro-bot", "example.invalid"))

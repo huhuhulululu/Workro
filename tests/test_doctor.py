@@ -260,6 +260,28 @@ class DoctorTest(unittest.TestCase):
             "local-exec.json",
             {
                 "orca": {
+                    "enabled": False,
+                    "command": "orca",
+                    "environment": "remote-a-env",
+                    "repo_selectors": {"org-x/repo-y": "id:proj-remote-1"},
+                    "agents": ["codex", "grok"],
+                    "worker_identity": {"name": "Workro", "email": "workro@localhost"},
+                    "poll_interval_s": 10,
+                    "timeouts": {"submit_s": 60, "poll_s": 15, "collect_s": 1800, "release_s": 15},
+                }
+            },
+        )
+        code_dis, stdout_dis, _ = self._invoke()
+        self.assertEqual(code_dis, 1)
+        payload_dis = json.loads(stdout_dis)
+        self.assertFalse(payload_dis["ok"])
+        self.assertTrue(any("remote_a_orca_unconfigured" in f["detail"] for f in payload_dis["findings"]))
+
+        self._write_json(
+            "local-exec.json",
+            {
+                "orca": {
+                    "enabled": True,
                     "command": "orca",
                     "environment": "remote-a-env",
                     "repo_selectors": {"org-x/repo-y": "id:proj-remote-1"},

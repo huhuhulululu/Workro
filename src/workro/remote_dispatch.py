@@ -565,15 +565,8 @@ def _event(rec: Any, placement: str, ts: float, ev_type: str, **extra: Any) -> D
     return {k: v for k, v in {**base, "placement": placement, "lane": rec.lane, "launch_model": rec.launch_model, **extra}.items() if v is not None}
 def _submit_state(events: Sequence[Mapping[str, Any]], ex: exec_local.ExecutionResult) -> Tuple[Optional[Mapping[str, Any]], Optional[str]]:
     sub = next(((i, e) for i in range(len(events) - 1, -1, -1) for e in (events[i],) if e.get("type") == "submit" and (e.get("node"), e.get("attempt"), e.get("sample_ref")) == (ex.node_id, ex.attempt_id, ex.dispatch_id)), None)
-    if not sub:
-        return None, None
-    after = [e for e in events[sub[0] + 1 :] if e.get("node") == ex.node_id]
-    eff_fence = ex.fence if ex.fence is not None else sub[1].get("fence")
-    if any(e.get("type") == "unknown_submitted" and (eff_fence is None or e.get("fence") in (None, eff_fence)) for e in after):
-        return sub[1], "unknown_submitted"
-    if any(e.get("type") == "receipt" and (e.get("status") != "backpressure" or is_needs_human_receipt(e)) and (e.get("attempt"), e.get("sample_ref"), e.get("fence")) == (ex.attempt_id, ex.dispatch_id, eff_fence) for e in after):
-        return sub[1], "already_collected"
-    return sub[1], None
+    after = [e for e in events[sub[0] + 1 :] if e.get("node") == ex.node_id] if sub else []
+    return (None, None) if not sub else (sub[1], ("unknown_submitted" if any(e.get("type") == "unknown_submitted" and e.get("fence") == ex.fence for e in after) else ("already_collected" if any(e.get("type") == "receipt" and (e.get("status") != "backpressure" or is_needs_human_receipt(e)) and (e.get("attempt"), e.get("sample_ref"), e.get("fence")) == (ex.attempt_id, ex.dispatch_id, ex.fence) for e in after) else None)))
 def _resolve_remote_rework_base(
     dispatch: exec_local.DispatchRecord,
     events: Sequence[Mapping[str, Any]],
@@ -732,7 +725,7 @@ def _execute_orca_remote(
         return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=orca_err)
     if reason := remote_dispatch_exclusion(dispatch.agent, placement, orca_config=orca_cfg):
         return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=reason)
-    if orca_err or orca_cfg is None:
+    if orca_err or orca_cfg is None or not orca_cfg.enabled:
         return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(orca_err or "remote_a_orca_unconfigured"))
     if dispatch.launch_model is not None and not exec_local.valid_launch_model(dispatch.launch_model, dispatch.model):
         return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="invalid_launch_model")
@@ -899,6 +892,8 @@ def _release_orca_worker(
     rec_ts: float,
     timeout_s: Optional[float] = None,
 ) -> Dict[str, Any]:
+    if orca_cfg is None or not orca_cfg.enabled:
+        return {"released": False, "status": "refused", "reason": "remote_a_orca_unconfigured"}
     eff_timeout = float(orca_cfg.timeouts.release_s) if timeout_s is None else float(timeout_s)
     if eff_timeout <= 0:
         rc: Optional[int] = None
@@ -959,7 +954,7 @@ def _collect_orca_remote(
         "not_submitted" if (execution.status != "submitted" or execution.submitted is not True or not (did and tid and br))
         else "invalid_timeout" if (timeout_s is not None and not _valid_wait_timeout(timeout_s))
         else "invalid_collect_args" if (not ids_ok or ts is None)
-        else (orca_err or "remote_a_orca_unconfigured") if (orca_err or not orca_cfg)
+        else ("remote_a_orca_unconfigured" if (orca_err in (None, "missing_orca_config") or not orca_cfg or not orca_cfg.enabled) else orca_err) if (orca_err or not orca_cfg or not orca_cfg.enabled)
         else None
     )
     if err:
@@ -1203,21 +1198,20 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
 def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Ledger, timeout_s: Optional[float] = None, placement=None, config_dir=None, runner=None, git_runner=None, now=None, sleep: Optional[Callable[[float], None]] = None, monotonic: Optional[Callable[[], float]] = None) -> CollectResult:
     """Collect a remote submission (Orca supervised worker for remote-a Codex/Grok, else agy-dispatch.sh wait)."""
     term, tid, br, refuse = execution.dispatch_id, execution.task_id, execution.branch, (lambda r: CollectResult("refused", execution.dispatch_id, execution.task_id, execution.branch, None, r))
-    if execution.status != "submitted" or execution.submitted is not True or not (term and tid and br):
-        return refuse("not_submitted")
     peek_sub: Optional[Mapping[str, Any]] = None
     peek_err: Optional[str] = None
-    try:
-        with ledger.exclusive_lock():
-            peek_sub, peek_err = _submit_state(ledger.read_events(), execution)
-    except Exception:
-        peek_sub, peek_err = None, None
-    if peek_err is not None:
-        return refuse(peek_err)
+    if execution.status == "submitted" and execution.submitted is True and term and tid and br:
+        try:
+            with ledger.exclusive_lock():
+                peek_sub, peek_err = _submit_state(ledger.read_events(), execution)
+        except Exception:
+            peek_sub, peek_err = None, None
     backend, backend_err = _classify_collect_backend(execution, placement, peek_sub)
     if backend == "refuse":
-        return refuse(backend_err or "remote_backend_mismatch")
+        return refuse(peek_err or backend_err or "remote_backend_mismatch")
     if backend == "orca":
+        if peek_err is not None:
+            return refuse(peek_err)
         return _collect_orca_remote(
             execution, ledger=ledger, timeout_s=timeout_s, placement=placement,
             config_dir=config_dir, runner=runner, git_runner=git_runner, now=now,
@@ -1256,29 +1250,11 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
             "--timeout", str(max(1, math.ceil(eff_t)))]
     if any("\x00" in arg or exec_local._contains_secret_shape(arg) for arg in argv):
         return refuse("secret_in_argv")
-    mono = monotonic or time.monotonic
-    agy_deadline = mono() + float(eff_t)
     rc, stdout, stderr, run_err = _run_wait(argv, float(eff_t), runner)
     rec_ts = ts if now is not None else time.time()
     load_delta = load_telemetry.delta_from_before(before_load)
     sha, bad = _parse_wait_commit(stdout, br) if (run_err is None and rc == 0) else (None, False)
-    if bad:
-        commit_sha, commit_err = None, "conflicting_remote_commit"
-    elif sha or run_err is not None or rc != 0:
-        commit_sha, commit_err = sha, None
-    else:
-        ls_rem = agy_deadline - mono()
-        if ls_rem <= 0:
-            commit_sha, commit_err = None, None
-            run_err = "timeout"
-        else:
-            commit_sha, commit_err = _ls_remote_commit(
-                execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner,
-                timeout_s=min(float(accept.DEFAULT_CMD_TIMEOUT_S), ls_rem),
-            )
-            if mono() > agy_deadline:
-                commit_sha, commit_err = None, None
-                run_err = "timeout"
+    commit_sha, commit_err = (None, "conflicting_remote_commit") if bad else ((sha, None) if (sha or run_err is not None or rc != 0) else _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner))
     raw_ask = _split_wait_stdout(stdout)[1] if (run_err is None and rc == 20) else None
     if (run_err is not None or rc != 0 or commit_err is not None) and raw_ask is None:
         _print_cloud_ask(wt_path)

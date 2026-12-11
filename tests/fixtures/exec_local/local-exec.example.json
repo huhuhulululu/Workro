@@ -19,6 +19,7 @@
     "git_cmd": "git"
   },
   "orca": {
+    "enabled": false,
     "command": "orca",
     "environment": "remote-a-env",
     "repo_selectors": {

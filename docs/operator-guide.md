@@ -20,7 +20,7 @@
 | 远端 `collect` 退出码 `20` | `needs_human`：代理提问（`CLOUD_ASK.md`）、卡住无新提交或本地改动越界；账本记 `state: "retryable_failed"` / `status: "backpressure"`（非 `unknown_submitted`），返回 `retryable: true` 且仍绑定原终端 | stderr 打印的 `CLOUD_ASK.md`、脱敏 `reason`、远端终端画面与日志 | **只重收，切勿重新 `dispatch`**；人工回复/处理后运行 `workro collect <node>` 或用原 `--run-id`/`--state-dir` 重跑 `bin/workro-run`，在同一终端继续收集 |
 | 远端 `collect` 退出码 `24` | `ref_scope_or_snapshot`：缺少派前引用快照或远端引用范围核查失败；账本记 `state: "retryable_failed"` / `status: "backpressure"`（非 `unknown_submitted`），返回 `retryable: true` 且仍绑定原终端 | stderr 脱敏 `reason` 与目标仓/挂载仓远端引用列表 | **只重收，切勿重新 `dispatch`**；核查并恢复异常引用或补齐快照状态后，运行 `workro collect <node>` 或用原 `--run-id`/`--state-dir` 重跑 `bin/workro-run`，在同一终端继续收集 |
 | `remote_a_requires_agy` | `remote-a` 仅允许 `agy`（经 `agy-dispatch.sh`）以及已配置合法 `orca` 块的 `codex`/`grok`（经 Orca 受监督 worker CLI）。`claude`、`cursor` 等其余代理保持排除，已记账的旧路由也会在启动前被拒绝 | `workro route` 的 `excluded`、`workro dispatch` 的 `reason` | 重新路由至可用的本机通道，或使用符合任务条件的 `agy-remote` / 已配置 `orca` 块的 `codex-remote`/`grok-remote` |
-| `remote_a_orca_unconfigured` | `remote-a` 上的 `codex`/`grok` 需要 `WORKRO_CONFIG_DIR/local-exec.json` 中存在合法的顶层 `orca` 块（且对应代理列在 `orca.agents` 中）；缺少或校验失败时路由、体检与派发均失败关闭 | `WORKRO_CONFIG_DIR/local-exec.json` 的 `orca` 块、`workro route` 的 `excluded`、`workro doctor` 的 findings | 在 `local-exec.json` 补齐并校验 `orca` 块（见第 8.5 节），或改用其他可用通道 |
+| `remote_a_orca_unconfigured` | `remote-a` 上的 `codex`/`grok` 属于**实验性（experimental）**路径（see the follow-up issue linked from PR #38），需要 `WORKRO_CONFIG_DIR/local-exec.json` 中存在合法顶层 `orca` 块、显式设置 `"enabled": true`（必填布尔值，默认 `false`），且对应代理列在 `orca.agents` 中；缺失、未启用或校验失败时路由、体检、派发、回收、回执与释放均失败关闭 | `WORKRO_CONFIG_DIR/local-exec.json` 的 `orca` 块、`workro route` 的 `excluded`、`workro doctor` 的 findings | 若暂不启用实验性 Orca 路径，保持省略或 `"enabled": false` 并改用其他可用通道；若确需试用，在 `local-exec.json` 补齐 `orca` 块并显式设 `"enabled": true`（见第 8.5 节） |
 | `orca_submit_unknown` | `remote-a` 的 `orca orchestration worker-start` 超时、被信号中止或返回不确定结果时，当前 attempt 记为终态失败（记录观测到的 `dispatchId`（如有）与 Orca 环境，通过正常终态失败记账释放槽位，**绝不重提同一 attempt**）；但远端可能已有受监督 worker 启动并仍在运行 | `<state_dir>/ledger.jsonl` 中对应 attempt 的 `orca_submit_unknown:env=<environment>` 记录、远端 Orca worker 列表 | 先运行 `orca orchestration worker-list --on <environment> --json` 检查是否残留仍在运行的 worker，必要时用 `orca orchestration worker-show --dispatch <id> --json` 与 `worker-stop`/`worker-release` 清理后，再按常规重试下一 attempt（`bin/workro-run --retry-failed`） |
 | `remote_host_changed` | `workro collect <node>`（`remote_dispatch.collect_remote`）发现按当前 `local-exec.json` 解析出的主机绑定（`remote_dispatch._host_binding`，含 `remote_dispatch.host` 与 `remote_dispatch_by_lane.<lane>.host`）与账本 `submit` 记录的绑定不一致（包括有 `host` 派发后改用无 `host` 配置回收，以及无 `host` 派发绑定 `remote_host_none` 后改用有 `host` 配置回收），拒绝执行 `wait`（不写账本） | `WORKRO_CONFIG_DIR/local-exec.json` 的 `remote_dispatch` / `remote_dispatch_by_lane` 与账本 `submit` 事件 `reason` | 将配置恢复为派发时的原 `host` 或原无 `host` 覆盖（见第 8 节）后再运行 `workro collect <node>` |
 | `invalid_verdict_schema` | 审查裁决 JSON 不符合严格 5 键模式（仅允许 `repo`、`base`、`tip`、`diff_sha256`、`verdict`，不可多键/少键，且 `repo` 为 `owner/name`、`base`/`tip` 为合法 SHA、`diff_sha256` 为 64 位十六进制） | `<state_dir>/verdicts/...` 对应裁决文件（及 `receipt.report_path`）、`accept` 输出的 `detail` | 修正或重跑审查节点，确保输出精确 5 键且各字段格式与写者 `base`/`tip` 匹配 |
@@ -388,14 +388,17 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 - 原生 Agy 云端派发时，宿主机 `remote_dispatch_by_lane.<lane>.worktree`（或继承自 `remote_dispatch.worktree`）所指的 Orca 工作区选择器（如 `id:<project-id>::<path>`）**必须是一个专用于云端派发终端的独立 Orca worktree**，**绝不能**指向 `local-exec.json` 中 `repos["owner/name"]` 已注册的主仓库检出目录。
 - 原因：`agy-dispatch.sh` 会在 `--worktree` 指定的 Orca 工作区中创建终端并运行 `agy --remote-agent`。复用已注册主仓会与本机写者/审查者的工作树隔离与 `preflight` 路径校验冲突，也容易引入脏工作树或终端竞争；使用专用 Orca worktree 可确保云端派发终端与本地仓库检出完全隔离。
 
-### 8.5 `remote-a` 经 Orca 受监督 worker 跑 Codex 与 Grok（`orca_remote`）
+### 8.5 `remote-a` 经 Orca 受监督 worker 跑 Codex 与 Grok（`orca_remote`，实验性 / Experimental）
 
-`remote-a` 上的 `agy` 仍保持经 `agy-dispatch.sh` 派发不变；当 `WORKRO_CONFIG_DIR/local-exec.json` 存在合法的顶层 `orca` 对象时，`remote-a` 上的 `codex` 与 `grok` 会经由 Orca 受监督 worker CLI（`worker-start` / `worker-show` / `worker-release`，全程参数数组无 shell）派发、轮询与释放，`claude` 与 `cursor` 仍保持排除。缺少或畸形配置时，`route.remote_dispatch_exclusion`、`workro doctor` 与 `remote_dispatch.execute_remote` 统一报 `remote_a_orca_unconfigured`。
+> **实验性路径（Experimental）**：`remote-a` 经 Orca 受监督 worker CLI 运行 `codex`/`grok` 当前为实验性功能（see the follow-up issue linked from PR #38）。默认关闭；仅当 `WORKRO_CONFIG_DIR/local-exec.json` 顶层 `orca` 块显式设置 `"enabled": true` 时才放行，否则 `route` 保持返回 `remote_a_orca_unconfigured`，且派发（submit）、回收（collect）、回执（report）与释放（release）入口均不可达。
+
+`remote-a` 上的 `agy` 仍保持经 `agy-dispatch.sh` 派发不变；当 `WORKRO_CONFIG_DIR/local-exec.json` 存在合法的顶层 `orca` 对象且显式 `"enabled": true` 时，`remote-a` 上的 `codex` 与 `grok` 会经由 Orca 受监督 worker CLI（`worker-start` / `worker-show` / `worker-release`，全程参数数组无 shell）派发、轮询与释放，`claude` 与 `cursor` 仍保持排除。缺少配置、未启用（`"enabled": false` 或省略）或畸形配置时，`route.remote_dispatch_exclusion`、`workro doctor` 与 Orca 入口（submit/collect/report/release）统一失败关闭报 `remote_a_orca_unconfigured`。
 
 `local-exec.json` 的 `orca` 块字段（仅允许下列键，未知键失败关闭）：
 
 | 键 | 是否必填 / 默认值 | 说明与校验规则 |
 |---|---|---|
+| `enabled` | 必填布尔值（默认 `false`） | 实验性硬门开关，必须为布尔值且显式设为 `true` 才允许进入 `remote-a` Orca 路径；省略或 `false` 时返回 `remote_a_orca_unconfigured`，非布尔值报 `invalid_orca_enabled` |
 | `command` | 必填 | Orca CLI 命令名（如 `"orca"`）或绝对可执行路径；禁止 shell/解释器启动器、相对路径与空白 |
 | `environment` | 必填 | 传给 `worker-start --on <environment>` 的远端环境名（禁止 `"local"`），并持久化记录在账本 `submit` 事件中用于回收绑定校验 |
 | `repo_selectors` / `repo_selector` | 至少一项必填 | 传给 `--repo <selector>` 的 Orca 仓选择器（`id:<project-id>` 或 `name:<name>`）；优先按 `repo_selectors[<owner/name>]` 查找，缺项回退 `repo_selector` |
@@ -410,6 +413,7 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 ```json
 {
   "orca": {
+    "enabled": false,
     "command": "orca",
     "environment": "remote-a-env",
     "repo_selectors": { "owner/name": "id:proj-remote-demo" },
