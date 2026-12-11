@@ -1316,6 +1316,65 @@ class KeylessEntryTests(unittest.TestCase):
             self.assertEqual(rc_ok, 0, doc_ok)
             self.assertEqual(doc_ok["status"], "leased")
 
+    def test_f3_peer_owned_0755_ancestor_and_state_replacement_fail_closed(self):
+        from unittest.mock import patch
+
+        ke = self._load_shim_module()
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            provider, _, p_state = _write_fake_provider(root, _default_provider_cfg())
+            ancestor = root / "ancestor"
+            ancestor.mkdir()
+            ancestor.chmod(0o755)
+            vm_state = ancestor / "parent" / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            rc, doc, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc, 0, doc)
+            marker, = vm_state.parent.glob(".workro-vm-state-*")
+            self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+            saved_slot = _db_query(vm_state, "SELECT handle, state FROM slot")
+            calls = _read_provider_calls(p_state)
+            saved = vm_state.with_name("state.saved")
+            vm_state.rename(saved)
+            vm_state.mkdir(mode=0o700)
+
+            ancestor_st, real_fstat = ancestor.stat(), os.fstat
+
+            def peer_fstat(fd):
+                st = real_fstat(fd)
+                if os.path.samestat(st, ancestor_st):
+                    fields = list(st)
+                    fields[4] = os.geteuid() + 1
+                    return os.stat_result(fields)
+                return st
+
+            with patch.dict(os.environ, env, clear=True), patch.object(ke.os, "fstat", peer_fstat), \
+                    patch.object(ke.signal, "signal"), patch.object(ke, "_emit", return_value=2) as emit:
+                for path in (vm_state, ancestor / "missing" / "state"):
+                    os.environ["VM_STATE"] = str(path)
+                    self.assertEqual(ke.main(["acquire"]), 2)
+                    emit.assert_called_with({"status": "denied", "reason": "invalid_vm_state"}, 2)
+            self.assertFalse((ancestor / "missing").exists())
+
+            # The marker also rejects the replacement once the ancestor is trusted again.
+            rc, doc, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual((rc, doc), (2, {"status": "denied", "reason": "invalid_vm_state"}))
+            self.assertEqual(list(vm_state.iterdir()), [])
+            vm_state.rmdir()
+            rc, doc, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual((rc, doc), (2, {"status": "denied", "reason": "invalid_vm_state"}))
+            self.assertFalse(vm_state.exists())
+            saved.rename(vm_state)
+            rc, doc, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual((rc, doc), (2, {"status": "denied", "reason": "slot_busy"}))
+            self.assertEqual(_db_query(vm_state, "SELECT handle, state FROM slot"), saved_slot)
+            self.assertEqual(_read_provider_calls(p_state), calls)
+
     def test_f3_group_or_other_writable_vm_state_rejected_without_creating_sessions(self):
         ke = self._load_shim_module()
         for mode in (0o770, 0o707):

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -270,14 +271,60 @@ def _pinned_dir_path(dir_fd: int, fallback: Path) -> Path:
 
 
 def _reject_peer_rename_ancestor(st: os.stat_result) -> None:
-    """Refuse a directory a peer can rename, except sticky dirs owned by root or us."""
-    if not stat.S_ISDIR(st.st_mode):
-        raise OSError("directory type invalid")
-    if not (stat.S_IMODE(st.st_mode) & (stat.S_IWGRP | stat.S_IWOTH)):
-        return
-    if (st.st_mode & stat.S_ISVTX) and st.st_uid in (0, os.geteuid()):
-        return
-    raise OSError("ancestor writable by group or others")
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, os.geteuid()):
+        raise OSError("ancestor type/owner invalid")
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not st.st_mode & stat.S_ISVTX:
+        raise OSError("ancestor writable by group or others")
+
+
+def _publish_state_marker(parent_fd: int, marker: str, identity: bytes) -> None:
+    temp = ".workro-vm-state-tmp-" + secrets.token_hex(16)
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+    try:
+        with os.fdopen(fd, "wb") as marker_file:
+            os.fchmod(marker_file.fileno(), 0o600)
+            marker_file.write(identity)
+            marker_file.flush()
+            os.fsync(marker_file.fileno())
+        try:
+            os.link(temp, marker, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+        except FileExistsError:
+            pass  # Another initializer published its identity. The caller verifies it.
+    finally:
+        os.unlink(temp, dir_fd=parent_fd)
+
+
+def _open_pinned_state_at(parent_fd: int, name: str, *, create: bool) -> int:
+    # Keep the marker beside VM_STATE, so renaming VM_STATE leaves its identity behind.
+    marker = ".workro-vm-state-" + hashlib.sha256(os.fsencode(name)).hexdigest()
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        marker_fd = os.open(marker, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        marker_fd = None
+    try:
+        state_fd = _open_or_mkdir_at(parent_fd, name, create=create and marker_fd is None)
+        try:
+            st = os.fstat(state_fd)
+            if st.st_uid != os.geteuid() or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                raise OSError("state directory owner/mode invalid")
+            identity = f"{st.st_dev}:{st.st_ino}\n".encode("ascii")
+            if marker_fd is None:
+                _publish_state_marker(parent_fd, marker, identity)
+                marker_fd = os.open(marker, flags, dir_fd=parent_fd)
+            mst = os.fstat(marker_fd)
+            if (not stat.S_ISREG(mst.st_mode) or mst.st_uid != os.geteuid()
+                    or stat.S_IMODE(mst.st_mode) != 0o600 or os.read(marker_fd, len(identity) + 1) != identity):
+                raise OSError("state directory identity mismatch")
+            # A concurrent opener can see the marker before its publisher syncs the parent.
+            os.fsync(parent_fd)
+            return state_fd
+        except BaseException:
+            os.close(state_fd)
+            raise
+    finally:
+        if marker_fd is not None:
+            os.close(marker_fd)
 
 
 def _open_dir_chain(raw_path: str, *, create_missing: bool, check_owner: bool) -> Tuple[int, Path]:
@@ -286,29 +333,25 @@ def _open_dir_chain(raw_path: str, *, create_missing: bool, check_owner: bool) -
             or ".." in Path(raw_path).parts or _has_ssh_path_component(raw_path)):
         raise OSError("unsafe directory path")
     norm = os.path.normpath(raw_path)
-    if norm == "/":
-        raise OSError("root path rejected")
     parts = Path(norm).parts
+    if len(parts) < 2:
+        raise OSError("root path rejected")
     cur_fd = os.open(parts[0], _DIR_FLAGS)
     try:
-        for comp in parts[1:]:
-            # Check the parent before creating or opening the child so a non-sticky
-            # group/other-writable ancestor cannot be replaced with a fresh VM_STATE.
+        for comp in parts[1:-1]:
             if check_owner:
                 _reject_peer_rename_ancestor(os.fstat(cur_fd))
             nxt = _open_or_mkdir_at(cur_fd, comp, create=create_missing)
             os.close(cur_fd)
             cur_fd = nxt
-        st = os.fstat(cur_fd)
-        if not stat.S_ISDIR(st.st_mode) or (check_owner and st.st_uid != os.geteuid()):
-            raise OSError("directory type/owner invalid")
-        # Group or other write lets a peer rename children (vm-sessions) between CLI calls.
-        if check_owner and (stat.S_IMODE(st.st_mode) & (stat.S_IWGRP | stat.S_IWOTH)):
-            raise OSError("directory writable by group or others")
-        return cur_fd, Path(norm)
-    except BaseException:
+        if check_owner:
+            _reject_peer_rename_ancestor(os.fstat(cur_fd))
+            final_fd = _open_pinned_state_at(cur_fd, parts[-1], create=create_missing)
+        else:
+            final_fd = _open_or_mkdir_at(cur_fd, parts[-1], create=create_missing)
+        return final_fd, Path(norm)
+    finally:
         os.close(cur_fd)
-        raise
 
 
 def _open_regular_nofollow(raw_path: str, *, require_exec: bool = False) -> Tuple[int, os.stat_result]:
