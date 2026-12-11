@@ -1048,6 +1048,452 @@ def check_gitignore_rules(repo_root: Path) -> List[str]:
     return violations
 
 
+_YAML_KV_RE = re.compile(
+    r"""^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*:(?:\s+(.*)|\s*)$"""
+)
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*[+-]?$")
+_PY39_VERSION_RE = re.compile(r"^3\.9(?:\.[0-9xX*]+)?$")
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Strip a YAML comment outside single/double quotes."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+                return line[:idx]
+    return line
+
+
+def _split_yaml_key_value(text: str) -> Optional[Tuple[str, str]]:
+    m = _YAML_KV_RE.match(text)
+    if m is None:
+        return None
+    key = m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
+    val = (m.group(4) or "").strip()
+    return key, val
+
+
+def _strip_yaml_scalar(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1].strip()
+    return val
+
+
+def _is_macos_runner(value: str) -> bool:
+    norm = _strip_yaml_scalar(value).lower()
+    return norm == "macos" or norm.startswith("macos-")
+
+
+def _is_python_39(value: str) -> bool:
+    norm = _strip_yaml_scalar(value)
+    return bool(_PY39_VERSION_RE.match(norm))
+
+
+def _is_seq_dash(text: str) -> bool:
+    return text == "-" or text.startswith("- ")
+
+
+def _prepare_yaml_lines(text: str) -> List[Tuple[int, str]]:
+    """Return (indent, stripped_line) pairs, stripping YAML comments and block scalar bodies."""
+    result: List[Tuple[int, str]] = []
+    block_scalar_indent: Optional[int] = None
+    for raw_line in text.splitlines():
+        if block_scalar_indent is not None:
+            if not raw_line.strip():
+                continue
+            raw_indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if raw_indent > block_scalar_indent:
+                continue
+            block_scalar_indent = None
+
+        cleaned = _strip_yaml_comment(raw_line).rstrip()
+        if not cleaned.strip():
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        stripped = cleaned.lstrip(" ")
+        result.append((indent, stripped))
+
+        kv_part = stripped[2:].lstrip(" ") if stripped.startswith("- ") else stripped
+        kv = _split_yaml_key_value(kv_part)
+        if kv is not None and _YAML_BLOCK_SCALAR_RE.match(kv[1].strip()):
+            block_scalar_indent = indent
+    return result
+
+
+def _flow_depth_delta(fragment: str, state: List[bool]) -> int:
+    delta = 0
+    for ch in fragment:
+        if state[1]:
+            if state[2]:
+                state[2] = False
+            elif ch == "\\":
+                state[2] = True
+            elif ch == '"':
+                state[1] = False
+        elif state[0]:
+            if ch == "'":
+                state[0] = False
+        else:
+            if ch == '"':
+                state[1] = True
+            elif ch == "'":
+                state[0] = True
+            elif ch in "[{":
+                delta += 1
+            elif ch in "]}":
+                delta -= 1
+    return delta
+
+
+def _collect_balanced_flow(
+    lines: Sequence[Tuple[int, str]], idx: int, initial: str
+) -> Tuple[str, int]:
+    parts = [initial]
+    state = [False, False, False]
+    depth = _flow_depth_delta(initial, state)
+    while depth > 0 and idx + 1 < len(lines):
+        idx += 1
+        frag = lines[idx][1]
+        parts.append(frag)
+        depth += _flow_depth_delta(frag, state)
+    return " ".join(parts), idx
+
+
+def _split_yaml_flow(content: str) -> List[str]:
+    items: List[str] = []
+    buf: List[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    depth = 0
+    for ch in content:
+        if in_double:
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+                buf.append(ch)
+            elif ch == "'":
+                in_single = True
+                buf.append(ch)
+            elif ch in "[{":
+                depth += 1
+                buf.append(ch)
+            elif ch in "]}":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                part = "".join(buf).strip()
+                if part:
+                    items.append(part)
+                buf = []
+            else:
+                buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _parse_yaml_flow_list(raw: str) -> List[str]:
+    text = raw.strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    return [_strip_yaml_scalar(item) for item in _split_yaml_flow(text)]
+
+
+def _parse_yaml_flow_mapping(raw: str) -> Dict[str, List[str]]:
+    text = raw.strip()
+    if text.startswith("{") and text.endswith("}"):
+        text = text[1:-1]
+    mapping: Dict[str, List[str]] = {}
+    for pair in _split_yaml_flow(text):
+        in_single = False
+        in_double = False
+        escaped = False
+        colon_idx = -1
+        for i, ch in enumerate(pair):
+            if in_double:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_double = False
+            elif in_single:
+                if ch == "'":
+                    in_single = False
+            else:
+                if ch == '"':
+                    in_double = True
+                elif ch == "'":
+                    in_single = True
+                elif ch == ":":
+                    colon_idx = i
+                    break
+        if colon_idx < 0:
+            continue
+        key = _strip_yaml_scalar(pair[:colon_idx])
+        val = pair[colon_idx + 1 :].strip()
+        if not key:
+            continue
+        if val.startswith("[") and val.endswith("]"):
+            mapping[key] = _parse_yaml_flow_list(val)
+        elif val:
+            mapping[key] = [_strip_yaml_scalar(val)]
+        else:
+            mapping[key] = []
+    return mapping
+
+
+def _read_yaml_value_at(
+    lines: Sequence[Tuple[int, str]], idx: int, key_indent: int, val: str
+) -> Tuple[List[str], int]:
+    """Read a scalar, flow list, or block list for a mapping key; return (values, last_consumed_idx)."""
+    if val.startswith("["):
+        flow_text, end_idx = _collect_balanced_flow(lines, idx, val)
+        return _parse_yaml_flow_list(flow_text), end_idx
+    if val.startswith("{"):
+        _, end_idx = _collect_balanced_flow(lines, idx, val)
+        return [], end_idx
+    if val:
+        return [_strip_yaml_scalar(val)], idx
+
+    j = idx + 1
+    if j >= len(lines):
+        return [], idx
+    next_indent, next_text = lines[j]
+    if next_indent > key_indent or (next_indent == key_indent and _is_seq_dash(next_text)):
+        if _is_seq_dash(next_text):
+            seq_indent = next_indent
+            vals: List[str] = []
+            while j < len(lines):
+                v_indent, v_text = lines[j]
+                if v_indent < seq_indent or (v_indent == seq_indent and not _is_seq_dash(v_text)):
+                    break
+                if v_indent == seq_indent and _is_seq_dash(v_text):
+                    item = v_text[1:].lstrip(" ")
+                    if item:
+                        vals.append(_strip_yaml_scalar(item))
+                j += 1
+            return vals, j - 1
+        while j < len(lines) and lines[j][0] > key_indent:
+            j += 1
+        return [], j - 1
+    return [], idx
+
+
+def _parse_yaml_mapping_sequence(
+    seq_lines: Sequence[Tuple[int, str]],
+) -> List[Dict[str, List[str]]]:
+    """Parse a YAML sequence of mappings (block or flow items) into dicts of key -> values."""
+    entries: List[Dict[str, List[str]]] = []
+    if not seq_lines:
+        return entries
+
+    dash_indent = seq_lines[0][0]
+    i = 0
+    while i < len(seq_lines):
+        indent, text = seq_lines[i]
+        if indent != dash_indent or not _is_seq_dash(text):
+            i += 1
+            continue
+
+        entry: Dict[str, List[str]] = {}
+        item_key_indent: Optional[int] = None
+        rest = text[1:].lstrip(" ")
+        if rest:
+            if rest.startswith("{"):
+                flow_text, i = _collect_balanced_flow(seq_lines, i, rest)
+                entries.append(_parse_yaml_flow_mapping(flow_text))
+                i += 1
+                continue
+            item_key_indent = indent + (len(text) - len(rest))
+            kv = _split_yaml_key_value(rest)
+            if kv is not None:
+                key, val = kv
+                vals, i = _read_yaml_value_at(seq_lines, i, item_key_indent, val)
+                entry[key] = vals
+        i += 1
+
+        while i < len(seq_lines):
+            sub_indent, sub_text = seq_lines[i]
+            if sub_indent <= dash_indent:
+                break
+            if item_key_indent is None:
+                if sub_text.startswith("{"):
+                    flow_text, i = _collect_balanced_flow(seq_lines, i, sub_text)
+                    entry.update(_parse_yaml_flow_mapping(flow_text))
+                    i += 1
+                    continue
+                item_key_indent = sub_indent
+            if sub_indent == item_key_indent:
+                kv = _split_yaml_key_value(sub_text)
+                if kv is not None:
+                    key, val = kv
+                    vals, i = _read_yaml_value_at(seq_lines, i, item_key_indent, val)
+                    entry[key] = vals
+            i += 1
+        entries.append(entry)
+    return entries
+
+
+def _parse_matrix_block(
+    lines: Sequence[Tuple[int, str]], start_idx: int, header_val: str
+) -> Tuple[Dict[str, List[str]], List[Dict[str, List[str]]], int]:
+    """Parse a workflow strategy.matrix block into (base_lists, include_entries, last_consumed_idx)."""
+    if header_val.startswith("{"):
+        flow_text, end_idx = _collect_balanced_flow(lines, start_idx, header_val)
+        data = _parse_yaml_flow_mapping(flow_text)
+        includes = [
+            _parse_yaml_flow_mapping(item)
+            for item in data.pop("include", [])
+            if item.strip().startswith("{")
+        ]
+        data.pop("exclude", None)
+        return data, includes, end_idx
+
+    matrix_indent = lines[start_idx][0]
+    j = start_idx + 1
+    while j < len(lines) and lines[j][0] > matrix_indent:
+        j += 1
+    block = lines[start_idx + 1 : j]
+    end_idx = j - 1
+    if not block:
+        return {}, [], end_idx
+
+    child_indent = block[0][0]
+    base: Dict[str, List[str]] = {}
+    includes: List[Dict[str, List[str]]] = []
+    k = 0
+    while k < len(block):
+        c_indent, c_text = block[k]
+        if c_indent != child_indent:
+            k += 1
+            continue
+        ckv = _split_yaml_key_value(c_text)
+        if ckv is None:
+            k += 1
+            continue
+        ckey, cval = ckv
+        if ckey == "include":
+            if cval.startswith("["):
+                flow_text, k = _collect_balanced_flow(block, k, cval)
+                inner = flow_text.strip()
+                if inner.startswith("[") and inner.endswith("]"):
+                    inner = inner[1:-1]
+                for item in _split_yaml_flow(inner):
+                    if item.strip().startswith("{"):
+                        includes.append(_parse_yaml_flow_mapping(item))
+                k += 1
+            elif not cval:
+                m = k + 1
+                while m < len(block) and (
+                    block[m][0] > child_indent
+                    or (block[m][0] == child_indent and _is_seq_dash(block[m][1]))
+                ):
+                    m += 1
+                includes.extend(_parse_yaml_mapping_sequence(block[k + 1 : m]))
+                k = m
+            else:
+                k += 1
+        elif ckey == "exclude":
+            if cval.startswith("[") or cval.startswith("{"):
+                _, k = _collect_balanced_flow(block, k, cval)
+                k += 1
+            elif not cval:
+                m = k + 1
+                while m < len(block) and (
+                    block[m][0] > child_indent
+                    or (block[m][0] == child_indent and _is_seq_dash(block[m][1]))
+                ):
+                    m += 1
+                k = m
+            else:
+                k += 1
+        else:
+            vals, last_k = _read_yaml_value_at(block, k, child_indent, cval)
+            base[ckey] = vals
+            k = last_k + 1
+    return base, includes, end_idx
+
+
+def _mapping_has_macos_py39(mapping: Mapping[str, Sequence[str]]) -> bool:
+    runners = mapping.get("os", ())
+    py_versions = mapping.get("python-version", ())
+    return any(_is_macos_runner(r) for r in runners) and any(_is_python_39(v) for v in py_versions)
+
+
+def _has_macos_py39_matrix(text: str) -> bool:
+    """Return True if any base matrix list or include entry combines a macOS runner with Python 3.9."""
+    lines = _prepare_yaml_lines(text)
+    i = 0
+    while i < len(lines):
+        indent, stripped = lines[i]
+        kv = _split_yaml_key_value(stripped)
+        if kv is not None and kv[0] == "matrix":
+            base, includes, end_idx = _parse_matrix_block(lines, i, kv[1])
+            if _mapping_has_macos_py39(base):
+                return True
+            if any(_mapping_has_macos_py39(entry) for entry in includes):
+                return True
+            i = end_idx + 1
+            continue
+        if kv is not None and kv[0] == "exclude":
+            if kv[1].startswith("[") or kv[1].startswith("{"):
+                _, end_idx = _collect_balanced_flow(lines, i, kv[1])
+                i = end_idx + 1
+            elif not kv[1]:
+                j = i + 1
+                while j < len(lines) and (
+                    lines[j][0] > indent or (lines[j][0] == indent and _is_seq_dash(lines[j][1]))
+                ):
+                    j += 1
+                i = j
+            else:
+                i += 1
+            continue
+        if _is_seq_dash(stripped):
+            j = i + 1
+            while j < len(lines) and lines[j][0] > indent:
+                j += 1
+            for entry in _parse_yaml_mapping_sequence(lines[i:j]):
+                if _mapping_has_macos_py39(entry):
+                    return True
+            i = j
+            continue
+        i += 1
+    return False
+
+
 def check_ci_workflow(repo_root: Path) -> List[str]:
     """Verify .github/workflows/ci.yml uses GitHub-hosted runners (no self-hosted), no apt, and fail-on-skip."""
     path = repo_root / ".github" / "workflows" / "ci.yml"
@@ -1091,10 +1537,7 @@ def check_ci_workflow(repo_root: Path) -> List[str]:
                     f"ci.yml runner must be GitHub-hosted (ubuntu-latest/ubuntu-24.04/macos-latest), got {runner!r}"
                 )
 
-    if (
-        re.search(r"(?ms)os:\s*macos-latest\s*\n\s*python-version:\s*[\"']?3\.9[\"']?", non_comment_text)
-        or re.search(r"(?ms)python-version:\s*[\"']?3\.9[\"']?\s*\n\s*os:\s*macos-latest", non_comment_text)
-    ):
+    if _has_macos_py39_matrix(text):
         violations.append("ci.yml macos-latest must run Python 3.12 only (not 3.9)")
 
     if APT_INSTALL_RE.search(non_comment_text):
@@ -1628,6 +2071,198 @@ class TestBoundaryRulesNegative(unittest.TestCase):
                     )
                     self.assertEqual(int(bool(error)), proc.returncode, proc.stderr)
                     self.assertIn(error, proc.stderr)
+
+    def _synthetic_ci_workflow(self, matrix_yaml: str) -> str:
+        base_workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        replaced, count = re.subn(
+            r"(?ms)^      matrix:\n.*?(?=^\n    steps:)",
+            matrix_yaml.rstrip("\n") + "\n",
+            base_workflow,
+            count=1,
+        )
+        self.assertEqual(1, count, "failed to substitute matrix block in synthetic workflow")
+        return replaced
+
+    def test_negative_ci_matrix_include_macos_with_label_and_py39(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(os.path.realpath(td))
+            self._write(
+                root,
+                ".github/workflows/ci.yml",
+                self._synthetic_ci_workflow(
+                    "      matrix:\n"
+                    "        os: [macos-latest]\n"
+                    "        label: [macos-latest]\n"
+                    '        python-version: ["3.12"]\n'
+                    "        include:\n"
+                    "          - os: macos-latest\n"
+                    "            label: macos-latest\n"
+                    '            python-version: "3.9"\n'
+                    "          - os: ubuntu-latest\n"
+                    "            label: ubuntu-latest\n"
+                    '            python-version: "3.12"\n'
+                ),
+            )
+            hits = check_ci_workflow(root)
+            self.assertIn("ci.yml macos-latest must run Python 3.12 only (not 3.9)", hits)
+
+            # Any macOS runner variant (e.g. macos-14) with an intervening label and Python 3.9 must also be flagged
+            self._write(
+                root,
+                ".github/workflows/ci.yml",
+                self._synthetic_ci_workflow(
+                    "      matrix:\n"
+                    "        os: [ubuntu-latest]\n"
+                    "        label: [ubuntu-latest]\n"
+                    '        python-version: ["3.12"]\n'
+                    "        include:\n"
+                    "          - os: macos-14\n"
+                    "            label: macos-14\n"
+                    '            python-version: "3.9"\n'
+                ),
+            )
+            variant_hits = check_ci_workflow(root)
+            self.assertIn("ci.yml macos-latest must run Python 3.12 only (not 3.9)", variant_hits)
+
+    def test_negative_ci_matrix_include_macos_py39_reordered_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(os.path.realpath(td))
+            self._write(
+                root,
+                ".github/workflows/ci.yml",
+                self._synthetic_ci_workflow(
+                    "      matrix:\n"
+                    "        os: [macos-latest]\n"
+                    "        label: [macos-latest]\n"
+                    '        python-version: ["3.12"]\n'
+                    "        include:\n"
+                    '          - python-version: "3.9"\n'
+                    "            label: macos-latest\n"
+                    "            os: macos-latest\n"
+                    "          - os: ubuntu-latest\n"
+                    "            label: ubuntu-latest\n"
+                    '            python-version: "3.12"\n'
+                ),
+            )
+            hits = check_ci_workflow(root)
+            self.assertIn("ci.yml macos-latest must run Python 3.12 only (not 3.9)", hits)
+
+            # Flow-mapping include entry with reordered keys must also be flagged
+            self._write(
+                root,
+                ".github/workflows/ci.yml",
+                self._synthetic_ci_workflow(
+                    "      matrix:\n"
+                    "        os: [macos-latest]\n"
+                    "        label: [macos-latest]\n"
+                    '        python-version: ["3.12"]\n'
+                    "        include:\n"
+                    '          - {python-version: "3.9", label: macos-latest, os: macos-latest}\n'
+                    "          - os: ubuntu-latest\n"
+                    "            label: ubuntu-latest\n"
+                    '            python-version: "3.12"\n'
+                ),
+            )
+            flow_hits = check_ci_workflow(root)
+            self.assertIn("ci.yml macos-latest must run Python 3.12 only (not 3.9)", flow_hits)
+
+    def test_negative_ci_matrix_base_macos_with_py39(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(os.path.realpath(td))
+            # Inline base matrix lists with intervening label key
+            self._write(
+                root,
+                ".github/workflows/ci.yml",
+                self._synthetic_ci_workflow(
+                    "      matrix:\n"
+                    "        os: [ubuntu-latest, macos-latest]\n"
+                    "        label: [ci]\n"
+                    '        python-version: ["3.9", "3.12"]\n'
+                ),
+            )
+            inline_hits = check_ci_workflow(root)
+            self.assertIn("ci.yml macos-latest must run Python 3.12 only (not 3.9)", inline_hits)
+
+            # Block-style base matrix lists with python-version before os
+            self._write(
+                root,
+                ".github/workflows/ci.yml",
+                self._synthetic_ci_workflow(
+                    "      matrix:\n"
+                    "        python-version:\n"
+                    '          - "3.9"\n'
+                    '          - "3.12"\n'
+                    "        label:\n"
+                    "          - ci\n"
+                    "        os:\n"
+                    "          - ubuntu-latest\n"
+                    "          - macos-latest\n"
+                ),
+            )
+            block_hits = check_ci_workflow(root)
+            self.assertIn("ci.yml macos-latest must run Python 3.12 only (not 3.9)", block_hits)
+
+    def test_ci_matrix_ubuntu_with_py39_not_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(os.path.realpath(td))
+            # Base macos-latest on 3.12 plus ubuntu include on 3.9 must pass cleanly
+            self._write(
+                root,
+                ".github/workflows/ci.yml",
+                self._synthetic_ci_workflow(
+                    "      matrix:\n"
+                    "        os: [macos-latest]\n"
+                    "        label: [macos-latest]\n"
+                    '        python-version: ["3.12"]\n'
+                    "        include:\n"
+                    "          - os: ubuntu-24.04\n"
+                    "            label: ubuntu-latest\n"
+                    '            python-version: "3.9"\n'
+                    "          - os: ubuntu-latest\n"
+                    "            label: ubuntu-latest\n"
+                    '            python-version: "3.12"\n'
+                ),
+            )
+            self.assertEqual([], check_ci_workflow(root))
+
+            # Base ubuntu matrix with 3.9 and ubuntu include with misleading label must not trigger macOS 3.9 guard
+            self._write(
+                root,
+                ".github/workflows/ci.yml",
+                self._synthetic_ci_workflow(
+                    "      matrix:\n"
+                    "        os: [ubuntu-latest, ubuntu-24.04]\n"
+                    "        label: [ubuntu-latest]\n"
+                    '        python-version: ["3.9", "3.12"]\n'
+                    "        include:\n"
+                    "          - os: ubuntu-latest\n"
+                    "            label: macos-latest\n"
+                    '            python-version: "3.9"\n'
+                ),
+            )
+            ubuntu_hits = check_ci_workflow(root)
+            self.assertFalse(any("3.12 only" in h for h in ubuntu_hits), ubuntu_hits)
+
+            # Exclude entry mentioning macos-latest and 3.9 on a 3.12-only base matrix must not be treated as include
+            self._write(
+                root,
+                ".github/workflows/ci.yml",
+                self._synthetic_ci_workflow(
+                    "      matrix:\n"
+                    "        os: [macos-latest]\n"
+                    "        label: [macos-latest]\n"
+                    '        python-version: ["3.12"]\n'
+                    "        exclude:\n"
+                    "          - os: macos-latest\n"
+                    '            python-version: "3.9"\n'
+                    "        include:\n"
+                    "          - os: ubuntu-24.04\n"
+                    "            label: ubuntu-latest\n"
+                    '            python-version: "3.9"\n'
+                ),
+            )
+            exclude_hits = check_ci_workflow(root)
+            self.assertEqual([], exclude_hits)
 
 
 if __name__ == "__main__":
