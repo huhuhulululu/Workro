@@ -725,6 +725,137 @@ class TestDispatchValidation(unittest.TestCase):
                 validate_dispatch(_make_valid_dispatch(LANE_IMPLEMENT, spec_text=secret_spec), allowed_models_by_agent=TEST_ALLOWED_MODELS)
             self.assertEqual(ctx.exception.code, "secret_in_spec_text")
 
+    def test_issue41_qualified_launch_model_requires_lane_declared_provider(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(os.path.realpath(td))
+            routing_doc = {
+                "ratings": [
+                    {
+                        "id": "r-codex", "source": "owner line", "task_type": "implement",
+                        "agent": "codex", "family": "openai", "group": "openai",
+                        "model": "gpt-5.4", "effort": "high", "priority": 0,
+                    },
+                    {
+                        "id": "r-claude", "source": "owner line", "task_type": "implement",
+                        "agent": "claude", "family": "anthropic", "group": "anthropic",
+                        "model": "claude-sonnet-4-6", "effort": "high", "priority": 1,
+                    },
+                ],
+                "groups": {"openai": ["openai"], "anthropic": ["anthropic"]},
+                "group_members": {},
+            }
+            lanes_doc = {
+                "lanes": [
+                    {
+                        "id": "untyped-local",
+                        "placement": "local",
+                        "status": "live",
+                        "entry": "orca orchestration worker-start",
+                        "submit_point": "orca_worker_start_invoked",
+                        "reject_codes": [17],
+                    },
+                    {
+                        "id": "declared-only-local",
+                        "placement": "local",
+                        "status": "live",
+                        "entry": "orca orchestration worker-start",
+                        "submit_point": "orca_worker_start_invoked",
+                        "reject_codes": [17],
+                    },
+                    {
+                        "id": "agent-only-local",
+                        "agent": "claude",
+                        "placement": "local",
+                        "status": "live",
+                        "entry": "orca orchestration worker-start",
+                        "submit_point": "orca_worker_start_invoked",
+                        "reject_codes": [17],
+                    },
+                ]
+            }
+            (cfg / "routing.json").write_text(json.dumps(routing_doc), encoding="utf-8")
+            (cfg / "lanes.json").write_text(json.dumps(lanes_doc), encoding="utf-8")
+            (cfg / "config.json").write_text(json.dumps({"gateway_prefix": "acme-gw"}), encoding="utf-8")
+            (cfg / "keyallow-map.json").write_text(
+                json.dumps({"lanes": {"codex": "codex", "claude": "anthropic", "declared-only-local": "custom-gw"}}),
+                encoding="utf-8",
+            )
+
+            # A lane declaring neither account_lane nor agent (and not in keyallow-map) must NOT borrow requesting agent's provider.
+            untyped_dispatch = _make_valid_dispatch(
+                LANE_IMPLEMENT, lane="untyped-local", node_type="implement", agent="codex", model="gpt-5.4",
+                launch_model="acme-gw/codex/gpt-5.4",
+            )
+            for lcfg in (None, lanes_doc):
+                with self.subTest(lanes_config=lcfg is not None), self.assertRaises(ExecLocalError) as ctx:
+                    validate_dispatch(untyped_dispatch, config_dir=cfg, lanes_config=lcfg)
+                self.assertEqual(ctx.exception.code, "invalid_launch_model")
+                self.assertIn("no gateway provider", str(ctx.exception))
+
+            # Unregistered lane or missing lane must also fail closed rather than borrowing agent.
+            for bad_lane in ("unregistered-local", None):
+                with self.subTest(bad_lane=bad_lane), self.assertRaises(ExecLocalError) as ctx:
+                    exec_local._validate_launch_model(
+                        "acme-gw/codex/gpt-5.4", "gpt-5.4", cfg, lane=bad_lane, agent="codex",
+                    )
+                self.assertEqual(ctx.exception.code, "invalid_launch_model")
+                self.assertIn("no gateway provider", str(ctx.exception))
+
+            # A lane mapped directly in keyallow-map validates against its own declared provider, not the requesting agent's.
+            ok_declared = validate_dispatch(
+                _make_valid_dispatch(
+                    LANE_IMPLEMENT, lane="declared-only-local", node_type="implement", agent="codex", model="gpt-5.4",
+                    launch_model="acme-gw/custom-gw/gpt-5.4",
+                ),
+                config_dir=cfg,
+                lanes_config=lanes_doc,
+            )
+            self.assertEqual(ok_declared.launch_model, "acme-gw/custom-gw/gpt-5.4")
+            with self.assertRaises(ExecLocalError) as ctx_mismatch:
+                validate_dispatch(
+                    _make_valid_dispatch(
+                        LANE_IMPLEMENT, lane="declared-only-local", node_type="implement", agent="codex", model="gpt-5.4",
+                        launch_model="acme-gw/codex/gpt-5.4",
+                    ),
+                    config_dir=cfg,
+                    lanes_config=lanes_doc,
+                )
+            self.assertEqual(ctx_mismatch.exception.code, "invalid_launch_model")
+            self.assertIn("does not match lane provider", str(ctx_mismatch.exception))
+
+            # A lane declaring agent="claude" validates against claude's provider ("anthropic"), not a requesting codex agent.
+            ok_agent_lane = validate_dispatch(
+                _make_valid_dispatch(
+                    LANE_IMPLEMENT, lane="agent-only-local", node_type="implement", agent="claude",
+                    model="claude-sonnet-4-6", family="anthropic",
+                    launch_model="acme-gw/anthropic/claude-sonnet-4-6",
+                ),
+                config_dir=cfg,
+                lanes_config=lanes_doc,
+            )
+            self.assertEqual(ok_agent_lane.launch_model, "acme-gw/anthropic/claude-sonnet-4-6")
+            with self.assertRaises(ExecLocalError) as ctx_wrong:
+                validate_dispatch(
+                    _make_valid_dispatch(
+                        LANE_IMPLEMENT, lane="agent-only-local", node_type="implement", agent="codex", model="gpt-5.4",
+                        launch_model="acme-gw/codex/gpt-5.4",
+                    ),
+                    config_dir=cfg,
+                    lanes_config=lanes_doc,
+                )
+            self.assertEqual(ctx_wrong.exception.code, "invalid_launch_model")
+
+            # Bare launch_model on an untyped lane remains unaffected.
+            ok_bare = validate_dispatch(
+                _make_valid_dispatch(
+                    LANE_IMPLEMENT, lane="untyped-local", node_type="implement", agent="codex", model="gpt-5.4",
+                    launch_model="gpt-5.4-high",
+                ),
+                config_dir=cfg,
+                lanes_config=lanes_doc,
+            )
+            self.assertEqual(ok_bare.launch_model, "gpt-5.4-high")
+
 
 class TestLocalImplementLane(unittest.TestCase):
     def test_present_lanes_file_without_dispatched_lane(self):
