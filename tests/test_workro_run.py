@@ -1,18 +1,23 @@
 """Integration tests for bin/workro-run using PATH-injected fake workro/orca stubs."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+from threading import Barrier, Event
 import unittest
+from unittest.mock import Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DRIVER = REPO_ROOT / "bin" / "workro-run"
@@ -1258,6 +1263,131 @@ printf 'claude   acct-d1   5 hours 90%% · 7 days 85%%                 可用   
 '''
 
 
+class WorkroRunDagTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.state = self.root / "state"
+        self.driver = runpy.run_path(str(DRIVER))["main"].__globals__
+        (self.root / "limits.json").write_text(json.dumps({"local_workers": {"value": [1, 2]}}))
+
+    def run_batch(self, tasks, execute, expected):
+        args = ["--repo", REPO_KEY, "--data-level", "normal", "--config-dir", str(self.root),
+                "--state-dir", str(self.state), "--run-id", "dag-fixture"]
+        for task, fields in tasks.items():
+            spec = self.root / f"spec-{task}.json"
+            spec.write_text(json.dumps({"id": task, "task_file": "task.txt", "title": task,
+                                        "allowed_files": [f"src/{task}.py"], **fields}))
+            args.extend(("--task-spec", str(spec)))
+        errors = io.StringIO()
+        with patch.dict(self.driver, {"run_task": execute}), redirect_stdout(io.StringIO()), redirect_stderr(errors):
+            with self.assertRaises(SystemExit) as stopped:
+                self.driver["main"](args)
+        self.assertEqual(stopped.exception.code, expected, errors.getvalue())
+        return errors.getvalue()
+
+    def test_diamond_runs_forks_concurrently_and_joins_after_both(self):
+        ready = {task: Event() for task in "abcd"}
+        fork = Barrier(2, timeout=5)
+
+        def execute(args, *_argv, **_kwargs):
+            task = args.title
+            if task in ("b", "c"):
+                self.assertTrue(ready["a"].is_set())
+                fork.wait()
+            elif task == "d":
+                self.assertTrue(ready["b"].is_set() and ready["c"].is_set())
+            ready[task].set()
+
+        self.run_batch({"d": {"depends_on": ["b", "c"]}, "b": {"depends_on": ["a"]},
+                        "c": {"depends_on": ["a"]}, "a": {}}, execute, 0)
+        self.assertTrue(all(event.is_set() for event in ready.values()))
+        events = ledger.Ledger(str(self.state)).read_events()
+        statuses = {(event["feature"], event["status"]) for event in events}
+        self.assertEqual(statuses, {(task, status) for task in "abcd" for status in ("planned", "succeeded")})
+        planned_d = next(event for event in events if event["feature"] == "d" and event["status"] == "planned")
+        self.assertEqual(planned_d["reason"], 'depends_on=["b", "c"]')
+        self.assertEqual(planned_d["sample_ref"], "dag-fixture-1")
+
+    def test_ready_child_runs_while_an_unrelated_root_is_still_running(self):
+        roots_started = Barrier(2, timeout=5)
+        child_started = Event()
+
+        def execute(args, *_argv, **_kwargs):
+            if args.title in ("a", "b"):
+                roots_started.wait()
+            if args.title == "b":
+                self.assertTrue(child_started.wait(timeout=5))
+            if args.title == "c":
+                child_started.set()
+
+        self.run_batch({"a": {"depends_on": []}, "b": {}, "c": {"depends_on": ["a"]}}, execute, 0)
+
+    def test_failure_skips_transitive_dependents_and_runs_independent_work(self):
+        def execute(args, *_argv, **_kwargs):
+            if args.title == "a":
+                raise SystemExit(7)
+
+        fake = Mock(side_effect=execute)
+        errors = self.run_batch({"a": {}, "b": {"depends_on": ["a"]}, "c": {"depends_on": ["a"]},
+                                 "d": {"depends_on": ["b", "c", "e"]}, "e": {}}, fake, 1)
+        self.assertCountEqual([call.args[0].title for call in fake.call_args_list], ["a", "e"])
+        events = ledger.Ledger(str(self.state)).read_events()
+        skipped = {event["feature"]: event["reason"] for event in events if event["status"] == "skipped"}
+        self.assertEqual(skipped, dict.fromkeys("bcd", "upstream task 'a' failed"))
+        self.assertIn("skipped 'd': upstream task 'a' failed", errors)
+
+    def test_invalid_dag_blocks_all_launches(self):
+        for fields, diagnostic in (
+            ({"a": {"depends_on": ["b"]}, "b": {"depends_on": ["a"]}}, "dependency_cycle"),
+            ({"a": {}, "b": {"depends_on": ["typo"]}}, "missing dependency 'typo'"),
+            ({"a": {"depends_on": []}, "b": {"allowed_files": ["src/a.py"]}}, "file_overlap"),
+            ({"a": {}, "b": {"depends_on": "a"}}, "depends_on must be a list"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                fake = Mock()
+                self.assertIn(diagnostic, self.run_batch(fields, fake, 1))
+                fake.assert_not_called()
+                self.assertFalse(self.state.exists())
+
+    def test_incomparable_cross_wave_overlap_rejected_before_launch(self):
+        cases = (
+            ({"b": {"allowed_files": ["src/shared.py"]},
+              "c": {"depends_on": ["a"], "allowed_files": ["src/shared.py"]}}, "src/shared.py"),
+            ({"b": {"allowed_files": ["src/*/x.py"]},
+              "c": {"depends_on": ["a"], "allowed_files": ["src/a/b/x.py"]},
+              "a": {"depends_on": [], "allowed_files": ["lib/a.py"]}}, "src/*/x.py"),
+            ({"b": {"shared_resources": ["lockfile:pkg.lock"]},
+              "c": {"depends_on": ["a"], "shared_resources": ["lockfile:pkg.lock"]}}, "overlapping_shared_resources"),
+        )
+        for extra, diagnostic in cases:
+            with self.subTest(diagnostic=diagnostic):
+                fake = Mock()
+                fields = {"a": {"depends_on": []}, **extra}
+                self.assertIn(diagnostic, self.run_batch(fields, fake, 1))
+                fake.assert_not_called()
+                self.assertFalse(self.state.exists())
+
+    def test_ordered_overlap_still_runs(self):
+        seen = []
+
+        def execute(args, *_argv, **_kwargs):
+            seen.append(args.title)
+
+        self.run_batch({"a": {"depends_on": []}, "b": {"allowed_files": ["src/shared.py"]},
+                        "c": {"depends_on": ["b"], "allowed_files": ["src/shared.py"]}}, execute, 0)
+        self.assertCountEqual(seen, ["a", "b", "c"])
+        self.assertLess(seen.index("b"), seen.index("c"))
+
+    def test_flat_batch_remains_concurrent_and_records_no_dependency_events(self):
+        workers = Barrier(2, timeout=5)
+        fake = Mock(side_effect=lambda *_args, **_kwargs: workers.wait())
+        self.run_batch({"a": {}, "b": {}}, fake, 0)
+        self.assertEqual(fake.call_count, 2)
+        self.assertFalse(self.state.exists())
+
+
 class WorkroRunRealEndToEndTests(unittest.TestCase):
     """Real bin/workro-run -> real bin/workro -> fake_agy_dispatch.sh + fake orca + fake gh."""
 
@@ -1404,7 +1534,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         ]
         return subprocess.run([*cmd, *extra_args], env=self._e2e_env(extra_env), text=True, capture_output=True, check=False)
 
-    def _run_batch(self, invalid=False, mixed=False):
+    def _run_batch(self, invalid=False, mixed=False, dag=False):
         branch, wrapper = "workro/batch-impl", self.tmp / "batch-dispatch.sh"
         tip, _ = self._setup_real_stack(branch=branch, dispatch_script=wrapper)
         # Publish a task branch only when its writer actually goes to the remote lane.
@@ -1431,8 +1561,11 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         specs = []
         for index in range(2):
             path = self.tmp / f"spec-{index}.json"
-            path.write_text(json.dumps({"task_file": "task.txt", "allowed_files": [f"file-{index}.txt"],
-                                        "verify": ["true"], "title": f"batch task {index}"}))
+            spec = {"task_file": "task.txt", "allowed_files": [f"file-{index}.txt"],
+                    "verify": ["true"], "title": f"batch task {index}"}
+            if dag:
+                spec.update(id=f"task-{index}", depends_on=["task-0"] if index else [])
+            path.write_text(json.dumps(spec))
             if index == 0 and invalid:
                 path.write_text("{}")
             specs.extend(["--task-spec", str(path)])
@@ -1448,6 +1581,12 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         titles = [a for a in (json.loads(line)["argv"] for line in self.gh_log.read_text().splitlines()) if a[:2] == ["pr", "create"]]
         self.assertCountEqual([args[args.index("--title") + 1] for args in titles], ["batch task 0", "batch task 1"])
+
+    def test_dag_batch_opens_prs_in_dependency_order(self):
+        proc = self._run_batch(dag=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        titles = [a for a in (json.loads(line)["argv"] for line in self.gh_log.read_text().splitlines()) if a[:2] == ["pr", "create"]]
+        self.assertEqual([args[args.index("--title") + 1] for args in titles], ["batch task 0", "batch task 1"])
 
     def test_batch_local_cap_routes_second_writer_remote(self):
         proc = self._run_batch(mixed=True)
