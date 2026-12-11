@@ -349,6 +349,88 @@ def _validate_constraint_value(constraint):
     return "invalid_placement_constraint", None
 
 
+def _valid_constraint_token(token):
+    return (
+        isinstance(token, str)
+        and bool(token)
+        and token == token.strip()
+        and not token.startswith("-")
+        and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in token)
+        and ":" not in token
+        and "@" not in token
+    )
+
+
+def parse_run_placement_constraint(constraint):
+    """Validate and parse a per-run placement or lane constraint (fail-closed)."""
+    if not isinstance(constraint, str) or not constraint or constraint != constraint.strip():
+        return "invalid_placement_constraint", None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in constraint):
+        return "invalid_placement_constraint", None
+    if constraint == "any":
+        return None, ("any", None)
+    if constraint == "local_only":
+        return None, ("placement", "local")
+    if constraint.startswith("host:"):
+        alias = constraint[5:]
+        if _valid_constraint_token(alias) and (alias.lower() != "local" or alias == "local"):
+            return None, ("placement", alias)
+        return "invalid_placement_constraint", None
+    if constraint.startswith("lane:"):
+        lane_id = constraint[5:]
+        if _valid_constraint_token(lane_id):
+            return None, ("lane", lane_id)
+        return "invalid_placement_constraint", None
+    if ":" in constraint:
+        return "invalid_placement_constraint", None
+    if "@" in constraint:
+        parts = constraint.split("@")
+        if len(parts) != 2:
+            return "invalid_placement_constraint", None
+        agent, place = parts
+        if _valid_constraint_token(agent) and _valid_constraint_token(place) and (place.lower() != "local" or place == "local"):
+            return None, ("agent_placement", (agent, place))
+        return "invalid_placement_constraint", None
+    if (
+        _valid_constraint_token(constraint)
+        and (constraint.lower() != "local" or constraint == "local")
+        and constraint.lower() not in ("any", "local_only")
+    ):
+        return None, ("auto", constraint)
+    return "invalid_placement_constraint", None
+
+
+def _resolve_run_constraint_lanes(parsed, raw_lanes):
+    kind, val = parsed
+    if kind == "any":
+        return None, None
+    lanes = [lane for lane in (raw_lanes or ()) if isinstance(lane, dict)]
+    if kind == "placement":
+        matched = [lane for lane in lanes if _norm_str(lane.get("placement")) == val]
+    elif kind == "lane":
+        matched = [lane for lane in lanes if _norm_str(lane.get("id")) == val]
+    elif kind == "agent_placement":
+        agent, place = val
+        matched = [
+            lane for lane in lanes
+            if _norm_str(lane.get("agent")) == agent and _norm_str(lane.get("placement")) == place
+        ]
+    elif kind == "auto":
+        by_place = [lane for lane in lanes if _norm_str(lane.get("placement")) == val]
+        by_id = [lane for lane in lanes if _norm_str(lane.get("id")) == val]
+        if by_place and by_id:
+            if {_norm_str(l.get("id")) for l in by_place} != {_norm_str(l.get("id")) for l in by_id}:
+                return "ambiguous_placement_constraint", None
+            matched = by_place
+        else:
+            matched = by_place or by_id
+    else:
+        return "invalid_placement_constraint", None
+    if not matched:
+        return "unknown_placement_constraint", None
+    return None, matched
+
+
 def _index_stage_register(entries):
     if not isinstance(entries, list):
         return None
@@ -1376,7 +1458,8 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None):
 
 
 def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(),
-          review_excluded_families=(), required_reviewer_families=None):
+          review_excluded_families=(), required_reviewer_families=None,
+          placement_constraint=None):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -1384,10 +1467,16 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     if not isinstance(node, dict):
         return blocked("invalid_node", readings_at=taken)
     task_id = _norm_str(node.get("id"))
+    run_constraint = None
+    if placement_constraint is not None:
+        rc_err, run_constraint = parse_run_placement_constraint(placement_constraint)
+        if rc_err is not None:
+            return blocked(rc_err, readings_at=taken, task_id=task_id)
     raw_data = node.get("data")
     if raw_data is not None and not isinstance(raw_data, dict):
         return blocked("invalid_node", readings_at=taken, task_id=task_id)
-    if _data_level_requires_local_only(node):
+    data_level_local_only = _data_level_requires_local_only(node)
+    if data_level_local_only:
         node = _apply_local_only_node_data(node)
         raw_data = node.get("data")
     bundle_assign = node.get("bundle_assign") is True
@@ -1411,7 +1500,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
         config = {}
 
     raw_lanes_cfg = config.get("lanes")
-    if _data_level_requires_local_only(node):
+    if data_level_local_only:
         lanes_cfg = raw_lanes_cfg
         if not isinstance(lanes_cfg, dict):
             return blocked("invalid_routing_config", readings_at=taken, task_id=task_id)
@@ -1501,6 +1590,26 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     if not _valid_lanes_config(raw_lanes_cfg):
         return blocked("invalid_lanes_config", _invalid_lanes_excluded(raw_lanes_cfg), taken, task_id=task_id)
 
+    matched_lanes = None
+    matched_lane_ids = None
+    if run_constraint is not None and run_constraint[0] != "any":
+        rc_resolve_err, matched_lanes = _resolve_run_constraint_lanes(run_constraint, raw_lanes_cfg.get("lanes"))
+        if rc_resolve_err is not None:
+            return blocked(
+                rc_resolve_err,
+                [{"cand": placement_constraint, "reason": rc_resolve_err}],
+                taken,
+                task_id=task_id,
+            )
+        if data_level_local_only and not any(lane.get("placement") == "local" for lane in matched_lanes):
+            return blocked(
+                "data_level_local_only",
+                [{"cand": lane["id"], "reason": "data_level_local_only"} for lane in matched_lanes],
+                taken,
+                task_id=task_id,
+            )
+        matched_lane_ids = frozenset(lane["id"] for lane in matched_lanes)
+
     limits = config.get("limits")
     lane_caps, lane_caps_ok = _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)
     _, plane_error = _parse_plane_caps(limits)
@@ -1538,6 +1647,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     excluded = []
     candidates = []
     local_capacity_blocked = []
+    visited_matched_lanes = set()
     orca_remote_cfg = _resolve_orca_remote_config(config)
 
     for idx, rating in enumerate(ratings):
@@ -1567,9 +1677,13 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             if not isinstance(lane, dict) or _norm_str(lane.get("agent")) != rating_agent:
                 continue
             lane_id_str = lane.get("id") if isinstance(lane.get("id"), str) else ""
+            if matched_lane_ids is not None and lane_id_str in matched_lane_ids:
+                visited_matched_lanes.add(lane_id_str)
             label = lane_id_str + "/" + str(norm_model if norm_model is not None else raw_model)
             reason = None
-            if lane_id_str in excluded_lanes:
+            if matched_lane_ids is not None and lane_id_str not in matched_lane_ids:
+                reason = "placement_constraint"
+            elif lane_id_str in excluded_lanes:
                 reason = "previous_attempt_failed"
             elif norm_model is None or norm_effort is None:
                 reason = "disabled_model"
@@ -1727,6 +1841,33 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             c[0].get("id", ""),
         )
     )
+
+    if not candidates and matched_lanes:
+        for lane in matched_lanes:
+            lane_id_str = _norm_str(lane.get("id"))
+            if lane_id_str is None or lane_id_str in visited_matched_lanes:
+                continue
+            if lane_id_str in excluded_lanes:
+                unvisited_reason = "previous_attempt_failed"
+            elif _lane_paused(lane, now_dt):
+                unvisited_reason = "lane_paused"
+            elif lane.get("status") == "forbidden":
+                unvisited_reason = "lane_forbidden"
+            elif (
+                lane.get("status") != "live"
+                or any(_norm_str(lane.get(field)) is None for field in ("id", "placement", "entry", "submit_point", "probe"))
+                or not _valid_reject_codes(lane.get("reject_codes"))
+            ):
+                unvisited_reason = "lane_not_live"
+            elif restricted and lane.get("placement") != "local":
+                unvisited_reason = "local_only"
+            elif not restricted and constraint.startswith("host:") and lane.get("placement") != constraint[5:]:
+                unvisited_reason = "placement_constraint"
+            elif node_type == "review" and lane.get("placement") not in DELIVERABLE_REVIEW_PLACEMENTS:
+                unvisited_reason = "review_placement_not_deliverable"
+            else:
+                unvisited_reason = "capability_unrated"
+            excluded.append({"cand": lane_id_str, "reason": unvisited_reason})
 
     if not candidates:
         if node_type == "review" and local_capacity_blocked:

@@ -4,7 +4,13 @@ import unittest
 from tests import config_test_dir
 
 from workro.policy import merge_repo_policies, policy_digest
-from workro.route import ALLOWED_RATING_SOURCES, is_allowed_rating_source, load_config, route
+from workro.route import (
+    ALLOWED_RATING_SOURCES,
+    is_allowed_rating_source,
+    load_config,
+    parse_run_placement_constraint,
+    route,
+)
 
 
 VALID_FAMILIES = {"openai", "anthropic", "google", "xai", "cursor"}
@@ -3361,6 +3367,250 @@ class TestKeyAllowWhyRouting(unittest.TestCase):
             {"cand": "codex-local/gpt-5.4/acct-a1", "reason": "cooldown"},
             res_cd["excluded"],
         )
+
+
+class RunPlacementConstraintTests(unittest.TestCase):
+    """Regression tests for per-run placement_constraint in route()."""
+
+    def _fixture(self):
+        from tests.replay_helpers import REPLAY_READINGS_MAP
+
+        legacy = {"repos": {"example/repo": {"local_only": False, "repo_class": "normal"}}}
+        repo_policy = {
+            "version": 1,
+            "repos": {"example/repo": {"local_only": False, "repo_class": "normal"}},
+            "legacy_policy": legacy,
+        }
+        repo_policy["sha256"] = policy_digest(repo_policy)
+        return {
+            "now": "2026-12-10T00:05:00Z",
+            "node": {
+                "id": "impl-1",
+                "type": "implement",
+                "risk": "small",
+                "repo": "example/repo",
+                "data_level": "normal",
+                "stages": [{"name": "build"}],
+                "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+            },
+            "config": {
+                "repo_policy": repo_policy,
+                "legacy_repo_policy": legacy,
+                "readings_map": REPLAY_READINGS_MAP,
+                "limits": {
+                    "freshness_s": {"value": 600},
+                    "local_workers": {"value": [2, 3]},
+                    "plane_caps": {"value": {"cloud": 3, "local": 3, "remote": 3, "vm": 3}},
+                    "external_procs": {"value": 99},
+                },
+                "orca_remote": {
+                    "enabled": True,
+                    "command": "orca",
+                    "environment": "remote-a-env",
+                    "agents": ["codex", "grok"],
+                    "repo_selectors": {"example/repo": "id:proj-r1"},
+                    "worker_identity": {"name": "Workro", "email": "workro@localhost"},
+                },
+                "routing": {
+                    "ratings": [
+                        {"id": "impl-codex", "source": "owner line", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-5.4", "effort": "high", "priority": 0},
+                        {"id": "impl-grok", "source": "owner line", "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4", "effort": "high", "priority": 1},
+                        {"id": "rev-claude", "source": "owner line", "task_type": "review", "agent": "claude", "family": "anthropic", "group": "anthropic", "model": "claude-sonnet-4-6", "effort": "high", "priority": 0},
+                        {"id": "rev-codex", "source": "owner line", "task_type": "review", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-5.4", "effort": "high", "priority": 1},
+                    ],
+                    "groups": {"openai": ["openai"], "xai": ["xai"], "anthropic": ["anthropic"]},
+                    "group_members": {"openai": ["acct-o1"], "xai": ["acct-x1"], "anthropic": ["acct-c1"]},
+                },
+                "lanes": {
+                    "stages": [
+                        {"name": "build", "placement_constraint": "any"},
+                        {"name": "review", "placement_constraint": "any"},
+                        {"name": "verify", "placement_constraint": "local_only"},
+                    ],
+                    "lanes": [
+                        {"id": "codex-local", "agent": "codex", "account_lane": "codex", "placement": "local", "priority": 0, "key": "direct", "status": "live", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"},
+                        {"id": "codex-remote", "agent": "codex", "account_lane": "codex", "placement": "remote-a", "priority": 1, "key": "direct", "status": "live", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"},
+                        {"id": "grok-remote", "agent": "grok", "account_lane": "grok", "placement": "remote-a", "priority": 2, "key": "direct", "status": "live", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"},
+                        {"id": "claude-local", "agent": "claude", "account_lane": "claude", "placement": "local", "priority": 3, "key": "direct", "status": "live", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"},
+                        {"id": "claude-cloud", "agent": "claude", "account_lane": "claude", "placement": "claude_cloud", "priority": 0, "key": "direct", "status": "stopped", "entry": None, "submit_point": None, "reject_codes": None, "probe": None},
+                        {"id": "grok-unprobed", "agent": "grok", "account_lane": "grok", "placement": "remote-b", "priority": 0, "key": "direct", "status": "entry_present_unprobed", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"},
+                        {"id": "gemini-app", "agent": "agy", "account_lane": "gemini", "placement": "local", "priority": 99, "key": "none", "status": "forbidden", "entry": None, "submit_point": None, "reject_codes": None, "probe": None},
+                    ],
+                },
+            },
+            "snapshot": {
+                "taken_at": "2026-12-10T00:04:00Z",
+                "local": {"state": "enough", "external_procs": 0},
+                "accounts": [
+                    {"lane": "codex", "account": "acct-o1", "family": "openai", "group": "openai", "paid": False, "state": "enough", "windows": {"5h": 80, "7d": 80}},
+                    {"lane": "grok", "account": "acct-x1", "family": "xai", "group": "xai", "paid": False, "state": "enough", "windows": {"5h": 80, "7d": 80}},
+                    {"lane": "claude", "account": "acct-c1", "family": "anthropic", "group": "anthropic", "paid": False, "state": "enough", "windows": {"5h": 80, "7d": 80}},
+                ],
+                "key_allow": [],
+            },
+        }
+
+    def test_parse_run_placement_constraint_syntax(self):
+        for raw, expected in (
+            ("any", ("any", None)),
+            ("local_only", ("placement", "local")),
+            ("local", ("auto", "local")),
+            ("remote-a", ("auto", "remote-a")),
+            ("grok-remote", ("auto", "grok-remote")),
+            ("host:remote-a", ("placement", "remote-a")),
+            ("host:local", ("placement", "local")),
+            ("lane:grok-remote", ("lane", "grok-remote")),
+            ("grok@remote-a", ("agent_placement", ("grok", "remote-a"))),
+            ("codex@local", ("agent_placement", ("codex", "local"))),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(parse_run_placement_constraint(raw), (None, expected))
+
+        for bad in (
+            "", "   ", " remote-a", "remote-a ", "remote a", "host:", "lane:",
+            "foo:bar", "host:a:b", "lane:a:b", "@remote-a", "grok@", "a@b@c",
+            "LOCAL", "host:LOCAL", "grok@LOCAL", "ANY", "LOCAL_ONLY",
+            "-remote-a", "host:-a", "lane:-a", "-grok@remote-a", "grok@-remote-a",
+            "remote\na", 123, True, None, [], {},
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(parse_run_placement_constraint(bad), ("invalid_placement_constraint", None))
+
+    def test_constraint_takes_effect_and_default_unchanged(self):
+        fx = self._fixture()
+        # Without constraint: highest-priority codex-local (priority 0) wins.
+        default_res = route(fx["node"], fx["config"], fx["snapshot"], fx["now"])
+        self.assertEqual((default_res["placement"], default_res["lane_id"]), ("local", "codex-local"))
+
+        # Placement constraint selects highest-priority lane on remote-a (codex-remote).
+        for spec in ("remote-a", "host:remote-a"):
+            with self.subTest(spec=spec):
+                res = route(fx["node"], fx["config"], fx["snapshot"], fx["now"], placement_constraint=spec)
+                self.assertEqual((res["placement"], res["lane_id"]), ("remote-a", "codex-remote"))
+                self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "placement_constraint"}, res["excluded"])
+
+        # Lane / agent@placement constraint selects exact grok-remote over higher-priority codex-remote & codex-local.
+        for spec in ("grok-remote", "lane:grok-remote", "grok@remote-a"):
+            with self.subTest(spec=spec):
+                res = route(fx["node"], fx["config"], fx["snapshot"], fx["now"], placement_constraint=spec)
+                self.assertEqual((res["placement"], res["lane_id"], res["agent"]), ("remote-a", "grok-remote", "grok"))
+                self.assertIn({"cand": "codex-remote/gpt-5.4", "reason": "placement_constraint"}, res["excluded"])
+
+        # "any" preserves default routing.
+        any_res = route(fx["node"], fx["config"], fx["snapshot"], fx["now"], placement_constraint="any")
+        self.assertEqual((any_res["placement"], any_res["lane_id"]), ("local", "codex-local"))
+
+    def test_illegal_lane_and_policy_constraints_fail_closed(self):
+        # 1. Forbidden lane (unrated or rated) -> lane_forbidden.
+        fx = self._fixture()
+        res_forb = route(fx["node"], fx["config"], fx["snapshot"], fx["now"], placement_constraint="gemini-app")
+        self.assertIsNone(res_forb["placement"])
+        self.assertEqual(res_forb["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "gemini-app", "reason": "lane_forbidden"}, res_forb["excluded"])
+
+        # 2. Stopped or entry_present_unprobed lane -> lane_not_live.
+        for target, exp_cand in (("claude-cloud", "claude-cloud"), ("grok-unprobed", "grok-unprobed/grok-4")):
+            with self.subTest(not_live=target):
+                res_nl = route(fx["node"], fx["config"], fx["snapshot"], fx["now"], placement_constraint=target)
+                self.assertIsNone(res_nl["placement"])
+                self.assertEqual(res_nl["reason"], "no_legal_candidate")
+                self.assertIn({"cand": exp_cand, "reason": "lane_not_live"}, res_nl["excluded"])
+
+        # 3. Paused lane -> lane_paused.
+        fx_paused = self._fixture()
+        for lane in fx_paused["config"]["lanes"]["lanes"]:
+            if lane["id"] == "grok-remote":
+                lane["paused"] = True
+        res_p = route(fx_paused["node"], fx_paused["config"], fx_paused["snapshot"], fx_paused["now"], placement_constraint="grok-remote")
+        self.assertIsNone(res_p["placement"])
+        self.assertEqual(res_p["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "grok-remote/grok-4", "reason": "lane_paused"}, res_p["excluded"])
+
+        # 4. Disabled model -> disabled_model.
+        fx_dis = self._fixture()
+        fx_dis["config"]["routing"]["disabled_models"] = [{"model": "grok-4", "source": "R:dis"}]
+        res_dis = route(fx_dis["node"], fx_dis["config"], fx_dis["snapshot"], fx_dis["now"], placement_constraint="grok-remote")
+        self.assertIsNone(res_dis["placement"])
+        self.assertEqual(res_dis["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "grok-remote/grok-4", "reason": "disabled_model"}, res_dis["excluded"])
+
+        # 5. Live lane with no implement rating -> capability_unrated.
+        res_unr = route(fx["node"], fx["config"], fx["snapshot"], fx["now"], placement_constraint="claude-local")
+        self.assertIsNone(res_unr["placement"])
+        self.assertEqual(res_unr["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "claude-local", "reason": "capability_unrated"}, res_unr["excluded"])
+
+        # 6. data_level local_only / phi refuses remote constraint (never falls back to local).
+        for dl in ("local_only", "phi"):
+            for spec in ("remote-a", "grok-remote", "grok@remote-a"):
+                with self.subTest(data_level=dl, spec=spec):
+                    fx_dl = self._fixture()
+                    fx_dl["node"]["data_level"] = dl
+                    res_dl = route(fx_dl["node"], fx_dl["config"], fx_dl["snapshot"], fx_dl["now"], placement_constraint=spec)
+                    self.assertIsNone(res_dl["placement"])
+                    self.assertEqual(res_dl["reason"], "data_level_local_only")
+                    self.assertTrue(any(e["reason"] == "data_level_local_only" for e in res_dl["excluded"]))
+
+        # 6b. data_level local_only + local forbidden lane -> lane_forbidden.
+        fx_dl_forb = self._fixture()
+        fx_dl_forb["node"]["data_level"] = "local_only"
+        res_dl_forb = route(fx_dl_forb["node"], fx_dl_forb["config"], fx_dl_forb["snapshot"], fx_dl_forb["now"], placement_constraint="gemini-app")
+        self.assertIsNone(res_dl_forb["placement"])
+        self.assertEqual(res_dl_forb["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "gemini-app", "reason": "lane_forbidden"}, res_dl_forb["excluded"])
+
+        # 7. repo-policy local_only refuses remote constraint (never falls back to local).
+        fx_pol = self._fixture()
+        legacy_lo = {"repos": {"example/repo": {"local_only": True, "repo_class": "normal"}}}
+        rp_lo = {"version": 1, "repos": {"example/repo": {"local_only": True, "repo_class": "normal"}}, "legacy_policy": legacy_lo}
+        rp_lo["sha256"] = policy_digest(rp_lo)
+        fx_pol["config"]["repo_policy"] = rp_lo
+        fx_pol["config"]["legacy_repo_policy"] = legacy_lo
+        res_pol = route(fx_pol["node"], fx_pol["config"], fx_pol["snapshot"], fx_pol["now"], placement_constraint="grok-remote")
+        self.assertIsNone(res_pol["placement"])
+        self.assertEqual(res_pol["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "grok-remote/grok-4", "reason": "local_only"}, res_pol["excluded"])
+
+        # 8. Stage register local_only cannot be weakened by run constraint (remote-a or any).
+        fx_stg = self._fixture()
+        fx_stg["node"]["stages"] = [{"name": "verify"}]
+        res_stg_r = route(fx_stg["node"], fx_stg["config"], fx_stg["snapshot"], fx_stg["now"], placement_constraint="grok-remote")
+        self.assertIsNone(res_stg_r["placement"])
+        self.assertIn({"cand": "grok-remote/grok-4", "reason": "local_only"}, res_stg_r["excluded"])
+        res_stg_any = route(fx_stg["node"], fx_stg["config"], fx_stg["snapshot"], fx_stg["now"], placement_constraint="any")
+        self.assertEqual(res_stg_any["placement"], "local")
+
+        # 9. Review node constrained to writer family is refused with writer_family.
+        fx_rev = self._fixture()
+        fx_rev["node"]["type"] = "review"
+        fx_rev["node"]["stages"] = [{"name": "review"}]
+        fx_rev["node"]["writer"] = verified_writer("openai")
+        res_rev = route(fx_rev["node"], fx_rev["config"], fx_rev["snapshot"], fx_rev["now"], placement_constraint="codex-local")
+        self.assertIsNone(res_rev["placement"])
+        self.assertEqual(res_rev["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "writer_family"}, res_rev["excluded"])
+
+        # 10. Unknown placement / lane fails closed with unknown_placement_constraint.
+        for unk in ("remote-z", "host:remote-z", "lane:no-such-lane", "grok@remote-z"):
+            with self.subTest(unknown=unk):
+                res_u = route(fx["node"], fx["config"], fx["snapshot"], fx["now"], placement_constraint=unk)
+                self.assertIsNone(res_u["placement"])
+                self.assertEqual(res_u["reason"], "unknown_placement_constraint")
+
+        # 11. Ambiguous bare token matching both a lane placement and a distinct lane id fails closed.
+        fx_amb = self._fixture()
+        fx_amb["config"]["lanes"]["lanes"].append(
+            {"id": "remote-a", "agent": "codex", "account_lane": "codex", "placement": "local", "priority": 5, "key": "direct", "status": "live", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"}
+        )
+        res_amb = route(fx_amb["node"], fx_amb["config"], fx_amb["snapshot"], fx_amb["now"], placement_constraint="remote-a")
+        self.assertIsNone(res_amb["placement"])
+        self.assertEqual(res_amb["reason"], "ambiguous_placement_constraint")
+        # Explicit host:/lane: disambiguates cleanly.
+        res_dis_h = route(fx_amb["node"], fx_amb["config"], fx_amb["snapshot"], fx_amb["now"], placement_constraint="host:remote-a")
+        self.assertEqual((res_dis_h["placement"], res_dis_h["lane_id"]), ("remote-a", "codex-remote"))
+        res_dis_l = route(fx_amb["node"], fx_amb["config"], fx_amb["snapshot"], fx_amb["now"], placement_constraint="lane:remote-a")
+        self.assertEqual((res_dis_l["placement"], res_dis_l["lane_id"]), ("local", "remote-a"))
+
 
 
 

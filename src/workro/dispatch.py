@@ -693,15 +693,18 @@ def route_after_dispatch_failures(
     node_id: Optional[str] = None,
     review_excluded_families: Sequence[str] | set[str] | frozenset[str] = (),
     required_reviewer_families: Optional[int] = None,
+    placement_constraint: Optional[str] = None,
 ) -> Dict[str, Any]:
     target_id = node_id if isinstance(node_id, str) and node_id else node.get("id")
     excluded = failed_lanes(events, target_id, attempt, fence=fence) if isinstance(target_id, str) and target_id else set()
+    extra = {"placement_constraint": placement_constraint} if placement_constraint is not None else {}
     result = router(
         node, config, snapshot, now,
         inflight_by_lane=count_inflight_dispatches_by_lane(events),
         review_excluded_families=review_excluded_families,
         excluded_lanes=excluded,
         required_reviewer_families=required_reviewer_families,
+        **extra,
     )
     if excluded:
         prior = [item for item in (result.get("excluded") or ()) if item.get("reason") != "previous_attempt_failed"]
@@ -841,6 +844,8 @@ def prepare_batch(
             raise ValueError(f"{filename}: expected a task spec object")
         if "data_level" in spec and (type(spec["data_level"]) is not str or spec["data_level"] not in levels):
             raise ValueError(f"{filename}: invalid data_level {spec['data_level']!r} (expected {', '.join(levels)})")
+        if "placement_constraint" in spec and route.parse_run_placement_constraint(spec["placement_constraint"])[0] is not None:
+            raise ValueError(f"{filename}: invalid placement_constraint {spec['placement_constraint']!r}")
         allowed, verify = spec.get("allowed_files"), spec.get("verify", [])
         if not allowed or not all(
             isinstance(values, list) and all(isinstance(value, str) and value.strip() for value in values)
@@ -1354,3 +1359,36 @@ def reject_for_rework(history, writer, submit, tip, path, review, *, other_revie
 
 def remote_writer_ok(rec: dict, bad: bool) -> bool:
     return not bad and rec.get("status") == "completed" and type(rec.get("exit_code")) is int and rec["exit_code"] == 0
+
+
+def format_failure_detail(doc: Mapping[str, Any], proc: Any) -> str:
+    reason = doc.get("reason")
+    if reason == "non_local_placement":
+        detail = "non-local placement CLI dispatch is not available yet (non_local_placement)"
+    else:
+        detail = reason or doc.get("error") or proc.stderr.strip() or proc.stdout.strip() or f"rc={proc.returncode}"
+    if doc.get("terminal_reason") == "submission_unknown" and detail != "submission_unknown":
+        detail = f"submission_unknown: {detail}"
+    excluded = doc.get("excluded")
+    if (
+        isinstance(excluded, list)
+        and excluded
+        and reason in (
+            "no_legal_candidate",
+            "data_level_local_only",
+            "unknown_placement_constraint",
+            "ambiguous_placement_constraint",
+            "invalid_placement_constraint",
+        )
+    ):
+        items = [
+            item for item in excluded
+            if isinstance(item, Mapping)
+            and isinstance(item.get("cand"), str)
+            and isinstance(item.get("reason"), str)
+        ]
+        focused = [item for item in items if item["reason"] != "placement_constraint"] or items
+        summary = ", ".join(dict.fromkeys(f"{item['cand']}: {item['reason']}" for item in focused[:5]))
+        if summary:
+            detail = f"{detail} ({summary})"
+    return detail
