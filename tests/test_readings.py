@@ -2087,6 +2087,22 @@ class TestCapacitySourceConfig(ReadingsFixtureTest):
             )
         self.assertNotIn(old_dir_prefix, readings.__doc__ or "")
 
+    def test_readings_main_surfaces_capacity_source_missing_exit_1(self):
+        import io
+
+        cleaned_env = dict(os.environ)
+        cleaned_env.pop("WORKRO_CAPACITY_SCRIPT", None)
+        buf = io.StringIO()
+        with patch.dict(os.environ, cleaned_env, clear=True), patch("sys.stdout", buf), patch(
+            "workro.readings.subprocess.run",
+            side_effect=AssertionError("subprocess.run must not be called"),
+        ):
+            rc = readings.main()
+        self.assertEqual(rc, 1)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["reason"], "capacity_source_missing")
+        self.assertEqual(payload["accounts"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
