@@ -889,152 +889,43 @@ def path_within_owned_files(changed_path: str, owned_patterns: Sequence[str]) ->
     return False
 
 
-def _tokenize_owned_segment_glob(seg: str, *, case_fold: bool) -> Tuple[Tuple[Any, ...], ...]:
-    tokens: List[Tuple[Any, ...]] = []
-    i, n = 0, len(seg)
-    while i < n:
-        ch = seg[i]
-        if ch == "*":
-            if not tokens or tokens[-1] != ("star", None):
-                tokens.append(("star", None))
-            i += 1
-        elif ch == "?":
-            tokens.append(("any", None))
-            i += 1
-        elif ch == "[":
-            k = i + 1
-            neg = False
-            if k < n and seg[k] in ("!", "^"):
-                neg = True
-                k += 1
-            if k < n and seg[k] == "]":
-                k += 1
-            while k < n and seg[k] != "]":
-                k += 1
-            if k >= n:
-                tokens.append(("lit", "["))
-                i += 1
-            else:
-                body = seg[i + 1 + (1 if neg else 0) : k]
-                chars: Set[str] = set()
-                idx = 0
-                while idx < len(body):
-                    if idx + 2 < len(body) and body[idx + 1] == "-":
-                        lo, hi = ord(body[idx]), ord(body[idx + 2])
-                        if lo <= hi:
-                            for code in range(lo, hi + 1):
-                                c = chr(code)
-                                chars.add(c.lower() if case_fold else c)
-                        idx += 3
-                    else:
-                        c = body[idx]
-                        chars.add(c.lower() if case_fold else c)
-                        idx += 1
-                tokens.append(("class", frozenset(chars), neg))
-                i = k + 1
-        else:
-            tokens.append(("lit", ch.lower() if case_fold else ch))
-            i += 1
-    return tuple(tokens)
+_BATCH_GLOB_META_CHARS = frozenset({"*", "?", "[", "]"})
 
 
-def _owned_token_is_empty(tok: Tuple[Any, ...]) -> bool:
-    return tok[0] == "class" and not tok[2] and not tok[1]
+def _owned_pattern_literal_prefix(path: str) -> Tuple[str, ...]:
+    """Return lowercased leading path segments before the first glob metacharacter."""
+    norm = normalize_path(path)
+    prefix: List[str] = []
+    for seg in norm.split("/"):
+        if any(ch in _BATCH_GLOB_META_CHARS for ch in seg):
+            break
+        # Case-insensitive segment folding is intentional and fail-closed for
+        # case-insensitive filesystems such as macOS APFS.
+        prefix.append(seg.lower())
+    return tuple(prefix)
 
 
-def _owned_token_intersects(a: Tuple[Any, ...], b: Tuple[Any, ...]) -> bool:
-    if _owned_token_is_empty(a) or _owned_token_is_empty(b):
-        return False
-    ka, kb = a[0], b[0]
-    if ka == "any" or kb == "any":
-        return True
-    if ka == "lit" and kb == "lit":
-        return a[1] == b[1]
-    if ka == "lit" and kb == "class":
-        return (a[1] not in b[1]) if b[2] else (a[1] in b[1])
-    if kb == "lit" and ka == "class":
-        return (b[1] not in a[1]) if a[2] else (b[1] in a[1])
-    if ka == "class" and kb == "class":
-        ca, na = a[1], a[2]
-        cb, nb = b[1], b[2]
-        if not na and not nb:
-            return bool(ca & cb)
-        if not na and nb:
-            return bool(ca - cb)
-        if na and not nb:
-            return bool(cb - ca)
-        return True
-    return False
-
-
-def _owned_segments_intersect(seg_a: str, seg_b: str, *, case_fold: bool) -> bool:
-    t1 = _tokenize_owned_segment_glob(seg_a, case_fold=case_fold)
-    t2 = _tokenize_owned_segment_glob(seg_b, case_fold=case_fold)
-    n1, n2 = len(t1), len(t2)
-    memo: Dict[Tuple[int, int], bool] = {}
-
-    def dp(i: int, j: int) -> bool:
-        key = (i, j)
-        if key in memo:
-            return memo[key]
-        if i == n1 and j == n2:
-            res = True
-        elif i < n1 and t1[i][0] == "star":
-            res = dp(i + 1, j) or (j < n2 and not _owned_token_is_empty(t2[j]) and dp(i, j + 1))
-        elif j < n2 and t2[j][0] == "star":
-            res = dp(i, j + 1) or (i < n1 and not _owned_token_is_empty(t1[i]) and dp(i + 1, j))
-        elif i < n1 and j < n2:
-            res = _owned_token_intersects(t1[i], t2[j]) and dp(i + 1, j + 1)
-        else:
-            res = False
-        memo[key] = res
-        return res
-
-    return dp(0, 0)
-
-
-def _owned_patterns_intersect(segs_a: Tuple[str, ...], segs_b: Tuple[str, ...], *, case_fold: bool) -> bool:
-    # Under path_within_owned_files, a literal pattern (no glob meta chars) matches itself
-    # and every descendant path under it, equivalent to segs + ("**",).
-    if not any(any(ch in seg for ch in _GLOB_META_CHARS) for seg in segs_a):
-        segs_a = (*segs_a, "**")
-    if not any(any(ch in seg for ch in _GLOB_META_CHARS) for seg in segs_b):
-        segs_b = (*segs_b, "**")
-    n1, n2 = len(segs_a), len(segs_b)
-    memo: Dict[Tuple[int, int], bool] = {}
-
-    def dp(i: int, j: int) -> bool:
-        key = (i, j)
-        if key in memo:
-            return memo[key]
-        if i == n1 and j == n2:
-            res = True
-        elif i < n1 and segs_a[i] == "**":
-            res = dp(i + 1, j) or (j < n2 and dp(i, j + 1))
-        elif j < n2 and segs_b[j] == "**":
-            res = dp(i, j + 1) or (i < n1 and dp(i + 1, j))
-        elif i < n1 and j < n2:
-            res = _owned_segments_intersect(segs_a[i], segs_b[j], case_fold=case_fold) and dp(i + 1, j + 1)
-        else:
-            res = False
-        memo[key] = res
-        return res
-
-    return dp(0, 0)
+def _is_segment_prefix(prefix: Tuple[str, ...], target: Tuple[str, ...]) -> bool:
+    # Compare normalised segment tuples (never raw string startswith) so sibling
+    # names like src/a and src/ab never collide, while an empty leading prefix ()
+    # from a first-segment glob conservatively conflicts with every other pattern.
+    return len(prefix) <= len(target) and target[: len(prefix)] == prefix
 
 
 def owned_patterns_overlap(path_a: str, path_b: str) -> bool:
-    """Return True iff two owned_files patterns can cover a common path under path_within_owned_files."""
-    na = normalize_path(path_a)
-    nb = normalize_path(path_b)
-    if paths_overlap(na, nb):
-        return True
-    segs_a = tuple(na.split("/"))
-    segs_b = tuple(nb.split("/"))
-    return (
-        _owned_patterns_intersect(segs_a, segs_b, case_fold=False)
-        or _owned_patterns_intersect(segs_a, segs_b, case_fold=True)
-    )
+    """Conservatively check whether two owned_files patterns may overlap.
+
+    Two patterns conflict if:
+    - both are literals and equal (or one is a directory prefix of the other) after
+      normalisation, compared case-insensitively (intentional fail-closed for macOS APFS); or
+    - either contains a glob metacharacter (* ? [ ]), and the literal directory segment
+      prefix up to the first metacharacter of one is a segment prefix of the other's
+      prefix or literal path, compared case-insensitively (an empty leading prefix
+      conflicts with every other spec).
+    """
+    pref_a = _owned_pattern_literal_prefix(path_a)
+    pref_b = _owned_pattern_literal_prefix(path_b)
+    return _is_segment_prefix(pref_a, pref_b) or _is_segment_prefix(pref_b, pref_a)
 
 
 # ---------------------------------------------------------------------------

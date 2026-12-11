@@ -50,16 +50,19 @@ class BatchGuardrailTests(unittest.TestCase):
                 self.assertNotIn("spec-2.json", error)
                 namespace["run_task"].assert_not_called()
 
-    def test_batch_conflict_matches_accept_glob_and_literal_semantics(self):
+    def test_batch_conflict_case_insensitive_apfs_fail_closed_and_segment_prefixes(self):
         (self.root / "limits.json").write_text(json.dumps({"local_workers": {"value": [1, 3]}}))
         overlap_cases = (
+            ("src/[a]", "src/**/b", "src/a"),
+            ("SRC/[a]", "src/**/b", "src/a"),
             ("src/[!A][[].py", "src/a[.py", "src/a[.py"),
             ("src/[!A]/**", "src/a", "src/a/x[.py"),
             ("src/a/b", "src/**/c.py", "src/a/b/c.py"),
             ("src/[!a-z][[].py", "src/A[.py", "src/A[.py"),
+            ("src/**", "src/foo.py", "src/foo.py"),
         )
         for left_pat, right_pat, witness_path in overlap_cases:
-            with self.subTest(left=left_pat, right=right_pat):
+            with self.subTest(kind="conflict", left=left_pat, right=right_pat):
                 self.assertTrue(accept.path_within_owned_files(witness_path, [left_pat]))
                 self.assertTrue(accept.path_within_owned_files(witness_path, [right_pat]))
                 with patch.dict(self.driver, {"run_task": Mock()}) as namespace:
@@ -76,12 +79,29 @@ class BatchGuardrailTests(unittest.TestCase):
                     self.assertNotIn("spec-2.json", error)
                     namespace["run_task"].assert_not_called()
 
-        # Genuinely disjoint negated class + literal bracket filename does not false-conflict.
-        self.assertFalse(accept.path_within_owned_files("src/A[.py", ["src/[!A][[].py"]))
-        self.assertTrue(accept.path_within_owned_files("src/A[.py", ["src/A[.py"]))
-        with patch.dict(self.driver, {"run_task": Mock()}) as namespace:
-            self.run_batch([{"allowed_files": ["src/[!A][[].py"]}, {"allowed_files": ["src/A[.py"]}], 0)
-            self.assertEqual(namespace["run_task"].call_count, 2)
+        # First-segment glob has an empty leading prefix and conservatively conflicts with any other spec.
+        with self.subTest(kind="empty_leading_prefix", left="*.py", right="docs/anything.txt"):
+            with patch.dict(self.driver, {"run_task": Mock()}) as namespace:
+                error = self.run_batch(
+                    [{"allowed_files": ["*.py"]}, {"allowed_files": ["docs/anything.txt"]}],
+                    1,
+                )
+                for expected in ("spec-0.json", "spec-1.json", "*.py", "docs/anything.txt"):
+                    self.assertIn(expected, error)
+                namespace["run_task"].assert_not_called()
+
+        # Non-overlapping literal siblings and patterns in different directories are allowed.
+        for left_pat, right_pat in (
+            ("src/a", "src/ab"),
+            ("src/a/*", "src/ab/x"),
+            ("src/[a]", "docs/**/b"),
+            ("pkg_a/[!A][[].py", "pkg_b/a[.py"),
+            ("src/mod_a/*.py", "src/mod_b/file.py"),
+        ):
+            with self.subTest(kind="disjoint", left=left_pat, right=right_pat):
+                with patch.dict(self.driver, {"run_task": Mock()}) as namespace:
+                    self.run_batch([{"allowed_files": [left_pat]}, {"allowed_files": [right_pat]}], 0)
+                    self.assertEqual(namespace["run_task"].call_count, 2)
 
     def test_same_basename_specs_in_distinct_dirs_do_not_false_conflict(self):
         (self.root / "limits.json").write_text(json.dumps({"local_workers": {"value": [1, 2]}}))
