@@ -36,7 +36,8 @@ def local_load_delta(before: LocalLoad, after: LocalLoad) -> LocalLoad:
     return {
         "loadavg": (
             [end - start for start, end in zip(before_load, after_load)]
-            if before_load is not None and after_load is not None else None
+            if before_load is not None and after_load is not None
+            and len(before_load) == len(after_load) == 3 else None
         ),
         "writer_processes": (
             after_writers - before_writers

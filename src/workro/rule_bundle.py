@@ -1,72 +1,57 @@
-"""Compile repository rule files into a deterministic writer prompt."""
+"""Bind a receipt to the bytes of the repository's native agent instructions."""
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 from pathlib import Path
 import re
-import stat
-from typing import Iterable, TypedDict, Union
+from typing import Union
+
+from .accept import _read_regular_bytes_nofollow
 
 
-BUNDLE_FORMAT = 1
-_TOPIC = re.compile(r"[a-z0-9][a-z0-9_-]*")
+MAX_RULE_BYTES = 64 * 1024
+_DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
-class RuleBundle(TypedDict):
-    text: str
-    version: int
-    digest: str
+def rules_digest(repo_root: Union[str, Path]) -> str:
+    """Return the SHA-256 hex digest of the root AGENTS.md as stored on disk.
 
-
-def _read_rule(rules_fd: int, name: str) -> bytes:
-    # Open relative to the pinned directory and reject symlinks at open time.
-    # Nonblocking open lets us reject special files such as FIFOs without waiting.
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=rules_fd)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError(f"Rule must be a regular file: {name}")
-        with os.fdopen(fd, "rb", closefd=False) as rule:
-            return rule.read()
-    finally:
-        os.close(fd)
-
-
-def compile_bundle(repo_root: Union[str, Path], topics: Iterable[str]) -> RuleBundle:
-    """Concatenate the prefix and sorted unique topic files without changing bytes.
-
-    Each topic is a bare name such as ``coding``, for ``rules/coding.md``.
-    Files must be UTF-8. The returned digest hashes the UTF-8 bytes of ``text``.
+    Pass a canonical absolute repository root (e.g. ``Path.resolve()`` for a
+    trusted checkout). Raise ValueError if the path or file is unsafe or unreadable.
     """
-    if isinstance(topics, (str, bytes)):
-        raise ValueError("Topics must be an iterable of bare topic names")
-    selected = set()
-    for topic in topics:
-        if not isinstance(topic, str) or not _TOPIC.fullmatch(topic):
-            raise ValueError("Invalid rule topic name")
-        selected.add(topic)
-
     try:
-        rules_fd = os.open(Path(repo_root) / "rules", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            files = [_read_rule(rules_fd, "_prefix.md")]
-            files.extend(_read_rule(rules_fd, f"{topic}.md") for topic in sorted(selected))
-        finally:
-            os.close(rules_fd)
-        data = b"".join(files)
-        text = data.decode("utf-8")
-    except (OSError, UnicodeError, AttributeError, NotImplementedError) as exc:
-        raise ValueError("Rules directory or selected rule is missing, unsafe, or unreadable") from exc
+        root = os.fspath(repo_root)
+    except TypeError as exc:
+        raise ValueError("Repository root must be a path") from exc
+    if not isinstance(root, str) or not os.path.isabs(root):
+        raise ValueError("Repository root must be an absolute path")
+    # CERT FIO02-C and Python os.path.realpath cover canonicalization. The
+    # reader walks components using POSIX openat flags (Python os.open dir_fd),
+    # following the Linux openat2 RESOLVE_NO_SYMLINKS / RESOLVE_BENEATH model.
+    try:
+        canonical = os.path.realpath(root)
+    except OSError as exc:
+        raise ValueError("Repository root could not be resolved") from exc
+    if root != canonical:
+        raise ValueError("Repository root must be a canonical path")
 
-    return {"text": text, "version": BUNDLE_FORMAT, "digest": hashlib.sha256(data).hexdigest()}
+    data, error = _read_regular_bytes_nofollow(
+        Path(root) / "AGENTS.md", max_bytes=MAX_RULE_BYTES, require_single_link=True,
+    )
+    if data is None:
+        raise ValueError(f"Could not read repository AGENTS.md: {error}")
+    return hashlib.sha256(data).hexdigest()
 
 
-def verify_bundle(text: str, digest: str) -> bool:
-    """Check the SHA-256 hex digest of the exact UTF-8 prompt bytes."""
-    if not isinstance(text, str) or not isinstance(digest, str):
+def verify_rules_digest(repo_root: Union[str, Path], digest: str) -> bool:
+    """Check that a canonical SHA-256 hex digest matches the current AGENTS.md."""
+    if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
         return False
     try:
-        return hashlib.sha256(text.encode("utf-8")).hexdigest() == digest
-    except UnicodeEncodeError:
+        current = rules_digest(repo_root)
+    except ValueError:
         return False
+    return hmac.compare_digest(current, digest)
