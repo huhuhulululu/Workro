@@ -1273,6 +1273,49 @@ class KeylessEntryTests(unittest.TestCase):
             self.assertEqual(doc_back, {"status": "denied", "reason": "slot_busy"})
             self.assertEqual(_db_query(vm_state, "SELECT handle, state FROM slot"), saved_slot)
 
+    def test_f3_nonsticky_ancestor_rename_does_not_mint_state(self):
+        # A peer who can rename in a non-sticky ancestor can move VM_STATE aside.
+        # The next acquire must not create a replacement or talk to the provider.
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            safe_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(safe_state),
+            }
+            rc, acq, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc, 0, acq)
+            saved_slot = _db_query(safe_state, "SELECT handle, state FROM slot")
+            calls = len(_read_provider_calls(p_state))
+
+            ancestor = root / "ancestor"
+            ancestor.mkdir(mode=0o700)
+            os.chmod(ancestor, 0o770)
+            self.assertFalse(stat.S_ISVTX & os.stat(ancestor).st_mode)
+            moved = ancestor / "state"
+            os.rename(safe_state, moved)
+            hidden = ancestor / "state.saved"
+            os.rename(moved, hidden)
+            env["VM_STATE"] = str(moved)
+            rc_bad, doc_bad, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc_bad, 2)
+            self.assertEqual(doc_bad, {"status": "denied", "reason": "invalid_vm_state"})
+            self.assertFalse(moved.exists())
+            self.assertEqual(_db_query(hidden, "SELECT handle, state FROM slot"), saved_slot)
+            self.assertEqual(len(_read_provider_calls(p_state)), calls)
+
+            sticky = root / "sticky-parent"
+            sticky.mkdir(mode=0o700)
+            os.chmod(sticky, 0o1777)
+            env["VM_STATE"] = str(sticky / "state")
+            rc_ok, doc_ok, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc_ok, 0, doc_ok)
+            self.assertEqual(doc_ok["status"], "leased")
+
     def test_f3_group_or_other_writable_vm_state_rejected_without_creating_sessions(self):
         ke = self._load_shim_module()
         for mode in (0o770, 0o707):

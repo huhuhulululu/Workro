@@ -269,6 +269,17 @@ def _pinned_dir_path(dir_fd: int, fallback: Path) -> Path:
     return fallback
 
 
+def _reject_peer_rename_ancestor(st: os.stat_result) -> None:
+    """Refuse a directory a peer can rename, except sticky dirs owned by root or us."""
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError("directory type invalid")
+    if not (stat.S_IMODE(st.st_mode) & (stat.S_IWGRP | stat.S_IWOTH)):
+        return
+    if (st.st_mode & stat.S_ISVTX) and st.st_uid in (0, os.geteuid()):
+        return
+    raise OSError("ancestor writable by group or others")
+
+
 def _open_dir_chain(raw_path: str, *, create_missing: bool, check_owner: bool) -> Tuple[int, Path]:
     if (type(raw_path) is not str or not raw_path or raw_path != raw_path.strip()
             or _has_control_chars(raw_path) or not os.path.isabs(raw_path)
@@ -281,6 +292,10 @@ def _open_dir_chain(raw_path: str, *, create_missing: bool, check_owner: bool) -
     cur_fd = os.open(parts[0], _DIR_FLAGS)
     try:
         for comp in parts[1:]:
+            # Check the parent before creating or opening the child so a non-sticky
+            # group/other-writable ancestor cannot be replaced with a fresh VM_STATE.
+            if check_owner:
+                _reject_peer_rename_ancestor(os.fstat(cur_fd))
             nxt = _open_or_mkdir_at(cur_fd, comp, create=create_missing)
             os.close(cur_fd)
             cur_fd = nxt
