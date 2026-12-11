@@ -377,6 +377,29 @@ class SchedulerDurabilityLeaseAndFencingTests(unittest.TestCase):
                 with self.assertRaises(GraphError):
                     scheduler.claim("first", now=103)
 
+    def test_check_overlaps_default_enforces_and_opt_out_allows_state_replay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(directory)
+            first = make_node("first", ["src/shared.py"], graph="g-1")
+            second = make_node("second", ["src/shared.py"], graph="g-2")
+            claim = Scheduler([first], ledger).claim("first", now=100)
+            with self.assertRaises(GraphError) as ctx:
+                Scheduler([first, second], ledger)
+            self.assertEqual(ctx.exception.code, "overlapping_owned_files")
+
+            relaxed = Scheduler([first, second], ledger, check_overlaps=False)
+            states = relaxed._replay_locked()["states"]
+            self.assertEqual(states["first"]["status"], "claimed")
+            self.assertEqual(states["first"]["fence"], claim["fence"])
+            self.assertEqual(states["second"]["status"], "idle")
+
+            ledger.append_many([
+                {"type": "release", "status": "released", "node": "first", "graph": "g-1", "fence": claim["fence"], "attempt": claim["attempt"], "reason": "stale"},
+                {"type": "release", "status": "released", "node": "second", "graph": "g-2", "reason": "stale"},
+            ])
+            cleared = Scheduler([first, second], ledger)
+            self.assertEqual(cleared.ready(now=101), [])
+
     def test_p0_1_durable_replay_across_restart_and_second_instance(self):
         with tempfile.TemporaryDirectory() as d:
             ledger = Ledger(d)
