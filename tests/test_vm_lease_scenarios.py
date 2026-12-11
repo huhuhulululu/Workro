@@ -10,7 +10,10 @@ reconcile, free-breaker, effective_cap math) are out of scope for this thin adap
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import shlex
+import sys
 import threading
 import unittest
 
@@ -29,6 +32,7 @@ class CapSimulatingEntry:
         (state / "cap").write_text(f"{cap}\n", encoding="utf-8")
         entry = root / name
         (state / "slots").mkdir(parents=True, exist_ok=True)
+        claim_slot = f"{shlex.quote(sys.executable)} -c 'import os, sys; os.mkdir(sys.argv[1])'"
         entry.write_text(
             "#!/bin/sh\n"
             "set -eu\n"
@@ -42,7 +46,7 @@ class CapSimulatingEntry:
             '    i=1\n'
             '      found=""\n'
             '    while [ "$i" -le "$cap" ]; do\n'
-            '      if mkdir "$ST/slots/$i" 2>/dev/null; then\n'
+            f'      if {claim_slot} "$ST/slots/$i" 2>/dev/null; then\n'
             '        found="$i"\n'
             "        break\n"
             "      fi\n"
@@ -119,31 +123,52 @@ class VmLeaseScenarioTableTests(unittest.TestCase):
 
     def test_scenario_concurrent_acquires_never_exceed_entry_cap(self) -> None:
         with config_test_dir() as tmp:
+            self._assert_concurrent_acquire_cap(Path(tmp))
+
+    def test_scenario_concurrent_acquires_ignore_mkdir_false_success(self) -> None:
+        with config_test_dir() as tmp:
             root = Path(tmp)
-            cfg_dir = CapSimulatingEntry.install(root, cap=2)
-            adapters = [VMLeaseAdapter(config_dir=cfg_dir) for _ in range(5)]
-            barrier = threading.Barrier(5)
-            outcomes: list[str] = []
-            lock = threading.Lock()
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            mkdir = bin_dir / "mkdir"
+            mkdir.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "try:\n"
+                "    os.mkdir(sys.argv[1])\n"
+                "except FileExistsError:\n"
+                "    if not os.path.isdir(sys.argv[1]):\n"
+                "        raise\n",
+                encoding="utf-8",
+            )
+            mkdir.chmod(0o755)
+            env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}"}
+            for round_index in range(5):
+                with self.subTest(round=round_index):
+                    self._assert_concurrent_acquire_cap(root / f"round-{round_index}", env=env)
 
-            def worker(ad: VMLeaseAdapter) -> None:
-                barrier.wait()
-                res = ad.acquire()
-                with lock:
-                    outcomes.append(res.status)
+    def _assert_concurrent_acquire_cap(self, root: Path, *, env=None) -> None:
+        cfg_dir = CapSimulatingEntry.install(root, cap=2)
+        adapters = [VMLeaseAdapter(config_dir=cfg_dir, env=env) for _ in range(5)]
+        barrier = threading.Barrier(5)
+        outcomes: list[LeaseResult] = []
+        lock = threading.Lock()
 
-            threads = [threading.Thread(target=worker, args=(a,)) for a in adapters]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join(timeout=10)
+        def worker(adapter: VMLeaseAdapter) -> None:
+            barrier.wait()
+            result = adapter.acquire()
+            with lock:
+                outcomes.append(result)
 
-            leased = outcomes.count("leased")
-            cooling = outcomes.count("cooling_down")
-            self.assertEqual(leased, 2)
-            self.assertEqual(cooling, 3)
-            # Knock-out: adapter-side caching of a free slot would show >2 leased.
-            self.assertEqual(sorted(outcomes), ["cooling_down"] * 3 + ["leased"] * 2)
+        threads = [threading.Thread(target=worker, args=(adapter,)) for adapter in adapters]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        statuses = [result.status for result in outcomes]
+        self.assertEqual(sorted(statuses), ["cooling_down"] * 3 + ["leased"] * 2)
+        self.assertEqual({result.handle for result in outcomes if result.status == "leased"}, {"lease-slot-1", "lease-slot-2"})
 
     def test_scenario_unknown_rc5_not_denied_or_cooling(self) -> None:
         with config_test_dir() as tmp:
