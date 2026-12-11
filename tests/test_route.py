@@ -545,6 +545,17 @@ class RouteBoundaryTest(unittest.TestCase):
         self.assertTrue(matched)
         self.assertTrue(all(entry["reason"] == "invalid_account" for entry in matched))
 
+    def test_unhashable_family_on_unique_account_excludes_as_invalid_account(self):
+        accounts = self.x["snapshot"]["accounts"]
+        row = next(account for account in accounts if account["account"] == "acct-a5")
+        self.assertEqual(sum(account["account"] == "acct-a5" for account in accounts), 1)
+        row["family"] = ["openai"]
+        result = self.run_route()
+        self.assertIsNotNone(result.get("placement"))
+        matched = [entry for entry in result["excluded"] if entry["cand"] == "codex-local/gpt-5.4/acct-a5"]
+        self.assertTrue(matched)
+        self.assertTrue(all(entry["reason"] == "invalid_account" for entry in matched))
+
     def test_explicit_null_lane_stages_block_as_invalid_stage(self):
         self.x["config"]["lanes"]["stages"] = None
         self.assertEqual(self.run_route()["reason"], "invalid_stage")
@@ -622,7 +633,12 @@ class RouteBoundaryTest(unittest.TestCase):
         self.x["snapshot"]["accounts"][5]["paid"] = 1
         self.assertNotEqual(self.run_route()["account"], "acct-paid")
         # All authoritative non-paid members fresh and exhausted, paid is exact True -> allowed.
+        # Other free lanes are exhausted so the open paid gate is the account that wins.
         self.x["snapshot"]["accounts"][5]["paid"] = True
+        for account in self.x["snapshot"]["accounts"]:
+            if account.get("paid") is False and account.get("group") != "openai":
+                account["state"] = "exhausted"
+                account["windows"] = {"5h": 0, "7d": 0}
         self.assertEqual(self.run_route()["account"], "acct-paid")
 
     def test_optional_rating_bundle_fields_do_not_break_paid_gate(self):
@@ -638,6 +654,10 @@ class RouteBoundaryTest(unittest.TestCase):
             "lane_vendor": "codex",
             "metered": False,
         })
+        for account in self.x["snapshot"]["accounts"]:
+            if account.get("paid") is False and account.get("group") != "openai":
+                account["state"] = "exhausted"
+                account["windows"] = {"5h": 0, "7d": 0}
         self.assertEqual(self.run_route()["account"], "acct-paid")
 
     def test_paid_gate_authoritative_group_membership_and_unassigned_readings(self):
@@ -674,6 +694,10 @@ class RouteBoundaryTest(unittest.TestCase):
                 "reset_at": None,
             },
         )
+        for account in self.x["snapshot"]["accounts"]:
+            if account.get("paid") is False and account.get("group") != "openai":
+                account["state"] = "exhausted"
+                account["windows"] = {"5h": 0, "7d": 0}
         self.assertEqual(self.run_route()["account"], "acct-paid")
 
         # Extra unassigned reading (missing group) in snapshot still blocks paid.
@@ -705,7 +729,15 @@ class RouteBoundaryTest(unittest.TestCase):
             if a["group"] == "openai" and a["paid"] is False:
                 a["state"] = "exhausted"
         cases = [
-            ("all 5 trusted config members fresh & exhausted", True, lambda d: None),
+            (
+                "all 5 trusted config members fresh & exhausted",
+                True,
+                lambda d: [
+                    account.update(state="exhausted", windows={"5h": 0, "7d": 0})
+                    for account in d["snapshot"]["accounts"]
+                    if account.get("paid") is False and account.get("group") != "openai"
+                ],
+            ),
             (
                 "snapshot shortened members + acct-a1 missing from snapshot",
                 False,
@@ -1890,6 +1922,8 @@ class RouteDirectLaneTest(unittest.TestCase):
         rows = x["snapshot"]["accounts"]
         for row in rows:
             if row["group"] == "openai" and not row["paid"]:
+                row.update(state="exhausted", windows={"5h": 0, "7d": 0})
+            if row.get("paid") is False and row.get("group") != "openai":
                 row.update(state="exhausted", windows={"5h": 0, "7d": 0})
             if row["lane"] == "agy":
                 row["group"] = "Gemini Models"
@@ -3569,9 +3603,9 @@ class RunPlacementConstraintTests(unittest.TestCase):
 
     def test_constraint_takes_effect_and_default_unchanged(self):
         fx = self._fixture()
-        # Without constraint: highest-priority codex-local (priority 0) wins.
+        # Without constraint: off-machine codex-remote beats higher-priority local codex-local.
         default_res = route(fx["node"], fx["config"], fx["snapshot"], fx["now"])
-        self.assertEqual((default_res["placement"], default_res["lane_id"]), ("local", "codex-local"))
+        self.assertEqual((default_res["placement"], default_res["lane_id"]), ("remote-a", "codex-remote"))
 
         # Placement constraint selects highest-priority lane on remote-a (codex-remote).
         for spec in ("remote-a", "host:remote-a"):
@@ -3589,7 +3623,7 @@ class RunPlacementConstraintTests(unittest.TestCase):
 
         # "any" preserves default routing.
         any_res = route(fx["node"], fx["config"], fx["snapshot"], fx["now"], placement_constraint="any")
-        self.assertEqual((any_res["placement"], any_res["lane_id"]), ("local", "codex-local"))
+        self.assertEqual((any_res["placement"], any_res["lane_id"]), ("remote-a", "codex-remote"))
 
     def test_illegal_lane_and_policy_constraints_fail_closed(self):
         # 1. Forbidden lane (unrated or rated) -> lane_forbidden.
@@ -3833,7 +3867,7 @@ _SPREAD_FAMILY = {"codex": "openai", "grok": "xai"}
 _SPREAD_MODEL = {"codex": "gpt-5.4", "grok": "grok-4"}
 
 
-def _spread_lane(lane_id, agent, placement, priority, status="live", soft_cap=None):
+def _spread_lane(lane_id, agent, placement, priority, status="live"):
     lane = {
         "id": lane_id, "agent": agent, "account_lane": agent, "placement": placement,
         "priority": priority, "key": "direct", "status": status,
@@ -3841,8 +3875,6 @@ def _spread_lane(lane_id, agent, placement, priority, status="live", soft_cap=No
     }
     if status in ("stopped", "forbidden"):
         lane.update(entry=None, submit_point=None, reject_codes=None, probe=None)
-    if soft_cap is not None:
-        lane["soft_cap"] = soft_cap
     return lane
 
 
@@ -3924,35 +3956,47 @@ class RouteSpreadTests(unittest.TestCase):
             inflight[res["lane_id"]] = inflight.get(res["lane_id"], 0) + 1
         self.assertEqual(chosen, ["cloud-a", "vm-b", "cloud-a"])
 
-    def test_soft_cap_deprioritizes_without_excluding(self):
+    def test_less_loaded_plane_wins_across_priority_and_raw_count(self):
         lanes = [
-            _spread_lane("cloud-a", "codex", "cursor_cloud", 0, soft_cap=1),
-            _spread_lane("cloud-b", "codex", "cursor_cloud", 0),
+            _spread_lane("cloud-busy", "codex", "cursor_cloud", 4),
+            _spread_lane("vm-light", "codex", "vm_pro", 0),
         ]
         node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 80, "acct-codex")])
-        under = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={})
-        self.assertEqual(under["lane_id"], "cloud-a")
-        capped = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"cloud-a": 1})
-        self.assertEqual(capped["lane_id"], "cloud-b")
-        self.assertFalse(any(item["reason"] == "lane_inflight_cap" for item in capped["excluded"]))
-        alone = [_spread_lane("cloud-a", "codex", "cursor_cloud", 0, soft_cap=1)]
-        node, config, snapshot = _spread_env(alone, [_spread_account("codex", 80, "acct-codex")])
-        only = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"cloud-a": 1})
-        self.assertEqual(only["lane_id"], "cloud-a")
+        caps = config["limits"]["plane_caps"]["value"]
+        caps["cloud"] = 6
+        caps["vm"] = 2
+        # 2/6 < 1/2, so the higher raw count and worse lane priority still wins.
+        ratio = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"cloud-busy": 2, "vm-light": 1})
+        self.assertEqual(ratio["lane_id"], "cloud-busy")
+        self.assertFalse(any(item["reason"] == "lane_inflight_cap" for item in ratio["excluded"]))
+        caps["cloud"] = 3
+        caps["vm"] = 3
+        idle = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"cloud-busy": 2})
+        self.assertEqual(idle["lane_id"], "vm-light")
 
-    def test_low_weekly_quota_used_only_after_healthy_lanes(self):
+    def test_low_quota_demoted_below_healthy_account(self):
         lanes = [
-            _spread_lane("healthy", "codex", "cursor_cloud", 0),
+            _spread_lane("healthy", "codex", "cursor_cloud", 5),
             _spread_lane("low", "grok", "vm_pro", 0),
         ]
         accounts = [
             _spread_account("codex", 80, "acct-codex"),
-            _spread_account("grok", 15, "acct-grok"),
+            _spread_account("grok", 19, "acct-grok"),
         ]
         node, config, snapshot = _spread_env(lanes, accounts)
         first = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"healthy": 2})
         self.assertEqual(first["lane_id"], "healthy")
-        self.assertNotIn("low", [item.get("cand", "").split("/")[0] for item in first["excluded"] if item["reason"] != "lane_inflight_cap"])
+        self.assertFalse(any(item["cand"].startswith("low/") for item in first["excluded"]))
+        boundary = [
+            _spread_account("codex", 20, "acct-codex"),
+            _spread_account("grok", 19, "acct-grok"),
+        ]
+        node, config, snapshot = _spread_env(
+            [_spread_lane("at-floor", "codex", "cursor_cloud", 4), _spread_lane("below", "grok", "vm_pro", 0)],
+            boundary,
+        )
+        held = route(node, config, snapshot, _SPREAD_NOW)
+        self.assertEqual(held["lane_id"], "at-floor")
         node, config, snapshot = _spread_env(lanes, accounts, lane_caps={"healthy": 1})
         second = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"healthy": 1})
         self.assertEqual(second["lane_id"], "low")
@@ -3976,19 +4020,19 @@ class RouteSpreadTests(unittest.TestCase):
         self.assertIsNone(blocked.get("placement"))
         self.assertEqual(blocked["reason"], "no_legal_candidate")
 
-    def test_single_off_machine_keeps_priority_when_loaded(self):
+    def test_local_never_ahead_of_off_machine_for_normal_work(self):
         lanes = [
-            _spread_lane("codex-vm", "codex", "vm_pro", 0, soft_cap=1),
-            _spread_lane("local_orca_worker", "codex", "local", 2),
+            _spread_lane("codex-vm", "codex", "vm_pro", 9),
+            _spread_lane("local_orca_worker", "codex", "local", 0),
         ]
         node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 80, "acct-a1")])
         idle = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={})
-        loaded = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"codex-vm": 1}, inflight_by_plane={"vm": 1})
+        loaded = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"codex-vm": 2}, inflight_by_plane={"vm": 2})
         self.assertEqual(idle["lane_id"], "codex-vm")
         self.assertEqual(loaded["lane_id"], "codex-vm")
         self.assertEqual(loaded["placement"], "vm_pro")
 
-    def test_low_quota_not_demoted_without_healthy_peer(self):
+    def test_low_quota_peers_keep_lane_priority(self):
         lanes = [
             _spread_lane("better", "codex", "cursor_cloud", 0),
             _spread_lane("worse", "grok", "vm_pro", 4),
@@ -4002,16 +4046,25 @@ class RouteSpreadTests(unittest.TestCase):
         self.assertEqual(res["lane_id"], "better")
         self.assertFalse(res["excluded"])
 
-    def test_spread_does_not_cross_priority_paid_or_local(self):
+    def test_tie_break_is_deterministic(self):
         lanes = [
-            _spread_lane("cloud-a", "codex", "cursor_cloud", 0),
-            _spread_lane("vm-b", "codex", "vm_pro", 4),
-            _spread_lane("local_orca_worker", "codex", "local", 3),
+            _spread_lane("cloud-b", "codex", "cursor_cloud", 1),
+            _spread_lane("cloud-a", "codex", "cursor_cloud", 1),
         ]
-        node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 10, "acct-codex")])
-        loaded = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"cloud-a": 2})
-        self.assertEqual(loaded["lane_id"], "cloud-a")
-        self.assertEqual(loaded["placement"], "cursor_cloud")
+        accounts = [
+            _spread_account("codex", 80, "acct-b"),
+            _spread_account("codex", 80, "acct-a"),
+        ]
+        node, config, snapshot = _spread_env(lanes, accounts)
+        forward = route(node, config, snapshot, _SPREAD_NOW)
+        rev_node, rev_config, rev_snapshot = _spread_env(list(reversed(lanes)), list(reversed(accounts)))
+        backward = route(rev_node, rev_config, rev_snapshot, _SPREAD_NOW)
+        self.assertEqual((forward["lane_id"], forward["account"]), ("cloud-a", "acct-a"))
+        self.assertEqual((backward["lane_id"], backward["account"]), ("cloud-a", "acct-a"))
+        rating = config["routing"]["ratings"][0]
+        config["routing"]["ratings"] = [dict(rating, id="impl-z"), dict(rating, id="impl-a")]
+        rated = route(node, config, snapshot, _SPREAD_NOW)
+        self.assertEqual(rated["decided_by"]["capability_rating"], "impl-a")
 
     def test_plane_cap_is_a_hard_exclusion(self):
         lanes = [
@@ -4026,7 +4079,7 @@ class RouteSpreadTests(unittest.TestCase):
             item["reason"] == "plane_inflight_cap" and item["cand"].startswith("cloud-a/")
             for item in res["excluded"]
         ))
-        alone = [_spread_lane("cloud-a", "codex", "cursor_cloud", 0, soft_cap=1)]
+        alone = [_spread_lane("cloud-a", "codex", "cursor_cloud", 0)]
         node, config, snapshot = _spread_env(alone, [_spread_account("codex", 80, "acct-codex")])
         blocked = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"cloud-a": 4})
         self.assertIsNone(blocked.get("placement"))
@@ -4035,8 +4088,9 @@ class RouteSpreadTests(unittest.TestCase):
 
     def test_free_lane_beats_paid_without_weekly_window(self):
         lanes = [
-            _spread_lane("free-cloud", "codex", "cursor_cloud", 0),
-            _spread_lane("paid-vm", "grok", "vm_pro", 5),
+            _spread_lane("free-cloud", "codex", "cursor_cloud", 9),
+            _spread_lane("paid-vm", "grok", "vm_pro", 0),
+            _spread_lane("free-local", "codex", "local", 0),
         ]
         free = _spread_account("codex", 10, "acct-codex")
         sub = _spread_account("grok", 0, "acct-sub")

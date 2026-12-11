@@ -2805,12 +2805,16 @@ class CliRoutePlacementConstraintTests(CliFlowMixin, unittest.TestCase):
     def test_route_placement_flag_takes_effect_and_default_unchanged(self):
         self._configure_multi_lane()
         self.intake_plan_claim()
-        # Without --placement: picks highest-priority codex-local.
+        # Without --placement: off-machine grok-remote beats higher-priority local codex-local.
         code_def, rows_def, _ = self._route_with("impl-1")
         self.assertEqual(code_def, 0, rows_def)
-        self.assertEqual((rows_def[0]["decision"]["placement"], rows_def[0]["decision"]["lane_id"]), ("local", "codex-local"))
+        self.assertEqual((rows_def[0]["decision"]["placement"], rows_def[0]["decision"]["lane_id"]), ("remote-a", "grok-remote"))
 
-        # With --placement: routes to grok-remote over higher-priority codex-local.
+        code_local, rows_local, _ = self._route_with("impl-1", "--placement", "codex-local")
+        self.assertEqual(code_local, 0, rows_local)
+        self.assertEqual((rows_local[0]["decision"]["placement"], rows_local[0]["decision"]["lane_id"]), ("local", "codex-local"))
+
+        # With --placement: remote constraints still select grok-remote.
         for spec in ("remote-a", "host:remote-a", "grok-remote", "lane:grok-remote", "grok@remote-a"):
             with self.subTest(spec=spec):
                 code, rows, _ = self._route_with("impl-1", "--placement", spec)
@@ -2867,20 +2871,20 @@ class CliRoutePlacementConstraintTests(CliFlowMixin, unittest.TestCase):
     def test_dispatch_refuses_intervening_route_outside_placement_constraint(self):
         self._configure_multi_lane()
         self.intake_plan_claim()
-        # 1. Constrained route lands on grok-remote (remote-a).
-        code_r1, rows_r1, _ = self._route_with("impl-1", "--placement", "grok@remote-a")
+        # 1. Constrained route lands on codex-local, which is not the off-machine default.
+        code_r1, rows_r1, _ = self._route_with("impl-1", "--placement", "codex-local")
         self.assertEqual(code_r1, 0, rows_r1)
-        self.assertEqual((rows_r1[0]["decision"]["placement"], rows_r1[0]["decision"]["lane_id"]), ("remote-a", "grok-remote"))
+        self.assertEqual((rows_r1[0]["decision"]["placement"], rows_r1[0]["decision"]["lane_id"]), ("local", "codex-local"))
 
-        # 2. Intervening unconstrained route on the same claim replaces latest route with codex-local (local).
+        # 2. Intervening unconstrained route replaces the latest route with grok-remote.
         code_r2, rows_r2, _ = self._route_with("impl-1")
         self.assertEqual(code_r2, 0, rows_r2)
-        self.assertEqual((rows_r2[0]["decision"]["placement"], rows_r2[0]["decision"]["lane_id"]), ("local", "codex-local"))
+        self.assertEqual((rows_r2[0]["decision"]["placement"], rows_r2[0]["decision"]["lane_id"]), ("remote-a", "grok-remote"))
 
         before_dispatch = self.ledger_bytes()
         runner, calls = self.make_runner()
-        # 3. Dispatch carrying the placement constraint refuses cleanly with zero submission.
-        for spec in ("remote-a", "host:remote-a", "grok-remote", "lane:grok-remote", "grok@remote-a"):
+        # 3. Dispatch carrying the earlier local constraint refuses cleanly with zero submission.
+        for spec in ("local", "host:local", "codex-local", "lane:codex-local", "codex@local"):
             with self.subTest(spec=spec):
                 with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.config_dir)}):
                     code_d, rows_d, _ = self.invoke(
@@ -2907,7 +2911,10 @@ class CliRoutePlacementConstraintTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(self.ledger_bytes(), before_dispatch)
                 self.assertEqual(calls, [])
 
-        # 5. Dispatch with a matching constraint (codex-local) succeeds normally.
+        # 5. A later route back onto codex-local, then the matching constraint dispatches.
+        code_r3, rows_r3, _ = self._route_with("impl-1", "--placement", "codex-local")
+        self.assertEqual(code_r3, 0, rows_r3)
+        self.assertEqual((rows_r3[0]["decision"]["placement"], rows_r3[0]["decision"]["lane_id"]), ("local", "codex-local"))
         with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.config_dir)}):
             code_ok, rows_ok, _ = self.invoke(
                 "dispatch", "impl-1", "--spec-file", str(self.spec_file),

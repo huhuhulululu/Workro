@@ -1167,11 +1167,13 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertFalse((Path(self.state) / "specs").exists())
 
     def test_local_placement_unchanged_even_when_remote_config_present(self) -> None:
-        # Local lane wins when priority is lower (0 < 5) and still uses Orca worker-start, never remote script.
-        lanes_doc = json.loads((self.config_dir / "lanes.json").read_text(encoding="utf-8"))
-        for lane in lanes_doc["lanes"]:
-            lane["priority"] = 0 if lane["placement"] == "local" else 5
-        (self.config_dir / "lanes.json").write_text(json.dumps(lanes_doc), encoding="utf-8")
+        # local_only keeps the route on the local lane; dispatch still uses Orca worker-start.
+        legacy = {"repos": {self.REPO: {"local_only": True, "repo_class": "normal"}}}
+        (self.config_dir / "legacy-policy.json").write_text(json.dumps(legacy), encoding="utf-8")
+        (self.config_dir / "repo-policy.json").write_text(
+            json.dumps(_signed_policy({self.REPO: {"local_only": True, "repo_class": "normal"}}, legacy)),
+            encoding="utf-8",
+        )
 
         self.intake_plan_claim(item_ref="impl-local", owned_files=["src/app.py"])
         rcode, rrows, _ = self.route_node("impl-local")
@@ -1492,10 +1494,12 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         # Local node (routed and dispatched) refuses cleanly without invoking remote script.
         self.tearDown()
         self.setUp()
-        lanes_doc = json.loads((self.config_dir / "lanes.json").read_text(encoding="utf-8"))
-        for lane in lanes_doc["lanes"]:
-            lane["priority"] = 0 if lane["placement"] == "local" else 5
-        (self.config_dir / "lanes.json").write_text(json.dumps(lanes_doc), encoding="utf-8")
+        legacy = {"repos": {self.REPO: {"local_only": True, "repo_class": "normal"}}}
+        (self.config_dir / "legacy-policy.json").write_text(json.dumps(legacy), encoding="utf-8")
+        (self.config_dir / "repo-policy.json").write_text(
+            json.dumps(_signed_policy({self.REPO: {"local_only": True, "repo_class": "normal"}}, legacy)),
+            encoding="utf-8",
+        )
         self.intake_plan_claim(item_ref="impl-local", owned_files=["src/app.py"])
         self.assertEqual(self.route_node("impl-local")[0], 0)
         before_bytes = self.ledger_bytes()

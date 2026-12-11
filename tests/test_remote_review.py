@@ -27,7 +27,8 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
             if lane["placement"] == "local" and lane["agent"] in ("grok", "codex"):
                 config["lanes"]["lanes"].append(dict(lane, id=f"{lane['agent']}-remote", placement="remote-a", priority=99))
         for enabled, agents, level, placement, family in (
-            (True, ["codex", "grok"], "normal", "remote-a", "xai"),
+            # agy-cloud rating priority 0 beats configured grok-remote (lane priority 99).
+            (True, ["codex", "grok"], "normal", "agy_cloud", "google"),
             (True, ["codex"], "normal", "agy_cloud", "google"),
             (False, ["grok"], "normal", "agy_cloud", "google"),
             (True, ["grok"], "phi", "local", "xai"),

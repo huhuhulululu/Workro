@@ -264,7 +264,7 @@ class LiveLaneAvailabilityScenarios(unittest.TestCase):
             ("余量低", 23, "low_headroom", {}),
             ("未知", 23, "unknown", {}),
             ("可用", 9, "low_headroom", {}),
-            ("可用", 10, None, {}),
+            ("可用", 10, "low_quota", {}),
             ("可用", 23, None, {}),
             ("可用", 23, "reading_stale", {"stamp": "2026-12-09T17:30:00Z"}),
             ("可用", 23, "reading_stale", {"stamp": "2026-12-09T17:47:29+99:00"}),
@@ -311,7 +311,10 @@ class LiveLaneAvailabilityScenarios(unittest.TestCase):
             self.assertEqual(result["lane_id"], "primary")
             return
         result = route(_make_node(), config, snapshot, now.isoformat())
-        if reason:
+        if reason == "low_quota":
+            self.assertEqual((result["lane_id"], result["account"]), ("fallback", "acct-e"))
+            self.assertFalse(any(row["reason"].startswith("lane_unavailable:primary") for row in result["excluded"]))
+        elif reason:
             expected = "fallback" if snapshot["capacity_fresh"] else None
             self.assertEqual(result["lane_id"], expected)
             self.assertIn(f"lane_unavailable:primary:{reason}", [row["reason"] for row in result["excluded"]])
