@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
-from workro import accept, automerge, dispatch, exec_local, ledger, orca_probe, policy, remote_dispatch, route, scopecheck  # noqa: E402
+from workro import accept, automerge, dispatch, exec_local, ledger, orca_probe, policy, remote_dispatch, route, scheduler, scopecheck  # noqa: E402
 _task = local()
 _submit_lock, _accept_lock, _merge_stop = Lock(), Lock(), Event()
 def fail(reason: str, next_cmd: str | None = None, rc: int = 1) -> None:
@@ -59,13 +59,13 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         nxt = st_cmd if ("unknown_submitted" in (doc.get("status"), doc.get("reason")) or doc.get("terminal_reason") == "submission_unknown") else cmd
         fail(f"{step} failed (rc={p.returncode}): {detail}", fmt_cmd(nxt, cfg_dir), p.returncode)
     return doc if doc else fail(f"{step} returned invalid JSON", fmt_cmd(cmd, cfg_dir))
-def preflight(cfg_dir: str, repo: str, verify: list[str], env: dict[str, str]) -> tuple[str, str, str, str, list[str], object, dict | None]:
+def preflight(cfg_dir: str, repo: str, verify: list[str], env: dict[str, str], retry_failed=False) -> tuple[str, str, str, str, list[str], object, dict | None]:
     ap_path = Path(cfg_dir, "accept-policy.json")
     try:
         cfg, ap = exec_local.load_local_exec_config(config_dir=cfg_dir), policy.read_optional_config_object(ap_path)
     except (exec_local.ExecLocalError, policy.ConfigFileError) as exc:
         fail(f"preflight: invalid config in {cfg_dir}: {exc}")
-    if lanes_err := route.preflight_lanes_config(cfg_dir):
+    if (lanes_err := route.preflight_lanes_config(cfg_dir)) and not (retry_failed and lanes_err.startswith("rated_lane_not_live (")):
         fail(f"preflight: {lanes_err}")
     cfg_repo, sel = cfg.repos.get(repo), cfg.repo_selectors.get(repo)
     if not cfg_repo or not os.path.isdir(cfg_repo):
@@ -127,11 +127,6 @@ def budget_str(cfg_dir: str, placement: str, default: float) -> str:
     cand = rd.get("wait_timeout_s", doc.get("remote_wait_timeout_s"))
     val = float(cand) if type(cand) in (int, float) and 0 < cand <= 86400.0 else default
     return f"{int(val)}s" if float(val).is_integer() else f"{val:g}s"
-def latest_node(events: list[dict], nid: str) -> tuple[dict, dict, bool]:
-    si = next((i for i in range(len(events) - 1, -1, -1) if events[i].get("node") == nid and events[i].get("type") == "submit" and events[i].get("status") == "submitted"), -1)
-    bad = any(e.get("node") == nid and (e.get("type") == "unknown_submitted" or (e.get("type") == "reject" and i > si)) for i, e in enumerate(events))
-    rec = next((e for e in reversed(events[si + 1:] if si >= 0 else events) if e.get("node") == nid and e.get("type") == "receipt" and e.get("status") not in ("before_submit_point", "backpressure")), {})
-    return (events[si] if si >= 0 else {}), rec, bad
 def build_resume_cmd(raw_argv: list[str], rid: str, sd: str) -> list[str]:
     out, i = [str(Path(__file__).resolve())], 0
     while i < len(raw_argv):
@@ -214,7 +209,7 @@ def run_task(a, raw_argv, batch=False):
     cfg_dir = os.path.realpath(str(policy.resolve_config_dir(a.config_dir)))
     sd = os.path.realpath(os.path.abspath(os.path.expanduser(a.state_dir or os.environ.get("WORKRO_STATE_DIR") or os.path.join(cfg_dir, "state"))))
     env = dict(os.environ, WORKRO_CONFIG_DIR=cfg_dir, PYTHONPATH=f"{ROOT / 'src'}{os.pathsep}{os.environ['PYTHONPATH']}" if os.environ.get("PYTHONPATH") else str(ROOT / "src"))
-    orca_cmd, git_cmd, repo_path, push_url, verify_cmds, push_cred, ap_doc = preflight(cfg_dir, a.repo, a.verify, env)
+    orca_cmd, git_cmd, repo_path, push_url, verify_cmds, push_cred, ap_doc = preflight(cfg_dir, a.repo, a.verify, env, retry_failed=bool(a.run_id and a.retry_failed))
     if not a.scope_check_off and (sc := scopecheck.check_intake_scope(raw_task, a.allowed_file, repo_path, git_cmd=git_cmd)):
         fail(sc[0], fmt_cmd([str(Path(__file__).resolve()), *raw_argv, "--scope-check-off"], cfg_dir) if sc[1] == scopecheck.EXIT_OUTSIDE else None, sc[1])
     if ap_doc is not None and not batch:
@@ -231,10 +226,11 @@ def run_task(a, raw_argv, batch=False):
     run_dir, impl_id, first_review_id = Path(sd, "runs", rid), f"{rid}-impl", f"{rid}-rev"
     resume_cmd = build_resume_cmd(raw_argv, rid, sd)
     node_ref: list[str | None] = [None]
-    _task.hook = lambda: node_ref[0] and remote_dispatch.print_cloud_ask(sd, node_ref[0], git_cmd, push_url, push_cred, env, repo_path, latest_node, git_remote_opts)
+    _task.hook = lambda: node_ref[0] and remote_dispatch.print_cloud_ask(sd, node_ref[0], git_cmd, push_url, push_cred, env, repo_path, dispatch.latest_node, git_remote_opts)
     def drive(nid: str, ho: dict, spec_fn) -> str:
         node_ref[0], (hf, sf, rf) = nid, (run_dir / f"{nid}-handover.json", run_dir / f"{nid}-spec.md", run_dir / f"{nid}-report.json")
         evs = ledger.Ledger(sd).read_events()
+        if any(e.get("node") == nid and e.get("type") == "release" and e.get("status") == "released" for e in evs): fail(f"{nid} was released", fmt_cmd(st_cmd, cfg_dir))
         for bad_t in ("unknown_submitted", "dispatch_unknown", "graph_rejected"):
             if any(e.get("node") == nid and e.get("type") == bad_t for e in evs):
                 fail(f"{nid} is {bad_t} in ledger", fmt_cmd(st_cmd, cfg_dir))
@@ -244,15 +240,18 @@ def run_task(a, raw_argv, batch=False):
         rt_ev = next((e for e in reversed(tail) if e.get("node") == nid and e.get("type") == "route"), {})
         si = next((i for i in range(len(tail) - 1, -1, -1) if tail[i].get("node") == nid and tail[i].get("type") == "submit" and tail[i].get("status") == "submitted"), -1)
         sub_ev, post_claim, post_sub = (tail[si] if si >= 0 else {}), [e for e in tail if e.get("node") == nid], ([e for e in tail[si + 1:] if e.get("node") == nid] if si >= 0 else [])
-        rec_ev = next((e for e in reversed(post_sub) if e.get("type") == "receipt" and e.get("status") not in ("before_submit_point", "backpressure")), {})
+        rec_ev = next((e for e in reversed(post_sub) if e.get("type") == "receipt" and (not dispatch.is_before_submit_receipt(e) or scheduler.is_needs_human_receipt(e))), {})
+        if rec_ev and scheduler.is_unconfirmed_writer_receipt(rec_ev, sub_ev):
+            fail(f"{nid} writer not confirmed stopped: {rec_ev.get('reason')}", fmt_cmd(st_cmd, cfg_dir))
         if sub_ev and dispatch.remote_writer_ok(rec_ev, any(e.get("type") == "reject" for e in post_sub)):
             return dispatch.placement_of(rt_ev, sub_ev)
-        if nid == impl_id and not a.retry_failed:
-            _, last_receipt, _ = latest_node(evs, nid)
-            if last_receipt and not dispatch.remote_writer_ok(last_receipt, False):
-                fail(f"{nid} stopped (exit_code={last_receipt.get('exit_code')}): {last_receipt.get('reason') or last_receipt.get('status')}", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
+        if rec_ev and not a.retry_failed and not dispatch.remote_writer_ok(rec_ev, False):
+            fail(f"{nid} stopped (exit_code={rec_ev.get('exit_code')}): {rec_ev.get('reason') or rec_ev.get('status')}", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
         pending_sub = bool(sub_ev) and not rec_ev and not any(e.get("type") in ("release", "reject") for e in post_sub)
-        active_claim = ci >= 0 and not any(e.get("type") in ("release", "reject") or (e.get("type") == "receipt" and e.get("status") not in ("before_submit_point", "backpressure")) for e in post_claim)
+        prefailed = any(e.get("type") == "receipt" and e.get("state") == "before_submit_point" for e in post_claim)
+        if prefailed and not sub_ev and not a.retry_failed:
+            fail(f"{nid} failed before submit", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
+        active_claim = ci >= 0 and not rec_ev and not any(e.get("type") in ("release", "reject") or (e.get("type") == "receipt" and not dispatch.is_before_submit_receipt(e)) for e in post_claim)
         if pending_sub:
             placement, disp, attempt = dispatch.placement_of(rt_ev, sub_ev), {"status": "submitted", "dispatch_id": sub_ev.get("sample_ref")}, int(sub_ev.get("attempt") or (evs[ci].get("attempt") if ci >= 0 else 1) or 1)
         else:
@@ -266,13 +265,13 @@ def run_task(a, raw_argv, batch=False):
             else:
                 if nid == impl_id and sum(e.get("node") == nid and e.get("type") == "submit" and e.get("status") == "submitted" for e in evs) >= 3:
                     fail(f"{nid} exhausted three writer attempts", fmt_cmd(st_cmd, cfg_dir))
-                nxt = run_json([*base, "next"], dict(env, WORKRO_NEXT_NODE=nid) if batch or feedback or a.risk == "high" else env, cfg_dir, f"next {nid}", st_cmd)
+                nxt = run_json([*base, "next"], dict(env, WORKRO_NEXT_NODE=nid), cfg_dir, f"next {nid}", st_cmd)
                 if not nxt.get("claimable") or nxt.get("node") != nid:
                     fail(f"next did not claim {nid}: {nxt}", fmt_cmd(st_cmd, cfg_dir))
                 attempt, rt_ev = int(nxt.get("attempt") or 1), {}
             with _submit_lock if batch else nullcontext():
-                failed_set = dispatch.failed_lanes(evs, nid, int(evs[ci].get("fence") or 0), attempt) if active_claim else set()
-                decision = rt_ev if (active_claim and rt_ev.get("lane") not in failed_set) else {}
+                failed_set = dispatch.failed_lanes(evs, nid, attempt, fence=int(evs[ci].get("fence") or 0)) if active_claim else set()
+                decision = rt_ev if (active_claim and not a.retry_failed and rt_ev.get("lane") not in failed_set) else {}
                 overrides = ["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if feedback and nid == impl_id else []
                 while True:
                     if not decision.get("placement"):
@@ -310,7 +309,7 @@ def run_task(a, raw_argv, batch=False):
     while True:
         impl_placement = drive(impl_id, {"item_ref": impl_id, "repo": a.repo, "acceptance": verify_cmds, "risk_tier": a.risk, "handed_at": now_iso, "kind": "implement", "data_level": a.data_level, "source": {"plan_sha256": plan_sha, "approval": f"workro-run:{rid}"}, "owned_files": list(a.allowed_file), "base_sha": base_sha}, lambda _att, pl: f"Goal: {goal}\nBase: {base_sha}{feedback}\n" + (f"Allowed files: {', '.join(a.allowed_file)}\nVerify commands: {'; '.join(verify_cmds)}\nDeadline: {budget_str(cfg_dir, pl, a.timeout)}\n" if pl in ("local", "cursor_cloud") else ""))
         remote_writer = impl_placement != "local"
-        sub, rec, wbad = latest_node(ledger.Ledger(sd).read_events(), impl_id)
+        sub, rec, wbad = dispatch.latest_node(ledger.Ledger(sd).read_events(), impl_id)
         fam, wbase_raw, wrisk = rec.get("family") or sub.get("family"), rec.get("sha") or sub.get("sha"), str(sub.get("risk") or a.risk)
         if remote_writer:
             if not dispatch.remote_writer_ok(rec, wbad):
@@ -340,7 +339,7 @@ def run_task(a, raw_argv, batch=False):
             if a.no_rework and not remote_writer and wrisk != "high":
                 continue
             try:
-                dispatch.collect_driver_review(history, rev_id, latest_node, a.repo, wbase, tip, reviews, rejected)
+                dispatch.collect_driver_review(history, rev_id, dispatch.latest_node, a.repo, wbase, tip, reviews, rejected)
             except ValueError as exc:
                 fail(str(exc), fmt_cmd(st_cmd, cfg_dir))
         if not rejected: break

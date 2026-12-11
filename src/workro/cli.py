@@ -665,6 +665,9 @@ def main(argv=None, runner=None, gateway_runner=None):
     command = sub.add_parser("plan")
     command.add_argument("handover_id")
     sub.add_parser("next")
+    command = sub.add_parser("release")
+    command.add_argument("node_id")
+    command.add_argument("--reason", required=True)
     command = sub.add_parser("route")
     command.add_argument("node_id")
     command = sub.add_parser("dispatch")
@@ -683,7 +686,7 @@ def main(argv=None, runner=None, gateway_runner=None):
     command.add_argument("node_id")
     command.add_argument("--file", required=True)
     command = sub.add_parser("collect", epilog=(
-        "wait 返回 20 或 24 时，处理提示后可再次运行 collect，继续收集同一终端。"
+        "wait 返回 24 时，处理提示后可再次运行 collect，继续收集同一终端。"
     ))
     command.add_argument("node_id")
     command = sub.add_parser("accept")
@@ -897,15 +900,37 @@ def main(argv=None, runner=None, gateway_runner=None):
                     _emit({"claimable": False, "message": "nothing claimable"})
                     return 0
                 raise GraphError("handover not found")
-            scheduler = _scheduler_for(events, ledger)
-            ready = scheduler.ready(now=0)
-            if not ready:
-                _emit({"claimable": False, "message": "nothing claimable"})
-                return 0
-            claimable_node = next((node for node in ready if node["type"] != "review"), ready[0])
-            claim = scheduler.claim(claimable_node["id"], now=0)
+            with ledger.exclusive_lock():
+                scheduler = _scheduler_for(ledger.read_events(), ledger)
+                ready = scheduler.ready(now=0)
+                if not ready:
+                    _emit({"claimable": False, "message": "nothing claimable"})
+                    return 0
+                claimable_node = next((node for node in ready if node["type"] != "review"), ready[0])
+                claim = scheduler.claim(claimable_node["id"], now=0)
             _emit({"claimable": True, **claim})
             return 0
+        if args.command == "release":
+            with ledger.exclusive_lock():
+                fresh = ledger.read_events()
+                ctx, reason = workro_dispatch.load_node_state(ledger, args.node_id, _find_node_context, reject_done=True)
+                if ctx is None:
+                    return _emit_result(1, {"released": False, "reason": reason})
+                inflight, unknown = workro_dispatch._resolve_inflight_entries(fresh)
+                if args.node_id in unknown or any(entry["node"] == args.node_id for entry in inflight):
+                    reason = "unknown_submitted" if args.node_id in unknown else "submission_live"
+                    return _emit_result(1, {"released": False, "reason": reason})
+                state, node = ctx["state"], ctx["node"]
+                if workro_dispatch.unresolved_write_ahead(fresh, args.node_id) or cursor_cloud.has_inflight_claim(ledger.state_dir, workro_dispatch.node_task_id(node), args.node_id):
+                    return _emit_result(1, {"released": False, "reason": "submission_unknown"})
+                if not args.reason.strip():
+                    return _emit_result(2, {"released": False, "reason": "release_reason_required"})
+                if state["status"] != "released":
+                    event = {"type": "release", "status": "released", "node": args.node_id, "node_type": node["type"], "reason": args.reason.strip(), "graph": workro_dispatch.node_task_id(node)}
+                    if state["fence"]:
+                        event.update(fence=state["fence"], attempt=state["attempt"])
+                    ledger.append(event)
+            return _emit_result(0, {"released": True, "node": args.node_id})
         if args.command == "route":
             with ledger.exclusive_lock():
                 events = ledger.read_events()
@@ -1074,7 +1099,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                 else ("needs_human" if cres.outcome == "needs_human" else "failed")
             )
             return _emit_result(0 if status == "completed" else 1, {
-                "retryable": cres.exit_code in (20, 24) or (placement == cursor_cloud.PLACEMENT and cres.outcome == "timeout"), "collected": status == "completed", "status": status, "outcome": cres.outcome,
+                "retryable": cres.exit_code == 24 or (placement == cursor_cloud.PLACEMENT and cres.outcome == "timeout"), "collected": status == "completed", "status": status, "outcome": cres.outcome,
                 "node_id": args.node_id, "task_id": cres.task_id, "terminal": cres.terminal,
                 "branch": cres.branch, "commit": cres.commit, "exit_code": cres.exit_code, "reason": cres.reason,
             })

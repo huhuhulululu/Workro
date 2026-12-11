@@ -341,6 +341,42 @@ class GraphValidationRulesTests(unittest.TestCase):
 
 
 class SchedulerDurabilityLeaseAndFencingTests(unittest.TestCase):
+    def test_batch_does_not_reclaim_two_failed_overlapping_writers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(directory)
+            nodes = [make_node("alpha", ["shared.py"]), make_node("beta", ["shared.py"])]
+            for node in nodes:
+                claim = Scheduler([node], ledger).claim(node["id"], now=100)
+                binding = {"node": node["id"], "attempt": claim["attempt"], "fence": claim["fence"], "sample_ref": node["id"]}
+                ledger.append_many([dict(binding, type="submit", status="submitted"), dict(binding, type="receipt", status="failed", exit_code=1)])
+            self.assertEqual(len(Scheduler(nodes, ledger).claim_batch(now=101)), 1)
+
+    def test_ownership_release_marker_never_clears_live_claim(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(directory)
+            scheduler = Scheduler([make_node("writer", ["shared.py"])], ledger)
+            claim = scheduler.claim("writer", now=100)
+            binding = {"node": "writer", "attempt": claim["attempt"], "fence": claim["fence"]}
+            ledger.append_many([dict(binding, type="submit", status="submitted", sample_ref="ctx_writer"), dict(binding, type="release", status="ownership_released", reason="audit marker")])
+            self.assertTrue(scheduler.claims["writer"]["active"])
+            self.assertEqual(scheduler._replay_locked()["active_submits"]["writer"]["sample_ref"], "ctx_writer")
+
+    def test_failed_and_needs_human_ownership_is_reacquired_only_when_available(self):
+        for state, status, exit_code in (("failed", "failed", 1), ("retryable_failed", "backpressure", 20)):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                ledger = Ledger(directory)
+                first = make_node("first", ["src/shared.py"])
+                second = make_node("second", ["src/shared.py"], graph="g-2")
+                claim = Scheduler([first], ledger).claim("first", now=100)
+                binding = {"node": "first", "graph": "g-1", "attempt": claim["attempt"], "fence": claim["fence"], "sample_ref": "synthetic-worker"}
+                ledger.append(dict(binding, type="submit", status="submitted"))
+                ledger.append(dict(binding, type="receipt", state=state, status=status, exit_code=exit_code, reason="needs_human" if exit_code == 20 else "failed"))
+                scheduler = Scheduler([first, second], ledger)
+                self.assertEqual([node["id"] for node in scheduler.ready()], ["second"])
+                self.assertEqual(scheduler.claim("second", now=102)["attempt"], 1)
+                with self.assertRaises(GraphError):
+                    scheduler.claim("first", now=103)
+
     def test_p0_1_durable_replay_across_restart_and_second_instance(self):
         with tempfile.TemporaryDirectory() as d:
             ledger = Ledger(d)
@@ -582,7 +618,8 @@ class SchedulerDurabilityLeaseAndFencingTests(unittest.TestCase):
 
 class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
     def test_sibling_excluded_on_route_before_receipt(self):
-        for ending in ("release", "reject", "receipt", "unknown_submitted", "mismatch", "missing_model", "bad_submit", "bad_receipt"):
+        for ending in ("release", "reject", "receipt", "needs_human", "unconfirmed", "unknown_submitted",
+                       "mismatch", "missing_model", "bad_submit", "bad_receipt"):
             with self.subTest(ending=ending), tempfile.TemporaryDirectory() as state:
                 ledger = Ledger(state)
                 writer = make_node("w", risk="high")
@@ -602,17 +639,24 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
                     self.assertEqual(scheduler.review_exclusion("s")["excluded"], {"openai", "anthropic"})
                     self.assertEqual(scheduler.review_exclusion("s")["required_reviewer_families"], 1)
                 self.assertEqual(scheduler.review_exclusion("sec")["excluded"], {"openai"})
-                if ending in {"receipt", "bad_receipt", "bad_submit"}:
+                if ending in {"receipt", "needs_human", "unconfirmed", "bad_receipt", "bad_submit"}:
                     ledger.append({"type": "submit", "status": "submitted", "family": "google" if ending == "bad_submit" else "anthropic", **common})
                 if ending in {"release", "reject", "unknown_submitted"}:
                     ledger.append({"type": ending, **common})
+                elif ending == "needs_human":
+                    ledger.append({"type": "receipt", "status": "needs_human", "exit_code": 20, **common})
+                elif ending == "unconfirmed":
+                    ledger.append_many([
+                        {"type": "receipt", "state": "writer_unconfirmed", "status": "needs_human", "exit_code": 20, **common},
+                        {"type": "release", "status": "ownership_released", **common},
+                    ])
                 elif ending in {"receipt", "bad_receipt"}:
                     ledger.append({"type": "receipt", "status": "failed" if ending == "receipt" else "completed",
                                    "exit_code": 1 if ending == "receipt" else 0, "family": "google", **common})
-                if ending in {"release", "reject", "receipt"}:
+                if ending in {"release", "reject", "receipt", "needs_human"}:
                     self.assertEqual(scheduler.review_exclusion("s")["excluded"], {"openai"})
                     self.assertEqual(scheduler.review_exclusion("s")["required_reviewer_families"], 2)
-                elif ending == "unknown_submitted":
+                elif ending in {"unknown_submitted", "unconfirmed"}:
                     self.assertEqual(scheduler.review_exclusion("s")["excluded"], {"openai", "anthropic"})
                 else:
                     self.assertEqual(scheduler.review_exclusion("s")["reason"], "unverifiable_sibling_family")

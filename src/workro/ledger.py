@@ -509,6 +509,13 @@ class Ledger:
         """Validate and atomically append a single whitelisted event."""
         self.append_many([event])
 
+    def append_terminal_receipt(self, receipt, *, release_reason=None, following=()):
+        events = [receipt]
+        if release_reason and receipt.get("node_type") == "implement":
+            events.append({**{key: receipt[key] for key in ("node", "graph", "attempt", "fence", "timestamp", "node_type") if key in receipt},
+                           "type": "release", "status": "ownership_released", "reason": release_reason})
+        self.append_many([*events, *following])
+
     def append_many(self, events):
         """Validate all events up front and append them atomically under flock."""
         if not isinstance(events, (list, tuple)):

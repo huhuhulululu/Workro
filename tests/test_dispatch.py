@@ -17,6 +17,30 @@ _FAKE_REMOTE_SCRIPT = os.path.join(_REPO_ROOT, "tests", "fixtures", "remote_disp
 
 
 class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
+    def test_failed_lanes_survive_empty_attempt_and_pre_submit_refusal(self):
+        from workro.dispatch import failed_lanes
+        binding = {"node": "writer", "attempt": 1, "fence": 1, "sample_ref": "ctx_first"}
+        events = [dict(binding, type="route", lane="lane-a"), dict(binding, type="submit", status="submitted"),
+                  dict(binding, type="receipt", status="failed", exit_code=1),
+                  {"type": "route", "node": "writer", "attempt": 2, "lane": "lane-unused"}]
+        self.assertEqual(failed_lanes(events, "writer", 3), {"lane-a"})
+        events.extend([{"type": "route", "node": "writer", "attempt": 3, "lane": "lane-b"},
+                       {"type": "receipt", "node": "writer", "attempt": 3, "state": "before_submit_point"}])
+        self.assertEqual(failed_lanes(events, "writer", 3), {"lane-a", "lane-b"})
+        self.assertEqual(failed_lanes(events, "writer", 4), {"lane-a", "lane-b"})
+
+        events.extend([
+            dict(binding, type="dispatch_failed", status="pre_submit_failure", lane="lane-c"),
+            dict(binding, type="dispatch_failed", status="pre_submit_failure", lane="lane-d", attempt=4, fence=4),
+        ])
+        router = unittest.mock.Mock(return_value={"placement": "local"})
+        workro_dispatch.route_after_dispatch_failures(
+            router, {"id": "writer"}, {}, {}, "now", events=events, fence=4, attempt=4,
+            review_excluded_families={"openai", "anthropic"},
+        )
+        self.assertEqual(router.call_args.kwargs["excluded_lanes"], {"lane-a", "lane-b", "lane-c", "lane-d"})
+        self.assertEqual(router.call_args.kwargs["review_excluded_families"], {"openai", "anthropic"})
+
     """Verify dispatch_node enforces max_inflight_dispatches_by_lane on pre-check and under-lock recheck."""
 
     def setUp(self) -> None:

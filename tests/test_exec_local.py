@@ -1173,7 +1173,7 @@ class TestLocalImplementLane(unittest.TestCase):
             raw_ledger = (h.state_dir / "ledger.jsonl").read_text(encoding="utf-8")
             self.assertNotIn(str(ext_report), raw_ledger)
 
-        # Failed report ALSO invokes worker-release and records worker_release (never type='release'!).
+        # Failed report records both ownership release and Orca worker cleanup.
         with config_test_dir() as td:
             h = _FakeEnv(Path(td))
             sched = Scheduler(
@@ -1214,7 +1214,7 @@ class TestLocalImplementLane(unittest.TestCase):
             self.assertEqual(rel_calls, [["orca", "orchestration", "worker-release", "--dispatch", sub.dispatch_id]])
             ev_types = [e["type"] for e in h.ledger.read_events()]
             self.assertIn("worker_release", ev_types)
-            self.assertNotIn("release", ev_types)
+            self.assertIn("release", ev_types)
             self.assertEqual(sched._replay_locked()["states"]["n-impl-1"]["status"], "failed")
 
         # Release failure (when stop also fails) records worker_release(status='release_failed') without losing terminal receipt.
@@ -1343,6 +1343,7 @@ class TestLocalImplementLane(unittest.TestCase):
             evs = h.ledger.read_events()
             self.assertEqual([e["type"] for e in evs[-2:]], ["worker_release", "unknown_submitted"])
             rel_ev, unk_ev = evs[-2], evs[-1]
+            self.assertFalse(any(event.get("status") == "ownership_released" for event in evs))
             self.assertEqual((rel_ev["status"], rel_ev["reason"], rel_ev["exit_code"]), ("release_failed", "worker_stop_nonzero", 2))
             self.assertEqual((unk_ev["status"], unk_ev["reason"], unk_ev["fence"]), ("unknown_submitted", "worker_stop_nonzero", 1))
 
@@ -1916,7 +1917,7 @@ class TestSubmitPointAndUnknownSubmitted(unittest.TestCase):
             self.assertEqual(events[0]["feature"], "task-id-99")
             self.assertEqual(events[0]["attempt"], 2)
 
-        # 2. Pre-exec ENOENT (binary missing before spawn): write-ahead claim stays open; retry is refused.
+        # 2. Pre-exec ENOENT proves no worker was launched; a retry is permitted.
         with config_test_dir() as td:
             h = _FakeEnv(Path(td))
             runner = _make_fake_runner(h, worker_start_exc=FileNotFoundError(errno.ENOENT, "no such file"))
@@ -1930,7 +1931,6 @@ class TestSubmitPointAndUnknownSubmitted(unittest.TestCase):
             self.assertEqual(res.status, "before_submit_point")
             self.assertIs(res.submitted, False)
             self.assertEqual([e["type"] for e in h.ledger.read_events()], ["claim", "receipt"])
-            # Intended consequence: before_submit_point receipt never closes a write-ahead claim.
             runner_retry = _make_fake_runner(h)
             retry = execute_local(
                 _make_valid_dispatch(LANE_IMPLEMENT, attempt_id=4),
@@ -1939,9 +1939,7 @@ class TestSubmitPointAndUnknownSubmitted(unittest.TestCase):
                 config_dir=h.config_dir,
                 now=1700000010.0,
             )
-            self.assertEqual(retry.status, "rejected")
-            self.assertEqual(retry.reason, "prior_attempt_pending_claim")
-            self.assertEqual(runner_retry.calls, [])  # type: ignore[attr-defined]
+            self.assertEqual(retry.status, "submitted")
 
         # 3. Declared pre-submit reject_code (exit 17) with no dispatch_id/effects
         with config_test_dir() as td:
@@ -2170,8 +2168,9 @@ class TestSubmitPointAndUnknownSubmitted(unittest.TestCase):
             self.assertIs(failed.submitted, True)
             self.assertFalse(failed.slot_kept)
             self.assertEqual(failed.release_status, "released")
-            self.assertEqual(h.ledger.read_events()[-2]["type"], "receipt")
-            self.assertEqual(h.ledger.read_events()[-2]["exit_code"], 2)
+            self.assertEqual(h.ledger.read_events()[-3]["type"], "receipt")
+            self.assertEqual(h.ledger.read_events()[-3]["exit_code"], 2)
+            self.assertEqual(h.ledger.read_events()[-2]["status"], "ownership_released")
             self.assertEqual(h.ledger.read_events()[-1]["type"], "worker_release")
             self.assertNotIn("accept", [e["type"] for e in h.ledger.read_events()])
 

@@ -55,7 +55,7 @@ from workro.ledger import EVENT_TYPES, Ledger, LedgerError, resolve_state_dir
 from workro.model_lineage import infer_family_from_model
 from workro import orca_probe, readings
 from workro.policy import ConfigFileError, read_config_object, resolve_config_dir
-from workro.scheduler import FORBIDDEN_OWNED_FILES, GraphError, validate_owned_entry
+from workro.scheduler import FORBIDDEN_OWNED_FILES, GraphError, is_needs_human_receipt, is_unconfirmed_writer_receipt, validate_owned_entry
 from workro.types import valid_launch_model
 
 LANE_IMPLEMENT = "local_orca_worker"
@@ -1168,6 +1168,10 @@ def _is_bound_terminal_receipt(
 
     state = ev.get("state")
     status = ev.get("status")
+    if is_unconfirmed_writer_receipt(ev, {**pending_submit, "placement": pending_submit["lane"]}):
+        return False
+    if is_needs_human_receipt(ev):
+        state = status = "failed"
     if state == "before_submit_point" or status in ("before_submit_point", "backpressure"):
         return False
     if status not in ("completed", "failed") or state != status:
@@ -1312,6 +1316,7 @@ def _check_ledger_dispatch_allowed(ledger: Ledger, dispatch: DispatchRecord) -> 
                 "node": ev.get("node"),
                 "attempt": ev.get("attempt"),
                 "lane": ev.get("placement"),
+                "fence": ev.get("fence"),
             })
         elif ev_type == "submit":
             pending_submits.append({
@@ -1325,6 +1330,9 @@ def _check_ledger_dispatch_allowed(ledger: Ledger, dispatch: DispatchRecord) -> 
                 "sha": ev.get("sha"),
             })
         elif ev_type == "receipt":
+            if ev.get("state") == "before_submit_point" and ev.get("status") == "submit_not_started":
+                pending_claims = [claim for claim in pending_claims if (claim["node"], claim["attempt"], claim["lane"], claim["fence"]) != (ev.get("node"), ev.get("attempt"), ev.get("placement"), ev.get("fence"))]
+                continue
             for idx, sub in enumerate(pending_submits):
                 if _is_bound_terminal_receipt(ev, sub, dispatch.task_id):
                     matched = pending_submits.pop(idx)
@@ -2149,11 +2157,11 @@ def _emit_before_submit(
     readings_state: Optional[str] = None,
     saturation: Optional[Dict[str, Any]] = None,
     exit_code: Optional[int] = None,
+    clears_write_ahead: bool = False,
 ) -> ExecutionResult:
-    # Omit fence on before_submit_point receipt so Scheduler never marks an unsubmitted claim done.
-    ev = _base_ledger_event("receipt", dispatch, ts, include_fence=False)
+    ev = _base_ledger_event("receipt", dispatch, ts, include_fence=clears_write_ahead)
     ev["state"] = "before_submit_point"
-    ev["status"] = status
+    ev["status"] = "submit_not_started" if clears_write_ahead else status
     ev["reason"] = f"before_submit_point:{reason}"
     if readings_state in ("enough", "exhausted", "unknown"):
         ev["readings_state"] = readings_state
@@ -2297,6 +2305,7 @@ def _invoke_at_submit_point(
                 ts,
                 status="before_submit_point",
                 reason=f"{prefix}_exec_failed",
+                clears_write_ahead=True,
                 submit_point=lane_cfg.submit_point,
                 readings_state=saturation["state"],
                 saturation=saturation,
@@ -3160,6 +3169,7 @@ def _execute_local_orca_worker(
             ts,
             status="before_submit_point",
             reason="worker_start_preflight_rejected",
+            clears_write_ahead=True,
             submit_point=lane_cfg.submit_point,
             readings_state=saturation["state"],
             saturation=saturation,
@@ -3310,6 +3320,7 @@ def _execute_local_non_repo(
             ts,
             status="before_submit_point",
             reason="non_repo_preflight_rejected",
+            clears_write_ahead=True,
             submit_point=lane_cfg.submit_point,
             readings_state=saturation["state"],
             saturation=saturation,
@@ -3615,8 +3626,7 @@ def record_worker_report(
                 reason=tip_err_code,
             )
     receipt_usage = _build_usage(report.get("usage"), duration_s=_compute_duration_s(sub_ev.get("timestamp") if sub_ev else None, ts), default_source="worker_report")
-    ledger.append(
-        _build_report_event(
+    receipt_event = _build_report_event(
             "receipt",
             state=outcome_status,
             status=outcome_status,
@@ -3627,8 +3637,9 @@ def record_worker_report(
             rel_report_path=rel_report_path,
             commit_sha=writer_tip_sha,
             usage=receipt_usage,
-        )
     )
+    if outcome_status == "completed":
+        ledger.append(receipt_event)
 
     # Release the Orca worker after reporting (both completed and failed); on any release failure
     # (nonzero, timeout, or error) invoke worker-stop then retry release. If stop fails or release
@@ -3655,8 +3666,7 @@ def record_worker_report(
             release_status = "release_failed"
             release_reason = f"worker_stop_{stop_err}"
 
-    ledger.append(
-        _build_report_event(
+    cleanup_event = _build_report_event(
             "worker_release",
             state=release_status,
             status=release_status,
@@ -3665,10 +3675,10 @@ def record_worker_report(
             family=actual_family,
             reason=release_reason,
             exit_code=release_rc,
-        )
     )
+    following = [cleanup_event]
     if release_status == "release_failed":
-        ledger.append(
+        following.append(
             _build_report_event(
                 "unknown_submitted",
                 state="unknown_submitted",
@@ -3680,6 +3690,10 @@ def record_worker_report(
                 exit_code=release_rc,
             )
         )
+    if outcome_status == "failed":
+        ledger.append_terminal_receipt(receipt_event, release_reason="failed" if release_status != "release_failed" else None, following=following)
+    else:
+        ledger.append_many(following)
 
     resolved_verdict = (
         os.path.join(ledger.state_dir, rel_report_path)

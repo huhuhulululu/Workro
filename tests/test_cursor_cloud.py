@@ -914,6 +914,10 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         recs = [ev for ev in Ledger(self.state).read_events() if ev["type"] == "receipt"]
         self.assertEqual(len(recs), 1)
         self.assertFalse(workro_dispatch.remote_writer_ok(recs[0], False))
+        self.assertEqual(recs[0]["state"], "writer_unconfirmed")
+        self.assertFalse(any(ev["type"] == "release" for ev in Ledger(self.state).read_events()))
+        self.assertEqual(self.invoke("release", "impl-1", "--reason", "requested")[1][0]["reason"], "submission_live")
+        self.assertFalse(self.invoke("next")[1][0]["claimable"])
 
         # 3a. Unrelated orphan head -> non-retryable cursor_head_not_descendant, scratch removed.
         # 3b. Rebased head (diverged from parent of base_sha) -> non-retryable cursor_head_not_descendant, scratch removed.
