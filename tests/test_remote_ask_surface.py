@@ -41,6 +41,17 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         super().setUp()
         self.root_real = Path(os.path.realpath(str(self.root)))
         self.fake_log = self.root_real / "fake_calls.log"
+        self.ssh_bin = self.root_real / "fake_ssh_bin"
+        self.ssh_bin.mkdir(exist_ok=True)
+        fake_ssh = self.ssh_bin / "ssh"
+        fake_ssh.write_text(
+            '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n',
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(0o700)
+        path_patch = patch.dict(os.environ, {"PATH": f"{self.ssh_bin}{os.pathsep}{os.environ.get('PATH', '')}"})
+        path_patch.start()
+        self.addCleanup(path_patch.stop)
         self._configure_remote_env()
 
     def _configure_remote_env(
@@ -83,7 +94,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
             "entries": {"orca_cmd": "orca", "git_cmd": "git"},
             "remote_dispatch_script": script,
             "remote_host": "synth-remote-host",
-            "remote_dispatch": {"worktree": "synth-wt/slot-1", "where": "local", "wait_timeout_s": 5400},
+            "remote_dispatch": {"worktree": f"id:wt-1::{os.path.realpath(str(self.repo_dir))}", "where": "local", "wait_timeout_s": 5400},
         }
         self.write_operator_configs(lanes=lanes_doc, local_exec=local_exec)
         legacy = {"repos": {self.REPO: {"local_only": False, "repo_class": "normal"}}}

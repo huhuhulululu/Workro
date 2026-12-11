@@ -2623,6 +2623,191 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertNotIn("rules_digest", rec_old)
         self.assertNotIn("local_load_delta", rec_old)
 
+    def test_remote_rework_verifies_remote_base_rules_and_refuses_divergent_agents_md(self) -> None:
+        from workro import accept, dispatch as workro_dispatch, rule_bundle
+
+        local_digest = rule_bundle.rules_digest(self.repo_dir)
+        bare = self.root / "rework_remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        git_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(self.root),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "workro-test",
+            "GIT_AUTHOR_EMAIL": "workro-test.invalid",
+            "GIT_COMMITTER_NAME": "workro-test",
+            "GIT_COMMITTER_EMAIL": "workro-test.invalid",
+        }
+
+        def _push_remote_commit(branch: str, *, agents_text: Optional[str], change_text: str) -> str:
+            work = self.root / f"rw-work-{branch.replace('/', '_')}"
+            subprocess.run(["git", "clone", "-q", str(self.repo_dir), str(work)], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", branch], env=git_env, check=True)
+            (work / "src").mkdir(exist_ok=True)
+            (work / "src" / "app.py").write_text(change_text, encoding="utf-8")
+            if agents_text is None:
+                (work / "AGENTS.md").unlink()
+            else:
+                (work / "AGENTS.md").write_text(agents_text, encoding="utf-8")
+            subprocess.run(["git", "-C", str(work), "add", "-A"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", f"commit {branch}"], env=git_env, check=True)
+            sha = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], env=git_env, text=True).strip()
+            subprocess.run(["git", "-C", str(work), "push", "-q", bare.as_uri(), f"HEAD:refs/heads/{branch}"], env=git_env, check=True)
+            return sha
+
+        orig_agents = (self.repo_dir / "AGENTS.md").read_text(encoding="utf-8")
+        tip_divergent = _push_remote_commit("workro/rw-div", agents_text="# Divergent remote rework rules\n", change_text="v = 1\n")
+        tip_missing = _push_remote_commit("workro/rw-miss", agents_text=None, change_text="v = 2\n")
+        tip_matching = _push_remote_commit("workro/rw-ok", agents_text=orig_agents, change_text="v = 3\n")
+
+        # Confirm none of the remote rework commits exist in the local registered repo_dir.
+        for sha in (tip_divergent, tip_missing, tip_matching):
+            chk = subprocess.run(
+                ["git", "-C", str(self.repo_dir), "cat-file", "-e", f"{sha}^{{commit}}"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            self.assertNotEqual(chk.returncode, 0)
+
+        self._configure_remote_env(push_url=bare.as_uri())
+
+        # 1. Direct execute_remote with divergent rework base AGENTS.md refuses with zero launches,
+        #    even when remote worktree still has the original matching AGENTS.md.
+        div_ledger = Ledger(str(self.root / "state_rw_div_direct"))
+        div_ledger.append({
+            "type": "submit", "node": "rw-div", "graph": "rw-div", "feature": "rw-div",
+            "node_type": "implement", "placement": "vm_pro", "lane": "codex-vm", "agent": "codex",
+            "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
+            "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha, "branch": "workro/rw-div",
+            "sample_ref": "term_rw_1", "state": "submitted", "status": "submitted", "timestamp": 1700001000.0,
+        })
+        div_ledger.append({
+            "type": "receipt", "node": "rw-div", "graph": "rw-div", "feature": "rw-div",
+            "node_type": "implement", "placement": "vm_pro", "lane": "codex-vm", "agent": "codex",
+            "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
+            "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha, "branch": "workro/rw-div",
+            "sample_ref": "term_rw_1", "state": "completed", "status": "completed",
+            "commit": tip_divergent, "exit_code": 0, "timestamp": 1700001005.0,
+        })
+        div_ledger.append({
+            "type": "reject", "node": "rw-div", "attempt": 1, "fence": 1,
+            "reason": "review_rework", "commit": tip_divergent, "timestamp": 1700001010.0,
+        })
+        events_before = div_ledger.read_events()
+        observed_git: List[tuple] = []
+        repo_real = os.path.realpath(str(self.repo_dir))
+
+        def spy_git(cmd, cwd=None, env=None, timeout=None):
+            observed_git.append((list(cmd), cwd))
+            return accept.default_runner(cmd, cwd=cwd, env=env, timeout=timeout)
+
+        rec_div = exec_local.validate_dispatch(
+            {
+                "node_id": "rw-div", "task_id": "rw-div", "attempt_id": 2,
+                "lane": "codex-vm", "agent": "codex", "model": "gpt-5.4", "effort": "high",
+                "account_handle": "acct-a1", "target_repo_key": self.REPO, "base_sha": tip_divergent,
+                "owned_files": ["src/app.py"], "spec_text": "Rework app", "node_type": "implement",
+                "family": "openai", "fence": 2, "rules_digest": local_digest,
+            },
+            config_dir=self.config_dir,
+        )
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+            res_div = remote_dispatch.execute_remote(
+                rec_div, placement="vm_pro", ledger=div_ledger,
+                handover={"node": "rw-div", "data_level": "normal"},
+                config_dir=self.config_dir, git_runner=spy_git, now=1700001020.0,
+            )
+        self.assertEqual((res_div.status, res_div.submitted, res_div.reason), ("rejected", False, rule_bundle.RULES_MISMATCH_REASON))
+        self.assertEqual(_parse_fake_log(self.fake_log), [])
+        self.assertEqual(div_ledger.read_events(), events_before)
+        self.assertTrue(observed_git)
+        for cmd, cwd in observed_git:
+            if cwd is not None:
+                self.assertFalse(os.path.realpath(str(cwd)).startswith(repo_real), (cmd, cwd))
+            for tok in cmd:
+                self.assertNotEqual(os.path.realpath(str(tok)) if os.path.isabs(str(tok)) else tok, repo_real, cmd)
+
+        # 2. Missing AGENTS.md on remote rework base refuses rules_file_unreadable with zero launches.
+        miss_ledger = Ledger(str(self.root / "state_rw_miss"))
+        miss_ledger.append({
+            "type": "reject", "node": "rw-miss", "attempt": 1, "fence": 1,
+            "reason": "review_rework", "commit": tip_missing, "timestamp": 1700001030.0,
+        })
+        rec_miss = exec_local.validate_dispatch(
+            {
+                "node_id": "rw-miss", "task_id": "rw-miss", "attempt_id": 2,
+                "lane": "codex-vm", "agent": "codex", "model": "gpt-5.4", "effort": "high",
+                "account_handle": "acct-a1", "target_repo_key": self.REPO, "base_sha": tip_missing,
+                "owned_files": ["src/app.py"], "spec_text": "Rework app", "node_type": "implement",
+                "family": "openai", "fence": 2,
+            },
+            config_dir=self.config_dir,
+        )
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+            res_miss = remote_dispatch.execute_remote(
+                rec_miss, placement="vm_pro", ledger=miss_ledger,
+                handover={"node": "rw-miss", "data_level": "normal"},
+                config_dir=self.config_dir, now=1700001040.0,
+            )
+        self.assertEqual((res_miss.status, res_miss.submitted, res_miss.reason), ("rejected", False, rule_bundle.RULES_UNREADABLE_REASON))
+        self.assertEqual(_parse_fake_log(self.fake_log), [])
+
+        # 3. Full workro dispatch rework path:
+        #    (a) divergent remote rework base refuses rules_digest_mismatch with zero launches;
+        #    (b) matching remote rework base succeeds without ever needing the commit in local repo_dir.
+        self._prepare_remote_routed_node(item_ref="rw-cli-div")
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_BRANCH": "workro/rw-cli-div"}, clear=False):
+            d1, r1, _ = self.invoke("dispatch", "rw-cli-div", "--spec-file", str(self.spec_file))
+        self.assertEqual(d1, 0, r1)
+        with patch.dict(os.environ, {"FAKE_WAIT_COMMIT": tip_divergent}, clear=False):
+            c1, _, _ = self.invoke("collect", "rw-cli-div")
+        self.assertEqual(c1, 0)
+        sub1 = next(e for e in reversed(Ledger(self.state).read_events()) if e["type"] == "submit" and e["node"] == "rw-cli-div")
+        verdict_path = self.root / "state" / "verdict_div.json"
+        verdict_path.write_text("{}", encoding="utf-8")
+        workro_dispatch.reject_for_rework(Ledger(self.state), "rw-cli-div", sub1, tip_divergent, str(verdict_path), "rev-1")
+        self.assertEqual(self.invoke("next")[0], 0)
+        self.assertEqual(self.route_node("rw-cli-div")[0], 0)
+        calls_before = len(_parse_fake_log(self.fake_log))
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_BRANCH": "workro/rw-cli-div-attempt-2"}, clear=False):
+            d2, r2, _ = self.invoke("dispatch", "rw-cli-div", "--spec-file", str(self.spec_file), "--base-sha", tip_divergent)
+        self.assertEqual((d2, r2[0]["dispatched"], r2[0]["reason"]), (1, False, rule_bundle.RULES_MISMATCH_REASON))
+        self.assertEqual(len(_parse_fake_log(self.fake_log)), calls_before)
+
+        # Now matching remote rework base succeeds through full CLI dispatch.
+        self.tearDown()
+        self.setUp()
+        bare2 = self.root / "rework_remote_ok.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare2)], check=True)
+        work_ok = self.root / "rw-work-ok-cli"
+        subprocess.run(["git", "clone", "-q", str(self.repo_dir), str(work_ok)], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(work_ok), "checkout", "-q", "-b", "workro/rw-cli-ok"], env=git_env, check=True)
+        (work_ok / "src").mkdir(exist_ok=True)
+        (work_ok / "src" / "app.py").write_text("v = 4\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work_ok), "add", "-A"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(work_ok), "commit", "-q", "-m", "ok rework base"], env=git_env, check=True)
+        tip_ok_cli = subprocess.check_output(["git", "-C", str(work_ok), "rev-parse", "HEAD"], env=git_env, text=True).strip()
+        subprocess.run(["git", "-C", str(work_ok), "push", "-q", bare2.as_uri(), "HEAD:refs/heads/workro/rw-cli-ok"], env=git_env, check=True)
+        self._configure_remote_env(push_url=bare2.as_uri())
+        self._prepare_remote_routed_node(item_ref="rw-cli-ok")
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_BRANCH": "workro/rw-cli-ok"}, clear=False):
+            d1_ok, r1_ok, _ = self.invoke("dispatch", "rw-cli-ok", "--spec-file", str(self.spec_file))
+        self.assertEqual(d1_ok, 0, r1_ok)
+        with patch.dict(os.environ, {"FAKE_WAIT_COMMIT": tip_ok_cli}, clear=False):
+            c1_ok, _, _ = self.invoke("collect", "rw-cli-ok")
+        self.assertEqual(c1_ok, 0)
+        sub1_ok = next(e for e in reversed(Ledger(self.state).read_events()) if e["type"] == "submit" and e["node"] == "rw-cli-ok")
+        verdict_ok = Path(self.state) / "verdict_ok.json"
+        verdict_ok.write_text("{}", encoding="utf-8")
+        workro_dispatch.reject_for_rework(Ledger(self.state), "rw-cli-ok", sub1_ok, tip_ok_cli, str(verdict_ok), "rev-1")
+        self.assertEqual(self.invoke("next")[0], 0)
+        self.assertEqual(self.route_node("rw-cli-ok")[0], 0)
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_BRANCH": "workro/rw-cli-ok-attempt-2"}, clear=False):
+            d2_ok, r2_ok, _ = self.invoke("dispatch", "rw-cli-ok", "--spec-file", str(self.spec_file), "--base-sha", tip_ok_cli)
+        self.assertEqual(d2_ok, 0, r2_ok)
+        self.assertEqual(r2_ok[0]["rules_digest"], rule_bundle.rules_digest(self.repo_dir))
+        last_call = _parse_fake_log(self.fake_log)[-1]["argv"]
+        self.assertEqual(last_call[last_call.index("--base") + 1], tip_ok_cli)
+
 
 if __name__ == "__main__":
     unittest.main()

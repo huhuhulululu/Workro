@@ -525,6 +525,87 @@ def _submit_state(events: Sequence[Mapping[str, Any]], ex: exec_local.ExecutionR
     sub = next(((i, e) for i in range(len(events) - 1, -1, -1) for e in (events[i],) if e.get("type") == "submit" and (e.get("node"), e.get("attempt"), e.get("sample_ref")) == (ex.node_id, ex.attempt_id, ex.dispatch_id)), None)
     after = [e for e in events[sub[0] + 1 :] if e.get("node") == ex.node_id] if sub else []
     return (None, None) if not sub else (sub[1], ("unknown_submitted" if any(e.get("type") == "unknown_submitted" and e.get("fence") == ex.fence for e in after) else ("already_collected" if any(e.get("type") == "receipt" and (e.get("status") != "backpressure" or is_needs_human_receipt(e)) and (e.get("attempt"), e.get("sample_ref"), e.get("fence")) == (ex.attempt_id, ex.dispatch_id, ex.fence) for e in after) else None)))
+def _resolve_remote_rework_base(
+    dispatch: exec_local.DispatchRecord,
+    events: Sequence[Mapping[str, Any]],
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    """Identify remote rework dispatches (attempt >= 2) from ledger reject/receipt; return (is_rework, rework_sha, err)."""
+    if dispatch.node_type != "implement" or dispatch.attempt_id < 2:
+        return False, None, None
+    from . import cursor_cloud
+    disp_sha = cursor_cloud._valid_sha(dispatch.base_sha)
+    rej = next(
+        (
+            e for e in reversed(events)
+            if e.get("node") == dispatch.node_id
+            and e.get("type") == "reject"
+            and e.get("reason") == "review_rework"
+            and (type(e.get("attempt")) is not int or e["attempt"] < dispatch.attempt_id)
+        ),
+        None,
+    )
+    comp_rec = next(
+        (
+            e for e in reversed(events)
+            if e.get("node") == dispatch.node_id
+            and e.get("type") == "receipt"
+            and e.get("status") == "completed"
+            and type(e.get("attempt")) is int
+            and 1 <= e["attempt"] < dispatch.attempt_id
+            and disp_sha is not None
+            and cursor_cloud._valid_sha(e.get("commit")) == disp_sha
+        ),
+        None,
+    )
+    if rej is not None:
+        rej_sha = cursor_cloud._valid_sha(rej.get("commit"))
+        if not disp_sha or not rej_sha or rej_sha != disp_sha:
+            return True, None, "rework_base_moved"
+        return True, rej_sha, None
+    if comp_rec is not None:
+        return True, disp_sha, None
+    return False, None, None
+
+
+def _verify_remote_rework_rules_digest(
+    dispatch: exec_local.DispatchRecord,
+    rework_sha: str,
+    *,
+    ledger: _ledger.Ledger,
+    config_dir: Optional[str],
+    git_runner,
+    timeout_s: float,
+    expected_digest: Optional[str],
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Verify committed <rework_sha>:AGENTS.md from remote push URL in an isolated scratch bare repo."""
+    from . import cursor_cloud
+    try:
+        state_dir = _ledger.resolve_state_dir(ledger.state_dir)
+    except _ledger.LedgerError:
+        return None, None, "state_dir_inside_git_work_tree"
+    try:
+        lcfg = exec_local.load_local_exec_config(config_dir=config_dir)
+    except exec_local.ExecLocalError as exc:
+        return None, None, exc.code
+    url = lcfg.repo_push_urls.get(dispatch.target_repo_key) if dispatch.target_repo_key else None
+    if not accept._is_valid_push_url(url):
+        return None, None, "missing_push_url"
+    repo_roots = tuple(lcfg.repos.values())
+    return cursor_cloud._verify_remote_rules_digest(
+        lcfg.git_cmd,
+        url,
+        rework_sha,
+        rework_sha,
+        state_dir,
+        repo_roots,
+        git_runner,
+        min(accept.DEFAULT_CMD_TIMEOUT_S, timeout_s),
+        expected_digest=expected_digest,
+        push_credential=lcfg.push_credential,
+        scratch_dir_name="remote_scratch",
+    )
+
+
 def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None) -> exec_local.ExecutionResult:
     """Invoke operator-configured agy-dispatch.sh for non-local placement and record in ledger."""
     if dispatch.launch_model is not None and not exec_local.valid_launch_model(dispatch.launch_model, dispatch.model):
@@ -543,7 +624,21 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
                else "missing_repo_or_base" if (not dispatch.target_repo_key or not eff_base) else "invalid_remote_base" if not _valid_tok(eff_base) else "missing_owned_files" if (dispatch.node_type == "implement" and not dispatch.owned_files) else "invalid_owned_files" if any(not _valid_tok(f) or f.startswith("/") for f in dispatch.owned_files) else "invalid_purpose" if (not exec_local._is_canonical_str(eff_purpose) or exec_local._contains_secret_shape(eff_purpose)) else block or (pre_submit_check() if pre_submit_check else None) or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, dispatch.launch_model or dispatch.model, eff_base, eff_purpose, cfg["where"], cfg["worktree"]) + ((cfg["host"],) if cfg["host"] is not None else ())) else None))
         if err:
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=(err == block and block != "ledger_unreadable"), reason=err)
-        remote_digest, preflight_err = _check_remote_worktree(cfg, float(eff_timeout), runner, expected_digest=dispatch.rules_digest)
+        is_rework, rework_sha, rework_err = _resolve_remote_rework_base(dispatch, events)
+        expected_digest = dispatch.rules_digest
+        if is_rework:
+            if rework_err or not rework_sha:
+                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rework_err or "rework_base_moved"))
+            verified_sha, rework_digest, rules_err = _verify_remote_rework_rules_digest(
+                dispatch, rework_sha, ledger=ledger, config_dir=config_dir,
+                git_runner=git_runner, timeout_s=float(eff_timeout),
+                expected_digest=dispatch.rules_digest,
+            )
+            if rules_err or not rework_digest or verified_sha != rework_sha:
+                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rules_err or rule_bundle.RULES_UNREADABLE_REASON))
+            expected_digest = rework_digest
+            eff_base = rework_sha
+        remote_digest, preflight_err = _check_remote_worktree(cfg, float(eff_timeout), runner, expected_digest=expected_digest)
         if preflight_err or not remote_digest:
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(preflight_err or rule_bundle.RULES_UNREADABLE_REASON))
         dispatch = dataclasses.replace(dispatch, rules_digest=remote_digest)

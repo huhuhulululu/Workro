@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -214,7 +215,7 @@ class PlacementCapDispatchFlowTests(CliFlowMixin, unittest.TestCase):
         local_exec["remote_dispatch"] = {
             "script": _FAKE_REMOTE_SCRIPT,
             "host": "synth-remote-host",
-            "worktree": "synth-wt/slot-1",
+            "worktree": f"id:wt-1::{self.repo_dir}",
             "where": "cloud",
             "wait_timeout_s": 5400,
         }
@@ -287,6 +288,19 @@ class PlacementCapDispatchFlowTests(CliFlowMixin, unittest.TestCase):
 
         def runner(argv, cwd=None, env=None, timeout=None):
             cmd = list(argv)
+            if cmd and cmd[0] == "ssh":
+                calls.append((cmd, cwd))
+                proc = subprocess.run(
+                    ["/bin/sh", "-c", cmd[-1]],
+                    cwd=cwd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                )
+                return exec_local.CommandResult(proc.returncode, proc.stdout, proc.stderr)
             if cmd and cmd[0] == _FAKE_REMOTE_SCRIPT:
                 calls.append((cmd, cwd))
                 return exec_local.CommandResult(0, f"terminal={remote_term} branch={remote_branch}\n", "")

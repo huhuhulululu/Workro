@@ -257,7 +257,7 @@ def _prepare_collect(execution: exec_local.ExecutionResult, *, ledger: _ledger.L
         if require_submit and sub_ev is None: return None, "missing_submit"
         eff_pl, submit_ts = (placement or (sub_ev.get("placement") if sub_ev else None) or PLACEMENT), (sub_ev.get("timestamp") if sub_ev else None)
     return (sub_ev, cfg, lcfg, state_dir, url, repo_roots, ts, eff_pl, submit_ts, aid, tid, br), None
-def _verify_remote_rules_digest(git_cmd: str, url: str, base_ref: Optional[str], base_sha: Optional[str], state_dir: Optional[str], repo_roots: Sequence[str], git_runner, timeout: float, *, expected_digest: Optional[str] = None, push_credential=None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+def _verify_remote_rules_digest(git_cmd: str, url: str, base_ref: Optional[str], base_sha: Optional[str], state_dir: Optional[str], repo_roots: Sequence[str], git_runner, timeout: float, *, expected_digest: Optional[str] = None, push_credential=None, scratch_dir_name: str = "cursor_scratch") -> Tuple[Optional[str], Optional[str], Optional[str]]:
     if not state_dir or not url: return None, None, rule_bundle.RULES_UNREADABLE_REASON
     start_sha = _valid_sha(base_ref) if isinstance(base_ref, str) else None
     fetch_ref: Optional[str] = start_sha
@@ -271,7 +271,7 @@ def _verify_remote_rules_digest(git_cmd: str, url: str, base_ref: Optional[str],
             if ls_err or not resolved_sha: return None, None, rule_bundle.RULES_UNREADABLE_REASON
             start_sha, fetch_ref = resolved_sha, f"refs/heads/{base_ref}"
     if not start_sha or not fetch_ref: return None, None, rule_bundle.RULES_UNREADABLE_REASON
-    fn, parent = _wrap_git_runner(git_runner), os.path.join(state_dir, "cursor_scratch")
+    fn, parent = _wrap_git_runner(git_runner), os.path.join(state_dir, scratch_dir_name)
     os.makedirs(parent, mode=0o700, exist_ok=True)
     if _in_repo(parent, repo_roots): return None, None, "tmpdir_inside_repo"
     with tempfile.TemporaryDirectory(prefix="rules-", dir=parent) as tmp:

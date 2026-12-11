@@ -849,7 +849,7 @@ def _resolve_dispatch_rules_digest(
     repo_path = cfg.repos.get(target_repo_key)
     if repo_path is None:
         return None, cfg, None
-    if target_placement == cursor_cloud.PLACEMENT and is_rework:
+    if target_placement is not None and target_placement != "local" and is_rework:
         return None, cfg, None
     if resolved_base is not None:
         digest, err = rule_bundle.verify_git_commit_rules(repo_path, resolved_base)
