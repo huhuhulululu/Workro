@@ -1363,7 +1363,103 @@ class RouteBoundaryTest(unittest.TestCase):
         result = route(node, config, self.x["snapshot"], self.x["now"])
         self.assertEqual(result["lane_id"], "agy-remote")
         for candidate in ("codex-remote/gpt-5.4", "grok-remote/grok-4"):
-            self.assertIn({"cand": candidate, "reason": "remote_a_requires_agy"}, result["excluded"])
+            self.assertIn({"cand": candidate, "reason": "remote_a_orca_unconfigured"}, result["excluded"])
+
+    def test_remote_a_orca_allows_codex_and_grok_only_with_valid_config(self):
+        import copy
+        from workro.route import remote_dispatch_exclusion
+
+        valid_orca = {
+            "command": "orca",
+            "environment": "remote-a-env",
+            "repo_selectors": {"example/repo": "id:proj-remote-1"},
+            "agents": ["codex", "grok"],
+            "worker_identity": {"name": "Workro", "email": "workro@localhost"},
+        }
+        # Direct exclusion checks
+        self.assertIsNone(remote_dispatch_exclusion("agy", "remote-a"))
+        self.assertIsNone(remote_dispatch_exclusion("agy", "remote-a", orca_config=valid_orca))
+        self.assertEqual(remote_dispatch_exclusion("codex", "remote-a"), "remote_a_orca_unconfigured")
+        self.assertEqual(remote_dispatch_exclusion("grok", "remote-a"), "remote_a_orca_unconfigured")
+        self.assertIsNone(remote_dispatch_exclusion("codex", "remote-a", orca_config=valid_orca))
+        self.assertIsNone(remote_dispatch_exclusion("grok", "remote-a", orca_config=valid_orca))
+        self.assertEqual(remote_dispatch_exclusion("claude", "remote-a", orca_config=valid_orca), "remote_a_requires_agy")
+        self.assertEqual(remote_dispatch_exclusion("cursor", "remote-a", orca_config=valid_orca), "remote_a_requires_agy")
+        # Invalid or partial orca config stays closed
+        self.assertEqual(remote_dispatch_exclusion("codex", "remote-a", orca_config={"command": "bash"}), "remote_a_orca_unconfigured")
+        codex_only = dict(valid_orca, agents=["codex"])
+        self.assertIsNone(remote_dispatch_exclusion("codex", "remote-a", orca_config=codex_only))
+        self.assertEqual(remote_dispatch_exclusion("grok", "remote-a", orca_config=codex_only), "remote_a_orca_unconfigured")
+
+        # Full route(): codex and grok become routable on remote-a with valid config; claude/cursor stay excluded
+        node = dict(self.x["node"], type="implement")
+        node.pop("writer")
+        config = copy.deepcopy(self.x["config"])
+        for rating in config["routing"]["ratings"]:
+            rating["task_type"] = "implement"
+        config["routing"]["ratings"].append({
+            "id": "impl-cursor", "source": "owner line", "task_type": "implement",
+            "agent": "cursor", "family": "openai", "group": "openai",
+            "model": "composer-1", "effort": "high", "priority": 0,
+        })
+        config["lanes"]["stages"][0]["placement_constraint"] = "host:remote-a"
+        for lane in config["lanes"]["lanes"]:
+            lane.update(id=f"{lane['agent']}-remote", placement="remote-a")
+        config["lanes"]["lanes"].append(dict(config["lanes"]["lanes"][0], id="cursor-remote", agent="cursor", account_lane="cursor", placement="remote-a"))
+
+        # With valid orca config for codex & grok (and agy lower priority):
+        config["orca_remote"] = valid_orca
+        for lane in config["lanes"]["lanes"]:
+            if lane["agent"] == "codex":
+                lane["priority"] = 0
+            elif lane["agent"] == "grok":
+                lane["priority"] = 1
+            elif lane["agent"] == "agy":
+                lane["priority"] = 2
+        res_codex = route(node, config, self.x["snapshot"], self.x["now"])
+        self.assertEqual((res_codex["lane_id"], res_codex["agent"], res_codex["placement"]), ("codex-remote", "codex", "remote-a"))
+        self.assertTrue(any(e["cand"].startswith("claude-remote/") and e["reason"] == "agent_placement_banned" for e in res_codex["excluded"]))
+        self.assertIn({"cand": "cursor-remote/composer-1", "reason": "agent_placement_banned"}, res_codex["excluded"])
+
+        # Grok routes on remote-a when codex is omitted from orca agents
+        config_grok = copy.deepcopy(config)
+        config_grok["orca_remote"] = dict(valid_orca, agents=["grok"])
+        res_grok = route(node, config_grok, self.x["snapshot"], self.x["now"])
+        self.assertEqual((res_grok["lane_id"], res_grok["agent"], res_grok["placement"]), ("grok-remote", "grok", "remote-a"))
+        self.assertIn({"cand": "codex-remote/gpt-5.4", "reason": "remote_a_orca_unconfigured"}, res_grok["excluded"])
+
+        # PHI / non-normal data_level still refused on remote-a even with valid orca config
+        phi_node = dict(node, data_level="phi")
+        res_phi = route(phi_node, config, self.x["snapshot"], self.x["now"])
+        self.assertIsNone(res_phi["placement"])
+        self.assertEqual(res_phi["reason"], "data_level_local_only")
+
+        # Repo policy local_only still refuses remote-a even with valid orca config
+        pol_cfg = copy.deepcopy(config)
+        pol_cfg["repo_policy"] = {
+            "version": 1,
+            "repos": {"example/repo": {"local_only": True, "repo_class": "phi"}},
+            "legacy_policy": {"repos": {"example/repo": {"local_only": True, "repo_class": "phi"}}},
+        }
+        pol_cfg["repo_policy"]["sha256"] = policy_digest(pol_cfg["repo_policy"])
+        res_pol = route(node, pol_cfg, self.x["snapshot"], self.x["now"])
+        self.assertIsNone(res_pol["placement"])
+        self.assertIn({"cand": "codex-remote/gpt-5.4", "reason": "local_only"}, res_pol["excluded"])
+
+        # load_config populates config["orca_remote"] when local-exec.json has a valid orca block
+        with config_test_dir() as cfg_dir:
+            root = Path(cfg_dir)
+            for name in ("routing.json", "lanes.json", "limits.json"):
+                (root / name).write_bytes((Path(__file__).resolve().parents[1] / "config" / name).read_bytes())
+            loaded_no_exec = load_config(config_dir=root)
+            self.assertNotIn("reason", loaded_no_exec)
+            self.assertIsNone(loaded_no_exec.get("orca_remote"))
+            (root / "local-exec.json").write_text(json.dumps({"orca": valid_orca}), encoding="utf-8")
+            loaded_with_orca = load_config(config_dir=root)
+            self.assertNotIn("reason", loaded_with_orca)
+            self.assertIsNotNone(loaded_with_orca.get("orca_remote"))
+            self.assertIsNone(remote_dispatch_exclusion("codex", "remote-a", orca_config=loaded_with_orca["orca_remote"]))
+            self.assertIsNone(remote_dispatch_exclusion("grok", "remote-a", orca_config=loaded_with_orca["orca_remote"]))
 
     def test_config_metadata_complete(self):
         routing = json.loads(Path("config/routing.json").read_text())

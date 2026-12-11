@@ -19,7 +19,8 @@
 | `git_push_failed` | `open-pr` 从干净仓向 `repo_push_urls` 推分支失败（远端拒绝、认证失败、凭据助手配置错误或无权限） | `local-exec.json` 的 `repo_push_urls` 与 `push_credential`、命令 stderr 脱敏详情 | 核对 `repo_push_urls` 主机与 `push_credential.host` 一致及助手可执行；若走系统钥匙串见下文第 3 节；`open-pr` 推送失败不会作废已有 `accept`，修好后重跑 `open-pr` |
 | 远端 `collect` 退出码 `20` | `needs_human`：代理提问（`CLOUD_ASK.md`）、卡住无新提交或本地改动越界；账本记 `state: "retryable_failed"` / `status: "backpressure"`（非 `unknown_submitted`），返回 `retryable: true` 且仍绑定原终端 | stderr 打印的 `CLOUD_ASK.md`、脱敏 `reason`、远端终端画面与日志 | **只重收，切勿重新 `dispatch`**；人工回复/处理后运行 `workro collect <node>` 或用原 `--run-id`/`--state-dir` 重跑 `bin/workro-run`，在同一终端继续收集 |
 | 远端 `collect` 退出码 `24` | `ref_scope_or_snapshot`：缺少派前引用快照或远端引用范围核查失败；账本记 `state: "retryable_failed"` / `status: "backpressure"`（非 `unknown_submitted`），返回 `retryable: true` 且仍绑定原终端 | stderr 脱敏 `reason` 与目标仓/挂载仓远端引用列表 | **只重收，切勿重新 `dispatch`**；核查并恢复异常引用或补齐快照状态后，运行 `workro collect <node>` 或用原 `--run-id`/`--state-dir` 重跑 `bin/workro-run`，在同一终端继续收集 |
-| `remote_a_requires_agy` | `remote-a` 当前通过 `agy-dispatch.sh` 派发，并按终端和推送分支回收。路由因此排除 `codex-remote`、`grok-remote` 等非 Agy 通道；已记账的旧路由也会在启动前被拒绝 | `workro route` 的 `excluded`、`workro dispatch` 的 `reason` | 重新路由至可用的本机 Codex/Grok 通道，或使用符合任务条件的 `agy-remote` |
+| `remote_a_requires_agy` | `remote-a` 仅允许 `agy`（经 `agy-dispatch.sh`）以及已配置合法 `orca` 块的 `codex`/`grok`（经 Orca 受监督 worker CLI）。`claude`、`cursor` 等其余代理保持排除，已记账的旧路由也会在启动前被拒绝 | `workro route` 的 `excluded`、`workro dispatch` 的 `reason` | 重新路由至可用的本机通道，或使用符合任务条件的 `agy-remote` / 已配置 `orca` 块的 `codex-remote`/`grok-remote` |
+| `remote_a_orca_unconfigured` | `remote-a` 上的 `codex`/`grok` 需要 `WORKRO_CONFIG_DIR/local-exec.json` 中存在合法的顶层 `orca` 块（且对应代理列在 `orca.agents` 中）；缺少或校验失败时路由、体检与派发均失败关闭 | `WORKRO_CONFIG_DIR/local-exec.json` 的 `orca` 块、`workro route` 的 `excluded`、`workro doctor` 的 findings | 在 `local-exec.json` 补齐并校验 `orca` 块（见第 8.5 节），或改用其他可用通道 |
 | `remote_host_changed` | `workro collect <node>`（`remote_dispatch.collect_remote`）发现按当前 `local-exec.json` 解析出的主机绑定（`remote_dispatch._host_binding`，含 `remote_dispatch.host` 与 `remote_dispatch_by_lane.<lane>.host`）与账本 `submit` 记录的绑定不一致（包括有 `host` 派发后改用无 `host` 配置回收，以及无 `host` 派发绑定 `remote_host_none` 后改用有 `host` 配置回收），拒绝执行 `wait`（不写账本） | `WORKRO_CONFIG_DIR/local-exec.json` 的 `remote_dispatch` / `remote_dispatch_by_lane` 与账本 `submit` 事件 `reason` | 将配置恢复为派发时的原 `host` 或原无 `host` 覆盖（见第 8 节）后再运行 `workro collect <node>` |
 | `invalid_verdict_schema` | 审查裁决 JSON 不符合严格 5 键模式（仅允许 `repo`、`base`、`tip`、`diff_sha256`、`verdict`，不可多键/少键，且 `repo` 为 `owner/name`、`base`/`tip` 为合法 SHA、`diff_sha256` 为 64 位十六进制） | `<state_dir>/verdicts/...` 对应裁决文件（及 `receipt.report_path`）、`accept` 输出的 `detail` | 修正或重跑审查节点，确保输出精确 5 键且各字段格式与写者 `base`/`tip` 匹配 |
 | `workro_inflight_cap` | 账本在途派发数已达 `limits.json` 上限：总量 `>= max_inflight_dispatches`（默认四个平面上限之和），或目标 `placement` 在途数 `>= max_inflight_dispatches_by_placement[<placement>]`；`remote` 还限制所有非本机在途派发。`workro dispatch` 零写入拒派（退出码 `1`，`dispatched: false`、`dispatch_outcome: "refused"`、`reason: "workro_inflight_cap"`）；`bin/workro-run` 非批处理模式不自动等待重试，直接以 `rc=1` 退出并在 stderr 打印 `workro-run: dispatch <node> failed (rc=1): workro_inflight_cap` 与 `Next command: ...` | `workro --state-dir <state_dir> status`、`<state_dir>/ledger.jsonl`（未收终态 `receipt` 的 `submit` 及占槽的 `unknown_submitted`/`backpressure`）、`WORKRO_CONFIG_DIR/limits.json`、`bin/workro-run` stderr | 等待现有在途任务完成并写入终态 `receipt`（或排查卡住的 `unknown_submitted` 槽位）；若硬件确有余量，按第 6 节同时调高 `limits.json` 的 `max_inflight_dispatches` 与对应 `max_inflight_dispatches_by_placement`（单台 4 核远端主机建议不超过 `5`，继续扩容应分流到另一个 `placement`），再重跑 `Next command` 或按原 `--run-id`/`--state-dir` 续跑 |
@@ -385,6 +386,41 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 - `remote_push_or_verify_failed`（退出码 23）表示 `where: local` 的任务克隆推送失败，或推送后远端分支未通过核验。该原因码不包含原始输出；在宿主机用保留的克隆检查已有分支状态和已配置的非交互写权限，不要盲目重派。
 - 原生 Agy 云端派发时，宿主机 `remote_dispatch_by_lane.<lane>.worktree`（或继承自 `remote_dispatch.worktree`）所指的 Orca 工作区选择器（如 `id:<project-id>::<path>`）**必须是一个专用于云端派发终端的独立 Orca worktree**，**绝不能**指向 `local-exec.json` 中 `repos["owner/name"]` 已注册的主仓库检出目录。
 - 原因：`agy-dispatch.sh` 会在 `--worktree` 指定的 Orca 工作区中创建终端并运行 `agy --remote-agent`。复用已注册主仓会与本机写者/审查者的工作树隔离与 `preflight` 路径校验冲突，也容易引入脏工作树或终端竞争；使用专用 Orca worktree 可确保云端派发终端与本地仓库检出完全隔离。
+
+### 8.5 `remote-a` 经 Orca 受监督 worker 跑 Codex 与 Grok（`orca_remote`）
+
+`remote-a` 上的 `agy` 仍保持经 `agy-dispatch.sh` 派发不变；当 `WORKRO_CONFIG_DIR/local-exec.json` 存在合法的顶层 `orca` 对象时，`remote-a` 上的 `codex` 与 `grok` 会经由 Orca 受监督 worker CLI（`worker-start` / `worker-show` / `worker-list` / `worker-release`，全程参数数组无 shell）派发、轮询与释放，`claude` 与 `cursor` 仍保持排除。缺少或畸形配置时，`route.remote_dispatch_exclusion`、`workro doctor` 与 `remote_dispatch.execute_remote` 统一报 `remote_a_orca_unconfigured`。
+
+`local-exec.json` 的 `orca` 块字段（仅允许下列键，未知键失败关闭）：
+
+| 键 | 是否必填 / 默认值 | 说明与校验规则 |
+|---|---|---|
+| `command` | 必填 | Orca CLI 命令名（如 `"orca"`）或绝对可执行路径；禁止 shell/解释器启动器、相对路径与空白 |
+| `environment` | 必填 | 传给 `worker-start --on <environment>` 与 `worker-list --on <environment>` 的远端环境名（禁止 `"local"`） |
+| `repo_selectors` / `repo_selector` | 至少一项必填 | 传给 `--repo <selector>` 的 Orca 仓选择器（`id:<project-id>` 或 `name:<name>`）；优先按 `repo_selectors[<owner/name>]` 查找，缺项回退 `repo_selector` |
+| `agents` | 必填 | 允许在 `remote-a` 经 Orca 运行的非空去重列表，仅允许 `"codex"` 与 `"grok"` 的子集 |
+| `worker_identity` | 必填 | 中性提交身份对象 `{"name": "...", "email": "..."}`，写入任务 spec 指示远端 worker 提交身份，绝不写入命令行或账本 |
+| `poll_interval_s` | 可选（默认 `15`） | `worker-show` 轮询间隔秒数（`0 < v <= 3600`），受总回收截止时间约束 |
+| `timeouts` | 可选 | 超时配置对象，仅允许 `submit_s`（默认 `120`）、`poll_s`（默认 `30`）、`collect_s`（默认 `5400`）、`release_s`（默认 `30`） |
+| `base` | 可选 | 默认基线引用（未指定时回退节点 `base` / `dispatch.base_sha`） |
+
+通用配置占位示例（`local-exec.json` 片段）：
+
+```json
+{
+  "orca": {
+    "command": "orca",
+    "environment": "remote-a-env",
+    "repo_selectors": { "owner/name": "id:proj-remote-demo" },
+    "agents": ["codex", "grok"],
+    "worker_identity": { "name": "Workro", "email": "workro@localhost" },
+    "poll_interval_s": 15,
+    "timeouts": { "submit_s": 120, "poll_s": 30, "collect_s": 5400, "release_s": 30 }
+  }
+}
+```
+
+- **回收与对账安全规则**：`collect_remote` 轮询 `worker-show --dispatch <id> --json`（`succeeded` → 完成、`failed`/`cancelled`/`abandoned` → 失败、`waitingOnHuman: true` → `needs_human`、未知或不可解析 → `unknown`，绝不判成功）；完成后只信任 `git ls-remote` 读出的 `refs/heads/workro/<task>` 提交 SHA，绝不信任 worker 自报的 `lastReport`；终态回收后尽最大努力调用一次 `worker-release` 并记入 `worker_release` 账本事件。若 `worker-start` 超时或返回不确定错误，记录 `unknown_submitted` 且同一 attempt 禁止二次提交，只能经 `reconcile_remote`（`worker-list`/`worker-show` 按任务标题查找）对账。
 
 ## 9. Cursor 云端落点（`cursor_cloud`）
 
