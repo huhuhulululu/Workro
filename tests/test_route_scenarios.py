@@ -329,11 +329,17 @@ class CommittedRoutingScenarios(unittest.TestCase):
         config["limits"] = self.docs["limits"]
         return config, snapshot
 
+    def _assert_codex_remote_excluded(self, result):
+        reasons = [entry["reason"] for entry in result["excluded"] if entry["cand"].startswith("codex-remote/")]
+        self.assertIn("remote_a_requires_agy", reasons)
+
     def test_codex_writer_effort_tracks_risk(self):
-        config, snapshot = self._inputs({"codex-remote"})
+        config, snapshot = self._inputs({"codex-remote", "codex-local"})
         for risk, effort in (("small", "medium"), ("normal", "high"), ("high", "xhigh")):
             with self.subTest(risk=risk):
                 result = route(_make_node(stage="build", risk=risk), config, snapshot, NOW)
+                self.assertEqual(result["lane_id"], "codex-local")
+                self._assert_codex_remote_excluded(result)
                 self.assertEqual((result["agent"], result["family"], result["effort"]),
                                  ("codex", "openai", effort))
                 self.assertTrue(set(ROUTE_ITEM_KEYS) <= result.keys())
@@ -360,9 +366,11 @@ class CommittedRoutingScenarios(unittest.TestCase):
         self.assertTrue(any(item["reason"] == "agent_placement_banned" for item in result["excluded"]))
 
     def test_malformed_effort_map_does_not_route_even_when_selected_tier_is_valid(self):
-        config, snapshot = self._inputs({"codex-remote"})
+        config, snapshot = self._inputs({"codex-remote", "codex-local"})
         node = _make_node(stage="build", risk="small")
-        self.assertEqual(route(node, config, snapshot, NOW)["lane_id"], "codex-remote")
+        result = route(node, config, snapshot, NOW)
+        self.assertEqual(result["lane_id"], "codex-local")
+        self._assert_codex_remote_excluded(result)
         for rating in config["routing"]["ratings"]:
             if rating["agent"] == "codex" and rating["task_type"] == "implement":
                 rating["effort"] = {"small": "medium", "normal": "high", "high": "invalid"}
@@ -371,11 +379,13 @@ class CommittedRoutingScenarios(unittest.TestCase):
         self.assertIn("disabled_model", [entry["reason"] for entry in result["excluded"]])
 
     def test_writers_prefer_cloud_then_remote_but_restricted_work_stays_local(self):
-        config, snapshot = self._inputs({"agy-cloud", "codex-remote", "agy-local"})
+        config, snapshot = self._inputs({"agy-cloud", "codex-remote", "agy-remote", "agy-local"})
         node = _make_node(stage="build")
         self.assertEqual(route(node, config, snapshot, NOW)["lane_id"], "agy-cloud")
         config["lanes"]["lanes"] = [lane for lane in config["lanes"]["lanes"] if lane["id"] != "agy-cloud"]
-        self.assertEqual(route(node, config, snapshot, NOW)["lane_id"], "codex-remote")
+        result = route(node, config, snapshot, NOW)
+        self.assertEqual(result["lane_id"], "agy-remote")
+        self._assert_codex_remote_excluded(result)
         for restricted in (_make_node(stage="verify"), _make_node(stage="build", data_level="phi"),
                            _make_node(stage="build", data_level="local_only")):
             self.assertEqual(route(restricted, config, snapshot, NOW)["lane_id"], "agy-local")
@@ -383,9 +393,9 @@ class CommittedRoutingScenarios(unittest.TestCase):
     def test_plane_caps_fail_closed_at_config_load_route_and_dispatch(self):
         limits = self.docs["limits"]
         caps = limits["plane_caps"]["value"]
-        config, snapshot = self._inputs({"codex-remote"})
+        config, snapshot = self._inputs({"agy-remote"})
         node = _make_node(stage="build")
-        self.assertEqual(route(node, config, snapshot, NOW)["lane_id"], "codex-remote")
+        self.assertEqual(route(node, config, snapshot, NOW)["lane_id"], "agy-remote")
         self.assertEqual(set(caps), {"cloud", "remote", "vm", "local"})
         self.assertEqual(caps["local"], limits["local_workers"]["value"][-1])
         with config_test_dir() as cfg_dir:
