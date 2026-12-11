@@ -117,6 +117,13 @@
 - 脱敏改动（共 1 处）：
   - `state-base`: 非测试模式状态根目录改为必填 `WORKRO_VM_STATE_BASE`（非根目录的绝对路径且不含 `..`，未设或非法以 `30` 拒绝）
 
+### 12. `vendor/legacy/scripts/cloud/cloud_return.py`
+- 来源路径：`scripts/cloud/cloud_return.py`
+- 角色：Cursor 云端回收中继（回收云端任务分支或补丁、去署名、运行常规与干净环境对照冒烟，并在非 `--dry-run` 时推送与开 PR）
+- 脱敏改动（共 2 处）：
+  - `key-file`: 移除硬编码家目录 Cursor 密钥路径，改为读取 `WORKRO_CURSOR_API_KEY_FILE`（调用鉴权 API 时未设即以退出码 `21` 失败关闭）
+  - `state-dir`: 移除 `STATE_DIR` 回落到家目录旧默认状态目录的行为，改为必填环境变量 `STATE_DIR`（未设即以退出码 `64` 失败关闭）
+
 ---
 
 ## 未收录文件（not vendored）
@@ -148,7 +155,7 @@
 | `WORKRO_REPO_POLICY` | `agy-dispatch.sh`、`cursor-dispatch.sh`、`policy.sh` | 派发出机门 / 仓守卫校验时必填；未设时按 `policy_unavailable` / `local_only=true` 失败关闭 | 运维侧仓库策略 JSON 文件路径 |
 | `WORKRO_CLOUD_LANE_FILE` | `agy-dispatch.sh`、`cursor-dispatch.sh`、`policy.sh` | 派发出机门 / 仓守卫校验时必填；未设时按 `lane_unavailable` / `not_listed` 失败关闭 | 运维侧允许上云仓库清单文件路径 |
 | `WORKRO_POLICY_REQUIRED` | `agy-dispatch.sh`、`cursor-dispatch.sh` | 可选（空串表示不额外要求必含键） | 空格分隔的策略文件必含条目键（如 `owner/name`） |
-| `WORKRO_CURSOR_API_KEY_FILE` | `cursor-dispatch.sh` | 派发校验（含 `--dry-run`）与 Cursor API 鉴权请求必填；须为当前用户拥有的 `0600` 普通文件，未设或不合规时失败关闭（退出 `2`） | Cursor API 密钥文件路径（如 `/opt/workro/cursor-api-key`），脚本绝不打印密钥或其路径 |
+| `WORKRO_CURSOR_API_KEY_FILE` | `cursor-dispatch.sh`、`cloud_return.py` | 派发校验（含 `--dry-run`）与 Cursor API 鉴权请求必填；`cursor-dispatch.sh` 须为当前用户拥有的 `0600` 普通文件，未设或不合规时失败关闭（`cursor-dispatch.sh` 退出 `2`，`cloud_return.py` 退出 `21`） | Cursor API 密钥文件路径（如 `/opt/workro/cursor-api-key`），脚本绝不打印密钥或其路径 |
 | `WORKRO_ATTACHED_REPOS` | `agy-dispatch.sh`（`--where cloud`） | 云端模式派发时必须显式设置（无附加仓时可设为空串 `""`）；未设则失败关闭 | 空格分隔的已挂载仓库列表（如 `owner/repo-a owner/repo-b`） |
 | `WORKRO_LOCAL_GIT_EMAIL` | `agy-dispatch.sh`（`--where local`） | 本机执行模式建克隆时必填；未设则失败关闭 | 本机独占克隆中配置的 `git config user.email` |
 | `WORKRO_SSH_REMOTE_PREFIX` | `agy-dispatch.sh` | 可选（默认构造 GitHub SSH 远端前缀） | 本机模式使用 `--key-file` 时的 Git SSH 远端前缀 |
@@ -163,6 +170,7 @@
 | `WORKRO_INSTABOX_KEY_DIR` | `instabox-api.sh` | 非测试模式且账户 `key_source=file` 时必填（绝对路径且不含 `..`）；未设则失败关闭 | Instabox 文件密钥目录（`<dir>/<id>`），无内置默认值 |
 | `WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX` | `instabox-api.sh` | 账户 `key_source=keychain` 时必填（仅 `[A-Za-z0-9._-]`）；未设则失败关闭 | Instabox Keychain 服务名前缀（`<prefix>.<id>`），无内置默认值 |
 | `VM_STATE` / `VM_SHARED` / `VM_TIERS` / `CONSOLE_STATE` | `lease.sh`、`instabox-api.sh`、`suite-entry.sh` | 可选（非测试模式按 `WORKRO_VM_STATE_BASE` 约束生效；测试模式照单全收） | VM 租约状态目录、账户表、档次表与控制台状态目录 |
+| `STATE_DIR` | `cloud_return.py` | 必填；未设或为空时以退出码 `64` 失败关闭 | 云端回收中继状态与锁文件目录，无内置默认值 |
 
 ## 行为变更（相对来源基线）
 
