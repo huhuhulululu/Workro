@@ -6,3 +6,8 @@
 - 脱敏改动（共 2 处）：
   - `policy-required`: 移除 `DISPATCH_POLICY_REQUIRED` 写死的私有仓库列表与本机路径默认值，未设时改为空串（不内置账户名或本机路径）
   - `users-prefix`: 相对 workflow 来源，macOS 家目录前缀改为 `"/" + "Users/"` 拼接，运行时仍是同一前缀；源文件不再含该绝对路径字面量
+- 相对 workflow 来源的行为偏差（claude-cloud 调用）：
+  - `claude-argv`: `claude --cloud` 的下一个参数是任务书；`--model` 只在 model 为 CLI 别名（sonnet、opus、haiku、opusplan，以及这些名字的 `[1m]` 变体）时追加在任务书之后。`default`、空串、目录模型 id 及其他非别名不传 `--model`
+  - `claude-script`: BSD `script` 仍用 `script -q <log> claude …` 直接传参。util-linux `script` 不接受尾随命令，改为 `script -q -e -c <已引用的同一参数> <log>`，claude 看到的参数顺序相同
+  - `claude-env`: 调用 claude 时从子进程环境去掉 `CLAUDECODE`、每个 `CLAUDE_CODE_*`、`CLAUDE_CONFIG_DIR`、`BASH_ENV`、`ENV`、`ZDOTDIR`，以及 `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN` 和其余 `ANTHROPIC_*`，并设置 `SHELL=/bin/sh`。BSD `script` 仍直接传参，不经 shell
+  - `claude-log`: 未取到 session、超时、退出码非 0 或 session 含糊时保留 script 日志；超时在标准错误打印日志路径

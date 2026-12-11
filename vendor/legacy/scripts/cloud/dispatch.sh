@@ -6,6 +6,7 @@ exec python3 -I -B - "$HERE" "$@" <<'PY'
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -268,6 +269,72 @@ def unlink_quiet(path):
         except OSError:
             pass
 
+
+# `claude --model` short aliases. Catalog ids and placeholders such as default are not aliases.
+CLAUDE_CLI_MODEL_ALIASES = frozenset({
+    "sonnet",
+    "opus",
+    "haiku",
+    "opusplan",
+    "sonnet[1m]",
+    "opus[1m]",
+    "haiku[1m]",
+})
+_CLAUDE_CHILD_ENV_EXACT = frozenset({
+    "CLAUDECODE",
+    "CLAUDE_CONFIG_DIR",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+})
+
+
+def claude_model_args(model):
+    alias = (model or "").strip().lower()
+    if alias in CLAUDE_CLI_MODEL_ALIASES:
+        return ["--model", alias]
+    return []
+
+
+def claude_child_env(parent):
+    # Drop nested-session variables and metered-credential variables before exec.
+    # util-linux script runs `$SHELL -c`. Pin a POSIX shell and drop startup-file
+    # variables so zsh/bash rc or fish/csh cannot re-inject keys or split the prompt.
+    child = {}
+    for key, val in parent.items():
+        if key in _CLAUDE_CHILD_ENV_EXACT or key.startswith("CLAUDE_CODE_") or key.startswith("ANTHROPIC_"):
+            continue
+        child[key] = val
+    child["SHELL"] = "/bin/sh"
+    return child
+
+
+def util_linux_script():
+    # `script -V` prints util-linux and exits. BSD script rejects -V without opening a typescript.
+    try:
+        proc = subprocess.run(
+            ["script", "-V"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    text = ((proc.stdout or "") + (proc.stderr or "")).lower()
+    return proc.returncode == 0 and "util-linux" in text
+
+
+def claude_script_cmd(log_path, claude_argv):
+    # BSD script runs trailing argv. util-linux script only accepts -c plus a shell string.
+    if util_linux_script():
+        return ["script", "-q", "-e", "-c", shlex.join(claude_argv), log_path]
+    return ["script", "-q", log_path, *claude_argv]
+
+
+def note_claude_log(path):
+    sys.stderr.write(f"dispatch: claude log: {path}\n")
 
 
 while i < len(argv):
@@ -663,13 +730,13 @@ try:
         out_fh = tempfile.TemporaryFile()
         err_fh = tempfile.TemporaryFile()
         try:
-            ccmd = ["script", "-q", lpath, "claude", "--cloud"]
-            if model and not model.startswith("-"):
-                ccmd.extend(["--model", model])
-            ccmd.append(prompt)
+            claude_argv = ["claude", "--cloud", prompt]
+            claude_argv.extend(claude_model_args(model))
+            ccmd = claude_script_cmd(lpath, claude_argv)
             try:
                 proc = subprocess.Popen(
                     ccmd,
+                    env=claude_child_env(env),
                     stdin=subprocess.DEVNULL,
                     stdout=out_fh,
                     stderr=err_fh,
@@ -713,23 +780,27 @@ try:
                 _terminate_pg(proc)
             out_fh.close()
             err_fh.close()
-            if os.path.exists(lpath):
-                os.unlink(lpath)
         if timed_out:
+            note_claude_log(lpath)
             die(124, f"claude --cloud 派发超时（>{claude_timeout:g}s，失败关闭）")
         if ambiguous:
+            note_claude_log(lpath)
             die(7, "claude-cloud ambiguous session id（失败关闭）")
         if not did:
             if rc != 0:
+                note_claude_log(lpath)
                 sys.stderr.write(err_txt or out_txt or log_txt or "claude --cloud 派发失败\n")
                 sys.exit(rc)
             cands, _ = _extract_session_candidates((log_txt, out_txt, err_txt), True)
             if len(cands) > 1:
+                note_claude_log(lpath)
                 die(7, "claude-cloud ambiguous session id（失败关闭）")
             if len(cands) == 1:
                 did = next(iter(cands.values()))
             if not did:
+                note_claude_log(lpath)
                 die(7, "claude-cloud 未提取到 session ID（失败关闭）")
+        unlink_quiet(lpath)
         reg_sh = env.get("DISPATCH_CLOUD_REGISTER_SH") or os.path.normpath(
             os.path.join(here, "../console/cloud-task-register.sh")
         )
