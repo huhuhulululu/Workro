@@ -183,11 +183,22 @@ def validate_owned_entry(raw_entry, *, strict_canonical=False):
     return raw_entry if strict_canonical else norm
 
 
+def is_needs_human_receipt(event):
+    return event.get("type") == "receipt" and (
+        event.get("status") == "needs_human"
+        or (event.get("status") == "backpressure" and event.get("state") == "retryable_failed"
+            and event.get("exit_code") == 20
+            and (event.get("reason") or "").split(":", 1)[0] == "needs_human")
+    )
+
+
 def classify_bound_receipt(ev, active_submit):
-    """Return 'done', 'failed', or None for a receipt bound to active_submit."""
+    """Classify a terminal receipt bound to active_submit, or return None."""
     if active_submit is None:
         return None
-    if ev.get("state") == "before_submit_point" or ev.get("status") in ("before_submit_point", "backpressure"):
+    if ev.get("state") == "before_submit_point" or ev.get("status") == "before_submit_point":
+        return None
+    if ev.get("status") == "backpressure" and not is_needs_human_receipt(ev):
         return None
     ev_att = ev.get("attempt")
     if not (_is_strict_int(ev_att) and ev_att >= 1 and ev_att == active_submit.get("attempt")):
@@ -204,6 +215,8 @@ def classify_bound_receipt(ev, active_submit):
     state_val = ev.get("state")
     if _is_strict_int(ec) and ec == 0 and status_val == "completed" and state_val in (None, "completed"):
         return "done"
+    if is_needs_human_receipt(ev):
+        return "needs_human"
     if status_val == "failed" or state_val == "failed" or (_is_strict_int(ec) and ec != 0):
         return "failed"
     return None
@@ -978,7 +991,7 @@ def _compute_ancestors(by_id):
     return ancestors
 
 
-def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=None):
+def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=None, unowned=(), check_owned_files=True):
     """Deterministically validate Plan §3.2 task-graph rules 1-8."""
     if not isinstance(nodes, (list, tuple)):
         raise GraphError("nodes must be a list", code="invalid_graph")
@@ -1117,7 +1130,7 @@ def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=Non
             ordered = (aid in ancestors[bid]) or (bid in ancestors[aid])
             if ordered:
                 continue
-            for pa in norm_files[aid]:
+            for pa in (norm_files[aid] if check_owned_files and aid not in unowned and bid not in unowned else ()):
                 for pb in norm_files[bid]:
                     if paths_overlap(pa, pb):
                         raise GraphError(
@@ -1181,8 +1194,8 @@ class Scheduler:
             raise TypeError("ledger must be a Ledger instance")
         if auto_generate_reviews:
             nodes = generate_review_nodes(nodes)
-        validate_graph(nodes, approved_plans=approved_plans)
         self.ledger = ledger
+        validate_graph(nodes, approved_plans=approved_plans, check_owned_files=False)
         self.nodes = {n["id"]: dict(n) for n in nodes}
         self._node_order = [n["id"] for n in nodes]
         self._ancestors = _compute_ancestors(self.nodes)
@@ -1197,6 +1210,19 @@ class Scheduler:
         )
         self.shelved_mainline_nodes = frozenset(
             nid for nid, n in self.nodes.items() if not has_valid_mainline(n)
+        )
+        validate_graph(nodes, approved_plans=approved_plans, unowned=self._unowned(self._replay_locked()))
+
+    @staticmethod
+    def _unowned(snapshot):
+        return {nid for nid, state in snapshot["states"].items() if state["status"] in ("failed", "needs_human", "released")}
+
+    def _ownership_conflict(self, node_id, owners):
+        return any(
+            other != node_id and other not in self._ancestors[node_id] and node_id not in self._ancestors[other]
+            and any(paths_overlap(first, second) for first in self.nodes[node_id].get("owned_files") or ()
+                    for second in self.nodes[other].get("owned_files") or ())
+            for other in owners
         )
 
     def _event_matches_node(self, event, nid):
@@ -1332,7 +1358,11 @@ class Scheduler:
                     }
 
             elif etype == "release":
-                if (
+                if (ev.get("status") == "released" and not st["unknown_submitted"]
+                    and ev.get("fence", 0) == st["fence"]):
+                    st.update(active=False, lease_until=None, status="released")
+                    active_submits[nid] = None
+                elif (
                     st["active"]
                     and not st["done"]
                     and not st["unknown_submitted"]
@@ -1383,11 +1413,11 @@ class Scheduler:
                     fam = _normalize_family(sub.get("family")) if sub is not None else None
                     if fam is not None:
                         actual_families[nid] = fam
-                elif verdict == "failed":
+                elif verdict in ("failed", "needs_human"):
                     st["done"] = False
                     st["active"] = False
                     st["lease_until"] = None
-                    st["status"] = "failed"
+                    st["status"] = verdict
                     active_submits[nid] = None
                     completed_receipts[nid] = None
 
@@ -1439,11 +1469,15 @@ class Scheduler:
 
         ready_nodes = []
         blocked_reviews = {}
+        unowned = self._unowned(snap)
+        owners = states.keys() - unowned
 
         for nid in self._node_order:
             node = self.nodes[nid]
             st = states[nid]
             if st["active"] or st["done"] or st["unknown_submitted"]:
+                continue
+            if st["status"] == "released" or (nid in unowned and self._ownership_conflict(nid, owners)):
                 continue
             if nid in self.shelved_mainline_nodes:
                 continue
@@ -1614,8 +1648,11 @@ class Scheduler:
             fence = snap["max_fence"]
             events = []
             claims = []
+            owners = snap["states"].keys() - self._unowned(snap)
             for n in ready_nodes:
                 nid = n["id"]
+                if self._ownership_conflict(nid, owners):
+                    continue
                 if n["type"] == "implement":
                     if self.review_drafts > 3 or running_stacked >= 1:
                         continue
@@ -1623,6 +1660,7 @@ class Scheduler:
                         running_stacked += 1
 
                 fence += 1
+                owners.add(nid)
                 attempt = snap["states"][nid]["attempts"] + 1
                 lease_until = ts + float(lease_seconds)
                 events.append(

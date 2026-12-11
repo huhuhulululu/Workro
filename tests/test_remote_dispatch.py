@@ -702,7 +702,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
     def test_collect_wait_maps_exit_0_20_other_and_timeout_to_ledger(self) -> None:
         cases = (
             ("exit_0_pushed", {"FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": _SYNTH_COMMIT, "FAKE_BRANCH": "agy/impl-wait"}, 5.0, "pushed", "pushed", 0, _SYNTH_COMMIT, "done", False),
-            ("exit_20_needs_human", {"FAKE_WAIT_RC": "20"}, 5.0, "needs_human", "needs_human", 20, None, "claimed", False),
+            ("exit_20_needs_human", {"FAKE_WAIT_RC": "20"}, 5.0, "needs_human", "needs_human", 20, None, "needs_human", False),
             ("exit_1_failed", {"FAKE_WAIT_RC": "1"}, 5.0, "failed", "failed", 1, None, "failed", False),
             ("exit_24", {"FAKE_WAIT_RC": "24"}, 5.0, "failed", "ref_scope_or_snapshot", 24, None, "claimed", False),
             ("exit_124", {"FAKE_WAIT_RC": "124"}, 5.0, "failed", "timeout", 124, None, "failed", False),
@@ -753,7 +753,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(st_rows[0]["nodes"]["impl-1"]["state"], exp_status)
                 self.assertEqual(st_rows[0]["nodes"]["impl-1"]["unknown_submitted"], exp_unknown)
 
-                if exp_rc in (20, 24):
+                if exp_rc == 24:
                     self.assertEqual(receipts[0]["state"], "retryable_failed")
                     with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0", "FAKE_BRANCH": "agy/impl-wait"}):
                         code, rows, _ = self.invoke("collect", "impl-1")
@@ -1314,7 +1314,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual((rev_rc, rev_rows[0]["decision"]["family"]), (0, "anthropic"))
 
     def test_cli_collect_wait_exit_20_exit_1_timeout_and_retry(self) -> None:
-        # 1. Wait exit 20 -> needs_human, then retry the same terminal.
+        # 1. Wait exit 20 -> terminal needs_human; do not collect the same terminal again.
         self._prepare_remote_routed_node()
         base_env = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-20", "FAKE_BRANCH": "agy/impl-20"}
         with patch.dict(os.environ, base_env, clear=False):
@@ -1330,9 +1330,9 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(crows[0]["reason"], "needs_human")
         _, st_rows, _ = self.invoke("status")
         self.assertFalse(st_rows[0]["nodes"]["impl-1"]["unknown_submitted"])
-        with patch.dict(os.environ, {**base_env, "FAKE_WAIT_RC": "0"}):
-            self.assertEqual(self.invoke("collect", "impl-1")[0], 0)
-        self.assertEqual(len(_parse_fake_log(self.fake_log)), 3)
+        self.assertFalse(crows[0]["retryable"])
+        self.assertEqual(self.invoke("collect", "impl-1")[1][0]["reason"], "already_collected")
+        self.assertEqual(len(_parse_fake_log(self.fake_log)), 2)
 
         # 2. Wait exit 1 -> failed, exit non-zero; re-claim attempt 2 -> dispatch -> collect succeeds.
         self.tearDown()
@@ -1346,7 +1346,12 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((fc, frows[0]["status"], frows[0]["branch"], frows[0]["commit"], frows[0]["exit_code"]), (1, "failed", "agy/impl-a1", None, 1))
         nc, nrows, _ = self.invoke("next")
         self.assertEqual((nc, nrows[0]["claimable"], nrows[0]["attempt"]), (0, True, 2))
-        self.assertEqual(self.route_node("impl-1")[0], 0)
+        lanes_path = Path(self.config_dir) / "lanes.json"
+        lanes = json.loads(lanes_path.read_text())
+        lanes["lanes"].append(dict(lanes["lanes"][0], id="vm-backup", priority=1))
+        lanes_path.write_text(json.dumps(lanes))
+        route_code, route_rows, _ = self.route_node("impl-1")
+        self.assertEqual((route_code, route_rows[0].get("decision", {}).get("lane_id")), (0, "vm-backup"))
         # Before attempt 2 is dispatched, collect refuses as not_submitted (does not pick up attempt 1).
         pre_c, pre_rows, _ = self.invoke("collect", "impl-1")
         self.assertEqual((pre_c, pre_rows[0]["status"], pre_rows[0]["reason"]), (1, "failed", "not_submitted"))

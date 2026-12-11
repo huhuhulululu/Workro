@@ -360,7 +360,8 @@ def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[s
                 }
         elif etype == "release":
             if ev.get("fence") is None or not st["fence"] or ev.get("fence") == st["fence"]:
-                st.update({"state": "idle", "lease_holder": None, "lease_until": None, "routed_family": None})
+                if ev.get("status") != "ownership_released":
+                    st.update({"state": "released" if ev.get("status") == "released" else "idle", "lease_holder": None, "lease_until": None, "routed_family": None})
             sub = st["active_submit"]
             if sub is not None and (sub.get("fence") is None or ev.get("fence") == sub.get("fence")):
                 st["active_submit"] = None
@@ -389,6 +390,22 @@ def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[s
                 "completed_family": None, "completed_attempt": None, "completed_fence": None,
             })
     return nodes
+
+
+def failed_lane_for_attempt(events, node_id, attempt):
+    previous_route = None
+    submit = None
+    for event in events:
+        if event.get("node") != node_id or event.get("attempt") != attempt - 1:
+            continue
+        if event.get("type") == "route":
+            previous_route = event
+        elif event.get("type") == "submit" and event.get("status") == "submitted":
+            submit = event
+        elif event.get("type") == "receipt" and submit and event.get("fence") == submit.get("fence"):
+            if classify_bound_receipt(event, submit) in ("failed", "needs_human"):
+                return submit.get("lane") or (previous_route or {}).get("lane")
+    return None
 
 
 def _normalize_event_placement(raw: Any) -> Optional[str]:

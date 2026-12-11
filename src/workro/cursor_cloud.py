@@ -260,7 +260,7 @@ def _record_collect_receipt(ledger: _ledger.Ledger, execution: exec_local.Execut
     usage = exec_local._build_usage(None, duration_s=(dur if (dur := exec_local._compute_duration_s(submit_ts, rec_ts)) is not None else round(max(0.0, mono() - start_m), 6)))
     with ledger.exclusive_lock():
         if (re_err := remote_dispatch._submit_state(ledger.read_events(), execution)[1]): return re_err
-        ledger.append(remote_dispatch._event(execution, eff_pl, rec_ts, "receipt", usage=usage, **ev_kw))
+        ledger.append_terminal_receipt(remote_dispatch._event(execution, eff_pl, rec_ts, "receipt", usage=usage, **ev_kw), release_reason="failed" if ev_kw.get("status") == "failed" else None)
     return None
 def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, eff_p: str, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, review_spec: Optional[Dict[str, Any]] = None) -> Tuple[exec_local.ExecutionResult, Dict[str, Any]]:
     eff_t, out_info = (exec_local.DEFAULT_EXEC_TIMEOUT_S if timeout_s is None else timeout_s), {}

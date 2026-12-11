@@ -109,6 +109,7 @@
 | `--state-dir` | 可选（默认 `WORKRO_STATE_DIR` 或 `<config_dir>/state`） | 账本与运行产物目录 |
 | `--risk` | 可选（默认 `small`） | `small`、`normal` 或 `high` |
 | `--run-id` | 可选（默认 `run-<UTC>-<pid>`） | 运行标识；中断续跑或重收远端结果时传原 `--run-id` 与 `--state-dir` |
+| `--retry-failed` | 可选 | 以原 `--run-id` 重试明确失败或需人工处理的节点；新尝试避开上次失败的通道 |
 | `--base-branch` | 可选（默认 `main`） | PR 基线分支 |
 | `--base-sha` | 可选（默认目标仓 `HEAD^{commit}`） | 基线提交 SHA |
 | `--plan-file` | 可选（默认 `--task-file`） | 计算 `plan_sha256` 的来源文件 |
@@ -123,7 +124,7 @@
 4. **next**（`workro next`）：重放账本认领就绪节点，生成带 `attempt`/`fence` 租约的 `claim`。
 5. **route**（`workro route`）：加载配置、实时读数与 `key_allow`，确定 `placement`/`lane`/`agent`/`model`/`effort`/`account`，追加 `route`。
 6. **dispatch**（`workro dispatch --spec-file`）：核对认领、路由与 `limits.json` 在途上限（总量 `max_inflight_dispatches` 默认 `3`，叠加可选 `max_inflight_dispatches_by_placement`；超限时零写入拒派并报 `workro_inflight_cap`，映射畸形时失败关闭报 `invalid threshold in limits.json`）；本机经 `exec_local` 调 Orca，非本机经 `remote_dispatch.script` 派发并记 `submit`（提交后结果不明记 `unknown_submitted`）。
-7. **collect / report**：非本机写者调 `workro collect <node>`（沿派发时绑定的主机运行 `agy-dispatch.sh wait --host ...` 并解析远端提交 SHA，成功记 `receipt`；`wait` 退出码 `20`/`24` 记可重收 `backpressure` 且保持原终端绑定、输出 `retryable: true`，处理提示后可直接重跑 `workro collect <node>` 或按原 `--run-id`/`--state-dir` 续跑 `bin/workro-run` 继续收集同一终端，切勿重新 `dispatch`）；本机写者轮询 Orca `worker-show`/`inbox` 并调 `workro report <node> --file`。
+7. **collect / report**：非本机写者调 `workro collect <node>`，本机写者轮询 Orca `worker-show`/`inbox` 并调 `workro report <node> --file`。`wait` 退出码 `24` 可重收原终端；退出码 `20`（`needs_human`）与其他明确失败终止该次尝试并记账释放写入范围。若需重试，用原 `--run-id`、`--state-dir` 加 `--retry-failed`；提交状态未知时禁止重新派发。
 8. **review**：驱动自动生成绑定写者 `actual_family` 的 `<run_id>-rev` 交接并走完同套路由/派发/回收流程，产出 5 键审查裁决 JSON（`<state_dir>/verdicts/...`）。注：本机写者+本机审查、远端写者+本机审查已有 `tests/test_workro_run.py` 覆盖；非本机审查端到端当前 `未验证`。
 9. **accept**（本机写者路径）：依次运行 `workro accept <rev_id>` 与 `workro accept <impl_id>`，核验工作树 git 隔离、改动范围、异家族审查证据，并在干净检出中复跑 `verify_commands`。
 10. **open-pr**：本机写者运行 `workro open-pr <impl_id> --title ... --base ...`（校验 `accept`/检查/依赖后推分支并开 PR）；非本机写者由驱动校验写者/审查回执与 5 键通过裁决（`approve`/`approved`/`pass`/`passed`/`go`/`ok`）后直接调 `gh pr create`。
@@ -142,7 +143,7 @@ WORKRO_CONFIG_DIR=/path/to/workro-config \
   --state-dir /path/to/workro-state \
   --title "docs: 示例变更"
 
-# 远端 collect 返回 wait 退出码 20/24（retryable: true）时，处理后在同一终端重收（切勿重新 dispatch 或新开 --run-id）
+# 远端 collect 返回 wait 退出码 24（retryable: true）时，处理后在同一终端重收
 WORKRO_CONFIG_DIR=/path/to/workro-config \
   workro --state-dir /path/to/workro-state collect <node>
 
@@ -152,3 +153,5 @@ WORKRO_CONFIG_DIR=/path/to/workro-config \
   --task-file /path/to/task.md --repo owner/name --allowed-file docs/example.md \
   --data-level normal --title "docs: 示例变更"
 ```
+
+要放弃非运行节点，可用 `workro --state-dir <state_dir> release <node> --reason <text>`。释放会记账，不会终止运行中的进程；仍在运行或提交状态未知的节点会被拒绝。

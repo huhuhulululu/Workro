@@ -54,7 +54,7 @@ from workro.export import _parse_timestamp
 from workro.ledger import EVENT_TYPES, Ledger, LedgerError, resolve_state_dir
 from workro import orca_probe, readings
 from workro.policy import ConfigFileError, read_config_object, resolve_config_dir
-from workro.scheduler import FORBIDDEN_OWNED_FILES, GraphError, validate_owned_entry
+from workro.scheduler import FORBIDDEN_OWNED_FILES, GraphError, is_needs_human_receipt, validate_owned_entry
 from workro.types import valid_launch_model
 
 LANE_IMPLEMENT = "local_orca_worker"
@@ -1170,6 +1170,8 @@ def _is_bound_terminal_receipt(
 
     state = ev.get("state")
     status = ev.get("status")
+    if is_needs_human_receipt(ev):
+        state = status = "failed"
     if state == "before_submit_point" or status in ("before_submit_point", "backpressure"):
         return False
     if status not in ("completed", "failed") or state != status:
@@ -3617,8 +3619,7 @@ def record_worker_report(
                 reason=tip_err_code,
             )
     receipt_usage = _build_usage(report.get("usage"), duration_s=_compute_duration_s(sub_ev.get("timestamp") if sub_ev else None, ts), default_source="worker_report")
-    ledger.append(
-        _build_report_event(
+    receipt_event = _build_report_event(
             "receipt",
             state=outcome_status,
             status=outcome_status,
@@ -3629,8 +3630,9 @@ def record_worker_report(
             rel_report_path=rel_report_path,
             commit_sha=writer_tip_sha,
             usage=receipt_usage,
-        )
     )
+    if outcome_status == "completed":
+        ledger.append(receipt_event)
 
     # Release the Orca worker after reporting (both completed and failed); on any release failure
     # (nonzero, timeout, or error) invoke worker-stop then retry release. If stop fails or release
@@ -3657,8 +3659,7 @@ def record_worker_report(
             release_status = "release_failed"
             release_reason = f"worker_stop_{stop_err}"
 
-    ledger.append(
-        _build_report_event(
+    cleanup_event = _build_report_event(
             "worker_release",
             state=release_status,
             status=release_status,
@@ -3667,10 +3668,10 @@ def record_worker_report(
             family=actual_family,
             reason=release_reason,
             exit_code=release_rc,
-        )
     )
+    following = [cleanup_event]
     if release_status == "release_failed":
-        ledger.append(
+        following.append(
             _build_report_event(
                 "unknown_submitted",
                 state="unknown_submitted",
@@ -3682,6 +3683,10 @@ def record_worker_report(
                 exit_code=release_rc,
             )
         )
+    if outcome_status == "failed":
+        ledger.append_terminal_receipt(receipt_event, release_reason="failed" if release_status != "release_failed" else None, following=following)
+    else:
+        ledger.append_many(following)
 
     resolved_verdict = (
         os.path.join(ledger.state_dir, rel_report_path)

@@ -1653,16 +1653,20 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         self.assertEqual(len([e for e in events if e.get("node") == "e7-impl" and e.get("type") == "submit"]), 1)
         self.assertEqual(len([e for e in events if e.get("node") == "e7-impl" and e.get("type") == "receipt"]), 1)
 
-        # 2. Collect failure (exit 23) prints a directly executable resumable bin/workro-run command;
+        # 2. A human hold prints a resumable command and an explicit retry uses another lane.
         #    plain resume stops before claiming, and the explicit retry uses a fresh cloud task.
         self.tearDown()
         self.setUp()
         branch2 = "agy/e8-impl-attempt-2"
         tip2, _ = self._setup_real_stack(branch=branch2)
+        lanes_path = self.cfg_dir / "lanes.json"
+        lanes = json.loads(lanes_path.read_text())
+        lanes["lanes"].append(dict(lanes["lanes"][0], id="agy-cloud-backup", priority=10))
+        lanes_path.write_text(json.dumps(lanes))
         proc_fail = self._run_real_driver("e8", {
             "FAKE_DISPATCH_MODE": "ok",
             "FAKE_TERMINAL": "term_00000000-0000-4000-8000-0000000000e8",
-            "FAKE_WAIT_RC": "23",
+            "FAKE_WAIT_RC": "20",
         })
         self.assertNotEqual(proc_fail.returncode, 0)
         self.assertIn("Next command:", proc_fail.stderr)
@@ -1680,8 +1684,8 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         calls_before = self._parse_dispatch_calls()
         stopped = subprocess.run(resume_argv, env=self._e2e_env(), text=True, capture_output=True)
         self.assertNotEqual(stopped.returncode, 0)
-        self.assertIn("exit_code=23", stopped.stderr)
-        self.assertIn("failed", stopped.stderr)
+        self.assertIn("exit_code=20", stopped.stderr)
+        self.assertIn("needs_human", stopped.stderr)
         self.assertEqual(self._parse_dispatch_calls(), calls_before)
         self.assertEqual(ledger.Ledger(str(self.state_dir)).read_events(), events_before)
         retry_argv = shlex.split(stopped.stderr.split("Next command: ", 1)[1].splitlines()[0])[1:]
@@ -1706,7 +1710,9 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         self.assertEqual(len([e for e in ev2 if e.get("node") == "e8-impl" and e.get("type") == "handover"]), 1)
         self.assertEqual(len([e for e in ev2 if e.get("node") == "e8-impl" and e.get("type") == "graph_accepted"]), 1)
         self.assertEqual(len([e for e in ev2 if e.get("node") == "e8-impl" and e.get("type") == "submit"]), 2)
-        self.assertEqual([e["status"] for e in ev2 if e.get("node") == "e8-impl" and e.get("type") == "receipt"], ["failed", "completed"])
+        self.assertEqual([e["status"] for e in ev2 if e.get("node") == "e8-impl" and e.get("type") == "receipt"], ["backpressure", "completed"])
+        self.assertEqual([e["lane"] for e in ev2 if e.get("node") == "e8-impl" and e.get("type") == "route"], ["agy-cloud-codex", "agy-cloud-backup"])
+        self.assertTrue(any(e.get("type") == "release" and e.get("node") == "e8-impl" and e.get("reason") == "needs_human" for e in ev2))
 
         # 3. Collect pre-run refusal leaves node submitted; executing the printed Next command
         #    resumes straight at collect (never re-dispatches!) and completes PR.
@@ -1764,7 +1770,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         next_cmd_4 = proc_to.stderr.split("Next command:", 1)[1].strip().splitlines()[0].strip()
         resume_argv_4 = shlex.split(next_cmd_4)[1:]
         calls_before = len(self._parse_dispatch_calls())
-        proc_to2 = subprocess.run(resume_argv_4, env=self._e2e_env(), text=True, capture_output=True, check=False)
+        proc_to2 = subprocess.run([*resume_argv_4, "--retry-failed"], env=self._e2e_env(), text=True, capture_output=True, check=False)
         self.assertNotEqual(proc_to2.returncode, 0)
         self.assertIn("unknown_submitted", proc_to2.stderr)
         self.assertEqual(len(self._parse_dispatch_calls()), calls_before)

@@ -68,6 +68,30 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rows[0]["handover_id"], "item-1")
         self.assertEqual(Ledger(self.state).read_events()[0]["timestamp"], "2026-12-09T10:00:00Z")
 
+    def test_release_drops_ownership_and_refuses_live_or_unknown_submission(self):
+        for node_id, status in (("live", "submitted"), ("unknown", "unknown_submitted"), ("idle", None)):
+            self.write_handover(item_ref=node_id, kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, owned_files=[f"{node_id}.py"])
+            self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+            self.assertEqual(self.invoke("plan", node_id)[0], 0)
+            if status:
+                with patch.dict(os.environ, {"WORKRO_NEXT_NODE": node_id}):
+                    claim = self.invoke("next")[1][0]
+                event = {"node": node_id, "attempt": claim["attempt"], "fence": claim["fence"], "sample_ref": f"ctx_{node_id}"}
+                Ledger(self.state).append(dict(event, type="submit", status="submitted"))
+                if status == "unknown_submitted":
+                    Ledger(self.state).append(dict(event, type=status, status="needs_you"))
+                before = Ledger(self.state).read_events()
+                self.assertNotEqual(self.invoke("release", node_id, "--reason", "superseded")[0], 0)
+                self.assertEqual(Ledger(self.state).read_events(), before)
+        self.assertEqual(self.invoke("release", "idle", "--reason", "superseded")[0], 0)
+        event = Ledger(self.state).read_events()[-1]
+        self.assertEqual((event["type"], event["node"], event["status"], event["reason"]), ("release", "idle", "released", "superseded"))
+        self.assertEqual(self.invoke("status")[1][0]["nodes"]["idle"]["state"], "released")
+        self.write_handover(item_ref="replacement", kind="implement", source={"plan_sha256": "b" * 64, "approval": "approval-2"}, owned_files=["idle.py"])
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "replacement")[0], 0)
+        self.assertEqual(self.invoke("next")[1][0]["node"], "replacement")
+
     def test_invalid_handover_is_not_written(self):
         self.write_handover(unknown="reject")
         code, _, _ = self.invoke("intake-handover", self.handover)

@@ -1173,7 +1173,7 @@ class TestLocalImplementLane(unittest.TestCase):
             raw_ledger = (h.state_dir / "ledger.jsonl").read_text(encoding="utf-8")
             self.assertNotIn(str(ext_report), raw_ledger)
 
-        # Failed report ALSO invokes worker-release and records worker_release (never type='release'!).
+        # Failed report records both ownership release and Orca worker cleanup.
         with config_test_dir() as td:
             h = _FakeEnv(Path(td))
             sched = Scheduler(
@@ -1214,7 +1214,7 @@ class TestLocalImplementLane(unittest.TestCase):
             self.assertEqual(rel_calls, [["orca", "orchestration", "worker-release", "--dispatch", sub.dispatch_id]])
             ev_types = [e["type"] for e in h.ledger.read_events()]
             self.assertIn("worker_release", ev_types)
-            self.assertNotIn("release", ev_types)
+            self.assertIn("release", ev_types)
             self.assertEqual(sched._replay_locked()["states"]["n-impl-1"]["status"], "failed")
 
         # Release failure (when stop also fails) records worker_release(status='release_failed') without losing terminal receipt.
@@ -2170,8 +2170,9 @@ class TestSubmitPointAndUnknownSubmitted(unittest.TestCase):
             self.assertIs(failed.submitted, True)
             self.assertFalse(failed.slot_kept)
             self.assertEqual(failed.release_status, "released")
-            self.assertEqual(h.ledger.read_events()[-2]["type"], "receipt")
-            self.assertEqual(h.ledger.read_events()[-2]["exit_code"], 2)
+            self.assertEqual(h.ledger.read_events()[-3]["type"], "receipt")
+            self.assertEqual(h.ledger.read_events()[-3]["exit_code"], 2)
+            self.assertEqual(h.ledger.read_events()[-2]["status"], "ownership_released")
             self.assertEqual(h.ledger.read_events()[-1]["type"], "worker_release")
             self.assertNotIn("accept", [e["type"] for e in h.ledger.read_events()])
 

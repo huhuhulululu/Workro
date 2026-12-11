@@ -341,6 +341,22 @@ class GraphValidationRulesTests(unittest.TestCase):
 
 
 class SchedulerDurabilityLeaseAndFencingTests(unittest.TestCase):
+    def test_failed_and_needs_human_ownership_is_reacquired_only_when_available(self):
+        for state, status, exit_code in (("failed", "failed", 1), ("retryable_failed", "backpressure", 20)):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                ledger = Ledger(directory)
+                first = make_node("first", ["src/shared.py"])
+                second = make_node("second", ["src/shared.py"], graph="g-2")
+                claim = Scheduler([first], ledger).claim("first", now=100)
+                binding = {"node": "first", "graph": "g-1", "attempt": claim["attempt"], "fence": claim["fence"], "sample_ref": "synthetic-worker"}
+                ledger.append(dict(binding, type="submit", status="submitted"))
+                ledger.append(dict(binding, type="receipt", state=state, status=status, exit_code=exit_code, reason="needs_human" if exit_code == 20 else "failed"))
+                scheduler = Scheduler([first, second], ledger)
+                self.assertEqual([node["id"] for node in scheduler.ready()], ["second"])
+                self.assertEqual(scheduler.claim("second", now=102)["attempt"], 1)
+                with self.assertRaises(GraphError):
+                    scheduler.claim("first", now=103)
+
     def test_p0_1_durable_replay_across_restart_and_second_instance(self):
         with tempfile.TemporaryDirectory() as d:
             ledger = Ledger(d)

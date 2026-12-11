@@ -170,6 +170,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         oversize.extend(f"ask| L{i:03d}" for i in range(1, 80))
         oversize.append("ask-end")
         oversize.append("status=需要人工介入 terminal=term-ask-1 branch=agy/impl-ask commit=1234567")
+        ex = self._prepare_and_dispatch(item_ref="impl-ask-oversize", branch="agy/impl-ask-oversize")
         cres2 = remote_dispatch.collect_remote(
             ex,
             ledger=ledger,
@@ -183,7 +184,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(rcpt2["ask_lines"][-1], "L059")
         self.assertNotIn("L060", "\n".join(rcpt2["ask_lines"]))
 
-        # Exit 20 stays retryable on the same terminal and can complete with exit 0.
+        # Exit 20 settles the attempt; its old terminal cannot report success.
         cres3 = remote_dispatch.collect_remote(
             ex,
             ledger=ledger,
@@ -192,7 +193,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
                 0, f"ls-remote: {_SYNTH_COMMIT}\trefs/heads/agy/impl-ask\nstatus=done\n", ""
             ),
         )
-        self.assertEqual((cres3.outcome, cres3.exit_code, cres3.commit), ("pushed", 0, _SYNTH_COMMIT))
+        self.assertEqual((cres3.outcome, cres3.reason), ("refused", "already_collected"))
 
     def test_no_markers_unreadable_unclosed_and_non_20_exits_omit_ask_lines(self) -> None:
         cases = (
@@ -451,7 +452,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(rcpt_a["ask_lines"], expected_lines)
         self.assertNotIn("input_tokens", rcpt_a["usage"])
 
-        # Re-running the same run_id when wait now exits 20 WITHOUT markers does not re-print stale ask lines.
+        # Plain resume neither re-collects the terminal nor reprints its stale ask lines.
         stub_nomark = self._write_wait_stub("driver_wait_nomark.sh", 'printf "status=needs_human terminal=term-drv-1\\n"\nexit 20')
         proc_retry = _run_driver("ask1", state_a, stub_nomark)
         self.assertNotEqual(proc_retry.returncode, 0)
@@ -459,8 +460,8 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         self.assertIn("needs_human", proc_retry.stderr)
         self.assertIn("Next command:", proc_retry.stderr)
         rcpts_a = [e for e in Ledger(str(state_a)).read_events() if e["type"] == "receipt"]
-        self.assertEqual(len(rcpts_a), 2)
-        self.assertNotIn("ask_lines", rcpts_a[-1])
+        self.assertEqual(len(rcpts_a), 1)
+        self.assertEqual(rcpts_a[-1]["ask_lines"], expected_lines)
 
     def _init_bare_remote_branch(self, branch: str, cloud_ask_content: str) -> str:
         bare = self.root_real / "remote_ask_bare.git"

@@ -1248,7 +1248,7 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None):
     return None
 
 
-def route(node, config, snapshot, now, inflight_by_lane=None):
+def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=()):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -1411,7 +1411,9 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
             lane_id_str = lane.get("id") if isinstance(lane.get("id"), str) else ""
             label = lane_id_str + "/" + str(norm_model if norm_model is not None else raw_model)
             reason = None
-            if norm_model is None or norm_effort is None:
+            if lane_id_str in excluded_lanes:
+                reason = "previous_attempt_failed"
+            elif norm_model is None or norm_effort is None:
                 reason = "disabled_model"
             elif _lane_paused(lane, now_dt):
                 reason = "lane_paused"
