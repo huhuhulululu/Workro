@@ -395,6 +395,75 @@ class VendorLegacySmokeTests(unittest.TestCase):
                 f"bash -n failed for {script.relative_to(REPO_ROOT)}: {proc.stderr}",
             )
 
+    def test_docs_only_scope_is_restricted_to_allowlisted_paths(self):
+        (self.fake_bin / "git").symlink_to(shutil.which("git"))
+        repo = self.tmp_root / "scope-repo"
+        repo.mkdir()
+        scope_output = self.tmp_root / "scope-output"
+        env = self._isolated_env({
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+00:00",
+            "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+00:00",
+            "EVENT": "pull_request",
+            "GITHUB_OUTPUT": str(scope_output),
+        })
+
+        def run(*args):
+            proc = subprocess.run(args, cwd=repo, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return proc.stdout.strip()
+
+        def git(*args):
+            return run("git", "-c", "user.name=fixture", "-c", "user.email=fixture.invalid", *args)
+
+        def write(path):
+            file = repo / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("fixture\n", encoding="utf-8")
+
+        def assert_scope(expected):
+            git("add", "-A")
+            git("commit", "-qm", "PR head")
+            merge = git("commit-tree", "HEAD^{tree}", "-p", base, "-p", "HEAD", "-m", "PR merge")
+            git("reset", "--hard", "-q", merge)
+            scope_output.write_text("", encoding="utf-8")
+            run(self.bash_bin, str(VENDOR_ROOT / "scripts/ci/decide-scope.sh"), "--docs-only")
+            self.assertEqual(scope_output.read_text(encoding="utf-8"), f"docs_only={expected}\n")
+
+        git("init", "-q")
+        write("docs/relocate.md")
+        write("src/relocate.md")
+        git("add", "-A")
+        git("commit", "-qm", "base")
+        base = git("rev-parse", "HEAD")
+        for paths, expected in (
+            (("docs/x.md",), "true"),
+            (("README.md",), "true"),
+            (("docs/nested/page.rst", "skills/SKILL.md", "skills/tool/SKILL.md"), "true"),
+            (("vendor/legacy/scripts/cloud/prompt-tail.md",), "false"),
+            (("vendor/legacy/MANIFEST.md",), "false"),
+            (("vendor/legacy/manifest.d/scripts__ci__decide-scope.sh.md",), "false"),
+            (("src/notes.md",), "false"),
+            (("skills/tool/example.json",), "false"),
+            (("package.md/code.py",), "false"),
+            (("skills/tool.md/code.py",), "false"),
+            (("README.md", "tests/notes.md"), "false"),
+        ):
+            with self.subTest(paths=paths):
+                git("reset", "--hard", "-q", base)
+                for path in paths:
+                    write(path)
+                assert_scope(expected)
+
+        for source, target in (
+            ("docs/relocate.md", "src/from-docs.md"),
+            ("src/relocate.md", "docs/from-src.md"),
+        ):
+            with self.subTest(source=source, target=target):
+                git("reset", "--hard", "-q", base)
+                git("mv", source, target)
+                assert_scope("false")
+
     def test_b_agy_dispatch_usage_and_no_args_isolated(self):
         # --help exits with documented usage code 64 and prints usage to stderr.
         proc_help = self._run([self.bash_bin, str(AGY_DISPATCH), "--help"])
