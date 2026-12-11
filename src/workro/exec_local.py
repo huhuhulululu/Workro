@@ -56,7 +56,7 @@ from workro.model_lineage import infer_family_from_model
 from workro import load_telemetry, orca_probe, readings, rule_bundle
 from workro.policy import ConfigFileError, read_config_object, resolve_config_dir
 from workro.scheduler import FORBIDDEN_OWNED_FILES, GraphError, is_needs_human_receipt, is_unconfirmed_writer_receipt, validate_owned_entry
-from workro.types import valid_launch_model
+from workro.types import parse_qualified_launch_model, valid_launch_model
 
 LANE_IMPLEMENT = "local_orca_worker"
 LANE_AUDIT = "local_audit"
@@ -263,6 +263,7 @@ class LaneConfig:
     agent: Optional[str] = None
     orca_agent: Optional[str] = None
     timeout_s: Optional[float] = None
+    account_lane: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -520,16 +521,87 @@ def _validate_owned_file_entry(entry: Any) -> str:
         raise ExecLocalError(str(exc), code="invalid_owned_files") from exc
 
 
-def _validate_launch_model(value, model, config_dir=None):
+def _expected_gateway_provider(
+    *,
+    lane: Any,
+    agent: Any,
+    config_dir: Optional[Union[str, Path]],
+    lanes_config: Optional[Union[Mapping[str, LaneConfig], Mapping[str, Any]]],
+    keyallow_map: Mapping[str, str],
+) -> Optional[str]:
+    lane_str = lane if _is_canonical_str(lane) else None
+    agent_str = agent if _is_canonical_str(agent) else None
+    if lane_str is not None:
+        lanes_map: Optional[Mapping[str, LaneConfig]] = None
+        if lanes_config is not None:
+            if isinstance(lanes_config, Mapping) and "lanes" in lanes_config:
+                try:
+                    lanes_map = _parse_lanes_config_doc(lanes_config)
+                except ExecLocalError:
+                    return None
+            elif isinstance(lanes_config, Mapping) and all(isinstance(v, LaneConfig) for v in lanes_config.values()):
+                lanes_map = lanes_config
+            else:
+                return None
+        else:
+            lanes_path = resolve_config_dir(config_dir) / "lanes.json"
+            try:
+                lanes_doc = read_config_object(lanes_path)
+            except ConfigFileError as exc:
+                if exc.kind != "missing":
+                    return None
+                lanes_map = None
+            else:
+                try:
+                    lanes_map = _parse_lanes_config_doc(lanes_doc)
+                except ExecLocalError:
+                    return None
+        if lanes_map is not None and lane_str in lanes_map:
+            entry = lanes_map[lane_str]
+            acct_lane = entry.account_lane or entry.agent or agent_str
+            if acct_lane is not None and acct_lane in keyallow_map:
+                return keyallow_map[acct_lane]
+            if entry.account_lane is None and lane_str in keyallow_map:
+                return keyallow_map[lane_str]
+            return None
+        if lane_str in keyallow_map:
+            return keyallow_map[lane_str]
+    if agent_str is not None and agent_str in keyallow_map:
+        return keyallow_map[agent_str]
+    return None
+
+
+def _validate_launch_model(value, model, config_dir=None, lane=None, *, agent=None, lanes_config=None):
+    from . import keyallow
     from .route import _disabled_model_set, _normalize_model
     if not valid_launch_model(value, model) or value in FORBIDDEN_MODELS:
         raise ExecLocalError("invalid launch_model", code="invalid_launch_model")
+    qualified = parse_qualified_launch_model(value)
     try:
         disabled = _disabled_model_set(read_config_object(resolve_config_dir(config_dir) / "routing.json"))
     except ConfigFileError as exc:
         raise ExecLocalError(str(exc), code="invalid_model_config") from exc
-    if disabled is None or _normalize_model(value, disabled) is None:
+    if (
+        disabled is None
+        or _normalize_model(value, disabled) is None
+        or (qualified is not None and _normalize_model(qualified[2], disabled) is None)
+    ):
         raise ExecLocalError("disabled launch_model", code="invalid_launch_model")
+    if qualified is not None:
+        prefix, provider, _launch = qualified
+        gateway_prefix = keyallow.load_gateway_prefix(config_dir=config_dir)
+        keyallow_map = keyallow.load_keyallow_map(config_dir=config_dir)
+        if gateway_prefix is None or prefix != gateway_prefix or keyallow_map is None:
+            raise ExecLocalError("invalid launch_model", code="invalid_launch_model")
+        expected_provider = _expected_gateway_provider(
+            lane=lane,
+            agent=agent,
+            config_dir=config_dir,
+            lanes_config=lanes_config,
+            keyallow_map=keyallow_map,
+        )
+        if expected_provider is None or provider != expected_provider:
+            raise ExecLocalError("invalid launch_model", code="invalid_launch_model")
 
 
 def validate_dispatch(
@@ -590,7 +662,14 @@ def validate_dispatch(
 
     launch_model = raw.get("launch_model")
     if "launch_model" in raw:
-        _validate_launch_model(launch_model, raw.get("model"), config_dir)
+        _validate_launch_model(
+            launch_model,
+            raw.get("model"),
+            config_dir,
+            lane=raw.get("lane"),
+            agent=raw.get("agent"),
+            lanes_config=lanes_config,
+        )
 
     node_id = _validate_identifier(raw["node_id"], "node_id")
     task_id = _validate_identifier(raw["task_id"], "task_id")
@@ -1003,6 +1082,16 @@ def _parse_lanes_config_doc(doc: Mapping[str, Any]) -> Dict[str, LaneConfig]:
                 raise ExecLocalError(f"lane {lane_id!r} has invalid agent {raw_agent!r}", code="invalid_lanes_config")
             lane_agent = raw_agent
 
+        raw_account_lane = entry.get("account_lane")
+        lane_account_lane: Optional[str] = None
+        if raw_account_lane is not None:
+            if not _is_canonical_str(raw_account_lane):
+                raise ExecLocalError(
+                    f"lane {lane_id!r} has invalid account_lane {raw_account_lane!r}",
+                    code="invalid_lanes_config",
+                )
+            lane_account_lane = raw_account_lane
+
         raw_orca_agent = entry.get("orca_agent")
         lane_orca_agent: Optional[str] = None
         if raw_orca_agent is not None:
@@ -1033,6 +1122,7 @@ def _parse_lanes_config_doc(doc: Mapping[str, Any]) -> Dict[str, LaneConfig]:
             agent=lane_agent,
             orca_agent=lane_orca_agent,
             timeout_s=lane_timeout_s,
+            account_lane=lane_account_lane,
         )
     return result
 
