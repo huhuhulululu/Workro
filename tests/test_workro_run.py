@@ -1281,6 +1281,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         limits = {
             "freshness_s": {"value": 600, "source": "default-unsourced"},
             "local_workers": {"value": [2, 3], "source": "default-unsourced"},
+            "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
             "external_procs": {"value": 9999, "source": "default-unsourced"},
         }
         local_exec = {
@@ -1368,6 +1369,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             limits_path = self.cfg_dir / "limits.json"
             limits = json.loads(limits_path.read_text())
             limits["local_workers"]["value"] = [1, 1]
+            limits["plane_caps"]["local"] = 1
             limits_path.write_text(json.dumps(limits))
         specs = []
         for index in range(2):

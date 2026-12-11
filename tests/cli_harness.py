@@ -138,6 +138,7 @@ class CliFlowMixin:
             limits = {
                 "freshness_s": {"value": 600, "source": "default-unsourced"},
                 "local_workers": {"value": [2, 3], "source": "default-unsourced"},
+                "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
                 "external_procs": {"value": 12, "source": "default-unsourced"},
             }
         if local_exec is None:

@@ -167,6 +167,7 @@ class DispatchPlacementCapE2ETests(CliFlowMixin, unittest.TestCase):
     def _set_limits(self, *, total=5, by_placement=None) -> None:
         limits = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
         limits["local_workers"] = {"value": [6, 8], "source": "default-unsourced"}
+        limits["plane_caps"]["local"] = 8
         if total is None:
             limits.pop("max_inflight_dispatches", None)
         else:

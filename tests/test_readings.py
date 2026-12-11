@@ -110,7 +110,8 @@ class ReadingsFixtureTest(unittest.TestCase):
 
 class TestReadingsSchemaAndParsing(ReadingsFixtureTest):
     def _assert_valid_snapshot_schema(self, snap):
-        self.assertEqual(set(snap.keys()), {"taken_at", "accounts", "key_allow", "local"})
+        self.assertEqual(set(snap.keys()), {"taken_at", "capacity_fresh", "accounts", "key_allow", "local"})
+        self.assertIs(type(snap["capacity_fresh"]), bool)
         self.assertRegex(snap["taken_at"], ISO_UTC_RE)
         self.assertIsInstance(snap["accounts"], list)
         self.assertIsInstance(snap["key_allow"], list)
@@ -132,7 +133,7 @@ class TestReadingsSchemaAndParsing(ReadingsFixtureTest):
 
         for acct in snap["accounts"]:
             self.assertEqual(
-                set(acct.keys()),
+                set(acct.keys()) - {"capacity_unavailable"},
                 {
                     "lane",
                     "account",

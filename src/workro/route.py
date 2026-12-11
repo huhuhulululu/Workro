@@ -12,13 +12,16 @@ from .policy import (ConfigFileError, load_json_config, load_repo_policy, merge_
                      read_config_object, read_optional_config_object, resolve_config_dir,
                      validate_routing_catalog, _entry_explicitly_allows_egress)
 from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, strict_reading_token, valid_launch_model
+from .readings import restrict_lane_accounts
 from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, WORK_KINDS,
                      GROUPS, MEMBERS, PAID_REGISTER, WINDOWS, ACCOUNT, LANE, LANES,
-                     STAGE, ROUTING, NODE, STAGE_CONFIG, REPO_POLICY, LEGACY_POLICY)
+                     STAGE, ROUTING, RISK_EFFORT, NODE, STAGE_CONFIG, REPO_POLICY, LEGACY_POLICY)
 
-ALLOWED_RISKS = frozenset({"small", "normal", "high"})
+ALLOWED_RISKS = frozenset(RISK_EFFORT["keys"])
 ALLOWED_DATA_LEVELS = frozenset({"normal", "phi", "local_only"})
 LANE_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_lane"
+PLANE_CAP_KEY = "plane_caps"
+PLANES = frozenset({"cloud", "remote", "vm", "local"})
 _LIMIT_MAP_WRAPPER_KEYS = frozenset({"value", "source", "trial_until"})
 
 
@@ -72,7 +75,7 @@ def is_allowed_rating_source(source, model=None, effort=None):
 TRUSTED_VERIFICATION_SOURCES = frozenset({"gateway_usage", "ledger", "audit"})
 BASE_AGENT_ALLOWED_PLACEMENTS = {
     "claude": frozenset({"claude_cloud", "agy_cloud", "local"}),
-    "agy": frozenset({"agy_cloud", "local"}),
+    "agy": frozenset({"agy_cloud", "remote-a", "local"}),
     "cursor": frozenset({"cursor_cloud", "local"}),
 }
 # Placements that can deliver a review verdict; A2 lifts non-local lanes here one by one.
@@ -462,7 +465,7 @@ def _invalid_launch_models(routing):
 
 def load_config(config_dir=None, example_dir=None, env=None):
     """Load operator routing config and expose the first unreadable required file."""
-    from .readings import load_readings_map
+    from .readings import _parse_local_workers, load_readings_map
 
     config = {}
     for name in ("routing", "lanes", "limits"):
@@ -475,8 +478,14 @@ def load_config(config_dir=None, example_dir=None, env=None):
             return {"reason": str(exc)}
         if name == "routing" and (invalid := _invalid_launch_models(config[name])):
             return {"reason": f"invalid_launch_model ({', '.join(invalid)})"}
-        if name == "limits" and not _parse_inflight_cap_map(config[name], LANE_INFLIGHT_CAP_KEY, min_val=0)[1]:
-            return {"reason": "invalid threshold in limits.json"}
+        if name == "limits":
+            limits = config[name]
+            plane_caps, caps_ok = _parse_inflight_cap_map(limits, PLANE_CAP_KEY)
+            _, local_max, workers_ok = _parse_local_workers(limits)
+            if (not caps_ok or plane_caps.keys() != PLANES or not workers_ok
+                    or plane_caps["local"] != local_max
+                    or not _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)[1]):
+                return {"reason": "invalid threshold in limits.json"}
     local_dir = resolve_config_dir(config_dir, env)
     try:
         config["settings"] = read_optional_config_object(local_dir / "config.json")
@@ -1085,6 +1094,7 @@ def _legal_tuple_to_bundle_candidate(entry, node_work_kinds=frozenset()):
         "roles": list(rating.get("roles") or ()),
         "tiers": list(rating.get("tiers") or ()),
         "priority": rating.get("priority", 999),
+        "lane_priority": _priority(lane),
         "work_kind_rank": _work_kind_rank(rating, node_work_kinds),
         "lane_vendor": _norm_str(rating.get("lane_vendor")) or _norm_str(lane.get("placement")),
         "paid": paid,
@@ -1299,7 +1309,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
         node["data"] = dict(node.get("data") or {})
         node["data"].update({"task_local_only": True, "repo_class": "normal"})
 
-    if "risk" in node and node["risk"] not in ALLOWED_RISKS:
+    risk = node.get("risk", "normal")
+    if not isinstance(risk, str) or risk not in ALLOWED_RISKS:
         return blocked("invalid_risk", readings_at=taken, task_id=task_id)
     wk_err, node_work_kinds = _validate_work_kinds(node)
     if wk_err is not None:
@@ -1399,7 +1410,15 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
         rating_work_kinds = rating_work_kinds_map[idx]
         raw_model = rating.get("model")
         norm_model = _normalize_model(raw_model, disabled_models)
-        norm_effort = _normalize_effort(rating.get("effort"))
+        effort = rating.get("effort")
+        if isinstance(effort, dict):
+            if validate(effort, RISK_EFFORT):
+                norm_effort = effort[risk]
+                source_effort = effort["normal"]
+            else:
+                norm_effort = source_effort = None
+        else:
+            norm_effort = source_effort = _normalize_effort(effort)
         rating_id = _norm_str(rating.get("id"))
         rating_source = rating.get("source")
         rating_family = rating.get("family")
@@ -1417,7 +1436,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
                 reason = "lane_paused"
             elif lane.get("status") == "forbidden":
                 reason = "lane_forbidden"
-            elif rating_id is None or not is_allowed_rating_source(rating_source, norm_model, norm_effort) or rating_group is None:
+            elif rating_id is None or not is_allowed_rating_source(rating_source, norm_model, source_effort) or rating_group is None:
                 reason = "capability_unrated"
             elif not _valid_family(rating_family):
                 reason = "invalid_family"
@@ -1454,6 +1473,12 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
                 if expected_account_lane is not None
                 else []
             )
+            lane_accounts, availability = restrict_lane_accounts(
+                lane, lane_accounts, fresh=fresh, now_dt=now_dt, capacity_fresh=snapshot.get("capacity_fresh"),
+            )
+            if availability is not None:
+                excluded.append({"cand": label, "reason": f"lane_unavailable:{lane_id_str}:{availability}"})
+                continue
             if not lane_accounts:
                 excluded.append({"cand": label, "reason": "account_reading_missing"})
                 continue
@@ -1543,6 +1568,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
     candidates.sort(
         key=lambda c: (
             _work_kind_rank(c[0], node_work_kinds),
+            _priority(c[1]) if node_type == "implement" else 0,
             _priority(c[0]),
             _priority(c[1]),
             c[2].get("paid") is True,
@@ -1742,9 +1768,10 @@ def _bundle_slot(candidate):
     return slot if isinstance(slot, tuple) and len(slot) == 3 else None
 
 
-def _bundle_sort_key(candidate):
+def _bundle_sort_key(candidate, *, writer=False):
     return (
         candidate.get("work_kind_rank", 0),
+        candidate.get("lane_priority", 999) if writer else 0,
         _priority({"priority": candidate.get("priority", 999)}),
         _bundle_cand_id(candidate) or "",
     )
@@ -1786,7 +1813,7 @@ def _bundle_filter_role_tier(legal_candidates, tier, role):
             excluded.append({"cand": cid, "reason": "tier_mismatch"})
             continue
         kept.append(raw)
-    kept.sort(key=_bundle_sort_key)
+    kept.sort(key=lambda candidate: _bundle_sort_key(candidate, writer=role == "writer"))
     return kept, excluded
 
 

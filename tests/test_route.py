@@ -915,6 +915,8 @@ class RouteBoundaryTest(unittest.TestCase):
                 ("agy", "google", "gemini-2.5-pro", "acct-c1"),
                 ("cursor", "cursor", "composer-2.5", "acct-e1"),
             ):
+                if agent == "agy" and remote_host == "remote-a":
+                    continue
                 cfg = {
                     "routing": {
                         "ratings": [
@@ -1352,15 +1354,17 @@ class RouteBoundaryTest(unittest.TestCase):
         catalog_pairs = {(entry["model"], entry["effort"]) for entry in catalog}
         for rating in routing["ratings"]:
             self.assertTrue(rating.get("id"))
+            self.assertEqual(rating["effort"], {"small": "medium", "normal": "high", "high": "xhigh"})
+            normal_effort = rating["effort"]["normal"]
             self.assertTrue(
-                is_allowed_rating_source(rating.get("source"), rating.get("model"), rating.get("effort")),
+                is_allowed_rating_source(rating.get("source"), rating.get("model"), normal_effort),
                 rating,
             )
             self.assertEqual(
                 rating.get("source"),
-                f"catalog/model-info.json#{rating['model']}/{rating['effort']}",
+                f"catalog/model-info.json#{rating['model']}/{normal_effort}",
             )
-            self.assertIn((rating["model"], rating["effort"]), catalog_pairs)
+            self.assertIn((rating["model"], normal_effort), catalog_pairs)
             self.assertIn(rating.get("family"), VALID_FAMILIES)
         for item in routing["disabled_models"]:
             self.assertIsInstance(item, dict)
@@ -1399,7 +1403,7 @@ class RouteBoundaryTest(unittest.TestCase):
             self.assertNotEqual(lane.get("status"), "live", "unprobed config lanes must not start live")
             self.assertTrue(isinstance(lane.get("source"), str) and lane["source"].strip(), f"missing source on {lane}")
             self.assertIn(lane["placement"], allowed_example_placements)
-            if lane["agent"] in ("claude", "agy", "cursor"):
+            if lane["agent"] in ("claude", "cursor"):
                 self.assertNotEqual(lane["placement"], "remote-a")
             if lane["status"] != "forbidden":
                 for field in ("status", "entry", "submit_point", "probe"):
@@ -1452,7 +1456,10 @@ class RouteBoundaryTest(unittest.TestCase):
 
         with config_test_dir() as local_dir:
             for name in ("routing", "limits"):
-                (Path(local_dir) / f"{name}.json").write_text(json.dumps(self.x["config"][name]))
+                doc = self.x["config"][name]
+                if name == "limits":
+                    doc = dict(doc, plane_caps={"cloud": 3, "remote": 3, "vm": 3, "local": 3})
+                (Path(local_dir) / f"{name}.json").write_text(json.dumps(doc))
             # Local policy WITHOUT legacy policy and WITHOUT trusted migration waiver => stays local-only.
             local_policy_no_legacy = {
                 "version": 1,

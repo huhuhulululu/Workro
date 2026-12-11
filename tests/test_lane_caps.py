@@ -60,6 +60,7 @@ def _make_route_inputs(lanes: list, *, limits: Optional[dict] = None, accounts: 
     eff_limits = {
         "freshness_s": {"value": 600, "source": "default-unsourced"},
         "local_workers": {"value": [4, 6], "source": "default-unsourced"},
+        "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 6},
         "external_procs": {"value": 12, "source": "default-unsourced"},
     }
     if limits is not None:
@@ -276,6 +277,7 @@ class LaneCapCliFlowTests(CliFlowMixin, unittest.TestCase):
         self._configure_two_lanes(prio_a=1, prio_b=1)
         limits = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
         limits["local_workers"] = {"value": [6, 8], "source": "default-unsourced"}
+        limits["plane_caps"]["local"] = 8
         limits["max_inflight_dispatches"] = 6
         (self.config_dir / "limits.json").write_text(json.dumps(limits), encoding="utf-8")
 
