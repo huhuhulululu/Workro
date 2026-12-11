@@ -3612,6 +3612,131 @@ class RunPlacementConstraintTests(unittest.TestCase):
         self.assertEqual((res_dis_l["placement"], res_dis_l["lane_id"]), ("local", "remote-a"))
 
 
+class UnconstrainedRemoteACandidateTests(unittest.TestCase):
+    """Live remote-a lanes of a rated, Orca-enabled agent stay in the unconstrained set."""
+
+    def _fixture(self, *, grok_key="gateway", orca_agents=("codex", "grok"), key_allow=True):
+        legacy = {"repos": {"example/repo": {"local_only": False, "repo_class": "normal"}}}
+        repo_policy = {
+            "version": 1,
+            "repos": {"example/repo": {"local_only": False, "repo_class": "normal"}},
+            "legacy_policy": legacy,
+        }
+        repo_policy["sha256"] = policy_digest(repo_policy)
+        effort = {"small": "medium", "normal": "high", "high": "xhigh"}
+        allow = []
+        if key_allow:
+            allow.append({
+                "key": grok_key,
+                "account": "acct-g",
+                "model": "grok-4.7",
+                "allowed": True,
+                "why": "served",
+            })
+        return {
+            "now": "2026-12-11T00:05:00Z",
+            "node": {
+                "id": "impl-1",
+                "type": "implement",
+                "risk": "normal",
+                "repo": "example/repo",
+                "data_level": "normal",
+                "stages": [{"name": "build"}],
+                "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+            },
+            "config": {
+                "repo_policy": repo_policy,
+                "legacy_repo_policy": legacy,
+                "readings_map": {
+                    "lanes": {
+                        "grok": {"group": "xai", "required_windows": ["7d"]},
+                        "codex": {"group": "openai", "required_windows": ["5h", "7d"]},
+                        "agy": {"group": "google", "required_windows": ["5h", "7d"]},
+                        "cursor": {"group": "cursor", "required_windows": ["cursor_models"]},
+                    },
+                    "providers": {},
+                    "valid": True,
+                },
+                "limits": {
+                    "freshness_s": {"value": 600},
+                    "local_workers": {"value": [2, 3]},
+                    "plane_caps": {"value": {"cloud": 3, "local": 3, "remote": 3, "vm": 3}},
+                    "external_procs": {"value": 99},
+                },
+                "orca_remote": {
+                    "enabled": True,
+                    "command": "orca",
+                    "environment": "remote-a-env",
+                    "agents": list(orca_agents),
+                    "repo_selectors": {"example/repo": "id:proj-r1"},
+                    "worker_identity": {"name": "Workro", "email": "workro@localhost"},
+                },
+                "routing": {
+                    "ratings": [
+                        {"id": "implement-agy", "source": "owner line", "task_type": "implement", "agent": "agy", "family": "google", "group": "google", "model": "gemini-4-neon", "effort": "high", "priority": 0},
+                        {"id": "implement-cursor", "source": "owner line", "task_type": "implement", "agent": "cursor", "family": "cursor", "group": "cursor", "model": "composer-2.5", "effort": "high", "priority": 1},
+                        {"id": "implement-grok", "source": "catalog/model-info.json#grok-4.7/high", "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4.7", "effort": effort, "priority": 0},
+                        {"id": "implement-codex", "source": "catalog/model-info.json#gpt-6.2-sol/high", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-sol", "effort": effort, "priority": 1},
+                    ],
+                    "groups": {"google": ["google"], "cursor": ["cursor"], "xai": ["xai"], "openai": ["openai"]},
+                },
+                "lanes": {
+                    "stages": [{"name": "build", "placement_constraint": "any"}],
+                    "lanes": [
+                        {"id": "agy-local", "agent": "agy", "account_lane": "agy", "placement": "local", "priority": 0, "key": "direct", "status": "live", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"},
+                        {"id": "agy-native", "agent": "agy", "account_lane": "agy", "placement": "local", "priority": 1, "key": "direct", "status": "live", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"},
+                        {"id": "agy-cloud", "agent": "agy", "account_lane": "agy", "placement": "agy_cloud", "priority": 0, "key": "direct", "status": "live", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"},
+                        {"id": "cursor-local", "agent": "cursor", "account_lane": "cursor", "placement": "local", "priority": 0, "key": "direct", "status": "live", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"},
+                        {"id": "cursor-cloud", "agent": "cursor", "account_lane": "cursor", "placement": "cursor_cloud", "priority": 0, "key": "gateway", "status": "entry_present_unprobed", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"},
+                        {"id": "grok-remote", "agent": "grok", "account_lane": "grok", "placement": "remote-a", "priority": 2, "key": grok_key, "status": "live", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"},
+                        {"id": "codex-remote", "agent": "codex", "account_lane": "codex", "placement": "remote-a", "priority": 2, "key": "gateway", "status": "live", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"},
+                    ],
+                },
+            },
+            "snapshot": {
+                "taken_at": "2026-12-11T00:04:00Z",
+                "local": {"state": "enough", "external_procs": 0},
+                "accounts": [
+                    {"lane": "grok", "account": "acct-g", "family": "xai", "group": "xai", "paid": False, "state": "enough", "windows": {"7d": 80}},
+                ],
+                "key_allow": allow,
+            },
+        }
+
+    def _reasons(self, result, lane_id):
+        return [item["reason"] for item in result["excluded"] if str(item.get("cand", "")).startswith(lane_id)]
+
+    def test_unconstrained_live_grok_remote_is_candidate(self):
+        fx = self._fixture()
+        result = route(fx["node"], fx["config"], fx["snapshot"], fx["now"])
+        self.assertEqual((result["placement"], result["lane_id"], result["agent"]), ("remote-a", "grok-remote", "grok"))
+        self.assertNotIn("grok-remote", [item["cand"].split("/", 1)[0] for item in result["excluded"]])
+        for lane_id in ("agy-local", "agy-native", "agy-cloud", "cursor-local"):
+            self.assertIn("account_reading_missing", self._reasons(result, lane_id))
+        self.assertIn("lane_not_live", self._reasons(result, "cursor-cloud"))
+        self.assertIn("account_reading_missing", self._reasons(result, "codex-remote"))
+        pinned = route(fx["node"], fx["config"], fx["snapshot"], fx["now"], placement_constraint="lane:grok-remote")
+        self.assertEqual((pinned["placement"], pinned["lane_id"]), ("remote-a", "grok-remote"))
+
+    def test_direct_key_remote_a_routes_without_key_allow(self):
+        fx = self._fixture(grok_key="direct", key_allow=False)
+        result = route(fx["node"], fx["config"], fx["snapshot"], fx["now"])
+        self.assertEqual(result["lane_id"], "grok-remote")
+
+    def test_gateway_key_without_allow_stays_visible_and_blocked(self):
+        fx = self._fixture(key_allow=False)
+        result = route(fx["node"], fx["config"], fx["snapshot"], fx["now"])
+        self.assertEqual(result["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "grok-remote/grok-4.7/acct-g", "reason": "key_not_allowed"}, result["excluded"])
+        self.assertIn("account_reading_missing", self._reasons(result, "codex-remote"))
+
+    def test_unconfigured_orca_agent_is_excluded_not_dropped(self):
+        fx = self._fixture(orca_agents=("codex",))
+        result = route(fx["node"], fx["config"], fx["snapshot"], fx["now"])
+        self.assertIsNone(result["placement"])
+        self.assertIn({"cand": "grok-remote/grok-4.7", "reason": "remote_a_orca_unconfigured"}, result["excluded"])
+
+
 _SPREAD_NOW = "2026-12-10T12:00:00Z"
 _SPREAD_FAMILY = {"codex": "openai", "grok": "xai"}
 _SPREAD_MODEL = {"codex": "gpt-5.4", "grok": "grok-4"}

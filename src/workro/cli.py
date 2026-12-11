@@ -674,8 +674,8 @@ def main(argv=None, runner=None, gateway_runner=None):
     command = sub.add_parser("intake-handover")
     command.add_argument("file")
     command = sub.add_parser("plan")
-    command.add_argument("--check-parallel", action="append", nargs=1, metavar="PLAN_FILE",
-                         help="Check PLAN_FILE with workro.plan_check and return its exit code.")
+    command.add_argument("--check-parallel", action="append", nargs="+", metavar="PLAN_FILE",
+                         help="Check one or more PLAN_FILE paths with workro.plan_check and return its exit code.")
     command.add_argument("handover_id", nargs="?")
     sub.add_parser("next")
     command = sub.add_parser("release")
@@ -738,7 +738,7 @@ def main(argv=None, runner=None, gateway_runner=None):
         args = parser.parse_args(argv)
         if args.command == "plan" and args.check_parallel is not None:
             if args.handover_id is not None or len(args.check_parallel) != 1:
-                parser.error("--check-parallel requires exactly one PLAN_FILE and no other arguments")
+                parser.error("--check-parallel requires one or more PLAN_FILE values and no other arguments")
             from .plan_check import main as plan_check_main
             return plan_check_main(args.check_parallel[0])
         if args.command == "plan" and args.handover_id is None:

@@ -23,6 +23,14 @@
 
 驱动把该值传给 `workro route <节点> --placement` 与 `workro dispatch <节点> --placement`。预检找不到合法写者通道时，在 intake 之前失败且不写账本。派发时若已记下的路由不再满足同一约束，派发被拒绝，写者停留在原约束内。规格中的 `placement_constraint` 优先于命令行旗标；非法取值在派发前拒绝整批。
 
+## 本机网关读数（未设置容量脚本）
+
+未设置 `WORKRO_CAPACITY_SCRIPT` 时，账号余量来自 `gateway_snapshot` 返回的额度行。快照只计量网关实际返回的账号，不会为没有额度行的通道补一条健康读数。
+
+`lanes.json` 里 `key` 为 `direct` 的通道（常见是 agy）以及快照中没有额度行的 cursor 账号因此没有读数。路由保持失败关闭，排除原因是 `account_reading_missing`。未知、过期或未带时间的额度同样不是可用容量，不会当成 `enough`。
+
+`placement` 为 `remote-a` 的网关通道（例如 grok-remote、codex-remote）与 `lane:<id>` 钉扎走同一套判断。无约束的实现节点会把它们放进候选，当且仅当：通道为 live；`routing.json` 有该 agent 的实现评级；Orca 配置启用了该 agent；读数的 `group` 与评级一致、未过期且状态为 `enough`。`key` 不是 `direct` 时，还须有一条 `key_allow` 对该 key、账号与模型给出 `allowed: true`。缺少放行时排除原因是 `key_not_allowed`，不会当成已放行。没有 `readings-map.json` 时账号 `group` 为 `unknown`，对不上评级组，通道仍是 `account_reading_missing`。
+
 ## 共享账本与 `--state-dir`
 
 这一进程里的全部任务共用同一个 `--state-dir`。未给出时依次使用环境变量 `WORKRO_STATE_DIR`，否则使用配置目录下的 `state`。配置目录来自 `--config-dir` 或 `WORKRO_CONFIG_DIR`，两者都未设置时为 `~/.config/workro`。驱动先做 expanduser 与 abspath，再用 realpath 得到真实路径。共享账本是 `<state-dir>/ledger.jsonl`。各任务的交接、规格与报告在 `<state-dir>/runs/<run-id>/`。账本拒绝位于 git 工作树之内的状态目录。
