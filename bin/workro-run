@@ -317,7 +317,7 @@ def run_task(a, raw_argv, batch=False):
             branch = rec.get("branch") or sub.get("branch")
             if branch in accept.PROTECTED_DEFAULT_BRANCHES or branch == a.base_branch:
                 fail(f"refusing default/base branch {branch!r} for {impl_id}", fmt_cmd(st_cmd, cfg_dir))
-            if not (isinstance(fam, str) and fam and accept._is_valid_repo_name(a.repo) and accept._is_valid_branch_name(a.base_branch) and accept._is_valid_branch_name(branch)):
+            if not (isinstance(fam, str) and fam and accept._is_valid_repo_name(a.repo) and accept._is_valid_branch_name(a.base_branch) and remote_dispatch.is_valid_task_branch(branch)):
                 fail(f"ledger missing/invalid remote writer metadata for {impl_id}", fmt_cmd(st_cmd, cfg_dir))
             tip, wbase, wt = accept._normalize_git_sha(rec.get("commit") or sub.get("commit") or resolve_remote_tip(git_cmd, push_url, push_cred, branch, env, repo_path)), accept._normalize_git_sha(wbase_raw), None
             if not tip or not wbase:

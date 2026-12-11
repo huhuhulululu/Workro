@@ -573,7 +573,7 @@ class DriverPreflightLanesTests(unittest.TestCase):
     def test_real_e2e_driver_egresses_with_null_inactive_lanes_and_stops_on_malformed_enabled_lane(self):
         # 1. Valid forbidden/stopped lanes with null fields do not block preflight or remote egress.
         ok_harness = self._new_real_e2e_harness()
-        branch = "agy/e-null-ok"
+        branch = "workro/e-null-ok-impl"
         tip_sha, _ = ok_harness._setup_real_stack(branch=branch)
         lanes_path = ok_harness.cfg_dir / "lanes.json"
         lanes_doc = json.loads(lanes_path.read_text(encoding="utf-8"))

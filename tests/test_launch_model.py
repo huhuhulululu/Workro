@@ -366,7 +366,7 @@ class RemoteLaunchModelTests(CliFlowMixin, unittest.TestCase):
 
         def spy_runner(argv, **kwargs):
             calls.append(list(argv))
-            return (0, "TERMINAL=term-x\nBRANCH=agy/x\n", "")
+            return (0, "TERMINAL=term-x\nBRANCH=workro/x\n", "")
 
         secret_launch = "group/sk-" + "synthsecret1234567890"
         result = remote_tests.remote_dispatch.execute_remote(
@@ -395,7 +395,7 @@ class RemoteLaunchModelTests(CliFlowMixin, unittest.TestCase):
                 code, rows, _ = self.route_node()
                 self.assertEqual(code, 0, rows)
                 env = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok",
-                       "FAKE_TERMINAL": "term-launch", "FAKE_BRANCH": "agy/impl-launch",
+                       "FAKE_TERMINAL": "term-launch", "FAKE_BRANCH": "workro/impl-1",
                        "FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": remote_tests._SYNTH_COMMIT}
                 with patch.dict(os.environ, env):
                     code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))

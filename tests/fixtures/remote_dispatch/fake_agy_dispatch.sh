@@ -53,7 +53,7 @@ if [ "${1:-}" = "wait" ]; then
             printf '%s\n' "$FAKE_WAIT_STDOUT"
         fi
     elif [ "$w_rc" = "0" ]; then
-        w_def_branch="agy/${w_task:-synth-task-1}"
+        w_def_branch="workro/${w_task:-synth-task-1}"
         w_br="${FAKE_BRANCH:-$w_def_branch}"
         [ -z "$w_branch" ] || w_br="$w_branch"
         w_tid="${FAKE_TERMINAL:-$default_term}"
@@ -124,7 +124,7 @@ if ! grep -q '^允许写入的文件：.' "$prompt_file"; then
     exit 64
 fi
 
-default_branch="agy/${task_val:-synth-task-1}"
+default_branch="workro/${task_val:-synth-task-1}"
 term_out="${FAKE_TERMINAL:-$default_term}"
 branch_out="${FAKE_BRANCH:-$default_branch}"
 host_out="${host_val:-synth-remote-host}"

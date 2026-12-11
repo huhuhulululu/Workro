@@ -359,13 +359,14 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         self._claim_and_route("vm-1", placement="vm_pro", lane="codex-vm", account="acct-a1")
         self._claim_and_route("cld-2", placement="agy_cloud", lane="agy-lane-1", account="acct-a2")
 
-        def make_runner(dispatch_id: str = "ctx_p_1", term: str = "term_p_1", branch: str = "agy/remote-1"):
+        def make_runner(dispatch_id: str = "ctx_p_1", term: str = "term_p_1"):
             base_runner, calls = self.make_runner(dispatch_id=dispatch_id)
 
             def runner(cmd, **kwargs):
                 if cmd and cmd[0] == _FAKE_REMOTE_SCRIPT:
                     calls.append(list(cmd))
-                    return exec_local.CommandResult(0, f"terminal={term} branch={branch}\n", "")
+                    task = cmd[cmd.index("--task") + 1]
+                    return exec_local.CommandResult(0, f"terminal={term} branch=workro/{task}\n", "")
                 return base_runner(cmd, **kwargs)
 
             return runner, calls
@@ -384,9 +385,9 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(calls_l2, [])
 
         # 3. Remote 1/2 (agy_cloud) and 2/2 (vm_pro) both succeed (total=3/5).
-        r_c1, _ = make_runner(term="term_pl_c1", branch="agy/cld-1")
+        r_c1, _ = make_runner(term="term_pl_c1")
         self.assertEqual(self.invoke("dispatch", "cld-1", "--spec-file", str(self.spec_file), runner=r_c1)[0], 0)
-        r_v1, _ = make_runner(term="term_pl_v1", branch="agy/vm-1")
+        r_v1, _ = make_runner(term="term_pl_v1")
         self.assertEqual(self.invoke("dispatch", "vm-1", "--spec-file", str(self.spec_file), runner=r_v1)[0], 0)
 
         # 4. Complete loc-1 -> frees local slot (total=2/5, local=0/1, remote=2/2).
@@ -395,7 +396,7 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
 
         # 5. Third remote dispatch is refused below the total cap.
         before = self.ledger_bytes()
-        r_c2, calls_c2 = make_runner(term="term_pl_c2", branch="agy/cld-2")
+        r_c2, calls_c2 = make_runner(term="term_pl_c2")
         code_c2, rows_c2, _ = self.invoke("dispatch", "cld-2", "--spec-file", str(self.spec_file), runner=r_c2)
         self.assertEqual((code_c2, rows_c2[0]["dispatched"], rows_c2[0]["reason"]), (1, False, "workro_inflight_cap"))
         self.assertEqual(self.ledger_bytes(), before)

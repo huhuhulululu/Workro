@@ -7,7 +7,7 @@
 #        [--no-tail --no-tail-reason <不少于 8 个字符的理由>]
 #
 # 退出码：
-#   0  成功（stdout 末行 agent=<id> branch=cursor/<任务 id> url=<页面地址>）
+#   0  成功（stdout 末行 agent=<id> branch=workro/<任务 id> url=<页面地址>）
 #   2  环境错误（密钥文件缺失 / 过短 / 是符号链接 / 非普通文件 / 属主非当前用户 / 权限非 0600、缺 python3、引用快照失败、API 基址不合规、
 #      缺密钥形态扫描源或其不命中已知样例、扫描命令出错）
 #   3  额度 / 计费类拒绝（不要去开按量计费，换模型或改用 Claude 云端）；也含发请求前的余量预检
@@ -187,7 +187,7 @@ if [ -n "${BASE}" ]; then
     || die 64 "基线分支名不合法"
 fi
 [ -n "${PURPOSE}" ] || PURPOSE="cursor-dispatch ${TASK}"
-BRANCH="cursor/${TASK}"
+BRANCH="workro/${TASK}"
 
 # ---- 1.5 出机门（ADR-046）：先于一切对外动作无条件调用；local_only、不在上云清单、策略异常或读不到、清单读不到、
 #      仓库标识无法归一化一律拒绝（rc 66），--dry-run 同样以 66 拒绝（试运行的成功不能被当成允许）。
@@ -495,7 +495,7 @@ def build():
         "prompt": {"text": text},
         "model": E["_CD_MODEL"],
         "source": source,
-        "target": {"branchName": "cursor/" + E["_CD_TASK"], "autoCreatePr": False},
+        "target": {"branchName": "workro/" + E["_CD_TASK"], "autoCreatePr": False},
     }
     out = json.dumps(body, ensure_ascii=False)
     with open(os.path.join(tmp, "body.json"), "w", encoding="utf-8") as f:
@@ -615,16 +615,16 @@ except Exception:
     sys.exit(2)
 EOT
 
-# 前言：作为常量，内容对应「只推 cursor/<任务 id>、不开 PR、平台约束、完成与提问标记」的约定
+# 前言：作为常量，内容对应「只推 workro/<任务 id>、不开 PR、平台约束、完成与提问标记」的约定
 read -r -d '' PREAMBLE <<'EOT'
 【云端执行者固定约束（脚本自动加入，优先于下文）】
-- 只推 cursor/@TASK@ 这一个分支；不开 PR；不推默认分支；不 force-push（包括改写已推送的 ask / done 提交）；不打 tag、不删分支、不改仓库设置。
+- 只推 workro/@TASK@ 这一个分支；不开 PR；不推默认分支；不 force-push（包括改写已推送的 ask / done 提交）；不打 tag、不删分支、不改仓库设置。
 - 不新增依赖；不改下文任务书「允许写入的文件」清单外的文件（CLOUD_ASK.md 除外，仅用于提问）。
 - 交付在 macOS（自带 bash 3.2、BSD 工具）上运行，你的环境是 Linux，Linux 上通过不算合格：不得只写 GNU 单平台写法（stat -c、readlink -f、date -d、sed -i 不带后缀、grep -P、find -printf），也不用 macOS 不自带的命令（flock、timeout）；确需双平台时先试 stat -c 再退 stat -f（顺序不可颠倒）；路径比较两侧都取物理路径（cd "$p" && pwd -P）；不用 shell 的 base64 命令，用 python。
 - 先跑验收命令记下基线；改完再跑，必须全绿才算完成。
 - 完成：最后一个提交的提交信息末行写 Cursor-Task: @TASK@ done，推送后结束。
 - 提问：把问题写进仓库根目录 CLOUD_ASK.md 并单独提交，提交信息末行写 Cursor-Task: @TASK@ ask，推送后停下等回答，不要自行猜测继续。
-- 推送后用 git ls-remote origin refs/heads/cursor/@TASK@ 核对，并在最终回复里贴出该行。
+- 推送后用 git ls-remote origin refs/heads/workro/@TASK@ 核对，并在最终回复里贴出该行。
 EOT
 PREAMBLE="${PREAMBLE//@TASK@/${TASK}}"
 
