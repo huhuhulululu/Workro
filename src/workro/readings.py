@@ -21,31 +21,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-SUPPORTED_LANES = (
-    "codex",
-    "grok",
-    "cursor",
-    "agy",
-    "claude",
-    "gemini",
-    "openai",
-    "anthropic",
-)
+SUPPORTED_LANES = ("codex", "grok", "cursor", "agy", "claude", "gemini", "openai", "anthropic")
 SUPPORTED_LANE_SET = frozenset(SUPPORTED_LANES)
 SUBSCRIPTION_LANES = frozenset({"codex", "grok", "cursor", "agy", "claude"})
 KNOWN_AGY_GROUP_WINDOWS = frozenset({
-    "Gemini Models/5h",
-    "Gemini Models/weekly",
-    "Claude and GPT models/5h",
-    "Claude and GPT models/weekly",
+    "Gemini Models/5h", "Gemini Models/weekly", "Claude and GPT models/5h", "Claude and GPT models/weekly",
 })
-VALID_REQUIRED_WINDOWS = frozenset({
-    "5h",
-    "7d",
-    "weekly",
-    "balance",
-    "cursor_models",
-}) | KNOWN_AGY_GROUP_WINDOWS
+VALID_REQUIRED_WINDOWS = frozenset({"5h", "7d", "weekly", "balance", "cursor_models"}) | KNOWN_AGY_GROUP_WINDOWS
 
 # Real lane->group/provider mappings live outside the repo in
 # WORKRO_CONFIG_DIR/readings-map.json; with no local map, group is 'unknown'.
@@ -71,19 +53,8 @@ MAX_ORCA_PAGES = 10
 MAX_FUTURE_SKEW_S = 60
 
 _TERMINAL_WORKER_STATES = frozenset({
-    "succeeded",
-    "failed",
-    "stopped",
-    "abandoned",
-    "canceled",
-    "cancelled",
-    "closed",
-    "done",
-    "completed",
-    "exited",
-    "finished",
-    "timeout",
-    "timed_out",
+    "succeeded", "failed", "stopped", "abandoned", "canceled", "cancelled", "closed",
+    "done", "completed", "exited", "finished", "timeout", "timed_out",
 })
 
 _HEADER_TS_RE = re.compile(
@@ -130,14 +101,12 @@ _CLI_TASK_FLAGS = {
 }
 _CLI_VALUE_FLAGS = {
     "agy": frozenset({
-        "--add-dir", "--agent", "--conversation", "--effort", "--input-format",
-        "--json-schema", "--log-file", "--mode", "--model", "--output-format",
-        "--print-timeout", "--project", "--settings", "-r",
+        "--add-dir", "--agent", "--conversation", "--effort", "--input-format", "--json-schema",
+        "--log-file", "--mode", "--model", "--output-format", "--print-timeout", "--project", "--settings", "-r",
     }),
     "cursor-agent": frozenset({
-        "--api-key", "-H", "--header", "-e", "--endpoint", "--output-format",
-        "--mode", "--model", "--sandbox", "--workspace", "--add-dir",
-        "--plugin-dir", "-w", "--worktree", "--worktree-base", "--resume",
+        "--api-key", "-H", "--header", "-e", "--endpoint", "--output-format", "--mode", "--model",
+        "--sandbox", "--workspace", "--add-dir", "--plugin-dir", "-w", "--worktree", "--worktree-base", "--resume",
     }),
 }
 _GLOBAL_TASK_MARKER_TOKENS = frozenset({
@@ -153,16 +122,60 @@ RunCmdFn = Callable[[Sequence[str], Optional[float], Optional[Dict[str, str]]], 
 
 
 def _as_dict(doc: Any, key: str) -> Dict[str, Any]:
-    if not isinstance(doc, dict):
-        return {}
-    value = doc.get(key)
+    value = doc.get(key) if isinstance(doc, dict) else None
     return value if isinstance(value, dict) else {}
 
 
 def _window_tuple(raw: Any) -> Optional[Tuple[str, ...]]:
-    if isinstance(raw, (list, tuple)) and raw:
-        return tuple(raw)
-    return None
+    return tuple(raw) if isinstance(raw, (list, tuple)) and raw else None
+
+
+def _stripped(value: Any) -> Optional[str]:
+    text = value.strip() if isinstance(value, str) else ""
+    return text or None
+
+
+def _known_family(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and value in VALID_FAMILIES else None
+
+
+def _paid_allowed(lane: str, paid: Any) -> bool:
+    return isinstance(paid, bool) and not (lane in SUBSCRIPTION_LANES and paid)
+
+
+def _std_window_key(name: str) -> Optional[str]:
+    if name == "5h":
+        return "5h"
+    return "7d" if name in ("7d", "weekly") else None
+
+
+def _note_min(mapping: Dict[Any, Any], key: Any, value: Any) -> None:
+    prev = mapping.get(key)
+    mapping[key] = value if prev is None else min(prev, value)
+
+
+def _min_over(pattern: re.Pattern, text: str, parse: Callable[[str], Optional[Any]]) -> Optional[Any]:
+    vals = [item for match in pattern.finditer(text) for item in (parse(match.group(1)),) if item is not None]
+    return min(vals) if vals else None
+
+
+def _agy_parts(detail: str) -> Tuple[Optional[re.Match], str]:
+    match = _AGY_REPORT_RE.search(detail)
+    return match, (detail[: match.start()].rstrip(" ·") if match else detail)
+
+
+def _ps_fields(text: str, width: int):
+    for line in text.splitlines():
+        parts = line.strip().split(None, width - 1)
+        if len(parts) >= width and parts[0].isdigit():
+            yield parts
+
+
+def _try_utc(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> Optional[datetime]:
+    try:
+        return datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
 def _is_fresh_at(moment: Optional[datetime], now_dt: datetime, freshness_s: int) -> bool:
@@ -222,7 +235,6 @@ def _resolve_capacity_source(
     config_dir: Optional[Any] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Optional[str], Optional[str], str]:
-    """Script path wins; else a loadable gateway config; else capacity_source_missing."""
     from . import gateway_snapshot
 
     text = _resolve_capacity_script(capacity_script)
@@ -264,9 +276,7 @@ def _validate_model_families(mf: Any) -> Optional[Dict[str, str]]:
         return None
     out: Dict[str, str] = {}
     for model_id, family in mf.items():
-        if not isinstance(model_id, str) or not model_id or model_id != model_id.strip():
-            return None
-        if not isinstance(family, str) or family not in VALID_FAMILIES:
+        if _stripped(model_id) != model_id or _known_family(family) is None:
             return None
         out[model_id] = family
     return out
@@ -274,25 +284,25 @@ def _validate_model_families(mf: Any) -> Optional[Dict[str, str]]:
 
 def _lane_map_entry(clean_lane: str, spec: Any) -> Optional[Dict[str, Any]]:
     if isinstance(spec, str):
-        group = spec.strip()
-        return {"group": group} if group else None
+        return {"group": spec.strip()} if spec.strip() else None
     if not isinstance(spec, dict) or spec.keys() - _LANE_SPEC_KEYS:
         return None
     entry: Dict[str, Any] = {}
     if "group" in spec:
-        if not isinstance(spec["group"], str) or not spec["group"].strip():
+        group = _stripped(spec["group"])
+        if group is None:
             return None
-        entry["group"] = spec["group"].strip()
+        entry["group"] = group
     if "family" in spec:
-        if not isinstance(spec["family"], str) or spec["family"] not in VALID_FAMILIES:
+        family = _known_family(spec["family"])
+        if family is None:
             return None
-        entry["family"] = spec["family"]
+        entry["family"] = family
     eff_paid = LANE_META[clean_lane][2] if clean_lane in LANE_META else True
     if "paid" in spec:
-        if not isinstance(spec["paid"], bool) or (clean_lane in SUBSCRIPTION_LANES and spec["paid"]):
+        if not _paid_allowed(clean_lane, spec["paid"]):
             return None
-        entry["paid"] = spec["paid"]
-        eff_paid = spec["paid"]
+        entry["paid"] = eff_paid = spec["paid"]
     if not _attach_required_windows(entry, spec, eff_paid, clean_lane):
         return None
     if "model_families" in spec:
@@ -306,22 +316,12 @@ def _lane_map_entry(clean_lane: str, spec: Any) -> Optional[Dict[str, Any]]:
 def _provider_map_entry(prov_name: str, spec: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(spec, dict) or spec.keys() - _PROVIDER_SPEC_KEYS:
         return None
-    lane_out = spec.get("lane", prov_name)
-    family_out = spec.get("family")
-    group_out = spec.get("group", "unknown")
-    paid_out = spec.get("paid", True)
-    lane_ok = isinstance(lane_out, str) and bool(lane_out.strip())
-    group_ok = isinstance(group_out, str) and bool(group_out.strip())
-    if (
-        not lane_ok
-        or not isinstance(family_out, str) or family_out not in VALID_FAMILIES
-        or not group_ok
-        or not isinstance(paid_out, bool)
-        or (lane_out.strip() in SUBSCRIPTION_LANES and paid_out)
-    ):
+    lane, family = _stripped(spec.get("lane", prov_name)), _known_family(spec.get("family"))
+    group, paid = _stripped(spec.get("group", "unknown")), spec.get("paid", True)
+    if lane is None or family is None or group is None or not _paid_allowed(lane, paid):
         return None
-    entry = {"lane": lane_out.strip(), "family": family_out, "group": group_out.strip(), "paid": paid_out}
-    return entry if _attach_required_windows(entry, spec, paid_out, entry["lane"]) else None
+    entry = {"lane": lane, "family": family, "group": group, "paid": paid}
+    return entry if _attach_required_windows(entry, spec, paid, lane) else None
 
 
 def _take_map_entries(raw: Mapping[str, Any], build: Callable[[str, Any], Optional[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
@@ -336,12 +336,6 @@ def _take_map_entries(raw: Mapping[str, Any], build: Callable[[str, Any], Option
 
 
 def load_readings_map(readings_map_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Load local lane->group and custom provider mappings from WORKRO_CONFIG_DIR/readings-map.json.
-
-    When the file does not exist, returns an empty valid map so unmapped lanes get group='unknown'.
-    When the file exists but is malformed (including unknown required_windows names),
-    returns valid=False so callers fail closed.
-    """
     path = Path(readings_map_path) if readings_map_path is not None else _default_readings_map_path()
     empty: Dict[str, Any] = {"lanes": {}, "providers": {}, "valid": True}
     try:
@@ -373,7 +367,6 @@ def subscription_required_windows(
     lane: str,
     readings_map: Optional[Dict[str, Any]] = None,
 ) -> Optional[Tuple[str, ...]]:
-    """Return required window keys for a subscription lane from readings-map config only."""
     rmap = readings_map if readings_map is not None else {"lanes": {}, "providers": {}, "valid": True}
     if not rmap.get("valid"):
         return None
@@ -381,7 +374,6 @@ def subscription_required_windows(
 
 
 def _parse_lane_required_windows(lane: str, paid: bool, readings_map: Optional[Dict[str, Any]]) -> Tuple[str, ...]:
-    """Config-defined required windows for capacity parsing; empty tuple when undefined."""
     rw = _lookup_lane_required_windows(lane, readings_map) if isinstance(readings_map, dict) and readings_map.get("valid") else None
     return rw if rw else (("balance",) if paid else ())
 
@@ -399,30 +391,26 @@ def _iso_utc(dt: datetime) -> str:
 
 
 def _parse_iso(raw: str) -> Optional[datetime]:
-    if not isinstance(raw, str):
+    match = _FULL_ISO_RE.match(raw.strip()) if isinstance(raw, str) else None
+    if not match:
         return None
-    m = _FULL_ISO_RE.match(raw.strip())
-    if not m:
-        return None
-    year, month, day, hour, minute = (int(m.group(i)) for i in range(1, 6))
-    second = int(m.group(6) or 0)
-    tz_raw = m.group(7) or "Z"
+    tz_raw = match.group(7) or "Z"
     if tz_raw == "Z":
         tz = timezone.utc
     else:
-        sign = 1 if tz_raw[0] == "+" else -1
         tz_clean = tz_raw[1:].replace(":", "")
-        if len(tz_clean) != 4:
-            return None
-        hours, minutes = int(tz_clean[:2]), int(tz_clean[2:])
+        hours, minutes = (int(tz_clean[:2]), int(tz_clean[2:])) if len(tz_clean) == 4 else (99, 99)
         if hours > 23 or minutes > 59:
             return None
-        tz = timezone(sign * timedelta(hours=hours, minutes=minutes))
+        tz = timezone((1 if tz_raw[0] == "+" else -1) * timedelta(hours=hours, minutes=minutes))
     try:
-        dt = datetime(year, month, day, hour, minute, second, tzinfo=tz).astimezone(timezone.utc)
+        dt = datetime(
+            int(match.group(1)), int(match.group(2)), int(match.group(3)),
+            int(match.group(4)), int(match.group(5)), int(match.group(6) or 0), tzinfo=tz,
+        ).astimezone(timezone.utc)
     except ValueError:
         return None
-    return None if dt.year < 2000 else dt
+    return dt if dt.year >= 2000 else None
 
 
 def _parse_reset_at(raw: str, ref_dt: datetime) -> Optional[str]:
@@ -432,39 +420,25 @@ def _parse_reset_at(raw: str, ref_dt: datetime) -> Optional[str]:
     full = _parse_iso(text)
     if full is not None:
         return _iso_utc(full)
-    m = _SHORT_RESET_RE.match(text)
-    if not m:
+    match = _SHORT_RESET_RE.match(text)
+    if not match:
         return None
-    month, day, hour, minute = (int(m.group(i)) for i in range(1, 5))
-    year = ref_dt.year
-    try:
-        cand = datetime(year, month, day, hour, minute, 0, tzinfo=timezone.utc)
-    except ValueError:
-        # Handle Feb 29 across leap-year boundary.
-        try:
-            cand = datetime(year + 1, month, day, hour, minute, 0, tzinfo=timezone.utc)
-        except ValueError:
-            return None
-    # Handle Dec -> Jan rollover when capacity.sh omits YYYY-.
-    if (ref_dt - cand).days > 180:
-        try:
-            cand = datetime(year + 1, month, day, hour, minute, 0, tzinfo=timezone.utc)
-        except ValueError:
-            return None
-    return _iso_utc(cand)
+    month, day, hour, minute = (int(match.group(i)) for i in range(1, 5))
+    # Feb 29 rolls to the next year; a short date more than half a year behind rolls forward too.
+    cand = _try_utc(ref_dt.year, month, day, hour, minute) or _try_utc(ref_dt.year + 1, month, day, hour, minute)
+    if cand is not None and (ref_dt - cand).days > 180:
+        cand = _try_utc(ref_dt.year + 1, month, day, hour, minute)
+    return None if cand is None else _iso_utc(cand)
 
 
 def _sanitize_handle(raw: str) -> str:
     text = (raw or "").strip()
+    unsafe = (
+        not text or text == "-" or any(ch in text for ch in "@/\\") or any(ch.isspace() for ch in text)
+        or _EMAIL_RE.search(text) or _SECRET_RE.search(text) or len(text) > 40
+    )
     if not text or text == "-":
         return "unknown"
-    unsafe = (
-        any(ch in text for ch in "@/\\")
-        or any(ch.isspace() for ch in text)
-        or _EMAIL_RE.search(text)
-        or _SECRET_RE.search(text)
-        or len(text) > 40
-    )
     if unsafe:
         return "acct-%s" % hashlib.sha256(text.encode("utf-8")).hexdigest()[:6]
     return text
@@ -500,7 +474,6 @@ def _extract_limit_number(doc: Dict[str, Any], keys: Sequence[str], default: int
 
 
 def _parse_local_workers(doc: Dict[str, Any]) -> Tuple[Optional[int], Optional[int], bool]:
-    """Validate local_workers as exactly [soft, hard] ints with 1 <= soft <= hard."""
     if "local_workers" not in doc:
         return None, None, False
     val = doc["local_workers"]
@@ -519,7 +492,6 @@ def _parse_local_workers(doc: Dict[str, Any]) -> Tuple[Optional[int], Optional[i
 
 
 def load_limits(limits_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Load threshold limits from the operator's limits.json or an explicit path."""
     path = Path(limits_path) if limits_path is not None else _default_limits_path()
     defaults = {
         "freshness_s": DEFAULT_FRESHNESS_S,
@@ -536,7 +508,6 @@ def load_limits(limits_path: Optional[Path] = None) -> Dict[str, Any]:
 
 
 def parse_limits(doc: Dict[str, Any], filename: str = "limits.json") -> Dict[str, Any]:
-    """Validate thresholds from an already loaded limits document."""
     freshness_s, ok1 = _extract_limit_number(doc, ("freshness_s",), DEFAULT_FRESHNESS_S)
     max_procs, ok2 = _extract_limit_number(
         doc,
@@ -557,32 +528,23 @@ def parse_limits(doc: Dict[str, Any], filename: str = "limits.json") -> Dict[str
     return result
 
 
+_KEPT_WINDOW_KEYS = ("5h", "7d", "cursor_models", "30d", "balance")
+
+
 def _make_account(
-    lane: str,
-    account: str,
-    state: str,
-    family: Optional[str] = None,
-    group: Optional[str] = None,
-    paid: Optional[bool] = None,
-    windows: Optional[Dict[str, Optional[Any]]] = None,
-    cooldown_until: Optional[str] = None,
-    reset_at: Optional[str] = None,
+    lane: str, account: str, state: str, family: Optional[str] = None, group: Optional[str] = None,
+    paid: Optional[bool] = None, windows: Optional[Dict[str, Optional[Any]]] = None,
+    cooldown_until: Optional[str] = None, reset_at: Optional[str] = None,
 ) -> Dict[str, Any]:
     def_family, def_group, def_paid = LANE_META.get(lane, ("openai", "unknown", True))
-    win = windows if windows is not None else {}
-    out_windows = {k: v for k, v in win.items() if v is not None or k in ("5h", "7d", "cursor_models", "30d", "balance")}
-    if not out_windows and win:
-        out_windows = dict(win)
+    win = windows or {}
+    kept = {key: value for key, value in win.items() if value is not None or key in _KEPT_WINDOW_KEYS}
     return {
-        "lane": lane,
-        "account": account,
-        "family": family or def_family,
-        "group": group or def_group,
+        "lane": lane, "account": account, "family": family or def_family, "group": group or def_group,
         "paid": def_paid if paid is None else bool(paid),
         "state": state if state in ("enough", "exhausted", "unknown") else "unknown",
-        "windows": out_windows,
-        "cooldown_until": cooldown_until,
-        "reset_at": reset_at,
+        "windows": kept or (dict(win) if win else {}),
+        "cooldown_until": cooldown_until, "reset_at": reset_at,
     }
 
 
@@ -605,43 +567,30 @@ def _pct_token(raw: str) -> Optional[Any]:
 
 
 def _min_pct(pattern: re.Pattern, detail: str) -> Optional[Any]:
-    vals = [v for m in pattern.finditer(detail) for v in (_parse_pct_number(m.group(1)),) if v is not None]
-    return min(vals) if vals else None
-
-
-def _ensure_agy_group(group_windows: Dict[str, Dict[str, Optional[Any]]], group_order: List[str], gname: str) -> None:
-    if gname not in group_windows:
-        group_windows[gname] = {"5h": None, "7d": None}
-        group_order.append(gname)
+    return _min_over(pattern, detail, _parse_pct_number)
 
 
 def _note_agy_pct(
-    group_windows: Dict[str, Dict[str, Optional[Any]]],
-    group_order: List[str],
-    group_zero: set,
-    group_unparsed: set,
-    gname: str,
-    raw_val: str,
-    wkey: Optional[str] = None,
+    group_windows: Dict[str, Dict[str, Optional[Any]]], group_order: List[str], group_zero: set,
+    group_unparsed: set, gname: str, raw_val: str, wkey: Optional[str] = None,
 ) -> None:
-    _ensure_agy_group(group_windows, group_order, gname)
+    if gname not in group_windows:
+        group_windows[gname] = {"5h": None, "7d": None}
+        group_order.append(gname)
     val = _pct_token(raw_val)
     if val is None:
         group_unparsed.add(gname)
     elif wkey:
-        prev = group_windows[gname][wkey]
-        group_windows[gname][wkey] = val if prev is None else min(prev, val)
+        _note_min(group_windows[gname], wkey, val)
     if val == 0:
         group_zero.add(gname)
 
 
 def _agy_window_ok(req: str, detail: str, win: Mapping[str, Any], group_name: str, group_unparsed: Sequence[str]) -> bool:
-    if req == "5h" or req in ("7d", "weekly"):
-        key = "5h" if req == "5h" else "7d"
+    key = _std_window_key(req)
+    if key:
         return win.get(key) is not None and group_name not in group_unparsed
-    if req in KNOWN_AGY_GROUP_WINDOWS:
-        return _parse_agy_named_window_pct(detail, req) is not None
-    return False
+    return req in KNOWN_AGY_GROUP_WINDOWS and _parse_agy_named_window_pct(detail, req) is not None
 
 
 def _agy_required_windows_present(
@@ -676,75 +625,70 @@ def _agy_group_state(status, g, windows_complete, has_zero, ok_set, breakdown, h
     return "enough"
 
 
+def _remember_group(group_order: List[str], gname: str) -> None:
+    if gname and gname not in group_order:
+        group_order.append(gname)
+
+
 def _parse_agy_row(
-    account: str,
-    detail: str,
-    status: str,
-    reset_at: Optional[str],
-    req_windows: Sequence[str] = (),
+    account: str, detail: str, status: str, reset_at: Optional[str], req_windows: Sequence[str] = (),
 ) -> List[Dict[str, Any]]:
     group_windows: Dict[str, Dict[str, Optional[Any]]] = {}
     group_order: List[str] = []
-    group_zero: set = set()
-    group_unparsed: set = set()
-    report_match = _AGY_REPORT_RE.search(detail)
-    win_part = detail[: report_match.start()].rstrip(" ·") if report_match else detail
+    group_zero, group_unparsed = set(), set()
+    report_match, win_part = _agy_parts(detail)
     for seg in win_part.split("·"):
-        s = seg.strip()
-        if not s:
+        piece = seg.strip()
+        matched = _AGY_WIN_RE.match(piece) if piece else None
+        if matched:
+            wkey = "5h" if matched.group("win").lower().startswith("5") else "7d"
+            _note_agy_pct(
+                group_windows, group_order, group_zero, group_unparsed,
+                matched.group("group").strip(), matched.group("val"), wkey,
+            )
             continue
-        m = _AGY_WIN_RE.match(s)
-        if m:
-            wkey = "5h" if m.group("win").lower().startswith("5") else "7d"
-            _note_agy_pct(group_windows, group_order, group_zero, group_unparsed, m.group("group").strip(), m.group("val"), wkey)
+        if "/" not in piece:
             continue
-        if "/" not in s:
-            continue
-        gname, rest = s.rsplit("/", 1)
-        gname = gname.strip()
-        rtoks = rest.strip().split()
-        if gname and len(rtoks) >= 2:
-            _note_agy_pct(group_windows, group_order, group_zero, group_unparsed, gname, rtoks[-1])
-
+        gname, rest = piece.rsplit("/", 1)
+        tokens = rest.strip().split()
+        if gname.strip() and len(tokens) >= 2:
+            _note_agy_pct(group_windows, group_order, group_zero, group_unparsed, gname.strip(), tokens[-1])
     ok_groups: List[str] = []
     breakdown_states: Dict[str, str] = {}
     if report_match:
         ok_raw = report_match.group("ok").strip()
         if ok_raw and ok_raw != "无":
             for item in ok_raw.split("、"):
-                g = item.strip()
-                if not g:
-                    continue
-                ok_groups.append(g)
-                if g not in group_order:
-                    group_order.append(g)
-        for item in ((report_match.group("breakdown") or "").strip().split("，") if (report_match.group("breakdown") or "").strip() else ()):
-            im = _AGY_BREAKDOWN_ITEM_RE.match(item.strip())
-            if not im:
+                gname = item.strip()
+                if gname:
+                    ok_groups.append(gname)
+                    _remember_group(group_order, gname)
+        breakdown = (report_match.group("breakdown") or "").strip()
+        for item in breakdown.split("，") if breakdown else ():
+            parsed = _AGY_BREAKDOWN_ITEM_RE.match(item.strip())
+            if not parsed:
                 continue
-            g = im.group("group").strip()
-            if g not in group_order:
-                group_order.append(g)
-            breakdown_states[g] = _AGY_BREAKDOWN_STATE.get(im.group("word"), "unknown")
-
+            gname = parsed.group("group").strip()
+            _remember_group(group_order, gname)
+            breakdown_states[gname] = _AGY_BREAKDOWN_STATE.get(parsed.group("word"), "unknown")
     if not group_order:
         std_win = _parse_standard_windows(detail)
         # Unparsed or missing AGY windows must never fall back to status='可用' as enough.
         fallback = "exhausted" if _has_zero_key_window("agy", detail, std_win) or status in ("暂停", "余量低") else "unknown"
         return [_make_account(lane="agy", account=account, state=fallback, windows=std_win, reset_at=reset_at)]
-
-    ok_set = set(ok_groups)
-    has_report = bool(report_match)
-    results: List[Dict[str, Any]] = []
-    for g in group_order:
-        win = group_windows.get(g, {"5h": None, "7d": None})
+    ok_set, has_report, results = set(ok_groups), bool(report_match), []
+    for gname in group_order:
+        win = group_windows.get(gname, {"5h": None, "7d": None})
         w5, w7 = win.get("5h"), win.get("7d")
-        complete = w5 is not None and w7 is not None and g not in group_unparsed and _agy_required_windows_present(
-            req_windows, detail, group_windows, group_unparsed, g
+        complete = (
+            w5 is not None and w7 is not None and gname not in group_unparsed
+            and _agy_required_windows_present(req_windows, detail, group_windows, group_unparsed, gname)
         )
-        gstate = _agy_group_state(status, g, complete, g in group_zero or w5 == 0 or w7 == 0, ok_set, breakdown_states, has_report)
+        gstate = _agy_group_state(
+            status, gname, complete, gname in group_zero or w5 == 0 or w7 == 0, ok_set, breakdown_states, has_report,
+        )
         results.append(_make_account(
-            lane="agy", account=account, state=gstate, family=_infer_agy_family(g), group=g, paid=False,
+            lane="agy", account=account, state=gstate, family=_infer_agy_family(gname), group=gname, paid=False,
             windows=win, reset_at=None if (status == "部分受限" and gstate == "enough") else reset_at,
         ))
     return results
@@ -763,8 +707,7 @@ def _has_unparsable_window_segment(detail: str, key: str) -> bool:
 
 
 def _parse_cursor_models_pct(detail: str) -> Optional[Any]:
-    vals = [v for m in _CURSOR_MODELS_RE.finditer(detail) for v in (_pct_token(m.group(1)),) if v is not None]
-    return min(vals) if vals else None
+    return _min_over(_CURSOR_MODELS_RE, detail, _pct_token)
 
 
 def _parse_balance_value(detail: str) -> Optional[float]:
@@ -802,19 +745,16 @@ def _parse_agy_named_window_pct(detail: str, named_window: str) -> Optional[Any]
         return None
     target_group, target_win = named_window.rsplit("/", 1)
     target_key = (target_group.strip().lower(), _norm_agy_win_name(target_win))
-    report_match = _AGY_REPORT_RE.search(detail)
-    win_part = detail[: report_match.start()].rstrip(" ·") if report_match else detail
-
+    _match, win_part = _agy_parts(detail)
     vals = []
     for seg in win_part.split("·"):
-        s = seg.strip()
-        m = _AGY_WIN_RE.match(s)
-        if not m:
+        matched = _AGY_WIN_RE.match(seg.strip())
+        if not matched:
             continue
-        seg_key = (m.group("group").strip().lower(), _norm_agy_win_name(m.group("win")))
+        seg_key = (matched.group("group").strip().lower(), _norm_agy_win_name(matched.group("win")))
         if seg_key != target_key:
             continue
-        raw_val = m.group("val").strip()
+        raw_val = matched.group("val").strip()
         if not raw_val.endswith("%"):
             return None
         parsed = _parse_pct_number(raw_val)
@@ -825,18 +765,16 @@ def _parse_agy_named_window_pct(detail: str, named_window: str) -> Optional[Any]
 
 
 def _configured_window_ok(req: str, detail: str, windows: Mapping[str, Any]) -> bool:
-    """One required window is present and usable. Unknown names fail closed."""
-    if req == "5h" or req in ("7d", "weekly"):
-        key = "5h" if req == "5h" else "7d"
+    key = _std_window_key(req)
+    if key:
         return windows.get(key) is not None and not _has_unparsable_window_segment(detail, key)
     if req == "cursor_models":
-        cm = windows.get("cursor_models")
-        if cm is None:
-            cm = _parse_cursor_models_pct(detail)
-        return cm is not None and cm > 0
+        cursor = windows.get("cursor_models")
+        cursor = _parse_cursor_models_pct(detail) if cursor is None else cursor
+        return cursor is not None and cursor > 0
     if req == "balance":
-        bal = _parse_balance_value(detail)
-        return bal is not None and bal > 0
+        balance = _parse_balance_value(detail)
+        return balance is not None and balance > 0
     if req in KNOWN_AGY_GROUP_WINDOWS:
         pct = _parse_agy_named_window_pct(detail, req)
         return pct is not None and pct > 0
@@ -872,47 +810,47 @@ def _normalize_account_handle(raw: str) -> Optional[str]:
 def _window_reading(window: str, detail: str, windows: Mapping[str, Any]) -> Any:
     if window in KNOWN_AGY_GROUP_WINDOWS:
         return _parse_agy_named_window_pct(detail, window)
-    return windows.get("7d" if window == "weekly" else window)
+    return windows.get(_std_window_key(window) or window)
+
+
+def _availability_reason(row, status, threshold, required_windows, detail):
+    reason = _STATUS_UNAVAILABLE.get(status)
+    if reason is None and row["state"] == "exhausted":
+        return "low_headroom"
+    if reason is None and (row["state"] != "enough" or threshold is None):
+        return "unknown"
+    if reason is not None:
+        return reason
+    for window in required_windows:
+        if window == "balance":
+            continue
+        value = _window_reading(window, detail, row["windows"])
+        if value is None:
+            return "unknown"
+        if value < threshold:
+            return "low_headroom"
+    return None
 
 
 def _mark_capacity_availability(row, status, threshold, required_windows, detail):
-    reason = _STATUS_UNAVAILABLE.get(status)
-    if reason is None and row["state"] == "exhausted":
-        reason = "low_headroom"
-    if reason is None and (row["state"] != "enough" or threshold is None):
-        reason = "unknown"
-    if reason is None:
-        for window in required_windows:
-            if window == "balance":
-                continue
-            value = _window_reading(window, detail, row["windows"])
-            if value is None:
-                reason = "unknown"
-                break
-            if value < threshold:
-                reason = "low_headroom"
-                break
+    reason = _availability_reason(row, status, threshold, required_windows, detail)
     if reason is not None:
         row["capacity_unavailable"] = reason
 
 
 def restrict_lane_accounts(lane, accounts, *, fresh, now_dt, capacity_fresh):
-    """Bind a lane to its configured summary account without falling back to another account."""
     if "account_ref" not in lane:
         logging.getLogger(__name__).debug("lane %s: no_account_ref", lane["id"])
         return accounts, None
-    account_ref = lane["account_ref"]
-    bound = [row for row in accounts if row.get("account") == account_ref]
+    bound = [row for row in accounts if row.get("account") == lane["account_ref"]]
     if not fresh or now_dt is None or capacity_fresh is not True or not bound:
         return [], "reading_stale"
     if len(bound) != 1:
         return [], "unknown"
     row = bound[0]
-    reset = row.get("reset_at")
-    if reset is not None:
-        reset_at = _parse_iso(reset)
-        if reset_at is None or reset_at <= now_dt:
-            return [], "reading_stale"
+    reset_at = _parse_iso(row["reset_at"]) if row.get("reset_at") is not None else None
+    if row.get("reset_at") is not None and (reset_at is None or reset_at <= now_dt):
+        return [], "reading_stale"
     reason = row.get("capacity_unavailable")
     if reason in ("paused", "low_headroom", "unknown"):
         return [], reason
@@ -927,7 +865,6 @@ def parse_capacity_summary(
     freshness_s: int = DEFAULT_FRESHNESS_S,
     readings_map: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Parse `capacity.sh summary` stdout into the shared accounts list."""
     accounts, _gen_at, _fresh = _parse_capacity_summary_with_meta(
         text, now=now, freshness_s=freshness_s, readings_map=readings_map
     )
@@ -967,10 +904,35 @@ def _resolve_channel_meta(
     )
 
 
+def _capacity_lane_row(meta, account, detail, status, reset_at, threshold):
+    lane = meta["lane"]
+    paid = False if lane in SUBSCRIPTION_LANES else meta["paid"]
+    windows = _parse_standard_windows(detail)
+    req_windows = meta["required_windows"]
+    if "cursor_models" in req_windows:
+        cursor_models = _parse_cursor_models_pct(detail)
+        if cursor_models is not None:
+            windows["cursor_models"] = cursor_models
+    if (lane in SUBSCRIPTION_LANES or not paid) and "balance" in req_windows:
+        req_windows = ()
+    balance = _parse_balance_value(detail) if (paid and "balance" in req_windows) else None
+    zero = _has_zero_key_window(lane, detail, windows) or (balance is not None and balance <= 0)
+    if zero or status in ("暂停", "余量低"):
+        state = "exhausted"
+    elif status == "可用":
+        state = "enough" if _required_windows_satisfied(req_windows, detail, windows) else "unknown"
+    else:
+        state = "unknown"
+    row = _make_account(
+        lane=lane, account=account, state=state, family=meta["family"], group=meta["group"],
+        paid=paid, windows=windows, reset_at=reset_at,
+    )
+    _mark_capacity_availability(row, status, threshold, req_windows, detail)
+    return row
+
+
 def _parse_capacity_summary_with_meta(
-    text: str,
-    now: Optional[datetime] = None,
-    freshness_s: int = DEFAULT_FRESHNESS_S,
+    text: str, now: Optional[datetime] = None, freshness_s: int = DEFAULT_FRESHNESS_S,
     readings_map: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[datetime], bool]:
     now_dt = _now_utc(now)
@@ -978,7 +940,6 @@ def _parse_capacity_summary_with_meta(
     effective_map = None if map_invalid else readings_map
     generated_at = _extract_capacity_generated_at(text or "")
     is_fresh = _is_fresh_at(generated_at, now_dt, freshness_s)
-    ref_dt = generated_at or now_dt
     lines = (text or "").splitlines()
     threshold_match = _HEADER_THRESHOLD_RE.search("\n".join(lines[:5]))
     threshold = _parse_pct_number(threshold_match.group(1)) if threshold_match else None
@@ -988,94 +949,66 @@ def _parse_capacity_summary_with_meta(
     )
     if table_start is None:
         return [], generated_at, False
-
     accounts: List[Dict[str, Any]] = []
+    ref_dt = generated_at or now_dt
     for line in lines[table_start:]:
         stripped = line.strip()
-        if not stripped or stripped.startswith("按服务商") or stripped.startswith("异常"):
+        if not stripped or stripped.startswith(("按服务商", "异常")):
             break
         parts = stripped.split(None, 2)
-        if not parts or parts[0] == "*":
-            continue
-        meta = _resolve_channel_meta(parts[0], effective_map)
-        if meta is None or len(parts) < 2:
-            continue
-        account = _normalize_account_handle(parts[1])
+        meta = _resolve_channel_meta(parts[0], effective_map) if parts and parts[0] != "*" else None
+        account = _normalize_account_handle(parts[1]) if meta is not None and len(parts) >= 2 else None
         if account is None:
             continue
-        lane = meta["lane"]
-
-        def unknown_row() -> Dict[str, Any]:
-            return _make_account(
-                lane=lane, account=account, state="unknown",
+        tail = _ROW_TAIL_RE.match(parts[2]) if len(parts) >= 3 else None
+        if tail is None:
+            accounts.append(_make_account(
+                lane=meta["lane"], account=account, state="unknown",
                 family=meta["family"], group=meta["group"], paid=meta["paid"],
-            )
-
-        if len(parts) < 3 or not (m := _ROW_TAIL_RE.match(parts[2])):
-            accounts.append(unknown_row())
+            ))
             continue
-        detail, status = m.group("detail").strip(), m.group("status")
-        reset_at = _parse_reset_at(m.group("reset"), ref_dt)
-        if lane == "agy":
+        detail, status = tail.group("detail").strip(), tail.group("status")
+        reset_at = _parse_reset_at(tail.group("reset"), ref_dt)
+        if meta["lane"] == "agy":
             rows = _parse_agy_row(account, detail, status, reset_at, req_windows=meta["required_windows"])
             for row in rows:
                 _mark_capacity_availability(row, status, threshold, meta["required_windows"], detail)
             accounts.extend(rows)
             continue
-        # Required windows and paid flag come strictly from the lane and trusted local map,
-        # never from free text like '余额' in the detail column.
-        paid = False if lane in SUBSCRIPTION_LANES else meta["paid"]
-        windows = _parse_standard_windows(detail)
-        req_windows = meta["required_windows"]
-        if "cursor_models" in req_windows:
-            cursor_models = _parse_cursor_models_pct(detail)
-            if cursor_models is not None:
-                windows["cursor_models"] = cursor_models
-        if (lane in SUBSCRIPTION_LANES or not paid) and "balance" in req_windows:
-            req_windows = ()
-        bal_val = _parse_balance_value(detail) if (paid and "balance" in req_windows) else None
-        if _has_zero_key_window(lane, detail, windows) or (bal_val is not None and bal_val <= 0) or status in ("暂停", "余量低"):
-            state = "exhausted"
-        elif status == "可用":
-            state = "enough" if _required_windows_satisfied(req_windows, detail, windows) else "unknown"
-        else:
-            # '未知', '部分受限' on non-agy lane, or anything unexpected => unknown.
-            state = "unknown"
-        row = _make_account(
-            lane=lane, account=account, state=state, family=meta["family"],
-            group=meta["group"], paid=paid, windows=windows, reset_at=reset_at,
-        )
-        _mark_capacity_availability(row, status, threshold, req_windows, detail)
-        accounts.append(row)
-
+        accounts.append(_capacity_lane_row(meta, account, detail, status, reset_at, threshold))
     if not is_fresh or map_invalid:
         _force_unknown(accounts)
     return accounts, generated_at, (is_fresh and not map_invalid)
 
 
-# ---------- External process counting (aligned with local-run.sh OPS-18) ----------
+def _advance_option(tokens: Sequence[str], index: int, value_flags: Optional[Sequence[str]] = None, sticky: Sequence[str] = ()) -> int:
+    token = tokens[index]
+    if "=" in token or index + 1 >= len(tokens):
+        return index + 1
+    nxt = tokens[index + 1]
+    takes_value = not nxt.startswith("-") and (nxt not in sticky if value_flags is None else token.split("=", 1)[0] in value_flags)
+    return index + (2 if takes_value else 1)
+
 
 def _option_before_positional(tokens: Sequence[str], hits: Sequence[str], sticky: Sequence[str] = ()) -> bool:
-    """True when a hit appears before '--' or a positional, skipping option values."""
-    i, n = 0, len(tokens)
-    while i < n:
-        tok = tokens[i]
-        if tok == "--":
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
             return False
-        if tok in hits:
+        if token in hits:
             return True
-        if not tok.startswith("-"):
+        if not token.startswith("-"):
             return False
-        nxt = tokens[i + 1] if "=" not in tok and i + 1 < n else None
-        i += 2 if nxt is not None and not nxt.startswith("-") and nxt not in sticky else 1
+        index = _advance_option(tokens, index, None, sticky)
     return False
 
 
 def _has_task_marker_before_dash(tokens: Sequence[str]) -> bool:
-    for tok in tokens:
-        if tok == "--":
+    for token in tokens:
+        if token == "--":
             return False
-        if tok in _GLOBAL_TASK_MARKER_TOKENS or any(tok.startswith(p) for p in _GLOBAL_TASK_MARKER_PREFIXES):
+        if token in _GLOBAL_TASK_MARKER_TOKENS or token.startswith(_GLOBAL_TASK_MARKER_PREFIXES):
             return True
     return False
 
@@ -1084,18 +1017,17 @@ def _first_positional_subcmd(tokens: Sequence[str], exe_name: str) -> Optional[s
     task_flags = _CLI_TASK_FLAGS.get(exe_name, frozenset())
     value_flags = _CLI_VALUE_FLAGS.get(exe_name, frozenset())
     persistent = _PERSISTENT_ACP_SUBCMDS.get(exe_name, ())
-    i, n = 0, len(tokens)
-    while i < n:
-        tok = tokens[i]
-        if tok == "--":
-            return tokens[i + 1] if i + 1 < n and tokens[i + 1] in persistent else None
-        flag_name = tok.split("=", 1)[0]
-        if flag_name in task_flags:
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            nxt = tokens[index + 1] if index + 1 < len(tokens) else None
+            return nxt if nxt in persistent else None
+        if token.split("=", 1)[0] in task_flags:
             return None
-        if not tok.startswith("-"):
-            return tok
-        nxt = tokens[i + 1] if "=" not in tok and flag_name in value_flags and i + 1 < n else None
-        i += 2 if nxt is not None and not nxt.startswith("-") else 1
+        if not token.startswith("-"):
+            return token
+        index = _advance_option(tokens, index, value_flags)
     return None
 
 
@@ -1104,36 +1036,34 @@ def _rest_tokens_for_comm(comm_clean: str, comm_base: str, args_clean: str, toke
         return args_clean[len(comm_clean):].split()
     if tokens and os.path.basename(tokens[0]).lstrip("-") == comm_base:
         return list(tokens[1:])
-    if comm_base and args_clean:
-        marker = "/" + comm_base
-        idx = 0
-        while True:
-            pos = args_clean.find(marker, idx)
-            if pos < 0:
-                break
-            end = pos + len(marker)
-            if end == len(args_clean) or args_clean[end] in (" ", "\t"):
-                return args_clean[end:].split()
-            idx = pos + 1
+    marker = "/" + comm_base if comm_base and args_clean else ""
+    idx = 0
+    while marker:
+        pos = args_clean.find(marker, idx)
+        if pos < 0:
+            break
+        end = pos + len(marker)
+        if end == len(args_clean) or args_clean[end] in " \t":
+            return args_clean[end:].split()
+        idx = pos + 1
     return list(tokens)
 
 
 def _match_exec_and_args(exe_name: str, rest_tokens: Sequence[str]) -> bool:
     if exe_name == "cursor-agent-worker":
         return False
-    if exe_name in _PERSISTENT_ACP_SUBCMDS:
+    persistent = _PERSISTENT_ACP_SUBCMDS.get(exe_name)
+    if persistent is not None:
         if _has_task_marker_before_dash(rest_tokens):
             return True
         if exe_name == "grok":
             return list(rest_tokens) not in (["agent"], ["agent", "stdio"])
-        return _first_positional_subcmd(rest_tokens, exe_name) not in _PERSISTENT_ACP_SUBCMDS[exe_name]
+        return _first_positional_subcmd(rest_tokens, exe_name) not in persistent
     if exe_name in _DIRECT_TARGETS:
         return True
     if exe_name == "claude":
         return _option_before_positional(rest_tokens, ("-p", "--print"))
-    if exe_name == "codex":
-        return _option_before_positional(rest_tokens, ("exec",), ("exec",))
-    return False
+    return exe_name == "codex" and _option_before_positional(rest_tokens, ("exec",), ("exec",))
 
 
 _INTERP_SKIP = {
@@ -1145,41 +1075,33 @@ _INTERP_SKIP = {
 
 
 def _interp_kind(head: str) -> Optional[str]:
-    if head == "env":
-        return "env"
-    if head in _SHELL_INTERPS:
-        return "shell"
-    if head in _JS_INTERPS:
-        return "js"
-    if head in _PY_INTERPS:
-        return "py"
+    for kind, names in (("env", ("env",)), ("shell", _SHELL_INTERPS), ("js", _JS_INTERPS), ("py", _PY_INTERPS)):
+        if head in names:
+            return kind
     return None
 
 
 def _skip_interp_flags(
-    rest: Sequence[str],
-    abort_flags: Sequence[str],
-    value_flags: Sequence[str] = (),
-    short_abort_chars: str = "",
-    skip_assignments: bool = False,
+    rest: Sequence[str], abort_flags: Sequence[str], value_flags: Sequence[str] = (),
+    short_abort_chars: str = "", skip_assignments: bool = False,
 ) -> Optional[int]:
-    i, n = 0, len(rest)
-    while i < n:
-        t = rest[i]
-        if t == "--":
-            return i + 1
-        if t in abort_flags:
+    index = 0
+    while index < len(rest):
+        token = rest[index]
+        if token == "--":
+            return index + 1
+        if token in abort_flags:
             return None
-        if t in value_flags:
-            i += 2
+        if token in value_flags:
+            index += 2
             continue
-        short_flag = short_abort_chars and t.startswith("-") and not t.startswith("--") and len(t) > 1
-        if short_flag and any(ch in short_abort_chars for ch in t[1:]):
+        short = short_abort_chars and token.startswith("-") and not token.startswith("--") and len(token) > 1
+        if short and any(ch in short_abort_chars for ch in token[1:]):
             return None
-        if t.startswith("-") or (skip_assignments and "=" in t and not t.startswith("/")):
-            i += 1
+        if token.startswith("-") or (skip_assignments and "=" in token and not token.startswith("/")):
+            index += 1
             continue
-        return i
+        return index
     return None
 
 
@@ -1207,9 +1129,8 @@ def _direct_rest(comm_clean: str, args_clean: str, tokens: Sequence[str]) -> Lis
 
 
 def _is_external_exec_proc(comm: str, args: str) -> bool:
-    comm_clean = comm.strip()
+    comm_clean, args_clean = comm.strip(), args.strip()
     comm_base = os.path.basename(comm_clean).lstrip("-")
-    args_clean = args.strip()
     tokens = args_clean.split() if args_clean else []
     if comm_base == "cursor-agent-worker":
         return False
@@ -1235,70 +1156,35 @@ def _is_external_exec_proc(comm: str, args: str) -> bool:
 
 
 def count_external_procs_from_ps(
-    comm_output: str,
-    args_output: str,
-    self_pid: Optional[int] = None,
+    comm_output: str, args_output: str, self_pid: Optional[int] = None,
 ) -> Optional[int]:
-    """Count external agent execution processes from `ps` comm/args outputs."""
     if not isinstance(comm_output, str) or not isinstance(args_output, str):
         return None
     skip_pid = os.getpid() if self_pid is None else self_pid
-    args_by_pid: Dict[int, str] = {}
-    for line in args_output.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        parts = s.split(None, 1)
-        if len(parts) < 2 or not parts[0].isdigit():
-            continue
-        args_by_pid[int(parts[0])] = parts[1]
-
+    args_by_pid = {int(parts[0]): parts[1] for parts in _ps_fields(args_output, 2)}
     count = 0
     saw_row = False
-    for line in comm_output.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        parts = s.split(None, 2)
-        if len(parts) < 3 or not parts[0].isdigit():
-            continue
+    for parts in _ps_fields(comm_output, 3):
         saw_row = True
         pid = int(parts[0])
-        if pid == skip_pid:
-            continue
-        if parts[1].startswith("Z"):
-            continue
-        if _is_external_exec_proc(parts[2], args_by_pid.get(pid, "")):
+        if pid != skip_pid and not parts[1].startswith("Z") and _is_external_exec_proc(parts[2], args_by_pid.get(pid, "")):
             count += 1
-
     if not saw_row and comm_output.strip():
         return None
     return count
 
 
-# ---------- Subprocess execution & collectors ----------
-
 def _default_run_cmd(
-    argv: Sequence[str],
-    timeout: Optional[float] = None,
-    env: Optional[Dict[str, str]] = None,
+    argv: Sequence[str], timeout: Optional[float] = None, env: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, str]:
     proc = subprocess.run(
-        list(argv),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-        env=env,
+        list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, env=env,
     )
     return proc.returncode, proc.stdout.decode("utf-8", "replace")
 
 
 def _collect_accounts(
-    run_cmd: RunCmdFn,
-    now_dt: datetime,
-    freshness_s: int,
-    capacity_script: Optional[str] = None,
+    run_cmd: RunCmdFn, now_dt: datetime, freshness_s: int, capacity_script: Optional[str] = None,
     readings_map: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[datetime], bool]:
     script, err = _validate_capacity_script(capacity_script)
@@ -1310,11 +1196,10 @@ def _collect_accounts(
         rc, out = run_cmd(["bash", script, "summary"], DEFAULT_CAPACITY_TIMEOUT_S, env)
     except (OSError, subprocess.TimeoutExpired):
         return [], None, False
-
     if not isinstance(out, str):
         return [], None, False
     accounts, generated_at, is_fresh = _parse_capacity_summary_with_meta(
-        out, now=now_dt, freshness_s=freshness_s, readings_map=readings_map
+        out, now=now_dt, freshness_s=freshness_s, readings_map=readings_map,
     )
     if rc != 0:
         _force_unknown(accounts)
@@ -1323,29 +1208,21 @@ def _collect_accounts(
 
 
 def _local_worker_kind(worker: Any) -> Optional[str]:
-    """'active', 'orphan', or None when the row is not a live local worker."""
-    if not isinstance(worker, dict):
+    if not isinstance(worker, dict) or str(worker.get("host") or "local").strip().lower() != "local":
         return None
-    if str(worker.get("host") or "local").strip().lower() != "local":
-        return None
-    tstate = str(worker.get("terminalState") or "").strip().lower()
-    if (tstate and tstate != "active") or str(worker.get("state") or "").strip().lower() in _TERMINAL_WORKER_STATES:
+    terminal = str(worker.get("terminalState") or "").strip().lower()
+    if (terminal and terminal != "active") or str(worker.get("state") or "").strip().lower() in _TERMINAL_WORKER_STATES:
         return None
     liveness = str(worker.get("liveness") or "").strip().lower()
     if liveness == "exited":
         return None
     agent = worker.get("agent")
-    has_agent = isinstance(agent, str) and bool(agent.strip())
-    if liveness == "unverifiable" and not has_agent:
+    if liveness == "unverifiable" and not (isinstance(agent, str) and bool(agent.strip())):
         return "orphan"
     return "active"
 
 
-def _collect_active_workers(
-    run_cmd: RunCmdFn,
-    orca_cmd: Optional[str] = None,
-) -> Tuple[Optional[int], Optional[int]]:
-    """Return (active worker count, orphans_excluded count) from Orca worker-list."""
+def _collect_active_workers(run_cmd: RunCmdFn, orca_cmd: Optional[str] = None) -> Tuple[Optional[int], Optional[int]]:
     exe = orca_cmd or (os.environ.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
     active_ids, no_agent_ids = set(), set()
     active_anonymous = no_agent_anonymous = 0
@@ -1381,45 +1258,41 @@ def _collect_active_workers(
         if not isinstance(next_cursor, str) or next_cursor == cursor:
             return None, None
         cursor = next_cursor
-    # Pagination did not finish within page cap => fail-closed.
     return None, None
 
 
-def _collect_external_procs(run_cmd: RunCmdFn) -> Optional[int]:
+def _invoke_text(run_cmd: RunCmdFn, argv: Sequence[str], timeout: float) -> Optional[str]:
     try:
-        rc1, comm_out = run_cmd(["ps", "-ww", "-eo", "pid=,stat=,comm="], DEFAULT_PS_TIMEOUT_S, None)
-        if rc1 != 0:
-            return None
-        rc2, args_out = run_cmd(["ps", "-ww", "-eo", "pid=,args="], DEFAULT_PS_TIMEOUT_S, None)
-        if rc2 != 0:
-            return None
+        rc, out = run_cmd(argv, timeout, None)
     except (OSError, subprocess.TimeoutExpired):
+        return None
+    return out if rc == 0 else None
+
+
+def _collect_external_procs(run_cmd: RunCmdFn) -> Optional[int]:
+    comm_out = _invoke_text(run_cmd, ["ps", "-ww", "-eo", "pid=,stat=,comm="], DEFAULT_PS_TIMEOUT_S)
+    args_out = None if comm_out is None else _invoke_text(run_cmd, ["ps", "-ww", "-eo", "pid=,args="], DEFAULT_PS_TIMEOUT_S)
+    if comm_out is None or args_out is None:
         return None
     return count_external_procs_from_ps(comm_out, args_out)
 
 
 def _collect_local(
-    run_cmd: RunCmdFn,
-    max_active_workers: int,
-    max_external_procs: int,
-    orca_cmd: Optional[str] = None,
-    limits_valid: bool = True,
+    run_cmd: RunCmdFn, max_active_workers: int, max_external_procs: int,
+    orca_cmd: Optional[str] = None, limits_valid: bool = True,
 ) -> Dict[str, Any]:
     active_workers, orphans_excluded = _collect_active_workers(run_cmd, orca_cmd=orca_cmd)
     external_procs = _collect_external_procs(run_cmd)
-    if not limits_valid or active_workers is None or orphans_excluded is None:
-        state = "unknown"
-    elif external_procs is None:
+    missing = not limits_valid or active_workers is None or orphans_excluded is None or external_procs is None
+    if missing:
         state = "unknown"
     elif active_workers >= max_active_workers or external_procs >= max_external_procs:
         state = "exhausted"
     else:
         state = "enough"
     return {
-        "active_workers": active_workers,
-        "orphans_excluded": orphans_excluded,
-        "external_procs": external_procs,
-        "state": state,
+        "active_workers": active_workers, "orphans_excluded": orphans_excluded,
+        "external_procs": external_procs, "state": state,
     }
 
 
@@ -1433,16 +1306,14 @@ def _normalize_key_allow_why(allowed_val: Optional[bool], raw_why: Any) -> str:
     return "unknown"
 
 
+def _key_allow_row(key: str, account: str, model: str, allowed: Optional[bool], why: str) -> Dict[str, Any]:
+    return {"key": key, "account": account, "model": model, "allowed": allowed, "why": why}
+
+
 def _build_key_allow(
-    accounts: Sequence[Dict[str, Any]],
-    is_fresh: bool,
+    accounts: Sequence[Dict[str, Any]], is_fresh: bool,
     key_allow_provider: Optional[Callable[[Sequence[Dict[str, Any]]], List[Dict[str, Any]]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Build key_allow entries.
-
-    No read-only gateway key->account allow reader is available from the legacy
-    scripts, so default emits allowed=None (unknown) for every account handle.
-    """
     if key_allow_provider is not None:
         try:
             raw_rows = key_allow_provider(accounts)
@@ -1458,33 +1329,22 @@ def _build_key_allow(
                 allowed_val = row.get("allowed")
                 if not is_fresh or not isinstance(allowed_val, bool):
                     allowed_val = None
-                why_val = _normalize_key_allow_why(allowed_val, row.get("why"))
                 model_val = str(row.get("model") or "*").strip()
                 if _EMAIL_RE.search(model_val) or _SECRET_RE.search(model_val):
                     model_val = "*"
-                out.append({
-                    "key": _sanitize_handle(str(row.get("key") or "unknown")),
-                    "account": _sanitize_handle(str(row.get("account") or "unknown")),
-                    "model": model_val or "*",
-                    "allowed": allowed_val,
-                    "why": why_val,
-                })
+                out.append(_key_allow_row(
+                    _sanitize_handle(str(row.get("key") or "unknown")),
+                    _sanitize_handle(str(row.get("account") or "unknown")),
+                    model_val or "*", allowed_val, _normalize_key_allow_why(allowed_val, row.get("why")),
+                ))
             return out
-
-    seen = set()
-    rows: List[Dict[str, Any]] = []
+    seen, rows = set(), []
     for acct in accounts:
         pair = (acct["lane"], acct["account"])
         if pair in seen:
             continue
         seen.add(pair)
-        rows.append({
-            "key": "unknown",
-            "account": acct["account"],
-            "model": "%s/*" % acct["lane"],
-            "allowed": None,
-            "why": "unknown",
-        })
+        rows.append(_key_allow_row("unknown", acct["account"], "%s/*" % acct["lane"], None, "unknown"))
     return rows
 
 
@@ -1508,19 +1368,47 @@ def _gateway_key(raw: Any, group: Optional[str] = None) -> Tuple[Optional[str], 
     return _GATEWAY_WINDOW_KEYS.get(raw.strip().lower()), None
 
 
+def _finite_nonneg(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    number = float(val)
+    if number != number or number < 0 or number == float("inf"):
+        return None
+    return number
+
+
+def _gateway_number(row: Mapping[str, Any], key: Optional[str]) -> Optional[Any]:
+    if key == "balance":
+        return _finite_nonneg(row.get("balance"))
+    number = _finite_nonneg(None if key is None else row.get("remaining"))
+    if number is None:
+        return None
+    scaled = number * 100.0
+    if scaled > 100:
+        return None
+    return int(scaled) if scaled.is_integer() else scaled
+
+
+def _note_read(reads: Dict[Any, Any], key: Any, moment: Optional[datetime]) -> None:
+    if key not in reads:
+        reads[key] = moment
+        return
+    reads[key] = None if reads[key] is None or moment is None else min(reads[key], moment)
+
+
+def _gateway_source_ok(sources: Any, name: str) -> bool:
+    state = sources.get(name) if isinstance(sources, dict) else None
+    return isinstance(state, dict) and state.get("status") == "ok"
+
+
 def _accounts_from_gateway_snapshot(
     snap: Dict[str, Any], readings_map: Optional[Dict[str, Any]], now_dt: datetime, freshness_s: int,
 ) -> Tuple[List[Dict[str, Any]], Optional[datetime], bool]:
-    """Map fetch_snapshot quota rows onto readings accounts."""
     from . import gateway_snapshot
 
     sources = snap.get("sources") if isinstance(snap, dict) else None
-    quota_state = sources.get("quota") if isinstance(sources, dict) else None
-    agy_state = sources.get("agy") if isinstance(sources, dict) else None
     rows = snap.get("quota") if isinstance(snap, dict) else None
-    quota_ok = isinstance(quota_state, dict) and quota_state.get("status") == "ok"
-    agy_ok = isinstance(agy_state, dict) and agy_state.get("status") == "ok"
-    if not isinstance(rows, list) or not (quota_ok or agy_ok):
+    if not isinstance(rows, list) or not (_gateway_source_ok(sources, "quota") or _gateway_source_ok(sources, "agy")):
         return [], None, False
     grouped: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     read_times: List[datetime] = []
@@ -1537,8 +1425,7 @@ def _accounts_from_gateway_snapshot(
         key, gname = _gateway_key("balance" if row.get("kind") == "balance" else row.get("window"))
         group = gname or meta["group"]
         bucket = grouped.setdefault((meta["lane"], account, group), {
-            "meta": meta, "windows": {}, "held": False, "until": False, "resets": [], "reads": {},
-            "blocked": False,
+            "meta": meta, "windows": {}, "held": False, "until": False, "resets": [], "reads": {}, "blocked": False,
             "family": _infer_agy_family(group) if gname and meta["lane"] == "agy" else meta["family"],
         })
         if row.get("unhealthy") is True or (row.get("kind") != "balance" and row.get("window") is None):
@@ -1548,38 +1435,20 @@ def _accounts_from_gateway_snapshot(
         reset = gateway_snapshot.parse_time(row.get("resets_at"))
         if reset is not None:
             bucket["resets"].append(reset)
-        if key == "balance":
-            val = row.get("balance")
-            number = float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
-            if number is None or number != number or number < 0 or number == float("inf"):
-                continue
-        else:
-            rem = None if key is None else row.get("remaining")
-            if isinstance(rem, bool) or not isinstance(rem, (int, float)):
-                continue
-            number = float(rem) * 100.0
-            if number != number or number < 0 or number > 100:
-                continue
-            number = int(number) if number.is_integer() else number
-        prev = bucket["windows"].get(key)
-        bucket["windows"][key] = number if prev is None else min(prev, number)
-        seen_read = bucket["reads"]
-        if key in seen_read and (seen_read[key] is None or read_at is None):
-            seen_read[key] = None
-        elif key not in seen_read:
-            seen_read[key] = read_at
-        else:
-            seen_read[key] = min(seen_read[key], read_at)
+        number = _gateway_number(row, key)
+        if number is None:
+            continue
+        _note_min(bucket["windows"], key, number)
+        _note_read(bucket["reads"], key, read_at)
     accounts: List[Dict[str, Any]] = []
     for (lane, account, group), bucket in grouped.items():
         windows, req = bucket["windows"], bucket["meta"].get("required_windows") or ()
-        seen_read = bucket["reads"]
         req_ok = bool(req)
-        nonpositive = bucket["held"] or any(v == 0 for v in windows.values())
+        nonpositive = bucket["held"] or any(value == 0 for value in windows.values())
         for name in req:
             wkey, _gname = _gateway_key(name, group)
             val = None if wkey is None else windows.get(wkey)
-            moment = None if wkey is None else seen_read.get(wkey)
+            moment = None if wkey is None else bucket["reads"].get(wkey)
             if val is None or not _is_fresh_at(moment, now_dt, freshness_s):
                 req_ok = False
                 break
@@ -1602,91 +1471,67 @@ def _accounts_from_gateway_snapshot(
     return accounts, generated, fresh
 
 
+def _blocked_snapshot(now_dt: datetime, reason: str) -> Dict[str, Any]:
+    return {
+        "taken_at": _iso_utc(now_dt), "accounts": [], "key_allow": [],
+        "local": {"active_workers": None, "orphans_excluded": None, "external_procs": None, "state": "unknown"},
+        "reason": reason,
+    }
+
+
 def snapshot(
-    now: Optional[datetime] = None,
-    limits_path: Optional[Path] = None,
-    freshness_s: Optional[int] = None,
-    capacity_script: Optional[str] = None,
-    orca_cmd: Optional[str] = None,
+    now: Optional[datetime] = None, limits_path: Optional[Path] = None, freshness_s: Optional[int] = None,
+    capacity_script: Optional[str] = None, orca_cmd: Optional[str] = None,
     key_allow_provider: Optional[Callable[[Sequence[Dict[str, Any]]], List[Dict[str, Any]]]] = None,
-    run_cmd: Optional[RunCmdFn] = None,
-    readings_map_path: Optional[Path] = None,
-    *,
-    parsed_limits: Optional[Dict[str, Any]] = None,
-    include_accounts: bool = True,
+    run_cmd: Optional[RunCmdFn] = None, readings_map_path: Optional[Path] = None, *,
+    parsed_limits: Optional[Dict[str, Any]] = None, include_accounts: bool = True,
     gateway_runner: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
-    """Collect a full Readings snapshot conforming to Workro's shared interface."""
     now_dt = _now_utc(now)
-
-    def blocked_snapshot(reason):
-        return {
-            "taken_at": _iso_utc(now_dt), "accounts": [], "key_allow": [],
-            "local": {"active_workers": None, "orphans_excluded": None, "external_procs": None, "state": "unknown"},
-            "reason": reason,
-        }
-
     limits = load_limits(limits_path) if parsed_limits is None else parsed_limits
     if not limits["valid"]:
-        return blocked_snapshot(limits["reason"])
+        return _blocked_snapshot(now_dt, limits["reason"])
     eff_freshness = limits["freshness_s"] if freshness_s is None else int(freshness_s)
     limits_valid = eff_freshness > 0
-
     readings_map = load_readings_map(readings_map_path)
     if not readings_map["valid"]:
-        return blocked_snapshot(readings_map["reason"])
-
+        return _blocked_snapshot(now_dt, readings_map["reason"])
     runner = run_cmd or _default_run_cmd
+    accounts: List[Dict[str, Any]] = []
+    cap_fresh, taken_dt, key_allow = False, now_dt, []
     if include_accounts:
-        resolved_capacity_script, cap_err, source_kind = _resolve_capacity_source(capacity_script)
-        if cap_err is not None or (source_kind == "script" and resolved_capacity_script is None):
-            return blocked_snapshot(cap_err or "capacity_source_missing")
+        resolved_script, cap_err, source_kind = _resolve_capacity_source(capacity_script)
+        if cap_err is not None or (source_kind == "script" and resolved_script is None):
+            return _blocked_snapshot(now_dt, cap_err or "capacity_source_missing")
+        fresh_s = eff_freshness if limits_valid else 0
         if source_kind == "gateway":
             from . import gateway_snapshot
             accounts, generated_at, cap_fresh = _accounts_from_gateway_snapshot(
-                gateway_snapshot.fetch_snapshot(now=now_dt, runner=gateway_runner),
-                readings_map, now_dt, eff_freshness if limits_valid else 0,
+                gateway_snapshot.fetch_snapshot(now=now_dt, runner=gateway_runner), readings_map, now_dt, fresh_s,
             )
         else:
             accounts, generated_at, cap_fresh = _collect_accounts(
-                runner, now_dt=now_dt, freshness_s=eff_freshness if limits_valid else 0,
-                capacity_script=resolved_capacity_script, readings_map=readings_map,
+                runner, now_dt=now_dt, freshness_s=fresh_s,
+                capacity_script=resolved_script, readings_map=readings_map,
             )
         if not limits_valid:
             cap_fresh = False
             _force_unknown(accounts)
         taken_dt = generated_at if generated_at is not None and generated_at <= now_dt else now_dt
-
         try:
             key_allow = _build_key_allow(
-                accounts,
-                is_fresh=cap_fresh,
-                key_allow_provider=key_allow_provider if limits_valid else None,
+                accounts, is_fresh=cap_fresh, key_allow_provider=key_allow_provider if limits_valid else None,
             )
         except ConfigFileError as exc:
-            return blocked_snapshot(str(exc))
-    else:
-        accounts = []
-        cap_fresh = False
-        taken_dt = now_dt
-        key_allow = []
-
+            return _blocked_snapshot(now_dt, str(exc))
     local = _collect_local(
-        runner,
-        max_active_workers=limits["max_active_workers"],
-        max_external_procs=limits["max_external_procs"],
-        orca_cmd=orca_cmd,
-        limits_valid=limits_valid,
+        runner, max_active_workers=limits["max_active_workers"], max_external_procs=limits["max_external_procs"],
+        orca_cmd=orca_cmd, limits_valid=limits_valid,
     )
-    result = {
-        "taken_at": _iso_utc(taken_dt),
-        "capacity_fresh": cap_fresh,
-        "accounts": accounts,
-        "key_allow": key_allow,
-        "local": local,
+    return {
+        "taken_at": _iso_utc(taken_dt), "capacity_fresh": cap_fresh,
+        "accounts": accounts, "key_allow": key_allow, "local": local,
     }
-    return result
-
 
 def main() -> int:
     result = snapshot()
