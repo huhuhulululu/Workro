@@ -157,6 +157,27 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         fields = {k: row[k] for k in exec_local.ExecutionResult.__dataclass_fields__ if k in row}
         return exec_local.ExecutionResult(**fields)
 
+    def test_remote_a_dispatch_rejects_old_non_agy_routes_before_submit(self) -> None:
+        ledger = Ledger(self.state)
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}):
+            for agent, family, model in (("codex", "openai", "gpt-5.4"), ("grok", "xai", "grok-4"),
+                                         ("agy", "google", "gemini-2.5-pro")):
+                record = exec_local.DispatchRecord(
+                    node_id="impl-1", task_id="impl-1", attempt_id=1, lane=f"{agent}-remote",
+                    agent=agent, model=model, effort="high", account_handle="acct-a1",
+                    target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+                    spec_text="Bounded spec", node_type="implement", family=family, fence=1,
+                )
+                result = remote_dispatch.execute_remote(record, placement="remote-a", ledger=ledger)
+                if agent == "agy":
+                    self.assertEqual(result.status, "submitted")
+                    argv, = [call["argv"] for call in _parse_fake_log(self.fake_log)]
+                    self.assertEqual(argv[argv.index("--model") + 1], model)
+                else:
+                    self.assertEqual((result.status, result.reason), ("rejected", "remote_a_requires_agy"))
+                    self.assertEqual(self.ledger_bytes(), b"")
+                    self.assertFalse(self.fake_log.exists())
+
     def test_remote_path_preflight_checks_git_root_before_submit(self) -> None:
         ssh = self.root / "ssh"
         ssh.write_text(
