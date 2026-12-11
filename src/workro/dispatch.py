@@ -13,9 +13,7 @@ from . import accept, cursor_cloud, exec_local, ledger as _ledger, policy, readi
 from .ledger import Ledger
 from .scheduler import _resolve_claimed_and_model, classify_bound_receipt
 
-DEFAULT_MAX_INFLIGHT_DISPATCHES = 3
 PLACEMENT_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_placement"
-PLANE_INFLIGHT_CAP_KEY = "plane_caps"
 LANE_INFLIGHT_CAP_KEY = route.LANE_INFLIGHT_CAP_KEY
 _NON_REPO_NODE_TYPES = frozenset({"diagnose", "host_accept", "replay"})
 _LOCAL_NODE_TYPES = frozenset({"implement", "review"}) | _NON_REPO_NODE_TYPES
@@ -232,7 +230,7 @@ def _consume_route(
     return ridx, rev, consumed, None
 
 
-def _load_allowed_models_by_agent(consumed=None, node_type=None) -> Tuple[Optional[Dict[str, Tuple[str, ...]]], Optional[str]]:
+def _load_allowed_models_by_agent(consumed=None, node_type=None, *, risk="normal") -> Tuple[Optional[Dict[str, Tuple[str, ...]]], Optional[str]]:
     try:
         routing = policy.read_config_object(policy.resolve_config_dir() / "routing.json")
     except policy.ConfigFileError as exc:
@@ -246,7 +244,8 @@ def _load_allowed_models_by_agent(consumed=None, node_type=None) -> Tuple[Option
     if consumed is not None:
         matches = [rating for rating in ratings if isinstance(rating, Mapping)
                    and rating.get("task_type") == node_type
-                   and all(rating.get(key) == consumed[key] for key in ("agent", "model", "effort", "family"))]
+                   and all(rating.get(key) == consumed[key] for key in ("agent", "model", "family"))
+                   and route._resolve_rating_effort(rating.get("effort"), risk)[0] == consumed["effort"]]
         if (not matches and "launch_model" in consumed) or any(("launch_model" in rating) != ("launch_model" in consumed)
                               or rating.get("launch_model") != consumed.get("launch_model") for rating in matches):
             return None, "route_launch_model_mismatch"
@@ -272,10 +271,6 @@ def _parse_placement_inflight_caps(limits_doc: Mapping[str, Any]) -> Tuple[Optio
     return route._parse_inflight_cap_map(limits_doc, PLACEMENT_INFLIGHT_CAP_KEY, min_val=1)
 
 
-def _parse_plane_inflight_caps(limits_doc: Mapping[str, Any]) -> Tuple[Optional[Dict[str, int]], bool]:
-    return route._parse_inflight_cap_map(limits_doc, PLANE_INFLIGHT_CAP_KEY, min_val=0)
-
-
 def _parse_lane_inflight_caps(limits_doc: Mapping[str, Any]) -> Tuple[Optional[Dict[str, int]], bool]:
     return route._parse_inflight_cap_map(limits_doc, LANE_INFLIGHT_CAP_KEY, min_val=0)
 
@@ -286,13 +281,14 @@ def _load_all_inflight_caps() -> Tuple[Optional[int], Optional[Dict[str, int]], 
     except policy.ConfigFileError as exc:
         return None, None, None, str(exc)
     placement_caps, map_ok = _parse_placement_inflight_caps(limits_doc)
-    plane_caps, plane_ok = _parse_plane_inflight_caps(limits_doc)
+    plane_caps, plane_error = route._parse_plane_caps(limits_doc)
+    if plane_error:
+        return None, None, None, plane_error
     lane_caps, lane_ok = _parse_lane_inflight_caps(limits_doc)
-    default_total = sum(plane_caps.values()) if (plane_ok and plane_caps) else DEFAULT_MAX_INFLIGHT_DISPATCHES
     total_cap, total_ok = readings._extract_limit_number(
-        limits_doc, ("max_inflight_dispatches",), default_total
+        limits_doc, ("max_inflight_dispatches",), sum(plane_caps.values())
     )
-    if not total_ok or not map_ok or not plane_ok or not lane_ok or placement_caps is None or plane_caps is None or lane_caps is None:
+    if not total_ok or not map_ok or not lane_ok or placement_caps is None or lane_caps is None:
         return None, None, None, "invalid threshold in limits.json"
     merged_placement_caps = dict(placement_caps)
     for key, cap in plane_caps.items():
@@ -700,14 +696,11 @@ def batch_worker_cap(config_dir: Optional[str], *, example_dir: Optional[Path] =
         )
     except policy.ConfigFileError as exc:
         raise ValueError(f"batch: {exc}") from exc
-    if PLANE_INFLIGHT_CAP_KEY in limits:
-        caps, valid = _parse_plane_inflight_caps(limits)
-        if not valid or caps is None:
-            raise ValueError("batch: invalid plane_caps in limits.json")
-        total = sum(caps.values())
-        if total < 1:
-            raise ValueError("batch: no worker capacity in plane_caps")
-        return total
+    if route.PLANE_CAP_KEY in limits:
+        caps, error = route._parse_plane_caps(limits)
+        if error:
+            raise ValueError(f"batch: {error}")
+        return sum(caps.values())
     _, hard, valid = readings._parse_local_workers(limits)
     if not valid or hard is None:
         raise ValueError("batch: invalid local_workers in limits.json")
@@ -895,7 +888,8 @@ def dispatch_node(
     if _inflight_cap_exceeded(initial_events, target_placement, inflight_cap, placement_caps, exec_lane, lane_caps):
         return _refuse_dispatch("workro_inflight_cap")
 
-    allowed_models, models_err = _load_allowed_models_by_agent(consumed, node_type)
+    risk = node.get("risk", "normal")
+    allowed_models, models_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
     if models_err is not None or allowed_models is None:
         return _refuse_dispatch(models_err or "invalid_model_config")
 
@@ -936,7 +930,7 @@ def dispatch_node(
     except exec_local.ExecLocalError as exc:
         return _refuse_dispatch(exc.code)
     def _recheck_under_lock() -> Optional[str]:
-        _, config_err = _load_allowed_models_by_agent(consumed, node_type)
+        _, config_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
         if config_err:
             return config_err
         cur, cur_err = load_node_state(ledger, node_id, find_node_context, reject_done=True)

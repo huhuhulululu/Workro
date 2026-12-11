@@ -20,10 +20,10 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "config"
 class CommittedExamplesTest(unittest.TestCase):
     def test_committed_example_bytes_match_reviewed_sha256(self):
         expected = {
-            "lanes.json": "aad29044e19e775d1fa0e9f1f14f2966018dcb8aa329dcd1a474326184e61fa6",
-            "limits.json": "8b78091be9c24549e70dd039947fffa57948d2c76b557d0cdea0cd7e5b64a1f0",
+            "lanes.json": "87904008e9e1feb483a36b01b46ae137bcda7a4d58599561f57a872e17abf32f",
+            "limits.json": "466eabc36fb0c2c71897267d44da38e007b1778f22521b0b82c16c4a4911d3e5",
             "repo-policy.json": "d507b9cec10d0bf598b699e1f5956674a2bfe1df3c6d5b1816be823a43dbde83",
-            "routing.json": "29c91dfdbbcf6743963a5c4ce38731f6765cea6a8f3d5aff8be6cba140d2e0cc",
+            "routing.json": "729a32fad718c03e90275688e72fe11fcfcf75ea89261f299c97dbf8e6eb79f8",
         }
         self.assertEqual({p.name for p in EXAMPLES.glob("*.json")}, expected.keys())
         for name, digest in expected.items():
@@ -53,7 +53,7 @@ class CommittedExamplesTest(unittest.TestCase):
         })
         paid_groups = set(routing.get("paid_accounts", {}))
         for rating in routing["ratings"]:
-            self.assertFalse(route.is_allowed_rating_source(rating["source"], rating["model"], rating["effort"])
+            self.assertFalse(route.is_allowed_rating_source(rating["source"], rating["model"], rating["effort"]["normal"])
                              and rating["group"] in paid_groups, rating["id"])
         self.assertNotIn("paid_accounts", routing)
         self.assertEqual(routing["group_members"], {})
@@ -64,6 +64,7 @@ class CommittedExamplesTest(unittest.TestCase):
             "vm_running": [2, 3], "vm_stagger_s": [30, 60], "vm_cooldown_s": 600,
             "vm_breaker_s": 3600, "pending_reviews": 3, "stack_depth": 1,
             "agy_claude_5h_percent": 30,
+            "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
         }
         limits = json.loads((EXAMPLES / "limits.json").read_text(), object_pairs_hook=unique_object)
         self.assertEqual(limits.keys(), maxima.keys())
@@ -74,6 +75,9 @@ class CommittedExamplesTest(unittest.TestCase):
                     self.assertIsInstance(value, list)
                     self.assertEqual(len(value), len(ceiling))
                     pairs = zip(value, ceiling)
+                elif isinstance(ceiling, dict):
+                    self.assertEqual(value.keys(), ceiling.keys())
+                    pairs = [(value[key], maximum) for key, maximum in ceiling.items()]
                 else:
                     pairs = [(value, ceiling)]
                 for actual, maximum in pairs:
@@ -173,8 +177,8 @@ class LocalConfigBoundaryTest(unittest.TestCase):
             with patch("workro.policy.__file__", str(checkout / "src" / "workro" / "policy.py")):
                 result = route.load_config(config_dir=checkout)
             self.assertEqual(result["reason"], "config_dir_invalid")
-            for name in ("lanes.json", "limits.json"):
-                (local / name).write_text("{}", encoding="utf-8")
+            (local / "lanes.json").write_text("{}", encoding="utf-8")
+            (local / "limits.json").write_bytes((EXAMPLES / "limits.json").read_bytes())
             self.assertNotIn("reason", route.load_config(config_dir=local))
             for alias in (Path("/var"), Path("/tmp")):
                 if alias.is_symlink() and local.is_relative_to(alias.resolve()):
