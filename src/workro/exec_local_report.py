@@ -188,47 +188,20 @@ def record_worker_report(
         local_load_delta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         ev: Dict[str, Any] = {
-            "type": ev_type,
-            "node": execution.node_id,
-            "graph": execution.task_id,
-            "feature": execution.task_id,
-            "node_type": execution.node_type,
-            "placement": execution.lane,
-            "agent": execution.agent,
-            "model": model,
-            "effort": execution.effort,
-            "account": account,
-            "family": family,
-            "attempt": execution.attempt_id,
-            "timestamp": ts,
-            "state": state,
-            "status": status,
-            "sample_ref": execution.dispatch_id,
+            "type": ev_type, "node": execution.node_id, "graph": execution.task_id, "feature": execution.task_id,
+            "node_type": execution.node_type, "placement": execution.lane, "agent": execution.agent, "model": model,
+            "effort": execution.effort, "account": account, "family": family, "attempt": execution.attempt_id,
+            "timestamp": ts, "state": state, "status": status, "sample_ref": execution.dispatch_id,
         }
-        if execution.launch_model is not None:
-            ev["launch_model"] = execution.launch_model
-        if execution.target_repo_key is not None:
-            ev["repo"] = execution.target_repo_key
-        if execution.base_sha is not None:
-            ev["sha"] = execution.base_sha
-        if commit_sha is not None:
-            ev["commit"] = commit_sha
-        if execution.fence is not None:
-            ev["fence"] = execution.fence
-        if execution.branch is not None:
-            ev["branch"] = execution.branch
-        if reason is not None:
-            ev["reason"] = reason
-        if exit_code is not None:
-            ev["exit_code"] = exit_code
-        if rel_report_path is not None:
-            ev["report_path"] = rel_report_path
-        if usage is not None:
-            ev["usage"] = usage
-        if rules_digest is not None:
-            ev["rules_digest"] = rules_digest
-        if local_load_delta is not None:
-            ev["local_load_delta"] = local_load_delta
+        optional = (
+            ("launch_model", execution.launch_model), ("repo", execution.target_repo_key), ("sha", execution.base_sha),
+            ("commit", commit_sha), ("fence", execution.fence), ("branch", execution.branch), ("reason", reason),
+            ("exit_code", exit_code), ("report_path", rel_report_path), ("usage", usage),
+            ("rules_digest", rules_digest), ("local_load_delta", local_load_delta),
+        )
+        for key, val in optional:
+            if val is not None:
+                ev[key] = val
         return ev
 
     def _fail_unknown(reason: str) -> ExecutionResult:

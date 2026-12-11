@@ -41,7 +41,7 @@ from workro.export import _parse_timestamp
 from workro.ledger import EVENT_TYPES, Ledger, LedgerError, resolve_state_dir
 from workro.model_lineage import infer_family_from_model
 from workro import load_telemetry, orca_probe, readings, rule_bundle
-from workro.orca_probe import _is_strict_int
+from workro.orca_probe import _is_canonical_str, _is_strict_int
 from workro.policy import ConfigFileError, read_config_object, resolve_config_dir
 from workro.scheduler import FORBIDDEN_OWNED_FILES, GraphError, is_needs_human_receipt, is_unconfirmed_writer_receipt, validate_owned_entry
 from workro.types import parse_qualified_launch_model, valid_launch_model
@@ -50,46 +50,20 @@ LANE_IMPLEMENT = "local_orca_worker"
 LANE_AUDIT = "local_audit"
 LANE_NON_REPO = "local_non_repo"
 
-LOCAL_LANES: FrozenSet[str] = frozenset({
-    LANE_IMPLEMENT,
-    LANE_AUDIT,
-    LANE_NON_REPO,
-})
+LOCAL_LANES: FrozenSet[str] = frozenset({LANE_IMPLEMENT, LANE_AUDIT, LANE_NON_REPO})
 
 NON_REPO_NODE_TYPES: FrozenSet[str] = frozenset({"diagnose", "host_accept", "replay"})
 LOCAL_NODE_TYPES: FrozenSet[str] = frozenset({"implement", "review"}) | NON_REPO_NODE_TYPES
 
-VALID_AGENTS: FrozenSet[str] = frozenset({
-    "codex",
-    "grok",
-    "cursor",
-    "agy",
-    "claude",
-})
+VALID_AGENTS: FrozenSet[str] = frozenset({"codex", "grok", "cursor", "agy", "claude"})
 
-VALID_EFFORTS: FrozenSet[str] = frozenset({
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-})
+VALID_EFFORTS: FrozenSet[str] = frozenset({"low", "medium", "high", "xhigh"})
 
-VALID_FAMILIES: FrozenSet[str] = frozenset({
-    "openai",
-    "anthropic",
-    "google",
-    "xai",
-    "cursor",
-})
+VALID_FAMILIES: FrozenSet[str] = frozenset({"openai", "anthropic", "google", "xai", "cursor"})
 
 VALID_RISKS: FrozenSet[str] = frozenset({"small", "normal", "high"})
 
-FORBIDDEN_MODELS: FrozenSet[str] = frozenset({
-    "auto",
-    "fast",
-    "default",
-    "inherit",
-})
+FORBIDDEN_MODELS: FrozenSet[str] = frozenset({"auto", "fast", "default", "inherit"})
 
 LANE_ALLOWED_NODE_TYPES: Mapping[str, FrozenSet[str]] = {
     LANE_IMPLEMENT: frozenset({"implement"}),
@@ -97,11 +71,7 @@ LANE_ALLOWED_NODE_TYPES: Mapping[str, FrozenSet[str]] = {
     LANE_NON_REPO: NON_REPO_NODE_TYPES,
 }
 
-LANE_DEFAULT_NODE_TYPE: Mapping[str, str] = {
-    LANE_IMPLEMENT: "implement",
-    LANE_AUDIT: "review",
-    LANE_NON_REPO: "diagnose",
-}
+LANE_DEFAULT_NODE_TYPE: Mapping[str, str] = {LANE_IMPLEMENT: "implement", LANE_AUDIT: "review", LANE_NON_REPO: "diagnose"}
 
 DEFAULT_MAX_ACTIVE_WORKERS: int = readings.DEFAULT_MAX_ACTIVE_WORKERS
 DEFAULT_MAX_EXTERNAL_PROCS: int = readings.DEFAULT_MAX_EXTERNAL_PROCS
@@ -111,34 +81,9 @@ MAX_REPORT_ARTIFACT_BYTES: int = 1 * 1024 * 1024
 
 FORBIDDEN_OWNED_COMPONENTS: FrozenSet[str] = frozenset({".git"}) | FORBIDDEN_OWNED_FILES
 
-_DISPATCH_REQUIRED_KEYS: FrozenSet[str] = frozenset({
-    "node_id",
-    "task_id",
-    "attempt_id",
-    "lane",
-    "agent",
-    "model",
-    "effort",
-    "account_handle",
-    "target_repo_key",
-    "base_sha",
-    "owned_files",
-    "spec_text",
-})
+_DISPATCH_REQUIRED_KEYS: FrozenSet[str] = frozenset({"node_id", "task_id", "attempt_id", "lane", "agent", "model", "effort", "account_handle", "target_repo_key", "base_sha", "owned_files", "spec_text"})
 
-_DISPATCH_OPTIONAL_KEYS: FrozenSet[str] = frozenset({
-    "node_type",
-    "family",
-    "fence",
-    "risk",
-    "placement",
-    "tip_sha",
-    "diff_sha256",
-    "submit_point",
-    "branch",
-    "launch_model",
-    "rules_digest",
-})
+_DISPATCH_OPTIONAL_KEYS: FrozenSet[str] = frozenset({"node_type", "family", "fence", "risk", "placement", "tip_sha", "diff_sha256", "submit_point", "branch", "launch_model", "rules_digest"})
 
 _DISPATCH_ALLOWED_KEYS: FrozenSet[str] = _DISPATCH_REQUIRED_KEYS | _DISPATCH_OPTIONAL_KEYS
 
@@ -316,26 +261,8 @@ class ExecutionResult:
 
     def to_collect_dict(self) -> Dict[str, Any]:
         """Return clean handoff record for accept.py (no acceptance performed)."""
-        return {
-            "status": self.status,
-            "submitted": self.submitted,
-            "slot_kept": self.slot_kept,
-            "lane": self.lane,
-            "node_id": self.node_id,
-            "task_id": self.task_id,
-            "attempt_id": self.attempt_id,
-            "dispatch_id": self.dispatch_id,
-            "worktree_path": self.worktree_path,
-            "verdict_file": self.verdict_file,
-            "report_path": self.report_path,
-            "release_status": self.release_status,
-            "workdir_path": self.workdir_path,
-            "base_sha": self.base_sha,
-            "target_repo_key": self.target_repo_key,
-            "exit_code": self.exit_code,
-            "reason": self.reason,
-            "rules_digest": self.rules_digest,
-        }
+        keys = ("status", "submitted", "slot_kept", "lane", "node_id", "task_id", "attempt_id", "dispatch_id", "worktree_path", "verdict_file", "report_path", "release_status", "workdir_path", "base_sha", "target_repo_key", "exit_code", "reason", "rules_digest")
+        return {key: getattr(self, key) for key in keys}
 
     def to_fallback_evidence(self) -> Optional[Dict[str, Any]]:
         """Return minimal provable non-submission evidence compatible with fallback gates."""

@@ -12,6 +12,24 @@ def _reverify_rules_at_base(target_repo_path, dispatch, runner, cfg, state_dir):
         verify_rules=True,
     )
 
+def _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, reason, **extra):
+    return _emit_before_submit(
+        ledger, dispatch, ts, status="before_submit_point", reason=reason, submit_point=lane_cfg.submit_point,
+        readings_state=saturation["state"], saturation=saturation, **extra,
+    )
+
+
+def _emit_unk(ledger, dispatch, ts, lane_cfg, saturation, reason, **extra):
+    return _emit_unknown_submitted(
+        ledger, dispatch, ts, submit_point=lane_cfg.submit_point, reason=reason,
+        readings_state=saturation["state"], saturation=saturation, **extra,
+    )
+
+
+def _reject(dispatch, reason):
+    return _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=reason)
+
+
 def _execute_local_orca_worker(
     *,
     dispatch: DispatchRecord,
@@ -43,16 +61,7 @@ def _execute_local_orca_worker(
         assert repo_selector is not None
         orca_agent = _resolve_orca_agent(dispatch, lane_cfg, cfg)
     except ExecLocalError as exc:
-        return _emit_before_submit(
-            ledger,
-            dispatch,
-            ts,
-            status="before_submit_point",
-            reason=exc.code,
-            submit_point=lane_cfg.submit_point,
-            readings_state=saturation["state"],
-            saturation=saturation,
-        )
+        return _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, exc.code)
 
     # Probe local Orca contract before creating spec or invoking worker-start.
     probe_res = orca_probe.probe_orca_contract(
@@ -63,16 +72,7 @@ def _execute_local_orca_worker(
         required_repo_selectors=(repo_selector,),
     )
     if not probe_res.ok:
-        return _emit_before_submit(
-            ledger,
-            dispatch,
-            ts,
-            status="before_submit_point",
-            reason=f"orca_probe_failed:{probe_res.missing_item or 'unknown'}",
-            submit_point=lane_cfg.submit_point,
-            readings_state=saturation["state"],
-            saturation=saturation,
-        )
+        return _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, f"orca_probe_failed:{probe_res.missing_item or 'unknown'}")
 
     try:
         verified_digest = _reverify_rules_at_base(target_repo_path, dispatch, runner, cfg, state_dir)
@@ -84,25 +84,9 @@ def _execute_local_orca_worker(
             rule_bundle.RULES_UNREADABLE_REASON,
             rule_bundle.RULES_MISMATCH_REASON,
         ):
-            return _result_from_dispatch(
-                dispatch,
-                status="rejected",
-                submitted=False,
-                retryable=False,
-                slot_kept=False,
-                reason=exc.code,
-            )
+                return _reject(dispatch, exc.code)
         code = exc.code if isinstance(exc, ExecLocalError) else ("audit_setup_failed" if is_review else "spec_setup_failed")
-        return _emit_before_submit(
-            ledger,
-            dispatch,
-            ts,
-            status="before_submit_point",
-            reason=code,
-            submit_point=lane_cfg.submit_point,
-            readings_state=saturation["state"],
-            saturation=saturation,
-        )
+        return _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, code)
 
     cmd = orca_probe.build_worker_start_argv(
         cfg.orca_cmd,
@@ -121,14 +105,7 @@ def _execute_local_orca_worker(
             if exc.code in (rule_bundle.RULES_UNREADABLE_REASON, rule_bundle.RULES_MISMATCH_REASON)
             else rule_bundle.RULES_UNREADABLE_REASON
         )
-        return _result_from_dispatch(
-            dispatch,
-            status="rejected",
-            submitted=False,
-            retryable=False,
-            slot_kept=False,
-            reason=recheck_code,
-        )
+        return _reject(dispatch, recheck_code)
     before_load = load_telemetry.sample_local_load()
     res, early = _invoke_at_submit_point(
         prefix="worker_start",
@@ -158,60 +135,18 @@ def _execute_local_orca_worker(
         has_artifact_or_dispatch=(dispatch_id is not None),
         extra_reject_codes=ORCA_PRE_SUBMIT_ERROR_CODES,
     ):
-        return _emit_before_submit(
-            ledger,
-            dispatch,
-            ts,
-            status="before_submit_point",
-            reason="worker_start_preflight_rejected",
-            clears_write_ahead=True,
-            submit_point=lane_cfg.submit_point,
-            readings_state=saturation["state"],
-            saturation=saturation,
-            exit_code=res.returncode,
-        )
+        return _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, "worker_start_preflight_rejected", clears_write_ahead=True, exit_code=res.returncode)
 
     if res.returncode != 0:
-        return _emit_unknown_submitted(
-            ledger,
-            dispatch,
-            ts,
-            submit_point=lane_cfg.submit_point,
-            reason="worker_start_nonzero_after_submit",
-            readings_state=saturation["state"],
-            saturation=saturation,
-            spec_file=spec_file,
-            exit_code=res.returncode,
-        )
+        return _emit_unk(ledger, dispatch, ts, lane_cfg, saturation, "worker_start_nonzero_after_submit", spec_file=spec_file, exit_code=res.returncode)
 
     if dispatch_id is None:
-        return _emit_unknown_submitted(
-            ledger,
-            dispatch,
-            ts,
-            submit_point=lane_cfg.submit_point,
-            reason="missing_dispatch_id_after_submit",
-            readings_state=saturation["state"],
-            saturation=saturation,
-            spec_file=spec_file,
-            exit_code=res.returncode,
-        )
+        return _emit_unk(ledger, dispatch, ts, lane_cfg, saturation, "missing_dispatch_id_after_submit", spec_file=spec_file, exit_code=res.returncode)
 
     raw_workspace = receipt_fields.get("workspace") if receipt_fields is not None else None
     worktree_path = orca_probe.parse_workspace_path(raw_workspace)
     if worktree_path is None:
-        return _emit_unknown_submitted(
-            ledger,
-            dispatch,
-            ts,
-            submit_point=lane_cfg.submit_point,
-            reason="missing_workspace_after_submit",
-            readings_state=saturation["state"],
-            saturation=saturation,
-            dispatch_id=dispatch_id,
-            spec_file=spec_file,
-            exit_code=res.returncode,
-        )
+        return _emit_unk(ledger, dispatch, ts, lane_cfg, saturation, "missing_workspace_after_submit", dispatch_id=dispatch_id, spec_file=spec_file, exit_code=res.returncode)
 
     sub_ev = _base_ledger_event("submit", dispatch, ts, include_fence=True)
     sub_ev["state"] = "submitted"
@@ -260,16 +195,7 @@ def _execute_local_non_repo(
         spec_file = _write_spec_file(state_dir, dispatch)
     except (ExecLocalError, OSError) as exc:
         code = exc.code if isinstance(exc, ExecLocalError) else "non_repo_setup_failed"
-        return _emit_before_submit(
-            ledger,
-            dispatch,
-            ts,
-            status="before_submit_point",
-            reason=code,
-            submit_point=lane_cfg.submit_point,
-            readings_state=saturation["state"],
-            saturation=saturation,
-        )
+        return _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, code)
 
     cmd = list(entry_prefix) + [
         "--workdir",
@@ -311,33 +237,11 @@ def _execute_local_non_repo(
         lane_cfg,
         has_artifact_or_dispatch=(ok_reply or dispatch_id is not None),
     ):
-        return _emit_before_submit(
-            ledger,
-            dispatch,
-            ts,
-            status="before_submit_point",
-            reason="non_repo_preflight_rejected",
-            clears_write_ahead=True,
-            submit_point=lane_cfg.submit_point,
-            readings_state=saturation["state"],
-            saturation=saturation,
-            exit_code=res.returncode,
-        )
+        return _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, "non_repo_preflight_rejected", clears_write_ahead=True, exit_code=res.returncode)
 
     if res.returncode != 0 or not ok_reply:
         reason = "non_repo_nonzero_after_submit" if res.returncode != 0 else "non_repo_invalid_reply"
-        return _emit_unknown_submitted(
-            ledger,
-            dispatch,
-            ts,
-            submit_point=lane_cfg.submit_point,
-            reason=reason,
-            readings_state=saturation["state"],
-            saturation=saturation,
-            workdir_path=workdir_path,
-            spec_file=spec_file,
-            exit_code=res.returncode,
-        )
+        return _emit_unk(ledger, dispatch, ts, lane_cfg, saturation, reason, workdir_path=workdir_path, spec_file=spec_file, exit_code=res.returncode)
 
     rec_ts = ts if now_fixed else time.time()
     reply_doc = _try_parse_json_obj(res.stdout) or {}

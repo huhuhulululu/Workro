@@ -20,100 +20,78 @@ def _validate_abs_config_path(raw: Any, field: str, code: str) -> str:
     return raw
 
 
+def _config_mapping(doc: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    raw = doc.get(key, {})
+    if not isinstance(raw, Mapping):
+        raise ExecLocalError(f"exec config {key!r} must be a mapping", code="invalid_exec_config")
+    return raw
+
+
+def _require_repo_key(key: Any, where: str) -> None:
+    if not _is_canonical_str(key) or ".." in key or not _REPO_KEY_RE.match(key):
+        raise ExecLocalError(f"invalid repo key in {where}: {key!r}", code="invalid_exec_config")
+
+
 def _parse_local_exec_config_doc(doc: Mapping[str, Any]) -> LocalExecConfig:
     if not isinstance(doc, Mapping):
         raise ExecLocalError("local exec config must be a mapping", code="invalid_exec_config")
 
-    raw_repos = doc.get("repos", {})
-    if not isinstance(raw_repos, Mapping):
-        raise ExecLocalError("exec config 'repos' must be a mapping", code="invalid_exec_config")
     repos: Dict[str, str] = {}
-    for key, path_val in raw_repos.items():
-        if not _is_canonical_str(key) or ".." in key or not _REPO_KEY_RE.match(key):
-            raise ExecLocalError(f"invalid repo key in exec config: {key!r}", code="invalid_exec_config")
+    for key, path_val in _config_mapping(doc, "repos").items():
+        _require_repo_key(key, "exec config")
         repos[key] = _validate_abs_config_path(path_val, f"repos[{key!r}]", "invalid_exec_config")
 
-    raw_entries = doc.get("entries", {})
-    if not isinstance(raw_entries, Mapping):
-        raise ExecLocalError("exec config 'entries' must be a mapping", code="invalid_exec_config")
-
+    raw_entries = _config_mapping(doc, "entries")
     non_repo_raw = raw_entries.get("local_non_repo")
     non_repo_entry = (
         _validate_abs_config_path(non_repo_raw, "entries.local_non_repo", "invalid_non_repo_entry_path")
-        if non_repo_raw is not None
-        else None
+        if non_repo_raw is not None else None
     )
-
     orca_raw = raw_entries.get("orca_cmd")
     if orca_raw is None:
-        env_orca = (os.environ.get("ORCA_CLI_COMMAND") or "").strip()
-        orca_cmd = env_orca if env_orca else "orca"
+        orca_cmd = (os.environ.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
+    elif not _is_canonical_str(orca_raw):
+        raise ExecLocalError("entries.orca_cmd must be a canonical string", code="invalid_exec_config")
     else:
-        if not _is_canonical_str(orca_raw):
-            raise ExecLocalError("entries.orca_cmd must be a canonical string", code="invalid_exec_config")
         orca_cmd = orca_raw
-
     git_raw = raw_entries.get("git_cmd")
     if git_raw is None:
         git_cmd = "git"
+    elif not _is_canonical_str(git_raw):
+        raise ExecLocalError("entries.git_cmd must be a canonical string", code="invalid_exec_config")
     else:
-        if not _is_canonical_str(git_raw):
-            raise ExecLocalError("entries.git_cmd must be a canonical string", code="invalid_exec_config")
         git_cmd = git_raw
-
     cap_raw = raw_entries.get("capacity_script")
     capacity_script = (
         _validate_abs_config_path(cap_raw, "entries.capacity_script", "invalid_exec_config")
-        if cap_raw is not None
-        else None
+        if cap_raw is not None else None
     )
 
-    raw_repo_selectors = doc.get("repo_selectors", {})
-    if not isinstance(raw_repo_selectors, Mapping):
-        raise ExecLocalError("exec config 'repo_selectors' must be a mapping", code="invalid_exec_config")
     repo_selectors: Dict[str, str] = {}
-    for key, sel_val in raw_repo_selectors.items():
-        if not _is_canonical_str(key) or ".." in key or not _REPO_KEY_RE.match(key):
-            raise ExecLocalError(f"invalid repo key in repo_selectors: {key!r}", code="invalid_exec_config")
+    for key, sel_val in _config_mapping(doc, "repo_selectors").items():
+        _require_repo_key(key, "repo_selectors")
         if not orca_probe.is_valid_repo_selector(sel_val):
-            raise ExecLocalError(
-                f"repo_selectors[{key!r}] must use Orca id:<project_id> format: {sel_val!r}",
-                code="invalid_exec_config",
-            )
+            raise ExecLocalError( f"repo_selectors[{key!r}] must use Orca id:<project_id> format: {sel_val!r}", code="invalid_exec_config", )
         repo_selectors[key] = sel_val
 
-    raw_wt_selectors = doc.get("worktree_selectors", {})
-    if not isinstance(raw_wt_selectors, Mapping):
-        raise ExecLocalError("exec config 'worktree_selectors' must be a mapping", code="invalid_exec_config")
     worktree_selectors: Dict[str, str] = {}
-    for key, wt_val in raw_wt_selectors.items():
-        if not _is_canonical_str(key) or ".." in key or not _REPO_KEY_RE.match(key):
-            raise ExecLocalError(f"invalid repo key in worktree_selectors: {key!r}", code="invalid_exec_config")
+    for key, wt_val in _config_mapping(doc, "worktree_selectors").items():
+        _require_repo_key(key, "worktree_selectors")
         if not _is_canonical_str(wt_val) or wt_val not in orca_probe.VALID_WORKTREE_MODES:
-            raise ExecLocalError(
-                f"worktree_selectors[{key!r}] must be one of {sorted(orca_probe.VALID_WORKTREE_MODES)}",
-                code="invalid_exec_config",
-            )
+            raise ExecLocalError( f"worktree_selectors[{key!r}] must be one of {sorted(orca_probe.VALID_WORKTREE_MODES)}", code="invalid_exec_config", )
         worktree_selectors[key] = wt_val
 
-    raw_agents = doc.get("agents", {})
-    if not isinstance(raw_agents, Mapping):
-        raise ExecLocalError("exec config 'agents' must be a mapping", code="invalid_exec_config")
     agents: Dict[str, str] = {}
-    for agent_key, orca_agent_val in raw_agents.items():
+    for agent_key, orca_agent_val in _config_mapping(doc, "agents").items():
         if not _is_canonical_str(agent_key) or agent_key not in VALID_AGENTS:
             raise ExecLocalError(f"invalid agent key in exec config: {agent_key!r}", code="invalid_exec_config")
         if not orca_probe.is_valid_orca_agent(orca_agent_val):
             raise ExecLocalError(f"invalid Orca agent id for {agent_key!r}: {orca_agent_val!r}", code="invalid_exec_config")
         agents[agent_key] = orca_agent_val
 
-    raw_push_urls = doc.get("repo_push_urls", {})
-    if not isinstance(raw_push_urls, Mapping):
-        raise ExecLocalError("exec config 'repo_push_urls' must be a mapping", code="invalid_exec_config")
     repo_push_urls: Dict[str, str] = {}
-    for key, url_val in raw_push_urls.items():
-        if not _is_canonical_str(key) or ".." in key or not _REPO_KEY_RE.match(key):
-            raise ExecLocalError(f"invalid repo key in repo_push_urls: {key!r}", code="invalid_exec_config")
+    for key, url_val in _config_mapping(doc, "repo_push_urls").items():
+        _require_repo_key(key, "repo_push_urls")
         if not _is_valid_push_url(url_val):
             raise ExecLocalError(f"invalid push URL for {key!r} in repo_push_urls", code="invalid_exec_config")
         repo_push_urls[key] = url_val
@@ -125,16 +103,9 @@ def _parse_local_exec_config_doc(doc: Mapping[str, Any]) -> LocalExecConfig:
             raise ExecLocalError(f"invalid push_credential in local-exec.json: {cred_err}", code="invalid_exec_config")
 
     return LocalExecConfig(
-        repos=repos,
-        non_repo_entry=non_repo_entry,
-        orca_cmd=orca_cmd,
-        git_cmd=git_cmd,
-        capacity_script=capacity_script,
-        repo_selectors=repo_selectors,
-        worktree_selectors=worktree_selectors,
-        agents=agents,
-        repo_push_urls=repo_push_urls,
-        push_credential=push_credential,
+        repos=repos, non_repo_entry=non_repo_entry, orca_cmd=orca_cmd, git_cmd=git_cmd,
+        capacity_script=capacity_script, repo_selectors=repo_selectors, worktree_selectors=worktree_selectors,
+        agents=agents, repo_push_urls=repo_push_urls, push_credential=push_credential,
     )
 
 
@@ -172,46 +143,22 @@ def _resolve_trusted_lane(
     if lane_cfg is None:
         raise ExecLocalError(f"lane {dispatch.lane!r} missing from trusted lanes config", code="lane_not_configured")
     if lane_cfg.placement != "local":
-        raise ExecLocalError(
-            f"trusted lane {dispatch.lane!r} placement is {lane_cfg.placement!r}, not 'local'",
-            code="lane_not_local",
-        )
+        raise ExecLocalError( f"trusted lane {dispatch.lane!r} placement is {lane_cfg.placement!r}, not 'local'", code="lane_not_local", )
     if lane_cfg.status != "live":
-        raise ExecLocalError(
-            f"trusted lane {dispatch.lane!r} status is {lane_cfg.status!r}, not 'live'",
-            code="lane_not_live",
-        )
+        raise ExecLocalError( f"trusted lane {dispatch.lane!r} status is {lane_cfg.status!r}, not 'live'", code="lane_not_live", )
     if not _is_canonical_str(lane_cfg.submit_point):
-        raise ExecLocalError(
-            f"trusted lane {dispatch.lane!r} missing submit_point",
-            code="missing_submit_point",
-        )
+        raise ExecLocalError( f"trusted lane {dispatch.lane!r} missing submit_point", code="missing_submit_point", )
     if dispatch.submit_point is not None and dispatch.submit_point != lane_cfg.submit_point:
-        raise ExecLocalError(
-            f"dispatch submit_point {dispatch.submit_point!r} contradicts trusted lane {lane_cfg.submit_point!r}",
-            code="contradictory_submit_point",
-        )
+        raise ExecLocalError( f"dispatch submit_point {dispatch.submit_point!r} contradicts trusted lane {lane_cfg.submit_point!r}", code="contradictory_submit_point", )
     for item in lane_cfg.reject_codes:
         if not ((_is_strict_int(item) and item != 0) or _is_canonical_str(item)):
-            raise ExecLocalError(
-                f"trusted lane {dispatch.lane!r} has invalid reject_code {item!r}",
-                code="invalid_lanes_config",
-            )
+            raise ExecLocalError( f"trusted lane {dispatch.lane!r} has invalid reject_code {item!r}", code="invalid_lanes_config", )
     if lane_cfg.agent is not None and lane_cfg.agent != dispatch.agent:
-        raise ExecLocalError(
-            f"dispatch agent {dispatch.agent!r} contradicts trusted lane agent {lane_cfg.agent!r}",
-            code="contradictory_lane_agent",
-        )
+        raise ExecLocalError( f"dispatch agent {dispatch.agent!r} contradicts trusted lane agent {lane_cfg.agent!r}", code="contradictory_lane_agent", )
     if lane_cfg.orca_agent is not None and not orca_probe.is_valid_orca_agent(lane_cfg.orca_agent):
-        raise ExecLocalError(
-            f"trusted lane {dispatch.lane!r} has invalid orca_agent {lane_cfg.orca_agent!r}",
-            code="invalid_lanes_config",
-        )
+        raise ExecLocalError( f"trusted lane {dispatch.lane!r} has invalid orca_agent {lane_cfg.orca_agent!r}", code="invalid_lanes_config", )
     if lane_cfg.timeout_s is not None and not _is_valid_timeout_s(lane_cfg.timeout_s):
-        raise ExecLocalError(
-            f"trusted lane {dispatch.lane!r} has invalid timeout_s {lane_cfg.timeout_s!r}",
-            code="invalid_lanes_config",
-        )
+        raise ExecLocalError( f"trusted lane {dispatch.lane!r} has invalid timeout_s {lane_cfg.timeout_s!r}", code="invalid_lanes_config", )
     return lane_cfg
 
 
@@ -223,10 +170,7 @@ def _resolve_orca_agent(dispatch: DispatchRecord, lane_cfg: LaneConfig, cfg: Loc
     if candidate is None and orca_probe.is_valid_orca_agent(dispatch.agent):
         candidate = dispatch.agent
     if not orca_probe.is_valid_orca_agent(candidate):
-        raise ExecLocalError(
-            f"no valid Orca agent configured for {dispatch.agent!r} on lane {lane_cfg.lane_id!r}",
-            code="agent_unconfigured",
-        )
+        raise ExecLocalError( f"no valid Orca agent configured for {dispatch.agent!r} on lane {lane_cfg.lane_id!r}", code="agent_unconfigured", )
     assert candidate is not None
     return candidate
 
@@ -261,16 +205,10 @@ def _verify_entry_binding(cmd_prefix: Sequence[str], lane_cfg: LaneConfig) -> No
         ):
             declared_exe = entry_tokens[0]
         else:
-            raise ExecLocalError(
-                f"runner argv[0] {cmd_prefix[0]!r} does not match trusted lane entry {lane_cfg.entry!r}",
-                code="entry_binding_mismatch",
-            )
+            raise ExecLocalError( f"runner argv[0] {cmd_prefix[0]!r} does not match trusted lane entry {lane_cfg.entry!r}", code="entry_binding_mismatch", )
 
     if not _is_trusted_executable(declared_exe) or not _is_trusted_executable(cmd_prefix[0]):
-        raise ExecLocalError(
-            f"trusted lane entry executable {declared_exe!r} must be an absolute path or bare command name",
-            code="untrusted_lane_entry",
-        )
+        raise ExecLocalError( f"trusted lane entry executable {declared_exe!r} must be an absolute path or bare command name", code="untrusted_lane_entry", )
 
 
 def _event_matches_task(ev: Mapping[str, Any], dispatch: DispatchRecord) -> bool:

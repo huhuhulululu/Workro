@@ -3,16 +3,6 @@ from workro.exec_local_model import *
 
 # ---------- Validation Helpers ----------
 
-def _is_canonical_str(val: Any) -> bool:
-    if not isinstance(val, str) or not val:
-        return False
-    if val != val.strip():
-        return False
-    if _CONTROL_CHAR_RE.search(val):
-        return False
-    return True
-
-
 def _contains_sensitive_ledger_value(text: str) -> bool:
     return any(pat.search(text) for _name, pat in _LEDGER_SENSITIVE_PATTERNS)
 
@@ -149,12 +139,11 @@ def _validate_owned_file_entry(entry: Any) -> str:
 def _expected_gateway_provider(
     *,
     lane: Any,
-    agent: Any = None,
     config_dir: Optional[Union[str, Path]],
     lanes_config: Optional[Union[Mapping[str, LaneConfig], Mapping[str, Any]]],
     keyallow_map: Mapping[str, str],
 ) -> Optional[str]:
-    del agent  # Never borrow the requesting agent's provider; resolve strictly from the lane.
+    # Resolve strictly from the lane. Never borrow the requesting agent's provider.
     lane_str = lane if _is_canonical_str(lane) else None
     if lane_str is None:
         return None
@@ -216,22 +205,12 @@ def _validate_launch_model(value, model, config_dir=None, lane=None, *, agent=No
         if gateway_prefix is None or prefix != gateway_prefix or keyallow_map is None:
             raise ExecLocalError("invalid launch_model", code="invalid_launch_model")
         expected_provider = _expected_gateway_provider(
-            lane=lane,
-            agent=agent,
-            config_dir=config_dir,
-            lanes_config=lanes_config,
-            keyallow_map=keyallow_map,
+            lane=lane, config_dir=config_dir, lanes_config=lanes_config, keyallow_map=keyallow_map,
         )
         if expected_provider is None:
-            raise ExecLocalError(
-                "lane declares no gateway provider for qualified launch_model",
-                code="invalid_launch_model",
-            )
+            raise ExecLocalError( "lane declares no gateway provider for qualified launch_model", code="invalid_launch_model", )
         if provider != expected_provider:
-            raise ExecLocalError(
-                "qualified launch_model provider does not match lane provider",
-                code="invalid_launch_model",
-            )
+            raise ExecLocalError( "qualified launch_model provider does not match lane provider", code="invalid_launch_model", )
 
 
 def validate_dispatch(
@@ -243,38 +222,12 @@ def validate_dispatch(
 ) -> DispatchRecord:
     """Strictly validate a dispatch record against closed enums and canonical rules."""
     if isinstance(record, DispatchRecord):
-        raw: Dict[str, Any] = {
-            "node_id": record.node_id,
-            "task_id": record.task_id,
-            "attempt_id": record.attempt_id,
-            "lane": record.lane,
-            "agent": record.agent,
-            "model": record.model,
-            "effort": record.effort,
-            "account_handle": record.account_handle,
-            "target_repo_key": record.target_repo_key,
-            "base_sha": record.base_sha,
-            "owned_files": list(record.owned_files),
-            "spec_text": record.spec_text,
-            "node_type": record.node_type,
-            "family": record.family,
-        }
-        if record.fence is not None:
-            raw["fence"] = record.fence
-        if record.risk is not None:
-            raw["risk"] = record.risk
-        if record.tip_sha is not None:
-            raw["tip_sha"] = record.tip_sha
-        if record.diff_sha256 is not None:
-            raw["diff_sha256"] = record.diff_sha256
-        if record.submit_point is not None:
-            raw["submit_point"] = record.submit_point
-        if record.branch is not None:
-            raw["branch"] = record.branch
-        if record.launch_model is not None:
-            raw["launch_model"] = record.launch_model
-        if record.rules_digest is not None:
-            raw["rules_digest"] = record.rules_digest
+        raw = {name: getattr(record, name) for name in ("node_id", "task_id", "attempt_id", "lane", "agent", "model", "effort", "account_handle", "target_repo_key", "base_sha", "spec_text", "node_type", "family")}
+        raw["owned_files"] = list(record.owned_files)
+        for name in ("fence", "risk", "tip_sha", "diff_sha256", "submit_point", "branch", "launch_model", "rules_digest"):
+            val = getattr(record, name)
+            if val is not None:
+                raw[name] = val
     elif isinstance(record, Mapping):
         raw = dict(record)
     else:
@@ -362,17 +315,11 @@ def validate_dispatch(
         if lane in LANE_DEFAULT_NODE_TYPE:
             node_type = LANE_DEFAULT_NODE_TYPE[lane]
         else:
-            raise ExecLocalError(
-                f"node_type is required for operator lane {lane!r}",
-                code="contradictory_node_type",
-            )
+            raise ExecLocalError( f"node_type is required for operator lane {lane!r}", code="contradictory_node_type", )
     else:
         allowed_types = LANE_ALLOWED_NODE_TYPES.get(lane, LOCAL_NODE_TYPES)
         if not _is_canonical_str(raw_node_type) or raw_node_type not in allowed_types:
-            raise ExecLocalError(
-                f"node_type {raw_node_type!r} is incompatible with lane {lane!r}",
-                code="contradictory_node_type",
-            )
+            raise ExecLocalError( f"node_type {raw_node_type!r} is incompatible with lane {lane!r}", code="contradictory_node_type", )
         node_type = raw_node_type
 
     compat_families = _compatible_families(agent, model)
@@ -381,10 +328,7 @@ def validate_dispatch(
         family = _infer_family(agent, model)
     else:
         if not _is_canonical_str(raw_family) or raw_family not in VALID_FAMILIES or raw_family not in compat_families:
-            raise ExecLocalError(
-                f"family {raw_family!r} contradicts agent/model ({agent}/{model} -> {sorted(compat_families)})",
-                code="contradictory_family",
-            )
+            raise ExecLocalError( f"family {raw_family!r} contradicts agent/model ({agent}/{model} -> {sorted(compat_families)})", code="contradictory_family", )
         family = raw_family
 
     is_non_repo = node_type in NON_REPO_NODE_TYPES
@@ -469,28 +413,11 @@ def validate_dispatch(
             raise ExecLocalError(f"invalid rules_digest: {rules_digest!r}", code=rule_bundle.RULES_MISMATCH_REASON)
 
     return DispatchRecord(
-        node_id=node_id,
-        task_id=task_id,
-        attempt_id=attempt_id,
-        lane=lane,
-        agent=agent,
-        model=model,
-        effort=effort,
-        account_handle=account_handle,
-        target_repo_key=target_repo_key,
-        base_sha=base_sha,
-        owned_files=owned_files,
-        spec_text=spec_text,
-        node_type=node_type,
-        family=family,
-        fence=fence,
-        risk=risk,
-        tip_sha=tip_sha,
-        diff_sha256=diff_sha256,
-        submit_point=submit_point,
-        branch=branch,
-        launch_model=launch_model,
-        rules_digest=rules_digest,
+        node_id=node_id, task_id=task_id, attempt_id=attempt_id, lane=lane, agent=agent, model=model,
+        effort=effort, account_handle=account_handle, target_repo_key=target_repo_key, base_sha=base_sha,
+        owned_files=owned_files, spec_text=spec_text, node_type=node_type, family=family, fence=fence,
+        risk=risk, tip_sha=tip_sha, diff_sha256=diff_sha256, submit_point=submit_point, branch=branch,
+        launch_model=launch_model, rules_digest=rules_digest,
     )
 
 
@@ -523,10 +450,7 @@ def _parse_lanes_config_doc(doc: Mapping[str, Any]) -> Dict[str, LaneConfig]:
         clean_entry = entry_cmd if _is_canonical_str(entry_cmd) else ""
         clean_submit_point = submit_point if _is_canonical_str(submit_point) else ""
         if status == "live" and (not clean_entry or not clean_submit_point):
-            raise ExecLocalError(
-                f"live lane {lane_id!r} must declare canonical entry and submit_point",
-                code="invalid_lanes_config",
-            )
+            raise ExecLocalError( f"live lane {lane_id!r} must declare canonical entry and submit_point", code="invalid_lanes_config", )
 
         raw_rcodes = entry.get("reject_codes", [])
         if raw_rcodes is None:
@@ -542,47 +466,21 @@ def _parse_lanes_config_doc(doc: Mapping[str, Any]) -> Dict[str, LaneConfig]:
             elif _is_canonical_str(item):
                 reject_codes.append(item)
             else:
-                raise ExecLocalError(
-                    f"lane {lane_id!r} has invalid reject_code {item!r}",
-                    code="invalid_lanes_config",
-                )
+                raise ExecLocalError( f"lane {lane_id!r} has invalid reject_code {item!r}", code="invalid_lanes_config", )
 
-        raw_agent = entry.get("agent")
-        lane_agent: Optional[str] = None
-        if raw_agent is not None:
-            if not _is_canonical_str(raw_agent) or raw_agent not in VALID_AGENTS:
-                raise ExecLocalError(f"lane {lane_id!r} has invalid agent {raw_agent!r}", code="invalid_lanes_config")
-            lane_agent = raw_agent
+        def _lane_opt(key, ok):
+            raw = entry.get(key)
+            if raw is None:
+                return None
+            if not ok(raw):
+                raise ExecLocalError(f"lane {lane_id!r} has invalid {key} {raw!r}", code="invalid_lanes_config")
+            return raw
 
-        raw_account_lane = entry.get("account_lane")
-        lane_account_lane: Optional[str] = None
-        if raw_account_lane is not None:
-            if not _is_canonical_str(raw_account_lane):
-                raise ExecLocalError(
-                    f"lane {lane_id!r} has invalid account_lane {raw_account_lane!r}",
-                    code="invalid_lanes_config",
-                )
-            lane_account_lane = raw_account_lane
-
-        raw_orca_agent = entry.get("orca_agent")
-        lane_orca_agent: Optional[str] = None
-        if raw_orca_agent is not None:
-            if not orca_probe.is_valid_orca_agent(raw_orca_agent):
-                raise ExecLocalError(
-                    f"lane {lane_id!r} has invalid orca_agent {raw_orca_agent!r}",
-                    code="invalid_lanes_config",
-                )
-            lane_orca_agent = raw_orca_agent
-
-        raw_timeout_s = entry.get("timeout_s")
-        lane_timeout_s: Optional[float] = None
-        if raw_timeout_s is not None:
-            if not _is_valid_timeout_s(raw_timeout_s):
-                raise ExecLocalError(
-                    f"lane {lane_id!r} has invalid timeout_s {raw_timeout_s!r}",
-                    code="invalid_lanes_config",
-                )
-            lane_timeout_s = float(raw_timeout_s)
+        lane_agent = _lane_opt("agent", lambda raw: _is_canonical_str(raw) and raw in VALID_AGENTS)
+        lane_account_lane = _lane_opt("account_lane", _is_canonical_str)
+        lane_orca_agent = _lane_opt("orca_agent", orca_probe.is_valid_orca_agent)
+        raw_timeout_s = _lane_opt("timeout_s", _is_valid_timeout_s)
+        lane_timeout_s = None if raw_timeout_s is None else float(raw_timeout_s)
 
         result[lane_id] = LaneConfig(
             lane_id=lane_id,

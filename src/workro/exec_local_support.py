@@ -1,5 +1,6 @@
 from __future__ import annotations
 from workro.exec_local_config import *
+from workro.accept import _is_path_within_dir as _is_within_dir
 
 # ---------- Injectable Runner & Environment Helpers ----------
 
@@ -231,12 +232,6 @@ def check_local_saturation(
 # ---------- Path & Worktree Isolation ----------
 
 
-def _is_within_dir(child: str, parent: str) -> bool:
-    child_real = os.path.realpath(os.path.abspath(child))
-    parent_real = os.path.realpath(os.path.abspath(parent))
-    return child_real.startswith(parent_real + os.sep)
-
-
 def _safe_segment(token: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", token)
 
@@ -439,10 +434,7 @@ def _copy_report_artifact_to_state_dir(
                 or sym_parent_real.startswith(state_real + os.sep)
             ):
                 raise ExecLocalError("report_path traverses a symlinked parent", code="report_artifact_symlink")
-        raise ExecLocalError(
-            "report_path must reside inside recorded worktree or assigned review verdict location",
-            code="invalid_report_path",
-        )
+        raise ExecLocalError( "report_path must reside inside recorded worktree or assigned review verdict location", code="invalid_report_path", )
 
     data, read_err = _read_regular_bytes_nofollow(
         Path(root_real) / rel_str,
@@ -541,10 +533,7 @@ def _verify_base_commit_in_repo(
                 timeout=15.0,
             )
             if rules_err is not None or verified_rules_digest is None:
-                raise ExecLocalError(
-                    "committed AGENTS.md verification failed for base_sha",
-                    code=rules_err or rule_bundle.RULES_UNREADABLE_REASON,
-                )
+                raise ExecLocalError( "committed AGENTS.md verification failed for base_sha", code=rules_err or rule_bundle.RULES_UNREADABLE_REASON, )
     except (OSError, subprocess.TimeoutExpired, ExecLocalError) as exc:
         if isinstance(exc, ExecLocalError):
             raise
@@ -734,37 +723,20 @@ def _base_ledger_event(
     include_fence: bool,
 ) -> Dict[str, Any]:
     ev: Dict[str, Any] = {
-        "type": event_type,
-        "node": dispatch.node_id,
-        "graph": dispatch.task_id,
-        "feature": dispatch.task_id,
-        "node_type": dispatch.node_type,
-        "placement": dispatch.lane,
-        "agent": dispatch.agent,
-        "model": dispatch.model,
-        "effort": dispatch.effort,
-        "account": dispatch.account_handle,
-        "family": dispatch.family,
-        "attempt": dispatch.attempt_id,
-        "timestamp": ts,
+        "type": event_type, "node": dispatch.node_id, "graph": dispatch.task_id, "feature": dispatch.task_id,
+        "node_type": dispatch.node_type, "placement": dispatch.lane, "agent": dispatch.agent, "model": dispatch.model,
+        "effort": dispatch.effort, "account": dispatch.account_handle, "family": dispatch.family,
+        "attempt": dispatch.attempt_id, "timestamp": ts,
         "dispatched_at": datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
     }
-    if dispatch.launch_model is not None:
-        ev["launch_model"] = dispatch.launch_model
-    if dispatch.branch is not None:
-        ev["branch"] = dispatch.branch
-    if dispatch.target_repo_key is not None:
-        ev["repo"] = dispatch.target_repo_key
-    if dispatch.base_sha is not None:
-        ev["sha"] = dispatch.base_sha
-    if dispatch.tip_sha is not None:
-        ev["commit"] = dispatch.tip_sha
-    if dispatch.risk is not None:
-        ev["risk"] = dispatch.risk
-    if dispatch.diff_sha256 is not None:
-        ev["diff_sha256"] = dispatch.diff_sha256
-    if dispatch.rules_digest is not None:
-        ev["rules_digest"] = dispatch.rules_digest
+    optional = (
+        ("launch_model", dispatch.launch_model), ("branch", dispatch.branch), ("repo", dispatch.target_repo_key),
+        ("sha", dispatch.base_sha), ("commit", dispatch.tip_sha), ("risk", dispatch.risk),
+        ("diff_sha256", dispatch.diff_sha256), ("rules_digest", dispatch.rules_digest),
+    )
+    for key, val in optional:
+        if val is not None:
+            ev[key] = val
     if include_fence and dispatch.fence is not None:
         ev["fence"] = dispatch.fence
     return ev
@@ -799,29 +771,11 @@ def _result_from_dispatch(
     slot_kept: bool,
     **extra: Any,
 ) -> ExecutionResult:
-    return ExecutionResult(
-        status=status,
-        submitted=submitted,
-        retryable=retryable,
-        slot_kept=slot_kept,
-        lane=dispatch.lane,
-        node_id=dispatch.node_id,
-        task_id=dispatch.task_id,
-        attempt_id=dispatch.attempt_id,
-        base_sha=dispatch.base_sha,
-        target_repo_key=dispatch.target_repo_key,
-        node_type=dispatch.node_type,
-        agent=dispatch.agent,
-        model=dispatch.model,
-        launch_model=dispatch.launch_model,
-        effort=dispatch.effort,
-        account_handle=dispatch.account_handle,
-        family=dispatch.family,
-        fence=dispatch.fence,
-        branch=dispatch.branch,
-        rules_digest=dispatch.rules_digest,
-        **extra,
-    )
+    copied = {name: getattr(dispatch, name) for name in (
+        "lane", "node_id", "task_id", "attempt_id", "base_sha", "target_repo_key", "node_type", "agent", "model",
+        "launch_model", "effort", "account_handle", "family", "fence", "branch", "rules_digest",
+    )}
+    return ExecutionResult(status=status, submitted=submitted, retryable=retryable, slot_kept=slot_kept, **copied, **extra)
 
 
 def _emit_before_submit(
