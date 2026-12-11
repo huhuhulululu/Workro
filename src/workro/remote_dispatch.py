@@ -576,14 +576,6 @@ def _resolve_clock_ts(now: Optional[float] = None, clock: Optional[Callable[[], 
     return exec_local._resolve_now(None)
 
 
-def _format_utc_deadline(ts: float, wait_timeout_s: float) -> str:
-    try:
-        dt = datetime.datetime.fromtimestamp(ts + float(wait_timeout_s), tz=datetime.timezone.utc)
-    except (OverflowError, OSError, ValueError) as exc:
-        raise exec_local.ExecLocalError("invalid timestamp", code="invalid_timestamp") from exc
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
 def _compose_remote_prompt(
     dispatch: exec_local.DispatchRecord,
     handover: Optional[Mapping[str, Any]],
@@ -598,7 +590,11 @@ def _compose_remote_prompt(
     pick = lambda k: (node.get(k) if isinstance(node, Mapping) and node.get(k) else None) or (handover.get(k) if isinstance(handover, Mapping) and handover.get(k) else None)
     clean_cmds = lambda xs: [v.strip() for v in xs if isinstance(v, str) and v.strip()] if isinstance(xs, (list, tuple)) else []
     verify, dl = clean_cmds(pick("verify_commands")) or clean_cmds(pick("acceptance")), pick("deadline")
-    deadline_utc = _format_utc_deadline(_resolve_clock_ts(now, clock), wait_timeout_s)
+    ts_now = _resolve_clock_ts(now, clock)
+    try:
+        deadline_utc = datetime.datetime.fromtimestamp(ts_now + float(wait_timeout_s), tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError) as exc:
+        raise exec_local.ExecLocalError("invalid timestamp", code="invalid_timestamp") from exc
     return "\n".join(
         [
             NO_REAL_SAMPLES_LINE,
@@ -623,6 +619,29 @@ def _event(rec: Any, placement: str, ts: float, ev_type: str, **extra: Any) -> D
 _CONFIRMED_RELEASE_STATUSES = frozenset({"released", "stopped_and_released", "operator_override"})
 
 
+def _latest_claim_submit(events: Sequence[Mapping[str, Any]], node_id: str):
+    """Return (tail after the latest scheduler claim, that claim's fence, bound submit pair)."""
+    from .dispatch import latest_scheduler_claim_index
+    claim_idx = latest_scheduler_claim_index(events, node_id)
+    claim_ev = events[claim_idx] if claim_idx >= 0 else None
+    claim_fence, claim_attempt = (claim_ev.get("fence"), claim_ev.get("attempt")) if claim_ev is not None else (None, None)
+    tail = events[claim_idx + 1:] if claim_idx >= 0 else events
+    sub_pair = next(((i, ev) for i in range(len(tail) - 1, -1, -1) for ev in (tail[i],) if ev.get("type") == "submit" and ev.get("node") == node_id and ev.get("status") == "submitted" and ev.get("state") in (None, "submitted") and (claim_fence is None or ev.get("fence") == claim_fence) and (claim_attempt is None or ev.get("attempt") == claim_attempt)), None)
+    return tail, claim_fence, sub_pair
+
+
+def _bound_failed_receipt(after_events: Sequence[Mapping[str, Any]], sub_att, sub_did, sub_fence) -> Optional[Mapping[str, Any]]:
+    return next((ev for ev in reversed(after_events) if ev.get("type") == "receipt" and ev.get("status") == "failed" and ev.get("state") != "writer_unconfirmed" and (ev.get("attempt"), ev.get("sample_ref"), ev.get("fence")) == (sub_att, sub_did, sub_fence)), None)
+
+
+def _confirmed_orca_release(after_events: Sequence[Mapping[str, Any]], sub_att, sub_did, sub_fence) -> Optional[Mapping[str, Any]]:
+    return next((ev for ev in reversed(after_events) if ev.get("type") == "worker_release" and ev.get("status") in _CONFIRMED_RELEASE_STATUSES and (sub_att is None or ev.get("attempt") == sub_att) and (sub_did is None or ev.get("sample_ref") == sub_did) and (sub_fence is None or ev.get("fence") == sub_fence)), None)
+
+
+def _has_attempt_failed_release(after_events: Sequence[Mapping[str, Any]], sub_fence) -> bool:
+    return any(ev.get("type") == "release" and ev.get("status") in ("attempt_failed", "operator_override") and (sub_fence is None or ev.get("fence") in (None, sub_fence)) for ev in after_events)
+
+
 def _pending_orca_failed_release_receipt(
     after_events: Sequence[Mapping[str, Any]],
     sub_ev: Optional[Mapping[str, Any]],
@@ -631,32 +650,9 @@ def _pending_orca_failed_release_receipt(
     if not isinstance(sub_ev, Mapping) or not orca_remote.is_orca_submit_event(sub_ev):
         return None
     sub_att, sub_did, sub_fence = sub_ev.get("attempt"), sub_ev.get("sample_ref"), sub_ev.get("fence")
-    if any(
-        ev.get("type") == "worker_release"
-        and ev.get("status") in _CONFIRMED_RELEASE_STATUSES
-        and (sub_att is None or ev.get("attempt") == sub_att)
-        and (sub_did is None or ev.get("sample_ref") == sub_did)
-        and (sub_fence is None or ev.get("fence") == sub_fence)
-        for ev in after_events
-    ):
+    if _confirmed_orca_release(after_events, sub_att, sub_did, sub_fence) is not None or _has_attempt_failed_release(after_events, sub_fence):
         return None
-    if any(
-        ev.get("type") == "release"
-        and ev.get("status") in ("attempt_failed", "operator_override")
-        and (sub_fence is None or ev.get("fence") in (None, sub_fence))
-        for ev in after_events
-    ):
-        return None
-    return next(
-        (
-            ev for ev in reversed(after_events)
-            if ev.get("type") == "receipt"
-            and ev.get("status") == "failed"
-            and ev.get("state") != "writer_unconfirmed"
-            and (ev.get("attempt"), ev.get("sample_ref"), ev.get("fence")) == (sub_att, sub_did, sub_fence)
-        ),
-        None,
-    )
+    return _bound_failed_receipt(after_events, sub_att, sub_did, sub_fence)
 
 
 def has_pending_orca_release(events: Sequence[Mapping[str, Any]], node_id: str) -> bool:
@@ -665,33 +661,7 @@ def has_pending_orca_release(events: Sequence[Mapping[str, Any]], node_id: str) 
         return False
     if any(ev.get("type") == "unknown_submitted" and ev.get("node") == node_id for ev in events):
         return False
-    claim_idx = next(
-        (
-            i for i in range(len(events) - 1, -1, -1)
-            for ev in (events[i],)
-            if ev.get("type") == "claim"
-            and ev.get("node") == node_id
-            and ev.get("status") not in ("heartbeat", "write_ahead")
-            and ev.get("state") != "write_ahead"
-        ),
-        -1,
-    )
-    claim_ev = events[claim_idx] if claim_idx >= 0 else None
-    claim_fence, claim_attempt = (claim_ev.get("fence"), claim_ev.get("attempt")) if claim_ev is not None else (None, None)
-    tail = events[claim_idx + 1:] if claim_idx >= 0 else events
-    sub_pair = next(
-        (
-            (i, ev) for i in range(len(tail) - 1, -1, -1)
-            for ev in (tail[i],)
-            if ev.get("type") == "submit"
-            and ev.get("node") == node_id
-            and ev.get("status") == "submitted"
-            and ev.get("state") in (None, "submitted")
-            and (claim_fence is None or ev.get("fence") == claim_fence)
-            and (claim_attempt is None or ev.get("attempt") == claim_attempt)
-        ),
-        None,
-    )
+    tail, _, sub_pair = _latest_claim_submit(events, node_id)
     if sub_pair is None:
         return False
     sub_idx, sub_ev = sub_pair
@@ -707,17 +677,7 @@ def _unsettled_released_orca_failure(
     if not isinstance(sub_ev, Mapping) or not orca_remote.is_orca_submit_event(sub_ev):
         return None
     sub_att, sub_did, sub_fence = sub_ev.get("attempt"), sub_ev.get("sample_ref"), sub_ev.get("fence")
-    rel_ev = next(
-        (
-            ev for ev in reversed(after_events)
-            if ev.get("type") == "worker_release"
-            and ev.get("status") in _CONFIRMED_RELEASE_STATUSES
-            and (sub_att is None or ev.get("attempt") == sub_att)
-            and (sub_did is None or ev.get("sample_ref") == sub_did)
-            and (sub_fence is None or ev.get("fence") == sub_fence)
-        ),
-        None,
-    )
+    rel_ev = _confirmed_orca_release(after_events, sub_att, sub_did, sub_fence)
     if rel_ev is None:
         return None
     if any(
@@ -736,23 +696,8 @@ def _unsettled_released_orca_failure(
         for ev in after_events
     ):
         return None
-    failed_rec = next(
-        (
-            ev for ev in reversed(after_events)
-            if ev.get("type") == "receipt"
-            and ev.get("status") == "failed"
-            and ev.get("state") != "writer_unconfirmed"
-            and (ev.get("attempt"), ev.get("sample_ref"), ev.get("fence")) == (sub_att, sub_did, sub_fence)
-        ),
-        None,
-    )
-    has_claim_release = any(
-        ev.get("type") == "release"
-        and ev.get("status") in ("attempt_failed", "operator_override")
-        and (sub_fence is None or ev.get("fence") in (None, sub_fence))
-        for ev in after_events
-    )
-    if failed_rec is not None and has_claim_release:
+    failed_rec = _bound_failed_receipt(after_events, sub_att, sub_did, sub_fence)
+    if failed_rec is not None and _has_attempt_failed_release(after_events, sub_fence):
         return None
     return failed_rec, rel_ev
 
@@ -772,33 +717,7 @@ def _collect_unsettled_released_orca_events(
     for nid in target_nodes:
         if any(ev.get("type") == "unknown_submitted" and ev.get("node") == nid for ev in events):
             continue
-        claim_idx = next(
-            (
-                i for i in range(len(events) - 1, -1, -1)
-                for ev in (events[i],)
-                if ev.get("type") == "claim"
-                and ev.get("node") == nid
-                and ev.get("status") not in ("heartbeat", "write_ahead")
-                and ev.get("state") != "write_ahead"
-            ),
-            -1,
-        )
-        claim_ev = events[claim_idx] if claim_idx >= 0 else None
-        claim_fence, claim_attempt = (claim_ev.get("fence"), claim_ev.get("attempt")) if claim_ev is not None else (None, None)
-        tail = events[claim_idx + 1:] if claim_idx >= 0 else events
-        sub_pair = next(
-            (
-                (i, ev) for i in range(len(tail) - 1, -1, -1)
-                for ev in (tail[i],)
-                if ev.get("type") == "submit"
-                and ev.get("node") == nid
-                and ev.get("status") == "submitted"
-                and ev.get("state") in (None, "submitted")
-                and (claim_fence is None or ev.get("fence") == claim_fence)
-                and (claim_attempt is None or ev.get("attempt") == claim_attempt)
-            ),
-            None,
-        )
+        tail, _, sub_pair = _latest_claim_submit(events, nid)
         if sub_pair is None:
             continue
         sub_idx, sub_ev = sub_pair
@@ -828,12 +747,7 @@ def _collect_unsettled_released_orca_events(
                 "exit_code": 1,
                 "timestamp": ts_val,
             })
-        has_claim_release = any(
-            ev.get("type") == "release"
-            and ev.get("status") in ("attempt_failed", "operator_override")
-            and (sub_ev.get("fence") is None or ev.get("fence") in (None, sub_ev.get("fence")))
-            for ev in after
-        )
+        has_claim_release = _has_attempt_failed_release(after, sub_ev.get("fence"))
         if not has_claim_release:
             to_append.append({
                 **base_fields,
@@ -933,6 +847,22 @@ def _pin_immutable_base(
     return pinned_base, updated, None
 
 
+def _load_remote_push(dispatch: exec_local.DispatchRecord, ledger: _ledger.Ledger, config_dir):
+    """Return ((state_dir, lcfg, url), None) or (None, reason) for a remote rules check."""
+    try:
+        state_dir = _ledger.resolve_state_dir(ledger.state_dir)
+    except _ledger.LedgerError:
+        return None, "state_dir_inside_git_work_tree"
+    try:
+        lcfg = exec_local.load_local_exec_config(config_dir=config_dir)
+    except exec_local.ExecLocalError as exc:
+        return None, exc.code
+    url = lcfg.repo_push_urls.get(dispatch.target_repo_key) if dispatch.target_repo_key else None
+    if not accept._is_valid_push_url(url):
+        return None, "missing_push_url"
+    return (state_dir, lcfg, url), None
+
+
 def _verify_remote_rework_rules_digest(
     dispatch: exec_local.DispatchRecord,
     rework_sha: str,
@@ -945,17 +875,10 @@ def _verify_remote_rework_rules_digest(
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Verify committed <rework_sha>:AGENTS.md from remote push URL in an isolated scratch bare repo."""
     from . import cursor_cloud
-    try:
-        state_dir = _ledger.resolve_state_dir(ledger.state_dir)
-    except _ledger.LedgerError:
-        return None, None, "state_dir_inside_git_work_tree"
-    try:
-        lcfg = exec_local.load_local_exec_config(config_dir=config_dir)
-    except exec_local.ExecLocalError as exc:
-        return None, None, exc.code
-    url = lcfg.repo_push_urls.get(dispatch.target_repo_key) if dispatch.target_repo_key else None
-    if not accept._is_valid_push_url(url):
-        return None, None, "missing_push_url"
+    loaded, err = _load_remote_push(dispatch, ledger, config_dir)
+    if err:
+        return None, None, err
+    state_dir, lcfg, url = loaded
     repo_roots = tuple(lcfg.repos.values())
     return cursor_cloud._verify_remote_rules_digest(
         lcfg.git_cmd,
@@ -997,12 +920,6 @@ def _repo_policy_snapshot(repo_key: Optional[str], *, config_dir=None) -> Tuple[
     repos = dict(parsed.repos)
     snapshot = tuple(sorted((str(k), bool(v)) for k, v in repos.items()))
     return repos.get(repo_key) is False, snapshot
-
-
-def _repo_policy_allows_egress(repo_key: Optional[str], *, config_dir=None) -> bool:
-    """Re-verify repo-policy.json (+ legacy policy) immediately before remote-a submit; fail closed."""
-    allows, _ = _repo_policy_snapshot(repo_key, config_dir=config_dir)
-    return allows
 
 
 def _recheck_orca_egress_policy(
@@ -1193,17 +1110,10 @@ def _verify_orca_base_rules_digest(
     monotonic: Optional[Callable[[], float]] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Verify committed AGENTS.md on remote push URL for base_ref in an isolated scratch bare repo (Orca-only bounded verifier)."""
-    try:
-        state_dir = _ledger.resolve_state_dir(ledger.state_dir)
-    except _ledger.LedgerError:
-        return None, None, "state_dir_inside_git_work_tree"
-    try:
-        lcfg = exec_local.load_local_exec_config(config_dir=config_dir)
-    except exec_local.ExecLocalError as exc:
-        return None, None, exc.code
-    url = lcfg.repo_push_urls.get(dispatch.target_repo_key) if dispatch.target_repo_key else None
-    if not accept._is_valid_push_url(url):
-        return None, None, "missing_push_url"
+    loaded, err = _load_remote_push(dispatch, ledger, config_dir)
+    if err:
+        return None, None, err
+    state_dir, lcfg, url = loaded
     repo_roots = tuple(lcfg.repos.values())
     return _verify_orca_rules_digest_bounded(
         lcfg.git_cmd,
@@ -1335,22 +1245,30 @@ def _execute_orca_remote(
             dispatch = dataclasses.replace(dispatch, tip_sha=tip)
         is_rework, rework_sha, rework_err = _resolve_remote_rework_base(dispatch, events)
         expected_digest = dispatch.rules_digest
+
+        def _rules_digest_or_reason(base_ref: str, *, override: Optional[str] = None):
+            rem_rules = submit_deadline - mono()
+            if rem_rules <= 0:
+                return None, "orca_submit_timeout"
+            verified_sha, digest, rules_err = _verify_orca_base_rules_digest(
+                dispatch, base_ref, ledger=ledger, config_dir=config_dir, git_runner=git_runner,
+                timeout_s=min(float(eff_timeout), rem_rules), expected_digest=expected_digest,
+                deadline=submit_deadline, monotonic=mono,
+                **({} if override is None else {"base_sha_override": override}),
+            )
+            expect = base_ref if override is None else override
+            if rules_err == "deadline_exceeded":
+                return None, "orca_submit_timeout"
+            if rules_err or not digest or verified_sha != expect:
+                return None, (rules_err or "rules_file_unreadable")
+            return digest, None
+
         if is_rework:
             if rework_err or not rework_sha:
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rework_err or "rework_base_moved"))
-            rem_rules = submit_deadline - mono()
-            if rem_rules <= 0:
-                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="orca_submit_timeout")
-            verified_sha, remote_digest, rules_err = _verify_orca_base_rules_digest(
-                dispatch, rework_sha, ledger=ledger, config_dir=config_dir,
-                git_runner=git_runner, timeout_s=min(float(eff_timeout), rem_rules),
-                expected_digest=expected_digest, base_sha_override=rework_sha,
-                deadline=submit_deadline, monotonic=mono,
-            )
-            if rules_err == "deadline_exceeded":
-                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="orca_submit_timeout")
-            if rules_err or not remote_digest or verified_sha != rework_sha:
-                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rules_err or "rules_file_unreadable"))
+            remote_digest, rules_fail = _rules_digest_or_reason(rework_sha, override=rework_sha)
+            if rules_fail:
+                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=rules_fail)
             eff_base = rework_sha
         else:
             pinned_base, updated_dispatch, base_err = _pin_immutable_base(dispatch, eff_base)
@@ -1358,19 +1276,9 @@ def _execute_orca_remote(
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(base_err or "missing_base_sha"))
             dispatch = updated_dispatch
             eff_base = pinned_base
-            rem_rules = submit_deadline - mono()
-            if rem_rules <= 0:
-                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="orca_submit_timeout")
-            verified_sha, remote_digest, rules_err = _verify_orca_base_rules_digest(
-                dispatch, eff_base, ledger=ledger, config_dir=config_dir,
-                git_runner=git_runner, timeout_s=min(float(eff_timeout), rem_rules),
-                expected_digest=expected_digest, deadline=submit_deadline, monotonic=mono,
-            )
-            if rules_err == "deadline_exceeded":
-                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="orca_submit_timeout")
-            if rules_err or not remote_digest or verified_sha != eff_base:
-                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rules_err or "rules_file_unreadable"))
-            eff_base = verified_sha
+            remote_digest, rules_fail = _rules_digest_or_reason(eff_base)
+            if rules_fail:
+                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=rules_fail)
         # Re-check policy, data_level, Orca enabled/agents, and deadline right after git fetch (before writing spec).
         if post_fetch_err := final_gate():
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=post_fetch_err)
@@ -1411,18 +1319,16 @@ def _execute_orca_remote(
         binding = orca_remote.format_environment_binding(orca_cfg.environment, attempt_id=dispatch.attempt_id)
         before_load = load_telemetry.sample_local_load()
         # Re-check policy, data_level, Orca enabled/agents, and deadline after spec/telemetry I/O and before write-ahead claim.
+        def _unlink_reject(reason: str):
+            try:
+                os.unlink(spec_file)
+            except OSError:
+                pass
+            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=reason)
         if pre_claim_err := final_gate():
-            try:
-                os.unlink(spec_file)
-            except OSError:
-                pass
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=pre_claim_err)
+            return _unlink_reject(pre_claim_err)
         if submit_deadline - mono() <= 0:
-            try:
-                os.unlink(spec_file)
-            except OSError:
-                pass
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="orca_submit_timeout")
+            return _unlink_reject("orca_submit_timeout")
         ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(orca_cfg.command)))
         # Unified Orca spawn helper builds scrubbed env first, then executes final_gate + deadline check
         # as the very last step before Popen/runner with zero I/O in between.
@@ -2121,14 +2027,10 @@ def load_submitted_remote_execution(
     """Load the pending non-local submitted ExecutionResult for node_id from ledger events."""
     if not exec_local._is_canonical_str(node_id):
         return None, None, "invalid_node_id"
-    claim_idx = next((i for i in range(len(events) - 1, -1, -1) for ev in (events[i],) if ev.get("type") == "claim" and ev.get("node") == node_id and ev.get("status") not in ("heartbeat", "write_ahead") and ev.get("state") != "write_ahead"), -1)
-    claim_ev = events[claim_idx] if claim_idx >= 0 else None
-    claim_fence, claim_attempt = (claim_ev.get("fence"), claim_ev.get("attempt")) if claim_ev is not None else (None, None)
-    tail = events[claim_idx + 1:] if claim_idx >= 0 else events
+    tail, claim_fence, sub_pair = _latest_claim_submit(events, node_id)
     route_ev = next((ev for ev in reversed(tail) if ev.get("type") == "route" and ev.get("node") == node_id and (claim_fence is None or ev.get("fence") in (None, claim_fence))), None)
     if route_ev is not None and route_ev.get("placement") == "local":
         return None, None, "local_placement"
-    sub_pair = next(((i, ev) for i in range(len(tail) - 1, -1, -1) for ev in (tail[i],) if ev.get("type") == "submit" and ev.get("node") == node_id and ev.get("status") == "submitted" and ev.get("state") in (None, "submitted") and (claim_fence is None or ev.get("fence") == claim_fence) and (claim_attempt is None or ev.get("attempt") == claim_attempt)), None)
     if sub_pair is None:
         if any(ev.get("type") == "unknown_submitted" and ev.get("node") == node_id for ev in events):
             return None, None, "unknown_submitted"
