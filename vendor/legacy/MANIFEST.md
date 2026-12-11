@@ -1,6 +1,6 @@
 # Legacy 脚本收录清单（vendor/legacy）
 
-本目录从旧工作流仓库只读基线原样提取三个入口脚本及其可达依赖闭包，仅做公开化脱敏与失败关闭（fail-closed）环境变量替换，不重写逻辑。
+原始收录从旧工作流仓库只读基线提取三个入口脚本及其可达依赖闭包，仅做公开化脱敏与失败关闭（fail-closed）环境变量替换。
 
 - **来源基线提交**：`20d0b3614d803a08c4439eebb516e8ae8371b4e7`（`origin/main`）
 - **入口一**：`vendor/legacy/scripts/cloud/agy-dispatch.sh`（`dispatch` / `wait` / `quota`）
@@ -12,6 +12,8 @@
 ## 已收录文件
 
 各已收录文件的来源与脱敏改动记录按文件分片存放于 `manifest.d/`（文件名将相对于 `vendor/legacy/` 的路径中的 `/` 替换为 `__` 并加 `.md` 后缀，例如 `manifest.d/scripts__cloud__agy-dispatch.sh.md`）。
+
+The CI scope script and high-risk path list have their own source commit recorded in their manifest shards.
 
 ---
 

@@ -39,6 +39,15 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check for documentation-only changes
+        id: scope
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+        run: bash vendor/legacy/scripts/ci/decide-scope.sh --docs-only
 
       - uses: actions/setup-python@v5
         with:
@@ -48,9 +57,11 @@ jobs:
         run: python --version
 
       - name: Install test dependencies
+        if: steps.scope.outputs.docs_only != 'true'
         run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0
 
       - name: Run pytest suite (fail on skip)
+        if: steps.scope.outputs.docs_only != 'true'
         shell: bash
         env:
           PYTHONPATH: src

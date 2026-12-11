@@ -1,0 +1,12 @@
+# High-risk paths from the upstream landing policy.
+# List one glob per line. Lines beginning with # are comments.
+# A missing, unreadable, or empty list means every PR is high risk.
+
+scripts/ts-publish.sh
+scripts/console/sync-public-previews.sh
+scripts/console/pv_scan.py
+scripts/legion/policy.sh
+repo-policy.json
+*/repo-policy.json
+scripts/vm/*key*.sh
+hooks/auto-allow-permission.sh
