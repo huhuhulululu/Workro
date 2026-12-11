@@ -220,9 +220,11 @@ def _lane_not_live(lane):
             or not _valid_reject_codes(lane.get("reject_codes")))
 
 
-def _or_reason(*pairs):
-    for cond, reason in pairs:
-        if cond:
+def _or_reason(*checks):
+    """Return the first reason whose check matches. Each check runs only after earlier ones miss."""
+    for check in checks:
+        reason = check()
+        if reason:
             return reason
     return None
 
@@ -508,10 +510,14 @@ def _stage_name_from(explicit):
 
 def _resolve_stage_constraint(node, lanes_cfg):
     """Allow-list gate: resolve stage placement constraint strictly from trusted stage register."""
-    raw_lane_stages = lanes_cfg.get("stages") if isinstance(lanes_cfg, dict) and "stages" in lanes_cfg else None
-    lane_register = _index_stage_register(raw_lane_stages) if isinstance(raw_lane_stages, list) else None
-    if raw_lane_stages is not None and lane_register is None:
-        return "invalid_stage", None
+    lane_register = None
+    if isinstance(lanes_cfg, dict) and "stages" in lanes_cfg:
+        raw_lane_stages = lanes_cfg["stages"]
+        if not isinstance(raw_lane_stages, list):
+            return "invalid_stage", None
+        lane_register = _index_stage_register(raw_lane_stages)
+        if lane_register is None:
+            return "invalid_stage", None
     if not lane_register:
         return "stage_required", None
     node_stage_names = None
@@ -1628,14 +1634,19 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 visited_matched_lanes.add(lane_id_str)
             label = lane_id_str + "/" + str(norm_model if norm_model is not None else raw_model)
             reason = _or_reason(
-                (matched_lane_ids is not None and lane_id_str not in matched_lane_ids, "placement_constraint"),
-                (lane_id_str in excluded_lanes, "previous_attempt_failed"),
-                (norm_model is None or norm_effort is None, "disabled_model"),
-                (_lane_paused(lane, now_dt), "lane_paused"), (lane.get("status") == "forbidden", "lane_forbidden"),
-                (rating_id is None or not is_allowed_rating_source(rating_source, norm_model, source_effort) or rating_group is None, "capability_unrated"),
-                (not _valid_family(rating_family), "invalid_family"), (rating_family in forbidden, "writer_family"),
-                (bool(node_work_kinds and rating_work_kinds) and node_work_kinds.isdisjoint(rating_work_kinds), "work_kind_mismatch"),
-                (_placement_banned(rating_agent, lane.get("placement"), routing), "agent_placement_banned"),
+                lambda: "placement_constraint" if matched_lane_ids is not None and lane_id_str not in matched_lane_ids else None,
+                lambda: "previous_attempt_failed" if lane_id_str in excluded_lanes else None,
+                lambda: "disabled_model" if norm_model is None or norm_effort is None else None,
+                lambda: "lane_paused" if _lane_paused(lane, now_dt) else None,
+                lambda: "lane_forbidden" if lane.get("status") == "forbidden" else None,
+                lambda: "capability_unrated" if (
+                    rating_id is None or not is_allowed_rating_source(rating_source, norm_model, source_effort)
+                    or rating_group is None) else None,
+                lambda: "invalid_family" if not _valid_family(rating_family) else None,
+                lambda: "writer_family" if rating_family in forbidden else None,
+                lambda: "work_kind_mismatch" if (
+                    node_work_kinds and rating_work_kinds and node_work_kinds.isdisjoint(rating_work_kinds)) else None,
+                lambda: "agent_placement_banned" if _placement_banned(rating_agent, lane.get("placement"), routing) else None,
             ) or _placement_rule_reason(lane, **rule_args)
             if reason is None:
                 plane = _plane_of(lane.get("placement"))
@@ -1691,19 +1702,30 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 key_ok = direct or (key_match is not None and key_match.get("allowed") is True)
                 in_cooldown = _unparsed_or(account.get("cooldown_until"), now_dt, lambda instant, now: instant > now)
                 paid_key = (account.get("lane"), account.get("account"), account.get("group"))
-                acct_reason = _or_reason( (acct_name is None or acct_name in invalid_accounts
-                     or not strict_reading_token(account.get("lane")) or not strict_reading_token(account.get("account"))
-                     or acct_name == "unknown", "invalid_account"),
-                    (acct_family in forbidden or derived_family in forbidden, "writer_family"),
-                    (not _valid_family(acct_family) or acct_family != rating_family, "account_family_mismatch"),
-                    (lineage_reason is not None, lineage_reason), (not _is_exact_bool(paid_val), "payment_unknown"),
-                    (state != "enough", "capacity_" + state), (not key_ok, _key_exclusion_reason(key_match)),
-                    (in_cooldown, "cooldown"), (paid_val is True and not may_choose_paid(
-                        paid_readings.get(paid_key), parsed_accounts, _trusted_group_members(routing, rating_group),
-                        paid_register, windows_spec, routing.get("groups")), "subscription_not_exhausted"),
-                    (node_type == "review" and _is_agy_claude(rating, lane, account) and not _agy_claude_5h_ok(account, config), "agy_claude_5h_threshold"),
-                    (lane.get("placement") == "local" and not local_ok, "local_capacity"),
-                    (_is_agy_claude(rating, lane, account) and not _agy_claude_5h_ok(account, config), "agy_claude_5h_threshold"),
+                acct_reason = _or_reason(
+                    lambda: "invalid_account" if (
+                        acct_name is None or acct_name in invalid_accounts
+                        or not strict_reading_token(account.get("lane"))
+                        or not strict_reading_token(account.get("account"))
+                        or acct_name == "unknown") else None,
+                    lambda: "writer_family" if acct_family in forbidden or derived_family in forbidden else None,
+                    lambda: "account_family_mismatch" if (
+                        not _valid_family(acct_family) or acct_family != rating_family) else None,
+                    lambda: lineage_reason,
+                    lambda: "payment_unknown" if not _is_exact_bool(paid_val) else None,
+                    lambda: "capacity_" + state if state != "enough" else None,
+                    lambda: _key_exclusion_reason(key_match) if not key_ok else None,
+                    lambda: "cooldown" if in_cooldown else None,
+                    lambda: "subscription_not_exhausted" if paid_val is True and not may_choose_paid(
+                        paid_readings.get(paid_key), parsed_accounts,
+                        _trusted_group_members(routing, rating_group),
+                        paid_register, windows_spec, routing.get("groups")) else None,
+                    lambda: "agy_claude_5h_threshold" if (
+                        node_type == "review" and _is_agy_claude(rating, lane, account)
+                        and not _agy_claude_5h_ok(account, config)) else None,
+                    lambda: "local_capacity" if lane.get("placement") == "local" and not local_ok else None,
+                    lambda: "agy_claude_5h_threshold" if (
+                        _is_agy_claude(rating, lane, account) and not _agy_claude_5h_ok(account, config)) else None,
                 )
 
                 if acct_reason:
@@ -1766,8 +1788,10 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             lane_id_str = _norm_str(lane.get("id"))
             if lane_id_str is None or lane_id_str in visited_matched_lanes:
                 continue
-            unvisited_reason = _or_reason( (lane_id_str in excluded_lanes, "previous_attempt_failed"),
-                (_lane_paused(lane, now_dt), "lane_paused"), (lane.get("status") == "forbidden", "lane_forbidden"),
+            unvisited_reason = _or_reason(
+                lambda: "previous_attempt_failed" if lane_id_str in excluded_lanes else None,
+                lambda: "lane_paused" if _lane_paused(lane, now_dt) else None,
+                lambda: "lane_forbidden" if lane.get("status") == "forbidden" else None,
             ) or _placement_rule_reason(lane, **rule_args) or "capability_unrated"
             excluded.append({"cand": lane_id_str, "reason": unvisited_reason})
 

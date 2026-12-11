@@ -530,6 +530,67 @@ class RouteBoundaryTest(unittest.TestCase):
         self.assertIn(("codex-local/gpt-5.4/acct-a5", "writer_family"), reasons)
         self.assertIn(("codex-local/gpt-5.4/acct-a4", "account_family_mismatch"), reasons)
 
+    def test_unhashable_rating_family_excludes_as_invalid_family(self):
+        self.x["config"]["routing"]["ratings"][0]["family"] = ["openai"]
+        result = self.run_route()
+        self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "invalid_family"}, result["excluded"])
+
+    def test_unhashable_family_on_invalid_account_excludes_as_invalid_account(self):
+        accounts = self.x["snapshot"]["accounts"]
+        row = next(account for account in accounts if account["account"] == "acct-a5")
+        row["family"] = ["openai"]
+        accounts.append(dict(row))
+        result = self.run_route()
+        matched = [entry for entry in result["excluded"] if entry["cand"] == "codex-local/gpt-5.4/acct-a5"]
+        self.assertTrue(matched)
+        self.assertTrue(all(entry["reason"] == "invalid_account" for entry in matched))
+
+    def test_explicit_null_lane_stages_block_as_invalid_stage(self):
+        self.x["config"]["lanes"]["stages"] = None
+        self.assertEqual(self.run_route()["reason"], "invalid_stage")
+
+    def test_source_predicate_skips_lane_already_excluded(self):
+        from unittest.mock import patch
+        import workro.route as route_mod
+
+        rating = self.x["config"]["routing"]["ratings"][0]
+        rating["source"] = "catalog/model-info.json#excluded-before-source"
+        for lane in self.x["config"]["lanes"]["lanes"]:
+            if lane["id"] == "codex-local":
+                lane["status"] = "forbidden"
+        source_calls = []
+        real_source = route_mod.is_allowed_rating_source
+
+        def spy_source(source, model=None, effort=None):
+            source_calls.append(source)
+            return real_source(source, model, effort)
+
+        with patch.object(route_mod, "is_allowed_rating_source", side_effect=spy_source):
+            result = self.run_route()
+        self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "lane_forbidden"}, result["excluded"])
+        self.assertNotIn("catalog/model-info.json#excluded-before-source", source_calls)
+
+    def test_paid_predicate_skips_account_already_excluded(self):
+        from unittest.mock import patch
+        import workro.route as route_mod
+
+        accounts = self.x["snapshot"]["accounts"]
+        paid = next(account for account in accounts if account["account"] == "acct-paid")
+        accounts.append(dict(paid))
+        paid_calls = []
+        real_paid = route_mod.may_choose_paid
+
+        def spy_paid(*args, **kwargs):
+            paid_calls.append(args[0] if args else None)
+            return real_paid(*args, **kwargs)
+
+        with patch.object(route_mod, "may_choose_paid", side_effect=spy_paid):
+            result = self.run_route()
+        paid_rows = [entry for entry in result["excluded"] if entry["cand"] == "codex-local/gpt-5.4/acct-paid"]
+        self.assertTrue(paid_rows)
+        self.assertTrue(all(entry["reason"] == "invalid_account" for entry in paid_rows))
+        self.assertEqual(paid_calls, [])
+
 
 
     def test_invalid_risk_fails_closed(self):
