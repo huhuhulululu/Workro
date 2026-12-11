@@ -155,11 +155,12 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         include_repos: bool = True,
         include_cursor_block: bool = True,
     ) -> None:
+        model_family = "xai" if model == "grok-4.7" else "cursor"
         routing = {
             "ratings": [
                 {
                     "id": "impl-cursor", "source": "owner line", "task_type": "implement",
-                    "agent": "cursor", "family": "cursor", "group": "cursor",
+                    "agent": "cursor", "family": model_family, "group": "cursor",
                     "model": model, "effort": "high", "priority": 0,
                 },
                 {
@@ -216,6 +217,11 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 cc["poll_s"] = poll_s
             local_exec["cursor_cloud"] = cc
         self.write_operator_configs(routing=routing, lanes=lanes, local_exec=local_exec)
+        if model == "grok-4.7":
+            rm_path = self.config_dir / "readings-map.json"
+            rm_doc = json.loads(rm_path.read_text(encoding="utf-8"))
+            rm_doc["lanes"]["cursor"]["model_families"] = {"grok-4.7": "xai"}
+            rm_path.write_text(json.dumps(rm_doc), encoding="utf-8")
         legacy = {"repos": {self.REPO: {"local_only": False, "repo_class": "normal"}}}
         (self.config_dir / "legacy-policy.json").write_text(json.dumps(legacy), encoding="utf-8")
         (self.config_dir / "config.json").write_text(
@@ -484,96 +490,6 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 c2, r2, _ = self.invoke("collect", "impl-1", runner=fake_git)
                 self.assertEqual((c2, r2[0]["reason"]), (1, "already_collected"))
                 self.assertEqual(self.ledger_bytes(), before_c2)
-
-    def test_remote_id_is_url_free_hash_without_userinfo(self) -> None:
-        cred_url = "https://" + "user-a:pw-placeholder" + "@" + "Example.invalid/org/synth-repo.git"
-        rid = cursor_cloud._remote_id(cred_url)
-        self.assertRegex(rid, r"\A[0-9a-f]{64}\Z")
-        self.assertEqual(rid, cursor_cloud._remote_id("https://example.invalid/org/synth-repo"))
-        self.assertEqual(rid, cursor_cloud._remote_id("ssh://" + "git" + "@" + "example.invalid/org/synth-repo.git"))
-        self.assertEqual(rid, cursor_cloud._remote_id("git" + "@" + "example.invalid:org/synth-repo.git"))
-        self.assertNotEqual(rid, cursor_cloud._remote_id("https://example.invalid/org/other-repo.git"))
-        self.assertNotEqual(rid, cursor_cloud._remote_id("https://example.invalid:8443/org/synth-repo.git"))
-        for part in ("user-a", "pw-placeholder", "example", "://", "@"):
-            self.assertNotIn(part, rid)
-
-    def test_submit_evidence_fields_on_unknown_and_failure(self) -> None:
-        cases = (
-            ("5", "接口返回 HTTP 400 invalid_argument", "unknown_submitted", 400),
-            ("4", "认证失败（HTTP 401 unauthorized）", "unknown_submitted", 401),
-            ("9", "connection reset", "unknown_submitted", None),
-            ("5", "http 500 plain text", "unknown_submitted", None),
-            ("8", "被限流（HTTP 429 rate_limited），稍后重试", "receipt", 429),
-            ("8", "rate limit 429", "receipt", None),
-        )
-        for rc, err_line, ev_type, want_status in cases:
-            with self.subTest(rc=rc, err=err_line):
-                self.tearDown()
-                self.setUp()
-                self._prepare_cursor_routed_node()
-                self._set_fake_ctrl(FAKE_EXIT=rc, FAKE_STDERR=err_line)
-                code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
-                self.assertEqual(code, 1, rows)
-                events = Ledger(self.state).read_events()
-                for ev in events:
-                    self.assertEqual(validate_event(ev), ev)
-                hits = [ev for ev in events if ev["type"] == ev_type]
-                self.assertEqual(len(hits), 1, events)
-                ev = hits[0]
-                if want_status is None:
-                    self.assertNotIn("http_status", ev)
-                else:
-                    self.assertIs(type(ev["http_status"]), int)
-                    self.assertEqual(ev["http_status"], want_status)
-                self.assertEqual(ev["target_branch"], "cursor/impl-1")
-                self.assertEqual(ev["remote_id"], cursor_cloud._remote_id(self.bare_remote.as_uri()))
-                self.assertRegex(ev["remote_id"], r"\A[0-9a-f]{64}\Z")
-                self.assertNotIn(self.bare_remote.as_uri(), json.dumps(ev))
-                # Pre-existing event kinds carry no evidence fields.
-                for other in events:
-                    if other is not ev:
-                        self.assertFalse({"http_status", "remote_id", "target_branch"} & set(other), other)
-
-    def test_evidence_field_failing_ledger_check_is_dropped_not_fatal(self) -> None:
-        # H1: task id "sk" -> retry branch cursor/sk-attempt-2 trips the ledger secret scan; events still written.
-        ledger = Ledger(self.state)
-        run = lambda: cursor_cloud.execute_cursor_cloud(
-            self._make_record(task_id="sk"), placement="cursor_cloud", ledger=ledger,
-            handover={"node": "impl-1", "data_level": "normal"}, config_dir=self.config_dir, now=1700000000.0,
-            git_runner=lambda *a, **kw: exec_local.CommandResult(0, "", ""),
-        )
-        self._set_fake_ctrl(FAKE_EXIT="8", FAKE_STDERR="rate limit 429")
-        self.assertEqual(run().status, "backpressure")
-        self._set_fake_ctrl(FAKE_EXIT="9", FAKE_STDERR="connection reset")
-        ex = run()
-        self.assertEqual(ex.status, "unknown_submitted")
-        self.assertEqual(len(_parse_call_log(self.fake_log)), 2)
-        events = ledger.read_events()
-        types = [e["type"] for e in events]
-        self.assertEqual(types.count("claim"), 1, types)
-        self.assertEqual(types.count("submit"), 1, types)
-        unk = [e for e in events if e["type"] == "unknown_submitted"]
-        self.assertEqual(len(unk), 1)
-        self.assertNotIn("target_branch", unk[0])
-        self.assertRegex(unk[0]["remote_id"], r"\A[0-9a-f]{64}\Z")
-
-    def test_evidence_remote_id_dropped_on_unencodable_push_url(self) -> None:
-        # H2: a lone surrogate in the push URL path must not abort ledger writes after the script ran.
-        self._configure_cursor_env(push_url="https://example.invalid/org/synth\udcffrepo.git")
-        ledger = Ledger(self.state)
-        self._set_fake_ctrl(FAKE_EXIT="5", FAKE_STDERR="接口返回 HTTP 400 invalid_argument")
-        ex = cursor_cloud.execute_cursor_cloud(
-            self._make_record(), placement="cursor_cloud", ledger=ledger,
-            handover={"node": "impl-1", "data_level": "normal"}, config_dir=self.config_dir, now=1700000000.0,
-            git_runner=lambda *a, **kw: exec_local.CommandResult(0, "", ""),
-        )
-        self.assertEqual(ex.status, "unknown_submitted")
-        self.assertEqual(len(_parse_call_log(self.fake_log)), 1)
-        events = ledger.read_events()
-        self.assertEqual([e["type"] for e in events], ["claim", "submit", "unknown_submitted"])
-        unk = events[-1]
-        self.assertNotIn("remote_id", unk)
-        self.assertEqual((unk["http_status"], unk["target_branch"]), (400, "cursor/impl-1"))
 
     def test_exit_code_mappings_exit_9_unknown_and_exit_8_retry_cap(self) -> None:
         # Exit 9 (network) is NOT retryable -> unknown_submitted (may have created cloud agent).

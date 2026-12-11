@@ -7,6 +7,7 @@ import re
 import time
 
 from workro.ledger import Ledger
+from workro.model_lineage import infer_family_from_model
 from workro.redclass import VALID_RED_CLASSES, classify_failure
 
 NODE_TYPES = frozenset(
@@ -19,17 +20,6 @@ RISK_LEVELS = frozenset({"small", "normal", "high"})
 DEFAULT_CANDIDATE_FAMILIES = frozenset(
     {"openai", "anthropic", "google", "xai", "cursor"}
 )
-_AGENT_TO_FAMILY = {
-    "codex": "openai",
-    "openai": "openai",
-    "claude": "anthropic",
-    "anthropic": "anthropic",
-    "gemini": "google",
-    "google": "google",
-    "grok": "xai",
-    "xai": "xai",
-    "cursor": "cursor",
-}
 
 _SHARED_RESOURCE_ALIASES = {
     "lockfile": "lockfile",
@@ -814,6 +804,30 @@ def _normalize_family(val):
     return cleaned
 
 
+def _resolve_claimed_and_model(claimed_family, model, *, allow_family_only=False):
+    if model is None and allow_family_only:
+        return _normalize_family(claimed_family), None
+    inferred = infer_family_from_model(model)
+    if inferred is None:
+        return None, "unknown_writer_family"
+    if claimed_family is not None and _normalize_family(claimed_family) != inferred:
+        return None, "contradictory_writer_family"
+    return inferred, None
+
+
+def _resolve_actual_obj(actual_obj):
+    actual_model = (
+        actual_obj.get("served_model")
+        if "served_model" in actual_obj
+        else actual_obj.get("model")
+    )
+    return _resolve_claimed_and_model(
+        actual_obj.get("family"),
+        actual_model,
+        allow_family_only="served_model" not in actual_obj and "model" not in actual_obj,
+    )
+
+
 def resolve_review_exclusion(
     review_node,
     nodes_by_id,
@@ -822,6 +836,7 @@ def resolve_review_exclusion(
     candidate_families=None,
     actual_families=None,
     ancestors=None,
+    actual_errors=None,
 ):
     """Derive reviewer family exclusions strictly from upstream writer actual/route state.
 
@@ -839,13 +854,20 @@ def resolve_review_exclusion(
     if ancestors is None:
         ancestors = _compute_ancestors(nodes_by_id)
     actual_map = actual_families or {}
+    err_map = actual_errors or {}
     gw_map = gateway_groups or {}
 
     writer_ids = _upstream_implement_ids(review_node, nodes_by_id, ancestors)
     if not writer_ids:
         writer = review_node.get("writer")
         if isinstance(writer, dict) and writer.get("verified") is True and writer.get("status") == "verified" and writer.get("verified_by") in {"gateway_usage", "ledger", "audit"}:
-            actual_fam = _normalize_family(writer.get("actual_family"))
+            writer_model = writer.get("served_model") if "served_model" in writer else writer.get("model")
+            actual_fam, writer_err = _resolve_claimed_and_model(
+                writer.get("actual_family"), writer_model,
+                allow_family_only="served_model" not in writer and "model" not in writer,
+            )
+            if writer_err is not None:
+                return {"blocked": True, "reason": writer_err, "excluded": frozenset(), "eligible": frozenset()}
             if actual_fam not in pool:
                 return {"blocked": True, "reason": "unknown_writer_family", "excluded": frozenset(), "eligible": frozenset()}
             excluded = {actual_fam}
@@ -862,12 +884,26 @@ def resolve_review_exclusion(
 
     writer_excluded = set()
     for wid in writer_ids:
+        if wid in err_map:
+            return {
+                "blocked": True,
+                "reason": err_map[wid],
+                "excluded": frozenset(writer_excluded),
+                "eligible": frozenset(),
+            }
         writer = nodes_by_id[wid]
         actual_fam = _normalize_family(actual_map.get(wid))
         if actual_fam is None:
             actual_obj = writer.get("actual")
             if isinstance(actual_obj, dict):
-                actual_fam = _normalize_family(actual_obj.get("family"))
+                actual_fam, actual_err = _resolve_actual_obj(actual_obj)
+                if actual_err is not None:
+                    return {
+                        "blocked": True,
+                        "reason": actual_err,
+                        "excluded": frozenset(writer_excluded),
+                        "eligible": frozenset(),
+                    }
 
         if actual_fam is not None:
             writer_excluded.add(actual_fam)
@@ -902,13 +938,21 @@ def resolve_review_exclusion(
                     "eligible": frozenset(),
                 }
             group_fams.add(nf)
-        writer_excluded.update(group_fams)
 
-        req_fam = _normalize_family(route.get("family"))
-        if req_fam is None:
-            agent = route.get("agent")
-            if isinstance(agent, str):
-                req_fam = _AGENT_TO_FAMILY.get(agent.strip().lower())
+        req_fam, route_err = _resolve_claimed_and_model(
+            route.get("family"),
+            route.get("model"),
+            allow_family_only="model" not in route,
+        )
+        if route_err is not None:
+            return {
+                "blocked": True,
+                "reason": route_err,
+                "excluded": frozenset(writer_excluded),
+                "eligible": frozenset(),
+            }
+
+        writer_excluded.update(group_fams)
         if req_fam is not None:
             writer_excluded.add(req_fam)
 
@@ -935,9 +979,23 @@ def resolve_review_exclusion(
                 if other.get("review_role") not in ("blind_primary", "blind_secondary"):
                     continue
                 if set(_upstream_implement_ids(other, nodes_by_id, ancestors)) == set(writer_ids):
+                    if nid in err_map:
+                        return {
+                            "blocked": True,
+                            "reason": err_map[nid],
+                            "excluded": frozenset(excluded),
+                            "eligible": frozenset(),
+                        }
                     sib_fam = _normalize_family(actual_map.get(nid))
                     if sib_fam is None and isinstance(other.get("actual"), dict):
-                        sib_fam = _normalize_family(other["actual"].get("family"))
+                        sib_fam, sib_err = _resolve_actual_obj(other["actual"])
+                        if sib_err is not None:
+                            return {
+                                "blocked": True,
+                                "reason": sib_err,
+                                "excluded": frozenset(excluded),
+                                "eligible": frozenset(),
+                            }
                     if sib_fam is not None:
                         excluded.add(sib_fam)
 
@@ -1242,8 +1300,8 @@ class Scheduler:
             return node_graph == ev_graph
         return True
 
-    def _replay_locked(self):
-        """Replay durable scheduler state from the ledger (caller must hold ledger lock)."""
+    def _replay_state_locked(self, *, verify_writer_models=False):
+        """Replay durable scheduler state and model-lineage errors (caller must hold ledger lock)."""
         events = self.ledger.read_events()
         max_fence = 0
         states = {
@@ -1263,7 +1321,9 @@ class Scheduler:
             for nid in self.nodes
         }
         actual_families = {}
+        actual_errors = {}
         active_submits = {nid: None for nid in self.nodes}
+        active_submit_models = {}
         completed_receipts = {nid: None for nid in self.nodes}
         needs_you = []
         needs_you_seen = set()
@@ -1305,8 +1365,10 @@ class Scheduler:
                     st["lease_until"] = None
                     st["status"] = "rejected"
                     active_submits[nid] = None
+                    active_submit_models.pop(nid, None)
                     completed_receipts[nid] = None
                     actual_families.pop(nid, None)
+                    actual_errors.pop(nid, None)
                 continue
 
             if etype == "claim":
@@ -1344,7 +1406,9 @@ class Scheduler:
                     st["done"] = False
                     st["status"] = "claimed"
                     active_submits[nid] = None
+                    active_submit_models.pop(nid, None)
                     completed_receipts[nid] = None
+                    actual_errors.pop(nid, None)
 
             elif etype == "submit":
                 if (
@@ -1365,6 +1429,10 @@ class Scheduler:
                         "node_type": ev.get("node_type"),
                         "family": ev.get("family"),
                     }
+                    if verify_writer_models and "model" in ev:
+                        active_submit_models[nid] = ev["model"]
+                    else:
+                        active_submit_models.pop(nid, None)
 
             elif etype == "release":
                 if ev.get("status") == "ownership_released":
@@ -1383,6 +1451,7 @@ class Scheduler:
                     st["lease_until"] = None
                     st["status"] = "idle"
                     active_submits[nid] = None
+                    active_submit_models.pop(nid, None)
 
             elif etype == "unknown_submitted":
                 if not st["done"] and ev.get("fence") == st["fence"]:
@@ -1391,6 +1460,7 @@ class Scheduler:
                     st["needs_you_reported"] = True
                     st["status"] = "unknown_submitted"
                     active_submits[nid] = None
+                    active_submit_models.pop(nid, None)
                     report_key = (nid, st["attempt"], st["fence"])
                     if report_key not in needs_you_seen:
                         needs_you_seen.add(report_key)
@@ -1415,21 +1485,34 @@ class Scheduler:
                 sub = active_submits.get(nid)
                 verdict = classify_bound_receipt(ev, sub)
                 if verdict == "done":
+                    has_submit_model = nid in active_submit_models
+                    sub_model = active_submit_models.pop(nid, None)
                     st["done"] = True
                     st["active"] = False
                     st["lease_until"] = None
                     st["status"] = "done"
                     active_submits[nid] = None
                     completed_receipts[nid] = dict(ev)
-                    fam = _normalize_family(sub.get("family")) if sub is not None else None
-                    if fam is not None:
-                        actual_families[nid] = fam
+                    raw_sub_fam = sub.get("family") if sub is not None else None
+                    if verify_writer_models and has_submit_model:
+                        resolved_fam, fam_err = _resolve_claimed_and_model(raw_sub_fam, sub_model)
+                        if fam_err is not None:
+                            actual_families.pop(nid, None)
+                            actual_errors[nid] = fam_err
+                        elif resolved_fam is not None:
+                            actual_families[nid] = resolved_fam
+                            actual_errors.pop(nid, None)
+                    else:
+                        sub_fam = _normalize_family(raw_sub_fam)
+                        if sub_fam is not None:
+                            actual_families[nid] = sub_fam
                 elif verdict in ("failed", "needs_human"):
                     st["done"] = False
                     st["active"] = False
                     st["lease_until"] = None
                     st["status"] = verdict
                     active_submits[nid] = None
+                    active_submit_models.pop(nid, None)
                     completed_receipts[nid] = None
 
         for nid in self._node_order:
@@ -1447,7 +1530,7 @@ class Scheduler:
                     code="unmet_dependency_claim",
                 )
 
-        return {
+        snap = {
             "max_fence": max_fence,
             "states": states,
             "actual_families": actual_families,
@@ -1459,6 +1542,11 @@ class Scheduler:
             "failure_samples": failure_samples,
             "shelved_features": shelved_features,
         }
+        return snap, actual_errors
+
+    def _replay_locked(self):
+        """Replay durable scheduler state from the ledger (caller must hold ledger lock)."""
+        return self._replay_state_locked()[0]
 
     def _active_stacked_layers(self, states):
         active_from_claims = sum(
@@ -1470,7 +1558,7 @@ class Scheduler:
         )
         return active_from_claims + self.active_stack_layers
 
-    def _compute_ready_and_blocked(self, snap):
+    def _compute_ready_and_blocked(self, snap, actual_errors=None):
         states = snap["states"]
         shelved_features = snap["shelved_features"]
         actual_families = snap["actual_families"]
@@ -1509,6 +1597,7 @@ class Scheduler:
                     candidate_families=self.candidate_families,
                     actual_families=actual_families,
                     ancestors=self._ancestors,
+                    actual_errors=actual_errors,
                 )
                 if excl["blocked"]:
                     blocked_reviews[nid] = excl["reason"]
@@ -1547,8 +1636,8 @@ class Scheduler:
         """Return all currently ready nodes ordered by Plan §5.1 fill priority."""
         _resolve_now(now)
         with self.ledger.exclusive_lock():
-            snap = self._replay_locked()
-            ready_nodes, _ = self._compute_ready_and_blocked(snap)
+            snap, actual_errors = self._replay_state_locked(verify_writer_models=True)
+            ready_nodes, _ = self._compute_ready_and_blocked(snap, actual_errors=actual_errors)
             target = os.environ.get("WORKRO_NEXT_NODE")
             return [node for node in ready_nodes if node["id"] == target] if target else ready_nodes
 
@@ -1556,15 +1645,15 @@ class Scheduler:
         """Return {node_id: reason} for dependency-ready reviews blocked by exclusion rules."""
         _resolve_now(now)
         with self.ledger.exclusive_lock():
-            snap = self._replay_locked()
-            _, blocked = self._compute_ready_and_blocked(snap)
+            snap, actual_errors = self._replay_state_locked(verify_writer_models=True)
+            _, blocked = self._compute_ready_and_blocked(snap, actual_errors=actual_errors)
             return blocked
 
     def review_exclusion(self, node_id, *, now=None):
-        """Return review exclusion details even when the node is already claimed."""
+        """Verify writer lineage for routing even when the review is already claimed."""
         _resolve_now(now)
         with self.ledger.exclusive_lock():
-            snap = self._replay_locked()
+            snap, actual_errors = self._replay_state_locked(verify_writer_models=True)
             node = self.nodes[node_id]
             return resolve_review_exclusion(
                 node,
@@ -1573,6 +1662,7 @@ class Scheduler:
                 candidate_families=self.candidate_families,
                 actual_families=snap["actual_families"],
                 ancestors=self._ancestors,
+                actual_errors=actual_errors,
             )
 
     def _build_claim_event(self, nid, attempt, fence, ts, lease_until):
@@ -1601,7 +1691,7 @@ class Scheduler:
             raise GraphError("lease_seconds must be > 0", code="invalid_lease")
         ts = _resolve_now(now)
         with self.ledger.exclusive_lock():
-            snap = self._replay_locked()
+            snap, actual_errors = self._replay_state_locked(verify_writer_models=True)
             if node_id not in self.nodes:
                 raise GraphError(f"unknown node {node_id!r}", code="unknown_node")
             if node_id in self.shelved_mainline_nodes:
@@ -1615,7 +1705,7 @@ class Scheduler:
                     f"feature {feat!r} shelved after 3 test_red rounds",
                     code="feature_shelved",
                 )
-            ready_nodes, blocked = self._compute_ready_and_blocked(snap)
+            ready_nodes, blocked = self._compute_ready_and_blocked(snap, actual_errors=actual_errors)
             if node_id in blocked:
                 raise GraphError(blocked[node_id], code=blocked[node_id])
             ready_ids = {n["id"] for n in ready_nodes}
@@ -1650,8 +1740,8 @@ class Scheduler:
             raise GraphError("lease_seconds must be > 0", code="invalid_lease")
         ts = _resolve_now(now)
         with self.ledger.exclusive_lock():
-            snap = self._replay_locked()
-            ready_nodes, _ = self._compute_ready_and_blocked(snap)
+            snap, actual_errors = self._replay_state_locked(verify_writer_models=True)
+            ready_nodes, _ = self._compute_ready_and_blocked(snap, actual_errors=actual_errors)
             if not ready_nodes:
                 return []
 

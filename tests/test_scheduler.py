@@ -705,7 +705,7 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
             w = make_node(
                 "w1",
                 ["src/a.py"],
-                route={"family": "openai", "group": "auto/codex"},
+                route={"family": "openai", "model": "gpt-5.4", "group": "auto/codex"},
             )
             r = make_node("r1", [], deps=["w1"], typ="review")
             sched = Scheduler(
@@ -727,7 +727,7 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
             w = make_node(
                 "w1",
                 ["src/a.py"],
-                route={"family": "openai", "group": "auto/codex"},
+                route={"family": "openai", "model": "gpt-5.4", "group": "auto/codex"},
             )
             r = make_node("r1", [], deps=["w1"], typ="review")
             sched = Scheduler(
@@ -745,7 +745,7 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
 
         # 5. Direct helper never trusts a spoofed exclude_family on review node
         spoofed = make_node("r1", [], deps=["w1"], typ="review", exclude_family="google")
-        writer = make_node("w1", ["src/a.py"], actual={"family": "openai"})
+        writer = make_node("w1", ["src/a.py"], actual={"family": "openai", "model": "gpt-5.4"})
         excl = resolve_review_exclusion(
             spoofed,
             {"w1": writer, "r1": spoofed},

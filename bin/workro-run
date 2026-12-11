@@ -38,17 +38,25 @@ def run_ok(cmd: list[str], env: dict[str, str], step: str, next_cmd: str, cwd: s
     if p.returncode != 0:
         fail(f"{step} failed: {_git_err(p)}", next_cmd, p.returncode)
     return p.stdout
-def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0) -> dict:
+def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False) -> dict:
     deadline = time.monotonic() + capacity_wait
     while True:
         p = sh(cmd, env)
         doc = parse_json(p.stdout)
-        if not (p.returncode and capacity_wait and time.monotonic() < deadline and (doc.get("reason") == "ledger_submitted_saturated" or (doc.get("reason") != "no_legal_candidate" and any(item.get("reason") == "local_capacity" for item in doc.get("excluded", []))))):
+        reason = doc.get("reason")
+        if allow_reroute and p.returncode and (doc.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"):
+            return doc
+        waitable = reason in ("ledger_submitted_saturated", "workro_inflight_cap") or (
+            reason not in ("no_legal_candidate", "all_lanes_failed") and any(item.get("reason") == "local_capacity" for item in (doc.get("excluded") or ()))
+        )
+        if not (p.returncode and capacity_wait and time.monotonic() < deadline and waitable):
             break
         time.sleep(min(0.25, max(0, deadline - time.monotonic())))
     if p.returncode != 0:
         detail = "non-local placement CLI dispatch is not available yet (non_local_placement)" if doc.get("reason") == "non_local_placement" else (doc.get("reason") or doc.get("error") or p.stderr.strip() or p.stdout.strip() or f"rc={p.returncode}")
-        nxt = st_cmd if "unknown_submitted" in (doc.get("status"), doc.get("reason")) else cmd
+        if doc.get("terminal_reason") == "submission_unknown" and detail != "submission_unknown":
+            detail = f"submission_unknown: {detail}"
+        nxt = st_cmd if ("unknown_submitted" in (doc.get("status"), doc.get("reason")) or doc.get("terminal_reason") == "submission_unknown") else cmd
         fail(f"{step} failed (rc={p.returncode}): {detail}", fmt_cmd(nxt, cfg_dir), p.returncode)
     return doc if doc else fail(f"{step} returned invalid JSON", fmt_cmd(cmd, cfg_dir))
 def preflight(cfg_dir: str, repo: str, verify: list[str], env: dict[str, str], retry_failed=False) -> tuple[str, str, str, str, list[str], object, dict | None]:
@@ -170,24 +178,16 @@ def main(argv: list[str] | None = None) -> None:
         return run_task(a, raw_argv)
     if a.task_file or a.allowed_file or a.title or a.verify:
         p.error("--task-spec cannot be combined with single-task input flags")
-    specs, batch = [], a.run_id or f"run-{time.time_ns()}-{os.getpid()}"
-    for index, filename in enumerate(a.task_spec, 1):
-        try:
-            spec: object = json.loads(Path(filename).read_text(encoding="utf-8"))
-        except Exception as exc:
-            spec = exc
-        if isinstance(spec, dict) and "data_level" in spec and (type(spec["data_level"]) is not str or spec["data_level"] not in levels):
-            fail(f"{filename}: invalid data_level {spec['data_level']!r} (expected {', '.join(levels)})")
-        specs.append((index, filename, spec))
+    batch = a.run_id or f"run-{time.time_ns()}-{os.getpid()}"
+    try:
+        specs, worker_cap = dispatch.prepare_batch(a.task_spec, a.repo, levels, a.config_dir, example_dir=ROOT / "config")
+    except ValueError as exc:
+        fail(str(exc))
     def worker(entry):
         index, filename, spec = entry
         rid, cmd = f"{batch}-{index}", build_resume_cmd(raw_argv, batch, str(policy.resolve_config_dir(a.config_dir) / "state"))
         try:
-            if isinstance(spec, Exception):
-                raise spec
             allowed, verify = spec["allowed_files"], spec.get("verify", [])
-            if not allowed or not all(isinstance(v, list) and all(isinstance(x, str) and x.strip() for x in v) for v in (allowed, verify)):
-                raise ValueError("expected allowed_files and verify as lists of non-empty strings")
             args = argparse.Namespace(**{**vars(a), "task_file": str(Path(filename).parent / spec["task_file"]), "allowed_file": allowed, "verify": verify, "title": spec["title"], "run_id": rid, "data_level": spec.get("data_level", a.data_level)})
             cmd = [str(Path(__file__).resolve()), "--repo", a.repo, "--data-level", args.data_level, "--task-file", args.task_file, "--title", args.title, "--run-id", rid]
             for flag in ("allowed_file", "verify", "config_dir", "state_dir", "risk", "base_branch", "base_sha", "plan_file", "poll_interval", "timeout"):
@@ -201,7 +201,7 @@ def main(argv: list[str] | None = None) -> None:
             return False
         finally:
             _task.hook = None
-    with ThreadPoolExecutor(max_workers=len(specs)) as pool:
+    with ThreadPoolExecutor(max_workers=min(worker_cap, len(specs))) as pool:
         raise SystemExit(0 if all(list(pool.map(worker, specs))) else 1)
 def run_task(a, raw_argv, batch=False):
     if not a.task_file:
@@ -234,9 +234,8 @@ def run_task(a, raw_argv, batch=False):
     def drive(nid: str, ho: dict, spec_fn) -> str:
         node_ref[0], (hf, sf, rf) = nid, (run_dir / f"{nid}-handover.json", run_dir / f"{nid}-spec.md", run_dir / f"{nid}-report.json")
         evs = ledger.Ledger(sd).read_events()
-        if any(e.get("node") == nid and e.get("type") == "release" and e.get("status") == "released" for e in evs):
-            fail(f"{nid} was released", fmt_cmd(st_cmd, cfg_dir))
-        for bad_t in ("unknown_submitted", "graph_rejected"):
+        if any(e.get("node") == nid and e.get("type") == "release" and e.get("status") == "released" for e in evs): fail(f"{nid} was released", fmt_cmd(st_cmd, cfg_dir))
+        for bad_t in ("unknown_submitted", "dispatch_unknown", "graph_rejected"):
             if any(e.get("node") == nid and e.get("type") == bad_t for e in evs):
                 fail(f"{nid} is {bad_t} in ledger", fmt_cmd(st_cmd, cfg_dir))
         has_ho, has_plan = any(e.get("node") == nid and e.get("type") == "handover" for e in evs), any(e.get("node") == nid and e.get("type") == "graph_accepted" for e in evs)
@@ -275,12 +274,20 @@ def run_task(a, raw_argv, batch=False):
                     fail(f"next did not claim {nid}: {nxt}", fmt_cmd(st_cmd, cfg_dir))
                 attempt, rt_ev = int(nxt.get("attempt") or 1), {}
             with _submit_lock if batch else nullcontext():
-                placement = rt_ev.get("placement") if (active_claim and not a.retry_failed and isinstance(rt_ev.get("placement"), str) and rt_ev["placement"].strip()) else (run_json([*base, "route", nid], env, cfg_dir, f"route {nid}", st_cmd, capacity_wait=a.timeout if batch else 0).get("decision") or {}).get("placement")
-                if not isinstance(placement, str) or not placement.strip():
-                    fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
-                exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
+                failed_set = dispatch.failed_lanes(evs, nid, attempt, fence=int(evs[ci].get("fence") or 0)) if active_claim else set()
+                decision = rt_ev if (active_claim and not a.retry_failed and rt_ev.get("lane") not in failed_set) else {}
                 overrides = ["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if feedback and nid == impl_id else []
-                disp = run_json([*base, "dispatch", nid, "--spec-file", str(sf), *overrides], env, cfg_dir, f"dispatch {nid}", st_cmd, capacity_wait=a.timeout if batch else 0)
+                while True:
+                    if not decision.get("placement"):
+                        decision = run_json([*base, "route", nid], env, cfg_dir, f"route {nid}", st_cmd, capacity_wait=a.timeout if batch else 0).get("decision") or {}
+                    placement = decision.get("placement")
+                    if not isinstance(placement, str) or not placement.strip():
+                        fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
+                    exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
+                    disp = run_json([*base, "dispatch", nid, "--spec-file", str(sf), *overrides], env, cfg_dir, f"dispatch {nid}", st_cmd, capacity_wait=a.timeout if batch else 0, allow_reroute=True)
+                    if disp.get("failure_class") != "pre_submit_failure" and disp.get("reason") != "pre_submit_failure":
+                        break
+                    decision = {}
         if disp.get("status") == "completed":
             return placement
         if placement != "local":

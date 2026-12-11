@@ -385,9 +385,9 @@ class WriterReviewerFamilyIsolationScenarios(unittest.TestCase):
     def test_cross_agent_hosted_same_family_excluded_with_inversion(self):
         """Excluding writer family blocks both direct and cross-agent lanes hosting that family."""
         ratings = [
-            _make_rating("rate-direct", task_type="review", agent="agent-direct", family=FAM_A, group="grp-a", model="model-m1", priority=0),
-            _make_rating("rate-hosted", task_type="review", agent="agent-host", family=FAM_A, group="grp-host", model="model-m1", priority=1),
-            _make_rating("rate-alt", task_type="review", agent="agent-alt", family=FAM_B, group="grp-b", model="model-m2", priority=2),
+            _make_rating("rate-direct", task_type="review", agent="agent-direct", family=FAM_A, group="grp-a", model="claude-test", priority=0),
+            _make_rating("rate-hosted", task_type="review", agent="agent-host", family=FAM_A, group="grp-host", model="claude-test", priority=1),
+            _make_rating("rate-alt", task_type="review", agent="agent-alt", family=FAM_B, group="grp-b", model="composer-test", priority=2),
         ]
         lanes = [
             _make_lane("lane-direct", agent="agent-direct", priority=0),
@@ -406,8 +406,8 @@ class WriterReviewerFamilyIsolationScenarios(unittest.TestCase):
         chosen = route(node, config, snapshot, NOW)
         self.assertEqual((chosen["lane_id"], chosen["family"]), ("lane-alt", FAM_B))
         excluded_pairs = {(e["cand"], e["reason"]) for e in chosen["excluded"]}
-        self.assertIn(("lane-direct/model-m1", "writer_family"), excluded_pairs)
-        self.assertIn(("lane-host/model-m1", "writer_family"), excluded_pairs)
+        self.assertIn(("lane-direct/claude-test", "writer_family"), excluded_pairs)
+        self.assertIn(("lane-host/claude-test", "writer_family"), excluded_pairs)
 
         # With alt family removed, only same-family direct + hosted remain -> refusal.
         only_same_cfg, only_same_snap = _build_env(ratings[:2], lanes[:2], accounts[:2])
@@ -415,7 +415,7 @@ class WriterReviewerFamilyIsolationScenarios(unittest.TestCase):
         self.assertEqual(refused["reason"], "no_legal_candidate")
         self.assertEqual(
             {(e["cand"], e["reason"]) for e in refused["excluded"]},
-            {("lane-direct/model-m1", "writer_family"), ("lane-host/model-m1", "writer_family")},
+            {("lane-direct/claude-test", "writer_family"), ("lane-host/claude-test", "writer_family")},
         )
 
         # Inversion: writer from FAM_B allows the hosted FAM_A lane to be chosen.
@@ -431,9 +431,9 @@ class WriterReviewerFamilyIsolationScenarios(unittest.TestCase):
     def test_multi_family_writer_group_excludes_all_member_families(self):
         # Boundary beyond test_route.test_requested_and_group_family_excluded_when_actual_unknown: a multi-family writer group (>1 family) excludes every member family.
         ratings = [
-            _make_rating("rate-a", task_type="review", agent="agent-a", family=FAM_A, group="grp-a", model="model-m1", priority=0),
-            _make_rating("rate-d", task_type="review", agent="agent-d", family=FAM_D, group="grp-d", model="model-m4", priority=1),
-            _make_rating("rate-c", task_type="review", agent="agent-c", family=FAM_C, group="grp-c", model="model-m3", priority=2),
+            _make_rating("rate-a", task_type="review", agent="agent-a", family=FAM_A, group="grp-a", model="claude-test", priority=0),
+            _make_rating("rate-d", task_type="review", agent="agent-d", family=FAM_D, group="grp-d", model="gpt-test", priority=1),
+            _make_rating("rate-c", task_type="review", agent="agent-c", family=FAM_C, group="grp-c", model="gemini-test", priority=2),
         ]
         lanes = [
             _make_lane("lane-a", agent="agent-a", priority=0),
@@ -458,7 +458,7 @@ class WriterReviewerFamilyIsolationScenarios(unittest.TestCase):
         chosen = route(node, config, snapshot, NOW)
         self.assertEqual((chosen["lane_id"], chosen["family"]), ("lane-c", FAM_C))
         excluded_cands = {e["cand"] for e in chosen["excluded"] if e["reason"] == "writer_family"}
-        self.assertEqual(excluded_cands, {"lane-a/model-m1", "lane-d/model-m4"})
+        self.assertEqual(excluded_cands, {"lane-a/claude-test", "lane-d/gpt-test"})
 
 
 class PlacementAndDataLevelScenarios(unittest.TestCase):

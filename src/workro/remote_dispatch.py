@@ -1,6 +1,6 @@
 """Thin non-local dispatch and wait adapter over operator-configured agy-dispatch.sh."""
 from __future__ import annotations
-import collections, dataclasses, datetime, hashlib, math, os, pathlib, re, selectors, subprocess, sys, tempfile, time
+import collections, dataclasses, datetime, hashlib, math, os, pathlib, re, selectors, shlex, subprocess, sys, tempfile, time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from . import accept, exec_local, ledger as _ledger, policy, remote_adapter, vm_adapter
 from .scheduler import is_needs_human_receipt
@@ -120,15 +120,31 @@ def _ls_remote_commit(repo: Optional[str], branch: str, *, config_dir, git_runne
     with tempfile.TemporaryDirectory(prefix="workro-lsr-") as home:
         res, err = accept._invoke_runner(git_runner, [lcfg.git_cmd, "-c", "protocol.ext.allow=never", "ls-remote", "--", url, f"refs/heads/{branch}"], cwd=home, env=accept._clean_git_env(home))
     lines = [ln.strip().split() for ln in res.stdout.splitlines() if ln.strip()] if (not err and res and res.returncode == 0) else None
-    return (None, "ls_remote_failed") if lines is None else ((sha, None) if (len(lines) == 1 and len(lines[0]) == 2 and lines[0][1] == f"refs/heads/{branch}" and (sha := accept._normalize_git_sha(lines[0][0]))) else (None, "remote_commit_not_found"))
+    if lines is None:
+        return None, "ls_remote_failed"
+    if not lines:
+        return None, "remote_commit_not_found"
+    if len(lines) == 1 and len(lines[0]) == 2 and lines[0][1] == f"refs/heads/{branch}" and (sha := accept._normalize_git_sha(lines[0][0])):
+        return sha, None
+    return None, "ls_remote_malformed"
 _DISPATCH_EXIT_REASONS: Mapping[int, str] = {
     2: "remote_dispatch_env", 3: "remote_dispatch_quota_low",
     5: "remote_dispatch_orca_terminal", 6: "remote_dispatch_orca_terminal",
     7: "remote_dispatch_orca_terminal", 8: "remote_dispatch_orca_terminal",
     9: "remote_dispatch_model_check", 10: "remote_dispatch_untrusted_workspace",
-    64: "remote_dispatch_usage", 65: "remote_dispatch_secret_shape",
-    66: "remote_dispatch_egress_gate",
+    12: "remote_dispatch_ssh_lost", 64: "remote_dispatch_usage",
+    65: "remote_dispatch_secret_shape", 66: "remote_dispatch_egress_gate",
+    69: "remote_dispatch_remote_version", 255: "remote_dispatch_ssh_lost",
 }
+# Exit codes in agy-dispatch.sh proven to happen strictly before `orca terminal create` runs.
+# Any exit code that can occur at or after launch (e.g. 2=write_meta/env, 5/6/7/8=orca terminal
+# create/parse/ready, 12/255=SSH lost, signals, or unknown rc) must classify as unknown_submitted /
+# dispatch_unknown even when ls-remote has no branch yet.
+_PROVEN_PRE_LAUNCH_EXIT_CODES = frozenset({3, 9, 10, 64, 65, 66, 69})
+_SUBMISSION_ID_RE = re.compile(
+    r'(?i)(?:["\']|\b)(?:terminal(?:[_-]?id)?|(?:run|session|dispatch|agent)[_-]?id)["\']?\s*[:=]\s*'
+    r'(?!(?:null|none)\b|""(?![^"])|\'\'(?![^\'])|[,}\]]|$)\S'
+)
 _STDERR_TAIL_LIMIT = 160
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -341,7 +357,7 @@ def _decode_wait_stdout(raw: bytes) -> str:
     return "\n".join(out)
 
 
-def _run_wait(argv, timeout, runner):
+def _run_wait(argv, timeout, runner, *, require_complete_stderr=False):
     """Keep stdout bounded and drain only a rolling tail of untrusted stderr."""
     env = exec_local._scrubbed_worker_env()
     try:
@@ -351,6 +367,7 @@ def _run_wait(argv, timeout, runner):
             if len(raw_err) > 4096:
                 raw_err = raw_err[-4096:]
                 raw_err = raw_err.split("\n", 1)[1] if "\n" in raw_err else (raw_err.split(None, 1)[1] if any(c.isspace() for c in raw_err) else "[redacted]")
+                return res.returncode, res.stdout, raw_err, "stderr_incomplete" if require_complete_stderr else None
             return res.returncode, res.stdout, raw_err, None
         deadline = time.monotonic() + timeout
         stdout, stderr, stderr_trimmed = bytearray(), bytearray(), False
@@ -381,7 +398,7 @@ def _run_wait(argv, timeout, runner):
                 err_text = stderr.decode(errors="replace")
                 if stderr_trimmed:
                     err_text = err_text.split("\n", 1)[1] if "\n" in err_text else (err_text.split(None, 1)[1] if any(c.isspace() for c in err_text) else "[redacted]")
-                return rc, _decode_wait_stdout(bytes(stdout)), err_text, None
+                return rc, _decode_wait_stdout(bytes(stdout)), err_text, "stderr_incomplete" if stderr_trimmed and require_complete_stderr else None
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -396,6 +413,8 @@ def _run_wait(argv, timeout, runner):
 
 
 def _wait_failure_reason(rc: int, stderr: str) -> str:
+    if rc == 23:
+        return "remote_push_or_verify_failed"
     reason = {20: "needs_human", 24: "ref_scope_or_snapshot", 124: "timeout"}.get(rc, "failed")
     # Copy only fixed diagnostic phrases. Paths, identifiers and arbitrary tokens
     # may occur anywhere in legacy stderr, including in seemingly ordinary text.
@@ -406,6 +425,29 @@ def _wait_failure_reason(rc: int, stderr: str) -> str:
             if phrase in line:
                 return f"{reason}: {phrase}"
     return reason + (": [redacted]" if stderr.strip() else "")
+
+
+def _check_remote_worktree(cfg: Mapping[str, Any], timeout: float, runner) -> Optional[str]:
+    selector, host = cfg["worktree"], cfg["host"]
+    path = selector.removeprefix("path:")
+    if selector.startswith("id:") and "::" in selector:
+        path = selector.split("::", 1)[1]
+    if not path.startswith("/"):
+        return None
+    command = (
+        f"cd -P {shlex.quote(path)} 2>/dev/null || exit 41; "
+        "top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 41; "
+        '[ "$PWD" = "$top" ] || exit 41'
+    )
+    argv = ["sh", "-c", command]
+    if host is not None:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", host):
+            return "invalid_remote_host"
+        argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, command]
+    rc, _, _, err = _run_wait(argv, min(10.0, timeout), runner)
+    if err == "timeout":
+        return "remote_worktree_preflight_timeout"
+    return {0: None, 41: "remote_worktree_not_git"}.get(rc, "remote_worktree_preflight_failed")
 
 
 def _is_restricted(handover: Optional[Mapping[str, Any]], node: Optional[Mapping[str, Any]], events: Sequence[Mapping[str, Any]], node_id: Optional[str] = None) -> bool:
@@ -470,7 +512,7 @@ def _submit_state(events: Sequence[Mapping[str, Any]], ex: exec_local.ExecutionR
     sub = next(((i, e) for i in range(len(events) - 1, -1, -1) for e in (events[i],) if e.get("type") == "submit" and (e.get("node"), e.get("attempt"), e.get("sample_ref")) == (ex.node_id, ex.attempt_id, ex.dispatch_id)), None)
     after = [e for e in events[sub[0] + 1 :] if e.get("node") == ex.node_id] if sub else []
     return (None, None) if not sub else (sub[1], ("unknown_submitted" if any(e.get("type") == "unknown_submitted" and e.get("fence") == ex.fence for e in after) else ("already_collected" if any(e.get("type") == "receipt" and (e.get("status") != "backpressure" or is_needs_human_receipt(e)) and (e.get("attempt"), e.get("sample_ref"), e.get("fence")) == (ex.attempt_id, ex.dispatch_id, ex.fence) for e in after) else None)))
-def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None) -> exec_local.ExecutionResult:
+def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None) -> exec_local.ExecutionResult:
     """Invoke operator-configured agy-dispatch.sh for non-local placement and record in ledger."""
     if dispatch.launch_model is not None and not exec_local.valid_launch_model(dispatch.launch_model, dispatch.model):
         return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="invalid_launch_model")
@@ -488,6 +530,8 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
                else "missing_repo_or_base" if (not dispatch.target_repo_key or not eff_base) else "invalid_remote_base" if not _valid_tok(eff_base) else "missing_owned_files" if (dispatch.node_type == "implement" and not dispatch.owned_files) else "invalid_owned_files" if any(not _valid_tok(f) or f.startswith("/") for f in dispatch.owned_files) else "invalid_purpose" if (not exec_local._is_canonical_str(eff_purpose) or exec_local._contains_secret_shape(eff_purpose)) else block or (pre_submit_check() if pre_submit_check else None) or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, dispatch.launch_model or dispatch.model, eff_base, eff_purpose, cfg["where"], cfg["worktree"]) + ((cfg["host"],) if cfg["host"] is not None else ())) else None))
         if err:
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=(err == block and block != "ledger_unreadable"), reason=err)
+        if err := _check_remote_worktree(cfg, float(eff_timeout), runner):
+            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=err)
         try:
             ts = _resolve_clock_ts(now, clock)
             prompt = _compose_remote_prompt(dispatch, handover, node, events, cfg["wait_timeout_s"], now=ts)
@@ -495,25 +539,48 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         except (exec_local.ExecLocalError, _ledger.LedgerError, OSError) as exc:
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else "spec_setup_failed")))
         task = _cloud_task(dispatch.task_id, dispatch.attempt_id)
+        expected_branch = f"agy/{task}"
         binding = _host_binding(cfg["host"])
         if dispatch.attempt_id > 1:
             binding += ":attempt_task"
         host_args = ["--host", cfg["host"]] if cfg["host"] is not None else []
         argv = [cfg["script"], *host_args, "--where", cfg["where"], "--worktree", cfg["worktree"], "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.launch_model or dispatch.model, "--base", eff_base, "--purpose", eff_purpose]
         ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg["script"])))
-        rc, stdout, stderr, run_err = _run_wait(argv, float(eff_timeout), runner)
+        rc, stdout, stderr, run_err = _run_wait(argv, float(eff_timeout), runner, require_complete_stderr=True)
         if run_err == "entry_exec_failed":
             ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason="before_submit_point:remote_dispatch_exec_failed"))
             return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False, retryable=True, slot_kept=False, spec_file=spec_file, submit_point=SUBMIT_POINT, reason="remote_dispatch_exec_failed")
-        term, br, parse_err = _parse_dispatch_stdout(stdout) if (run_err is None and rc == 0) else (None, None, None)
+        term, br, parse_err = _parse_dispatch_stdout(stdout)
         unk = (
-            f"remote_dispatch_{run_err or 'error'}" if (run_err is not None or rc is None)
+            f"remote_dispatch_{run_err or 'error'}" if rc is None
             else (_dispatch_failure_reason(rc, stderr, redact_literals=tuple(x for x in (cfg["host"], cfg["worktree"], cfg["script"]) if x)) if rc != 0
                   else (parse_err or (None if (term and br) else "invalid_remote_output")))
         )
+        if run_err == "stderr_incomplete" and rc:
+            unk = f"{unk}:stderr_incomplete"
+        if run_err is None and rc in _PROVEN_PRE_LAUNCH_EXIT_CODES:
+            has_id = bool(term) or bool(_SUBMISSION_ID_RE.search(stdout + "\n" + stderr))
+            has_submit = any(ev.get("type") == "submit" and ev.get("node") == dispatch.node_id
+                             and ev.get("attempt") == dispatch.attempt_id for ev in ledger.read_events())
+            if has_id or has_submit:
+                unk = f"{unk}:submission_evidence_present"
+            else:
+                ls_runner = runner if git_runner is None else git_runner
+                branches = (expected_branch, br) if (br and br != expected_branch) else (expected_branch,)
+                ref_error: Optional[str] = "remote_commit_not_found"
+                for check_branch in branches:
+                    _, err_i = _ls_remote_commit(dispatch.target_repo_key, check_branch, config_dir=config_dir, git_runner=ls_runner)
+                    if err_i != "remote_commit_not_found":
+                        ref_error = err_i or "remote_ref_exists"
+                        break
+                if ref_error == "remote_commit_not_found":
+                    ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=f"before_submit_point:{unk}", exit_code=rc))
+                    return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False, retryable=True, slot_kept=False, spec_file=spec_file, submit_point=SUBMIT_POINT, reason=unk, exit_code=rc)
+                unk = f"{unk}:{ref_error}"
         if unk or not term or not br:
-            ledger.append_many([_event(dispatch, placement, ts, "submit", state="submitted", status="submitted", sample_ref=term), _event(dispatch, placement, ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=unk, sample_ref=term, exit_code=rc)])
-            return exec_local._result_from_dispatch(dispatch, status="unknown_submitted", submitted=None, retryable=False, slot_kept=True, dispatch_id=term, spec_file=spec_file, submit_point=SUBMIT_POINT, reason=unk, exit_code=rc)
+            uncertain = dataclasses.replace(dispatch, branch=br or expected_branch)
+            ledger.append_many([_event(uncertain, placement, ts, "submit", state="submitted", status="submitted", sample_ref=term), _event(uncertain, placement, ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=unk, sample_ref=term, exit_code=rc)])
+            return exec_local._result_from_dispatch(uncertain, status="unknown_submitted", submitted=None, retryable=False, slot_kept=True, dispatch_id=term, spec_file=spec_file, submit_point=SUBMIT_POINT, reason=unk, exit_code=rc)
         ledger.append(_event(sub := dataclasses.replace(dispatch, branch=br), placement, ts, "submit", state="submitted", status="submitted", sample_ref=term, branch=br, exit_code=0, reason=binding))
         return exec_local._result_from_dispatch(sub, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=term, spec_file=spec_file, submit_point=SUBMIT_POINT, exit_code=0)
 def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Ledger, timeout_s: Optional[float] = None, placement=None, config_dir=None, runner=None, git_runner=None, now=None) -> CollectResult:

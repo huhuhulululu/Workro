@@ -8,9 +8,11 @@ from itertools import combinations
 import math
 from pathlib import Path
 import re
+from .model_lineage import infer_family_from_model
 from .policy import (ConfigFileError, load_json_config, load_repo_policy, merge_repo_policies,
                      read_config_object, read_optional_config_object, resolve_config_dir,
                      validate_routing_catalog, _entry_explicitly_allows_egress)
+from .scheduler import _resolve_claimed_and_model
 from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, strict_reading_token, valid_launch_model
 from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, WORK_KINDS,
                      GROUPS, MEMBERS, PAID_REGISTER, WINDOWS, ACCOUNT, LANE, LANES,
@@ -420,13 +422,18 @@ def _writer_actual_verified(writer):
     return True
 
 
-def _resolve_forbidden_families(node, node_type, routing):
-    if node_type != "review":
-        return None, frozenset()
-    writer = node.get("writer")
+def _resolve_forbidden_families(writer, routing):
     if not isinstance(writer, dict):
         return "writer_group_unknown", None
+
     actual = writer.get("actual_family")
+    inferred = None
+    if "served_model" in writer or "model" in writer:
+        model = writer.get("served_model", writer.get("model"))
+        inferred, error = _resolve_claimed_and_model(actual, model)
+        if error is not None:
+            return error, None
+        actual = inferred
     if _writer_actual_verified(writer) and _valid_family(actual):
         return None, frozenset({actual})
 
@@ -439,6 +446,8 @@ def _resolve_forbidden_families(node, node_type, routing):
         return "writer_group_unknown", None
 
     forbidden = set(group_families)
+    if inferred is not None:
+        forbidden.add(inferred)
     requested = writer.get("requested_family")
     if requested is not None and requested != "":
         if _valid_family(requested):
@@ -1248,7 +1257,7 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None):
     return None
 
 
-def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=()):
+def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(), review_excluded_families=()):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -1333,9 +1342,18 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     if invalid_work_kind_ratings:
         return blocked("invalid_work_kinds", invalid_work_kind_ratings, taken, task_id=task_id)
 
-    writer_err, forbidden = _resolve_forbidden_families(node, node_type, routing)
-    if writer_err is not None:
-        return blocked(writer_err, readings_at=taken, task_id=task_id)
+    forbidden = frozenset()
+    if node_type == "review":
+        if not isinstance(review_excluded_families, (list, tuple, set, frozenset)) or not all(
+            _valid_family(family) for family in review_excluded_families
+        ):
+            return blocked("invalid_review_excluded_families", readings_at=taken, task_id=task_id)
+        # For graph reviews the scheduler can supply all writer families without a single writer record.
+        if "writer" in node or not review_excluded_families:
+            writer_err, forbidden = _resolve_forbidden_families(node.get("writer"), routing)
+            if writer_err is not None:
+                return blocked(writer_err, readings_at=taken, task_id=task_id)
+        forbidden = forbidden.union(review_excluded_families)
 
     readings_map = config.get("readings_map") if isinstance(config.get("readings_map"), dict) else None
     if isinstance(readings_map, dict) and not readings_map.get("valid"):
@@ -1404,6 +1422,13 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
         rating_source = rating.get("source")
         rating_family = rating.get("family")
         rating_group = _norm_str(rating.get("group"))
+        lineage_reason = None
+        if node_type == "review" and not bundle_assign and norm_model is not None:
+            derived_family = infer_family_from_model(norm_model)
+            if derived_family is None:
+                lineage_reason = "unknown_model"
+            elif derived_family != rating_family:
+                lineage_reason = "family_mismatch"
 
         for lane in lane_list:
             if not isinstance(lane, dict) or _norm_str(lane.get("agent")) != rating_agent:
@@ -1501,6 +1526,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                     acct_reason = "writer_family"
                 elif not _valid_family(acct_family) or acct_family != rating_family:
                     acct_reason = "account_family_mismatch"
+                elif lineage_reason is not None:
+                    acct_reason = lineage_reason
                 elif not _is_exact_bool(paid_val):
                     acct_reason = "payment_unknown"
                 elif state != "enough":
@@ -1530,7 +1557,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 pair_survived = True
                 candidates.append((rating, lane, account, remaining, norm_model, norm_effort))
 
-            if not direct and fresh and not pair_survived:
+            if not direct and fresh and not pair_survived and lineage_reason is None:
                 permitted = [
                     a
                     for a in lane_accounts
@@ -1556,9 +1583,15 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
         )
     )
 
+    # Each scheduled blind review is already one slot in the high-risk topology.
+    scheduled_blind_review = bool(review_excluded_families) and node.get("review_role") in (
+        "blind_primary", "blind_secondary",
+    )
+    needs_reviewer_pair = node_type == "review" and node.get("risk") == "high" and not scheduled_blind_review
+
     if not candidates:
         if node_type == "review" and local_capacity_blocked:
-            if node.get("risk") != "high" or _partition_high_risk(local_capacity_blocked, task_id=task_id) is not None:
+            if not needs_reviewer_pair or _partition_high_risk(local_capacity_blocked, task_id=task_id) is not None:
                 return blocked("backpressure", excluded, taken, task_id=task_id)
         return blocked("no_legal_candidate", excluded, taken, task_id=task_id)
 
@@ -1591,7 +1624,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
         )
         return writer_item
 
-    if node_type == "review" and node.get("risk") == "high":
+    if needs_reviewer_pair:
         chosen = _partition_high_risk(
             candidates,
             task_id=task_id,

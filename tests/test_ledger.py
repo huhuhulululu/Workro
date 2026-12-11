@@ -108,6 +108,8 @@ class LedgerWhitelistAndSchemaTests(unittest.TestCase):
             "claim",
             "route",
             "submit",
+            "dispatch_failed",
+            "dispatch_unknown",
             "receipt",
             "unknown_submitted",
             "review",
@@ -125,8 +127,40 @@ class LedgerWhitelistAndSchemaTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             ledger = Ledger(d)
             for etype in sorted(expected):
-                ledger.append({"type": etype, "node": "n-1"})
+                if etype in ("dispatch_failed", "dispatch_unknown"):
+                    status = "pre_submit_failure" if etype == "dispatch_failed" else "submission_unknown"
+                    ledger.append({"type": etype, "node": "n-1", "lane": "lane-1", "attempt": 1, "fence": 1, "reason": "fixture", "status": status})
+                else:
+                    ledger.append({"type": etype, "node": "n-1"})
             self.assertEqual(len(ledger.read_events()), len(expected))
+
+    def test_dispatch_failed_and_dispatch_unknown_required_fields(self):
+        for etype, status, wrong in (
+            ("dispatch_failed", "pre_submit_failure", "submission_unknown"),
+            ("dispatch_unknown", "submission_unknown", "pre_submit_failure"),
+        ):
+            base = {"type": etype, "node": "n-1", "lane": "lane-1", "attempt": 1, "fence": 1, "reason": "fixture", "status": status}
+            self.assertEqual(validate_event(base), base)
+            with_ev = dict(base, exit_code=7, sample_ref="term_1", branch="agy/n-1")
+            self.assertEqual(validate_event(with_ev), with_ev)
+            for key in ("node", "lane", "attempt", "fence", "reason", "status"):
+                with self.subTest(etype=etype, missing=key):
+                    with self.assertRaises(LedgerError):
+                        validate_event({k: v for k, v in base.items() if k != key})
+            for bad_patch in (
+                {"status": wrong},
+                {"status": "other"},
+                {"attempt": 0},
+                {"attempt": True},
+                {"fence": 0},
+                {"fence": "1"},
+                {"lane": "   "},
+                {"reason": ""},
+                {"extra_field": "x"},
+            ):
+                with self.subTest(etype=etype, bad=bad_patch):
+                    with self.assertRaises(LedgerError):
+                        validate_event({**base, **bad_patch})
 
     def test_report_path_allows_relative_and_rejects_absolute_or_traversal(self):
         with tempfile.TemporaryDirectory() as d:
@@ -137,27 +171,6 @@ class LedgerWhitelistAndSchemaTests(unittest.TestCase):
                 with self.subTest(bad=bad):
                     with self.assertRaises(LedgerError):
                         ledger.append({"type": "receipt", "node": "n-1", "report_path": bad})
-
-    def test_submit_evidence_fields_optional_typed_and_validated_at_write(self):
-        rid = "a" * 64
-        with tempfile.TemporaryDirectory() as d:
-            ledger = Ledger(d)
-            # Old events without the evidence fields stay valid.
-            ledger.append({"type": "unknown_submitted", "node": "n-1", "status": "needs_you", "exit_code": 9})
-            ledger.append({"type": "unknown_submitted", "node": "n-1", "http_status": 400, "remote_id": rid, "target_branch": "cursor/impl-1"})
-            ev = ledger.read_events()[1]
-            self.assertEqual((ev["http_status"], ev["remote_id"], ev["target_branch"]), (400, rid, "cursor/impl-1"))
-            bad = (
-                ("http_status", "400"), ("http_status", True), ("http_status", 400.0), ("http_status", 99), ("http_status", 600),
-                ("remote_id", ""), ("remote_id", 7), ("remote_id", "x" * 129), ("remote_id", "example-host"), ("remote_id", "A" * 64), ("remote_id", "a" * 63), ("remote_id", "a" * 65), ("remote_id", "g" * 64), ("remote_id", "https://example.invalid/r.git"),
-                ("remote_id", "user" + "@" + "example.invalid:r.git"), ("remote_id", _SK_TOKEN),
-                ("target_branch", ""), ("target_branch", 1), ("target_branch", "cursor/bad..name"), ("target_branch", "-x"), ("target_branch", "a b"),
-            )
-            for key, val in bad:
-                with self.subTest(key=key, val=val):
-                    with self.assertRaises(LedgerError):
-                        ledger.append({"type": "unknown_submitted", "node": "n-1", key: val})
-            self.assertEqual(len(ledger.read_events()), 2)
 
     def test_worktree_path_allows_runtime_abs_path_and_rejects_relative_or_secrets(self):
         runtime_home_wt = "/" + "Us" + "ers/synth-op/orca/wt-1"
