@@ -1349,6 +1349,36 @@ def _is_write_ahead_claim(ev: Mapping[str, Any]) -> bool:
     )
 
 
+def _is_bound_failed_receipt_for_release(ev: Mapping[str, Any], pending_submit: Mapping[str, Any]) -> bool:
+    """True when ev is a bound failed receipt for pending_submit awaiting confirmed worker_release."""
+    if ev.get("type") != "receipt" or ev.get("status") != "failed":
+        return False
+    if ev.get("node") != pending_submit["node"]:
+        return False
+    if pending_submit["attempt"] is not None and ev.get("attempt") != pending_submit["attempt"]:
+        return False
+    if pending_submit["fence"] is not None and ev.get("fence") != pending_submit["fence"]:
+        return False
+    sub_did = pending_submit["dispatch_id"]
+    return bool(_is_valid_dispatch_id(sub_did) and ev.get("sample_ref") == sub_did)
+
+
+def _is_bound_worker_release(ev: Mapping[str, Any], pending_submit: Mapping[str, Any]) -> bool:
+    """True when ev is a confirmed worker_release (or operator override) settling a failed submitted attempt."""
+    if ev.get("type") != "worker_release" or ev.get("status") not in ("released", "stopped_and_released", "operator_override"):
+        return False
+    if not pending_submit.get("failed_receipt_seen"):
+        return False
+    if ev.get("node") != pending_submit["node"]:
+        return False
+    if pending_submit["attempt"] is not None and ev.get("attempt") != pending_submit["attempt"]:
+        return False
+    if pending_submit["fence"] is not None and ev.get("fence") != pending_submit["fence"]:
+        return False
+    sub_did = pending_submit["dispatch_id"]
+    return bool(_is_valid_dispatch_id(sub_did) and ev.get("sample_ref") == sub_did)
+
+
 def _count_ledger_submitted_unsettled(ledger: Ledger) -> Optional[int]:
     """Count ledger-wide submitted-but-not-settled attempts (submits + unknown_submitted)."""
     try:
@@ -1381,7 +1411,14 @@ def _count_ledger_submitted_unsettled(ledger: Ledger) -> Optional[int]:
                 "repo": ev.get("repo"),
                 "sha": ev.get("sha"),
                 "task_id": task_id,
+                "failed_receipt_seen": False,
             })
+            continue
+        if ev_type == "worker_release":
+            for idx, sub in enumerate(pending_submits):
+                if _is_bound_worker_release(ev, sub):
+                    pending_submits.pop(idx)
+                    break
             continue
         if ev_type != "receipt":
             continue
@@ -1391,6 +1428,9 @@ def _count_ledger_submitted_unsettled(ledger: Ledger) -> Optional[int]:
         for idx, sub in enumerate(pending_submits):
             if sub["task_id"] == task_id and _is_bound_terminal_receipt(ev, sub, task_id):
                 pending_submits.pop(idx)
+                break
+            if sub["task_id"] == task_id and _is_bound_failed_receipt_for_release(ev, sub):
+                sub["failed_receipt_seen"] = True
                 break
 
     return unsettled_unknown + len(pending_submits)
@@ -1432,7 +1472,21 @@ def _check_ledger_dispatch_allowed(ledger: Ledger, dispatch: DispatchRecord) -> 
                 "fence": ev.get("fence"),
                 "repo": ev.get("repo"),
                 "sha": ev.get("sha"),
+                "failed_receipt_seen": False,
             })
+        elif ev_type == "worker_release":
+            for idx, sub in enumerate(pending_submits):
+                if _is_bound_worker_release(ev, sub):
+                    matched = pending_submits.pop(idx)
+                    for cidx, cl in enumerate(pending_claims):
+                        if (
+                            cl["node"] == matched["node"]
+                            and cl["attempt"] == matched["attempt"]
+                            and cl["lane"] == matched["lane"]
+                        ):
+                            pending_claims.pop(cidx)
+                            break
+                    break
         elif ev_type == "receipt":
             if ev.get("state") == "before_submit_point" and ev.get("status") == "submit_not_started":
                 pending_claims = [claim for claim in pending_claims if (claim["node"], claim["attempt"], claim["lane"], claim["fence"]) != (ev.get("node"), ev.get("attempt"), ev.get("placement"), ev.get("fence"))]
@@ -1448,6 +1502,9 @@ def _check_ledger_dispatch_allowed(ledger: Ledger, dispatch: DispatchRecord) -> 
                         ):
                             pending_claims.pop(cidx)
                             break
+                    break
+                if _is_bound_failed_receipt_for_release(ev, sub):
+                    sub["failed_receipt_seen"] = True
                     break
 
     if pending_submits:
@@ -3621,6 +3678,69 @@ def _worktree_has_git_entry(worktree_path: Optional[str]) -> bool:
     return stat.S_ISDIR(st.st_mode) and os.path.lexists(os.path.join(worktree_path, ".git"))
 
 
+_KNOWN_REMOTE_PLACEMENTS: FrozenSet[str] = frozenset({
+    "remote-a",
+    "vm_pro",
+    "agy_cloud",
+    "cursor_cloud",
+})
+
+
+def _refuse_remote_report_reason(
+    execution: ExecutionResult,
+    sub_ev: Optional[Mapping[str, Any]],
+    events: Sequence[Mapping[str, Any]],
+    *,
+    exec_config: Optional[Union[LocalExecConfig, Mapping[str, Any]]] = None,
+    config_dir: Optional[Union[str, Path]] = None,
+) -> Optional[str]:
+    """Refuse local worker report recording for any remote execution (collect + ls-remote required)."""
+    from . import orca_remote
+
+    is_orca = orca_remote.is_orca_submit_event(sub_ev) or (
+        execution.lane == orca_remote.PLACEMENT and execution.agent in orca_remote.SUPPORTED_AGENTS
+    )
+    if is_orca:
+        if config_dir is None and isinstance(exec_config, Mapping) and "orca" in exec_config:
+            orca_cfg = orca_remote.coerce_valid_config(exec_config.get("orca"))
+            orca_err = None if orca_cfg is not None else "remote_a_orca_unconfigured"
+        else:
+            orca_cfg, orca_err = orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=False)
+        if orca_err or orca_cfg is None or not orca_cfg.enabled:
+            return "remote_a_orca_unconfigured"
+        return "remote_collect_required"
+
+    if isinstance(sub_ev, Mapping):
+        sub_pl = sub_ev.get("placement")
+        if (
+            isinstance(sub_pl, str)
+            and sub_pl.strip()
+            and sub_pl != "local"
+            and sub_pl not in LOCAL_LANES
+            and (_is_canonical_str(sub_ev.get("lane")) or sub_pl in _KNOWN_REMOTE_PLACEMENTS)
+        ):
+            return "remote_collect_required"
+
+    if execution.lane in _KNOWN_REMOTE_PLACEMENTS:
+        return "remote_collect_required"
+
+    route_ev = next(
+        (
+            ev for ev in reversed(events)
+            if ev.get("type") == "route"
+            and ev.get("node") == execution.node_id
+            and (execution.fence is None or ev.get("fence") in (None, execution.fence))
+            and (execution.attempt_id is None or ev.get("attempt") in (None, execution.attempt_id))
+        ),
+        None,
+    )
+    if isinstance(route_ev, Mapping):
+        rpl = route_ev.get("placement")
+        if isinstance(rpl, str) and rpl.strip() and rpl != "local" and rpl not in LOCAL_LANES:
+            return "remote_collect_required"
+    return None
+
+
 def record_worker_report(
     execution: ExecutionResult,
     report: Optional[Mapping[str, Any]],
@@ -3656,6 +3776,33 @@ def record_worker_report(
     assert execution.effort is not None
     assert execution.account_handle is not None
     assert execution.family is not None
+
+    try:
+        ledger_events = ledger.read_events()
+    except (LedgerError, OSError):
+        ledger_events = []
+    sub_ev = next(
+        (
+            ev for ev in reversed(ledger_events)
+            if ev.get("type") == "submit"
+            and ev.get("node") == execution.node_id
+            and ev.get("attempt") == execution.attempt_id
+            and ev.get("sample_ref") == execution.dispatch_id
+            and (execution.fence is None or ev.get("fence") in (None, execution.fence))
+        ),
+        None,
+    )
+    if remote_refuse := _refuse_remote_report_reason(
+        execution, sub_ev, ledger_events, exec_config=exec_config, config_dir=config_dir
+    ):
+        return replace(
+            execution,
+            status="rejected",
+            submitted=True,
+            retryable=False,
+            slot_kept=True,
+            reason=remote_refuse,
+        )
 
     def _build_report_event(
         ev_type: str,
@@ -3780,7 +3927,6 @@ def record_worker_report(
             return _fail_unknown("worker_report_invalid_account")
         actual_account = racct
 
-    sub_ev = _find_matching_submit(ledger, execution)
     resolved_wt = execution.worktree_path
     if resolved_wt is None and execution.node_type == "review" and sub_ev is not None:
         resolved_wt = _resolve_worktree_handle(ledger.state_dir, sub_ev.get("worktree_handle"))

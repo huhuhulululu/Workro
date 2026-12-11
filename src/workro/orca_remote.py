@@ -126,11 +126,11 @@ def _is_valid_token(val: Any) -> bool:
 
 
 def _is_positive_finite(val: Any, *, max_val: float) -> bool:
-    return (
-        type(val) in (int, float)
-        and math.isfinite(val)
-        and 0 < float(val) <= max_val
-    )
+    if type(val) is int:
+        return 0 < val <= max_val
+    if type(val) is float:
+        return math.isfinite(val) and 0 < val <= max_val
+    return False
 
 
 def _is_blocked_launcher_name(name: str) -> bool:
@@ -378,34 +378,66 @@ def load_orca_remote_config(
 
 
 def format_environment_binding(environment: str, *, attempt_id: int = 1) -> str:
-    """Persist the validated Orca environment name in the ledger submit reason."""
+    """Persist the validated Orca environment name and attempt-task flag without suffix collision.
+
+    Uses ``;`` and ``=`` delimiters which are forbidden by ``_ENV_NAME_RE``, so no valid
+    environment name (including names ending in ``:attempt_task``) can ever collide.
+    """
     env_val, err = validate_environment(environment)
     if err or env_val is None:
         raise ValueError(f"invalid Orca environment: {environment!r}")
     if type(attempt_id) is not int or attempt_id < 1:
         raise ValueError("attempt_id must be a positive integer")
-    tag = f"{ENV_RECORD_PREFIX}{env_val}"
-    if attempt_id > 1:
-        tag += ":attempt_task"
-    return tag
+    flag = "1" if attempt_id > 1 else "0"
+    return f"{ENV_RECORD_PREFIX}{env_val};attempt_task={flag}"
 
 
-def parse_environment_binding(raw: Any) -> Tuple[Optional[str], bool]:
-    """Parse ``orca_env:<environment>[:attempt_task]`` persisted in a submit event."""
+def parse_environment_binding(
+    raw: Any,
+    *,
+    expected_env: Optional[str] = None,
+) -> Tuple[Optional[str], bool]:
+    """Parse ``orca_env:<environment>;attempt_task=<0|1>`` and accept legacy ``:attempt_task`` suffix for reading only."""
     if not isinstance(raw, str) or not raw:
         return None, False
-    is_attempt_task = False
-    val = raw
-    if val.endswith(":attempt_task"):
-        val = val[:-len(":attempt_task")]
-        is_attempt_task = True
-    if not val.startswith(ENV_RECORD_PREFIX):
-        return None, is_attempt_task
-    env_raw = val[len(ENV_RECORD_PREFIX):]
+    if not raw.startswith(ENV_RECORD_PREFIX):
+        return None, False
+    body = raw[len(ENV_RECORD_PREFIX):]
+    if ";" in body:
+        env_raw, flag = body.split(";", 1)
+        if flag == "attempt_task=0":
+            is_attempt_task = False
+        elif flag == "attempt_task=1":
+            is_attempt_task = True
+        else:
+            return None, False
+    else:
+        # Legacy read-only compatibility: older ledgers wrote `orca_env:<env>` (attempt 1)
+        # or `orca_env:<env>:attempt_task` (attempt >= 2). When expected_env matches body
+        # verbatim (e.g. legacy attempt 1 with env ending in `:attempt_task`), preserve it.
+        if expected_env is not None and body == expected_env:
+            env_raw = body
+            is_attempt_task = False
+        elif body.endswith(":attempt_task"):
+            env_raw = body[:-len(":attempt_task")]
+            is_attempt_task = True
+        else:
+            env_raw = body
+            is_attempt_task = False
     env_val, err = validate_environment(env_raw)
     if err or env_val is None:
-        return None, is_attempt_task
+        return None, False
     return env_val, is_attempt_task
+
+
+def is_orca_submit_event(ev: Optional[Mapping[str, Any]]) -> bool:
+    """Return True if a ledger submit event belongs to the remote-a Orca path."""
+    if not isinstance(ev, Mapping):
+        return False
+    if ev.get("placement") == PLACEMENT and ev.get("agent") in SUPPORTED_AGENTS:
+        return True
+    reason = ev.get("reason")
+    return isinstance(reason, str) and reason.startswith(ENV_RECORD_PREFIX)
 
 
 def build_task_title(task_id: str, node_id: str, attempt_id: int) -> str:
@@ -718,15 +750,6 @@ def parse_worker_show_response(
         return WorkerPollResult(status="unknown", dispatch_id=valid_did, reason="missing_worker_state")
     norm_state = raw_state.lower()
 
-    if norm_state in _FAILED_STATES:
-        return WorkerPollResult(
-            status="failed",
-            raw_state=norm_state,
-            waiting_on_human=waiting,
-            dispatch_id=valid_did,
-            task_title=title,
-            reason=f"orca_worker_{norm_state}",
-        )
     if waiting:
         return WorkerPollResult(
             status="needs_human",
@@ -735,6 +758,15 @@ def parse_worker_show_response(
             dispatch_id=valid_did,
             task_title=title,
             reason="waiting_on_human",
+        )
+    if norm_state in _FAILED_STATES:
+        return WorkerPollResult(
+            status="failed",
+            raw_state=norm_state,
+            waiting_on_human=False,
+            dispatch_id=valid_did,
+            task_title=title,
+            reason=f"orca_worker_{norm_state}",
         )
     if norm_state == "succeeded":
         return WorkerPollResult(

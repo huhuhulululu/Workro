@@ -3969,6 +3969,62 @@ class TestRound1SecurityNegatives(unittest.TestCase):
             self.assertTrue(Path(res2.spec_file).is_file())
             self.assertNotEqual(Path(res2.spec_file), spec1)
 
+    def test_issue40_record_worker_report_refuses_remote_executions(self) -> None:
+        with config_test_dir() as td:
+            h = _FakeEnv(Path(td))
+            calls: List[List[str]] = []
+
+            def forbid_runner(argv, **kwargs):
+                calls.append(list(argv))
+                raise AssertionError(f"record_worker_report must not invoke commands for remote execution: {argv}")
+
+            # 1. Remote-a Orca submit with orca disabled -> remote_a_orca_unconfigured, zero writes/calls.
+            h.ledger.append({
+                "type": "submit", "node": "n-orca-rem", "graph": "t-rem", "feature": "t-rem",
+                "node_type": "implement", "placement": "remote-a", "lane": "codex-remote",
+                "agent": "codex", "model": "gpt-5.4", "effort": "high", "account": "acct-a1",
+                "family": "openai", "attempt": 1, "fence": 1, "sample_ref": "ctx_rem01",
+                "state": "submitted", "status": "submitted", "reason": "orca_env:remote-a-env;attempt_task=0",
+                "timestamp": 1700000000.0,
+            })
+            orca_ex = exec_local.ExecutionResult(
+                status="submitted", submitted=True, retryable=False, slot_kept=True,
+                lane="codex-remote", node_id="n-orca-rem", task_id="t-rem", attempt_id=1,
+                dispatch_id="ctx_rem01", node_type="implement", agent="codex", model="gpt-5.4",
+                effort="high", account_handle="acct-a1", family="openai", fence=1,
+            )
+            before_count = len(h.ledger.read_events())
+            res_dis = record_worker_report(
+                orca_ex, {"dispatch_id": "ctx_rem01", "exit_code": 0},
+                ledger=h.ledger, config_dir=h.config_dir, runner=forbid_runner, now=1700000010.0,
+            )
+            self.assertEqual((res_dis.status, res_dis.reason, res_dis.slot_kept), ("rejected", "remote_a_orca_unconfigured", True))
+            self.assertEqual(len(h.ledger.read_events()), before_count)
+            self.assertEqual(calls, [])
+
+            # 2. Remote Agy / VM execution -> remote_collect_required, zero writes/calls.
+            h.ledger.append({
+                "type": "submit", "node": "n-vm-rem", "graph": "t-rem", "feature": "t-rem",
+                "node_type": "implement", "placement": "vm_pro", "lane": "codex-vm",
+                "agent": "codex", "model": "gpt-5.4", "effort": "high", "account": "acct-a1",
+                "family": "openai", "attempt": 1, "fence": 1, "sample_ref": "ctx_vm01",
+                "state": "submitted", "status": "submitted", "timestamp": 1700000000.0,
+            })
+            vm_ex = exec_local.ExecutionResult(
+                status="submitted", submitted=True, retryable=False, slot_kept=True,
+                lane="codex-vm", node_id="n-vm-rem", task_id="t-rem", attempt_id=1,
+                dispatch_id="ctx_vm01", node_type="implement", agent="codex", model="gpt-5.4",
+                effort="high", account_handle="acct-a1", family="openai", fence=1,
+            )
+            before_vm = len(h.ledger.read_events())
+            res_vm = record_worker_report(
+                vm_ex, {"dispatch_id": "ctx_vm01", "exit_code": 0},
+                ledger=h.ledger, config_dir=h.config_dir, runner=forbid_runner, now=1700000010.0,
+            )
+            self.assertEqual((res_vm.status, res_vm.reason, res_vm.slot_kept), ("rejected", "remote_collect_required", True))
+            self.assertEqual(len(h.ledger.read_events()), before_vm)
+            self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

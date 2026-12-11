@@ -182,7 +182,47 @@ def is_needs_human_receipt(event):
     )
 
 
-def is_unconfirmed_writer_receipt(event, submit):
+CONFIRMED_WORKER_RELEASE_STATUSES = frozenset({"released", "stopped_and_released", "operator_override"})
+
+
+def is_confirmed_released_failed_writer(event, submit, following_events):
+    """True when a non-local failed writer receipt is paired with confirmed worker_release and attempt_failed release."""
+    if (
+        not isinstance(event, dict)
+        or not isinstance(submit, dict)
+        or event.get("type") != "receipt"
+        or event.get("status") != "failed"
+        or event.get("state") == "writer_unconfirmed"
+    ):
+        return False
+    sub_did = submit.get("sample_ref")
+    if not (isinstance(sub_did, str) and sub_did.strip() and event.get("sample_ref") == sub_did):
+        return False
+    sub_att, sub_fence = submit.get("attempt"), submit.get("fence")
+    if sub_att is not None and event.get("attempt") != sub_att:
+        return False
+    if sub_fence is not None and event.get("fence") != sub_fence:
+        return False
+    has_worker_release = any(
+        ev.get("type") == "worker_release"
+        and ev.get("status") in CONFIRMED_WORKER_RELEASE_STATUSES
+        and ev.get("sample_ref") == sub_did
+        and (sub_att is None or ev.get("attempt") == sub_att)
+        and (sub_fence is None or ev.get("fence") == sub_fence)
+        for ev in following_events
+    )
+    has_attempt_release = any(
+        ev.get("type") == "release"
+        and ev.get("status") in ("attempt_failed", "operator_override")
+        and (sub_fence is None or ev.get("fence") in (None, sub_fence))
+        for ev in following_events
+    )
+    return has_worker_release and has_attempt_release
+
+
+def is_unconfirmed_writer_receipt(event, submit, *, following_events=()):
+    if following_events and is_confirmed_released_failed_writer(event, submit, following_events):
+        return False
     return event.get("state") == "writer_unconfirmed" or (
         submit.get("node_type") == "implement"
         and submit.get("placement") not in (None, "local", "local_orca_worker")

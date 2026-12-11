@@ -749,6 +749,8 @@ def main(argv=None, runner=None, gateway_runner=None):
                 print(payload)
             return 0
         ledger = Ledger(args.state_dir or _state_dir())
+        if args.command != "collect":
+            remote_dispatch.reconcile_released_orca_failures(ledger)
         events = ledger.read_events()
         if args.command == "intake-handover":
             record = _load_json(args.file)
@@ -1118,8 +1120,20 @@ def main(argv=None, runner=None, gateway_runner=None):
                 "completed" if cres.outcome == "pushed" and cres.commit
                 else ("needs_human" if cres.outcome == "needs_human" else "failed")
             )
+            post_events = ledger.read_events()
+            has_unknown = any(
+                ev.get("type") == "unknown_submitted" and ev.get("node") == args.node_id
+                for ev in post_events
+            )
+            is_orca = remote_dispatch._uses_orca_remote(execution.agent, placement)
+            orca_release_pending = is_orca and remote_dispatch.has_pending_orca_release(post_events, args.node_id)
+            retryable = (not has_unknown) and (
+                cres.exit_code == 24
+                or (is_orca and (cres.reason in ("waiting_on_human", "collect_ls_remote_failed") or orca_release_pending))
+                or (placement == cursor_cloud.PLACEMENT and cres.outcome == "timeout")
+            )
             return _emit_result(0 if status == "completed" else 1, {
-                "retryable": cres.exit_code == 24 or cres.reason in ("waiting_on_human", "collect_ls_remote_failed") or (placement == cursor_cloud.PLACEMENT and cres.outcome == "timeout"), "collected": status == "completed", "status": status, "outcome": cres.outcome,
+                "retryable": retryable, "collected": status == "completed", "status": status, "outcome": cres.outcome,
                 "node_id": args.node_id, "task_id": cres.task_id, "terminal": cres.terminal,
                 "branch": cres.branch, "commit": cres.commit, "exit_code": cres.exit_code, "reason": cres.reason,
             })

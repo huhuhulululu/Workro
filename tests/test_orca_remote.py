@@ -120,9 +120,11 @@ class OrcaRemoteConfigTests(unittest.TestCase):
             ({"poll_interval_s": 0}, "invalid_orca_poll_interval"),
             ({"poll_interval_s": True}, "invalid_orca_poll_interval"),
             ({"poll_interval_s": -1}, "invalid_orca_poll_interval"),
+            ({"poll_interval_s": 10**400}, "invalid_orca_poll_interval"),
             ({"timeouts": {"unknown_s": 10}}, "invalid_orca_timeouts"),
             ({"timeouts": {"submit_s": True}}, "invalid_orca_timeouts"),
             ({"timeouts": {"collect_s": 0}}, "invalid_orca_timeouts"),
+            ({"timeouts": {"submit_s": 10**400}}, "invalid_orca_timeouts"),
             ({"base": "--evil"}, "invalid_orca_base"),
         ]
         for overrides, expected_err in bad_cases:
@@ -134,6 +136,38 @@ class OrcaRemoteConfigTests(unittest.TestCase):
                 cfg, err = orca_remote.parse_orca_remote_config(raw)
                 self.assertIsNone(cfg)
                 self.assertEqual(err, expected_err)
+
+    def test_issue40_n2_huge_int_in_disabled_orca_block_never_crashes_route_or_doctor(self) -> None:
+        from workro import doctor, route
+
+        with config_test_dir() as td:
+            cfg_dir = Path(td)
+            repo_root = Path(__file__).resolve().parents[1]
+            for name in ("lanes.json", "limits.json", "routing.json", "readings-map.json", "config.json"):
+                src = repo_root / "config" / name
+                if src.exists():
+                    (cfg_dir / name).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+            disabled_huge = _valid_orca_dict(
+                enabled=False,
+                poll_interval_s=10**400,
+                timeouts={"submit_s": 10**400, "poll_s": 15, "collect_s": 10**400, "release_s": 15},
+            )
+            (cfg_dir / "local-exec.json").write_text(json.dumps({"orca": disabled_huge}), encoding="utf-8")
+
+            cfg, err = orca_remote.load_orca_remote_config(config_dir=cfg_dir)
+            self.assertIsNone(cfg)
+            self.assertEqual(err, "invalid_orca_poll_interval")
+
+            loaded = route.load_config(config_dir=cfg_dir, example_dir=repo_root / "config")
+            self.assertIsNone(loaded.get("orca_remote"))
+            self.assertEqual(
+                route.remote_dispatch_exclusion("codex", "remote-a", orca_config=loaded.get("orca_remote")),
+                "remote_a_orca_unconfigured",
+            )
+
+            doc_res = doctor.run_doctor(config_dir=cfg_dir, check_gateway=False)
+            self.assertIsInstance(doc_res, dict)
+            self.assertIn("findings", doc_res)
 
     def test_check_exec_rejects_missing_binary(self) -> None:
         cfg, err = orca_remote.parse_orca_remote_config(
@@ -370,23 +404,66 @@ class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
         )
         self.assertEqual((exact.status, exact.dispatch_id), ("done", "ctx_mine001"))
 
+    def test_issue40_m3_failed_state_with_waiting_on_human_maps_to_needs_human(self) -> None:
+        for state in ("failed", "cancelled", "abandoned"):
+            with self.subTest(state=state, waiting=True):
+                res = orca_remote.parse_worker_show_response(
+                    json.dumps({"ok": True, "result": {"dispatchId": "ctx_m301", "state": state, "waitingOnHuman": True}}),
+                    expected_dispatch_id="ctx_m301",
+                )
+                self.assertEqual((res.status, res.raw_state, res.waiting_on_human, res.reason), ("needs_human", state, True, "waiting_on_human"))
+            for waiting_val in (False, None):
+                with self.subTest(state=state, waiting=waiting_val):
+                    body = {"dispatchId": "ctx_m301", "state": state}
+                    if waiting_val is not None:
+                        body["waitingOnHuman"] = waiting_val
+                    res = orca_remote.parse_worker_show_response(
+                        json.dumps({"ok": True, "result": body}),
+                        expected_dispatch_id="ctx_m301",
+                    )
+                    self.assertEqual((res.status, res.raw_state, res.waiting_on_human, res.reason), ("failed", state, False, f"orca_worker_{state}"))
+
     def test_environment_binding_format_and_parse(self) -> None:
         self.assertEqual(
             orca_remote.format_environment_binding("remote-a-env", attempt_id=1),
-            "orca_env:remote-a-env",
+            "orca_env:remote-a-env;attempt_task=0",
         )
         self.assertEqual(
             orca_remote.format_environment_binding("remote-a-env", attempt_id=2),
-            "orca_env:remote-a-env:attempt_task",
+            "orca_env:remote-a-env;attempt_task=1",
+        )
+        self.assertEqual(
+            orca_remote.parse_environment_binding("orca_env:remote-a-env;attempt_task=0"),
+            ("remote-a-env", False),
+        )
+        self.assertEqual(
+            orca_remote.parse_environment_binding("orca_env:remote-a-env;attempt_task=1"),
+            ("remote-a-env", True),
         )
         self.assertEqual(
             orca_remote.parse_environment_binding("orca_env:remote-a-env"),
             ("remote-a-env", False),
         )
+        # Rework Medium (b): legacy `:attempt_task` suffix format accepted for reading only.
         self.assertEqual(
             orca_remote.parse_environment_binding("orca_env:remote-a-env:attempt_task"),
             ("remote-a-env", True),
         )
+        self.assertEqual(
+            orca_remote.parse_environment_binding("orca_env:remote-a-env:attempt_task", expected_env="remote-a-env"),
+            ("remote-a-env", True),
+        )
+        # Issue #40 M2: valid env names ending in :attempt_task must round-trip without suffix collision.
+        for env_name in ("prod:attempt_task", "a:b:attempt_task:attempt_task"):
+            with self.subTest(env_name=env_name):
+                tag1 = orca_remote.format_environment_binding(env_name, attempt_id=1)
+                tag2 = orca_remote.format_environment_binding(env_name, attempt_id=2)
+                self.assertEqual(orca_remote.parse_environment_binding(tag1), (env_name, False))
+                self.assertEqual(orca_remote.parse_environment_binding(tag2), (env_name, True))
+                self.assertEqual(
+                    orca_remote.parse_environment_binding(f"orca_env:{env_name}", expected_env=env_name),
+                    (env_name, False),
+                )
         with self.assertRaises(ValueError):
             orca_remote.format_environment_binding("local")
         with self.assertRaises(ValueError):
@@ -397,7 +474,11 @@ class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
             "remote-a-env",
             "orca_env:",
             "orca_env:local",
+            "orca_env:local;attempt_task=0",
             "orca_env:bad env",
+            "orca_env:remote-a-env;attempt_task=2",
+            "orca_env:remote-a-env;attempt_task=0;extra=1",
+            "orca_env:remote-a-env;bogus",
             "orca_env_sha256:" + ("a" * 64),
             "remote_host_sha256:" + ("a" * 64),
         ):
