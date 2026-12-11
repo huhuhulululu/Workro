@@ -24,7 +24,6 @@
 - `scripts/cloud/dispatch-watch.sh` — `not vendored`：Orca 会话唤醒哨兵（强依赖 `orca` 定时自动化与会话编排，不负责直接向调用方返回指定 Cursor agent 的完成状态与分支提交；Cursor 云端结果由调用方轮询任务分支头，仓库不收录回收工具）。
 - `scripts/console/mainline_board.py` — `not vendored`：控制台看板状态回写工具（`agy-dispatch.sh` 检查文件存在后才调用，缺失时告警跳过）。
 - `scripts/console/repo-policy.json` — `not vendored`：旧控制台私有仓库策略清单（仅含真实私有仓库名与本机绝对路径）；改为由运维通过 `WORKRO_REPO_POLICY` 指定，未设则失败关闭。
-- `scripts/vm/providers/instabox.sh` — `not vendored`：反向 source `lease.sh`，不被入口脚本调用。
 
 ---
 
@@ -57,6 +56,13 @@
 | `WORKRO_INSTABOX_KEY_DIR` | `instabox-api.sh` | 非测试模式且账户 `key_source=file` 时必填（绝对路径且不含 `..`）；未设则失败关闭 | Instabox 文件密钥目录（`<dir>/<id>`），无内置默认值 |
 | `WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX` | `instabox-api.sh` | 账户 `key_source=keychain` 时必填（仅 `[A-Za-z0-9._-]`）；未设则失败关闭 | Instabox Keychain 服务名前缀（`<prefix>.<id>`），无内置默认值 |
 | `VM_STATE` / `VM_SHARED` / `VM_TIERS` / `CONSOLE_STATE` | `lease.sh`、`instabox-api.sh`、`suite-entry.sh` | 可选（非测试模式按 `WORKRO_VM_STATE_BASE` 约束生效；测试模式照单全收） | VM 租约状态目录、账户表、档次表与控制台状态目录 |
+| `WORKRO_VM_PROVIDERS_DIR` | `provider.sh` | 可选（非根目录绝对路径、无 `..`、非符号链接目录；未设默认同目录 `providers/`） | 服务商注册表目录覆盖 |
+| `WORKRO_INSTABOX_BIN` | `providers/instabox.sh` | 可选（缺省 `instabox`） | Instabox CLI 可执行路径覆盖（测试或隔离环境用） |
+| `WORKRO_PI_BIN` / `WORKRO_NPM_BIN` | `writer-setup.sh` | 可选（缺省 `pi` / `npm`） | 写者镜像脚本本机探测桩路径 |
+| `GROK_AUTH_SOURCE` | `grok-cli/grok-home.sh` | 构造私有 `GROK_HOME` 时必填（绝对路径、无 `..`）；未设失败关闭 | Grok 源凭据文件路径（不默认回退 `$HOME/.grok/auth.json`） |
+| `WORKRO_GROK_SANDBOX_DEST` / `WORKRO_GROK_SANDBOX_TMP` / `WORKRO_GROK_BACKUP_DIR` | `grok-cli/install-sandbox.sh` | 必填（非根目录绝对路径、无 `..`）；未设以 `22` 失败关闭 | `sandbox.toml` 写入目标、临时目录及覆盖前备份目录 |
+| `GROK_AUDIT_MODEL` / `WORKRO_GROK_AUDIT_BASE` / `WORKRO_GROK_AUDIT_VERSIONS_FILE` | `grok-cli/audit.sh` | 模型与运行根目录必填（运行根目录须非根目录绝对路径、无 `..`）；未设以 `22` 失败关闭 | Grok 审计门模型、运行隔离目录与可选认证版本清单 |
+| `WORKRO_GROK_RUNNER_CACHE` | `grok-cli/runner.sh` | 必填（非根目录绝对路径、无 `..`）；未设以 `22` 失败关闭 | Grok runner 锁与控制面缓存目录 |
 | `STATE_DIR` | `cloud_return.py` | 必填；未设或为空时以退出码 `64` 失败关闭 | 云端回收中继状态与锁文件目录，无内置默认值 |
 
 ## 行为变更（相对来源基线）

@@ -2076,5 +2076,146 @@ class HostForwardEnvTests(unittest.TestCase):
         self.assertNotIn("WORKRO_", rcmd)
 
 
+class VendoredVmAndGrokAssetsSmokeTests(unittest.TestCase):
+    """Offline smoke tests for vendored VM provider/breaker/writer-setup and grok-cli + codex shared assets."""
+
+    def test_shell_syntax_and_relative_deps_present(self):
+        scripts_dir = VENDOR_ROOT / "scripts"
+        shell_scripts = [
+            scripts_dir / "vm" / "provider.sh",
+            scripts_dir / "vm" / "providers" / "instabox.sh",
+            scripts_dir / "vm" / "free-breaker.sh",
+            scripts_dir / "vm" / "writer-setup.sh",
+            scripts_dir / "codex-utils.sh",
+            scripts_dir / "codex-cli" / "stall-watch.sh",
+            scripts_dir / "codex-cli" / "schema-strict-check.sh",
+            scripts_dir / "grok-cli" / "grok-home.sh",
+            scripts_dir / "grok-cli" / "install-sandbox.sh",
+            scripts_dir / "grok-cli" / "audit.sh",
+            scripts_dir / "grok-cli" / "runner.sh",
+        ]
+        for script in shell_scripts:
+            with self.subTest(script=script.relative_to(VENDOR_ROOT).as_posix()):
+                self.assertTrue(script.is_file())
+                proc = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # Verify runner.sh relative dependency paths resolve to real regular files under vendor/legacy/scripts/.
+        grok_dir = scripts_dir / "grok-cli"
+        for rel in (
+            "../codex-utils.sh",
+            "../codex-cli/stall-watch.sh",
+            "../codex-cli/schema-strict-check.sh",
+            "grok-home.sh",
+            "sandbox.toml.template",
+            "review-schema.json",
+            "review-schema.jq",
+        ):
+            resolved = (grok_dir / rel).resolve()
+            self.assertTrue(resolved.is_file(), f"missing relative dependency {rel} -> {resolved}")
+
+    def test_vm_provider_free_breaker_and_writer_setup_fail_closed(self):
+        vm_dir = VENDOR_ROOT / "scripts" / "vm"
+        env = {"PATH": os.environ.get("PATH", os.defpath)}
+
+        # provider.sh --list finds vendored instabox and rejects mutating actions without egress policy.
+        p_list = subprocess.run([str(vm_dir / "provider.sh"), "--list"], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(p_list.returncode, 0, p_list.stderr)
+        self.assertEqual(p_list.stdout.strip().splitlines(), ["instabox"])
+
+        p_deny = subprocess.run([str(vm_dir / "provider.sh"), "instabox", "create", "acct-1"], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(p_deny.returncode, 2)
+
+        # free-breaker.sh classifies return codes cleanly.
+        fb = subprocess.run(
+            ["bash", "-c", f'. "{vm_dir / "free-breaker.sh"}" && free_breaker_classify_create 0 && printf : && free_breaker_classify_create 5'],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(fb.returncode, 0, fb.stderr)
+        self.assertEqual(fb.stdout.strip(), "ok:env_fail")
+
+        # writer-setup.sh refuses missing pin without --dry-run and accepts explicit --pi-pin in --dry-run.
+        ws_fail = subprocess.run([str(vm_dir / "writer-setup.sh"), "pi"], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(ws_fail.returncode, 2)
+        ws_ok = subprocess.run(
+            [str(vm_dir / "writer-setup.sh"), "pi", "--dry-run", "--pi-pin", "example-pi@1.2.3"],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(ws_ok.returncode, 0, ws_ok.stderr)
+        self.assertIn("DRY: npm install -g example-pi@1.2.3", ws_ok.stdout)
+
+    def test_grok_cli_and_codex_shared_helpers_fail_closed_and_validate_schemas(self):
+        scripts_dir = VENDOR_ROOT / "scripts"
+        grok_dir = scripts_dir / "grok-cli"
+        codex_dir = scripts_dir / "codex-cli"
+        env = {"PATH": os.environ.get("PATH", os.defpath)}
+
+        # codex-utils.sh glob_to_regex escapes ERE metacharacters cleanly.
+        cu = subprocess.run(
+            ["bash", "-c", f'. "{scripts_dir / "codex-utils.sh"}" && glob_to_regex "src/a+b/*.py"'],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(cu.returncode, 0, cu.stderr)
+        self.assertEqual(cu.stdout, r"^src/a\+b/[^/]*\.py$")
+
+        # grok-home.sh fails closed when GROK_AUTH_SOURCE is unset (never silently reads $HOME/.grok/auth.json).
+        gh_fail = subprocess.run(
+            ["bash", "-c", f'. "{grok_dir / "grok-home.sh"}" && gh_src_auth'],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(gh_fail.returncode, 0)
+
+        # install-sandbox.sh fails closed without WORKRO_GROK_SANDBOX_DEST/TMP, and renders + verifies cleanly in temp dir.
+        is_fail = subprocess.run([str(grok_dir / "install-sandbox.sh"), "--check"], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(is_fail.returncode, 22)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            dest = root / "sandbox.toml"
+            rt = root / "rt"
+            bk = root / "bk"
+            home = root / "home"
+            home.mkdir()
+            is_env = {
+                **env,
+                "HOME": str(home),
+                "WORKRO_GROK_SANDBOX_DEST": str(dest),
+                "WORKRO_GROK_SANDBOX_TMP": str(rt),
+                "WORKRO_GROK_BACKUP_DIR": str(bk),
+            }
+            is_ok = subprocess.run([str(grok_dir / "install-sandbox.sh")], env=is_env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(is_ok.returncode, 0, is_ok.stderr)
+            self.assertTrue(dest.is_file())
+            is_chk = subprocess.run([str(grok_dir / "install-sandbox.sh"), "--check"], env=is_env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(is_chk.returncode, 0, is_chk.stderr)
+
+            # audit.sh fails closed without GROK_AUDIT_MODEL.
+            aud_fail = subprocess.run(
+                [str(grok_dir / "audit.sh"), "challenge", "--prompt-file", str(dest), "--cwd", str(root)],
+                env={**env, "HOME": str(home)}, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(aud_fail.returncode, 22)
+
+        # schema-strict-check.sh and review-schema.jq validate review-schema.json when jq is installed.
+        if shutil.which("jq"):
+            sc = subprocess.run(
+                [str(codex_dir / "schema-strict-check.sh"), str(grok_dir / "review-schema.json")],
+                env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(sc.returncode, 0, sc.stderr)
+            valid_review = json.dumps({"verdict": "approve", "summary": "ok", "findings": [], "next_steps": []})
+            jq_ok = subprocess.run(
+                ["jq", "-e", "-f", str(grok_dir / "review-schema.jq")],
+                input=valid_review, env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(jq_ok.returncode, 0, jq_ok.stderr)
+            jq_bad = subprocess.run(
+                ["jq", "-e", "-f", str(grok_dir / "review-schema.jq")],
+                input='{"verdict":"approve","summary":"ok","findings":[],"extra":1}',
+                env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(jq_bad.returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

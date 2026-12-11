@@ -1,0 +1,1721 @@
+"""Tests for the Mode A keyless VM entry shim (`scripts/vm/keyless_entry.py`).
+
+All tests run strictly offline using a fake provider script in a temporary
+directory, temporary `VM_STATE`/`HOME`/`TMPDIR`, and zero network/SSH calls.
+"""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import unittest
+
+from tests import config_test_dir
+from workro.vm_adapter import (
+    KEYLESS_ENV_ALLOWLIST,
+    MAX_OUTPUT_LIMIT,
+    LeaseResult,
+    RunResult,
+    VMLeaseAdapter,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SHIM_PATH = REPO_ROOT / "scripts" / "vm" / "keyless_entry.py"
+
+
+def _make_tarball(path: Path, files: dict[str, bytes] | None = None, *, extra_members=None) -> Path:
+    items = files if files is not None else {"hello.txt": b"ok\n"}
+    with tarfile.open(path, "w") as tf:
+        for name, data in items.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(data))
+        if extra_members:
+            for info, payload in extra_members:
+                if payload is None:
+                    tf.addfile(info)
+                else:
+                    tf.addfile(info, io.BytesIO(payload))
+    return path
+
+
+def _default_provider_cfg() -> dict:
+    return {
+        "providers": ["fakeprov"],
+        "accounts": ["acct-1"],
+        "allowed_repos": ["example/repo"],
+        "caps": {
+            "max_runtime": True,
+            "egress_enforced": True,
+            "repo_allowed": True,
+            "correlation_key": True,
+            "accept": True,
+            "max_concurrent": 2,
+        },
+        "slots": {"total": 0, "labeled": 0, "unlabeled": 0},
+        "create": {"rc": 0, "doc": {"vm_id": "vm-001"}},
+        "push": {"rc": 0},
+        "exec_json": {
+            "rc": 0,
+            "doc": {
+                "status": "exited",
+                "exit_code": 0,
+                "stdout": "suite passed\n",
+                "stderr": "",
+                "duration_ms": 42,
+            },
+        },
+        "delete": {"rc": 0},
+        "list": {"rc": 0, "doc": {"authoritative": True, "machines": []}},
+    }
+
+
+def _write_fake_provider(root: Path, cfg: dict, *, name: str = "fake-provider") -> tuple[Path, Path, Path]:
+    """Create a fake executable provider script controlled by a JSON config file."""
+    state_dir = root / f"{name}-state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = state_dir / "provider_cfg.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    script = root / name
+    body = f"""#!{sys.executable}
+import json, os, shutil, sqlite3, subprocess, sys, time
+from pathlib import Path
+
+STATE = Path({str(state_dir)!r})
+CFG = json.loads((STATE / "provider_cfg.json").read_text(encoding="utf-8"))
+
+argv = sys.argv[1:]
+with (STATE / "calls.jsonl").open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "argv": argv,
+        "env_keys": sorted(os.environ.keys()),
+        "PROVIDER_REPO": os.environ.get("PROVIDER_REPO"),
+        "PROVIDER_CALL": os.environ.get("PROVIDER_CALL"),
+        "VM_TEST_API": os.environ.get("VM_TEST_API"),
+    }}) + "\\n")
+
+if argv == ["--list"]:
+    if "list_providers_doc" in CFG:
+        sys.stdout.write(json.dumps(CFG["list_providers_doc"]) + "\\n")
+    else:
+        sys.stdout.write(json.dumps({{"providers": CFG.get("providers", [])}}) + "\\n")
+    sys.exit(CFG.get("list_providers_rc", 0))
+
+if len(argv) < 2:
+    sys.exit(2)
+
+pid, act, rest = argv[0], argv[1], argv[2:]
+
+def _spawn_grandchild(marker_name):
+    gc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    (STATE / marker_name).write_text(json.dumps({{"provider_pid": os.getpid(), "grandchild_pid": gc.pid}}), encoding="utf-8")
+    return gc
+
+if act == "accounts":
+    a_rc = CFG.get("accounts_rc", 0)
+    if "accounts_doc" in CFG:
+        sys.stdout.write(json.dumps(CFG["accounts_doc"]) + "\\n")
+        sys.exit(a_rc)
+    if a_rc != 0:
+        sys.exit(a_rc)
+    sys.stdout.write(json.dumps({{"accounts": CFG.get("accounts", [])}}) + "\\n")
+    sys.exit(0)
+
+if act == "caps":
+    allowed = CFG.get("allowed_repos")
+    repo = os.environ.get("PROVIDER_REPO")
+    if allowed is not None and repo not in allowed:
+        sys.stdout.write(json.dumps({{"egress_denied": True}}) + "\\n")
+        sys.exit(2)
+    if "caps_raw" in CFG:
+        sys.stdout.write(CFG["caps_raw"])
+        sys.exit(CFG.get("caps_rc", 0))
+    sys.stdout.write(json.dumps(CFG["caps"]) + "\\n")
+    sys.exit(CFG.get("caps_rc", 0))
+
+if act == "slots":
+    if CFG.get("slots_trigger_cooldown"):
+        vm_state = os.environ.get("VM_STATE")
+        if vm_state:
+            conn = sqlite3.connect(str(Path(vm_state) / "vm-sessions" / "state.sqlite3"))
+            conn.execute(
+                "INSERT OR REPLACE INTO cooldown (id, provider, account, http_status, recorded_at_epoch, backoff_until_epoch, handle, post_create, reason) "
+                "VALUES (1, 'fakeprov', 'acct-1', 429, ?, ?, NULL, 0, 'raced_during_probe')",
+                (int(time.time()), int(time.time()) + 600),
+            )
+            conn.commit()
+            conn.close()
+    if "slots_raw" in CFG:
+        sys.stdout.write(CFG["slots_raw"])
+        sys.exit(CFG.get("slots_rc", 0))
+    sys.stdout.write(json.dumps(CFG["slots"]) + "\\n")
+    sys.exit(CFG.get("slots_rc", 0))
+
+if act == "create":
+    c = CFG.get("create", {{}})
+    vm_state = os.environ.get("VM_STATE")
+    if vm_state:
+        db_path = Path(vm_state) / "vm-sessions" / "state.sqlite3"
+        obs = {{"db_exists": db_path.is_file()}}
+        if obs["db_exists"]:
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM slot WHERE id = 1").fetchone()
+            obs["slot"] = dict(row) if row is not None else None
+            conn.close()
+        (STATE / "create_observed.json").write_text(json.dumps(obs), encoding="utf-8")
+    if c.get("ready_file"):
+        Path(c["ready_file"]).write_text(str(os.getpid()), encoding="utf-8")
+    if c.get("spawn_grandchild_and_hang"):
+        _spawn_grandchild("create_pids.json")
+        time.sleep(60)
+    if c.get("delay_s"):
+        time.sleep(float(c["delay_s"]))
+    if c.get("sigkill"):
+        os.kill(os.getpid(), 9)
+    if "raw" in c:
+        sys.stdout.write(c["raw"])
+        sys.exit(c.get("rc", 0))
+    if "doc" in c:
+        sys.stdout.write(json.dumps(c["doc"]) + "\\n")
+    sys.exit(c.get("rc", 0))
+
+if act == "push":
+    p = CFG.get("push", {{}})
+    if len(rest) >= 3:
+        staged_path = Path(rest[1])
+        resolved_path = staged_path.resolve()
+        (STATE / "push_observed.json").write_text(json.dumps({{
+            "pushed_argv": rest[1],
+            "pushed_cwd": os.getcwd(),
+            "pushed_path": str(resolved_path),
+            "pushed_bytes": staged_path.read_bytes().hex() if staged_path.is_file() else None,
+        }}), encoding="utf-8")
+    if p.get("trigger_cooldown_after_push"):
+        vm_state = os.environ.get("VM_STATE")
+        if vm_state:
+            conn = sqlite3.connect(str(Path(vm_state) / "vm-sessions" / "state.sqlite3"))
+            conn.execute(
+                "INSERT OR REPLACE INTO cooldown (id, provider, account, http_status, recorded_at_epoch, backoff_until_epoch, handle, post_create, reason) "
+                "VALUES (1, 'fakeprov', 'acct-1', 429, ?, ?, NULL, 1, 'raced_after_push')",
+                (int(time.time()), int(time.time()) + 600),
+            )
+            conn.commit()
+            conn.close()
+    if "doc" in p:
+        sys.stdout.write(json.dumps(p["doc"]) + "\\n")
+    sys.exit(p.get("rc", 0))
+
+if act == "exec-json":
+    e = CFG.get("exec_json", {{}})
+    if e.get("ready_file"):
+        Path(e["ready_file"]).write_text(str(os.getpid()), encoding="utf-8")
+    if e.get("spawn_grandchild_and_hang"):
+        _spawn_grandchild("exec_pids.json")
+        time.sleep(60)
+    if e.get("delay_s"):
+        time.sleep(float(e["delay_s"]))
+    if e.get("run_wrapper_locally") and len(rest) >= 3:
+        wrapper = rest[2]
+        obs = json.loads((STATE / "push_observed.json").read_text(encoding="utf-8"))
+        tar_copy = str(STATE / "pushed.tar")
+        Path(tar_copy).write_bytes(bytes.fromhex(obs["pushed_bytes"]))
+        calls = [json.loads(line) for line in (STATE / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+        push_call = [x for x in calls if len(x["argv"]) >= 5 and x["argv"][1] == "push"][-1]
+        remote_tar = push_call["argv"][4]
+        wrapper_local = wrapper.replace(remote_tar, tar_copy)
+        proc = subprocess.run(["sh", "-c", wrapper_local], capture_output=True, text=True)
+        if proc.returncode < 0:
+            sys.stdout.write(json.dumps({{
+                "status": "killed",
+                "signal": -proc.returncode,
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+                "duration_ms": 10,
+            }}) + "\\n")
+        else:
+            sys.stdout.write(json.dumps({{
+                "status": "exited",
+                "exit_code": proc.returncode,
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+                "duration_ms": 10,
+            }}) + "\\n")
+        sys.exit(0)
+    if "raw" in e:
+        sys.stdout.write(e["raw"])
+        sys.exit(e.get("rc", 0))
+    if "doc" in e:
+        sys.stdout.write(json.dumps(e["doc"]) + "\\n")
+    sys.exit(e.get("rc", 0))
+
+if act == "delete":
+    d = CFG.get("delete", {{}})
+    if d.get("ready_file"):
+        Path(d["ready_file"]).write_text(str(os.getpid()), encoding="utf-8")
+    if d.get("spawn_grandchild_and_hang"):
+        _spawn_grandchild("delete_pids.json")
+        time.sleep(60)
+    if d.get("delay_s"):
+        time.sleep(float(d["delay_s"]))
+    if "doc" in d:
+        sys.stdout.write(json.dumps(d["doc"]) + "\\n")
+    sys.exit(d.get("rc", 0))
+
+if act == "list":
+    l = CFG.get("list", {{}})
+    if "raw" in l:
+        sys.stdout.write(l["raw"])
+        sys.exit(l.get("rc", 0))
+    if "doc" in l:
+        sys.stdout.write(json.dumps(l["doc"]) + "\\n")
+    sys.exit(l.get("rc", 0))
+
+sys.exit(2)
+"""
+    script.write_text(body, encoding="utf-8")
+    script.chmod(0o755)
+    return script, cfg_path, state_dir
+
+
+def _read_provider_calls(state_dir: Path) -> list[dict]:
+    path = state_dir / "calls.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _write_adapter_config(root: Path, *, entry: Path = SHIM_PATH, provider_cmd: Path | None = None) -> Path:
+    cfg_dir = root / "workro-cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    doc = {"vm_lease_entry": str(entry)}
+    if provider_cmd is not None:
+        doc["vm_provider_cmd"] = str(provider_cmd)
+    (cfg_dir / "config.json").write_text(json.dumps(doc), encoding="utf-8")
+    return cfg_dir
+
+
+def _run_shim_cli(argv: list[str], env: dict[str, str], timeout: float = 30.0) -> tuple[int, dict | None, str]:
+    proc = subprocess.run(
+        [str(SHIM_PATH)] + argv,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    doc = json.loads(proc.stdout.strip()) if proc.stdout.strip() else None
+    return proc.returncode, doc, proc.stderr
+
+
+def _db_query(vm_state: Path, sql: str, params=()):
+    conn = sqlite3.connect(str(vm_state / "vm-sessions" / "state.sqlite3"))
+    conn.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+
+def _db_exec(vm_state: Path, sql: str, params=()):
+    conn = sqlite3.connect(str(vm_state / "vm-sessions" / "state.sqlite3"))
+    try:
+        conn.execute(sql, params)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _wait_for_file(path: Path, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out waiting for {path}")
+        time.sleep(0.01)
+
+
+class KeylessEntryTests(unittest.TestCase):
+    def test_no_ssh_dir_or_owner_key_access(self):
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            provider, _, p_state = _write_fake_provider(root, _default_provider_cfg())
+            cfg_dir = _write_adapter_config(root, provider_cmd=provider)
+            vm_state = root / "vm-state"
+            tmp_dir = root / "tmp"
+            tmp_dir.mkdir()
+            tarball = _make_tarball(root / "repo.tar")
+
+            fake_home = root / "empty-home"
+            fake_home.mkdir(mode=0o700)
+            decoy_ssh = fake_home / ".ssh"
+            decoy_ssh.mkdir(mode=0o700)
+            (decoy_ssh / "id_ed25519").write_text("decoy", encoding="utf-8")
+            decoy_config = fake_home / ".config"
+            decoy_config.mkdir(mode=0o700)
+            decoy_ssh.chmod(0o000)
+            decoy_config.chmod(0o000)
+
+            trap_bin = root / "trap-bin"
+            trap_bin.mkdir()
+            trap_hit = root / "ssh-trap.hit"
+            for tool in ("ssh", "scp", "ssh-agent", "ssh-add"):
+                t = trap_bin / tool
+                t.write_text(f"#!/bin/sh\necho {tool} >> {str(trap_hit)!r}\nexit 99\n", encoding="utf-8")
+                t.chmod(0o755)
+
+            poisoned_env = {
+                "PATH": f"{trap_bin}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+                "WORKRO_CONFIG_DIR": str(cfg_dir),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+                "TMPDIR": str(tmp_dir),
+                "LANG": "C",
+                "LC_ALL": "C",
+                "HOME": str(fake_home),
+                "SSH_AUTH_SOCK": str(root / "fake-agent.sock"),
+                "SSH_AGENT_PID": "99999",
+            }
+            try:
+                # Exact 5-entry spec allowlist; PROVIDER_CMD comes from operator config.json.
+                adapter = VMLeaseAdapter(env=poisoned_env, timeout=30.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
+                lease = adapter.acquire()
+                self.assertEqual(lease.status, "leased")
+                res = adapter.run(lease, ["--tarball", str(tarball), "--suite-cmd", "echo ok"], suite_timeout=30)
+                self.assertEqual(res.status, "exited")
+                self.assertEqual(res.exit_code, 0)
+                self.assertEqual(adapter.release(lease).status, "released")
+
+                direct_env = dict(poisoned_env, PROVIDER_CMD=str(provider))
+                rc, doc, _ = _run_shim_cli(["acquire"], env=direct_env)
+                self.assertEqual(rc, 0)
+                rc_rel, doc_rel, _ = _run_shim_cli(["release", doc["handle"]], env=direct_env)
+                self.assertEqual(rc_rel, 0)
+                self.assertEqual(doc_rel["status"], "released")
+
+                self.assertFalse(trap_hit.exists(), "ssh/scp/ssh-agent/ssh-add must never be invoked")
+                calls = _read_provider_calls(p_state)
+                self.assertTrue(calls)
+                for call in calls:
+                    for forbidden in ("HOME", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "WORKRO_VM_SSH_KEY", "VM_SSH_KEY"):
+                        self.assertNotIn(forbidden, call["env_keys"])
+            finally:
+                decoy_ssh.chmod(0o700)
+                decoy_config.chmod(0o700)
+
+            tree = ast.parse(SHIM_PATH.read_text(encoding="utf-8"))
+            doc_nodes = {
+                node.body[0].value
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant)
+            }
+            code_tokens = [
+                node.value if isinstance(node, ast.Constant) else (node.id if isinstance(node, ast.Name) else node.attr)
+                for node in ast.walk(tree)
+                if (isinstance(node, ast.Constant) and isinstance(node.value, str) and node not in doc_nodes)
+                or isinstance(node, (ast.Name, ast.Attribute))
+            ]
+            joined = "\n".join(code_tokens)
+            for forbidden_tok in ("id_rsa", "id_ed25519", "id_ecdsa", "ssh-agent", "ssh-add", "expanduser"):
+                self.assertNotIn(forbidden_tok, joined)
+            self.assertNotIn("Path.home", SHIM_PATH.read_text(encoding="utf-8"))
+
+    def test_legacy_ssh_key_env_rejected_fail_closed(self):
+        for var_name in ("WORKRO_VM_SSH_KEY", "VM_SSH_KEY"):
+            with self.subTest(var=var_name), config_test_dir() as tmp:
+                root = Path(tmp)
+                provider, _, p_state = _write_fake_provider(root, _default_provider_cfg())
+                cfg_dir = _write_adapter_config(root, provider_cmd=provider)
+                tarball = _make_tarball(root / "repo.tar")
+                base_env = {
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "WORKRO_CONFIG_DIR": str(cfg_dir),
+                    "PROVIDER_CMD": str(provider),
+                    "PROVIDER_REPO": "example/repo",
+                    "VM_STATE": str(root / "state"),
+                    var_name: str(root / "owner-key"),
+                }
+                adapter = VMLeaseAdapter(env=base_env, env_allowlist=KEYLESS_ENV_ALLOWLIST)
+                self.assertEqual(adapter.acquire(), LeaseResult("denied", reason="legacy_ssh_key_forbidden"))
+                self.assertEqual(
+                    adapter.run(LeaseResult("leased", handle="h-1"), ["--tarball", str(tarball), "--suite-cmd", "true"], suite_timeout=30),
+                    RunResult(status="error", error="legacy_ssh_key_forbidden"),
+                )
+                for verb_argv in (
+                    ["acquire"],
+                    ["run", "h-1", "--tarball", str(tarball), "--suite-cmd", "true", "--timeout", "30"],
+                    ["release", "h-1"],
+                    ["reconcile"],
+                ):
+                    rc, doc, _ = _run_shim_cli(verb_argv, env=base_env)
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(doc, {"status": "denied", "reason": "legacy_ssh_key_forbidden"})
+                self.assertEqual(_read_provider_calls(p_state), [])
+
+    def test_fail_closed_caps_probe_mode_b_egress_test_api_and_strict_manual(self):
+        # Missing/false fields + accept:false without issue_ssh_cert -> provider_contract_unverified (Finding 8).
+        bad_caps_cases = [
+            ("missing_max_runtime", {"egress_enforced": True, "repo_allowed": True, "correlation_key": True, "accept": True}, "provider_contract_unverified"),
+            ("false_max_runtime", {"max_runtime": False, "egress_enforced": True, "repo_allowed": True, "correlation_key": True, "accept": True}, "provider_contract_unverified"),
+            ("missing_egress", {"max_runtime": True, "repo_allowed": True, "correlation_key": True, "accept": True}, "provider_contract_unverified"),
+            ("false_egress", {"max_runtime": True, "egress_enforced": False, "repo_allowed": True, "correlation_key": True, "accept": True}, "provider_contract_unverified"),
+            ("missing_repo_allowed", {"max_runtime": True, "egress_enforced": True, "correlation_key": True, "accept": True}, "provider_contract_unverified"),
+            ("false_repo_allowed", {"max_runtime": True, "egress_enforced": True, "repo_allowed": False, "correlation_key": True, "accept": True}, "egress_denied"),
+            ("missing_corr_and_manual", {"max_runtime": True, "egress_enforced": True, "repo_allowed": True, "accept": True}, "provider_contract_unverified"),
+            ("accept_false_no_cert", {"max_runtime": True, "egress_enforced": True, "repo_allowed": True, "correlation_key": True, "accept": False}, "provider_contract_unverified"),
+            ("accept_false_cert_false", {"max_runtime": True, "egress_enforced": True, "repo_allowed": True, "correlation_key": True, "accept": False, "issue_ssh_cert": False}, "provider_contract_unverified"),
+            ("mode_b_with_cert", {"max_runtime": True, "egress_enforced": True, "repo_allowed": True, "correlation_key": True, "accept": False, "issue_ssh_cert": True}, "mode_b_not_implemented"),
+        ]
+        for label, caps, expected_reason in bad_caps_cases:
+            with self.subTest(caps_case=label), config_test_dir() as tmp:
+                root = Path(tmp)
+                cfg = _default_provider_cfg()
+                cfg["caps"] = caps
+                provider, _, p_state = _write_fake_provider(root, cfg)
+                env = {
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "PROVIDER_CMD": str(provider),
+                    "PROVIDER_REPO": "example/repo",
+                    "VM_STATE": str(root / "state"),
+                }
+                rc, doc, _ = _run_shim_cli(["acquire"], env=env)
+                self.assertEqual(rc, 2)
+                self.assertEqual(doc, {"status": "denied", "reason": expected_reason})
+                actions = [c["argv"][1] for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2]
+                # Finding 6: caps MUST gate BEFORE any accounts, slots, or create call!
+                self.assertNotIn("accounts", actions)
+                self.assertNotIn("slots", actions)
+                self.assertNotIn("create", actions)
+
+        # Operator egress denial on unlisted repo (Finding 6): zero accounts, slots & create calls.
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            provider, _, p_state = _write_fake_provider(root, _default_provider_cfg())
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "private/local-only-repo",
+                "VM_STATE": str(root / "state"),
+            }
+            rc, doc, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc, 2)
+            self.assertEqual(doc, {"status": "denied", "reason": "egress_denied"})
+            actions = [c["argv"][1] for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2]
+            self.assertNotIn("accounts", actions)
+            self.assertNotIn("slots", actions)
+            self.assertNotIn("create", actions)
+
+        # VM_TEST_API gating (Finding 6): refused without WORKRO_VM_TEST_MODE=1 or with non-loopback URL.
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            provider, _, p_state = _write_fake_provider(root, _default_provider_cfg())
+            base = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(root / "state"),
+            }
+            for label, extra in (
+                ("without_test_mode", {"VM_TEST_API": "http://127.0.0.1:8080"}),
+                ("non_loopback_with_mode", {"WORKRO_VM_TEST_MODE": "1", "VM_TEST_API": "https://example.invalid:443"}),
+            ):
+                with self.subTest(test_api=label):
+                    rc, doc, _ = _run_shim_cli(["acquire"], env={**base, **extra})
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(doc, {"status": "denied", "reason": "invalid_test_api"})
+            self.assertEqual(_read_provider_calls(p_state), [])
+
+            # Valid loopback WITH WORKRO_VM_TEST_MODE=1 succeeds and forwards VM_TEST_API.
+            rc_ok, doc_ok, _ = _run_shim_cli(
+                ["acquire"],
+                env={**base, "WORKRO_VM_TEST_MODE": "1", "VM_TEST_API": "http://127.0.0.1:18080"},
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(_read_provider_calls(p_state)[-1]["VM_TEST_API"], "http://127.0.0.1:18080")
+            _run_shim_cli(["release", doc_ok["handle"]], env={**base, "WORKRO_VM_TEST_MODE": "1", "VM_TEST_API": "http://127.0.0.1:18080"})
+
+        # Strict-manual mode (correlation_key: false, strict_manual_reconcile: true) MUST NOT pass --correlation-key (Finding 6).
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            cfg["caps"]["correlation_key"] = False
+            cfg["caps"]["strict_manual_reconcile"] = True
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(root / "state"),
+            }
+            rc, doc, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc, 0)
+            create_call = [c for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2 and c["argv"][1] == "create"][0]
+            self.assertNotIn("--correlation-key", create_call["argv"])
+            # Mark retained and verify reconcile demands manual reconciliation.
+            _db_exec(root / "state", "UPDATE slot SET state = 'retained' WHERE id = 1")
+            calls_before = len(_read_provider_calls(p_state))
+            rc_m, doc_m, _ = _run_shim_cli(["reconcile"], env=env)
+            self.assertEqual(rc_m, 2)
+            self.assertEqual(doc_m, {"status": "denied", "reason": "manual_reconcile_required"})
+            self.assertEqual(len(_read_provider_calls(p_state)), calls_before)
+
+    def test_fio02_ancestor_symlinks_fifo_tarball_and_fd_staging(self):
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            provider, _, p_state = _write_fake_provider(root, _default_provider_cfg())
+            real_parent = root / "real-parent"
+            real_parent.mkdir()
+            alias_parent = root / "alias-parent"
+            alias_parent.symlink_to(real_parent)
+            base_env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(alias_parent / "state"),
+            }
+            # 1. Ancestor symlink in VM_STATE rejected fail-closed with 0 provider calls (Finding 3).
+            rc_a, doc_a, _ = _run_shim_cli(["acquire"], env=base_env)
+            self.assertEqual(rc_a, 2)
+            self.assertEqual(doc_a, {"status": "denied", "reason": "invalid_vm_state"})
+
+            # 2. Symlinked state.sqlite3 rejected fail-closed with 0 provider calls.
+            sym_state = root / "sym-db-state"
+            sess = sym_state / "vm-sessions"
+            sess.mkdir(parents=True, mode=0o700)
+            decoy_db = root / "outside.sqlite3"
+            decoy_db.write_bytes(b"")
+            (sess / "state.sqlite3").symlink_to(decoy_db)
+            rc_db, doc_db, _ = _run_shim_cli(["acquire"], env={**base_env, "VM_STATE": str(sym_state)})
+            self.assertEqual(rc_db, 3)
+            self.assertEqual(doc_db, {"status": "cooling_down", "reason": "corrupt_state_db"})
+            self.assertEqual(_read_provider_calls(p_state), [])
+
+            # 3. Real VM_STATE: acquire succeeds; verify staged tarball path + FIFO rejection + ancestor symlink tarball + symlink run_tmp!
+            real_state = root / "real-state"
+            env = {**base_env, "VM_STATE": str(real_state)}
+            rc_ok, acq, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc_ok, 0)
+            handle = acq["handle"]
+
+            # FIFO tarball rejected immediately without hanging (Finding 5).
+            fifo_path = root / "pipe.tar"
+            os.mkfifo(fifo_path)
+            calls_before = len(_read_provider_calls(p_state))
+            rc_fifo, doc_fifo, _ = _run_shim_cli(
+                ["run", handle, "--tarball", str(fifo_path), "--suite-cmd", "true", "--timeout=30"],
+                env=env,
+                timeout=5.0,
+            )
+            self.assertEqual(rc_fifo, 2)
+            self.assertEqual(doc_fifo, {"status": "error", "error": "invalid_tarball"})
+
+            # Ancestor symlink in --tarball rejected fail-closed (Finding 3).
+            real_tar = _make_tarball(real_parent / "good.tar", {"x.txt": b"staged-ok\n"})
+            rc_tsym, doc_tsym, _ = _run_shim_cli(
+                ["run", handle, "--tarball", str(alias_parent / "good.tar"), "--suite-cmd", "true", "--timeout=30"],
+                env=env,
+            )
+            self.assertEqual(rc_tsym, 2)
+            self.assertEqual(doc_tsym, {"status": "error", "error": "invalid_tarball"})
+            self.assertEqual(len(_read_provider_calls(p_state)), calls_before)
+
+            # Valid tarball is staged from its validated fd into vm-sessions/stage/, NOT passed directly (Finding 3),
+            # and --timeout=30 equals-form works (Finding 8).
+            rc_run, doc_run, _ = _run_shim_cli(
+                ["run", handle, "--tarball", str(real_tar), "--suite-cmd", "true", "--timeout=30"],
+                env=env,
+            )
+            self.assertEqual(rc_run, 0)
+            self.assertEqual(doc_run["status"], "exited")
+            push_obs = json.loads((p_state / "push_observed.json").read_text(encoding="utf-8"))
+            pushed_path = Path(push_obs["pushed_path"])
+            self.assertFalse(os.path.isabs(push_obs["pushed_argv"]), "push must receive relative filename under pinned stage dir")
+            self.assertEqual(Path(push_obs["pushed_cwd"]).resolve(), (real_state / "vm-sessions" / "stage").resolve())
+            self.assertEqual(pushed_path.parent, (real_state / "vm-sessions" / "stage").resolve())
+            self.assertNotEqual(pushed_path, real_tar)
+            self.assertEqual(bytes.fromhex(push_obs["pushed_bytes"]), real_tar.read_bytes())
+            # Staged file is cleaned up after push.
+            self.assertFalse(pushed_path.exists())
+
+            # Symlinked run_tmp inside vm-sessions is rejected fail-closed by release with 0 delete calls (Finding 3).
+            outside_dir = root / "outside-victim"
+            outside_dir.mkdir()
+            (outside_dir / "keep.txt").write_text("safe", encoding="utf-8")
+            (real_state / "vm-sessions" / "run_tmp").symlink_to(outside_dir)
+            calls_before_rel = len(_read_provider_calls(p_state))
+            rc_rt, doc_rt, _ = _run_shim_cli(["release", handle], env=env)
+            self.assertEqual(rc_rt, 5)
+            self.assertEqual(doc_rt["reason"], "state_path_tampered")
+            self.assertTrue((outside_dir / "keep.txt").exists())
+            self.assertEqual(len(_read_provider_calls(p_state)), calls_before_rel)
+
+    def test_ambiguous_create_errors_retain_slot_and_persist_cooldown_on_any_rc(self):
+        cases = [
+            # Finding 2: bare rc 4, malformed rc 4, rc 4 without no_create, rc 3 without no_create, rc 2 with 429!
+            ("bare_rc4", {"rc": 4}, 5, True, False),
+            ("malformed_rc4", {"rc": 4, "raw": "{bad"}, 5, True, False),
+            ("rc4_422_without_no_create", {"rc": 4, "doc": {"http_status": 422}}, 5, True, False),
+            ("rc3_429_without_no_create", {"rc": 3, "doc": {"http_status": 429}}, 4, True, True),
+            ("rc2_with_429_still_persists_cooldown", {"rc": 2, "doc": {"http_status": 429, "egress_denied": True}}, 4, True, True),
+            ("rc2_bare_without_explicit_flag", {"rc": 2}, 5, True, False),
+            # Explicit authoritative no_create / egress_denied DO clear slot.
+            ("rc3_429_explicit_no_create", {"rc": 3, "doc": {"http_status": 429, "no_create": True, "retry_after": 360}}, 3, False, True),
+            ("rc4_422_explicit_no_create", {"rc": 4, "doc": {"http_status": 422, "no_create": True}}, 4, False, False),
+            ("rc2_explicit_egress_denied", {"rc": 2, "doc": {"egress_denied": True}}, 2, False, False),
+        ]
+        for label, create_cfg, expected_rc, expect_retained, expect_cooldown in cases:
+            with self.subTest(case=label), config_test_dir() as tmp:
+                root = Path(tmp)
+                cfg = _default_provider_cfg()
+                cfg["create"] = create_cfg
+                provider, _, _ = _write_fake_provider(root, cfg)
+                vm_state = root / "state"
+                env = {
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "PROVIDER_CMD": str(provider),
+                    "PROVIDER_REPO": "example/repo",
+                    "VM_STATE": str(vm_state),
+                }
+                rc, _, _ = _run_shim_cli(["acquire"], env=env)
+                self.assertEqual(rc, expected_rc)
+                slots = _db_query(vm_state, "SELECT * FROM slot")
+                cooldowns = _db_query(vm_state, "SELECT * FROM cooldown")
+                if expect_retained:
+                    self.assertEqual(len(slots), 1)
+                    self.assertEqual(slots[0]["state"], "retained")
+                else:
+                    self.assertEqual(slots, [])
+                if expect_cooldown:
+                    self.assertEqual(len(cooldowns), 1)
+                    self.assertEqual(cooldowns[0]["http_status"], 429)
+                else:
+                    self.assertEqual(cooldowns, [])
+
+    def test_shim_sigkill_in_flight_live_reconcile_refusal_and_authoritative_list(self):
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            ready = root / "create.ready"
+            cfg = _default_provider_cfg()
+            cfg["create"] = {"rc": 0, "doc": {"vm_id": "vm-killed"}, "ready_file": str(ready), "delay_s": 10.0}
+            provider, cfg_path, p_state = _write_fake_provider(root, cfg)
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+
+            # Start acquire in a child process and wait until provider create is in flight.
+            shim_proc = subprocess.Popen(
+                [str(SHIM_PATH), "acquire"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                _wait_for_file(ready)
+                prov_pid = int(ready.read_text(encoding="utf-8").strip())
+
+                # 1. While shim is ALIVE with create in flight, reconcile MUST refuse (Finding 1)!
+                calls_before = len(_read_provider_calls(p_state))
+                rc_live, doc_live, _ = _run_shim_cli(["reconcile"], env=env)
+                self.assertEqual(rc_live, 2)
+                self.assertEqual(doc_live, {"status": "denied", "reason": "create_in_flight"})
+                self.assertEqual(len(_read_provider_calls(p_state)), calls_before)
+
+                # 2. Now SIGKILL the SHIM process itself while create is in flight!
+                shim_proc.kill()
+                shim_proc.wait(timeout=5)
+                try:
+                    os.kill(prov_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            finally:
+                if shim_proc.poll() is None:
+                    shim_proc.kill()
+                    shim_proc.wait(timeout=5)
+                if shim_proc.stdout is not None:
+                    shim_proc.stdout.close()
+                if shim_proc.stderr is not None:
+                    shim_proc.stderr.close()
+
+            # Verify SQLite durably recorded state='creating' + correlation_id + owner_pid=shim_proc.pid.
+            rows = _db_query(vm_state, "SELECT * FROM slot")
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["state"], "creating")
+            self.assertEqual(rows[0]["owner_pid"], shim_proc.pid)
+            corr_id = rows[0]["correlation_id"]
+            self.assertRegex(corr_id, r"^workro-[0-9a-f]{32}$")
+
+            # Next acquire is blocked by retained/creating reservation (0 creates).
+            creates_before = len([c for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2 and c["argv"][1] == "create"])
+            rc_blk, doc_blk, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc_blk, 2)
+            self.assertEqual(doc_blk, {"status": "denied", "reason": "slot_retained"})
+            self.assertEqual(len([c for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2 and c["argv"][1] == "create"]), creates_before)
+
+            # 3. Non-authoritative list or missing correlation_id/ownership MUST fail closed and keep slot (Finding 1).
+            for label, bad_list in (
+                ("not_authoritative", {"authoritative": False, "machines": []}),
+                ("missing_authoritative", {"machines": []}),
+                ("missing_correlation_id", {"authoritative": True, "machines": [{"vm_id": "vm-x", "ownership": "own"}]}),
+                ("missing_ownership", {"authoritative": True, "machines": [{"vm_id": "vm-x", "correlation_id": corr_id}]}),
+            ):
+                with self.subTest(bad_list=label):
+                    cfg["list"] = {"rc": 0, "doc": bad_list}
+                    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+                    rc_b, doc_b, _ = _run_shim_cli(["reconcile"], env=env)
+                    self.assertEqual(rc_b, 5)
+                    self.assertEqual(doc_b["reason"], "reconcile_list_malformed")
+                    self.assertEqual(len(_db_query(vm_state, "SELECT * FROM slot")), 1)
+
+            # 4. Empty authoritative list before TTL elapsed on vm_id=NULL keeps slot retained (Finding 1).
+            cfg["list"] = {"rc": 0, "doc": {"authoritative": True, "machines": []}}
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            rc_ttl, doc_ttl, _ = _run_shim_cli(["reconcile"], env=env)
+            self.assertEqual(rc_ttl, 5)
+            self.assertEqual(doc_ttl["reason"], "create_ttl_not_elapsed")
+            self.assertEqual(len(_db_query(vm_state, "SELECT * FROM slot")), 1)
+
+            # 5. Authoritative list with matching own VM deletes own VM (ignores foreign), clears slot on rc 0.
+            cfg["list"] = {
+                "rc": 0,
+                "doc": {
+                    "authoritative": True,
+                    "machines": [
+                        {"vm_id": "vm-foreign-9", "correlation_id": corr_id, "ownership": "foreign"},
+                        {"vm_id": "vm-orphan-7", "correlation_id": corr_id, "ownership": "own"},
+                    ],
+                },
+            }
+            cfg["delete"] = {"rc": 0}
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            rc_ok, doc_ok, _ = _run_shim_cli(["reconcile"], env=env)
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(doc_ok, {"status": "reconciled", "deleted": 1})
+            self.assertEqual(_db_query(vm_state, "SELECT * FROM slot"), [])
+            del_calls = [c["argv"] for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2 and c["argv"][1] == "delete"]
+            self.assertEqual(del_calls, [["fakeprov", "delete", "vm-orphan-7", "acct-1"]])
+
+    def test_provider_group_kill_and_adapter_nested_cancellation(self):
+        # Surviving-revert #1 + Finding 5: BOTH shim timeout AND adapter outer timeout kill provider + grandchild!
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            cfg["create"] = {"rc": 0, "spawn_grandchild_and_hang": True}
+            provider, cfg_path, p_state = _write_fake_provider(root, cfg)
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+
+            # 1. Shim-level provider timeout kills BOTH provider AND its background grandchild!
+            rc_to, doc_to, _ = _run_shim_cli(["acquire", "--acquire-timeout", "1"], env=env, timeout=10.0)
+            self.assertEqual(rc_to, 5)
+            self.assertTrue(doc_to["ambiguous"])
+            pids = json.loads((p_state / "create_pids.json").read_text(encoding="utf-8"))
+            # Give kernel a brief moment to reap the killed grandchild.
+            deadline = time.monotonic() + 2.0
+            while (_pid_alive(pids["provider_pid"]) or _pid_alive(pids["grandchild_pid"])) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(_pid_alive(pids["provider_pid"]), "provider process must be killed")
+            self.assertFalse(_pid_alive(pids["grandchild_pid"]), "provider grandchild must be killed via os.killpg")
+
+            # Clear retained slot for test 2.
+            _db_exec(vm_state, "DELETE FROM slot")
+
+            # 2. Adapter outer timeout on run cancels shim AND nested provider group + grandchild!
+            cfg["create"] = {"rc": 0, "doc": {"vm_id": "vm-nested"}}
+            cfg["exec_json"] = {"rc": 0, "spawn_grandchild_and_hang": True}
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            cfg_dir = _write_adapter_config(root, provider_cmd=provider)
+            tarball = _make_tarball(root / "repo.tar")
+            adapter = VMLeaseAdapter(
+                env={**env, "WORKRO_CONFIG_DIR": str(cfg_dir)},
+                timeout=30.0,
+                env_allowlist=KEYLESS_ENV_ALLOWLIST,
+            )
+            lease = adapter.acquire()
+            self.assertEqual(lease.status, "leased")
+
+            # Short outer deadline (1s + 0.0 overhead) triggers adapter outer timeout while provider exec hangs.
+            res = adapter.run(
+                lease,
+                ["--tarball", str(tarball), "--suite-cmd", "sleep 60"],
+                suite_timeout=1,
+                run_overhead_s=0.0,
+            )
+            self.assertEqual(res.status, "error")
+            self.assertTrue(res.timed_out)
+            self.assertEqual(res.error, "outer_timeout")
+            epids = json.loads((p_state / "exec_pids.json").read_text(encoding="utf-8"))
+            deadline = time.monotonic() + 2.0
+            while (_pid_alive(epids["provider_pid"]) or _pid_alive(epids["grandchild_pid"])) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(_pid_alive(epids["provider_pid"]), "nested provider must die on adapter outer timeout")
+            self.assertFalse(_pid_alive(epids["grandchild_pid"]), "nested provider grandchild must die on adapter outer timeout")
+
+    def test_release_ignores_sigterm_and_sigint_and_prevents_duplicate_delete(self):
+        # Surviving-revert #2 + Finding 4 & 8: release ignores SIGTERM/SIGINT and serializes concurrent deletes!
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            ready = root / "delete.ready"
+            cfg = _default_provider_cfg()
+            cfg["delete"] = {"rc": 0, "ready_file": str(ready), "delay_s": 0.4}
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            rc, acq, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc, 0)
+            handle = acq["handle"]
+
+            # Launch release #1, wait until provider delete is in flight, then send SIGTERM+SIGINT AND race release #2!
+            rel1 = subprocess.Popen(
+                [str(SHIM_PATH), "release", handle],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            _wait_for_file(ready)
+            rel1.send_signal(signal.SIGTERM)
+            rel1.send_signal(signal.SIGINT)
+
+            # Concurrent release #2 while release #1 owns the claim -> MUST NOT send a second delete!
+            rc2, doc2, _ = _run_shim_cli(["release", handle], env=env)
+            self.assertEqual(rc2, 5)
+            self.assertEqual(doc2["reason"], "teardown_already_claimed")
+
+            out1, _ = rel1.communicate(timeout=10)
+            self.assertEqual(rel1.returncode, 0, "release must ignore SIGTERM/SIGINT and finish cleanly")
+            self.assertEqual(json.loads(out1.strip()), {"status": "released", "handle": handle})
+            self.assertEqual(_db_query(vm_state, "SELECT * FROM slot"), [])
+            del_calls = [c for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2 and c["argv"][1] == "delete"]
+            self.assertEqual(len(del_calls), 1, "exactly one delete must be dispatched across concurrent releases")
+
+    def test_cross_process_cooldown_races_conflicting_rc0_429_and_rechecks(self):
+        # Finding 4 & 8:
+        # 1. Cooldown triggered during acquire probe blocks create (post-probe recheck).
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            cfg["slots_trigger_cooldown"] = True
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(root / "state"),
+            }
+            rc, doc, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc, 3)
+            self.assertEqual(doc["status"], "cooling_down")
+            self.assertEqual([c for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2 and c["argv"][1] == "create"], [])
+
+        # 2. Cooldown triggered between push and exec-json blocks exec-json (post-push recheck).
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            cfg["push"] = {"rc": 0, "trigger_cooldown_after_push": True}
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            tarball = _make_tarball(root / "repo.tar")
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(root / "state"),
+            }
+            _, acq, _ = _run_shim_cli(["acquire"], env=env)
+            rc_r, doc_r, _ = _run_shim_cli(["run", acq["handle"], "--tarball", str(tarball), "--suite-cmd", "true", "--timeout", "30"], env=env)
+            self.assertEqual(rc_r, 3)
+            self.assertEqual(doc_r["error"], "cooldown_active")
+            self.assertEqual([c for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2 and c["argv"][1] == "exec-json"], [])
+
+        # 3. Conflicting rc 0 with status='exited' AND top-level http_status=429 STILL persists cooldown + quiet_stop (Finding 8).
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            cfg["exec_json"] = {"rc": 0, "doc": {"status": "exited", "exit_code": 0, "http_status": 429}}
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            vm_state = root / "state"
+            tarball = _make_tarball(root / "repo.tar")
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            _, acq, _ = _run_shim_cli(["acquire"], env=env)
+            handle = acq["handle"]
+            rc_c, doc_c, _ = _run_shim_cli(["run", handle, "--tarball", str(tarball), "--suite-cmd", "true", "--timeout", "30"], env=env)
+            self.assertEqual(rc_c, 3)
+            self.assertEqual(doc_c["error"], "provider_cooldown_triggered")
+            self.assertEqual(_db_query(vm_state, "SELECT http_status FROM cooldown")[0]["http_status"], 429)
+            self.assertEqual(_db_query(vm_state, "SELECT quiet_stop FROM slot")[0]["quiet_stop"], 1)
+
+            # Separate release sends 0 delete calls; even after cooldown expires, quiet_stop STILL skips delete!
+            calls_before = len(_read_provider_calls(p_state))
+            rc_rel, doc_rel, _ = _run_shim_cli(["release", handle], env=env)
+            self.assertEqual(rc_rel, 4)
+            self.assertTrue(doc_rel["ambiguous"])
+            self.assertEqual(doc_rel["reason"], "cooldown_active")
+            self.assertEqual(len(_read_provider_calls(p_state)), calls_before)
+
+            _db_exec(vm_state, "UPDATE cooldown SET backoff_until_epoch = 1 WHERE id = 1")
+            rc_qrun, doc_qrun, _ = _run_shim_cli(["run", handle, "--tarball", str(tarball), "--suite-cmd", "true", "--timeout", "30"], env=env)
+            self.assertEqual(rc_qrun, 3)
+            self.assertEqual(doc_qrun["error"], "quiet_stop_active")
+            rc_qrel, doc_qrel, _ = _run_shim_cli(["release", handle], env=env)
+            self.assertEqual(rc_qrel, 4)
+            self.assertEqual(doc_qrel["reason"], "quiet_stop_active")
+            self.assertEqual(len(_read_provider_calls(p_state)), calls_before)
+
+    def test_stable_local_refusal_codes_signal_wrapper_and_1mib_envelope(self):
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            provider, cfg_path, _ = _write_fake_provider(root, cfg)
+            vm_state = root / "state"
+            tarball = _make_tarball(root / "repo.tar", {"marker.txt": b"hi\n"})
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            _, acq, _ = _run_shim_cli(["acquire"], env=env)
+            handle = acq["handle"]
+
+            # 1. Arbitrary provider error string + stdout/stderr on rc 0 status='error' MUST NOT leak (Finding 7).
+            cfg["exec_json"] = {
+                "rc": 0,
+                "doc": {
+                    "status": "error",
+                    "error": "backend bare-host-secret.corp token=opaque_secret_abc",
+                    "stdout": "secret-provider-stdout",
+                    "stderr": "secret-provider-stderr",
+                },
+            }
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            rc_e, doc_e, _ = _run_shim_cli(["run", handle, "--tarball", str(tarball), "--suite-cmd", "true", "--timeout", "30"], env=env)
+            self.assertEqual(rc_e, 4)
+            self.assertEqual(doc_e["error"], "exec_provider_error")
+            serialized = json.dumps(doc_e)
+            for secret in ("bare-host-secret.corp", "opaque_secret_abc", "secret-provider-stdout", "secret-provider-stderr"):
+                self.assertNotIn(secret, serialized)
+
+            # 2. Remote wrapper preserves signal termination (Finding 8) AND extracts via tarfile data filter + env -i.
+            cfg["exec_json"] = {"run_wrapper_locally": True}
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            rc_sig, doc_sig, _ = _run_shim_cli(
+                ["run", handle, "--tarball", str(tarball), "--suite-cmd", "kill -9 $$", "--timeout", "30"],
+                env=env,
+            )
+            self.assertEqual(rc_sig, 0)
+            self.assertEqual(doc_sig["status"], "killed")
+            self.assertEqual(doc_sig["signal"], 9)
+
+            # 3. Provider JSON near 1 MiB whose normalized re-encoding exceeds MAX_OUTPUT_LIMIT fails closed <= 1 MiB (Finding 5).
+            near_1mib_stdout = "a" * (MAX_OUTPUT_LIMIT - 64)
+            cfg["exec_json"] = {"rc": 0, "doc": {"status": "exited", "exit_code": 0, "stdout": near_1mib_stdout}}
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            proc = subprocess.run(
+                [str(SHIM_PATH), "run", handle, "--tarball", str(tarball), "--suite-cmd", "true", "--timeout", "30"],
+                env=env,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertLessEqual(len(proc.stdout), MAX_OUTPUT_LIMIT)
+            self.assertEqual(proc.returncode, 4)
+            doc_ov = json.loads(proc.stdout.decode("utf-8"))
+            self.assertEqual(doc_ov["error"], "output_overflow")
+            self.assertTrue(doc_ov["truncated"])
+
+    def test_concurrent_acquire_and_malicious_tarball_and_timeout_rejection(self):
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            cfg["create"] = {"rc": 0, "doc": {"vm_id": "vm-race"}, "delay_s": 0.25}
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+
+            # Concurrent acquires: exactly 1 succeeds with 1 total create.
+            barrier = threading.Barrier(4)
+            results = []
+            lock = threading.Lock()
+
+            def worker():
+                barrier.wait()
+                r = _run_shim_cli(["acquire"], env=env)
+                with lock:
+                    results.append(r)
+
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+
+            leased = [doc for rc, doc, _ in results if rc == 0 and doc and doc.get("status") == "leased"]
+            denied = [doc for rc, doc, _ in results if rc == 2 and doc and doc.get("status") == "denied"]
+            self.assertEqual(len(leased), 1)
+            self.assertEqual(len(denied), 3)
+            self.assertEqual(len([c for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2 and c["argv"][1] == "create"]), 1)
+
+            handle = leased[0]["handle"]
+            calls_before = len(_read_provider_calls(p_state))
+            good_tar = _make_tarball(root / "good.tar")
+            for bad_to in ("0", "-1", "601", "10.5", "abc"):
+                rc_t, doc_t, _ = _run_shim_cli(["run", handle, "--tarball", str(good_tar), "--suite-cmd", "true", f"--timeout={bad_to}"], env=env)
+                self.assertEqual(rc_t, 2)
+                self.assertEqual(doc_t["error"], "invalid_timeout")
+
+            trav_tar = _make_tarball(root / "trav.tar", {"../escape.txt": b"bad"})
+            abs_tar = _make_tarball(root / "abs.tar", {"/etc/evil": b"bad"})
+            sym_info = tarfile.TarInfo(name="link")
+            sym_info.type = tarfile.SYMTYPE
+            sym_info.linkname = "/etc/passwd"
+            sym_member_tar = _make_tarball(root / "sym_member.tar", {"ok.txt": b"1"}, extra_members=[(sym_info, None)])
+            sym_file = root / "symlink.tar"
+            sym_file.symlink_to(good_tar)
+            for bad_tar in (trav_tar, abs_tar, sym_member_tar, sym_file):
+                rc_b, doc_b, _ = _run_shim_cli(["run", handle, "--tarball", str(bad_tar), "--suite-cmd", "true", "--timeout", "30"], env=env)
+                self.assertEqual(rc_b, 2)
+                self.assertEqual(doc_b["error"], "invalid_tarball")
+            self.assertEqual(len(_read_provider_calls(p_state)), calls_before)
+
+    def test_vendored_provider_dispatcher_and_free_breaker_smoke(self):
+        provider_sh = REPO_ROOT / "vendor" / "legacy" / "scripts" / "vm" / "provider.sh"
+        breaker_sh = REPO_ROOT / "vendor" / "legacy" / "scripts" / "vm" / "free-breaker.sh"
+        self.assertTrue(provider_sh.is_file())
+        self.assertTrue(breaker_sh.is_file())
+
+        # provider.sh --list discovers vendored instabox provider.
+        p_list = subprocess.run([str(provider_sh), "--list"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(p_list.returncode, 0)
+        self.assertEqual(p_list.stdout.strip().splitlines(), ["instabox"])
+
+        # provider.sh fails closed (rc 2) when WORKRO_REPO_POLICY / PROVIDER_REPO is missing on mutating action.
+        p_deny = subprocess.run(
+            [str(provider_sh), "instabox", "create", "acct-1"],
+            env={"PATH": os.environ.get("PATH", os.defpath)},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(p_deny.returncode, 2)
+
+        # free-breaker.sh classifies create return codes cleanly.
+        fb = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'. "{breaker_sh}" && for c in 0 2 3 4 5; do printf "%s:%s\\n" "$c" "$(free_breaker_classify_create "$c")"; done',
+            ],
+            env={"PATH": os.environ.get("PATH", os.defpath)},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(fb.returncode, 0, fb.stderr)
+        self.assertEqual(fb.stdout.strip().splitlines(), ["0:ok", "2:abort", "3:skip_account", "4:skip_account", "5:env_fail"])
+
+    def _load_shim_module(self):
+        spec = importlib.util.spec_from_file_location("workro_keyless_entry_mod", str(SHIM_PATH))
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_r2_finding3_db_inode_verification_and_copy_then_validate_staging(self):
+        # Finding 3: post-connect SQLite inode verification + copy-then-validate staging against in-place source mutation.
+        ke = self._load_shim_module()
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            vm_state = root / "state"
+            sess_fd, sess_path = ke._open_sessions_dir(str(vm_state))
+            try:
+                # 1. On Linux, _pinned_dir_path uses /proc/self/fd/<fd> so sqlite3 & mkstemp bypass ancestor walks.
+                pinned = ke._pinned_dir_path(sess_fd, sess_path)
+                if Path(f"/proc/self/fd/{sess_fd}").exists():
+                    self.assertEqual(pinned, Path(f"/proc/self/fd/{sess_fd}"))
+
+                conn = ke._open_state_db(sess_fd, sess_path, time.monotonic() + 10.0)
+                conn.close()
+
+                # Simulate sqlite3.connect landing on a swapped/decoy DB file -> _open_state_db MUST fail closed!
+                decoy_db = root / "decoy.sqlite3"
+                decoy_db.write_bytes(b"")
+                orig_connect = ke.sqlite3.connect
+                try:
+                    ke.sqlite3.connect = lambda _path, *a, **kw: orig_connect(str(decoy_db), *a, **kw)
+                    with self.assertRaises(OSError):
+                        ke._open_state_db(sess_fd, sess_path, time.monotonic() + 10.0)
+                finally:
+                    ke.sqlite3.connect = orig_connect
+
+                # 2. Copy-then-validate staging: source starts valid, but bytes change in-place during copy to a malicious
+                # traversal tar -> MUST fail closed because validation runs on the private staged copy AFTER copyfileobj!
+                good_tar = _make_tarball(root / "good.tar", {"ok.txt": b"safe\n"})
+                evil_tar = _make_tarball(root / "evil.tar", {"../escape.txt": b"pwn\n"})
+                evil_bytes = evil_tar.read_bytes()
+                orig_reader = ke._BoundedReader
+
+                class _MutatingReader(orig_reader):
+                    def __init__(self, fh, max_bytes, deadline):
+                        super().__init__(fh, max_bytes, deadline)
+                        self._payload = io.BytesIO(evil_bytes)
+
+                    def read(self, size=-1):
+                        return self._payload.read(size)
+
+                ke._BoundedReader = _MutatingReader
+                try:
+                    with ke._validated_staged_tarball(str(good_tar), sess_fd, sess_path, time.monotonic() + 10.0) as staged:
+                        self.assertIsNone(staged, "staging must validate the copied private file, not pre-copy source")
+                finally:
+                    ke._BoundedReader = orig_reader
+            finally:
+                os.close(sess_fd)
+
+    def test_r2_finding4_run_claim_blocks_release_and_cooldown_failure_leaves_blocker(self):
+        # Finding 4a: live run_claim prevents concurrent release from dispatching delete!
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            run_ready = root / "exec.ready"
+            cfg = _default_provider_cfg()
+            cfg["exec_json"] = {
+                "rc": 0,
+                "ready_file": str(run_ready),
+                "delay_s": 0.6,
+                "doc": {"status": "exited", "exit_code": 0, "stdout": "done\n", "stderr": ""},
+            }
+            provider, cfg_path, p_state = _write_fake_provider(root, cfg)
+            vm_state = root / "state"
+            tarball = _make_tarball(root / "repo.tar")
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            rc, acq, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc, 0)
+            handle = acq["handle"]
+
+            run_proc = subprocess.Popen(
+                [str(SHIM_PATH), "run", handle, "--tarball", str(tarball), "--suite-cmd", "true", "--timeout", "30"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            _wait_for_file(run_ready)
+
+            # While run is active, release MUST refuse with run_in_flight and dispatch 0 delete calls!
+            rc_rel, doc_rel, _ = _run_shim_cli(["release", handle], env=env)
+            self.assertEqual(rc_rel, 5)
+            self.assertEqual(doc_rel["reason"], "run_in_flight")
+            self.assertEqual([c for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2 and c["argv"][1] == "delete"], [])
+            self.assertEqual(_db_query(vm_state, "SELECT state FROM slot")[0]["state"], "leased")
+
+            run_out, _ = run_proc.communicate(timeout=15)
+            self.assertEqual(run_proc.returncode, 0)
+            self.assertEqual(json.loads(run_out.strip())["status"], "exited")
+            self.assertEqual(_db_query(vm_state, "SELECT * FROM run_claim"), [])
+
+            # Once run finishes cleanly, release succeeds with 1 delete call.
+            rc_rel2, doc_rel2, _ = _run_shim_cli(["release", handle], env=env)
+            self.assertEqual(rc_rel2, 0)
+            self.assertEqual(doc_rel2, {"status": "released", "handle": handle})
+
+        # Finding 4b: failed cooldown persistence rolls back AND leaves durable run_claim teardown blocker!
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            provider, cfg_path, p_state = _write_fake_provider(root, cfg)
+            vm_state = root / "state"
+            tarball = _make_tarball(root / "repo.tar")
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            rc, acq, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc, 0)
+            handle = acq["handle"]
+
+            # Simulate a durable write failure specifically when persisting cooldown!
+            _db_exec(
+                vm_state,
+                "CREATE TRIGGER fail_cooldown_insert BEFORE INSERT ON cooldown "
+                "BEGIN SELECT RAISE(ABORT, 'simulated_disk_full'); END",
+            )
+            cfg["exec_json"] = {"rc": 3, "doc": {"status": "error", "http_status": 429}}
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+            rc_r, doc_r, _ = _run_shim_cli(["run", handle, "--tarball", str(tarball), "--suite-cmd", "true", "--timeout", "30"], env=env)
+            self.assertEqual(rc_r, 4)
+            self.assertEqual(doc_r["error"], "state_db_error")
+            self.assertTrue(doc_r["ambiguous"])
+            # Cooldown write rolled back, BUT durable run_claim blocker MUST remain in SQLite!
+            self.assertEqual(_db_query(vm_state, "SELECT * FROM cooldown"), [])
+            self.assertEqual(len(_db_query(vm_state, "SELECT * FROM run_claim")), 1)
+
+            # Drop trigger; BOTH release AND reconcile must refuse with run_teardown_blocked and 0 provider calls!
+            _db_exec(vm_state, "DROP TRIGGER fail_cooldown_insert")
+            calls_before = len(_read_provider_calls(p_state))
+            rc_rel, doc_rel, _ = _run_shim_cli(["release", handle], env=env)
+            self.assertEqual(rc_rel, 5)
+            self.assertEqual(doc_rel["reason"], "run_teardown_blocked")
+            rc_rec, doc_rec, _ = _run_shim_cli(["reconcile"], env=env)
+            self.assertEqual(rc_rec, 5)
+            self.assertEqual(doc_rec["reason"], "run_teardown_blocked")
+            self.assertEqual(len(_read_provider_calls(p_state)), calls_before)
+
+    def test_r2_finding5_release_outer_timeout_kills_provider_group_and_db_deadline_bounded(self):
+        # Finding 5a: adapter outer timeout on release kills shim, provider delete, AND provider grandchild!
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            cfg["delete"] = {"rc": 0, "spawn_grandchild_and_hang": True}
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            cfg_dir = _write_adapter_config(root, provider_cmd=provider)
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "WORKRO_CONFIG_DIR": str(cfg_dir),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            acq_adapter = VMLeaseAdapter(env=env, timeout=30.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
+            lease = acq_adapter.acquire()
+            self.assertEqual(lease.status, "leased")
+
+            # Short outer timeout on release -> adapter SIGKILLs shim's process group, taking provider + grandchild with it!
+            rel_adapter = VMLeaseAdapter(env=env, timeout=1.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
+            rel = rel_adapter.release(lease)
+            self.assertEqual(rel.status, "unknown")
+            dpids = json.loads((p_state / "delete_pids.json").read_text(encoding="utf-8"))
+            deadline = time.monotonic() + 2.0
+            while (_pid_alive(dpids["provider_pid"]) or _pid_alive(dpids["grandchild_pid"])) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(_pid_alive(dpids["provider_pid"]), "release provider delete must die on adapter outer timeout")
+            self.assertFalse(_pid_alive(dpids["grandchild_pid"]), "release provider grandchild must die on adapter outer timeout")
+
+        # Finding 5b: DB setup AND _tx outcome writes are strictly bounded by the single operation deadline!
+        ke = self._load_shim_module()
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            provider, _, _ = _write_fake_provider(root, _default_provider_cfg())
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            # Initialize DB once, then hold an exclusive lock in a separate connection.
+            rc0, acq0, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc0, 0)
+            _run_shim_cli(["release", acq0["handle"]], env=env)
+
+            blocker = sqlite3.connect(str(vm_state / "vm-sessions" / "state.sqlite3"), isolation_level=None)
+            try:
+                blocker.execute("BEGIN EXCLUSIVE")
+                t0 = time.monotonic()
+                rc_locked, doc_locked, _ = _run_shim_cli(["acquire", "--acquire-timeout", "1"], env=env, timeout=10.0)
+                elapsed = time.monotonic() - t0
+                self.assertEqual(rc_locked, 3)
+                self.assertEqual(doc_locked, {"status": "cooling_down", "reason": "corrupt_state_db"})
+                self.assertLess(elapsed, 4.0, f"DB setup must respect 1s acquire deadline, took {elapsed:.2f}s")
+            finally:
+                blocker.execute("ROLLBACK")
+                blocker.close()
+
+            # Past-deadline _tx must raise OperationalError immediately (no +5s extension!).
+            conn = sqlite3.connect(str(vm_state / "vm-sessions" / "state.sqlite3"), isolation_level=None)
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    with ke._tx(conn, time.monotonic() - 0.1):
+                        pass
+            finally:
+                conn.close()
+
+    def test_f4_zero_exit_quiet_http_stops_quietly_no_exec_no_delete(self):
+        # F4 regression: provider wrapper exiting 0 while reporting HTTP 401/403/429 on push
+        # MUST stop quietly (record cooldown + quiet_stop, no exec-json, no delete on release).
+        for code in (429, 401, 403):
+            with self.subTest(push_http_status=code), config_test_dir() as tmp:
+                root = Path(tmp)
+                cfg = _default_provider_cfg()
+                provider, cfg_path, p_state = _write_fake_provider(root, cfg)
+                vm_state = root / "state"
+                tarball = _make_tarball(root / "repo.tar")
+                env = {
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "PROVIDER_CMD": str(provider),
+                    "PROVIDER_REPO": "example/repo",
+                    "VM_STATE": str(vm_state),
+                }
+                rc_acq, acq, _ = _run_shim_cli(["acquire"], env=env)
+                self.assertEqual(rc_acq, 0)
+                handle = acq["handle"]
+
+                # Provider wrapper exits 0 on push but reports quiet HTTP status in JSON payload.
+                cfg["push"] = {"rc": 0, "doc": {"status": "ok", "http_status": code, "retry_after": 600}}
+                cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+                rc_run, doc_run, _ = _run_shim_cli(
+                    ["run", handle, "--tarball", str(tarball), "--suite-cmd", "true", "--timeout", "30"],
+                    env=env,
+                )
+                expected_run_rc = 3 if code == 429 else 4
+                self.assertEqual(rc_run, expected_run_rc, f"zero-exit push HTTP {code} must stop quietly: {doc_run}")
+                self.assertEqual(doc_run["status"], "error")
+                self.assertEqual(doc_run["error"], "provider_cooldown_triggered")
+                self.assertEqual(doc_run["http_status"], code)
+                self.assertTrue(doc_run["ambiguous"])
+
+                # No exec-json call may be dispatched after push reports 401/403/429.
+                calls = _read_provider_calls(p_state)
+                self.assertEqual(
+                    [c for c in calls if len(c["argv"]) >= 2 and c["argv"][1] == "exec-json"],
+                    [],
+                    "exec-json must not be called after zero-exit quiet HTTP status on push",
+                )
+
+                # Cooldown and quiet_stop must be persisted, and run_claim cleared.
+                cd_rows = _db_query(vm_state, "SELECT http_status, post_create, reason FROM cooldown")
+                self.assertEqual(len(cd_rows), 1)
+                self.assertEqual(cd_rows[0]["http_status"], code)
+                self.assertEqual(cd_rows[0]["post_create"], 1)
+                self.assertEqual(cd_rows[0]["reason"], "push_cooldown")
+                slot_rows = _db_query(vm_state, "SELECT quiet_stop, quiet_stop_http_status FROM slot")
+                self.assertEqual(slot_rows[0]["quiet_stop"], 1)
+                self.assertEqual(slot_rows[0]["quiet_stop_http_status"], code)
+                self.assertEqual(_db_query(vm_state, "SELECT * FROM run_claim"), [])
+
+                # Subsequent release MUST NOT dispatch delete and MUST keep slot retained.
+                rc_rel, doc_rel, _ = _run_shim_cli(["release", handle], env=env)
+                self.assertEqual(rc_rel, 4)
+                self.assertTrue(doc_rel["ambiguous"])
+                self.assertEqual(doc_rel["http_status"], code)
+                self.assertEqual(doc_rel["reason"], "cooldown_active")
+                calls_after_rel = _read_provider_calls(p_state)
+                self.assertEqual(
+                    [c for c in calls_after_rel if len(c["argv"]) >= 2 and c["argv"][1] == "delete"],
+                    [],
+                    "release must not dispatch delete after zero-exit quiet HTTP status on push",
+                )
+                self.assertEqual(len(_db_query(vm_state, "SELECT * FROM slot")), 1)
+
+        # Also verify zero-exit HTTP 429 on probe steps (caps, accounts, slots) and reconcile list.
+        for step in ("caps", "accounts", "slots"):
+            with self.subTest(probe_step=step), config_test_dir() as tmp:
+                root = Path(tmp)
+                cfg = _default_provider_cfg()
+                if step == "caps":
+                    cfg["caps"]["http_status"] = 429
+                elif step == "accounts":
+                    cfg["accounts_doc"] = {"accounts": ["acct-1"], "http_status": 429}
+                elif step == "slots":
+                    cfg["slots"]["http_status"] = 429
+                provider, _, p_state = _write_fake_provider(root, cfg)
+                vm_state = root / "state"
+                env = {
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "PROVIDER_CMD": str(provider),
+                    "PROVIDER_REPO": "example/repo",
+                    "VM_STATE": str(vm_state),
+                }
+                rc_acq, doc_acq, _ = _run_shim_cli(["acquire"], env=env)
+                self.assertEqual(rc_acq, 3, f"zero-exit {step} 429 must trigger cooldown: {doc_acq}")
+                self.assertEqual(doc_acq["status"], "cooling_down")
+                self.assertEqual(doc_acq["http_status"], 429)
+                self.assertEqual(
+                    [c for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2 and c["argv"][1] == "create"],
+                    [],
+                )
+                self.assertEqual(_db_query(vm_state, "SELECT http_status FROM cooldown")[0]["http_status"], 429)
+
+        with self.subTest(step="reconcile_list"), config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            cfg["create"] = {"rc": 5, "doc": {"ambiguous": True}}
+            provider, cfg_path, p_state = _write_fake_provider(root, cfg)
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            rc_acq, _, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc_acq, 5)
+            corr_id = _db_query(vm_state, "SELECT correlation_id FROM slot")[0]["correlation_id"]
+            cfg["list"] = {
+                "rc": 0,
+                "doc": {
+                    "authoritative": True,
+                    "machines": [{"vm_id": "vm-orphan", "correlation_id": corr_id, "ownership": "own"}],
+                    "http_status": 429,
+                },
+            }
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            rc_rec, doc_rec, _ = _run_shim_cli(["reconcile"], env=env)
+            self.assertEqual(rc_rec, 4)
+            self.assertEqual(doc_rec["http_status"], 429)
+            self.assertEqual(
+                [c for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2 and c["argv"][1] == "delete"],
+                [],
+                "reconcile must not dispatch delete when list reports zero-exit 429",
+            )
+            self.assertEqual(_db_query(vm_state, "SELECT http_status FROM cooldown")[0]["http_status"], 429)
+
+    def test_f5_shim_delete_timeout_kills_and_reaps_grandchild_delete_helper(self):
+        # F5 regression: when shim's --delete-timeout expires first, the entire delete provider
+        # process group (including its grandchild helper) MUST be killed and reaped before shim exits.
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            cfg["delete"] = {"rc": 0, "spawn_grandchild_and_hang": True}
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            cfg_dir = _write_adapter_config(root, provider_cmd=provider)
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "WORKRO_CONFIG_DIR": str(cfg_dir),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            acq_adapter = VMLeaseAdapter(env=env, timeout=30.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
+            lease = acq_adapter.acquire()
+            self.assertEqual(lease.status, "leased")
+
+            # Outer adapter timeout (15s) is much larger than shim's --delete-timeout (1s),
+            # so shim's own delete timeout fires first.
+            dpids = None
+            try:
+                rel_adapter = VMLeaseAdapter(env=env, timeout=15.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
+                rel = rel_adapter.release(lease, args=["--delete-timeout", "1"])
+                self.assertEqual(rel.status, "unknown")
+                dpids = json.loads((p_state / "delete_pids.json").read_text(encoding="utf-8"))
+                self.assertFalse(
+                    _pid_alive(dpids["provider_pid"]),
+                    "provider delete leader must be dead and reaped when --delete-timeout expires",
+                )
+                self.assertFalse(
+                    _pid_alive(dpids["grandchild_pid"]),
+                    "grandchild delete helper must be killed and reaped before shim exits on --delete-timeout",
+                )
+                self.assertIn(
+                    _db_query(vm_state, "SELECT state FROM slot")[0]["state"],
+                    ("retained", "releasing"),
+                    "slot must remain occupied after delete timeout",
+                )
+            finally:
+                if dpids:
+                    for key in ("grandchild_pid", "provider_pid"):
+                        try:
+                            os.kill(dpids[key], signal.SIGKILL)
+                        except OSError:
+                            pass
+
+    def test_f5_release_keyboard_interrupt_kills_provider_group_and_reconcile_guards_live_helper(self):
+        # Grok review HIGH regression:
+        # 1. KeyboardInterrupt during VMLeaseAdapter.release() must give release shim bounded
+        #    grace + SIGUSR1 escalation so the shim kills and reaps the provider's own session
+        #    group (including its grandchild delete helper) before SIGKILLing the shim.
+        import workro.vm_adapter as vm_adapter_mod
+        from unittest.mock import patch
+
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            cfg["delete"] = {"rc": 0, "spawn_grandchild_and_hang": True}
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            cfg_dir = _write_adapter_config(root, provider_cmd=provider)
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "WORKRO_CONFIG_DIR": str(cfg_dir),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            acq_adapter = VMLeaseAdapter(env=env, timeout=30.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
+            lease = acq_adapter.acquire()
+            self.assertEqual(lease.status, "leased")
+
+            dpids_path = p_state / "delete_pids.json"
+            real_selector_cls = vm_adapter_mod.selectors.DefaultSelector
+
+            class _InterruptWhenDeleteLiveSelector:
+                def __init__(self):
+                    self._inner = real_selector_cls()
+
+                def __enter__(self):
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *exc):
+                    return self._inner.__exit__(*exc)
+
+                def register(self, fileobj, events, data=None):
+                    return self._inner.register(fileobj, events, data)
+
+                def select(self, timeout=None):
+                    deadline = time.monotonic() + 5.0
+                    while not dpids_path.is_file() or not dpids_path.read_text(encoding="utf-8").strip():
+                        if time.monotonic() >= deadline:
+                            raise AssertionError("delete provider + grandchild did not start")
+                        time.sleep(0.01)
+                    raise KeyboardInterrupt("simulated cancel during release")
+
+            dpids = None
+            try:
+                rel_adapter = VMLeaseAdapter(env=env, timeout=30.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
+                with patch.object(vm_adapter_mod.selectors, "DefaultSelector", _InterruptWhenDeleteLiveSelector):
+                    with self.assertRaises(KeyboardInterrupt):
+                        rel_adapter.release(lease)
+                dpids = json.loads(dpids_path.read_text(encoding="utf-8"))
+                self.assertFalse(
+                    _pid_alive(dpids["provider_pid"]),
+                    "provider delete leader must be dead and reaped after KeyboardInterrupt cancel",
+                )
+                self.assertFalse(
+                    _pid_alive(dpids["grandchild_pid"]),
+                    "grandchild delete helper must be dead and reaped after KeyboardInterrupt cancel",
+                )
+                # Once provider + grandchild are dead, reconcile can clean up the retained slot.
+                rc_rec, doc_rec, _ = _run_shim_cli(["reconcile"], env=env)
+                self.assertEqual(rc_rec, 0)
+                self.assertEqual(doc_rec, {"deleted": 0, "status": "reconciled"})
+            finally:
+                if dpids:
+                    for key in ("grandchild_pid", "provider_pid"):
+                        try:
+                            os.kill(dpids[key], signal.SIGKILL)
+                        except OSError:
+                            pass
+
+        # 2. Even if the release shim dies via hard SIGKILL leaving a delete helper alive in the
+        #    provider's session group, reconcile MUST NOT report clean while that helper lives.
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            cfg["delete"] = {"rc": 0, "spawn_grandchild_and_hang": True}
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            rc_acq, acq, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc_acq, 0)
+            handle = acq["handle"]
+
+            dpids_path = p_state / "delete_pids.json"
+            rel_proc = subprocess.Popen(
+                [str(SHIM_PATH), "release", handle],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            dpids = None
+            try:
+                _wait_for_file(dpids_path)
+                dpids = json.loads(dpids_path.read_text(encoding="utf-8"))
+                # Wait briefly for provider_pgid commit, then hard-kill ONLY the shim process group.
+                wait_dl = time.monotonic() + 2.0
+                while time.monotonic() < wait_dl:
+                    rows = _db_query(vm_state, "SELECT * FROM slot")
+                    if rows and rows[0].get("provider_pgid") == dpids["provider_pid"]:
+                        break
+                    time.sleep(0.01)
+                os.killpg(rel_proc.pid, signal.SIGKILL)
+                rel_proc.wait(timeout=5)
+                self.assertTrue(_pid_alive(dpids["grandchild_pid"]), "test setup: delete helper must still be alive")
+
+                rc_rec_busy, doc_rec_busy, _ = _run_shim_cli(["reconcile"], env=env)
+                self.assertEqual(
+                    rc_rec_busy,
+                    2,
+                    f"reconcile must refuse while delete helper is still alive, got rc={rc_rec_busy} doc={doc_rec_busy}",
+                )
+                self.assertEqual(doc_rec_busy, {"status": "denied", "reason": "teardown_in_flight"})
+                self.assertEqual(len(_db_query(vm_state, "SELECT * FROM slot")), 1)
+
+                # Once the delete helper's process group is killed and reaped, reconcile succeeds cleanly.
+                os.killpg(dpids["provider_pid"], signal.SIGKILL)
+                dead_dl = time.monotonic() + 2.0
+                while (_pid_alive(dpids["provider_pid"]) or _pid_alive(dpids["grandchild_pid"])) and time.monotonic() < dead_dl:
+                    time.sleep(0.01)
+                rc_rec_ok, doc_rec_ok, _ = _run_shim_cli(["reconcile"], env=env)
+                self.assertEqual(rc_rec_ok, 0)
+                self.assertEqual(doc_rec_ok, {"deleted": 0, "status": "reconciled"})
+            finally:
+                if rel_proc.poll() is None:
+                    try:
+                        os.killpg(rel_proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    rel_proc.wait()
+                for stream in (rel_proc.stdout, rel_proc.stderr):
+                    if stream is not None:
+                        stream.close()
+                if dpids:
+                    for key in ("grandchild_pid", "provider_pid"):
+                        try:
+                            os.kill(dpids[key], signal.SIGKILL)
+                        except OSError:
+                            pass
+
+
+if __name__ == "__main__":
+    unittest.main()
