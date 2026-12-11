@@ -1607,6 +1607,30 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rows[0]["nodes"]["node-1"]["state"], "unknown_submitted")
         self.assertTrue(rows[0]["nodes"]["node-1"]["unknown_submitted"])
 
+    def test_init_copies_templates_refuses_overwrite_and_runs_doctor(self):
+        from workro.policy import default_example_dir
+
+        dest = Path(self.tmp.name) / "operator-config"
+        cleaned = dict(os.environ)
+        cleaned.pop("WORKRO_CAPACITY_SCRIPT", None)
+        cleaned["WORKRO_CONFIG_DIR"] = self.tmp.name
+        with patch.dict(os.environ, cleaned, clear=True):
+            code, rows, err = self.invoke("init", "--config-dir", str(dest))
+            self.assertEqual(code, 0, (rows, err))
+            self.assertTrue(rows[0]["ok"])
+            self.assertEqual(rows[0]["findings"][0]["check"], "capacity_source_missing")
+            src = default_example_dir()
+            names = sorted(path.name for path in src.glob("*.json"))
+            before = {name: (dest / name).read_bytes() for name in names}
+            self.assertTrue(names)
+            self.assertEqual(before, {name: (src / name).read_bytes() for name in names})
+            code2, rows2, err2 = self.invoke("init", "--config-dir", str(dest))
+            self.assertEqual((code2, rows2[0]["reason"]), (2, "exists"), err2)
+            self.assertEqual({name: (dest / name).read_bytes() for name in names}, before)
+            (dest / names[0]).write_bytes(b"{}\n")
+            code3, rows3, err3 = self.invoke("init", "--config-dir", str(dest), "--force")
+            self.assertEqual(code3, 0, (rows3, err3))
+            self.assertEqual((dest / names[0]).read_bytes(), before[names[0]])
 
 
 class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):

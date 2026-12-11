@@ -1,7 +1,7 @@
 """Resource readings snapshot for Workro routing (Python 3.9 stdlib only).
 
 Produces the shared Readings snapshot JSON dict:
-  - accounts: parsed from the configured capacity script (`WORKRO_CAPACITY_SCRIPT` or explicit `capacity_script`) summary (as-is)
+  - accounts: capacity-script summary when `WORKRO_CAPACITY_SCRIPT` or `capacity_script` is set; otherwise quota rows from `gateway_snapshot.fetch_snapshot`
   - key_allow: account gateway key->account/model allow list (unknown/null when unread)
   - local: Orca local active workers + external exec process count
 """
@@ -19,7 +19,7 @@ import stat
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 SUPPORTED_LANES = (
     "codex",
@@ -177,6 +177,24 @@ def _validate_capacity_script(capacity_script: Optional[Any] = None) -> Tuple[Op
     if not (st.st_mode & 0o111) or not os.access(expanded, os.X_OK):
         return None, "capacity_source_not_executable"
     return expanded, None
+
+
+def _resolve_capacity_source(
+    capacity_script: Optional[Any] = None,
+    *,
+    config_dir: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[str], Optional[str], str]:
+    """Script path wins; else a loadable gateway config; else capacity_source_missing."""
+    from . import gateway_snapshot
+
+    text = _resolve_capacity_script(capacity_script)
+    if text:
+        return (*_validate_capacity_script(text), "script")
+    loaded, err = gateway_snapshot.load_gateway_snapshot_config(config_dir=config_dir, env=env)
+    if err is None and loaded is not None:
+        return None, None, "gateway"
+    return None, "capacity_source_missing", "none"
 
 
 def _default_limits_path() -> Path:
@@ -1620,6 +1638,100 @@ def _build_key_allow(
     return rows
 
 
+_GATEWAY_WINDOW_KEYS = {
+    "5h": "5h", "5 hour": "5h", "5 hours": "5h", "7d": "7d", "7 day": "7d", "7 days": "7d", "weekly": "7d",
+    "30d": "30d", "30 days": "30d", "cursor_models": "cursor_models", "cursor models": "cursor_models", "balance": "balance",
+}
+
+
+def _gateway_key(raw: Any, group: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+    if isinstance(raw, str) and raw in KNOWN_AGY_GROUP_WINDOWS:
+        gname, win = raw.rsplit("/", 1)
+        if group not in (None, gname):
+            return None, None
+        return ("5h" if win.lower().startswith("5") else "7d"), gname
+    if not isinstance(raw, str):
+        return None, None
+    return _GATEWAY_WINDOW_KEYS.get(raw.strip().lower()), None
+
+
+def _accounts_from_gateway_snapshot(
+    snap: Dict[str, Any], readings_map: Optional[Dict[str, Any]], now_dt: datetime, freshness_s: int,
+) -> Tuple[List[Dict[str, Any]], Optional[datetime], bool]:
+    """Map fetch_snapshot quota rows onto readings accounts."""
+    from . import gateway_snapshot
+
+    sources = snap.get("sources") if isinstance(snap, dict) else None
+    quota_state = sources.get("quota") if isinstance(sources, dict) else None
+    rows = snap.get("quota") if isinstance(snap, dict) else None
+    if not isinstance(quota_state, dict) or quota_state.get("status") != "ok" or not isinstance(rows, list):
+        return [], None, False
+    grouped: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    read_times: List[datetime] = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("source") != "measured":
+            continue
+        meta = _resolve_channel_meta(str(row.get("channel") or ""), readings_map)
+        account = None if meta is None else _normalize_account_handle(str(row.get("account") or ""))
+        if meta is None or account is None:
+            continue
+        read_at = gateway_snapshot.parse_time(row.get("read_at"))
+        if read_at is not None:
+            read_times.append(read_at)
+        key, gname = _gateway_key("balance" if row.get("kind") == "balance" else row.get("window"))
+        group = gname or meta["group"]
+        bucket = grouped.setdefault((meta["lane"], account, group), {
+            "meta": meta, "windows": {}, "held": False, "until": False, "resets": [],
+            "family": _infer_agy_family(group) if gname and meta["lane"] == "agy" else meta["family"],
+        })
+        bucket["held"] = bucket["held"] or row.get("held") is True
+        bucket["until"] = bucket["until"] or row.get("held_why") == "until"
+        reset = gateway_snapshot.parse_time(row.get("resets_at"))
+        if reset is not None:
+            bucket["resets"].append(reset)
+        if key == "balance":
+            val = row.get("balance")
+            number = float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+            if number is None or number != number or number < 0 or number == float("inf"):
+                continue
+        else:
+            rem = None if key is None else row.get("remaining")
+            if isinstance(rem, bool) or not isinstance(rem, (int, float)):
+                continue
+            number = float(rem) * 100.0
+            if number != number or number < 0 or number > 100:
+                continue
+            number = int(number) if number.is_integer() else number
+        prev = bucket["windows"].get(key)
+        bucket["windows"][key] = number if prev is None else min(prev, number)
+    accounts: List[Dict[str, Any]] = []
+    for (lane, account, group), bucket in grouped.items():
+        windows, req = bucket["windows"], bucket["meta"].get("required_windows") or ()
+        state = "exhausted" if bucket["held"] or any(v == 0 for v in windows.values()) else ("unknown" if not req else "enough")
+        if state == "enough":
+            for name in req:
+                wkey, _gname = _gateway_key(name, group)
+                val = None if wkey is None else windows.get(wkey)
+                if val is None or val <= 0:
+                    state = "unknown" if val is None else "exhausted"
+                    break
+        built = _make_account(
+            lane=lane, account=account, state=state, family=bucket["family"], group=group,
+            paid=bucket["meta"]["paid"], windows=windows,
+            reset_at=_iso_utc(min(bucket["resets"])) if bucket["resets"] else None,
+        )
+        if state != "enough":
+            built["capacity_unavailable"] = ("paused" if bucket["until"] else "low_headroom") if state == "exhausted" else "unknown"
+        accounts.append(built)
+    generated = min(read_times) if read_times else None
+    age_s = None if generated is None else (now_dt - generated).total_seconds()
+    fresh = generated is not None and freshness_s > 0 and (-MAX_FUTURE_SKEW_S) <= age_s <= float(freshness_s)
+    if not fresh:
+        for acct in accounts:
+            acct["state"] = "unknown"
+    return accounts, generated, fresh
+
+
 def snapshot(
     now: Optional[datetime] = None,
     limits_path: Optional[Path] = None,
@@ -1632,6 +1744,7 @@ def snapshot(
     *,
     parsed_limits: Optional[Dict[str, Any]] = None,
     include_accounts: bool = True,
+    gateway_runner: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Collect a full Readings snapshot conforming to Workro's shared interface."""
     now_dt = _now_utc(now)
@@ -1660,17 +1773,20 @@ def snapshot(
 
     runner = run_cmd or _default_run_cmd
     if include_accounts:
-        resolved_capacity_script, cap_err = _validate_capacity_script(capacity_script)
-        if cap_err is not None or resolved_capacity_script is None:
+        resolved_capacity_script, cap_err, source_kind = _resolve_capacity_source(capacity_script)
+        if cap_err is not None or (source_kind == "script" and resolved_capacity_script is None):
             return blocked_snapshot(cap_err or "capacity_source_missing")
-
-        accounts, generated_at, cap_fresh = _collect_accounts(
-            runner,
-            now_dt=now_dt,
-            freshness_s=eff_freshness if limits_valid else 0,
-            capacity_script=resolved_capacity_script,
-            readings_map=readings_map,
-        )
+        if source_kind == "gateway":
+            from . import gateway_snapshot
+            accounts, generated_at, cap_fresh = _accounts_from_gateway_snapshot(
+                gateway_snapshot.fetch_snapshot(now=now_dt, runner=gateway_runner),
+                readings_map, now_dt, eff_freshness if limits_valid else 0,
+            )
+        else:
+            accounts, generated_at, cap_fresh = _collect_accounts(
+                runner, now_dt=now_dt, freshness_s=eff_freshness if limits_valid else 0,
+                capacity_script=resolved_capacity_script, readings_map=readings_map,
+            )
         if not limits_valid:
             cap_fresh = False
             for acct in accounts:

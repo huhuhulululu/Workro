@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import os
+import stat
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -10,7 +12,7 @@ from . import keyallow
 from . import orca_remote
 from . import readings
 from . import route
-from .policy import ConfigFileError, load_json_config, resolve_config_dir
+from .policy import ConfigFileError, default_example_dir, load_json_config, resolve_config_dir
 
 _SEVERITY_ORDER = {"error": 0, "warn": 1}
 
@@ -160,12 +162,16 @@ def _check_live_lanes_banned(
     return findings
 
 
-def _check_capacity_source(env: Optional[Mapping[str, str]] = None) -> List[Dict[str, str]]:
+def _check_capacity_source(
+    env: Optional[Mapping[str, str]] = None,
+    config_dir: Optional[Union[str, Path]] = None,
+) -> List[Dict[str, str]]:
     if env is None:
-        _, reason = readings._validate_capacity_script()
+        script_arg, probe_env = None, None
     else:
         raw_script = env.get("WORKRO_CAPACITY_SCRIPT")
-        _, reason = readings._validate_capacity_script(raw_script if isinstance(raw_script, str) else "")
+        script_arg, probe_env = (raw_script if isinstance(raw_script, str) else ""), env
+    _path, reason, _kind = readings._resolve_capacity_source(script_arg, config_dir=config_dir, env=probe_env)
     if reason is None:
         return []
     if reason == "capacity_source_not_executable":
@@ -295,7 +301,7 @@ def run_doctor(
     findings.extend(_check_placements_without_legal_agent(routing, lanes_cfg, orca_config=orca_config))
     findings.extend(_check_plane_caps(limits))
     findings.extend(_check_live_lanes_banned(routing, lanes_cfg, orca_config=orca_config))
-    findings.extend(_check_capacity_source(env=env))
+    findings.extend(_check_capacity_source(env=env, config_dir=local_dir))
     if check_gateway:
         findings.extend(
             _check_gateway_catalog(
@@ -311,3 +317,70 @@ def run_doctor(
     sorted_findings = _sort_findings(findings)
     has_error = any(item["severity"] == "error" for item in sorted_findings)
     return {"ok": not has_error, "findings": sorted_findings}
+
+
+def _read_regular(path: Path) -> bytes:
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise ConfigFileError("template_missing", path) from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ConfigFileError("template_missing", path)
+        return os.read(fd, 8 << 20)
+    finally:
+        os.close(fd)
+
+
+def _write_template(dest: Path, data: bytes) -> None:
+    tmp = dest.with_name(".%s.%d.tmp" % (dest.name, os.getpid()))
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def install_config_templates(
+    config_dir: Optional[Union[str, Path]] = None,
+    *,
+    force: bool = False,
+    env: Optional[Mapping[str, str]] = None,
+) -> Path:
+    """Copy repo ``config/*.json`` templates into the operator config directory."""
+    dest = resolve_config_dir(config_dir=config_dir, env=env)
+    src_dir = default_example_dir()
+    try:
+        names = sorted(e.name for e in os.scandir(src_dir) if e.name.endswith(".json") and e.is_file(follow_symlinks=False))
+    except OSError as exc:
+        raise ConfigFileError("template_missing", src_dir) from exc
+    if not names or dest.is_symlink():
+        raise ConfigFileError("template_missing" if not names else "config_dir_invalid", dest if dest.is_symlink() else src_dir)
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ConfigFileError("config_dir_invalid", dest) from exc
+    if dest.is_symlink() or not dest.is_dir():
+        raise ConfigFileError("config_dir_invalid", dest)
+    payloads = []
+    for name in names:
+        target = dest / name
+        try:
+            st = target.lstat()
+        except FileNotFoundError:
+            st = None
+        if st is not None and (not stat.S_ISREG(st.st_mode) or not force):
+            raise ConfigFileError("exists", target)
+        payloads.append((target, _read_regular(src_dir / name)))
+    for target, data in payloads:
+        _write_template(target, data)
+    return dest
