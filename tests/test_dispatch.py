@@ -36,7 +36,7 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         local_exec["remote_dispatch"] = {
             "script": _FAKE_REMOTE_SCRIPT,
             "host": "synth-remote-host",
-            "worktree": "synth-wt/slot-1",
+            "worktree": f"id:wt-1::{self.repo_dir}",
             "where": "cloud",
             "wait_timeout_s": 5400,
         }
@@ -116,6 +116,9 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         base_runner, calls = self.make_runner(dispatch_id=dispatch_id)
 
         def dual(cmd, **kwargs):
+            if cmd and cmd[0] == "ssh":
+                p = subprocess.run(["/bin/sh", "-c", cmd[-1]], capture_output=True, text=True, check=False)
+                return exec_local.CommandResult(p.returncode, p.stdout, p.stderr)
             if cmd and cmd[0] == _FAKE_REMOTE_SCRIPT:
                 calls.append(list(cmd))
                 out = json.dumps(
@@ -337,6 +340,9 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
             base_runner, calls = self.make_runner(dispatch_id=dispatch_id)
 
             def runner(cmd, **kwargs):
+                if cmd and cmd[0] == "ssh":
+                    p = subprocess.run(["/bin/sh", "-c", cmd[-1]], capture_output=True, text=True, check=False)
+                    return exec_local.CommandResult(p.returncode, p.stdout, p.stderr)
                 if cmd and cmd[0] == _FAKE_REMOTE_SCRIPT:
                     calls.append(list(cmd))
                     return exec_local.CommandResult(0, f"terminal={term} branch={branch}\n", "")

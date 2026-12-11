@@ -60,19 +60,38 @@ def _parse_fake_log(path: Path) -> List[Dict[str, Any]]:
     return calls
 
 
+_DEFAULT_WORKTREE = object()
+
+
 class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         self.fake_log = self.root / "fake_calls.log"
         self.fake_env_log = self.root / "fake_env.log"
+        self.ssh_bin = self.root / "fake_ssh_bin"
+        self.ssh_bin.mkdir(exist_ok=True)
+        fake_ssh = self.ssh_bin / "ssh"
+        fake_ssh.write_text(
+            '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n',
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(0o700)
+        path_patch = patch.dict(os.environ, {"PATH": f"{self.ssh_bin}{os.pathsep}{os.environ.get('PATH', '')}"})
+        path_patch.start()
+        self.addCleanup(path_patch.stop)
+        self.default_worktree = f"id:wt-1::{self.repo_dir}"
         self._configure_remote_env()
+
+    def _preflight_ok_result(self) -> exec_local.CommandResult:
+        from workro import rule_bundle
+        return exec_local.CommandResult(0, f"rules_digest={rule_bundle.rules_digest(self.repo_dir)}\n", "")
 
     def _configure_remote_env(
         self,
         *,
         script: Optional[str] = str(FAKE_SCRIPT),
         host: Optional[str] = "synth-remote-host",
-        worktree: Optional[str] = "synth-wt/slot-1",
+        worktree: Any = _DEFAULT_WORKTREE,
         wait_timeout_s: Optional[Any] = 5400,
         where: Optional[str] = "local",
         base: Optional[str] = None,
@@ -80,6 +99,8 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         nested_all: bool = False,
         include_local_lane: bool = True,
     ) -> None:
+        if worktree is _DEFAULT_WORKTREE:
+            worktree = self.default_worktree
         lanes = [
             {
                 "id": "codex-vm", "agent": "codex", "account_lane": "codex",
@@ -240,7 +261,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             [
                 "--host", "synth-remote-host",
                 "--where", "local",
-                "--worktree", "synth-wt/slot-1",
+                "--worktree", self.default_worktree,
                 "--repo", self.REPO,
                 "--task", "impl-1",
                 "--prompt-file", str(prompt_path),
@@ -272,7 +293,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(submits[0]["lane"], "codex-vm")
         raw_ledger = (Path(self.state) / "ledger.jsonl").read_text(encoding="utf-8")
         self.assertNotIn("synth-remote-host", raw_ledger)
-        self.assertNotIn("synth-wt/slot-1", raw_ledger)
+        self.assertNotIn(self.default_worktree, raw_ledger)
         self.assertNotIn(str(FAKE_SCRIPT), raw_ledger)
 
         # Duplicate dispatch refused without re-invoking script or modifying ledger.
@@ -285,10 +306,11 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
 
     def test_prompt_header_allowed_files_where_mapping_and_operator_config_passthrough(self) -> None:
         # Routed placement vm_pro still passes configured --where (cloud) and all operator fields.
+        nested_wt = f"id:wt-nested::{self.repo_dir}"
         self._configure_remote_env(
             nested_all=True,
             host="synth-nested-host",
-            worktree="synth-repo/wt-nested",
+            worktree=nested_wt,
             where="cloud",
             base="release/v1",
             wait_timeout_s=5400,
@@ -309,7 +331,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             [
                 "--host", "synth-nested-host",
                 "--where", "cloud",
-                "--worktree", "synth-repo/wt-nested",
+                "--worktree", nested_wt,
                 "--repo", self.REPO,
                 "--task", "impl-multi",
                 "--prompt-file", str(prompt_path),
@@ -1695,7 +1717,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             rec,
             placement="vm_pro",
             ledger=ledger,
-            runner=lambda argv, **kw: exec_local.CommandResult(66, "", huge_stderr),
+            runner=lambda argv, **kw: self._preflight_ok_result() if argv and argv[0] == "ssh" else exec_local.CommandResult(66, "", huge_stderr),
         )
         self.assertEqual((res_huge.status, res_huge.exit_code), ("unknown_submitted", 66))
         self.assertTrue(res_huge.reason.startswith("remote_dispatch_egress_gate: "), res_huge.reason)
@@ -1923,7 +1945,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             d_argv,
             [
                 "--where", "cloud",
-                "--worktree", "synth-wt/slot-1",
+                "--worktree", self.default_worktree,
                 "--repo", self.REPO,
                 "--task", "impl-cloud",
                 "--prompt-file", d_argv[d_argv.index("--prompt-file") + 1],
@@ -1976,7 +1998,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((ccode_v, crows_v[0]["status"], crows_v[0]["commit"]), (0, "completed", _SYNTH_COMMIT))
         v_calls = _parse_fake_log(self.fake_log)
         self.assertEqual(len(v_calls), 2)
-        self.assertEqual(v_calls[0]["argv"][:6], ["--host", "synth-remote-host", "--where", "local", "--worktree", "synth-wt/slot-1"])
+        self.assertEqual(v_calls[0]["argv"][:6], ["--host", "synth-remote-host", "--where", "local", "--worktree", self.default_worktree])
         self.assertEqual(
             v_calls[1]["argv"],
             ["wait", "--host", "synth-remote-host", "--terminal", "term-vm-1", "--task", "impl-vm", "--timeout", "5400"],
@@ -2067,6 +2089,8 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 calls = []
 
                 def runner(argv, **kwargs):
+                    if argv and argv[0] == "ssh":
+                        return self._preflight_ok_result()
                     calls.append(argv)
                     if "ls-remote" in argv:
                         return ref_reply
@@ -2104,6 +2128,8 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         ledger = Ledger(self.state)
 
         def runner(argv, **kwargs):
+            if argv and argv[0] == "ssh":
+                return self._preflight_ok_result()
             if "ls-remote" in argv:
                 return 0, "", ""
             # Side-effecting launcher recorded a submit event for this attempt before exiting non-zero.
@@ -2141,6 +2167,8 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 calls = []
 
                 def runner(argv, **kwargs):
+                    if argv and argv[0] == "ssh":
+                        return self._preflight_ok_result()
                     calls.append(argv)
                     if "ls-remote" in argv:
                         return 0, "", ""
@@ -2182,6 +2210,8 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 calls = []
 
                 def pre_runner(argv, **kwargs):
+                    if argv and argv[0] == "ssh":
+                        return self._preflight_ok_result()
                     calls.append(argv)
                     if "ls-remote" in argv:
                         return 0, "", ""
@@ -2493,54 +2523,57 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((code_ok, rows_ok[0]["status"], rows_ok[0]["rules_digest"]), (0, "submitted", local_digest))
         self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
 
-        # 2. Direct execute_remote with opaque selector refuses mismatch and missing committed AGENTS.md.
+        # 2. Non-absolute / opaque selectors (e.g. id:wt-1) refuse fail-closed before launch
+        #    with zero launches and never substitute local repo hashing, even when local AGENTS.md is valid.
         self.fake_log.unlink(missing_ok=True)
-        self._configure_remote_env(worktree="synth-wt/slot-1")
         ledger = Ledger(str(self.root / "state_direct_rem"))
-        base_rec = exec_local.validate_dispatch(
+        self.assertEqual(rule_bundle.rules_digest(self.repo_dir), local_digest)
+        for bad_selector in ("id:wt-1", "synth-wt/slot-1", "id:wt-1::relative/path", "path:relative/path"):
+            with self.subTest(selector=bad_selector):
+                self._configure_remote_env(worktree=bad_selector)
+                rec_opaque = exec_local.validate_dispatch(
+                    {
+                        "node_id": "n-rem-rules", "task_id": "t-rem-rules", "attempt_id": 1,
+                        "lane": "codex-vm", "agent": "codex", "model": "gpt-5.4", "effort": "high",
+                        "account_handle": "acct-a1", "target_repo_key": self.REPO, "base_sha": self.base_sha,
+                        "owned_files": ["src/app.py"], "spec_text": "Update app", "node_type": "implement",
+                        "family": "openai", "fence": 1, "rules_digest": local_digest,
+                    },
+                    config_dir=self.config_dir,
+                )
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+                    res_unv = remote_dispatch.execute_remote(
+                        rec_opaque, placement="vm_pro", ledger=ledger,
+                        handover={"node": "n-rem-rules", "data_level": "normal"},
+                        config_dir=self.config_dir, now=1700000900.0,
+                    )
+                self.assertEqual(
+                    (res_unv.status, res_unv.submitted, res_unv.reason),
+                    ("rejected", False, rule_bundle.RULES_UNVERIFIABLE_REMOTE_SELECTOR_REASON),
+                )
+                self.assertEqual(_parse_fake_log(self.fake_log), [])
+                self.assertEqual(ledger.read_events(), [])
+
+        # 3. Absolute id:<id>::/abs selector verifies the remote worktree AGENTS.md directly.
+        self._configure_remote_env(worktree=f"id:wt-1::{remote_wt}")
+        rec_abs = exec_local.validate_dispatch(
             {
                 "node_id": "n-rem-rules", "task_id": "t-rem-rules", "attempt_id": 1,
                 "lane": "codex-vm", "agent": "codex", "model": "gpt-5.4", "effort": "high",
                 "account_handle": "acct-a1", "target_repo_key": self.REPO, "base_sha": self.base_sha,
                 "owned_files": ["src/app.py"], "spec_text": "Update app", "node_type": "implement",
-                "family": "openai", "fence": 1, "rules_digest": "0" * 64,
+                "family": "openai", "fence": 1, "rules_digest": local_digest,
             },
             config_dir=self.config_dir,
         )
         with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
-            res_mis = remote_dispatch.execute_remote(
-                base_rec, placement="vm_pro", ledger=ledger,
+            res_abs = remote_dispatch.execute_remote(
+                rec_abs, placement="vm_pro", ledger=ledger,
                 handover={"node": "n-rem-rules", "data_level": "normal"},
                 config_dir=self.config_dir, now=1700000900.0,
             )
-        self.assertEqual((res_mis.status, res_mis.submitted, res_mis.reason), ("rejected", False, rule_bundle.RULES_MISMATCH_REASON))
-        self.assertEqual(_parse_fake_log(self.fake_log), [])
-        self.assertEqual(ledger.read_events(), [])
-
-        self.git(self.repo_dir, "rm", "-q", "AGENTS.md")
-        self.git(self.repo_dir, "commit", "-q", "-m", "drop committed agents")
-        no_agents_sha = self.git(self.repo_dir, "rev-parse", "HEAD")
-        # Leave uncommitted AGENTS.md on disk to prove committed blob is required.
-        (self.repo_dir / "AGENTS.md").write_text("# Uncommitted rules\n", encoding="utf-8")
-        rec_none = exec_local.validate_dispatch(
-            {
-                "node_id": "n-rem-rules", "task_id": "t-rem-rules", "attempt_id": 1,
-                "lane": "codex-vm", "agent": "codex", "model": "gpt-5.4", "effort": "high",
-                "account_handle": "acct-a1", "target_repo_key": self.REPO, "base_sha": no_agents_sha,
-                "owned_files": ["src/app.py"], "spec_text": "Update app", "node_type": "implement",
-                "family": "openai", "fence": 1,
-            },
-            config_dir=self.config_dir,
-        )
-        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
-            res_miss = remote_dispatch.execute_remote(
-                rec_none, placement="vm_pro", ledger=ledger,
-                handover={"node": "n-rem-rules", "data_level": "normal"},
-                config_dir=self.config_dir, now=1700000900.0,
-            )
-        self.assertEqual((res_miss.status, res_miss.submitted, res_miss.reason), ("rejected", False, rule_bundle.RULES_UNREADABLE_REASON))
-        self.assertEqual(_parse_fake_log(self.fake_log), [])
-        self.assertEqual(ledger.read_events(), [])
+        self.assertEqual((res_abs.status, res_abs.submitted, res_abs.rules_digest), ("submitted", True, local_digest))
+        self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
 
     def test_remote_rules_digest_and_local_load_delta_on_receipt_and_old_ledger(self) -> None:
         from workro import load_telemetry, rule_bundle

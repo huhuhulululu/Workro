@@ -432,7 +432,7 @@ def _check_remote_worktree(cfg: Mapping[str, Any], timeout: float, runner, *, ex
     if selector.startswith("id:") and "::" in selector:
         path = selector.split("::", 1)[1]
     if not path.startswith("/"):
-        return None, None
+        return None, rule_bundle.RULES_UNVERIFIABLE_REMOTE_SELECTOR_REASON
     command = (
         f"cd -P {shlex.quote(path)} 2>/dev/null || exit 41; "
         "top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 41; "
@@ -537,23 +537,9 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         if err:
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=(err == block and block != "ledger_unreadable"), reason=err)
         remote_digest, preflight_err = _check_remote_worktree(cfg, float(eff_timeout), runner, expected_digest=dispatch.rules_digest)
-        if preflight_err:
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=preflight_err)
-        if remote_digest is not None:
-            verified_digest = remote_digest
-        else:
-            try:
-                lcfg_rules = exec_local.load_local_exec_config(config_dir=config_dir)
-            except exec_local.ExecLocalError as exc:
-                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=exc.code)
-            repo_path = lcfg_rules.repos.get(dispatch.target_repo_key)
-            if dispatch.base_sha is not None:
-                verified_digest, rules_err = rule_bundle.verify_git_commit_rules(repo_path, dispatch.base_sha, dispatch.rules_digest, git_cmd=lcfg_rules.git_cmd)
-            else:
-                verified_digest, rules_err = rule_bundle.verify_checkout_rules(repo_path, dispatch.rules_digest)
-            if rules_err or not verified_digest:
-                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=rules_err or rule_bundle.RULES_UNREADABLE_REASON)
-        dispatch = dataclasses.replace(dispatch, rules_digest=verified_digest)
+        if preflight_err or not remote_digest:
+            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(preflight_err or rule_bundle.RULES_UNREADABLE_REASON))
+        dispatch = dataclasses.replace(dispatch, rules_digest=remote_digest)
         try:
             ts = _resolve_clock_ts(now, clock)
             prompt = _compose_remote_prompt(dispatch, handover, node, events, cfg["wait_timeout_s"], now=ts)

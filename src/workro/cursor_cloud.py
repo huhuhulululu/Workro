@@ -346,7 +346,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=is_cl, reason=(exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else ("prior_attempt_pending_claim" if is_cl else "spec_setup_failed")))), out_info
         ev_disp = dataclasses.replace(dispatch, branch=expected_br) if review_spec is not None else dispatch
         claim_ev, redacts = remote_dispatch._event(ev_disp, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg["dispatch_script"])), (cfg["dispatch_script"], spec_file)
-        argv = [cfg["dispatch_script"], "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.model] + (["--base", eff_b] if eff_b else []) + ["--purpose", eff_p]
+        argv = [cfg["dispatch_script"], "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.model, "--base", start_sha, "--purpose", eff_p]
         before_load = load_telemetry.sample_local_load()
         rc, stdout, stderr, run_err = _run_script(argv, float(eff_t), runner, script_id)
         if run_err == "entry_exec_failed" or (run_err is None and rc in _RETRYABLE_CODES and not _parse_dispatch_stdout(stdout, expected_br)[0]):

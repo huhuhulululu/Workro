@@ -400,7 +400,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                         "--task", "impl-1",
                         "--prompt-file", str(prompt_path),
                         "--model", model,
-                        "--base", "main",
+                        "--base", self.base_sha,
                         "--purpose", "implement:impl-1",
                     ],
                 )
@@ -1947,9 +1947,8 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(len(calls), 2)
                 rework_argv = calls[1]["argv"]
                 self.assertEqual(rework_argv[rework_argv.index("--task") + 1], "impl-1-attempt-2")
-                self.assertEqual(rework_argv[rework_argv.index("--base") + 1], "cursor/impl-1")
-                self.assertNotEqual(rework_argv[rework_argv.index("--base") + 1], tip1)
-                self.assertNotEqual(rework_argv[rework_argv.index("--base") + 1], parent)
+                self.assertEqual(rework_argv[rework_argv.index("--base") + 1], parent)
+                self.assertNotEqual(rework_argv[rework_argv.index("--base") + 1], "cursor/impl-1")
 
                 # Git never ran in the registered repo or process cwd, and scratch bare repo was cleaned up.
                 self.assertGreaterEqual(len(observed_git_cwds), 4)
@@ -2208,7 +2207,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual((res.status, res.submitted, res.branch), ("submitted", True, f"cursor/{expected_task}"), res)
                 last_argv = _parse_call_log(self.fake_log)[-1]["argv"]
                 self.assertEqual(last_argv[last_argv.index("--task") + 1], expected_task)
-                self.assertEqual(last_argv[last_argv.index("--base") + 1], f"cursor/{max_rework_tid}")
+                self.assertEqual(last_argv[last_argv.index("--base") + 1], tip_max)
 
         # Attempt 1 with a 48-char task_id still fits and succeeds (attempt 1 unchanged).
         ledger_att1 = Ledger(str(self.root / "state_cap_att1_48"))
@@ -2441,7 +2440,8 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((res_rw_mis.status, res_rw_mis.submitted, res_rw_mis.reason), ("rejected", False, rule_bundle.RULES_MISMATCH_REASON))
         self.assertEqual(len(_parse_call_log(self.fake_log)), calls_before)
 
-        # Without pinned mismatch, rework binds to tip1's rules_digest (NOT main's new digest).
+        # Without pinned mismatch, rework binds to tip1's rules_digest (NOT main's new digest)
+        # and passes the verified immutable start_sha as --base (never the mutable branch name).
         res_rw_ok = cursor_cloud.execute_cursor_cloud(
             self._make_record(node_id="impl-1", task_id="impl-1", attempt_id=2, base_sha=tip1, fence=2),
             placement="cursor_cloud", ledger=rw_ledger,
@@ -2451,6 +2451,9 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(res_rw_ok.status, "submitted")
         self.assertEqual(res_rw_ok.rules_digest, rule_bundle.rules_digest(self.repo_dir))
         self.assertNotEqual(res_rw_ok.rules_digest, main_new_digest)
+        rw_ok_argv = _parse_call_log(self.fake_log)[-1]["argv"]
+        self.assertEqual(rw_ok_argv[rw_ok_argv.index("--base") + 1], tip1)
+        self.assertNotEqual(rw_ok_argv[rw_ok_argv.index("--base") + 1], "cursor/impl-1")
 
         # 6. Mutable ref race: if remote main advances between rules verification and launch, refuse with zero launches.
         self.tearDown()

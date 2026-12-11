@@ -16,6 +16,7 @@ from .accept import _clean_git_env, _read_regular_bytes_nofollow
 MAX_RULE_BYTES = 64 * 1024
 RULES_UNREADABLE_REASON = "rules_file_unreadable"
 RULES_MISMATCH_REASON = "rules_digest_mismatch"
+RULES_UNVERIFIABLE_REMOTE_SELECTOR_REASON = "rules_digest_unverifiable_remote_selector"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _COMMIT_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
