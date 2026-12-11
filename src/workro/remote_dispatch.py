@@ -1,6 +1,6 @@
 """Thin non-local dispatch and wait adapter over operator-configured agy-dispatch.sh."""
 from __future__ import annotations
-import collections, dataclasses, datetime, hashlib, math, os, pathlib, re, selectors, shlex, subprocess, sys, tempfile, time
+import collections, dataclasses, datetime, hashlib, math, os, pathlib, re, selectors, shlex, stat, subprocess, sys, tempfile, time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from . import accept, exec_local, ledger as _ledger, load_telemetry, orca_remote, policy, remote_adapter, rule_bundle, vm_adapter
 from .route import remote_dispatch_exclusion
@@ -990,6 +990,60 @@ def _repo_policy_snapshot(repo_key: Optional[str], *, config_dir=None) -> Tuple[
     return repos.get(repo_key) is False, snapshot
 
 
+def _check_agy_cloud_pause(cfg: Mapping[str, Any], *, env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Mirror agy-dispatch.sh cloud pause gate fail-closed before any outbound fallback git fetch."""
+    if cfg.get("where") == "local" and cfg.get("host") is None:
+        return None
+    cur_env = exec_local._scrubbed_worker_env() if env is None else env
+    home = cur_env.get("HOME", "")
+    pause_file = cur_env.get("WORKRO_CLOUD_PAUSE_FILE", "")
+    if not pause_file and home.startswith("/"):
+        home_norm = home.rstrip("/")
+        xdg = cur_env.get("XDG_STATE_HOME", "")
+        state_base = (xdg if xdg else f"{home_norm}/.local/state").rstrip("/")
+        pause_file = f"{state_base}/workro-cloud-paused"
+    if not pause_file or not pause_file.startswith("/") or not home.startswith("/"):
+        return "cloud_paused"
+    parents: List[str] = []
+    parent = os.path.dirname(pause_file)
+    while True:
+        parents.append(parent)
+        up = os.path.dirname(parent)
+        if up == parent:
+            break
+        parent = up
+    try:
+        for p in reversed(parents):
+            info = os.stat(p)
+            if not stat.S_ISDIR(info.st_mode):
+                return None
+            if not os.access(p, os.R_OK | os.X_OK):
+                return "cloud_paused"
+        os.lstat(pause_file)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        return "cloud_paused"
+    return "cloud_paused"
+
+
+def _check_agy_fallback_egress_gate(
+    dispatch: exec_local.DispatchRecord,
+    cfg: Mapping[str, Any],
+    *,
+    handover: Optional[Mapping[str, Any]],
+    node: Optional[Mapping[str, Any]],
+    ledger: _ledger.Ledger,
+    config_dir: Any,
+) -> Optional[str]:
+    """Fail-closed egress gate (data_level, repo policy, cloud pause) before any outbound fallback git fetch."""
+    if _is_restricted(handover, node, ledger.read_events(), dispatch.node_id):
+        return "data_level_local_only"
+    if not _repo_policy_allows_egress(dispatch.target_repo_key, config_dir=config_dir):
+        return "repo_policy_local_only"
+    return _check_agy_cloud_pause(cfg)
+
+
 def _repo_policy_allows_egress(repo_key: Optional[str], *, config_dir=None) -> bool:
     """Re-verify repo-policy.json (+ legacy policy) immediately before remote-a submit; fail closed."""
     allows, _ = _repo_policy_snapshot(repo_key, config_dir=config_dir)
@@ -1134,11 +1188,11 @@ def _verify_orca_rules_digest_bounded(
         run = lambda *a: _invoke_git([git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], env=cursor_cloud._git_env(home, scratch))
         ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
         if not ok(run("init", "--bare", "-q", bare)):
-            return None, None, ("deadline_exceeded" if expired[0] else rule_bundle.RULES_UNREADABLE_REASON)
+            return None, None, ("deadline_exceeded" if (expired[0] or eff_deadline - mono() <= 0) else rule_bundle.RULES_UNREADABLE_REASON)
         if not ok(_invoke_git([git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true", *cred_args, "fetch", "--depth=1", "--no-tags", f"--filter=blob:limit={rule_bundle.MAX_RULE_BYTES + 1}", "--", url, fetch_ref], env=fetch_env)):
-            return None, None, ("deadline_exceeded" if expired[0] else rule_bundle.RULES_UNREADABLE_REASON)
+            return None, None, ("deadline_exceeded" if (expired[0] or eff_deadline - mono() <= 0) else rule_bundle.RULES_UNREADABLE_REASON)
         if not ok(rev := run("-C", bare, "rev-parse", "--verify", "FETCH_HEAD^{commit}")):
-            return None, None, ("deadline_exceeded" if expired[0] else rule_bundle.RULES_MISMATCH_REASON)
+            return None, None, ("deadline_exceeded" if (expired[0] or eff_deadline - mono() <= 0) else rule_bundle.RULES_MISMATCH_REASON)
         if cursor_cloud._valid_sha(rev[0].stdout.strip()) != start_sha:
             return None, None, rule_bundle.RULES_MISMATCH_REASON
 
@@ -1163,7 +1217,7 @@ def _verify_orca_rules_digest_bounded(
             bare, start_sha, expected_digest,
             runner=_rules_runner, git_cmd=git_cmd, cwd=home, env=cursor_cloud._git_env(home, scratch), timeout=t_rules,
         )
-        if expired[0]:
+        if expired[0] or eff_deadline - mono() <= 0:
             return None, None, "deadline_exceeded"
         if rerr or not digest:
             return None, None, (rerr or rule_bundle.RULES_UNREADABLE_REASON)
@@ -1849,6 +1903,8 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
             eff_base = pinned_base
         # On rework, _verify_remote_rework_rules_digest is the authoritative rules check against origin;
         # _check_remote_worktree performs only structural checks (cd -P, git toplevel, host, timeout).
+        mono = monotonic or time.monotonic
+        preflight_deadline = mono() + float(eff_timeout)
         remote_digest, preflight_err = _check_remote_worktree(
             cfg,
             float(eff_timeout),
@@ -1862,18 +1918,30 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
             and placement in _IMMUTABLE_BASE_PLACEMENTS
             and preflight_err == rule_bundle.REMOTE_WORKTREE_STALE_REASON
         ):
-            # The separate preflight checkout passed structural git-root checks but lacks eff_base;
-            # verify committed <eff_base>:AGENTS.md directly against the remote push URL.
-            verified_sha, origin_digest, origin_err = _verify_remote_rework_rules_digest(
+            # Gate outbound origin verification behind data_level, repo policy, and cloud pause
+            # before spawning any git subprocess, and share one deadline across all fallback calls.
+            if gate_err := _check_agy_fallback_egress_gate(
+                dispatch, cfg, handover=handover, node=node, ledger=ledger, config_dir=config_dir
+            ):
+                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=gate_err)
+            rem_fallback = preflight_deadline - mono()
+            if rem_fallback <= 0:
+                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="remote_worktree_preflight_timeout")
+            verified_sha, origin_digest, origin_err = _verify_orca_base_rules_digest(
                 dispatch,
                 eff_base,
                 ledger=ledger,
                 config_dir=config_dir,
                 git_runner=git_runner,
-                timeout_s=float(eff_timeout),
+                timeout_s=min(float(eff_timeout), rem_fallback),
                 expected_digest=expected_digest,
+                base_sha_override=eff_base,
+                deadline=preflight_deadline,
+                monotonic=mono,
             )
-            if not origin_err and origin_digest and verified_sha == eff_base:
+            if origin_err == "deadline_exceeded":
+                remote_digest, preflight_err = None, "remote_worktree_preflight_timeout"
+            elif not origin_err and origin_digest and verified_sha == eff_base:
                 remote_digest, preflight_err = origin_digest, None
             else:
                 remote_digest, preflight_err = None, (origin_err or rule_bundle.RULES_UNREADABLE_REASON)
