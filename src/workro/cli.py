@@ -629,6 +629,15 @@ def _find_node_context(events, ledger, node_id):
     return None, None, None
 
 
+def _find_release_node_context(events, ledger, node_id):
+    for handover in reversed(_accepted_handovers(events)):
+        nodes = _nodes_from_handover(handover, ledger.state_dir)
+        if any(node.get("id") == node_id for node in nodes):
+            scheduler = Scheduler(nodes, ledger, check_overlaps=False)
+            return handover, scheduler.nodes[node_id], scheduler
+    return None, None, None
+
+
 def _review_plan_from_route_result(result):
     second = result.get("second_reviewer")
     if not isinstance(second, dict):
@@ -913,7 +922,7 @@ def main(argv=None, runner=None, gateway_runner=None):
         if args.command == "release":
             with ledger.exclusive_lock():
                 fresh = ledger.read_events()
-                ctx, reason = workro_dispatch.load_node_state(ledger, args.node_id, _find_node_context, reject_done=True)
+                ctx, reason = workro_dispatch.load_node_state(ledger, args.node_id, _find_release_node_context, reject_done=True)
                 if ctx is None:
                     return _emit_result(1, {"released": False, "reason": reason})
                 inflight, unknown = workro_dispatch._resolve_inflight_entries(fresh)

@@ -1115,7 +1115,7 @@ def _compute_ancestors(by_id):
 
 
 def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=None, unowned=(),
-                   check_owned_files=True, enforce_high_risk_topology=False):
+                   check_owned_files=True, check_overlaps=True, enforce_high_risk_topology=False):
     """Deterministically validate Plan §3.2 task-graph rules 1-8."""
     if not isinstance(nodes, (list, tuple)):
         raise GraphError("nodes must be a list", code="invalid_graph")
@@ -1249,35 +1249,36 @@ def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=Non
                               enforce_high_risk_topology=enforce_high_risk_topology)
 
     # Rule 1 / P0-6: pairwise file overlap & shared resource conflict without transitive hard edge
-    node_ids = list(by_id.keys())
-    for i, aid in enumerate(node_ids):
-        for bid in node_ids[i + 1 :]:
-            ordered = (aid in ancestors[bid]) or (bid in ancestors[aid])
-            if ordered:
-                continue
-            for pa in (norm_files[aid] if check_owned_files and aid not in unowned and bid not in unowned else ()):
-                for pb in norm_files[bid]:
-                    if paths_overlap(pa, pb):
-                        raise GraphError(
-                            f"nodes {aid!r} and {bid!r} have overlapping owned_files ({pa!r}, {pb!r}) without hard_deps ordering",
-                            code="overlapping_owned_files",
-                        )
-            shared_conflict = shared_res[aid] & shared_res[bid]
-            if not shared_conflict:
-                for ka, na in shared_res[aid]:
-                    if ka not in _PATH_NORMALIZED_RESOURCE_KINDS:
-                        continue
-                    for kb, nb in shared_res[bid]:
-                        if kb == ka and paths_overlap(na, nb):
-                            shared_conflict = {(ka, na), (kb, nb)}
+    if check_overlaps:
+        node_ids = list(by_id.keys())
+        for i, aid in enumerate(node_ids):
+            for bid in node_ids[i + 1 :]:
+                ordered = (aid in ancestors[bid]) or (bid in ancestors[aid])
+                if ordered:
+                    continue
+                for pa in (norm_files[aid] if check_owned_files and aid not in unowned and bid not in unowned else ()):
+                    for pb in norm_files[bid]:
+                        if paths_overlap(pa, pb):
+                            raise GraphError(
+                                f"nodes {aid!r} and {bid!r} have overlapping owned_files ({pa!r}, {pb!r}) without hard_deps ordering",
+                                code="overlapping_owned_files",
+                            )
+                shared_conflict = shared_res[aid] & shared_res[bid]
+                if not shared_conflict:
+                    for ka, na in shared_res[aid]:
+                        if ka not in _PATH_NORMALIZED_RESOURCE_KINDS:
+                            continue
+                        for kb, nb in shared_res[bid]:
+                            if kb == ka and paths_overlap(na, nb):
+                                shared_conflict = {(ka, na), (kb, nb)}
+                                break
+                        if shared_conflict:
                             break
-                    if shared_conflict:
-                        break
-            if shared_conflict:
-                raise GraphError(
-                    f"nodes {aid!r} and {bid!r} conflict on shared_resources {sorted(shared_conflict)!r} without hard_deps ordering",
-                    code="overlapping_shared_resources",
-                )
+                if shared_conflict:
+                    raise GraphError(
+                        f"nodes {aid!r} and {bid!r} conflict on shared_resources {sorted(shared_conflict)!r} without hard_deps ordering",
+                        code="overlapping_shared_resources",
+                    )
 
     return True
 
@@ -1316,6 +1317,7 @@ class Scheduler:
         approved_plans=None,
         enforce_high_risk_topology=False,
         writer_bindings=None,
+        check_overlaps=True,
     ):
         if not isinstance(ledger, Ledger):
             raise TypeError("ledger must be a Ledger instance")
@@ -1323,6 +1325,7 @@ class Scheduler:
             nodes = generate_review_nodes(nodes)
         self.ledger = ledger
         validate_graph(nodes, approved_plans=approved_plans, check_owned_files=False,
+                       check_overlaps=check_overlaps,
                        enforce_high_risk_topology=enforce_high_risk_topology)
         self.nodes = {n["id"]: dict(n) for n in nodes}
         self._node_order = [n["id"] for n in nodes]
@@ -1340,7 +1343,8 @@ class Scheduler:
         self.shelved_mainline_nodes = frozenset(
             nid for nid, n in self.nodes.items() if not has_valid_mainline(n)
         )
-        validate_graph(nodes, approved_plans=approved_plans, unowned=self._unowned(self._replay_locked()))
+        if check_overlaps:
+            validate_graph(nodes, approved_plans=approved_plans, unowned=self._unowned(self._replay_locked()))
 
     @staticmethod
     def _unowned(snapshot):
