@@ -332,55 +332,56 @@ def _read_regular(path: Path) -> bytes:
         os.close(fd)
 
 
-def _write_template(dest: Path, data: bytes) -> None:
-    tmp = dest.with_name(".%s.%d.tmp" % (dest.name, os.getpid()))
+def _create_private(dest: Path, data: bytes) -> None:
+    """Create a new regular file. O_EXCL refuses a file that appears after the preflight."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
-        try:
-            os.write(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, dest)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
-        raise
+        fd = os.open(dest, flags, 0o600)
+    except FileExistsError as exc:
+        raise ConfigFileError("exists", dest) from exc
+    except OSError as exc:
+        raise ConfigFileError("config_dir_invalid", dest) from exc
+    try:
+        os.write(fd, data)
+        os.fchmod(fd, 0o600)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def install_config_templates(
     config_dir: Optional[Union[str, Path]] = None,
     *,
-    force: bool = False,
     env: Optional[Mapping[str, str]] = None,
 ) -> Path:
-    """Copy repo ``config/*.json`` templates into the operator config directory."""
+    """Copy repo ``config/*.json`` templates. Never overwrite, and never follow a symlink."""
+    from .accept import _has_symlink_component
+
     dest = resolve_config_dir(config_dir=config_dir, env=env)
+    if _has_symlink_component(dest):
+        raise ConfigFileError("config_dir_invalid", dest)
     src_dir = default_example_dir()
     try:
         names = sorted(e.name for e in os.scandir(src_dir) if e.name.endswith(".json") and e.is_file(follow_symlinks=False))
     except OSError as exc:
         raise ConfigFileError("template_missing", src_dir) from exc
-    if not names or dest.is_symlink():
-        raise ConfigFileError("template_missing" if not names else "config_dir_invalid", dest if dest.is_symlink() else src_dir)
+    if not names:
+        raise ConfigFileError("template_missing", src_dir)
     try:
         dest.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise ConfigFileError("config_dir_invalid", dest) from exc
-    if dest.is_symlink() or not dest.is_dir():
+    if _has_symlink_component(dest) or not dest.is_dir():
         raise ConfigFileError("config_dir_invalid", dest)
     payloads = []
     for name in names:
         target = dest / name
         try:
-            st = target.lstat()
+            target.lstat()
         except FileNotFoundError:
-            st = None
-        if st is not None and (not stat.S_ISREG(st.st_mode) or not force):
-            raise ConfigFileError("exists", target)
-        payloads.append((target, _read_regular(src_dir / name)))
+            payloads.append((target, _read_regular(src_dir / name)))
+            continue
+        raise ConfigFileError("exists", target)
     for target, data in payloads:
-        _write_template(target, data)
+        _create_private(target, data)
     return dest

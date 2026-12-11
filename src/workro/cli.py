@@ -723,7 +723,6 @@ def main(argv=None, runner=None, gateway_runner=None):
     sub.add_parser("reconcile")
     command = sub.add_parser("init")
     command.add_argument("--config-dir", default=None)
-    command.add_argument("--force", action="store_true", default=False)
     command = sub.add_parser("doctor")
     command.add_argument("--gateway", action="store_true", default=False)
     command = sub.add_parser("export")
@@ -738,7 +737,7 @@ def main(argv=None, runner=None, gateway_runner=None):
     try:
         if args.command == "init":
             try:
-                dest = workro_doctor.install_config_templates(args.config_dir, force=args.force)
+                dest = workro_doctor.install_config_templates(args.config_dir)
             except ConfigFileError as exc:
                 print(str(exc), file=sys.stderr)
                 _emit({"ok": False, "reason": exc.kind, "error": str(exc)})

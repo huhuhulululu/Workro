@@ -1681,7 +1681,7 @@ def _accounts_from_gateway_snapshot(
         key, gname = _gateway_key("balance" if row.get("kind") == "balance" else row.get("window"))
         group = gname or meta["group"]
         bucket = grouped.setdefault((meta["lane"], account, group), {
-            "meta": meta, "windows": {}, "held": False, "until": False, "resets": [],
+            "meta": meta, "windows": {}, "held": False, "until": False, "resets": [], "reads": {},
             "family": _infer_agy_family(group) if gname and meta["lane"] == "agy" else meta["family"],
         })
         bucket["held"] = bucket["held"] or row.get("held") is True
@@ -1704,17 +1704,32 @@ def _accounts_from_gateway_snapshot(
             number = int(number) if number.is_integer() else number
         prev = bucket["windows"].get(key)
         bucket["windows"][key] = number if prev is None else min(prev, number)
+        seen_read = bucket["reads"]
+        if key in seen_read and (seen_read[key] is None or read_at is None):
+            seen_read[key] = None
+        elif key not in seen_read:
+            seen_read[key] = read_at
+        else:
+            seen_read[key] = min(seen_read[key], read_at)
     accounts: List[Dict[str, Any]] = []
     for (lane, account, group), bucket in grouped.items():
         windows, req = bucket["windows"], bucket["meta"].get("required_windows") or ()
-        state = "exhausted" if bucket["held"] or any(v == 0 for v in windows.values()) else ("unknown" if not req else "enough")
-        if state == "enough":
-            for name in req:
-                wkey, _gname = _gateway_key(name, group)
-                val = None if wkey is None else windows.get(wkey)
-                if val is None or val <= 0:
-                    state = "unknown" if val is None else "exhausted"
-                    break
+        seen_read = bucket["reads"]
+        req_ok = bool(req)
+        nonpositive = bucket["held"] or any(v == 0 for v in windows.values())
+        for name in req:
+            wkey, _gname = _gateway_key(name, group)
+            val = None if wkey is None else windows.get(wkey)
+            moment = None if wkey is None else seen_read.get(wkey)
+            age = None if moment is None else (now_dt - moment).total_seconds()
+            row_fresh = age is not None and freshness_s > 0 and (-MAX_FUTURE_SKEW_S) <= age <= float(freshness_s)
+            if val is None or not row_fresh:
+                req_ok = False
+                break
+            if val <= 0:
+                nonpositive = True
+        # A missing, untimed, or stale required reading stays unknown and cannot borrow another account's clock.
+        state = "unknown" if not req_ok else ("exhausted" if nonpositive else "enough")
         built = _make_account(
             lane=lane, account=account, state=state, family=bucket["family"], group=group,
             paid=bucket["meta"]["paid"], windows=windows,
