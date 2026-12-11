@@ -15,6 +15,7 @@ from workro import cli
 from workro import exec_local
 from workro.ledger import Ledger, validate_event
 from workro.ledger import LedgerError
+from workro.policy import policy_digest
 from workro.scheduler import GraphError, Scheduler
 
 
@@ -2615,6 +2616,186 @@ class PlanRerunErrorMappingTests(CliFlowMixin, unittest.TestCase):
         code, rows, _ = self.invoke("plan", self.ITEM)
         self.assertEqual(code, 2)
         self.assertIn("handover_already_planned", rows[0]["error"])
+
+
+class CliRoutePlacementConstraintTests(CliFlowMixin, unittest.TestCase):
+    """Regression tests for `workro route <node> --placement <constraint>`."""
+
+    REPO = "example/repo"
+
+    def _configure_multi_lane(self, *, repo_local_only: bool = False):
+        routing = {
+            "ratings": [
+                {"id": "impl-codex", "source": "owner line", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-5.4", "effort": "high", "priority": 0},
+                {"id": "impl-grok", "source": "owner line", "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4", "effort": "high", "priority": 1},
+                {"id": "rev-claude", "source": "owner line", "task_type": "review", "agent": "claude", "family": "anthropic", "group": "anthropic", "model": "claude-sonnet-4-6", "effort": "high", "priority": 0},
+            ],
+            "groups": {"openai": ["openai"], "xai": ["xai"], "anthropic": ["anthropic"]},
+            "group_members": {"openai": ["acct-a1"], "xai": ["acct-x1"], "anthropic": ["acct-d1"]},
+        }
+        lanes = {
+            "stages": [
+                {"name": "build", "placement_constraint": "any"},
+                {"name": "review", "placement_constraint": "any"},
+            ],
+            "lanes": [
+                {"id": "codex-local", "agent": "codex", "account_lane": "codex", "placement": "local", "priority": 0, "key": "direct", "status": "live", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"},
+                {"id": "grok-remote", "agent": "grok", "account_lane": "grok", "placement": "remote-a", "priority": 2, "key": "direct", "status": "live", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"},
+                {"id": "claude-local", "agent": "claude", "account_lane": "claude", "placement": "local", "priority": 1, "key": "direct", "status": "live", "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok"},
+                {"id": "claude-stopped", "agent": "claude", "account_lane": "claude", "placement": "claude_cloud", "priority": 0, "key": "direct", "status": "stopped", "entry": None, "submit_point": None, "reject_codes": None, "probe": None},
+                {"id": "gemini-app", "agent": "agy", "account_lane": "gemini", "placement": "local", "priority": 99, "key": "none", "status": "forbidden", "entry": None, "submit_point": None, "reject_codes": None, "probe": None},
+            ],
+        }
+        local_exec = {
+            "repos": {self.REPO: str(self.repo_dir)},
+            "repo_push_urls": {self.REPO: f"https://github.com/{self.REPO}.git"},
+            "repo_selectors": {self.REPO: f"id:{self.REPO_PROJECT_ID}"},
+            "entries": {"orca_cmd": "orca", "git_cmd": "git"},
+            "orca": {
+                "enabled": True,
+                "command": "orca",
+                "environment": "remote-a-env",
+                "agents": ["grok"],
+                "repo_selectors": {self.REPO: f"id:{self.REPO_PROJECT_ID}"},
+                "worker_identity": {"name": "Workro", "email": "workro@localhost"},
+            },
+        }
+        self.write_operator_configs(routing=routing, lanes=lanes, local_exec=local_exec)
+        legacy = {"repos": {self.REPO: {"local_only": repo_local_only, "repo_class": "normal"}}}
+        repo_pol = {"version": 1, "repos": {self.REPO: {"local_only": repo_local_only, "repo_class": "normal"}}, "legacy_policy": legacy}
+        repo_pol["sha256"] = policy_digest(repo_pol)
+        (self.config_dir / "legacy-policy.json").write_text(json.dumps(legacy), encoding="utf-8")
+        (self.config_dir / "config.json").write_text(json.dumps({"legacy_repo_policy_path": "legacy-policy.json"}), encoding="utf-8")
+        (self.config_dir / "repo-policy.json").write_text(json.dumps(repo_pol), encoding="utf-8")
+
+    def _snapshot(self):
+        snap = self.fresh_snapshot()
+        snap["accounts"].append({
+            "lane": "grok", "account": "acct-x1", "family": "xai", "group": "xai",
+            "paid": False, "state": "enough", "windows": {"5h": 80, "7d": 80},
+            "cooldown_until": None, "reset_at": None,
+        })
+        return snap
+
+    def _route_with(self, node_id, *extra):
+        with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.config_dir)}), patch(
+            "workro.cli.readings.snapshot", return_value=self._snapshot()
+        ):
+            return self.invoke("route", node_id, *extra)
+
+    def test_route_placement_flag_takes_effect_and_default_unchanged(self):
+        self._configure_multi_lane()
+        self.intake_plan_claim()
+        # Without --placement: picks highest-priority codex-local.
+        code_def, rows_def, _ = self._route_with("impl-1")
+        self.assertEqual(code_def, 0, rows_def)
+        self.assertEqual((rows_def[0]["decision"]["placement"], rows_def[0]["decision"]["lane_id"]), ("local", "codex-local"))
+
+        # With --placement: routes to grok-remote over higher-priority codex-local.
+        for spec in ("remote-a", "host:remote-a", "grok-remote", "lane:grok-remote", "grok@remote-a"):
+            with self.subTest(spec=spec):
+                code, rows, _ = self._route_with("impl-1", "--placement", spec)
+                self.assertEqual(code, 0, rows)
+                self.assertEqual((rows[0]["decision"]["placement"], rows[0]["decision"]["lane_id"]), ("remote-a", "grok-remote"))
+
+    def test_route_placement_flag_rejects_illegal_or_malformed_without_ledger_write(self):
+        self._configure_multi_lane()
+        self.intake_plan_claim()
+        before = self.ledger_bytes()
+
+        for spec, exp_reason, exp_excl_reason in (
+            ("gemini-app", "no_legal_candidate", "lane_forbidden"),
+            ("claude-stopped", "no_legal_candidate", "lane_not_live"),
+            ("claude-local", "no_legal_candidate", "capability_unrated"),
+            ("remote-z", "unknown_placement_constraint", "unknown_placement_constraint"),
+            ("host:", "invalid_placement_constraint", None),
+            ("", "invalid_placement_constraint", None),
+        ):
+            with self.subTest(spec=spec):
+                code, rows, _ = self._route_with("impl-1", "--placement", spec)
+                self.assertEqual(code, 1, rows)
+                self.assertFalse(rows[0]["routed"])
+                self.assertEqual(rows[0]["reason"], exp_reason)
+                if exp_excl_reason is not None:
+                    self.assertTrue(any(e["reason"] == exp_excl_reason for e in rows[0]["excluded"]), rows[0])
+                self.assertEqual(self.ledger_bytes(), before)
+
+    def test_route_placement_flag_enforces_local_only_data_level(self):
+        self._configure_multi_lane()
+        handover = {
+            "item_ref": "impl-lo",
+            "repo": self.REPO,
+            "acceptance": ["checks pass"],
+            "data_level": "local_only",
+            "risk_tier": "small",
+            "handed_at": "2026-12-09T10:00:00Z",
+            "kind": "implement",
+            "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"},
+            "base_sha": self.base_sha,
+            "owned_files": ["src/app.py"],
+        }
+        self.handover_file.write_text(json.dumps(handover), encoding="utf-8")
+        self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+        self.assertEqual(self.invoke("plan", "impl-lo")[0], 0)
+        self.assertEqual(self.invoke("next")[0], 0)
+        before = self.ledger_bytes()
+        code, rows, _ = self._route_with("impl-lo", "--placement", "grok@remote-a")
+        self.assertEqual(code, 1, rows)
+        self.assertFalse(rows[0]["routed"])
+        self.assertEqual(rows[0]["reason"], "data_level_local_only")
+        self.assertEqual(self.ledger_bytes(), before)
+
+    def test_dispatch_refuses_intervening_route_outside_placement_constraint(self):
+        self._configure_multi_lane()
+        self.intake_plan_claim()
+        # 1. Constrained route lands on grok-remote (remote-a).
+        code_r1, rows_r1, _ = self._route_with("impl-1", "--placement", "grok@remote-a")
+        self.assertEqual(code_r1, 0, rows_r1)
+        self.assertEqual((rows_r1[0]["decision"]["placement"], rows_r1[0]["decision"]["lane_id"]), ("remote-a", "grok-remote"))
+
+        # 2. Intervening unconstrained route on the same claim replaces latest route with codex-local (local).
+        code_r2, rows_r2, _ = self._route_with("impl-1")
+        self.assertEqual(code_r2, 0, rows_r2)
+        self.assertEqual((rows_r2[0]["decision"]["placement"], rows_r2[0]["decision"]["lane_id"]), ("local", "codex-local"))
+
+        before_dispatch = self.ledger_bytes()
+        runner, calls = self.make_runner()
+        # 3. Dispatch carrying the placement constraint refuses cleanly with zero submission.
+        for spec in ("remote-a", "host:remote-a", "grok-remote", "lane:grok-remote", "grok@remote-a"):
+            with self.subTest(spec=spec):
+                with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.config_dir)}):
+                    code_d, rows_d, _ = self.invoke(
+                        "dispatch", "impl-1", "--spec-file", str(self.spec_file),
+                        "--placement", spec, runner=runner,
+                    )
+                self.assertEqual(code_d, 1, rows_d)
+                self.assertFalse(rows_d[0]["dispatched"])
+                self.assertEqual(rows_d[0]["reason"], "route_placement_constraint_mismatch")
+                self.assertEqual(self.ledger_bytes(), before_dispatch)
+                self.assertEqual(calls, [])
+
+        # 4. Malformed / unknown placement constraint on dispatch also refuses cleanly.
+        for bad, exp in (("host:", "invalid_placement_constraint"), ("remote-z", "unknown_placement_constraint")):
+            with self.subTest(bad=bad):
+                with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.config_dir)}):
+                    code_b, rows_b, _ = self.invoke(
+                        "dispatch", "impl-1", "--spec-file", str(self.spec_file),
+                        "--placement", bad, runner=runner,
+                    )
+                self.assertEqual(code_b, 1, rows_b)
+                self.assertFalse(rows_b[0]["dispatched"])
+                self.assertEqual(rows_b[0]["reason"], exp)
+                self.assertEqual(self.ledger_bytes(), before_dispatch)
+                self.assertEqual(calls, [])
+
+        # 5. Dispatch with a matching constraint (codex-local) succeeds normally.
+        with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.config_dir)}):
+            code_ok, rows_ok, _ = self.invoke(
+                "dispatch", "impl-1", "--spec-file", str(self.spec_file),
+                "--placement", "codex-local", runner=runner,
+            )
+        self.assertEqual(code_ok, 0, rows_ok)
+        self.assertTrue(rows_ok[0]["dispatched"])
 
 
 if __name__ == "__main__":

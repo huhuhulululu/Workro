@@ -693,15 +693,18 @@ def route_after_dispatch_failures(
     node_id: Optional[str] = None,
     review_excluded_families: Sequence[str] | set[str] | frozenset[str] = (),
     required_reviewer_families: Optional[int] = None,
+    placement_constraint: Optional[str] = None,
 ) -> Dict[str, Any]:
     target_id = node_id if isinstance(node_id, str) and node_id else node.get("id")
     excluded = failed_lanes(events, target_id, attempt, fence=fence) if isinstance(target_id, str) and target_id else set()
+    extra = {"placement_constraint": placement_constraint} if placement_constraint is not None else {}
     result = router(
         node, config, snapshot, now,
         inflight_by_lane=count_inflight_dispatches_by_lane(events),
         review_excluded_families=review_excluded_families,
         excluded_lanes=excluded,
         required_reviewer_families=required_reviewer_families,
+        **extra,
     )
     if excluded:
         prior = [item for item in (result.get("excluded") or ()) if item.get("reason") != "previous_attempt_failed"]
@@ -841,6 +844,8 @@ def prepare_batch(
             raise ValueError(f"{filename}: expected a task spec object")
         if "data_level" in spec and (type(spec["data_level"]) is not str or spec["data_level"] not in levels):
             raise ValueError(f"{filename}: invalid data_level {spec['data_level']!r} (expected {', '.join(levels)})")
+        if "placement_constraint" in spec and route.parse_run_placement_constraint(spec["placement_constraint"])[0] is not None:
+            raise ValueError(f"{filename}: invalid placement_constraint {spec['placement_constraint']!r}")
         allowed, verify = spec.get("allowed_files"), spec.get("verify", [])
         if not allowed or not all(
             isinstance(values, list) and all(isinstance(value, str) and value.strip() for value in values)
@@ -892,6 +897,19 @@ def _safe_optional_ledger_str(key: str, val: Any) -> Optional[str]:
     return val
 
 
+def _check_dispatch_placement(consumed: Mapping[str, Any], placement_constraint: Optional[str]) -> Optional[str]:
+    if placement_constraint is None:
+        return None
+    err, _ = route.parse_run_placement_constraint(placement_constraint)
+    if err is not None:
+        return err
+    try:
+        lanes_doc = policy.read_config_object(policy.resolve_config_dir() / "lanes.json")
+    except policy.ConfigFileError:
+        return "invalid_lanes_config"
+    return route.check_route_satisfies_constraint(consumed, placement_constraint, lanes_doc)
+
+
 def dispatch_node(
     *,
     ledger: Ledger,
@@ -907,6 +925,7 @@ def dispatch_node(
     agent_override: Optional[str] = None,
     account_override: Optional[str] = None,
     model_override: Optional[str] = None,
+    placement_constraint: Optional[str] = None,
     timeout_s: Optional[float] = None,
     runner: Optional[Callable[..., Any]] = None,
     now: Optional[float] = None,
@@ -914,6 +933,10 @@ def dispatch_node(
     """Validate preconditions, consume latest fenced route, and invoke exec_local once."""
     if timeout_s is not None and not vm_adapter._valid_timeout(timeout_s):
         return _refuse_dispatch("invalid_timeout")
+    if placement_constraint is not None:
+        pl_err, _ = route.parse_run_placement_constraint(placement_constraint)
+        if pl_err is not None:
+            return _refuse_dispatch(pl_err)
     with ledger.exclusive_lock():
         ctx, err = load_node_state(
             ledger, node_id, find_node_context,
@@ -928,6 +951,8 @@ def dispatch_node(
         )
         if route_err or consumed is None or route_ev is None:
             return _refuse_dispatch(route_err or "missing_route")
+        if pl_check_err := _check_dispatch_placement(consumed, placement_constraint):
+            return _refuse_dispatch(pl_check_err)
         node_type = node.get("type")
         if node_type not in _LOCAL_NODE_TYPES:
             return _refuse_dispatch("unsupported_local_node_type")
@@ -1014,6 +1039,8 @@ def dispatch_node(
         cur_ridx, cur_rev = latest_route_event(cur["events"], node_id)
         if cur_ridx != route_idx or cur_rev != route_ev:
             return "route_changed_at_submit"
+        if pl_recheck_err := _check_dispatch_placement(consumed, placement_constraint):
+            return pl_recheck_err
         if _inflight_cap_exceeded(cur["events"], target_placement, inflight_cap, placement_caps, exec_lane, lane_caps):
             return "workro_inflight_cap"
         return None
@@ -1354,3 +1381,36 @@ def reject_for_rework(history, writer, submit, tip, path, review, *, other_revie
 
 def remote_writer_ok(rec: dict, bad: bool) -> bool:
     return not bad and rec.get("status") == "completed" and type(rec.get("exit_code")) is int and rec["exit_code"] == 0
+
+
+def format_failure_detail(doc: Mapping[str, Any], proc: Any) -> str:
+    reason = doc.get("reason")
+    if reason == "non_local_placement":
+        detail = "non-local placement CLI dispatch is not available yet (non_local_placement)"
+    else:
+        detail = reason or doc.get("error") or proc.stderr.strip() or proc.stdout.strip() or f"rc={proc.returncode}"
+    if doc.get("terminal_reason") == "submission_unknown" and detail != "submission_unknown":
+        detail = f"submission_unknown: {detail}"
+    excluded = doc.get("excluded")
+    if (
+        isinstance(excluded, list)
+        and excluded
+        and reason in (
+            "no_legal_candidate",
+            "data_level_local_only",
+            "unknown_placement_constraint",
+            "ambiguous_placement_constraint",
+            "invalid_placement_constraint",
+        )
+    ):
+        items = [
+            item for item in excluded
+            if isinstance(item, Mapping)
+            and isinstance(item.get("cand"), str)
+            and isinstance(item.get("reason"), str)
+        ]
+        focused = [item for item in items if item["reason"] != "placement_constraint"] or items
+        summary = ", ".join(dict.fromkeys(f"{item['cand']}: {item['reason']}" for item in focused[:5]))
+        if summary:
+            detail = f"{detail} ({summary})"
+    return detail

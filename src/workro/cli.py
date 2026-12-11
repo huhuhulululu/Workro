@@ -17,7 +17,7 @@ from . import cursor_cloud, remote_dispatch
 from . import vm_adapter
 from .ledger import Ledger, LedgerError
 from .policy import ConfigFileError
-from .route import _valid_family, load_config, parse_repo_policy, route as route_node
+from .route import _valid_family, load_config, parse_repo_policy, parse_run_placement_constraint, route as route_node
 from .model_lineage import infer_family_from_model
 from .scheduler import HIGH_RISK_REVIEW_ROLES, GraphError, Scheduler, replay_lineage
 from .schema import BOOLEAN, INTEGER, NODE, NODE_DATA, NODE_STAGE, TASK_SIZE, TEXT, validate
@@ -680,6 +680,7 @@ def main(argv=None, runner=None, gateway_runner=None):
     command.add_argument("--reason", required=True)
     command = sub.add_parser("route")
     command.add_argument("node_id")
+    command.add_argument("--placement", default=None)
     command = sub.add_parser("dispatch")
     command.add_argument("node_id")
     command.add_argument("--spec-file", required=True)
@@ -691,6 +692,7 @@ def main(argv=None, runner=None, gateway_runner=None):
     command.add_argument("--agent", default=None)
     command.add_argument("--account", default=None)
     command.add_argument("--model", default=None)
+    command.add_argument("--placement", default=None)
     command.add_argument("--timeout-s", type=_parse_timeout_s, default=None)
     command = sub.add_parser("report")
     command.add_argument("node_id")
@@ -989,6 +991,10 @@ def main(argv=None, runner=None, gateway_runner=None):
                         return _route_excluded(blocked, [{"cand": family, "reason": blocked} for family in sorted(detail["excluded"])])
                     review_excluded_families = detail["excluded"]
                     required_reviewer_families = detail["required_reviewer_families"]
+                if args.placement is not None:
+                    pl_err, _ = parse_run_placement_constraint(args.placement)
+                    if pl_err is not None:
+                        return _route_excluded(pl_err)
                 handover_record = _handover_record(target_handover, ledger.state_dir)
                 inherited_data_level = _review_inherited_data_level(
                     node,
@@ -1034,11 +1040,13 @@ def main(argv=None, runner=None, gateway_runner=None):
                 if not isinstance(snapshot, dict) or not isinstance(snapshot.get("taken_at"), str) or not snapshot["taken_at"]:
                     raise ValueError("fresh snapshot required")
                 now = datetime.now(timezone.utc).isoformat()
+                route_extra = {"placement_constraint": args.placement} if args.placement is not None else {}
                 result = workro_dispatch.route_after_dispatch_failures(
                     route_node, route_input, config, snapshot, now, events=events,
                     fence=state["fence"], attempt=state["attempt"], node_id=args.node_id,
                     review_excluded_families=review_excluded_families,
                     required_reviewer_families=required_reviewer_families,
+                    **route_extra,
                 )
                 if not result.get("placement"):
                     excluded = result.get("excluded") if isinstance(result.get("excluded"), list) else None
@@ -1078,6 +1086,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                 _emit({"routed": True, "decision": result})
                 return 0
         if args.command == "dispatch":
+            dispatch_extra = {"placement_constraint": args.placement} if args.placement is not None else {}
             return _emit_result(
                 *workro_dispatch.dispatch_node(
                     ledger=ledger,
@@ -1095,6 +1104,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                     model_override=args.model,
                     timeout_s=args.timeout_s,
                     runner=runner,
+                    **dispatch_extra,
                 )
             )
         if args.command == "report":
