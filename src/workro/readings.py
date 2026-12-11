@@ -1663,8 +1663,11 @@ def _accounts_from_gateway_snapshot(
 
     sources = snap.get("sources") if isinstance(snap, dict) else None
     quota_state = sources.get("quota") if isinstance(sources, dict) else None
+    agy_state = sources.get("agy") if isinstance(sources, dict) else None
     rows = snap.get("quota") if isinstance(snap, dict) else None
-    if not isinstance(quota_state, dict) or quota_state.get("status") != "ok" or not isinstance(rows, list):
+    quota_ok = isinstance(quota_state, dict) and quota_state.get("status") == "ok"
+    agy_ok = isinstance(agy_state, dict) and agy_state.get("status") == "ok"
+    if not isinstance(rows, list) or not (quota_ok or agy_ok):
         return [], None, False
     grouped: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     read_times: List[datetime] = []
@@ -1682,8 +1685,11 @@ def _accounts_from_gateway_snapshot(
         group = gname or meta["group"]
         bucket = grouped.setdefault((meta["lane"], account, group), {
             "meta": meta, "windows": {}, "held": False, "until": False, "resets": [], "reads": {},
+            "blocked": False,
             "family": _infer_agy_family(group) if gname and meta["lane"] == "agy" else meta["family"],
         })
+        if row.get("unhealthy") is True or (row.get("kind") != "balance" and row.get("window") is None):
+            bucket["blocked"] = True
         bucket["held"] = bucket["held"] or row.get("held") is True
         bucket["until"] = bucket["until"] or row.get("held_why") == "until"
         reset = gateway_snapshot.parse_time(row.get("resets_at"))
@@ -1729,7 +1735,7 @@ def _accounts_from_gateway_snapshot(
             if val <= 0:
                 nonpositive = True
         # A missing, untimed, or stale required reading stays unknown and cannot borrow another account's clock.
-        state = "unknown" if not req_ok else ("exhausted" if nonpositive else "enough")
+        state = "unknown" if bucket["blocked"] or not req_ok else ("exhausted" if nonpositive else "enough")
         built = _make_account(
             lane=lane, account=account, state=state, family=bucket["family"], group=group,
             paid=bucket["meta"]["paid"], windows=windows,

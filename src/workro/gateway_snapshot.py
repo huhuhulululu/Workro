@@ -190,6 +190,32 @@ def parse_balance(s: Any) -> Optional[float]:
     return -val if neg else val
 
 
+def _quota_row_unhealthy(entry: Mapping[str, Any]) -> bool:
+    """Revoked, unhealthy, needs-sign-in, or a non-ok error/status fails closed."""
+    blobs: List[Mapping[str, Any]] = [entry]
+    windows = entry.get("windows")
+    if isinstance(windows, list):
+        blobs.extend(item for item in windows if isinstance(item, dict))
+    for obj in blobs:
+        for key, val in obj.items():
+            folded = str(key).lower().replace("-", "").replace("_", "")
+            if folded in ("revoked", "unhealthy", "needssignin") and val not in (
+                None, False, 0, "", "false", "no",
+            ):
+                return True
+        if "status" in obj and str(obj.get("status") or "").strip().lower() not in ("", "ok"):
+            return True
+        if "error" in obj and obj.get("error") not in (None, False, "", "ok"):
+            return True
+    return False
+
+
+def _mark_unhealthy(extra: Dict[str, Any], entry: Mapping[str, Any]) -> Dict[str, Any]:
+    if _quota_row_unhealthy(entry):
+        extra["unhealthy"] = True
+    return extra
+
+
 def norm_quota(
     entries: Any,
     origin: str,
@@ -220,7 +246,7 @@ def norm_quota(
         read_at = iso(parse_time(e.get("readAt")))
         if e.get("kind") == "balance":
             bal = parse_balance(e.get("balance"))
-            extra: Dict[str, Any] = {"balance": bal, "kind": "balance"}
+            extra = _mark_unhealthy({"balance": bal, "kind": "balance"}, e)
             if expired:
                 extra["held_why"] = "until"
             rows.append(
@@ -252,7 +278,7 @@ def norm_quota(
                 if isinstance(rem, (int, float)) and not isinstance(rem, bool)
                 else None
             )
-            extra = {"kind": "subscription"}
+            extra = _mark_unhealthy({"kind": "subscription"}, e)
             if expired:
                 extra["held_why"] = "until"
             rows.append(
@@ -270,7 +296,7 @@ def norm_quota(
             )
             produced += 1
         if keep_empty and produced == 0:
-            extra = {"kind": "subscription"}
+            extra = _mark_unhealthy({"kind": "subscription"}, e)
             if expired:
                 extra["held_why"] = "until"
             rows.append(
@@ -286,6 +312,42 @@ def norm_quota(
                     **extra,
                 )
             )
+    return rows
+
+
+def norm_agy_usage(doc: Any, *, origin: str, read_at: str) -> List[Dict[str, Any]]:
+    """Normalize `agy -p /usage --output-format json` into subscription rows."""
+    if not isinstance(doc, dict) or doc.get("status") != "SUCCESS":
+        raise RuntimeError("agy_status")
+    command = doc.get("command")
+    data = command.get("data") if isinstance(command, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list) or not groups:
+        raise RuntimeError("agy_groups")
+    rows: List[Dict[str, Any]] = []
+    for group in groups:
+        if not isinstance(group, dict):
+            raise RuntimeError("agy_groups")
+        gname = group.get("name") if isinstance(group.get("name"), str) else ""
+        buckets = group.get("buckets")
+        seq = [b for b in buckets if isinstance(b, dict)] if isinstance(buckets, list) else []
+        acct = code("agy", gname or "?")
+        if not seq:
+            rows.append(row("agy", acct, "%s/" % gname, None, None, False, read_at, origin, kind="subscription"))
+            continue
+        for bucket in seq:
+            frac = bucket.get("remaining_fraction")
+            rem = None
+            if not isinstance(frac, bool) and isinstance(frac, (int, float)):
+                num = float(frac)
+                if num == num and num != float("inf") and num != float("-inf"):
+                    rem = round(num, 4)
+            reset = bucket.get("reset_time")
+            rows.append(row(
+                "agy", acct, "%s/%s" % (gname, bucket.get("window")), rem,
+                reset if isinstance(reset, str) else None,
+                rem is not None and rem <= 0, read_at, origin, kind="subscription",
+            ))
     return rows
 
 
@@ -547,8 +609,17 @@ def load_gateway_snapshot_config(
             return None, "invalid_max_output_bytes"
         max_output_bytes = raw_max
 
+    agy_enabled = "agy_quota_argv" in doc
+    agy_argv: Optional[Tuple[str, ...]] = None
+    agy_error: Optional[str] = None
+    if agy_enabled:
+        agy_argv, agy_error = validate_gateway_argv(doc["agy_quota_argv"])
+
     return {
         "gateway_argv": argv,
+        "agy_enabled": agy_enabled,
+        "agy_argv": agy_argv,
+        "agy_error": agy_error,
         "gateways": gateways,
         "not_providers": not_providers,
         "channel_of": channel_of,
@@ -686,6 +757,35 @@ def _all_unknown_snapshot(
     }
 
 
+def collect_agy_quota(
+    argv: Optional[Sequence[str]],
+    *,
+    origin: str,
+    read_at: str,
+    timeout_s: float,
+    max_output_bytes: int,
+    env: Optional[Mapping[str, str]],
+    runner: RunnerFn,
+    argv_error: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Run a configured agy usage argv. Missing argv, timeout, or bad JSON stays unknown."""
+    def unknown(reason: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        clean = EMAIL_RE.sub("[redacted]", reason)
+        return [unknown_row(origin, "agy", clean, read_at=read_at)], {"status": "unknown", "error": clean}
+
+    if argv_error or not argv:
+        return unknown(argv_error or "agy_argv_missing")
+    out, err = _invoke_source(runner, list(argv), float(timeout_s), max_output_bytes, env)
+    if err is not None or out is None:
+        return unknown(err or "agy_fetch_failed")
+    try:
+        return norm_agy_usage(load_json(out), origin=origin, read_at=read_at), {"status": "ok", "error": None}
+    except RuntimeError as exc:
+        return unknown(str(exc))
+    except Exception:
+        return unknown("agy_parse_error")
+
+
 def fetch_snapshot(
     gateway_cmd: Optional[Union[str, Sequence[str]]] = None,
     *,
@@ -819,6 +919,15 @@ def fetch_snapshot(
             clean = EMAIL_RE.sub("[redacted]", msg)
             usage_data = None
             sources["usage"] = {"status": "unknown", "error": clean}
+
+    if cfg.get("agy_enabled"):
+        agy_rows, agy_src = collect_agy_quota(
+            cfg.get("agy_argv"), origin="agy", read_at=read_at or "",
+            timeout_s=float(eff_timeout), max_output_bytes=int(eff_max_bytes),
+            env=env, runner=exec_fn, argv_error=cfg.get("agy_error"),
+        )
+        quota_data.extend(agy_rows)
+        sources["agy"] = agy_src
 
     ok_count = sum(1 for s in sources.values() if s["status"] == "ok")
     if ok_count == len(sources):
