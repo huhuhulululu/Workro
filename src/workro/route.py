@@ -259,6 +259,29 @@ def _priority(obj):
     return val if _is_finite_number(val) else 999
 
 
+def _plane_of(placement):
+    if not isinstance(placement, str) or not placement:
+        return ""
+    if placement == "local" or placement.startswith("local_"):
+        return "local"
+    low = placement.lower()
+    for name in ("cloud", "vm", "remote"):
+        if name in low:
+            return name
+    return low
+
+
+def _weekly_behind(account):
+    windows = account.get("windows") if isinstance(account, dict) else None
+    weekly = windows.get("7d") if isinstance(windows, dict) else None
+    return _is_finite_number(weekly) and weekly < 20
+
+
+def _positive_count(mapping, key):
+    val = mapping.get(key, 0) if isinstance(mapping, Mapping) else 0
+    return val if type(val) is int and val > 0 else 0
+
+
 def _limit_number(config, key):
     if not isinstance(config, dict):
         return None
@@ -490,8 +513,25 @@ def _has_duplicate_lane_ids(lanes_cfg):
     return False
 
 
+def _without_soft_caps(lanes_cfg):
+    """Drop optional per-lane soft_cap so schema stays closed. None means the value is malformed."""
+    if not isinstance(lanes_cfg, dict) or not isinstance(lanes_cfg.get("lanes"), list):
+        return lanes_cfg
+    cleaned, changed = [], False
+    for lane in lanes_cfg["lanes"]:
+        if isinstance(lane, dict) and "soft_cap" in lane:
+            val = lane["soft_cap"]
+            if type(val) is not int or val < 0:
+                return None
+            changed = True
+            lane = {k: v for k, v in lane.items() if k != "soft_cap"}
+        cleaned.append(lane)
+    return {**lanes_cfg, "lanes": cleaned} if changed else lanes_cfg
+
+
 def _valid_lanes_config(lanes_cfg):
-    return validate(lanes_cfg, _LANES) and not _has_duplicate_lane_ids(lanes_cfg)
+    cleaned = _without_soft_caps(lanes_cfg)
+    return cleaned is not None and validate(cleaned, _LANES) and not _has_duplicate_lane_ids(cleaned)
 
 
 def _resolve_stage_constraint(node, lanes_cfg):
@@ -1039,7 +1079,8 @@ def parse_repo_policy(policy, legacy_policy=None):
 
 
 def parse_stage_register(lanes):
-    if not validate(lanes, _STAGE_CONFIG) or _has_duplicate_lane_ids(lanes):
+    lanes = _without_soft_caps(lanes)
+    if lanes is None or not validate(lanes, _STAGE_CONFIG) or _has_duplicate_lane_ids(lanes):
         return None
     indexed = _index_stage_register(lanes.get("stages"))
     if not indexed:
@@ -1048,7 +1089,8 @@ def parse_stage_register(lanes):
 
 
 def parse_node_egress(node, lanes):
-    if not validate(node, NODE) or not validate(lanes, _STAGE_CONFIG) or _has_duplicate_lane_ids(lanes):
+    lanes = _without_soft_caps(lanes)
+    if lanes is None or not validate(node, NODE) or not validate(lanes, _STAGE_CONFIG) or _has_duplicate_lane_ids(lanes):
         return None
     data = node.get("data")
     if not isinstance(data, dict) or data.get("no_model_read") != []:
@@ -1402,7 +1444,8 @@ def _partition_high_risk(candidates, task_id=None):
 
 def _invalid_lanes_excluded(lanes_cfg):
     """Collect offending lane/stage identifiers when lanes_cfg fails schema.LANES."""
-    if not isinstance(lanes_cfg, dict):
+    lanes_cfg = _without_soft_caps(lanes_cfg)
+    if lanes_cfg is None or not isinstance(lanes_cfg, dict):
         return [{"cand": "lanes", "reason": "invalid_lanes_config"}]
     out = []
     for key, item_schema, id_field in (("lanes", _LANE, "id"), ("stages", STAGE, "name")):
@@ -1529,7 +1572,7 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placemen
 
 def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(),
           review_excluded_families=(), required_reviewer_families=None,
-          placement_constraint=None):
+          placement_constraint=None, inflight_by_plane=None):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -1897,21 +1940,46 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 if permitted and all(a.get("state") == "exhausted" and not _reading_reset_stale(a, now_dt) for a in permitted):
                     excluded.append({"cand": label, "reason": "key_allows_only_exhausted"})
 
-    candidates.sort(
-        key=lambda c: (
-            node_type == "review" and c[1].get("placement") != "remote-a",
+    if isinstance(inflight_by_plane, Mapping):
+        plane_loads = inflight_by_plane
+    else:
+        plane_loads = {}
+        for lane in lane_list:
+            if isinstance(lane, dict):
+                n = _positive_count(lane_inflight, lane.get("id"))
+                if n:
+                    plane = _plane_of(lane.get("placement"))
+                    plane_loads[plane] = plane_loads.get(plane, 0) + n
+
+    healthy_planes = {
+        _plane_of(c[1].get("placement")) for c in candidates if not _weekly_behind(c[2])
+    }
+
+    def _spread_key(c):
+        lane = c[1]
+        cap = lane.get("soft_cap")
+        lid = lane.get("id", "")
+        plane = _plane_of(lane.get("placement"))
+        behind = _weekly_behind(c[2]) and any(other != plane for other in healthy_planes)
+        over_soft = type(cap) is int and cap >= 0 and _positive_count(lane_inflight, lid) >= cap
+        return (
+            node_type == "review" and lane.get("placement") != "remote-a",
             _work_kind_rank(c[0], node_work_kinds),
-            _priority(c[1]) if node_type == "implement" else 0,
+            behind,
+            _positive_count(plane_loads, plane),
+            over_soft,
+            _priority(lane) if node_type == "implement" else 0,
             _priority(c[0]),
-            _priority(c[1]),
+            _priority(lane),
             c[2].get("paid") is True,
             -c[3],
             c[2].get("account", ""),
-            lane_inflight.get(c[1].get("id", ""), 0),
-            c[1].get("id", ""),
+            _positive_count(lane_inflight, lid),
+            lid,
             c[0].get("id", ""),
         )
-    )
+
+    candidates.sort(key=_spread_key)
 
     if not candidates and matched_lanes:
         for lane in matched_lanes:
