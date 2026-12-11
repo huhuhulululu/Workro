@@ -749,6 +749,8 @@ def main(argv=None, runner=None, gateway_runner=None):
                 print(payload)
             return 0
         ledger = Ledger(args.state_dir or _state_dir())
+        if args.command != "collect":
+            remote_dispatch.reconcile_released_orca_failures(ledger)
         events = ledger.read_events()
         if args.command == "intake-handover":
             record = _load_json(args.file)

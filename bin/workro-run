@@ -229,7 +229,7 @@ def run_task(a, raw_argv, batch=False):
     _task.hook = lambda: node_ref[0] and remote_dispatch.print_cloud_ask(sd, node_ref[0], git_cmd, push_url, push_cred, env, repo_path, dispatch.latest_node, git_remote_opts)
     def drive(nid: str, ho: dict, spec_fn) -> str:
         node_ref[0], (hf, sf, rf) = nid, (run_dir / f"{nid}-handover.json", run_dir / f"{nid}-spec.md", run_dir / f"{nid}-report.json")
-        evs = ledger.Ledger(sd).read_events()
+        remote_dispatch.reconcile_released_orca_failures(ledger.Ledger(sd)); evs = ledger.Ledger(sd).read_events()
         if any(e.get("node") == nid and e.get("type") == "release" and e.get("status") == "released" for e in evs): fail(f"{nid} was released", fmt_cmd(st_cmd, cfg_dir))
         for bad_t in ("unknown_submitted", "dispatch_unknown", "graph_rejected"):
             if any(e.get("node") == nid and e.get("type") == bad_t for e in evs): fail(f"{nid} is {bad_t} in ledger", fmt_cmd(st_cmd, cfg_dir))

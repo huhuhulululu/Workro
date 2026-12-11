@@ -543,6 +543,7 @@ def _resolve_inflight_entries(
                     "resolved_placement": rpl or _normalize_event_placement(ev.get("placement")),
                     "resolved_lane": rlane or _ev_lane(ev.get("lane")) or _ev_lane(ev.get("placement")),
                     "failed_receipt_seen": False,
+                    "worker_release_seen": False,
                 })
         elif etype == "receipt":
             for idx, sub in enumerate(inflight):
@@ -559,11 +560,13 @@ def _resolve_inflight_entries(
                     and (sub["sample_ref"] is None or ev.get("sample_ref") == sub["sample_ref"])
                 ):
                     sub["failed_receipt_seen"] = True
+                    if sub.get("worker_release_seen"):
+                        inflight.pop(idx)
                     break
         elif etype == "worker_release":
             if ev.get("status") in ("released", "stopped_and_released", "operator_override"):
                 for idx, sub in enumerate(inflight):
-                    if sub["node"] != node or not sub.get("failed_receipt_seen"):
+                    if sub["node"] != node:
                         continue
                     if sub["fence"] is not None and ev.get("fence") != sub["fence"]:
                         continue
@@ -571,7 +574,9 @@ def _resolve_inflight_entries(
                         continue
                     if sub["sample_ref"] is not None and ev.get("sample_ref") != sub["sample_ref"]:
                         continue
-                    inflight.pop(idx)
+                    sub["worker_release_seen"] = True
+                    if sub.get("failed_receipt_seen"):
+                        inflight.pop(idx)
                     break
     return inflight, unknown_nodes
 

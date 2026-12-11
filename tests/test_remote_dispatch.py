@@ -5681,6 +5681,360 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(start_calls, [])
         self.assertEqual(ledger.read_events(), [])
 
+    def test_rework2_item1_policy_flip_during_orca_config_read_refused_before_spawn(self) -> None:
+        """PR #42 Rework Round 2 Item 1: repo-policy flip during final gate's Orca config read is caught before real subprocess spawn."""
+        marker = self.root / "rw2_item1_spawned.marker"
+        fake_orca = self.root / "fake-orca-rw2-item1"
+        fake_orca.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            f"pathlib.Path({str(marker)!r}).write_text('spawned\\n', encoding='utf-8')\n"
+            "print(json.dumps({'ok': True, 'result': {'dispatchId': 'ctx_rw2i1'}}))\n",
+            encoding="utf-8",
+        )
+        fake_orca.chmod(0o755)
+        self._write_orca_local_exec(orca_overrides={"command": str(fake_orca)})
+
+        events_order: List[str] = []
+        orig_load_orca = remote_dispatch.orca_remote.load_orca_remote_config
+        orig_policy_snap = remote_dispatch._repo_policy_snapshot
+        orig_run_wait = remote_dispatch._run_wait
+        state_dir = self.root / "state-rw2-i1"
+        ledger = Ledger(str(state_dir))
+        flipped = [False]
+
+        def flip_during_final_orca_read(*args, **kwargs):
+            events_order.append("load_orca_config")
+            res = orig_load_orca(*args, **kwargs)
+            # Flip repo-policy.json to local_only during the final pre-spawn gate's Orca config read
+            # (after write_ahead claim is already recorded, right before worker-start spawn).
+            if not flipped[0] and any(e.get("type") == "claim" and e.get("state") == "write_ahead" for e in ledger.read_events()):
+                flipped[0] = True
+                self._set_repo_policy(local_only=True)
+            return res
+
+        def track_policy_snap(*args, **kwargs):
+            events_order.append("repo_policy_snapshot")
+            return orig_policy_snap(*args, **kwargs)
+
+        def track_run_wait(*args, **kwargs):
+            events_order.append("run_wait")
+            return orig_run_wait(*args, **kwargs)
+
+        with patch.object(remote_dispatch.orca_remote, "load_orca_remote_config", side_effect=flip_during_final_orca_read), \
+             patch.object(remote_dispatch, "_repo_policy_snapshot", side_effect=track_policy_snap), \
+             patch.object(remote_dispatch, "_run_wait", side_effect=track_run_wait):
+            res = remote_dispatch.execute_remote(
+                self._make_record(node_id="n-rw2-i1", task_id="t-rw2-i1"),
+                placement="remote-a",
+                ledger=ledger,
+                config_dir=self.config_dir,
+                runner=None,  # real subprocess path
+                now=1700000000.0,
+            )
+
+        self.assertTrue(flipped[0], "expected repo-policy flip during final gate Orca config read")
+        self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, "repo_policy_local_only"))
+        self.assertFalse(marker.exists(), "worker-start subprocess MUST NOT spawn after policy flip during Orca config read")
+        self.assertNotIn("run_wait", events_order)
+        # Verify repo_policy_snapshot ran strictly AFTER the final load_orca_config call.
+        self.assertEqual(events_order[-2:], ["load_orca_config", "repo_policy_snapshot"])
+        evs = ledger.read_events()
+        self.assertEqual([e["type"] for e in evs], ["claim", "receipt"])
+        self.assertEqual(evs[-1]["state"], "before_submit_point")
+
+    def test_rework2_item2_crash_after_worker_release_recovered_idempotently(self) -> None:
+        """PR #42 Rework Round 2 Item 2: kill right after durable worker_release=released recovers idempotently on load, collect, next, and --retry-failed."""
+        from workro import dispatch as workro_dispatch
+
+        lanes_doc = {
+            "stages": [
+                {"name": "build", "placement_constraint": "any"},
+                {"name": "review", "placement_constraint": "any"},
+            ],
+            "lanes": [
+                {
+                    "id": "codex-remote", "agent": "codex", "account_lane": "codex",
+                    "placement": "remote-a", "priority": 0, "key": "direct", "status": "live",
+                    "entry": "orca orchestration worker-start",
+                    "submit_point": "orca_remote_worker_start_invoked",
+                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
+                    "probe": "fixture probe", "source": "plan §7",
+                },
+                {
+                    "id": "codex-remote-2", "agent": "codex", "account_lane": "codex",
+                    "placement": "remote-a", "priority": 1, "key": "direct", "status": "live",
+                    "entry": "orca orchestration worker-start",
+                    "submit_point": "orca_remote_worker_start_invoked",
+                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
+                    "probe": "fixture probe", "source": "plan §7",
+                },
+            ],
+        }
+        self._write_orca_local_exec(lanes=lanes_doc)
+        limits_doc = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
+        limits_doc["max_inflight_dispatches_by_placement"] = {"remote-a": 1}
+        (self.config_dir / "limits.json").write_text(json.dumps(limits_doc), encoding="utf-8")
+
+        def disp_runner(did: str):
+            def _run(argv, **kwargs):
+                if argv and argv[0] == "git":
+                    p = subprocess.run(argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"), capture_output=True, text=True)
+                    return p.returncode, p.stdout, p.stderr
+                return 0, json.dumps({"ok": True, "result": {"dispatchId": did}}), ""
+            return _run
+
+        def _seed_crashed_after_worker_release(state_path: Path, item_ref: str, did: str, *, include_failed_receipt: bool) -> None:
+            self.state = str(state_path)
+            self.intake_plan_claim(item_ref=item_ref, owned_files=["src/app.py"])
+            self.assertEqual(self.route_node(item_ref)[0], 0)
+            self.assertEqual(
+                self.invoke("dispatch", item_ref, "--spec-file", str(self.spec_file), runner=disp_runner(did))[0],
+                0,
+            )
+            ld = Ledger(self.state)
+            sub_ev = next(e for e in reversed(ld.read_events()) if e.get("type") == "submit" and e.get("node") == item_ref)
+            base = {
+                k: sub_ev[k]
+                for k in ("node", "graph", "feature", "node_type", "placement", "lane", "agent", "model", "effort", "account", "family", "attempt", "fence", "sample_ref", "branch", "repo", "sha", "rules_digest")
+                if k in sub_ev
+            }
+            if include_failed_receipt:
+                ld.append({**base, "type": "receipt", "state": "failed", "status": "failed", "reason": "orca_worker_failed", "exit_code": 1, "timestamp": 1700000010.0})
+            # Simulate SIGKILL immediately after durable worker_release=released, before release(attempt_failed).
+            ld.append({**base, "type": "worker_release", "state": "released", "status": "released", "reason": "released", "exit_code": 0, "timestamp": 1700000011.0})
+
+        # Subcase A1: worker_release=released after receipt(failed), missing release(attempt_failed) -> collect recovers once (no Orca CLI call!), second collect returns already_collected.
+        state_a1 = self.root / "state-rw2-i2-a1"
+        _seed_crashed_after_worker_release(state_a1, "impl-rw2a1", "ctx_rw2a1", include_failed_receipt=True)
+        c1, r1, _ = self.invoke("collect", "impl-rw2a1", runner=lambda argv, **kw: (_ for _ in ()).throw(AssertionError(f"unexpected CLI call: {argv}")))
+        self.assertEqual((c1, r1[0]["status"], r1[0]["outcome"], r1[0]["reason"]), (1, "failed", "failed", "orca_worker_failed"))
+        evs_a1 = Ledger(str(state_a1)).read_events()
+        self.assertEqual(sum(1 for e in evs_a1 if e.get("type") == "release" and e.get("status") == "attempt_failed"), 1)
+        self.assertEqual(workro_dispatch.count_inflight_dispatches_by_placement(evs_a1), {})
+        # Second collect MUST return already_collected with zero new events appended.
+        c2, r2, _ = self.invoke("collect", "impl-rw2a1", runner=lambda argv, **kw: (_ for _ in ()).throw(AssertionError(f"unexpected CLI call: {argv}")))
+        self.assertEqual((c2, r2[0]["reason"]), (1, "already_collected"))
+        self.assertEqual(len(Ledger(str(state_a1)).read_events()), len(evs_a1))
+        # And next now claims attempt 2!
+        nc1, nr1, _ = self.invoke("next")
+        self.assertEqual((nc1, nr1[0]["claimable"], nr1[0]["attempt"]), (0, True, 2))
+
+        # Subcase A2: direct `workro next` without calling `collect` first recovers idempotently once and claims attempt 2.
+        state_a2 = self.root / "state-rw2-i2-a2"
+        _seed_crashed_after_worker_release(state_a2, "impl-rw2a2", "ctx_rw2a2", include_failed_receipt=True)
+        nc2, nr2, _ = self.invoke("next")
+        self.assertEqual((nc2, nr2[0]["claimable"], nr2[0]["attempt"]), (0, True, 2))
+        self.assertEqual(remote_dispatch.reconcile_released_orca_failures(Ledger(str(state_a2))), 0)
+
+        # Subcase B: durable worker_release=released WITHOUT BOTH receipt(failed) AND release(attempt_failed) -> completes both once, frees slot & claim, and claims attempt 2.
+        state_b = self.root / "state-rw2-i2-b"
+        _seed_crashed_after_worker_release(state_b, "impl-rw2b", "ctx_rw2b1", include_failed_receipt=False)
+        nc3, nr3, _ = self.invoke("next")
+        self.assertEqual((nc3, nr3[0]["claimable"], nr3[0]["attempt"]), (0, True, 2))
+        evs_b = Ledger(str(state_b)).read_events()
+        self.assertEqual(sum(1 for e in evs_b if e.get("type") == "receipt" and e.get("status") == "failed"), 1)
+        self.assertEqual(sum(1 for e in evs_b if e.get("type") == "release" and e.get("status") == "attempt_failed"), 1)
+        self.assertEqual(workro_dispatch.count_inflight_dispatches_by_placement(evs_b), {})
+        self.assertEqual(remote_dispatch.reconcile_released_orca_failures(Ledger(str(state_b))), 0)
+
+        # Subcase C: real bin/workro-run --retry-failed at cap=1 recovers from ledger killed right after worker_release=released and completes attempt 2!
+        repo_root = Path(__file__).resolve().parents[1]
+        driver = repo_root / "bin" / "workro-run"
+        run_id = "rw2i2c"
+        impl_id = f"{run_id}-impl"
+        state_c = self.root / "state-rw2-i2-c"
+        attempt2_sha = self._push_branch_commit(f"workro/{impl_id}-attempt-2")
+        fake_state = self.root / "fake-orca-rw2i2c-state.json"
+        fake_state.write_text(json.dumps({"starts": 0, "releases": 0}), encoding="utf-8")
+        fake_orca = self.root / "fake-orca-rw2i2c"
+        fake_orca.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            f"sf = pathlib.Path({str(fake_state)!r})\n"
+            "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+            "args = sys.argv[1:]\n"
+            "if '--help' in args:\n"
+            "    print('--environment --worktree --repo --agent --model --spec-file antigravity claude codex cursor grok'); sys.exit(0)\n"
+            "if args[:2] == ['repo', 'list']:\n"
+            f"    print(json.dumps({{'ok': True, 'result': {{'repos': [{{'id': {self.REPO_PROJECT_ID!r}, 'path': {str(self.repo_dir)!r}}}]}}}})); sys.exit(0)\n"
+            "if 'worker-start' in args:\n"
+            "    st['starts'] += 1; sf.write_text(json.dumps(st), encoding='utf-8')\n"
+            "    print(json.dumps({'ok': True, 'result': {'dispatchId': f'ctx_rw2c{st[\"starts\"]}'}})); sys.exit(0)\n"
+            "if 'worker-show' in args:\n"
+            "    did = args[args.index('--dispatch') + 1]\n"
+            "    print(json.dumps({'ok': True, 'result': {'dispatchId': did, 'state': 'succeeded'}})); sys.exit(0)\n"
+            "if 'worker-release' in args:\n"
+            "    st['releases'] += 1; sf.write_text(json.dumps(st), encoding='utf-8')\n"
+            "    print(json.dumps({'ok': True})); sys.exit(0)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake_orca.chmod(0o755)
+        self._write_orca_local_exec(orca_overrides={"command": str(fake_orca), "poll_interval_s": 0.1}, lanes=lanes_doc)
+        le_doc = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
+        le_doc["entries"]["orca_cmd"] = str(fake_orca)
+        (self.config_dir / "local-exec.json").write_text(json.dumps(le_doc), encoding="utf-8")
+        routing_doc = json.loads((self.config_dir / "routing.json").read_text(encoding="utf-8"))
+        routing_doc["ratings"] = [
+            {
+                "id": "impl-codex", "source": "catalog/model-info.json#gpt-6.2-sol/high",
+                "task_type": "implement", "agent": "codex", "family": "openai",
+                "group": "openai", "model": "gpt-6.2-sol", "effort": "high", "priority": 0,
+            },
+        ]
+        (self.config_dir / "routing.json").write_text(json.dumps(routing_doc), encoding="utf-8")
+        _seed_crashed_after_worker_release(state_c, impl_id, "ctx_rw2c0", include_failed_receipt=True)
+
+        task_file = self.root / "rw2_i2_task.md"
+        task_file.write_text("Goal: update src/app.py\n", encoding="utf-8")
+        env = {
+            **os.environ,
+            "WORKRO_CONFIG_DIR": str(self.config_dir),
+            "WORKRO_STATE_DIR": str(state_c),
+            "PYTHONPATH": str(repo_root / "src"),
+        }
+        p = subprocess.run(
+            [
+                str(driver),
+                "--task-file", str(task_file),
+                "--repo", self.REPO,
+                "--allowed-file", "src/app.py",
+                "--verify", "python3 -c 'pass'",
+                "--data-level", "normal",
+                "--title", "feat: rework2 i2 driver recovery",
+                "--config-dir", str(self.config_dir),
+                "--state-dir", str(state_c),
+                "--run-id", run_id,
+                "--base-sha", self.base_sha,
+                "--retry-failed",
+            ],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotIn("writer not confirmed stopped", p.stderr)
+        self.assertNotIn("already_collected", p.stderr)
+        evs_c = Ledger(str(state_c)).read_events()
+        self.assertEqual(
+            sum(1 for e in evs_c if e.get("node") == impl_id and e.get("type") == "release" and e.get("status") == "attempt_failed"),
+            1,
+            msg=f"expected attempt_failed release; stderr={p.stderr!r}",
+        )
+        self.assertTrue(
+            any(e.get("node") == impl_id and e.get("type") == "receipt" and e.get("attempt") == 2 and e.get("status") == "completed" and e.get("commit") == attempt2_sha for e in evs_c),
+            msg=f"expected attempt 2 completed with {attempt2_sha}; stderr={p.stderr!r}",
+        )
+        self.assertEqual(json.loads(fake_state.read_text())["starts"], 1)
+        self.assertEqual(json.loads(fake_state.read_text())["releases"], 1)
+
+    def test_rework2_item3_agy_rework_rules_timeout_matches_origin_main(self) -> None:
+        """PR #42 Rework Round 2 Item 3: cursor_cloud._verify_remote_rules_digest & Agy rework path match origin/main (no deadline_exceeded regression)."""
+        import inspect
+        from workro import cursor_cloud, rule_bundle
+
+        local_rules_digest = rule_bundle.rules_digest(self.repo_dir)
+
+        # Original cursor_cloud._verify_remote_rules_digest signature must remain unchanged from origin/main.
+        params = list(inspect.signature(cursor_cloud._verify_remote_rules_digest).parameters)
+        self.assertNotIn("deadline", params)
+        self.assertNotIn("monotonic", params)
+
+        # Configure Agy remote-a path (local_exec remote_dispatch + worktree).
+        fake_script = self.root / "fake-agy-rw2i3.sh"
+        fake_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_script.chmod(0o755)
+        le_doc = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
+        le_doc["remote_dispatch"] = {
+            "script": str(fake_script),
+            "host": "synth-host",
+            "worktree": f"id:proj-agy::{self.repo_dir}",
+            "where": "cloud",
+        }
+        (self.config_dir / "local-exec.json").write_text(json.dumps(le_doc), encoding="utf-8")
+        routing_doc = json.loads((self.config_dir / "routing.json").read_text(encoding="utf-8"))
+        routing_doc["ratings"].append({
+            "id": "impl-agy", "source": "synthetic", "task_type": "implement",
+            "agent": "agy", "family": "google", "group": "google",
+            "model": "gemini-2.5-pro", "effort": "high", "priority": 2,
+        })
+        (self.config_dir / "routing.json").write_text(json.dumps(routing_doc), encoding="utf-8")
+
+        rework_sha = self._push_branch_commit("workro/t-rw2-agy")
+        ledger = Ledger(str(self.root / "state-rw2-i3"))
+        ledger.append_many([
+            {
+                "type": "submit", "node": "n-rw2-agy", "graph": "t-rw2-agy", "feature": "t-rw2-agy",
+                "node_type": "implement", "placement": "remote-a", "lane": "agy-remote",
+                "agent": "agy", "model": "gemini-2.5-pro", "effort": "high", "account": "acct-g1",
+                "family": "google", "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha,
+                "branch": "workro/t-rw2-agy", "sample_ref": "term_agy_1", "state": "submitted", "status": "submitted",
+                "timestamp": 1700000000.0,
+            },
+            {
+                "type": "receipt", "node": "n-rw2-agy", "graph": "t-rw2-agy", "feature": "t-rw2-agy",
+                "node_type": "implement", "placement": "remote-a", "lane": "agy-remote",
+                "agent": "agy", "model": "gemini-2.5-pro", "effort": "high", "account": "acct-g1",
+                "family": "google", "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha,
+                "branch": "workro/t-rw2-agy", "sample_ref": "term_agy_1", "state": "completed", "status": "completed",
+                "exit_code": 0, "commit": rework_sha, "timestamp": 1700000005.0,
+            },
+            {
+                "type": "reject", "node": "n-rw2-agy", "graph": "t-rw2-agy", "feature": "t-rw2-agy",
+                "node_type": "implement", "attempt": 1, "fence": 1, "commit": rework_sha,
+                "reason": "review_rework", "timestamp": 1700000006.0,
+            },
+        ])
+
+        rec = exec_local.validate_dispatch(
+            {
+                "node_id": "n-rw2-agy", "task_id": "t-rw2-agy", "attempt_id": 2,
+                "lane": "agy-remote", "agent": "agy", "model": "gemini-2.5-pro", "effort": "high",
+                "account_handle": "acct-g1", "target_repo_key": self.REPO, "base_sha": rework_sha,
+                "owned_files": ["src/app.py"], "spec_text": "Rework app", "node_type": "implement",
+                "family": "google", "fence": 2, "rules_digest": local_rules_digest,
+            },
+            config_dir=self.config_dir,
+        )
+
+        # Simulate clock jumping past timeout_s during git init and git fetch timing out on Agy rework:
+        # On bc3a1ab, cursor_cloud._verify_remote_rules_digest aborted with deadline_exceeded;
+        # matching origin/main, Agy rework MUST still run git fetch and return rules_file_unreadable.
+        now_m = [100.0]
+        git_cmds: List[str] = []
+
+        def preflight_ok_runner(argv, **kwargs):
+            if argv and argv[0] == "ssh":
+                return exec_local.CommandResult(0, f"WORKRO_OK\n{local_rules_digest}\n", "")
+            raise AssertionError(f"dispatch script must not launch on rules check failure: {argv}")
+
+        def timeout_git_runner(argv, **kwargs):
+            subcmd = next((tok for tok in argv[1:] if tok in ("init", "fetch", "rev-parse", "ls-tree", "cat-file", "ls-remote")), argv[1])
+            git_cmds.append(subcmd)
+            if subcmd == "init":
+                now_m[0] = 200.0  # exceeds 10s budget
+            if subcmd == "fetch":
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=kwargs.get("timeout", 1.0))
+            p = subprocess.run(argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"), capture_output=True, text=True, check=False)
+            return exec_local.CommandResult(p.returncode, p.stdout, p.stderr)
+
+        res = remote_dispatch.execute_remote(
+            rec,
+            placement="remote-a",
+            ledger=ledger,
+            handover={"node": "n-rw2-agy", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=preflight_ok_runner,
+            git_runner=timeout_git_runner,
+            timeout_s=10.0,
+            now=1700000010.0,
+            monotonic=lambda: now_m[0],
+        )
+        self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, "rules_file_unreadable"))
+        self.assertIn("fetch", git_cmds)
+        self.assertNotEqual(res.reason, "deadline_exceeded")
+
 
 if __name__ == "__main__":
     unittest.main()
