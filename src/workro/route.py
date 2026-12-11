@@ -564,6 +564,12 @@ def load_config(config_dir=None, example_dir=None, env=None):
     return config
 
 
+def remote_dispatch_exclusion(agent, placement):
+    if placement == "remote-a" and agent != "agy":
+        return "remote_a_requires_agy"
+    return None
+
+
 def _placement_banned(agent, placement, routing):
     norm_agent = _norm_str(agent)
     norm_placement = _norm_str(placement)
@@ -1547,6 +1553,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 reason = "review_placement_not_deliverable"
             elif lane_id_str in lane_caps and lane_inflight.get(lane_id_str, 0) >= lane_caps[lane_id_str]:
                 reason = "lane_inflight_cap"
+            else:
+                reason = remote_dispatch_exclusion(rating_agent, lane.get("placement"))
 
             if reason:
                 excluded.append({"cand": label, "reason": reason})
