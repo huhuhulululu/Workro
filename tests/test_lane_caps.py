@@ -2,20 +2,29 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 import os
 from pathlib import Path
+import runpy
+import subprocess
 import tempfile
+import threading
+import time
 from typing import Optional
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests.cli_harness import CliFlowMixin
 from tests.replay_helpers import REPLAY_READINGS_MAP
 from workro import dispatch as workro_dispatch
 from workro import route as workro_route
 from workro.ledger import Ledger
+from workro.policy import policy_digest
+
+_DRIVER = Path(__file__).resolve().parents[1] / "bin" / "workro-run"
 
 _NOW = "2026-12-10T12:00:00Z"
 _LANE_CAP_KEY = "max_inflight_dispatches_by_lane"
@@ -94,6 +103,52 @@ def _make_route_inputs(lanes: list, *, limits: Optional[dict] = None, accounts: 
         "local": {"active_workers": 0, "external_procs": 2, "state": "enough"},
     }
     return node, config, snapshot
+
+
+def _cloud_lane_env(*, lanes: Optional[list] = None, caps: Optional[dict] = None):
+    """agy-cloud (cap 1) plus a legal local fallback, with egress allowed."""
+    node, config, snapshot = _make_route_inputs(
+        lanes or [
+            _make_lane("agy-cloud", priority=0, placement="agy_cloud"),
+            _make_lane("lane-b", priority=1, placement="local"),
+        ],
+        limits={_LANE_CAP_KEY: {"agy-cloud": 1} if caps is None else caps},
+    )
+    legacy = {"repos": {"example/repo": {"local_only": False, "repo_class": "normal"}}}
+    repo_policy = {
+        "version": 1,
+        "repos": {"example/repo": {"local_only": False, "repo_class": "normal"}},
+        "legacy_policy": legacy,
+    }
+    repo_policy["sha256"] = policy_digest(repo_policy)
+    node = dict(node, repo="example/repo", data={"repo_class": "normal", "task_local_only": False, "no_model_read": []})
+    return dict(node), dict(config, repo_policy=repo_policy, legacy_repo_policy=legacy), snapshot
+
+
+def _route_node(node, config, snapshot, events, node_id, *, attempt=1, fence=1):
+    return workro_dispatch.route_after_dispatch_failures(
+        workro_route.route, dict(node, id=node_id), config, snapshot, _NOW,
+        events=events, fence=fence, attempt=attempt, node_id=node_id,
+    )
+
+
+def _route_event(node_id, *, attempt=1, fence=1, lane="agy-cloud", placement="agy_cloud"):
+    return {
+        "type": "route", "node": node_id, "attempt": attempt, "fence": fence,
+        "placement": placement, "lane": lane, "reason": "routed",
+    }
+
+
+def _submit_event(node_id, *, attempt=1, fence=1, lane="agy-cloud", placement="agy_cloud", sample="term-1"):
+    return {
+        "type": "submit", "node": node_id, "attempt": attempt, "fence": fence,
+        "state": "submitted", "status": "submitted", "sample_ref": sample,
+        "placement": placement, "lane": lane,
+    }
+
+
+def _reasons(result):
+    return [item.get("reason") for item in result.get("excluded") or []]
 
 
 class LaneCapUnitTests(unittest.TestCase):
@@ -267,6 +322,159 @@ class LaneCapUnitTests(unittest.TestCase):
                             workro_dispatch._load_inflight_caps(),
                             (None, None, "invalid threshold in limits.json"),
                         )
+
+    def test_submitted_agy_cloud_slot_spills_the_next_node(self) -> None:
+        node, config, snapshot = _cloud_lane_env()
+        events = [_route_event("n-1"), _submit_event("n-1")]
+        second = _route_node(node, config, snapshot, events, "n-2")
+        self.assertEqual(second.get("lane_id"), "lane-b", second)
+        self.assertIn("lane_inflight_cap", _reasons(second))
+        self.assertEqual(workro_dispatch.count_inflight_dispatches_by_lane(events), {"agy-cloud": 1})
+        self.assertEqual(workro_dispatch.count_inflight_dispatches(events), 1)
+
+    def test_pre_submit_rejection_leaves_agy_cloud_free_for_the_next_node(self) -> None:
+        node, config, snapshot = _cloud_lane_env()
+        opened = [_route_event("n-1")]
+        receipts = (
+            {"type": "receipt", "node": "n-1", "attempt": 1, "fence": 1, "state": "before_submit_point", "status": "submit_not_started", "reason": "before_submit_point:orca_submit_timeout", "lane": "agy-cloud"},
+            {"type": "receipt", "node": "n-1", "attempt": 1, "fence": 1, "state": "before_submit_point", "status": "backpressure", "reason": "before_submit_point:cursor_cloud_exec_failed", "lane": "agy-cloud"},
+            {"type": "dispatch_failed", "node": "n-1", "attempt": 1, "fence": 1, "status": "pre_submit_failure", "lane": "agy-cloud", "reason": "fixture"},
+        )
+        for extra in receipts:
+            events = [*opened, extra]
+            with self.subTest(kind=extra["type"] if extra["type"] != "receipt" else extra["status"]):
+                self.assertEqual(workro_dispatch.count_inflight_dispatches(events), 0)
+                self.assertEqual(workro_dispatch.count_inflight_dispatches_by_lane(events), {})
+                peer = _route_node(node, config, snapshot, events, "n-2")
+                self.assertEqual(peer.get("lane_id"), "agy-cloud", peer)
+                self.assertNotIn("lane_inflight_cap", _reasons(peer))
+
+    def test_retry_of_a_failed_node_is_not_blocked_by_its_own_slot(self) -> None:
+        node, config, snapshot = _cloud_lane_env()
+        only, only_cfg, only_snap = _cloud_lane_env(lanes=[_make_lane("agy-cloud", priority=0, placement="agy_cloud")])
+        # A route with no submit is not a slot, so the same node can take agy-cloud again.
+        open_route = [_route_event("n-1")]
+        self.assertEqual(workro_dispatch.count_inflight_dispatches(open_route), 0)
+        again = _route_node(only, only_cfg, only_snap, open_route, "n-1")
+        self.assertEqual(again.get("lane_id"), "agy-cloud", again)
+        self.assertNotIn("lane_inflight_cap", _reasons(again))
+        # A newer release does not have to match the route attempt; the route never occupied the lane.
+        released = [*open_route, {"type": "release", "node": "n-1", "attempt": 2, "fence": 2, "status": "released"}]
+        self.assertEqual(workro_dispatch.count_inflight_dispatches(released), 0)
+        self.assertEqual(_route_node(node, config, snapshot, released, "n-2").get("lane_id"), "agy-cloud")
+        # A finished submit frees the lane for this node's next attempt.
+        finished = [*open_route, _submit_event("n-1"), {"type": "receipt", "node": "n-1", "attempt": 1, "fence": 1, "state": "completed", "status": "completed", "exit_code": 0, "sample_ref": "term-1"}]
+        self.assertEqual(workro_dispatch.count_inflight_dispatches(finished), 0)
+        retry = _route_node(node, config, snapshot, finished, "n-1", attempt=2, fence=2)
+        self.assertEqual(retry.get("lane_id"), "agy-cloud", retry)
+        self.assertNotIn("lane_inflight_cap", _reasons(retry))
+        # A pre-submit failure excludes that lane for this node, but not via the inflight cap.
+        failed = [*open_route, {"type": "dispatch_failed", "node": "n-1", "attempt": 1, "fence": 1, "status": "pre_submit_failure", "lane": "agy-cloud", "reason": "fixture"}]
+        self.assertEqual(workro_dispatch.count_inflight_dispatches(failed), 0)
+        blocked = _route_node(node, config, snapshot, failed, "n-1", attempt=2, fence=2)
+        self.assertEqual(blocked.get("lane_id"), "lane-b", blocked)
+        self.assertNotIn("lane_inflight_cap", _reasons(blocked))
+        self.assertTrue(any(str(reason).startswith("lane_excluded:") for reason in _reasons(blocked)))
+        # Another node's live submit still consumes the only legal lane.
+        live = [_route_event("n-2"), _submit_event("n-2", sample="term-2")]
+        denied = _route_node(only, only_cfg, only_snap, live, "n-1", attempt=2, fence=2)
+        self.assertIsNone(denied.get("lane_id"))
+        self.assertIn("lane_inflight_cap", _reasons(denied))
+
+    def test_batch_wave_dispatches_before_the_next_node_is_routed(self) -> None:
+        """Two ready nodes share a process. Route of the second starts only after dispatch of the first returns."""
+        for mode in ("submit", "reject"):
+            with self.subTest(mode=mode):
+                lanes, order, events, err, code = _run_cap_wave(mode)
+                self.assertEqual(code, 1, err)
+                self.assertEqual([kind for kind, _node in order], ["route", "dispatch", "route", "dispatch"], err)
+                first, second = order[0][1], order[2][1]
+                self.assertNotEqual(first, second)
+                self.assertEqual(lanes[first], "agy-cloud", err)
+                if mode == "submit":
+                    self.assertEqual(lanes[second], "lane-b", err)
+                    self.assertEqual(workro_dispatch.count_inflight_dispatches_by_lane(events), {"agy-cloud": 1})
+                else:
+                    self.assertEqual(lanes[second], "agy-cloud", err)
+                    self.assertEqual(workro_dispatch.count_inflight_dispatches(events), 0)
+                    self.assertFalse(any(event.get("type") == "submit" for event in events))
+
+
+def _run_cap_wave(mode: str):
+    """Drive two independent batch nodes through bin/workro-run and record route/dispatch order."""
+    # run_path's returned dict is not the function globals; patch the real ones.
+    driver = runpy.run_path(str(_DRIVER))["main"].__globals__
+    tmp = tempfile.TemporaryDirectory(prefix="workro-cap-wave-")
+    root = Path(tmp.name)
+    state = root / "state"
+    state.mkdir()
+    (root / "limits.json").write_text(json.dumps({"local_workers": {"value": [1, 2]}}), encoding="utf-8")
+    task = root / "task.txt"
+    task.write_text("Synthetic lane cap task.\n", encoding="utf-8")
+    args = ["--repo", "fixture", "--data-level", "normal", "--config-dir", str(root), "--state-dir", str(state), "--run-id", "capwave", "--base-sha", "a" * 40, "--poll-interval", "0.01", "--timeout", "2", "--scope-check-off"]
+    for index, name in enumerate(("src/a.py", "src/b.py"), 1):
+        spec = root / f"spec-{index}.json"
+        spec.write_text(json.dumps({"task_file": "task.txt", "title": f"task {index}", "allowed_files": [name], "verify": ["true"]}), encoding="utf-8")
+        args.extend(("--task-spec", str(spec)))
+    node, config, snapshot = _cloud_lane_env()
+    events: list = []
+    order: list = []
+    lanes: dict = {}
+    lock = threading.Lock()
+    both_ready = threading.Barrier(2, timeout=5)
+
+    def fake_sh(cmd, env, cwd=None, timeout=None):
+        sub = cmd[3] if len(cmd) > 3 and cmd[1] == "--state-dir" else ""
+        nid = cmd[4] if len(cmd) > 4 and cmd[1] == "--state-dir" else ""
+        if sub == "next":
+            both_ready.wait()
+            target = env.get("WORKRO_NEXT_NODE") or nid
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"claimable": True, "node": target, "attempt": 1}), "")
+        if sub in ("intake-handover", "plan", "accept"):
+            return subprocess.CompletedProcess(cmd, 0, '{"ok":true}', "")
+        if sub == "route" and nid.endswith("-impl"):
+            with lock:
+                snap = list(events)
+            res = _route_node(node, config, snapshot, snap, nid)
+            lane = res.get("lane_id")
+            with lock:
+                events.append(_route_event(nid, lane=lane or "", placement=res.get("placement") or ""))
+                order.append(("route", nid))
+                lanes[nid] = lane
+            decision = {"placement": res.get("placement"), "lane_id": lane, "excluded": res.get("excluded") or []}
+            return subprocess.CompletedProcess(cmd, 0 if res.get("placement") else 1, json.dumps({"routed": bool(res.get("placement")), "decision": decision, "reason": res.get("reason")}), "")
+        if sub == "dispatch" and nid.endswith("-impl"):
+            # Hold the call open so a peer that is not waiting on the submit lock can route first.
+            time.sleep(0.05)
+            with lock:
+                order.append(("dispatch", nid))
+                lane = lanes.get(nid)
+                if mode == "submit" and lane == "agy-cloud":
+                    events.append(_submit_event(nid, sample=f"term-{nid}"))
+                elif mode == "reject":
+                    events.append({"type": "receipt", "node": nid, "attempt": 1, "fence": 1, "state": "before_submit_point", "status": "backpressure", "reason": "before_submit_point:cursor_cloud_exec_failed", "lane": lane})
+            if mode == "reject":
+                return subprocess.CompletedProcess(cmd, 1, json.dumps({"dispatched": False, "status": "backpressure", "submitted": False, "reason": "cursor_cloud_exec_failed"}), "")
+            if lane == "agy-cloud":
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"dispatched": True, "status": "submitted", "dispatch_id": f"term-{nid}"}), "")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"dispatched": True, "status": "completed", "dispatch_id": f"ctx-{nid}"}), "")
+        if sub == "collect":
+            return subprocess.CompletedProcess(cmd, 0, '{"status":"completed"}', "")
+        return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+    preflight = Mock(return_value=("orca", "git", str(root), "https://example.invalid/repo.git", ["true"], None, None))
+    err = io.StringIO()
+    try:
+        with patch.dict(driver, {"sh": fake_sh, "preflight": preflight}):
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    driver["main"](args)
+                    code = 0
+                except SystemExit as exc:
+                    code = exc.code
+        return lanes, order, events, err.getvalue(), code
+    finally:
+        tmp.cleanup()
 
 
 class LaneCapCliFlowTests(CliFlowMixin, unittest.TestCase):
