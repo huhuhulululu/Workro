@@ -45,63 +45,28 @@ def execute_local(
         raise ExecLocalError("item must be a positive integer", code="invalid_item")
     ts = _resolve_now(now)
 
-    # Verify WORKRO_STATE_DIR is strictly outside any git work tree.
+    def _bare_reject(reason: str) -> ExecutionResult:
+        return ExecutionResult(status="rejected", submitted=False, retryable=False, slot_kept=False, reason=reason)
+
+    # WORKRO_STATE_DIR must stay strictly outside any git work tree.
     try:
         effective_state_dir = resolve_state_dir(state_dir if state_dir is not None else ledger.state_dir)
     except LedgerError:
-        return ExecutionResult(
-            status="rejected",
-            submitted=False,
-            retryable=False,
-            slot_kept=False,
-            reason="state_dir_inside_git_work_tree",
-        )
-
-    # 1. Strictly validate dispatch record (closed enums, canonical strings, routing model allowlist).
+        return _bare_reject("state_dir_inside_git_work_tree")
     try:
-        dispatch = validate_dispatch(
-            dispatch_input,
-            allowed_models_by_agent=allowed_models_by_agent,
-            config_dir=config_dir,
-        )
+        dispatch = validate_dispatch(dispatch_input, allowed_models_by_agent=allowed_models_by_agent, config_dir=config_dir)
     except ExecLocalError as exc:
-        return ExecutionResult(
-            status="rejected",
-            submitted=False,
-            retryable=False,
-            slot_kept=False,
-            reason=exc.code,
-        )
-
-    # Hold the ledger's exclusive flock/RLock atomically from reading the task's
-    # events through appending the submit/receipt/unknown_submitted event.
+        return _bare_reject(exc.code)
+    # Exclusive flock covers the read of this task's events through the submit/receipt/unknown_submitted append.
     try:
         with ledger.exclusive_lock():
             return _execute_local_locked(
-                dispatch=dispatch,
-                ledger=ledger,
-                runner=runner,
-                config_dir=config_dir,
-                exec_config=exec_config,
-                lanes_config=lanes_config,
-                lanes_path=lanes_path,
-                effective_state_dir=effective_state_dir,
-                limits_path=limits_path,
-                now=now,
-                ts=ts,
-                timeout_s=timeout_s,
-                item=item,
-                pre_submit_check=pre_submit_check,
+                dispatch=dispatch, ledger=ledger, runner=runner, config_dir=config_dir, exec_config=exec_config,
+                lanes_config=lanes_config, lanes_path=lanes_path, effective_state_dir=effective_state_dir,
+                limits_path=limits_path, now=now, ts=ts, timeout_s=timeout_s, item=item, pre_submit_check=pre_submit_check,
             )
     except (LedgerError, OSError):
-        return _result_from_dispatch(
-            dispatch,
-            status="rejected",
-            submitted=False,
-            retryable=False,
-            slot_kept=False,
-            reason="ledger_unreadable",
-        )
+        return _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="ledger_unreadable")
 
 
 def resolve_dispatch_environment(
@@ -127,13 +92,8 @@ def resolve_dispatch_environment(
         lane_cfg = _resolve_trusted_lane(dispatch, lanes_map)
     except ExecLocalError as exc:
         cause = exc.__cause__
-        reason = (
-            str(cause)
-            if isinstance(cause, ConfigFileError) and cause.kind in ("config_dir_invalid", "symlink rejected")
-            else exc.code
-        )
+        reason = str(cause) if isinstance(cause, ConfigFileError) and cause.kind in ("config_dir_invalid", "symlink rejected") else exc.code
         return None, None, None, None, reason
-
     try:
         if exec_config is None:
             cfg = load_local_exec_config(config_dir=eff_config_dir)
@@ -147,138 +107,88 @@ def resolve_dispatch_environment(
         return lane_cfg, None, None, None, exc.code
 
     is_non_repo = dispatch.node_type in NON_REPO_NODE_TYPES
-    script_review = (not is_non_repo and dispatch.node_type == "review" and lane_cfg.lane_id == LANE_AUDIT
-                     and lane_cfg.entry != "orca orchestration worker-start")
+    script_review = (
+        not is_non_repo and dispatch.node_type == "review" and lane_cfg.lane_id == LANE_AUDIT
+        and lane_cfg.entry != "orca orchestration worker-start"
+    )
     target_repo_path: Optional[str] = None
     entry_script_path: Optional[str] = None
+
+    def _env(repo: Optional[str], prefix: Optional[List[str]], err: Optional[str]):
+        return lane_cfg, cfg, repo, prefix, err
+
     if not is_non_repo:
         assert dispatch.target_repo_key is not None
         target_repo_path = cfg.repos.get(dispatch.target_repo_key)
         if not target_repo_path or not _is_canonical_str(target_repo_path) or not os.path.isabs(target_repo_path):
-            return lane_cfg, cfg, None, None, "target_repo_missing_from_config"
+            return _env(None, None, "target_repo_missing_from_config")
         if not script_review:
-            repo_selector = cfg.repo_selectors.get(dispatch.target_repo_key)
-            if not orca_probe.is_valid_repo_selector(repo_selector):
-                return lane_cfg, cfg, target_repo_path, None, "missing_repo_selector"
+            if not orca_probe.is_valid_repo_selector(cfg.repo_selectors.get(dispatch.target_repo_key)):
+                return _env(target_repo_path, None, "missing_repo_selector")
             try:
                 _resolve_orca_agent(dispatch, lane_cfg, cfg)
             except ExecLocalError as exc:
-                return lane_cfg, cfg, target_repo_path, None, exc.code
+                return _env(target_repo_path, None, exc.code)
+    elif not cfg.non_repo_entry or not _is_canonical_str(cfg.non_repo_entry) or not os.path.isabs(cfg.non_repo_entry):
+        return _env(None, None, "non_repo_entry_missing_from_config")
+    elif not os.path.isfile(cfg.non_repo_entry):
+        return _env(None, None, "non_repo_entry_not_found")
     else:
-        if not cfg.non_repo_entry or not _is_canonical_str(cfg.non_repo_entry) or not os.path.isabs(cfg.non_repo_entry):
-            return lane_cfg, cfg, None, None, "non_repo_entry_missing_from_config"
-        if not os.path.isfile(cfg.non_repo_entry):
-            return lane_cfg, cfg, None, None, "non_repo_entry_not_found"
         entry_script_path = cfg.non_repo_entry
-
     if script_review:
-        try: entry_prefix = review_entry.script_lane_prefix(lane_cfg.entry, config_dir=eff_config_dir)
-        except ValueError as exc: return lane_cfg, cfg, target_repo_path, None, str(exc)
+        try:
+            entry_prefix = review_entry.script_lane_prefix(lane_cfg.entry, config_dir=eff_config_dir)
+        except ValueError as exc:
+            return _env(target_repo_path, None, str(exc))
     else:
-        entry_prefix = (
-            [cfg.orca_cmd, "orchestration", "worker-start"] if not is_non_repo
-            else [entry_script_path]  # type: ignore[list-item]
-        )
+        entry_prefix = [cfg.orca_cmd, "orchestration", "worker-start"] if not is_non_repo else [entry_script_path]  # type: ignore[list-item]
     try:
         _verify_entry_binding(entry_prefix, lane_cfg)
     except ExecLocalError as exc:
-        return lane_cfg, cfg, target_repo_path, None, exc.code
-
+        return _env(target_repo_path, None, exc.code)
     try:
         read_config_object(eff_config_dir / "routing.json")
         if require_limits:
             read_config_object(eff_config_dir / "limits.json")
     except ConfigFileError as exc:
-        return lane_cfg, cfg, target_repo_path, None, str(exc)
-
-    return lane_cfg, cfg, target_repo_path, entry_prefix, None
+        return _env(target_repo_path, None, str(exc))
+    return _env(target_repo_path, entry_prefix, None)
 
 
 def _execute_local_locked(
-    *,
-    dispatch: DispatchRecord,
-    ledger: Ledger,
-    runner: Optional[RunnerFn],
-    config_dir: Optional[Union[str, Path]],
-    exec_config: Optional[Union[LocalExecConfig, Mapping[str, Any]]],
-    lanes_config: Optional[Union[Mapping[str, LaneConfig], Mapping[str, Any]]],
-    lanes_path: Optional[Union[str, Path]],
-    effective_state_dir: str,
-    limits_path: Optional[Union[str, Path]],
-    now: Optional[float],
-    ts: float,
-    timeout_s: Optional[float],
-    item: Optional[int],
-    pre_submit_check: Optional[Callable[[], Optional[str]]] = None,
+    *, dispatch: DispatchRecord, ledger: Ledger, runner: Optional[RunnerFn], config_dir: Optional[Union[str, Path]],
+    exec_config: Optional[Union[LocalExecConfig, Mapping[str, Any]]], lanes_config: Optional[Union[Mapping[str, LaneConfig], Mapping[str, Any]]],
+    lanes_path: Optional[Union[str, Path]], effective_state_dir: str, limits_path: Optional[Union[str, Path]], now: Optional[float],
+    ts: float, timeout_s: Optional[float], item: Optional[int], pre_submit_check: Optional[Callable[[], Optional[str]]] = None,
 ) -> ExecutionResult:
-    # 1b. Re-dispatch guard: refuse if ledger is unreadable or task has pending submit / unknown_submitted.
+    # Refuse when the ledger is unreadable or this task already has a pending submit / unknown_submitted.
     ledger_block = _check_ledger_dispatch_allowed(ledger, dispatch)
     if ledger_block is not None:
         return _result_from_dispatch(
-            dispatch,
-            status="rejected",
-            submitted=False,
-            retryable=False,
-            slot_kept=(ledger_block != "ledger_unreadable"),
-            reason=ledger_block,
+            dispatch, status="rejected", submitted=False, retryable=False, slot_kept=(ledger_block != "ledger_unreadable"), reason=ledger_block,
         )
-    if pre_submit_check is not None:
-        check_err = pre_submit_check()
-        if check_err is not None:
-            return _result_from_dispatch(
-                dispatch,
-                status="rejected",
-                submitted=False,
-                retryable=False,
-                slot_kept=False,
-                reason=check_err,
-            )
-
+    if pre_submit_check is not None and (check_err := pre_submit_check()) is not None:
+        return _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=check_err)
     eff_config_dir = resolve_config_dir(config_dir)
     lane_cfg, cfg, target_repo_path, entry_prefix, env_err = resolve_dispatch_environment(
-        dispatch,
-        config_dir=eff_config_dir,
-        exec_config=exec_config,
-        lanes_config=lanes_config,
-        lanes_path=lanes_path,
+        dispatch, config_dir=eff_config_dir, exec_config=exec_config, lanes_config=lanes_config, lanes_path=lanes_path,
     )
     if env_err is not None or lane_cfg is None or cfg is None or entry_prefix is None:
         return _emit_before_submit(
-            ledger,
-            dispatch,
-            ts,
-            status="before_submit_point",
-            reason=env_err or "invalid_config",
+            ledger, dispatch, ts, status="before_submit_point", reason=env_err or "invalid_config",
             submit_point=(lane_cfg.submit_point if lane_cfg is not None else None),
         )
-    eff_timeout_s = (
-        float(timeout_s)
-        if timeout_s is not None
-        else (lane_cfg.timeout_s if lane_cfg.timeout_s is not None else DEFAULT_EXEC_TIMEOUT_S)
-    )
+    eff_timeout_s = float(timeout_s) if timeout_s is not None else (lane_cfg.timeout_s if lane_cfg.timeout_s is not None else DEFAULT_EXEC_TIMEOUT_S)
     active_runner = runner or default_runner
-    rmap_path = eff_config_dir / "readings-map.json"
-    eff_limits_path = limits_path if limits_path is not None else eff_config_dir / "limits.json"
-    sat_now = datetime.fromtimestamp(ts, tz=timezone.utc) if now is not None else None
     sat = check_local_saturation(
-        active_runner,
-        limits_path=eff_limits_path,
-        orca_cmd=cfg.orca_cmd,
-        capacity_script=cfg.capacity_script,
-        readings_map_path=rmap_path,
-        now=sat_now,
-        ledger=ledger,
+        active_runner, limits_path=limits_path if limits_path is not None else eff_config_dir / "limits.json",
+        orca_cmd=cfg.orca_cmd, capacity_script=cfg.capacity_script, readings_map_path=eff_config_dir / "readings-map.json",
+        now=datetime.fromtimestamp(ts, tz=timezone.utc) if now is not None else None, ledger=ledger,
     )
     if not sat["ok"]:
         return _emit_before_submit(
-            ledger,
-            dispatch,
-            ts,
-            status="backpressure",
-            reason=str(sat["reason"] or "local_saturated"),
-            submit_point=lane_cfg.submit_point,
-            readings_state=sat["state"],
-            saturation=sat,
+            ledger, dispatch, ts, status="backpressure", reason=str(sat["reason"] or "local_saturated"),
+            submit_point=lane_cfg.submit_point, readings_state=sat["state"], saturation=sat,
         )
 
     # 5. Dispatch by node_type: implement/review via Orca or script audit; non-repo via entry script.
@@ -352,99 +262,50 @@ def _execute_local_locked(
                 worktree_path=None if scratch_root is not None else cwd, verdict_file=rr.verdict_path, submit_point=lane_cfg.submit_point, saturation=sat,
                 exit_code=rec_exit, reason=rr.reason if out == "failed" else None)
         return _execute_local_orca_worker(
-            dispatch=dispatch,
-            lane_cfg=lane_cfg,
-            cfg=cfg,
-            target_repo_path=target_repo_path,
-            state_dir=effective_state_dir,
-            ledger=ledger,
-            runner=active_runner,
-            saturation=sat,
-            ts=ts,
-            timeout_s=eff_timeout_s,
-            item=item,
-            pre_submit_check=pre_submit_check,
+            dispatch=dispatch, lane_cfg=lane_cfg, cfg=cfg, target_repo_path=target_repo_path, state_dir=effective_state_dir,
+            ledger=ledger, runner=active_runner, saturation=sat, ts=ts, timeout_s=eff_timeout_s, item=item, pre_submit_check=pre_submit_check,
         )
-
     return _execute_local_non_repo(
-        dispatch=dispatch,
-        lane_cfg=lane_cfg,
-        entry_prefix=entry_prefix,
-        state_dir=effective_state_dir,
-        ledger=ledger,
-        runner=active_runner,
-        saturation=sat,
-        ts=ts,
-        timeout_s=eff_timeout_s,
-        now_fixed=(now is not None),
-        pre_submit_check=pre_submit_check,
+        dispatch=dispatch, lane_cfg=lane_cfg, entry_prefix=entry_prefix, state_dir=effective_state_dir, ledger=ledger,
+        runner=active_runner, saturation=sat, ts=ts, timeout_s=eff_timeout_s, now_fixed=(now is not None), pre_submit_check=pre_submit_check,
     )
 
 REVIEW_SCRATCH_MAX_FETCH_BYTES = 200 * 1024 * 1024
 REVIEW_SCRATCH_MAX_FETCH_OBJECTS = 200_000
 
 
-def _scratch_review_git_env(scratch_root: str) -> Optional[Dict[str, str]]:
-    env, _ = _push_git_env(os.path.join(scratch_root, "home"), None)
-    if env is None:
-        return None
+def _apply_scratch_git_isolation(env: Dict[str, str], scratch_root: str) -> Dict[str, str]:
+    """Allowlisted git env plus the fixed hooksPath / protocol.ext deny pair. Does not loosen the allowlist."""
     env["GIT_CEILING_DIRECTORIES"] = scratch_root
-    env.update(
-        {
-            "GIT_CONFIG_COUNT": "2",
-            "GIT_CONFIG_KEY_0": "core.hooksPath",
-            "GIT_CONFIG_VALUE_0": os.devnull,
-            "GIT_CONFIG_KEY_1": "protocol.ext.allow",
-            "GIT_CONFIG_VALUE_1": "never",
-        }
-    )
+    env.update({
+        "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": os.devnull,
+        "GIT_CONFIG_KEY_1": "protocol.ext.allow", "GIT_CONFIG_VALUE_1": "never",
+    })
     return env
 
 
+def _scratch_review_git_env(scratch_root: str) -> Optional[Dict[str, str]]:
+    env, _ = _push_git_env(os.path.join(scratch_root, "home"), None)
+    return None if env is None else _apply_scratch_git_isolation(env, scratch_root)
+
+
 def _compute_review_diff_sha256(
-    repo_path: str,
-    base_sha: str,
-    tip_sha: str,
-    *,
-    scratch_root: Optional[str],
-    git_cmd: str,
-    runner: RunnerFn,
-    timeout: float,
+    repo_path: str, base_sha: str, tip_sha: str, *, scratch_root: Optional[str], git_cmd: str, runner: RunnerFn, timeout: float,
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     if scratch_root is None:
-        return compute_diff_sha256(
-            repo_path,
-            base_sha,
-            tip_sha,
-            runner=_adapt_accept_runner(runner, default_timeout=timeout),
-        )
+        return compute_diff_sha256(repo_path, base_sha, tip_sha, runner=_adapt_accept_runner(runner, default_timeout=timeout))
     norm_base, norm_tip = base_sha.lower(), tip_sha.lower()
     if not (_HEX40_RE.match(norm_base) and _HEX40_RE.match(norm_tip)):
         return None, None, "invalid_sha"
     env = _scratch_review_git_env(scratch_root)
     if env is None:
         return None, None, "diff_compute_failed"
-    scratch_home = os.path.join(scratch_root, "home")
-    argv = [
-        git_cmd,
-        "-C",
-        repo_path,
-        "-c",
-        f"core.hooksPath={os.devnull}",
-        "-c",
-        "core.quotepath=off",
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        f"{norm_base}..{norm_tip}",
-    ]
+    argv = [git_cmd, "-C", repo_path, "-c", f"core.hooksPath={os.devnull}", "-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", f"{norm_base}..{norm_tip}"]
     try:
-        res = _invoke_runner(runner, argv, cwd=scratch_home, env=env, timeout=timeout)
+        res = _invoke_runner(runner, argv, cwd=os.path.join(scratch_root, "home"), env=env, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired, ExecLocalError):
         return None, None, "diff_compute_failed"
-    if res.returncode != 0:
-        return None, None, "diff_compute_failed"
-    return hashlib.sha256(res.stdout.encode("utf-8")).hexdigest(), res.stdout, None
+    return (None, None, "diff_compute_failed") if res.returncode != 0 else (hashlib.sha256(res.stdout.encode("utf-8")).hexdigest(), res.stdout, None)
 
 
 def _review_scratch_parent(state_dir: str, *, forbidden_roots: Sequence[str] = ()) -> Optional[Tuple[str, str]]:
@@ -638,15 +499,17 @@ def _scratch_isolation_env(scratch_root: str, home: str) -> Dict[str, str]:
     """The #111 review-script isolation env: allowlisted vars, given HOME, no credential, no ambient git config."""
     env, _ = _push_git_env(home, None)
     assert env is not None
-    env.update({"GIT_CEILING_DIRECTORIES": scratch_root, "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": os.devnull, "GIT_CONFIG_KEY_1": "protocol.ext.allow", "GIT_CONFIG_VALUE_1": "never"})
-    return env
+    return _apply_scratch_git_isolation(env, scratch_root)
+
+
+def _decision_keeping(res: Any, reason: str) -> Any:
+    from workro import accept as _accept
+    return _accept._remote_decision(reason, **{k: v for k, v in res.decision.items() if k not in ("accepted", "reason")})
 
 
 def _prior_accept_outcome(res: Any) -> Any:
     """A fresh guard pass found an accept already bound to the same node, repo, base and tip: refuse (no second accept)."""
-    from workro import accept as _accept
-    keep = {k: v for k, v in res.decision.items() if k not in ("accepted", "reason")}
-    return _accept._remote_decision("already_accepted", **keep)
+    return _decision_keeping(res, "already_accepted")
 
 
 def accept_remote_writer(
@@ -686,10 +549,6 @@ def accept_remote_writer(
     base = _accept._normalize_git_sha(subs[0].get("sha")) if subs else None
     tip = _accept._normalize_git_sha(tip_sha)
 
-    def _refuse_as(res: Any, reason: str) -> Any:
-        keep = {k: v for k, v in res.decision.items() if k not in ("accepted", "reason")}
-        return _accept._remote_decision(reason, **keep)
-
     def _write_decision(res: Any) -> bool:
         if decision_path is None:
             return True
@@ -711,13 +570,12 @@ def accept_remote_writer(
             try:
                 now_evs = ledger.read_events()
             except (LedgerError, OSError, ValueError):
-                return _refuse_as(res, "ledger_write_failed")
+                return _decision_keeping(res, "ledger_write_failed")
             proof, review_error = _accept.remote_high_risk_review_proof(
-                ledger, now_evs, node=node, repo=repo_key, base=base, tip=tip,
-                diff=res.decision.get("diff_sha256"),
+                ledger, now_evs, node=node, repo=repo_key, base=base, tip=tip, diff=res.decision.get("diff_sha256"),
             )
             if review_error:
-                res = _refuse_as(res, review_error)
+                res = _decision_keeping(res, review_error)
                 _record(res)
                 return res
             if proof:
@@ -725,56 +583,58 @@ def accept_remote_writer(
             if _accept.find_remote_accept(now_evs, node=node, repo=repo_key, base_sha=base, tip_sha=tip) is not None:
                 return _prior_accept_outcome(res)
             if _record(res) is None:
-                res = _refuse_as(res, "ledger_write_failed")
+                res = _decision_keeping(res, "ledger_write_failed")
                 _record(res)
         return res
 
     def _done(res: Any) -> Any:
         res = _append_decision(res)
         if not _write_decision(res) and res.accepted:
-            res = _refuse_as(res, "decision_write_failed")
+            res = _decision_keeping(res, "decision_write_failed")
             _record(res)
         return res
 
+    def _no(reason: str) -> Any:
+        return _done(_accept._remote_decision(reason, base_sha=base, tip_sha=tip))
+
     if base is None or _accept._normalize_git_sha(expected_base) != base:
-        return _done(_accept._remote_decision("base_mismatch", base_sha=base, tip_sha=tip))
+        return _no("base_mismatch")
     if tip is None:
         return _done(_accept._remote_decision("invalid_sha", base_sha=base))
-    fields = {"base_sha": base, "tip_sha": tip}
     if not _accept._is_valid_repo_name(repo_key):
-        return _done(_accept._remote_decision("invalid_repo", **fields))
+        return _no("invalid_repo")
     if not _is_valid_branch_name(branch):
-        return _done(_accept._remote_decision("invalid_branch", **fields))
+        return _no("invalid_branch")
     if isinstance(allowed_files, (str, bytes)) or not isinstance(allowed_files, Sequence):
-        return _done(_accept._remote_decision("missing_allowed_files", **fields))
+        return _no("missing_allowed_files")
     if isinstance(verify_commands, (str, bytes)) or not isinstance(verify_commands, Sequence):
-        return _done(_accept._remote_decision("verify_command_invalid", **fields))
+        return _no("verify_command_invalid")
     if not (isinstance(timeout_s, (int, float)) and not isinstance(timeout_s, bool) and math.isfinite(timeout_s) and timeout_s > 0):
-        return _done(_accept._remote_decision("invalid_timeout", **fields))
+        return _no("invalid_timeout")
     deadline = time.monotonic() + float(timeout_s)
     try:
         cfg = load_local_exec_config(config_dir=config_dir)
     except ExecLocalError:
-        return _done(_accept._remote_decision("scratch_unavailable", **fields))
+        return _no("scratch_unavailable")
     repo_path = cfg.repos.get(repo_key)
     if not repo_path or not _is_valid_branch_name(branch):
-        return _done(_accept._remote_decision("scratch_unavailable", **fields))
+        return _no("scratch_unavailable")
     forbidden = tuple(r for r in (repo_path, *cfg.repos.values()) if r)
     scratch_root: Optional[str] = None
     try:
         scratch_root, cwd, err = _materialize_review_scratch(state_dir, cfg, repo_key, repo_path, branch, tip, runner or default_runner, float(timeout_s))
         if err is not None or cwd is None or scratch_root is None:
-            return _done(_accept._remote_decision("tip_mismatch" if err == "review_scratch_tip_mismatch" else "scratch_unavailable", **fields))
+            return _no("tip_mismatch" if err == "review_scratch_tip_mismatch" else "scratch_unavailable")
         verify_home = os.path.join(scratch_root, "verify-home")
         try:
             os.mkdir(verify_home, 0o700)
             if os.path.lexists(fetch_head := os.path.join(cwd, ".git", "FETCH_HEAD")):
                 os.unlink(fetch_head)
         except OSError:
-            return _done(_accept._remote_decision("scratch_unavailable", **fields))
+            return _no("scratch_unavailable")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return _done(_accept._remote_decision("verify_timeout", **fields))
+            return _no("verify_timeout")
         res = _accept.guard_remote_snapshot(cwd, base_sha=base, tip_sha=tip, allowed_files=allowed_files, verify_commands=verify_commands,
                                             env=_scratch_isolation_env(scratch_root, verify_home), timeout_s=remaining, git_cmd=cfg.git_cmd,
                                             git_runner=_adapt_accept_runner(runner) if runner is not None else None)
