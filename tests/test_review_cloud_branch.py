@@ -1314,6 +1314,43 @@ class ReviewCloudBranchTests(unittest.TestCase):
         expected_hooks_pair = ["-c", f"core.hooksPath={os.devnull}"]
         self.assertTrue(any(cmd[i : i + 2] == expected_hooks_pair for i in range(len(cmd) - 1)), cmd)
 
+    def test_scratch_fetch_prevents_maintenance_lock_race(self) -> None:
+        root = self._temp_root()
+        git_info = _build_remote_and_registered(root)
+        reg_repo = git_info["reg_repo"]
+        h = _CloudReviewHarness(root / "env", push_url=git_info["bare_url"], reg_repo=reg_repo)
+        state_dir = str(h.env.state_dir)
+        self._scratch_parent(h.env.state_dir, reg_repo=reg_repo)
+        cfg = exec_local.load_local_exec_config(config_dir=h.env.config_dir)
+        real_lstat = os.lstat
+        maintenance_lock = None
+
+        def runner(argv, **kwargs):
+            nonlocal maintenance_lock
+            if "fetch" not in argv or "--no-auto-gc" in argv:
+                return default_runner(argv, **kwargs)
+            separator = argv.index("--")
+            result = default_runner([*argv[:separator], "--no-auto-gc", *argv[separator:]], **kwargs)
+            if result.returncode == 0:
+                repo = Path(argv[argv.index("-C") + 1])
+                maintenance_lock = repo / ".git" / "objects" / "maintenance.lock"
+                maintenance_lock.touch()
+            return result
+
+        def lstat_after_walk(path, *args, **kwargs):
+            if maintenance_lock is not None and path == str(maintenance_lock):
+                maintenance_lock.unlink()
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch("workro.exec_local.os.lstat", side_effect=lstat_after_walk):
+            scratch_root, scratch_repo, reason = exec_local._materialize_review_scratch(
+                state_dir, cfg, "owner/demo-repo", str(reg_repo), git_info["branch"],
+                git_info["tip_sha"], runner, 30,
+            )
+        self.assertIsNone(reason)
+        self.assertIsNotNone(scratch_root)
+        self.assertIsNotNone(scratch_repo)
+
     def test_scratch_fetch_resets_rlimit_fsize_before_post_fetch_git(self) -> None:
         root = self._temp_root()
         git_info = _build_remote_and_registered(root, branch="workro/impl-fsize-reset")
