@@ -50,11 +50,24 @@ class GraphError(ValueError):
         super().__init__(full)
 
 
+def _graph_fail(message, code):
+    raise GraphError(message, code=code)
+
+
+def _collection(value, nid, label, code, kind):
+    """None becomes an empty kind(); any other non-kind value is a graph error."""
+    if value is None:
+        value = kind()
+    if not isinstance(value, kind):
+        _graph_fail(f"node {nid!r} {label} must be a {kind.__name__}", code)
+    return value
+
+
 def _resolve_now(now):
     if now is None:
         return time.time()
     if not _is_finite_number(now) or now < 0:
-        raise GraphError("invalid timestamp", code="invalid_timestamp")
+        _graph_fail("invalid timestamp", "invalid_timestamp")
     return float(now)
 
 
@@ -66,10 +79,10 @@ def normalize_path(path):
     Rejects empty/non-string paths, absolute paths, escaping '..', and '..' after '**'.
     """
     if not isinstance(path, str) or not path.strip():
-        raise GraphError("owned_files entry must be a non-empty string", code="invalid_owned_file")
+        _graph_fail("owned_files entry must be a non-empty string", "invalid_owned_file")
     cleaned = path.strip().replace("\\", "/")
     if cleaned.startswith("/"):
-        raise GraphError(f"owned_files path must be repo-relative: {path!r}", code="invalid_owned_file")
+        _graph_fail(f"owned_files path must be repo-relative: {path!r}", "invalid_owned_file")
     is_dir = cleaned.endswith("/")
     cleaned = re.sub(r"/+", "/", cleaned).rstrip("/")
     stack = []
@@ -78,15 +91,9 @@ def normalize_path(path):
             continue
         if seg == "..":
             if not stack:
-                raise GraphError(
-                    f"owned_files path escapes repository root: {path!r}",
-                    code="invalid_owned_file",
-                )
+                _graph_fail(f"owned_files path escapes repository root: {path!r}", "invalid_owned_file")
             if "**" in stack:
-                raise GraphError(
-                    f"owned_files path has parent traversal after '**': {path!r}",
-                    code="invalid_owned_file",
-                )
+                _graph_fail(f"owned_files path has parent traversal after '**': {path!r}", "invalid_owned_file")
             stack.pop()
         else:
             stack.append(seg)
@@ -134,26 +141,26 @@ FORBIDDEN_OWNED_FILES = frozenset({".gitattributes", ".gitmodules", ".lfsconfig"
 def validate_owned_entry(raw_entry, *, strict_canonical=False):
     """Validate a repo-relative owned_files entry/pattern and return normalized POSIX path."""
     if not isinstance(raw_entry, str) or not raw_entry or raw_entry != raw_entry.strip():
-        raise GraphError("owned_files entry must be a canonical non-empty string", code="invalid_owned_files")
+        _graph_fail("owned_files entry must be a canonical non-empty string", "invalid_owned_files")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_entry):
-        raise GraphError("owned_files entry contains control chars", code="invalid_owned_files")
+        _graph_fail("owned_files entry contains control chars", "invalid_owned_files")
     if "\\" in raw_entry or raw_entry.startswith("/"):
-        raise GraphError(f"owned_files entry must be repo-relative POSIX path: {raw_entry!r}", code="invalid_owned_files")
+        _graph_fail(f"owned_files entry must be repo-relative POSIX path: {raw_entry!r}", "invalid_owned_files")
     if strict_canonical and (raw_entry.startswith("~") or "//" in raw_entry or raw_entry.endswith("/")):
-        raise GraphError(f"owned_files entry is not canonical: {raw_entry!r}", code="invalid_owned_files")
+        _graph_fail(f"owned_files entry is not canonical: {raw_entry!r}", "invalid_owned_files")
     parts = (raw_entry if strict_canonical else raw_entry.rstrip("/")).split("/")
     for part in parts:
         if part == ".." or (strict_canonical and part in ("", ".")):
-            raise GraphError(f"owned_files contains forbidden segment {part!r}", code="invalid_owned_files")
+            _graph_fail(f"owned_files contains forbidden segment {part!r}", "invalid_owned_files")
         if part.lower() == ".git":
-            raise GraphError("owned_files contains forbidden .git path", code="forbidden_git_path")
+            _graph_fail("owned_files contains forbidden .git path", "forbidden_git_path")
         if strict_canonical and part.lower() in FORBIDDEN_OWNED_FILES:
-            raise GraphError(f"owned_files contains forbidden segment {part!r}", code="invalid_owned_files")
+            _graph_fail(f"owned_files contains forbidden segment {part!r}", "invalid_owned_files")
     norm = normalize_path(raw_entry)
     if norm.startswith("/") or norm == ".." or norm.startswith("../"):
-        raise GraphError(f"invalid owned_files path: {raw_entry!r}", code="invalid_owned_files")
+        _graph_fail(f"invalid owned_files path: {raw_entry!r}", "invalid_owned_files")
     if any(p.lower() == ".git" for p in norm.split("/")):
-        raise GraphError("owned_files contains forbidden .git path", code="forbidden_git_path")
+        _graph_fail("owned_files contains forbidden .git path", "forbidden_git_path")
     return raw_entry if strict_canonical else norm
 
 
@@ -388,10 +395,7 @@ def paths_overlap(path_a, path_b):
 def _normalize_shared_resource_entry(entry):
     if isinstance(entry, str):
         if ":" not in entry:
-            raise GraphError(
-                f"shared_resources string must be 'kind:name': {entry!r}",
-                code="invalid_shared_resource",
-            )
+            _graph_fail(f"shared_resources string must be 'kind:name': {entry!r}", "invalid_shared_resource")
         raw_kind, raw_name = entry.split(":", 1)
     elif isinstance(entry, dict):
         raw_kind = entry.get("kind") or entry.get("type")
@@ -401,22 +405,13 @@ def _normalize_shared_resource_entry(entry):
             else (entry.get("id") if entry.get("id") is not None else entry.get("target"))
         )
     else:
-        raise GraphError(
-            f"invalid shared_resources entry: {entry!r}",
-            code="invalid_shared_resource",
-        )
+        _graph_fail(f"invalid shared_resources entry: {entry!r}", "invalid_shared_resource")
 
     if not isinstance(raw_kind, str) or raw_kind.strip().lower() not in _SHARED_RESOURCE_ALIASES:
-        raise GraphError(
-            f"unknown shared resource kind: {raw_kind!r}",
-            code="invalid_shared_resource",
-        )
+        _graph_fail(f"unknown shared resource kind: {raw_kind!r}", "invalid_shared_resource")
     kind = _SHARED_RESOURCE_ALIASES[raw_kind.strip().lower()]
     if not isinstance(raw_name, str) or not raw_name.strip():
-        raise GraphError(
-            f"shared resource {kind!r} missing name",
-            code="invalid_shared_resource",
-        )
+        _graph_fail(f"shared resource {kind!r} missing name", "invalid_shared_resource")
     name = raw_name.strip()
     if kind in _PATH_NORMALIZED_RESOURCE_KINDS:
         name = _normalize_overlap_path(name)
@@ -440,10 +435,7 @@ def extract_shared_resources(node):
         for entry in raw:
             out.add(_normalize_shared_resource_entry(entry))
     else:
-        raise GraphError(
-            "shared_resources must be a list or dict",
-            code="invalid_shared_resource",
-        )
+        _graph_fail("shared_resources must be a list or dict", "invalid_shared_resource")
     return frozenset(out)
 
 
@@ -480,13 +472,7 @@ def _effective_data_level(node):
 
 def _placement_constraint_is_local(constraint):
     normalized = str(constraint or "").strip().lower()
-    if not normalized:
-        return True
-    if normalized in _LOCAL_PLACEMENT_CONSTRAINTS:
-        return True
-    if normalized in _MACOS_HOST_CONSTRAINTS:
-        return True
-    return False
+    return not normalized or normalized in _LOCAL_PLACEMENT_CONSTRAINTS or normalized in _MACOS_HOST_CONSTRAINTS
 
 
 def _validate_non_normal_data_placement(node):
@@ -503,10 +489,7 @@ def _validate_non_normal_data_placement(node):
         constraint = stage.get("placement_constraint")
         if _placement_constraint_is_local(constraint):
             continue
-        raise GraphError(
-            f"node {node['id']!r} with non-normal data cannot pin non-local placement {constraint!r}",
-            code="non_normal_data_on_remote_placement",
-        )
+        _graph_fail(f"node {node['id']!r} with non-normal data cannot pin non-local placement {constraint!r}", "non_normal_data_on_remote_placement")
 
 
 def _validate_implement_size_reuses(node, size):
@@ -516,15 +499,9 @@ def _validate_implement_size_reuses(node, size):
         return
     if "reuses" in size:
         if not isinstance(size["reuses"], list):
-            raise GraphError(
-                f"implement node {node['id']!r} size.reuses must be a list",
-                code="missing_reuses_declaration",
-            )
+            _graph_fail(f"implement node {node['id']!r} size.reuses must be a list", "missing_reuses_declaration")
         return
-    raise GraphError(
-        f"implement node {node['id']!r} missing mandatory size.reuses",
-        code="missing_reuses_declaration",
-    )
+    _graph_fail(f"implement node {node['id']!r} missing mandatory size.reuses", "missing_reuses_declaration")
 
 
 def _validate_repo_for_owned_files(node, owned_files):
@@ -532,10 +509,7 @@ def _validate_repo_for_owned_files(node, owned_files):
         return
     repo = node.get("repo")
     if not isinstance(repo, str) or not repo.strip():
-        raise GraphError(
-            f"node {node['id']!r} with owned_files requires non-empty repo",
-            code="missing_repo",
-        )
+        _graph_fail(f"node {node['id']!r} with owned_files requires non-empty repo", "missing_repo")
 
 
 def _node_feature_key(node):
@@ -560,84 +534,57 @@ def _normalize_sha256(val):
 def _validate_implement_provenance(node, *, approved_plans=None, now=None):
     source = node.get("source")
     if not isinstance(source, dict):
-        raise GraphError(
-            f"implement node {node['id']!r} missing source provenance",
-            code="missing_plan_provenance",
-        )
+        _graph_fail(f"implement node {node['id']!r} missing source provenance", "missing_plan_provenance")
     plan_sha = _normalize_sha256(source.get("plan_sha256"))
     if plan_sha is None:
-        raise GraphError(
-            f"implement node {node['id']!r} missing valid 64-hex plan_sha256",
-            code="invalid_plan_sha256",
-        )
+        _graph_fail(f"implement node {node['id']!r} missing valid 64-hex plan_sha256", "invalid_plan_sha256")
     approval = source.get("approval")
     if approval is None:
-        raise GraphError(
-            f"implement node {node['id']!r} missing approval reference",
-            code="missing_approval",
-        )
+        _graph_fail(f"implement node {node['id']!r} missing approval reference", "missing_approval")
     if isinstance(approval, str):
         approval_id = approval.strip()
         if not approval_id:
-            raise GraphError(
-                f"implement node {node['id']!r} has empty approval reference",
-                code="missing_approval",
-            )
+            _graph_fail(f"implement node {node['id']!r} has empty approval reference", "missing_approval")
         if approved_plans is not None:
             record = approved_plans.get(approval_id)
             if not isinstance(record, dict):
-                raise GraphError(
-                    f"approval {approval_id!r} not found in approved_plans",
-                    code="approval_not_found",
-                )
+                _graph_fail(f"approval {approval_id!r} not found in approved_plans", "approval_not_found")
             _validate_approval_record(record, plan_sha, node, now=now)
     elif isinstance(approval, dict):
         _validate_approval_record(approval, plan_sha, node, now=now)
     else:
-        raise GraphError(
-            f"implement node {node['id']!r} has invalid approval type",
-            code="invalid_approval",
-        )
+        _graph_fail(f"implement node {node['id']!r} has invalid approval type", "invalid_approval")
 
 
 def _validate_approval_record(record, plan_sha, node, *, now=None):
     approval_id = record.get("approval_id")
     if not isinstance(approval_id, str) or not approval_id.strip():
-        raise GraphError("approval record missing approval_id", code="invalid_approval")
+        _graph_fail("approval record missing approval_id", "invalid_approval")
     bound_sha = _normalize_sha256(
         record.get("plan_sha256") or record.get("object_sha256")
     )
     if bound_sha != plan_sha:
-        raise GraphError(
-            "approval digest does not match node plan_sha256",
-            code="approval_digest_mismatch",
-        )
+        _graph_fail("approval digest does not match node plan_sha256", "approval_digest_mismatch")
     node_target = node.get("target_version")
     rec_target = record.get("target_version")
     if node_target is not None and rec_target is not None and node_target != rec_target:
-        raise GraphError(
-            "approval target_version mismatch",
-            code="approval_target_mismatch",
-        )
+        _graph_fail("approval target_version mismatch", "approval_target_mismatch")
     expires_at = record.get("expires_at")
     if expires_at is not None:
         if not _is_finite_number(expires_at):
-            raise GraphError("invalid approval expires_at", code="invalid_approval")
+            _graph_fail("invalid approval expires_at", "invalid_approval")
         if now is not None and float(now) >= float(expires_at):
-            raise GraphError("approval expired", code="approval_expired")
+            _graph_fail("approval expired", "approval_expired")
 
 
 def _validate_rule2_host_accept_split(node, data):
     if node.get("host_accept"):
-        raise GraphError(
-            "implement node must not embed host_accept",
-            code="host_accept_must_be_separate_node",
-        )
+        _graph_fail("implement node must not embed host_accept", "host_accept_must_be_separate_node")
     stages = node.get("stages")
     if stages is None:
         stages = []
     if not isinstance(stages, list):
-        raise GraphError("stages must be a list", code="invalid_stages")
+        _graph_fail("stages must be a list", "invalid_stages")
 
     repo_class = data.get("repo_class")
     task_local_only = bool(data.get("task_local_only"))
@@ -645,25 +592,16 @@ def _validate_rule2_host_accept_split(node, data):
 
     for stage in stages:
         if not isinstance(stage, dict):
-            raise GraphError("each stage must be a dict", code="invalid_stages")
+            _graph_fail("each stage must be a dict", "invalid_stages")
         sname = str(stage.get("name") or "").strip().lower()
         skind = str(stage.get("kind") or stage.get("type") or "").strip().lower()
         constraint = str(stage.get("placement_constraint") or "").strip().lower()
         if sname in _HOST_ACCEPT_STAGE_NAMES or skind == "host_accept":
-            raise GraphError(
-                "host_accept stage must be split into a separate host_accept node",
-                code="host_accept_must_be_separate_node",
-            )
+            _graph_fail("host_accept stage must be split into a separate host_accept node", "host_accept_must_be_separate_node")
         if constraint in _MACOS_HOST_CONSTRAINTS and not forced_local_by_data:
-            raise GraphError(
-                "implement node must not be pinned to macOS host for host acceptance",
-                code="host_accept_must_be_separate_node",
-            )
+            _graph_fail("implement node must not be pinned to macOS host for host acceptance", "host_accept_must_be_separate_node")
         if stage.get("for_host_accept") and not forced_local_by_data:
-            raise GraphError(
-                "implement node must not lock placement for host acceptance",
-                code="host_accept_must_be_separate_node",
-            )
+            _graph_fail("implement node must not lock placement for host acceptance", "host_accept_must_be_separate_node")
 
 
 def generate_review_nodes(nodes):
@@ -696,7 +634,7 @@ def generate_review_nodes(nodes):
             continue
         risk = n.get("risk", "normal")
         if risk not in RISK_LEVELS:
-            raise GraphError(f"invalid risk tier: {risk!r}", code="invalid_risk")
+            _graph_fail(f"invalid risk tier: {risk!r}", "invalid_risk")
 
         base_fields = {
             "graph": n.get("graph"),
@@ -716,48 +654,23 @@ def generate_review_nodes(nodes):
         if "feature" in n:
             base_fields["feature"] = n["feature"]
 
-        if risk == "small":
-            generated.append(
-                dict(
-                    base_fields,
-                    id=_unique_id(f"rev-{impl_id}-accept"),
-                    review_role="blind_accept",
-                    zero_token_smoke=True,
-                )
-            )
-        elif risk == "normal":
-            generated.append(
-                dict(
-                    base_fields,
-                    id=_unique_id(f"rev-{impl_id}-blind"),
-                    review_role="blind_cross_family",
-                )
-            )
-        else:  # high: 2 independent distinct-family blind reviews + 1 security review
-            generated.append(
-                dict(
-                    base_fields,
-                    id=_unique_id(f"rev-{impl_id}-blind-1"),
-                    review_role="blind_primary",
-                    requires_owner_confirm=True,
-                )
-            )
-            generated.append(
-                dict(
-                    base_fields,
-                    id=_unique_id(f"rev-{impl_id}-blind-2"),
-                    review_role="blind_secondary",
-                    requires_owner_confirm=True,
-                )
-            )
-            generated.append(
-                dict(
-                    base_fields,
-                    id=_unique_id(f"rev-{impl_id}-security"),
-                    review_role="security",
-                    requires_owner_confirm=True,
-                )
-            )
+        # high: 2 independent distinct-family blind reviews + 1 security review
+        role_rows = {
+            "small": (("accept", "blind_accept", (("zero_token_smoke", True),)),),
+            "normal": (("blind", "blind_cross_family", ()),),
+            "high": (
+                ("blind-1", "blind_primary", (("requires_owner_confirm", True),)),
+                ("blind-2", "blind_secondary", (("requires_owner_confirm", True),)),
+                ("security", "security", (("requires_owner_confirm", True),)),
+            ),
+        }[risk]
+        for suffix, role, extras in role_rows:
+            generated.append(dict(
+                base_fields,
+                id=_unique_id(f"rev-{impl_id}-{suffix}"),
+                review_role=role,
+                **dict(extras),
+            ))
     result.extend(generated)
     return result
 
@@ -849,27 +762,21 @@ def _validate_review_topology(nodes, by_id, ancestors, *, require_reviews=False,
         risk = impl.get("risk", "normal")
         if risk == "high" and enforce_high_risk_topology:
             if any("risk" in review and review["risk"] != "high" for review in rev_nodes):
-                raise GraphError("high-risk review cannot downgrade risk", code="review_risk_downgrade")
+                _graph_fail("high-risk review cannot downgrade risk", "review_risk_downgrade")
             if sorted(str(r.get("review_role")) for r in rev_nodes) != sorted(HIGH_RISK_REVIEW_ROLES):
-                raise GraphError(f"high-risk node {impl_id!r} requires all three review roles", code="incomplete_review_topology")
+                _graph_fail(f"high-risk node {impl_id!r} requires all three review roles", "incomplete_review_topology")
             continue
         must_check = require_reviews or bool(rev_nodes) or (impl_id in merge_targets)
         if not must_check:
             continue
         if risk in ("small", "normal"):
             if len(rev_nodes) < 1:
-                raise GraphError(
-                    f"{risk}-risk node {impl_id!r} requires at least 1 review node",
-                    code="incomplete_review_topology",
-                )
+                _graph_fail(f"{risk}-risk node {impl_id!r} requires at least 1 review node", "incomplete_review_topology")
         elif risk == "high" and require_reviews:
             security = [r for r in rev_nodes if r.get("review_role") == "security"]
             blind = [r for r in rev_nodes if r.get("review_role") != "security"]
             if len(blind) < 2 or len(security) < 1:
-                raise GraphError(
-                    f"high-risk node {impl_id!r} requires 2 distinct blind reviews and 1 security review",
-                    code="incomplete_review_topology",
-                )
+                _graph_fail(f"high-risk node {impl_id!r} requires 2 distinct blind reviews and 1 security review", "incomplete_review_topology")
 
 
 def _normalize_family(val):
@@ -1060,10 +967,7 @@ def _compute_ancestors(by_id):
     def dfs(nid):
         state = color.get(nid, 0)
         if state == 1:
-            raise GraphError(
-                f"cycle detected involving node {nid!r}",
-                code="cyclic_dependencies",
-            )
+            _graph_fail(f"cycle detected involving node {nid!r}", "cyclic_dependencies")
         if state == 2:
             return ancestors[nid]
         color[nid] = 1
@@ -1071,17 +975,11 @@ def _compute_ancestors(by_id):
         if deps is None:
             deps = []
         if not isinstance(deps, list):
-            raise GraphError(
-                f"hard_deps on node {nid!r} must be a list",
-                code="invalid_dependencies",
-            )
+            _graph_fail(f"hard_deps on node {nid!r} must be a list", "invalid_dependencies")
         acc = set()
         for dep in deps:
             if not isinstance(dep, str) or dep not in by_id:
-                raise GraphError(
-                    f"node {nid!r} references unknown hard_dep {dep!r}",
-                    code="unknown_dependency",
-                )
+                _graph_fail(f"node {nid!r} references unknown hard_dep {dep!r}", "unknown_dependency")
             acc.add(dep)
             acc.update(dfs(dep))
         color[nid] = 2
@@ -1098,25 +996,22 @@ def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=Non
                    check_owned_files=True, check_overlaps=True, enforce_high_risk_topology=False):
     """Deterministically validate Plan §3.2 task-graph rules 1-8."""
     if not isinstance(nodes, (list, tuple)):
-        raise GraphError("nodes must be a list", code="invalid_graph")
+        _graph_fail("nodes must be a list", "invalid_graph")
     if len(nodes) == 0:
-        raise GraphError("task graph must not be empty", code="empty_graph")
+        _graph_fail("task graph must not be empty", "empty_graph")
 
     by_id = {}
     for n in nodes:
         if not isinstance(n, dict):
-            raise GraphError("each node must be a dict", code="invalid_node")
+            _graph_fail("each node must be a dict", "invalid_node")
         nid = n.get("id")
         if not isinstance(nid, str) or not nid.strip():
-            raise GraphError("node missing valid string id", code="invalid_node_id")
+            _graph_fail("node missing valid string id", "invalid_node_id")
         stripped_id = nid.strip()
         if stripped_id in by_id:
-            raise GraphError(f"duplicate node id {nid!r}", code="duplicate_node_id")
+            _graph_fail(f"duplicate node id {nid!r}", "duplicate_node_id")
         if nid != stripped_id:
-            raise GraphError(
-                f"node id {nid!r} must not have leading or trailing whitespace",
-                code="invalid_node_id",
-            )
+            _graph_fail(f"node id {nid!r} must not have leading or trailing whitespace", "invalid_node_id")
         by_id[nid] = n
 
     # Check cycle detection & transitive hard_deps first.
@@ -1128,45 +1023,22 @@ def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=Non
     for nid, n in by_id.items():
         typ = n.get("type")
         if not isinstance(typ, str) or typ not in NODE_TYPES:
-            raise GraphError(
-                f"node {nid!r} has invalid type {typ!r}",
-                code="invalid_node_type",
-            )
+            _graph_fail(f"node {nid!r} has invalid type {typ!r}", "invalid_node_type")
 
         risk = n.get("risk", "normal")
         if risk is not None and risk not in RISK_LEVELS:
-            raise GraphError(
-                f"node {nid!r} has invalid risk {risk!r}",
-                code="invalid_risk",
-            )
+            _graph_fail(f"node {nid!r} has invalid risk {risk!r}", "invalid_risk")
 
         # None-safe data check (Rule 8 + P2)
-        data = n.get("data")
-        if data is None:
-            data = {}
-        if not isinstance(data, dict):
-            raise GraphError(f"node {nid!r} data must be a dict", code="invalid_data")
+        data = _collection(n.get("data"), nid, "data", "invalid_data", dict)
         no_model_read = data.get("no_model_read")
         if no_model_read:
-            raise GraphError(
-                "file_isolation_unavailable",
-                code="file_isolation_unavailable",
-            )
+            _graph_fail("file_isolation_unavailable", "file_isolation_unavailable")
 
         # Owned files & Rule 4 (read-only nodes must have empty owned_files)
-        raw_files = n.get("owned_files")
-        if raw_files is None:
-            raw_files = []
-        if not isinstance(raw_files, list):
-            raise GraphError(
-                f"node {nid!r} owned_files must be a list",
-                code="invalid_owned_file",
-            )
+        raw_files = _collection(n.get("owned_files"), nid, "owned_files", "invalid_owned_file", list)
         if typ in READONLY_NODE_TYPES and raw_files:
-            raise GraphError(
-                f"readonly node {nid!r} ({typ}) must have empty owned_files",
-                code="readonly_owns_files",
-            )
+            _graph_fail(f"readonly node {nid!r} ({typ}) must have empty owned_files", "readonly_owns_files")
         norm_files[nid] = [normalize_path(p) for p in raw_files]
         shared_res[nid] = extract_shared_resources(n)
 
@@ -1175,38 +1047,22 @@ def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=Non
         if stack_depth is None:
             stack_depth = 0
         if not _is_strict_int(stack_depth) or stack_depth < 0 or stack_depth > 1:
-            raise GraphError(
-                f"node {nid!r} stack_depth must be 0 or 1",
-                code="stack_depth_exceeded",
-            )
+            _graph_fail(f"node {nid!r} stack_depth must be 0 or 1", "stack_depth_exceeded")
 
         # Rule 5 + P2: None-safe size & budget_lines == 0 handled explicitly
-        size = n.get("size")
-        if size is None:
-            size = {}
-        if not isinstance(size, dict):
-            raise GraphError(f"node {nid!r} size must be a dict", code="invalid_size")
+        size = _collection(n.get("size"), nid, "size", "invalid_size", dict)
         _validate_implement_size_reuses(n, size)
         budget_lines = size.get("budget_lines")
         if budget_lines is not None:
             if not _is_finite_number(budget_lines) or budget_lines < 0:
-                raise GraphError(
-                    f"node {nid!r} has invalid budget_lines",
-                    code="invalid_budget_lines",
-                )
+                _graph_fail(f"node {nid!r} has invalid budget_lines", "invalid_budget_lines")
             estimate_lines = size.get("estimate_lines")
             if estimate_lines is None:
                 estimate_lines = 0
             if not _is_finite_number(estimate_lines) or estimate_lines < 0:
-                raise GraphError(
-                    f"node {nid!r} has invalid estimate_lines",
-                    code="invalid_size",
-                )
+                _graph_fail(f"node {nid!r} has invalid estimate_lines", "invalid_size")
             if estimate_lines > 2 * budget_lines:
-                raise GraphError(
-                    f"node {nid!r} estimate_lines {estimate_lines} exceeds 2x budget_lines {budget_lines}",
-                    code="oversized_node",
-                )
+                _graph_fail(f"node {nid!r} estimate_lines {estimate_lines} exceeds 2x budget_lines {budget_lines}", "oversized_node")
         _validate_repo_for_owned_files(n, norm_files.get(nid, raw_files))
 
         _validate_non_normal_data_placement(n)
@@ -1219,10 +1075,7 @@ def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=Non
         # Rule 3 / P0-5: never trust draft-supplied exclude_family on review nodes
         if typ == "review":
             if "exclude_family" in n or "excluded_families" in n:
-                raise GraphError(
-                    f"review node {nid!r} must not supply draft exclude_family",
-                    code="draft_exclude_family_forbidden",
-                )
+                _graph_fail(f"review node {nid!r} must not supply draft exclude_family", "draft_exclude_family_forbidden")
 
     # Rule 3 / §8.1 review topology validation
     _validate_review_topology(nodes, by_id, ancestors, require_reviews=require_reviews,
@@ -1239,10 +1092,7 @@ def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=Non
                 for pa in (norm_files[aid] if check_owned_files and aid not in unowned and bid not in unowned else ()):
                     for pb in norm_files[bid]:
                         if paths_overlap(pa, pb):
-                            raise GraphError(
-                                f"nodes {aid!r} and {bid!r} have overlapping owned_files ({pa!r}, {pb!r}) without hard_deps ordering",
-                                code="overlapping_owned_files",
-                            )
+                            _graph_fail(f"nodes {aid!r} and {bid!r} have overlapping owned_files ({pa!r}, {pb!r}) without hard_deps ordering", "overlapping_owned_files")
                 shared_conflict = shared_res[aid] & shared_res[bid]
                 if not shared_conflict:
                     for ka, na in shared_res[aid]:
@@ -1255,10 +1105,7 @@ def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=Non
                         if shared_conflict:
                             break
                 if shared_conflict:
-                    raise GraphError(
-                        f"nodes {aid!r} and {bid!r} conflict on shared_resources {sorted(shared_conflict)!r} without hard_deps ordering",
-                        code="overlapping_shared_resources",
-                    )
+                    _graph_fail(f"nodes {aid!r} and {bid!r} conflict on shared_resources {sorted(shared_conflict)!r} without hard_deps ordering", "overlapping_shared_resources")
 
     return True
 

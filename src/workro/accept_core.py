@@ -225,6 +225,13 @@ class AuditCaptureResult:
     audit_sha256: Optional[str] = None
     store_path: Optional[str] = None
 
+def _result_dict(obj: Any) -> Dict[str, Any]:
+    """Field dict for a result dataclass; tuples become lists for JSON-shaped callers."""
+    return {
+        name: list(value) if isinstance(value, tuple) else value
+        for name, value in ((name, getattr(obj, name)) for name in obj.__dataclass_fields__)
+    }
+
 @dataclass(frozen=True)
 
 class IntakeResult:
@@ -242,18 +249,7 @@ class IntakeResult:
     violations: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
-            "ok": self.ok,
-            "reason": self.reason,
-            "detail": self.detail,
-            "base_sha": self.base_sha,
-            "tip_sha": self.tip_sha,
-            "diff_sha256": self.diff_sha256,
-            "changed_files": list(self.changed_files),
-            "verdict_file": self.verdict_file,
-            "readonly": self.readonly,
-            "violations": list(self.violations),
-        }
+        return _result_dict(self)
 
 @dataclass(frozen=True)
 
@@ -275,21 +271,7 @@ class ReviewEvidenceResult:
     matched_line: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
-            "ok": self.ok,
-            "reason": self.reason,
-            "detail": self.detail,
-            "stale": self.stale,
-            "repo": self.repo,
-            "base_sha": self.base_sha,
-            "tip_sha": self.tip_sha,
-            "diff_sha256": self.diff_sha256,
-            "review_node": self.review_node,
-            "session": self.session,
-            "served_family": self.served_family,
-            "served_model": self.served_model,
-            "matched_line": self.matched_line,
-        }
+        return _result_dict(self)
 
 @dataclass(frozen=True)
 
@@ -305,15 +287,7 @@ class VerifyResult:
     commands_run: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
-            "ok": self.ok,
-            "reason": self.reason,
-            "detail": self.detail,
-            "red_class": self.red_class,
-            "failed_command": self.failed_command,
-            "exit_code": self.exit_code,
-            "commands_run": list(self.commands_run),
-        }
+        return _result_dict(self)
 
 @dataclass(frozen=True)
 
@@ -628,14 +602,9 @@ def _build_whitelisted_event(
         if isinstance(v, str) and v.strip():
             ev[k] = v.strip()
 
-    if _is_strict_int(exit_code):
-        ev["exit_code"] = exit_code
-    if _is_strict_int(pr_number) and pr_number >= 1:
-        ev["pr_number"] = pr_number
-    if _is_strict_int(attempt) and attempt >= 1:
-        ev["attempt"] = attempt
-    if _is_strict_int(fence) and fence >= 1:
-        ev["fence"] = fence
+    for key, val in (("exit_code", exit_code), ("pr_number", pr_number), ("attempt", attempt), ("fence", fence)):
+        if _is_strict_int(val) and (key == "exit_code" or val >= 1):
+            ev[key] = val
 
     if isinstance(routing, Mapping):
         for rk in ("placement", "agent", "model", "effort", "account", "family"):
@@ -656,61 +625,68 @@ def _safe_read_ledger_events(ledger: Ledger) -> Tuple[Optional[List[Dict[str, An
     except (LedgerError, OSError, ValueError) as exc:
         return None, "corrupt_ledger", f"unable to read ledger: {exc}"
 
-def _record_pr_open_failed(ledger: Ledger, *, reason: str, timestamp: float, **kwargs: Any) -> Optional[Dict[str, Any]]:
-    """Record a post-push PR-open failure without voiding a prior accept (retry open-pr idempotently)."""
-    safe_reason = reason.strip() if isinstance(reason, str) and reason.strip() else "pr_open_failed"
+def _append_whitelisted(
+    ledger: Ledger,
+    event_type: str,
+    *,
+    reason: str,
+    timestamp: float,
+    fallback: str,
+    keys: Tuple[str, ...],
+    per_field: bool,
+    fields: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Append a whitelisted ledger event, then a minimal fallback that never raises LedgerError."""
+    safe_reason = reason.strip() if isinstance(reason, str) and reason.strip() else fallback
     try:
-        ev = _build_whitelisted_event("pr_open_failed", timestamp=timestamp, reason=safe_reason, **kwargs)
+        ev = _build_whitelisted_event(event_type, timestamp=timestamp, reason=safe_reason, **fields)
         ledger.append(ev)
         return ev
     except LedgerError:
         pass
     except OSError:
         return None
-    minimal: Dict[str, Any] = {"type": "pr_open_failed", "timestamp": timestamp, "reason": safe_reason}
-    for k in ("repo", "commit", "sha", "diff_sha256", "exit_code", "status", "node"):
-        val = kwargs.get(k)
-        if isinstance(val, str) and val.strip():
-            minimal[k] = val.strip()
-        elif _is_strict_int(val):
-            minimal[k] = val
+    minimal: Dict[str, Any] = {"type": event_type, "timestamp": timestamp, "reason": safe_reason}
+    if per_field:
+        for key in keys:
+            val = fields.get(key)
+            if val is None:
+                continue
+            cand = dict(minimal)
+            cand[key] = val.strip() if isinstance(val, str) else val
+            try:
+                validate_event(cand)
+                minimal = cand
+            except LedgerError:
+                continue
+    else:
+        for key in keys:
+            val = fields.get(key)
+            if isinstance(val, str) and val.strip():
+                minimal[key] = val.strip()
+            elif _is_strict_int(val):
+                minimal[key] = val
     try:
         validate_event(minimal)
         ledger.append(minimal)
         return minimal
     except (LedgerError, OSError):
         return None
+
+def _record_pr_open_failed(ledger: Ledger, *, reason: str, timestamp: float, **kwargs: Any) -> Optional[Dict[str, Any]]:
+    """Record a post-push PR-open failure without voiding a prior accept (retry open-pr idempotently)."""
+    return _append_whitelisted(
+        ledger, "pr_open_failed", reason=reason, timestamp=timestamp, fallback="pr_open_failed",
+        keys=("repo", "commit", "sha", "diff_sha256", "exit_code", "status", "node"),
+        per_field=False, fields=kwargs,
+    )
 
 def _record_reject(ledger: Ledger, *, reason: str, timestamp: float, **kwargs: Any) -> Optional[Dict[str, Any]]:
     """Record a whitelisted reject event; falls back to minimal sanitized event so LedgerError never escapes."""
-    safe_reason = reason.strip() if isinstance(reason, str) and reason.strip() else "rejected"
-    try:
-        ev = _build_whitelisted_event("reject", timestamp=timestamp, reason=safe_reason, **kwargs)
-        ledger.append(ev)
-        return ev
-    except LedgerError:
-        pass
-    except OSError:
-        return None
-
-    # Fallback: build minimal reject event keeping only individually-validated safe fields.
-    minimal: Dict[str, Any] = {"type": "reject", "timestamp": timestamp, "reason": safe_reason}
-    for k in ("repo", "commit", "sha", "diff_sha256", "exit_code", "status"):
-        val = kwargs.get(k)
-        if val is None:
-            continue
-        cand = dict(minimal)
-        cand[k] = val.strip() if isinstance(val, str) else val
-        try:
-            validate_event(cand)
-            minimal = cand
-        except LedgerError:
-            continue
-    try:
-        validate_event(minimal)
-        ledger.append(minimal)
-        return minimal
-    except (LedgerError, OSError):
-        return None
+    return _append_whitelisted(
+        ledger, "reject", reason=reason, timestamp=timestamp, fallback="rejected",
+        keys=("repo", "commit", "sha", "diff_sha256", "exit_code", "status"),
+        per_field=True, fields=kwargs,
+    )
 
 __all__ = [name for name in globals() if not name.startswith("__")]
