@@ -117,6 +117,90 @@
 - 脱敏改动（共 1 处）：
   - `state-base`: 非测试模式状态根目录改为必填 `WORKRO_VM_STATE_BASE`（非根目录的绝对路径且不含 `..`，未设或非法以 `30` 拒绝）
 
+### 12. `vendor/legacy/scripts/vm/provider.sh`
+- 来源路径：`scripts/vm/provider.sh`
+- 角色：VM 服务商统一接口分发器（`--list` 与 `<provider> <action>` 分发、注册表目录防符号链接校验、改动/使用机器前经同仓 `../legion/policy.sh` 做 `PROVIDER_REPO` 出机门硬拦截，失败即关闭）
+- 脱敏改动（共 2 处）：
+  - `env-name`: 覆盖注册表目录的环境变量改名为 `WORKRO_VM_PROVIDERS_DIR`，并强制拒绝非绝对路径、`..` 与符号链接目录
+  - `symlink-guard`: 枚举与分发服务商脚本及加载 `policy.sh` 时拒绝符号链接
+
+### 13. `vendor/legacy/scripts/vm/providers/instabox.sh`
+- 来源路径：`scripts/vm/providers/instabox.sh`
+- 角色：Instabox 服务商实现（复用同仓 `lease.sh` 与 `instabox-api.sh`，提供 `accounts` / `caps` / `create` / `exec` / `exec-stdin` / `exec-json` / `job-*` / `push` / `pull` / `delete` / `list` / `slots` / `cost` 与零 Secrets/Vault 建后核对）
+- 脱敏改动（共 3 处）：
+  - `env-name`: CLI 路径覆盖变量改名为 `WORKRO_INSTABOX_BIN`（缺省 `instabox`）
+  - `state-check`: `ib_wl_dir` / `ib_account_of` / `caps` / `delete` / `cost` 均先校验 `vm_state_dir` / `vm_shared_path` 返回码与非空再拼路径
+  - `comments`: 清理私有网关与宿主专有名称，不引入私有主机名、邮箱、账户名或家目录路径
+
+### 14. `vendor/legacy/scripts/vm/free-breaker.sh`
+- 来源路径：`scripts/vm/free-breaker.sh`
+- 角色：免费档 VM 连续环境快败熔断公共库（复用同仓 `lease.sh` 的 `_lease_lock` / `_lease_unlock`，提供 `free_breaker_classify_create` / `free_breaker_check` / `free_breaker_record_env_fail` / `free_breaker_reset`）
+- 脱敏改动（共 0 处）：无（原本即无私有主机名、邮箱、账户名或硬编码路径）
+
+### 15. `vendor/legacy/scripts/vm/writer-setup.sh`
+- 来源路径：`scripts/vm/writer-setup.sh`
+- 角色：与服务商无关的 VM 写者镜像准备脚本（钉版本安装 CLI，拒绝未钉版本安装）
+- 脱敏改动（共 1 处）：
+  - `env-name`: 测试/覆写路径变量改名为 `WORKRO_PI_BIN` 与 `WORKRO_NPM_BIN`
+
+### 16. `vendor/legacy/scripts/codex-utils.sh`
+- 来源路径：`scripts/codex-utils.sh`
+- 角色：共享工具函数（`strip_secrets` / `glob_to_regex` 等），由 `grok-cli/runner.sh` 按相对路径 `../codex-utils.sh` source
+- 脱敏改动（共 0 处）：无
+
+### 17. `vendor/legacy/scripts/codex-cli/stall-watch.sh`
+- 来源路径：`scripts/codex-cli/stall-watch.sh`
+- 角色：CLI runner 的事件文件 mtime 停滞监控守护脚本，由 `grok-cli/runner.sh` 按相对路径 `../codex-cli/stall-watch.sh` 调用
+- 脱敏改动（共 0 处）：无
+
+### 18. `vendor/legacy/scripts/codex-cli/schema-strict-check.sh`
+- 来源路径：`scripts/codex-cli/schema-strict-check.sh`
+- 角色：Structured Outputs JSON Schema 严格校验工具，由 `grok-cli/runner.sh` 按相对路径 `../codex-cli/schema-strict-check.sh` 调用
+- 脱敏改动（共 0 处）：无
+
+### 19. `vendor/legacy/scripts/grok-cli/grok-home.sh`
+- 来源路径：`scripts/grok-cli/grok-home.sh`
+- 角色：私有 `GROK_HOME` 构造与凭据副本隔离库（去除刷新令牌、渲染 `sandbox.toml`、令牌泄漏扫描、隔离 `GH_ENV`）
+- 脱敏改动（共 1 处）：
+  - `auth-source`: `gh_src_auth` 移除 `$HOME/.grok/auth.json` 默认回退，改为必填 `GROK_AUTH_SOURCE`（绝对路径且不含 `..`，未设失败关闭）
+
+### 20. `vendor/legacy/scripts/grok-cli/sandbox.toml.template`
+- 来源路径：`scripts/grok-cli/sandbox.toml.template`
+- 角色：`grok-runner` 与 `grok-runner-ro` 沙箱配置模板（`minimal` 基底）
+- 脱敏改动（共 1 处）：
+  - `private-paths`: 移除宿主专有目录名与旧布局注释
+
+### 21. `vendor/legacy/scripts/grok-cli/install-sandbox.sh`
+- 来源路径：`scripts/grok-cli/install-sandbox.sh`
+- 角色：渲染并校验/安装 `sandbox.toml` 模板
+- 脱敏改动（共 1 处）：
+  - `paths`: 目标、临时目录与备份目录改为显式环境变量 `WORKRO_GROK_SANDBOX_DEST`、`WORKRO_GROK_SANDBOX_TMP`、`WORKRO_GROK_BACKUP_DIR`（非根目录绝对路径且不含 `..`，未设以 `22` 失败关闭）
+
+### 22. `vendor/legacy/scripts/grok-cli/review-schema.json`
+- 来源路径：`scripts/grok-cli/review-schema.json`
+- 角色：审查结论 JSON Schema（`additionalProperties: false`）
+- 脱敏改动（共 0 处）：无
+
+### 23. `vendor/legacy/scripts/grok-cli/review-schema.jq`
+- 来源路径：`scripts/grok-cli/review-schema.jq`
+- 角色：审查结论本地 `jq` 逐项复核脚本
+- 脱敏改动（共 0 处）：无
+
+### 24. `vendor/legacy/scripts/grok-cli/audit.sh`
+- 来源路径：`scripts/grok-cli/audit.sh`
+- 角色：Grok 只读审计门（`review` / `challenge`；隔离副本、私有 `GROK_HOME`、`review-schema.jq` 复核）
+- 脱敏改动（共 4 处）：
+  - `comment`: 移除私有网关专有名称
+  - `model-and-versions`: 移除 `../models.conf` 与本地版本文件隐式回退，改为显式环境变量 `GROK_AUDIT_MODEL` 及 `GROK_AUDIT_VERSIONS` / `WORKRO_GROK_AUDIT_VERSIONS_FILE`（未设失败关闭）
+  - `sandbox-check`: 移除对 `$HOME/.grok/sandbox.toml` 的直接读取，改为校验同目录模板 `sandbox.toml.template`
+  - `run-base`: 运行根目录改为必填 `WORKRO_GROK_AUDIT_BASE`（非根目录绝对路径且不含 `..`，未设以 `22` 失败关闭）
+
+### 25. `vendor/legacy/scripts/grok-cli/runner.sh`
+- 来源路径：`scripts/grok-cli/runner.sh`
+- 角色：Grok CLI 无头两阶段驱动与三层 cross-check（保持对 `../codex-utils.sh`、`../codex-cli/stall-watch.sh`、`../codex-cli/schema-strict-check.sh`、`./grok-home.sh`、`./sandbox.toml.template` 的相对路径解析）
+- 脱敏改动（共 1 处）：
+  - `cache-root`: 锁与控制面缓存根目录改为必填 `WORKRO_GROK_RUNNER_CACHE`（非根目录绝对路径且不含 `..`，未设以 `22` 失败关闭）
+
 ---
 
 ## 未收录文件（not vendored）
@@ -128,7 +212,6 @@
 - `scripts/cloud/dispatch-watch.sh` — `not vendored`：Orca 会话唤醒哨兵（强依赖 `orca` 定时自动化与会话编排，不负责直接向调用方返回指定 Cursor agent 的完成状态与分支提交；Cursor 云端结果由调用方轮询任务分支头，仓库不收录回收工具）。
 - `scripts/console/mainline_board.py` — `not vendored`：控制台看板状态回写工具（`agy-dispatch.sh` 检查文件存在后才调用，缺失时告警跳过）。
 - `scripts/console/repo-policy.json` — `not vendored`：旧控制台私有仓库策略清单（仅含真实私有仓库名与本机绝对路径）；改为由运维通过 `WORKRO_REPO_POLICY` 指定，未设则失败关闭。
-- `scripts/vm/providers/instabox.sh` — `not vendored`：反向 source `lease.sh`，不被入口脚本调用。
 
 ---
 
@@ -163,6 +246,13 @@
 | `WORKRO_INSTABOX_KEY_DIR` | `instabox-api.sh` | 非测试模式且账户 `key_source=file` 时必填（绝对路径且不含 `..`）；未设则失败关闭 | Instabox 文件密钥目录（`<dir>/<id>`），无内置默认值 |
 | `WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX` | `instabox-api.sh` | 账户 `key_source=keychain` 时必填（仅 `[A-Za-z0-9._-]`）；未设则失败关闭 | Instabox Keychain 服务名前缀（`<prefix>.<id>`），无内置默认值 |
 | `VM_STATE` / `VM_SHARED` / `VM_TIERS` / `CONSOLE_STATE` | `lease.sh`、`instabox-api.sh`、`suite-entry.sh` | 可选（非测试模式按 `WORKRO_VM_STATE_BASE` 约束生效；测试模式照单全收） | VM 租约状态目录、账户表、档次表与控制台状态目录 |
+| `WORKRO_VM_PROVIDERS_DIR` | `provider.sh` | 可选（非根目录绝对路径、无 `..`、非符号链接目录；未设默认同目录 `providers/`） | 服务商注册表目录覆盖 |
+| `WORKRO_INSTABOX_BIN` | `providers/instabox.sh` | 可选（缺省 `instabox`） | Instabox CLI 可执行路径覆盖（测试或隔离环境用） |
+| `WORKRO_PI_BIN` / `WORKRO_NPM_BIN` | `writer-setup.sh` | 可选（缺省 `pi` / `npm`） | 写者镜像脚本本机探测桩路径 |
+| `GROK_AUTH_SOURCE` | `grok-cli/grok-home.sh` | 构造私有 `GROK_HOME` 时必填（绝对路径、无 `..`）；未设失败关闭 | Grok 源凭据文件路径（不默认回退 `$HOME/.grok/auth.json`） |
+| `WORKRO_GROK_SANDBOX_DEST` / `WORKRO_GROK_SANDBOX_TMP` / `WORKRO_GROK_BACKUP_DIR` | `grok-cli/install-sandbox.sh` | 必填（非根目录绝对路径、无 `..`）；未设以 `22` 失败关闭 | `sandbox.toml` 写入目标、临时目录及覆盖前备份目录 |
+| `GROK_AUDIT_MODEL` / `WORKRO_GROK_AUDIT_BASE` / `WORKRO_GROK_AUDIT_VERSIONS_FILE` | `grok-cli/audit.sh` | 模型与运行根目录必填（运行根目录须非根目录绝对路径、无 `..`）；未设以 `22` 失败关闭 | Grok 审计门模型、运行隔离目录与可选认证版本清单 |
+| `WORKRO_GROK_RUNNER_CACHE` | `grok-cli/runner.sh` | 必填（非根目录绝对路径、无 `..`）；未设以 `22` 失败关闭 | Grok runner 锁与控制面缓存目录 |
 
 ## 行为变更（相对来源基线）
 

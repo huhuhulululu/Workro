@@ -20,7 +20,7 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "config"
 class CommittedExamplesTest(unittest.TestCase):
     def test_committed_example_bytes_match_reviewed_sha256(self):
         expected = {
-            "lanes.json": "aad29044e19e775d1fa0e9f1f14f2966018dcb8aa329dcd1a474326184e61fa6",
+            "lanes.json": "44b9c0aa9fbea450a7447ec52992ec16714c65a3db4e79796671040754b64b43",
             "limits.json": "8b78091be9c24549e70dd039947fffa57948d2c76b557d0cdea0cd7e5b64a1f0",
             "repo-policy.json": "d507b9cec10d0bf598b699e1f5956674a2bfe1df3c6d5b1816be823a43dbde83",
             "routing.json": "29c91dfdbbcf6743963a5c4ce38731f6765cea6a8f3d5aff8be6cba140d2e0cc",

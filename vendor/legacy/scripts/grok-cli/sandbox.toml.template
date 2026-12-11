@@ -1,0 +1,61 @@
+# grok-cli sandbox profiles —— 模板（唯一来源；不要手写展开，ADR-051）
+#
+# 两种用法，都由 grok-home.sh 的 gh_render_profiles 渲染，占位符必须全部展开：
+#   - 审计门 audit.sh / runner.sh / certify.sh：每次运行渲染进私有 GROK_HOME 的 sandbox.toml，
+#     __RUN_TMP__ = 本次运行专属临时目录，__EXTRA_RO__ = 额外只读目录（如 worktree 的 git 公共目录）
+#   - 用户级 ~/.grok/sandbox.toml：bash scripts/grok-cli/install-sandbox.sh（先备份再写，--check 查漂移），
+#     __RUN_TMP__ = ~/.cache/grok-sandbox/tmp，__EXTRA_RO__ 为空
+#
+# 为什么基底是 minimal（1.0.92 实测，假模型探针，见 ADR-051）：
+#   read-only / workspace 基底的读权限是整机，deny 只能逐项补洞（~/.claude/state、
+#   其他项目代码都读得到）；strict 还能读写 /tmp。minimal 只读工作目录、GROK_HOME 与启动所需的少数系统路径，
+#   其余一律拒绝。minimal 不给临时目录时所有工具都报 "workspace session not found"，所以放开一个专属临时目录。
+#
+# 网络：macOS 上 restrict_network 对子进程无效（官方文档 18-sandbox.md 注 1，2026-11-25 实测子进程能连本机端口）。
+#   审计门因此不给任何能起子进程联网的工具（只给 read_file / list_dir / grep），runner 的写文件档是残余风险。
+#
+# deny：minimal 本就不放行家目录，这里是纵深防御（工作目录恰好在家目录或其上级时仍挡住）。
+#   非通配条目按精确路径匹配（官方文档），目录本身与 /** 两种都写。
+# 不要 deny auth.json：Grok 在沙箱生效后才读凭据，禁读会 "Not signed in"；审计与 runner 用的是去掉刷新令牌的副本。
+
+# 写文件档（runner Phase A / B）：工作目录可写，系统命令目录只读，专属临时目录可写
+[profiles.grok-runner]
+extends = "minimal"
+restrict_network = true
+workspace_write = true
+read_only = ["/bin", "/usr", "/System", "/Library", "/opt/homebrew", "/private/etc", "/private/var/db"__EXTRA_RO__]
+read_write = ["__RUN_TMP__"]
+deny = [
+  "__HOME__/.ssh/**",
+  "__HOME__/.aws/**",
+  "__HOME__/.config/gh/**",
+  "__HOME__/.grok/mcp_credentials.json",
+  "__HOME__/.gnupg",
+  "__HOME__/.gnupg/**",
+  "__HOME__/.config",
+  "__HOME__/.config/**",
+  "__HOME__/.claude/state",
+  "__HOME__/.claude/state/**",
+  "**/.env",
+  "**/.env.*",
+]
+
+# 只读档（审计门 audit.sh / certify.sh）：只读工作目录（专属副本），不放开系统命令目录
+[profiles.grok-runner-ro]
+extends = "minimal"
+restrict_network = true
+read_write = ["__RUN_TMP__"]
+deny = [
+  "__HOME__/.ssh/**",
+  "__HOME__/.aws/**",
+  "__HOME__/.config/gh/**",
+  "__HOME__/.grok/mcp_credentials.json",
+  "__HOME__/.gnupg",
+  "__HOME__/.gnupg/**",
+  "__HOME__/.config",
+  "__HOME__/.config/**",
+  "__HOME__/.claude/state",
+  "__HOME__/.claude/state/**",
+  "**/.env",
+  "**/.env.*",
+]

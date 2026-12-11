@@ -358,12 +358,11 @@ class VmLeaseScenarioTableTests(unittest.TestCase):
         with config_test_dir() as tmp:
             root = Path(tmp)
             provider, _, p_state = _write_fake_provider(root, _default_provider_cfg())
-            cfg_dir = _write_adapter_config(root)
+            cfg_dir = _write_adapter_config(root, provider_cmd=provider)
             tarball = _make_tarball(root / "suite.tar")
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "WORKRO_CONFIG_DIR": str(cfg_dir),
-                "PROVIDER_CMD": str(provider),
                 "PROVIDER_REPO": "example/repo",
                 "VM_STATE": str(root / "vm-state"),
             }
@@ -387,12 +386,11 @@ class VmLeaseScenarioTableTests(unittest.TestCase):
             root = Path(tmp)
             cfg = _default_provider_cfg()
             provider, cfg_path, p_state = _write_fake_provider(root, cfg)
-            cfg_dir = _write_adapter_config(root)
+            cfg_dir = _write_adapter_config(root, provider_cmd=provider)
             tarball = _make_tarball(root / "suite.tar")
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "WORKRO_CONFIG_DIR": str(cfg_dir),
-                "PROVIDER_CMD": str(provider),
                 "PROVIDER_REPO": "example/repo",
                 "VM_STATE": str(root / "vm-state"),
             }
@@ -417,11 +415,10 @@ class VmLeaseScenarioTableTests(unittest.TestCase):
         with config_test_dir() as tmp:
             root = Path(tmp)
             provider, _, p_state = _write_fake_provider(root, _default_provider_cfg())
-            cfg_dir = _write_adapter_config(root)
+            cfg_dir = _write_adapter_config(root, provider_cmd=provider)
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "WORKRO_CONFIG_DIR": str(cfg_dir),
-                "PROVIDER_CMD": str(provider),
                 "PROVIDER_REPO": "example/repo",
                 "VM_STATE": str(root / "vm-state"),
                 "WORKRO_VM_SSH_KEY": "/tmp/forbid-me",
@@ -434,14 +431,32 @@ class VmLeaseScenarioTableTests(unittest.TestCase):
             )
             self.assertEqual(_read_provider_calls(p_state), [])
 
-    def test_scenario_lanes_json_registers_instabox_vm_unprobed(self) -> None:
-        lanes = json.loads((REPO_ROOT / "config" / "lanes.json").read_text(encoding="utf-8"))["lanes"]
-        by_id = {lane["id"]: lane for lane in lanes}
+    def test_scenario_lanes_json_registers_instabox_vm_and_grok_vm_unprobed(self) -> None:
+        from workro import schema
+        lanes_doc = json.loads((REPO_ROOT / "config" / "lanes.json").read_text(encoding="utf-8"))
+        self.assertTrue(schema.validate(lanes_doc, schema.LANES))
+        by_id = {lane["id"]: lane for lane in lanes_doc["lanes"]}
+
         self.assertIn("instabox-vm", by_id)
-        entry = by_id["instabox-vm"]
-        self.assertEqual(entry["status"], "entry_present_unprobed")
-        self.assertEqual(entry["entry"], "scripts/vm/keyless_entry.py")
-        self.assertNotEqual(entry["status"], "live")
+        ib = by_id["instabox-vm"]
+        self.assertEqual(ib["status"], "entry_present_unprobed")
+        self.assertEqual(ib["placement"], "vm_pro")
+        self.assertEqual(ib["entry"], "scripts/vm/keyless_entry.py")
+        self.assertNotEqual(ib["status"], "live")
+        self.assertNotEqual(ib["key"], "direct")
+
+        self.assertIn("grok-vm", by_id)
+        gv = by_id["grok-vm"]
+        self.assertEqual(gv["agent"], "grok")
+        self.assertEqual(gv["account_lane"], "grok")
+        self.assertEqual(gv["placement"], "vm_pro")
+        self.assertEqual(gv["status"], "entry_present_unprobed")
+        self.assertEqual(gv["entry"], "scripts/vm/keyless_entry.py")
+        self.assertNotEqual(gv["status"], "live")
+        self.assertNotEqual(gv["key"], "direct")
+        self.assertIn("normal only", gv["probe"])
+        self.assertIn("cap 2", gv["probe"])
+        self.assertIn("no long-lived GitHub or owner credentials", gv["probe"])
 
 
 if __name__ == "__main__":

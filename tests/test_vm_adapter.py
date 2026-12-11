@@ -617,12 +617,81 @@ class SubprocessSandboxTests(unittest.TestCase):
             self.assertEqual(adapter.acquire().status, "unknown")
 
     def test_env_allowlist_rejects_forbidden_home_ssh_and_legacy_key_vars(self):
+        self.assertEqual(
+            KEYLESS_ENV_ALLOWLIST,
+            ("PROVIDER_REPO", "VM_STATE", "TMPDIR", "LANG", "LC_ALL"),
+        )
         with config_test_dir() as tmp:
             cfg_dir, _, _ = _write_fake_entry(Path(tmp), [])
             for forbidden in ("HOME", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "WORKRO_VM_SSH_KEY", "VM_SSH_KEY"):
                 with self.subTest(forbidden=forbidden):
                     with self.assertRaises(ValueError):
                         VMLeaseAdapter(config_dir=cfg_dir, env_allowlist=(forbidden,))
+
+    def test_operator_config_vm_provider_cmd_validated_and_ambient_stripped(self):
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            provider = root / "fake-provider"
+            provider.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            provider.chmod(0o755)
+            entry = root / "env-echo-entry"
+            dump = root / "child.env"
+            entry.write_text(
+                "#!/bin/sh\n"
+                f'printf \'PROVIDER_CMD=%s\\n\' "${{PROVIDER_CMD:-}}" > "{dump}"\n'
+                'printf \'{"status":"leased","handle":"h-cfg"}\\n\'\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            entry.chmod(0o755)
+
+            cfg_dir = root / "cfg"
+            cfg_dir.mkdir()
+            # Without vm_provider_cmd in config.json, ambient PROVIDER_CMD is stripped under KEYLESS_ENV_ALLOWLIST.
+            (cfg_dir / "config.json").write_text(json.dumps({"vm_lease_entry": str(entry)}), encoding="utf-8")
+            a_no_prov = VMLeaseAdapter(
+                env={"WORKRO_CONFIG_DIR": str(cfg_dir), "PROVIDER_CMD": str(provider)},
+                env_allowlist=KEYLESS_ENV_ALLOWLIST,
+            )
+            self.assertEqual(a_no_prov.acquire().status, "leased")
+            self.assertEqual(dump.read_text(encoding="utf-8").strip(), "PROVIDER_CMD=")
+
+            # With vm_provider_cmd in operator config.json, PROVIDER_CMD is injected from trusted config.
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"vm_lease_entry": str(entry), "vm_provider_cmd": str(provider)}),
+                encoding="utf-8",
+            )
+            a_with_prov = VMLeaseAdapter(
+                env={"WORKRO_CONFIG_DIR": str(cfg_dir), "PROVIDER_CMD": "/untrusted/override"},
+                env_allowlist=KEYLESS_ENV_ALLOWLIST,
+            )
+            self.assertEqual(a_with_prov.acquire().status, "leased")
+            self.assertEqual(dump.read_text(encoding="utf-8").strip(), f"PROVIDER_CMD={provider}")
+
+            # Invalid vm_provider_cmd (shell or symlink) rejected fail-closed.
+            sym_prov = root / "sym-prov"
+            sym_prov.symlink_to(provider)
+            for bad_prov in ("/bin/sh", str(sym_prov), "relative/prov"):
+                (cfg_dir / "config.json").write_text(
+                    json.dumps({"vm_lease_entry": str(entry), "vm_provider_cmd": bad_prov}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError):
+                    VMLeaseAdapter(config_dir=cfg_dir)
+
+            # Post-init tampering of vm_provider_cmd to symlink is refused before exec.
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"vm_lease_entry": str(entry), "vm_provider_cmd": str(provider)}),
+                encoding="utf-8",
+            )
+            a_tamper = VMLeaseAdapter(config_dir=cfg_dir)
+            other = root / "other-prov"
+            other.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            other.chmod(0o755)
+            provider.unlink()
+            provider.symlink_to(other)
+            with self.assertRaises(ValueError):
+                a_tamper.acquire()
 
 
 class AdapterRunAndLegacyKeyGuardTests(unittest.TestCase):

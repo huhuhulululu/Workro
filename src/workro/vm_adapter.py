@@ -38,7 +38,7 @@ DEFAULT_MAX_OUTPUT_BYTES = 65536
 MAX_OUTPUT_LIMIT = 1048576
 QUIET_HTTP_CODES = frozenset({401, 403, 429})
 DENY_HTTP_CODES = frozenset({400, 404, 422})
-KEYLESS_ENV_ALLOWLIST = ("PROVIDER_CMD", "PROVIDER_REPO", "VM_STATE", "TMPDIR", "LANG", "LC_ALL")
+KEYLESS_ENV_ALLOWLIST = ("PROVIDER_REPO", "VM_STATE", "TMPDIR", "LANG", "LC_ALL")
 FORBIDDEN_LEGACY_KEY_VARS = frozenset({"WORKRO_VM_SSH_KEY", "VM_SSH_KEY"})
 FORBIDDEN_ENV_ALLOWLIST_VARS = frozenset({
     "HOME", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "WORKRO_VM_SSH_KEY", "VM_SSH_KEY",
@@ -124,10 +124,18 @@ def _validate_entry(entry):
     return entry
 
 
+def load_lease_config(config_dir=None, env=None):
+    """Load vm_lease_entry and optional vm_provider_cmd from WORKRO_CONFIG_DIR/config.json."""
+    cfg = read_config_object(resolve_config_dir(config_dir=config_dir, env=env) / "config.json")
+    entry = _validate_entry(cfg.get("vm_lease_entry"))
+    raw_provider = cfg.get("vm_provider_cmd")
+    provider_cmd = None if raw_provider is None else _validate_entry(raw_provider)
+    return entry, provider_cmd
+
+
 def load_lease_entry(config_dir=None, env=None):
     """Load and validate vm_lease_entry strictly from WORKRO_CONFIG_DIR/config.json."""
-    cfg = read_config_object(resolve_config_dir(config_dir=config_dir, env=env) / "config.json")
-    return _validate_entry(cfg.get("vm_lease_entry"))
+    return load_lease_config(config_dir=config_dir, env=env)[0]
 
 
 def _has_forbidden_legacy_key_env(source_env):
@@ -196,12 +204,27 @@ def _build_env(source_env, allowlist):
     return out
 
 
-def _kill_process_group(proc):
-    try:
-        if os.name == "posix":
-            os.killpg(proc.pid, signal.SIGKILL)
-        else:
+def _kill_process_group(proc, *, graceful_s=0.5):
+    """Terminate a child process group cleanly (SIGTERM grace, then SIGKILL)."""
+    if os.name != "posix":
+        try:
             proc.kill()
+        except OSError:
+            pass
+        return
+    if graceful_s > 0:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=graceful_s)
+        except subprocess.TimeoutExpired:
+            pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
     except OSError:
@@ -211,46 +234,85 @@ def _kill_process_group(proc):
             pass
 
 
-def _run_capped_detail(argv, timeout, env, max_bytes):
-    deadline = time.monotonic() + timeout
+def _run_proc_capped(
+    argv, timeout, env, max_stdout_bytes, *,
+    capture_stderr=False, max_stderr_bytes=65536, on_spawn=None, graceful_kill_s=0.5,
+):
+    """Run argv in its own process group with monotonic timeout and capped output."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    stderr_target = subprocess.PIPE if capture_stderr else subprocess.DEVNULL
     try:
         proc = subprocess.Popen(
-            argv, shell=False, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+            list(argv), shell=False, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=stderr_target, env=env,
             start_new_session=(os.name == "posix"),
         )
     except OSError:
-        return None, None, "spawn_failed"
-    chunks, total = [], 0
+        return None, None, b"", "spawn_failed"
+    if on_spawn is not None:
+        on_spawn(proc)
+    out_chunks, err_chunks = [], []
+    out_total, err_total = 0, 0
     try:
         with selectors.DefaultSelector() as sel:
-            sel.register(proc.stdout, selectors.EVENT_READ)
-            fd = proc.stdout.fileno()
-            while True:
+            sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+            active_fds = 1
+            if capture_stderr and proc.stderr is not None:
+                sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+                active_fds += 1
+            while active_fds > 0:
                 rem = deadline - time.monotonic()
-                if rem <= 0 or not sel.select(rem):
+                if rem <= 0:
                     raise subprocess.TimeoutExpired(argv, timeout)
-                data = os.read(fd, min(4096, max_bytes - total + 1))
-                if not data:
-                    break
-                total += len(data)
-                if total > max_bytes:
-                    _kill_process_group(proc)
-                    proc.wait()
-                    return None, None, "output_overflow"
-                chunks.append(data)
+                events = sel.select(rem)
+                if not events:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                for key, _ in events:
+                    fd = key.fileobj.fileno()
+                    if key.data == "stdout":
+                        data = os.read(fd, min(4096, max_stdout_bytes - out_total + 1))
+                        if not data:
+                            active_fds -= 1
+                            if capture_stderr:
+                                sel.unregister(key.fileobj)
+                            continue
+                        out_total += len(data)
+                        if out_total > max_stdout_bytes:
+                            _kill_process_group(proc, graceful_s=graceful_kill_s)
+                            proc.wait()
+                            return None, None, b"".join(err_chunks), "output_overflow"
+                        out_chunks.append(data)
+                    else:
+                        data = os.read(fd, 4096)
+                        if not data:
+                            active_fds -= 1
+                            sel.unregister(key.fileobj)
+                            continue
+                        if err_total < max_stderr_bytes:
+                            keep = data[: max_stderr_bytes - err_total]
+                            err_chunks.append(keep)
+                            err_total += len(keep)
         rc = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
-        _kill_process_group(proc)
+        _kill_process_group(proc, graceful_s=graceful_kill_s)
         proc.wait()
-        return None, None, "outer_timeout"
+        return None, None, b"".join(err_chunks), "outer_timeout"
     except OSError:
-        _kill_process_group(proc)
+        _kill_process_group(proc, graceful_s=graceful_kill_s)
         proc.wait()
-        return None, None, "exec_failed"
+        return None, None, b"".join(err_chunks), "exec_failed"
     finally:
+        if on_spawn is not None:
+            on_spawn(None)
         proc.stdout.close()
-    return rc, b"".join(chunks), None
+        if proc.stderr is not None:
+            proc.stderr.close()
+    return rc, b"".join(out_chunks), b"".join(err_chunks), None
+
+
+def _run_capped_detail(argv, timeout, env, max_bytes):
+    rc, raw, _, fail_reason = _run_proc_capped(argv, timeout, env, max_bytes)
+    return rc, raw, fail_reason
 
 
 def _run_capped(argv, timeout, env, max_bytes):
@@ -324,212 +386,50 @@ def _map_run_result(rc, doc, *, fail_reason=None):
         )
     if rc not in (0, 2, 3, 4):
         code = doc.get("http_status") if isinstance(doc, dict) else None
-        return RunResult(
-            status="error",
-            error=f"unexpected_rc_{rc}",
-            raw_rc=rc,
-            http_status=code,
-            ambiguous=True,
-        )
+        return RunResult(status="error", error=f"unexpected_rc_{rc}", raw_rc=rc, http_status=code, ambiguous=True)
     if doc is None:
-        return RunResult(
-            status="error",
-            error="malformed_run_output",
-            raw_rc=rc,
-            ambiguous=True,
-        )
+        return RunResult(status="error", error="malformed_run_output", raw_rc=rc, ambiguous=True)
 
     st = doc["status"]
-    exit_code = doc.get("exit_code")
-    sig = doc.get("signal")
     timed_out_raw = doc.get("timed_out")
-    timed_out = timed_out_raw if timed_out_raw is not None else (st == "timeout")
-    oom_killed = bool(doc.get("oom_killed", False))
-    truncated = bool(doc.get("truncated", False))
-    invalid_utf8 = bool(doc.get("invalid_utf8", False))
-    stdout = doc.get("stdout") or ""
-    stderr = doc.get("stderr") or ""
-    error = doc.get("error") or doc.get("reason") or ""
-    duration_ms = doc.get("duration_ms")
-    raw_rc = doc.get("raw_rc") if doc.get("raw_rc") is not None else rc
-    http_status = doc.get("http_status")
-    ambiguous = bool(doc.get("ambiguous", False))
+    base = {
+        "exit_code": doc.get("exit_code"),
+        "signal": doc.get("signal"),
+        "timed_out": timed_out_raw if timed_out_raw is not None else (st == "timeout"),
+        "oom_killed": bool(doc.get("oom_killed", False)),
+        "truncated": bool(doc.get("truncated", False)),
+        "invalid_utf8": bool(doc.get("invalid_utf8", False)),
+        "stdout": doc.get("stdout") or "",
+        "stderr": doc.get("stderr") or "",
+        "error": doc.get("error") or doc.get("reason") or "",
+        "duration_ms": doc.get("duration_ms"),
+        "raw_rc": doc.get("raw_rc") if doc.get("raw_rc") is not None else rc,
+        "http_status": doc.get("http_status"),
+        "ambiguous": bool(doc.get("ambiguous", False)),
+    }
 
-    if ambiguous:
-        return RunResult(
-            status="error",
-            exit_code=exit_code,
-            signal=sig,
-            timed_out=timed_out,
-            oom_killed=oom_killed,
-            truncated=truncated,
-            invalid_utf8=invalid_utf8,
-            stdout=stdout,
-            stderr=stderr,
-            error=error or "ambiguous_run_result",
-            duration_ms=duration_ms,
-            raw_rc=raw_rc,
-            http_status=http_status,
-            ambiguous=True,
-        )
-
+    if base["ambiguous"]:
+        return RunResult(status="error", **{**base, "error": base["error"] or "ambiguous_run_result", "ambiguous": True})
     if rc in (2, 3, 4):
         if st != "error":
-            return RunResult(
-                status="error",
-                exit_code=exit_code,
-                signal=sig,
-                timed_out=timed_out,
-                oom_killed=oom_killed,
-                truncated=truncated,
-                invalid_utf8=invalid_utf8,
-                stdout=stdout,
-                stderr=stderr,
-                error=error or f"contradictory_run_rc_{rc}",
-                duration_ms=duration_ms,
-                raw_rc=raw_rc,
-                http_status=http_status,
-                ambiguous=True,
-            )
-        return RunResult(
-            status="error",
-            exit_code=exit_code,
-            signal=sig,
-            timed_out=timed_out,
-            oom_killed=oom_killed,
-            truncated=truncated,
-            invalid_utf8=invalid_utf8,
-            stdout=stdout,
-            stderr=stderr,
-            error=error or f"run_rc_{rc}",
-            duration_ms=duration_ms,
-            raw_rc=raw_rc,
-            http_status=http_status,
-            ambiguous=False,
-        )
+            return RunResult(status="error", **{**base, "error": base["error"] or f"contradictory_run_rc_{rc}", "ambiguous": True})
+        return RunResult(status="error", **{**base, "error": base["error"] or f"run_rc_{rc}", "ambiguous": False})
 
     # rc == 0 and not ambiguous
     if st == "exited":
-        if exit_code is None or timed_out or oom_killed or error or http_status not in (None, 200):
-            return RunResult(
-                status="error",
-                exit_code=exit_code,
-                signal=sig,
-                timed_out=timed_out,
-                oom_killed=oom_killed,
-                truncated=truncated,
-                invalid_utf8=invalid_utf8,
-                stdout=stdout,
-                stderr=stderr,
-                error=error or "contradictory_exited_result",
-                duration_ms=duration_ms,
-                raw_rc=raw_rc,
-                http_status=http_status,
-                ambiguous=True,
-            )
-        return RunResult(
-            status="exited",
-            exit_code=exit_code,
-            signal=sig,
-            timed_out=False,
-            oom_killed=False,
-            truncated=truncated,
-            invalid_utf8=invalid_utf8,
-            stdout=stdout,
-            stderr=stderr,
-            error="",
-            duration_ms=duration_ms,
-            raw_rc=raw_rc,
-            http_status=http_status,
-            ambiguous=False,
-        )
-
+        if (base["exit_code"] is None or base["timed_out"] or base["oom_killed"]
+                or base["error"] or base["http_status"] not in (None, 200)):
+            return RunResult(status="error", **{**base, "error": base["error"] or "contradictory_exited_result", "ambiguous": True})
+        return RunResult(status="exited", **{**base, "timed_out": False, "oom_killed": False, "error": "", "ambiguous": False})
     if st == "timeout":
-        if timed_out_raw is False or http_status not in (None, 200):
-            return RunResult(
-                status="error",
-                exit_code=exit_code,
-                signal=sig,
-                timed_out=timed_out,
-                oom_killed=oom_killed,
-                truncated=truncated,
-                invalid_utf8=invalid_utf8,
-                stdout=stdout,
-                stderr=stderr,
-                error=error or "contradictory_timeout_result",
-                duration_ms=duration_ms,
-                raw_rc=raw_rc,
-                http_status=http_status,
-                ambiguous=True,
-            )
-        return RunResult(
-            status="timeout",
-            exit_code=exit_code,
-            signal=sig,
-            timed_out=True,
-            oom_killed=oom_killed,
-            truncated=truncated,
-            invalid_utf8=invalid_utf8,
-            stdout=stdout,
-            stderr=stderr,
-            error=error,
-            duration_ms=duration_ms,
-            raw_rc=raw_rc,
-            http_status=http_status,
-            ambiguous=False,
-        )
-
+        if timed_out_raw is False or base["http_status"] not in (None, 200):
+            return RunResult(status="error", **{**base, "error": base["error"] or "contradictory_timeout_result", "ambiguous": True})
+        return RunResult(status="timeout", **{**base, "timed_out": True, "ambiguous": False})
     if st == "killed":
-        if http_status not in (None, 200):
-            return RunResult(
-                status="error",
-                exit_code=exit_code,
-                signal=sig,
-                timed_out=timed_out,
-                oom_killed=oom_killed,
-                truncated=truncated,
-                invalid_utf8=invalid_utf8,
-                stdout=stdout,
-                stderr=stderr,
-                error=error or "contradictory_killed_result",
-                duration_ms=duration_ms,
-                raw_rc=raw_rc,
-                http_status=http_status,
-                ambiguous=True,
-            )
-        return RunResult(
-            status="killed",
-            exit_code=exit_code,
-            signal=sig,
-            timed_out=timed_out,
-            oom_killed=oom_killed,
-            truncated=truncated,
-            invalid_utf8=invalid_utf8,
-            stdout=stdout,
-            stderr=stderr,
-            error=error,
-            duration_ms=duration_ms,
-            raw_rc=raw_rc,
-            http_status=http_status,
-            ambiguous=False,
-        )
-
-    return RunResult(
-        status="error",
-        exit_code=exit_code,
-        signal=sig,
-        timed_out=timed_out,
-        oom_killed=oom_killed,
-        truncated=truncated,
-        invalid_utf8=invalid_utf8,
-        stdout=stdout,
-        stderr=stderr,
-        error=error or "run_error",
-        duration_ms=duration_ms,
-        raw_rc=raw_rc,
-        http_status=http_status,
-        ambiguous=False,
-    )
+        if base["http_status"] not in (None, 200):
+            return RunResult(status="error", **{**base, "error": base["error"] or "contradictory_killed_result", "ambiguous": True})
+        return RunResult(status="killed", **{**base, "ambiguous": False})
+    return RunResult(status="error", **{**base, "error": base["error"] or "run_error", "ambiguous": False})
 
 
 def _map_result(mode, rc, doc, handle=None):
@@ -568,18 +468,26 @@ class VMLeaseAdapter:
         self._env_is_implicit = env is None
         src_env = os.environ if env is None else env
         self._legacy_ssh_key_present = _has_forbidden_legacy_key_env(src_env)
-        self.entry = load_lease_entry(config_dir=config_dir, env=env)
+        self.entry, self.provider_cmd = load_lease_config(config_dir=config_dir, env=env)
         self.timeout = float(timeout)
         self.max_output_bytes = max_output_bytes
         self._child_env = _build_env(env, env_allowlist)
+        if self.provider_cmd is not None:
+            self._child_env["PROVIDER_CMD"] = self.provider_cmd
 
     def _has_legacy_ssh_key(self):
         return self._legacy_ssh_key_present or (
             self._env_is_implicit and _has_forbidden_legacy_key_env(os.environ)
         )
 
+    def _validated_entry(self):
+        entry = _validate_entry(self.entry)
+        if self.provider_cmd is not None:
+            _validate_entry(self.provider_cmd)
+        return entry
+
     def _exec(self, cmd, args):
-        argv = [_validate_entry(self.entry), cmd] + _validate_args(args)
+        argv = [self._validated_entry(), cmd] + _validate_args(args)
         rc, raw = _run_capped(argv, self.timeout, self._child_env, self.max_output_bytes)
         return rc, (None if raw is None else _parse_output(raw))
 
@@ -611,7 +519,7 @@ class VMLeaseAdapter:
                 return RunResult(status="error", error="lease_already_consumed")
         run_args = _prepare_run_args(args, suite_timeout)
         outer_timeout = min(MAX_TIMEOUT_S, float(suite_timeout) + float(run_overhead_s))
-        argv = [_validate_entry(self.entry), "run", lease.handle] + run_args
+        argv = [self._validated_entry(), "run", lease.handle] + run_args
         rc, raw, fail_reason = _run_capped_detail(argv, outer_timeout, self._child_env, max_output_bytes)
         doc = None if raw is None else _parse_run_output(raw)
         return _map_run_result(rc, doc, fail_reason=fail_reason)
