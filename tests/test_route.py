@@ -2699,7 +2699,12 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
         from workro.route import DELIVERABLE_REVIEW_PLACEMENTS
 
         self.assertIsInstance(DELIVERABLE_REVIEW_PLACEMENTS, frozenset)
-        self.assertEqual(DELIVERABLE_REVIEW_PLACEMENTS, frozenset({"local", "remote-a"}))
+        self.assertEqual(DELIVERABLE_REVIEW_PLACEMENTS, frozenset({"local", "remote-a", "agy_cloud"}))
+
+    def _pause_agy_cloud(self, config):
+        for lane in config["lanes"]["lanes"]:
+            if lane.get("id") == "agy-cloud":
+                lane["paused"] = True
 
     def test_a_local_review_at_capacity_with_cloud_rating_returns_backpressure(self):
         extra = [
@@ -2721,11 +2726,12 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
             local_state="exhausted",
             extra_non_local_lanes=extra,
         )
+        self._pause_agy_cloud(config)
         res = route(node, config, snapshot, self.NOW)
         self.assertIsNone(res["placement"], res)
         self.assertEqual(res["reason"], "backpressure", res)
         self.assertIn(
-            {"cand": "agy-cloud/gemini-2.5-pro", "reason": "review_placement_not_deliverable"},
+            {"cand": "agy-cloud/gemini-2.5-pro", "reason": "lane_paused"},
             res["excluded"],
         )
         self.assertIn(
@@ -2737,19 +2743,15 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
             res["excluded"],
         )
 
-    def test_b_local_slot_free_picks_local_cross_family_review_lane(self):
+    def test_b_local_slot_free_picks_off_machine_cross_family_review_lane(self):
         node, config, snapshot = self._build_env(local_state="enough")
         res = route(node, config, snapshot, self.NOW)
-        self.assertEqual(res["placement"], "local", res)
-        self.assertEqual(res["lane_id"], "grok-local", res)
-        self.assertEqual(res["family"], "xai", res)
-        self.assertEqual(res["agent"], "grok", res)
-        self.assertIn(
-            {"cand": "agy-cloud/gemini-2.5-pro", "reason": "review_placement_not_deliverable"},
-            res["excluded"],
-        )
+        self.assertEqual(res["placement"], "agy_cloud", res)
+        self.assertEqual(res["lane_id"], "agy-cloud", res)
+        self.assertEqual(res["family"], "google", res)
+        self.assertEqual(res["agent"], "agy", res)
 
-    def test_c_review_with_only_cloud_ratings_and_no_local_lane_returns_no_legal_candidate(self):
+    def test_c_review_with_only_cloud_ratings_and_no_local_lane_selects_agy_cloud(self):
         for local_state in ("enough", "exhausted"):
             with self.subTest(local_state=local_state):
                 node, config, snapshot = self._build_env(
@@ -2760,12 +2762,10 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
                     r for r in config["routing"]["ratings"] if r["id"] == "review-agy"
                 ]
                 res = route(node, config, snapshot, self.NOW)
-                self.assertIsNone(res["placement"], res)
-                self.assertEqual(res["reason"], "no_legal_candidate", res)
-                self.assertEqual(
-                    res["excluded"],
-                    [{"cand": "agy-cloud/gemini-2.5-pro", "reason": "review_placement_not_deliverable"}],
-                )
+                self.assertEqual(res["placement"], "agy_cloud", res)
+                self.assertEqual(res["lane_id"], "agy-cloud", res)
+                self.assertEqual(res["family"], "google", res)
+                self.assertEqual(res["agent"], "agy", res)
 
     def test_d_implement_nodes_still_route_to_cloud_placements_unchanged(self):
         node, config, snapshot = self._build_env(
@@ -2784,6 +2784,7 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
     def test_local_review_non_capacity_blocker_still_returns_no_legal_candidate(self):
         # Local grok quota exhausted while local capacity is also exhausted -> no_legal_candidate (not backpressure).
         node, config, snapshot = self._build_env(local_state="exhausted")
+        self._pause_agy_cloud(config)
         for acct in snapshot["accounts"]:
             if acct["lane"] == "grok":
                 acct["state"] = "exhausted"
@@ -2792,7 +2793,7 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
         self.assertIsNone(res["placement"], res)
         self.assertEqual(res["reason"], "no_legal_candidate", res)
         self.assertIn(
-            {"cand": "agy-cloud/gemini-2.5-pro", "reason": "review_placement_not_deliverable"},
+            {"cand": "agy-cloud/gemini-2.5-pro", "reason": "lane_paused"},
             res["excluded"],
         )
         self.assertIn(
@@ -2806,6 +2807,7 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
             include_local_review_lanes=False,
             include_second_local_family=True,
         )
+        config2["lanes"]["lanes"] = [lane for lane in config2["lanes"]["lanes"] if lane.get("id") != "agy-cloud"]
         config2["lanes"]["lanes"][-1].update({"id": "agy-claude", "account_lane": "agy"})
         snapshot2["accounts"] = [
             {
@@ -2835,6 +2837,7 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
             local_state="exhausted",
             include_second_local_family=False,
         )
+        self._pause_agy_cloud(config_one)
         res_one = route(node_one, config_one, snapshot_one, self.NOW)
         self.assertIsNone(res_one["placement"], res_one)
         self.assertEqual(res_one["reason"], "no_legal_candidate", res_one)
@@ -2845,11 +2848,12 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
             local_state="exhausted",
             include_second_local_family=True,
         )
+        self._pause_agy_cloud(config_two)
         res_two = route(node_two, config_two, snapshot_two, self.NOW)
         self.assertIsNone(res_two["placement"], res_two)
         self.assertEqual(res_two["reason"], "backpressure", res_two)
         self.assertIn(
-            {"cand": "agy-cloud/gemini-2.5-pro", "reason": "review_placement_not_deliverable"},
+            {"cand": "agy-cloud/gemini-2.5-pro", "reason": "lane_paused"},
             res_two["excluded"],
         )
         self.assertIn(
@@ -2925,16 +2929,42 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
     def test_bundle_assign_review_at_local_capacity_returns_backpressure(self):
         # Finding 2: bundle_assign=True on a review node still returns backpressure when local review lanes hit local_capacity.
         node, config, snapshot = self._build_env(local_state="exhausted")
+        self._pause_agy_cloud(config)
         node["bundle_assign"] = True
         res = route(node, config, snapshot, self.NOW)
         self.assertIsNone(res["placement"], res)
         self.assertEqual(res["reason"], "backpressure", res)
         self.assertIn(
-            {"cand": "agy-cloud/gemini-2.5-pro", "reason": "review_placement_not_deliverable"},
+            {"cand": "agy-cloud/gemini-2.5-pro", "reason": "lane_paused"},
             res["excluded"],
         )
         self.assertIn(
             {"cand": "grok-local/grok-4/acct-b1", "reason": "local_capacity"},
+            res["excluded"],
+        )
+
+    def test_agy_cloud_is_selected_for_grok_writer_when_it_is_the_only_live_off_machine_cross_family_lane(self):
+        node, config, snapshot = self._build_env(writer_family="xai", include_local_review_lanes=False)
+        config["lanes"]["lanes"].append({
+            "id": "codex-remote",
+            "agent": "codex",
+            "account_lane": "codex",
+            "placement": "remote-a",
+            "priority": 0,
+            "key": "direct",
+            "status": "live",
+            "entry": "orca orchestration worker-start",
+            "submit_point": "dispatch accepted",
+            "reject_codes": [17],
+            "probe": "fixture probe",
+        })
+        res = route(node, config, snapshot, self.NOW)
+        self.assertEqual(res["placement"], "agy_cloud", res)
+        self.assertEqual(res["lane_id"], "agy-cloud", res)
+        self.assertEqual(res["family"], "google", res)
+        self.assertEqual(res["agent"], "agy", res)
+        self.assertIn(
+            {"cand": "codex-remote/gpt-5.4", "reason": "review_placement_not_deliverable"},
             res["excluded"],
         )
 

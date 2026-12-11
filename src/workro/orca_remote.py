@@ -457,6 +457,18 @@ def build_task_title(task_id: str, node_id: str, attempt_id: int) -> str:
     return title
 
 
+def review_verdict_instructions(repo: str, writer_branch: str, tip: str, base_ref: str) -> str:
+    """#70 review delivery: strict 5-key verdict committed on the writer tip."""
+    return "\n".join([
+        "For this review, the delivery instructions here override any verdict path in the task spec.",
+        f"- Fetch the writer branch `refs/heads/{writer_branch}` from origin and review immutable tip `{tip}` against `{base_ref}`.",
+        f"- Write `{REVIEW_VERDICT_FILE}` with exactly five JSON keys: `repo` ({repo}), `base` ({base_ref}), `tip` ({tip}), `diff_sha256`, and `verdict`.",
+        f"- Hash the UTF-8 output of `git -c core.quotepath=off diff --no-color --no-ext-diff {base_ref}..{tip}` with SHA-256.",
+        "- Use `approve` for a passing verdict or put the rejection findings in the verdict string.",
+        f"- Make a single commit directly on `{tip}` adding only `{REVIEW_VERDICT_FILE}`, then push it to the verdict branch above.",
+    ])
+
+
 def compose_worker_spec(
     base_prompt: str,
     *,
@@ -481,15 +493,7 @@ def compose_worker_spec(
     ])
     if review is not None:
         repo, writer_branch, tip = review
-        footer += "\n".join([
-            "",
-            "For this review, the delivery instructions here override any verdict path in the task spec.",
-            f"- Fetch the writer branch `refs/heads/{writer_branch}` from origin and review immutable tip `{tip}` against `{base_ref}`.",
-            f"- Write `{REVIEW_VERDICT_FILE}` with exactly five JSON keys: `repo` ({repo}), `base` ({base_ref}), `tip` ({tip}), `diff_sha256`, and `verdict`.",
-            f"- Hash the UTF-8 output of `git -c core.quotepath=off diff --no-color --no-ext-diff {base_ref}..{tip}` with SHA-256.",
-            "- Use `approve` for a passing verdict or put the rejection findings in the verdict string.",
-            f"- Make a single commit directly on `{tip}` adding only `{REVIEW_VERDICT_FILE}`, then push it to the verdict branch above.",
-        ])
+        footer += "\n" + review_verdict_instructions(repo, writer_branch, tip, base_ref)
     return f"{base_prompt.rstrip()}\n\n{footer}\n"
 
 
