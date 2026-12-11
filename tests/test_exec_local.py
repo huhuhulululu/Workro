@@ -3335,6 +3335,39 @@ class TestLocalSaturationBackpressure(unittest.TestCase):
             self.assertEqual(sat_def["max_active_workers"], 3)
             self.assertEqual(sat_def["max_external_procs"], 12)
 
+    def test_check_local_saturation_does_not_require_capacity_script(self) -> None:
+        with config_test_dir() as td:
+            h = _FakeEnv(Path(td))
+            lim = Path(td) / "limits.json"
+            lim.write_text(
+                json.dumps({
+                    "freshness_s": 600,
+                    "local_workers": [2, 3],
+                    "external_procs": 12,
+                }),
+                encoding="utf-8",
+            )
+            for env_patch in ({}, {"WORKRO_CAPACITY_SCRIPT": str(Path(td) / "missing-capacity.sh")}):
+                with self.subTest(env_patch=env_patch):
+                    cleaned_env = dict(os.environ)
+                    cleaned_env.pop("WORKRO_CAPACITY_SCRIPT", None)
+                    cleaned_env.update(env_patch)
+                    runner = _make_fake_runner(h, local_active_workers=1, external_procs=2)
+                    with patch.dict(os.environ, cleaned_env, clear=True):
+                        sat = check_local_saturation(
+                            runner,
+                            limits_path=lim,
+                            readings_map_path=h.config_dir / "readings-map.json",
+                        )
+                    self.assertTrue(sat["ok"], sat)
+                    self.assertEqual(sat["state"], "enough")
+                    self.assertEqual(sat["active_workers"], 1)
+                    self.assertEqual(sat["external_procs"], 2)
+                    self.assertFalse(
+                        any(c["argv"] and c["argv"][0] == "bash" for c in runner.calls),  # type: ignore[attr-defined]
+                        runner.calls,  # type: ignore[attr-defined]
+                    )
+
 
 class TestLivenessCountingFinalRulesExecLocal(unittest.TestCase):
     """R4: ledger submitted-unsettled soft cap vs machine-wide hard cap."""

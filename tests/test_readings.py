@@ -100,12 +100,22 @@ class ReadingsFixtureTest(unittest.TestCase):
     def setUp(self):
         tmp = config_test_dir()
         self.addCleanup(tmp.cleanup)
-        env = patch.dict(os.environ, {"WORKRO_CONFIG_DIR": tmp.name})
+        tmp_real = Path(os.path.realpath(tmp.name))
+        self.capacity_script = tmp_real / "capacity.sh"
+        self.capacity_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.capacity_script.chmod(0o755)
+        env = patch.dict(
+            os.environ,
+            {
+                "WORKRO_CONFIG_DIR": str(tmp_real),
+                "WORKRO_CAPACITY_SCRIPT": str(self.capacity_script),
+            },
+        )
         env.start()
         self.addCleanup(env.stop)
-        self.limits_path = Path(tmp.name) / "limits.json"
+        self.limits_path = tmp_real / "limits.json"
         self.limits_path.write_bytes(LIMITS_PATH.read_bytes())
-        (Path(tmp.name) / "readings-map.json").write_bytes(EXAMPLE_MAP_PATH.read_bytes())
+        (tmp_real / "readings-map.json").write_bytes(EXAMPLE_MAP_PATH.read_bytes())
 
 
 class TestReadingsSchemaAndParsing(ReadingsFixtureTest):
@@ -1911,6 +1921,248 @@ class TestProbeLocalScript(unittest.TestCase):
             self.assertIn("FAIL", content)
             calls = log_file.read_text(encoding="utf-8")
             self.assertIn("terminal close", calls)
+
+
+class TestCapacitySourceConfig(ReadingsFixtureTest):
+    """Regression tests for GitHub issue #45: no hard-coded capacity script path."""
+
+    def test_unset_capacity_env_returns_capacity_source_missing_without_subprocess(self):
+        now = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)
+        for env_val in (None, "", "   "):
+            with self.subTest(env_val=env_val):
+                cleaned_env = dict(os.environ)
+                if env_val is None:
+                    cleaned_env.pop("WORKRO_CAPACITY_SCRIPT", None)
+                else:
+                    cleaned_env["WORKRO_CAPACITY_SCRIPT"] = env_val
+                calls = []
+
+                def forbidden_runner(argv, timeout=None, env=None):
+                    calls.append(list(argv))
+                    raise AssertionError("subprocess runner must not be called when capacity source is unset")
+
+                with patch.dict(os.environ, cleaned_env, clear=True):
+                    self.assertIsNone(readings._default_capacity_script())
+                    snap = readings.snapshot(
+                        limits_path=self.limits_path,
+                        now=now,
+                        run_cmd=forbidden_runner,
+                    )
+                    self.assertEqual(snap["reason"], "capacity_source_missing")
+                    self.assertEqual(snap["accounts"], [])
+                    self.assertEqual(snap["key_allow"], [])
+                    self.assertEqual(snap["local"]["state"], "unknown")
+                    self.assertEqual(calls, [])
+
+                    with patch(
+                        "workro.readings.subprocess.run",
+                        side_effect=AssertionError("subprocess.run must not be called"),
+                    ):
+                        snap_default = readings.snapshot(limits_path=self.limits_path, now=now)
+                    self.assertEqual(snap_default["reason"], "capacity_source_missing")
+                    self.assertEqual(snap_default["accounts"], [])
+
+    def test_set_capacity_env_uses_configured_script_and_explicit_arg_overrides(self):
+        now = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)
+        cap_out = _fixture_text("capacity_summary_normal.txt")
+        with config_test_dir() as raw_tmp:
+            tmp = Path(os.path.realpath(raw_tmp))
+            env_script = tmp / "env-cap-probe.sh"
+            explicit_script = tmp / "explicit-cap-probe.sh"
+            for script in (env_script, explicit_script):
+                script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                script.chmod(0o755)
+
+            seen_argvs = []
+
+            def runner(argv, timeout=None, env=None):
+                seen_argvs.append(list(argv))
+                if argv and argv[0] == "bash":
+                    return 0, cap_out
+                if "worker-list" in argv:
+                    return 0, _fixture_text("orca_workers_active.json")
+                if argv and argv[0] == "ps":
+                    cmd_str = " ".join(argv)
+                    if "pid=,stat=,comm=" in cmd_str:
+                        return 0, _fixture_text("ps_comm.txt")
+                    if "pid=,args=" in cmd_str:
+                        return 0, _fixture_text("ps_args.txt")
+                raise AssertionError("Unexpected command invocation: %r" % (argv,))
+
+            with patch.dict(os.environ, {"WORKRO_CAPACITY_SCRIPT": str(env_script)}):
+                snap_env = readings.snapshot(limits_path=self.limits_path, now=now, run_cmd=runner)
+                self.assertNotIn("reason", snap_env)
+                self.assertTrue(snap_env["capacity_fresh"])
+                self.assertTrue(snap_env["accounts"])
+                self.assertEqual(seen_argvs[0], ["bash", str(env_script), "summary"])
+
+                seen_argvs.clear()
+                snap_explicit = readings.snapshot(
+                    limits_path=self.limits_path,
+                    now=now,
+                    capacity_script=str(explicit_script),
+                    run_cmd=runner,
+                )
+                self.assertNotIn("reason", snap_explicit)
+                self.assertTrue(snap_explicit["accounts"])
+                self.assertEqual(seen_argvs[0], ["bash", str(explicit_script), "summary"])
+
+            # Real subprocess execution via WORKRO_CAPACITY_SCRIPT with a synthetic stub script.
+            real_script = tmp / "real-cap-probe.sh"
+            real_script.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" != "summary" ]; then exit 2; fi\n'
+                "cat <<'EOF'\n"
+                "实时余量（阈值 10%，生成于 2026-12-09T17:47:29Z）\n"
+                "通道       账户      关键窗口剩余                     状态     重置/恢复      来源\n"
+                "codex    acct-env1 5 hours 90% · 7 days 70%         可用     12-09T22:47Z 实测/remote\n"
+                "EOF\n",
+                encoding="utf-8",
+            )
+            real_script.chmod(0o755)
+            with patch.dict(os.environ, {"WORKRO_CAPACITY_SCRIPT": str(real_script)}):
+                rmap = readings.load_readings_map()
+                accounts, gen_at, fresh = readings._collect_accounts(
+                    readings._default_run_cmd,
+                    now_dt=now,
+                    freshness_s=600,
+                    readings_map=rmap,
+                )
+            self.assertTrue(fresh)
+            self.assertIsNotNone(gen_at)
+            self.assertEqual(len(accounts), 1)
+            self.assertEqual(accounts[0]["account"], "acct-env1")
+            self.assertEqual(accounts[0]["state"], "enough")
+
+    def test_configured_missing_or_non_executable_capacity_script_fails_closed(self):
+        now = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)
+        with config_test_dir() as raw_tmp:
+            tmp = Path(os.path.realpath(raw_tmp))
+            missing_path = tmp / "does-not-exist.sh"
+            subdir_path = tmp / "cap-dir"
+            subdir_path.mkdir()
+            nonexec_path = tmp / "nonexec-cap.sh"
+            nonexec_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            nonexec_path.chmod(0o644)
+
+            def forbidden_runner(argv, timeout=None, env=None):
+                raise AssertionError("runner must not be called for invalid capacity script: %r" % (argv,))
+
+            cases = (
+                ("env_missing", {"WORKRO_CAPACITY_SCRIPT": str(missing_path)}, None, "capacity_source_missing"),
+                ("env_dir", {"WORKRO_CAPACITY_SCRIPT": str(subdir_path)}, None, "capacity_source_missing"),
+                ("env_nonexec", {"WORKRO_CAPACITY_SCRIPT": str(nonexec_path)}, None, "capacity_source_not_executable"),
+                ("arg_missing", {}, str(missing_path), "capacity_source_missing"),
+                ("arg_nonexec", {}, str(nonexec_path), "capacity_source_not_executable"),
+                ("arg_empty_overrides_env", {}, "", "capacity_source_missing"),
+            )
+            for label, env_patch, cap_arg, expected_reason in cases:
+                with self.subTest(label=label):
+                    with patch.dict(os.environ, env_patch):
+                        snap = readings.snapshot(
+                            limits_path=self.limits_path,
+                            now=now,
+                            capacity_script=cap_arg,
+                            run_cmd=forbidden_runner,
+                        )
+                    self.assertEqual(snap["reason"], expected_reason)
+                    self.assertEqual(snap["accounts"], [])
+                    self.assertEqual(snap["local"]["state"], "unknown")
+
+    def test_no_src_file_references_old_default_capacity_path(self):
+        old_rel = "/".join(("workflow", "scripts", "fleet", "capacity.sh"))
+        old_full = "/".join(("code", "workflow", "scripts", "fleet", "capacity.sh"))
+        old_dir_prefix = "/".join(("workflow", "scripts", "fleet"))
+        src_files = sorted((REPO_ROOT / "src").rglob("*.py"))
+        self.assertTrue(src_files)
+        for path in src_files:
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn(old_rel, text, "Old default path leaked in %s" % path)
+            self.assertNotIn(old_full, text, "Old default path leaked in %s" % path)
+            self.assertNotIn(old_dir_prefix, text, "Old repo fleet path leaked in %s" % path)
+            self.assertNotRegex(
+                text,
+                r'["\']code["\']\s*,\s*["\']workflow["\']\s*,\s*["\']scripts["\']\s*,\s*["\']fleet["\']',
+                "Old default path tuple leaked in %s" % path,
+            )
+        self.assertNotIn(old_dir_prefix, readings.__doc__ or "")
+
+    def test_readings_main_surfaces_capacity_source_missing_exit_1(self):
+        import io
+
+        cleaned_env = dict(os.environ)
+        cleaned_env.pop("WORKRO_CAPACITY_SCRIPT", None)
+        buf = io.StringIO()
+        with patch.dict(os.environ, cleaned_env, clear=True), patch("sys.stdout", buf), patch(
+            "workro.readings.subprocess.run",
+            side_effect=AssertionError("subprocess.run must not be called"),
+        ):
+            rc = readings.main()
+        self.assertEqual(rc, 1)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["reason"], "capacity_source_missing")
+        self.assertEqual(payload["accounts"], [])
+
+    def test_snapshot_include_accounts_false_collects_local_without_capacity_script(self):
+        now = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)
+        for env_patch in ({}, {"WORKRO_CAPACITY_SCRIPT": "/nonexistent/capacity.sh"}):
+            with self.subTest(env_patch=env_patch):
+                cleaned_env = dict(os.environ)
+                cleaned_env.pop("WORKRO_CAPACITY_SCRIPT", None)
+                cleaned_env.update(env_patch)
+                calls = []
+
+                def runner(argv, timeout=None, env=None):
+                    calls.append(list(argv))
+                    if argv and argv[0] == "bash":
+                        raise AssertionError("capacity script must not be called when include_accounts=False")
+                    if "worker-list" in argv:
+                        return 0, _fixture_text("orca_workers_active.json")
+                    if argv and argv[0] == "ps":
+                        cmd_str = " ".join(argv)
+                        if "pid=,stat=,comm=" in cmd_str:
+                            return 0, _fixture_text("ps_comm.txt")
+                        if "pid=,args=" in cmd_str:
+                            return 0, _fixture_text("ps_args.txt")
+                    raise AssertionError("Unexpected command invocation: %r" % (argv,))
+
+                with patch.dict(os.environ, cleaned_env, clear=True):
+                    snap = readings.snapshot(
+                        limits_path=self.limits_path,
+                        now=now,
+                        run_cmd=runner,
+                        include_accounts=False,
+                    )
+                self.assertNotIn("reason", snap)
+                self.assertFalse(snap["capacity_fresh"])
+                self.assertEqual(snap["accounts"], [])
+                self.assertEqual(snap["key_allow"], [])
+                self.assertEqual(snap["local"]["state"], "enough")
+                self.assertIsInstance(snap["local"]["active_workers"], int)
+                self.assertIsInstance(snap["local"]["external_procs"], int)
+                self.assertTrue(calls)
+                self.assertFalse(any(argv and argv[0] == "bash" for argv in calls))
+
+        # Still fails closed on invalid readings-map.json even when include_accounts=False.
+        with config_test_dir() as raw_tmp:
+            bad_map = Path(os.path.realpath(raw_tmp)) / "readings-map.json"
+            bad_map.write_text("{not-json", encoding="utf-8")
+
+            def forbidden_runner(argv, timeout=None, env=None):
+                raise AssertionError("runner must not be called on invalid readings-map.json")
+
+            cleaned_env = dict(os.environ)
+            cleaned_env.pop("WORKRO_CAPACITY_SCRIPT", None)
+            with patch.dict(os.environ, cleaned_env, clear=True):
+                snap_bad = readings.snapshot(
+                    limits_path=self.limits_path,
+                    now=now,
+                    readings_map_path=bad_map,
+                    run_cmd=forbidden_runner,
+                    include_accounts=False,
+                )
+            self.assertIn("readings-map.json", snap_bad["reason"])
+            self.assertEqual(snap_bad["local"]["state"], "unknown")
 
 
 if __name__ == "__main__":

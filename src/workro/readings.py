@@ -1,7 +1,7 @@
 """Resource readings snapshot for Workro routing (Python 3.9 stdlib only).
 
 Produces the shared Readings snapshot JSON dict:
-  - accounts: parsed from workflow/scripts/fleet/capacity.sh summary (as-is)
+  - accounts: parsed from the configured capacity script (`WORKRO_CAPACITY_SCRIPT` or explicit `capacity_script`) summary (as-is)
   - key_allow: account gateway key->account/model allow list (unknown/null when unread)
   - local: Orca local active workers + external exec process count
 """
@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import stat
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -149,13 +150,33 @@ _GLOBAL_TASK_MARKER_PREFIXES = ("--prompt=", "--print=", "--message=")
 RunCmdFn = Callable[[Sequence[str], Optional[float], Optional[Dict[str, str]]], Tuple[int, str]]
 
 
-def _default_capacity_script() -> str:
+def _default_capacity_script() -> Optional[str]:
     env_override = (os.environ.get("WORKRO_CAPACITY_SCRIPT") or "").strip()
-    if env_override:
-        return env_override
-    return os.path.join(
-        os.path.expanduser("~"), "code", "workflow", "scripts", "fleet", "capacity.sh"
-    )
+    return env_override or None
+
+
+def _resolve_capacity_script(capacity_script: Optional[Any] = None) -> Optional[str]:
+    if capacity_script is not None:
+        raw = os.fspath(capacity_script) if isinstance(capacity_script, os.PathLike) else capacity_script
+        cleaned = raw.strip() if isinstance(raw, str) else ""
+        return cleaned or None
+    return _default_capacity_script()
+
+
+def _validate_capacity_script(capacity_script: Optional[Any] = None) -> Tuple[Optional[str], Optional[str]]:
+    script = _resolve_capacity_script(capacity_script)
+    if script is None or "\x00" in script:
+        return None, "capacity_source_missing"
+    expanded = os.path.expanduser(script)
+    try:
+        st = os.stat(expanded)
+    except OSError:
+        return None, "capacity_source_missing"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "capacity_source_missing"
+    if not (st.st_mode & 0o111) or not os.access(expanded, os.X_OK):
+        return None, "capacity_source_not_executable"
+    return expanded, None
 
 
 def _default_limits_path() -> Path:
@@ -1388,7 +1409,9 @@ def _collect_accounts(
     capacity_script: Optional[str] = None,
     readings_map: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[datetime], bool]:
-    script = capacity_script or _default_capacity_script()
+    script, err = _validate_capacity_script(capacity_script)
+    if err is not None or script is None:
+        return [], None, False
     env = dict(os.environ)
     env["WF_CAPACITY_MAX_AGE_SEC"] = str(int(freshness_s))
     try:
@@ -1608,6 +1631,7 @@ def snapshot(
     readings_map_path: Optional[Path] = None,
     *,
     parsed_limits: Optional[Dict[str, Any]] = None,
+    include_accounts: bool = True,
 ) -> Dict[str, Any]:
     """Collect a full Readings snapshot conforming to Workro's shared interface."""
     now_dt = _now_utc(now)
@@ -1635,31 +1659,42 @@ def snapshot(
         return blocked_snapshot(readings_map["reason"])
 
     runner = run_cmd or _default_run_cmd
-    accounts, generated_at, cap_fresh = _collect_accounts(
-        runner,
-        now_dt=now_dt,
-        freshness_s=eff_freshness if limits_valid else 0,
-        capacity_script=capacity_script,
-        readings_map=readings_map,
-    )
-    if not limits_valid:
-        cap_fresh = False
-        for acct in accounts:
-            acct["state"] = "unknown"
+    if include_accounts:
+        resolved_capacity_script, cap_err = _validate_capacity_script(capacity_script)
+        if cap_err is not None or resolved_capacity_script is None:
+            return blocked_snapshot(cap_err or "capacity_source_missing")
 
-    if generated_at is not None and generated_at <= now_dt:
-        taken_dt = generated_at
-    else:
-        taken_dt = now_dt
-
-    try:
-        key_allow = _build_key_allow(
-            accounts,
-            is_fresh=cap_fresh,
-            key_allow_provider=key_allow_provider if limits_valid else None,
+        accounts, generated_at, cap_fresh = _collect_accounts(
+            runner,
+            now_dt=now_dt,
+            freshness_s=eff_freshness if limits_valid else 0,
+            capacity_script=resolved_capacity_script,
+            readings_map=readings_map,
         )
-    except ConfigFileError as exc:
-        return blocked_snapshot(str(exc))
+        if not limits_valid:
+            cap_fresh = False
+            for acct in accounts:
+                acct["state"] = "unknown"
+
+        if generated_at is not None and generated_at <= now_dt:
+            taken_dt = generated_at
+        else:
+            taken_dt = now_dt
+
+        try:
+            key_allow = _build_key_allow(
+                accounts,
+                is_fresh=cap_fresh,
+                key_allow_provider=key_allow_provider if limits_valid else None,
+            )
+        except ConfigFileError as exc:
+            return blocked_snapshot(str(exc))
+    else:
+        accounts = []
+        cap_fresh = False
+        taken_dt = now_dt
+        key_allow = []
+
     local = _collect_local(
         runner,
         max_active_workers=limits["max_active_workers"],
