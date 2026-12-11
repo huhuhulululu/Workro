@@ -1064,21 +1064,44 @@ class SuiteEntryVMTests(unittest.TestCase):
                         **common,
                     )
 
-        # Sibling cap-boundary case: leaking 'ab' when 'aa' is swallowed must fail.
-        with self.subTest(bad_split="cap_boundary_ab_leak"):
-            with self.assertRaises(AssertionError):
-                self._assert_chunked_redacted_stream(
-                    b"<redacted>" * 4096,
-                    b"ab\n",
-                    expected_full=b"<redacted>" * 4096 + b"<redacted>\n",
-                    expected_tail=b"<redacted>\n",
-                    forbidden=(b"aa", b"aab", b"cc", b"dd"),
-                    segment_forbidden=(b"ab",),
-                    full_err=b"<redacted>" * 4096 + b"ab\n",
-                    raw_run_len=8193,
-                    token_len=2,
-                    max_held_bytes=8192,
-                )
+        # Sibling cap-boundary case: legal whole-token splits pass; leaking 'ab' or a partial byte fails.
+        for want_post in (b"<redacted>\n", b"a<redacted>\n"):
+            cap_full = b"<redacted>" * 4096 + want_post
+            for pre_tokens in (4096, 2048):
+                pre_eof = b"<redacted>" * pre_tokens
+                post_tail = b"<redacted>" * (4096 - pre_tokens) + want_post
+                with self.subTest(cap_legal=(want_post, pre_tokens)):
+                    self._assert_chunked_redacted_stream(
+                        pre_eof,
+                        post_tail,
+                        expected_full=cap_full,
+                        expected_tail=want_post,
+                        forbidden=(b"aa", b"aab", b"cc", b"dd"),
+                        segment_forbidden=(b"ab",),
+                        full_err=cap_full,
+                        raw_run_len=8193,
+                        token_len=2,
+                        max_held_bytes=8192,
+                    )
+
+        for name, pre_eof, post_tail, want_post in (
+            ("cap_boundary_ab_leak", b"<redacted>" * 4096, b"ab\n", b"<redacted>\n"),
+            ("cap_boundary_trailing_partial_byte", b"<redacted>" * 4096 + b"a", b"<redacted>\n", b"a<redacted>\n"),
+        ):
+            with self.subTest(bad_split=name):
+                with self.assertRaises(AssertionError):
+                    self._assert_chunked_redacted_stream(
+                        pre_eof,
+                        post_tail,
+                        expected_full=b"<redacted>" * 4096 + want_post,
+                        expected_tail=want_post,
+                        forbidden=(b"aa", b"aab", b"cc", b"dd"),
+                        segment_forbidden=(b"ab",),
+                        full_err=pre_eof + post_tail,
+                        raw_run_len=8193,
+                        token_len=2,
+                        max_held_bytes=8192,
+                    )
 
     def test_remote_stderr_repeating_token_stream_bounds_held_buffer(self):
         account_val = self.st / "account.val"
