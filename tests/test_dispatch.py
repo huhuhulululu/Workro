@@ -17,6 +17,30 @@ _FAKE_REMOTE_SCRIPT = os.path.join(_REPO_ROOT, "tests", "fixtures", "remote_disp
 
 
 class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
+    def test_failed_lanes_survive_empty_attempt_and_pre_submit_refusal(self):
+        from workro.dispatch import failed_lanes
+        binding = {"node": "writer", "attempt": 1, "fence": 1, "sample_ref": "ctx_first"}
+        events = [dict(binding, type="route", lane="lane-a"), dict(binding, type="submit", status="submitted"),
+                  dict(binding, type="receipt", status="failed", exit_code=1),
+                  {"type": "route", "node": "writer", "attempt": 2, "lane": "lane-unused"}]
+        self.assertEqual(failed_lanes(events, "writer", 3), {"lane-a"})
+        events.extend([{"type": "route", "node": "writer", "attempt": 3, "lane": "lane-b"},
+                       {"type": "receipt", "node": "writer", "attempt": 3, "state": "before_submit_point"}])
+        self.assertEqual(failed_lanes(events, "writer", 3), {"lane-a", "lane-b"})
+        self.assertEqual(failed_lanes(events, "writer", 4), {"lane-a", "lane-b"})
+
+        events.extend([
+            dict(binding, type="dispatch_failed", status="pre_submit_failure", lane="lane-c"),
+            dict(binding, type="dispatch_failed", status="pre_submit_failure", lane="lane-d", attempt=4, fence=4),
+        ])
+        router = unittest.mock.Mock(return_value={"placement": "local"})
+        workro_dispatch.route_after_dispatch_failures(
+            router, {"id": "writer"}, {}, {}, "now", events=events, fence=4, attempt=4,
+            review_excluded_families={"openai", "anthropic"},
+        )
+        self.assertEqual(router.call_args.kwargs["excluded_lanes"], {"lane-a", "lane-b", "lane-c", "lane-d"})
+        self.assertEqual(router.call_args.kwargs["review_excluded_families"], {"openai", "anthropic"})
+
     """Verify dispatch_node enforces max_inflight_dispatches_by_lane on pre-check and under-lock recheck."""
 
     def setUp(self) -> None:
@@ -338,7 +362,7 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         self._claim_and_route("vm-1", placement="vm_pro", lane="codex-vm", account="acct-a1")
         self._claim_and_route("cld-2", placement="agy_cloud", lane="agy-lane-1", account="acct-a2")
 
-        def make_runner(dispatch_id: str = "ctx_p_1", term: str = "term_p_1", branch: str = "agy/remote-1"):
+        def make_runner(dispatch_id: str = "ctx_p_1", term: str = "term_p_1"):
             base_runner, calls = self.make_runner(dispatch_id=dispatch_id)
 
             def runner(cmd, **kwargs):
@@ -347,7 +371,8 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
                     return exec_local.CommandResult(p.returncode, p.stdout, p.stderr)
                 if cmd and cmd[0] == _FAKE_REMOTE_SCRIPT:
                     calls.append(list(cmd))
-                    return exec_local.CommandResult(0, f"terminal={term} branch={branch}\n", "")
+                    task = cmd[cmd.index("--task") + 1]
+                    return exec_local.CommandResult(0, f"terminal={term} branch=workro/{task}\n", "")
                 return base_runner(cmd, **kwargs)
 
             return runner, calls
@@ -366,9 +391,9 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(calls_l2, [])
 
         # 3. Remote 1/2 (agy_cloud) and 2/2 (vm_pro) both succeed (total=3/5).
-        r_c1, _ = make_runner(term="term_pl_c1", branch="agy/cld-1")
+        r_c1, _ = make_runner(term="term_pl_c1")
         self.assertEqual(self.invoke("dispatch", "cld-1", "--spec-file", str(self.spec_file), runner=r_c1)[0], 0)
-        r_v1, _ = make_runner(term="term_pl_v1", branch="agy/vm-1")
+        r_v1, _ = make_runner(term="term_pl_v1")
         self.assertEqual(self.invoke("dispatch", "vm-1", "--spec-file", str(self.spec_file), runner=r_v1)[0], 0)
 
         # 4. Complete loc-1 -> frees local slot (total=2/5, local=0/1, remote=2/2).
@@ -377,7 +402,7 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
 
         # 5. Third remote dispatch is refused below the total cap.
         before = self.ledger_bytes()
-        r_c2, calls_c2 = make_runner(term="term_pl_c2", branch="agy/cld-2")
+        r_c2, calls_c2 = make_runner(term="term_pl_c2")
         code_c2, rows_c2, _ = self.invoke("dispatch", "cld-2", "--spec-file", str(self.spec_file), runner=r_c2)
         self.assertEqual((code_c2, rows_c2[0]["dispatched"], rows_c2[0]["reason"]), (1, False, "workro_inflight_cap"))
         self.assertEqual(self.ledger_bytes(), before)

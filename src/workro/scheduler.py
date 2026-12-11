@@ -173,11 +173,30 @@ def validate_owned_entry(raw_entry, *, strict_canonical=False):
     return raw_entry if strict_canonical else norm
 
 
+def is_needs_human_receipt(event):
+    return event.get("type") == "receipt" and (
+        event.get("status") == "needs_human"
+        or (event.get("status") == "backpressure" and event.get("state") == "retryable_failed"
+            and event.get("exit_code") == 20
+            and (event.get("reason") or "").split(":", 1)[0] == "needs_human")
+    )
+
+
+def is_unconfirmed_writer_receipt(event, submit):
+    return event.get("state") == "writer_unconfirmed" or (
+        submit.get("node_type") == "implement"
+        and submit.get("placement") not in (None, "local", "local_orca_worker")
+        and (event.get("status") == "failed" or is_needs_human_receipt(event))
+    )
+
+
 def classify_bound_receipt(ev, active_submit):
-    """Return 'done', 'failed', or None for a receipt bound to active_submit."""
+    """Classify a terminal receipt bound to active_submit, or return None."""
     if active_submit is None:
         return None
-    if ev.get("state") == "before_submit_point" or ev.get("status") in ("before_submit_point", "backpressure"):
+    if ev.get("state") == "before_submit_point" or ev.get("status") == "before_submit_point" or is_unconfirmed_writer_receipt(ev, active_submit):
+        return None
+    if ev.get("status") == "backpressure" and not is_needs_human_receipt(ev):
         return None
     ev_att = ev.get("attempt")
     if not (_is_strict_int(ev_att) and ev_att >= 1 and ev_att == active_submit.get("attempt")):
@@ -194,6 +213,8 @@ def classify_bound_receipt(ev, active_submit):
     state_val = ev.get("state")
     if _is_strict_int(ec) and ec == 0 and status_val == "completed" and state_val in (None, "completed"):
         return "done"
+    if is_needs_human_receipt(ev):
+        return "needs_human"
     if status_val == "failed" or state_val == "failed" or (_is_strict_int(ec) and ec != 0):
         return "failed"
     return None
@@ -757,6 +778,8 @@ def replay_lineage(events, upstreams=None):
                 or (fence is not None and ev.get("fence", fence) != fence)):
             continue
         state = live.get(nid, {})
+        if kind == "release" and ev.get("status") == "ownership_released":
+            continue  # The bound receipt determines whether the submission actually stopped.
         if kind in ("release", "reject"):
             live.pop(nid, None)
             if kind == "reject" and ev.get("reason") == "review_rework":
@@ -780,7 +803,7 @@ def replay_lineage(events, upstreams=None):
                 live[nid] = {**state, "family": family, "submit": ev, "receipt": None}
             elif kind == "receipt":
                 result = classify_bound_receipt(ev, state.get("submit"))
-                if result == "failed":
+                if result in ("failed", "needs_human"):
                     live.pop(nid, None)
                 elif result == "done" and not state.get("receipt"):
                     submit_model = state["submit"].get("model", state.get("route_model"))
@@ -1091,7 +1114,8 @@ def _compute_ancestors(by_id):
     return ancestors
 
 
-def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=None, enforce_high_risk_topology=False):
+def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=None, unowned=(),
+                   check_owned_files=True, check_overlaps=True, enforce_high_risk_topology=False):
     """Deterministically validate Plan §3.2 task-graph rules 1-8."""
     if not isinstance(nodes, (list, tuple)):
         raise GraphError("nodes must be a list", code="invalid_graph")
@@ -1225,35 +1249,36 @@ def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=Non
                               enforce_high_risk_topology=enforce_high_risk_topology)
 
     # Rule 1 / P0-6: pairwise file overlap & shared resource conflict without transitive hard edge
-    node_ids = list(by_id.keys())
-    for i, aid in enumerate(node_ids):
-        for bid in node_ids[i + 1 :]:
-            ordered = (aid in ancestors[bid]) or (bid in ancestors[aid])
-            if ordered:
-                continue
-            for pa in norm_files[aid]:
-                for pb in norm_files[bid]:
-                    if paths_overlap(pa, pb):
-                        raise GraphError(
-                            f"nodes {aid!r} and {bid!r} have overlapping owned_files ({pa!r}, {pb!r}) without hard_deps ordering",
-                            code="overlapping_owned_files",
-                        )
-            shared_conflict = shared_res[aid] & shared_res[bid]
-            if not shared_conflict:
-                for ka, na in shared_res[aid]:
-                    if ka not in _PATH_NORMALIZED_RESOURCE_KINDS:
-                        continue
-                    for kb, nb in shared_res[bid]:
-                        if kb == ka and paths_overlap(na, nb):
-                            shared_conflict = {(ka, na), (kb, nb)}
+    if check_overlaps:
+        node_ids = list(by_id.keys())
+        for i, aid in enumerate(node_ids):
+            for bid in node_ids[i + 1 :]:
+                ordered = (aid in ancestors[bid]) or (bid in ancestors[aid])
+                if ordered:
+                    continue
+                for pa in (norm_files[aid] if check_owned_files and aid not in unowned and bid not in unowned else ()):
+                    for pb in norm_files[bid]:
+                        if paths_overlap(pa, pb):
+                            raise GraphError(
+                                f"nodes {aid!r} and {bid!r} have overlapping owned_files ({pa!r}, {pb!r}) without hard_deps ordering",
+                                code="overlapping_owned_files",
+                            )
+                shared_conflict = shared_res[aid] & shared_res[bid]
+                if not shared_conflict:
+                    for ka, na in shared_res[aid]:
+                        if ka not in _PATH_NORMALIZED_RESOURCE_KINDS:
+                            continue
+                        for kb, nb in shared_res[bid]:
+                            if kb == ka and paths_overlap(na, nb):
+                                shared_conflict = {(ka, na), (kb, nb)}
+                                break
+                        if shared_conflict:
                             break
-                    if shared_conflict:
-                        break
-            if shared_conflict:
-                raise GraphError(
-                    f"nodes {aid!r} and {bid!r} conflict on shared_resources {sorted(shared_conflict)!r} without hard_deps ordering",
-                    code="overlapping_shared_resources",
-                )
+                if shared_conflict:
+                    raise GraphError(
+                        f"nodes {aid!r} and {bid!r} conflict on shared_resources {sorted(shared_conflict)!r} without hard_deps ordering",
+                        code="overlapping_shared_resources",
+                    )
 
     return True
 
@@ -1292,13 +1317,16 @@ class Scheduler:
         approved_plans=None,
         enforce_high_risk_topology=False,
         writer_bindings=None,
+        check_overlaps=True,
     ):
         if not isinstance(ledger, Ledger):
             raise TypeError("ledger must be a Ledger instance")
         if auto_generate_reviews:
             nodes = generate_review_nodes(nodes)
-        validate_graph(nodes, approved_plans=approved_plans, enforce_high_risk_topology=enforce_high_risk_topology)
         self.ledger = ledger
+        validate_graph(nodes, approved_plans=approved_plans, check_owned_files=False,
+                       check_overlaps=check_overlaps,
+                       enforce_high_risk_topology=enforce_high_risk_topology)
         self.nodes = {n["id"]: dict(n) for n in nodes}
         self._node_order = [n["id"] for n in nodes]
         self._ancestors = _compute_ancestors(self.nodes)
@@ -1314,6 +1342,20 @@ class Scheduler:
         )
         self.shelved_mainline_nodes = frozenset(
             nid for nid, n in self.nodes.items() if not has_valid_mainline(n)
+        )
+        if check_overlaps:
+            validate_graph(nodes, approved_plans=approved_plans, unowned=self._unowned(self._replay_locked()))
+
+    @staticmethod
+    def _unowned(snapshot):
+        return {nid for nid, state in snapshot["states"].items() if state["status"] in ("failed", "needs_human", "released")}
+
+    def _ownership_conflict(self, node_id, owners):
+        return any(
+            other != node_id and other not in self._ancestors[node_id] and node_id not in self._ancestors[other]
+            and any(paths_overlap(first, second) for first in self.nodes[node_id].get("owned_files") or ()
+                    for second in self.nodes[other].get("owned_files") or ())
+            for other in owners
         )
 
     def _event_matches_node(self, event, nid):
@@ -1451,6 +1493,7 @@ class Scheduler:
                         "fence": ev["fence"],
                         "sample_ref": ev.get("sample_ref"),
                         "placement": ev.get("placement"),
+                        "node_type": ev.get("node_type"),
                         "family": ev.get("family"),
                     }
                     if verify_writer_models and "model" in ev:
@@ -1459,7 +1502,13 @@ class Scheduler:
                         active_submit_models.pop(nid, None)
 
             elif etype == "release":
-                if (
+                if ev.get("status") == "ownership_released":
+                    continue
+                if (ev.get("status") == "released" and not st["unknown_submitted"] and not st["done"]
+                    and ev.get("fence", 0) == st["fence"]):
+                    st.update(active=False, lease_until=None, status="released")
+                    active_submits[nid] = None
+                elif (
                     st["active"]
                     and not st["done"]
                     and not st["unknown_submitted"]
@@ -1524,11 +1573,11 @@ class Scheduler:
                         sub_fam = _normalize_family(raw_sub_fam)
                         if sub_fam is not None:
                             actual_families[nid] = sub_fam
-                elif verdict == "failed":
+                elif verdict in ("failed", "needs_human"):
                     st["done"] = False
                     st["active"] = False
                     st["lease_until"] = None
-                    st["status"] = "failed"
+                    st["status"] = verdict
                     active_submits[nid] = None
                     active_submit_models.pop(nid, None)
                     completed_receipts[nid] = None
@@ -1587,11 +1636,15 @@ class Scheduler:
 
         ready_nodes = []
         blocked_reviews = {}
+        unowned = self._unowned(snap)
+        owners = states.keys() - unowned
 
         for nid in self._node_order:
             node = self.nodes[nid]
             st = states[nid]
             if st["active"] or st["done"] or st["unknown_submitted"]:
+                continue
+            if st["status"] == "released" or (nid in unowned and self._ownership_conflict(nid, owners)):
                 continue
             if nid in self.shelved_mainline_nodes:
                 continue
@@ -1756,8 +1809,11 @@ class Scheduler:
             fence = snap["max_fence"]
             events = []
             claims = []
+            owners = snap["states"].keys() - self._unowned(snap)
             for n in ready_nodes:
                 nid = n["id"]
+                if self._ownership_conflict(nid, owners):
+                    continue
                 if n["type"] == "implement":
                     if self.review_drafts > 3 or running_stacked >= 1:
                         continue
@@ -1765,6 +1821,7 @@ class Scheduler:
                         running_stacked += 1
 
                 fence += 1
+                owners.add(nid)
                 attempt = snap["states"][nid]["attempts"] + 1
                 lease_until = ts + float(lease_seconds)
                 events.append(

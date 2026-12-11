@@ -229,6 +229,250 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rows[0]["handover_id"], "item-1")
         self.assertEqual(Ledger(self.state).read_events()[0]["timestamp"], "2026-12-09T10:00:00Z")
 
+    def test_release_drops_ownership_and_refuses_live_or_unknown_submission(self):
+        for node_id, status in (("live", "submitted"), ("unknown", "unknown_submitted"), ("idle", None)):
+            self.write_handover(item_ref=node_id, kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, owned_files=[f"{node_id}.py"])
+            self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+            self.assertEqual(self.invoke("plan", node_id)[0], 0)
+            if status:
+                with patch.dict(os.environ, {"WORKRO_NEXT_NODE": node_id}):
+                    claim = self.invoke("next")[1][0]
+                event = {"node": node_id, "attempt": claim["attempt"], "fence": claim["fence"], "sample_ref": f"ctx_{node_id}"}
+                Ledger(self.state).append(dict(event, type="submit", status="submitted"))
+                if status == "unknown_submitted":
+                    Ledger(self.state).append(dict(event, type=status, status="needs_you"))
+                before = Ledger(self.state).read_events()
+                code, rows, _ = self.invoke("release", node_id, "--reason", "superseded")
+                self.assertEqual((code, rows[0]["reason"]), (1, "submission_live" if status == "submitted" else "unknown_submitted"))
+                self.assertEqual(Ledger(self.state).read_events(), before)
+        self.assertEqual(self.invoke("release", "idle", "--reason", "superseded")[0], 0)
+        event = Ledger(self.state).read_events()[-1]
+        self.assertEqual((event["type"], event["node"], event["status"], event["reason"]), ("release", "idle", "released", "superseded"))
+        self.assertEqual(self.invoke("status")[1][0]["nodes"]["idle"]["state"], "released")
+        self.write_handover(item_ref="replacement", kind="implement", source={"plan_sha256": "b" * 64, "approval": "approval-2"}, owned_files=["idle.py"])
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "replacement")[0], 0)
+        self.assertEqual(self.invoke("next")[1][0]["node"], "replacement")
+
+    def test_release_checks_prior_write_ahead_cursor_marker_and_done(self):
+        self.write_handover(item_ref="writer", kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, owned_files=["writer.py"])
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "writer")[0], 0)
+        first = self.invoke("next")[1][0]
+        ledger = Ledger(self.state)
+        binding = {"node": "writer", "attempt": first["attempt"], "fence": first["fence"], "placement": "local_orca_worker"}
+        ledger.append_many([dict(binding, type="claim", state="write_ahead", status="write_ahead"), dict(binding, type="submit", status="rejected"), dict(binding, type="release", reason="lease_expired")])
+        second = self.invoke("next")[1][0]
+        self.assertEqual(second["attempt"], 2)
+        self.assertEqual(self.invoke("release", "writer", "--reason", "superseded")[1][0]["reason"], "submission_unknown")
+        ledger.append(dict(binding, type="receipt", state="before_submit_point", status="before_submit_point"))
+        self.assertEqual(self.invoke("release", "writer", "--reason", "superseded")[1][0]["reason"], "submission_unknown")
+        ledger.append(dict(binding, type="receipt", state="before_submit_point", status="submit_not_started"))
+        marker = os.path.join(self.state, "cursor_claims", "writer", "writer", "in-flight.json")
+        os.makedirs(os.path.dirname(marker))
+        os.symlink("missing-target", marker)
+        self.assertEqual(self.invoke("release", "writer", "--reason", "superseded")[1][0]["reason"], "submission_unknown")
+        os.unlink(marker)
+        second_binding = {"node": "writer", "attempt": second["attempt"], "fence": second["fence"], "sample_ref": "ctx_writer"}
+        ledger.append_many([dict(second_binding, type="submit", status="submitted"), dict(second_binding, type="receipt", status="completed", exit_code=0)])
+        self.assertEqual(self.invoke("release", "writer", "--reason", "superseded")[1][0]["reason"], "node_already_done")
+
+    def test_release_claimed_node_records_current_fence(self):
+        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, owned_files=["writer.py"])
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        claim = self.invoke("next")[1][0]
+        self.assertEqual(self.invoke("release", "item-1", "--reason", "no submission")[0], 0)
+        release = Ledger(self.state).read_events()[-1]
+        self.assertEqual((release["attempt"], release["fence"]), (claim["attempt"], claim["fence"]))
+        self.assertEqual(self.invoke("status")[1][0]["nodes"]["item-1"]["state"], "released")
+
+    def test_release_replays_legacy_remote_failures_as_live(self):
+        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, owned_files=["writer.py"])
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        claim = self.invoke("next")[1][0]
+        ledger = Ledger(self.state)
+        binding = {"node": "item-1", "node_type": "implement", "attempt": claim["attempt"], "fence": claim["fence"], "sample_ref": "term_writer", "placement": "vm_pro"}
+        ledger.append_many([dict(binding, type="submit", status="submitted"),
+                            dict(binding, type="receipt", status="backpressure", state="retryable_failed", exit_code=20, reason="needs_human"),
+                            dict(binding, type="release", status="ownership_released", reason="needs_human")])
+        self.assertEqual(self.invoke("status")[1][0]["nodes"]["item-1"]["state"], "claimed")
+        self.assertEqual(self.invoke("release", "item-1", "--reason", "operator request")[1][0]["reason"], "submission_live")
+        self.assertFalse(self.invoke("next")[1][0]["claimable"])
+
+    def test_release_clears_overlapping_stale_nodes_so_next_succeeds(self):
+        for second_state in ("idle", "claimed"):
+            with self.subTest(second_state=second_state):
+                self.state = os.path.join(self.tmp.name, f"state-{second_state}")
+                self.write_handover(
+                    item_ref="stale-a",
+                    kind="implement",
+                    source={"plan_sha256": "a" * 64, "approval": "approval-1"},
+                    owned_files=["shared.py"],
+                )
+                self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+                self.assertEqual(self.invoke("plan", "stale-a")[0], 0)
+                claim_a = self.invoke("next")[1][0]
+                self.assertTrue(claim_a["claimable"])
+                self.assertEqual(claim_a["node"], "stale-a")
+
+                self.write_handover(
+                    item_ref="stale-b",
+                    kind="implement",
+                    source={"plan_sha256": "b" * 64, "approval": "approval-2"},
+                    owned_files=["shared.py"],
+                )
+                self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+                self.assertEqual(self.invoke("plan", "stale-b")[0], 0)
+                if second_state == "claimed":
+                    Ledger(self.state).append({
+                        "type": "claim",
+                        "node": "stale-b",
+                        "node_type": "implement",
+                        "attempt": 1,
+                        "fence": claim_a["fence"] + 1,
+                        "timestamp": 1.0,
+                        "lease_until": 601.0,
+                        "status": "claimed",
+                    })
+
+                code, rows, _ = self.invoke("next")
+                self.assertEqual(code, 2)
+                self.assertIn("overlapping_owned_files", rows[0]["error"])
+
+                code_a, rows_a, _ = self.invoke("release", "stale-a", "--reason", "clear stale overlap")
+                self.assertEqual((code_a, rows_a[0]), (0, {"released": True, "node": "stale-a"}))
+                release_a = Ledger(self.state).read_events()[-1]
+                self.assertEqual((release_a["attempt"], release_a["fence"]), (claim_a["attempt"], claim_a["fence"]))
+
+                code_b, rows_b, _ = self.invoke("release", "stale-b", "--reason", "clear stale overlap")
+                self.assertEqual((code_b, rows_b[0]), (0, {"released": True, "node": "stale-b"}))
+                release_b = Ledger(self.state).read_events()[-1]
+                if second_state == "claimed":
+                    self.assertEqual((release_b["attempt"], release_b["fence"]), (1, claim_a["fence"] + 1))
+                else:
+                    self.assertNotIn("fence", release_b)
+
+                status_nodes = self.invoke("status")[1][0]["nodes"]
+                self.assertEqual(status_nodes["stale-a"]["state"], "released")
+                self.assertEqual(status_nodes["stale-b"]["state"], "released")
+
+                next_code, next_rows, _ = self.invoke("next")
+                self.assertEqual(next_code, 0)
+                self.assertEqual(next_rows[0], {"claimable": False, "message": "nothing claimable"})
+
+                self.write_handover(
+                    item_ref="fresh",
+                    kind="implement",
+                    source={"plan_sha256": "c" * 64, "approval": "approval-3"},
+                    owned_files=["shared.py"],
+                )
+                self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+                self.assertEqual(self.invoke("plan", "fresh")[0], 0)
+                fresh_code, fresh_rows, _ = self.invoke("next")
+                self.assertEqual(fresh_code, 0)
+                self.assertTrue(fresh_rows[0]["claimable"])
+                self.assertEqual(fresh_rows[0]["node"], "fresh")
+
+    def test_release_refuses_nonexistent_and_non_releasable_nodes_even_with_overlap(self):
+        # Create two overlapping stale nodes plus non-releasable (done, live, unknown_submitted) and unplanned nodes.
+        self.write_handover(
+            item_ref="done-node",
+            kind="implement",
+            source={"plan_sha256": "a" * 64, "approval": "approval-1"},
+            owned_files=["done.py"],
+        )
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "done-node")[0], 0)
+        done_claim = self.invoke("next")[1][0]
+        ledger = Ledger(self.state)
+        done_binding = {
+            "node": "done-node",
+            "attempt": done_claim["attempt"],
+            "fence": done_claim["fence"],
+            "sample_ref": "ctx_done",
+        }
+        ledger.append_many([
+            dict(done_binding, type="submit", status="submitted"),
+            dict(done_binding, type="receipt", status="completed", exit_code=0),
+        ])
+
+        self.write_handover(
+            item_ref="live-node",
+            kind="implement",
+            source={"plan_sha256": "b" * 64, "approval": "approval-2"},
+            owned_files=["live.py"],
+        )
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "live-node")[0], 0)
+        live_claim = self.invoke("next")[1][0]
+        ledger.append({
+            "type": "submit",
+            "status": "submitted",
+            "node": "live-node",
+            "attempt": live_claim["attempt"],
+            "fence": live_claim["fence"],
+            "sample_ref": "ctx_live",
+        })
+
+        self.write_handover(
+            item_ref="unknown-node",
+            kind="implement",
+            source={"plan_sha256": "c" * 64, "approval": "approval-3"},
+            owned_files=["unknown.py"],
+        )
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "unknown-node")[0], 0)
+        unk_claim = self.invoke("next")[1][0]
+        ledger.append_many([
+            {
+                "type": "submit",
+                "status": "submitted",
+                "node": "unknown-node",
+                "attempt": unk_claim["attempt"],
+                "fence": unk_claim["fence"],
+                "sample_ref": "ctx_unknown",
+            },
+            {
+                "type": "unknown_submitted",
+                "status": "needs_you",
+                "node": "unknown-node",
+                "attempt": unk_claim["attempt"],
+                "fence": unk_claim["fence"],
+            },
+        ])
+
+        for item_ref, digest in (("overlap-a", "d" * 64), ("overlap-b", "e" * 64)):
+            self.write_handover(
+                item_ref=item_ref,
+                kind="implement",
+                source={"plan_sha256": digest, "approval": f"approval-{item_ref}"},
+                owned_files=["shared.py"],
+            )
+            self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+            self.assertEqual(self.invoke("plan", item_ref)[0], 0)
+
+        self.write_handover(
+            item_ref="unplanned-node",
+            kind="implement",
+            source={"plan_sha256": "f" * 64, "approval": "approval-unplanned"},
+            owned_files=["unplanned.py"],
+        )
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+
+        before = ledger.read_events()
+        for target, expected_reason in (
+            ("missing-node", "unknown_node"),
+            ("unplanned-node", "unknown_node"),
+            ("done-node", "node_already_done"),
+            ("live-node", "submission_live"),
+            ("unknown-node", "unknown_submitted"),
+        ):
+            code, rows, _ = self.invoke("release", target, "--reason", "should refuse")
+            self.assertEqual((code, rows[0]), (1, {"released": False, "reason": expected_reason}))
+        self.assertEqual(ledger.read_events(), before)
+
     def test_invalid_handover_is_not_written(self):
         self.write_handover(unknown="reject")
         code, _, _ = self.invoke("intake-handover", self.handover)

@@ -12,6 +12,8 @@ import sys
 import tempfile
 import unittest
 
+from tests.synthetic_shapes import mail_address
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VENDOR_ROOT = REPO_ROOT / "vendor" / "legacy"
@@ -682,6 +684,48 @@ class VendorLegacySmokeTests(unittest.TestCase):
         shutil.copytree(VENDOR_ROOT / "scripts", scripts_root)
         return scripts_root / "cloud" / "agy-dispatch.sh", scripts_root / "cloud" / "prompt-tail.md"
 
+    def test_agy_local_dispatch_creates_task_branch_with_workro_identity(self):
+        prompt, env = self._agy_dry_run_setup()
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="file")
+        for tool in ("git", "chmod", "perl"):
+            (self.fake_bin / tool).symlink_to(shutil.which(tool))
+
+        def git(*args):
+            result = self._run(["git", *args], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        origin = str(self.tmp_root / "origin")
+        git("init", "-q", origin)
+        git("-C", origin, "symbolic-ref", "HEAD", "refs/heads/main")
+        git("-C", origin, "-c", "user.name=fixture", "-c", "user.email=fixture.invalid",
+            "commit", "-q", "--allow-empty", "-m", "base")
+        git("config", "--global", f"url.{origin}.insteadOf", "https://github.com/owner/name.git")
+        for tool, body in {
+            "agy": 'printf "m1\\tfixture model\\n"',
+            "expect": "exit 1",
+            "orca": ('[ "$1 $2" = "terminal create" ] || exit 1\n'
+                     'for dir in "$WORKRO_CLOUD_STATE_DIR"/agy-tasks/*; do : > "$dir/driver.ready"; done\n'
+                     "printf '%s\\n' '{\"terminal\":\"term-t1\"}'"),
+        }.items():
+            stub = self.fake_bin / tool
+            stub.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+            stub.chmod(0o755)
+
+        proc = self._run([self.bash_bin, str(AGY_DISPATCH), "--where", "local", "--repo", "owner/name",
+                          "--task", "t1", "--model", "m1", "--prompt-file", str(prompt)], env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("terminal=term-t1 branch=workro/t1", proc.stdout.splitlines())
+        state = Path(env["WORKRO_CLOUD_STATE_DIR"])
+        meta_file, = (state / "agy-tasks").glob("*/meta.json")
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        self.assertEqual(meta["branch"], "workro/t1")
+        clone = meta["clone_dir"]
+        self.assertEqual(git("-C", clone, "symbolic-ref", "HEAD"), "refs/heads/workro/t1")
+        git("-C", clone, "commit", "-q", "--allow-empty", "-m", "writer")
+        self.assertEqual(git("-C", clone, "show", "-s", "--format=%an <%ae>"),
+                         f"Workro <{mail_address('noreply', 'users.noreply.github.com')}>")
+
     def test_d_composed_prompt_tail_by_where(self):
         proc_cloud = self._agy_dry_run("cloud")
         self._assert_no_blocked_calls(proc_cloud)
@@ -709,6 +753,11 @@ class VendorLegacySmokeTests(unittest.TestCase):
         self._assert_no_blocked_calls(proc_local)
         self.assertEqual(proc_local.returncode, 0, proc_local.stderr)
         local_prompt = json.loads(proc_local.stdout)["prompt"]["text"]
+
+        for plan in (json.loads(proc_cloud.stdout), json.loads(proc_local.stdout)):
+            self.assertEqual(plan["branch"], "workro/t1")
+            self.assertIn("workro/t1", plan["prompt"]["text"])
+            self.assertNotIn("agy/t1", plan["prompt"]["text"])
 
         cloud_pre, cloud_body = cloud_prompt.split("\n\n---\n\n", 1)
         local_pre, local_body = local_prompt.split("\n\n---\n\n", 1)
@@ -836,7 +885,6 @@ class VendorLegacySmokeTests(unittest.TestCase):
             "WORKRO_REPO_POLICY",
             "WORKRO_CLOUD_LANE_FILE",
             "WORKRO_ATTACHED_REPOS",
-            "WORKRO_LOCAL_GIT_EMAIL",
             "WORKRO_CURSOR_API_KEY_FILE",
         ):
             self.assertIn(var_name, manifest_text)
@@ -944,7 +992,9 @@ class VendorLegacySmokeTests(unittest.TestCase):
         body = json.loads(proc.stdout)
         self.assertEqual(body["model"], "composer-1")
         self.assertEqual(body["source"]["repository"], "https://github.com/owner/name")
-        self.assertEqual(body["target"]["branchName"], "cursor/t1")
+        self.assertEqual(body["target"]["branchName"], "workro/t1")
+        self.assertIn("refs/heads/workro/t1", body["prompt"]["text"])
+        self.assertNotIn("cursor/t1", body["prompt"]["text"])
         self.assertIn(TAIL_FILE.read_text(encoding="utf-8"), body["prompt"]["text"])
 
         # Negative control: synthetic key embedded in prompt must be rejected (rc 65) without leaking.
@@ -1197,7 +1247,6 @@ class HostForwardEnvTests(unittest.TestCase):
     REMOTE_ENV_NAMES = (
         "REPO_POLICY",
         "CLOUD_LANE_FILE",
-        "LOCAL_GIT_EMAIL",
         "POLICY_REQUIRED",
         "ATTACHED_REPOS",
         "SSH_REMOTE_PREFIX",
@@ -1284,11 +1333,10 @@ class HostForwardEnvTests(unittest.TestCase):
     def _sq(value):
         return "'" + value.replace("'", "'\\''") + "'"
 
-    def test_a_forwards_six_remote_workro_vars_with_quoting(self):
+    def test_a_forwards_remote_workro_vars_with_quoting(self):
         synthetic = {
             "REPO_POLICY": "/opt/workro/it's policy.json",
             "CLOUD_LANE_FILE": "/opt/workro/cloud's lane.txt",
-            "LOCAL_GIT_EMAIL": "bot 'synth' mail",
             "POLICY_REQUIRED": "org-a/repo's one",
             "ATTACHED_REPOS": "org-a/r1 'org-b/r2'",
             "SSH_REMOTE_PREFIX": "ssh://git-host.example/it's path/",

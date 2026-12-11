@@ -1082,11 +1082,14 @@ def check_ci_workflow(repo_root: Path) -> List[str]:
 
     allowed_runners = {"ubuntu-latest", "ubuntu-24.04", "macos-latest", "${{ matrix.os }}"}
     for m in re.finditer(r"(?m)^\s*(?:runs-on|-\s*os|os):\s*([^\r\n]+)", non_comment_text):
-        runner = m.group(1).strip().strip("'\"")
-        if runner not in allowed_runners:
-            violations.append(
-                f"ci.yml runner must be GitHub-hosted (ubuntu-latest/ubuntu-24.04/macos-latest), got {runner!r}"
-            )
+        value = m.group(1).strip()
+        labels = value[1:-1].split(",") if value.startswith("[") and value.endswith("]") else [value]
+        for label in labels:
+            runner = label.strip().strip("'\"")
+            if runner not in allowed_runners:
+                violations.append(
+                    f"ci.yml runner must be GitHub-hosted (ubuntu-latest/ubuntu-24.04/macos-latest), got {runner!r}"
+                )
 
     if (
         re.search(r"(?ms)os:\s*macos-latest\s*\n\s*python-version:\s*[\"']?3\.9[\"']?", non_comment_text)

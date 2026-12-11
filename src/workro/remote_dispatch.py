@@ -3,6 +3,7 @@ from __future__ import annotations
 import collections, dataclasses, datetime, hashlib, math, os, pathlib, re, selectors, shlex, subprocess, sys, tempfile, time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from . import accept, exec_local, ledger as _ledger, load_telemetry, policy, remote_adapter, rule_bundle, vm_adapter
+from .scheduler import is_needs_human_receipt
 DEFAULT_COLLECT_TIMEOUT_S, SUBMIT_POINT, VALID_WHERES, NO_REAL_SAMPLES_LINE, ALLOWED_FILES_PREFIX = 5400.0, "remote_dispatch_invoked", ("cloud", "local"), "真实样本：无（仅合成夹具与桩，不含任何真实数据与凭据）", "允许写入的文件："
 DEADLINE_UTC_PREFIX = "截止时间（UTC）："
 ACCEPTANCE_ENV_LINE = "验收环境：macOS，临时目录位于符号链接下，测试使用临时目录前需用 os.path.realpath 解析为真实路径"
@@ -88,6 +89,8 @@ def _split_wait_stdout(stdout: str) -> Tuple[List[str], Optional[List[str]]]:
 def _parse_wait_commit(stdout: str, branch: str) -> Tuple[Optional[str], bool]:
     ref, found = f"refs/heads/{branch}", set()
     for parts in ((s[10:].strip() if s.startswith("ls-remote:") else s).split() for raw in _split_wait_stdout(stdout)[0] if (s := raw.strip()) and not s.startswith(("dispatch-record", "{", "ask| "))):
+        if any(t.startswith("branch=") and t[7:] != branch for t in parts):
+            continue
         found.update(sha for c in (([parts[0]] if len(parts) == 2 and parts[1] == ref else []) + [t.split("=", 1)[1] for t in parts if t.startswith(("commit=", "sha="))]) if (sha := accept._normalize_git_sha(c)))
     return (None, True) if len(found) > 1 else ((next(iter(found)), False) if found else (None, False))
 
@@ -277,6 +280,10 @@ def scrub_ask_text(raw: bytes | str) -> Optional[List[str]]:
     return _scrub_ask_lines(lines)
 
 
+def is_valid_task_branch(branch: Any) -> bool:
+    return accept._is_valid_branch_name(branch) and not branch.startswith(("agy/", "cursor/"))
+
+
 def print_cloud_ask(
     sd: str,
     nid: str,
@@ -299,7 +306,7 @@ def print_cloud_ask(
                     print(f"CLOUD_ASK.md ({nid}):\n" + "\n".join(lines), file=sys.stderr)
             return
         branch = rec.get("branch") or sub.get("branch")
-        if accept._is_valid_branch_name(branch) and accept._is_valid_push_url(push_url):
+        if is_valid_task_branch(branch) and accept._is_valid_push_url(push_url):
             with tempfile.TemporaryDirectory(prefix="workro-ask-") as tmp_dir:
                 cred_args, git_env, cred_err = git_remote_opts_fn(push_url, push_cred, dict(env), tmp_dir, (repo_path, tmp_dir))
                 if not cred_err:
@@ -517,7 +524,7 @@ def _event(rec: Any, placement: str, ts: float, ev_type: str, **extra: Any) -> D
 def _submit_state(events: Sequence[Mapping[str, Any]], ex: exec_local.ExecutionResult) -> Tuple[Optional[Mapping[str, Any]], Optional[str]]:
     sub = next(((i, e) for i in range(len(events) - 1, -1, -1) for e in (events[i],) if e.get("type") == "submit" and (e.get("node"), e.get("attempt"), e.get("sample_ref")) == (ex.node_id, ex.attempt_id, ex.dispatch_id)), None)
     after = [e for e in events[sub[0] + 1 :] if e.get("node") == ex.node_id] if sub else []
-    return (None, None) if not sub else (sub[1], ("unknown_submitted" if any(e.get("type") == "unknown_submitted" and e.get("fence") == ex.fence for e in after) else ("already_collected" if any(e.get("type") == "receipt" and e.get("status") != "backpressure" and (e.get("attempt"), e.get("sample_ref")) == (ex.attempt_id, ex.dispatch_id) for e in after) else None)))
+    return (None, None) if not sub else (sub[1], ("unknown_submitted" if any(e.get("type") == "unknown_submitted" and e.get("fence") == ex.fence for e in after) else ("already_collected" if any(e.get("type") == "receipt" and (e.get("status") != "backpressure" or is_needs_human_receipt(e)) and (e.get("attempt"), e.get("sample_ref"), e.get("fence")) == (ex.attempt_id, ex.dispatch_id, ex.fence) for e in after) else None)))
 def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None) -> exec_local.ExecutionResult:
     """Invoke operator-configured agy-dispatch.sh for non-local placement and record in ledger."""
     if dispatch.launch_model is not None and not exec_local.valid_launch_model(dispatch.launch_model, dispatch.model):
@@ -547,7 +554,7 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         except (exec_local.ExecLocalError, _ledger.LedgerError, OSError) as exc:
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else "spec_setup_failed")))
         task = _cloud_task(dispatch.task_id, dispatch.attempt_id)
-        expected_branch = f"agy/{task}"
+        expected_branch = f"workro/{task}"
         binding = _host_binding(cfg["host"])
         if dispatch.attempt_id > 1:
             binding += ":attempt_task"
@@ -557,9 +564,11 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg["script"])))
         rc, stdout, stderr, run_err = _run_wait(argv, float(eff_timeout), runner, require_complete_stderr=True)
         if run_err == "entry_exec_failed":
-            ledger.append(_event(dispatch, placement, ts, "receipt", include_fence=False, state="before_submit_point", status="before_submit_point", reason="before_submit_point:remote_dispatch_exec_failed"))
+            ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason="before_submit_point:remote_dispatch_exec_failed"))
             return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False, retryable=True, slot_kept=False, spec_file=spec_file, submit_point=SUBMIT_POINT, reason="remote_dispatch_exec_failed")
         term, br, parse_err = _parse_dispatch_stdout(stdout)
+        if br and br != expected_branch:
+            parse_err = "invalid_remote_branch"
         unk = (
             f"remote_dispatch_{run_err or 'error'}" if rc is None
             else (_dispatch_failure_reason(rc, stderr, redact_literals=tuple(x for x in (cfg["host"], cfg["worktree"], cfg["script"]) if x)) if rc != 0
@@ -575,19 +584,13 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
                 unk = f"{unk}:submission_evidence_present"
             else:
                 ls_runner = runner if git_runner is None else git_runner
-                branches = (expected_branch, br) if (br and br != expected_branch) else (expected_branch,)
-                ref_error: Optional[str] = "remote_commit_not_found"
-                for check_branch in branches:
-                    _, err_i = _ls_remote_commit(dispatch.target_repo_key, check_branch, config_dir=config_dir, git_runner=ls_runner)
-                    if err_i != "remote_commit_not_found":
-                        ref_error = err_i or "remote_ref_exists"
-                        break
+                _, ref_error = _ls_remote_commit(dispatch.target_repo_key, expected_branch, config_dir=config_dir, git_runner=ls_runner)
                 if ref_error == "remote_commit_not_found":
-                    ledger.append(_event(dispatch, placement, ts, "receipt", include_fence=False, state="before_submit_point", status="before_submit_point", reason=f"before_submit_point:{unk}", exit_code=rc))
+                    ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=f"before_submit_point:{unk}", exit_code=rc))
                     return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False, retryable=True, slot_kept=False, spec_file=spec_file, submit_point=SUBMIT_POINT, reason=unk, exit_code=rc)
-                unk = f"{unk}:{ref_error}"
+                unk = f"{unk}:{ref_error or 'remote_ref_exists'}"
         if unk or not term or not br:
-            uncertain = dataclasses.replace(dispatch, branch=br or expected_branch)
+            uncertain = dataclasses.replace(dispatch, branch=expected_branch)
             ledger.append_many([_event(uncertain, placement, ts, "submit", state="submitted", status="submitted", sample_ref=term), _event(uncertain, placement, ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=unk, sample_ref=term, exit_code=rc)])
             return exec_local._result_from_dispatch(uncertain, status="unknown_submitted", submitted=None, retryable=False, slot_kept=True, dispatch_id=term, spec_file=spec_file, submit_point=SUBMIT_POINT, reason=unk, exit_code=rc)
         ledger.append(_event(sub := dataclasses.replace(dispatch, branch=br), placement, ts, "submit", state="submitted", status="submitted", sample_ref=term, branch=br, exit_code=0, reason=binding, local_load_before=before_load))
@@ -614,6 +617,8 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
         if bound_host.endswith(":attempt_task"):
             bound_host = bound_host.removesuffix(":attempt_task")
             task = _cloud_task(tid, execution.attempt_id)
+        if br != f"workro/{task}":
+            return refuse("invalid_remote_branch")
         if (bound_host.startswith("remote_host_sha256:") or bound_host == HOST_BINDING_NONE) and bound_host != _host_binding(cfg["host"]):
             return refuse("remote_host_changed")
         eff_placement, wt_path = (placement or (sub_ev.get("placement") if sub_ev else None) or execution.lane or "remote"), (execution.worktree_path or (sub_ev.get("worktree_path") if sub_ev else None))
@@ -622,7 +627,7 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
         raw_rd = execution.rules_digest or (sub_ev.get("rules_digest") if sub_ev else None)
         eff_rules_digest = raw_rd if (isinstance(raw_rd, str) and exec_local._HEX64_RE.match(raw_rd)) else None
     host_args = ["--host", cfg["host"]] if cfg["host"] is not None else []
-    argv = [cfg["script"], "wait", *host_args, "--terminal", term, "--task", task,
+    argv = [cfg["script"], "wait", *host_args, "--terminal", term, "--task", task, "--branch", br,
             "--timeout", str(max(1, math.ceil(eff_t)))]
     if any("\x00" in arg or exec_local._contains_secret_shape(arg) for arg in argv):
         return refuse("secret_in_argv")
@@ -642,12 +647,12 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
             return CollectResult("needs_human" if run_err == "timeout" else "failed", term, tid, br, rc, reason)
         outcome, st = ("pushed", "completed") if rc == 0 else (("needs_human", "needs_human") if rc == 20 else ("failed", "failed"))
         reason = "pushed" if rc == 0 else _wait_failure_reason(rc, stderr)
-        # Backpressure receipts keep the scheduler's active submit bound to this terminal.
-        retry_wait = rc in (20, 24)
+        # Exit 24 remains collectable on the original terminal.
+        retry_wait = rc == 24
         usage = exec_local._build_usage(_parse_wait_usage(stdout), duration_s=exec_local._compute_duration_s(submit_ts, rec_ts), default_source="remote_script")
         ask_lines = _scrub_ask_lines(raw_ask) if rc == 20 else None
         ledger.append(_event(execution, eff_placement, rec_ts, "receipt",
-                             state="retryable_failed" if retry_wait else st,
+                             state="retryable_failed" if retry_wait else ("writer_unconfirmed" if rc else st),
                              status="backpressure" if retry_wait else st,
                              reason=reason, exit_code=rc, commit=commit_sha, usage=usage, ask_lines=ask_lines,
                              rules_digest=eff_rules_digest, local_load_delta=load_delta))
@@ -682,7 +687,7 @@ def load_submitted_remote_execution(
     sub_fence, sub_att, sub_did = sub_ev.get("fence"), sub_ev.get("attempt"), sub_ev.get("sample_ref")
     if any(ev.get("type") == "unknown_submitted" and ev.get("node") == node_id for ev in events):
         return None, None, "unknown_submitted"
-    if any(ev.get("type") == "receipt" and (ev.get("attempt"), ev.get("sample_ref")) == (sub_att, sub_did) and ev.get("status") not in ("before_submit_point", "backpressure") for ev in after):
+    if any(ev.get("type") == "receipt" and (ev.get("attempt"), ev.get("sample_ref"), ev.get("fence")) == (sub_att, sub_did, sub_fence) and (ev.get("status") not in ("before_submit_point", "backpressure") or is_needs_human_receipt(ev)) for ev in after):
         return None, None, "already_collected"
     if any(ev.get("type") in ("release", "reject") and (sub_fence is None or ev.get("fence") in (None, sub_fence)) for ev in after):
         return None, None, "not_submitted"

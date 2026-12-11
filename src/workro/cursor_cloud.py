@@ -52,8 +52,29 @@ _unsafe_tmpdir = lambda roots=(): any(_in_repo(c, roots) for c in (tempfile.gett
 def _unlink_quiet(*paths: Optional[str]) -> None:
     for p in paths:
         with contextlib.suppress(FileNotFoundError): p and os.unlink(p)
+def is_rate_limit_receipt(event: Mapping[str, Any]) -> bool:
+    return (
+        event.get("type") == "receipt" and event.get("placement") == PLACEMENT
+        and event.get("state") == "before_submit_point" and event.get("status") == "backpressure"
+        and event.get("exit_code") in _RETRYABLE_CODES
+    )
+
+
 def _prior_retries(events: Sequence[Mapping[str, Any]], node_id: str) -> int:
-    return sum(1 for ev in events if ev.get("type") == "receipt" and ev.get("node") == node_id and ev.get("placement") == PLACEMENT and ev.get("state") == "before_submit_point" and ev.get("status") == "backpressure" and ev.get("exit_code") in _RETRYABLE_CODES)
+    return sum(1 for event in events if event.get("node") == node_id and is_rate_limit_receipt(event))
+
+
+def has_inflight_claim(state_dir, task_id, node_id):
+    claim = os.path.join(state_dir, "cursor_claims", exec_local._safe_segment(task_id), exec_local._safe_segment(node_id), "in-flight.json")
+    try:
+        os.lstat(claim)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def _meta_path(state_dir: str, task_id: str, node_id: str, attempt_id: int) -> str:
     p = os.path.join(state_dir, "cursor_meta", exec_local._safe_segment(task_id), exec_local._safe_segment(node_id), f"attempt-{attempt_id}.json")
     if not exec_local._is_within_dir(p, state_dir): raise exec_local.ExecLocalError("cursor meta escapes state_dir", code="path_escapes_state_dir")
@@ -170,8 +191,8 @@ def _resolve_rework_base_spec(dispatch: exec_local.DispatchRecord, events: Seque
     for ev_type in ("receipt", "submit"):
         ev = next((e for e in reversed(events) if e.get("node") == dispatch.node_id and e.get("type") == ev_type and e.get("attempt") == prior_att and isinstance(e.get("branch"), str) and e["branch"] and (ev_type == "submit" or (e.get("status") == "completed" and _valid_sha(e.get("commit")) == receipt_sha))), None)
         if ev is not None: rec_br = ev["branch"]; break
-    rework_br = rec_br if rec_br is not None else f"cursor/{remote_dispatch._cloud_task(dispatch.task_id, prior_att)}"
-    if rework_br == expected_br or rework_br in accept.PROTECTED_DEFAULT_BRANCHES or not accept._is_valid_branch_name(rework_br) or not remote_dispatch._valid_tok(rework_br) or exec_local._contains_sensitive_ledger_value(rework_br) or "\x00" in rework_br or exec_local._contains_secret_shape(rework_br):
+    rework_br = rec_br if rec_br is not None else f"workro/{remote_dispatch._cloud_task(dispatch.task_id, prior_att)}"
+    if rework_br == expected_br or rework_br in accept.PROTECTED_DEFAULT_BRANCHES or not remote_dispatch.is_valid_task_branch(rework_br) or not remote_dispatch._valid_tok(rework_br) or exec_local._contains_sensitive_ledger_value(rework_br) or "\x00" in rework_br or exec_local._contains_secret_shape(rework_br):
         return True, None, None, "rework_base_moved"
     return True, rework_br, receipt_sha, None
 def _verify_rework_base(git_cmd: str, url: str, branch: str, receipt_sha: str, state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, expected_rules_digest: Optional[str] = None, push_credential=None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -222,7 +243,7 @@ def _prepare_collect(execution: exec_local.ExecutionResult, *, ledger: _ledger.L
     cfg, cfg_err = load_cursor_cloud_config(config_dir=config_dir, require_script=False)
     try: lcfg, lcfg_err = exec_local.load_local_exec_config(config_dir=config_dir), None
     except exec_local.ExecLocalError as exc: lcfg, lcfg_err = None, exc.code
-    try: ts, ids_ok = exec_local._resolve_now(now), bool(aid and tid and br and _valid_agent_id(aid) and exec_local._validate_identifier(tid, "task_id") and br.startswith("cursor/") and accept._is_valid_branch_name(br) and not exec_local._contains_sensitive_ledger_value(br))
+    try: ts, ids_ok = exec_local._resolve_now(now), bool(aid and tid and br and _valid_agent_id(aid) and exec_local._validate_identifier(tid, "task_id") and br.startswith("workro/") and accept._is_valid_branch_name(br) and not exec_local._contains_sensitive_ledger_value(br))
     except (ValueError, exec_local.ExecLocalError): ts, ids_ok = None, False
     try: state_dir, sd_err = _ledger.resolve_state_dir(ledger.state_dir), None
     except _ledger.LedgerError: state_dir, sd_err = None, "state_dir_inside_git_work_tree"
@@ -304,12 +325,12 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             try:
                 nonce = generate_review_nonce() if review_spec["nonce_fn"] is None else review_spec["nonce_fn"]()
                 if not _valid_review_nonce(nonce): raise ValueError("invalid_review_nonce")
-                expected_br = review_branch_name(dispatch.node_id, nonce); task = expected_br[len("cursor/"):]
+                expected_br = review_branch_name(dispatch.node_id, nonce); task = expected_br[len("workro/"):]
                 out_info.update({"nonce": nonce, "review_branch": expected_br})
             except ValueError as exc:
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=str(exc)), out_info
         else:
-            task = remote_dispatch._cloud_task(dispatch.task_id, dispatch.attempt_id + prior_n); expected_br = f"cursor/{task}"
+            task = remote_dispatch._cloud_task(dispatch.task_id, dispatch.attempt_id + prior_n); expected_br = f"workro/{task}"
             if len(task) > MAX_TASK_LEN:
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="cursor_task_id_too_long"), out_info
             is_rw, rw_br, rw_sha, rw_err = _resolve_rework_base_spec(dispatch, events, expected_br)
@@ -395,7 +416,7 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
     fail_reason = ("cursor_stale_head" if commit_sha in stale_shas else _verify_branch(lcfg.git_cmd, url, br, commit_sha, base_sha, eff_owned, state_dir, repo_roots, git_runner, accept.DEFAULT_CMD_TIMEOUT_S, push_credential=lcfg.push_credential, require_changes=(execution.node_type != "review"))) if commit_sha is not None else None
     if fail_reason in _CRED_REFUSE_ERRORS: return refuse(fail_reason)
     rec_ts = ts if now is not None else time.time()
-    if fail_reason: outcome, ev_kw, out_sha = "failed", dict(state="failed", status="failed", reason=fail_reason, exit_code=1), None
+    if fail_reason: outcome, ev_kw, out_sha = "failed", dict(state="writer_unconfirmed", status="failed", reason=fail_reason, exit_code=1), None
     elif commit_sha: outcome, ev_kw, out_sha = "pushed", dict(state="completed", status="completed", reason="pushed", exit_code=0, branch=br, commit=commit_sha), commit_sha
     else: outcome, ev_kw, out_sha = "timeout", dict(state="retryable_failed", status="backpressure", reason="cursor_cloud_collect_timeout", exit_code=124), None
     if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev)): return refuse(re_err)
@@ -449,13 +470,13 @@ def _valid_verdict_filename(val: Any) -> bool:
     return not err and lit == val and not accept._is_forbidden_git_config_path(lit) and not exec_local._contains_sensitive_ledger_value(val)
 
 def review_branch_name(node_id: str, nonce: str) -> str:
-    """Build an injective per-dispatch cloud review branch name cursor/rv-<slug>-<hash>-<nonce>."""
+    """Build an injective per-dispatch cloud review branch name workro/rv-<slug>-<hash>-<nonce>."""
     try: exec_local._validate_identifier(node_id, "node_id")
     except exec_local.ExecLocalError as exc: raise ValueError("invalid_review_node_id") from exc
     if not _valid_review_nonce(nonce): raise ValueError("invalid_review_nonce")
     slug = (_REVIEW_NODE_SLUG_RE.sub("-", node_id.lower()).strip("-") or "node")[:REVIEW_BRANCH_SLUG_MAX].rstrip("-") or "node"
     nid_tag = hashlib.sha256(node_id.encode("utf-8")).hexdigest()[:REVIEW_BRANCH_HASH_HEX]
-    branch = f"cursor/rv-{slug}-{nid_tag}-{nonce}"
+    branch = f"workro/rv-{slug}-{nid_tag}-{nonce}"
     if len(branch) > REVIEW_BRANCH_MAX_LEN or _has_bad_prompt_chars(branch) or not accept._is_valid_branch_name(branch) or exec_local._contains_sensitive_ledger_value(branch): raise ValueError("invalid_review_branch")
     return branch
 

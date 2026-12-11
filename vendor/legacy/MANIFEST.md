@@ -5,7 +5,8 @@
 - **来源基线提交**：`20d0b3614d803a08c4439eebb516e8ae8371b4e7`（`origin/main`）
 - **入口一**：`vendor/legacy/scripts/cloud/agy-dispatch.sh`（`dispatch` / `wait` / `quota`）
 - **入口二**：`vendor/legacy/scripts/vm/lease.sh`（VM 租约分配与释放）
-- **入口三**：`vendor/legacy/scripts/cloud/cursor-dispatch.sh`（向 Cursor 云端代理派发有界任务，成功末行输出 `agent=<id> branch=cursor/<task> url=<...>`）
+- **入口三**：`vendor/legacy/scripts/cloud/cursor-dispatch.sh`（向 Cursor 云端代理派发有界任务，成功末行输出 `agent=<id> branch=workro/<task> url=<...>`）
+- Workro uses `workro/<task>` for both dispatch scripts. Their launch commands derive the branch from `--task`. Only agy `wait` accepts `--branch`.
 - collection of a Cursor cloud result is done by the caller polling the task branch head, no vendored collect tool.
 
 ## 已收录文件
@@ -30,7 +31,7 @@
   - `quota-host`: `run_quota` 解析 `--host` 缺省值/空值改为读取 `WORKRO_REMOTE_HOST`（未设失败关闭）
   - `wait-host`: `run_wait` 解析 `--host` 缺省值/空值改为读取 `WORKRO_REMOTE_HOST`（未设失败关闭）
   - `dispatch-host`: 主派发入口解析 `--host` 缺省值/空值改为读取 `WORKRO_REMOTE_HOST`（未设失败关闭）
-  - `local-git-email`: 本机克隆提交身份的固定邮箱字面量替换为 `WORKRO_LOCAL_GIT_EMAIL`（未设失败关闭）
+  - `local-git-email`: 本机独占克隆以 `Workro` 提交，邮箱使用 `users.noreply.github.com` 域下的 `noreply` 地址
   - `fail-closed-pause`: 云端暂停开关检查在 `WORKRO_CLOUD_PAUSE_FILE` 未设时直接以退出码 `66` 失败关闭
   - `fail-closed-state-settings`: 非远端转发模式（含显式 `--cwd`、`--where local` 与 `--dry-run`）在建临时目录、读凭据及调用任何外部命令前即校验 `WORKRO_CLOUD_STATE_DIR`（绝对路径且不含 `..`，未设/非法以退出码 `2` 失败关闭）；`check_trusted_workspace` 在 `WORKRO_AGY_SETTINGS_FILE` 未设时以退出码 `10` 失败关闭
 
@@ -117,6 +118,13 @@
 - 脱敏改动（共 1 处）：
   - `state-base`: 非测试模式状态根目录改为必填 `WORKRO_VM_STATE_BASE`（非根目录的绝对路径且不含 `..`，未设或非法以 `30` 拒绝）
 
+### 12. `vendor/legacy/scripts/cloud/cloud_return.py`
+- 来源路径：`scripts/cloud/cloud_return.py`
+- 角色：Cursor 云端回收中继（回收云端任务分支或补丁、去署名、运行常规与干净环境对照冒烟，并在非 `--dry-run` 时推送与开 PR）
+- 脱敏改动（共 2 处）：
+  - `key-file`: 移除硬编码家目录 Cursor 密钥路径，改为读取 `WORKRO_CURSOR_API_KEY_FILE`（调用鉴权 API 时未设即以退出码 `21` 失败关闭）
+  - `state-dir`: 移除 `STATE_DIR` 回落到家目录旧默认状态目录的行为，改为必填环境变量 `STATE_DIR`（未设即以退出码 `64` 失败关闭）
+
 ---
 
 ## 未收录文件（not vendored）
@@ -141,16 +149,14 @@
 | `WORKRO_REMOTE_VENDOR_ROOT` | `agy-dispatch.sh`（`host_forward`） | 可选；优先于 `WORKRO_VENDOR_ROOT` | 远端与本机目录布局不同时覆盖远端 `vendor/legacy` 根目录 |
 | `WORKRO_REMOTE_REPO_POLICY` | `agy-dispatch.sh`（`host_forward`） | 可选；未设时不转发，远端未配时失败关闭 | `--host` 转发时映射为远端 `WORKRO_REPO_POLICY`（如 `/opt/workro/repo-policy.json`） |
 | `WORKRO_REMOTE_CLOUD_LANE_FILE` | `agy-dispatch.sh`（`host_forward`） | 可选；未设时不转发，远端未配时失败关闭 | `--host` 转发时映射为远端 `WORKRO_CLOUD_LANE_FILE`（如 `/opt/workro/cloud-lane.txt`） |
-| `WORKRO_REMOTE_LOCAL_GIT_EMAIL` | `agy-dispatch.sh`（`host_forward`） | 可选；未设时不转发，远端未配时失败关闭 | `--host` 转发时映射为远端 `WORKRO_LOCAL_GIT_EMAIL`（如 `workro-bot+remote` 合成标识） |
 | `WORKRO_REMOTE_POLICY_REQUIRED` | `agy-dispatch.sh`（`host_forward`） | 可选；未设时不转发 | `--host` 转发时映射为远端 `WORKRO_POLICY_REQUIRED`（如 `org-a/repo-1 org-a/repo-2`） |
 | `WORKRO_REMOTE_ATTACHED_REPOS` | `agy-dispatch.sh`（`host_forward`） | 可选（可设为空串 `""`）；未设时不转发 | `--host` 转发时映射为远端 `WORKRO_ATTACHED_REPOS`（如 `org-a/repo-a org-a/repo-b`） |
 | `WORKRO_REMOTE_SSH_REMOTE_PREFIX` | `agy-dispatch.sh`（`host_forward`） | 可选；未设时不转发 | `--host` 转发时映射为远端 `WORKRO_SSH_REMOTE_PREFIX`（如 `ssh://git-host.example/`） |
 | `WORKRO_REPO_POLICY` | `agy-dispatch.sh`、`cursor-dispatch.sh`、`policy.sh` | 派发出机门 / 仓守卫校验时必填；未设时按 `policy_unavailable` / `local_only=true` 失败关闭 | 运维侧仓库策略 JSON 文件路径 |
 | `WORKRO_CLOUD_LANE_FILE` | `agy-dispatch.sh`、`cursor-dispatch.sh`、`policy.sh` | 派发出机门 / 仓守卫校验时必填；未设时按 `lane_unavailable` / `not_listed` 失败关闭 | 运维侧允许上云仓库清单文件路径 |
 | `WORKRO_POLICY_REQUIRED` | `agy-dispatch.sh`、`cursor-dispatch.sh` | 可选（空串表示不额外要求必含键） | 空格分隔的策略文件必含条目键（如 `owner/name`） |
-| `WORKRO_CURSOR_API_KEY_FILE` | `cursor-dispatch.sh` | 派发校验（含 `--dry-run`）与 Cursor API 鉴权请求必填；须为当前用户拥有的 `0600` 普通文件，未设或不合规时失败关闭（退出 `2`） | Cursor API 密钥文件路径（如 `/opt/workro/cursor-api-key`），脚本绝不打印密钥或其路径 |
+| `WORKRO_CURSOR_API_KEY_FILE` | `cursor-dispatch.sh`、`cloud_return.py` | 派发校验（含 `--dry-run`）与 Cursor API 鉴权请求必填；`cursor-dispatch.sh` 须为当前用户拥有的 `0600` 普通文件，未设或不合规时失败关闭（`cursor-dispatch.sh` 退出 `2`，`cloud_return.py` 退出 `21`） | Cursor API 密钥文件路径（如 `/opt/workro/cursor-api-key`），脚本绝不打印密钥或其路径 |
 | `WORKRO_ATTACHED_REPOS` | `agy-dispatch.sh`（`--where cloud`） | 云端模式派发时必须显式设置（无附加仓时可设为空串 `""`）；未设则失败关闭 | 空格分隔的已挂载仓库列表（如 `owner/repo-a owner/repo-b`） |
-| `WORKRO_LOCAL_GIT_EMAIL` | `agy-dispatch.sh`（`--where local`） | 本机执行模式建克隆时必填；未设则失败关闭 | 本机独占克隆中配置的 `git config user.email` |
 | `WORKRO_SSH_REMOTE_PREFIX` | `agy-dispatch.sh` | 可选（默认构造 GitHub SSH 远端前缀） | 本机模式使用 `--key-file` 时的 Git SSH 远端前缀 |
 | `WORKRO_AGY_SETTINGS_FILE` | `agy-dispatch.sh` | 派发校验 `trustedWorkspaces` 时必填；未设则以退出码 `10` 失败关闭 | Agy 信任配置文件路径，无内置默认值 |
 | `WORKRO_CLOUD_STATE_DIR` | `agy-dispatch.sh` | 非远端转发模式（含显式 `--cwd`、`--where local`、`--dry-run` 及无 `--task-dir` 的 `wait`）必填（非根目录的绝对路径且不含 `..`）；未设或非法则以退出码 `2` 失败关闭 | 云端派发运行态目录（承载启动目录、任务索引与本机克隆），无内置默认值 |
@@ -163,6 +169,7 @@
 | `WORKRO_INSTABOX_KEY_DIR` | `instabox-api.sh` | 非测试模式且账户 `key_source=file` 时必填（绝对路径且不含 `..`）；未设则失败关闭 | Instabox 文件密钥目录（`<dir>/<id>`），无内置默认值 |
 | `WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX` | `instabox-api.sh` | 账户 `key_source=keychain` 时必填（仅 `[A-Za-z0-9._-]`）；未设则失败关闭 | Instabox Keychain 服务名前缀（`<prefix>.<id>`），无内置默认值 |
 | `VM_STATE` / `VM_SHARED` / `VM_TIERS` / `CONSOLE_STATE` | `lease.sh`、`instabox-api.sh`、`suite-entry.sh` | 可选（非测试模式按 `WORKRO_VM_STATE_BASE` 约束生效；测试模式照单全收） | VM 租约状态目录、账户表、档次表与控制台状态目录 |
+| `STATE_DIR` | `cloud_return.py` | 必填；未设或为空时以退出码 `64` 失败关闭 | 云端回收中继状态与锁文件目录，无内置默认值 |
 
 ## 行为变更（相对来源基线）
 
