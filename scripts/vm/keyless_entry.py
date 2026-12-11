@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -269,28 +270,88 @@ def _pinned_dir_path(dir_fd: int, fallback: Path) -> Path:
     return fallback
 
 
+def _reject_peer_rename_ancestor(st: os.stat_result) -> None:
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, os.geteuid()):
+        raise OSError("ancestor type/owner invalid")
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not st.st_mode & stat.S_ISVTX:
+        raise OSError("ancestor writable by group or others")
+
+
+def _publish_state_marker(parent_fd: int, marker: str, identity: bytes) -> None:
+    temp = ".workro-vm-state-tmp-" + secrets.token_hex(16)
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+    try:
+        with os.fdopen(fd, "wb") as marker_file:
+            os.fchmod(marker_file.fileno(), 0o600)
+            marker_file.write(identity)
+            marker_file.flush()
+            os.fsync(marker_file.fileno())
+        try:
+            os.link(temp, marker, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+        except FileExistsError:
+            pass  # Another initializer published its identity. The caller verifies it.
+    finally:
+        os.unlink(temp, dir_fd=parent_fd)
+
+
+def _open_pinned_state_at(parent_fd: int, name: str, *, create: bool) -> int:
+    # Keep the marker beside VM_STATE, so renaming VM_STATE leaves its identity behind.
+    marker = ".workro-vm-state-" + hashlib.sha256(os.fsencode(name)).hexdigest()
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        marker_fd = os.open(marker, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        marker_fd = None
+    try:
+        state_fd = _open_or_mkdir_at(parent_fd, name, create=create and marker_fd is None)
+        try:
+            st = os.fstat(state_fd)
+            if st.st_uid != os.geteuid() or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                raise OSError("state directory owner/mode invalid")
+            identity = f"{st.st_dev}:{st.st_ino}\n".encode("ascii")
+            if marker_fd is None:
+                _publish_state_marker(parent_fd, marker, identity)
+                marker_fd = os.open(marker, flags, dir_fd=parent_fd)
+            mst = os.fstat(marker_fd)
+            if (not stat.S_ISREG(mst.st_mode) or mst.st_uid != os.geteuid()
+                    or stat.S_IMODE(mst.st_mode) != 0o600 or os.read(marker_fd, len(identity) + 1) != identity):
+                raise OSError("state directory identity mismatch")
+            # A concurrent opener can see the marker before its publisher syncs the parent.
+            os.fsync(parent_fd)
+            return state_fd
+        except BaseException:
+            os.close(state_fd)
+            raise
+    finally:
+        if marker_fd is not None:
+            os.close(marker_fd)
+
+
 def _open_dir_chain(raw_path: str, *, create_missing: bool, check_owner: bool) -> Tuple[int, Path]:
     if (type(raw_path) is not str or not raw_path or raw_path != raw_path.strip()
             or _has_control_chars(raw_path) or not os.path.isabs(raw_path)
             or ".." in Path(raw_path).parts or _has_ssh_path_component(raw_path)):
         raise OSError("unsafe directory path")
     norm = os.path.normpath(raw_path)
-    if norm == "/":
-        raise OSError("root path rejected")
     parts = Path(norm).parts
+    if len(parts) < 2:
+        raise OSError("root path rejected")
     cur_fd = os.open(parts[0], _DIR_FLAGS)
     try:
-        for comp in parts[1:]:
+        for comp in parts[1:-1]:
+            if check_owner:
+                _reject_peer_rename_ancestor(os.fstat(cur_fd))
             nxt = _open_or_mkdir_at(cur_fd, comp, create=create_missing)
             os.close(cur_fd)
             cur_fd = nxt
-        st = os.fstat(cur_fd)
-        if not stat.S_ISDIR(st.st_mode) or (check_owner and st.st_uid != os.geteuid()):
-            raise OSError("directory type/owner invalid")
-        return cur_fd, Path(norm)
-    except BaseException:
+        if check_owner:
+            _reject_peer_rename_ancestor(os.fstat(cur_fd))
+            final_fd = _open_pinned_state_at(cur_fd, parts[-1], create=create_missing)
+        else:
+            final_fd = _open_or_mkdir_at(cur_fd, parts[-1], create=create_missing)
+        return final_fd, Path(norm)
+    finally:
         os.close(cur_fd)
-        raise
 
 
 def _open_regular_nofollow(raw_path: str, *, require_exec: bool = False) -> Tuple[int, os.stat_result]:
@@ -417,8 +478,58 @@ def _validate_db_files(sess_fd: int, *, chmod_0600: bool = False) -> None:
             os.close(fd)
 
 
-def _verify_db_inode(conn: sqlite3.Connection, sess_fd: int, sess_path: Path, expected_stat: os.stat_result) -> None:
-    """Verify the SQLite-opened main DB file still matches expected_stat under sess_fd."""
+def _process_fd_snapshot() -> set:
+    """Return fd numbers that are open now. Skip entries that die with the listing fd."""
+    for base in ("/proc/self/fd", "/dev/fd"):
+        try:
+            names = os.listdir(base)
+        except OSError:
+            continue
+        open_fds = set()
+        for name in names:
+            if not name.isdigit():
+                continue
+            fd = int(name)
+            try:
+                os.fstat(fd)
+            except OSError:
+                continue
+            open_fds.add(fd)
+        return open_fds
+    raise OSError("cannot enumerate process file descriptors")
+
+
+def _new_fd_matches_stat(before: set, expected_stat: os.stat_result) -> bool:
+    """True when a file descriptor opened after ``before`` still names ``expected_stat``."""
+    for base in ("/proc/self/fd", "/dev/fd"):
+        try:
+            names = os.listdir(base)
+        except OSError:
+            continue
+        for name in names:
+            if not name.isdigit():
+                continue
+            fd = int(name)
+            if fd in before:
+                continue
+            try:
+                st = os.fstat(fd)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and os.path.samestat(st, expected_stat):
+                return True
+        return False
+    raise OSError("cannot enumerate process file descriptors")
+
+
+def _verify_db_inode(
+    conn: sqlite3.Connection, sess_fd: int, sess_path: Path, expected_stat: os.stat_result, before_fds: set,
+) -> None:
+    """Verify the file SQLite holds open is the pre-open inode, not the path's current inode.
+
+    ``PRAGMA database_list`` is only the pathname passed to ``sqlite3_open``. A swap can
+    restore that path before ``lstat``, so the open fd is the identity that counts.
+    """
     row = conn.execute("PRAGMA database_list").fetchone()
     if row is None or not row[2]:
         raise OSError("sqlite database_list empty")
@@ -426,7 +537,8 @@ def _verify_db_inode(conn: sqlite3.Connection, sess_fd: int, sess_path: Path, ex
     st_at = os.stat("state.sqlite3", dir_fd=sess_fd, follow_symlinks=False)
     if (not os.path.samestat(st_at, expected_stat)
             or not os.path.samestat(os.lstat(opened_path), expected_stat)
-            or not os.path.samestat(os.fstat(sess_fd), os.lstat(sess_path))):
+            or not os.path.samestat(os.fstat(sess_fd), os.lstat(sess_path))
+            or not _new_fd_matches_stat(before_fds, expected_stat)):
         raise OSError("state db inode mismatch")
 
 
@@ -455,10 +567,11 @@ def _open_state_db(sess_fd: int, sess_path: Path, deadline: float) -> sqlite3.Co
             raise sqlite3.OperationalError("operation deadline exceeded")
         rem_ms = min(MAX_DB_BUSY_MS, max(1, int(rem_s * 1000)))
         pinned_db = _pinned_dir_path(sess_fd, sess_path) / "state.sqlite3"
+        before_fds = _process_fd_snapshot()
         conn = sqlite3.connect(str(pinned_db), timeout=rem_ms / 1000.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
-            _verify_db_inode(conn, sess_fd, sess_path, expected_stat)
+            _verify_db_inode(conn, sess_fd, sess_path, expected_stat, before_fds)
             while True:
                 _set_db_busy_timeout(conn, deadline)
                 try:
