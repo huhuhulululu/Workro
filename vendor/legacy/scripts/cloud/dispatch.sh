@@ -283,6 +283,9 @@ CLAUDE_CLI_MODEL_ALIASES = frozenset({
 _CLAUDE_CHILD_ENV_EXACT = frozenset({
     "CLAUDECODE",
     "CLAUDE_CONFIG_DIR",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
 })
 
 
@@ -295,11 +298,14 @@ def claude_model_args(model):
 
 def claude_child_env(parent):
     # Drop nested-session variables and metered-credential variables before exec.
+    # util-linux script runs `$SHELL -c`. Pin a POSIX shell and drop startup-file
+    # variables so zsh/bash rc or fish/csh cannot re-inject keys or split the prompt.
     child = {}
     for key, val in parent.items():
         if key in _CLAUDE_CHILD_ENV_EXACT or key.startswith("CLAUDE_CODE_") or key.startswith("ANTHROPIC_"):
             continue
         child[key] = val
+    child["SHELL"] = "/bin/sh"
     return child
 
 

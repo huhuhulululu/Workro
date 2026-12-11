@@ -222,6 +222,31 @@ class ClaudeCloudExtractTests(unittest.TestCase):
             self.assertNotEqual(option.returncode, 0, option.stderr)
             self.assertNotIn("sessfixture01", option.stdout)
 
+    def test_util_linux_script_pins_shell_and_scrubs_startup_env(self):
+        sample = "multi line fixture"
+        proc, record = _run_claude_dispatch(
+            model="default",
+            sample=sample,
+            shell_attack=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        argv = record["argv"]
+        cloud_at = argv.index("--cloud")
+        self.assertGreater(len(argv), cloud_at + 1, argv)
+        prompt = argv[cloud_at + 1]
+        self.assertFalse(prompt.startswith("-"), argv)
+        self.assertIn("\n", prompt)
+        self.assertIn(sample, prompt)
+        self.assertIn("example/fixture", prompt)
+        child = record["env"]
+        self.assertEqual(child.get("SHELL"), "/bin/sh")
+        self.assertNotIn("BASH_ENV", child)
+        self.assertNotIn("ENV", child)
+        self.assertNotIn("ZDOTDIR", child)
+        self.assertNotIn("ANTHROPIC_API_KEY", child)
+        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", child)
+        self.assertFalse(any(key.startswith("ANTHROPIC_") for key in child))
+
 
 _FAKE_CLAUDE = """#!/usr/bin/python3
 import json, os, sys, time
@@ -246,7 +271,35 @@ def _write_exec(path, text):
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-def _run_claude_dispatch(model, sample, extra_env=None):
+_UTIL_LINUX_SCRIPT = """#!/usr/bin/python3
+import os, sys
+args = sys.argv[1:]
+if "-c" not in args:
+    if "-V" in args or "--version" in args:
+        sys.stdout.write("script from util-linux 2.39\\n")
+        raise SystemExit(0)
+    sys.stderr.write("script stub: expected -V or -c\\n")
+    raise SystemExit(2)
+idx = args.index("-c")
+if idx + 1 >= len(args):
+    raise SystemExit(2)
+shell = os.environ.get("SHELL") or "/bin/sh"
+os.execv(shell, [shell, "-c", args[idx + 1]])
+"""
+
+_HOSTILE_SHELL = """#!/bin/sh
+if [ -n "${BASH_ENV:-}" ] && [ -f "$BASH_ENV" ]; then
+  . "$BASH_ENV"
+fi
+if [ "$1" = "-c" ]; then
+  set -- $2
+  exec "$@"
+fi
+exec /bin/sh "$@"
+"""
+
+
+def _run_claude_dispatch(model, sample, extra_env=None, shell_attack=False):
     """Run claude-cloud dispatch against local stubs. No network and no watcher."""
     with tempfile.TemporaryDirectory(prefix="claude-cloud-argv-") as raw:
         root = Path(raw)
@@ -339,6 +392,23 @@ raise SystemExit(0)
         }
         if extra_env:
             env.update(extra_env)
+        if shell_attack:
+            _write_exec(bindir / "script", _UTIL_LINUX_SCRIPT)
+            bash_env = root / "bash-env.sh"
+            bash_env.write_text(
+                "export ANTHROPIC_API_KEY=dummy\nexport ANTHROPIC_AUTH_TOKEN=dummy\n",
+                encoding="utf-8",
+            )
+            env_file = root / "posix-env.sh"
+            env_file.write_text("export ANTHROPIC_BASE_URL=dummy\n", encoding="utf-8")
+            zdot = root / "zdot"
+            zdot.mkdir()
+            hostile = root / "hostile-shell"
+            _write_exec(hostile, _HOSTILE_SHELL)
+            env["SHELL"] = str(hostile)
+            env["BASH_ENV"] = str(bash_env)
+            env["ENV"] = str(env_file)
+            env["ZDOTDIR"] = str(zdot)
         proc = subprocess.run(
             ["/bin/bash", str(DISPATCH), "--spec-file", str(spec), "--lane", "claude-cloud"],
             capture_output=True,
