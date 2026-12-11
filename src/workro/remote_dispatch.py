@@ -434,18 +434,36 @@ def _wait_failure_reason(rc: int, stderr: str) -> str:
     return reason + (": [redacted]" if stderr.strip() else "")
 
 
-def _check_remote_worktree(cfg: Mapping[str, Any], timeout: float, runner, *, expected_digest: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+_SAFE_REMOTE_BASE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/-]{0,255}\Z")
+
+
+def _check_remote_worktree(
+    cfg: Mapping[str, Any],
+    timeout: float,
+    runner,
+    *,
+    expected_digest: Optional[str] = None,
+    base: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
     selector, host = cfg["worktree"], cfg["host"]
     path = selector.removeprefix("path:")
     if selector.startswith("id:") and "::" in selector:
         path = selector.split("::", 1)[1]
     if not path.startswith("/"):
         return None, rule_bundle.RULES_UNVERIFIABLE_REMOTE_SELECTOR_REASON
+    if base is None:
+        rules_check = rule_bundle.remote_worktree_rules_shell_check()
+    elif rule_bundle.is_hex40_sha(base):
+        rules_check = rule_bundle.remote_worktree_rules_shell_check(base_sha=base)
+    elif isinstance(base, str) and _valid_tok(base) and _SAFE_REMOTE_BASE_RE.fullmatch(base):
+        rules_check = rule_bundle.remote_worktree_rules_shell_check()
+    else:
+        return None, "invalid_remote_base"
     command = (
         f"cd -P {shlex.quote(path)} 2>/dev/null || exit 41; "
         "top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 41; "
         '[ "$PWD" = "$top" ] || exit 41; '
-        + rule_bundle.remote_worktree_rules_shell_check()
+        + rules_check
     )
     argv = ["sh", "-c", command]
     if host is not None:
@@ -459,6 +477,8 @@ def _check_remote_worktree(cfg: Mapping[str, Any], timeout: float, runner, *, ex
         return None, "remote_worktree_not_git"
     if rc == 42:
         return None, rule_bundle.RULES_UNREADABLE_REASON
+    if rc == 43:
+        return None, rule_bundle.REMOTE_WORKTREE_STALE_REASON
     if rc != 0:
         return None, "remote_worktree_preflight_failed"
     return rule_bundle.parse_remote_preflight_digest(stdout, expected_digest)
@@ -642,7 +662,14 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rules_err or rule_bundle.RULES_UNREADABLE_REASON))
             expected_digest = rework_digest
             eff_base = rework_sha
-        remote_digest, preflight_err = _check_remote_worktree(cfg, float(eff_timeout), runner, expected_digest=expected_digest)
+        # Rework bases live on the remote push URL and were already verified via _verify_remote_rework_rules_digest.
+        remote_digest, preflight_err = _check_remote_worktree(
+            cfg,
+            float(eff_timeout),
+            runner,
+            expected_digest=expected_digest,
+            base=(None if is_rework else eff_base),
+        )
         if preflight_err or not remote_digest:
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(preflight_err or rule_bundle.RULES_UNREADABLE_REASON))
         dispatch = dataclasses.replace(dispatch, rules_digest=remote_digest)

@@ -10,8 +10,11 @@ from unittest.mock import patch
 
 from workro.rule_bundle import (
     MAX_RULE_BYTES,
+    REMOTE_WORKTREE_STALE_REASON,
     RULES_MISMATCH_REASON,
     RULES_UNREADABLE_REASON,
+    is_hex40_sha,
+    remote_worktree_rules_shell_check,
     rules_digest,
     verify_checkout_rules,
     verify_rules_digest,
@@ -201,3 +204,113 @@ class RuleBundleTests(unittest.TestCase):
             parse_remote_preflight_digest(f"rules_digest={self.digest}\nrules_digest={self.digest}\n"),
             (None, RULES_UNREADABLE_REASON),
         )
+
+    def test_remote_worktree_rules_shell_check_base_sha_validation_and_execution(self):
+        import shutil
+        import subprocess
+        from workro.rule_bundle import parse_remote_preflight_digest
+
+        self.assertEqual(REMOTE_WORKTREE_STALE_REASON, "remote_worktree_stale")
+
+        # Default (base_sha=None) keeps on-disk check.
+        on_disk_cmd = remote_worktree_rules_shell_check()
+        self.assertIn("[ -f AGENTS.md ]", on_disk_cmd)
+        self.assertNotIn("git cat-file", on_disk_cmd)
+        self.assertNotIn("git show", on_disk_cmd)
+
+        # Strict 40-hex validation rejects any non-40-hex or shell-injected input before building a command.
+        for bad in (
+            "",
+            "HEAD",
+            "origin/main",
+            "a" * 39,
+            "a" * 41,
+            "g" * 40,
+            "A" * 40,
+            "a" * 40 + "\n",
+            "a" * 40 + "; id",
+            "deadbeef; echo injected",
+            "$(id)",
+            123,
+        ):
+            with self.subTest(bad_sha=bad):
+                self.assertFalse(is_hex40_sha(bad))
+                with self.assertRaises(ValueError):
+                    remote_worktree_rules_shell_check(bad)
+
+        git_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_AUTHOR_NAME": "workro-test",
+            "GIT_AUTHOR_EMAIL": "workro-test.invalid",
+            "GIT_COMMITTER_NAME": "workro-test",
+            "GIT_COMMITTER_EMAIL": "workro-test.invalid",
+        }
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True, env=git_env)
+        (self.root / "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "app.py"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "no agents"], check=True, env=git_env)
+        sha_no_agents = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+        self.assertTrue(is_hex40_sha(sha_no_agents))
+
+        subprocess.run(["git", "-C", str(self.root), "add", "AGENTS.md"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "add agents"], check=True, env=git_env)
+        sha_with_agents = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+
+        # Symlink commit.
+        self.rules.unlink()
+        self.rules.symlink_to("app.py")
+        subprocess.run(["git", "-C", str(self.root), "add", "AGENTS.md"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "symlink agents"], check=True, env=git_env)
+        sha_symlink = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+
+        # Oversized commit.
+        self.rules.unlink()
+        self.rules.write_bytes(b"z" * (MAX_RULE_BYTES + 1))
+        subprocess.run(["git", "-C", str(self.root), "add", "AGENTS.md"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "oversized agents"], check=True, env=git_env)
+        sha_oversized = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+
+        # On-disk AGENTS.md currently differs from sha_with_agents (it is oversized), yet sha_with_agents passes!
+        cmd_ok = remote_worktree_rules_shell_check(sha_with_agents)
+        self.assertIn(f"git cat-file -e '{sha_with_agents}^{{commit}}'", cmd_ok)
+        self.assertIn(f"git show {sha_with_agents}:AGENTS.md", cmd_ok)
+        res_ok = subprocess.run(["sh", "-c", cmd_ok], cwd=str(self.root), capture_output=True, text=True, check=False)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertEqual(parse_remote_preflight_digest(res_ok.stdout, self.digest), (self.digest, None))
+
+        # Absent commit -> exit 43 (stale).
+        absent_sha = "f" * 40 if sha_with_agents != "f" * 40 else "e" * 40
+        res_stale = subprocess.run(
+            ["sh", "-c", remote_worktree_rules_shell_check(absent_sha)],
+            cwd=str(self.root), capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res_stale.returncode, 43)
+
+        # Missing AGENTS.md at commit, symlinked AGENTS.md, and oversized AGENTS.md -> exit 42.
+        for sha_bad in (sha_no_agents, sha_symlink, sha_oversized):
+            with self.subTest(sha=sha_bad):
+                res_bad = subprocess.run(
+                    ["sh", "-c", remote_worktree_rules_shell_check(sha_bad)],
+                    cwd=str(self.root), capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(res_bad.returncode, 42)
+
+        # Python3 hash fallback works when sha256sum and shasum are absent from PATH.
+        import sys
+        with tempfile.TemporaryDirectory() as mini_bin:
+            mini_dir = Path(os.path.realpath(mini_bin))
+            for tool in ("git", "awk", "tr"):
+                found = shutil.which(tool)
+                if found:
+                    (mini_dir / tool).symlink_to(found)
+            (mini_dir / "python3").symlink_to(sys.executable)
+            res_py = subprocess.run(
+                ["/bin/sh", "-c", cmd_ok],
+                cwd=str(self.root),
+                env={"PATH": str(mini_dir)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_py.returncode, 0, res_py.stderr)
+            self.assertEqual(parse_remote_preflight_digest(res_py.stdout, self.digest), (self.digest, None))

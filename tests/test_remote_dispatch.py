@@ -2510,13 +2510,12 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         ssh.write_text('#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n', encoding="utf-8")
         ssh.chmod(0o700)
         remote_wt = self.root / "remote-wt"
-        remote_wt.mkdir()
-        self.init_synthetic_repo(remote_wt)
+        subprocess.run(["git", "clone", "-q", str(self.repo_dir), str(remote_wt)], check=True)
         local_digest = rule_bundle.rules_digest(self.repo_dir)
 
-        # 1a. Remote worktree has divergent AGENTS.md while local repo has valid AGENTS.md -> rules_digest_mismatch.
+        # 1a. Non-40-hex base keeps on-disk check: divergent remote AGENTS.md -> rules_digest_mismatch.
         (remote_wt / "AGENTS.md").write_text("# Divergent remote worktree rules\n", encoding="utf-8")
-        self._configure_remote_env(worktree=f"path:{remote_wt}")
+        self._configure_remote_env(worktree=f"path:{remote_wt}", base="origin/main")
         self._prepare_remote_routed_node(item_ref="impl-rem-div")
         before = self.ledger_bytes()
         with patch.dict(os.environ, {"PATH": f"{self.root}:{os.environ['PATH']}", "FAKE_LOG": str(self.fake_log)}, clear=False):
@@ -2869,6 +2868,210 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         ws_calls = [c for c, _ in local_calls if c[:3] == ["orca", "orchestration", "worker-start"]]
         self.assertEqual(len(ws_calls), 1)
         self.assertEqual(ws_calls[0][ws_calls[0].index("--spec-file") + 1], local_spec)
+
+    def test_remote_preflight_hashes_base_commit_agents_md_readonly_with_injectable_runner(self) -> None:
+        from workro import rule_bundle
+
+        # Build a repo with three commits:
+        #   sha_no_agents: no AGENTS.md at all
+        #   sha_old_rules: older AGENTS.md (on-disk HEAD of the stale/behind worktree)
+        #   sha_new_rules: newer AGENTS.md (the dispatch base)
+        wt = self.root / "base-preflight-wt"
+        wt.mkdir()
+        self.git(wt, "init")
+        (wt / "src").mkdir()
+        (wt / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+        self.git(wt, "add", "src/app.py")
+        self.git(wt, "commit", "-m", "init without agents")
+        sha_no_agents = self.git(wt, "rev-parse", "HEAD")
+
+        old_rules = b"# Old remote worktree rules\n"
+        (wt / "AGENTS.md").write_bytes(old_rules)
+        self.git(wt, "add", "AGENTS.md")
+        self.git(wt, "commit", "-m", "old rules")
+        sha_old_rules = self.git(wt, "rev-parse", "HEAD")
+
+        new_rules = b"# New dispatch base rules\nFollow base commit.\n"
+        (wt / "AGENTS.md").write_bytes(new_rules)
+        self.git(wt, "add", "AGENTS.md")
+        self.git(wt, "commit", "-m", "new rules")
+        sha_new_rules = self.git(wt, "rev-parse", "HEAD")
+        new_digest = rule_bundle.verify_rules_bytes(new_rules)[0]
+        old_digest = rule_bundle.verify_rules_bytes(old_rules)[0]
+        assert new_digest is not None and old_digest is not None and new_digest != old_digest
+
+        # Also create a worktree that is behind (missing sha_new_rules completely),
+        # even though its on-disk AGENTS.md matches new_rules!
+        stale_wt = self.root / "stale-remote-wt"
+        subprocess.run(["git", "clone", "-q", str(wt), str(stale_wt)], check=True)
+        self.git(stale_wt, "checkout", "-q", sha_old_rules)
+        # Prune sha_new_rules from stale_wt so it genuinely does not exist in stale_wt's object store.
+        self.git(stale_wt, "branch", "-D", self.git(wt, "rev-parse", "--abbrev-ref", "HEAD"))
+        self.git(stale_wt, "remote", "remove", "origin")
+        self.git(stale_wt, "reflog", "expire", "--expire=now", "--all")
+        self.git(stale_wt, "gc", "--prune=now", "-q")
+        (stale_wt / "AGENTS.md").write_bytes(new_rules)
+        chk_absent = subprocess.run(
+            ["git", "-C", str(stale_wt), "cat-file", "-e", f"{sha_new_rules}^{{commit}}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+        self.assertNotEqual(chk_absent.returncode, 0)
+
+        calls: List[List[str]] = []
+
+        def shell_runner(argv, cwd=None, env=None, timeout=None):
+            calls.append(list(argv))
+            if argv[0] == "ssh":
+                cmd = argv[-1]
+            elif argv[:2] == ["sh", "-c"]:
+                cmd = argv[2]
+            else:
+                # Fake dispatch script invocation for execute_remote end-to-end check.
+                return exec_local.CommandResult(0, "terminal=term_pref_1 branch=workro/t-pref\n", "")
+            proc = subprocess.run(
+                ["/bin/sh", "-c", cmd],
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            return exec_local.CommandResult(proc.returncode, proc.stdout, proc.stderr)
+
+        cfg_wt = {"worktree": f"id:wt-1::{wt}", "host": "synth-remote-host"}
+        cfg_stale = {"worktree": f"id:wt-1::{stale_wt}", "host": "synth-remote-host"}
+
+        # 1. Base present and matching digest passes (and shell uses git cat-file -e + git show).
+        calls.clear()
+        dig, err = remote_dispatch._check_remote_worktree(
+            cfg_wt, 10.0, shell_runner, expected_digest=new_digest, base=sha_new_rules
+        )
+        self.assertEqual((dig, err), (new_digest, None))
+        self.assertEqual(len(calls), 1)
+        self.assertIn(f"git cat-file -e '{sha_new_rules}^{{commit}}'", calls[0][-1])
+        self.assertIn(f"git show {sha_new_rules}:AGENTS.md", calls[0][-1])
+
+        # 2. Base absent -> remote_worktree_stale, read-only (no fetch/checkout/writes in stale_wt).
+        calls.clear()
+        head_before = self.git(stale_wt, "rev-parse", "HEAD")
+        status_before = self.git(stale_wt, "status", "--porcelain")
+        dig_s, err_s = remote_dispatch._check_remote_worktree(
+            cfg_stale, 10.0, shell_runner, expected_digest=new_digest, base=sha_new_rules
+        )
+        self.assertEqual((dig_s, err_s), (None, rule_bundle.REMOTE_WORKTREE_STALE_REASON))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.git(stale_wt, "rev-parse", "HEAD"), head_before)
+        self.assertEqual(self.git(stale_wt, "status", "--porcelain"), status_before)
+        self.assertEqual((stale_wt / "AGENTS.md").read_bytes(), new_rules)
+
+        # 3. AGENTS.md absent at base -> rules_file_unreadable (even though on-disk AGENTS.md exists and matches).
+        calls.clear()
+        self.assertTrue((wt / "AGENTS.md").is_file())
+        dig_m, err_m = remote_dispatch._check_remote_worktree(
+            cfg_wt, 10.0, shell_runner, expected_digest=new_digest, base=sha_no_agents
+        )
+        self.assertEqual((dig_m, err_m), (None, rule_bundle.RULES_UNREADABLE_REASON))
+        self.assertEqual(len(calls), 1)
+
+        # 4. On-disk AGENTS.md differs from base (checked out at old commit, and even deleted on disk),
+        #    but base commit matches -> passes!
+        self.git(wt, "checkout", "-q", sha_old_rules)
+        self.assertEqual((wt / "AGENTS.md").read_bytes(), old_rules)
+        calls.clear()
+        dig_d, err_d = remote_dispatch._check_remote_worktree(
+            cfg_wt, 10.0, shell_runner, expected_digest=new_digest, base=sha_new_rules
+        )
+        self.assertEqual((dig_d, err_d), (new_digest, None))
+        self.assertEqual(len(calls), 1)
+
+        (wt / "AGENTS.md").unlink()
+        calls.clear()
+        dig_u, err_u = remote_dispatch._check_remote_worktree(
+            cfg_wt, 10.0, shell_runner, expected_digest=new_digest, base=sha_new_rules
+        )
+        self.assertEqual((dig_u, err_u), (new_digest, None))
+        self.assertEqual(len(calls), 1)
+
+        # Non-40-hex base keeps on-disk behaviour (with on-disk AGENTS.md missing -> rules_file_unreadable;
+        # restored to old_rules -> matches old_digest without interpolating base into the shell).
+        calls.clear()
+        dig_ref_miss, err_ref_miss = remote_dispatch._check_remote_worktree(
+            cfg_wt, 10.0, shell_runner, expected_digest=old_digest, base="origin/main"
+        )
+        self.assertEqual((dig_ref_miss, err_ref_miss), (None, rule_bundle.RULES_UNREADABLE_REASON))
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("origin/main", calls[0][-1])
+        self.assertIn("[ -f AGENTS.md ]", calls[0][-1])
+
+        (wt / "AGENTS.md").write_bytes(old_rules)
+        calls.clear()
+        dig_ref_ok, err_ref_ok = remote_dispatch._check_remote_worktree(
+            cfg_wt, 10.0, shell_runner, expected_digest=old_digest, base="origin/main"
+        )
+        self.assertEqual((dig_ref_ok, err_ref_ok), (old_digest, None))
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("origin/main", calls[0][-1])
+
+        # 5. Invalid SHA / injection payloads never reach the shell (zero runner invocations).
+        for bad_base in (
+            f"{sha_new_rules}; echo pwned",
+            f"{sha_new_rules};id",
+            f"{sha_new_rules}\n",
+            "deadbeef; id",
+            "$(whoami)",
+            "`id`",
+            "-flag",
+            "../main",
+            "",
+        ):
+            with self.subTest(bad_base=bad_base):
+                calls.clear()
+                dig_bad, err_bad = remote_dispatch._check_remote_worktree(
+                    cfg_wt, 10.0, shell_runner, expected_digest=new_digest, base=bad_base
+                )
+                self.assertEqual((dig_bad, err_bad), (None, "invalid_remote_base"))
+                self.assertEqual(calls, [])
+
+        # End-to-end execute_remote with injectable runner:
+        # (a) stale worktree behind dispatch base rejects as remote_worktree_stale with zero launches;
+        # (b) worktree with base commit in object store but different on-disk AGENTS.md submits cleanly.
+        self._configure_remote_env(worktree=f"id:wt-1::{stale_wt}")
+        ledger_e2e = Ledger(str(self.root / "state_preflight_e2e"))
+        rec_e2e = exec_local.validate_dispatch(
+            {
+                "node_id": "n-pref", "task_id": "t-pref", "attempt_id": 1,
+                "lane": "codex-vm", "agent": "codex", "model": "gpt-5.4", "effort": "high",
+                "account_handle": "acct-a1", "target_repo_key": self.REPO, "base_sha": sha_new_rules,
+                "owned_files": ["src/app.py"], "spec_text": "Update app", "node_type": "implement",
+                "family": "openai", "fence": 1, "rules_digest": new_digest,
+            },
+            config_dir=self.config_dir,
+        )
+        calls.clear()
+        res_stale = remote_dispatch.execute_remote(
+            rec_e2e, placement="vm_pro", ledger=ledger_e2e,
+            handover={"node": "n-pref", "data_level": "normal"},
+            config_dir=self.config_dir, runner=shell_runner, now=1700001200.0,
+        )
+        self.assertEqual(
+            (res_stale.status, res_stale.submitted, res_stale.reason),
+            ("rejected", False, rule_bundle.REMOTE_WORKTREE_STALE_REASON),
+        )
+        self.assertEqual(len(calls), 1)  # Only preflight ran; launch script never ran.
+        self.assertEqual(ledger_e2e.read_events(), [])
+
+        self._configure_remote_env(worktree=f"id:wt-1::{wt}")
+        calls.clear()
+        res_ok = remote_dispatch.execute_remote(
+            rec_e2e, placement="vm_pro", ledger=ledger_e2e,
+            handover={"node": "n-pref", "data_level": "normal"},
+            config_dir=self.config_dir, runner=shell_runner, now=1700001210.0,
+        )
+        self.assertEqual((res_ok.status, res_ok.submitted, res_ok.rules_digest), ("submitted", True, new_digest))
+        self.assertEqual(len(calls), 2)  # Preflight + dispatch script.
 
 
 if __name__ == "__main__":
