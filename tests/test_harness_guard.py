@@ -501,6 +501,27 @@ class ParsingGuardTests(unittest.TestCase):
         self.assertTrue(hops.handoff)
         self.assertEqual(hops.max_hops, DEFAULT_MAX_HOPS)
 
+    def test_out_of_range_timestamp_is_invalid(self):
+        # Finite values fromtimestamp cannot convert are invalid, the same as NaN.
+        tasks = [{"id": "one", "priority": 0, "age": 1}]
+        nan_plan = plan_nightly_wrap(
+            tasks, now=float("nan"), window_start="00:00", window_end="24:00",
+            tz_offset_minutes=0,
+        )
+        self.assertFalse(nan_plan.in_window)
+        for moment in (1e18, 1e20, 253402300800.0, -1e20, -62135596801.0):
+            plan = plan_nightly_wrap(
+                tasks, now=moment, window_start="00:00", window_end="24:00",
+                tz_offset_minutes=0,
+            )
+            self.assertEqual(plan, nan_plan)
+        inside = plan_nightly_wrap(
+            tasks, now=_utc(8, 30, 0), window_start="00:00", window_end="24:00",
+            tz_offset_minutes=0,
+        )
+        self.assertTrue(inside.in_window)
+        self.assertEqual(inside.wrap_up[0].action, "checkpoint_and_park")
+
 
 if __name__ == "__main__":
     unittest.main()

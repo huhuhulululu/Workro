@@ -5,6 +5,7 @@ threshold; next hop is current + 1 and stops above the chain max; an
 in-flight latch blocks a second start; state is temp file + os.replace
 at mode 0600. Invalid positive integers fall back to 6 MiB and 6 hops
 (only ASCII digits, 1..2^53-1). An over-long digit string is invalid.
+A finite timestamp that cannot be converted is invalid.
 One observation never stops a worker.
 """
 
@@ -383,7 +384,10 @@ def _local_seconds(now, offset) -> Optional[float]:
         return None
     if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
         return None
-    local = datetime.datetime.fromtimestamp(now, datetime.timezone.utc) + datetime.timedelta(minutes=offset)
+    try:
+        local = datetime.datetime.fromtimestamp(now, datetime.timezone.utc) + datetime.timedelta(minutes=offset)
+    except (OverflowError, OSError, ValueError):
+        return None
     return local.hour * 3600 + local.minute * 60 + local.second + local.microsecond / 1000000.0
 
 
