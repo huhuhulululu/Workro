@@ -565,14 +565,20 @@ class TestKeyAllowNegativeRules(unittest.TestCase):
             rated_models={"codex": ["model-x"]},
             gateway_prefix=None,
         )
-        self.assertEqual(rows_no_prefix, [{"key": "gateway", "account": "acct-a1", "model": "model-x", "allowed": None}])
+        self.assertEqual(
+            rows_no_prefix,
+            [{"key": "gateway", "account": "acct-a1", "model": "model-x", "allowed": None, "why": "unknown"}],
+        )
 
     def test_negative_wrong_prefix_and_bare_provider_model_never_allow(self):
         """Rule (1): off/codex/model-x (wrong prefix) and bare codex/model-x (no prefix) never yield allowed=True."""
         cases = [
-            "  Group Off    group/off    smart   off/codex/model-x\n",
-            "  Group Bare   group/bare   smart   codex/model-x\n",
-            "  Group Mix    group/mix    order · stays turn   off/codex/model-x → codex/model-x → gw/codex/model-x (not served: Gw is off)\n",
+            ("  Group Off    group/off    smart   off/codex/model-x\n", "not_in_catalog"),
+            ("  Group Bare   group/bare   smart   codex/model-x\n", "not_in_catalog"),
+            (
+                "  Group Mix    group/mix    order · stays turn   off/codex/model-x → codex/model-x → gw/codex/model-x (not served: Gw is off)\n",
+                "not_served",
+            ),
         ]
         with config_test_dir() as tmp:
             cfg_dir = _write_config_dir(
@@ -580,7 +586,7 @@ class TestKeyAllowNegativeRules(unittest.TestCase):
                 config_doc=_fixture_text("config.example.json"),
                 map_doc={"lanes": {"codex": "codex"}},
             )
-            for stdout in cases:
+            for stdout, expected_why in cases:
                 rows = keyallow.collect_key_allow(
                     [{"lane": "codex", "account": "acct-a1"}],
                     lanes_cfg=SAMPLE_LANES_CFG,
@@ -590,8 +596,8 @@ class TestKeyAllowNegativeRules(unittest.TestCase):
                 )
                 self.assertEqual(
                     rows,
-                    [{"key": "gateway", "account": "acct-a1", "model": "model-x", "allowed": False}],
-                    f"expected False for {stdout!r}, got {rows!r}",
+                    [{"key": "gateway", "account": "acct-a1", "model": "model-x", "allowed": False, "why": expected_why}],
+                    f"expected False ({expected_why}) for {stdout!r}, got {rows!r}",
                 )
 
     def test_negative_ctx_variant_mismatch_never_allows(self):
@@ -654,7 +660,7 @@ class TestKeyAllowNegativeRules(unittest.TestCase):
             )
             self.assertEqual(
                 rows_low_served,
-                [{"key": "gateway", "account": "acct-a1", "model": "model-x", "allowed": True}],
+                [{"key": "gateway", "account": "acct-a1", "model": "model-x", "allowed": True, "why": "served"}],
             )
 
             # Not-served effort variant yields False.
@@ -670,7 +676,7 @@ class TestKeyAllowNegativeRules(unittest.TestCase):
             )
             self.assertEqual(
                 rows_low_off,
-                [{"key": "gateway", "account": "acct-a1", "model": "model-x", "allowed": False}],
+                [{"key": "gateway", "account": "acct-a1", "model": "model-x", "allowed": False, "why": "not_served"}],
             )
 
             # Contradiction across effort variants for same (prefix, provider, model, ctx) => None for ALL (including grok!).
@@ -1187,7 +1193,10 @@ class TestKeyAllowNegativeRules(unittest.TestCase):
             rated_models={"gemini": ["model-g"]},
             gateway_prefix="gw",
         )
-        self.assertEqual(rows, [{"key": "unknown", "account": "acct-g1", "model": "model-g", "allowed": None}])
+        self.assertEqual(
+            rows,
+            [{"key": "unknown", "account": "acct-g1", "model": "model-g", "allowed": None, "why": "unknown"}],
+        )
 
         for bad_lanes in (
             None,
@@ -1250,7 +1259,7 @@ class TestKeyAllowNegativeRules(unittest.TestCase):
         )
         self.assertEqual(
             rows,
-            [{"key": "gateway", "account": "acct-shared", "model": "model-x", "allowed": None}],
+            [{"key": "gateway", "account": "acct-shared", "model": "model-x", "allowed": None, "why": "unknown"}],
         )
 
     def test_negative_unknown_account_sentinel_and_corrupt_account_list_fail_closed(self):
@@ -1282,7 +1291,7 @@ class TestKeyAllowNegativeRules(unittest.TestCase):
         )
         self.assertEqual(
             corrupt_rows,
-            [{"key": "gateway", "account": "acct-a1", "model": "model-x", "allowed": None}],
+            [{"key": "gateway", "account": "acct-a1", "model": "model-x", "allowed": None, "why": "unknown"}],
         )
 
 
@@ -1464,8 +1473,295 @@ class TestKeyAllowReadingsAndRouteIntegration(unittest.TestCase):
         self.assertEqual(
             rows,
             [
-                {"key": "gateway", "account": "acct-p", "model": "gemini-4-neon", "allowed": True},
-                {"key": "gateway", "account": "acct-p", "model": "claude-fable-5-2", "allowed": False},
+                {"key": "gateway", "account": "acct-p", "model": "gemini-4-neon", "allowed": True, "why": "served"},
+                {"key": "gateway", "account": "acct-p", "model": "claude-fable-5-2", "allowed": False, "why": "not_in_catalog"},
+            ],
+        )
+
+
+class TestKeyAllowWhyDistinction(unittest.TestCase):
+    """Distinguish not_in_catalog vs not_served vs served vs unknown in keyallow + route."""
+
+    def _make_codex_two_model_route_inputs(self, key_allow_rows):
+        legacy = {"repos": {"example/repo": {"local_only": True}}}
+        repo_policy = {
+            "version": 1,
+            "repos": {"example/repo": {"local_only": True}},
+            "legacy_policy": legacy,
+        }
+        repo_policy["sha256"] = policy_digest(repo_policy)
+        config = {
+            "lanes": {
+                "stages": [{"name": "review", "placement_constraint": "any"}],
+                "lanes": [
+                    {
+                        "id": "codex-local",
+                        "agent": "codex",
+                        "account_lane": "codex",
+                        "placement": "local",
+                        "priority": 1,
+                        "key": "gateway",
+                        "status": "live",
+                        "entry": "orca orchestration worker-start",
+                        "submit_point": "dispatch accepted",
+                        "reject_codes": [17, "REJECTED_PREFLIGHT"],
+                        "probe": "entry connectivity",
+                    }
+                ],
+            },
+            "routing": {
+                "ratings": [
+                    {
+                        "id": "review-codex-astra",
+                        "source": "owner line",
+                        "task_type": "review",
+                        "agent": "codex",
+                        "family": "openai",
+                        "group": "openai",
+                        "model": "gpt-6.2-astra",
+                        "effort": "high",
+                        "priority": 1,
+                    },
+                    {
+                        "id": "review-codex-fallback",
+                        "source": "owner line",
+                        "task_type": "review",
+                        "agent": "codex",
+                        "family": "openai",
+                        "group": "openai",
+                        "model": "gpt-5.4",
+                        "effort": "high",
+                        "priority": 2,
+                    },
+                ],
+                "groups": {"openai": ["openai"], "google": ["google"]},
+                "group_members": {"openai": ["acct-c1"]},
+            },
+            "repo_policy": repo_policy,
+            "readings_map": {
+                "lanes": {"codex": {"group": "openai", "required_windows": ["5h", "7d"]}},
+                "providers": {},
+                "valid": True,
+            },
+            "limits": {
+                "freshness_s": {"value": 600},
+                "local_workers": {"value": [2, 3]},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
+                "external_procs": {"value": 12},
+            },
+        }
+        snapshot = {
+            "taken_at": "2026-12-09T17:47:30Z",
+            "accounts": [
+                {
+                    "lane": "codex",
+                    "account": "acct-c1",
+                    "family": "openai",
+                    "group": "openai",
+                    "paid": False,
+                    "state": "enough",
+                    "windows": {"5h": 80, "7d": 70},
+                    "cooldown_until": None,
+                    "reset_at": None,
+                }
+            ],
+            "key_allow": key_allow_rows,
+            "local": {"state": "enough", "external_procs": 1},
+        }
+        node = {
+            "id": "n-why-review",
+            "type": "review",
+            "risk": "normal",
+            "repo": "example/repo",
+            "stages": [{"name": "review"}],
+            "data": {"repo_class": "normal", "task_local_only": True, "no_model_read": []},
+            "writer": {
+                "actual_family": "google",
+                "verified": True,
+                "verified_by": "ledger",
+                "status": "verified",
+            },
+        }
+        return node, config, snapshot, "2026-12-09T17:48:00Z"
+
+    def test_catalog_without_codex_member_yields_not_in_catalog_and_routes_second_model(self):
+        # Catalog has no codex member for gpt-6.2-astra (only paid openai serves it),
+        # while a second rated model gpt-5.4 is served by codex.
+        stdout = (
+            "  Group Paid    group/paid    smart   gw/openai/gpt-6.2-astra:xhigh\n"
+            "  Group Codex   group/codex   smart   gw/codex/gpt-5.4:high\n"
+        )
+        with config_test_dir() as tmp:
+            cfg_dir = _write_config_dir(
+                Path(tmp),
+                config_doc=_fixture_text("config.example.json"),
+                map_doc={"lanes": {"codex": "codex", "openai": "openai"}},
+            )
+            rows = keyallow.collect_key_allow(
+                [{"lane": "codex", "account": "acct-c1"}],
+                lanes_cfg=SAMPLE_LANES_CFG,
+                rated_models={"codex": ["gpt-6.2-astra", "gpt-5.4"]},
+                config_dir=cfg_dir,
+                runner=_make_fake_runner(rc=0, stdout=stdout),
+            )
+
+        self.assertEqual(
+            rows,
+            [
+                {
+                    "key": "gateway",
+                    "account": "acct-c1",
+                    "model": "gpt-6.2-astra",
+                    "allowed": False,
+                    "why": "not_in_catalog",
+                },
+                {
+                    "key": "gateway",
+                    "account": "acct-c1",
+                    "model": "gpt-5.4",
+                    "allowed": True,
+                    "why": "served",
+                },
+            ],
+        )
+
+        node, config, snapshot, now_iso = self._make_codex_two_model_route_inputs(rows)
+        decision = workro_route.route(node, config, snapshot, now_iso)
+        self.assertEqual(decision["agent"], "codex")
+        self.assertEqual(decision["model"], "gpt-5.4")
+        self.assertEqual(decision["account"], "acct-c1")
+        self.assertIn(
+            {"cand": "codex-local/gpt-6.2-astra/acct-c1", "reason": "model_not_in_catalog"},
+            decision["excluded"],
+        )
+
+    def test_not_served_member_yields_not_served_and_route_key_not_allowed(self):
+        stdout = (
+            "  Group Astra   group/astra   order no member ready   gw/codex/gpt-6.2-astra (not served: Codex is off)\n"
+            "  Group Codex   group/codex   smart                   gw/codex/gpt-5.4\n"
+        )
+        with config_test_dir() as tmp:
+            cfg_dir = _write_config_dir(
+                Path(tmp),
+                config_doc=_fixture_text("config.example.json"),
+                map_doc={"lanes": {"codex": "codex"}},
+            )
+            rows = keyallow.collect_key_allow(
+                [{"lane": "codex", "account": "acct-c1"}],
+                lanes_cfg=SAMPLE_LANES_CFG,
+                rated_models={"codex": ["gpt-6.2-astra", "gpt-5.4"]},
+                config_dir=cfg_dir,
+                runner=_make_fake_runner(rc=0, stdout=stdout),
+            )
+
+        self.assertEqual(
+            rows,
+            [
+                {
+                    "key": "gateway",
+                    "account": "acct-c1",
+                    "model": "gpt-6.2-astra",
+                    "allowed": False,
+                    "why": "not_served",
+                },
+                {
+                    "key": "gateway",
+                    "account": "acct-c1",
+                    "model": "gpt-5.4",
+                    "allowed": True,
+                    "why": "served",
+                },
+            ],
+        )
+
+        node, config, snapshot, now_iso = self._make_codex_two_model_route_inputs(rows)
+        decision = workro_route.route(node, config, snapshot, now_iso)
+        self.assertEqual(decision["agent"], "codex")
+        self.assertEqual(decision["model"], "gpt-5.4")
+        self.assertEqual(decision["account"], "acct-c1")
+        self.assertIn(
+            {"cand": "codex-local/gpt-6.2-astra/acct-c1", "reason": "key_not_allowed"},
+            decision["excluded"],
+        )
+        self.assertNotIn("model_not_in_catalog", {e["reason"] for e in decision["excluded"]})
+
+    def test_unknown_or_invalid_catalog_yields_allowed_none_and_why_unknown(self):
+        lane_keys = keyallow.extract_lane_keys(SAMPLE_LANES_CFG)
+        bad_catalogs = [
+            None,
+            keyallow.parse_groups_output("malformed line without indent\n"),
+            keyallow.GatewayCatalog(groups=(), status_by_route=()),
+        ]
+        for bad_catalog in bad_catalogs:
+            rows = keyallow.evaluate_key_allow(
+                [{"lane": "codex", "account": "acct-c1"}],
+                catalog=bad_catalog,
+                lane_to_provider={"codex": "codex"},
+                lane_keys=lane_keys,
+                rated_models={"codex": ["gpt-6.2-astra"]},
+                gateway_prefix="gw",
+            )
+            self.assertEqual(
+                rows,
+                [
+                    {
+                        "key": "gateway",
+                        "account": "acct-c1",
+                        "model": "gpt-6.2-astra",
+                        "allowed": None,
+                        "why": "unknown",
+                    }
+                ],
+            )
+
+        # Unmapped lane also yields allowed=None and why="unknown".
+        valid_catalog = keyallow.parse_groups_output("  Group A   group/a   smart   gw/codex/gpt-5.4\n")
+        unmapped_rows = keyallow.evaluate_key_allow(
+            [{"lane": "grok", "account": "acct-b1"}],
+            catalog=valid_catalog,
+            lane_to_provider={"codex": "codex"},
+            lane_keys=lane_keys,
+            rated_models={"grok": ["grok-4.7"]},
+            gateway_prefix="gw",
+        )
+        self.assertEqual(
+            unmapped_rows,
+            [
+                {
+                    "key": "gateway",
+                    "account": "acct-b1",
+                    "model": "grok-4.7",
+                    "allowed": None,
+                    "why": "unknown",
+                }
+            ],
+        )
+
+        # Conflicting False reasons across two lanes sharing (key, account, model) stay False with conservative not_served.
+        mixed_false_catalog = keyallow.parse_groups_output(
+            "  Group Mix   group/mix   order no member ready   gw/openai/gpt-6.2-astra (not served: Off)\n"
+        )
+        mixed_false_rows = keyallow.evaluate_key_allow(
+            [
+                {"lane": "codex", "account": "acct-shared"},
+                {"lane": "openai", "account": "acct-shared"},
+            ],
+            catalog=mixed_false_catalog,
+            lane_to_provider={"codex": "codex", "openai": "openai"},
+            lane_keys={"codex": ("gateway",), "openai": ("gateway",)},
+            rated_models={"codex": ["gpt-6.2-astra"], "openai": ["gpt-6.2-astra"]},
+            gateway_prefix="gw",
+        )
+        self.assertEqual(
+            mixed_false_rows,
+            [
+                {
+                    "key": "gateway",
+                    "account": "acct-shared",
+                    "model": "gpt-6.2-astra",
+                    "allowed": False,
+                    "why": "not_served",
+                }
             ],
         )
 

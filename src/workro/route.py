@@ -1009,11 +1009,11 @@ def may_egress(node, policy, stages):
             and constraint not in ("local_only", "host:local"))
 
 
-def _key_allowed(allowed_list, key, account_name, model):
+def _key_allow_reason(allowed_list, key, account_name, model):
     if _norm_str(key) is None or account_name is None or _norm_str(model) is None:
-        return False
+        return "key_not_allowed"
     if not all(isinstance(entry, dict) for entry in allowed_list):
-        return False
+        return "key_not_allowed"
     matches = [
         entry
         for entry in allowed_list
@@ -1021,7 +1021,18 @@ def _key_allowed(allowed_list, key, account_name, model):
         and entry.get("account") == account_name
         and entry.get("model") == model
     ]
-    return len(matches) == 1 and matches[0].get("allowed") is True
+    if len(matches) != 1:
+        return "key_not_allowed"
+    entry = matches[0]
+    if entry.get("allowed") is True:
+        return None
+    if entry.get("allowed") is False and entry.get("why") == "not_in_catalog":
+        return "model_not_in_catalog"
+    return "key_not_allowed"
+
+
+def _key_allowed(allowed_list, key, account_name, model):
+    return _key_allow_reason(allowed_list, key, account_name, model) is None
 
 
 def _local_capacity_ok(snapshot, config, fresh):
@@ -1601,7 +1612,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                         state = "unknown"
                         remaining = None
 
-                key_ok = direct or _key_allowed(allowed, lane.get("key"), acct_name, norm_model)
+                key_reason = None if direct else _key_allow_reason(allowed, lane.get("key"), acct_name, norm_model)
                 cooldown_raw = account.get("cooldown_until")
                 in_cooldown = False
                 if cooldown_raw is not None:
@@ -1625,8 +1636,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                     acct_reason = "payment_unknown"
                 elif state != "enough":
                     acct_reason = "capacity_" + state
-                elif not key_ok:
-                    acct_reason = "key_not_allowed"
+                elif key_reason is not None:
+                    acct_reason = key_reason
                 elif in_cooldown:
                     acct_reason = "cooldown"
                 elif paid_val is True and not may_choose_paid(

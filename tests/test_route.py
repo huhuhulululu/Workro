@@ -2988,3 +2988,139 @@ class FloatBalanceGateTest(unittest.TestCase):
         self.assertEqual(impl_res.get("account"), "acct-agy1", impl_res)
 
 
+class TestRouteKeyAllowWhy(unittest.TestCase):
+    """Route exclusion reason distinction for key_allow.why."""
+
+    def _make_codex_fixture(self, key_allow_rows, *, extra_accounts=None):
+        from tests.test_replay import fixture
+
+        x = fixture("R1")
+        x["config"]["lanes"]["lanes"] = [
+            lane for lane in x["config"]["lanes"]["lanes"] if lane.get("id") == "codex-local"
+        ]
+        x["config"]["routing"]["ratings"] = [
+            {
+                "id": "review-codex-astra",
+                "source": "owner line",
+                "task_type": "review",
+                "agent": "codex",
+                "family": "openai",
+                "group": "openai",
+                "model": "gpt-6.2-astra",
+                "effort": "high",
+                "priority": 1,
+            },
+            {
+                "id": "review-codex-54",
+                "source": "owner line",
+                "task_type": "review",
+                "agent": "codex",
+                "family": "openai",
+                "group": "openai",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "priority": 2,
+            },
+        ]
+        accounts = [
+            a for a in x["snapshot"]["accounts"] if a.get("account") in ("acct-a1", "acct-a2", "acct-a3", "acct-a4", "acct-a5")
+        ]
+        if extra_accounts is not None:
+            accounts = extra_accounts
+        x["snapshot"]["accounts"] = accounts
+        x["snapshot"]["key_allow"] = key_allow_rows
+        return x
+
+    def test_model_not_in_catalog_continues_to_second_codex_model_and_preserves_check_order(self):
+        # acct-a1: enough + not_in_catalog for gpt-6.2-astra, served for gpt-5.4
+        # acct-a2: exhausted + not_in_catalog for gpt-6.2-astra (capacity_exhausted checked BEFORE key_allow)
+        # acct-a3: enough + cooldown + not_in_catalog for gpt-6.2-astra (key_allow checked BEFORE cooldown)
+        accounts = [
+            {
+                "lane": "codex",
+                "account": "acct-a1",
+                "family": "openai",
+                "group": "openai",
+                "paid": False,
+                "state": "enough",
+                "windows": {"5h": 80, "7d": 70},
+                "cooldown_until": None,
+                "reset_at": None,
+            },
+            {
+                "lane": "codex",
+                "account": "acct-a2",
+                "family": "openai",
+                "group": "openai",
+                "paid": False,
+                "state": "exhausted",
+                "windows": {"5h": 0, "7d": 0},
+                "cooldown_until": None,
+                "reset_at": None,
+            },
+            {
+                "lane": "codex",
+                "account": "acct-a3",
+                "family": "openai",
+                "group": "openai",
+                "paid": False,
+                "state": "enough",
+                "windows": {"5h": 80, "7d": 70},
+                "cooldown_until": "2099-01-01T00:00:00Z",
+                "reset_at": None,
+            },
+        ]
+        key_allow_rows = [
+            {"key": "key-a", "account": "acct-a1", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+            {"key": "key-a", "account": "acct-a2", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+            {"key": "key-a", "account": "acct-a3", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+            {"key": "key-a", "account": "acct-a1", "model": "gpt-5.4", "allowed": True, "why": "served"},
+            {"key": "key-a", "account": "acct-a2", "model": "gpt-5.4", "allowed": True, "why": "served"},
+            {"key": "key-a", "account": "acct-a3", "model": "gpt-5.4", "allowed": True, "why": "served"},
+        ]
+        x = self._make_codex_fixture(key_allow_rows, extra_accounts=accounts)
+        res = route(x["node"], x["config"], x["snapshot"], x["now"])
+
+        self.assertEqual(res["agent"], "codex")
+        self.assertEqual(res["model"], "gpt-5.4")
+        self.assertEqual(res["account"], "acct-a1")
+        reasons = {(e["cand"], e["reason"]) for e in res["excluded"]}
+        self.assertIn(("codex-local/gpt-6.2-astra/acct-a1", "model_not_in_catalog"), reasons)
+        self.assertIn(("codex-local/gpt-6.2-astra/acct-a2", "capacity_exhausted"), reasons)
+        self.assertIn(("codex-local/gpt-6.2-astra/acct-a3", "model_not_in_catalog"), reasons)
+        self.assertIn(("codex-local/gpt-5.4/acct-a3", "cooldown"), reasons)
+
+    def test_not_served_old_format_unknown_and_duplicate_entries_stay_key_not_allowed(self):
+        # Contrast single not_in_catalog (acct-a1) against:
+        # - acct-a2: why="not_served" -> key_not_allowed
+        # - acct-a3: old-format entry without why (allowed=False) -> key_not_allowed
+        # - acct-a4: unknown/corrupt allowed=None (even if why="not_in_catalog") -> key_not_allowed
+        # - acct-a5: duplicate matching entries with why="not_in_catalog" -> key_not_allowed
+        # Also verify old-format allowed=True without why still routes normally on gpt-5.4.
+        key_allow_rows = [
+            {"key": "key-a", "account": "acct-a1", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+            {"key": "key-a", "account": "acct-a2", "model": "gpt-6.2-astra", "allowed": False, "why": "not_served"},
+            {"key": "key-a", "account": "acct-a3", "model": "gpt-6.2-astra", "allowed": False},
+            {"key": "key-a", "account": "acct-a4", "model": "gpt-6.2-astra", "allowed": None, "why": "not_in_catalog"},
+            {"key": "key-a", "account": "acct-a5", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+            {"key": "key-a", "account": "acct-a5", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+            {"key": "key-a", "account": "acct-a3", "model": "gpt-5.4", "allowed": True},
+        ]
+        x = self._make_codex_fixture(key_allow_rows)
+        for acct in x["snapshot"]["accounts"]:
+            acct["state"] = "enough"
+            acct["windows"] = {"5h": 80, "7d": 70}
+        res = route(x["node"], x["config"], x["snapshot"], x["now"])
+
+        self.assertEqual(res["agent"], "codex")
+        self.assertEqual(res["model"], "gpt-5.4")
+        self.assertEqual(res["account"], "acct-a3")
+        reasons = {(e["cand"], e["reason"]) for e in res["excluded"]}
+        self.assertIn(("codex-local/gpt-6.2-astra/acct-a1", "model_not_in_catalog"), reasons)
+        self.assertIn(("codex-local/gpt-6.2-astra/acct-a2", "key_not_allowed"), reasons)
+        self.assertIn(("codex-local/gpt-6.2-astra/acct-a3", "key_not_allowed"), reasons)
+        self.assertIn(("codex-local/gpt-6.2-astra/acct-a4", "key_not_allowed"), reasons)
+        self.assertIn(("codex-local/gpt-6.2-astra/acct-a5", "key_not_allowed"), reasons)
+
+
+
