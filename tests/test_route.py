@@ -3760,6 +3760,32 @@ class RouteSpreadTests(unittest.TestCase):
         self.assertIsNone(blocked.get("placement"))
         self.assertEqual(blocked["reason"], "no_legal_candidate")
 
+    def test_single_off_machine_keeps_priority_when_loaded(self):
+        lanes = [
+            _spread_lane("codex-vm", "codex", "vm_pro", 0, soft_cap=1),
+            _spread_lane("local_orca_worker", "codex", "local", 2),
+        ]
+        node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 80, "acct-a1")])
+        idle = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={})
+        loaded = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"codex-vm": 1}, inflight_by_plane={"vm": 1})
+        self.assertEqual(idle["lane_id"], "codex-vm")
+        self.assertEqual(loaded["lane_id"], "codex-vm")
+        self.assertEqual(loaded["placement"], "vm_pro")
+
+    def test_low_quota_not_demoted_without_healthy_peer(self):
+        lanes = [
+            _spread_lane("better", "codex", "cursor_cloud", 0),
+            _spread_lane("worse", "grok", "vm_pro", 4),
+        ]
+        accounts = [
+            _spread_account("codex", 10, "acct-codex"),
+            _spread_account("grok", 15, "acct-grok"),
+        ]
+        node, config, snapshot = _spread_env(lanes, accounts)
+        res = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={})
+        self.assertEqual(res["lane_id"], "better")
+        self.assertFalse(res["excluded"])
+
 
 
 

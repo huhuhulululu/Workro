@@ -1954,6 +1954,13 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     healthy_planes = {
         _plane_of(c[1].get("placement")) for c in candidates if not _weekly_behind(c[2])
     }
+    # Plane load and soft_cap reorder only when several off-machine lanes compete.
+    # One off-machine lane keeps its priority; load is then only a tie-break.
+    off_machine = {
+        c[1].get("id") for c in candidates
+        if _plane_of(c[1].get("placement")) not in ("", "local")
+    }
+    spread = len(off_machine) > 1
 
     def _spread_key(c):
         lane = c[1]
@@ -1961,16 +1968,19 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
         lid = lane.get("id", "")
         plane = _plane_of(lane.get("placement"))
         behind = _weekly_behind(c[2]) and any(other != plane for other in healthy_planes)
+        plane_n = _positive_count(plane_loads, plane)
         over_soft = type(cap) is int and cap >= 0 and _positive_count(lane_inflight, lid) >= cap
         return (
             node_type == "review" and lane.get("placement") != "remote-a",
             _work_kind_rank(c[0], node_work_kinds),
             behind,
-            _positive_count(plane_loads, plane),
-            over_soft,
+            plane_n if spread else 0,
+            over_soft if spread else False,
             _priority(lane) if node_type == "implement" else 0,
             _priority(c[0]),
             _priority(lane),
+            0 if spread else plane_n,
+            False if spread else over_soft,
             c[2].get("paid") is True,
             -c[3],
             c[2].get("account", ""),
