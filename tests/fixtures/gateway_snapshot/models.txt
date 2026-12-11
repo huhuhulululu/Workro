@@ -1,0 +1,17 @@
+Available models (synthetic fixture):
+  sub-alpha/model-a-1  ready
+  sub-alpha/model-a-2@200k
+  pay-beta/model-b-1  ready
+  prov-gamma/models/gamma-2  ready
+  group/default-route  alias
+  auto/best-route  alias
+  gw-alpha/sub-alpha/model-a-3  proxied
+  gw-alpha/prov-gamma/models/gamma-3  proxied
+  gw-alpha/group/nested-alias  skip
+  gw-alpha/auto/nested-auto  skip
+  gw-alpha/gw-beta/nested-gw  skip
+  gw-alpha/orphan-without-slash  skip
+  gw-beta/pay-beta/model-b-2  proxied
+  UpperIgnored/model-x  not-lowercase-provider
+not-indented/model-y  skip
+    four-spaces/model-z  skip

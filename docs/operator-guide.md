@@ -543,3 +543,23 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 - **改动代码的 PR 必须人工合并**：在具备真正沙箱化测试套件之前，任何涉及源码、脚本、测试、构建/配置文件、符号链接（`120000`）、子模块（`160000`）或可执行位/模式变更的 PR 都会以 `auto_merge_not_eligible:<reason>` 拒绝并保留人工合并。
 - **仅经远端测试套件执行**：合并前全量测试仅通过 `remote_suite.run_remote_suite` 对精确合并树（`HEAD^{tree}`）执行，不再在本机执行任何 `full_suite` 命令（无回退）；若 `remote_suite` 未配置或不可用，直接以 `auto_merge_suite_unavailable` 停止。合并前后的 `git`/`gh` 操作在预先建立、权限 `0700` 且校验为空的后置独立目录中完成，且始终使用 `gh pr merge --squash --match-head-commit`（绝不使用 `gh --auto`）。
 - **账本全量记账**：每次决策均向 `<state_dir>/ledger.jsonl` 追加 `type: "merge"` 事件，状态为 `merged`、`off`、`not_eligible`（附 `reason`）或 `stopped`（附 `reason`）；某仓库自动合并失败不会导致后续开关为 `off` 的仓库任务误报失败。
+
+## 11. 网关只读快照与影子对账（`gateway_snapshot`）
+
+`src/workro/gateway_snapshot.py` 提供只读、影子模式的网关额度、模型清单与用量快照及对账入口，**不接入 `route` 或 `dispatch`，也不执行任何自动处置**：
+
+- **配置与抓取（`fetch_snapshot` / `load_gateway_snapshot_config`）**：从 `WORKRO_CONFIG_DIR/config.json` 读取 `gateway_argv`（参数数组）或既有 `gateway_cmd`（单路径，均拒绝 shell/解释器启动器与相对路径），无 shell 直接执行 `quota --json`、`models` 与 `usage --csv --last <window>`，强制超时与输出字节上限。可选配置键包括 `gateway_gateways`（未设时回退 `gateway_prefix`）、`gateway_not_providers`、`gateway_channel_of`、`gateway_subscription_providers`、`gateway_usage_window`（默认 `24h`）、`gateway_origin`、`gateway_timeout_s` 与 `gateway_max_output_bytes`。
+- **未知即失败关闭**：任一数据源超时、退出非零、输出超限、非 UTF-8、JSON/CSV 畸形或配置非法时，该源在 `sources.<name>` 记 `status: "unknown"`（`quota` 产出显式 `source: "unknown"` 行，`models`/`usage` 为 `null`），**绝不**报告为零用量或额度充足；输出字符串统一脱敏邮箱形态。
+- **按量 / 订阅用量核验（`summarize_usage`）**：纯函数按服务商汇总调用次数与花费，并按配置的 `subscription_providers` 拆分 `subscription` 与 `paid`（含 `zero_paid_calls`），供运维核验 Codex 等工作流是否全部落入订阅服务商且零按量调用；当 `usage` 为 `null` 或畸形时返回 `status: "unknown"` 与 `zero_paid_calls: null`。
+- **影子对账（`compare_with_legacy`）**：无 CLI 纯函数，将原生快照与旧采集脚本产出的行按 `(channel, account, window)`（亦可选 `section="models"` / `"usage"`）逐项比对，输出 `status`（`match` / `diff` / `unknown`）、`only_in_snapshot`、`only_in_legacy`、`value_diffs` 与 `duplicates`，不做任何自动写入或切换。
+
+配置占位示例（`WORKRO_CONFIG_DIR/config.json` 片段）：
+
+```json
+{
+  "gateway_cmd": "/path/to/gateway",
+  "gateway_prefix": "gw-local",
+  "gateway_usage_window": "24h",
+  "gateway_subscription_providers": ["sub-provider"]
+}
+```

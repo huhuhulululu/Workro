@@ -1,0 +1,119 @@
+[
+  {
+    "provider": "sub-alpha",
+    "user": "acct-alpha-01",
+    "readAt": "2026-11-23T12:00:00Z",
+    "until": "2099-01-01T00:00:00Z",
+    "kind": "subscription",
+    "windows": [
+      {
+        "name": "5 hours",
+        "remaining": 75.5,
+        "resetsAt": "2026-11-23T15:30:00+02:00"
+      },
+      {
+        "name": "7 days",
+        "remaining": 0,
+        "resetsAt": "2026-11-30T00:00:00.250Z"
+      },
+      {
+        "name": "unknown-num",
+        "remaining": null,
+        "resetsAt": "1999-12-31T23:59:59Z"
+      },
+      {
+        "name": "bool-rem",
+        "remaining": true,
+        "resetsAt": "not-a-timestamp"
+      },
+      "skip-non-dict-window"
+    ]
+  },
+  {
+    "provider": "sub-alpha",
+    "name": "pool-a",
+    "readAt": "2026-11-23 11:45:00+0800",
+    "until": "2020-01-01T00:00:00Z",
+    "kind": "subscription",
+    "windows": [
+      {
+        "name": "5 hours",
+        "remaining": 88,
+        "resetsAt": "2026-11-23T16:00:00Z"
+      }
+    ]
+  },
+  {
+    "provider": "sub-alpha",
+    "name": "pool-a",
+    "readAt": "2026-11-23T11:50:00Z",
+    "kind": "subscription",
+    "windows": []
+  },
+  {
+    "provider": "sub-gamma",
+    "user": "acct-gamma-null",
+    "readAt": "2026-11-23T11:55:00Z",
+    "windows": null
+  },
+  {
+    "provider": "sub-gamma",
+    "user": "acct-gamma-missing",
+    "readAt": "2026-11-23T11:56:00Z"
+  },
+  {
+    "provider": "pay-beta",
+    "user": "acct-beta-ok",
+    "readAt": "2026-11-23T12:00:00Z",
+    "kind": "balance",
+    "balance": "$12.50"
+  },
+  {
+    "provider": "pay-beta",
+    "user": "acct-beta-zero",
+    "readAt": "2026-11-23T12:00:00Z",
+    "kind": "balance",
+    "balance": 0.0
+  },
+  {
+    "provider": "pay-beta",
+    "user": "acct-beta-neg",
+    "readAt": "2026-11-23T12:00:00Z",
+    "kind": "balance",
+    "balance": "-$3.25"
+  },
+  {
+    "provider": "pay-beta",
+    "user": "acct-beta-null",
+    "readAt": "2026-11-23T12:00:00Z",
+    "kind": "balance",
+    "balance": null
+  },
+  {
+    "provider": "pay-beta",
+    "user": "acct-beta-bad",
+    "readAt": "2026-11-23T12:00:00Z",
+    "kind": "balance",
+    "balance": "N/A"
+  },
+  {
+    "provider": "pay-beta",
+    "user": "acct-beta-expired",
+    "readAt": "2026-11-23T12:00:00Z",
+    "until": "2020-06-01T00:00:00Z",
+    "kind": "balance",
+    "balance": "$45.00"
+  },
+  {
+    "provider": "",
+    "user": "acct-missing-prov",
+    "readAt": "2026-11-23T12:00:00Z",
+    "windows": [
+      {
+        "name": "",
+        "remaining": 50
+      }
+    ]
+  },
+  "skip-non-dict-entry"
+]

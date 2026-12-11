@@ -1,0 +1,674 @@
+{
+  "parse_time": [
+    {
+      "input": null,
+      "expected_iso": null
+    },
+    {
+      "input": "",
+      "expected_iso": null
+    },
+    {
+      "input": "   ",
+      "expected_iso": null
+    },
+    {
+      "input": 12345,
+      "expected_iso": null
+    },
+    {
+      "input": "2026-11-23T12:34:56Z",
+      "expected_iso": "2026-11-23T12:34:56Z"
+    },
+    {
+      "input": "2026-11-23 12:34:56.789+0800",
+      "expected_iso": "2026-11-23T04:34:56Z"
+    },
+    {
+      "input": "2026-11-23T12:34:56-05:30",
+      "expected_iso": "2026-11-23T18:04:56Z"
+    },
+    {
+      "input": "2026-11-23T12:34:56",
+      "expected_iso": "2026-11-23T12:34:56Z"
+    },
+    {
+      "input": "1999-12-31T23:59:59Z",
+      "expected_iso": null
+    },
+    {
+      "input": "2000-01-01T00:00:00+02:00",
+      "expected_iso": null
+    },
+    {
+      "input": "2000-01-01T00:00:00Z",
+      "expected_iso": "2000-01-01T00:00:00Z"
+    },
+    {
+      "input": "2026-02-30T00:00:00Z",
+      "expected_iso": null
+    },
+    {
+      "input": "not-a-date",
+      "expected_iso": null
+    }
+  ],
+  "parse_balance": [
+    {
+      "input": null,
+      "expected": null
+    },
+    {
+      "input": true,
+      "expected": null
+    },
+    {
+      "input": false,
+      "expected": null
+    },
+    {
+      "input": 0,
+      "expected": 0.0
+    },
+    {
+      "input": 0.0,
+      "expected": 0.0
+    },
+    {
+      "input": -0.0,
+      "expected": -0.0
+    },
+    {
+      "input": 12.5,
+      "expected": 12.5
+    },
+    {
+      "input": -3.25,
+      "expected": -3.25
+    },
+    {
+      "input": "$12.50",
+      "expected": 12.5
+    },
+    {
+      "input": "-$3.25",
+      "expected": -3.25
+    },
+    {
+      "input": "$-3.25",
+      "expected": -3.25
+    },
+    {
+      "input": "- $1,234.50",
+      "expected": -1234.5
+    },
+    {
+      "input": "1,234.56 USD",
+      "expected": 1234.56
+    },
+    {
+      "input": "$0.00",
+      "expected": 0.0
+    },
+    {
+      "input": "N/A",
+      "expected": null
+    },
+    {
+      "input": "",
+      "expected": null
+    },
+    {
+      "input": "balance: $42",
+      "expected": 42.0
+    }
+  ],
+  "norm_quota_remote": [
+    {
+      "channel": "sub-alpha",
+      "account": "0b63b7",
+      "window": "5 hours",
+      "remaining": 0.755,
+      "resets_at": "2026-11-23T13:30:00Z",
+      "held": false,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    },
+    {
+      "channel": "sub-alpha",
+      "account": "0b63b7",
+      "window": "7 days",
+      "remaining": 0.0,
+      "resets_at": "2026-11-30T00:00:00Z",
+      "held": true,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    },
+    {
+      "channel": "sub-alpha",
+      "account": "0b63b7",
+      "window": "unknown-num",
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    },
+    {
+      "channel": "sub-alpha",
+      "account": "0b63b7",
+      "window": "bool-rem",
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    },
+    {
+      "channel": "sub-alpha",
+      "account": "e837e0",
+      "window": "5 hours",
+      "remaining": 0.88,
+      "resets_at": "2026-11-23T16:00:00Z",
+      "held": true,
+      "read_at": "2026-11-23T03:45:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription",
+      "held_why": "until"
+    },
+    {
+      "channel": "sub-alpha",
+      "account": "46df48",
+      "window": null,
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T11:50:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    },
+    {
+      "channel": "sub-gamma",
+      "account": "0ca566",
+      "window": null,
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T11:55:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    },
+    {
+      "channel": "sub-gamma",
+      "account": "0aa66b",
+      "window": null,
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T11:56:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    },
+    {
+      "channel": "pay-beta",
+      "account": "1c1a34",
+      "window": "balance",
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "balance": 12.5,
+      "kind": "balance"
+    },
+    {
+      "channel": "pay-beta",
+      "account": "0335ba",
+      "window": "balance",
+      "remaining": null,
+      "resets_at": null,
+      "held": true,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "balance": 0.0,
+      "kind": "balance"
+    },
+    {
+      "channel": "pay-beta",
+      "account": "5cf11c",
+      "window": "balance",
+      "remaining": null,
+      "resets_at": null,
+      "held": true,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "balance": -3.25,
+      "kind": "balance"
+    },
+    {
+      "channel": "pay-beta",
+      "account": "d6b063",
+      "window": "balance",
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "balance": null,
+      "kind": "balance"
+    },
+    {
+      "channel": "pay-beta",
+      "account": "b857b6",
+      "window": "balance",
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "balance": null,
+      "kind": "balance"
+    },
+    {
+      "channel": "pay-beta",
+      "account": "dcea5c",
+      "window": "balance",
+      "remaining": null,
+      "resets_at": null,
+      "held": true,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "balance": 45.0,
+      "kind": "balance",
+      "held_why": "until"
+    },
+    {
+      "channel": "?",
+      "account": "b1970f",
+      "window": "?",
+      "remaining": 0.5,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    }
+  ],
+  "norm_quota_mapped_sub_alpha_to_chan_alpha": [
+    {
+      "channel": "chan-alpha",
+      "account": "0b63b7",
+      "window": "5 hours",
+      "remaining": 0.755,
+      "resets_at": "2026-11-23T13:30:00Z",
+      "held": false,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    },
+    {
+      "channel": "chan-alpha",
+      "account": "0b63b7",
+      "window": "7 days",
+      "remaining": 0.0,
+      "resets_at": "2026-11-30T00:00:00Z",
+      "held": true,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    },
+    {
+      "channel": "chan-alpha",
+      "account": "0b63b7",
+      "window": "unknown-num",
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    },
+    {
+      "channel": "chan-alpha",
+      "account": "0b63b7",
+      "window": "bool-rem",
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    },
+    {
+      "channel": "chan-alpha",
+      "account": "e837e0",
+      "window": "5 hours",
+      "remaining": 0.88,
+      "resets_at": "2026-11-23T16:00:00Z",
+      "held": true,
+      "read_at": "2026-11-23T03:45:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription",
+      "held_why": "until"
+    },
+    {
+      "channel": "chan-alpha",
+      "account": "46df48",
+      "window": null,
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T11:50:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    },
+    {
+      "channel": "sub-gamma",
+      "account": "0ca566",
+      "window": null,
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T11:55:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    },
+    {
+      "channel": "sub-gamma",
+      "account": "0aa66b",
+      "window": null,
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T11:56:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    },
+    {
+      "channel": "pay-beta",
+      "account": "1c1a34",
+      "window": "balance",
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "balance": 12.5,
+      "kind": "balance"
+    },
+    {
+      "channel": "pay-beta",
+      "account": "0335ba",
+      "window": "balance",
+      "remaining": null,
+      "resets_at": null,
+      "held": true,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "balance": 0.0,
+      "kind": "balance"
+    },
+    {
+      "channel": "pay-beta",
+      "account": "5cf11c",
+      "window": "balance",
+      "remaining": null,
+      "resets_at": null,
+      "held": true,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "balance": -3.25,
+      "kind": "balance"
+    },
+    {
+      "channel": "pay-beta",
+      "account": "d6b063",
+      "window": "balance",
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "balance": null,
+      "kind": "balance"
+    },
+    {
+      "channel": "pay-beta",
+      "account": "b857b6",
+      "window": "balance",
+      "remaining": null,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "balance": null,
+      "kind": "balance"
+    },
+    {
+      "channel": "pay-beta",
+      "account": "dcea5c",
+      "window": "balance",
+      "remaining": null,
+      "resets_at": null,
+      "held": true,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "balance": 45.0,
+      "kind": "balance",
+      "held_why": "until"
+    },
+    {
+      "channel": "?",
+      "account": "b1970f",
+      "window": "?",
+      "remaining": 0.5,
+      "resets_at": null,
+      "held": false,
+      "read_at": "2026-11-23T12:00:00Z",
+      "source": "measured",
+      "origin": "remote",
+      "kind": "subscription"
+    }
+  ],
+  "parse_models_with_gateways": [
+    {
+      "provider": "sub-alpha",
+      "model": "model-a-1"
+    },
+    {
+      "provider": "sub-alpha",
+      "model": "model-a-2@200k"
+    },
+    {
+      "provider": "pay-beta",
+      "model": "model-b-1"
+    },
+    {
+      "provider": "prov-gamma",
+      "model": "models/gamma-2"
+    },
+    {
+      "provider": "sub-alpha",
+      "model": "model-a-3"
+    },
+    {
+      "provider": "prov-gamma",
+      "model": "models/gamma-3"
+    },
+    {
+      "provider": "pay-beta",
+      "model": "model-b-2"
+    }
+  ],
+  "parse_models_bare": [
+    {
+      "provider": "sub-alpha",
+      "model": "model-a-1"
+    },
+    {
+      "provider": "sub-alpha",
+      "model": "model-a-2@200k"
+    },
+    {
+      "provider": "pay-beta",
+      "model": "model-b-1"
+    },
+    {
+      "provider": "prov-gamma",
+      "model": "models/gamma-2"
+    },
+    {
+      "provider": "gw-alpha",
+      "model": "sub-alpha/model-a-3"
+    },
+    {
+      "provider": "gw-alpha",
+      "model": "prov-gamma/models/gamma-3"
+    },
+    {
+      "provider": "gw-alpha",
+      "model": "group/nested-alias"
+    },
+    {
+      "provider": "gw-alpha",
+      "model": "auto/nested-auto"
+    },
+    {
+      "provider": "gw-alpha",
+      "model": "gw-beta/nested-gw"
+    },
+    {
+      "provider": "gw-alpha",
+      "model": "orphan-without-slash"
+    },
+    {
+      "provider": "gw-beta",
+      "model": "pay-beta/model-b-2"
+    }
+  ],
+  "parse_usage": [
+    {
+      "id": "f8d271",
+      "t": "2026-11-23T10:00:00Z",
+      "p": "sub-alpha",
+      "m": "model-a-1",
+      "rp": "sub-alpha",
+      "ok": true,
+      "c": 0.0,
+      "auto": false
+    },
+    {
+      "id": "1b8303",
+      "t": "2026-11-23T08:15:30Z",
+      "p": "sub-alpha",
+      "m": "model-a-1",
+      "rp": "group",
+      "ok": true,
+      "c": 0.0,
+      "auto": false
+    },
+    {
+      "id": "010189",
+      "t": "2026-11-23T11:00:00Z",
+      "p": "sub-alpha",
+      "m": "model-a-2",
+      "rp": "sub-alpha",
+      "ok": false,
+      "c": 0.0,
+      "auto": false
+    },
+    {
+      "id": "eda886",
+      "t": "2026-11-23T11:30:00Z",
+      "p": "pay-beta",
+      "m": "model-b-1",
+      "rp": "pay-beta",
+      "ok": true,
+      "c": 0.123457,
+      "auto": false
+    },
+    {
+      "id": "355a51",
+      "t": "2026-11-23T16:45:00Z",
+      "p": "pay-beta",
+      "m": "model-b-2",
+      "rp": "sub-alpha",
+      "ok": true,
+      "c": 0.5,
+      "auto": true
+    },
+    {
+      "id": "639c07",
+      "t": "2026-11-23T11:50:00Z",
+      "p": "pay-beta",
+      "m": "model-b-2",
+      "rp": "model-b-2",
+      "ok": false,
+      "c": 0.0,
+      "auto": true
+    },
+    {
+      "id": "52fdb2",
+      "t": "2026-11-23T11:55:00Z",
+      "p": "?",
+      "m": "?",
+      "rp": "group",
+      "ok": true,
+      "c": 0.0,
+      "auto": false
+    }
+  ],
+  "usage_stats": {
+    "sub-alpha": {
+      "calls": 3,
+      "cost": 0.0,
+      "fail": 1,
+      "last_ok": "2026-11-23T10:00:00Z"
+    },
+    "pay-beta": {
+      "calls": 3,
+      "cost": 0.623457,
+      "fail": 1,
+      "last_ok": "2026-11-23T16:45:00Z"
+    },
+    "?": {
+      "calls": 1,
+      "cost": 0.0,
+      "fail": 0,
+      "last_ok": "2026-11-23T11:55:00Z"
+    }
+  }
+}
