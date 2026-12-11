@@ -673,7 +673,9 @@ def main(argv=None, runner=None, gateway_runner=None):
     command = sub.add_parser("intake-handover")
     command.add_argument("file")
     command = sub.add_parser("plan")
-    command.add_argument("handover_id")
+    command.add_argument("--check-parallel", nargs=argparse.REMAINDER, metavar="PLAN_FILE",
+                         help="Pass remaining args to workro.plan_check and return its exit code.")
+    command.add_argument("handover_id", nargs="?")
     sub.add_parser("next")
     command = sub.add_parser("release")
     command.add_argument("node_id")
@@ -730,6 +732,11 @@ def main(argv=None, runner=None, gateway_runner=None):
     command.add_argument("-o", "--output", default=None)
     try:
         args = parser.parse_args(argv)
+        if args.command == "plan" and args.check_parallel is not None:
+            from .plan_check import main as plan_check_main
+            return plan_check_main(args.check_parallel)
+        if args.command == "plan" and args.handover_id is None:
+            parser.error("the following arguments are required: handover_id")
     except _CliArgError as exc:
         print(str(exc), file=sys.stderr)
         _emit({"error": str(exc), "reason": "invalid_arguments"})
