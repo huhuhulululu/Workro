@@ -1645,15 +1645,30 @@ def _attempt_subpath(state_dir: str, category: str, dispatch: DispatchRecord, le
     return target
 
 
+def _spec_leaf(dispatch: DispatchRecord, *, hop: Optional[int] = None) -> str:
+    lane = dispatch.lane
+    if not _is_canonical_str(lane) or ".." in lane or not _ID_RE.match(lane):
+        raise ExecLocalError(f"invalid lane id: {lane!r}", code="invalid_lane")
+    safe_lane = _safe_segment(lane)
+    if safe_lane != lane:
+        safe_lane = f"{safe_lane}-{hashlib.sha256(lane.encode('utf-8')).hexdigest()[:8]}"
+    if hop is not None:
+        if not _is_strict_int(hop) or hop < 1:
+            raise ExecLocalError("spec hop must be a positive integer >= 1", code="invalid_spec_hop")
+        return f"attempt-{dispatch.attempt_id}-{safe_lane}-hop-{hop}.spec.txt"
+    return f"attempt-{dispatch.attempt_id}-{safe_lane}.spec.txt"
+
+
 def _write_spec_file(
     state_dir: str,
     dispatch: DispatchRecord,
     *,
     readonly_review: bool = False,
+    hop: Optional[int] = None,
 ) -> str:
-    spec_path = _attempt_subpath(state_dir, "specs", dispatch, f"attempt-{dispatch.attempt_id}.spec.txt")
+    spec_path = _attempt_subpath(state_dir, "specs", dispatch, _spec_leaf(dispatch, hop=hop))
     if os.path.lexists(spec_path):
-        raise ExecLocalError("spec file already exists for this attempt", code="spec_file_already_exists")
+        raise ExecLocalError("spec file already exists for this attempt and lane", code="spec_file_already_exists")
     os.makedirs(os.path.dirname(spec_path), exist_ok=True)
     content = dispatch.spec_text
     if readonly_review:
@@ -1667,7 +1682,10 @@ def _write_spec_file(
         if dispatch.tip_sha is not None:
             lines.append(f"tip_sha: {dispatch.tip_sha}")
         content = "\n".join(lines)
-    fd = os.open(spec_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        fd = os.open(spec_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError as exc:
+        raise ExecLocalError("spec file already exists for this attempt and lane", code="spec_file_already_exists") from exc
     try:
         fh = os.fdopen(fd, "w", encoding="utf-8")
     except Exception:
