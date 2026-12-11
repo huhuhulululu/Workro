@@ -1345,6 +1345,40 @@ class BundleSlotIdentityTest(unittest.TestCase):
 
 
 class BundleShapeTest(unittest.TestCase):
+    def test_bundle_review_excludes_verified_writer_model_family(self):
+        task = base_task(type="review")
+        pool = [
+            cand("review-codex", family="openai", priority=0),
+            cand("review-grok", family="xai", priority=1),
+            cand("review-claude", family="anthropic", priority=2),
+        ]
+        config, snapshot = _pool_to_fixtures(pool, synth_rules(), task_type="review")
+        node = _task_to_node(task)
+        node["writer"] = {"verified": True, "verified_by": "ledger", "model": "gpt-5.4"}
+
+        result = route(node, config, snapshot, BUNDLE_NOW)
+
+        self.assertIsNone(result.get("reason"), result)
+        self.assertEqual(result["writer"]["family"], "xai", result)
+        self.assertIn(
+            {"cand": "lane-review-codex/gpt-5.4", "reason": "writer_family"}, result["excluded"],
+        )
+
+    def test_bundle_review_blocks_unknown_writer_model(self):
+        task = base_task(type="review")
+        pool = [cand("review-codex", family="openai"), cand("review-grok", family="xai")]
+        config, snapshot = _pool_to_fixtures(pool, synth_rules(), task_type="review")
+        node = _task_to_node(task)
+        node["writer"] = {
+            "actual_family": "cursor", "verified": True, "verified_by": "ledger",
+            "model": "composer-2", "served_model": "mystery-model-v9",
+        }
+
+        result = route(node, config, snapshot, BUNDLE_NOW)
+
+        self.assertIsNone(result["placement"], result)
+        self.assertEqual(result["reason"], "unknown_writer_family", result)
+
     def test_success_bundle_fields(self):
         ok = build_bundle(base_task(), base_pool(), synth_rules())
         self.assertTrue(ok["ok"])
