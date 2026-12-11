@@ -1168,6 +1168,42 @@ class AdapterRunAndLegacyKeyGuardTests(unittest.TestCase):
                     except OSError:
                         pass
 
+    def test_run_contradictory_exited_zero_with_nonempty_error_and_clean_success(self):
+        # _validate_run_output accepts pre-decoded run dicts and rejects invalid inputs without re-decoding.
+        valid_doc = {"status": "exited", "exit_code": 0, "stdout": "ok\n", "error": "provider_err"}
+        self.assertIs(vm_adapter._validate_run_output(valid_doc), valid_doc)
+        self.assertIsNone(vm_adapter._validate_run_output(None))
+        self.assertIsNone(vm_adapter._validate_run_output({"status": "exited", "exit_code": 0, "error": 123}))
+
+        with config_test_dir() as tmp:
+            root = Path(os.path.realpath(tmp))
+            cfg_dir, _, _ = _write_fake_entry(root, [
+                (0, json.dumps({"status": "exited", "exit_code": 0, "stdout": "ok\n", "error": "provider_err"})),
+                (0, json.dumps({"status": "exited", "exit_code": 0, "stdout": "clean\n"})),
+                (0, json.dumps({"status": "exited", "exit_code": 0, "stdout": "clean-empty\n", "error": ""})),
+            ])
+            adapter = VMLeaseAdapter(config_dir=cfg_dir)
+            lease = LeaseResult("leased", handle="lease-err-check")
+
+            res_bad = adapter.run(lease, suite_timeout=30)
+            self.assertEqual(res_bad.status, "error")
+            self.assertTrue(res_bad.ambiguous)
+            self.assertEqual(res_bad.error, "provider_err")
+
+            res_clean = adapter.run(lease, suite_timeout=30)
+            self.assertEqual(res_clean.status, "exited")
+            self.assertEqual(res_clean.exit_code, 0)
+            self.assertEqual(res_clean.stdout, "clean\n")
+            self.assertEqual(res_clean.error, "")
+            self.assertFalse(res_clean.ambiguous)
+
+            res_empty = adapter.run(lease, suite_timeout=30)
+            self.assertEqual(res_empty.status, "exited")
+            self.assertEqual(res_empty.exit_code, 0)
+            self.assertEqual(res_empty.stdout, "clean-empty\n")
+            self.assertEqual(res_empty.error, "")
+            self.assertFalse(res_empty.ambiguous)
+
 
 if __name__ == "__main__":
     unittest.main()

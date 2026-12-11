@@ -42,8 +42,8 @@ from workro.vm_adapter import (
     QUIET_HTTP_CODES,
     _decode_json_object,
     _kill_process_group,
-    _parse_run_output,
     _run_proc_capped,
+    _validate_run_output,
 )
 
 MAX_ACQUIRE_TIMEOUT_S = 120.0
@@ -1080,7 +1080,7 @@ def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connecti
     if e_rc == 2:
         return _emit_run_err("egress_denied" if (isinstance(e_doc, dict) and e_doc.get("egress_denied") is True) else "exec_denied", 2)
     if e_rc == 0:
-        parsed = _parse_run_output(e_out)
+        parsed = _validate_run_output(e_doc)
         if parsed is None:
             return _emit_run_err("malformed_exec_json", 4, ambiguous=True)
         st = parsed["status"]
@@ -1090,7 +1090,7 @@ def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connecti
             "status": st, "exit_code": parsed.get("exit_code"), "signal": parsed.get("signal"),
             "timed_out": bool(parsed.get("timed_out", st == "timeout")), "oom_killed": bool(parsed.get("oom_killed", False)),
             "truncated": bool(parsed.get("truncated", False)), "invalid_utf8": bool(parsed.get("invalid_utf8", False)),
-            "stdout": parsed.get("stdout") or "", "stderr": parsed.get("stderr") or "", "error": "",
+            "stdout": parsed.get("stdout") or "", "stderr": parsed.get("stderr") or "", "error": parsed.get("error") or "",
             "duration_ms": parsed.get("duration_ms"), "raw_rc": parsed.get("raw_rc"), "http_status": parsed.get("http_status"), "ambiguous": False,
         }, 0)
     return _emit_run_err("exec_provider_error", 4, raw_rc=e_rc, http_status=top_http, ambiguous=True)

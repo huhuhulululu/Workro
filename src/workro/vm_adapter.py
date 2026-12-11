@@ -436,9 +436,8 @@ def _parse_output(raw):
     return doc
 
 
-def _parse_run_output(raw):
-    doc = _decode_json_object(raw, allow_empty=False)
-    if doc is None:
+def _validate_run_output(doc):
+    if type(doc) is not dict:
         return None
     status = doc.get("status")
     if type(status) is not str or status not in _VALID_RUN_STATUSES:
@@ -458,6 +457,10 @@ def _parse_run_output(raw):
     if any(doc.get(k) is not None and type(doc.get(k)) is not str for k in ("stdout", "stderr", "error", "reason")):
         return None
     return doc
+
+
+def _parse_run_output(raw):
+    return _validate_run_output(_decode_json_object(raw, allow_empty=False))
 
 
 def _map_run_result(rc, doc, *, fail_reason=None):

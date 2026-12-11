@@ -1716,6 +1716,176 @@ class KeylessEntryTests(unittest.TestCase):
                         except OSError:
                             pass
 
+    def test_exec_json_decoded_once_and_reused(self):
+        import argparse
+        from unittest.mock import patch
+        import workro.vm_adapter as vm_adapter_mod
+
+        ke = self._load_shim_module()
+        with config_test_dir() as tmp:
+            root = Path(os.path.realpath(tmp))
+            cfg = _default_provider_cfg()
+            cfg["exec_json"] = {
+                "rc": 0,
+                "doc": {
+                    "status": "exited",
+                    "exit_code": 0,
+                    "stdout": "decode-once-sentinel\n",
+                    "stderr": "",
+                    "duration_ms": 11,
+                },
+            }
+            provider, cfg_path, _ = _write_fake_provider(root, cfg)
+            vm_state = root / "state"
+            tmp_dir = root / "tmp"
+            tmp_dir.mkdir()
+            fake_home = root / "empty-home"
+            fake_home.mkdir(mode=0o700)
+            tarball = _make_tarball(root / "repo.tar")
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+                "TMPDIR": str(tmp_dir),
+                "HOME": str(fake_home),
+            }
+            rc_acq, acq, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc_acq, 0)
+            handle = acq["handle"]
+
+            orig_decode = vm_adapter_mod._decode_json_object
+            decoded_raws: list[bytes] = []
+
+            def spy_decode(raw, *args, **kwargs):
+                decoded_raws.append(raw)
+                return orig_decode(raw, *args, **kwargs)
+
+            emitted: list[tuple[dict, int]] = []
+
+            def fake_emit(payload, rc):
+                emitted.append((payload, rc))
+                return rc
+
+            sess_fd, sess_path = ke._open_sessions_dir(str(vm_state))
+            conn = ke._open_state_db(sess_fd, sess_path, time.monotonic() + 30.0)
+            try:
+                ns = argparse.Namespace(handle=handle, tarball=str(tarball), suite_cmd="true", timeout="30")
+                with patch.dict(os.environ, env, clear=True), \
+                        patch.object(ke, "_decode_json_object", side_effect=spy_decode), \
+                        patch.object(vm_adapter_mod, "_decode_json_object", side_effect=spy_decode), \
+                        patch.object(ke, "_emit", side_effect=fake_emit):
+                    rc_run = ke._cmd_run(ns, str(provider), conn, sess_fd, sess_path, time.monotonic() + 30.0, 30)
+                self.assertEqual(rc_run, 0)
+                self.assertEqual(len(emitted), 1)
+                self.assertEqual(emitted[0][0]["status"], "exited")
+                self.assertEqual(emitted[0][0]["exit_code"], 0)
+                self.assertEqual(emitted[0][0]["stdout"], "decode-once-sentinel\n")
+                self.assertEqual(emitted[0][0]["error"], "")
+                exec_decodes = [raw for raw in decoded_raws if b"decode-once-sentinel" in raw]
+                self.assertEqual(len(exec_decodes), 1, f"exec-json payload must be decoded once, got {len(exec_decodes)}")
+
+                # Malformed schema after valid JSON decode must also decode once and fail closed.
+                decoded_raws.clear()
+                emitted.clear()
+                cfg["exec_json"] = {
+                    "rc": 0,
+                    "doc": {
+                        "status": "exited",
+                        "exit_code": "not-an-int",
+                        "stdout": "decode-once-malformed\n",
+                    },
+                }
+                cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+                with patch.dict(os.environ, env, clear=True), \
+                        patch.object(ke, "_decode_json_object", side_effect=spy_decode), \
+                        patch.object(vm_adapter_mod, "_decode_json_object", side_effect=spy_decode), \
+                        patch.object(ke, "_emit", side_effect=fake_emit):
+                    rc_bad = ke._cmd_run(ns, str(provider), conn, sess_fd, sess_path, time.monotonic() + 30.0, 30)
+                self.assertEqual(rc_bad, 4)
+                self.assertEqual(len(emitted), 1)
+                self.assertEqual(emitted[0][0]["error"], "malformed_exec_json")
+                self.assertTrue(emitted[0][0]["ambiguous"])
+                bad_decodes = [raw for raw in decoded_raws if b"decode-once-malformed" in raw]
+                self.assertEqual(len(bad_decodes), 1)
+            finally:
+                conn.close()
+                os.close(sess_fd)
+
+            rc_rel, doc_rel, _ = _run_shim_cli(["release", handle], env=env)
+            self.assertEqual(rc_rel, 0)
+            self.assertEqual(doc_rel["status"], "released")
+
+    def test_exec_json_preserves_nonempty_error_and_flags_contradictory_exited_zero(self):
+        with config_test_dir() as tmp:
+            root = Path(os.path.realpath(tmp))
+            cfg = _default_provider_cfg()
+            cfg["exec_json"] = {
+                "rc": 0,
+                "doc": {
+                    "status": "exited",
+                    "exit_code": 0,
+                    "stdout": "suite passed\n",
+                    "stderr": "",
+                    "error": "provider_reported_exec_failure",
+                    "duration_ms": 17,
+                },
+            }
+            provider, cfg_path, _ = _write_fake_provider(root, cfg)
+            cfg_dir = _write_adapter_config(root, provider_cmd=provider)
+            vm_state = root / "state"
+            tmp_dir = root / "tmp"
+            tmp_dir.mkdir()
+            fake_home = root / "empty-home"
+            fake_home.mkdir(mode=0o700)
+            tarball = _make_tarball(root / "repo.tar")
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "WORKRO_CONFIG_DIR": str(cfg_dir),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+                "TMPDIR": str(tmp_dir),
+                "HOME": str(fake_home),
+            }
+
+            adapter = VMLeaseAdapter(env=env, timeout=30.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
+            lease = adapter.acquire()
+            self.assertEqual(lease.status, "leased")
+
+            # Direct shim invocation must preserve nonempty "error" through remap.
+            rc_cli, doc_cli, _ = _run_shim_cli(
+                ["run", lease.handle, "--tarball", str(tarball), "--suite-cmd", "true", "--timeout", "30"],
+                env=env,
+            )
+            self.assertEqual(rc_cli, 0)
+            self.assertEqual(doc_cli["status"], "exited")
+            self.assertEqual(doc_cli["exit_code"], 0)
+            self.assertEqual(doc_cli["error"], "provider_reported_exec_failure")
+
+            # Adapter's contradiction check must flag status=exited, exit_code=0 with nonempty error as failure.
+            res_bad = adapter.run(lease, ["--tarball", str(tarball), "--suite-cmd", "true"], suite_timeout=30)
+            self.assertEqual(res_bad.status, "error")
+            self.assertTrue(res_bad.ambiguous)
+            self.assertEqual(res_bad.error, "provider_reported_exec_failure")
+
+            # Clean status=exited, exit_code=0 without error (and with empty error) must remain success.
+            for label, doc in (
+                ("omitted_error", {"status": "exited", "exit_code": 0, "stdout": "clean ok\n", "stderr": "", "duration_ms": 12}),
+                ("empty_error", {"status": "exited", "exit_code": 0, "stdout": "clean ok\n", "stderr": "", "error": "", "duration_ms": 12}),
+            ):
+                with self.subTest(clean_case=label):
+                    cfg["exec_json"] = {"rc": 0, "doc": doc}
+                    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+                    res_ok = adapter.run(lease, ["--tarball", str(tarball), "--suite-cmd", "true"], suite_timeout=30)
+                    self.assertEqual(res_ok.status, "exited")
+                    self.assertEqual(res_ok.exit_code, 0)
+                    self.assertEqual(res_ok.stdout, "clean ok\n")
+                    self.assertEqual(res_ok.error, "")
+                    self.assertFalse(res_ok.ambiguous)
+
+            self.assertEqual(adapter.release(lease).status, "released")
+
 
 if __name__ == "__main__":
     unittest.main()
