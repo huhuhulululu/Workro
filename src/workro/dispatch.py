@@ -641,6 +641,7 @@ def route_after_dispatch_failures(
     fence: int,
     attempt: int,
     node_id: Optional[str] = None,
+    review_excluded_families: Sequence[str] | set[str] | frozenset[str] = (),
 ) -> Dict[str, Any]:
     target_id = node_id if isinstance(node_id, str) and node_id else node.get("id")
     excluded = failed_lanes(events, target_id, fence, attempt) if isinstance(target_id, str) and target_id else set()
@@ -656,7 +657,11 @@ def route_after_dispatch_failures(
             else:
                 updated_lanes.append(lane)
         config = {**config, "lanes": {**lanes, "lanes": updated_lanes}}
-    result = router(node, config, snapshot, now, inflight_by_lane=count_inflight_dispatches_by_lane(events))
+    result = router(
+        node, config, snapshot, now,
+        inflight_by_lane=count_inflight_dispatches_by_lane(events),
+        review_excluded_families=review_excluded_families,
+    )
     if excluded:
         prior = [
             item for item in (result.get("excluded") or ())
