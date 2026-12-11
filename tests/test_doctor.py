@@ -169,6 +169,60 @@ class DoctorTest(unittest.TestCase):
             code = cli.main(["doctor", *args], gateway_runner=gateway_runner)
         return code, out.getvalue(), err.getvalue()
 
+    def _write_grok_vm_lane(self, *, status: str = "entry_present_unprobed") -> None:
+        lanes = _clean_lanes()
+        lanes["lanes"].append(
+            _lane("grok-vm", "grok", "vm_pro", status=status, account_lane="grok", key="gateway")
+        )
+        self._write_json("lanes.json", lanes)
+
+    def _provider_script(self, root: Path | None = None) -> Path:
+        base = self.cap_dir if root is None else root
+        path = base / "vendor" / "legacy" / "scripts" / "vm" / "provider.sh"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def _cloud_list(self, name: str = "cloud-lane.md") -> Path:
+        path = self.cap_dir / name
+        path.write_text("| owner/name | placeholder |\n", encoding="utf-8")
+        return path
+
+    def _key_dir(
+        self,
+        label: str = "instabox-keys",
+        *,
+        dir_mode: int = 0o700,
+        file_mode: int = 0o600,
+        link: bool = False,
+        file_name: str = "vmacct1",
+    ) -> Path:
+        directory = self.cap_dir / label
+        directory.mkdir()
+        os.chmod(directory, dir_mode)
+        sentinel = "vm-key-sentinel"
+        if link:
+            target = self.cap_dir / f"{label}-target"
+            target.write_text(sentinel, encoding="utf-8")
+            os.chmod(target, file_mode)
+            (directory / file_name).symlink_to(target)
+        else:
+            key = directory / file_name
+            key.write_text(sentinel, encoding="utf-8")
+            os.chmod(key, file_mode)
+        return directory
+
+    def _plug_env(self, **extra: str) -> dict:
+        env = {"WORKRO_CAPACITY_SCRIPT": str(self.capacity_script)}
+        env.update(extra)
+        return env
+
+    def _assert_no_secret_leak(self, payload: dict, *needles: str) -> None:
+        blob = json.dumps(payload)
+        for needle in ("vm-key-sentinel", "vmacct1", str(self.cap_dir), *needles):
+            self.assertNotIn(needle, blob)
+
     def test_clean_config_passes_exit_0_and_is_readonly(self) -> None:
         self._write_clean_base(with_gateway=True)
         before_files = {
@@ -551,11 +605,33 @@ class DoctorTest(unittest.TestCase):
     def test_repo_example_config_clean_without_gateway(self) -> None:
         for name in ("routing.json", "lanes.json", "limits.json"):
             shutil.copy2(REPO_ROOT / "config" / name, self.cfg_dir / name)
-
-        code, stdout, stderr = self._invoke()
+        # Shipped lanes.json includes non-live grok-vm, so doctor warns about plug-in gaps.
+        saved = {}
+        for key in (
+            "PROVIDER_CMD",
+            "LEGION_CLOUD_LANE_FILE",
+            "WORKRO_CLOUD_LANE_FILE",
+            "WORKRO_INSTABOX_KEY_DIR",
+        ):
+            saved[key] = os.environ.pop(key, None)
+        try:
+            code, stdout, stderr = self._invoke()
+        finally:
+            for key, value in saved.items():
+                if value is not None:
+                    os.environ[key] = value
         self.assertEqual(code, 0)
         self.assertEqual(stderr, "")
-        self.assertEqual(json.loads(stdout), {"ok": True, "findings": []})
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(
+            payload["findings"],
+            [{
+                "check": "grok_vm_prerequisites",
+                "severity": "warn",
+                "detail": "grok-vm missing PROVIDER_CMD, cloud_lane_list, instabox_key",
+            }],
+        )
 
     def test_gateway_missing_config_and_corrupt_keyallow_map_warn_only(self) -> None:
         self._write_clean_base(with_gateway=False)
@@ -779,6 +855,254 @@ class DoctorTest(unittest.TestCase):
             (code2, stderr2, finding["check"], finding["severity"]),
             (0, "", "capacity_source_not_executable", "warn"),
         )
+
+    def test_grok_vm_prerequisites_pass_only_when_plug_in_is_complete(self) -> None:
+        self._write_clean_base()
+        self._write_grok_vm_lane()
+        provider = self._provider_script()
+        cloud = self._cloud_list()
+        key_dir = self._key_dir()
+        self._write_json("config.json", {"vm_provider_cmd": str(provider)})
+        env = self._plug_env(
+            WORKRO_CLOUD_LANE_FILE=str(cloud),
+            WORKRO_INSTABOX_KEY_DIR=str(key_dir),
+            PROVIDER_CMD=str(provider),
+        )
+        report = doctor.run_doctor(config_dir=self.cfg_dir, env=env)
+        self.assertEqual(report, {"ok": True, "findings": []})
+        self._assert_no_secret_leak(report)
+
+    def test_grok_vm_reports_each_missing_prerequisite_without_reading_the_key(self) -> None:
+        self._write_clean_base()
+        self._write_grok_vm_lane()
+        key_dir = self._key_dir(file_mode=0o644)
+        report = doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env())
+        self.assertTrue(report["ok"])
+        self.assertEqual(
+            report["findings"],
+            [{
+                "check": "grok_vm_prerequisites",
+                "severity": "warn",
+                "detail": "grok-vm missing PROVIDER_CMD, cloud_lane_list, instabox_key",
+            }],
+        )
+        self._assert_no_secret_leak(report, str(key_dir))
+
+        provider = self._provider_script()
+        self._write_json("config.json", {"vm_provider_cmd": str(provider)})
+        cloud = self._cloud_list()
+        ready_key = self._key_dir(label="ready-keys")
+        partial = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=self._plug_env(
+                WORKRO_CLOUD_LANE_FILE=str(cloud),
+                WORKRO_INSTABOX_KEY_DIR=str(key_dir),
+            ),
+        )
+        self.assertEqual(partial["findings"][0]["detail"], "grok-vm missing instabox_key")
+        self._assert_no_secret_leak(partial)
+
+        fixed = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=self._plug_env(
+                WORKRO_CLOUD_LANE_FILE=str(cloud),
+                WORKRO_INSTABOX_KEY_DIR=str(ready_key),
+            ),
+        )
+        self.assertEqual(fixed, {"ok": True, "findings": []})
+
+    def test_grok_vm_provider_cloud_list_and_key_modes_fail_closed(self) -> None:
+        self._write_clean_base()
+        self._write_grok_vm_lane()
+        provider = self._provider_script()
+        other = self._provider_script(self.cap_dir / "elsewhere")
+        cloud = self._cloud_list()
+        key_dir = self._key_dir()
+        linked_cloud = self.cap_dir / "cloud-link.md"
+        linked_cloud.symlink_to(cloud)
+        cases = {
+            "ambient_provider_without_config": (
+                None,
+                self._plug_env(
+                    PROVIDER_CMD=str(provider),
+                    WORKRO_CLOUD_LANE_FILE=str(cloud),
+                    WORKRO_INSTABOX_KEY_DIR=str(key_dir),
+                ),
+                "PROVIDER_CMD",
+            ),
+            "provider_not_executable": (
+                {"vm_provider_cmd": str(provider)},
+                self._plug_env(
+                    WORKRO_CLOUD_LANE_FILE=str(cloud),
+                    WORKRO_INSTABOX_KEY_DIR=str(key_dir),
+                ),
+                "PROVIDER_CMD",
+            ),
+            "provider_wrong_suffix": (
+                {"vm_provider_cmd": str(self.cap_dir / "other.sh")},
+                self._plug_env(
+                    WORKRO_CLOUD_LANE_FILE=str(cloud),
+                    WORKRO_INSTABOX_KEY_DIR=str(key_dir),
+                ),
+                "PROVIDER_CMD",
+            ),
+            "provider_env_disagrees": (
+                {"vm_provider_cmd": str(provider)},
+                self._plug_env(
+                    PROVIDER_CMD=str(other),
+                    WORKRO_CLOUD_LANE_FILE=str(cloud),
+                    WORKRO_INSTABOX_KEY_DIR=str(key_dir),
+                ),
+                "PROVIDER_CMD",
+            ),
+            "cloud_list_symlink": (
+                {"vm_provider_cmd": str(provider)},
+                self._plug_env(
+                    WORKRO_CLOUD_LANE_FILE=str(linked_cloud),
+                    WORKRO_INSTABOX_KEY_DIR=str(key_dir),
+                ),
+                "cloud_lane_list",
+            ),
+            "legion_path_hides_workro_path": (
+                {"vm_provider_cmd": str(provider)},
+                self._plug_env(
+                    LEGION_CLOUD_LANE_FILE=str(self.cap_dir / "missing-list.md"),
+                    WORKRO_CLOUD_LANE_FILE=str(cloud),
+                    WORKRO_INSTABOX_KEY_DIR=str(key_dir),
+                ),
+                "cloud_lane_list",
+            ),
+            "blank_legion_falls_through": (
+                {"vm_provider_cmd": str(provider)},
+                self._plug_env(
+                    LEGION_CLOUD_LANE_FILE="",
+                    WORKRO_CLOUD_LANE_FILE=str(cloud),
+                    WORKRO_INSTABOX_KEY_DIR=str(key_dir),
+                ),
+                "",
+            ),
+            "key_dir_mode": (
+                {"vm_provider_cmd": str(provider)},
+                self._plug_env(
+                    WORKRO_CLOUD_LANE_FILE=str(cloud),
+                    WORKRO_INSTABOX_KEY_DIR=str(self._key_dir(label="loose-dir", dir_mode=0o755)),
+                ),
+                "instabox_key",
+            ),
+            "key_symlink": (
+                {"vm_provider_cmd": str(provider)},
+                self._plug_env(
+                    WORKRO_CLOUD_LANE_FILE=str(cloud),
+                    WORKRO_INSTABOX_KEY_DIR=str(self._key_dir(label="link-keys", link=True)),
+                ),
+                "instabox_key",
+            ),
+            "key_name_not_account_id": (
+                {"vm_provider_cmd": str(provider)},
+                self._plug_env(
+                    WORKRO_CLOUD_LANE_FILE=str(cloud),
+                    WORKRO_INSTABOX_KEY_DIR=str(self._key_dir(label="dotted-keys", file_name="a.b")),
+                ),
+                "instabox_key",
+            ),
+        }
+        provider.chmod(0o644)
+        (self.cap_dir / "other.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (self.cap_dir / "other.sh").chmod(0o755)
+        for label, (cfg, env, token) in cases.items():
+            with self.subTest(case=label):
+                if label == "provider_not_executable":
+                    provider.chmod(0o644)
+                else:
+                    provider.chmod(0o755)
+                if cfg is None:
+                    config_path = self.cfg_dir / "config.json"
+                    if config_path.exists():
+                        config_path.unlink()
+                else:
+                    self._write_json("config.json", cfg)
+                report = doctor.run_doctor(config_dir=self.cfg_dir, env=env)
+                self._assert_no_secret_leak(report, str(provider), str(other), str(key_dir))
+                if token == "":
+                    self.assertEqual(report, {"ok": True, "findings": []})
+                else:
+                    self.assertEqual(report["findings"][0]["check"], "grok_vm_prerequisites")
+                    self.assertEqual(report["findings"][0]["severity"], "warn")
+                    self.assertEqual(report["findings"][0]["detail"], f"grok-vm missing {token}")
+
+    def test_grok_vm_live_lane_missing_prerequisites_is_an_error(self) -> None:
+        self._write_clean_base()
+        self._write_grok_vm_lane(status="live")
+        report = doctor.run_doctor(config_dir=self.cfg_dir, env={})
+        self.assertFalse(report["ok"])
+        self.assertEqual(
+            [(item["check"], item["severity"]) for item in report["findings"]],
+            [
+                ("grok_vm_prerequisites", "error"),
+                ("capacity_source_missing", "warn"),
+            ],
+        )
+        self.assertEqual(
+            report["findings"][0]["detail"],
+            "grok-vm missing PROVIDER_CMD, cloud_lane_list, instabox_key",
+        )
+
+        provider = self._provider_script()
+        self._write_json("config.json", {"vm_provider_cmd": str(provider)})
+        ready = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=self._plug_env(
+                WORKRO_CLOUD_LANE_FILE=str(self._cloud_list()),
+                WORKRO_INSTABOX_KEY_DIR=str(self._key_dir()),
+            ),
+        )
+        self.assertEqual(ready, {"ok": True, "findings": []})
+
+    def test_grok_vm_check_uses_explicit_env_and_cli_exit_codes(self) -> None:
+        self._write_clean_base()
+        self._write_grok_vm_lane()
+        cloud = self._cloud_list()
+        held = os.environ.get("WORKRO_CLOUD_LANE_FILE")
+        os.environ["WORKRO_CLOUD_LANE_FILE"] = str(cloud)
+        try:
+            isolated = doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env())
+        finally:
+            if held is None:
+                os.environ.pop("WORKRO_CLOUD_LANE_FILE", None)
+            else:
+                os.environ["WORKRO_CLOUD_LANE_FILE"] = held
+        self.assertEqual(
+            isolated["findings"][0]["detail"],
+            "grok-vm missing PROVIDER_CMD, cloud_lane_list, instabox_key",
+        )
+
+        saved = {}
+        for key in (
+            "PROVIDER_CMD",
+            "LEGION_CLOUD_LANE_FILE",
+            "WORKRO_CLOUD_LANE_FILE",
+            "WORKRO_INSTABOX_KEY_DIR",
+        ):
+            saved[key] = os.environ.pop(key, None)
+        try:
+            code, stdout, stderr = self._invoke()
+            self.assertEqual(code, 0)
+            self.assertEqual(stderr, "")
+            warned = json.loads(stdout)
+            self.assertTrue(warned["ok"])
+            self.assertEqual(warned["findings"][0]["severity"], "warn")
+            self._write_grok_vm_lane(status="live")
+            code_live, stdout_live, stderr_live = self._invoke()
+        finally:
+            for key, value in saved.items():
+                if value is not None:
+                    os.environ[key] = value
+        self.assertEqual(code_live, 1)
+        self.assertEqual(stderr_live, "")
+        live = json.loads(stdout_live)
+        self.assertFalse(live["ok"])
+        self.assertEqual(live["findings"][0]["severity"], "error")
+        self.assertEqual(live["findings"][0]["check"], "grok_vm_prerequisites")
 
 
 if __name__ == "__main__":
