@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from . import delivery
 from . import dispatch as workro_dispatch
+from . import doctor as workro_doctor
 from . import export as workro_export
 from . import keyallow
 from . import readings
@@ -718,6 +719,8 @@ def main(argv=None, runner=None, gateway_runner=None):
     command.add_argument("--require-check", action="append", dest="required_checks", default=None)
     sub.add_parser("status")
     sub.add_parser("reconcile")
+    command = sub.add_parser("doctor")
+    command.add_argument("--gateway", action="store_true", default=False)
     command = sub.add_parser("export")
     command.add_argument("--state-dir", default=argparse.SUPPRESS)
     command.add_argument("-o", "--output", default=None)
@@ -728,6 +731,14 @@ def main(argv=None, runner=None, gateway_runner=None):
         _emit({"error": str(exc), "reason": "invalid_arguments"})
         return 2
     try:
+        if args.command == "doctor":
+            gateway_exec = gateway_runner if gateway_runner is not None else runner
+            report = workro_doctor.run_doctor(
+                check_gateway=args.gateway,
+                gateway_runner=gateway_exec,
+            )
+            _emit(report)
+            return 0 if report["ok"] else 1
         if args.command == "export":
             payload = workro_export.export_json(args.state_dir or _state_dir())
             if args.output is not None:

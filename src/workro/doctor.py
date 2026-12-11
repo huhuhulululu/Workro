@@ -1,0 +1,285 @@
+"""Read-only configuration health checks for `workro doctor` (stdlib only)."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+from . import keyallow
+from . import readings
+from . import route
+from .policy import ConfigFileError, load_json_config, resolve_config_dir
+
+_SEVERITY_ORDER = {"error": 0, "warn": 1}
+
+
+def _finding(check: str, severity: str, detail: str) -> Dict[str, str]:
+    return {"check": check, "severity": severity, "detail": detail}
+
+
+def _sort_findings(findings: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    return sorted(
+        findings,
+        key=lambda item: (
+            _SEVERITY_ORDER.get(item["severity"], 99),
+            item["check"],
+            item["detail"],
+        ),
+    )
+
+
+def _lane_exclusion_rules(
+    agent: str,
+    placement: str,
+    routing: Mapping[str, Any],
+) -> Tuple[str, ...]:
+    """Return exclusion rules that block `(agent, placement)` via existing route rules."""
+    rules: List[str] = []
+    if route._placement_banned(agent, placement, routing):
+        rules.append("agent_placement_banned")
+    remote_reason = route.remote_dispatch_exclusion(agent, placement)
+    if remote_reason:
+        rules.append(f"remote_dispatch_exclusion:{remote_reason}")
+    return tuple(rules)
+
+
+def load_doctor_config(
+    config_dir: Optional[Union[str, Path]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Load required operator configs via existing strict loaders.
+
+    Raises `ConfigFileError` when a required config file is missing, unreadable,
+    not a regular JSON object, or has an invalid top-level lanes list.
+    """
+    local_dir = resolve_config_dir(config_dir=config_dir, env=env)
+    routing = load_json_config("routing.json", config_dir=config_dir, env=env, required=True)
+    lanes = load_json_config("lanes.json", config_dir=config_dir, env=env, required=True)
+    limits = load_json_config("limits.json", config_dir=config_dir, env=env, required=True)
+
+    raw_lanes = lanes.get("lanes")
+    if type(raw_lanes) is not list or any(type(entry) is not dict for entry in raw_lanes):
+        raise ConfigFileError("invalid lanes list", local_dir / "lanes.json")
+
+    return {"routing": routing, "lanes": lanes, "limits": limits}
+
+
+def _check_placements_without_legal_agent(
+    routing: Mapping[str, Any],
+    lanes_cfg: Mapping[str, Any],
+) -> List[Dict[str, str]]:
+    by_placement: Dict[str, List[Dict[str, Any]]] = {}
+    for entry in lanes_cfg.get("lanes", ()):
+        placement = route._norm_str(entry.get("placement"))
+        agent = route._norm_str(entry.get("agent"))
+        if placement is None or agent is None:
+            continue
+        by_placement.setdefault(placement, []).append({"agent": agent})
+
+    findings: List[Dict[str, str]] = []
+    for placement in sorted(by_placement):
+        agent_rules: Dict[str, Tuple[str, ...]] = {}
+        has_legal = False
+        for lane in by_placement[placement]:
+            agent = lane["agent"]
+            rules = _lane_exclusion_rules(agent, placement, routing)
+            if not rules:
+                has_legal = True
+                break
+            existing = agent_rules.get(agent, ())
+            merged = tuple(dict.fromkeys((*existing, *rules)))
+            agent_rules[agent] = merged
+        if not has_legal and agent_rules:
+            parts = [
+                f"{agent}: {', '.join(agent_rules[agent])}"
+                for agent in sorted(agent_rules)
+            ]
+            findings.append(
+                _finding(
+                    "placement_without_legal_agent",
+                    "error",
+                    f"placement {placement} has no legal agent ({'; '.join(parts)})",
+                )
+            )
+    return findings
+
+
+def _check_plane_caps(limits: Mapping[str, Any]) -> List[Dict[str, str]]:
+    _, plane_error = route._parse_plane_caps(limits)
+    if plane_error is None:
+        return []
+    detail = plane_error
+    _, local_hard, workers_ok = readings._parse_local_workers(dict(limits))
+    raw_caps = limits.get("plane_caps")
+    if (
+        workers_ok
+        and isinstance(raw_caps, Mapping)
+        and isinstance(raw_caps.get("value"), Mapping)
+        and type(raw_caps["value"].get("local")) is int
+        and raw_caps["value"]["local"] != local_hard
+    ):
+        detail = (
+            f"{plane_error} "
+            f"(plane_caps_local={raw_caps['value']['local']}, "
+            f"local_workers_hard={local_hard})"
+        )
+    return [_finding("plane_caps_invalid", "error", detail)]
+
+
+def _check_live_lanes_banned(
+    routing: Mapping[str, Any],
+    lanes_cfg: Mapping[str, Any],
+) -> List[Dict[str, str]]:
+    findings: List[Dict[str, str]] = []
+    for idx, entry in enumerate(lanes_cfg.get("lanes", ())):
+        if entry.get("status") != "live":
+            continue
+        agent = route._norm_str(entry.get("agent"))
+        placement = route._norm_str(entry.get("placement"))
+        if agent is None or placement is None:
+            continue
+        rules = _lane_exclusion_rules(agent, placement, routing)
+        if not rules:
+            continue
+        lane_id = route._norm_str(entry.get("id")) or f"lanes[{idx}]"
+        findings.append(
+            _finding(
+                "live_lane_banned",
+                "warn",
+                f"lane {lane_id} ({agent} on {placement}) has status=live but is excluded by {', '.join(rules)}",
+            )
+        )
+    return findings
+
+
+def _check_gateway_catalog(
+    routing: Mapping[str, Any],
+    lanes_cfg: Mapping[str, Any],
+    *,
+    config_dir: Optional[Union[str, Path]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    gateway_runner: Optional[readings.RunCmdFn] = None,
+    gateway_timeout: float = keyallow.DEFAULT_GATEWAY_TIMEOUT_S,
+) -> List[Dict[str, str]]:
+    gateway_cmd = keyallow.load_gateway_cmd(config_dir=config_dir, env=env)
+    gateway_prefix = keyallow.load_gateway_prefix(config_dir=config_dir, env=env)
+    if gateway_cmd is None or gateway_prefix is None:
+        return [
+            _finding(
+                "gateway_catalog_unavailable",
+                "warn",
+                "gateway catalog unavailable: gateway_cmd or gateway_prefix missing or invalid",
+            )
+        ]
+
+    cmd_env = dict(env) if env is not None else None
+    try:
+        catalog = keyallow.fetch_gateway_catalog(
+            gateway_cmd,
+            runner=gateway_runner,
+            timeout=gateway_timeout,
+            env=cmd_env,
+        )
+    except Exception:
+        catalog = None
+
+    if catalog is None:
+        return [
+            _finding(
+                "gateway_catalog_unavailable",
+                "warn",
+                "gateway catalog unavailable: command failed or output unparsable",
+            )
+        ]
+
+    keyallow_map = keyallow.load_keyallow_map(config_dir=config_dir, env=env)
+    if keyallow_map is None:
+        return [
+            _finding(
+                "gateway_catalog_unavailable",
+                "warn",
+                "gateway catalog unavailable: keyallow-map.json unreadable or invalid",
+            )
+        ]
+
+    rated_models = keyallow.rated_models_from_config(dict(routing), dict(lanes_cfg))
+    if rated_models is None:
+        return [
+            _finding(
+                "gateway_catalog_unavailable",
+                "warn",
+                "gateway catalog unavailable: rated models could not be parsed from config",
+            )
+        ]
+
+    status_map = catalog.status_map()
+    findings: List[Dict[str, str]] = []
+    for lane in sorted(rated_models):
+        provider = keyallow_map.get(lane)
+        for model_id in sorted(rated_models[lane]):
+            if provider is None:
+                findings.append(
+                    _finding(
+                        "rated_model_not_in_catalog",
+                        "warn",
+                        f"lane {lane} rated model {model_id} has no provider mapping in keyallow-map.json",
+                    )
+                )
+                continue
+            parsed = keyallow._parse_rated_model_id(model_id)
+            if parsed is None:
+                findings.append(
+                    _finding(
+                        "rated_model_not_in_catalog",
+                        "warn",
+                        f"lane {lane} rated model {model_id} has no gateway catalog member for {gateway_prefix}/{provider}/{model_id}",
+                    )
+                )
+                continue
+            base_model, req_ctx = parsed
+            lookup_key = (gateway_prefix, provider, base_model, req_ctx)
+            if lookup_key not in status_map:
+                findings.append(
+                    _finding(
+                        "rated_model_not_in_catalog",
+                        "warn",
+                        f"lane {lane} rated model {model_id} has no gateway catalog member for {gateway_prefix}/{provider}/{model_id}",
+                    )
+                )
+    return findings
+
+
+def run_doctor(
+    *,
+    config_dir: Optional[Union[str, Path]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    check_gateway: bool = False,
+    gateway_runner: Optional[readings.RunCmdFn] = None,
+    gateway_timeout: float = keyallow.DEFAULT_GATEWAY_TIMEOUT_S,
+) -> Dict[str, Any]:
+    """Run read-only config health checks and return `{ok, findings}`."""
+    config = load_doctor_config(config_dir=config_dir, env=env)
+    routing = config["routing"]
+    lanes_cfg = config["lanes"]
+    limits = config["limits"]
+
+    findings: List[Dict[str, str]] = []
+    findings.extend(_check_placements_without_legal_agent(routing, lanes_cfg))
+    findings.extend(_check_plane_caps(limits))
+    findings.extend(_check_live_lanes_banned(routing, lanes_cfg))
+    if check_gateway:
+        findings.extend(
+            _check_gateway_catalog(
+                routing,
+                lanes_cfg,
+                config_dir=config_dir,
+                env=env,
+                gateway_runner=gateway_runner,
+                gateway_timeout=gateway_timeout,
+            )
+        )
+
+    sorted_findings = _sort_findings(findings)
+    has_error = any(item["severity"] == "error" for item in sorted_findings)
+    return {"ok": not has_error, "findings": sorted_findings}
