@@ -38,7 +38,8 @@ from typing import (
 )
 
 from . import keyallow
-from .policy import ConfigFileError, read_config_object, resolve_config_dir
+from .policy import ConfigFileError, read_config_object, read_optional_config_object, resolve_config_dir
+from .types import strict_reading_token
 
 DEFAULT_TIMEOUT_S: float = 30.0
 MAX_TIMEOUT_S: float = 600.0
@@ -190,6 +191,43 @@ def parse_balance(s: Any) -> Optional[float]:
     return -val if neg else val
 
 
+def _flag_true(val: Any) -> bool:
+    if val is True or (type(val) is int and val == 1):
+        return True
+    return isinstance(val, str) and val.strip().lower() in ("true", "yes", "1")
+
+
+def _quota_row_unhealthy(entry: Mapping[str, Any]) -> bool:
+    """Revoked, unhealthy, needs-sign-in, or a non-ok error/status fails closed."""
+    blobs: List[Mapping[str, Any]] = [entry]
+    windows = entry.get("windows")
+    if isinstance(windows, list):
+        blobs.extend(item for item in windows if isinstance(item, dict))
+    healthy = {"ok", "active", "healthy"}
+    for obj in blobs:
+        seen: Dict[str, Any] = {}
+        for key, val in obj.items():
+            seen.setdefault(str(key).lower().replace("-", "").replace("_", ""), val)
+        if any(_flag_true(seen[name]) for name in ("revoked", "unhealthy", "needssignin") if name in seen):
+            return True
+        if "status" in seen and (
+            not isinstance(seen["status"], str) or seen["status"].strip().lower() not in healthy
+        ):
+            return True
+        if "error" in seen:
+            err = seen["error"]
+            text = err.strip().lower() if isinstance(err, str) else None
+            if (text is None and err not in (None, False, 0)) or (text is not None and text not in ("", "ok", "none")):
+                return True
+    return False
+
+
+def _mark_unhealthy(extra: Dict[str, Any], entry: Mapping[str, Any]) -> Dict[str, Any]:
+    if _quota_row_unhealthy(entry):
+        extra["unhealthy"] = True
+    return extra
+
+
 def norm_quota(
     entries: Any,
     origin: str,
@@ -220,7 +258,7 @@ def norm_quota(
         read_at = iso(parse_time(e.get("readAt")))
         if e.get("kind") == "balance":
             bal = parse_balance(e.get("balance"))
-            extra: Dict[str, Any] = {"balance": bal, "kind": "balance"}
+            extra = _mark_unhealthy({"balance": bal, "kind": "balance"}, e)
             if expired:
                 extra["held_why"] = "until"
             rows.append(
@@ -252,7 +290,7 @@ def norm_quota(
                 if isinstance(rem, (int, float)) and not isinstance(rem, bool)
                 else None
             )
-            extra = {"kind": "subscription"}
+            extra = _mark_unhealthy({"kind": "subscription"}, e)
             if expired:
                 extra["held_why"] = "until"
             rows.append(
@@ -270,7 +308,7 @@ def norm_quota(
             )
             produced += 1
         if keep_empty and produced == 0:
-            extra = {"kind": "subscription"}
+            extra = _mark_unhealthy({"kind": "subscription"}, e)
             if expired:
                 extra["held_why"] = "until"
             rows.append(
@@ -286,6 +324,76 @@ def norm_quota(
                     **extra,
                 )
             )
+    return rows
+
+
+def _agy_account_token(value: Any) -> Optional[str]:
+    if type(value) is str and value != "unknown" and strict_reading_token(value):
+        return value
+    return None
+
+
+def _agy_lane_account(config_dir: Path) -> Tuple[Optional[str], Optional[str]]:
+    """One shared agy account_ref from lanes.json, or an error when it is not unique."""
+    try:
+        doc = read_optional_config_object(Path(config_dir) / "lanes.json")
+    except ConfigFileError:
+        return None, "agy_account_missing"
+    lanes = doc.get("lanes") if isinstance(doc, dict) else None
+    found: List[str] = []
+    for lane in lanes if isinstance(lanes, list) else ():
+        if not isinstance(lane, dict):
+            continue
+        kind = lane.get("account_lane")
+        if kind is None and lane.get("agent") == "agy":
+            kind = "agy"
+        if kind != "agy" or "account_ref" not in lane:
+            continue
+        token = _agy_account_token(lane.get("account_ref"))
+        if token is None:
+            return None, "agy_account_missing"
+        if token not in found:
+            found.append(token)
+    if len(found) == 1:
+        return found[0], None
+    return (None, "agy_account_ambiguous") if found else (None, None)
+
+
+def norm_agy_usage(doc: Any, *, origin: str, read_at: str, account: str) -> List[Dict[str, Any]]:
+    """Normalize `agy -p /usage --output-format json` into subscription rows."""
+    if _agy_account_token(account) is None:
+        raise RuntimeError("agy_account")
+    if not isinstance(doc, dict) or doc.get("status") != "SUCCESS":
+        raise RuntimeError("agy_status")
+    command = doc.get("command")
+    data = command.get("data") if isinstance(command, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list) or not groups:
+        raise RuntimeError("agy_groups")
+    rows: List[Dict[str, Any]] = []
+    for group in groups:
+        if not isinstance(group, dict):
+            raise RuntimeError("agy_groups")
+        gname = group.get("name") if isinstance(group.get("name"), str) else ""
+        buckets = group.get("buckets")
+        seq = [b for b in buckets if isinstance(b, dict)] if isinstance(buckets, list) else []
+        acct = account
+        if not seq:
+            rows.append(row("agy", acct, "%s/" % gname, None, None, False, read_at, origin, kind="subscription"))
+            continue
+        for bucket in seq:
+            frac = bucket.get("remaining_fraction")
+            rem = None
+            if not isinstance(frac, bool) and isinstance(frac, (int, float)):
+                num = float(frac)
+                if num == num and num != float("inf") and num != float("-inf"):
+                    rem = round(num, 4)
+            reset = bucket.get("reset_time")
+            rows.append(row(
+                "agy", acct, "%s/%s" % (gname, bucket.get("window")), rem,
+                reset if isinstance(reset, str) else None,
+                rem is not None and rem <= 0, read_at, origin, kind="subscription",
+            ))
     return rows
 
 
@@ -547,8 +655,27 @@ def load_gateway_snapshot_config(
             return None, "invalid_max_output_bytes"
         max_output_bytes = raw_max
 
+    agy_enabled = "agy_quota_argv" in doc
+    agy_argv: Optional[Tuple[str, ...]] = None
+    agy_error: Optional[str] = None
+    agy_account: Optional[str] = None
+    if agy_enabled:
+        agy_argv, agy_error = validate_gateway_argv(doc["agy_quota_argv"])
+        if "agy_quota_account" in doc:
+            agy_account = _agy_account_token(doc["agy_quota_account"])
+            if agy_account is None and not agy_error:
+                agy_error = "invalid_agy_quota_account"
+        else:
+            agy_account, lane_err = _agy_lane_account(cfg_path.parent)
+            if not agy_error:
+                agy_error = lane_err or (None if agy_account else "agy_account_missing")
+
     return {
         "gateway_argv": argv,
+        "agy_enabled": agy_enabled,
+        "agy_argv": agy_argv,
+        "agy_error": agy_error,
+        "agy_account": agy_account,
         "gateways": gateways,
         "not_providers": not_providers,
         "channel_of": channel_of,
@@ -686,6 +813,43 @@ def _all_unknown_snapshot(
     }
 
 
+def collect_agy_quota(
+    argv: Optional[Sequence[str]],
+    *,
+    origin: str,
+    read_at: str,
+    timeout_s: float,
+    max_output_bytes: int,
+    env: Optional[Mapping[str, str]],
+    runner: RunnerFn,
+    argv_error: Optional[str] = None,
+    account: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Run a configured agy usage argv. Missing argv, timeout, or bad JSON stays unknown."""
+    def unknown(reason: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        clean = EMAIL_RE.sub("[redacted]", reason)
+        return [unknown_row(origin, "agy", clean, read_at=read_at)], {"status": "unknown", "error": clean}
+
+    checked, verr = validate_gateway_argv(argv)
+    if not argv and not argv_error:
+        return unknown("agy_argv_missing")
+    if argv_error or verr or not checked:
+        return unknown(argv_error or verr or "invalid_gateway_cmd")
+    if _agy_account_token(account) is None:
+        return unknown("agy_account_missing")
+    out, err = _invoke_source(runner, list(checked), float(timeout_s), max_output_bytes, env)
+    if err is not None or out is None:
+        return unknown(err or "agy_fetch_failed")
+    try:
+        return norm_agy_usage(load_json(out), origin=origin, read_at=read_at, account=account or ""), {
+            "status": "ok", "error": None,
+        }
+    except RuntimeError as exc:
+        return unknown(str(exc))
+    except Exception:
+        return unknown("agy_parse_error")
+
+
 def fetch_snapshot(
     gateway_cmd: Optional[Union[str, Sequence[str]]] = None,
     *,
@@ -819,6 +983,16 @@ def fetch_snapshot(
             clean = EMAIL_RE.sub("[redacted]", msg)
             usage_data = None
             sources["usage"] = {"status": "unknown", "error": clean}
+
+    if cfg.get("agy_enabled"):
+        agy_rows, agy_src = collect_agy_quota(
+            cfg.get("agy_argv"), origin="agy", read_at=read_at or "",
+            timeout_s=float(eff_timeout), max_output_bytes=int(eff_max_bytes),
+            env=env, runner=exec_fn, argv_error=cfg.get("agy_error"),
+            account=cfg.get("agy_account"),
+        )
+        quota_data.extend(agy_rows)
+        sources["agy"] = agy_src
 
     ok_count = sum(1 for s in sources.values() if s["status"] == "ok")
     if ok_count == len(sources):
