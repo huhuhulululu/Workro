@@ -641,6 +641,8 @@ def route_after_dispatch_failures(
     fence: int,
     attempt: int,
     node_id: Optional[str] = None,
+    review_excluded_families: Sequence[str] | set[str] | frozenset[str] = (),
+    required_reviewer_families: Optional[int] = None,
 ) -> Dict[str, Any]:
     target_id = node_id if isinstance(node_id, str) and node_id else node.get("id")
     excluded = failed_lanes(events, target_id, fence, attempt) if isinstance(target_id, str) and target_id else set()
@@ -656,7 +658,12 @@ def route_after_dispatch_failures(
             else:
                 updated_lanes.append(lane)
         config = {**config, "lanes": {**lanes, "lanes": updated_lanes}}
-    result = router(node, config, snapshot, now, inflight_by_lane=count_inflight_dispatches_by_lane(events))
+    result = router(
+        node, config, snapshot, now,
+        inflight_by_lane=count_inflight_dispatches_by_lane(events),
+        review_excluded_families=review_excluded_families,
+        required_reviewer_families=required_reviewer_families,
+    )
     if excluded:
         prior = [
             item for item in (result.get("excluded") or ())
@@ -1184,7 +1191,7 @@ def report_node(
     return (0 if ok else 1), payload
 
 
-def driver_review(state_dir, review_id, receipt, bad, repo, base, tip):
+def driver_review(state_dir, review_id, receipt, bad, repo, base, tip, *, diff_sha256=None):
     """Read the completed review artifact bound to this writer's exact revision."""
     path = receipt.get("report_path")
     rc = receipt.get("exit_code")
@@ -1197,9 +1204,20 @@ def driver_review(state_dir, review_id, receipt, bad, repo, base, tip):
         doc, _, err, detail = accept._load_and_validate_verdict_file(Path(path))
     if err or (doc["repo"], doc["base"], doc["tip"]) != (repo, base, tip):
         raise ValueError(f"review {review_id} invalid/mismatched verdict: {detail or err or 'binding_mismatch'}")
+    if diff_sha256 is not None and doc["diff_sha256"] != diff_sha256:
+        raise ValueError(f"review {review_id} invalid/mismatched verdict: diff_sha256")
     if receipt.get("reason") == "review_no_go" and doc["verdict"].lower() in accept.PASSING_VERDICTS:
         raise ValueError(f"review {review_id} conflicts with ledger")
     return doc, path
+
+
+def collect_driver_review(history, review, latest_node, repo, base, tip, passing, rejected):
+    _, receipt, bad = latest_node(history.read_events(), review)
+    verdict, path = driver_review(history.state_dir, review, receipt, bad, repo, base, tip)
+    if verdict["verdict"].lower() in accept.PASSING_VERDICTS:
+        passing.append((review, verdict))
+    else:
+        rejected.append((review, path, review_feedback(history.state_dir, review, verdict["verdict"])))
 
 
 def review_feedback(state_dir, review_id, decision):
@@ -1219,15 +1237,28 @@ def last_rework(events, writer):
 
 
 def resume_rework(state_dir, rejection):
-    path = Path(state_dir, rejection["report_path"])
-    doc, _, err, detail = accept._load_and_validate_verdict_file(path)
-    if err or doc["tip"] != rejection["commit"] or doc["verdict"].lower() in accept.PASSING_VERDICTS:
-        raise ValueError(f"invalid saved rejection {path}: {detail or err or 'binding_mismatch'}")
-    findings = review_feedback(state_dir, rejection["sample_ref"], doc["verdict"])
+    def load_rejection(relative_path):
+        if (not isinstance(relative_path, str) or len(relative_path.split("/")) < 2
+                or os.path.isabs(relative_path) or relative_path.startswith("~")):
+            raise ValueError(f"invalid saved rejection path: {relative_path!r}")
+        path, _, err, detail = accept._validate_verdict_path(
+            os.path.join(os.path.abspath(state_dir), relative_path), state_dir=state_dir,
+        )
+        if not err:
+            doc, _, err, detail = accept._load_and_validate_verdict_file(Path(path))
+        if err or doc["tip"] != rejection["commit"] or doc["verdict"].lower() in accept.PASSING_VERDICTS:
+            raise ValueError(f"invalid saved rejection {relative_path!r}: {detail or err or 'binding_mismatch'}")
+        return Path(relative_path).parts[-2], doc["verdict"]
+
+    _, decision = load_rejection(rejection["report_path"])
+    findings = review_feedback(state_dir, rejection["sample_ref"], decision)
+    for relative_path in rejection.get("review_rework_paths", ()):
+        review, decision = load_rejection(relative_path)
+        findings += "\n" + review_feedback(state_dir, review, decision)
     return rejection["commit"], f"\nReview findings:\n{findings}"
 
 
-def reject_for_rework(history, writer, submit, tip, path, review):
+def reject_for_rework(history, writer, submit, tip, path, review, *, other_reviews=()):
     with history.exclusive_lock():
         events = history.read_events()
         state = replay_ledger_nodes(events)[writer]
@@ -1235,7 +1266,8 @@ def reject_for_rework(history, writer, submit, tip, path, review):
             raise ValueError(f"{writer} changed during review")
         history.append({"type": "reject", "node": writer, "attempt": submit["attempt"],
                         "fence": submit["fence"], "reason": "review_rework", "commit": tip,
-                        "report_path": os.path.relpath(path, history.state_dir), "sample_ref": review})
+                        "report_path": os.path.relpath(path, history.state_dir), "sample_ref": review,
+                        **({"review_rework_paths": [os.path.relpath(other_path, history.state_dir) for _, other_path, _ in other_reviews]} if other_reviews else {})})
 
 
 def remote_writer_ok(rec: dict, bad: bool) -> bool:

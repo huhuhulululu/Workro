@@ -219,7 +219,7 @@ elif cmd == "route":
     ho = db["handovers"][nid]
     is_rev = ho["kind"] == "review"
     placement = cfg.get("impl_placement", "local") if not is_rev else "local"
-    family = "fam-b" if is_rev else "fam-a"
+    family = ("google" if ho.get("review_role") == "blind_secondary" else "anthropic") if ho["risk_tier"] == "high" and is_rev else ("fam-b" if is_rev else "fam-a")
     if is_rev and ho["writer_node"]["actual_family"] == family:
         print(json.dumps({{"routed": False, "reason": "no_legal_candidate"}}))
         raise SystemExit(1)
@@ -262,7 +262,7 @@ elif cmd == "dispatch":
     if is_rev:
         vp = exec_local.verdict_path_for(state_dir, nid, nid, 1)
         Path(vp).parent.mkdir(parents=True, exist_ok=True)
-        Path(vp).write_text(json.dumps({{"repo": ho["repo"], "base": ho["base_sha"], "tip": cfg.get("review_tip_sha", cfg["tip_sha"]), "diff_sha256": "c" * 64, "verdict": cfg.get("review_verdict", "approve")}}), encoding="utf-8")
+        Path(vp).write_text(json.dumps({{"repo": ho["repo"], "base": ho["base_sha"], "tip": cfg.get("review_tip_sha", cfg["tip_sha"]), "diff_sha256": "c" * 64, "verdict": cfg.get("review_verdicts", {{}}).get(ho.get("review_role"), cfg.get("review_verdict", "approve"))}}), encoding="utf-8")
         orca_cfg = json.loads(Path({orca_state_file!r}).read_text(encoding="utf-8"))
         orca_cfg["inbox_payloads"][did] = {{"taskId": "task_synth_rev_1", "dispatchId": did, "outcome": "succeeded", "reportPath": vp}}
         Path({orca_state_file!r}).write_text(json.dumps(orca_cfg), encoding="utf-8")
@@ -502,6 +502,29 @@ class WorkroRunDriverTests(unittest.TestCase):
         if not path.exists():
             return []
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_non_split_high_risk_drives_two_reviews_and_gates_open_pr(self):
+        process = self._run_driver(["--risk", "high", "--no-rework"])
+        self.assertEqual(process.returncode, 0, process.stderr)
+        primary, secondary, writer = "t1-rev-blind_primary", "t1-rev-blind_secondary", "t1-impl"
+        calls = self._read_log(self.workro_log)
+        self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, writer])
+        self.assertEqual(calls[-1][:2], ["open-pr", writer])
+        db = json.loads((self.state_dir / "stub-db.json").read_text())
+        for review, role, family in ((primary, "blind_primary", "anthropic"), (secondary, "blind_secondary", "google")):
+            handover = db["handovers"][review]
+            self.assertEqual((handover["review_role"], handover["writer_node"]["id"]), (role, writer))
+            self.assertEqual(db["routed"][review]["family"], family)
+
+    def test_high_risk_no_rework_refuses_secondary_rejection(self):
+        self._write_stubs(workro_overrides={"review_verdicts": {"blind_secondary": "reject: secondary finding"}})
+        process = self._run_driver(["--risk", "high", "--no-rework"])
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("secondary finding", process.stderr)
+        calls = self._read_log(self.workro_log)
+        self.assertEqual([c[1] for c in calls if c[0] == "report"],
+                         ["t1-impl", "t1-rev-blind_primary", "t1-rev-blind_secondary"])
+        self.assertFalse(any(c[0] in ("accept", "open-pr") for c in calls))
 
     def test_happy_path_chains_e2e3_commands_and_builds_review_from_ledger(self) -> None:
         proc = self._run_driver()
@@ -1155,6 +1178,7 @@ if args[:2] == ["orchestration", "worker-start"]:
         doc = json.loads(vp.read_text())
         base, tip = re.search(r"base main \\(([0-9a-f]+)\\) branch \\S+ commit ([0-9a-f]+)", spec_text).groups()
         doc.update(base=base, tip=tip, verdict=cfg["decisions"][index])
+        doc["diff_sha256"] = cfg.get("diff_by_tip", {{}}).get(tip, doc["diff_sha256"])
         vp.write_text(json.dumps(doc))
     if os.environ.get("FAKE_BATCH_MIXED") and "local-writer" in spec_text:
         from workro import accept
@@ -1474,6 +1498,65 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         path = Path(proc.stderr.split(" verdict=", 1)[1].splitlines()[0])
         self.assertEqual(json.loads(path.read_text())["tip"], self.attempt_tips[3])
         self.assertFalse(self.gh_log.exists())
+
+    def _setup_high_risk_stack(self, branch, dispatch_script=FAKE_AGY_DISPATCH):
+        tip, _ = self._setup_real_stack(branch=branch, dispatch_script=dispatch_script)
+        routing_path = self.cfg_dir / "routing.json"
+        routing = json.loads(routing_path.read_text())
+        routing["ratings"].append(dict(routing["ratings"][1], id="rev-grok", agent="grok", group="xai",
+                                      family="xai", model="grok-4.7", source="catalog/model-info.json#grok-4.7/high", priority=1))
+        routing["groups"]["xai"] = ["xai"]
+        routing["group_members"]["xai"] = ["acct-b1"]
+        routing_path.write_text(json.dumps(routing))
+        lanes_path = self.cfg_dir / "lanes.json"
+        lanes = json.loads(lanes_path.read_text())
+        lanes["lanes"].append(dict(lanes["lanes"][1], id="grok-audit", agent="grok", account_lane="grok", priority=2))
+        lanes_path.write_text(json.dumps(lanes))
+        with self.cap_script.open("a") as capacity:
+            capacity.write("printf 'grok     acct-b1   7 days 85%%                 可用     -                 实测/grok\\n'\n")
+        return tip
+
+    def test_high_risk_remote_driver_opens_after_two_distinct_reviews(self):
+        branch = "agy/high-impl"
+        tip = self._setup_high_risk_stack(branch)
+        orca_doc = json.loads(self.orca_state.read_text())
+        self.orca_state.write_text(json.dumps(dict(orca_doc, decisions=["approve", "approve"])))
+        process = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
+        self.assertEqual(process.returncode, 0, process.stderr)
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        accepted = next(ev for ev in events if ev["type"] == "accept" and ev["node"] == "high-impl")
+        self.assertEqual(accepted["review_families"], ["anthropic", "xai"])
+        self.assertEqual(accepted["review_nodes"], ["high-rev-blind_primary", "high-rev-blind_secondary"])
+        self.assertEqual(sum(json.loads(line)["argv"][:2] == ["pr", "create"] for line in self.gh_log.read_text().splitlines()), 1)
+
+    def test_high_risk_rework_runs_both_reviews_for_the_new_tip(self):
+        branch = "agy/high-impl"
+        next_branch = "agy/high-impl-attempt-2"
+        wrapper = self.tmp / "dispatch.sh"
+        tip = self._setup_high_risk_stack(branch, wrapper)
+        next_tip = self._push_child(tip, next_branch)
+        _write_exec(wrapper, "#!/bin/sh\ncase \"$*\" in\n" +
+                    f"*attempt-2*) export FAKE_WAIT_COMMIT={next_tip} FAKE_BRANCH={next_branch} ;;\n" +
+                    f"esac\nexec {shlex.quote(str(FAKE_AGY_DISPATCH))} \"$@\"\n")
+        orca_doc = json.loads(self.orca_state.read_text())
+        diff, _, err = accept.compute_diff_sha256(self.tmp / "child-agy_high-impl-attempt-2", self.base_sha, next_tip)
+        self.assertIsNone(err)
+        self.orca_state.write_text(json.dumps(dict(orca_doc, diff_by_tip={next_tip: diff},
+                                                  decisions=["reject: first finding", "reject: second finding", "approve", "approve"])))
+        process = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
+        self.assertEqual(process.returncode, 0, process.stderr)
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        rejection = next(ev for ev in events if ev.get("reason") == "review_rework")
+        from workro import dispatch
+        _, findings = dispatch.resume_rework(str(self.state_dir), rejection)
+        self.assertIn("first finding", findings)
+        self.assertIn("second finding", findings)
+        for path in ("verdict.json", "../outside/verdict.json", str(self.tmp / "outside/verdict.json")):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "invalid saved rejection"):
+                dispatch.resume_rework(str(self.state_dir), {**rejection, "review_rework_paths": [path]})
+        accepted = next(ev for ev in events if ev.get("reason") == "remote_accept_ok")
+        self.assertEqual(accepted["sha"], next_tip)
+        self.assertEqual(accepted["review_nodes"], ["high-rev-attempt-2-blind_primary", "high-rev-attempt-2-blind_secondary"])
 
     def test_real_e2e_remote_writer_collect_local_review_acceptances_and_pr(self) -> None:
         branch = "agy/e7-impl"
