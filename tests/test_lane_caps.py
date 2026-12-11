@@ -16,6 +16,7 @@ from tests.replay_helpers import REPLAY_READINGS_MAP
 from workro import dispatch as workro_dispatch
 from workro import route as workro_route
 from workro.ledger import Ledger
+from workro.policy import policy_digest
 
 _NOW = "2026-12-10T12:00:00Z"
 _LANE_CAP_KEY = "max_inflight_dispatches_by_lane"
@@ -267,6 +268,83 @@ class LaneCapUnitTests(unittest.TestCase):
                             workro_dispatch._load_inflight_caps(),
                             (None, None, "invalid threshold in limits.json"),
                         )
+
+    def _cloud_lane_env(self):
+        node, config, snapshot = _make_route_inputs(
+            [
+                _make_lane("agy-cloud", priority=0, placement="agy_cloud"),
+                _make_lane("lane-b", priority=1, placement="local"),
+            ],
+            limits={_LANE_CAP_KEY: {"agy-cloud": 1}},
+        )
+        legacy = {"repos": {"example/repo": {"local_only": False, "repo_class": "normal"}}}
+        repo_policy = {
+            "version": 1,
+            "repos": {"example/repo": {"local_only": False, "repo_class": "normal"}},
+            "legacy_policy": legacy,
+        }
+        repo_policy["sha256"] = policy_digest(repo_policy)
+        node = dict(node, repo="example/repo", data={"repo_class": "normal", "task_local_only": False, "no_model_read": []})
+        config = dict(config, repo_policy=repo_policy, legacy_repo_policy=legacy)
+        return node, config, snapshot
+
+    def _route_with_ledger(self, node, config, snapshot, events, node_id, *, attempt=1):
+        return workro_dispatch.route_after_dispatch_failures(
+            workro_route.route, dict(node, id=node_id), config, snapshot, _NOW,
+            events=events, fence=1, attempt=attempt, node_id=node_id,
+        )
+
+    def test_open_route_reserves_agy_cloud_so_next_node_spills(self) -> None:
+        node, config, snapshot = self._cloud_lane_env()
+        events: list = []
+        first = self._route_with_ledger(node, config, snapshot, events, "n-1")
+        self.assertEqual(first.get("lane_id"), "agy-cloud", first)
+        events.append({
+            "type": "route", "node": "n-1", "attempt": 1, "fence": 1,
+            "placement": first["placement"], "lane": first["lane_id"], "reason": "routed",
+        })
+        second = self._route_with_ledger(node, config, snapshot, events, "n-2")
+        self.assertEqual(second.get("lane_id"), "lane-b", second)
+        self.assertIn({"cand": "agy-cloud/gpt-5.4", "reason": "lane_inflight_cap"}, second["excluded"])
+        self.assertEqual(workro_dispatch.count_inflight_dispatches_by_lane(events), {"agy-cloud": 1})
+        self.assertEqual(workro_dispatch.count_inflight_dispatches_by_placement(events), {"agy_cloud": 1})
+        self.assertEqual(workro_dispatch.count_inflight_dispatches_by_plane(events).get("cloud"), 1)
+        self.assertEqual(workro_dispatch.count_inflight_dispatches(events), 1)
+        submitted = events + [{
+            "type": "submit", "node": "n-1", "attempt": 1, "fence": 1,
+            "state": "submitted", "status": "submitted", "sample_ref": "term-1",
+            "placement": "agy_cloud", "lane": "agy-cloud",
+        }]
+        self.assertEqual(workro_dispatch.count_inflight_dispatches_by_lane(submitted), {"agy-cloud": 1})
+        replaced = events + [{
+            "type": "route", "node": "n-1", "attempt": 1, "fence": 1,
+            "placement": "local", "lane": "lane-b", "reason": "routed",
+        }]
+        self.assertEqual(workro_dispatch.count_inflight_dispatches_by_lane(replaced), {"lane-b": 1})
+
+    def test_dispatch_failure_frees_route_reservation_for_retry(self) -> None:
+        node, config, snapshot = self._cloud_lane_env()
+        events = [{
+            "type": "route", "node": "n-1", "attempt": 1, "fence": 1,
+            "placement": "agy_cloud", "lane": "agy-cloud", "reason": "routed",
+        }]
+        blocked = self._route_with_ledger(node, config, snapshot, events, "n-2")
+        self.assertEqual(blocked.get("lane_id"), "lane-b", blocked)
+        events.append({
+            "type": "dispatch_failed", "node": "n-1", "attempt": 1, "fence": 1,
+            "status": "pre_submit_failure", "lane": "agy-cloud",
+        })
+        self.assertEqual(workro_dispatch.count_inflight_dispatches(events), 0)
+        self.assertEqual(workro_dispatch.count_inflight_dispatches_by_lane(events), {})
+        retry = self._route_with_ledger(node, config, snapshot, events, "n-2")
+        self.assertEqual(retry.get("lane_id"), "agy-cloud", retry)
+        for freeing in (
+            {"type": "release", "node": "n-1", "attempt": 1, "fence": 1, "status": "released"},
+            {"type": "reject", "node": "n-1", "attempt": 1, "fence": 1, "reason": "review_rework"},
+            {"type": "receipt", "node": "n-1", "attempt": 1, "fence": 1, "state": "completed", "status": "completed", "exit_code": 0},
+        ):
+            held = [events[0], freeing]
+            self.assertEqual(workro_dispatch.count_inflight_dispatches(held), 0, freeing["type"])
 
 
 class LaneCapCliFlowTests(CliFlowMixin, unittest.TestCase):

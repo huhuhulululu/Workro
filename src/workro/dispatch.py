@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import accept, cursor_cloud, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, vm_adapter
 from .ledger import Ledger
-from .scheduler import _resolve_claimed_and_model, classify_bound_receipt, is_unconfirmed_writer_receipt
+from .scheduler import _resolve_claimed_and_model, classify_bound_receipt, is_needs_human_receipt, is_unconfirmed_writer_receipt
 
 PLACEMENT_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_placement"
 LANE_INFLIGHT_CAP_KEY = route.LANE_INFLIGHT_CAP_KEY
@@ -513,16 +513,64 @@ def _resolve_inflight_entries(
     return inflight, unknown_nodes
 
 
-def _inflight_totals(events: Sequence[Mapping[str, Any]]) -> Tuple[int, Dict[str, int], Dict[str, int]]:
+def _reservation_freed(route_ev: Mapping[str, Any], ev: Mapping[str, Any]) -> bool:
+    if ev.get("node") != route_ev.get("node"):
+        return False
+    for key in ("attempt", "fence"):
+        left, right = route_ev.get(key), ev.get(key)
+        if left is not None and right is not None and left != right:
+            return False
+    kind, state, status = ev.get("type"), ev.get("state"), ev.get("status")
+    if kind == "submit":
+        return status == "submitted" and state in (None, "submitted")
+    if kind in ("dispatch_failed", "reject", "release"):
+        return True
+    if kind == "worker_release":
+        return status in ("released", "stopped_and_released", "operator_override")
+    if kind != "receipt" or state == "before_submit_point" or status in ("before_submit_point", "submit_not_started"):
+        return False
+    if state == "writer_unconfirmed":
+        return False
+    if status == "backpressure":
+        return is_needs_human_receipt(ev)
+    return status in ("completed", "failed", "needs_human") or state in ("completed", "failed")
+
+
+def _open_route_slots(events: Sequence[Mapping[str, Any]], occupied: set) -> List[Tuple[Optional[str], Optional[str]]]:
+    """Latest route per node, until submit, terminal receipt, failure, reject, release, or re-route."""
+    latest: Dict[str, Tuple[int, Mapping[str, Any]]] = {}
+    for idx, ev in enumerate(events):
+        node = ev.get("node")
+        if ev.get("type") == "route" and isinstance(node, str) and node:
+            latest[node] = (idx, ev)
+    slots: List[Tuple[Optional[str], Optional[str]]] = []
+    for node, (idx, route_ev) in latest.items():
+        if node in occupied or any(_reservation_freed(route_ev, later) for later in events[idx + 1:]):
+            continue
+        placement = _normalize_event_placement(route_ev.get("placement"))
+        raw_lane = route_ev.get("lane")
+        lane = raw_lane.strip() if isinstance(raw_lane, str) and raw_lane.strip() else None
+        if placement is not None or lane is not None:
+            slots.append((placement, lane))
+    return slots
+
+
+def _inflight_totals(
+    events: Sequence[Mapping[str, Any]], *, include_reservations: bool = True,
+) -> Tuple[int, Dict[str, int], Dict[str, int]]:
     inflight, unknown_nodes = _resolve_inflight_entries(events)
+    pairs: List[Tuple[Optional[str], Optional[str]]] = [(sub["resolved_placement"], sub["resolved_lane"]) for sub in inflight]
+    pairs.extend(unknown_nodes.values())
+    if include_reservations:
+        pairs.extend(_open_route_slots(events, {sub["node"] for sub in inflight} | set(unknown_nodes)))
     counts: Dict[str, int] = {}
     lanes: Dict[str, int] = {}
-    for pl, ln in [(sub["resolved_placement"], sub["resolved_lane"]) for sub in inflight] + list(unknown_nodes.values()):
+    for pl, ln in pairs:
         if pl is not None:
             counts[pl] = counts.get(pl, 0) + 1
         if ln is not None:
             lanes[ln] = lanes.get(ln, 0) + 1
-    return len(inflight) + len(unknown_nodes), counts, lanes
+    return len(pairs), counts, lanes
 
 
 def count_inflight_dispatches_by_placement(events: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
@@ -546,7 +594,11 @@ def count_inflight_dispatches(
     events: Sequence[Mapping[str, Any]],
     placement: Optional[str] = None,
 ) -> int:
-    """Count submitted dispatches not yet freed by a terminal receipt or worker_release."""
+    """Count submitted dispatches not yet freed by a terminal receipt or worker_release.
+
+    A node's latest unsubmitted route reserves one slot until a later submit,
+    terminal receipt, dispatch failure, reject, release, or re-route.
+    """
     total, counts, _ = _inflight_totals(events)
     if placement is None:
         return total
@@ -558,7 +610,8 @@ def _inflight_cap_exceeded(
     events: Sequence[Mapping[str, Any]], placement: str, total_cap: int, placement_caps: Mapping[str, int],
     lane: Optional[str] = None, lane_caps: Optional[Mapping[str, int]] = None,
 ) -> bool:
-    total, counts, lane_counts = _inflight_totals(events)
+    # Submit-only. Route reservations live in the default totals route() reads.
+    total, counts, lane_counts = _inflight_totals(events, include_reservations=False)
     if total >= total_cap:
         return True
     target = _normalize_event_placement(placement)
