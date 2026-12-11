@@ -3073,6 +3073,191 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((res_ok.status, res_ok.submitted, res_ok.rules_digest), ("submitted", True, new_digest))
         self.assertEqual(len(calls), 2)  # Preflight + dispatch script.
 
+    def test_remote_rework_preflight_is_structural_only_and_relies_on_origin_rules_check(self) -> None:
+        from workro import rule_bundle
+
+        local_digest = rule_bundle.rules_digest(self.repo_dir)
+        bare = self.root / "rework_origin_rules.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        git_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(self.root),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "workro-test",
+            "GIT_AUTHOR_EMAIL": "workro-test.invalid",
+            "GIT_COMMITTER_NAME": "workro-test",
+            "GIT_COMMITTER_EMAIL": "workro-test.invalid",
+        }
+
+        def _push_rework(branch: str, *, agents_bytes: Optional[bytes], change: str) -> str:
+            work = self.root / f"rw-orig-{branch.replace('/', '_')}"
+            subprocess.run(["git", "clone", "-q", str(self.repo_dir), str(work)], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", branch], env=git_env, check=True)
+            (work / "src" / "app.py").write_text(change, encoding="utf-8")
+            if agents_bytes is None:
+                (work / "AGENTS.md").unlink()
+            else:
+                (work / "AGENTS.md").write_bytes(agents_bytes)
+            subprocess.run(["git", "-C", str(work), "add", "-A"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", f"commit {branch}"], env=git_env, check=True)
+            sha = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], env=git_env, text=True).strip()
+            subprocess.run(["git", "-C", str(work), "push", "-q", bare.as_uri(), f"HEAD:refs/heads/{branch}"], env=git_env, check=True)
+            return sha
+
+        orig_agents = (self.repo_dir / "AGENTS.md").read_bytes()
+        sha_ok = _push_rework("workro/rw-ok", agents_bytes=orig_agents, change="v = 10\n")
+        sha_div = _push_rework("workro/rw-div", agents_bytes=b"# Divergent rework rules\n", change="v = 11\n")
+        sha_miss = _push_rework("workro/rw-miss", agents_bytes=None, change="v = 12\n")
+
+        calls: List[List[str]] = []
+
+        def shell_runner(argv, cwd=None, env=None, timeout=None):
+            calls.append(list(argv))
+            if argv[0] == "ssh":
+                cmd = argv[-1]
+            elif argv[:2] == ["sh", "-c"]:
+                cmd = argv[2]
+            else:
+                task_arg = argv[argv.index("--task") + 1]
+                return exec_local.CommandResult(0, f"terminal=term_rw_ok branch=workro/{task_arg}\n", "")
+            proc = subprocess.run(
+                ["/bin/sh", "-c", cmd],
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            return exec_local.CommandResult(proc.returncode, proc.stdout, proc.stderr)
+
+        # 1. On rework with valid origin rework sha, _check_remote_worktree runs ONLY structural checks
+        #    (no AGENTS.md hashing) — even when remote worktree's on-disk AGENTS.md is missing/divergent
+        #    and rework sha is not in the remote worktree.
+        rw_wt = self.root / "rw-remote-wt"
+        subprocess.run(["git", "clone", "-q", str(self.repo_dir), str(rw_wt)], env=git_env, check=True)
+        (rw_wt / "AGENTS.md").unlink()
+        self._configure_remote_env(push_url=bare.as_uri(), worktree=f"id:wt-1::{rw_wt}")
+        ok_ledger = Ledger(str(self.root / "state_rw_struct_ok"))
+        ok_ledger.append({
+            "type": "submit", "node": "rw-ok", "graph": "rw-ok", "feature": "rw-ok",
+            "node_type": "implement", "placement": "vm_pro", "lane": "codex-vm", "agent": "codex",
+            "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
+            "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha, "branch": "workro/rw-ok",
+            "sample_ref": "term_1", "state": "submitted", "status": "submitted",
+            "rules_digest": local_digest, "timestamp": 1700001300.0,
+        })
+        ok_ledger.append({
+            "type": "receipt", "node": "rw-ok", "graph": "rw-ok", "feature": "rw-ok",
+            "node_type": "implement", "placement": "vm_pro", "lane": "codex-vm", "agent": "codex",
+            "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
+            "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha, "branch": "workro/rw-ok",
+            "sample_ref": "term_1", "state": "completed", "status": "completed",
+            "commit": sha_ok, "exit_code": 0, "rules_digest": local_digest, "timestamp": 1700001302.0,
+        })
+        ok_ledger.append({
+            "type": "reject", "node": "rw-ok", "attempt": 1, "fence": 1,
+            "reason": "review_rework", "commit": sha_ok, "timestamp": 1700001305.0,
+        })
+        rec_ok = exec_local.validate_dispatch(
+            {
+                "node_id": "rw-ok", "task_id": "rw-ok", "attempt_id": 2,
+                "lane": "codex-vm", "agent": "codex", "model": "gpt-5.4", "effort": "high",
+                "account_handle": "acct-a1", "target_repo_key": self.REPO, "base_sha": sha_ok,
+                "owned_files": ["src/app.py"], "spec_text": "Rework app", "node_type": "implement",
+                "family": "openai", "fence": 2,
+            },
+            config_dir=self.config_dir,
+        )
+        calls.clear()
+        res_ok = remote_dispatch.execute_remote(
+            rec_ok, placement="vm_pro", ledger=ok_ledger,
+            handover={"node": "rw-ok", "data_level": "normal"},
+            config_dir=self.config_dir, runner=shell_runner, now=1700001310.0,
+        )
+        self.assertEqual((res_ok.status, res_ok.submitted, res_ok.rules_digest), ("submitted", True, local_digest))
+        self.assertEqual(len(calls), 2)
+        preflight_cmd = calls[0][-1]
+        self.assertIn("cd -P ", preflight_cmd)
+        self.assertIn("git rev-parse --show-toplevel", preflight_cmd)
+        self.assertNotIn("AGENTS.md", preflight_cmd)
+        self.assertNotIn("sha256sum", preflight_cmd)
+        self.assertNotIn("shasum", preflight_cmd)
+        self.assertNotIn("rules_digest", preflight_cmd)
+
+        # Structural check still fails closed when the remote worktree is not a git toplevel.
+        non_git = self.root / "rw-not-git"
+        non_git.mkdir()
+        self._configure_remote_env(push_url=bare.as_uri(), worktree=f"id:wt-1::{non_git}")
+        ng_ledger = Ledger(str(self.root / "state_rw_not_git"))
+        ng_ledger.append({
+            "type": "reject", "node": "rw-ok", "attempt": 1, "fence": 1,
+            "reason": "review_rework", "commit": sha_ok, "timestamp": 1700001312.0,
+        })
+        calls.clear()
+        res_ng = remote_dispatch.execute_remote(
+            rec_ok, placement="vm_pro", ledger=ng_ledger,
+            handover={"node": "rw-ok", "data_level": "normal"},
+            config_dir=self.config_dir, runner=shell_runner, now=1700001315.0,
+        )
+        self.assertEqual((res_ng.status, res_ng.submitted, res_ng.reason), ("rejected", False, "remote_worktree_not_git"))
+        self.assertEqual(len(calls), 1)
+
+        # 2. Matching on-disk AGENTS.md bytes in remote worktree CANNOT mask a failing rework digest
+        #    (divergent rework sha -> rules_digest_mismatch; missing AGENTS.md at rework sha -> rules_file_unreadable),
+        #    and fails via _verify_remote_rework_rules_digest before preflight even runs.
+        (rw_wt / "AGENTS.md").write_bytes(orig_agents)
+        self._configure_remote_env(push_url=bare.as_uri(), worktree=f"id:wt-1::{rw_wt}")
+        for case, node_id, bad_sha, disp_digest, expected_reason in (
+            ("divergent_via_prior_ledger_digest", "rw-div-prior", sha_div, None, rule_bundle.RULES_MISMATCH_REASON),
+            ("divergent_via_explicit_digest", "rw-div-exp", sha_div, local_digest, rule_bundle.RULES_MISMATCH_REASON),
+            ("missing_agents_at_rework_sha", "rw-miss-orig", sha_miss, None, rule_bundle.RULES_UNREADABLE_REASON),
+        ):
+            with self.subTest(case=case):
+                bad_ledger = Ledger(str(self.root / f"state_{case}"))
+                bad_ledger.append({
+                    "type": "submit", "node": node_id, "graph": node_id, "feature": node_id,
+                    "node_type": "implement", "placement": "vm_pro", "lane": "codex-vm", "agent": "codex",
+                    "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
+                    "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha, "branch": f"workro/{node_id}",
+                    "sample_ref": "term_1", "state": "submitted", "status": "submitted",
+                    "rules_digest": local_digest, "timestamp": 1700001320.0,
+                })
+                bad_ledger.append({
+                    "type": "receipt", "node": node_id, "graph": node_id, "feature": node_id,
+                    "node_type": "implement", "placement": "vm_pro", "lane": "codex-vm", "agent": "codex",
+                    "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
+                    "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha, "branch": f"workro/{node_id}",
+                    "sample_ref": "term_1", "state": "completed", "status": "completed",
+                    "commit": bad_sha, "exit_code": 0, "rules_digest": local_digest, "timestamp": 1700001322.0,
+                })
+                bad_ledger.append({
+                    "type": "reject", "node": node_id, "attempt": 1, "fence": 1,
+                    "reason": "review_rework", "commit": bad_sha, "timestamp": 1700001325.0,
+                })
+                before_events = bad_ledger.read_events()
+                rec_payload = {
+                    "node_id": node_id, "task_id": node_id, "attempt_id": 2,
+                    "lane": "codex-vm", "agent": "codex", "model": "gpt-5.4", "effort": "high",
+                    "account_handle": "acct-a1", "target_repo_key": self.REPO, "base_sha": bad_sha,
+                    "owned_files": ["src/app.py"], "spec_text": "Rework app", "node_type": "implement",
+                    "family": "openai", "fence": 2,
+                }
+                if disp_digest is not None:
+                    rec_payload["rules_digest"] = disp_digest
+                rec_bad = exec_local.validate_dispatch(rec_payload, config_dir=self.config_dir)
+                calls.clear()
+                res_bad = remote_dispatch.execute_remote(
+                    rec_bad, placement="vm_pro", ledger=bad_ledger,
+                    handover={"node": node_id, "data_level": "normal"},
+                    config_dir=self.config_dir, runner=shell_runner, now=1700001330.0,
+                )
+                self.assertEqual((res_bad.status, res_bad.submitted, res_bad.reason), ("rejected", False, expected_reason))
+                self.assertEqual(calls, [])
+                self.assertEqual(bad_ledger.read_events(), before_events)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -444,6 +444,7 @@ def _check_remote_worktree(
     *,
     expected_digest: Optional[str] = None,
     base: Optional[str] = None,
+    check_rules: bool = True,
 ) -> Tuple[Optional[str], Optional[str]]:
     selector, host = cfg["worktree"], cfg["host"]
     path = selector.removeprefix("path:")
@@ -451,20 +452,21 @@ def _check_remote_worktree(
         path = selector.split("::", 1)[1]
     if not path.startswith("/"):
         return None, rule_bundle.RULES_UNVERIFIABLE_REMOTE_SELECTOR_REASON
-    if base is None:
-        rules_check = rule_bundle.remote_worktree_rules_shell_check()
-    elif rule_bundle.is_hex40_sha(base):
-        rules_check = rule_bundle.remote_worktree_rules_shell_check(base_sha=base)
-    elif isinstance(base, str) and _valid_tok(base) and _SAFE_REMOTE_BASE_RE.fullmatch(base):
-        rules_check = rule_bundle.remote_worktree_rules_shell_check()
-    else:
-        return None, "invalid_remote_base"
     command = (
         f"cd -P {shlex.quote(path)} 2>/dev/null || exit 41; "
         "top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 41; "
-        '[ "$PWD" = "$top" ] || exit 41; '
-        + rules_check
+        '[ "$PWD" = "$top" ] || exit 41'
     )
+    if check_rules:
+        if base is None:
+            rules_check = rule_bundle.remote_worktree_rules_shell_check()
+        elif rule_bundle.is_hex40_sha(base):
+            rules_check = rule_bundle.remote_worktree_rules_shell_check(base_sha=base)
+        elif isinstance(base, str) and _valid_tok(base) and _SAFE_REMOTE_BASE_RE.fullmatch(base):
+            rules_check = rule_bundle.remote_worktree_rules_shell_check()
+        else:
+            return None, "invalid_remote_base"
+        command += "; " + rules_check
     argv = ["sh", "-c", command]
     if host is not None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", host):
@@ -481,6 +483,10 @@ def _check_remote_worktree(
         return None, rule_bundle.REMOTE_WORKTREE_STALE_REASON
     if rc != 0:
         return None, "remote_worktree_preflight_failed"
+    if not check_rules:
+        if not isinstance(expected_digest, str) or not rule_bundle._DIGEST.fullmatch(expected_digest):
+            return None, rule_bundle.RULES_UNREADABLE_REASON
+        return expected_digest, None
     return rule_bundle.parse_remote_preflight_digest(stdout, expected_digest)
 
 
@@ -653,22 +659,38 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         if is_rework:
             if rework_err or not rework_sha:
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rework_err or "rework_base_moved"))
+            if expected_digest is None:
+                expected_digest = next(
+                    (
+                        e.get("rules_digest")
+                        for e in reversed(events)
+                        if e.get("node") == dispatch.node_id
+                        and e.get("type") in ("submit", "receipt")
+                        and type(e.get("attempt")) is int
+                        and 1 <= e["attempt"] < dispatch.attempt_id
+                        and isinstance(e.get("rules_digest"), str)
+                        and exec_local._HEX64_RE.match(e["rules_digest"])
+                    ),
+                    None,
+                )
             verified_sha, rework_digest, rules_err = _verify_remote_rework_rules_digest(
                 dispatch, rework_sha, ledger=ledger, config_dir=config_dir,
                 git_runner=git_runner, timeout_s=float(eff_timeout),
-                expected_digest=dispatch.rules_digest,
+                expected_digest=expected_digest,
             )
             if rules_err or not rework_digest or verified_sha != rework_sha:
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rules_err or rule_bundle.RULES_UNREADABLE_REASON))
             expected_digest = rework_digest
             eff_base = rework_sha
-        # Rework bases live on the remote push URL and were already verified via _verify_remote_rework_rules_digest.
+        # On rework, _verify_remote_rework_rules_digest is the authoritative rules check against origin;
+        # _check_remote_worktree performs only structural checks (cd -P, git toplevel, host, timeout).
         remote_digest, preflight_err = _check_remote_worktree(
             cfg,
             float(eff_timeout),
             runner,
             expected_digest=expected_digest,
             base=(None if is_rework else eff_base),
+            check_rules=(not is_rework),
         )
         if preflight_err or not remote_digest:
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(preflight_err or rule_bundle.RULES_UNREADABLE_REASON))

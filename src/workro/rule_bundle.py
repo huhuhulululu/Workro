@@ -226,18 +226,22 @@ def remote_worktree_rules_shell_check(base_sha: Optional[str] = None) -> str:
     q_commit = shlex.quote(f"{base_sha}^{{commit}}")
     q_spec = shlex.quote(f"{base_sha}:AGENTS.md")
     return (
-        f"git cat-file -e {q_commit} 2>/dev/null || exit 43; "
-        f"mode=$(git ls-tree {q_sha} -- AGENTS.md 2>/dev/null | awk 'NR==1 && NF==4 && $2==\"blob\" && $4==\"AGENTS.md\" {{print $1}} END{{if(NR!=1) exit 1}}') || exit 42; "
+        f"GIT_NO_LAZY_FETCH=1 git cat-file -e {q_commit} 2>/dev/null || exit 43; "
+        f"mode=$(GIT_NO_LAZY_FETCH=1 git ls-tree {q_sha} -- AGENTS.md 2>/dev/null | awk 'NR==1 && NF==4 && $2==\"blob\" && $4==\"AGENTS.md\" {{print $1}} END{{if(NR!=1) exit 1}}') || exit 42; "
         'case "$mode" in 100644|100755) ;; *) exit 42;; esac; '
-        f"sz=$(git cat-file -s {q_spec} 2>/dev/null | tr -d ' \\t\\r\\n') || exit 42; "
+        f"sz=$(GIT_NO_LAZY_FETCH=1 git cat-file -s {q_spec} 2>/dev/null | tr -d ' \\t\\r\\n') || exit 42; "
         'case "$sz" in ""|*[!0-9]*) exit 42;; esac; '
         f'[ "$sz" -le {MAX_RULE_BYTES} ] || exit 42; '
-        f"git show {q_spec} >/dev/null 2>&1 || exit 42; "
-        f"if command -v sha256sum >/dev/null 2>&1; then d=$(git show {q_spec} 2>/dev/null | sha256sum | awk '{{print $1}}'); "
-        f"elif command -v shasum >/dev/null 2>&1; then d=$(git show {q_spec} 2>/dev/null | shasum -a 256 | awk '{{print $1}}'); "
-        "elif command -v python3 >/dev/null 2>&1; then "
-        f"d=$(git show {q_spec} 2>/dev/null | python3 -c 'import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'); "
+        f'out=$({{ {{ GIT_NO_LAZY_FETCH=1 git show {q_spec} 2>/dev/null; printf "show_rc=%s\\n" $? >&3; }} | {{ '
+        "if command -v sha256sum >/dev/null 2>&1; then d=$(sha256sum | awk '{print $1}') || exit 42; "
+        "elif command -v shasum >/dev/null 2>&1; then d=$(shasum -a 256 | awk '{print $1}') || exit 42; "
+        "elif command -v python3 >/dev/null 2>&1; then d=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())') || exit 42; "
         "else exit 42; fi; "
+        'printf "rules_digest=%s\\n" "$d"; } } 3>&1) || exit 42; '
+        'show_rc=$(printf "%s\\n" "$out" | awk -F= \'$1=="show_rc"{print $2}\'); '
+        '[ "$show_rc" = "0" ] || exit 42; '
+        'd=$(printf "%s\\n" "$out" | awk -F= \'$1=="rules_digest"{print $2}\'); '
+        '[ -n "$d" ] || exit 42; '
         'printf "rules_digest=%s\\n" "$d"'
     )
 

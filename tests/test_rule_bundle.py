@@ -314,3 +314,135 @@ class RuleBundleTests(unittest.TestCase):
             )
             self.assertEqual(res_py.returncode, 0, res_py.stderr)
             self.assertEqual(parse_remote_preflight_digest(res_py.stdout, self.digest), (self.digest, None))
+
+    def test_remote_worktree_rules_shell_check_no_lazy_fetch_and_partial_clone(self):
+        import subprocess
+        from workro.rule_bundle import parse_remote_preflight_digest
+
+        git_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_AUTHOR_NAME": "workro-test",
+            "GIT_AUTHOR_EMAIL": "workro-test.invalid",
+            "GIT_COMMITTER_NAME": "workro-test",
+            "GIT_COMMITTER_EMAIL": "workro-test.invalid",
+        }
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(self.root), "add", "AGENTS.md"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "v1"], check=True, env=git_env)
+        sha_v1 = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+
+        v2_data = b"# Updated writer rules v2\n"
+        v2_digest = hashlib.sha256(v2_data).hexdigest()
+        self.rules.write_bytes(v2_data)
+        subprocess.run(["git", "-C", str(self.root), "add", "AGENTS.md"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "v2"], check=True, env=git_env)
+        sha_v2 = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+
+        cmd_v1 = remote_worktree_rules_shell_check(sha_v1)
+        for git_op in ("git cat-file -e", "git ls-tree", "git cat-file -s", "git show"):
+            self.assertIn(f"GIT_NO_LAZY_FETCH=1 {git_op}", cmd_v1)
+
+        # Build a local partial clone (--filter=blob:none) where sha_v1's AGENTS.md blob is not fetched locally.
+        bare = self.root.parent / "partial_origin.git"
+        partial = self.root.parent / "partial_wt"
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.root), str(bare)], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(bare), "config", "uploadpack.allowFilter", "true"], check=True, env=git_env)
+        subprocess.run(
+            ["git", "clone", "-q", "--filter=blob:none", bare.as_uri(), str(partial)],
+            check=True, env=git_env,
+        )
+        objects_dir = partial / ".git" / "objects"
+        objs_before = sorted(str(p.relative_to(objects_dir)) for p in objects_dir.rglob("*") if p.is_file())
+
+        res_promisor = subprocess.run(
+            ["/bin/sh", "-c", cmd_v1], cwd=str(partial), capture_output=True, text=True, check=False
+        )
+        objs_after = sorted(str(p.relative_to(objects_dir)) for p in objects_dir.rglob("*") if p.is_file())
+        self.assertEqual(res_promisor.returncode, 42, (res_promisor.stdout, res_promisor.stderr))
+        self.assertNotIn("rules_digest=", res_promisor.stdout)
+        self.assertEqual(objs_before, objs_after)
+
+        # Present blob (sha_v2, checked out in partial clone) still succeeds read-only.
+        res_v2 = subprocess.run(
+            ["/bin/sh", "-c", remote_worktree_rules_shell_check(sha_v2)],
+            cwd=str(partial), capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res_v2.returncode, 0, res_v2.stderr)
+        self.assertEqual(parse_remote_preflight_digest(res_v2.stdout, v2_digest), (v2_digest, None))
+
+    def test_remote_worktree_rules_shell_check_single_git_show_and_failure_detection(self):
+        import shutil
+        import subprocess
+        from workro.rule_bundle import parse_remote_preflight_digest
+
+        git_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_AUTHOR_NAME": "workro-test",
+            "GIT_AUTHOR_EMAIL": "workro-test.invalid",
+            "GIT_COMMITTER_NAME": "workro-test",
+            "GIT_COMMITTER_EMAIL": "workro-test.invalid",
+        }
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(self.root), "add", "AGENTS.md"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "init"], check=True, env=git_env)
+        sha = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+
+        cmd = remote_worktree_rules_shell_check(sha)
+        self.assertEqual(cmd.count("git show "), 1)
+
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        with tempfile.TemporaryDirectory() as wrap_tmp:
+            wrap_dir = Path(os.path.realpath(wrap_tmp))
+            count_file = wrap_dir / "show_count.txt"
+            wrapper = wrap_dir / "git"
+            wrapper.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "show" ]; then\n'
+                f'  n=0; [ -f "{count_file}" ] && n=$(cat "{count_file}")\n'
+                '  n=$((n + 1))\n'
+                f'  printf "%s" "$n" > "{count_file}"\n'
+                '  if [ "$FAIL_SHOW_ON" = "$n" ]; then\n'
+                '    [ -n "$PARTIAL_SHOW_OUT" ] && printf "%s" "$PARTIAL_SHOW_OUT"\n'
+                '    exit 128\n'
+                '  fi\n'
+                'fi\n'
+                f'exec "{real_git}" "$@"\n',
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o700)
+            base_env = {"PATH": f"{wrap_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}"}
+
+            # Normal execution invokes git show exactly once.
+            count_file.unlink(missing_ok=True)
+            res_once = subprocess.run(
+                ["/bin/sh", "-c", cmd], cwd=str(self.root), env=base_env, capture_output=True, text=True, check=False
+            )
+            self.assertEqual(res_once.returncode, 0, res_once.stderr)
+            self.assertEqual(parse_remote_preflight_digest(res_once.stdout, self.digest), (self.digest, None))
+            self.assertEqual(count_file.read_text(encoding="utf-8").strip(), "1")
+
+            # Failing the single git show (empty output or partial output) must exit 42 and emit no digest.
+            for partial_out in ("", "partial-untrusted-bytes"):
+                with self.subTest(partial_out=partial_out):
+                    count_file.unlink(missing_ok=True)
+                    env_fail = {**base_env, "FAIL_SHOW_ON": "1", "PARTIAL_SHOW_OUT": partial_out}
+                    res_fail = subprocess.run(
+                        ["/bin/sh", "-c", cmd], cwd=str(self.root), env=env_fail, capture_output=True, text=True, check=False
+                    )
+                    self.assertEqual(res_fail.returncode, 42, (res_fail.stdout, res_fail.stderr))
+                    self.assertEqual(res_fail.stdout, "")
+
+            # A transient failure on a hypothetical 2nd git show never happens because only 1 git show runs.
+            count_file.unlink(missing_ok=True)
+            res_second = subprocess.run(
+                ["/bin/sh", "-c", cmd],
+                cwd=str(self.root),
+                env={**base_env, "FAIL_SHOW_ON": "2"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_second.returncode, 0, res_second.stderr)
+            self.assertEqual(parse_remote_preflight_digest(res_second.stdout, self.digest), (self.digest, None))
+            self.assertEqual(count_file.read_text(encoding="utf-8").strip(), "1")
