@@ -3839,6 +3839,136 @@ class TestRound1SecurityNegatives(unittest.TestCase):
             self.assertNotIn("rules_digest", rec_old)
             self.assertNotIn("local_load_delta", rec_old)
 
+    def test_write_spec_file_unique_per_lane_and_hop_and_refuses_duplicate_or_escape(self) -> None:
+        def _rec(lane: str, *, task_id: str = "task-reroute", node_id: str = "impl-1", attempt_id: int = 1, spec_text: str = "spec") -> DispatchRecord:
+            return DispatchRecord(
+                node_id=node_id, task_id=task_id, attempt_id=attempt_id, lane=lane,
+                agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
+                target_repo_key="owner/demo-repo", base_sha=BASE_SHA,
+                owned_files=("src/app.py",), spec_text=spec_text, node_type="implement", family="openai",
+            )
+
+        with config_test_dir() as td:
+            h = _FakeEnv(Path(td))
+            state_dir = str(h.state_dir)
+            d_remote = _rec("grok-remote", spec_text="first lane spec")
+            d_local = _rec("grok-local", spec_text="second lane spec")
+            d_agy = _rec("agy-local", spec_text="third lane spec")
+
+            p_remote = exec_local._write_spec_file(state_dir, d_remote)
+            p_local = exec_local._write_spec_file(state_dir, d_local)
+            p_agy = exec_local._write_spec_file(state_dir, d_agy)
+            self.assertEqual(len({p_remote, p_local, p_agy}), 3)
+            self.assertTrue(p_remote.endswith("attempt-1-grok-remote.spec.txt"))
+            self.assertTrue(p_local.endswith("attempt-1-grok-local.spec.txt"))
+            self.assertTrue(p_agy.endswith("attempt-1-agy-local.spec.txt"))
+            self.assertEqual(os.stat(p_remote).st_mode & 0o777, 0o600)
+            self.assertEqual(Path(p_remote).read_text(encoding="utf-8"), "first lane spec")
+            self.assertEqual(Path(p_local).read_text(encoding="utf-8"), "second lane spec")
+            self.assertEqual(Path(p_agy).read_text(encoding="utf-8"), "third lane spec")
+
+            # Same attempt + same lane (default hop) must refuse without overwriting.
+            d_local_dup = _rec("grok-local", spec_text="overwrite attempt")
+            with self.assertRaises(ExecLocalError) as ctx_dup:
+                exec_local._write_spec_file(state_dir, d_local_dup)
+            self.assertEqual(ctx_dup.exception.code, "spec_file_already_exists")
+            self.assertEqual(Path(p_local).read_text(encoding="utf-8"), "second lane spec")
+
+            # Explicit hop: same lane+hop refuses without overwrite; next hop succeeds.
+            p_hop1 = exec_local._write_spec_file(state_dir, d_local, hop=1)
+            self.assertTrue(p_hop1.endswith("attempt-1-grok-local-hop-1.spec.txt"))
+            with self.assertRaises(ExecLocalError) as ctx_hop_dup:
+                exec_local._write_spec_file(state_dir, d_local_dup, hop=1)
+            self.assertEqual(ctx_hop_dup.exception.code, "spec_file_already_exists")
+            self.assertEqual(Path(p_hop1).read_text(encoding="utf-8"), "second lane spec")
+            p_hop2 = exec_local._write_spec_file(state_dir, d_local_dup, hop=2)
+            self.assertTrue(p_hop2.endswith("attempt-1-grok-local-hop-2.spec.txt"))
+
+            # O_EXCL race protection: even if lexists returns False, os.open(O_EXCL) refuses without overwrite.
+            with patch("workro.exec_local.os.path.lexists", return_value=False):
+                with self.assertRaises(ExecLocalError) as ctx_excl:
+                    exec_local._write_spec_file(state_dir, d_local_dup)
+            self.assertEqual(ctx_excl.exception.code, "spec_file_already_exists")
+            self.assertEqual(Path(p_local).read_text(encoding="utf-8"), "second lane spec")
+
+            # Distinct lanes with colliding _safe_segment tokens still get distinct filenames.
+            p_colon = exec_local._write_spec_file(state_dir, _rec("lane:a"))
+            p_under = exec_local._write_spec_file(state_dir, _rec("lane_a"))
+            self.assertNotEqual(p_colon, p_under)
+
+            # Invalid lane / invalid hop / symlink path escape are still refused.
+            for bad_lane in ("", "../escape", "/etc/passwd", "a/b", "bad..lane"):
+                with self.subTest(bad_lane=bad_lane), self.assertRaises(ExecLocalError) as ctx_lane:
+                    exec_local._write_spec_file(state_dir, _rec(bad_lane))
+                self.assertEqual(ctx_lane.exception.code, "invalid_lane")
+            for bad_hop in (0, -1, True):
+                with self.subTest(bad_hop=bad_hop), self.assertRaises(ExecLocalError) as ctx_hop:
+                    exec_local._write_spec_file(state_dir, d_local, hop=bad_hop)  # type: ignore[arg-type]
+                self.assertEqual(ctx_hop.exception.code, "invalid_spec_hop")
+
+            outside = h.root / "outside-specs"
+            outside.mkdir()
+            esc_parent = h.state_dir / "specs" / "task-escape"
+            esc_parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(str(outside), str(esc_parent / "node-escape"))
+            with self.assertRaises(ExecLocalError) as ctx_esc:
+                exec_local._write_spec_file(state_dir, _rec("grok-local", task_id="task-escape", node_id="node-escape"))
+            self.assertEqual(ctx_esc.exception.code, "path_escapes_state_dir")
+
+    def test_local_reroute_within_same_attempt_writes_distinct_spec_and_refuses_same_lane_rewrite(self) -> None:
+        with config_test_dir() as td:
+            h = _FakeEnv(Path(td))
+            lanes_doc = json.loads((h.config_dir / "lanes.json").read_text(encoding="utf-8"))
+            lanes_doc["lanes"].extend([
+                {
+                    "id": "grok-local", "agent": "codex", "account_lane": "codex",
+                    "placement": "local", "priority": 1, "key": "direct", "status": "live",
+                    "entry": "orca orchestration worker-start",
+                    "submit_point": "orca_worker_start_invoked",
+                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
+                    "probe": "fixture probe", "source": "test",
+                },
+                {
+                    "id": "agy-local", "agent": "codex", "account_lane": "codex",
+                    "placement": "local", "priority": 2, "key": "direct", "status": "live",
+                    "entry": "orca orchestration worker-start",
+                    "submit_point": "orca_worker_start_invoked",
+                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
+                    "probe": "fixture probe", "source": "test",
+                },
+            ])
+            (h.config_dir / "lanes.json").write_text(json.dumps(lanes_doc), encoding="utf-8")
+
+            # First lane fails before submit (preflight exit 17) after writing its spec file.
+            fail_runner = _make_fake_runner(
+                h, worker_start_result=CommandResult(returncode=17, stdout="", stderr="REJECTED_PREFLIGHT")
+            )
+            d1 = _make_valid_dispatch(
+                LANE_IMPLEMENT, lane="grok-local", node_type="implement",
+                task_id="task-hop", node_id="impl-hop", attempt_id=1, fence=1,
+            )
+            res1 = execute_local(d1, ledger=h.ledger, runner=fail_runner, config_dir=h.config_dir, now=1700000600.0)
+            self.assertEqual((res1.status, res1.submitted, res1.reason), ("before_submit_point", False, "worker_start_preflight_rejected"))
+            spec1 = h.state_dir / "specs" / "task-hop" / "impl-hop" / "attempt-1-grok-local.spec.txt"
+            self.assertTrue(spec1.is_file())
+
+            # Same attempt + same lane retry must still refuse with spec_file_already_exists.
+            ok_runner = _make_fake_runner(h)
+            res_dup = execute_local(d1, ledger=h.ledger, runner=ok_runner, config_dir=h.config_dir, now=1700000601.0)
+            self.assertEqual((res_dup.status, res_dup.submitted, res_dup.reason), ("before_submit_point", False, "spec_file_already_exists"))
+
+            # Reroute within same attempt to a different lane launches cleanly without spec collision.
+            d2 = _make_valid_dispatch(
+                LANE_IMPLEMENT, lane="agy-local", node_type="implement",
+                task_id="task-hop", node_id="impl-hop", attempt_id=1, fence=1,
+            )
+            res2 = execute_local(d2, ledger=h.ledger, runner=ok_runner, config_dir=h.config_dir, now=1700000602.0)
+            self.assertEqual((res2.status, res2.submitted), ("submitted", True))
+            assert res2.spec_file is not None
+            self.assertTrue(res2.spec_file.endswith("attempt-1-agy-local.spec.txt"))
+            self.assertTrue(Path(res2.spec_file).is_file())
+            self.assertNotEqual(Path(res2.spec_file), spec1)
+
 
 if __name__ == "__main__":
     unittest.main()

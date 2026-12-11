@@ -1337,7 +1337,7 @@ class RouteBoundaryTest(unittest.TestCase):
         self.assertEqual(self.run_route()["agent"], "agy")
 
     def test_stage_and_task_local_only(self):
-        # Review nodes reject non-local remote-a with review_placement_not_deliverable even under host:remote-a; verify implement still honors host:remote-a.
+        # Review requires a deliverable verdict even when its stage requests remote-a.
         self.x["config"]["lanes"]["lanes"][0]["placement"] = "remote-a"
         self.x["node"]["data"]["task_local_only"] = True
         self.assertEqual(self.run_route()["agent"], "grok")
@@ -1347,13 +1347,23 @@ class RouteBoundaryTest(unittest.TestCase):
         self.assertIsNone(res_rev_remote["placement"])
         self.assertEqual(res_rev_remote["reason"], "no_legal_candidate")
         self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "review_placement_not_deliverable"}, res_rev_remote["excluded"])
-        impl_node = dict(self.x["node"], type="implement")
-        impl_node.pop("writer", None)
-        impl_cfg = {**self.x["config"], "routing": {**self.x["config"]["routing"], "ratings": [dict(r, task_type="implement") for r in self.x["config"]["routing"]["ratings"]]}}
-        self.assertEqual(route(impl_node, impl_cfg, self.x["snapshot"], self.x["now"])["agent"], "codex")
         self.x["config"]["lanes"]["stages"][0]["placement_constraint"] = "local_only"
         self.assertEqual(self.run_route()["agent"], "grok")
 
+
+    def test_remote_a_implement_routes_only_agy(self):
+        node = dict(self.x["node"], type="implement")
+        node.pop("writer")
+        config = self.x["config"]
+        for rating in config["routing"]["ratings"]:
+            rating["task_type"] = "implement"
+        config["lanes"]["stages"][0]["placement_constraint"] = "host:remote-a"
+        for lane in config["lanes"]["lanes"]:
+            lane.update(id=f"{lane['agent']}-remote", placement="remote-a")
+        result = route(node, config, self.x["snapshot"], self.x["now"])
+        self.assertEqual(result["lane_id"], "agy-remote")
+        for candidate in ("codex-remote/gpt-5.4", "grok-remote/grok-4"):
+            self.assertIn({"cand": candidate, "reason": "remote_a_requires_agy"}, result["excluded"])
 
     def test_config_metadata_complete(self):
         routing = json.loads(Path("config/routing.json").read_text())

@@ -65,7 +65,7 @@ class InactiveLaneNullFieldsTests(unittest.TestCase):
         self.assertTrue(schema.validate(lanes_doc, schema.STAGE_CONFIG))
 
         for lane in lanes_doc["lanes"]:
-            if lane["id"] == "codex-remote":
+            if lane["id"] == "agy-remote":
                 lane["status"] = "live"
                 lane["key"] = "direct"
             elif lane["id"] == "claude-cloud":
@@ -74,8 +74,8 @@ class InactiveLaneNullFieldsTests(unittest.TestCase):
                 lane["reject_codes"] = None
                 lane["probe"] = None
 
-        ratings = [_make_rating("rate-codex", agent="codex", family=FAM_A, group="grp-a", priority=0)]
-        accounts = [_make_account("acct-c1", lane="codex", family=FAM_A, group="grp-a", windows={"5h": 80, "7d": 80})]
+        ratings = [_make_rating("rate-agy", agent="agy", family=FAM_A, group="grp-a", priority=0)]
+        accounts = [_make_account("acct-agy", lane="agy", family=FAM_A, group="grp-a", windows={"5h": 80, "7d": 80})]
         config, snapshot = _build_env(
             ratings,
             lanes_doc["lanes"],
@@ -94,7 +94,7 @@ class InactiveLaneNullFieldsTests(unittest.TestCase):
             )
         )
         res = route(node, config, snapshot, NOW)
-        self.assertEqual((res["lane_id"], res["placement"]), ("codex-remote", "remote-a"))
+        self.assertEqual((res["lane_id"], res["placement"]), ("agy-remote", "remote-a"))
 
     def test_forbidden_and_stopped_null_lanes_preserve_egress_and_are_never_selected(self):
         for status, expected_reason in (("forbidden", "lane_forbidden"), ("stopped", "lane_not_live")):
