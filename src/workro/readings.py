@@ -1631,6 +1631,7 @@ def snapshot(
     readings_map_path: Optional[Path] = None,
     *,
     parsed_limits: Optional[Dict[str, Any]] = None,
+    include_accounts: bool = True,
 ) -> Dict[str, Any]:
     """Collect a full Readings snapshot conforming to Workro's shared interface."""
     now_dt = _now_utc(now)
@@ -1657,36 +1658,43 @@ def snapshot(
     if not readings_map["valid"]:
         return blocked_snapshot(readings_map["reason"])
 
-    resolved_capacity_script, cap_err = _validate_capacity_script(capacity_script)
-    if cap_err is not None or resolved_capacity_script is None:
-        return blocked_snapshot(cap_err or "capacity_source_missing")
-
     runner = run_cmd or _default_run_cmd
-    accounts, generated_at, cap_fresh = _collect_accounts(
-        runner,
-        now_dt=now_dt,
-        freshness_s=eff_freshness if limits_valid else 0,
-        capacity_script=resolved_capacity_script,
-        readings_map=readings_map,
-    )
-    if not limits_valid:
-        cap_fresh = False
-        for acct in accounts:
-            acct["state"] = "unknown"
+    if include_accounts:
+        resolved_capacity_script, cap_err = _validate_capacity_script(capacity_script)
+        if cap_err is not None or resolved_capacity_script is None:
+            return blocked_snapshot(cap_err or "capacity_source_missing")
 
-    if generated_at is not None and generated_at <= now_dt:
-        taken_dt = generated_at
-    else:
-        taken_dt = now_dt
-
-    try:
-        key_allow = _build_key_allow(
-            accounts,
-            is_fresh=cap_fresh,
-            key_allow_provider=key_allow_provider if limits_valid else None,
+        accounts, generated_at, cap_fresh = _collect_accounts(
+            runner,
+            now_dt=now_dt,
+            freshness_s=eff_freshness if limits_valid else 0,
+            capacity_script=resolved_capacity_script,
+            readings_map=readings_map,
         )
-    except ConfigFileError as exc:
-        return blocked_snapshot(str(exc))
+        if not limits_valid:
+            cap_fresh = False
+            for acct in accounts:
+                acct["state"] = "unknown"
+
+        if generated_at is not None and generated_at <= now_dt:
+            taken_dt = generated_at
+        else:
+            taken_dt = now_dt
+
+        try:
+            key_allow = _build_key_allow(
+                accounts,
+                is_fresh=cap_fresh,
+                key_allow_provider=key_allow_provider if limits_valid else None,
+            )
+        except ConfigFileError as exc:
+            return blocked_snapshot(str(exc))
+    else:
+        accounts = []
+        cap_fresh = False
+        taken_dt = now_dt
+        key_allow = []
+
     local = _collect_local(
         runner,
         max_active_workers=limits["max_active_workers"],

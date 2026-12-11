@@ -2103,6 +2103,67 @@ class TestCapacitySourceConfig(ReadingsFixtureTest):
         self.assertEqual(payload["reason"], "capacity_source_missing")
         self.assertEqual(payload["accounts"], [])
 
+    def test_snapshot_include_accounts_false_collects_local_without_capacity_script(self):
+        now = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)
+        for env_patch in ({}, {"WORKRO_CAPACITY_SCRIPT": "/nonexistent/capacity.sh"}):
+            with self.subTest(env_patch=env_patch):
+                cleaned_env = dict(os.environ)
+                cleaned_env.pop("WORKRO_CAPACITY_SCRIPT", None)
+                cleaned_env.update(env_patch)
+                calls = []
+
+                def runner(argv, timeout=None, env=None):
+                    calls.append(list(argv))
+                    if argv and argv[0] == "bash":
+                        raise AssertionError("capacity script must not be called when include_accounts=False")
+                    if "worker-list" in argv:
+                        return 0, _fixture_text("orca_workers_active.json")
+                    if argv and argv[0] == "ps":
+                        cmd_str = " ".join(argv)
+                        if "pid=,stat=,comm=" in cmd_str:
+                            return 0, _fixture_text("ps_comm.txt")
+                        if "pid=,args=" in cmd_str:
+                            return 0, _fixture_text("ps_args.txt")
+                    raise AssertionError("Unexpected command invocation: %r" % (argv,))
+
+                with patch.dict(os.environ, cleaned_env, clear=True):
+                    snap = readings.snapshot(
+                        limits_path=self.limits_path,
+                        now=now,
+                        run_cmd=runner,
+                        include_accounts=False,
+                    )
+                self.assertNotIn("reason", snap)
+                self.assertFalse(snap["capacity_fresh"])
+                self.assertEqual(snap["accounts"], [])
+                self.assertEqual(snap["key_allow"], [])
+                self.assertEqual(snap["local"]["state"], "enough")
+                self.assertIsInstance(snap["local"]["active_workers"], int)
+                self.assertIsInstance(snap["local"]["external_procs"], int)
+                self.assertTrue(calls)
+                self.assertFalse(any(argv and argv[0] == "bash" for argv in calls))
+
+        # Still fails closed on invalid readings-map.json even when include_accounts=False.
+        with config_test_dir() as raw_tmp:
+            bad_map = Path(os.path.realpath(raw_tmp)) / "readings-map.json"
+            bad_map.write_text("{not-json", encoding="utf-8")
+
+            def forbidden_runner(argv, timeout=None, env=None):
+                raise AssertionError("runner must not be called on invalid readings-map.json")
+
+            cleaned_env = dict(os.environ)
+            cleaned_env.pop("WORKRO_CAPACITY_SCRIPT", None)
+            with patch.dict(os.environ, cleaned_env, clear=True):
+                snap_bad = readings.snapshot(
+                    limits_path=self.limits_path,
+                    now=now,
+                    readings_map_path=bad_map,
+                    run_cmd=forbidden_runner,
+                    include_accounts=False,
+                )
+            self.assertIn("readings-map.json", snap_bad["reason"])
+            self.assertEqual(snap_bad["local"]["state"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

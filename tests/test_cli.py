@@ -742,6 +742,38 @@ class CliTests(unittest.TestCase):
             self.invoke("route", "item-1")
         self.assertNotIn("rated_models", factory.call_args.kwargs)
 
+    def test_route_surfaces_capacity_source_missing_when_env_unset(self):
+        self._prepare_route()
+        fixtures = Path(__file__).parent / "fixtures" / "cli"
+        config = json.loads((fixtures / "config.json").read_text())
+        for lane in config["lanes"]["lanes"]:
+            lane["key"] = "direct"
+        root = Path(self.tmp.name)
+        from tests.replay_helpers import REPLAY_READINGS_MAP
+
+        readings_map = {
+            key: value for key, value in REPLAY_READINGS_MAP.items() if key != "valid"
+        }
+        for name, doc in (
+            ("routing", config.get("routing", {})),
+            ("lanes", config.get("lanes", {})),
+            ("limits", config.get("limits", {})),
+            ("readings-map", readings_map),
+        ):
+            (root / f"{name}.json").write_text(json.dumps(doc))
+        cleaned_env = dict(os.environ)
+        cleaned_env.pop("WORKRO_CAPACITY_SCRIPT", None)
+        cleaned_env["WORKRO_CONFIG_DIR"] = str(root)
+
+        def forbidden_runner(argv, timeout=None, env=None):
+            raise AssertionError(f"runner must not be called when capacity source is missing: {argv!r}")
+
+        with patch.dict(os.environ, cleaned_env, clear=True):
+            code, rows, _ = self.invoke("route", "item-1", runner=forbidden_runner)
+        self.assertEqual(code, 1, rows)
+        self.assertFalse(rows[0]["routed"])
+        self.assertEqual(rows[0]["reason"], "capacity_source_missing")
+
     def test_review_handover_is_single_claimable_node(self):
         self.seed_writer_receipt()
         self.write_handover()
