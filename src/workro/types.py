@@ -7,16 +7,55 @@ _ACCOUNT_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 STANDARD_ACCOUNT_WINDOW_KEYS = frozenset({"5h", "7d", "30d", "cursor_models", "balance"})
 
 
-def valid_launch_model(value, model):
-    if type(value) is not str or type(model) is not str or not model or value in {"auto", "fast", "default", "inherit"} or "fast" in value:
-        return False
-    if re.fullmatch(r"group/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?", value):
-        return True
+_FORBIDDEN_LAUNCH_TOKENS = frozenset({"auto", "fast", "default", "inherit"})
+_FORBIDDEN_QUALIFIED_SEGMENTS = _FORBIDDEN_LAUNCH_TOKENS | frozenset({"group"})
+_QUALIFIED_SEGMENT_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+_GROUP_LAUNCH_RE = re.compile(r"group/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
+_BARE_LAUNCH_RE = re.compile(r"[a-z0-9][a-z0-9.-]{1,63}")
+_LAUNCH_SUFFIX_RE = re.compile(r"[a-z0-9]+(?:[.-][a-z0-9]+)*")
+
+
+def _valid_bare_launch_model(value, model):
     return bool(
-        re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,63}", value)
+        value not in _FORBIDDEN_LAUNCH_TOKENS
+        and "fast" not in value
+        and _BARE_LAUNCH_RE.fullmatch(value)
         and (value == model or (value.startswith(model + "-")
-             and re.fullmatch(r"[a-z0-9]+(?:[.-][a-z0-9]+)*", value[len(model) + 1:])))
+             and _LAUNCH_SUFFIX_RE.fullmatch(value[len(model) + 1:])))
     )
+
+
+def parse_qualified_launch_model(value):
+    if type(value) is not str or "/" not in value:
+        return None
+    parts = value.split("/")
+    if len(parts) != 3:
+        return None
+    return parts[0], parts[1], parts[2]
+
+
+def valid_launch_model(value, model):
+    if type(value) is not str or type(model) is not str or not model or value in _FORBIDDEN_LAUNCH_TOKENS or "fast" in value:
+        return False
+    if _GROUP_LAUNCH_RE.fullmatch(value):
+        return True
+    if "/" in value:
+        if model in _FORBIDDEN_LAUNCH_TOKENS:
+            return False
+        parts = parse_qualified_launch_model(value)
+        if parts is None:
+            return False
+        prefix, provider, launch = parts
+        if (
+            prefix in _FORBIDDEN_QUALIFIED_SEGMENTS
+            or provider in _FORBIDDEN_QUALIFIED_SEGMENTS
+            or launch in _FORBIDDEN_QUALIFIED_SEGMENTS
+            or not _QUALIFIED_SEGMENT_RE.fullmatch(prefix)
+            or not _QUALIFIED_SEGMENT_RE.fullmatch(provider)
+        ):
+            return False
+        return _valid_bare_launch_model(launch, model)
+    return _valid_bare_launch_model(value, model)
 
 
 def strict_reading_token(value):
