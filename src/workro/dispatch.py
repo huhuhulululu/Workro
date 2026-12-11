@@ -15,6 +15,7 @@ from .scheduler import classify_bound_receipt
 
 DEFAULT_MAX_INFLIGHT_DISPATCHES = 3
 PLACEMENT_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_placement"
+PLANE_INFLIGHT_CAP_KEY = "plane_caps"
 LANE_INFLIGHT_CAP_KEY = route.LANE_INFLIGHT_CAP_KEY
 _NON_REPO_NODE_TYPES = frozenset({"diagnose", "host_accept", "replay"})
 _LOCAL_NODE_TYPES = frozenset({"implement", "review"}) | _NON_REPO_NODE_TYPES
@@ -270,6 +271,11 @@ def _load_allowed_models_by_agent(consumed=None, node_type=None) -> Tuple[Option
 def _parse_placement_inflight_caps(limits_doc: Mapping[str, Any]) -> Tuple[Optional[Dict[str, int]], bool]:
     return route._parse_inflight_cap_map(limits_doc, PLACEMENT_INFLIGHT_CAP_KEY, min_val=1)
 
+
+def _parse_plane_inflight_caps(limits_doc: Mapping[str, Any]) -> Tuple[Optional[Dict[str, int]], bool]:
+    return route._parse_inflight_cap_map(limits_doc, PLANE_INFLIGHT_CAP_KEY, min_val=0)
+
+
 def _parse_lane_inflight_caps(limits_doc: Mapping[str, Any]) -> Tuple[Optional[Dict[str, int]], bool]:
     return route._parse_inflight_cap_map(limits_doc, LANE_INFLIGHT_CAP_KEY, min_val=0)
 
@@ -279,14 +285,19 @@ def _load_all_inflight_caps() -> Tuple[Optional[int], Optional[Dict[str, int]], 
         limits_doc = policy.read_config_object(policy.resolve_config_dir() / "limits.json")
     except policy.ConfigFileError as exc:
         return None, None, None, str(exc)
-    total_cap, total_ok = readings._extract_limit_number(
-        limits_doc, ("max_inflight_dispatches",), DEFAULT_MAX_INFLIGHT_DISPATCHES
-    )
     placement_caps, map_ok = _parse_placement_inflight_caps(limits_doc)
+    plane_caps, plane_ok = _parse_plane_inflight_caps(limits_doc)
     lane_caps, lane_ok = _parse_lane_inflight_caps(limits_doc)
-    if not total_ok or not map_ok or not lane_ok or placement_caps is None or lane_caps is None:
+    default_total = sum(plane_caps.values()) if (plane_ok and plane_caps) else DEFAULT_MAX_INFLIGHT_DISPATCHES
+    total_cap, total_ok = readings._extract_limit_number(
+        limits_doc, ("max_inflight_dispatches",), default_total
+    )
+    if not total_ok or not map_ok or not plane_ok or not lane_ok or placement_caps is None or plane_caps is None or lane_caps is None:
         return None, None, None, "invalid threshold in limits.json"
-    return total_cap, placement_caps, lane_caps, None
+    merged_placement_caps = dict(placement_caps)
+    for key, cap in plane_caps.items():
+        merged_placement_caps[key] = min(merged_placement_caps[key], cap) if key in merged_placement_caps else cap
+    return total_cap, merged_placement_caps, lane_caps, None
 
 
 def _load_inflight_caps() -> Tuple[Optional[int], Optional[Dict[str, int]], Optional[str]]:
@@ -525,11 +536,17 @@ def _inflight_cap_exceeded(
     total, counts, lane_counts = _inflight_totals(events)
     if total >= total_cap:
         return True
-    pl_cap = placement_caps.get(placement)
-    if pl_cap is not None:
-        target = _normalize_event_placement(placement)
-        if target is not None and counts.get(target, 0) >= pl_cap:
+    target = _normalize_event_placement(placement)
+    if target is not None:
+        pl_cap = placement_caps.get(placement)
+        if pl_cap is None and target != placement:
+            pl_cap = placement_caps.get(target)
+        if pl_cap is not None and counts.get(target, 0) >= pl_cap:
             return True
+        if target != "local":
+            remote_cap = placement_caps.get("remote")
+            if remote_cap is not None and sum(cnt for pl, cnt in counts.items() if pl != "local") >= remote_cap:
+                return True
     if lane is not None and lane_caps is not None:
         ln_cap = lane_caps.get(lane)
         if ln_cap is not None and lane_counts.get(lane, 0) >= ln_cap:
@@ -649,8 +666,8 @@ def batch_worker_cap(config_dir: Optional[str], *, example_dir: Optional[Path] =
         )
     except policy.ConfigFileError as exc:
         raise ValueError(f"batch: {exc}") from exc
-    if "plane_caps" in limits:
-        caps, valid = route._parse_inflight_cap_map(limits, "plane_caps", min_val=0)
+    if PLANE_INFLIGHT_CAP_KEY in limits:
+        caps, valid = _parse_plane_inflight_caps(limits)
         if not valid or caps is None:
             raise ValueError("batch: invalid plane_caps in limits.json")
         total = sum(caps.values())
@@ -715,6 +732,17 @@ def validate_batch_specs(specs: Sequence[Tuple[int, str, Mapping[str, Any]]], re
     try:
         _scheduler.validate_graph(nodes)
         _scheduler.validate_graph([{**node, "hard_deps": []} for node in nodes])
+        for i, node_a in enumerate(nodes):
+            aid = node_a["id"]
+            for node_b in nodes[i + 1 :]:
+                bid = node_b["id"]
+                for pa in node_a["owned_files"]:
+                    for pb in node_b["owned_files"]:
+                        if accept.owned_patterns_overlap(pa, pb):
+                            raise _scheduler.GraphError(
+                                f"nodes {aid!r} and {bid!r} have overlapping owned_files ({pa!r}, {pb!r}) without hard_deps ordering",
+                                code="overlapping_owned_files",
+                            )
     except _scheduler.GraphError as exc:
         if exc.code == "cyclic_dependencies":
             cycle = _find_cycle_nodes(nodes)

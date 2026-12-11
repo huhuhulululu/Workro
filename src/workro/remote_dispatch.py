@@ -131,9 +131,15 @@ _DISPATCH_EXIT_REASONS: Mapping[int, str] = {
     5: "remote_dispatch_orca_terminal", 6: "remote_dispatch_orca_terminal",
     7: "remote_dispatch_orca_terminal", 8: "remote_dispatch_orca_terminal",
     9: "remote_dispatch_model_check", 10: "remote_dispatch_untrusted_workspace",
-    64: "remote_dispatch_usage", 65: "remote_dispatch_secret_shape",
-    66: "remote_dispatch_egress_gate",
+    12: "remote_dispatch_ssh_lost", 64: "remote_dispatch_usage",
+    65: "remote_dispatch_secret_shape", 66: "remote_dispatch_egress_gate",
+    69: "remote_dispatch_remote_version", 255: "remote_dispatch_ssh_lost",
 }
+# Exit codes in agy-dispatch.sh proven to happen strictly before `orca terminal create` runs.
+# Any exit code that can occur at or after launch (e.g. 2=write_meta/env, 5/6/7/8=orca terminal
+# create/parse/ready, 12/255=SSH lost, signals, or unknown rc) must classify as unknown_submitted /
+# dispatch_unknown even when ls-remote has no branch yet.
+_PROVEN_PRE_LAUNCH_EXIT_CODES = frozenset({3, 9, 10, 64, 65, 66, 69})
 _SUBMISSION_ID_RE = re.compile(
     r'(?i)(?:["\']|\b)(?:terminal(?:[_-]?id)?|(?:run|session|dispatch|agent)[_-]?id)["\']?\s*[:=]\s*'
     r'(?!(?:null|none)\b|""(?![^"])|\'\'(?![^\'])|[,}\]]|$)\S'
@@ -524,7 +530,7 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         )
         if run_err == "stderr_incomplete" and rc:
             unk = f"{unk}:stderr_incomplete"
-        if run_err is None and rc is not None and rc > 0:
+        if run_err is None and rc in _PROVEN_PRE_LAUNCH_EXIT_CODES:
             has_id = bool(term) or bool(_SUBMISSION_ID_RE.search(stdout + "\n" + stderr))
             has_submit = any(ev.get("type") == "submit" and ev.get("node") == dispatch.node_id
                              and ev.get("attempt") == dispatch.attempt_id for ev in ledger.read_events())

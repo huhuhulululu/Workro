@@ -1517,10 +1517,13 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             (8, "remote_dispatch_orca_terminal", "selector_ambiguous for worktree"),
             (9, "remote_dispatch_model_check", "model gemini-3-pro-preview unavailable"),
             (10, "remote_dispatch_untrusted_workspace", "workspace not in trustedWorkspaces"),
+            (12, "remote_dispatch_ssh_lost", "ssh connection lost"),
             (64, "remote_dispatch_usage", "invalid --where argument"),
             (65, "remote_dispatch_secret_shape", "prompt matched secret shape"),
             (66, "remote_dispatch_egress_gate", "出机门：策略文件 <未给> 读不到或不是 JSON 对象"),
+            (69, "remote_dispatch_remote_version", "remote script missing nokey feature"),
             (42, "remote_dispatch_nonzero_after_submit", "unexpected failure"),
+            (255, "remote_dispatch_ssh_lost", "ssh exited 255"),
             (66, "remote_dispatch_egress_gate", ""),
         )
         for rc, expected_prefix, err_line in cases:
@@ -1535,11 +1538,13 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 with patch.dict(os.environ, env_patch, clear=False):
                     code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
                 expected_reason = f"{expected_prefix}: {err_line}" if err_line else expected_prefix
+                if rc in remote_dispatch._PROVEN_PRE_LAUNCH_EXIT_CODES:
+                    expected_reason = f"{expected_reason}:ls_remote_failed"
                 self.assertEqual(code, 1, rows)
                 self.assertFalse(rows[0]["dispatched"])
                 self.assertEqual(rows[0]["status"], "unknown_submitted")
                 self.assertEqual(rows[0]["exit_code"], rc)
-                self.assertEqual(rows[0]["reason"], f"{expected_reason}:ls_remote_failed")
+                self.assertEqual(rows[0]["reason"], expected_reason)
                 self.assertEqual(rows[0]["terminal_reason"], "submission_unknown")
 
                 events = Ledger(self.state).read_events()
@@ -1547,7 +1552,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                     self.assertEqual(validate_event(ev), ev)
                 unks = [ev for ev in events if ev["type"] == "unknown_submitted"]
                 self.assertEqual(len(unks), 1)
-                self.assertEqual((unks[0]["exit_code"], unks[0]["reason"]), (rc, f"{expected_reason}:ls_remote_failed"))
+                self.assertEqual((unks[0]["exit_code"], unks[0]["reason"]), (rc, expected_reason))
 
                 before = self.ledger_bytes()
                 code2, rows2, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
@@ -1997,12 +2002,12 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
     def test_nonzero_dispatch_reroute_only_when_reference_is_absent(self):
         ref = "refs/heads/" + "agy" + "/impl-1"
         for outcome, launch_reply, ref_reply, detail in (
-            ("pre_submit_failure", (7, "", ""), (0, "", ""), ""),
-            ("submission_unknown", (7, "", ""), (1, "", "read failed"), "ls_remote_failed"),
-            ("submission_unknown", (7, "", ""), (0, f"{_SYNTH_COMMIT}\t{ref}\n", ""), "remote_ref_exists"),
-            ("submission_unknown", (7, "", ""), (0, "malformed", ""), "ls_remote_malformed"),
-            ("submission_unknown", (7, "session_id=fixture-run", ""), None, "submission_evidence_present"),
-            ("submission_unknown", (7, "", "run_id=fixture-run-2"), None, "submission_evidence_present"),
+            ("pre_submit_failure", (9, "", ""), (0, "", ""), ""),
+            ("submission_unknown", (9, "", ""), (1, "", "read failed"), "ls_remote_failed"),
+            ("submission_unknown", (9, "", ""), (0, f"{_SYNTH_COMMIT}\t{ref}\n", ""), "remote_ref_exists"),
+            ("submission_unknown", (9, "", ""), (0, "malformed", ""), "ls_remote_malformed"),
+            ("submission_unknown", (9, "session_id=fixture-run", ""), None, "submission_evidence_present"),
+            ("submission_unknown", (9, "", "run_id=fixture-run-2"), None, "submission_evidence_present"),
             ("submission_unknown", subprocess.TimeoutExpired(cmd=["fake"], timeout=1), None, "remote_dispatch_timeout"),
         ):
             with self.subTest(detail=detail or outcome):
@@ -2056,13 +2061,89 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             self.assertEqual(validate_event(ev), ev)
             with open(ledger.path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(ev) + "\n")
-            return 7, "", ""
+            return 9, "", ""
 
         code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
         self.assertEqual((code, rows[0]["failure_class"], rows[0]["terminal_reason"]), (1, "submission_unknown", "submission_unknown"))
         events = ledger.read_events()
         self.assertEqual((events[-1]["type"], events[-1]["status"]), ("dispatch_unknown", "submission_unknown"))
         self.assertIn("submission_evidence_present", events[-1]["reason"])
+
+    def test_ssh_lost_receipt_and_post_launch_exits_classify_as_dispatch_unknown(self):
+        # SSH disconnect (agy-dispatch.sh maps SSH 255 -> 12) and any exit code that can occur
+        # at/after terminal launch must classify as dispatch_unknown even when ls-remote is empty,
+        # never rerouting to a local writer.
+        post_launch_cases = (
+            (12, "服务器 synth-remote-host 不可达或 ssh 连接中断（ssh 退出 255，连接超时 10 秒）", "remote_dispatch_ssh_lost"),
+            (255, "ssh: connect lost", "remote_dispatch_ssh_lost"),
+            (2, "内部错误（已隐藏细节）", "remote_dispatch_env"),
+            (5, "Orca 已创建终端，但驱动未确认启动", "remote_dispatch_orca_terminal"),
+            (6, "orca terminal create 返回不是合法 JSON", "remote_dispatch_orca_terminal"),
+            (7, "orca terminal create 返回缺终端 handle 或字符集不合格", "remote_dispatch_orca_terminal"),
+            (8, "orca terminal create 选不出 Orca 工作区", "remote_dispatch_orca_terminal"),
+            (42, "unexpected remote exit", "remote_dispatch_nonzero_after_submit"),
+        )
+        for rc, stderr_text, expected_prefix in post_launch_cases:
+            with self.subTest(kind="post_launch", rc=rc):
+                self.tearDown()
+                self.setUp()
+                self._prepare_remote_routed_node()
+                calls = []
+
+                def runner(argv, **kwargs):
+                    calls.append(argv)
+                    if "ls-remote" in argv:
+                        return 0, "", ""
+                    return rc, "", stderr_text
+
+                code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+                self.assertEqual(code, 1, rows)
+                self.assertFalse(rows[0]["dispatched"])
+                self.assertEqual(rows[0]["status"], "unknown_submitted")
+                self.assertTrue(rows[0]["slot_kept"])
+                self.assertEqual(rows[0]["failure_class"], "submission_unknown")
+                self.assertEqual(rows[0]["terminal_reason"], "submission_unknown")
+                self.assertTrue(rows[0]["reason"].startswith(expected_prefix), rows[0]["reason"])
+                self.assertEqual(len(calls), 1)
+
+                events = Ledger(self.state).read_events()
+                for ev in events:
+                    self.assertEqual(validate_event(ev), ev)
+                self.assertFalse(any(ev["type"] == "dispatch_failed" for ev in events))
+                self.assertTrue(any(ev["type"] == "unknown_submitted" for ev in events))
+                self.assertEqual((events[-1]["type"], events[-1]["status"]), ("dispatch_unknown", "submission_unknown"))
+
+                # Subsequent route and dispatch must refuse rather than rerouting to a local writer.
+                rcode, rrows, _ = self.route_node("impl-1")
+                self.assertEqual((rcode, rrows[0]["routed"], rrows[0]["reason"]), (1, False, "node_not_claimed"))
+                _, st_rows, _ = self.invoke("status")
+                self.assertTrue(st_rows[0]["nodes"]["impl-1"]["unknown_submitted"])
+                before = self.ledger_bytes()
+                code2, rows2, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+                self.assertEqual((code2, rows2[0]["reason"]), (1, "unknown_submitted"))
+                self.assertEqual(self.ledger_bytes(), before)
+
+        # Proven pre-launch exit codes still classify as pre_submit_failure and reroute when ls-remote is empty.
+        for rc in (3, 9, 10, 64, 65, 66, 69):
+            with self.subTest(kind="pre_launch", rc=rc):
+                self.tearDown()
+                self.setUp()
+                self._prepare_remote_routed_node()
+                calls = []
+
+                def pre_runner(argv, **kwargs):
+                    calls.append(argv)
+                    if "ls-remote" in argv:
+                        return 0, "", ""
+                    return rc, "", "proven pre-launch rejection"
+
+                code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=pre_runner)
+                self.assertEqual((code, rows[0]["status"], rows[0]["failure_class"]), (1, "before_submit_point", "pre_submit_failure"))
+                self.assertEqual(len(calls), 2)
+                events = Ledger(self.state).read_events()
+                self.assertEqual((events[-1]["type"], events[-1]["status"]), ("dispatch_failed", "pre_submit_failure"))
+                rcode, rrows, _ = self.route_node("impl-1")
+                self.assertEqual((rcode, rrows[0]["decision"]["lane_id"]), (0, "local_orca_worker"))
 
     def test_cli_route_hook_scopes_by_node_fence_attempt_and_ends_all_lanes_failed(self):
         self._prepare_remote_routed_node()
