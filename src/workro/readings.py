@@ -1532,6 +1532,16 @@ def _collect_local(
     }
 
 
+def _normalize_key_allow_why(allowed_val: Optional[bool], raw_why: Any) -> str:
+    if allowed_val is None or type(raw_why) is not str:
+        return "unknown"
+    if allowed_val is True:
+        return "served" if raw_why == "served" else "unknown"
+    if allowed_val is False:
+        return raw_why if raw_why in ("not_served", "not_in_catalog") else "unknown"
+    return "unknown"
+
+
 def _build_key_allow(
     accounts: Sequence[Dict[str, Any]],
     is_fresh: bool,
@@ -1557,6 +1567,7 @@ def _build_key_allow(
                 allowed_val = row.get("allowed")
                 if not is_fresh or not isinstance(allowed_val, bool):
                     allowed_val = None
+                why_val = _normalize_key_allow_why(allowed_val, row.get("why"))
                 model_val = str(row.get("model") or "*").strip()
                 if _EMAIL_RE.search(model_val) or _SECRET_RE.search(model_val):
                     model_val = "*"
@@ -1565,6 +1576,7 @@ def _build_key_allow(
                     "account": _sanitize_handle(str(row.get("account") or "unknown")),
                     "model": model_val or "*",
                     "allowed": allowed_val,
+                    "why": why_val,
                 })
             return out
 
@@ -1580,6 +1592,7 @@ def _build_key_allow(
             "account": acct["account"],
             "model": "%s/*" % acct["lane"],
             "allowed": None,
+            "why": "unknown",
         })
     return rows
 
