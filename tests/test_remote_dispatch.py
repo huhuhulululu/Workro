@@ -8,6 +8,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -5339,6 +5341,72 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((res_ag2.status, res_ag2.submitted, res_ag2.reason), ("rejected", False, "remote_a_orca_unconfigured"))
         self.assertFalse(marker.exists())
 
+    def _hermetic_driver_env(
+        self,
+        *,
+        state_dir: Path,
+        repo_root: Path,
+        fake_orca: Path,
+        name: str,
+    ) -> Tuple[Dict[str, str], str]:
+        """Build a clean, self-contained env and fixture scripts for real bin/workro-run tests."""
+        herm_dir = self.root / f"hermetic-{name}"
+        fake_home = herm_dir / "home"
+        fake_tmp = herm_dir / "tmp"
+        stub_bin = herm_dir / "bin"
+        for d in (fake_home, fake_tmp, stub_bin):
+            d.mkdir(parents=True, exist_ok=True)
+        git_bin = shutil.which("git") or "/usr/bin/git"
+        cap_script = stub_bin / "fake-capacity.sh"
+        cap_py = (
+            "from datetime import datetime, timezone\n"
+            "now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')\n"
+            "print(f'实时余量（阈值 10%，生成于 {now}）')\n"
+            "print('通道       账户      关键窗口剩余                                   状态     重置/恢复             来源')\n"
+            "print('codex    acct-a1   5 hours 100% · 7 days 80%                可用     -                 实测/remote')\n"
+        )
+        cap_script.write_text(
+            f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(cap_py)}\n",
+            encoding="utf-8",
+        )
+        cap_script.chmod(0o755)
+        workro_bin = stub_bin / "workro"
+        workro_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            f"sys.path.insert(0, {str(repo_root / 'src')!r})\n"
+            "from workro import cli\n"
+            "raise SystemExit(cli.main())\n",
+            encoding="utf-8",
+        )
+        workro_bin.chmod(0o755)
+        le_doc = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
+        le_doc["entries"]["orca_cmd"] = str(fake_orca)
+        le_doc["entries"]["git_cmd"] = git_bin
+        (self.config_dir / "local-exec.json").write_text(json.dumps(le_doc), encoding="utf-8")
+        limits_doc = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
+        limits_doc["external_procs"] = {"value": 9999, "source": "default-unsourced"}
+        limits_doc["max_inflight_dispatches_by_placement"] = {"remote-a": 1}
+        (self.config_dir / "limits.json").write_text(json.dumps(limits_doc), encoding="utf-8")
+        path_parts = list(dict.fromkeys([
+            str(stub_bin),
+            str(Path(sys.executable).parent),
+            str(Path(git_bin).parent),
+            "/usr/bin",
+            "/bin",
+        ]))
+        env = {
+            "PATH": os.pathsep.join(path_parts),
+            "HOME": str(fake_home),
+            "TMPDIR": str(fake_tmp),
+            "WORKRO_CONFIG_DIR": str(self.config_dir),
+            "WORKRO_STATE_DIR": str(state_dir),
+            "WORKRO_CAPACITY_SCRIPT": str(cap_script),
+            "PYTHONPATH": str(repo_root / "src"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        return env, "true"
+
     def test_rework1_h2_real_driver_retry_failed_after_verified_failed_orca_worker_at_cap_one(self) -> None:
         """PR #42 Rework High 2: real bin/workro-run --retry-failed succeeds after verified failed Orca worker releases worker & claim at cap=1."""
         repo_root = Path(__file__).resolve().parents[1]
@@ -5349,7 +5417,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         fake_state.write_text(json.dumps({"starts": 0, "releases": 0}), encoding="utf-8")
         fake_orca = self.root / "fake_orca_driver"
         fake_orca.write_text(
-            "#!/usr/bin/env python3\n"
+            f"#!{sys.executable}\n"
             "import json, pathlib, sys\n"
             f"st_path = pathlib.Path({str(fake_state)!r})\n"
             "st = json.loads(st_path.read_text())\n"
@@ -5408,9 +5476,6 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
             ],
         }
         self._write_orca_local_exec(orca_overrides={"command": str(fake_orca), "poll_interval_s": 0.1}, lanes=lanes_doc)
-        le_doc = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
-        le_doc["entries"]["orca_cmd"] = str(fake_orca)
-        (self.config_dir / "local-exec.json").write_text(json.dumps(le_doc), encoding="utf-8")
         routing_doc = json.loads((self.config_dir / "routing.json").read_text(encoding="utf-8"))
         routing_doc["ratings"] = [
             {
@@ -5420,24 +5485,18 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
             },
         ]
         (self.config_dir / "routing.json").write_text(json.dumps(routing_doc), encoding="utf-8")
-        limits_doc = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
-        limits_doc["max_inflight_dispatches_by_placement"] = {"remote-a": 1}
-        (self.config_dir / "limits.json").write_text(json.dumps(limits_doc), encoding="utf-8")
+        env, verify_cmd = self._hermetic_driver_env(
+            state_dir=Path(self.state), repo_root=repo_root, fake_orca=fake_orca, name="rw1h2"
+        )
 
         task_file = self.root / "rw1_h2_task.md"
         task_file.write_text("Goal: update src/app.py\n", encoding="utf-8")
-        env = {
-            **os.environ,
-            "WORKRO_CONFIG_DIR": str(self.config_dir),
-            "WORKRO_STATE_DIR": str(self.state),
-            "PYTHONPATH": str(repo_root / "src"),
-        }
         base_cmd = [
-            str(driver),
+            sys.executable, "-B", str(driver),
             "--task-file", str(task_file),
             "--repo", self.REPO,
             "--allowed-file", "src/app.py",
-            "--verify", "python3 -c 'pass'",
+            "--verify", verify_cmd,
             "--data-level", "normal",
             "--title", "feat: rework h2 retry",
             "--config-dir", str(self.config_dir),
@@ -5474,11 +5533,11 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         fake_state.write_text(json.dumps({"starts": 0, "releases": 0, "fail_next_release": True}), encoding="utf-8")
         env_rel = {**env, "WORKRO_STATE_DIR": str(state_rel)}
         cmd_rel = [
-            str(driver),
+            sys.executable, "-B", str(driver),
             "--task-file", str(task_file),
             "--repo", self.REPO,
             "--allowed-file", "src/app.py",
-            "--verify", "python3 -c 'pass'",
+            "--verify", verify_cmd,
             "--data-level", "normal",
             "--title", "feat: rework ma driver retry",
             "--config-dir", str(self.config_dir),
@@ -5849,7 +5908,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         fake_state.write_text(json.dumps({"starts": 0, "releases": 0}), encoding="utf-8")
         fake_orca = self.root / "fake-orca-rw2i2c"
         fake_orca.write_text(
-            "#!/usr/bin/env python3\n"
+            f"#!{sys.executable}\n"
             "import json, pathlib, sys\n"
             f"sf = pathlib.Path({str(fake_state)!r})\n"
             "st = json.loads(sf.read_text(encoding='utf-8'))\n"
@@ -5872,9 +5931,6 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         )
         fake_orca.chmod(0o755)
         self._write_orca_local_exec(orca_overrides={"command": str(fake_orca), "poll_interval_s": 0.1}, lanes=lanes_doc)
-        le_doc = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
-        le_doc["entries"]["orca_cmd"] = str(fake_orca)
-        (self.config_dir / "local-exec.json").write_text(json.dumps(le_doc), encoding="utf-8")
         routing_doc = json.loads((self.config_dir / "routing.json").read_text(encoding="utf-8"))
         routing_doc["ratings"] = [
             {
@@ -5884,23 +5940,20 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
             },
         ]
         (self.config_dir / "routing.json").write_text(json.dumps(routing_doc), encoding="utf-8")
+        env, verify_cmd = self._hermetic_driver_env(
+            state_dir=state_c, repo_root=repo_root, fake_orca=fake_orca, name="rw2i2c"
+        )
         _seed_crashed_after_worker_release(state_c, impl_id, "ctx_rw2c0", include_failed_receipt=True)
 
         task_file = self.root / "rw2_i2_task.md"
         task_file.write_text("Goal: update src/app.py\n", encoding="utf-8")
-        env = {
-            **os.environ,
-            "WORKRO_CONFIG_DIR": str(self.config_dir),
-            "WORKRO_STATE_DIR": str(state_c),
-            "PYTHONPATH": str(repo_root / "src"),
-        }
         p = subprocess.run(
             [
-                str(driver),
+                sys.executable, "-B", str(driver),
                 "--task-file", str(task_file),
                 "--repo", self.REPO,
                 "--allowed-file", "src/app.py",
-                "--verify", "python3 -c 'pass'",
+                "--verify", verify_cmd,
                 "--data-level", "normal",
                 "--title", "feat: rework2 i2 driver recovery",
                 "--config-dir", str(self.config_dir),
