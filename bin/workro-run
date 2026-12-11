@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
-from workro import accept, automerge, dispatch, exec_local, ledger, orca_probe, policy, remote_dispatch, route, scheduler, scopecheck  # noqa: E402
+from workro import accept, automerge, cli, dispatch, exec_local, ledger, orca_probe, policy, remote_dispatch, route, scheduler, scopecheck  # noqa: E402
 _task = local()
 _submit_lock, _accept_lock, _merge_stop = Lock(), Lock(), Event()
 def fail(reason: str, next_cmd: str | None = None, rc: int = 1) -> None:
@@ -57,38 +57,40 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         nxt = st_cmd if ("unknown_submitted" in (doc.get("status"), doc.get("reason")) or doc.get("terminal_reason") == "submission_unknown") else cmd
         fail(f"{step} failed (rc={p.returncode}): {detail}", fmt_cmd(nxt, cfg_dir), p.returncode)
     return doc if doc else fail(f"{step} returned invalid JSON", fmt_cmd(cmd, cfg_dir))
-def preflight(cfg_dir: str, repo: str, verify: list[str], env: dict[str, str], retry_failed=False, placement=None, data_level=None) -> tuple[str, str, str, str, list[str], object, dict | None]:
-    ap_path = Path(cfg_dir, "accept-policy.json")
+def preflight(cfg_dir: str, repo: str, verify: list[str], env: dict[str, str], retry_failed=False, placement=None, data_level=None, risk="normal") -> tuple[str, str, str, str, list[str], object, dict | None]:
     try:
-        cfg, ap = exec_local.load_local_exec_config(config_dir=cfg_dir), policy.read_optional_config_object(ap_path)
+        cfg, ap = exec_local.load_local_exec_config(config_dir=cfg_dir), policy.read_optional_config_object(Path(cfg_dir, "accept-policy.json"))
     except (exec_local.ExecLocalError, policy.ConfigFileError) as exc:
         fail(f"preflight: invalid config in {cfg_dir}: {exc}")
     if (lanes_err := route.preflight_lanes_config(cfg_dir, repo=repo if placement is not None else None, placement_constraint=placement, data_level=data_level)) and not (retry_failed and lanes_err.startswith("rated_lane_not_live (")):
         fail(f"preflight: {lanes_err}")
+    if placement is not None:
+        routing_cfg = route.load_config(config_dir=cfg_dir)
+        if "reason" in routing_cfg: fail(f"preflight: {routing_cfg['reason']}")
+        node = {"type": "implement", "stage": "build", "repo": repo, "data_level": data_level, "risk": risk, "data": cli._derive_node_data(repo, data_level, routing_cfg)}
+        decision = route.route(node, routing_cfg, {}, datetime.now(timezone.utc).isoformat(), placement_constraint=placement)
+        # With no readings, these exclusions identify lanes that passed the static routing checks.
+        if decision.get("reason") and not any(item["reason"] == "account_reading_missing" or item["reason"].endswith(":reading_stale") for item in decision.get("excluded", ())):
+            fail(f"preflight: {dispatch.format_failure_detail(decision, None)}")
     cfg_repo, sel = cfg.repos.get(repo), cfg.repo_selectors.get(repo)
     if not cfg_repo or not os.path.isdir(cfg_repo):
         fail(f"preflight: local-exec.json missing valid repos[{repo!r}]: {cfg_repo!r}")
-    if not (pid := orca_probe.extract_repo_project_id(sel)):
-        fail(f"preflight: local-exec.json missing valid repo_selectors[{repo!r}] (expected id:<project_id>)")
+    if not (pid := orca_probe.extract_repo_project_id(sel)): fail(f"preflight: local-exec.json missing valid repo_selectors[{repo!r}] (expected id:<project_id>)")
     list_cmd = orca_probe.build_repo_list_argv(cfg.orca_cmd)
     repos = (parse_json(run_ok(list_cmd, env, "preflight: orca repo list", shlex.join(list_cmd))).get("result") or {}).get("repos") or []
     match = next((r for r in repos if isinstance(r, dict) and r.get("id") == pid), None)
     if not match or not isinstance(match.get("path"), str) or not match["path"].strip():
         fail(f"preflight: Orca repo {sel} for {repo} not found in orca repo list", shlex.join(list_cmd))
     real_cfg, real_orca = os.path.realpath(cfg_repo), os.path.realpath(match["path"])
-    if real_cfg != real_orca:
-        fail(f"preflight: local-exec.json repos[{repo!r}] ({real_cfg}) != Orca registered path ({real_orca})")
-    if not cfg.repo_push_urls.get(repo):
-        fail(f"preflight: local-exec.json missing repo_push_urls[{repo!r}]")
+    if real_cfg != real_orca: fail(f"preflight: local-exec.json repos[{repo!r}] ({real_cfg}) != Orca registered path ({real_orca})")
+    if not cfg.repo_push_urls.get(repo): fail(f"preflight: local-exec.json missing repo_push_urls[{repo!r}]")
     probe_cmd = [sys.executable, str(ROOT / "scripts" / "probe_orca.py"), "--config-dir", cfg_dir]
     run_ok(probe_cmd, env, "preflight: probe_orca.py", fmt_cmd(probe_cmd, cfg_dir))
     if verify:
-        if any(not v.strip() for v in verify):
-            fail("preflight: --verify command must not be empty")
+        if any(not v.strip() for v in verify): fail("preflight: --verify command must not be empty")
         ap.pop("verify_commands", None)
         repos_map = ap.setdefault("repos", {})
-        if not isinstance(repos_map, dict):
-            fail("preflight: accept-policy.json 'repos' must be a mapping")
+        if not isinstance(repos_map, dict): fail("preflight: accept-policy.json 'repos' must be a mapping")
         repos_map.setdefault(repo, {}).update({"repo": repo, "verify_commands": list(verify)})
     elif not ((ap.get("repos") or {}).get(repo) or ap).get("verify_commands"):
         fail(f"preflight: missing --verify and accept-policy.json has no verify_commands for {repo}")
@@ -200,8 +202,6 @@ def main(argv: list[str] | None = None) -> None:
     with ThreadPoolExecutor(max_workers=min(worker_cap, len(specs))) as pool:
         raise SystemExit(0 if all(list(pool.map(worker, specs))) else 1)
 def run_task(a, raw_argv, batch=False):
-    if not a.task_file:
-        fail("missing required --task-file")
     task_path = Path(a.task_file)
     raw_task = task_path.read_text(encoding="utf-8") if task_path.is_file() else ""
     if not raw_task.strip() or not a.title.strip():
@@ -209,7 +209,7 @@ def run_task(a, raw_argv, batch=False):
     cfg_dir = os.path.realpath(str(policy.resolve_config_dir(a.config_dir)))
     sd = os.path.realpath(os.path.abspath(os.path.expanduser(a.state_dir or os.environ.get("WORKRO_STATE_DIR") or os.path.join(cfg_dir, "state"))))
     env = dict(os.environ, WORKRO_CONFIG_DIR=cfg_dir, PYTHONPATH=f"{ROOT / 'src'}{os.pathsep}{os.environ['PYTHONPATH']}" if os.environ.get("PYTHONPATH") else str(ROOT / "src"))
-    orca_cmd, git_cmd, repo_path, push_url, verify_cmds, push_cred, ap_doc = preflight(cfg_dir, a.repo, a.verify, env, retry_failed=bool(a.run_id and a.retry_failed), placement=getattr(a, "implement_placement", None), data_level=a.data_level)
+    orca_cmd, git_cmd, repo_path, push_url, verify_cmds, push_cred, ap_doc = preflight(cfg_dir, a.repo, a.verify, env, retry_failed=bool(a.run_id and a.retry_failed), placement=a.implement_placement, data_level=a.data_level, risk=a.risk)
     if not a.scope_check_off and (sc := scopecheck.check_intake_scope(raw_task, a.allowed_file, repo_path, git_cmd=git_cmd)):
         fail(sc[0], fmt_cmd([str(Path(__file__).resolve()), *raw_argv, "--scope-check-off"], cfg_dir) if sc[1] == scopecheck.EXIT_OUTSIDE else None, sc[1])
     if ap_doc is not None and not batch:
