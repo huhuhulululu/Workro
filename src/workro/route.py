@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 import copy
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from itertools import combinations
 import math
 from pathlib import Path
@@ -429,6 +429,31 @@ def _resolve_run_constraint_lanes(parsed, raw_lanes):
     if not matched:
         return "unknown_placement_constraint", None
     return None, matched
+
+
+def check_route_satisfies_constraint(consumed, placement_constraint, lanes_cfg):
+    """Verify a consumed route decision satisfies placement_constraint against lanes_cfg (fail-closed)."""
+    err, parsed = parse_run_placement_constraint(placement_constraint)
+    if err is not None:
+        return err
+    if parsed[0] == "any":
+        return None
+    if not _valid_lanes_config(lanes_cfg):
+        return "invalid_lanes_config"
+    res_err, matched = _resolve_run_constraint_lanes(parsed, lanes_cfg.get("lanes"))
+    if res_err is not None:
+        return res_err
+    lane_id = consumed.get("lane") if isinstance(consumed, Mapping) else None
+    placement = consumed.get("placement") if isinstance(consumed, Mapping) else None
+    agent = consumed.get("agent") if isinstance(consumed, Mapping) else None
+    for lane in matched:
+        if (
+            _norm_str(lane.get("id")) == lane_id
+            and _norm_str(lane.get("placement")) == placement
+            and _norm_str(lane.get("agent")) == agent
+        ):
+            return None
+    return "route_placement_constraint_mismatch"
 
 
 def _index_stage_register(entries):
@@ -1399,7 +1424,7 @@ def _invalid_lanes_excluded(lanes_cfg):
     return _dedupe_excluded(out) or [{"cand": "lanes", "reason": "invalid_lanes_config"}]
 
 
-def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None):
+def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placement_constraint=None, data_level=None):
     """Read-only startup check of lanes, rated catalog models, live status, and repo policy."""
     cfg_dir = Path(config_dir)
     try:
@@ -1411,6 +1436,44 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None):
     if lanes_doc is not None and not (_valid_lanes_config(lanes_doc) and parse_stage_register(lanes_doc) is not None):
         bad = ", ".join(item["cand"] for item in _invalid_lanes_excluded(lanes_doc))
         return f"invalid_lanes_config ({bad})"
+    if placement_constraint is not None:
+        rc_err, parsed = parse_run_placement_constraint(placement_constraint)
+        if rc_err is not None:
+            return f"{rc_err} ({placement_constraint!r})"
+        if parsed[0] != "any":
+            if lanes_doc is None:
+                return f"unknown_placement_constraint ({placement_constraint})"
+            res_err, matched = _resolve_run_constraint_lanes(parsed, lanes_doc.get("lanes"))
+            if res_err is not None:
+                return f"{res_err} ({placement_constraint})"
+            if data_level in ("local_only", "phi") and not any(lane.get("placement") == "local" for lane in matched):
+                cands = ", ".join(f"{lane['id']}: data_level_local_only" for lane in matched)
+                return f"data_level_local_only ({cands})"
+            now_dt = datetime.now(timezone.utc)
+            live_matched = [
+                lane for lane in matched
+                if not _lane_paused(lane, now_dt)
+                and lane.get("status") == "live"
+                and all(_norm_str(lane.get(field)) is not None for field in ("id", "placement", "entry", "submit_point", "probe"))
+                and _valid_reject_codes(lane.get("reject_codes"))
+            ]
+            if not live_matched:
+                reasons = [
+                    f"{lane['id']}: {'lane_paused' if _lane_paused(lane, now_dt) else ('lane_forbidden' if lane.get('status') == 'forbidden' else 'lane_not_live')}"
+                    for lane in matched
+                ]
+                return f"no_legal_candidate ({', '.join(reasons)})"
+            if repo is not None and not any(lane.get("placement") == "local" for lane in live_matched):
+                repo_name = _norm_str(repo)
+                effective = parse_repo_policy(load_repo_policy(config_dir=cfg_dir))
+                allows_egress = (
+                    repo_name is not None
+                    and effective is not None
+                    and dict(effective.repos).get(repo_name) is False
+                )
+                if not allows_egress:
+                    cands = ", ".join(f"{lane['id']}: local_only" for lane in live_matched)
+                    return f"no_legal_candidate ({cands})"
     try:
         routing_doc = read_config_object(cfg_dir / "routing.json")
     except ConfigFileError as exc:

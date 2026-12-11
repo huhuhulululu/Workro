@@ -692,6 +692,7 @@ def main(argv=None, runner=None, gateway_runner=None):
     command.add_argument("--agent", default=None)
     command.add_argument("--account", default=None)
     command.add_argument("--model", default=None)
+    command.add_argument("--placement", default=None)
     command.add_argument("--timeout-s", type=_parse_timeout_s, default=None)
     command = sub.add_parser("report")
     command.add_argument("node_id")
@@ -1085,6 +1086,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                 _emit({"routed": True, "decision": result})
                 return 0
         if args.command == "dispatch":
+            dispatch_extra = {"placement_constraint": args.placement} if args.placement is not None else {}
             return _emit_result(
                 *workro_dispatch.dispatch_node(
                     ledger=ledger,
@@ -1102,6 +1104,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                     model_override=args.model,
                     timeout_s=args.timeout_s,
                     runner=runner,
+                    **dispatch_extra,
                 )
             )
         if args.command == "report":

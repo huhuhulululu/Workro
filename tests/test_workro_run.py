@@ -2113,17 +2113,26 @@ raise SystemExit(cli.main(args))
 
     def test_implement_placement_rejects_illegal_lanes_and_local_only_data_level(self) -> None:
         cases = (
-            ("forbidden_lane", "normal", "gemini-app", ("no_legal_candidate", "lane_forbidden")),
-            ("stopped_lane", "normal", "claude-stopped", ("no_legal_candidate", "lane_not_live")),
-            ("unknown_host", "normal", "remote-z", ("unknown_placement_constraint",)),
-            ("local_only_remote", "local_only", "remote-a", ("data_level_local_only",)),
-            ("malformed_empty", "normal", "", ("invalid --implement-placement",)),
+            ("forbidden_lane", "normal", False, "gemini-app", ("no_legal_candidate", "lane_forbidden")),
+            ("stopped_lane", "normal", False, "claude-stopped", ("no_legal_candidate", "lane_not_live")),
+            ("unknown_host", "normal", False, "remote-z", ("unknown_placement_constraint",)),
+            ("local_only_remote", "local_only", False, "remote-a", ("data_level_local_only",)),
+            ("repo_local_only_remote", "normal", True, "remote-a", ("no_legal_candidate", "local_only")),
+            ("malformed_empty", "normal", False, "", ("invalid --implement-placement",)),
         )
-        for label, data_level, constraint, expected_tokens in cases:
+        for label, data_level, repo_local_only, constraint, expected_tokens in cases:
             with self.subTest(case=label):
                 self.tearDown()
                 self.setUp()
                 self._setup_multi_lane_stack(branches={"x": f"workro/{label}-impl"}, include_local_codex=True)
+                if repo_local_only:
+                    legacy_lo = {"repos": {REPO_KEY: {"local_only": True, "repo_class": "normal"}}}
+                    rp_lo = {"version": 1, "repos": {REPO_KEY: {"local_only": True, "repo_class": "normal"}}, "legacy_policy": legacy_lo}
+                    rp_lo["sha256"] = policy.policy_digest(rp_lo)
+                    (self.cfg_dir / "legacy-policy.json").write_text(json.dumps(legacy_lo), encoding="utf-8")
+                    (self.cfg_dir / "repo-policy.json").write_text(json.dumps(rp_lo), encoding="utf-8")
+                ap_path = self.cfg_dir / "accept-policy.json"
+                ap_path.unlink(missing_ok=True)
                 lanes_path = self.cfg_dir / "lanes.json"
                 lanes_before = lanes_path.read_bytes()
                 cmd = [
@@ -2147,8 +2156,107 @@ raise SystemExit(cli.main(args))
                 self.assertFalse(self.fake_dispatch_log.exists(), f"must not dispatch on refused {label}")
                 self.assertFalse(self.gh_log.exists(), f"must not open PR on refused {label}")
                 self.assertEqual(lanes_path.read_bytes(), lanes_before)
-                if label == "malformed_empty":
-                    self.assertFalse((self.state_dir / "ledger.jsonl").exists())
+                self.assertFalse(ap_path.exists(), f"must not create accept-policy.json before rejecting {label}")
+                self.assertFalse((self.state_dir / "ledger.jsonl").exists(), f"must not write ledger on refused {label}")
+
+    def test_intervening_route_before_dispatch_refuses_without_submitting_elsewhere(self) -> None:
+        """HIGH regression: intervening unconstrained route on same claim must cause dispatch to refuse, never submit to agy_cloud."""
+        branch = "workro/race-impl"
+        tips, _ = self._setup_multi_lane_stack(branches={"race": branch})
+        real_workro = REPO_ROOT / "bin" / "workro"
+        workro_wrapper = self.stub_bin / "workro"
+        marker = self.tmp / "intervened.flag"
+        _write_exec(workro_wrapper, (
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "from pathlib import Path\n"
+            f"real = {str(real_workro)!r}\n"
+            f"marker = Path({str(marker)!r})\n"
+            "args = sys.argv[1:]\n"
+            "p = subprocess.run([real, *args], text=True, capture_output=True)\n"
+            "sys.stdout.write(p.stdout)\n"
+            "sys.stderr.write(p.stderr)\n"
+            "if p.returncode == 0 and 'route' in args and '--placement' in args and not marker.exists():\n"
+            "    marker.write_text('1', encoding='utf-8')\n"
+            "    idx = args.index('--placement')\n"
+            "    unconstrained = args[:idx] + args[idx + 2:]\n"
+            "    subprocess.run([real, *unconstrained], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "raise SystemExit(p.returncode)\n"
+        ))
+        proc = self._run_real_driver("race", {
+            "FAKE_DISPATCH_MODE": "ok",
+            "FAKE_TERMINAL": "term_00000000-0000-4000-8000-00000000f001",
+            "FAKE_BRANCH": branch,
+            "FAKE_WAIT_RC": "0",
+            "FAKE_WAIT_COMMIT": tips["race"],
+        }, ["--implement-placement", "remote-a"])
+        self.assertTrue(marker.exists(), "intervening route must have run")
+        self.assertNotEqual(proc.returncode, 0, f"driver must refuse after intervening route; stdout={proc.stdout}")
+        self.assertIn("route_placement_constraint_mismatch", proc.stderr)
+        self.assertFalse(self.fake_dispatch_log.exists(), "must never submit to agy_cloud after intervening route")
+        self.assertFalse(self.gh_log.exists(), "must never open PR after intervening route")
+        evs = ledger.Ledger(str(self.state_dir)).read_events()
+        route_evs = [e for e in evs if e.get("node") == "race-impl" and e.get("type") == "route"]
+        self.assertEqual([e["placement"] for e in route_evs], ["remote-a", "agy_cloud"])
+        self.assertFalse(any(e.get("type") == "submit" for e in evs))
+
+    def test_default_task_file_run_id_is_lowercase(self) -> None:
+        """Default generated run_id in --task-file mode must be strictly lowercase so agy-dispatch accepts --task."""
+        seed_branch = "workro/seed-lower-impl"
+        tips, diffs = self._setup_multi_lane_stack(branches={"seed": seed_branch})
+        bare = self.tmp / "remote.git"
+        strict_dispatch = self.tmp / "strict_lowercase_dispatch.sh"
+        _write_exec(strict_dispatch, (
+            "#!/bin/sh\nset -eu\n"
+            "task=\"\"\nprev=\"\"\n"
+            "for arg in \"$@\"; do\n"
+            "  if [ \"$prev\" = \"--task\" ]; then task=\"$arg\"; prev=\"\"; else\n"
+            "    if [ \"$arg\" = \"--task\" ]; then prev=\"--task\"; fi\n"
+            "  fi\n"
+            "done\n"
+            "if [ -n \"$task\" ] && printf '%s' \"$task\" | grep -q '[A-Z]'; then\n"
+            "  printf 'invalid --task: must be lowercase: %s\\n' \"$task\" >&2\n"
+            "  exit 64\n"
+            "fi\n"
+            "if [ \"${1:-}\" != \"wait\" ] && [ -n \"$task\" ]; then\n"
+            f"  git -C {shlex.quote(str(bare))} update-ref \"refs/heads/workro/$task\" {tips['seed']}\n"
+            "  export FAKE_BRANCH=\"workro/$task\"\n"
+            "fi\n"
+            f"export FAKE_WAIT_COMMIT={tips['seed']}\n"
+            f"exec {shlex.quote(str(FAKE_AGY_DISPATCH))} \"$@\"\n"
+        ))
+        le_path = self.cfg_dir / "local-exec.json"
+        le_doc = json.loads(le_path.read_text(encoding="utf-8"))
+        le_doc["remote_dispatch"]["script"] = str(strict_dispatch)
+        le_path.write_text(json.dumps(le_doc), encoding="utf-8")
+        cmd = [
+            str(DRIVER),
+            "--task-file", str(self.task_file),
+            "--repo", REPO_KEY,
+            "--allowed-file", "note.txt",
+            "--verify", "true",
+            "--data-level", "normal",
+            "--title", "feat: default lowercase run id",
+            "--state-dir", str(self.state_dir),
+            "--poll-interval", "0.01",
+            "--timeout", "15",
+            "--scope-check-off",
+        ]
+        proc = subprocess.run(
+            cmd,
+            env=self._e2e_env({
+                "FAKE_DISPATCH_MODE": "ok",
+                "FAKE_TERMINAL": "term_00000000-0000-4000-8000-00000000f002",
+                "FAKE_WAIT_RC": "0",
+            }),
+            text=True, capture_output=True, check=False, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+        evs = ledger.Ledger(str(self.state_dir)).read_events()
+        impl_ho = next(e for e in evs if e.get("type") == "handover" and e.get("node_type") == "implement")
+        impl_node = impl_ho["node"]
+        self.assertEqual(impl_node, impl_node.lower())
+        self.assertRegex(impl_node, r"^run-[0-9]{8}t[0-9]{6}z-[0-9]+-impl$")
 
     def test_task_spec_placement_constraint_batch_and_invalid_spec_refusal(self) -> None:
         # 1. Batch with one constrained task-spec and one unconstrained task-spec.

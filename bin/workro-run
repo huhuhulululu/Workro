@@ -57,13 +57,13 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         nxt = st_cmd if ("unknown_submitted" in (doc.get("status"), doc.get("reason")) or doc.get("terminal_reason") == "submission_unknown") else cmd
         fail(f"{step} failed (rc={p.returncode}): {detail}", fmt_cmd(nxt, cfg_dir), p.returncode)
     return doc if doc else fail(f"{step} returned invalid JSON", fmt_cmd(cmd, cfg_dir))
-def preflight(cfg_dir: str, repo: str, verify: list[str], env: dict[str, str], retry_failed=False) -> tuple[str, str, str, str, list[str], object, dict | None]:
+def preflight(cfg_dir: str, repo: str, verify: list[str], env: dict[str, str], retry_failed=False, placement=None, data_level=None) -> tuple[str, str, str, str, list[str], object, dict | None]:
     ap_path = Path(cfg_dir, "accept-policy.json")
     try:
         cfg, ap = exec_local.load_local_exec_config(config_dir=cfg_dir), policy.read_optional_config_object(ap_path)
     except (exec_local.ExecLocalError, policy.ConfigFileError) as exc:
         fail(f"preflight: invalid config in {cfg_dir}: {exc}")
-    if (lanes_err := route.preflight_lanes_config(cfg_dir)) and not (retry_failed and lanes_err.startswith("rated_lane_not_live (")):
+    if (lanes_err := route.preflight_lanes_config(cfg_dir, repo=repo if placement is not None else None, placement_constraint=placement, data_level=data_level)) and not (retry_failed and lanes_err.startswith("rated_lane_not_live (")):
         fail(f"preflight: {lanes_err}")
     cfg_repo, sel = cfg.repos.get(repo), cfg.repo_selectors.get(repo)
     if not cfg_repo or not os.path.isdir(cfg_repo):
@@ -209,7 +209,7 @@ def run_task(a, raw_argv, batch=False):
     cfg_dir = os.path.realpath(str(policy.resolve_config_dir(a.config_dir)))
     sd = os.path.realpath(os.path.abspath(os.path.expanduser(a.state_dir or os.environ.get("WORKRO_STATE_DIR") or os.path.join(cfg_dir, "state"))))
     env = dict(os.environ, WORKRO_CONFIG_DIR=cfg_dir, PYTHONPATH=f"{ROOT / 'src'}{os.pathsep}{os.environ['PYTHONPATH']}" if os.environ.get("PYTHONPATH") else str(ROOT / "src"))
-    orca_cmd, git_cmd, repo_path, push_url, verify_cmds, push_cred, ap_doc = preflight(cfg_dir, a.repo, a.verify, env, retry_failed=bool(a.run_id and a.retry_failed))
+    orca_cmd, git_cmd, repo_path, push_url, verify_cmds, push_cred, ap_doc = preflight(cfg_dir, a.repo, a.verify, env, retry_failed=bool(a.run_id and a.retry_failed), placement=getattr(a, "implement_placement", None), data_level=a.data_level)
     if not a.scope_check_off and (sc := scopecheck.check_intake_scope(raw_task, a.allowed_file, repo_path, git_cmd=git_cmd)):
         fail(sc[0], fmt_cmd([str(Path(__file__).resolve()), *raw_argv, "--scope-check-off"], cfg_dir) if sc[1] == scopecheck.EXIT_OUTSIDE else None, sc[1])
     if ap_doc is not None and not batch:
@@ -222,7 +222,7 @@ def run_task(a, raw_argv, batch=False):
         fail(f"plan file missing: {plan_src}")
     now = datetime.now(timezone.utc)
     plan_sha, now_iso = hashlib.sha256(plan_src.read_bytes()).hexdigest(), now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    rid = a.run_id or f"run-{now.strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}"
+    rid = a.run_id or f"run-{now.strftime('%Y%m%dt%H%M%Sz')}-{os.getpid()}"
     run_dir, impl_id, first_review_id = Path(sd, "runs", rid), f"{rid}-impl", f"{rid}-rev"
     resume_cmd = build_resume_cmd(raw_argv, rid, sd)
     node_ref: list[str | None] = [None]
@@ -273,7 +273,7 @@ def run_task(a, raw_argv, batch=False):
             with _submit_lock if batch else nullcontext():
                 failed_set, impl_pl = (dispatch.failed_lanes(evs, nid, attempt, fence=int(evs[ci].get("fence") or 0)) if active_claim else set()), (getattr(a, "implement_placement", None) if nid == impl_id else None)
                 decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
-                overrides = ["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if feedback and nid == impl_id else []
+                overrides = [*(["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if feedback and nid == impl_id else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
                 while True:
                     if not decision.get("placement"):
                         decision = run_json([*base, "route", nid, *(["--placement", impl_pl] if impl_pl is not None else [])], env, cfg_dir, f"route {nid}", st_cmd, capacity_wait=a.timeout if batch else 0).get("decision") or {}

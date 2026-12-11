@@ -897,6 +897,19 @@ def _safe_optional_ledger_str(key: str, val: Any) -> Optional[str]:
     return val
 
 
+def _check_dispatch_placement(consumed: Mapping[str, Any], placement_constraint: Optional[str]) -> Optional[str]:
+    if placement_constraint is None:
+        return None
+    err, _ = route.parse_run_placement_constraint(placement_constraint)
+    if err is not None:
+        return err
+    try:
+        lanes_doc = policy.read_config_object(policy.resolve_config_dir() / "lanes.json")
+    except policy.ConfigFileError:
+        return "invalid_lanes_config"
+    return route.check_route_satisfies_constraint(consumed, placement_constraint, lanes_doc)
+
+
 def dispatch_node(
     *,
     ledger: Ledger,
@@ -912,6 +925,7 @@ def dispatch_node(
     agent_override: Optional[str] = None,
     account_override: Optional[str] = None,
     model_override: Optional[str] = None,
+    placement_constraint: Optional[str] = None,
     timeout_s: Optional[float] = None,
     runner: Optional[Callable[..., Any]] = None,
     now: Optional[float] = None,
@@ -919,6 +933,10 @@ def dispatch_node(
     """Validate preconditions, consume latest fenced route, and invoke exec_local once."""
     if timeout_s is not None and not vm_adapter._valid_timeout(timeout_s):
         return _refuse_dispatch("invalid_timeout")
+    if placement_constraint is not None:
+        pl_err, _ = route.parse_run_placement_constraint(placement_constraint)
+        if pl_err is not None:
+            return _refuse_dispatch(pl_err)
     with ledger.exclusive_lock():
         ctx, err = load_node_state(
             ledger, node_id, find_node_context,
@@ -933,6 +951,8 @@ def dispatch_node(
         )
         if route_err or consumed is None or route_ev is None:
             return _refuse_dispatch(route_err or "missing_route")
+        if pl_check_err := _check_dispatch_placement(consumed, placement_constraint):
+            return _refuse_dispatch(pl_check_err)
         node_type = node.get("type")
         if node_type not in _LOCAL_NODE_TYPES:
             return _refuse_dispatch("unsupported_local_node_type")
@@ -1019,6 +1039,8 @@ def dispatch_node(
         cur_ridx, cur_rev = latest_route_event(cur["events"], node_id)
         if cur_ridx != route_idx or cur_rev != route_ev:
             return "route_changed_at_submit"
+        if pl_recheck_err := _check_dispatch_placement(consumed, placement_constraint):
+            return pl_recheck_err
         if _inflight_cap_exceeded(cur["events"], target_placement, inflight_cap, placement_caps, exec_lane, lane_caps):
             return "workro_inflight_cap"
         return None

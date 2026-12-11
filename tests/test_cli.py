@@ -2745,6 +2745,58 @@ class CliRoutePlacementConstraintTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(rows[0]["reason"], "data_level_local_only")
         self.assertEqual(self.ledger_bytes(), before)
 
+    def test_dispatch_refuses_intervening_route_outside_placement_constraint(self):
+        self._configure_multi_lane()
+        self.intake_plan_claim()
+        # 1. Constrained route lands on grok-remote (remote-a).
+        code_r1, rows_r1, _ = self._route_with("impl-1", "--placement", "grok@remote-a")
+        self.assertEqual(code_r1, 0, rows_r1)
+        self.assertEqual((rows_r1[0]["decision"]["placement"], rows_r1[0]["decision"]["lane_id"]), ("remote-a", "grok-remote"))
+
+        # 2. Intervening unconstrained route on the same claim replaces latest route with codex-local (local).
+        code_r2, rows_r2, _ = self._route_with("impl-1")
+        self.assertEqual(code_r2, 0, rows_r2)
+        self.assertEqual((rows_r2[0]["decision"]["placement"], rows_r2[0]["decision"]["lane_id"]), ("local", "codex-local"))
+
+        before_dispatch = self.ledger_bytes()
+        runner, calls = self.make_runner()
+        # 3. Dispatch carrying the placement constraint refuses cleanly with zero submission.
+        for spec in ("remote-a", "host:remote-a", "grok-remote", "lane:grok-remote", "grok@remote-a"):
+            with self.subTest(spec=spec):
+                with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.config_dir)}):
+                    code_d, rows_d, _ = self.invoke(
+                        "dispatch", "impl-1", "--spec-file", str(self.spec_file),
+                        "--placement", spec, runner=runner,
+                    )
+                self.assertEqual(code_d, 1, rows_d)
+                self.assertFalse(rows_d[0]["dispatched"])
+                self.assertEqual(rows_d[0]["reason"], "route_placement_constraint_mismatch")
+                self.assertEqual(self.ledger_bytes(), before_dispatch)
+                self.assertEqual(calls, [])
+
+        # 4. Malformed / unknown placement constraint on dispatch also refuses cleanly.
+        for bad, exp in (("host:", "invalid_placement_constraint"), ("remote-z", "unknown_placement_constraint")):
+            with self.subTest(bad=bad):
+                with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.config_dir)}):
+                    code_b, rows_b, _ = self.invoke(
+                        "dispatch", "impl-1", "--spec-file", str(self.spec_file),
+                        "--placement", bad, runner=runner,
+                    )
+                self.assertEqual(code_b, 1, rows_b)
+                self.assertFalse(rows_b[0]["dispatched"])
+                self.assertEqual(rows_b[0]["reason"], exp)
+                self.assertEqual(self.ledger_bytes(), before_dispatch)
+                self.assertEqual(calls, [])
+
+        # 5. Dispatch with a matching constraint (codex-local) succeeds normally.
+        with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.config_dir)}):
+            code_ok, rows_ok, _ = self.invoke(
+                "dispatch", "impl-1", "--spec-file", str(self.spec_file),
+                "--placement", "codex-local", runner=runner,
+            )
+        self.assertEqual(code_ok, 0, rows_ok)
+        self.assertTrue(rows_ok[0]["dispatched"])
+
 
 if __name__ == "__main__":
     unittest.main()
