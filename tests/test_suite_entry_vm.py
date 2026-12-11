@@ -943,12 +943,149 @@ class SuiteEntryVMTests(unittest.TestCase):
                 self.assertNotIn(host, full_err)
                 self.assertNotIn(user, full_err)
 
+    def _assert_chunked_redacted_stream(
+        self,
+        pre_eof,
+        post_tail,
+        *,
+        expected_full,
+        expected_tail,
+        forbidden,
+        segment_forbidden=(),
+        full_err=None,
+        placeholder=b"<redacted>",
+        require_pre_flush=True,
+        raw_run_len=None,
+        token_len=None,
+        max_held_bytes=None,
+    ):
+        """Assert chunk-invariant redaction properties across a pre-tail flush and completing tail."""
+        self.assertGreater(len(placeholder), 0)
+        combined = pre_eof + post_tail
+        for tok in forbidden:
+            self.assertNotIn(tok, pre_eof, f"secret {tok!r} leaked in pre_eof")
+            self.assertNotIn(tok, post_tail, f"secret {tok!r} leaked in post_tail")
+            self.assertNotIn(tok, combined, f"secret {tok!r} leaked across pre_eof + post_tail")
+            if full_err is not None:
+                self.assertNotIn(tok, full_err, f"secret {tok!r} leaked in full stderr")
+        for tok in segment_forbidden:
+            self.assertNotIn(tok, pre_eof, f"forbidden bytes {tok!r} leaked in pre_eof")
+            self.assertNotIn(tok, post_tail, f"forbidden bytes {tok!r} leaked in post_tail")
+            self.assertNotIn(tok, combined, f"forbidden bytes {tok!r} leaked across pre_eof + post_tail")
+        self.assertEqual(
+            combined,
+            expected_full,
+            f"concatenated stream mismatch: len(pre_eof)={len(pre_eof)}, len(post_tail)={len(post_tail)}",
+        )
+        self.assertTrue(expected_full.startswith(pre_eof), "pre_eof must be a prefix of the expected redacted stream")
+        if require_pre_flush:
+            self.assertGreater(len(pre_eof), 0, "repeating run must flush before EOF")
+        self.assertEqual(
+            len(pre_eof) % len(placeholder),
+            0,
+            f"pre_eof must end on a whole {placeholder!r} token boundary (len={len(pre_eof)})",
+        )
+        pre_tokens = len(pre_eof) // len(placeholder)
+        self.assertEqual(
+            pre_eof,
+            placeholder * pre_tokens,
+            "pre_eof must consist solely of whole redacted tokens",
+        )
+        self.assertEqual(post_tail, expected_full[len(pre_eof):], "post_tail must be the remaining suffix")
+        self.assertTrue(
+            post_tail.endswith(expected_tail),
+            f"post_tail must end with redacted completing tail {expected_tail!r}",
+        )
+        post_prefix = post_tail[: len(post_tail) - len(expected_tail)]
+        self.assertEqual(
+            len(post_prefix) % len(placeholder),
+            0,
+            f"post_tail prefix before completing tail must be whole {placeholder!r} tokens",
+        )
+        self.assertEqual(
+            post_prefix,
+            placeholder * (len(post_prefix) // len(placeholder)),
+            "post_tail before completing tail must consist solely of whole redacted tokens",
+        )
+        if raw_run_len is not None and token_len is not None:
+            held_raw = raw_run_len - pre_tokens * token_len
+            self.assertGreaterEqual(
+                held_raw,
+                raw_run_len % token_len,
+                "pre_eof cannot flush more complete tokens than exist in the pre-tail run",
+            )
+            if max_held_bytes is not None:
+                self.assertLessEqual(
+                    held_raw,
+                    max_held_bytes,
+                    f"held buffer exceeded bound: {held_raw} > {max_held_bytes}",
+                )
+
+    def test_chunked_redacted_stream_assertion_catches_partial_token_leaks(self):
+        rep_tok = ("ab" * 8).encode()
+        run_len = len(b"ab" * (18 * 2049))
+        expected_full = b"<redacted>" * 4611 + b"Z\n"
+        expected_tail = b"<redacted>Z\n"
+        forbidden = (FAKE_HOST.encode(), rep_tok, b"ababab", b"m_synth_1", b"acct-free-1")
+        common = dict(
+            expected_full=expected_full,
+            expected_tail=expected_tail,
+            forbidden=forbidden,
+            raw_run_len=run_len,
+            token_len=len(rep_tok),
+            max_held_bytes=8192 + len(rep_tok),
+        )
+
+        # Legal chunkings pass, including the 2560-byte (256-token) shift observed under parallel load.
+        for pre_tokens in (4610, 4354, 4098):
+            pre_eof = b"<redacted>" * pre_tokens
+            post_tail = b"<redacted>" * (4610 - pre_tokens) + expected_tail
+            with self.subTest(legal_pre_tokens=pre_tokens):
+                self._assert_chunked_redacted_stream(pre_eof, post_tail, full_err=expected_full, **common)
+
+        # Synthetic splits where a partial token or secret leaks must fail.
+        bad_splits = (
+            ("partial_secret_in_pre_eof", b"<redacted>" * 4610 + b"ab", b"ab" * 7 + b"Z\n", None),
+            ("partial_secret_with_redacted_tail", b"<redacted>" * 4609 + b"abab", b"<redacted>Z\n", None),
+            ("partial_secret_placeholder_len", b"<redacted>" * 4609 + b"ab" * 5, b"ab" * 3 + b"<redacted>Z\n", None),
+            ("split_placeholder_across_boundary", b"<redacted>" * 4609 + b"<red", b"acted><redacted>Z\n", None),
+            ("host_leaked_in_full_err", b"<redacted>" * 4610, expected_tail, expected_full + FAKE_HOST.encode()),
+            ("missing_completing_tail", b"<redacted>" * 4611, b"Z\n", None),
+            ("no_pre_eof_flush", b"", expected_full, None),
+            ("held_buffer_exceeds_bound", b"<redacted>" * 100, b"<redacted>" * 4510 + expected_tail, None),
+        )
+        for name, pre_eof, post_tail, full_err in bad_splits:
+            with self.subTest(bad_split=name):
+                with self.assertRaises(AssertionError):
+                    self._assert_chunked_redacted_stream(
+                        pre_eof,
+                        post_tail,
+                        full_err=pre_eof + post_tail if full_err is None else full_err,
+                        **common,
+                    )
+
+        # Sibling cap-boundary case: leaking 'ab' when 'aa' is swallowed must fail.
+        with self.subTest(bad_split="cap_boundary_ab_leak"):
+            with self.assertRaises(AssertionError):
+                self._assert_chunked_redacted_stream(
+                    b"<redacted>" * 4096,
+                    b"ab\n",
+                    expected_full=b"<redacted>" * 4096 + b"<redacted>\n",
+                    expected_tail=b"<redacted>\n",
+                    forbidden=(b"aa", b"aab", b"cc", b"dd"),
+                    segment_forbidden=(b"ab",),
+                    full_err=b"<redacted>" * 4096 + b"ab\n",
+                    raw_run_len=8193,
+                    token_len=2,
+                    max_held_bytes=8192,
+                )
+
     def test_remote_stderr_repeating_token_stream_bounds_held_buffer(self):
         account_val = self.st / "account.val"
 
         # 1) Newline-free repeating-token run > 64 KiB followed by a completing tail.
         #    16-byte repeating token ("ab" * 8) with 4098-byte chunks (73764 B > 64 KiB): every flush
-        #    ends on a non-zero proper-prefix suffix (< max_tok) and 4610 tokens redact to 46100 B
+        #    ends on a token boundary with held buffer bounded, and 4611 tokens redact to 46110 B
         #    (< 65536 B stderr_cap), keeping the completing tail visible under stderr_cap.
         with self.subTest(case="repeating_gt_64kib_with_completing_tail"):
             shutil.rmtree(self.slot, ignore_errors=True)
@@ -964,12 +1101,19 @@ class SuiteEntryVMTests(unittest.TestCase):
                 [run_bytes, tail_bytes], extra_env={"WORKRO_VM_SSH_USER": rep_tok}, chunk_size=4098
             )
             self.assertEqual(rc, 32, full_err.decode(errors="replace"))
-            self.assertEqual(pre_eof, b"<redacted>" * 4610)
-            self.assertEqual(len(run_bytes) - 4610 * len(rep_tok), 4)
-            self.assertLess(len(run_bytes) - 4610 * len(rep_tok), max_tok)
-            self.assertEqual(post_tail, b"<redacted>Z\n")
-            self.assertNotIn(rep_tok.encode(), full_err)
-            self.assertNotIn(b"ababab", full_err)
+            self.assertEqual(len(run_bytes) % len(rep_tok), 4)
+            self.assertLess(len(run_bytes) % len(rep_tok), max_tok)
+            self._assert_chunked_redacted_stream(
+                pre_eof,
+                post_tail,
+                expected_full=b"<redacted>" * 4611 + b"Z\n",
+                expected_tail=b"<redacted>Z\n",
+                forbidden=(FAKE_HOST.encode(), rep_tok.encode(), b"ababab", b"m_synth_1", b"acct-free-1"),
+                full_err=full_err,
+                raw_run_len=len(run_bytes),
+                token_len=len(rep_tok),
+                max_held_bytes=8192 + max_tok,
+            )
 
         # 2) Short 2-byte repeating token ("aa") that is also a prefix of longer token ("aa-longtail"):
         #    both even and odd runs flush before EOF with held suffix < max_tok and no leftover tail.
@@ -1039,11 +1183,18 @@ class SuiteEntryVMTests(unittest.TestCase):
                         )
                         self.assertEqual(rc, 32, full_err.decode(errors="replace"))
                         self.assertEqual(after_8192, b"")
-                        self.assertEqual(after_8193, b"<redacted>" * 4096)
-                        self.assertEqual(post_tail, want_post)
-                        self.assertNotIn(b"ab", after_8193 + post_tail)
-                        for tok in (b"aa", b"aab", b"cc", b"dd"):
-                            self.assertNotIn(tok, full_err)
+                        self._assert_chunked_redacted_stream(
+                            after_8193,
+                            post_tail,
+                            expected_full=b"<redacted>" * 4096 + want_post,
+                            expected_tail=want_post,
+                            forbidden=(b"aa", b"aab", b"cc", b"dd"),
+                            segment_forbidden=(b"ab",),
+                            full_err=full_err,
+                            raw_run_len=8193,
+                            token_len=2,
+                            max_held_bytes=8192,
+                        )
             finally:
                 for p in (host_val, vmid_val, account_val):
                     if p.exists():
