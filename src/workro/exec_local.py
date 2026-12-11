@@ -524,50 +524,47 @@ def _validate_owned_file_entry(entry: Any) -> str:
 def _expected_gateway_provider(
     *,
     lane: Any,
-    agent: Any,
+    agent: Any = None,
     config_dir: Optional[Union[str, Path]],
     lanes_config: Optional[Union[Mapping[str, LaneConfig], Mapping[str, Any]]],
     keyallow_map: Mapping[str, str],
 ) -> Optional[str]:
+    del agent  # Never borrow the requesting agent's provider; resolve strictly from the lane.
     lane_str = lane if _is_canonical_str(lane) else None
-    agent_str = agent if _is_canonical_str(agent) else None
-    if lane_str is not None:
-        lanes_map: Optional[Mapping[str, LaneConfig]] = None
-        if lanes_config is not None:
-            if isinstance(lanes_config, Mapping) and "lanes" in lanes_config:
-                try:
-                    lanes_map = _parse_lanes_config_doc(lanes_config)
-                except ExecLocalError:
-                    return None
-            elif isinstance(lanes_config, Mapping) and all(isinstance(v, LaneConfig) for v in lanes_config.values()):
-                lanes_map = lanes_config
-            else:
-                return None
-        else:
-            lanes_path = resolve_config_dir(config_dir) / "lanes.json"
+    if lane_str is None:
+        return None
+    lanes_map: Optional[Mapping[str, LaneConfig]] = None
+    if lanes_config is not None:
+        if isinstance(lanes_config, Mapping) and "lanes" in lanes_config:
             try:
-                lanes_doc = read_config_object(lanes_path)
-            except ConfigFileError as exc:
-                if exc.kind != "missing":
-                    return None
-                lanes_map = None
-            else:
-                try:
-                    lanes_map = _parse_lanes_config_doc(lanes_doc)
-                except ExecLocalError:
-                    return None
-        if lanes_map is not None and lane_str in lanes_map:
-            entry = lanes_map[lane_str]
-            acct_lane = entry.account_lane or entry.agent or agent_str
-            if acct_lane is not None and acct_lane in keyallow_map:
-                return keyallow_map[acct_lane]
-            if entry.account_lane is None and lane_str in keyallow_map:
-                return keyallow_map[lane_str]
+                lanes_map = _parse_lanes_config_doc(lanes_config)
+            except ExecLocalError:
+                return None
+        elif isinstance(lanes_config, Mapping) and all(isinstance(v, LaneConfig) for v in lanes_config.values()):
+            lanes_map = lanes_config
+        else:
             return None
-        if lane_str in keyallow_map:
-            return keyallow_map[lane_str]
-    if agent_str is not None and agent_str in keyallow_map:
-        return keyallow_map[agent_str]
+    else:
+        lanes_path = resolve_config_dir(config_dir) / "lanes.json"
+        try:
+            lanes_doc = read_config_object(lanes_path)
+        except ConfigFileError as exc:
+            if exc.kind != "missing":
+                return None
+            lanes_map = None
+        else:
+            try:
+                lanes_map = _parse_lanes_config_doc(lanes_doc)
+            except ExecLocalError:
+                return None
+    if lanes_map is not None and lane_str in lanes_map:
+        entry = lanes_map[lane_str]
+        acct_lane = entry.account_lane or entry.agent
+        if acct_lane is not None:
+            return keyallow_map.get(acct_lane)
+        return keyallow_map.get(lane_str)
+    if lane_str in keyallow_map:
+        return keyallow_map[lane_str]
     return None
 
 
@@ -600,8 +597,16 @@ def _validate_launch_model(value, model, config_dir=None, lane=None, *, agent=No
             lanes_config=lanes_config,
             keyallow_map=keyallow_map,
         )
-        if expected_provider is None or provider != expected_provider:
-            raise ExecLocalError("invalid launch_model", code="invalid_launch_model")
+        if expected_provider is None:
+            raise ExecLocalError(
+                "lane declares no gateway provider for qualified launch_model",
+                code="invalid_launch_model",
+            )
+        if provider != expected_provider:
+            raise ExecLocalError(
+                "qualified launch_model provider does not match lane provider",
+                code="invalid_launch_model",
+            )
 
 
 def validate_dispatch(

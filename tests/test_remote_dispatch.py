@@ -3267,6 +3267,75 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(calls, [])
                 self.assertEqual(bad_ledger.read_events(), before_events)
 
+    def test_issue41_remote_dispatch_validates_qualified_launch_model_with_lane(self) -> None:
+        self._configure_remote_env()
+        cfg_doc = json.loads((self.config_dir / "config.json").read_text(encoding="utf-8"))
+        cfg_doc["gateway_prefix"] = "acme-gw"
+        (self.config_dir / "config.json").write_text(json.dumps(cfg_doc), encoding="utf-8")
+        (self.config_dir / "keyallow-map.json").write_text(
+            json.dumps({"lanes": {"codex": "codex", "agy": "agy-cli"}}),
+            encoding="utf-8",
+        )
+        lanes_doc = json.loads((self.config_dir / "lanes.json").read_text(encoding="utf-8"))
+        lanes_doc["lanes"].append({
+            "id": "untyped-vm",
+            "placement": "vm_pro", "priority": 1, "key": "direct", "status": "live",
+            "entry": "scripts/cloud/agy-dispatch.sh",
+            "submit_point": "remote_dispatch_invoked",
+            "reject_codes": [17, "REJECTED_PREFLIGHT"],
+            "probe": "fixture probe", "source": "plan §7",
+        })
+        (self.config_dir / "lanes.json").write_text(json.dumps(lanes_doc), encoding="utf-8")
+
+        from workro import rule_bundle
+        local_digest = rule_bundle.rules_digest(self.repo_dir)
+        valid_qualified = "acme-gw/codex/gpt-5.4-high"
+        rec_ok = exec_local.DispatchRecord(
+            node_id="n-i41-ok", task_id="t-i41-ok", attempt_id=1,
+            lane="codex-vm", agent="codex", model="gpt-5.4", effort="high",
+            account_handle="acct-a1", target_repo_key=self.REPO, base_sha=self.base_sha,
+            owned_files=("src/app.py",), spec_text="Qualified remote test",
+            node_type="implement", family="openai", fence=1,
+            launch_model=valid_qualified, rules_digest=local_digest,
+        )
+        calls: List[List[str]] = []
+
+        def fake_runner(argv, **kwargs):
+            calls.append(list(argv))
+            if argv and argv[0] == "ssh":
+                return self._preflight_ok_result()
+            task_val = argv[argv.index("--task") + 1]
+            return exec_local.CommandResult(0, f"terminal=term-i41 branch=workro/{task_val}\n", "")
+
+        ledger_ok = Ledger(str(self.root / "state-i41-ok"))
+        res_ok = remote_dispatch.execute_remote(
+            rec_ok, placement="vm_pro", ledger=ledger_ok,
+            handover={"node": "n-i41-ok", "data_level": "normal"},
+            config_dir=self.config_dir, runner=fake_runner, now=1700001400.0,
+        )
+        self.assertEqual((res_ok.status, res_ok.submitted), ("submitted", True), res_ok.reason)
+        dispatch_argv = next(cmd for cmd in calls if cmd[0] == str(FAKE_SCRIPT))
+        self.assertEqual(dispatch_argv[dispatch_argv.index("--model") + 1], valid_qualified)
+        submit_ev = next(e for e in ledger_ok.read_events() if e["type"] == "submit")
+        self.assertEqual(submit_ev["launch_model"], valid_qualified)
+
+        # Mismatched provider and undeclared lane both fail closed with zero runner calls and zero ledger writes.
+        for label, bad_rec in (
+            ("wrong_provider", dataclasses.replace(rec_ok, node_id="n-i41-bad-prov", launch_model="acme-gw/agy-cli/gpt-5.4-high")),
+            ("undeclared_lane", dataclasses.replace(rec_ok, node_id="n-i41-untyped", lane="untyped-vm")),
+        ):
+            with self.subTest(case=label):
+                calls.clear()
+                ledger_bad = Ledger(str(self.root / f"state-i41-{label}"))
+                res_bad = remote_dispatch.execute_remote(
+                    bad_rec, placement="vm_pro", ledger=ledger_bad,
+                    handover={"node": bad_rec.node_id, "data_level": "normal"},
+                    config_dir=self.config_dir, runner=fake_runner, now=1700001410.0,
+                )
+                self.assertEqual((res_bad.status, res_bad.submitted, res_bad.reason), ("rejected", False, "invalid_launch_model"))
+                self.assertEqual(calls, [])
+                self.assertEqual(ledger_bad.read_events(), [])
+
 
 class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
     """Tests for remote-a Codex/Grok dispatch, poll, collect, and release via Orca CLI."""
@@ -6087,6 +6156,65 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, "rules_file_unreadable"))
         self.assertIn("fetch", git_cmds)
         self.assertNotEqual(res.reason, "deadline_exceeded")
+
+    def test_issue41_orca_remote_validates_qualified_launch_model_with_lane(self) -> None:
+        lanes_doc = {
+            "stages": [
+                {"name": "build", "placement_constraint": "any"},
+                {"name": "review", "placement_constraint": "any"},
+            ],
+            "lanes": [
+                {
+                    "id": "codex-remote", "agent": "codex", "account_lane": "codex",
+                    "placement": "remote-a", "priority": 0, "key": "direct", "status": "live",
+                    "entry": "orca orchestration worker-start",
+                    "submit_point": "orca_remote_worker_start_invoked",
+                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
+                    "probe": "fixture probe", "source": "plan §7",
+                }
+            ],
+        }
+        self._write_orca_local_exec(lanes=lanes_doc)
+        cfg_doc = json.loads((self.config_dir / "config.json").read_text(encoding="utf-8"))
+        cfg_doc["gateway_prefix"] = "acme-gw"
+        (self.config_dir / "config.json").write_text(json.dumps(cfg_doc), encoding="utf-8")
+        (self.config_dir / "keyallow-map.json").write_text(
+            json.dumps({"lanes": {"codex": "codex", "grok": "grok"}}),
+            encoding="utf-8",
+        )
+        valid_qualified = "acme-gw/codex/gpt-5.4-high"
+        rec_ok = dataclasses.replace(
+            self._make_record(node_id="n-i41-orca-ok", task_id="t-i41-orca"),
+            launch_model=valid_qualified,
+        )
+        orca_calls: List[List[str]] = []
+
+        def fake_orca_runner(argv, **kwargs):
+            if argv and argv[0] == "git":
+                p = subprocess.run(argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"), capture_output=True, text=True)
+                return exec_local.CommandResult(p.returncode, p.stdout, p.stderr)
+            orca_calls.append(list(argv))
+            return exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_i41orca"}}), "")
+
+        ledger_ok = Ledger(str(self.root / "state-i41-orca-ok"))
+        res_ok = remote_dispatch.execute_remote(
+            rec_ok, placement="remote-a", ledger=ledger_ok,
+            config_dir=self.config_dir, runner=fake_orca_runner, now=1700001420.0,
+        )
+        self.assertEqual((res_ok.status, res_ok.submitted), ("submitted", True))
+        self.assertEqual(len(orca_calls), 1)
+        self.assertEqual(orca_calls[0][orca_calls[0].index("--model") + 1], valid_qualified)
+
+        orca_calls.clear()
+        ledger_bad = Ledger(str(self.root / "state-i41-orca-bad"))
+        res_bad = remote_dispatch.execute_remote(
+            dataclasses.replace(rec_ok, node_id="n-i41-orca-bad", launch_model="acme-gw/grok/gpt-5.4-high"),
+            placement="remote-a", ledger=ledger_bad,
+            config_dir=self.config_dir, runner=fake_orca_runner, now=1700001430.0,
+        )
+        self.assertEqual((res_bad.status, res_bad.submitted, res_bad.reason), ("rejected", False, "invalid_launch_model"))
+        self.assertEqual(orca_calls, [])
+        self.assertEqual(ledger_bad.read_events(), [])
 
 
 if __name__ == "__main__":

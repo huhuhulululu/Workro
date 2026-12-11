@@ -13,7 +13,7 @@ from .policy import (ConfigFileError, load_json_config, load_repo_policy, merge_
                      read_config_object, read_optional_config_object, resolve_config_dir,
                      validate_routing_catalog, _entry_explicitly_allows_egress)
 from .scheduler import _resolve_claimed_and_model
-from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, strict_reading_token, valid_launch_model
+from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, parse_qualified_launch_model, strict_reading_token, valid_launch_model
 from .readings import restrict_lane_accounts
 from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, WORK_KINDS,
                      GROUPS, MEMBERS, PAID_REGISTER, WINDOWS, ACCOUNT, LANE, LANES,
@@ -516,6 +516,15 @@ def _resolve_forbidden_families(writer, routing):
     return None, frozenset(forbidden)
 
 
+def _launch_model_banned(value, disabled):
+    if disabled is None:
+        return False
+    if _normalize_model(value, disabled) is None:
+        return True
+    qualified = parse_qualified_launch_model(value)
+    return qualified is not None and _normalize_model(qualified[2], disabled) is None
+
+
 def _invalid_launch_models(routing):
     ratings = routing.get("ratings") if isinstance(routing, dict) else None
     disabled = _disabled_model_set(routing)
@@ -524,7 +533,7 @@ def _invalid_launch_models(routing):
         for index, rating in enumerate(ratings if isinstance(ratings, list) else ())
         if isinstance(rating, dict) and "launch_model" in rating
         and (not valid_launch_model(rating["launch_model"], rating.get("model"))
-             or (disabled is not None and _normalize_model(rating["launch_model"], disabled) is None))
+             or _launch_model_banned(rating["launch_model"], disabled))
     ]
 
 

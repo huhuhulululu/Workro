@@ -1332,6 +1332,52 @@ class RouteBoundaryTest(unittest.TestCase):
         self.x["node"]["type"] = "unrated"
         self.assertEqual(self.run_route()["reason"], "no_legal_candidate")
 
+    def test_issue41_disabled_model_caught_for_bare_and_qualified_launch_model(self):
+        from workro.route import preflight_lanes_config
+
+        base_rating = self.x["config"]["routing"]["ratings"][0]
+        rating_id = base_rating["id"]
+        model = base_rating["model"]
+        banned_bare = f"{model}-high"
+        banned_qualified = f"acme-gw/codex/{banned_bare}"
+        allowed_qualified = f"acme-gw/codex/{model}-medium"
+
+        for disabled_entry in (
+            [{"model": banned_bare, "source": "test"}],
+            [banned_bare],
+            [{"model": banned_bare.upper(), "source": "test"}],
+        ):
+            for launch_model in (banned_bare, banned_qualified):
+                with self.subTest(disabled=disabled_entry, launch_model=launch_model):
+                    cfg = json.loads(json.dumps(self.x["config"]))
+                    cfg["routing"]["ratings"][0]["launch_model"] = launch_model
+                    cfg["routing"]["disabled_models"] = disabled_entry
+                    res = route(self.x["node"], cfg, self.x["snapshot"], self.x["now"])
+                    self.assertEqual(res["reason"], "invalid_launch_model")
+                    self.assertIn({"cand": rating_id, "reason": "invalid_launch_model"}, res["excluded"])
+
+                    with config_test_dir() as cfg_dir:
+                        root = Path(cfg_dir)
+                        (root / "routing.json").write_text(json.dumps(cfg["routing"]), encoding="utf-8")
+                        (root / "lanes.json").write_text(json.dumps(cfg["lanes"]), encoding="utf-8")
+                        limits_doc = dict(cfg["limits"], plane_caps={"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}})
+                        (root / "limits.json").write_text(json.dumps(limits_doc), encoding="utf-8")
+                        loaded = load_config(config_dir=root)
+                        self.assertIn("invalid_launch_model", loaded.get("reason", ""))
+                        self.assertIn(rating_id, loaded["reason"])
+                        preflight_err = preflight_lanes_config(root)
+                        self.assertIsNotNone(preflight_err)
+                        self.assertIn("invalid_launch_model", preflight_err)
+                        self.assertIn(rating_id, preflight_err)
+
+        # Non-banned third segment in qualified form is not falsely rejected.
+        cfg_ok = json.loads(json.dumps(self.x["config"]))
+        cfg_ok["routing"]["ratings"][0]["launch_model"] = allowed_qualified
+        cfg_ok["routing"]["disabled_models"] = [{"model": banned_bare, "source": "test"}]
+        res_ok = route(self.x["node"], cfg_ok, self.x["snapshot"], self.x["now"])
+        self.assertNotEqual(res_ok.get("reason"), "invalid_launch_model")
+        self.assertEqual(res_ok["launch_model"], allowed_qualified)
+
     def test_requested_and_group_family_excluded_when_actual_unknown(self):
         self.x["node"]["writer"] = {"requested_family": "xai", "group": "openai"}
         self.assertEqual(self.run_route()["agent"], "agy")

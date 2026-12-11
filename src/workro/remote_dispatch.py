@@ -1225,7 +1225,7 @@ def _execute_orca_remote(
         return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="invalid_launch_model")
     if dispatch.launch_model is not None:
         try:
-            exec_local._validate_launch_model(dispatch.launch_model, dispatch.model, config_dir)
+            exec_local._validate_launch_model(dispatch.launch_model, dispatch.model, config_dir, lane=dispatch.lane)
         except exec_local.ExecLocalError as exc:
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=exc.code)
     eff_timeout = orca_cfg.timeouts.submit_s if timeout_s is None else timeout_s
@@ -1779,7 +1779,7 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="invalid_launch_model")
     if dispatch.launch_model is not None:
         try:
-            exec_local._validate_launch_model(dispatch.launch_model, dispatch.model, config_dir)
+            exec_local._validate_launch_model(dispatch.launch_model, dispatch.model, config_dir, lane=dispatch.lane)
         except exec_local.ExecLocalError as exc:
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=exc.code)
     eff_timeout, eff_purpose = (exec_local.DEFAULT_EXEC_TIMEOUT_S if timeout_s is None else timeout_s), (purpose if purpose is not None else ((node.get("purpose") if isinstance(node, Mapping) and node.get("purpose") is not None else None) or f"{dispatch.node_type}:{dispatch.node_id}"))
