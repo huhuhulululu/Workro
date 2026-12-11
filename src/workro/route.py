@@ -1725,7 +1725,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
 
     limits = config.get("limits")
     lane_caps, lane_caps_ok = _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)
-    _, plane_error = _parse_plane_caps(limits)
+    plane_caps, plane_error = _parse_plane_caps(limits)
     if plane_error:
         return blocked(plane_error, readings_at=taken, task_id=task_id)
     if not lane_caps_ok or lane_caps is None:
@@ -1751,6 +1751,16 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     local_ok = _local_capacity_ok(snapshot, config, fresh)
 
     lane_list = lanes_cfg.get("lanes") if isinstance(lanes_cfg.get("lanes"), list) else []
+    if isinstance(inflight_by_plane, Mapping):
+        plane_loads = inflight_by_plane
+    else:
+        plane_loads = {}
+        for lane in lane_list:
+            if isinstance(lane, dict):
+                n = _positive_count(lane_inflight, lane.get("id"))
+                if n:
+                    plane = _plane_of(lane.get("placement"))
+                    plane_loads[plane] = plane_loads.get(plane, 0) + n
     allowed = snapshot.get("key_allow") if isinstance(snapshot.get("key_allow"), list) else []
     parsed_accounts = parse_accounts(accounts, routing, lanes_cfg, now=now) if fresh else None
     paid_readings = {(item.lane, item.account, item.group): item for item in parsed_accounts or ()}
@@ -1828,6 +1838,12 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 reason = "review_placement_not_deliverable"
             elif lane_id_str in lane_caps and lane_inflight.get(lane_id_str, 0) >= lane_caps[lane_id_str]:
                 reason = "lane_inflight_cap"
+            elif (
+                (plane := _plane_of(lane.get("placement"))) not in ("", "local")
+                and type(plane_caps.get(plane)) is int
+                and _positive_count(plane_loads, plane) >= plane_caps[plane]
+            ):
+                reason = "plane_inflight_cap"
             else:
                 reason = remote_dispatch_exclusion(
                     rating_agent, lane.get("placement"), orca_config=orca_remote_cfg
@@ -1940,56 +1956,48 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 if permitted and all(a.get("state") == "exhausted" and not _reading_reset_stale(a, now_dt) for a in permitted):
                     excluded.append({"cand": label, "reason": "key_allows_only_exhausted"})
 
-    if isinstance(inflight_by_plane, Mapping):
-        plane_loads = inflight_by_plane
-    else:
-        plane_loads = {}
-        for lane in lane_list:
-            if isinstance(lane, dict):
-                n = _positive_count(lane_inflight, lane.get("id"))
-                if n:
-                    plane = _plane_of(lane.get("placement"))
-                    plane_loads[plane] = plane_loads.get(plane, 0) + n
+    def _off_machine(c):
+        return _plane_of(c[1].get("placement")) not in ("", "local")
 
-    healthy_planes = {
-        _plane_of(c[1].get("placement")) for c in candidates if not _weekly_behind(c[2])
-    }
-    # Plane load and soft_cap reorder only when several off-machine lanes compete.
-    # One off-machine lane keeps its priority; load is then only a tie-break.
-    off_machine = {
-        c[1].get("id") for c in candidates
-        if _plane_of(c[1].get("placement")) not in ("", "local")
-    }
-    spread = len(off_machine) > 1
-
-    def _spread_key(c):
+    def _rank_prefix(c):
         lane = c[1]
-        cap = lane.get("soft_cap")
-        lid = lane.get("id", "")
-        plane = _plane_of(lane.get("placement"))
-        behind = _weekly_behind(c[2]) and any(other != plane for other in healthy_planes)
-        plane_n = _positive_count(plane_loads, plane)
-        over_soft = type(cap) is int and cap >= 0 and _positive_count(lane_inflight, lid) >= cap
         return (
             node_type == "review" and lane.get("placement") != "remote-a",
             _work_kind_rank(c[0], node_work_kinds),
-            behind,
-            plane_n if spread else 0,
-            over_soft if spread else False,
             _priority(lane) if node_type == "implement" else 0,
             _priority(c[0]),
             _priority(lane),
-            0 if spread else plane_n,
-            False if spread else over_soft,
             c[2].get("paid") is True,
-            -c[3],
-            c[2].get("account", ""),
-            _positive_count(lane_inflight, lid),
-            lid,
-            c[0].get("id", ""),
         )
 
-    candidates.sort(key=_spread_key)
+    def _rank_tail(c):
+        lane = c[1]
+        lid = lane.get("id", "")
+        return (-c[3], c[2].get("account", ""), _positive_count(lane_inflight, lid), lid, c[0].get("id", ""))
+
+    # Spread only reorders off-machine candidates that already tie on kind, priority, and paid.
+    healthy = {_plane_of(c[1].get("placement")) for c in candidates if _off_machine(c) and not _weekly_behind(c[2])}
+
+    def _spread_tuple(c):
+        lane = c[1]
+        lid = lane.get("id", "")
+        plane = _plane_of(lane.get("placement"))
+        cap = lane.get("soft_cap")
+        behind = _weekly_behind(c[2]) and any(other != plane for other in healthy)
+        over = type(cap) is int and cap >= 0 and _positive_count(lane_inflight, lid) >= cap
+        return (behind, _positive_count(plane_loads, plane), over)
+
+    candidates.sort(key=lambda c: _rank_prefix(c) + _rank_tail(c))
+    buckets = {}
+    for idx, cand in enumerate(candidates):
+        if _off_machine(cand):
+            buckets.setdefault(_rank_prefix(cand), []).append(idx)
+    for idxs in buckets.values():
+        if len(idxs) < 2:
+            continue
+        ranked = sorted((candidates[i] for i in idxs), key=lambda c: _spread_tuple(c) + _rank_tail(c))
+        for idx, cand in zip(idxs, ranked):
+            candidates[idx] = cand
 
     if not candidates and matched_lanes:
         for lane in matched_lanes:
