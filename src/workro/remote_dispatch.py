@@ -2,7 +2,7 @@
 from __future__ import annotations
 import collections, dataclasses, datetime, hashlib, math, os, pathlib, re, selectors, shlex, subprocess, sys, tempfile, time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
-from . import accept, exec_local, ledger as _ledger, policy, remote_adapter, vm_adapter
+from . import accept, exec_local, ledger as _ledger, load_telemetry, policy, remote_adapter, rule_bundle, vm_adapter
 DEFAULT_COLLECT_TIMEOUT_S, SUBMIT_POINT, VALID_WHERES, NO_REAL_SAMPLES_LINE, ALLOWED_FILES_PREFIX = 5400.0, "remote_dispatch_invoked", ("cloud", "local"), "真实样本：无（仅合成夹具与桩，不含任何真实数据与凭据）", "允许写入的文件："
 DEADLINE_UTC_PREFIX = "截止时间（UTC）："
 ACCEPTANCE_ENV_LINE = "验收环境：macOS，临时目录位于符号链接下，测试使用临时目录前需用 os.path.realpath 解析为真实路径"
@@ -505,7 +505,7 @@ def _print_cloud_ask(wt: Optional[str]) -> None:
             print("\n".join(lines), file=sys.stderr)
 def _event(rec: Any, placement: str, ts: float, ev_type: str, **extra: Any) -> Dict[str, Any]:
     inc = extra.pop("include_fence", True)
-    base = exec_local._base_ledger_event(ev_type, rec, ts, include_fence=inc) if isinstance(rec, exec_local.DispatchRecord) else {"type": ev_type, "node": rec.node_id, "graph": rec.task_id, "feature": rec.task_id, "node_type": rec.node_type, "agent": rec.agent, "model": rec.model, "effort": rec.effort, "account": rec.account_handle, "family": rec.family, "attempt": rec.attempt_id, "timestamp": ts, "sample_ref": rec.dispatch_id, "branch": rec.branch, "repo": rec.target_repo_key, "sha": rec.base_sha, "fence": rec.fence if inc else None}
+    base = exec_local._base_ledger_event(ev_type, rec, ts, include_fence=inc) if isinstance(rec, exec_local.DispatchRecord) else {"type": ev_type, "node": rec.node_id, "graph": rec.task_id, "feature": rec.task_id, "node_type": rec.node_type, "agent": rec.agent, "model": rec.model, "effort": rec.effort, "account": rec.account_handle, "family": rec.family, "attempt": rec.attempt_id, "timestamp": ts, "sample_ref": rec.dispatch_id, "branch": rec.branch, "repo": rec.target_repo_key, "sha": rec.base_sha, "rules_digest": rec.rules_digest, "fence": rec.fence if inc else None}
     return {k: v for k, v in {**base, "placement": placement, "lane": rec.lane, "launch_model": rec.launch_model, **extra}.items() if v is not None}
 def _submit_state(events: Sequence[Mapping[str, Any]], ex: exec_local.ExecutionResult) -> Tuple[Optional[Mapping[str, Any]], Optional[str]]:
     sub = next(((i, e) for i in range(len(events) - 1, -1, -1) for e in (events[i],) if e.get("type") == "submit" and (e.get("node"), e.get("attempt"), e.get("sample_ref")) == (ex.node_id, ex.attempt_id, ex.dispatch_id)), None)
@@ -532,6 +532,14 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         if err := _check_remote_worktree(cfg, float(eff_timeout), runner):
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=err)
         try:
+            lcfg_rules = exec_local.load_local_exec_config(config_dir=config_dir)
+        except exec_local.ExecLocalError as exc:
+            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=exc.code)
+        verified_digest, rules_err = rule_bundle.verify_checkout_rules(lcfg_rules.repos.get(dispatch.target_repo_key), dispatch.rules_digest)
+        if rules_err or not verified_digest:
+            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=rules_err or rule_bundle.RULES_UNREADABLE_REASON)
+        dispatch = dataclasses.replace(dispatch, rules_digest=verified_digest)
+        try:
             ts = _resolve_clock_ts(now, clock)
             prompt = _compose_remote_prompt(dispatch, handover, node, events, cfg["wait_timeout_s"], now=ts)
             spec_file = exec_local._write_spec_file(_ledger.resolve_state_dir(ledger.state_dir), dataclasses.replace(dispatch, spec_text=prompt), readonly_review=(dispatch.node_type == "review"))
@@ -544,6 +552,7 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
             binding += ":attempt_task"
         host_args = ["--host", cfg["host"]] if cfg["host"] is not None else []
         argv = [cfg["script"], *host_args, "--where", cfg["where"], "--worktree", cfg["worktree"], "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.launch_model or dispatch.model, "--base", eff_base, "--purpose", eff_purpose]
+        before_load = load_telemetry.sample_local_load()
         ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg["script"])))
         rc, stdout, stderr, run_err = _run_wait(argv, float(eff_timeout), runner, require_complete_stderr=True)
         if run_err == "entry_exec_failed":
@@ -580,7 +589,7 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
             uncertain = dataclasses.replace(dispatch, branch=br or expected_branch)
             ledger.append_many([_event(uncertain, placement, ts, "submit", state="submitted", status="submitted", sample_ref=term), _event(uncertain, placement, ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=unk, sample_ref=term, exit_code=rc)])
             return exec_local._result_from_dispatch(uncertain, status="unknown_submitted", submitted=None, retryable=False, slot_kept=True, dispatch_id=term, spec_file=spec_file, submit_point=SUBMIT_POINT, reason=unk, exit_code=rc)
-        ledger.append(_event(sub := dataclasses.replace(dispatch, branch=br), placement, ts, "submit", state="submitted", status="submitted", sample_ref=term, branch=br, exit_code=0, reason=binding))
+        ledger.append(_event(sub := dataclasses.replace(dispatch, branch=br), placement, ts, "submit", state="submitted", status="submitted", sample_ref=term, branch=br, exit_code=0, reason=binding, local_load_before=before_load))
         return exec_local._result_from_dispatch(sub, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=term, spec_file=spec_file, submit_point=SUBMIT_POINT, exit_code=0)
 def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Ledger, timeout_s: Optional[float] = None, placement=None, config_dir=None, runner=None, git_runner=None, now=None) -> CollectResult:
     """Run `agy-dispatch.sh wait`, resolve commit SHA, and record result in ledger."""
@@ -608,6 +617,9 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
             return refuse("remote_host_changed")
         eff_placement, wt_path = (placement or (sub_ev.get("placement") if sub_ev else None) or execution.lane or "remote"), (execution.worktree_path or (sub_ev.get("worktree_path") if sub_ev else None))
         submit_ts = sub_ev.get("timestamp") if sub_ev else None
+        before_load = sub_ev.get("local_load_before") if sub_ev else None
+        raw_rd = execution.rules_digest or (sub_ev.get("rules_digest") if sub_ev else None)
+        eff_rules_digest = raw_rd if (isinstance(raw_rd, str) and exec_local._HEX64_RE.match(raw_rd)) else None
     host_args = ["--host", cfg["host"]] if cfg["host"] is not None else []
     argv = [cfg["script"], "wait", *host_args, "--terminal", term, "--task", task,
             "--timeout", str(max(1, math.ceil(eff_t)))]
@@ -615,6 +627,7 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
         return refuse("secret_in_argv")
     rc, stdout, stderr, run_err = _run_wait(argv, float(eff_t), runner)
     rec_ts = ts if now is not None else time.time()
+    load_delta = load_telemetry.delta_from_before(before_load)
     sha, bad = _parse_wait_commit(stdout, br) if (run_err is None and rc == 0) else (None, False)
     commit_sha, commit_err = (None, "conflicting_remote_commit") if bad else ((sha, None) if (sha or run_err is not None or rc != 0) else _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner))
     raw_ask = _split_wait_stdout(stdout)[1] if (run_err is None and rc == 20) else None
@@ -635,7 +648,8 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
         ledger.append(_event(execution, eff_placement, rec_ts, "receipt",
                              state="retryable_failed" if retry_wait else st,
                              status="backpressure" if retry_wait else st,
-                             reason=reason, exit_code=rc, commit=commit_sha, usage=usage, ask_lines=ask_lines))
+                             reason=reason, exit_code=rc, commit=commit_sha, usage=usage, ask_lines=ask_lines,
+                             rules_digest=eff_rules_digest, local_load_delta=load_delta))
         return CollectResult(outcome, term, tid, br, rc, reason, commit_sha)
 
 
@@ -682,5 +696,6 @@ def load_submitted_remote_execution(
         base_sha=sub_ev.get("sha"), target_repo_key=sub_ev.get("repo"), node_type=sub_ev.get("node_type"),
         agent=sub_ev.get("agent"), model=sub_ev.get("model"), effort=sub_ev.get("effort"),
         launch_model=sub_ev.get("launch_model"),
+        rules_digest=sub_ev.get("rules_digest"),
         account_handle=sub_ev.get("account"), family=sub_ev.get("family"), fence=sub_fence, branch=branch,
     ), placement, None

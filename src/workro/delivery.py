@@ -351,6 +351,7 @@ def accept_node(
                 return 1, {"accepted": False, "reason": verify_err}
         eff_reviews = list(review_nodes) if review_nodes is not None else None
         routing = _routing_metadata(receipt_ev, route_ev)
+        writer_rules_digest = receipt_ev.get("rules_digest") or sub_ev.get("rules_digest")
 
     cmd_runner = workro_dispatch.adapt_command_runner(runner)
     if not readonly and eff_reviews is None:
@@ -375,6 +376,7 @@ def accept_node(
         graph=task_id, feature=receipt_ev.get("feature") or task_id, node_type=node["type"],
         attempt=attempt_num, fence=state["fence"], routing=routing,
         audit_capture=audit_capture,
+        rules_digest=writer_rules_digest,
         runner=cmd_runner, now=now,
     )
     return (0 if result.ok else 1), {
@@ -383,6 +385,7 @@ def accept_node(
         "intake": result.intake.to_dict() if result.intake is not None else None,
         "reviews": [r.to_dict() for r in result.reviews],
         "verify": result.verify.to_dict() if result.verify is not None else None,
+        "rules_digest": result.rules_digest,
         "ledger_event": result.ledger_event,
     }
 

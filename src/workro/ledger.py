@@ -45,6 +45,7 @@ _READINGS_STATES = frozenset({"enough", "exhausted", "unknown"})
 REVIEW_VERDICTS = frozenset({"approve", "reject", "unparseable", "missing", "late"})
 _REVIEW_NONCE_RE = re.compile(r"^[0-9a-f]{24,64}$")
 _GIT_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _VERDICT_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _REVIEW_DISPATCH_KEYS = frozenset({"review_nonce", "receipt_sha", "dispatched_agent_id", "review_verdict_file"})
 _REVIEW_RECEIPT_KEYS = frozenset({"review_verdict", "review_findings"})
@@ -180,6 +181,9 @@ _FIELD_SCHEMAS = {
     "review_verdict_file": ("verdict_file", None),
     "review_verdict": ("enum", REVIEW_VERDICTS),
     "review_findings": ("review_findings", None),
+    "rules_digest": ("sha256", None),
+    "local_load_before": ("local_load", "sample"),
+    "local_load_delta": ("local_load", "delta"),
 }
 
 ALLOWED_KEYS = frozenset(_FIELD_SCHEMAS.keys())
@@ -276,6 +280,10 @@ def _validate_scalar(key, value, kind, param):
     if kind == "git_sha":
         if not isinstance(value, str) or not _GIT_SHA_RE.fullmatch(value) or not value.strip("0"):
             raise LedgerError(f"field {key!r} must be a non-zero lowercase hex git SHA")
+        return
+    if kind == "sha256":
+        if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+            raise LedgerError(f"field {key!r} must be a 64-char lowercase hex SHA-256 digest")
         return
     if kind == "verdict_file":
         if (
@@ -375,6 +383,20 @@ def _validate_dict_against_schema(obj, schema, *, path_prefix="", require_all=Fa
                 for pat_kind, pattern in _SENSITIVE_PATTERNS:
                     if pat_kind.startswith("secret_") and pattern.search(item):
                         raise LedgerError(f"sensitive value ({pat_kind}) rejected in field {full!r}")
+        elif kind == "local_load":
+            if not isinstance(v, dict) or set(v.keys()) != {"loadavg", "writer_processes"}:
+                raise LedgerError(f"field {full!r} must be a dict with exact keys 'loadavg' and 'writer_processes'")
+            la = v["loadavg"]
+            if la is not None:
+                if (
+                    not isinstance(la, list)
+                    or len(la) != 3
+                    or not all(_is_finite_number(item) and (param != "sample" or item >= 0) for item in la)
+                ):
+                    raise LedgerError(f"field {full!r}.loadavg must be None or 3 finite numbers")
+            wp = v["writer_processes"]
+            if wp is not None and (not _is_strict_int(wp) or (param == "sample" and wp < 0)):
+                raise LedgerError(f"field {full!r}.writer_processes must be None or an int")
         elif kind == "dict":
             if not isinstance(v, dict) or not v:
                 raise LedgerError(f"field {full!r} must be a non-empty dict")

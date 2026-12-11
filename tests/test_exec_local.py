@@ -176,14 +176,15 @@ class _FakeEnv:
     """Offline temp harness: WORKRO_STATE_DIR, WORKRO_CONFIG_DIR, fake target repo, fake entries."""
 
     def __init__(self, root: Path) -> None:
-        self.root = root
-        self.state_dir = root / "state"
-        self.config_dir = root / "config"
-        self.repo_dir = root / "repos" / "demo-repo"
-        self.bin_dir = root / "bin"
+        self.root = root.resolve()
+        self.state_dir = self.root / "state"
+        self.config_dir = self.root / "config"
+        self.repo_dir = self.root / "repos" / "demo-repo"
+        self.bin_dir = self.root / "bin"
         self.state_dir.mkdir(parents=True)
         self.config_dir.mkdir(parents=True)
         (self.repo_dir / ".git").mkdir(parents=True)
+        (self.repo_dir / "AGENTS.md").write_text("# Synthetic Repo Rules\nFollow task scope.\n", encoding="utf-8")
         self.bin_dir.mkdir(parents=True)
 
         self.non_repo_script = self.bin_dir / "non-repo-entry.sh"
@@ -3623,6 +3624,111 @@ class TestRound1SecurityNegatives(unittest.TestCase):
             self.assertRegex(sr_sub["worktree_handle"], r"^wt_[0-9a-f]{16}$")
             sr_rec = next(e for e in h.ledger.read_events() if e["type"] == "receipt" and e["node"] == "n-srev-1")
             self.assertEqual(sr_rec["usage"], {"input_tokens": 900, "output_tokens": 150, "cost_usd": 0.008, "duration_s": 0.0, "source": "review_script"})
+
+    def test_rules_binding_refuses_missing_agents_md_and_digest_mismatch_zero_launches(self) -> None:
+        from workro import rule_bundle
+
+        # 1. Missing AGENTS.md refuses fail-closed with zero worker-start launches.
+        with config_test_dir() as td:
+            h = _FakeEnv(Path(td))
+            (h.repo_dir / "AGENTS.md").unlink()
+            runner = _make_fake_runner(h)
+            res = execute_local(_make_valid_dispatch(LANE_IMPLEMENT), ledger=h.ledger, runner=runner, config_dir=h.config_dir, now=1700000600.0)
+            self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, rule_bundle.RULES_UNREADABLE_REASON))
+            self.assertEqual(runner.calls, [])  # type: ignore[attr-defined]
+            self.assertEqual(h.ledger.read_events(), [])
+
+        # 2. Mismatched rules_digest refuses fail-closed with zero launches.
+        with config_test_dir() as td:
+            h = _FakeEnv(Path(td))
+            runner = _make_fake_runner(h)
+            res = execute_local(
+                _make_valid_dispatch(LANE_IMPLEMENT, rules_digest="0" * 64),
+                ledger=h.ledger, runner=runner, config_dir=h.config_dir, now=1700000600.0,
+            )
+            self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, rule_bundle.RULES_MISMATCH_REASON))
+            self.assertEqual(runner.calls, [])  # type: ignore[attr-defined]
+            self.assertEqual(h.ledger.read_events(), [])
+
+        # 3. TOCTOU mutation of AGENTS.md during probe refuses before worker-start launches.
+        with config_test_dir() as td:
+            h = _FakeEnv(Path(td))
+            expected_digest = rule_bundle.rules_digest(h.repo_dir)
+            base_runner = _make_fake_runner(h)
+            worker_start_calls: List[List[str]] = []
+
+            def mutating_runner(argv, *, cwd=None, env=None, timeout=None):
+                if len(argv) >= 3 and argv[2] == "worker-start" and "--help" not in argv:
+                    worker_start_calls.append(list(argv))
+                if len(argv) >= 3 and argv[1] == "repo" and argv[2] == "list":
+                    (h.repo_dir / "AGENTS.md").write_text("# Changed mid-flight\n", encoding="utf-8")
+                return base_runner(argv, cwd=cwd, env=env, timeout=timeout)
+
+            res = execute_local(
+                _make_valid_dispatch(LANE_IMPLEMENT, rules_digest=expected_digest),
+                ledger=h.ledger, runner=mutating_runner, config_dir=h.config_dir, now=1700000600.0,
+            )
+            self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, rule_bundle.RULES_MISMATCH_REASON))
+            self.assertEqual(worker_start_calls, [])
+            self.assertEqual(h.ledger.read_events(), [])
+
+    def test_local_load_delta_and_rules_digest_recorded_and_old_ledger_supported(self) -> None:
+        from workro import load_telemetry, rule_bundle
+
+        before_sample = {"loadavg": [0.5, 1.0, 1.5], "writer_processes": 1}
+        after_sample = {"loadavg": [1.5, 0.5, 1.5], "writer_processes": 0}
+        with config_test_dir() as td:
+            h = _FakeEnv(Path(td))
+            expected_digest = rule_bundle.rules_digest(h.repo_dir)
+            runner = _make_fake_runner(h)
+            with patch.object(load_telemetry, "sample_local_load", return_value=before_sample):
+                sub = execute_local(
+                    _make_valid_dispatch(LANE_IMPLEMENT, rules_digest=expected_digest),
+                    ledger=h.ledger, runner=runner, config_dir=h.config_dir, now=1700000700.0,
+                )
+            self.assertEqual((sub.status, sub.rules_digest), ("submitted", expected_digest))
+            with patch.object(load_telemetry, "sample_local_load", return_value=after_sample):
+                rep = record_worker_report(
+                    sub, {"dispatch_id": sub.dispatch_id, "exit_code": 0},
+                    ledger=h.ledger, runner=runner, config_dir=h.config_dir, now=1700000720.0,
+                )
+            self.assertEqual((rep.status, rep.rules_digest), ("completed", expected_digest))
+            evs = h.ledger.read_events()
+            sub_ev = next(e for e in evs if e["type"] == "submit")
+            rec_ev = next(e for e in evs if e["type"] == "receipt")
+            self.assertEqual(sub_ev["rules_digest"], expected_digest)
+            self.assertEqual(sub_ev["local_load_before"], before_sample)
+            self.assertEqual(rec_ev["rules_digest"], expected_digest)
+            self.assertEqual(rec_ev["local_load_delta"], {"loadavg": [1.0, -0.5, 0.0], "writer_processes": -1})
+
+        # Old ledger without rules_digest / local_load_before on submit still reports cleanly.
+        with config_test_dir() as td:
+            h = _FakeEnv(Path(td))
+            runner = _make_fake_runner(h)
+            legacy_sub = {
+                "type": "submit", "node": "n-legacy", "graph": "t-legacy", "feature": "t-legacy",
+                "node_type": "implement", "placement": LANE_IMPLEMENT, "agent": "codex",
+                "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
+                "attempt": 1, "fence": 1, "repo": "owner/demo-repo", "sha": BASE_SHA,
+                "sample_ref": "ctx_legacy_001", "state": "submitted", "status": "submitted",
+                "timestamp": 1700000800.0,
+            }
+            h.ledger.append(legacy_sub)
+            legacy_ex = exec_local.ExecutionResult(
+                status="submitted", submitted=True, retryable=False, slot_kept=True,
+                lane=LANE_IMPLEMENT, node_id="n-legacy", task_id="t-legacy", attempt_id=1,
+                dispatch_id="ctx_legacy_001", base_sha=BASE_SHA, target_repo_key="owner/demo-repo",
+                node_type="implement", agent="codex", model="gpt-5.4", effort="high",
+                account_handle="acct-a1", family="openai", fence=1,
+            )
+            rep_old = record_worker_report(
+                legacy_ex, {"dispatch_id": "ctx_legacy_001", "exit_code": 0},
+                ledger=h.ledger, runner=runner, config_dir=h.config_dir, now=1700000810.0,
+            )
+            self.assertEqual(rep_old.status, "completed")
+            rec_old = next(e for e in h.ledger.read_events() if e["type"] == "receipt" and e["node"] == "n-legacy")
+            self.assertNotIn("rules_digest", rec_old)
+            self.assertNotIn("local_load_delta", rec_old)
 
 
 if __name__ == "__main__":

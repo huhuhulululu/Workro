@@ -7,12 +7,14 @@ import hmac
 import os
 from pathlib import Path
 import re
-from typing import Union
+from typing import Optional, Tuple, Union
 
 from .accept import _read_regular_bytes_nofollow
 
 
 MAX_RULE_BYTES = 64 * 1024
+RULES_UNREADABLE_REASON = "rules_file_unreadable"
+RULES_MISMATCH_REASON = "rules_digest_mismatch"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
@@ -55,3 +57,24 @@ def verify_rules_digest(repo_root: Union[str, Path], digest: str) -> bool:
     except ValueError:
         return False
     return hmac.compare_digest(current, digest)
+
+
+def verify_checkout_rules(
+    repo_root: Optional[Union[str, Path]],
+    expected_digest: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Compute and optionally verify AGENTS.md digest for repo_root, failing closed.
+
+    Returns ``(digest, None)`` on success or ``(None, fixed_reason_code)`` on failure.
+    """
+    if repo_root is None:
+        return None, RULES_UNREADABLE_REASON
+    try:
+        current = rules_digest(repo_root)
+    except ValueError:
+        return None, RULES_UNREADABLE_REASON
+    if expected_digest is not None:
+        if not verify_rules_digest(repo_root, expected_digest):
+            return None, RULES_MISMATCH_REASON
+        return expected_digest, None
+    return current, None

@@ -78,6 +78,7 @@ class CliFlowMixin:
         (src / "app.py").write_text("def answer():\n    return 41\n", encoding="utf-8")
         (src / "other.py").write_text("VALUE = 1\n", encoding="utf-8")
         (src / "part2.py").write_text("def part2():\n    return 1\n", encoding="utf-8")
+        (repo / "AGENTS.md").write_text("# Synthetic Repo Rules\nFollow task scope.\n", encoding="utf-8")
         self.git(repo, "add", ".")
         self.git(repo, "commit", "-m", "init synthetic repo")
         return self.git(repo, "rev-parse", "HEAD")

@@ -2323,6 +2323,108 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             f"cat-file argv missing {hooks_pair!r}: {blob_argvs[0]!r}",
         )
 
+    def test_cursor_cloud_rules_binding_refuses_missing_agents_md_and_mismatch_zero_launches(self) -> None:
+        from workro import rule_bundle
+
+        ledger = Ledger(self.state)
+        # 1. Digest mismatch refuses fail-closed with zero script launches.
+        rec_mis = self._make_record(rules_digest="0" * 64)
+        res_mis = cursor_cloud.execute_cursor_cloud(
+            rec_mis, placement="cursor_cloud", ledger=ledger,
+            handover={"node": "impl-1", "data_level": "normal"},
+            config_dir=self.config_dir, now=1700000900.0,
+        )
+        self.assertEqual((res_mis.status, res_mis.submitted, res_mis.reason), ("rejected", False, rule_bundle.RULES_MISMATCH_REASON))
+        self.assertEqual(_parse_call_log(self.fake_log), [])
+        self.assertEqual(ledger.read_events(), [])
+
+        # 2. Missing AGENTS.md in local checkout refuses fail-closed with zero script launches.
+        (self.repo_dir / "AGENTS.md").unlink()
+        res_miss = cursor_cloud.execute_cursor_cloud(
+            self._make_record(), placement="cursor_cloud", ledger=ledger,
+            handover={"node": "impl-1", "data_level": "normal"},
+            config_dir=self.config_dir, now=1700000900.0,
+        )
+        self.assertEqual((res_miss.status, res_miss.submitted, res_miss.reason), ("rejected", False, rule_bundle.RULES_UNREADABLE_REASON))
+        self.assertEqual(_parse_call_log(self.fake_log), [])
+        self.assertEqual(ledger.read_events(), [])
+
+        # 3. Cloud-only mode (include_repos=False) also refuses when remote branch lacks AGENTS.md.
+        self.git(self.repo_dir, "rm", "-q", "AGENTS.md")
+        self.git(self.repo_dir, "commit", "-q", "-m", "drop agents")
+        self.git(self.repo_dir, "push", "-q", str(self.bare_remote), "HEAD:refs/heads/main")
+        self._configure_cursor_env(include_repos=False, wait_timeout_s=100, poll_s=10)
+        res_cloud_miss = cursor_cloud.execute_cursor_cloud(
+            self._make_record(), placement="cursor_cloud", ledger=ledger,
+            handover={"node": "impl-1", "data_level": "normal"},
+            config_dir=self.config_dir, now=1700000900.0,
+        )
+        self.assertEqual((res_cloud_miss.status, res_cloud_miss.submitted, res_cloud_miss.reason), ("rejected", False, rule_bundle.RULES_UNREADABLE_REASON))
+        self.assertEqual(_parse_call_log(self.fake_log), [])
+        self.assertEqual(ledger.read_events(), [])
+
+    def test_cursor_cloud_rules_digest_and_local_load_delta_on_receipt_and_old_ledger(self) -> None:
+        from workro import load_telemetry, rule_bundle
+
+        expected_digest = rule_bundle.rules_digest(self.repo_dir)
+        before_sample = {"loadavg": [1.5, 2.0, 2.5], "writer_processes": 3}
+        after_sample = {"loadavg": [2.0, 2.5, 2.0], "writer_processes": 1}
+        ledger = Ledger(self.state)
+        with patch.object(load_telemetry, "sample_local_load", return_value=before_sample):
+            ex = cursor_cloud.execute_cursor_cloud(
+                self._make_record(rules_digest=expected_digest), placement="cursor_cloud", ledger=ledger,
+                handover={"node": "impl-1", "data_level": "normal"},
+                config_dir=self.config_dir, now=1700001000.0,
+            )
+        self.assertEqual((ex.status, ex.rules_digest), ("submitted", expected_digest))
+        responses = [
+            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/cursor/impl-1\n"),
+            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/cursor/impl-1\n"),
+        ]
+        fake_git = self._fake_verify_git_runner(lambda cmd, **kw: responses.pop(0), commit_sha=_SHA_B)
+        _, mono, slp = self._fake_clock(100.0)
+        with patch.object(load_telemetry, "sample_local_load", return_value=after_sample):
+            cres = cursor_cloud.collect_cursor_cloud(
+                ex, ledger=ledger, config_dir=self.config_dir, git_runner=fake_git,
+                now=1700001025.0, sleep_fn=slp, monotonic_fn=mono,
+            )
+        self.assertEqual(cres.outcome, "pushed")
+        events = ledger.read_events()
+        sub_ev = next(e for e in events if e["type"] == "submit")
+        rec_ev = next(e for e in events if e["type"] == "receipt")
+        self.assertEqual(sub_ev["rules_digest"], expected_digest)
+        self.assertEqual(sub_ev["local_load_before"], before_sample)
+        self.assertEqual(rec_ev["rules_digest"], expected_digest)
+        self.assertEqual(rec_ev["local_load_delta"], {"loadavg": [0.5, 0.5, -0.5], "writer_processes": -2})
+
+        # Legacy cursor_cloud submit without rules_digest / local_load_before still collects cleanly.
+        legacy_ledger = Ledger(str(self.root / "legacy_cursor_state"))
+        legacy_ledger.append({
+            "type": "submit", "node": "impl-old", "graph": "impl-old", "feature": "impl-old",
+            "node_type": "implement", "placement": "cursor_cloud", "lane": "cursor-cloud",
+            "agent": "cursor", "model": "composer-2.5", "effort": "high", "account": "acct-c1",
+            "family": "cursor", "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha,
+            "branch": "cursor/impl-old", "sample_ref": "bc_old_1", "state": "submitted",
+            "status": "submitted", "reason": "pre_head:absent", "timestamp": 1700001100.0,
+        })
+        ex_old, _, err_old = remote_dispatch.load_submitted_remote_execution(legacy_ledger.read_events(), "impl-old")
+        self.assertIsNone(err_old)
+        assert ex_old is not None
+        responses2 = [
+            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/cursor/impl-old\n"),
+            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/cursor/impl-old\n"),
+        ]
+        fake_git2 = self._fake_verify_git_runner(lambda cmd, **kw: responses2.pop(0), commit_sha=_SHA_B)
+        _, mono2, slp2 = self._fake_clock(200.0)
+        cres_old = cursor_cloud.collect_cursor_cloud(
+            ex_old, ledger=legacy_ledger, config_dir=self.config_dir, git_runner=fake_git2,
+            now=1700001120.0, sleep_fn=slp2, monotonic_fn=mono2, owned_files=["src/app.py"],
+        )
+        self.assertEqual(cres_old.outcome, "pushed")
+        rec_old = next(e for e in legacy_ledger.read_events() if e["type"] == "receipt")
+        self.assertNotIn("rules_digest", rec_old)
+        self.assertNotIn("local_load_delta", rec_old)
+
 
 if __name__ == "__main__":
     unittest.main()

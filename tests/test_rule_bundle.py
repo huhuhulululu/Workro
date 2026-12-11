@@ -8,7 +8,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from workro.rule_bundle import MAX_RULE_BYTES, rules_digest, verify_rules_digest
+from workro.rule_bundle import (
+    MAX_RULE_BYTES,
+    RULES_MISMATCH_REASON,
+    RULES_UNREADABLE_REASON,
+    rules_digest,
+    verify_checkout_rules,
+    verify_rules_digest,
+)
 
 
 class RuleBundleTests(unittest.TestCase):
@@ -137,3 +144,13 @@ class RuleBundleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "too_large"):
                 rules_digest(self.root)
             rules.read.assert_called_once_with(MAX_RULE_BYTES + 1)
+
+    def test_verify_checkout_rules_reason_codes_fail_closed(self):
+        self.assertEqual(verify_checkout_rules(self.root), (self.digest, None))
+        self.assertEqual(verify_checkout_rules(self.root, self.digest), (self.digest, None))
+        self.assertEqual(verify_checkout_rules(self.root, "0" * 64), (None, RULES_MISMATCH_REASON))
+        self.assertEqual(verify_checkout_rules(self.root, "not-a-digest"), (None, RULES_MISMATCH_REASON))
+        self.assertEqual(verify_checkout_rules(None, self.digest), (None, RULES_UNREADABLE_REASON))
+        self.rules.unlink()
+        self.assertEqual(verify_checkout_rules(self.root), (None, RULES_UNREADABLE_REASON))
+        self.assertEqual(verify_checkout_rules(self.root, self.digest), (None, RULES_UNREADABLE_REASON))

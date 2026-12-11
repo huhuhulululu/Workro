@@ -72,7 +72,8 @@ def _build_remote_and_registered(
     seed.mkdir()
     _run_git(seed, home_dir, "init", "-q")
     (seed / "app.txt").write_text("base\n", encoding="utf-8")
-    _run_git(seed, home_dir, "add", "app.txt")
+    (seed / "AGENTS.md").write_text("# Synthetic Repo Rules\nFollow task scope.\n", encoding="utf-8")
+    _run_git(seed, home_dir, "add", "app.txt", "AGENTS.md")
     _run_git(seed, home_dir, "commit", "-q", "-m", "base")
     base_sha = _run_git(seed, home_dir, "rev-parse", "HEAD")
 
@@ -171,10 +172,11 @@ class _CloudReviewHarness:
         review_rc: int = 0,
         push_credential: Optional[Dict[str, Any]] = None,
     ) -> None:
-        self.root = root
-        self.env = _FakeEnv(root)
-        self.capture_file = root / "review-capture.json"
-        self.script = _write_review_script(root, rc=review_rc, capture_file=self.capture_file)
+        self.root = root.resolve()
+        self.env = _FakeEnv(self.root)
+        reg_repo = reg_repo.resolve()
+        self.capture_file = self.root / "review-capture.json"
+        self.script = _write_review_script(self.root, rc=review_rc, capture_file=self.capture_file)
         lanes = json.loads((self.env.config_dir / "lanes.json").read_text(encoding="utf-8"))
         for lane in lanes["lanes"]:
             if lane["id"] == LANE_AUDIT:
@@ -1085,8 +1087,9 @@ class ReviewCloudBranchTests(unittest.TestCase):
         seed.mkdir()
         _run_git(seed, home_dir, "init", "-q")
         (seed / "app.txt").write_text("base\n", encoding="utf-8")
+        (seed / "AGENTS.md").write_text("# Synthetic Repo Rules\nFollow task scope.\n", encoding="utf-8")
         os.symlink("../../../ledger.jsonl", seed / "base_pwn")
-        _run_git(seed, home_dir, "add", "app.txt", "base_pwn")
+        _run_git(seed, home_dir, "add", "app.txt", "AGENTS.md", "base_pwn")
         _run_git(seed, home_dir, "commit", "-q", "-m", "base with symlink")
         base_sha = _run_git(seed, home_dir, "rev-parse", "HEAD")
 

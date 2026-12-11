@@ -2447,6 +2447,97 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(self.ledger_bytes(), before_bytes)
         self.assertEqual(_parse_fake_log(self.fake_log), [])
 
+    def test_remote_rules_binding_refuses_missing_agents_md_and_mismatch_zero_launches(self) -> None:
+        from workro import rule_bundle
+
+        ledger = Ledger(self.state)
+        base_rec = exec_local.validate_dispatch(
+            {
+                "node_id": "n-rem-rules", "task_id": "t-rem-rules", "attempt_id": 1,
+                "lane": "codex-vm", "agent": "codex", "model": "gpt-5.4", "effort": "high",
+                "account_handle": "acct-a1", "target_repo_key": self.REPO, "base_sha": self.base_sha,
+                "owned_files": ["src/app.py"], "spec_text": "Update app", "node_type": "implement",
+                "family": "openai", "fence": 1, "rules_digest": "0" * 64,
+            },
+            config_dir=self.config_dir,
+        )
+        # 1. Digest mismatch refuses fail-closed with zero script launches.
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+            res_mis = remote_dispatch.execute_remote(
+                base_rec, placement="vm_pro", ledger=ledger,
+                handover={"node": "n-rem-rules", "data_level": "normal"},
+                config_dir=self.config_dir, now=1700000900.0,
+            )
+        self.assertEqual((res_mis.status, res_mis.submitted, res_mis.reason), ("rejected", False, rule_bundle.RULES_MISMATCH_REASON))
+        self.assertEqual(_parse_fake_log(self.fake_log), [])
+        self.assertEqual(ledger.read_events(), [])
+
+        # 2. Missing AGENTS.md refuses fail-closed with zero script launches.
+        (self.repo_dir / "AGENTS.md").unlink()
+        rec_none = exec_local.validate_dispatch(
+            {
+                "node_id": "n-rem-rules", "task_id": "t-rem-rules", "attempt_id": 1,
+                "lane": "codex-vm", "agent": "codex", "model": "gpt-5.4", "effort": "high",
+                "account_handle": "acct-a1", "target_repo_key": self.REPO, "base_sha": self.base_sha,
+                "owned_files": ["src/app.py"], "spec_text": "Update app", "node_type": "implement",
+                "family": "openai", "fence": 1,
+            },
+            config_dir=self.config_dir,
+        )
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+            res_miss = remote_dispatch.execute_remote(
+                rec_none, placement="vm_pro", ledger=ledger,
+                handover={"node": "n-rem-rules", "data_level": "normal"},
+                config_dir=self.config_dir, now=1700000900.0,
+            )
+        self.assertEqual((res_miss.status, res_miss.submitted, res_miss.reason), ("rejected", False, rule_bundle.RULES_UNREADABLE_REASON))
+        self.assertEqual(_parse_fake_log(self.fake_log), [])
+        self.assertEqual(ledger.read_events(), [])
+
+    def test_remote_rules_digest_and_local_load_delta_on_receipt_and_old_ledger(self) -> None:
+        from workro import load_telemetry, rule_bundle
+
+        expected_digest = rule_bundle.rules_digest(self.repo_dir)
+        before_sample = {"loadavg": [2.0, 1.5, 1.0], "writer_processes": 2}
+        after_sample = {"loadavg": [1.0, 2.0, 1.25], "writer_processes": 1}
+        self._prepare_remote_routed_node(item_ref="impl-rem-delta")
+        with patch.object(load_telemetry, "sample_local_load", return_value=before_sample):
+            dcode, drows, _ = self.invoke("dispatch", "impl-rem-delta", "--spec-file", str(self.spec_file))
+        self.assertEqual(dcode, 0, drows)
+        self.assertEqual(drows[0]["rules_digest"], expected_digest)
+        with patch.dict(os.environ, {"FAKE_WAIT_COMMIT": _SYNTH_COMMIT}), patch.object(
+            load_telemetry, "sample_local_load", return_value=after_sample
+        ):
+            ccode, crows, _ = self.invoke("collect", "impl-rem-delta")
+        self.assertEqual(ccode, 0, crows)
+        events = Ledger(self.state).read_events()
+        sub_ev = next(e for e in reversed(events) if e["type"] == "submit" and e["node"] == "impl-rem-delta")
+        rec_ev = next(e for e in reversed(events) if e["type"] == "receipt" and e["node"] == "impl-rem-delta")
+        self.assertEqual(sub_ev["rules_digest"], expected_digest)
+        self.assertEqual(sub_ev["local_load_before"], before_sample)
+        self.assertEqual(rec_ev["rules_digest"], expected_digest)
+        self.assertEqual(rec_ev["local_load_delta"], {"loadavg": [-1.0, 0.5, 0.25], "writer_processes": -1})
+
+        # Legacy remote submit without rules_digest / local_load_before still collects cleanly.
+        legacy_ledger = Ledger(str(self.root / "legacy_state"))
+        legacy_ledger.append({
+            "type": "submit", "node": "n-rem-old", "graph": "t-rem-old", "feature": "t-rem-old",
+            "node_type": "implement", "placement": "vm_pro", "lane": "codex-vm", "agent": "codex",
+            "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
+            "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha, "branch": "agy/t-rem-old",
+            "sample_ref": "term_old_rem", "state": "submitted", "status": "submitted", "timestamp": 1700000950.0,
+        })
+        ex_old, pl_old, err_old = remote_dispatch.load_submitted_remote_execution(legacy_ledger.read_events(), "n-rem-old")
+        self.assertIsNone(err_old)
+        self.assertEqual(pl_old, "vm_pro")
+        assert ex_old is not None
+        with patch.dict(os.environ, {"FAKE_WAIT_COMMIT": _SYNTH_COMMIT}):
+            cres_old = remote_dispatch.collect_remote(ex_old, ledger=legacy_ledger, placement=pl_old, config_dir=self.config_dir, now=1700000960.0)
+        self.assertEqual(cres_old.outcome, "pushed")
+        rec_old = next(e for e in legacy_ledger.read_events() if e["type"] == "receipt" and e["node"] == "n-rem-old")
+        self.assertNotIn("rules_digest", rec_old)
+        self.assertNotIn("local_load_delta", rec_old)
+
 
 if __name__ == "__main__":
     unittest.main()

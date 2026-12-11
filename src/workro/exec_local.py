@@ -53,7 +53,7 @@ from workro import review_entry
 from workro.export import _parse_timestamp
 from workro.ledger import EVENT_TYPES, Ledger, LedgerError, resolve_state_dir
 from workro.model_lineage import infer_family_from_model
-from workro import orca_probe, readings
+from workro import load_telemetry, orca_probe, readings, rule_bundle
 from workro.policy import ConfigFileError, read_config_object, resolve_config_dir
 from workro.scheduler import FORBIDDEN_OWNED_FILES, GraphError, validate_owned_entry
 from workro.types import valid_launch_model
@@ -150,6 +150,7 @@ _DISPATCH_OPTIONAL_KEYS: FrozenSet[str] = frozenset({
     "submit_point",
     "branch",
     "launch_model",
+    "rules_digest",
 })
 
 _DISPATCH_ALLOWED_KEYS: FrozenSet[str] = _DISPATCH_REQUIRED_KEYS | _DISPATCH_OPTIONAL_KEYS
@@ -246,6 +247,7 @@ class DispatchRecord:
     submit_point: Optional[str] = None
     branch: Optional[str] = None
     launch_model: Optional[str] = None
+    rules_digest: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -322,6 +324,7 @@ class ExecutionResult:
     saturation: Optional[Dict[str, Any]] = None
     exit_code: Optional[int] = None
     launch_model: Optional[str] = None
+    rules_digest: Optional[str] = None
 
     def to_collect_dict(self) -> Dict[str, Any]:
         """Return clean handoff record for accept.py (no acceptance performed)."""
@@ -343,6 +346,7 @@ class ExecutionResult:
             "target_repo_key": self.target_repo_key,
             "exit_code": self.exit_code,
             "reason": self.reason,
+            "rules_digest": self.rules_digest,
         }
 
     def to_fallback_evidence(self) -> Optional[Dict[str, Any]]:
@@ -567,6 +571,8 @@ def validate_dispatch(
             raw["branch"] = record.branch
         if record.launch_model is not None:
             raw["launch_model"] = record.launch_model
+        if record.rules_digest is not None:
+            raw["rules_digest"] = record.rules_digest
     elif isinstance(record, Mapping):
         raw = dict(record)
     else:
@@ -746,6 +752,13 @@ def validate_dispatch(
         if not _is_valid_branch_name(branch) or _contains_sensitive_ledger_value(branch):
             raise ExecLocalError(f"invalid branch: {branch!r}", code="invalid_branch")
 
+    rules_digest = raw.get("rules_digest")
+    if rules_digest is not None:
+        if is_non_repo:
+            raise ExecLocalError("rules_digest is not valid for non-repo nodes", code="invalid_rules_digest")
+        if not _is_canonical_str(rules_digest) or not _HEX64_RE.match(rules_digest):
+            raise ExecLocalError(f"invalid rules_digest: {rules_digest!r}", code=rule_bundle.RULES_MISMATCH_REASON)
+
     return DispatchRecord(
         node_id=node_id,
         task_id=task_id,
@@ -768,6 +781,7 @@ def validate_dispatch(
         submit_point=submit_point,
         branch=branch,
         launch_model=launch_model,
+        rules_digest=rules_digest,
     )
 
 
@@ -2080,6 +2094,8 @@ def _base_ledger_event(
         ev["risk"] = dispatch.risk
     if dispatch.diff_sha256 is not None:
         ev["diff_sha256"] = dispatch.diff_sha256
+    if dispatch.rules_digest is not None:
+        ev["rules_digest"] = dispatch.rules_digest
     if include_fence and dispatch.fence is not None:
         ev["fence"] = dispatch.fence
     return ev
@@ -2134,6 +2150,7 @@ def _result_from_dispatch(
         family=dispatch.family,
         fence=dispatch.fence,
         branch=dispatch.branch,
+        rules_digest=dispatch.rules_digest,
         **extra,
     )
 
@@ -2554,6 +2571,18 @@ def _execute_local_locked(
             reason=env_err or "invalid_config",
             submit_point=(lane_cfg.submit_point if lane_cfg is not None else None),
         )
+    if dispatch.node_type not in NON_REPO_NODE_TYPES:
+        verified_digest, rules_err = rule_bundle.verify_checkout_rules(target_repo_path, dispatch.rules_digest)
+        if rules_err is not None or verified_digest is None:
+            return _result_from_dispatch(
+                dispatch,
+                status="rejected",
+                submitted=False,
+                retryable=False,
+                slot_kept=False,
+                reason=rules_err or rule_bundle.RULES_UNREADABLE_REASON,
+            )
+        dispatch = replace(dispatch, rules_digest=verified_digest)
     eff_timeout_s = (
         float(timeout_s)
         if timeout_s is not None
@@ -2622,6 +2651,10 @@ def _execute_local_locked(
                 if diff_err is not None or diff_sha is None: return bsub(diff_err or "diff_compute_failed")
                 ff, vf = _attempt_subpath(effective_state_dir, "review_findings", dispatch, "findings.json"), verdict_path_for(effective_state_dir, dispatch.task_id, dispatch.node_id, dispatch.attempt_id)
                 review_env = None if scratch_root is None else _scratch_review_git_env(scratch_root)
+                _, recheck_rules_err = rule_bundle.verify_checkout_rules(target_repo_path, dispatch.rules_digest)
+                if recheck_rules_err is not None:
+                    return _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=recheck_rules_err)
+                before_load = load_telemetry.sample_local_load()
                 rr = review_entry.run_review(base=dispatch.base_sha, cwd=cwd, findings_file=ff, verdict_file=vf,
                     repo=dispatch.target_repo_key, tip=tip, diff_sha256=diff_sha, config_dir=eff_config_dir,
                     env=review_env, runner=active_runner, timeout=eff_timeout_s, cmd_prefix=entry_prefix)
@@ -2634,14 +2667,15 @@ def _execute_local_locked(
             rec_exit = rr.exit_code if isinstance(rr.exit_code, int) else 1
             if out == "failed" and rec_exit == 0: rec_exit = 1
             sub = _base_ledger_event("submit", dispatch, ts, include_fence=True)
-            sub.update(state="submitted", status="submitted", readings_state=sat["state"],
+            sub.update(state="submitted", status="submitted", readings_state=sat["state"], local_load_before=before_load,
                 **({} if scratch_root is not None else {"worktree_handle": _register_worktree_handle(effective_state_dir, cwd)}))
             if tip_from_dispatch is None:
                 sub["commit"] = tip
             raw_usage = _read_findings_usage(ff, effective_state_dir) if out == "completed" else None
             rec = _base_ledger_event("receipt", dispatch, rec_ts, include_fence=True)
             rec.update(state=out, status=out, exit_code=rec_exit, readings_state=sat["state"],
-                usage=_build_usage(raw_usage, duration_s=_compute_duration_s(ts, rec_ts), default_source="review_script"))
+                usage=_build_usage(raw_usage, duration_s=_compute_duration_s(ts, rec_ts), default_source="review_script"),
+                local_load_delta=load_telemetry.local_load_delta(before_load, load_telemetry.sample_local_load()))
             if out == "failed": rec["reason"] = rr.reason
             if rr.verdict_path: rec["report_path"] = os.path.relpath(rr.verdict_path, effective_state_dir)
             ledger.append_many([sub, rec])
@@ -3126,6 +3160,17 @@ def _execute_local_orca_worker(
         worktree_mode=worktree_mode,
         item=item,
     )
+    _, recheck_rules_err = rule_bundle.verify_checkout_rules(target_repo_path, dispatch.rules_digest)
+    if recheck_rules_err is not None:
+        return _result_from_dispatch(
+            dispatch,
+            status="rejected",
+            submitted=False,
+            retryable=False,
+            slot_kept=False,
+            reason=recheck_rules_err,
+        )
+    before_load = load_telemetry.sample_local_load()
     res, early = _invoke_at_submit_point(
         prefix="worker_start",
         cmd=cmd,
@@ -3215,6 +3260,7 @@ def _execute_local_orca_worker(
     sub_ev["sample_ref"] = dispatch_id
     sub_ev["worktree_handle" if is_review else "worktree_path"] = _register_worktree_handle(state_dir, worktree_path) if is_review else worktree_path
     sub_ev["exit_code"] = res.returncode
+    sub_ev["local_load_before"] = before_load
     ledger.append(sub_ev)
 
     return _result_from_dispatch(
@@ -3278,6 +3324,7 @@ def _execute_local_non_repo(
         spec_file,
         "--json",
     ]
+    before_load = load_telemetry.sample_local_load()
     res, early = _invoke_at_submit_point(
         prefix="non_repo",
         cmd=cmd,
@@ -3339,12 +3386,14 @@ def _execute_local_non_repo(
     sub_ev["state"] = "submitted"
     sub_ev["status"] = "submitted"
     sub_ev["readings_state"] = saturation["state"]
+    sub_ev["local_load_before"] = before_load
     rec_ev = _base_ledger_event("receipt", dispatch, rec_ts, include_fence=True)
     rec_ev["state"] = "completed"
     rec_ev["status"] = "completed"
     rec_ev["exit_code"] = res.returncode
     rec_ev["readings_state"] = saturation["state"]
     rec_ev["usage"] = _build_usage(raw_usage, duration_s=_compute_duration_s(ts, rec_ts), default_source="non_repo")
+    rec_ev["local_load_delta"] = load_telemetry.local_load_delta(before_load, load_telemetry.sample_local_load())
     if dispatch_id is not None:
         sub_ev["sample_ref"] = dispatch_id
         rec_ev["sample_ref"] = dispatch_id
@@ -3459,6 +3508,8 @@ def record_worker_report(
         rel_report_path: Optional[str] = None,
         commit_sha: Optional[str] = None,
         usage: Optional[Dict[str, Any]] = None,
+        rules_digest: Optional[str] = None,
+        local_load_delta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         ev: Dict[str, Any] = {
             "type": ev_type,
@@ -3498,6 +3549,10 @@ def record_worker_report(
             ev["report_path"] = rel_report_path
         if usage is not None:
             ev["usage"] = usage
+        if rules_digest is not None:
+            ev["rules_digest"] = rules_digest
+        if local_load_delta is not None:
+            ev["local_load_delta"] = local_load_delta
         return ev
 
     def _fail_unknown(reason: str) -> ExecutionResult:
@@ -3615,6 +3670,9 @@ def record_worker_report(
                 reason=tip_err_code,
             )
     receipt_usage = _build_usage(report.get("usage"), duration_s=_compute_duration_s(sub_ev.get("timestamp") if sub_ev else None, ts), default_source="worker_report")
+    raw_rules_digest = execution.rules_digest or (sub_ev.get("rules_digest") if sub_ev else None)
+    eff_rules_digest = raw_rules_digest if (isinstance(raw_rules_digest, str) and _HEX64_RE.match(raw_rules_digest)) else None
+    load_delta = load_telemetry.delta_from_before(sub_ev.get("local_load_before") if sub_ev else None)
     ledger.append(
         _build_report_event(
             "receipt",
@@ -3627,6 +3685,8 @@ def record_worker_report(
             rel_report_path=rel_report_path,
             commit_sha=writer_tip_sha,
             usage=receipt_usage,
+            rules_digest=eff_rules_digest,
+            local_load_delta=load_delta,
         )
     )
 
@@ -3701,6 +3761,7 @@ def record_worker_report(
         verdict_file=resolved_verdict,
         release_status=release_status,
         reason=None,
+        rules_digest=eff_rules_digest,
     )
 
 

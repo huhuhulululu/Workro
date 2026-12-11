@@ -9,7 +9,7 @@ import os
 import stat
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from . import accept, cursor_cloud, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, scheduler as _scheduler, vm_adapter
+from . import accept, cursor_cloud, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, vm_adapter
 from .ledger import Ledger
 from .scheduler import _resolve_claimed_and_model, classify_bound_receipt
 
@@ -819,6 +819,25 @@ def prepare_batch(
     return specs, batch_worker_cap(config_dir, example_dir=example_dir)
 
 
+def _resolve_dispatch_rules_digest(
+    is_non_repo: bool,
+    target_repo_key: Optional[str],
+    cfg: Optional[exec_local.LocalExecConfig],
+) -> Tuple[Optional[str], Optional[exec_local.LocalExecConfig], Optional[str]]:
+    if is_non_repo or not target_repo_key:
+        return None, cfg, None
+    if cfg is None:
+        try:
+            cfg = exec_local.load_local_exec_config()
+        except exec_local.ExecLocalError as exc:
+            return None, None, exc.code
+    repo_path = cfg.repos.get(target_repo_key)
+    if repo_path is None:
+        return None, cfg, None
+    digest, err = rule_bundle.verify_checkout_rules(repo_path)
+    return digest, cfg, err
+
+
 def _safe_optional_ledger_str(key: str, val: Any) -> Optional[str]:
     if not isinstance(val, str) or not val.strip():
         return None
@@ -912,6 +931,10 @@ def dispatch_node(
         if not resolved_base:
             return _refuse_dispatch("missing_base_sha")
 
+    computed_rules_digest, cfg, rules_err = _resolve_dispatch_rules_digest(is_non_repo, target_repo_key, cfg)
+    if rules_err is not None:
+        return _refuse_dispatch(rules_err)
+
     try:
         validated = exec_local.validate_dispatch(
             exec_local.DispatchRecord(
@@ -923,6 +946,7 @@ def dispatch_node(
                 spec_text=_compose_spec(raw_spec, node_id=node_id, task_id=task_id, attempt_id=initial_attempt, branch=resolved_branch),
                 node_type=node_type, family=consumed["family"], fence=initial_fence,
                 risk=node.get("risk") or handover.get("risk"), tip_sha=tip_sha, diff_sha256=diff_sha256, branch=resolved_branch,
+                rules_digest=computed_rules_digest,
             ),
             allowed_models_by_agent=allowed_models,
         )
@@ -1170,6 +1194,7 @@ def report_node(
             base_sha=sub_ev.get("sha"), target_repo_key=sub_ev.get("repo"),
             node_type=sub_ev["node_type"], agent=sub_ev["agent"], model=sub_ev["model"],
             launch_model=sub_ev.get("launch_model"),
+            rules_digest=sub_ev.get("rules_digest"),
             effort=sub_ev["effort"], account_handle=sub_ev["account"],
             family=sub_ev["family"], fence=sub_ev.get("fence"), branch=sub_ev.get("branch"),
         )
