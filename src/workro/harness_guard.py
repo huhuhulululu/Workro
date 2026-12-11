@@ -235,10 +235,29 @@ def claim_handoff(state_dir, latch_name, state_name, measured, threshold, curren
         "version": 1, "measured": decision.measured, "threshold": decision.threshold,
         "hop": decision.next_hop, "max_hops": decision.max_hops,
     }
+    latch_path = os.path.join(os.fspath(state_dir), latch_name)
     if not acquire_inflight_latch(state_dir, latch_name, payload):
         return replace(decision, handoff=False, reason=REASON_INFLIGHT)
-    state_path = atomic_write_0600(state_dir, state_name, payload)
-    return replace(decision, latch_path=os.path.join(os.fspath(state_dir), latch_name), state_path=state_path)
+    try:
+        state_path = atomic_write_0600(state_dir, state_name, payload)
+    except Exception:
+        _drop_latch(latch_path)
+        raise
+    return replace(decision, latch_path=latch_path, state_path=state_path)
+
+
+def _drop_latch(path: str) -> None:
+    # A failed state write must not leave the in-flight latch held.
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def _observation(item) -> Observation:
@@ -264,12 +283,10 @@ def _observation(item) -> Observation:
     return Observation(float(timestamp), digests[0], digests[1], digests[2], command, failed)
 
 
-def _tail_spin(seq, count: int, command: bool) -> bool:
-    if count < 1 or len(seq) < count:
+def _command_spin(seq, count: int) -> bool:
+    if count < 2 or len(seq) < count:
         return False
     tail = seq[-count:]
-    if not command:
-        return all(item.output_digest == tail[0].output_digest for item in tail)
     if not tail[0].command:
         return False
     return all(
@@ -278,15 +295,37 @@ def _tail_spin(seq, count: int, command: bool) -> bool:
     )
 
 
+def _output_spin(seq, count: int, stall_seconds: float) -> bool:
+    # Same output, files, and commit across the tail, and the window is at least stall_seconds.
+    # A file or commit change resets the streak. Fewer than two observations never spin.
+    if count < 2 or len(seq) < count:
+        return False
+    tail = seq[-count:]
+    first = tail[0]
+    if tail[-1].timestamp - first.timestamp < float(stall_seconds):
+        return False
+    return all(
+        item.output_digest == first.output_digest
+        and item.files_digest == first.files_digest
+        and item.commit_sha == first.commit_sha
+        for item in tail
+    )
+
+
 def _quiet_span(seq) -> Tuple[int, float]:
-    # Suffix whose output digest and commit sha are both unchanged.
+    # Suffix whose output, files, and commit are all unchanged. Any progress resets it.
     if not seq:
         return 0, 0.0
     last = seq[-1]
     start = len(seq) - 1
     while start > 0:
         prev = seq[start - 1]
-        if prev.output_digest != last.output_digest or prev.commit_sha != last.commit_sha:
+        changed = (
+            prev.output_digest != last.output_digest
+            or prev.files_digest != last.files_digest
+            or prev.commit_sha != last.commit_sha
+        )
+        if changed:
             break
         start -= 1
     return len(seq) - start, last.timestamp - seq[start].timestamp
@@ -295,14 +334,17 @@ def _quiet_span(seq) -> Tuple[int, float]:
 def decide_stop(observations, *, stall_seconds=DEFAULT_STALL_SECONDS, spin_repeat=DEFAULT_SPIN_REPEAT) -> StopDecision:
     seconds = coerce_positive_int(stall_seconds, DEFAULT_STALL_SECONDS)
     repeat = coerce_positive_int(spin_repeat, DEFAULT_SPIN_REPEAT)
+    if repeat < 2:
+        repeat = 2
     if isinstance(observations, (str, bytes)) or not isinstance(observations, Sequence):
         raise TypeError("observations must be a sequence")
     seq = [_observation(item) for item in observations]
     seq = [seq[i] for i in sorted(range(len(seq)), key=lambda i: (seq[i].timestamp, i))]
-    command_spin = _tail_spin(seq, repeat, True)
-    output_spin = _tail_spin(seq, repeat, False)
+    command_spin = _command_spin(seq, repeat)
+    output_spin = _output_spin(seq, repeat, seconds)
     run_len, quiet = _quiet_span(seq)
-    stalled = len(seq) >= 2 and run_len >= 2 and quiet >= float(seconds)
+    # stall-watch.sh stops only when idle is strictly greater than the threshold.
+    stalled = len(seq) >= 2 and run_len >= 2 and quiet > float(seconds)
     if len(seq) < 2:
         return StopDecision(False, REASON_CONTINUE, run_len, quiet)
     if command_spin:

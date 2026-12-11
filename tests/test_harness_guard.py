@@ -203,6 +203,25 @@ class LatchAndStateTests(unittest.TestCase):
             parent = os.path.dirname(directory)
             self.assertFalse(os.path.exists(os.path.join(parent, "escape.json")))
 
+    def test_failed_state_write_rolls_back_latch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            real_replace = guard.os.replace
+
+            def fail_replace(src, dst):
+                raise OSError("replace failed")
+
+            guard.os.replace = fail_replace
+            try:
+                with self.assertRaises(OSError):
+                    claim_handoff(directory, "latch.json", "hop.json", 101, 100, 0, 6)
+            finally:
+                guard.os.replace = real_replace
+            self.assertFalse(os.path.exists(os.path.join(directory, "latch.json")))
+            self.assertFalse(os.path.exists(os.path.join(directory, "hop.json")))
+            decision = claim_handoff(directory, "latch.json", "hop.json", 101, 100, 0, 6)
+            self.assertTrue(decision.handoff)
+            self.assertEqual(decision.reason, "over_threshold")
+
 
 class StopTests(unittest.TestCase):
     def test_single_observation_never_stops(self):
@@ -211,18 +230,35 @@ class StopTests(unittest.TestCase):
         self.assertFalse(decision.stop)
         self.assertEqual(decision.reason, "continue")
 
+    def test_spin_repeat_below_two_does_not_stop(self):
+        pair = [
+            _obs(0, "a", "files-a", "sha1", command="make", failed=True),
+            _obs(1, "b", "files-b", "sha2", command="other", failed=True),
+        ]
+        decision = decide_stop(pair, stall_seconds=1, spin_repeat=1)
+        self.assertFalse(decision.stop)
+        self.assertEqual(decision.reason, "continue")
+
     def test_stall_requires_quiet_output_and_commit(self):
         quiet = [
-            _obs(0, "out", "files-a", "sha1"),
-            _obs(10, "out", "files-b", "sha1"),
+            _obs(0, "out", "files", "sha1"),
+            _obs(11, "out", "files", "sha1"),
         ]
         stalled = decide_stop(quiet, stall_seconds=10, spin_repeat=5)
         self.assertTrue(stalled.stop)
         self.assertEqual(stalled.reason, "stall")
 
+        exact = [
+            _obs(0, "out", "files", "sha1"),
+            _obs(10, "out", "files", "sha1"),
+        ]
+        self.assertEqual(
+            decide_stop(exact, stall_seconds=10, spin_repeat=5).reason, "continue"
+        )
+
         short = [
-            _obs(0, "out", "files-a", "sha1"),
-            _obs(9, "out", "files-b", "sha1"),
+            _obs(0, "out", "files", "sha1"),
+            _obs(9, "out", "files", "sha1"),
         ]
         self.assertFalse(decide_stop(short, stall_seconds=10, spin_repeat=5).stop)
         self.assertEqual(
@@ -231,7 +267,7 @@ class StopTests(unittest.TestCase):
 
         new_output = [
             _obs(0, "out", "files", "sha1"),
-            _obs(10, "out-2", "files", "sha1"),
+            _obs(30, "out-2", "files", "sha1"),
         ]
         self.assertEqual(
             decide_stop(new_output, stall_seconds=10, spin_repeat=5).reason, "continue"
@@ -239,31 +275,53 @@ class StopTests(unittest.TestCase):
 
         new_commit = [
             _obs(0, "out", "files", "sha1"),
-            _obs(10, "out", "files", "sha2"),
+            _obs(30, "out", "files", "sha2"),
         ]
         self.assertEqual(
             decide_stop(new_commit, stall_seconds=10, spin_repeat=5).reason, "continue"
         )
 
     def test_spin_output_and_failing_command(self):
-        repeated = [
-            _obs(0, "same", "files-1", "sha1"),
-            _obs(1, "same", "files-2", "sha2"),
-            _obs(2, "same", "files-3", "sha3"),
-        ]
-        spun = decide_stop(repeated, stall_seconds=100, spin_repeat=3)
-        self.assertTrue(spun.stop)
-        self.assertEqual(spun.reason, "spin_output")
+        polls = [_obs(tick, "same", "tree", "sha") for tick in (0, 5, 10, 15)]
+        quiet_poll = decide_stop(polls, stall_seconds=90, spin_repeat=4)
+        self.assertFalse(quiet_poll.stop)
+        self.assertEqual(quiet_poll.reason, "continue")
 
-        short_repeat = repeated[:2]
+        files_moved_output = [
+            _obs(0, "same", "tree", "sha"),
+            _obs(30, "same", "tree-2", "sha"),
+        ]
         self.assertEqual(
-            decide_stop(short_repeat, stall_seconds=100, spin_repeat=3).reason,
+            decide_stop(files_moved_output, stall_seconds=10, spin_repeat=2).reason,
+            "continue",
+        )
+        commit_moved_output = [
+            _obs(0, "same", "tree", "sha"),
+            _obs(30, "same", "tree", "sha2"),
+        ]
+        self.assertEqual(
+            decide_stop(commit_moved_output, stall_seconds=10, spin_repeat=2).reason,
             "continue",
         )
 
-        recovered = repeated + [_obs(3, "different", "files-4", "sha4")]
+        held = [
+            _obs(0, "same", "tree", "sha"),
+            _obs(10, "same", "tree", "sha"),
+            _obs(20, "same", "tree", "sha"),
+        ]
+        spun = decide_stop(held, stall_seconds=20, spin_repeat=3)
+        self.assertTrue(spun.stop)
+        self.assertEqual(spun.reason, "spin_output")
+
+        short_repeat = held[:2]
         self.assertEqual(
-            decide_stop(recovered, stall_seconds=100, spin_repeat=3).reason, "continue"
+            decide_stop(short_repeat, stall_seconds=20, spin_repeat=3).reason,
+            "continue",
+        )
+
+        recovered = held + [_obs(40, "different", "tree", "sha")]
+        self.assertEqual(
+            decide_stop(recovered, stall_seconds=20, spin_repeat=3).reason, "continue"
         )
 
         failing = [
