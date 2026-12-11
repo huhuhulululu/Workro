@@ -2752,6 +2752,7 @@ REMOTE_ACCEPT_REASONS = frozenset({
     "diff_sha_mismatch", "missing_verify_commands", "verify_command_invalid", "verify_launch_failed",
     "verify_failed", "verify_timeout", "invalid_timeout", "ledger_write_failed", "decision_write_failed",
     "invalid_repo", "invalid_branch", "already_accepted",
+    "insufficient_high_risk_reviews", "duplicate_reviewer_family",
 })
 REMOTE_ACCEPT_DECISION_KEYS = (
     "accepted", "reason", "base_sha", "tip_sha", "diff_sha256", "diff_sha256_compared", "changed_files",
@@ -2765,6 +2766,57 @@ _REMOTE_VERIFY_FORBIDDEN_OVERRIDE_PREFIXES = ("GIT_", "SSH_", "GH_", "GITHUB_", 
 REMOTE_ACCEPT_EVENT_KEYS = frozenset({
     "type", "timestamp", "node", "node_type", "repo", "reason", "status", "state", "attempt", "fence", "commit", "sha", "diff_sha256",
 })
+
+
+REMOTE_REVIEW_PROOF_KEYS = frozenset({"review_nodes", "review_families"})
+
+
+def remote_high_risk_review_proof(ledger, events, *, node, repo, base, tip, diff):
+    """Verify the same review evidence at remote acceptance and before PR creation."""
+    from workro import cli, dispatch
+    from workro.scheduler import BLIND_REVIEW_ROLES, GraphError, replay_lineage
+
+    try:
+        scheduler = cli._scheduler_for(events, ledger) if cli._accepted_handovers(events) else None
+    except (GraphError, LedgerError, OSError, ValueError, KeyError, TypeError):
+        return {}, "insufficient_high_risk_reviews"
+    writer = scheduler.nodes.get(node) if scheduler else None
+    lineage = replay_lineage(events)
+    writer_state = lineage.get(node, {})
+    writer_submit = writer_state.get("submit", {})
+    risk = writer.get("risk", "normal") if writer else next(
+        (ev["risk"] for ev in reversed(events) if ev.get("node") == node
+         and ev.get("type") in ("handover", "submit") and "risk" in ev), "normal"
+    )
+    if risk != "high":
+        return {}, None
+    writer_family = writer_state.get("family")
+    if not writer_family or not writer_state.get("receipt") or writer_submit.get("repo") != repo or _normalize_sha256(diff) is None:
+        return {}, "insufficient_high_risk_reviews"
+    proof = {}
+    passing_nodes = 0
+    for review, upstreams in (scheduler.review_upstreams.items() if scheduler else ()):
+        if node not in upstreams or scheduler.nodes[review].get("review_role") not in BLIND_REVIEW_ROLES:
+            continue
+        state = lineage.get(review, {})
+        receipt = state.get("receipt")
+        family = state.get("family")
+        if not receipt or not family or state["submit"].get("repo") != repo:
+            continue
+        try:
+            verdict, _ = dispatch.driver_review(ledger.state_dir, review, receipt, False, repo, base, tip, diff_sha256=diff)
+        except (OSError, ValueError):
+            continue
+        if verdict["verdict"].lower() in PASSING_VERDICTS:
+            passing_nodes += 1
+            if family != writer_family:
+                proof.setdefault(family, review)
+    if passing_nodes < 2:
+        return {}, "insufficient_high_risk_reviews"
+    if len(proof) < 2:
+        return {}, "duplicate_reviewer_family"
+    families = sorted(proof)
+    return {"review_nodes": [proof[family] for family in families], "review_families": families}, None
 
 
 @dataclass(frozen=True)
@@ -2963,8 +3015,11 @@ def record_remote_accept_decision(
         if not (_is_strict_int(scope) and scope >= 1):
             return None
         ev["state"] = f"scope_files={scope}"
+        proof = {key: d[key] for key in REMOTE_REVIEW_PROOF_KEYS if key in d}
+        ev.update(proof)
         validate_event(ev)
-        if set(ev) != REMOTE_ACCEPT_EVENT_KEYS:
+        expected_keys = REMOTE_ACCEPT_EVENT_KEYS | (REMOTE_REVIEW_PROOF_KEYS if proof else set())
+        if set(ev) != expected_keys:
             return None
         ledger.append(ev)
         return ev
@@ -2981,7 +3036,7 @@ def find_remote_accept(events: Sequence[Mapping[str, Any]], *, node: str, repo: 
             latest = ev
     if latest is None or latest.get("type") != "accept" or latest.get("reason") != "remote_accept_ok":
         return None
-    if set(latest) != REMOTE_ACCEPT_EVENT_KEYS or latest.get("repo") != repo:
+    if set(latest) not in (REMOTE_ACCEPT_EVENT_KEYS, REMOTE_ACCEPT_EVENT_KEYS | REMOTE_REVIEW_PROOF_KEYS) or latest.get("repo") != repo:
         return None
     if _normalize_git_sha(latest.get("commit")) != base_sha or _normalize_git_sha(latest.get("sha")) != tip_sha:
         return None
@@ -4364,6 +4419,9 @@ def _open_remote_pr_locked(
         return OpenPRResult(ok=False, reason="missing_accept_record", detail="no remote guard accept bound to this node, repo and tip")
     acc_idx = max(i for i, e in enumerate(events) if e is acc)
     diff = acc.get("diff_sha256")
+    _, review_error = remote_high_risk_review_proof(ledger, events, node=node, repo=repo, base=norm_base, tip=norm_tip, diff=diff)
+    if review_error:
+        return OpenPRResult(ok=False, reason=review_error, detail="missing distinct passing high-risk reviews")
     prior_pr = find_remote_pr_opened(events, after=acc_idx, node=node, repo=repo, tip_sha=norm_tip)
     if prior_pr is not None:
         return _prior_pr_outcome(prior_pr, repo)

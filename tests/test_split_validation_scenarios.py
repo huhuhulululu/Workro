@@ -424,6 +424,49 @@ class PlanCommandSplitScenarioTests(CliFlowMixin, unittest.TestCase):
         # Knock-out: allowing review_of to point at a non-implement hard_dep breaks writer binding.
         self.assertEqual((code, last["type"], last["reason"]), (2, "graph_rejected", "review_missing_writer_dep"))
 
+    def test_high_risk_split_plan_refuses_zero_or_malformed_roles(self):
+        good = ("blind_primary", "blind_secondary", "security")
+        cases = [(), (None, None), ("blind_primary", "blind_primary", "security"),
+                 ("blind_primary", "blind_secondary", "security", "security"), (*good, "blind_primary"),
+                 ("BLIND_PRIMARY", "blind_secondary", "security"), good]
+        for index, roles in enumerate(cases):
+            with self.subTest(roles=roles):
+                writer = f"writer-{index}"
+                split = [_impl_draft_node(writer, [], plan_sha=self.PLAN_SHA, risk="high")]
+                for j, role in enumerate(roles):
+                    review = {"id": f"review-{index}-{j}", "type": "review", "hard_deps": [writer]}
+                    if role is not None:
+                        review["review_role"] = role
+                    split.append(review)
+                if roles == good:
+                    split[0]["review_role"] = "security"
+                item = f"shape-{index}"
+                intake, _, _ = self._write_and_intake_split(item, split, risk_tier="high")
+                if index >= len(cases) - 2:
+                    self.assertEqual(intake, 2)
+                else:
+                    self.assertEqual(intake, 0)
+                    self.assertEqual(self.invoke("plan", item)[0], 2)
+                    self.assertEqual(self._last_ledger_event()["reason"], "incomplete_review_topology")
+
+    def test_high_risk_split_review_downgrade_refused_at_intake_or_plan(self):
+        for i, risk in enumerate(("normal", "small", None)):
+            with self.subTest(risk=risk):
+                writer = f"w-{i}"
+                split = [_impl_draft_node(writer, [], plan_sha=self.PLAN_SHA, risk="high")]
+                for role in ("blind_primary", "blind_secondary", "security"):
+                    split.append({"id": f"r-{i}-{role}", "type": "review", "hard_deps": [writer],
+                                  "review_role": role, "risk": risk if role == "blind_primary" else "high"})
+                item = f"downgrade-{i}"
+                intake, _, _ = self._write_and_intake_split(item, split, risk_tier="high")
+                if risk is None:
+                    self.assertEqual(intake, 2)
+                    self._seed_split_handover_for_plan(item, split, risk_tier="high")
+                else:
+                    self.assertEqual(intake, 0)
+                self.assertEqual(self.invoke("plan", item)[0], 2)
+                self.assertEqual(self._last_ledger_event()["reason"], "review_risk_downgrade")
+
     def test_scenario_plan_rejects_high_risk_implement_with_single_review(self) -> None:
         split = [
             _impl_draft_node("impl-hi", ["src/app.py"], plan_sha=self.PLAN_SHA, risk="high"),

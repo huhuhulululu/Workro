@@ -24,8 +24,7 @@ EXPECTED_HANDOVER_FILES = frozenset(
     }
 )
 
-# High-risk draft_split with 2 reviews hits a known gap on main (tracked below via expectedFailure).
-KNOWN_HIGH_RISK_PLAN_GAP_FILE = "handover-implement-high-risk.example.json"
+HIGH_RISK_EXAMPLE = "handover-implement-high-risk.example.json"
 
 
 def discover_handover_examples() -> list[Path]:
@@ -136,7 +135,7 @@ class HandoverExamplesTests(CliFlowMixin, unittest.TestCase):
 
         high = json.loads((EXAMPLES_DIR / "handover-implement-high-risk.example.json").read_text(encoding="utf-8"))
         self.assertEqual((high["kind"], high["risk_tier"], high["data_level"]), ("implement", "high", "normal"))
-        self.assertEqual([n["type"] for n in high["draft_split"]], ["implement", "review", "review"])
+        self.assertEqual([n["type"] for n in high["draft_split"]], ["implement", "review", "review", "review"])
 
         review_only = json.loads((EXAMPLES_DIR / "handover-review-only.example.json").read_text(encoding="utf-8"))
         self.assertEqual(review_only["kind"], "review")
@@ -159,15 +158,13 @@ class HandoverExamplesTests(CliFlowMixin, unittest.TestCase):
 
     def test_discovered_handover_examples_pass_plan_and_next(self) -> None:
         for path in discover_handover_examples():
-            if path.name == KNOWN_HIGH_RISK_PLAN_GAP_FILE:
+            if path.name == HIGH_RISK_EXAMPLE:
                 continue
             with self.subTest(example=path.name):
                 self._assert_intake_plan_and_next(path)
 
-    # Gap: cli.HANDOVER draft_split omits review_role while scheduler._validate_review_topology requires >=2 blind + >=1 security review for risk='high', so high-risk draft_split with 2 reviews fails plan (incomplete_review_topology).
-    @unittest.expectedFailure
     def test_high_risk_handover_example_passes_plan_and_next(self) -> None:
-        self._assert_intake_plan_and_next(EXAMPLES_DIR / KNOWN_HIGH_RISK_PLAN_GAP_FILE)
+        self._assert_intake_plan_and_next(EXAMPLES_DIR / HIGH_RISK_EXAMPLE)
 
     def test_missing_required_field_refused_for_every_handover_example(self) -> None:
         required_fields = sorted(cli.HANDOVER["keys"].keys())

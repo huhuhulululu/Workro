@@ -428,8 +428,12 @@ def _resolve_forbidden_families(node, node_type, routing):
     if not isinstance(writer, dict):
         return "writer_group_unknown", None
     actual = writer.get("actual_family")
-    if _writer_actual_verified(writer) and _valid_family(actual):
-        return None, frozenset({actual})
+    if _writer_actual_verified(writer):
+        families = set(writer.get("actual_families", ()))
+        if _valid_family(actual):
+            families.add(actual)
+        if families and all(_valid_family(family) for family in families):
+            return None, frozenset(families)
 
     group = writer.get("group")
     groups = routing.get("groups")
@@ -1249,7 +1253,7 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None):
     return None
 
 
-def route(node, config, snapshot, now, inflight_by_lane=None):
+def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_families=(), required_reviewer_families=None):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -1338,6 +1342,10 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
     if writer_err is not None:
         return blocked(writer_err, readings_at=taken, task_id=task_id)
 
+    forbidden = forbidden.union(excluded_families)
+    needs_two = node_type == "review" and (
+        required_reviewer_families == 2 if required_reviewer_families is not None else node.get("risk") == "high"
+    )
     readings_map = config.get("readings_map") if isinstance(config.get("readings_map"), dict) else None
     if isinstance(readings_map, dict) and not readings_map.get("valid"):
         return blocked("readings_invalid", readings_at=taken, task_id=task_id)
@@ -1406,6 +1414,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
         rating_family = rating.get("family")
         rating_group = _norm_str(rating.get("group"))
         lineage_reason = None
+        derived_family = None
         if node_type == "review" and not bundle_assign and norm_model is not None:
             derived_family = infer_family_from_model(norm_model)
             if derived_family is None:
@@ -1503,7 +1512,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
                         or not _strict_reading_token(account.get("account"))
                         or acct_name == "unknown"):
                     acct_reason = "invalid_account"
-                elif acct_family in forbidden:
+                elif acct_family in forbidden or derived_family in forbidden:
                     acct_reason = "writer_family"
                 elif not _valid_family(acct_family) or acct_family != rating_family:
                     acct_reason = "account_family_mismatch"
@@ -1566,7 +1575,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
 
     if not candidates:
         if node_type == "review" and local_capacity_blocked:
-            if node.get("risk") != "high" or _partition_high_risk(local_capacity_blocked, task_id=task_id) is not None:
+            if not needs_two or _partition_high_risk(local_capacity_blocked, task_id=task_id) is not None:
                 return blocked("backpressure", excluded, taken, task_id=task_id)
         return blocked("no_legal_candidate", excluded, taken, task_id=task_id)
 
@@ -1599,7 +1608,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
         )
         return writer_item
 
-    if node_type == "review" and node.get("risk") == "high":
+    if needs_two:
         chosen = _partition_high_risk(
             candidates,
             task_id=task_id,

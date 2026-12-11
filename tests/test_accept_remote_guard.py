@@ -82,6 +82,57 @@ def _py(code: str) -> List[str]:
     return [PY, "-c", code]
 
 
+def _high_risk_evidence(ledger, writer, info, models, *, verdict_override=None, unrelated=False):
+    repo = "owner/demo-repo"
+    writer_model = "gpt-5.4"
+    ledger.append_many([
+        {"type": "handover", "node": writer, "node_type": "implement", "repo": repo, "risk": "high",
+         "graph": json.dumps({"item_ref": writer, "kind": "implement", "source": {"plan_sha256": "a" * 64, "approval": "approval-1"}})},
+        {"type": "graph_accepted", "node": writer},
+    ])
+    def complete(nid, model, family, **receipt_fields):
+        common = dict(node=nid, sample_ref=f"ctx_{nid}", attempt=1, fence=1, repo=repo, model=model, family=family)
+        ledger.append_many([{"type": "route", **common}, {"type": "submit", "status": "submitted", "sha": info["base"], **common},
+                            {"type": "receipt", "status": "completed", "exit_code": 0, **common, **receipt_fields}])
+    if any(ev.get("type") == "submit" and ev.get("node") == writer for ev in ledger.read_events()):
+        ledger.append({"type": "claim", "node": writer, "attempt": 1, "fence": 1})
+    complete(writer, writer_model, "openai", commit=info["tip"])
+    for i, (model, family) in enumerate(models):
+        nid = f"review-{i}"
+        role = ("blind_primary", "blind_secondary")[i]
+        ledger.append_many([
+            {"type": "handover", "node": nid, "node_type": "review", "repo": repo, "risk": "high",
+             "graph": json.dumps({"item_ref": nid, "kind": "review", "review_role": role})},
+            {"type": "graph_accepted", "node": nid, "writer_node_id": "unrelated-writer" if unrelated and i else writer},
+        ])
+        path = Path(exec_local.verdict_path_for(ledger.state_dir, nid, nid, 1))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        verdict = {"repo": repo, "base": info["base"], "tip": info["tip"], "diff_sha256": info["diff_sha"], "verdict": "approve"}
+        if i and verdict_override:
+            verdict.update(verdict_override)
+        path.write_text(json.dumps(verdict))
+        complete(nid, model, family, report_path=os.path.relpath(path, ledger.state_dir))
+
+
+_ANTHROPIC = ("claude-sonnet-4-6", "anthropic")
+_GOOGLE = ("gemini-3", "google")
+_OPENAI = ("gpt-5.4", "openai")
+_HIGH_RISK_CASES = (
+    ("one", [_ANTHROPIC], {}, "insufficient_high_risk_reviews"),
+    ("duplicate", [_ANTHROPIC, ("claude-opus-4-6", "anthropic")], {}, "duplicate_reviewer_family"),
+    ("writer", [_ANTHROPIC, _OPENAI], {}, "duplicate_reviewer_family"),
+    ("spoofed", [_ANTHROPIC, ("claude-opus-4-6", "google")], {}, "insufficient_high_risk_reviews"),
+    ("unknown", [_ANTHROPIC, ("unmapped-model", "google")], {}, "insufficient_high_risk_reviews"),
+    ("unrelated", [_ANTHROPIC, _GOOGLE], {"unrelated": True}, "insufficient_high_risk_reviews"),
+    ("repo", [_ANTHROPIC, _GOOGLE], {"verdict_override": {"repo": "other/repo"}}, "insufficient_high_risk_reviews"),
+    ("base", [_ANTHROPIC, _GOOGLE], {"verdict_override": {"base": "f" * 40}}, "insufficient_high_risk_reviews"),
+    ("tip", [_ANTHROPIC, _GOOGLE], {"verdict_override": {"tip": "f" * 40}}, "insufficient_high_risk_reviews"),
+    ("diff", [_ANTHROPIC, _GOOGLE], {"verdict_override": {"diff_sha256": "f" * 64}}, "insufficient_high_risk_reviews"),
+    ("reject", [_ANTHROPIC, _GOOGLE], {"verdict_override": {"verdict": "reject"}}, "insufficient_high_risk_reviews"),
+    ("distinct", [_ANTHROPIC, _GOOGLE], {}, None),
+)
+
+
 class RemoteAcceptGuardTests(unittest.TestCase):
     def _setup(self, *, extra_tip_files=None, rebased=False, rename_to=None, submit_ids=True):
         root = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-rguard-")))
@@ -126,6 +177,20 @@ class RemoteAcceptGuardTests(unittest.TestCase):
             self.assertEqual(rejects[0]["commit"], res.decision["base_sha"])
         validate_event(rejects[0])
         self.assertFalse(any(e["type"] == "accept" for e in ledger.read_events()))
+
+    def test_high_risk_remote_accept_requires_bound_distinct_passing_reviews(self):
+        for case, models, options, reason in _HIGH_RISK_CASES:
+            with self.subTest(case=case):
+                root, info, harness, ledger = self._setup()
+                _high_risk_evidence(ledger, "run-impl", info, models, **options)
+                result = self._call(root, info, harness, ledger)
+                if reason:
+                    self._assert_refused(result, ledger, reason)
+                else:
+                    self.assertTrue(result.accepted, result)
+                    event = ledger.read_events()[-1]
+                    self.assertEqual(event["review_nodes"], ["review-0", "review-1"])
+                    self.assertEqual(event["review_families"], ["anthropic", "google"])
 
     def test_happy_path_accepts_and_records_local_diff_sha(self) -> None:
         res, info, ledger, left = self._run_guard()
@@ -406,6 +471,21 @@ class OpenRemotePRTests(unittest.TestCase):
         return accept.open_remote_pr(ledger=self.ledger, node="n-impl", repo="owner/demo-repo", branch=self.info["branch"], base_branch="main",
                                      base_sha=self.info["base"], tip_sha=self.info["tip"], title="t", body_file=self.body,
                                      push_url=self.info["bare_url"], runner=self._runner(head_oid or self.info["tip"]))
+
+    def test_high_risk_open_pr_rechecks_even_with_existing_accept(self):
+        for case, models, options, reason in _HIGH_RISK_CASES:
+            with self.subTest(case=case):
+                self.ledger = Ledger(str(self.root / case))
+                self.gh.clear()
+                _high_risk_evidence(self.ledger, "n-impl", self.info, models, **options)
+                accepted = accept._remote_decision("ok", base_sha=self.info["base"], tip_sha=self.info["tip"],
+                                                   diff_sha256=self.info["diff_sha"], changed_files=1,
+                                                   review_nodes=["review-0", "review-1"], review_families=["anthropic", "google"])
+                self.assertIsNotNone(accept.record_remote_accept_decision(
+                    self.ledger, node="n-impl", repo="owner/demo-repo", attempt=1, fence=1, result=accepted, timestamp=2))
+                result = self._open()
+                self.assertEqual((result.ok, result.reason), (reason is None, reason))
+                self.assertEqual(sum(call[:3] == ["gh", "pr", "create"] for call in self.gh), int(reason is None))
 
     def test_opens_once_and_rerun_does_not_create_again(self) -> None:
         r1 = self._open()

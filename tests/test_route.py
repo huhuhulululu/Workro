@@ -2183,6 +2183,24 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
             b_res_one["excluded"],
         )
 
+    def test_high_risk_multiple_writer_lineages_route_both_blind_steps(self):
+        ratings = [self._rating("cur-comp", "cursor", "cursor", "cursor", "composer", priority=0),
+                   self._rating("cur-grok", "cursor", "xai", "cursor", "grok-4.7", priority=1),
+                   self._rating("writer", "codex", "openai", "openai", "gpt-5.4", priority=2)]
+        node, config, snapshot = self._build_env(
+            ratings=ratings, accounts=[self._cursor_account("acct-cur-1"), self._cursor_account("acct-cur-2"),
+                                       self._codex_account("acct-oai-1")], model_families={"grok-4.7": "xai"},
+            include_grok_lane=False, include_codex_lane=True, risk="high", writer_family="google",
+        )
+        node["writer"]["actual_families"] = ["google", "openai"]
+        first = route(node, config, snapshot, self.NOW, required_reviewer_families=2)
+        self.assertEqual((first["family"], first["second_reviewer"]["family"]), ("cursor", "xai"))
+        second = route(node, config, snapshot, self.NOW, excluded_families={"cursor"}, required_reviewer_families=1)
+        self.assertEqual(second["family"], "xai")
+        config["routing"]["ratings"] = [ratings[0], ratings[2]]
+        refused = route(node, config, snapshot, self.NOW, required_reviewer_families=2)
+        self.assertEqual(refused["reason"], "two_reviewer_families_unavailable")
+
     def test_model_families_writer_family_exclusion(self):
         """Acceptance (5): writer and reviewer on the same mapped family are still refused (writer_family)."""
         mf = {"grok-4.7": "xai"}

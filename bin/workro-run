@@ -161,9 +161,10 @@ def resolve_remote_tip(git_cmd: str, push_url: str, push_cred, branch: str, env:
             fail(refuse or f"git ls-remote {branch} failed: {_git_err(p)}", next_ls, p.returncode)
         sha, err, det = accept._parse_ls_remote_heads_strict(p.stdout, branch)
     return sha if (not err and sha) else fail(refuse or f"git ls-remote {branch} failed: {accept._redact_error_text(str(det or err))}", next_ls)
-def remote_open_pr(sd: str, run_dir: Path, impl_id: str, rev_id: str, placement: str, repo: str, base_b: str, branch: str, wbase: str, tip: str, title: str, env: dict[str, str], cfg_dir: str, st_cmd: list[str], node_ref: list[str | None], vdoc: dict, push_url: str, push_cred, git_cmd: str, repo_path: str) -> str:
+def remote_open_pr(sd: str, run_dir: Path, impl_id: str, reviews: list[tuple[str, dict]], placement: str, repo: str, base_b: str, branch: str, wbase: str, tip: str, title: str, env: dict[str, str], cfg_dir: str, st_cmd: list[str], node_ref: list[str | None], push_url: str, push_cred, git_cmd: str, repo_path: str) -> str:
     node_ref[0], bf = impl_id, run_dir / f"{impl_id}-pr-body.md"
-    exec_local._atomic_write_bytes(str(bf), f"Workro remote run `{impl_id}` (`{placement}`).\n\n- Repo: `{repo}`\n- Base: `{base_b}` (`{wbase}`)\n- Branch: `{branch}` (`{tip}`)\n- Review: `{rev_id}` verdict=`{vdoc['verdict']}` diff_sha256=`{vdoc['diff_sha256']}`\n".encode("utf-8"))
+    review_lines = "".join(f"- Review: `{rid}` verdict=`{doc['verdict']}` diff_sha256=`{doc['diff_sha256']}`\n" for rid, doc in reviews)
+    exec_local._atomic_write_bytes(str(bf), (f"Workro remote run `{impl_id}` (`{placement}`).\n\n- Repo: `{repo}`\n- Base: `{base_b}` (`{wbase}`)\n- Branch: `{branch}` (`{tip}`)\n" + review_lines).encode("utf-8"))
     r = accept.open_remote_pr(ledger=ledger.Ledger(sd), node=impl_id, repo=repo, branch=branch, base_branch=base_b, base_sha=wbase, tip_sha=tip, title=title, body_file=bf, push_url=push_url, push_credential=push_cred, git_cmd=git_cmd, forbidden_roots=(repo_path,))
     return r.pr_url if (r.ok and r.pr_url) else fail(f"remote PR open refused for {impl_id}: {r.reason}")
 def main(argv: list[str] | None = None) -> None:
@@ -227,7 +228,7 @@ def run_task(a, raw_argv, batch=False):
     now = datetime.now(timezone.utc)
     plan_sha, now_iso = hashlib.sha256(plan_src.read_bytes()).hexdigest(), now.strftime("%Y-%m-%dT%H:%M:%SZ")
     rid = a.run_id or f"run-{now.strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}"
-    run_dir, impl_id, rev_id = Path(sd, "runs", rid), f"{rid}-impl", f"{rid}-rev"
+    run_dir, impl_id, first_review_id = Path(sd, "runs", rid), f"{rid}-impl", f"{rid}-rev"
     resume_cmd = build_resume_cmd(raw_argv, rid, sd)
     node_ref: list[str | None] = [None]
     _task.hook = lambda: node_ref[0] and remote_dispatch.print_cloud_ask(sd, node_ref[0], git_cmd, push_url, push_cred, env, repo_path, latest_node, git_remote_opts)
@@ -265,7 +266,7 @@ def run_task(a, raw_argv, batch=False):
             else:
                 if nid == impl_id and sum(e.get("node") == nid and e.get("type") == "submit" and e.get("status") == "submitted" for e in evs) >= 3:
                     fail(f"{nid} exhausted three writer attempts", fmt_cmd(st_cmd, cfg_dir))
-                nxt = run_json([*base, "next"], dict(env, WORKRO_NEXT_NODE=nid) if batch or feedback else env, cfg_dir, f"next {nid}", st_cmd)
+                nxt = run_json([*base, "next"], dict(env, WORKRO_NEXT_NODE=nid) if batch or feedback or a.risk == "high" else env, cfg_dir, f"next {nid}", st_cmd)
                 if not nxt.get("claimable") or nxt.get("node") != nid:
                     fail(f"next did not claim {nid}: {nxt}", fmt_cmd(st_cmd, cfg_dir))
                 attempt, rt_ev = int(nxt.get("attempt") or 1), {}
@@ -301,6 +302,7 @@ def run_task(a, raw_argv, batch=False):
         collect_local(orca_cmd, disp["dispatch_id"], rf, a.poll_interval, a.timeout, env, (sd, nid, attempt) if ho.get("kind") == "review" else None)
         run_json([*base, "report", nid, "--file", str(rf)], env, cfg_dir, f"report {nid}", st_cmd)
         return placement
+    verdict_keys = ", ".join(f"{key}: string" for key in sorted(accept.VERDICT_EXACT_KEYS))
     goal, feedback = raw_task.strip(), ""
     original_base, history = base_sha, ledger.Ledger(sd)
     if rejection := dispatch.last_rework(history.read_events(), impl_id):
@@ -325,35 +327,37 @@ def run_task(a, raw_argv, batch=False):
             tip, wt, wbase, branch = rec.get("commit"), sub.get("worktree_path"), wbase_raw, None
             if wbad or rec.get("status") != "completed" or not all(isinstance(v, str) and v for v in (tip, wt, fam, wbase)):
                 fail(f"ledger missing writer metadata for {impl_id}", fmt_cmd(st_cmd, cfg_dir))
-        if feedback:
-            rev_id = f"{rid}-rev-attempt-{sub['attempt']}"
-            wbase = original_base
-        rev_ho = {"item_ref": rev_id, "repo": a.repo, "acceptance": [f"Review {impl_id} ({a.repo} base {a.base_branch} {wbase} branch {branch} commit {tip}) and emit 5-key verdict json." if remote_writer else f"Review {impl_id} ({wbase}..{tip}) and emit 5-key verdict json."], "risk_tier": wrisk, "handed_at": now_iso, "kind": "review", "data_level": a.data_level, "base_sha": wbase, "writer_node": {"id": impl_id, "type": "implement", "risk": wrisk, "actual_family": fam, "mainline": impl_id}}
-        verdict_keys = ", ".join(f"{key}: string" for key in sorted(accept.VERDICT_EXACT_KEYS))
-        drive(rev_id, rev_ho, lambda att, pl: (vp := exec_local.verdict_path_for(sd, rev_id, rev_id, att)) and f"Goal: {'Review ' + a.repo + f' base {a.base_branch} ({wbase}) branch {branch} commit {tip} (fetch branch in own workspace)' if remote_writer else f'Review {a.repo} ({wbase}..{tip}) in {wt}'} and write 5-key verdict json to {vp}.\nExact JSON fields: {verdict_keys}. For a rejection include the findings verbatim in the verdict string. Passing verdict values: {', '.join(sorted(accept.PASSING_VERDICTS))}.\nAllowed files: {', '.join(a.allowed_file)}\nVerify commands: {'; '.join(verify_cmds)}\nDeadline: {budget_str(cfg_dir, pl, a.timeout)}\n")
-        node_ref[0] = rev_id
-        _, receipt, bad = latest_node(ledger.Ledger(sd).read_events(), rev_id)
-        if a.no_rework and not remote_writer:
-            break
-        try:
-            verdict, path = dispatch.driver_review(sd, rev_id, receipt, bad, a.repo, wbase, tip)
-            if verdict["verdict"].lower() in accept.PASSING_VERDICTS:
-                break
-            reason = f"review {rev_id} verdict NO-GO ({verdict['verdict']!r}); refusing to open PR"
-            if a.no_rework:
-                fail(reason, fmt_cmd(st_cmd, cfg_dir))
-            findings = dispatch.review_feedback(sd, rev_id, verdict["verdict"])
-        except ValueError as exc:
-            fail(str(exc), fmt_cmd(st_cmd, cfg_dir))
+        wbase = original_base if feedback else wbase
+        review_stem = f"{rid}-rev-attempt-{sub['attempt']}" if feedback else first_review_id
+        roles = ("blind_primary", "blind_secondary") if wrisk == "high" else (None,)
+        review_ids, reviews, rejected = [], [], []
+        for role in roles:
+            rev_id = f"{review_stem}-{role}" if role else review_stem
+            review_ids.append(rev_id)
+            rev_ho = {"item_ref": rev_id, "repo": a.repo, "acceptance": [f"Review {impl_id} ({a.repo} base {a.base_branch} {wbase} branch {branch} commit {tip}) and emit 5-key verdict json." if remote_writer else f"Review {impl_id} ({wbase}..{tip}) and emit 5-key verdict json."], "risk_tier": wrisk, "handed_at": now_iso, "kind": "review", "data_level": a.data_level, "base_sha": wbase, "writer_node": {"id": impl_id, "type": "implement", "risk": wrisk, "actual_family": fam, "mainline": impl_id}}
+            if role is not None: rev_ho["review_role"] = role
+            drive(rev_id, rev_ho, lambda att, pl: (vp := exec_local.verdict_path_for(sd, rev_id, rev_id, att)) and f"Goal: {'Review ' + a.repo + f' base {a.base_branch} ({wbase}) branch {branch} commit {tip} (fetch branch in own workspace)' if remote_writer else f'Review {a.repo} ({wbase}..{tip}) in {wt}'} and write 5-key verdict json to {vp}.\nExact JSON fields: {verdict_keys}. For a rejection include the findings verbatim in the verdict string. Passing verdict values: {', '.join(sorted(accept.PASSING_VERDICTS))}.\nAllowed files: {', '.join(a.allowed_file)}\nVerify commands: {'; '.join(verify_cmds)}\nDeadline: {budget_str(cfg_dir, pl, a.timeout)}\n")
+            if a.no_rework and not remote_writer and wrisk != "high":
+                continue
+            try:
+                dispatch.collect_driver_review(history, rev_id, latest_node, a.repo, wbase, tip, reviews, rejected)
+            except ValueError as exc:
+                fail(str(exc), fmt_cmd(st_cmd, cfg_dir))
+        if not rejected: break
+        rev_id, path, _ = rejected[0]
+        findings = "\n".join(text for _, _, text in rejected)
+        reason = f"review {rev_id} verdict NO-GO ({findings!r}); refusing to open PR"
+        if a.no_rework:
+            fail(reason, fmt_cmd(st_cmd, cfg_dir))
         round_no = int(sub.get("attempt") or 1) + 1
         if round_no > 3:
             fail(f"{reason}; branch={branch or sub.get('branch')} verdict={path}\n{findings}", fmt_cmd(st_cmd, cfg_dir))
         feedback, base_sha = f"\nReview findings:\n{findings}", tip
-        dispatch.reject_for_rework(history, impl_id, sub, tip, path, rev_id)
+        dispatch.reject_for_rework(history, impl_id, sub, tip, path, rev_id, other_reviews=rejected[1:])
     if remote_writer:
         if not (g := exec_local.accept_remote_writer(state_dir=sd, config_dir=cfg_dir, repo_key=a.repo, branch=branch, expected_base=wbase, tip_sha=tip, allowed_files=list(a.allowed_file), verify_commands=verify_cmds, timeout_s=a.timeout, ledger=history, node=impl_id, decision_path=run_dir / f"{impl_id}-accept-guard.json")).accepted:
             fail(f"remote accept guard refused {impl_id}: {g.reason}", fmt_cmd(st_cmd, cfg_dir))
-        pr_url = remote_open_pr(sd, run_dir, impl_id, rev_id, impl_placement, a.repo, a.base_branch, branch, wbase, tip, a.title, env, cfg_dir, st_cmd, node_ref, verdict, push_url, push_cred, git_cmd, repo_path); print(pr_url)
+        pr_url = remote_open_pr(sd, run_dir, impl_id, reviews, impl_placement, a.repo, a.base_branch, branch, wbase, tip, a.title, env, cfg_dir, st_cmd, node_ref, push_url, push_cred, git_cmd, repo_path); print(pr_url)
     else:
         with _accept_lock if batch else nullcontext():
             ap = Path(cfg_dir, "accept-policy.json")
@@ -363,7 +367,7 @@ def run_task(a, raw_argv, batch=False):
                     scoped = {k: v for k, v in original.items() if k != "verify_commands"}
                     scoped["repos"] = {**scoped.get("repos", {}), a.repo: {**scoped.get("repos", {}).get(a.repo, {}), "repo": a.repo, "verify_commands": a.verify}}
                     exec_local._atomic_write_bytes(str(ap), json.dumps(scoped).encode())
-                for nid in (rev_id, impl_id):
+                for nid in (*review_ids, impl_id):
                     node_ref[0] = nid
                     run_json([*base, "accept", nid, *(("--base-sha", wbase) if feedback and nid == impl_id else ())], env, cfg_dir, f"accept {nid}", st_cmd)
                 node_ref[0] = impl_id

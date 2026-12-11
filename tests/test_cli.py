@@ -61,6 +61,167 @@ class CliTests(unittest.TestCase):
                 return event.get("fence", 1)
         return 1
 
+    def _seed_high_risk_writer(self):
+        self.write_handover(item_ref="writer-1", kind="implement", risk_tier="high", writer=None, writer_node=None,
+                            source={"plan_sha256": "a" * 64, "approval": "approval-1"})
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "writer-1")[0], 0)
+        claim = self.invoke("next")[1][0]
+        common = {"node": "writer-1", "model": "gpt-5.4", "family": "openai", "sample_ref": "ctx_writer_1",
+                  "attempt": claim["attempt"], "fence": claim["fence"]}
+        Ledger(self.state).append_many([{"type": "route", **common}, {"type": "submit", "status": "submitted", **common},
+                                       {"type": "receipt", "status": "completed", "exit_code": 0, **common}])
+
+    def _write_blind_review(self, nid, role, *, risk="high"):
+        self.write_handover(item_ref=nid, review_role=role, risk_tier=risk)
+        if risk == "omit" or role is None:
+            path = Path(self.handover)
+            data = json.loads(path.read_text())
+            if risk == "omit":
+                del data["risk_tier"]
+            if role is None:
+                del data["review_role"]
+            path.write_text(json.dumps(data))
+
+    def test_high_risk_review_downgraded_risk_refused(self):
+        self._seed_high_risk_writer()
+        for risk, intake, plan in (("normal", 0, 2), ("small", 0, 2), (None, 2, None), ("omit", 0, 0)):
+            with self.subTest(risk=risk):
+                node = f"review-{risk}"
+                self._write_blind_review(node, "blind_primary", risk=risk)
+                self.assertEqual(self.invoke("intake-handover", self.handover)[0], intake)
+                if plan is not None:
+                    self.assertEqual(self.invoke("plan", node)[0], plan)
+        history = Ledger(self.state)
+        events = history.read_events()
+        self.assertNotIn("risk", next(ev for ev in events if ev["type"] == "handover" and ev["node"] == "review-omit"))
+        self.assertEqual((events[-1]["risk"], events[-1]["writer_node_id"]), ("high", "writer-1"))
+        projected = cli._scheduler_for(events, history).nodes["review-omit"]
+        self.assertEqual((projected["risk"], projected["review_role"]), ("high", "blind_primary"))
+        self.write_handover(kind="implement")
+        path = Path(self.handover)
+        data = json.loads(path.read_text())
+        del data["risk_tier"]
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 2)
+
+    def test_route_applies_review_exclusion_set(self):
+        self._seed_high_risk_writer()
+        ledger = Ledger(self.state)
+        for node, role in (("first", "blind_primary"), ("second", "blind_secondary"), ("legacy", None)):
+            self._write_blind_review(node, role)
+            self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+            self.assertEqual(self.invoke("plan", node)[0], 0)
+            with patch.dict(os.environ, {"WORKRO_NEXT_NODE": node}):
+                self.assertEqual(self.invoke("next")[1][0].get("node"), node)
+        fixtures = Path(__file__).parent / "fixtures" / "cli"
+        config = json.loads((fixtures / "config.json").read_text())
+        snapshot = json.loads((fixtures / "snapshot.json").read_text())
+        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        snapshot["local"] = {"state": "enough", "active_workers": 0, "external_procs": 0}
+        for lane in config["lanes"]["lanes"]:
+            lane["key"] = "direct"
+        ratings = config["routing"]["ratings"]
+        first = next(r for r in ratings if r["family"] == "anthropic")
+        second = next(r for r in ratings if r["family"] == "google")
+        third = next(r for r in ratings if r["family"] == "xai")
+        first["priority"] = 0
+        with patch("workro.cli.load_config", return_value=config), patch("workro.cli.readings.snapshot", return_value=snapshot):
+            config["routing"]["ratings"] = [first]
+            self.assertEqual(self.invoke("route", "first")[1][0]["reason"], "two_reviewer_families_unavailable")
+            config["routing"]["ratings"] = [first, {**second, "family": "google", "model": "claude-sonnet-4-6"}]
+            self.assertEqual(self.invoke("route", "first")[1][0]["reason"], "two_reviewer_families_unavailable")
+            config["routing"]["ratings"] = [{**first, "model": "unmapped-model"}]
+            self.assertEqual(self.invoke("route", "first")[0], 1)
+            self.assertEqual([ev["node"] for ev in ledger.read_events() if ev["type"] == "route"], ["writer-1"])
+            config["routing"]["ratings"] = [first, second]
+            code, rows, _ = self.invoke("route", "first")
+            self.assertEqual(code, 0, rows)
+            self.assertEqual((rows[0]["decision"]["family"], rows[0]["decision"]["second_reviewer"]["family"]), ("anthropic", "google"))
+            config["routing"]["ratings"] = [first]
+            self.assertEqual(self.invoke("route", "second")[1][0]["reason"], "no_legal_candidate")
+            self.assertFalse(any(ev["node"] == "second" and ev["type"] == "route" for ev in ledger.read_events()))
+            existing = next(ev for ev in ledger.read_events() if ev["type"] == "route" and ev["node"] == "first")
+            ledger.append({**existing, "model": "unmapped-model"})
+            self.assertEqual(self.invoke("route", "second")[1][0]["reason"], "unverifiable_sibling_family")
+            self.assertFalse(any(ev["node"] == "second" and ev["type"] == "route" for ev in ledger.read_events()))
+            ledger.append(existing)
+            config["routing"]["ratings"] = [first, second]
+            code, rows, _ = self.invoke("route", "second")
+            self.assertEqual(code, 0, rows)
+            self.assertEqual(rows[0]["decision"]["family"], "google")
+            config["routing"]["ratings"] = [first, second, third]
+            code, rows, _ = self.invoke("route", "legacy")
+            self.assertEqual(code, 0, rows)
+            self.assertEqual(rows[0]["decision"]["family"], "xai")
+
+    def test_concurrent_blind_routes_cannot_commit_same_family(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        self._seed_high_risk_writer()
+        history = Ledger(self.state)
+        for i, role in enumerate(("blind_primary", "blind_secondary"), 2):
+            self._write_blind_review(role, role)
+            self.invoke("intake-handover", self.handover)
+            self.assertEqual(self.invoke("plan", role)[0], 0)
+            history.append({"type": "claim", "node": role, "attempt": 1, "fence": i})
+        first_entered, second_started, release_first = Event(), Event(), Event()
+        def router(node, *args, **kwargs):
+            if node["id"] == "blind_primary":
+                first_entered.set()
+                if not release_first.wait(5):
+                    raise AssertionError("primary route was not released")
+            family = "google" if "anthropic" in kwargs["excluded_families"] else "anthropic"
+            return {"placement": "local", "agent": "claude", "model": "gemini-3" if family == "google" else "claude-sonnet-4-6",
+                    "family": family, "effort": "high", "account": "acct-d1", "single_legal_candidate": True}
+        def invoke(node):
+            if node == "blind_secondary":
+                second_started.set()
+            return cli.main(["--state-dir", self.state, "route", node])
+        config = dict(lanes={}, routing={})
+        with (patch("workro.cli.load_config", return_value=config), patch("workro.cli.readings.snapshot", return_value={"taken_at": "now"}),
+              patch("workro.cli.keyallow.make_key_allow_provider"), patch("workro.cli.route_node", side_effect=router),
+              patch("workro.cli._emit"), ThreadPoolExecutor(2) as pool):
+            first = pool.submit(invoke, "blind_primary")
+            self.assertTrue(first_entered.wait(5))
+            second = pool.submit(invoke, "blind_secondary")
+            self.assertTrue(second_started.wait(5))
+            try:
+                # A separate ledger instance models the lock held by the other CLI invocation.
+                from concurrent.futures import TimeoutError
+                with self.assertRaises(TimeoutError):
+                    second.result(timeout=0.15)
+            finally:
+                release_first.set()
+            self.assertEqual((first.result(5), second.result(5)), (0, 0))
+        self.assertEqual([ev["family"] for ev in history.read_events() if ev["type"] == "route"],
+                         ["openai", "anthropic", "google"])
+
+    def test_legacy_high_risk_ledger_replays_next_and_route(self):
+        self._seed_high_risk_writer()
+        writer = {"id": "legacy-writer", "type": "implement", "source": {"plan_sha256": "a" * 64, "approval": "legacy-ok"}}
+        split = [writer, *({"id": f"legacy-{i}", "type": "review", "hard_deps": [writer["id"]]} for i in (1, 2))]
+        self.write_handover(item_ref="legacy-split", kind="implement", risk_tier="high", draft_split=split)
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        Ledger(self.state).append({"type": "graph_accepted", "node": "legacy-split"})
+        self.write_handover(item_ref="new-normal", kind="diagnose", risk_tier="normal")
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "new-normal")[0], 0)
+        with patch.dict(os.environ, {"WORKRO_NEXT_NODE": "legacy-writer"}):
+            self.assertEqual(self.invoke("next")[1][0]["node"], "legacy-writer")
+        def confirms_replay(**kwargs):
+            history = kwargs["ledger"]
+            _, node, sched = kwargs["find_node_context"](history.read_events(), history, "legacy-writer")
+            self.assertEqual(node["risk"], "high")
+            self.assertIn("legacy-2", sched.nodes)
+            return 0, {"ok": True}
+        for cmd, target, extra in (("dispatch", "workro_dispatch.dispatch_node", ["--spec-file", self.handover]),
+                                   ("accept", "delivery.accept_node", []), ("open-pr", "delivery.open_pr_for_node", ["--title", "Legacy"] )):
+            with patch(f"workro.cli.{target}", side_effect=confirms_replay):
+                self.assertEqual(self.invoke(cmd, "legacy-writer", *extra)[0], 0)
+        with patch("workro.cli.load_config", return_value={"lanes": {}, "routing": {}}), patch("workro.cli.keyallow.make_key_allow_provider"), patch("workro.cli.readings.snapshot", return_value={"taken_at": "now"}), patch("workro.cli.route_node", return_value={"placement": "local", "agent": "codex", "model": "gpt-5.4", "family": "openai", "effort": "high", "account": "acct-a1", "single_legal_candidate": True}):
+            self.assertEqual(self.invoke("route", "legacy-writer")[0], 0)
+
     def test_intake_preserves_record_time(self):
         self.write_handover()
         code, rows, _ = self.invoke("intake-handover", self.handover)
