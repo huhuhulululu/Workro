@@ -326,17 +326,42 @@ class RuleBundleTests(unittest.TestCase):
             "GIT_COMMITTER_NAME": "workro-test",
             "GIT_COMMITTER_EMAIL": "workro-test.invalid",
         }
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True, env=git_env)
-        subprocess.run(["git", "-C", str(self.root), "add", "AGENTS.md"], check=True, env=git_env)
-        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "v1"], check=True, env=git_env)
-        sha_v1 = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+        # Background auto-gc writes objects/maintenance.lock and can repack between
+        # the before/after object-dir snapshots. Disable it on every git invocation
+        # and persist that config in each repo this fixture creates.
+        no_auto = (
+            "-c", "maintenance.auto=false",
+            "-c", "gc.auto=0",
+            "-c", "gc.autoDetach=false",
+        )
+
+        def git(*args):
+            subprocess.run(["git", *no_auto, *args], check=True, env=git_env)
+
+        def disable_auto_maintenance(repo):
+            for key, value in (
+                ("maintenance.auto", "false"),
+                ("gc.auto", "0"),
+                ("gc.autoDetach", "false"),
+            ):
+                git("-C", str(repo), "config", key, value)
+
+        git("init", "-q", str(self.root))
+        disable_auto_maintenance(self.root)
+        git("-C", str(self.root), "add", "AGENTS.md")
+        git("-C", str(self.root), "commit", "-q", "-m", "v1")
+        sha_v1 = subprocess.check_output(
+            ["git", *no_auto, "-C", str(self.root), "rev-parse", "HEAD"], text=True, env=git_env
+        ).strip()
 
         v2_data = b"# Updated writer rules v2\n"
         v2_digest = hashlib.sha256(v2_data).hexdigest()
         self.rules.write_bytes(v2_data)
-        subprocess.run(["git", "-C", str(self.root), "add", "AGENTS.md"], check=True, env=git_env)
-        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "v2"], check=True, env=git_env)
-        sha_v2 = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+        git("-C", str(self.root), "add", "AGENTS.md")
+        git("-C", str(self.root), "commit", "-q", "-m", "v2")
+        sha_v2 = subprocess.check_output(
+            ["git", *no_auto, "-C", str(self.root), "rev-parse", "HEAD"], text=True, env=git_env
+        ).strip()
 
         cmd_v1 = remote_worktree_rules_shell_check(sha_v1)
         for git_op in ("git cat-file -e", "git ls-tree", "git cat-file -s", "git show"):
@@ -345,12 +370,11 @@ class RuleBundleTests(unittest.TestCase):
         # Build a local partial clone (--filter=blob:none) where sha_v1's AGENTS.md blob is not fetched locally.
         bare = self.root.parent / "partial_origin.git"
         partial = self.root.parent / "partial_wt"
-        subprocess.run(["git", "clone", "-q", "--bare", str(self.root), str(bare)], check=True, env=git_env)
-        subprocess.run(["git", "-C", str(bare), "config", "uploadpack.allowFilter", "true"], check=True, env=git_env)
-        subprocess.run(
-            ["git", "clone", "-q", "--filter=blob:none", bare.as_uri(), str(partial)],
-            check=True, env=git_env,
-        )
+        git("clone", "-q", "--bare", str(self.root), str(bare))
+        disable_auto_maintenance(bare)
+        git("-C", str(bare), "config", "uploadpack.allowFilter", "true")
+        git("clone", "-q", "--filter=blob:none", bare.as_uri(), str(partial))
+        disable_auto_maintenance(partial)
         objects_dir = partial / ".git" / "objects"
         objs_before = sorted(str(p.relative_to(objects_dir)) for p in objects_dir.rglob("*") if p.is_file())
 
