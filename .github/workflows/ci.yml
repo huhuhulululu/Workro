@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches:
       - main
@@ -16,6 +17,7 @@ concurrency:
 
 jobs:
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     # Public repo: GitHub-hosted runners only.
     name: test (${{ matrix.label }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
@@ -44,28 +46,36 @@ jobs:
       - name: Show Python version
         run: python --version
 
-      - name: Run unittest suite (fail on skip)
+      - name: Install test dependencies
+        run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0
+
+      - name: Run pytest suite (fail on skip)
         shell: bash
         env:
+          PYTHONPATH: src
           PYTHONUNBUFFERED: "1"
         run: |
           set -euo pipefail
-          log="$(mktemp)"
-          trap 'rm -f "$log"' EXIT
-          PYTHONPATH=src python -m unittest discover -s tests -v 2>&1 | tee "$log"
-          python -c '
-          import re, sys
-          text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-          ran = re.findall(r"^Ran (\d+) tests? in ", text, re.MULTILINE)
-          if not ran or int(ran[-1]) == 0:
-              sys.exit("CI FAIL: no tests were executed")
-          non_empty = [line.strip() for line in text.splitlines() if line.strip()]
-          summary = non_empty[-1] if non_empty else ""
-          if not summary.startswith("OK"):
-              sys.exit(f"CI FAIL: unexpected unittest summary: {summary!r}")
-          if re.search(r"\bskipped=\d+", summary):
-              sys.exit(f"CI FAIL: skipped tests are forbidden ({summary})")
-          ' "$log"
+          reports="$(mktemp -d)"
+          trap 'rm -rf "$reports"' EXIT
+          python -m pytest -n auto --dist loadfile -q tests --ignore=tests/test_workro_run.py --junitxml="$reports/parallel.xml"
+          python -m pytest -q tests/test_workro_run.py --junitxml="$reports/serial.xml"
+          python - "$reports/parallel.xml" "$reports/serial.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          for report in sys.argv[1:]:
+              cases = ET.parse(report).findall(".//testcase")
+              if not cases:
+                  sys.exit("CI FAIL: no tests were executed")
+              unexpected = [
+                  f"{case.get('classname')}.{case.get('name')}"
+                  for case in cases for skip in case.findall("skipped")
+                  if skip.get("type") != "pytest.xfail"
+              ]
+              if unexpected:
+                  sys.exit("CI FAIL: skipped tests are forbidden: " + ", ".join(unexpected))
+          PY
 
       - name: Scan tracked files for leak shapes
         run: python scripts/leak_scan.py
