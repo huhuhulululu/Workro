@@ -160,6 +160,24 @@ def _check_live_lanes_banned(
     return findings
 
 
+def _check_capacity_source(env: Optional[Mapping[str, str]] = None) -> List[Dict[str, str]]:
+    if env is None:
+        _, reason = readings._validate_capacity_script()
+    else:
+        raw_script = env.get("WORKRO_CAPACITY_SCRIPT")
+        _, reason = readings._validate_capacity_script(raw_script if isinstance(raw_script, str) else "")
+    if reason is None:
+        return []
+    if reason == "capacity_source_not_executable":
+        detail = "WORKRO_CAPACITY_SCRIPT is not executable; capacity readings for route will fail"
+    else:
+        detail = (
+            "WORKRO_CAPACITY_SCRIPT is unset or does not point to a regular file; "
+            "capacity readings for route will fail"
+        )
+    return [_finding(reason, "warn", detail)]
+
+
 def _check_gateway_catalog(
     routing: Mapping[str, Any],
     lanes_cfg: Mapping[str, Any],
@@ -277,6 +295,7 @@ def run_doctor(
     findings.extend(_check_placements_without_legal_agent(routing, lanes_cfg, orca_config=orca_config))
     findings.extend(_check_plane_caps(limits))
     findings.extend(_check_live_lanes_banned(routing, lanes_cfg, orca_config=orca_config))
+    findings.extend(_check_capacity_source(env=env))
     if check_gateway:
         findings.extend(
             _check_gateway_catalog(
