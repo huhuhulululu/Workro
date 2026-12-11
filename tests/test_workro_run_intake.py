@@ -815,6 +815,7 @@ class WorkroRunReviewFallbackRealStackTests(unittest.TestCase):
             self.home,
             {
                 "src/scoped.py": "scoped_sym = 1\n",
+                "AGENTS.md": "# Synthetic Repo Rules\nFollow task scope.\n",
             },
         )
         self.bare_remote = self.tmp / "remote.git"
