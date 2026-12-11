@@ -2113,11 +2113,16 @@ raise SystemExit(cli.main(args))
 
     def test_implement_placement_rejects_illegal_lanes_and_local_only_data_level(self) -> None:
         cases = (
+            ("banned_lane", "normal", False, "lane:agy-remote", ("no_legal_candidate", "agent_placement_banned")),
+            ("banned_agent", "normal", False, "agy@remote-a", ("no_legal_candidate", "agent_placement_banned")),
+            ("banned_host", "normal", False, "host:remote-a", ("no_legal_candidate", "agent_placement_banned")),
             ("forbidden_lane", "normal", False, "gemini-app", ("no_legal_candidate", "lane_forbidden")),
             ("stopped_lane", "normal", False, "claude-stopped", ("no_legal_candidate", "lane_not_live")),
             ("unknown_host", "normal", False, "remote-z", ("unknown_placement_constraint",)),
             ("local_only_remote", "local_only", False, "remote-a", ("data_level_local_only",)),
+            ("phi_remote", "phi", False, "remote-a", ("data_level_local_only",)),
             ("repo_local_only_remote", "normal", True, "remote-a", ("no_legal_candidate", "local_only")),
+            ("stage_local_only", "normal", False, "remote-a", ("no_legal_candidate", "local_only")),
             ("malformed_empty", "normal", False, "", ("invalid --implement-placement",)),
         )
         for label, data_level, repo_local_only, constraint, expected_tokens in cases:
@@ -2125,6 +2130,11 @@ raise SystemExit(cli.main(args))
                 self.tearDown()
                 self.setUp()
                 self._setup_multi_lane_stack(branches={"x": f"workro/{label}-impl"}, include_local_codex=True)
+                if label.startswith("banned_"):
+                    routing_path = self.cfg_dir / "routing.json"
+                    routing = json.loads(routing_path.read_bytes())
+                    routing["agent_placement_bans"] = [{"agent": "AGY", "placement": "REMOTE-A"}]
+                    routing_path.write_text(json.dumps(routing), encoding="utf-8")
                 if repo_local_only:
                     legacy_lo = {"repos": {REPO_KEY: {"local_only": True, "repo_class": "normal"}}}
                     rp_lo = {"version": 1, "repos": {REPO_KEY: {"local_only": True, "repo_class": "normal"}}, "legacy_policy": legacy_lo}
@@ -2134,6 +2144,10 @@ raise SystemExit(cli.main(args))
                 ap_path = self.cfg_dir / "accept-policy.json"
                 ap_path.unlink(missing_ok=True)
                 lanes_path = self.cfg_dir / "lanes.json"
+                if label == "stage_local_only":
+                    lanes = json.loads(lanes_path.read_bytes())
+                    lanes["stages"][0]["placement_constraint"] = "local_only"
+                    lanes_path.write_text(json.dumps(lanes), encoding="utf-8")
                 lanes_before = lanes_path.read_bytes()
                 cmd = [
                     str(DRIVER),
@@ -2151,13 +2165,13 @@ raise SystemExit(cli.main(args))
                 ]
                 proc = subprocess.run(cmd, env=self._e2e_env(), text=True, capture_output=True, check=False, timeout=30)
                 self.assertNotEqual(proc.returncode, 0, f"expected refusal for {label}")
-                for token in expected_tokens:
-                    self.assertIn(token, proc.stderr, f"stderr={proc.stderr}")
                 self.assertFalse(self.fake_dispatch_log.exists(), f"must not dispatch on refused {label}")
                 self.assertFalse(self.gh_log.exists(), f"must not open PR on refused {label}")
                 self.assertEqual(lanes_path.read_bytes(), lanes_before)
                 self.assertFalse(ap_path.exists(), f"must not create accept-policy.json before rejecting {label}")
                 self.assertFalse((self.state_dir / "ledger.jsonl").exists(), f"must not write ledger on refused {label}")
+                for token in expected_tokens:
+                    self.assertIn(token, proc.stderr, f"stderr={proc.stderr}")
 
     def test_intervening_route_before_dispatch_refuses_without_submitting_elsewhere(self) -> None:
         """HIGH regression: intervening unconstrained route on same claim must cause dispatch to refuse, never submit to agy_cloud."""
