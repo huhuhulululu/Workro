@@ -739,8 +739,12 @@ def main(argv=None, runner=None, gateway_runner=None):
         if args.command == "plan" and args.check_parallel is not None:
             if args.handover_id is not None or len(args.check_parallel) != 1:
                 parser.error("--check-parallel requires one or more PLAN_FILE values and no other arguments")
+            paths = args.check_parallel[0]
+            bad = next((path for path in paths if isinstance(path, str) and path.startswith("-")), None)
+            if bad is not None:
+                parser.error("--check-parallel file path must not start with '-': " + bad)
             from .plan_check import main as plan_check_main
-            return plan_check_main(args.check_parallel[0])
+            return plan_check_main(["--", *paths])
         if args.command == "plan" and args.handover_id is None:
             parser.error("the following arguments are required: handover_id")
     except _CliArgError as exc:

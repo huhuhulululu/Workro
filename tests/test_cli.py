@@ -2925,6 +2925,17 @@ class PlanCheckAliasTests(unittest.TestCase):
             self.assertEqual(alias, direct)
             self.assertEqual(alias, 1)
 
+    def test_check_parallel_rejects_option_shaped_paths(self):
+        for flag in ("--help", "-h", "--h", "--he", "--hel"):
+            with self.subTest(flag=flag):
+                code, rows, err = self._reject(["plan", "--check-parallel=" + flag])
+                self.assertEqual(code, 2)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["reason"], "invalid_arguments")
+                self.assertIn(flag, rows[0]["error"])
+                self.assertIn(flag, err)
+                self.assertNotIn("ok", rows[0])
+
     def _reject(self, argv):
         from io import StringIO
         out, err = StringIO(), StringIO()
