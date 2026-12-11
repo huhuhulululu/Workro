@@ -588,8 +588,18 @@ def _scheduler_for(events, ledger, handover_id=None):
             elif node.get("type") == "review":
                 if handover.get("node_type") == "review":
                     if binding and binding.get("writer_node_id") and _valid_family(binding.get("family")):
-                        node["writer"] = {"actual_family": binding["family"], "verified": True,
-                                          "verified_by": "ledger", "status": "verified"}
+                        st = replayed.get(binding["writer_node_id"])
+                        actual_family = (
+                            st.get("completed_raw_family")
+                            if st and not st["unknown_submitted"] and st.get("completed_family_error")
+                            else binding["family"]
+                        )
+                        writer = {"actual_family": actual_family, "verified": True,
+                                  "verified_by": "ledger", "status": "verified"}
+                        if st and not st["unknown_submitted"] and st.get("has_completed_model"):
+                            completed_model = st["completed_model"]
+                            writer["model"] = completed_model.strip() if isinstance(completed_model, str) else completed_model
+                        node["writer"] = writer
                 else:
                     writer_ids = _draft_review_writer_ids(node, by_id)
                     families = [
@@ -833,6 +843,10 @@ def main(argv=None, runner=None, gateway_runner=None):
                     writer_id = writer_node.get("id")
                     if not isinstance(writer_id, str) or not writer_id.strip():
                         raise GraphError("writer node required", code="missing_writer_node")
+                    writer_state = workro_dispatch.replay_ledger_nodes(events).get(writer_id)
+                    if writer_state and not writer_state["unknown_submitted"] and writer_state.get("completed_family_error"):
+                        err_code = writer_state["completed_family_error"]
+                        raise GraphError(err_code, code=err_code)
                     bound_writer_family = _writer_receipt_family(events, writer_id)
                     if bound_writer_family is None:
                         raise GraphError("writer not in ledger", code="writer_not_in_ledger")
@@ -896,8 +910,12 @@ def main(argv=None, runner=None, gateway_runner=None):
                 return _route_excluded("already_submitted")
             binding = next((event for event in events if event.get("type") == "graph_accepted" and event.get("node") == target_handover.get("node")), None)
             writer_node_id = binding.get("writer_node_id") if binding else None
-            if binding and writer_node_id and _writer_binding_mismatched(events, writer_node_id, binding.get("family")):
-                return _route_excluded("writer_family_mismatch")
+            if binding and writer_node_id:
+                writer_st = workro_dispatch.replay_ledger_nodes(events).get(writer_node_id)
+                if writer_st and not writer_st["unknown_submitted"] and writer_st.get("completed_family_error"):
+                    return _route_excluded(writer_st["completed_family_error"])
+                if _writer_binding_mismatched(events, writer_node_id, binding.get("family")):
+                    return _route_excluded("writer_family_mismatch")
             if node.get("type") == "review":
                 detail = scheduler.review_exclusion(args.node_id, now=0)
                 if detail["blocked"]:
@@ -948,7 +966,10 @@ def main(argv=None, runner=None, gateway_runner=None):
             if not isinstance(snapshot, dict) or not isinstance(snapshot.get("taken_at"), str) or not snapshot["taken_at"]:
                 raise ValueError("fresh snapshot required")
             now = datetime.now(timezone.utc).isoformat()
-            result = route_node(route_input, config, snapshot, now, inflight_by_lane=workro_dispatch.count_inflight_dispatches_by_lane(events))
+            result = workro_dispatch.route_after_dispatch_failures(
+                route_node, route_input, config, snapshot, now, events=events,
+                fence=state["fence"], attempt=state["attempt"], node_id=args.node_id,
+            )
             if not result.get("placement"):
                 excluded = result.get("excluded") if isinstance(result.get("excluded"), list) else None
                 return _route_excluded(result.get("reason", "blocked"), excluded)

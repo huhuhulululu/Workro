@@ -142,7 +142,7 @@ def _pool_to_fixtures(pool, rules, task_type="implement"):
         "limits": {
             "freshness_s": {"value": 86400},
             "local_workers": {"value": [2, 3]},
-            "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
+            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
             "external_procs": {"value": 12},
         },
         "repo_policy": _bundle_repo_policy({"bundle-repo": {"local_only": False}}),
@@ -1304,7 +1304,7 @@ class BundleSlotIdentityTest(unittest.TestCase):
             "limits": {
                 "freshness_s": {"value": 86400},
                 "local_workers": {"value": [2, 3]},
-                "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12},
             },
             "repo_policy": _bundle_repo_policy({"bundle-repo": {"local_only": False}}),

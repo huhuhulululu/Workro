@@ -65,6 +65,9 @@ if [ "${1:-}" = "wait" ]; then
         printf 'ls-remote: %s\trefs/heads/%s\n' "$w_sha" "$w_br"
         printf 'status=done terminal=%s branch=%s commit=%s\n' "$w_tid" "$w_br" "$w_short"
     fi
+    if [ -n "${FAKE_WAIT_STDERR:-}" ]; then
+        printf '%s\n' "$FAKE_WAIT_STDERR" >&2
+    fi
     exit "$w_rc"
 fi
 

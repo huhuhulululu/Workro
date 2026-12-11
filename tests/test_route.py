@@ -100,7 +100,7 @@ class RouteTest(unittest.TestCase):
             "limits": {
                 "freshness_s": {"value": 600},
                 "local_workers": {"value": [2, 3]},
-                "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12},
             },
         }
@@ -1061,7 +1061,7 @@ class RouteBoundaryTest(unittest.TestCase):
             "limits": {
                 "freshness_s": {"value": 600, "source": "default-unsourced"},
                 "local_workers": {"value": [2, 3], "source": "default-unsourced"},
-                "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12, "source": "default-unsourced"},
                 "agy_claude_5h_percent": {"value": 30, "source": "R:1128"},
             },
@@ -1173,12 +1173,12 @@ class RouteBoundaryTest(unittest.TestCase):
         valid_limits = {
             "freshness_s": {"value": 600},
             "local_workers": {"value": [2, 3]},
-            "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
+            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
             "external_procs": {"value": 12},
         }
         for bad_limits in (None, {}):
             self.x["config"]["limits"] = bad_limits
-            self.assertEqual(self.run_route()["reason"], "invalid threshold in limits.json")
+            self.assertIn("plane_caps.value", self.run_route()["reason"])
         for bad_freshness in (None, {"value": None}, {"value": True}):
             self.x["config"]["limits"] = dict(valid_limits, freshness_s=bad_freshness)
             self.assertEqual(self.run_route()["reason"], "no_legal_candidate")
@@ -1465,7 +1465,7 @@ class RouteBoundaryTest(unittest.TestCase):
             for name in ("routing", "limits"):
                 doc = self.x["config"][name]
                 if name == "limits":
-                    doc = dict(doc, plane_caps={"cloud": 3, "remote": 3, "vm": 3, "local": 3})
+                    doc = dict(doc, plane_caps={"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}})
                 (Path(local_dir) / f"{name}.json").write_text(json.dumps(doc))
             # Local policy WITHOUT legacy policy and WITHOUT trusted migration waiver => stays local-only.
             local_policy_no_legacy = {
@@ -1937,7 +1937,7 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
             "limits": {
                 "freshness_s": {"value": 600},
                 "local_workers": {"value": [2, 3]},
-                "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12},
             },
             "readings_map": {"lanes": rmap_lanes, "providers": {}, "valid": True},
@@ -2481,7 +2481,7 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
             "limits": {
                 "freshness_s": {"value": 600},
                 "local_workers": {"value": [2, 3]},
-                "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12},
                 "agy_claude_5h_percent": {"value": 30},
             },

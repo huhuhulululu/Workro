@@ -10,6 +10,10 @@ EXIT_OUTSIDE = 3
 _MAX_COMPANION_TEST_BYTES = 1024 * 1024
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PYTHON_SHEBANG_RE = re.compile(
+    rb"#![ \t]*(?:[^ \t\r\n]*/)?(?:env[ \t]+(?:(?:-S|--split-string)[ \t]+)?(?:[^ \t\r\n]*/)?)?"
+    rb"(?:python|pypy)(?:[0-9]+(?:\.[0-9]+)*)?(?=[ \t\r\n]|$)"
+)
 _INLINE_CODE_RE = re.compile(r"(?<!`)`([^`\r\n]+)`(?!`)")
 _FENCE_OPEN_RE = re.compile(r"^(`{3,})")
 _FENCE_CLOSE_RE = re.compile(r"^(`{3,})[ \t]*$")
@@ -165,8 +169,8 @@ def check_scope(
     for rel in tracked:
         if rel in allowed:
             continue
-        check_test = bool(modules) and rel.startswith("tests/")
-        if not identifiers and not check_test:
+        under_tests = bool(modules) and rel.startswith("tests/")
+        if not identifiers and not under_tests:
             continue
         full = os.path.join(real_repo, rel)
         if os.path.islink(full) or not os.path.isfile(full):
@@ -179,6 +183,9 @@ def check_scope(
                 data = fh.read()
         except OSError:
             continue
+        check_test = under_tests and (
+            rel.lower().endswith(".py") or _PYTHON_SHEBANG_RE.match(data) is not None
+        )
         if b"\x00" in data:
             if check_test and len(data) <= _MAX_COMPANION_TEST_BYTES:
                 not_parseable_tests.append(rel)

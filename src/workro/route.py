@@ -8,6 +8,7 @@ from itertools import combinations
 import math
 from pathlib import Path
 import re
+from .model_lineage import infer_family_from_model
 from .policy import (ConfigFileError, load_json_config, load_repo_policy, merge_repo_policies,
                      read_config_object, read_optional_config_object, resolve_config_dir,
                      validate_routing_catalog, _entry_explicitly_allows_egress)
@@ -25,33 +26,57 @@ PLANES = frozenset({"cloud", "remote", "vm", "local"})
 _LIMIT_MAP_WRAPPER_KEYS = frozenset({"value", "source", "trial_until"})
 
 
+def _clean_cap_string(value):
+    return (isinstance(value, str) and bool(value) and value == value.strip()
+            and not any(ord(char) < 32 or ord(char) == 127 for char in value))
+
+
+def _valid_cap_wrapper(raw):
+    return (raw.keys() <= _LIMIT_MAP_WRAPPER_KEYS and type(raw.get("value")) is dict
+            and all(_clean_cap_string(value) for key, value in raw.items() if key != "value"))
+
+
 def _parse_inflight_cap_map(limits_doc, key, min_val=1):
     if not isinstance(limits_doc, Mapping) or key not in limits_doc:
         return {}, True
     raw = limits_doc[key]
     if type(raw) is not dict:
         return None, False
-    clean = lambda s: isinstance(s, str) and bool(s) and s == s.strip() and not any(ord(c) < 32 or ord(c) == 127 for c in s)
     if "value" in raw:
-        if not set(raw.keys()).issubset(_LIMIT_MAP_WRAPPER_KEYS) or type(raw["value"]) is not dict or any(not clean(raw[k]) for k in raw if k != "value"):
+        if not _valid_cap_wrapper(raw):
             return None, False
         raw = raw["value"]
     caps = {}
     for k, val in raw.items():
-        if not clean(k) or any(ch.isspace() for ch in k) or type(val) is not int or val < min_val:
+        if not _clean_cap_string(k) or any(ch.isspace() for ch in k) or type(val) is not int or val < min_val:
             return None, False
         caps[k] = val
     return caps, True
 
 
-def _valid_plane_caps(limits):
+def _parse_plane_caps(limits):
     from .readings import _parse_local_workers
 
-    caps, caps_ok = _parse_inflight_cap_map(limits, PLANE_CAP_KEY)
-    if not caps_ok or caps.keys() != PLANES:
-        return False
+    prefix = "invalid threshold in limits.json: plane_caps"
+    raw = limits.get(PLANE_CAP_KEY) if isinstance(limits, Mapping) else None
+    if type(raw) is not dict or type(raw.get("value")) is not dict:
+        return None, f"{prefix}.value must be an object containing cloud, local, remote, vm"
+    values = raw["value"]
+    missing = PLANES - values.keys()
+    if missing:
+        return None, f"{prefix}.value missing " + ", ".join(sorted(missing))
+    unexpected = values.keys() - PLANES
+    if unexpected:
+        return None, f"{prefix}.value has unexpected keys: " + ", ".join(sorted(map(str, unexpected)))
+    for plane in sorted(PLANES):
+        if type(values[plane]) is not int or values[plane] < 1:
+            return None, f"{prefix}.value: {plane} must be a positive integer"
+    if not _valid_cap_wrapper(raw):
+        return None, f"{prefix} has invalid wrapper metadata"
     _, local_max, workers_ok = _parse_local_workers(limits)
-    return workers_ok and caps["local"] == local_max
+    if not workers_ok or values["local"] != local_max:
+        return None, f"{prefix}.value: local must match the valid local_workers hard cap"
+    return dict(values), None
 
 
 def _data_level_requires_local_only(node):
@@ -499,8 +524,10 @@ def load_config(config_dir=None, example_dir=None, env=None):
             return {"reason": f"invalid_launch_model ({', '.join(invalid)})"}
         if name == "limits":
             limits = config[name]
-            if (not _valid_plane_caps(limits)
-                    or not _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)[1]):
+            _, plane_error = _parse_plane_caps(limits)
+            if plane_error:
+                return {"reason": plane_error}
+            if not _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)[1]:
                 return {"reason": "invalid threshold in limits.json"}
     local_dir = resolve_config_dir(config_dir, env)
     try:
@@ -1385,7 +1412,10 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
 
     limits = config.get("limits")
     lane_caps, lane_caps_ok = _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)
-    if not lane_caps_ok or lane_caps is None or not _valid_plane_caps(limits):
+    _, plane_error = _parse_plane_caps(limits)
+    if plane_error:
+        return blocked(plane_error, readings_at=taken, task_id=task_id)
+    if not lane_caps_ok or lane_caps is None:
         return blocked("invalid threshold in limits.json", readings_at=taken, task_id=task_id)
     lane_inflight = inflight_by_lane if isinstance(inflight_by_lane, Mapping) else {}
 
@@ -1432,6 +1462,13 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
         rating_source = rating.get("source")
         rating_family = rating.get("family")
         rating_group = _norm_str(rating.get("group"))
+        lineage_reason = None
+        if node_type == "review" and not bundle_assign and norm_model is not None:
+            derived_family = infer_family_from_model(norm_model)
+            if derived_family is None:
+                lineage_reason = "unknown_model"
+            elif derived_family != rating_family:
+                lineage_reason = "family_mismatch"
 
         for lane in lane_list:
             if not isinstance(lane, dict) or _norm_str(lane.get("agent")) != rating_agent:
@@ -1533,6 +1570,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
                     acct_reason = "writer_family"
                 elif not _valid_family(acct_family) or acct_family != rating_family:
                     acct_reason = "account_family_mismatch"
+                elif lineage_reason is not None:
+                    acct_reason = lineage_reason
                 elif not _is_exact_bool(paid_val):
                     acct_reason = "payment_unknown"
                 elif state != "enough":
@@ -1562,7 +1601,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
                 pair_survived = True
                 candidates.append((rating, lane, account, remaining, norm_model, norm_effort))
 
-            if not direct and fresh and not pair_survived:
+            if not direct and fresh and not pair_survived and lineage_reason is None:
                 permitted = [
                     a
                     for a in lane_accounts

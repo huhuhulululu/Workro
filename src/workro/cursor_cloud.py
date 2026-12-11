@@ -2,7 +2,6 @@
 from __future__ import annotations
 import contextlib, dataclasses, hashlib, math, os, pathlib, re, secrets, stat, subprocess, tempfile, time
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
-from urllib.parse import urlsplit
 from . import accept, exec_local, ledger as _ledger, policy, remote_adapter, remote_dispatch, vm_adapter
 PLACEMENT, SUBMIT_POINT, DEFAULT_POLL_S, DEFAULT_WAIT_TIMEOUT_S = "cursor_cloud", "cursor_cloud_dispatch_invoked", 15.0, remote_dispatch.DEFAULT_COLLECT_TIMEOUT_S
 MAX_RETRIES_PER_NODE, SAMPLE_PREFIX, DEFAULT_SAMPLE_LINE = 3, "真实样本：", "真实样本：不涉及，代码任务，无真机数据"
@@ -88,39 +87,11 @@ def _parse_dispatch_stdout(stdout: str, expected_branch: str) -> Tuple[Optional[
     if not aid or not _valid_agent_id(aid): return None, None, ("missing_cursor_agent" if not aid else "invalid_cursor_agent")
     if not br or br != expected_branch or not accept._is_valid_branch_name(br) or exec_local._contains_sensitive_ledger_value(br): return aid, None, ("missing_cursor_branch" if not br else "invalid_cursor_branch")
     return (aid, None, ("missing_cursor_url" if not url else "invalid_cursor_url")) if (not url or not url.startswith(("https://", "http://")) or any(ord(c) < 33 for c in url)) else (aid, br, None)
-def _http_err_match(rc: Optional[int], stderr: str) -> Optional[re.Match]:
-    """Match the dispatch script's final status-and-code stderr line (exit 3/4/5/8 only)."""
-    pat = _HTTP_ERR_RES.get(rc) if type(rc) is int else None
-    lines = [ln.rstrip("\r") for ln in stderr.split("\n") if ln.strip()] if (pat is not None and isinstance(stderr, str)) else []
-    return pat.fullmatch(lines[-1]) if lines else None
-def _http_status(rc: Optional[int], stderr: str) -> Optional[int]:
-    """HTTP status from the script's status-and-code line; None when no HTTP response was reported."""
-    return st if ((m := _http_err_match(rc, stderr)) is not None and 100 <= (st := int(m.group(1))) <= 599) else None
-def _remote_id(url: str) -> str:
-    """sha256 of the push URL normalised to host[:port]/path (no scheme, userinfo, or .git); never a URL."""
-    if url.startswith("git@"):
-        host, _, path = url[len("git@"):].partition(":"); port = None
-    else:
-        parts = urlsplit(url); host, path = (parts.hostname or ""), parts.path
-        try: port = parts.port
-        except ValueError: port = None
-    path = path.strip("/"); path = path[:-len(".git")] if path.endswith(".git") else path
-    return hashlib.sha256(f"{host.lower()}{f':{port}' if port else ''}/{path.rstrip('/')}".encode("utf-8")).hexdigest()
-def _submit_evidence(url: Any, branch: Any, rc: Optional[int], stderr: Any, run_err: Optional[str]) -> Dict[str, Any]:
-    """Settlement evidence for the create attempt; each field must pass the ledger's own check or is dropped. Never raises."""
-    out: Dict[str, Any] = {}
-    for key, make in (("http_status", lambda: _http_status(rc, stderr) if run_err is None else None), ("remote_id", lambda: _remote_id(url)), ("target_branch", lambda: branch)):
-        try:
-            if (val := make()) is not None:
-                _ledger._validate_scalar(key, val, *_ledger._FIELD_SCHEMAS[key]); out[key] = val
-        except Exception:
-            continue
-    return out
 def _failure_reason(rc: int, stderr: str, *, redact_literals: Sequence[str] = ()) -> str:
     b = _EXIT_REASONS.get(rc, "cursor_cloud_nonzero_after_submit")
     if rc == 9:
         return b
-    if (m := _http_err_match(rc, stderr)) is not None:
+    if (pat := _HTTP_ERR_RES.get(rc)) is not None and (lines := [ln.rstrip("\r") for ln in stderr.split("\n") if ln.strip()]) and (m := pat.fullmatch(lines[-1])):
         code = m.group(2) if (_HTTP_CODE_RE.fullmatch(m.group(2)) and not any(p.search(m.group(2)) for _, p in _ledger._SENSITIVE_PATTERNS)) else "unknown"
         return f"{b}: HTTP {m.group(1)} {code}"
     return f"{b}: {t}" if (t := remote_dispatch._scrub_stderr_tail(stderr, redact_literals)) else b
@@ -316,10 +287,9 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
         claim_ev, redacts = remote_dispatch._event(ev_disp, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg["dispatch_script"])), (cfg["dispatch_script"], spec_file)
         argv = [cfg["dispatch_script"], "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.model] + (["--base", eff_b] if eff_b else []) + ["--purpose", eff_p]
         rc, stdout, stderr, run_err = _run_script(argv, float(eff_t), runner, script_id)
-        evid = _submit_evidence(url, expected_br, rc, stderr, run_err)
         if run_err == "entry_exec_failed" or (run_err is None and rc in _RETRYABLE_CODES and not _parse_dispatch_stdout(stdout, expected_br)[0]):
             st_n, rsn, ex_kw, can_retry = ("before_submit_point", "cursor_cloud_exec_failed", {}, True) if run_err == "entry_exec_failed" else ("backpressure", _failure_reason(rc, stderr, redact_literals=redacts), {"exit_code": rc}, (prior_n + 1 < MAX_RETRIES_PER_NODE))
-            ledger.append(remote_dispatch._event(dispatch, placement, ts, "receipt", include_fence=False, state="before_submit_point", status=st_n, reason=f"before_submit_point:{rsn}", **ex_kw, **evid)); _unlink_quiet(claim_file, spec_file)
+            ledger.append(remote_dispatch._event(dispatch, placement, ts, "receipt", include_fence=False, state="before_submit_point", status=st_n, reason=f"before_submit_point:{rsn}", **ex_kw)); _unlink_quiet(claim_file, spec_file)
             return exec_local._result_from_dispatch(dispatch, status=st_n, submitted=False, retryable=can_retry, slot_kept=False, submit_point=SUBMIT_POINT, reason=rsn, **ex_kw), out_info
         aid, br, perr = _parse_dispatch_stdout(stdout, expected_br) if (run_err is None and rc == 0) else (None, None, None)
         unk = f"cursor_cloud_{run_err or 'error'}" if (run_err is not None or rc is None) else (_failure_reason(rc, stderr, redact_literals=redacts) if rc != 0 else (perr or (None if (aid and br) else "invalid_cursor_output")))
@@ -328,7 +298,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             out_info["expires_at"] = ts + float(eff_wait_t)
             closed_extra = {"branch": expected_br, "review_nonce": out_info["nonce"], "receipt_sha": review_spec["receipt_sha"], "review_verdict_file": review_spec["verdict_file"], "expires_at": out_info["expires_at"], **({"dispatched_agent_id": aid} if (aid and _valid_agent_id(aid)) else {})}
         if unk or not aid or not br:
-            ledger.append_many([claim_ev, remote_dispatch._event(ev_disp, placement, ts, "submit", state="submitted", status="submitted", sample_ref=aid, **closed_extra), remote_dispatch._event(ev_disp, placement, ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=unk, sample_ref=aid, exit_code=rc, **closed_extra, **evid)]); _unlink_quiet(claim_file)
+            ledger.append_many([claim_ev, remote_dispatch._event(ev_disp, placement, ts, "submit", state="submitted", status="submitted", sample_ref=aid, **closed_extra), remote_dispatch._event(ev_disp, placement, ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=unk, sample_ref=aid, exit_code=rc, **closed_extra)]); _unlink_quiet(claim_file)
             return exec_local._result_from_dispatch(ev_disp, status="unknown_submitted", submitted=None, retryable=False, slot_kept=True, dispatch_id=aid, submit_point=SUBMIT_POINT, reason=unk, exit_code=rc), out_info
         os.makedirs(os.path.dirname(mf := _meta_path(state_dir, dispatch.task_id, dispatch.node_id, dispatch.attempt_id)), mode=0o700, exist_ok=True)
         meta_doc = ({"base_sha": _valid_sha(dispatch.base_sha), "receipt_sha": review_spec["receipt_sha"], "review_nonce": out_info["nonce"], "review_verdict_file": review_spec["verdict_file"], "branch_to_review": review_spec["branch_to_review"], "dispatched_agent_id": aid, "expires_at": out_info["expires_at"], "pre_head": None} if review_spec is not None else {"owned_files": list(dispatch.owned_files), "base_sha": _valid_sha(dispatch.base_sha), "pre_head": pre_sha})

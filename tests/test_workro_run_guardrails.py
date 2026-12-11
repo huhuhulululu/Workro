@@ -1,0 +1,282 @@
+import contextlib
+import io
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from workro import accept, ledger
+
+
+DRIVER = Path(__file__).resolve().parents[1] / "bin" / "workro-run"
+
+
+class BatchGuardrailTests(unittest.TestCase):
+    def setUp(self):
+        self.driver = runpy.run_path(str(DRIVER))["main"].__globals__
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.args = ["--repo", "fixture", "--data-level", "normal", "--config-dir", str(self.root)]
+
+    def run_batch(self, changes, expected):
+        args = list(self.args)
+        for index, change in enumerate(changes):
+            spec = self.root / f"spec-{index}.json"
+            spec.write_text(json.dumps({"task_file": "task.txt", "title": "fixture", "allowed_files": [f"src/file-{index}"], **change}))
+            args.extend(("--task-spec", str(spec)))
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            self.driver["main"](args)
+        self.assertEqual(caught.exception.code, expected, errors.getvalue())
+        return errors.getvalue()
+
+    def test_conflicts_reject_before_any_dispatch(self):
+        for left, right, label in (
+            ({"allowed_files": ["src/*"]}, {}, "src/file-1"),
+            ({"allowed_files": ["src/"]}, {}, "src/file-1"),
+            ({"shared_resources": {"lockfile": "shared.lock"}}, {"shared_resources": {"lockfile": "shared.lock"}}, "shared_resources"),
+            ({"shared_resources": ["lockfile:pkg.lock"]}, {"shared_resources": ["lockfile:pkg.lock"]}, "pkg.lock"),
+            ({"hard_deps": ["spec-1.json"]}, {"hard_deps": ["spec-0.json"]}, "cycle"),
+            ({"allowed_files": ["src/*"], "hard_deps": ["spec-1.json"]}, {}, "src/file-1"),
+        ):
+            with self.subTest(label=label), patch.dict(self.driver, {"run_task": Mock()}) as namespace:
+                error = self.run_batch([left, right, {"allowed_files": ["docs/unrelated.md"]}], 1)
+                for name in ("spec-0.json", "spec-1.json", label):
+                    self.assertIn(name, error)
+                self.assertNotIn("spec-2.json", error)
+                namespace["run_task"].assert_not_called()
+
+    def test_batch_conflict_case_insensitive_apfs_fail_closed_and_segment_prefixes(self):
+        (self.root / "limits.json").write_text(json.dumps({"local_workers": {"value": [1, 3]}}))
+        overlap_cases = (
+            ("src/[a]", "src/**/b", "src/a"),
+            ("SRC/[a]", "src/**/b", "src/a"),
+            ("src/[!A][[].py", "src/a[.py", "src/a[.py"),
+            ("src/[!A]/**", "src/a", "src/a/x[.py"),
+            ("src/a/b", "src/**/c.py", "src/a/b/c.py"),
+            ("src/[!a-z][[].py", "src/A[.py", "src/A[.py"),
+            ("src/**", "src/foo.py", "src/foo.py"),
+        )
+        for left_pat, right_pat, witness_path in overlap_cases:
+            with self.subTest(kind="conflict", left=left_pat, right=right_pat):
+                self.assertTrue(accept.path_within_owned_files(witness_path, [left_pat]))
+                self.assertTrue(accept.path_within_owned_files(witness_path, [right_pat]))
+                with patch.dict(self.driver, {"run_task": Mock()}) as namespace:
+                    error = self.run_batch(
+                        [
+                            {"allowed_files": [left_pat]},
+                            {"allowed_files": [right_pat]},
+                            {"allowed_files": ["docs/unrelated.md"]},
+                        ],
+                        1,
+                    )
+                    for expected in ("spec-0.json", "spec-1.json", left_pat, right_pat):
+                        self.assertIn(expected, error)
+                    self.assertNotIn("spec-2.json", error)
+                    namespace["run_task"].assert_not_called()
+
+        # First-segment glob has an empty leading prefix and conservatively conflicts with any other spec.
+        with self.subTest(kind="empty_leading_prefix", left="*.py", right="docs/anything.txt"):
+            with patch.dict(self.driver, {"run_task": Mock()}) as namespace:
+                error = self.run_batch(
+                    [{"allowed_files": ["*.py"]}, {"allowed_files": ["docs/anything.txt"]}],
+                    1,
+                )
+                for expected in ("spec-0.json", "spec-1.json", "*.py", "docs/anything.txt"):
+                    self.assertIn(expected, error)
+                namespace["run_task"].assert_not_called()
+
+        # Non-overlapping literal siblings and patterns in different directories are allowed.
+        for left_pat, right_pat in (
+            ("src/a", "src/ab"),
+            ("src/a/*", "src/ab/x"),
+            ("src/[a]", "docs/**/b"),
+            ("pkg_a/[!A][[].py", "pkg_b/a[.py"),
+            ("src/mod_a/*.py", "src/mod_b/file.py"),
+        ):
+            with self.subTest(kind="disjoint", left=left_pat, right=right_pat):
+                with patch.dict(self.driver, {"run_task": Mock()}) as namespace:
+                    self.run_batch([{"allowed_files": [left_pat]}, {"allowed_files": [right_pat]}], 0)
+                    self.assertEqual(namespace["run_task"].call_count, 2)
+
+    def test_same_basename_specs_in_distinct_dirs_do_not_false_conflict(self):
+        (self.root / "limits.json").write_text(json.dumps({"local_workers": {"value": [1, 2]}}))
+        args = list(self.args)
+        for idx in range(2):
+            sub = self.root / f"dir-{idx}"
+            sub.mkdir()
+            spec = sub / "task.json"
+            spec.write_text(json.dumps({"task_file": "task.txt", "title": "fixture", "allowed_files": [f"src/f{idx}.py"]}))
+            args.extend(("--task-spec", str(spec)))
+        errors = io.StringIO()
+        with patch.dict(self.driver, {"run_task": Mock()}) as namespace:
+            with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                self.driver["main"](args)
+            self.assertEqual(caught.exception.code, 0, errors.getvalue())
+            self.assertEqual(namespace["run_task"].call_count, 2)
+
+    def test_batch_pool_respects_configured_cap(self):
+        for config, spec_count, expected in (
+            ({"local_workers": {"value": [1, 2]}}, 4, 2),
+            ({"local_workers": {"value": [1, 3]}}, 2, 2),
+            ({"local_workers": {"value": [1, 1]}, "plane_caps": {"value": {"local": 1, "remote": 1, "cloud": 1, "vm": 1}}}, 6, 4),
+            ({"local_workers": {"value": [1, 2]}, "plane_caps": {"value": {"local": 2, "remote": 1, "cloud": 1, "vm": 1}}}, 3, 3),
+        ):
+            with self.subTest(config=config, spec_count=spec_count):
+                (self.root / "limits.json").write_text(json.dumps(config))
+                pool = Mock()
+                pool.return_value.__enter__ = Mock(return_value=Mock(map=lambda worker, specs: map(worker, specs)))
+                pool.return_value.__exit__ = Mock(return_value=False)
+                with patch.dict(self.driver, {"ThreadPoolExecutor": pool, "run_task": Mock()}):
+                    self.run_batch([{} for _ in range(spec_count)], 0)
+                pool.assert_called_once_with(max_workers=expected)
+
+    def test_batch_rejects_empty_or_invalid_plane_caps_before_dispatch(self):
+        for bad_caps in ({}, {"value": {}}, {"value": {"local": 2, "remote": 0, "cloud": 1, "vm": 1}}, "bad"):
+            with self.subTest(bad_caps=bad_caps):
+                (self.root / "limits.json").write_text(json.dumps({"local_workers": {"value": [1, 2]}, "plane_caps": bad_caps}))
+                with patch.dict(self.driver, {"run_task": Mock()}) as namespace:
+                    self.run_batch([{}, {}], 1)
+                    namespace["run_task"].assert_not_called()
+
+    def test_dispatch_waits_on_inflight_cap_and_stops_immediately_on_terminal_reasons(self):
+        shell = Mock(side_effect=[subprocess.CompletedProcess([], 1, '{"reason":"workro_inflight_cap"}', ""),
+                                  subprocess.CompletedProcess([], 0, '{"dispatched":true}', "")])
+        with patch.dict(self.driver, {"sh": shell}), patch.object(self.driver["time"], "sleep"):
+            self.assertTrue(self.driver["run_json"](["dispatch"], {}, "cfg", "dispatch", ["status"], capacity_wait=3)["dispatched"])
+        self.assertEqual(shell.call_count, 2)
+
+        for payload, expected_text in (
+            ('{"routed":false,"reason":"all_lanes_failed","excluded":[{"cand":"l1","reason":"local_capacity"}]}', "all_lanes_failed"),
+            ('{"dispatched":false,"status":"unknown_submitted","reason":"remote_dispatch_timeout","terminal_reason":"submission_unknown"}', "submission_unknown"),
+        ):
+            with self.subTest(expected=expected_text):
+                shell2 = Mock(return_value=subprocess.CompletedProcess([], 1, payload, ""))
+                err = io.StringIO()
+                with patch.dict(self.driver, {"sh": shell2}), patch.object(self.driver["time"], "sleep"), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+                    self.driver["run_json"](["dispatch"], {}, "cfg", "dispatch", ["status"], capacity_wait=3, allow_reroute=True)
+                self.assertEqual(caught.exception.code, 1)
+                self.assertEqual(shell2.call_count, 1)
+                self.assertIn(expected_text, err.getvalue())
+
+    def test_driver_auto_reroutes_on_pre_submit_failure_without_human_message_and_handles_terminals(self):
+        task_file = self.root / "task.md"
+        task_file.write_text("Implement fixture change.\n", encoding="utf-8")
+        repo_dir = self.root / "repo"
+        repo_dir.mkdir()
+        base_sha = "a" * 40
+        tip_sha = "b" * 40
+        base_args = [
+            "--task-file", str(task_file), "--repo", "example/synth-repo",
+            "--allowed-file", "src/a.py", "--verify", "true", "--data-level", "normal",
+            "--title", "fixture", "--config-dir", str(self.root / "cfg"),
+            "--state-dir", str(self.root / "state"), "--run-id", "r1",
+            "--base-sha", base_sha, "--poll-interval", "0.01", "--timeout", "5", "--scope-check-off",
+        ]
+        (self.root / "cfg").mkdir()
+
+        def run_scenario(route_replies, dispatch_replies, *, complete_local=False):
+            state_dir = self.root / f"state-{len(route_replies)}-{len(dispatch_replies)}-{id(route_replies)}"
+            args = [str(state_dir) if a == str(self.root / "state") else a for a in base_args]
+            if complete_local:
+                args.append("--no-rework")
+            seen_cmds = []
+            r_iter, d_iter = iter(route_replies), iter(dispatch_replies)
+
+            def fake_sh(cmd, env, cwd=None, timeout=None):
+                seen_cmds.append(cmd)
+                sub = cmd[3] if len(cmd) > 3 and cmd[1] == "--state-dir" else ""
+                nid = cmd[4] if len(cmd) > 4 and cmd[1] == "--state-dir" else ""
+                if sub in ("intake-handover", "plan", "accept"):
+                    return subprocess.CompletedProcess(cmd, 0, '{"ok":true}', "")
+                if sub == "open-pr":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"pr_url": "https://example.invalid/pr/1", "branch": "workro/r1-impl"}), "")
+                if sub == "next":
+                    target = env.get("WORKRO_NEXT_NODE") or ("r1-rev" if any(c[3:5] == ["dispatch", "r1-impl"] for c in seen_cmds if len(c) > 4) else "r1-impl")
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"claimable": True, "node": target, "attempt": 1}), "")
+                if sub == "route":
+                    rc, payload = next(r_iter)
+                    return subprocess.CompletedProcess(cmd, rc, json.dumps(payload), "")
+                if sub == "dispatch":
+                    rc, payload = next(d_iter)
+                    if complete_local and rc == 0 and nid == "r1-impl":
+                        ledger.Ledger(str(state_dir)).append_many([
+                            {"type": "submit", "node": "r1-impl", "attempt": 1, "fence": 1, "status": "submitted", "state": "submitted", "placement": "local", "family": "openai", "sha": base_sha, "worktree_path": str(repo_dir), "sample_ref": "ctx_ok"},
+                            {"type": "receipt", "node": "r1-impl", "attempt": 1, "fence": 1, "status": "completed", "state": "completed", "exit_code": 0, "commit": tip_sha, "family": "openai", "sha": base_sha, "sample_ref": "ctx_ok"},
+                        ])
+                    return subprocess.CompletedProcess(cmd, rc, json.dumps(payload), "")
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+            preflight = Mock(return_value=("orca", "git", str(repo_dir), "https://example.invalid/r.git", ["true"], None, None))
+            err, out = io.StringIO(), io.StringIO()
+            with patch.dict(self.driver, {"sh": fake_sh, "preflight": preflight, "collect_local": Mock()}):
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                    try:
+                        self.driver["main"](args)
+                        code = 0
+                    except SystemExit as exc:
+                        code = exc.code
+            return code, out.getvalue(), err.getvalue(), seen_cmds
+
+        # 1. pre_submit_failure on lane-1 silently reroutes to lane-2 with zero stderr human message.
+        code, _, err, cmds = run_scenario(
+            route_replies=[
+                (0, {"routed": True, "decision": {"placement": "agy_cloud", "lane_id": "lane-1"}}),
+                (0, {"routed": True, "decision": {"placement": "local", "lane_id": "lane-2"}}),
+                (0, {"routed": True, "decision": {"placement": "local", "lane_id": "lane-rev"}}),
+            ],
+            dispatch_replies=[
+                (1, {"dispatched": False, "status": "before_submit_point", "reason": "remote_dispatch_orca_terminal", "failure_class": "pre_submit_failure"}),
+                (0, {"dispatched": True, "status": "completed", "dispatch_id": "ctx_ok"}),
+                (0, {"dispatched": True, "status": "completed", "dispatch_id": "ctx_rev"}),
+            ],
+            complete_local=True,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual([c[3] for c in cmds if len(c) > 4 and c[1] == "--state-dir" and c[4] == "r1-impl" and c[3] in ("route", "dispatch")],
+                         ["route", "dispatch", "route", "dispatch"])
+
+        # 2. When no eligible lane remains after pre_submit_failure, end with all_lanes_failed.
+        code, _, err, cmds = run_scenario(
+            route_replies=[
+                (0, {"routed": True, "decision": {"placement": "agy_cloud", "lane_id": "lane-1"}}),
+                (1, {"routed": False, "reason": "all_lanes_failed", "excluded": [{"cand": "lane-1", "reason": "lane_excluded:lane-1:dispatch_failed"}]}),
+            ],
+            dispatch_replies=[
+                (1, {"dispatched": False, "status": "before_submit_point", "reason": "remote_dispatch_orca_terminal", "failure_class": "pre_submit_failure"}),
+            ],
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("all_lanes_failed", err)
+        self.assertEqual([c[3] for c in cmds if len(c) > 3 and c[1] == "--state-dir" and c[3] in ("route", "dispatch")],
+                         ["route", "dispatch", "route"])
+
+        # 3. submission_unknown never reroutes and ends with terminal reason submission_unknown.
+        code, _, err, cmds = run_scenario(
+            route_replies=[
+                (0, {"routed": True, "decision": {"placement": "agy_cloud", "lane_id": "lane-1"}}),
+                (0, {"routed": True, "decision": {"placement": "local", "lane_id": "lane-2"}}),
+            ],
+            dispatch_replies=[
+                (1, {"dispatched": False, "status": "unknown_submitted", "reason": "remote_dispatch_timeout", "failure_class": "submission_unknown", "terminal_reason": "submission_unknown"}),
+            ],
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("submission_unknown", err)
+        self.assertEqual([c[3] for c in cmds if len(c) > 3 and c[1] == "--state-dir" and c[3] in ("route", "dispatch")],
+                         ["route", "dispatch"])
+
+    def test_dispatch_events_require_binding_and_class(self):
+        for kind, status in (("dispatch_failed", "pre_submit_failure"), ("dispatch_unknown", "submission_unknown")):
+            event = dict(type=kind, status=status, node="node", lane="lane", attempt=1, fence=1, reason="fixture")
+            self.assertEqual(ledger.validate_event(event), event)
+            for field in ("node", "lane", "attempt", "fence", "reason", "status"):
+                with self.assertRaises(ledger.LedgerError):
+                    ledger.validate_event({key: value for key, value in event.items() if key != field})
+            with self.assertRaises(ledger.LedgerError):
+                ledger.validate_event(dict(event, status="wrong"))

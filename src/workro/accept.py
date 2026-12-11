@@ -38,6 +38,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 from urllib.parse import urlparse
 
 from workro.ledger import ALLOWED_KEYS, Ledger, LedgerError, _SENSITIVE_PATTERNS as _LEDGER_SENSITIVE_PATTERNS, validate_event
+from workro.model_lineage import _FAMILY_ALIASES, infer_family_from_model
 from workro.readings import VALID_FAMILIES
 from workro.redclass import VALID_RED_CLASSES, classify_failure
 from workro.scheduler import FORBIDDEN_OWNED_FILES, GraphError, normalize_path, paths_overlap, validate_owned_entry
@@ -166,38 +167,6 @@ _PR_URL_PATH_RE = re.compile(r"^/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0
 _LINE_NUM_TAB_RE = re.compile(r"^\s*\d+\t(.*)$")
 _GREP_LINE_PREFIX_RE = re.compile(r"^(?:[^:\s]+:)?\d+:(.*)$")
 _GLOB_META_CHARS = frozenset({"*", "?", "["})
-
-_FAMILY_ALIASES = {
-    "openai": "openai",
-    "codex": "openai",
-    "anthropic": "anthropic",
-    "claude": "anthropic",
-    "google": "google",
-    "gemini": "google",
-    "xai": "xai",
-    "grok": "xai",
-    "cursor": "cursor",
-}
-
-_MODEL_PREFIX_TO_FAMILY = (
-    ("anthropic/", "anthropic"),
-    ("claude", "anthropic"),
-    ("openai/", "openai"),
-    ("gpt-", "openai"),
-    ("gpt_", "openai"),
-    ("o1-", "openai"),
-    ("o3-", "openai"),
-    ("o4-", "openai"),
-    ("codex", "openai"),
-    ("google/", "google"),
-    ("gemini", "google"),
-    ("xai/", "xai"),
-    ("x-ai/", "xai"),
-    ("grok", "xai"),
-    ("cursor/", "cursor"),
-    ("cursor-", "cursor"),
-    ("composer", "cursor"),
-)
 
 DEFAULT_CMD_TIMEOUT_S = 120.0
 DEFAULT_VERIFY_TIMEOUT_S = 300.0
@@ -889,6 +858,45 @@ def path_within_owned_files(changed_path: str, owned_patterns: Sequence[str]) ->
     return False
 
 
+_BATCH_GLOB_META_CHARS = frozenset({"*", "?", "[", "]"})
+
+
+def _owned_pattern_literal_prefix(path: str) -> Tuple[str, ...]:
+    """Return lowercased leading path segments before the first glob metacharacter."""
+    norm = normalize_path(path)
+    prefix: List[str] = []
+    for seg in norm.split("/"):
+        if any(ch in _BATCH_GLOB_META_CHARS for ch in seg):
+            break
+        # Case-insensitive segment folding is intentional and fail-closed for
+        # case-insensitive filesystems such as macOS APFS.
+        prefix.append(seg.lower())
+    return tuple(prefix)
+
+
+def _is_segment_prefix(prefix: Tuple[str, ...], target: Tuple[str, ...]) -> bool:
+    # Compare normalised segment tuples (never raw string startswith) so sibling
+    # names like src/a and src/ab never collide, while an empty leading prefix ()
+    # from a first-segment glob conservatively conflicts with every other pattern.
+    return len(prefix) <= len(target) and target[: len(prefix)] == prefix
+
+
+def owned_patterns_overlap(path_a: str, path_b: str) -> bool:
+    """Conservatively check whether two owned_files patterns may overlap.
+
+    Two patterns conflict if:
+    - both are literals and equal (or one is a directory prefix of the other) after
+      normalisation, compared case-insensitively (intentional fail-closed for macOS APFS); or
+    - either contains a glob metacharacter (* ? [ ]), and the literal directory segment
+      prefix up to the first metacharacter of one is a segment prefix of the other's
+      prefix or literal path, compared case-insensitively (an empty leading prefix
+      conflicts with every other spec).
+    """
+    pref_a = _owned_pattern_literal_prefix(path_a)
+    pref_b = _owned_pattern_literal_prefix(path_b)
+    return _is_segment_prefix(pref_a, pref_b) or _is_segment_prefix(pref_b, pref_a)
+
+
 # ---------------------------------------------------------------------------
 # Strict record validators (exact keys, one typed field per fact, zero aliases)
 # ---------------------------------------------------------------------------
@@ -903,25 +911,6 @@ def normalize_family(raw: Any) -> Optional[str]:
     if cleaned in _FAMILY_ALIASES:
         return _FAMILY_ALIASES[cleaned]
     return cleaned if cleaned in VALID_FAMILIES else None
-
-
-def infer_family_from_model(model_name: Any) -> Optional[str]:
-    if not isinstance(model_name, str):
-        return None
-    cleaned = model_name.strip().lower()
-    if not cleaned:
-        return None
-    if cleaned in _FAMILY_ALIASES:
-        return _FAMILY_ALIASES[cleaned]
-    for prefix, family in _MODEL_PREFIX_TO_FAMILY:
-        if cleaned.startswith(prefix):
-            return family
-    if "/" in cleaned:
-        tail = cleaned.rsplit("/", 1)[-1]
-        for prefix, family in _MODEL_PREFIX_TO_FAMILY:
-            if tail.startswith(prefix):
-                return family
-    return None
 
 
 def _is_clean_str(val: Any) -> bool:

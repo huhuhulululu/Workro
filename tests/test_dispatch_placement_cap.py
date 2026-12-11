@@ -83,22 +83,23 @@ class PlacementCapUnitTests(unittest.TestCase):
             base = {
                 "freshness_s": {"value": 600},
                 "local_workers": {"value": [2, 3]},
-                "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12},
             }
             with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(cfg_dir)}):
-                # Absent map -> default total 3, empty placement caps.
+                # Absent placement map leaves the plane defaults in effect.
                 self.assertEqual(workro_dispatch.PLACEMENT_INFLIGHT_CAP_KEY, _PLACEMENT_CAP_KEY)
                 limits_path.write_text(json.dumps(base), encoding="utf-8")
-                self.assertEqual(workro_dispatch._load_inflight_caps(), (3, {}, None))
-                self.assertEqual(workro_dispatch._load_max_inflight_dispatches(), (3, None))
+                plane_caps = base["plane_caps"]["value"]
+                self.assertEqual(workro_dispatch._load_inflight_caps(), (12, plane_caps, None))
+                self.assertEqual(workro_dispatch._load_max_inflight_dispatches(), (12, None))
 
                 # Flat map + explicit total.
                 limits_path.write_text(
                     json.dumps({**base, "max_inflight_dispatches": 6, workro_dispatch.PLACEMENT_INFLIGHT_CAP_KEY: {"local": 3, "agy_cloud": 5}}),
                     encoding="utf-8",
                 )
-                self.assertEqual(workro_dispatch._load_inflight_caps(), (6, {"local": 3, "agy_cloud": 5}, None))
+                self.assertEqual(workro_dispatch._load_inflight_caps(), (6, dict(plane_caps, agy_cloud=5), None))
 
                 # {value, source} wrapper map.
                 limits_path.write_text(
@@ -112,14 +113,37 @@ class PlacementCapUnitTests(unittest.TestCase):
                     }),
                     encoding="utf-8",
                 )
-                self.assertEqual(workro_dispatch._load_inflight_caps(), (4, {"local": 2, "agy_cloud": 5}, None))
+                self.assertEqual(workro_dispatch._load_inflight_caps(), (4, dict(plane_caps, local=2, agy_cloud=5), None))
 
                 # Empty map is valid and applies no placement caps.
                 limits_path.write_text(
                     json.dumps({**base, workro_dispatch.PLACEMENT_INFLIGHT_CAP_KEY: {}}),
                     encoding="utf-8",
                 )
-                self.assertEqual(workro_dispatch._load_inflight_caps(), (3, {}, None))
+                self.assertEqual(workro_dispatch._load_inflight_caps(), (12, plane_caps, None))
+
+                limits_path.write_text(
+                    json.dumps({
+                        **base,
+                        "local_workers": [1, 1],
+                        "plane_caps": {"value": {"local": 1, "remote": 2, "cloud": 3, "vm": 4}, "source": "ops"},
+                        workro_dispatch.PLACEMENT_INFLIGHT_CAP_KEY: {"local": 3, "agy_cloud": 2},
+                    }),
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    workro_dispatch._load_inflight_caps(),
+                    (10, {"local": 1, "agy_cloud": 2, "remote": 2, "cloud": 3, "vm": 4}, None),
+                )
+
+                limits_path.write_text(
+                    json.dumps({**base, "plane_caps": {"value": dict(plane_caps, local=-1)}}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    workro_dispatch._load_inflight_caps(),
+                    (None, None, "invalid threshold in limits.json: plane_caps.value: local must be a positive integer"),
+                )
 
     def test_load_inflight_caps_fails_closed_on_malformed_map(self) -> None:
         bad_maps = (
@@ -156,7 +180,7 @@ class PlacementCapUnitTests(unittest.TestCase):
             base = {
                 "freshness_s": {"value": 600},
                 "local_workers": {"value": [2, 3]},
-                "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12},
                 "max_inflight_dispatches": 5,
             }
@@ -198,7 +222,7 @@ class PlacementCapDispatchFlowTests(CliFlowMixin, unittest.TestCase):
         # Raise local_workers soft/hard thresholds so exec_local saturation does not mask dispatch inflight caps.
         limits = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
         limits["local_workers"] = {"value": [6, 8], "source": "default-unsourced"}
-        limits["plane_caps"]["local"] = 8
+        limits["plane_caps"]["value"]["local"] = 8
         (self.config_dir / "limits.json").write_text(json.dumps(limits), encoding="utf-8")
 
     def _set_limits(self, *, total=None, by_placement=None) -> None:
@@ -377,8 +401,13 @@ class PlacementCapDispatchFlowTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(self.ledger_bytes(), before)
         self.assertEqual(calls2, [])
 
-    def test_absent_map_preserves_default_total_cap_behavior(self) -> None:
+    def test_absent_placement_map_still_enforces_plane_cap(self) -> None:
         self._set_limits(total=None, by_placement=None)
+        path = self.config_dir / "limits.json"
+        limits = json.loads(path.read_text())
+        limits["local_workers"] = [3, 3]
+        limits["plane_caps"]["value"]["local"] = 3
+        path.write_text(json.dumps(limits))
         self.intake_plan_claim(item_ref="item-absent", draft_split=self._make_split(["n-1", "n-2", "n-3", "n-4"]))
         for idx, nid in enumerate(("n-1", "n-2", "n-3", "n-4"), 1):
             self._claim_and_route(nid, placement="local", lane="local_orca_worker", account=f"acct-a{idx}")

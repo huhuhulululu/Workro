@@ -141,7 +141,7 @@ def _build_fixture(ratings=None, lanes=None, accounts=None, local_only=False, st
         "limits": {
             "freshness_s": {"value": 600},
             "local_workers": {"value": [2, 3]},
-            "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
+            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
             "external_procs": {"value": 12},
         },
     }

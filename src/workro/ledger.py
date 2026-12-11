@@ -20,6 +20,8 @@ EVENT_TYPES = frozenset(
         "claim",
         "route",
         "submit",
+        "dispatch_failed",
+        "dispatch_unknown",
         "receipt",
         "unknown_submitted",
         "review",
@@ -108,7 +110,6 @@ _SENSITIVE_PATTERNS = (
 _CONTROL_CHAR_RE = re.compile(r"[\x00\r\n]")
 ASK_MAX_LINES = 60
 ASK_MAX_LINE_BYTES = 400
-_REMOTE_ID_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _HANDLE_VAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _USAGE_SCHEMA = {"input_tokens": ("nonneg_int", None), "output_tokens": ("nonneg_int", None),
                  "cost_usd": ("nonneg_num", None), "duration_s": ("nonneg_num", None), "source": ("str", None)}
@@ -179,9 +180,6 @@ _FIELD_SCHEMAS = {
     "review_verdict_file": ("verdict_file", None),
     "review_verdict": ("enum", REVIEW_VERDICTS),
     "review_findings": ("review_findings", None),
-    "http_status": ("http_status", None),
-    "remote_id": ("remote_id", None),
-    "target_branch": ("branch_name", None),
 }
 
 ALLOWED_KEYS = frozenset(_FIELD_SCHEMAS.keys())
@@ -289,21 +287,6 @@ def _validate_scalar(key, value, kind, param):
             raise LedgerError(f"field {key!r} must be a single safe relative filename")
         _scan_raw_string(key, value)
         return
-    if kind == "http_status":
-        if not _is_strict_int(value) or not 100 <= value <= 599:
-            raise LedgerError(f"field {key!r} must be an int HTTP status in 100..599")
-        return
-    if kind == "remote_id":
-        if not isinstance(value, str) or not _REMOTE_ID_RE.fullmatch(value):
-            raise LedgerError(f"field {key!r} must be 64 lower-case hex characters")
-        return
-    if kind == "branch_name":
-        from .accept import _is_valid_branch_name  # lazy: accept imports ledger
-
-        if not isinstance(value, str) or len(value) > 255 or not _is_valid_branch_name(value):
-            raise LedgerError(f"field {key!r} must be a valid branch name")
-        _scan_raw_string(key, value)
-        return
     if kind == "pos_int":
         if not _is_strict_int(value) or value < 1:
             raise LedgerError(f"field {key!r} must be an int >= 1")
@@ -406,6 +389,13 @@ def validate_event(event):
         raise LedgerError("event must be a dict")
     if "type" not in event:
         raise LedgerError("event missing required 'type'")
+    if event["type"] in ("dispatch_failed", "dispatch_unknown"):
+        required = {"node", "lane", "reason", "attempt", "fence", "status"}
+        if required - event.keys():
+            raise LedgerError("dispatch event requires node, lane, reason, attempt, fence and status")
+        expected_status = "pre_submit_failure" if event["type"] == "dispatch_failed" else "submission_unknown"
+        if event["status"] != expected_status:
+            raise LedgerError("invalid dispatch event status")
     if event.get("type") == "submit" and event.get("node_type") == "review" and "worktree_path" in event:
         raise LedgerError("review submit must not carry absolute worktree_path")
     if "launch_model" in event and not valid_launch_model(event["launch_model"], event.get("model")):
