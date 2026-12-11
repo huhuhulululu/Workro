@@ -1665,6 +1665,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             "FAKE_WAIT_RC": "23",
         })
         self.assertNotEqual(proc_fail.returncode, 0)
+        self.assertIn("remote_push_or_verify_failed", proc_fail.stderr)
         self.assertIn("Next command:", proc_fail.stderr)
         next_cmd_str = proc_fail.stderr.split("Next command:", 1)[1].strip().splitlines()[0].strip()
         toks = shlex.split(next_cmd_str)
