@@ -603,6 +603,15 @@ def count_inflight_dispatches_by_lane(events: Sequence[Mapping[str, Any]]) -> Di
     return _inflight_totals(events)[2]
 
 
+def count_inflight_dispatches_by_plane(events: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    """Fold placement inflight counts into route plane buckets (cloud, remote, vm, local)."""
+    totals: Dict[str, int] = {}
+    for placement, count in count_inflight_dispatches_by_placement(events).items():
+        plane = route._plane_of(placement)
+        totals[plane] = totals.get(plane, 0) + count
+    return totals
+
+
 def count_inflight_dispatches(
     events: Sequence[Mapping[str, Any]],
     placement: Optional[str] = None,
@@ -642,6 +651,15 @@ def _inflight_cap_exceeded(
         if target != "local":
             remote_cap = placement_caps.get("remote")
             if remote_cap is not None and sum(cnt for pl, cnt in counts.items() if pl != "local") >= remote_cap:
+                return True
+        plane = route._plane_of(target)
+        if plane:
+            folded = sum(
+                n for pl, n in counts.items()
+                if route._plane_of(pl) == plane and type(n) is int and n > 0
+            )
+            plane_cap = placement_caps.get(plane)
+            if type(plane_cap) is int and folded >= plane_cap:
                 return True
     if lane is not None and lane_caps is not None:
         ln_cap = lane_caps.get(lane)
@@ -701,6 +719,7 @@ def route_after_dispatch_failures(
     result = router(
         node, config, snapshot, now,
         inflight_by_lane=count_inflight_dispatches_by_lane(events),
+        inflight_by_plane=count_inflight_dispatches_by_plane(events),
         review_excluded_families=review_excluded_families,
         excluded_lanes=excluded,
         required_reviewer_families=required_reviewer_families,

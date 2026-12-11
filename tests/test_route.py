@@ -3612,5 +3612,229 @@ class RunPlacementConstraintTests(unittest.TestCase):
         self.assertEqual((res_dis_l["placement"], res_dis_l["lane_id"]), ("local", "remote-a"))
 
 
+_SPREAD_NOW = "2026-12-10T12:00:00Z"
+_SPREAD_FAMILY = {"codex": "openai", "grok": "xai"}
+_SPREAD_MODEL = {"codex": "gpt-5.4", "grok": "grok-4"}
+
+
+def _spread_lane(lane_id, agent, placement, priority, status="live", soft_cap=None):
+    lane = {
+        "id": lane_id, "agent": agent, "account_lane": agent, "placement": placement,
+        "priority": priority, "key": "direct", "status": status,
+        "entry": "orca", "submit_point": "ok", "reject_codes": [17], "probe": "ok",
+    }
+    if status in ("stopped", "forbidden"):
+        lane.update(entry=None, submit_point=None, reject_codes=None, probe=None)
+    if soft_cap is not None:
+        lane["soft_cap"] = soft_cap
+    return lane
+
+
+def _spread_account(agent, weekly, account):
+    family = _SPREAD_FAMILY[agent]
+    return {
+        "lane": agent, "account": account, "family": family, "group": family,
+        "paid": False, "state": "enough", "windows": {"5h": 80, "7d": weekly},
+        "cooldown_until": None, "reset_at": None,
+    }
+
+
+def _spread_env(lanes, accounts, lane_caps=None):
+    from tests.replay_helpers import REPLAY_READINGS_MAP
+
+    legacy = {"repos": {"example/repo": {"local_only": False, "repo_class": "normal"}}}
+    repo_policy = {
+        "version": 1,
+        "repos": {"example/repo": {"local_only": False, "repo_class": "normal"}},
+        "legacy_policy": legacy,
+    }
+    repo_policy["sha256"] = policy_digest(repo_policy)
+    agents = []
+    for lane in lanes:
+        if lane.get("status") == "live" and lane["agent"] not in agents:
+            agents.append(lane["agent"])
+    ratings = [
+        {
+            "id": f"impl-{agent}", "source": "owner line", "task_type": "implement",
+            "agent": agent, "family": _SPREAD_FAMILY[agent], "group": _SPREAD_FAMILY[agent],
+            "model": _SPREAD_MODEL[agent], "effort": "high", "priority": 0,
+        }
+        for agent in agents
+    ]
+    groups = {_SPREAD_FAMILY[agent]: [_SPREAD_FAMILY[agent]] for agent in agents}
+    members = {}
+    for row in accounts:
+        members.setdefault(row["group"], [])
+        if row["account"] not in members[row["group"]]:
+            members[row["group"]].append(row["account"])
+    limits = {
+        "freshness_s": {"value": 600, "source": "default-unsourced"},
+        "local_workers": {"value": [4, 6], "source": "default-unsourced"},
+        "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 6}},
+        "external_procs": {"value": 12, "source": "default-unsourced"},
+    }
+    if lane_caps is not None:
+        limits["max_inflight_dispatches_by_lane"] = lane_caps
+    node = {
+        "id": "impl-1", "type": "implement", "risk": "small", "repo": "example/repo", "stage": "build",
+        "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+    }
+    config = {
+        "repo_policy": repo_policy, "legacy_repo_policy": legacy, "readings_map": REPLAY_READINGS_MAP,
+        "limits": limits,
+        "routing": {"ratings": ratings, "groups": groups, "group_members": members},
+        "lanes": {"stages": [{"name": "build", "placement_constraint": "any"}], "lanes": lanes},
+    }
+    snapshot = {
+        "taken_at": _SPREAD_NOW, "accounts": accounts, "key_allow": [],
+        "local": {"active_workers": 0, "external_procs": 0, "state": "enough"},
+    }
+    return node, config, snapshot
+
+
+class RouteSpreadTests(unittest.TestCase):
+    def test_unconstrained_batch_spreads_across_off_machine_planes(self):
+        lanes = [
+            _spread_lane("cloud-a", "codex", "cursor_cloud", 0),
+            _spread_lane("vm-b", "codex", "vm_pro", 0),
+        ]
+        node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 80, "acct-codex")])
+        inflight = {}
+        chosen = []
+        for _ in range(3):
+            res = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane=dict(inflight))
+            self.assertIsNotNone(res.get("placement"), res.get("reason"))
+            chosen.append(res["lane_id"])
+            inflight[res["lane_id"]] = inflight.get(res["lane_id"], 0) + 1
+        self.assertEqual(chosen, ["cloud-a", "vm-b", "cloud-a"])
+
+    def test_soft_cap_deprioritizes_without_excluding(self):
+        lanes = [
+            _spread_lane("cloud-a", "codex", "cursor_cloud", 0, soft_cap=1),
+            _spread_lane("cloud-b", "codex", "cursor_cloud", 0),
+        ]
+        node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 80, "acct-codex")])
+        under = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={})
+        self.assertEqual(under["lane_id"], "cloud-a")
+        capped = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"cloud-a": 1})
+        self.assertEqual(capped["lane_id"], "cloud-b")
+        self.assertFalse(any(item["reason"] == "lane_inflight_cap" for item in capped["excluded"]))
+        alone = [_spread_lane("cloud-a", "codex", "cursor_cloud", 0, soft_cap=1)]
+        node, config, snapshot = _spread_env(alone, [_spread_account("codex", 80, "acct-codex")])
+        only = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"cloud-a": 1})
+        self.assertEqual(only["lane_id"], "cloud-a")
+
+    def test_low_weekly_quota_used_only_after_healthy_lanes(self):
+        lanes = [
+            _spread_lane("healthy", "codex", "cursor_cloud", 0),
+            _spread_lane("low", "grok", "vm_pro", 0),
+        ]
+        accounts = [
+            _spread_account("codex", 80, "acct-codex"),
+            _spread_account("grok", 15, "acct-grok"),
+        ]
+        node, config, snapshot = _spread_env(lanes, accounts)
+        first = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"healthy": 2})
+        self.assertEqual(first["lane_id"], "healthy")
+        self.assertNotIn("low", [item.get("cand", "").split("/")[0] for item in first["excluded"] if item["reason"] != "lane_inflight_cap"])
+        node, config, snapshot = _spread_env(lanes, accounts, lane_caps={"healthy": 1})
+        second = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"healthy": 1})
+        self.assertEqual(second["lane_id"], "low")
+        self.assertTrue(any(item["reason"] == "lane_inflight_cap" and item["cand"].startswith("healthy/") for item in second["excluded"]))
+
+    def test_non_live_lane_never_chosen(self):
+        lanes = [
+            _spread_lane("stopped", "codex", "cursor_cloud", 0, status="stopped"),
+            _spread_lane("unprobed", "codex", "cursor_cloud", 0, status="entry_present_unprobed"),
+            _spread_lane("live", "codex", "vm_pro", 9),
+        ]
+        node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 10, "acct-codex")])
+        res = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"live": 2})
+        self.assertEqual(res["lane_id"], "live")
+        reasons = {item["cand"].split("/")[0]: item["reason"] for item in res["excluded"]}
+        self.assertEqual(reasons.get("stopped"), "lane_not_live")
+        self.assertEqual(reasons.get("unprobed"), "lane_not_live")
+        dead = [_spread_lane("stopped", "codex", "cursor_cloud", 0, status="stopped")]
+        node, config, snapshot = _spread_env(dead, [_spread_account("codex", 80, "acct-codex")])
+        blocked = route(node, config, snapshot, _SPREAD_NOW)
+        self.assertIsNone(blocked.get("placement"))
+        self.assertEqual(blocked["reason"], "no_legal_candidate")
+
+    def test_single_off_machine_keeps_priority_when_loaded(self):
+        lanes = [
+            _spread_lane("codex-vm", "codex", "vm_pro", 0, soft_cap=1),
+            _spread_lane("local_orca_worker", "codex", "local", 2),
+        ]
+        node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 80, "acct-a1")])
+        idle = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={})
+        loaded = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"codex-vm": 1}, inflight_by_plane={"vm": 1})
+        self.assertEqual(idle["lane_id"], "codex-vm")
+        self.assertEqual(loaded["lane_id"], "codex-vm")
+        self.assertEqual(loaded["placement"], "vm_pro")
+
+    def test_low_quota_not_demoted_without_healthy_peer(self):
+        lanes = [
+            _spread_lane("better", "codex", "cursor_cloud", 0),
+            _spread_lane("worse", "grok", "vm_pro", 4),
+        ]
+        accounts = [
+            _spread_account("codex", 10, "acct-codex"),
+            _spread_account("grok", 15, "acct-grok"),
+        ]
+        node, config, snapshot = _spread_env(lanes, accounts)
+        res = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={})
+        self.assertEqual(res["lane_id"], "better")
+        self.assertFalse(res["excluded"])
+
+    def test_spread_does_not_cross_priority_paid_or_local(self):
+        lanes = [
+            _spread_lane("cloud-a", "codex", "cursor_cloud", 0),
+            _spread_lane("vm-b", "codex", "vm_pro", 4),
+            _spread_lane("local_orca_worker", "codex", "local", 3),
+        ]
+        node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 10, "acct-codex")])
+        loaded = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"cloud-a": 2})
+        self.assertEqual(loaded["lane_id"], "cloud-a")
+        self.assertEqual(loaded["placement"], "cursor_cloud")
+
+    def test_plane_cap_is_a_hard_exclusion(self):
+        lanes = [
+            _spread_lane("cloud-a", "codex", "cursor_cloud", 0),
+            _spread_lane("vm-b", "codex", "vm_pro", 4),
+        ]
+        node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 80, "acct-codex")])
+        config["limits"]["plane_caps"]["value"]["cloud"] = 2
+        res = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"cloud-a": 2})
+        self.assertEqual(res["lane_id"], "vm-b")
+        self.assertTrue(any(
+            item["reason"] == "plane_inflight_cap" and item["cand"].startswith("cloud-a/")
+            for item in res["excluded"]
+        ))
+        alone = [_spread_lane("cloud-a", "codex", "cursor_cloud", 0, soft_cap=1)]
+        node, config, snapshot = _spread_env(alone, [_spread_account("codex", 80, "acct-codex")])
+        blocked = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"cloud-a": 4})
+        self.assertIsNone(blocked.get("placement"))
+        self.assertEqual(blocked["reason"], "no_legal_candidate")
+        self.assertTrue(any(item["reason"] == "plane_inflight_cap" for item in blocked["excluded"]))
+
+    def test_free_lane_beats_paid_without_weekly_window(self):
+        lanes = [
+            _spread_lane("free-cloud", "codex", "cursor_cloud", 0),
+            _spread_lane("paid-vm", "grok", "vm_pro", 5),
+        ]
+        free = _spread_account("codex", 10, "acct-codex")
+        sub = _spread_account("grok", 0, "acct-sub")
+        sub["state"] = "exhausted"
+        paid = _spread_account("grok", 40, "acct-paid")
+        paid["paid"] = True
+        paid["windows"] = {"5h": 40}
+        node, config, snapshot = _spread_env(lanes, [free, sub, paid])
+        config["routing"]["group_members"]["xai"] = ["acct-sub"]
+        config["routing"]["paid_accounts"] = {"xai": ["acct-paid"]}
+        res = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"free-cloud": 2})
+        self.assertEqual(res["lane_id"], "free-cloud")
+        self.assertFalse(any(item["cand"].endswith("/acct-paid") for item in res["excluded"]))
+
+
 
 

@@ -56,6 +56,19 @@ class PlacementCapUnitTests(unittest.TestCase):
             {"local": 2, "agy_cloud": 1, "vm_pro": 1},
         )
 
+    def test_folded_plane_cap_blocks_cloud_while_remote_cap_remains(self) -> None:
+        def submit(node: str, placement: str) -> dict:
+            return {
+                "type": "submit", "node": node, "attempt": 1, "fence": 1,
+                "state": "submitted", "status": "submitted", "sample_ref": node,
+                "placement": placement,
+            }
+
+        events = [submit("c1", "cursor_cloud"), submit("c2", "agy_cloud")]
+        caps = {"cloud": 2, "remote": 5, "vm": 3, "local": 6}
+        self.assertTrue(workro_dispatch._inflight_cap_exceeded(events, "cursor_cloud", 99, caps, None, {}))
+        self.assertFalse(workro_dispatch._inflight_cap_exceeded(events, "vm_pro", 99, caps, None, {}))
+
     def test_unknown_submitted_keeps_placement_occupied_even_after_receipt_or_rogue_route(self) -> None:
         events = [
             # Submit on agy_cloud -> rogue post-submit route to local -> unknown_submitted without placement.
