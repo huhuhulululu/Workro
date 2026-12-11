@@ -36,6 +36,7 @@ from workro.exec_local import (
     execute_local,
     load_lanes_config,
     load_local_exec_config,
+    _extract_error_code,
     parse_dispatch_id,
     record_worker_report,
     validate_dispatch,
@@ -3446,6 +3447,28 @@ class TestFixturesAndParsers(unittest.TestCase):
         self.assertIsNone(parse_dispatch_id('{"ok": false, "result": {"dispatchId": "ctx_abc123"}}'))
         self.assertIsNone(parse_dispatch_id("dispatchId= ctx_abc123 state=ready\n"))
         self.assertIsNone(parse_dispatch_id(""))
+
+    def test_empty_json_object_stdout_does_not_fall_through_to_stderr(self) -> None:
+        """A parsed {} is a document. Do not treat it as missing and read stderr."""
+        stderr_json = json.dumps({"code": "selector_not_found"})
+        code, effects = _extract_error_code("{}", stderr_json)
+        self.assertIsNone(code)
+        self.assertIs(effects, False)
+        code, effects = _extract_error_code("  {}  ", "error_code=selector_not_found")
+        self.assertIsNone(code)
+        self.assertIs(effects, False)
+        code, effects = _extract_error_code(
+            "{}", "selector_not_found", known_codes=frozenset({"selector_not_found"})
+        )
+        self.assertIsNone(code)
+        self.assertIs(effects, False)
+
+        code, effects = _extract_error_code("", stderr_json)
+        self.assertEqual(code, "selector_not_found")
+        self.assertIs(effects, False)
+        code, effects = _extract_error_code("[]", stderr_json)
+        self.assertEqual(code, "selector_not_found")
+        self.assertIs(effects, False)
 
     def test_verdict_path_for_stays_inside_state_dir(self) -> None:
         with config_test_dir() as td:
