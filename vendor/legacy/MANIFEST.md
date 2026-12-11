@@ -16,6 +16,7 @@
 - 来源提交：`20d0b3614d803a08c4439eebb516e8ae8371b4e7`
 - 角色：入口一（Agy 云端/本机派发、等待回收、额度只读查询与远端转发包装）
 - `wait` 在因提问文件退出 20 之前，把本轮已检查的任务分支尖上的 `CLOUD_ASK.md` 按 `ask-begin` / `ask| ` / `ask-end` 写到标准输出（先按 UTF-8 解码，非法字节换成 U+FFFD，再经既有 `scrub_cloud_secrets` 脱敏；`lines` 为 `str.splitlines()` 拆开后的行数，超过 60 行只输出前 60 行且 `truncated=1`；每行去掉除制表符外的 Cc 与全部 Cf，再按字符边界截到至多 400 字节，输出始终是合法 UTF-8；读不到则 `unreadable=1`），原有 `status=` 行与退出码不变
+- `--where local` 克隆建分支路径支持 `--base` 传入完整 40 位十六进制提交 SHA：若克隆后本地尚无该提交则经 `dgit fetch --no-tags --depth=1 origin <sha>` 拉取，核验为提交对象后以 `--detach` 检出并核对 `HEAD` 一致，再从中创建任务分支 `workro/<task>`；非 40 位十六进制基线仍保持原有 `origin/<base>` 行为，原有出机门、引用快照与允许写入清单守卫均不变
 - 脱敏改动（共 17 处）：
   - `comment`: 文件头本机模式说明中写死的 Git SSH 远端前缀字面量替换为文字说明「GitHub SSH 地址前缀」
   - `comment`: 文件头远端转发说明中写死的宿主目录脚本路径替换为 `${WORKRO_VENDOR_ROOT}/scripts/cloud/agy-dispatch.sh`，并注明远端主机由 `--host` 或 `WORKRO_REMOTE_HOST` 提供（未设失败关闭）
@@ -173,8 +174,9 @@
 
 ## 行为变更（相对来源基线）
 
-相对来源提交的原样逻辑，下列三处是行为修正：
+相对来源提交的原样逻辑，下列四处是行为修正：
 
 1. `cursor-dispatch.sh`：HTTP 200 的任一成功字段（含 `id`、`target.url`）若含本机密钥原文或其 Basic 编码，在写入结果文件、进入 shell 变量、打到标准输出或交给登记器之前，按畸形响应退出 `7`。比对只在已经读到密钥的 Python 步骤内完成，密钥不进 argv、不进 shell 变量。
 2. `cursor-dispatch.sh`：先按 HTTP 状态决定退出码（`401`/`403` 为 `4`，`429` 为 `8`），额度关键字只用于其余状态。因此 `429` 且正文为 `rate_limit_exceeded` 退出 `8`，`401` 且正文含 `usage` 退出 `4`；其余状态上的额度拒绝仍退出 `3`。
 3. `cursor-dispatch.sh`：HTTP 非 2xx 失败只输出 HTTP 状态码与去首尾空白后的服务端错误码（仅当其完全匹配 `[A-Za-z0-9_.-]{1,64}` 且不含本机密钥时原样输出，否则固定输出 `unknown`），不再输出任何 `message`/`detail`/`details`/`error_description` 正文；额度/计费分类只依据 HTTP 状态码与去首尾空白后的错误码（不扫描消息正文，消息含 `usage` 的 400 仍退出 `5`）；收到 HTTP 状态前的网络/套接字异常（退出 `9`）只输出固定诊断文本，不输出异常正文。
+4. `agy-dispatch.sh`：`--where local` 克隆建分支路径当 `--base` 为完整 40 位十六进制提交 SHA 时，不再按 `origin/<base>` 检出，改为确认提交存在（缺失时经 `dgit fetch --no-tags --depth=1 origin <sha>` 拉取并核验提交对象）后分离头指针检出并核对 `HEAD` 一致，再创建任务分支 `workro/<task>`；分支名基线保持 `origin/<base>` 行为不变。
