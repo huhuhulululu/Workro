@@ -310,7 +310,7 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 | `script` | 否（但覆盖或默认至少一侧须提供） | 继承 | 经 `remote_adapter.validate_entry_path` 校验（绝对路径、不含 `..`、非 shell/解释器启动器、不含密钥形态；执行前要求常规可执行文件），否则报 `missing_remote_dispatch_script` / `invalid_remote_dispatch_script` / `remote_dispatch_script_not_executable` |
 | `where` | 否（但覆盖或默认至少一侧须提供） | 继承 | 仅限 `"cloud"` 或 `"local"`（`VALID_WHERES`），否则报 `missing_remote_where` / `invalid_remote_where` |
 | `worktree` | 否（但覆盖或默认至少一侧须提供） | 继承 | 合法非空标识符（无空白、无 `..`、不以 `-` 开头、不含密钥形态），否则报 `missing_remote_worktree` / `invalid_remote_worktree` |
-| `base` | 否 | 继承 | 可选基线分支/提交标识；畸形报 `invalid_remote_base` |
+| `base` | 否 | 继承 | 可选基线分支/提交标识；畸形报 `invalid_remote_base`。在 `agy_cloud` 与 `remote-a` 通道派发给 `agy-dispatch.sh` 时，非返工的可变分支名会被固定为引擎记录的不可变 40 位 `dispatch.base_sha`（缺失报 `missing_base_sha`，显式冲突 SHA 报 `base_mismatch`） |
 | `wait_timeout_s` | 否（默认 `5400.0`） | 继承 | 数值且 `0 < v <= 86400.0`（拒绝布尔值）；畸形报 `invalid_wait_timeout_s` |
 | `host` | **可选** | **不继承** | `remote_dispatch.load_remote_config` 对命中 `remote_dispatch_by_lane.<lane>` 的通道只读取覆盖对象自身的 `host`：省略或为 `null` 时解析为无 `host`（`None`），**不会**回退继承顶层 `remote_dispatch.host`；显式给定非空串时经 `remote_adapter.validate_handle` 校验，空串 `""` 或非法句柄报 `invalid_remote_host`。未列入 `remote_dispatch_by_lane` 的其他通道仍按顶层 `remote_dispatch` 加载，且 `host` 仍为必填（缺省报 `missing_remote_host`） |
 

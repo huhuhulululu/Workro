@@ -29,8 +29,9 @@ REASON_INVALID_SIZE, REASON_INVALID_HOP = "invalid_size", "invalid_hop"
 REASON_STALL, REASON_SPIN_OUTPUT = "stall", "spin_output"
 REASON_SPIN_COMMAND, REASON_CONTINUE = "spin_command", "continue"
 ACTION_PARK, ACTION_CONTINUE = "checkpoint_and_park", "continue"
-_CLOCK_RE = re.compile(r"(\d{1,2}):(\d{2})(?::(\d{2}))?")
-_DIGITS_RE = re.compile(r"\d+")
+# ASCII only: Unicode decimal digits are not accepted as numbers or clocks.
+_CLOCK_RE = re.compile(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", re.ASCII)
+_DIGITS_RE = re.compile(r"\d+", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -86,7 +87,11 @@ def _bounded_int(raw, minimum: int) -> Optional[int]:
     if isinstance(raw, int):
         number = raw
     elif isinstance(raw, str) and _DIGITS_RE.fullmatch(raw.strip()):
-        number = int(raw.strip())
+        # A digit string past the interpreter limit is invalid input, not a crash.
+        try:
+            number = int(raw.strip())
+        except ValueError:
+            return None
     else:
         return None
     if number < minimum or number > MAX_SAFE_INT:
@@ -260,27 +265,50 @@ def _drop_latch(path: str) -> None:
         pass
 
 
+def _is_finite_real(value) -> bool:
+    # bool is an int. A huge int overflows when math.isfinite converts it to float.
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError):
+        return False
+
+
+def _require_observation_values(timestamp, output_digest, files_digest, commit_sha, command, failed) -> None:
+    # Mappings and already-built Observation values share one public check.
+    if not isinstance(failed, bool):
+        raise ValueError("failed must be a bool")
+    if command is not None and not isinstance(command, str):
+        raise ValueError("command must be a string")
+    if not _is_finite_real(timestamp) or timestamp < 0:
+        raise ValueError("timestamp must be a finite number")
+    for label, value in (
+        ("output_digest", output_digest),
+        ("files_digest", files_digest),
+        ("commit_sha", commit_sha),
+    ):
+        if not isinstance(value, str):
+            raise ValueError("%s must be a string" % label)
+
+
 def _observation(item) -> Observation:
     if isinstance(item, Observation):
+        _require_observation_values(
+            item.timestamp, item.output_digest, item.files_digest, item.commit_sha,
+            item.command, item.failed,
+        )
         return item
     if not isinstance(item, Mapping):
         raise TypeError("observation must be a mapping")
     failed = item.get("failed", False)
     command = item.get("command")
     timestamp = item.get("timestamp")
-    if not isinstance(failed, bool):
-        raise ValueError("failed must be a bool")
-    if command is not None and not isinstance(command, str):
-        raise ValueError("command must be a string")
-    if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)) or not math.isfinite(timestamp):
-        raise ValueError("timestamp must be a finite number")
-    digests = []
-    for label in ("output_digest", "files_digest", "commit_sha"):
-        value = item.get(label)
-        if not isinstance(value, str):
-            raise ValueError("%s must be a string" % label)
-        digests.append(value)
-    return Observation(float(timestamp), digests[0], digests[1], digests[2], command, failed)
+    output_digest = item.get("output_digest")
+    files_digest = item.get("files_digest")
+    commit_sha = item.get("commit_sha")
+    _require_observation_values(timestamp, output_digest, files_digest, commit_sha, command, failed)
+    return Observation(float(timestamp), output_digest, files_digest, commit_sha, command, failed)
 
 
 def _command_spin(seq, count: int) -> bool:
@@ -377,9 +405,14 @@ def _clock_seconds(value) -> Optional[int]:
 def _local_seconds(now, offset) -> Optional[float]:
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < -840 or offset > 840:
         return None
-    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+    # Out-of-range epochs are invalid input, the same as NaN and infinity.
+    # math.isfinite overflows on integers past the float range, before fromtimestamp.
+    if not _is_finite_real(now):
         return None
-    local = datetime.datetime.fromtimestamp(now, datetime.timezone.utc) + datetime.timedelta(minutes=offset)
+    try:
+        local = datetime.datetime.fromtimestamp(now, datetime.timezone.utc) + datetime.timedelta(minutes=offset)
+    except (OverflowError, OSError, ValueError):
+        return None
     return local.hour * 3600 + local.minute * 60 + local.second + local.microsecond / 1000000.0
 
 

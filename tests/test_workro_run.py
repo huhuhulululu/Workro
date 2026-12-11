@@ -1983,6 +1983,380 @@ raise SystemExit(cli.main(args))
                 self.assertEqual((recs[0]["status"], recs[0]["exit_code"]), (exp_status, int(wait_rc)))
                 self.assertFalse(any(e.get("node") == f"{rid}-rev" for e in ev_nz))
 
+    def _setup_multi_lane_stack(self, *, branches: dict[str, str], include_local_codex: bool = False):
+        tips, diffs = {}, {}
+        bare = None
+        for label, branch in branches.items():
+            tip, diff, bare = self._init_remote_commit(branch)
+            tips[label], diffs[label] = tip, diff
+        first_label = next(iter(branches))
+        routing = {
+            "ratings": [
+                {"id": "impl-codex", "source": "catalog/model-info.json#gpt-6.2-astra/high", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-astra", "effort": "high", "priority": 0},
+                {"id": "impl-agy", "source": "catalog/model-info.json#gemini-4-neon/high", "task_type": "implement", "agent": "agy", "family": "google", "group": "Gemini Models", "model": "gemini-4-neon", "effort": "high", "priority": 1},
+                {"id": "rev-claude", "source": "catalog/model-info.json#claude-fable-5-2/high", "task_type": "review", "agent": "claude", "family": "anthropic", "group": "anthropic", "model": "claude-fable-5-2", "effort": "high", "priority": 0},
+            ],
+            "groups": {"openai": ["openai"], "Gemini Models": ["google"], "anthropic": ["anthropic"]},
+            "group_members": {"openai": ["acct-a1"], "Gemini Models": ["acct-g1"], "anthropic": ["acct-d1"]},
+        }
+        lane_entries = [
+            {"id": "agy-cloud-codex", "agent": "codex", "account_lane": "codex", "placement": "agy_cloud", "priority": 0, "key": "direct", "status": "live", "entry": "scripts/cloud/agy-dispatch.sh", "submit_point": "remote_dispatch_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"},
+            {"id": "agy-remote", "agent": "agy", "account_lane": "agy", "placement": "remote-a", "priority": 2, "key": "direct", "status": "live", "entry": "scripts/cloud/agy-dispatch.sh", "submit_point": "remote_dispatch_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"},
+            {"id": "local_audit", "agent": "claude", "account_lane": "claude", "placement": "local", "priority": 1, "key": "direct", "status": "live", "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"},
+            {"id": "claude-stopped", "agent": "claude", "account_lane": "claude", "placement": "claude_cloud", "priority": 0, "key": "direct", "status": "stopped", "entry": None, "submit_point": None, "reject_codes": None, "probe": None, "source": "plan §7"},
+            {"id": "gemini-app", "agent": "agy", "account_lane": "gemini", "placement": "local", "priority": 99, "key": "none", "status": "forbidden", "entry": None, "submit_point": None, "reject_codes": None, "probe": None, "source": "P-010"},
+        ]
+        if include_local_codex:
+            lane_entries.append(
+                {"id": "local-codex", "agent": "codex", "account_lane": "codex", "placement": "local", "priority": 3, "key": "direct", "status": "live", "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"}
+            )
+        lanes = {
+            "stages": [
+                {"name": "build", "placement_constraint": "any"},
+                {"name": "review", "placement_constraint": "any"},
+            ],
+            "lanes": lane_entries,
+        }
+        limits = {
+            "freshness_s": {"value": 600, "source": "default-unsourced"},
+            "local_workers": {"value": [2, 3], "source": "default-unsourced"},
+            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
+            "external_procs": {"value": 9999, "source": "default-unsourced"},
+        }
+        local_exec = {
+            "repos": {REPO_KEY: str(self.repo_dir)},
+            "repo_push_urls": {REPO_KEY: bare.as_uri()},
+            "repo_selectors": {REPO_KEY: f"id:{PROJ_ID}"},
+            "worktree_selectors": {REPO_KEY: "new-top-level"},
+            "entries": {"orca_cmd": "orca", "git_cmd": "git"},
+            "remote_dispatch": {
+                "script": str(FAKE_AGY_DISPATCH),
+                "host": "synth-remote-host",
+                "worktree": f"id:wt-1::{self.repo_dir}",
+                "where": "cloud",
+                "wait_timeout_s": 60,
+            },
+        }
+        readings_map = {k: v for k, v in REPLAY_READINGS_MAP.items() if k != "valid"}
+        legacy = {"repos": {REPO_KEY: {"local_only": False, "repo_class": "normal"}}}
+        repo_pol = {"version": 1, "repos": {REPO_KEY: {"local_only": False, "repo_class": "normal"}}, "legacy_policy": legacy}
+        repo_pol["sha256"] = policy.policy_digest(repo_pol)
+        for name, doc in (
+            ("routing.json", routing),
+            ("lanes.json", lanes),
+            ("limits.json", limits),
+            ("readings-map.json", readings_map),
+            ("local-exec.json", local_exec),
+            ("legacy-policy.json", legacy),
+            ("config.json", {"legacy_repo_policy_path": "legacy-policy.json"}),
+            ("repo-policy.json", repo_pol),
+        ):
+            (self.cfg_dir / name).write_text(json.dumps(doc), encoding="utf-8")
+
+        cap_body = FAKE_CAPACITY_SCRIPT + (
+            "printf 'agy      acct-g1   Gemini Models/weekly 85%% · Gemini Models/5h 90%% · 够用的组：Gemini Models 可用     -                 实测/agy\\n'\n"
+        )
+        _write_exec(self.cap_script, cap_body)
+        self.orca_state.write_text(json.dumps({
+            "proj_id": PROJ_ID, "repo": REPO_KEY, "repo_path": str(self.repo_dir),
+            "base_sha": self.base_sha, "tip_sha": tips[first_label], "diff_sha256": diffs[first_label],
+            "review_wt": str(self.review_wt), "review_did": "ctx_e2e_rev_pl", "review_tid": "task_e2e_rev_pl",
+            "poll_dir": str(self.poll_dir), "verdict": "approve",
+        }), encoding="utf-8")
+        self.gh_state.write_text(json.dumps({"pr_url": f"https://github.com/{REPO_KEY}/pull/105"}), encoding="utf-8")
+        _write_exec(self.stub_bin / "orca", REAL_E2E_ORCA_TEMPLATE.format(python=sys.executable, src_dir=str(SRC_DIR), state_file=str(self.orca_state), log_file=str(self.orca_log)))
+        _write_exec(self.stub_bin / "gh", FAKE_GH_TEMPLATE.format(python=sys.executable, state_file=str(self.gh_state), log_file=str(self.gh_log)))
+        _write_exec(self.stub_bin / "ssh", '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n')
+        return tips, diffs
+
+    def test_implement_placement_cli_overrides_priority_without_modifying_global_config(self) -> None:
+        # 1. Without --implement-placement: highest-priority agy-cloud-codex (priority 0) wins.
+        branch_def = "workro/pldef-impl"
+        tips_def, _ = self._setup_multi_lane_stack(branches={"def": branch_def})
+        lanes_path = self.cfg_dir / "lanes.json"
+        lanes_before = lanes_path.read_bytes()
+        proc_def = self._run_real_driver("pldef", {
+            "FAKE_DISPATCH_MODE": "ok",
+            "FAKE_TERMINAL": "term_00000000-0000-4000-8000-00000000p001",
+            "FAKE_BRANCH": branch_def,
+            "FAKE_WAIT_RC": "0",
+            "FAKE_WAIT_COMMIT": tips_def["def"],
+        })
+        self.assertEqual(proc_def.returncode, 0, f"stderr={proc_def.stderr}\nstdout={proc_def.stdout}")
+        ev_def = ledger.Ledger(str(self.state_dir)).read_events()
+        by_nt_def = {(e.get("node"), e.get("type")): e for e in ev_def}
+        self.assertEqual((by_nt_def[("pldef-impl", "route")]["placement"], by_nt_def[("pldef-impl", "route")]["lane"]), ("agy_cloud", "agy-cloud-codex"))
+        self.assertEqual(by_nt_def[("pldef-rev", "route")]["placement"], "local")
+        self.assertEqual(lanes_path.read_bytes(), lanes_before)
+
+        # 2. With --implement-placement agy@remote-a: implement routes to agy-remote (remote-a, priority 2),
+        #    while review still routes normally on local non-writer family, and lanes.json is untouched.
+        self.tearDown()
+        self.setUp()
+        branch_pin = "workro/plpin-impl"
+        tips_pin, _ = self._setup_multi_lane_stack(branches={"pin": branch_pin})
+        lanes_path = self.cfg_dir / "lanes.json"
+        lanes_before = lanes_path.read_bytes()
+        proc_pin = self._run_real_driver("plpin", {
+            "FAKE_DISPATCH_MODE": "ok",
+            "FAKE_TERMINAL": "term_00000000-0000-4000-8000-00000000p002",
+            "FAKE_BRANCH": branch_pin,
+            "FAKE_WAIT_RC": "0",
+            "FAKE_WAIT_COMMIT": tips_pin["pin"],
+        }, ["--implement-placement", "agy@remote-a"])
+        self.assertEqual(proc_pin.returncode, 0, f"stderr={proc_pin.stderr}\nstdout={proc_pin.stdout}")
+        ev_pin = ledger.Ledger(str(self.state_dir)).read_events()
+        by_nt_pin = {(e.get("node"), e.get("type")): e for e in ev_pin}
+        self.assertEqual((by_nt_pin[("plpin-impl", "route")]["placement"], by_nt_pin[("plpin-impl", "route")]["lane"], by_nt_pin[("plpin-impl", "route")]["family"]), ("remote-a", "agy-remote", "google"))
+        self.assertEqual((by_nt_pin[("plpin-rev", "route")]["placement"], by_nt_pin[("plpin-rev", "route")]["family"]), ("local", "anthropic"))
+        self.assertEqual(lanes_path.read_bytes(), lanes_before)
+
+    def test_implement_placement_rejects_illegal_lanes_and_local_only_data_level(self) -> None:
+        cases = (
+            ("forbidden_lane", "normal", False, "gemini-app", ("no_legal_candidate", "lane_forbidden")),
+            ("stopped_lane", "normal", False, "claude-stopped", ("no_legal_candidate", "lane_not_live")),
+            ("unknown_host", "normal", False, "remote-z", ("unknown_placement_constraint",)),
+            ("local_only_remote", "local_only", False, "remote-a", ("data_level_local_only",)),
+            ("repo_local_only_remote", "normal", True, "remote-a", ("no_legal_candidate", "local_only")),
+            ("malformed_empty", "normal", False, "", ("invalid --implement-placement",)),
+        )
+        for label, data_level, repo_local_only, constraint, expected_tokens in cases:
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                self._setup_multi_lane_stack(branches={"x": f"workro/{label}-impl"}, include_local_codex=True)
+                if repo_local_only:
+                    legacy_lo = {"repos": {REPO_KEY: {"local_only": True, "repo_class": "normal"}}}
+                    rp_lo = {"version": 1, "repos": {REPO_KEY: {"local_only": True, "repo_class": "normal"}}, "legacy_policy": legacy_lo}
+                    rp_lo["sha256"] = policy.policy_digest(rp_lo)
+                    (self.cfg_dir / "legacy-policy.json").write_text(json.dumps(legacy_lo), encoding="utf-8")
+                    (self.cfg_dir / "repo-policy.json").write_text(json.dumps(rp_lo), encoding="utf-8")
+                ap_path = self.cfg_dir / "accept-policy.json"
+                ap_path.unlink(missing_ok=True)
+                lanes_path = self.cfg_dir / "lanes.json"
+                lanes_before = lanes_path.read_bytes()
+                cmd = [
+                    str(DRIVER),
+                    "--task-file", str(self.task_file),
+                    "--repo", REPO_KEY,
+                    "--allowed-file", "note.txt",
+                    "--verify", "true",
+                    "--data-level", data_level,
+                    "--title", f"Placement test {label}",
+                    "--state-dir", str(self.state_dir),
+                    "--run-id", f"rej-{label}",
+                    "--poll-interval", "0.01",
+                    "--timeout", "10",
+                    "--implement-placement", constraint,
+                ]
+                proc = subprocess.run(cmd, env=self._e2e_env(), text=True, capture_output=True, check=False, timeout=30)
+                self.assertNotEqual(proc.returncode, 0, f"expected refusal for {label}")
+                for token in expected_tokens:
+                    self.assertIn(token, proc.stderr, f"stderr={proc.stderr}")
+                self.assertFalse(self.fake_dispatch_log.exists(), f"must not dispatch on refused {label}")
+                self.assertFalse(self.gh_log.exists(), f"must not open PR on refused {label}")
+                self.assertEqual(lanes_path.read_bytes(), lanes_before)
+                self.assertFalse(ap_path.exists(), f"must not create accept-policy.json before rejecting {label}")
+                self.assertFalse((self.state_dir / "ledger.jsonl").exists(), f"must not write ledger on refused {label}")
+
+    def test_intervening_route_before_dispatch_refuses_without_submitting_elsewhere(self) -> None:
+        """HIGH regression: intervening unconstrained route on same claim must cause dispatch to refuse, never submit to agy_cloud."""
+        branch = "workro/race-impl"
+        tips, _ = self._setup_multi_lane_stack(branches={"race": branch})
+        real_workro = REPO_ROOT / "bin" / "workro"
+        workro_wrapper = self.stub_bin / "workro"
+        marker = self.tmp / "intervened.flag"
+        _write_exec(workro_wrapper, (
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "from pathlib import Path\n"
+            f"real = {str(real_workro)!r}\n"
+            f"marker = Path({str(marker)!r})\n"
+            "args = sys.argv[1:]\n"
+            "p = subprocess.run([real, *args], text=True, capture_output=True)\n"
+            "sys.stdout.write(p.stdout)\n"
+            "sys.stderr.write(p.stderr)\n"
+            "if p.returncode == 0 and 'route' in args and '--placement' in args and not marker.exists():\n"
+            "    marker.write_text('1', encoding='utf-8')\n"
+            "    idx = args.index('--placement')\n"
+            "    unconstrained = args[:idx] + args[idx + 2:]\n"
+            "    subprocess.run([real, *unconstrained], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "raise SystemExit(p.returncode)\n"
+        ))
+        proc = self._run_real_driver("race", {
+            "FAKE_DISPATCH_MODE": "ok",
+            "FAKE_TERMINAL": "term_00000000-0000-4000-8000-00000000f001",
+            "FAKE_BRANCH": branch,
+            "FAKE_WAIT_RC": "0",
+            "FAKE_WAIT_COMMIT": tips["race"],
+        }, ["--implement-placement", "remote-a"])
+        self.assertTrue(marker.exists(), "intervening route must have run")
+        self.assertNotEqual(proc.returncode, 0, f"driver must refuse after intervening route; stdout={proc.stdout}")
+        self.assertIn("route_placement_constraint_mismatch", proc.stderr)
+        self.assertFalse(self.fake_dispatch_log.exists(), "must never submit to agy_cloud after intervening route")
+        self.assertFalse(self.gh_log.exists(), "must never open PR after intervening route")
+        evs = ledger.Ledger(str(self.state_dir)).read_events()
+        route_evs = [e for e in evs if e.get("node") == "race-impl" and e.get("type") == "route"]
+        self.assertEqual([e["placement"] for e in route_evs], ["remote-a", "agy_cloud"])
+        self.assertFalse(any(e.get("type") == "submit" for e in evs))
+
+    def test_default_task_file_run_id_is_lowercase(self) -> None:
+        """Default generated run_id in --task-file mode must be strictly lowercase so agy-dispatch accepts --task."""
+        seed_branch = "workro/seed-lower-impl"
+        tips, diffs = self._setup_multi_lane_stack(branches={"seed": seed_branch})
+        bare = self.tmp / "remote.git"
+        strict_dispatch = self.tmp / "strict_lowercase_dispatch.sh"
+        _write_exec(strict_dispatch, (
+            "#!/bin/sh\nset -eu\n"
+            "task=\"\"\nprev=\"\"\n"
+            "for arg in \"$@\"; do\n"
+            "  if [ \"$prev\" = \"--task\" ]; then task=\"$arg\"; prev=\"\"; else\n"
+            "    if [ \"$arg\" = \"--task\" ]; then prev=\"--task\"; fi\n"
+            "  fi\n"
+            "done\n"
+            "if [ -n \"$task\" ] && printf '%s' \"$task\" | grep -q '[A-Z]'; then\n"
+            "  printf 'invalid --task: must be lowercase: %s\\n' \"$task\" >&2\n"
+            "  exit 64\n"
+            "fi\n"
+            "if [ \"${1:-}\" != \"wait\" ] && [ -n \"$task\" ]; then\n"
+            f"  git -C {shlex.quote(str(bare))} update-ref \"refs/heads/workro/$task\" {tips['seed']}\n"
+            "  export FAKE_BRANCH=\"workro/$task\"\n"
+            "fi\n"
+            f"export FAKE_WAIT_COMMIT={tips['seed']}\n"
+            f"exec {shlex.quote(str(FAKE_AGY_DISPATCH))} \"$@\"\n"
+        ))
+        le_path = self.cfg_dir / "local-exec.json"
+        le_doc = json.loads(le_path.read_text(encoding="utf-8"))
+        le_doc["remote_dispatch"]["script"] = str(strict_dispatch)
+        le_path.write_text(json.dumps(le_doc), encoding="utf-8")
+        cmd = [
+            str(DRIVER),
+            "--task-file", str(self.task_file),
+            "--repo", REPO_KEY,
+            "--allowed-file", "note.txt",
+            "--verify", "true",
+            "--data-level", "normal",
+            "--title", "feat: default lowercase run id",
+            "--state-dir", str(self.state_dir),
+            "--poll-interval", "0.01",
+            "--timeout", "15",
+            "--scope-check-off",
+        ]
+        proc = subprocess.run(
+            cmd,
+            env=self._e2e_env({
+                "FAKE_DISPATCH_MODE": "ok",
+                "FAKE_TERMINAL": "term_00000000-0000-4000-8000-00000000f002",
+                "FAKE_WAIT_RC": "0",
+            }),
+            text=True, capture_output=True, check=False, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+        evs = ledger.Ledger(str(self.state_dir)).read_events()
+        impl_ho = next(e for e in evs if e.get("type") == "handover" and e.get("node_type") == "implement")
+        impl_node = impl_ho["node"]
+        self.assertEqual(impl_node, impl_node.lower())
+        self.assertRegex(impl_node, r"^run-[0-9]{8}t[0-9]{6}z-[0-9]+-impl$")
+
+    def test_task_spec_placement_constraint_batch_and_invalid_spec_refusal(self) -> None:
+        # 1. Batch with one constrained task-spec and one unconstrained task-spec.
+        b1, b2 = "workro/bpl-1-impl", "workro/bpl-2-impl"
+        tips, diffs = self._setup_multi_lane_stack(branches={"b1": b1, "b2": b2})
+        # Add other.txt change on b2 so allowed_files stay disjoint and pass remote accept guard.
+        work_b2 = self.tmp / f"remote-work-{b2.replace('/', '_')}"
+        env_git = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.tmp), "GIT_CONFIG_NOSYSTEM": "1",
+                   "GIT_AUTHOR_NAME": "workro-test", "GIT_AUTHOR_EMAIL": "workro-test.invalid",
+                   "GIT_COMMITTER_NAME": "workro-test", "GIT_COMMITTER_EMAIL": "workro-test.invalid"}
+        subprocess.run(["git", "-C", str(work_b2), "reset", "--hard", self.base_sha], env=env_git, check=True)
+        (work_b2 / "other.txt").write_text("other change\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work_b2), "add", "other.txt"], env=env_git, check=True)
+        subprocess.run(["git", "-C", str(work_b2), "commit", "-qm", "other change"], env=env_git, check=True)
+        tip_b2 = subprocess.check_output(["git", "-C", str(work_b2), "rev-parse", "HEAD"], env=env_git, text=True).strip()
+        diff_b2, _, err_b2 = accept.compute_diff_sha256(work_b2, self.base_sha, tip_b2)
+        self.assertIsNone(err_b2)
+        subprocess.run(["git", "-C", str(work_b2), "push", "-q", "-f", (self.tmp / "remote.git").as_uri(), f"HEAD:refs/heads/{b2}"], env=env_git, check=True)
+
+        # Wrap FAKE_AGY_DISPATCH per task so each task gets its own branch, commit, and valid terminal UUID.
+        per_task_dispatch = self.tmp / "per_task_dispatch.sh"
+        _write_exec(per_task_dispatch, (
+            "#!/bin/sh\nset -eu\ncase \"$*\" in\n"
+            f"*bpl-1-impl*|*00000000b101*) export FAKE_BRANCH={b1} FAKE_WAIT_COMMIT={tips['b1']} FAKE_TERMINAL=term_00000000-0000-4000-8000-00000000b101 ;;\n"
+            f"*bpl-2-impl*|*00000000b102*) export FAKE_BRANCH={b2} FAKE_WAIT_COMMIT={tip_b2} FAKE_TERMINAL=term_00000000-0000-4000-8000-00000000b102 ;;\n"
+            f"esac\nexec {shlex.quote(str(FAKE_AGY_DISPATCH))} \"$@\"\n"
+        ))
+        le_path = self.cfg_dir / "local-exec.json"
+        le_doc = json.loads(le_path.read_text(encoding="utf-8"))
+        le_doc["remote_dispatch"]["script"] = str(per_task_dispatch)
+        le_path.write_text(json.dumps(le_doc), encoding="utf-8")
+        orca_doc = json.loads(self.orca_state.read_text(encoding="utf-8"))
+        orca_doc["diff_by_tip"] = {tips["b1"]: diffs["b1"], tip_b2: diff_b2}
+        self.orca_state.write_text(json.dumps(orca_doc), encoding="utf-8")
+
+        spec_pin = self.tmp / "spec-pin.json"
+        spec_pin.write_text(json.dumps({
+            "task_file": "task.txt",
+            "allowed_files": ["note.txt"],
+            "verify": ["true"],
+            "title": "Pinned remote-a task",
+            "placement_constraint": "lane:agy-remote",
+        }), encoding="utf-8")
+        spec_def = self.tmp / "spec-def.json"
+        spec_def.write_text(json.dumps({
+            "task_file": "task.txt",
+            "allowed_files": ["other.txt"],
+            "verify": ["true"],
+            "title": "Default priority task",
+        }), encoding="utf-8")
+
+        # Update orca template handler so review verdict uses exact diff_sha256 per tip.
+        orca_script_path = self.stub_bin / "orca"
+        orca_src = orca_script_path.read_text(encoding="utf-8").replace(
+            '"diff_sha256": cfg["diff_sha256"]',
+            '"diff_sha256": cfg.get("diff_by_tip", {}).get(m_bt.group(2) if m_bt else cfg["tip_sha"], cfg["diff_sha256"])',
+        ).replace(
+            'if "batch-" not in str(vp)',
+            'if "batch-" not in str(vp) and "bpl-" not in str(vp)',
+        )
+        _write_exec(orca_script_path, orca_src)
+
+        lanes_path = self.cfg_dir / "lanes.json"
+        lanes_before = lanes_path.read_bytes()
+        proc_batch = subprocess.run(
+            [str(DRIVER), "--task-spec", str(spec_pin), "--task-spec", str(spec_def),
+             "--repo", REPO_KEY, "--data-level", "normal", "--state-dir", str(self.state_dir),
+             "--run-id", "bpl", "--poll-interval", "0.01", "--timeout", "15", "--scope-check-off"],
+            env=self._e2e_env({"FAKE_DISPATCH_MODE": "ok", "FAKE_WAIT_RC": "0", "FAKE_BATCH_PER_WRITER": "1"}),
+            text=True, capture_output=True, check=False, timeout=60,
+        )
+        self.assertEqual(proc_batch.returncode, 0, f"stderr={proc_batch.stderr}\nstdout={proc_batch.stdout}")
+        ev_b = ledger.Ledger(str(self.state_dir)).read_events()
+        by_nt_b = {(e.get("node"), e.get("type")): e for e in ev_b}
+        self.assertEqual((by_nt_b[("bpl-1-impl", "route")]["placement"], by_nt_b[("bpl-1-impl", "route")]["lane"]), ("remote-a", "agy-remote"))
+        self.assertEqual((by_nt_b[("bpl-2-impl", "route")]["placement"], by_nt_b[("bpl-2-impl", "route")]["lane"]), ("agy_cloud", "agy-cloud-codex"))
+        self.assertEqual(by_nt_b[("bpl-1-rev", "route")]["placement"], "local")
+        self.assertEqual(by_nt_b[("bpl-2-rev", "route")]["placement"], "local")
+        self.assertEqual(lanes_path.read_bytes(), lanes_before)
+
+        # 2. Invalid placement_constraint in a task-spec refuses entire batch before preflight/dispatch.
+        bad_spec = self.tmp / "spec-bad-pl.json"
+        bad_spec.write_text(json.dumps({
+            "task_file": "task.txt",
+            "allowed_files": ["third.txt"],
+            "verify": ["true"],
+            "title": "Bad placement spec",
+            "placement_constraint": "host:",
+        }), encoding="utf-8")
+        bad_state = self.tmp / "state-bad-batch"
+        proc_bad = subprocess.run(
+            [str(DRIVER), "--task-spec", str(spec_pin), "--task-spec", str(bad_spec),
+             "--repo", REPO_KEY, "--data-level", "normal", "--state-dir", str(bad_state),
+             "--run-id", "bplbad", "--poll-interval", "0.01", "--timeout", "15"],
+            env=self._e2e_env(), text=True, capture_output=True, check=False, timeout=30,
+        )
+        self.assertNotEqual(proc_bad.returncode, 0)
+        self.assertIn("placement_constraint", proc_bad.stderr)
+        self.assertFalse((bad_state / "ledger.jsonl").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ CollectResult = collections.namedtuple("CollectResult", "outcome terminal task_i
 _valid_tok = lambda v: exec_local._is_canonical_str(v) and ".." not in v and not v.startswith("-") and not any(c.isspace() for c in v) and not exec_local._contains_secret_shape(v)
 _valid_wait_timeout = lambda v: type(v) in (int, float) and 0 < v <= 86400.0
 HOST_BINDING_NONE = "remote_host_none"
+_IMMUTABLE_BASE_PLACEMENTS = frozenset({"agy_cloud", "remote-a"})
 def _validate_remote_field(fn: Callable[[Any], Any], raw: Any) -> Any:
     try:
         val = fn(raw)
@@ -908,6 +909,21 @@ def _resolve_remote_rework_base(
     return False, None, None
 
 
+def _pin_immutable_base(
+    dispatch: exec_local.DispatchRecord,
+    eff_base: str,
+) -> Tuple[Optional[str], Optional[exec_local.DispatchRecord], Optional[str]]:
+    """Bind a non-rework remote dispatch to the engine's recorded immutable 40-hex base_sha."""
+    pinned_base = accept._normalize_git_sha(dispatch.base_sha)
+    if not (rule_bundle.is_hex40_sha(pinned_base) and pinned_base.strip("0")):
+        return None, None, "missing_base_sha"
+    norm_eff = accept._normalize_git_sha(eff_base)
+    if norm_eff is not None and norm_eff != pinned_base:
+        return None, None, "base_mismatch"
+    updated = dataclasses.replace(dispatch, base_sha=pinned_base) if dispatch.base_sha != pinned_base else dispatch
+    return pinned_base, updated, None
+
+
 def _verify_remote_rework_rules_digest(
     dispatch: exec_local.DispatchRecord,
     rework_sha: str,
@@ -1296,6 +1312,11 @@ def _execute_orca_remote(
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rules_err or "rules_file_unreadable"))
             eff_base = rework_sha
         else:
+            pinned_base, updated_dispatch, base_err = _pin_immutable_base(dispatch, eff_base)
+            if base_err or not pinned_base or updated_dispatch is None:
+                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(base_err or "missing_base_sha"))
+            dispatch = updated_dispatch
+            eff_base = pinned_base
             rem_rules = submit_deadline - mono()
             if rem_rules <= 0:
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="orca_submit_timeout")
@@ -1306,7 +1327,7 @@ def _execute_orca_remote(
             )
             if rules_err == "deadline_exceeded":
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="orca_submit_timeout")
-            if rules_err or not remote_digest or not verified_sha:
+            if rules_err or not remote_digest or verified_sha != eff_base:
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rules_err or "rules_file_unreadable"))
             eff_base = verified_sha
         # Re-check policy, data_level, Orca enabled/agents, and deadline right after git fetch (before writing spec).
@@ -1820,6 +1841,12 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rules_err or rule_bundle.RULES_UNREADABLE_REASON))
             expected_digest = rework_digest
             eff_base = rework_sha
+        elif placement in _IMMUTABLE_BASE_PLACEMENTS:
+            pinned_base, updated_dispatch, base_err = _pin_immutable_base(dispatch, eff_base)
+            if base_err or not pinned_base or updated_dispatch is None:
+                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(base_err or "missing_base_sha"))
+            dispatch = updated_dispatch
+            eff_base = pinned_base
         # On rework, _verify_remote_rework_rules_digest is the authoritative rules check against origin;
         # _check_remote_worktree performs only structural checks (cd -P, git toplevel, host, timeout).
         remote_digest, preflight_err = _check_remote_worktree(

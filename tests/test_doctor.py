@@ -119,12 +119,19 @@ def _clean_keyallow_map() -> dict:
 class DoctorTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = config_test_dir()
-        self.cfg_dir = Path(self._tmp.name)
+        self.cfg_dir = Path(os.path.realpath(self._tmp.name))
+        self._cap_tmp = config_test_dir()
+        self.cap_dir = Path(os.path.realpath(self._cap_tmp.name))
+        self.capacity_script = self.cap_dir / "capacity.sh"
+        self.capacity_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.capacity_script.chmod(0o755)
         self._old_cfg = os.environ.get("WORKRO_CONFIG_DIR")
         self._old_state = os.environ.get("WORKRO_STATE_DIR")
+        self._old_cap = os.environ.get("WORKRO_CAPACITY_SCRIPT")
         self.unused_state_dir = self.cfg_dir / "state-must-not-exist"
         os.environ["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
         os.environ["WORKRO_STATE_DIR"] = str(self.unused_state_dir)
+        os.environ["WORKRO_CAPACITY_SCRIPT"] = str(self.capacity_script)
 
     def tearDown(self) -> None:
         if self._old_cfg is None:
@@ -135,6 +142,11 @@ class DoctorTest(unittest.TestCase):
             os.environ.pop("WORKRO_STATE_DIR", None)
         else:
             os.environ["WORKRO_STATE_DIR"] = self._old_state
+        if self._old_cap is None:
+            os.environ.pop("WORKRO_CAPACITY_SCRIPT", None)
+        else:
+            os.environ["WORKRO_CAPACITY_SCRIPT"] = self._old_cap
+        self._cap_tmp.cleanup()
         self._tmp.cleanup()
 
     def _write_json(self, name: str, payload) -> Path:
@@ -628,6 +640,126 @@ class DoctorTest(unittest.TestCase):
         self.assertNotIn("Traceback", proc2.stderr)
         self.assertNotIn("Traceback", proc2.stdout)
         self.assertFalse(self.unused_state_dir.exists())
+
+    def test_capacity_source_missing_warns_without_failing_doctor(self) -> None:
+        self._write_clean_base()
+        missing_path = self.cap_dir / "missing-cap-sentinel.sh"
+        cases = (
+            ("unset", None),
+            ("empty", ""),
+            ("whitespace", "   "),
+            ("missing_file", str(missing_path)),
+            ("directory", str(self.cap_dir)),
+        )
+        for label, value in cases:
+            with self.subTest(case=label):
+                if value is None:
+                    os.environ.pop("WORKRO_CAPACITY_SCRIPT", None)
+                else:
+                    os.environ["WORKRO_CAPACITY_SCRIPT"] = value
+                code, stdout, stderr = self._invoke()
+                self.assertEqual(code, 0)
+                self.assertEqual(stderr, "")
+                payload = json.loads(stdout)
+                self.assertTrue(payload["ok"])
+                self.assertEqual(len(payload["findings"]), 1)
+                finding = payload["findings"][0]
+                self.assertEqual(finding["check"], "capacity_source_missing")
+                self.assertEqual(finding["severity"], "warn")
+                self.assertIn("WORKRO_CAPACITY_SCRIPT", finding["detail"])
+                self.assertNotIn("missing-cap-sentinel.sh", stdout)
+                self.assertNotIn(str(self.cap_dir), stdout)
+                self.assertFalse(self.unused_state_dir.exists())
+
+    def test_capacity_source_not_executable_warns_without_failing_doctor(self) -> None:
+        self._write_clean_base()
+        nonexec = self.cap_dir / "nonexec-cap-sentinel.sh"
+        nonexec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        nonexec.chmod(0o644)
+        os.environ["WORKRO_CAPACITY_SCRIPT"] = str(nonexec)
+
+        code, stdout, stderr = self._invoke()
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(len(payload["findings"]), 1)
+        finding = payload["findings"][0]
+        self.assertEqual(finding["check"], "capacity_source_not_executable")
+        self.assertEqual(finding["severity"], "warn")
+        self.assertIn("WORKRO_CAPACITY_SCRIPT", finding["detail"])
+        self.assertNotIn("nonexec-cap-sentinel.sh", stdout)
+        self.assertNotIn(str(self.cap_dir), stdout)
+
+        nonexec.chmod(0o755)
+        code_ok, stdout_ok, stderr_ok = self._invoke()
+        self.assertEqual(code_ok, 0)
+        self.assertEqual(stderr_ok, "")
+        self.assertEqual(json.loads(stdout_ok), {"ok": True, "findings": []})
+
+    def test_capacity_source_check_honors_explicit_env_and_never_executes_script(self) -> None:
+        self._write_clean_base()
+        marker = self.cap_dir / "ran.marker"
+        sentinel_script = self.cap_dir / "must-not-run.sh"
+        sentinel_script.write_text(
+            f"#!/bin/sh\ntouch '{marker}'\nexit 99\n",
+            encoding="utf-8",
+        )
+        sentinel_script.chmod(0o755)
+
+        ok_res = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env={"WORKRO_CAPACITY_SCRIPT": str(sentinel_script)},
+        )
+        self.assertEqual(ok_res, {"ok": True, "findings": []})
+        self.assertFalse(marker.exists(), "doctor must stay read-only and never execute capacity script")
+
+        # Explicit empty env must not inherit valid os.environ["WORKRO_CAPACITY_SCRIPT"].
+        empty_env_res = doctor.run_doctor(config_dir=self.cfg_dir, env={})
+        self.assertTrue(empty_env_res["ok"])
+        self.assertEqual(len(empty_env_res["findings"]), 1)
+        self.assertEqual(empty_env_res["findings"][0]["check"], "capacity_source_missing")
+        self.assertEqual(empty_env_res["findings"][0]["severity"], "warn")
+
+        # Explicit valid/non-executable env works even when process env unsets WORKRO_CAPACITY_SCRIPT.
+        os.environ.pop("WORKRO_CAPACITY_SCRIPT", None)
+        valid_env_res = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env={"WORKRO_CAPACITY_SCRIPT": str(self.capacity_script)},
+        )
+        self.assertEqual(valid_env_res, {"ok": True, "findings": []})
+
+        nonexec = self.cap_dir / "nonexec-explicit.sh"
+        nonexec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        nonexec.chmod(0o644)
+        nonexec_env_res = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env={"WORKRO_CAPACITY_SCRIPT": str(nonexec)},
+        )
+        self.assertTrue(nonexec_env_res["ok"])
+        self.assertEqual(len(nonexec_env_res["findings"]), 1)
+        self.assertEqual(nonexec_env_res["findings"][0]["check"], "capacity_source_not_executable")
+        self.assertEqual(nonexec_env_res["findings"][0]["severity"], "warn")
+
+    def test_capacity_source_warn_sorts_after_error_and_preserves_exit_1(self) -> None:
+        self._write_clean_base()
+        bad_limits = _clean_limits()
+        bad_limits["plane_caps"]["value"]["local"] = 5
+        self._write_json("limits.json", bad_limits)
+        os.environ.pop("WORKRO_CAPACITY_SCRIPT", None)
+
+        code, stdout, stderr = self._invoke()
+        self.assertEqual(code, 1)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(
+            [(f["check"], f["severity"]) for f in payload["findings"]],
+            [
+                ("plane_caps_invalid", "error"),
+                ("capacity_source_missing", "warn"),
+            ],
+        )
 
 
 if __name__ == "__main__":

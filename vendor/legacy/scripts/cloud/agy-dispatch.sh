@@ -4085,7 +4085,26 @@ PREAMBLE="${PREAMBLE//@DONE_WORDS@/${DONE_WORDS}}"
 PREAMBLE="${PREAMBLE//@DONE_COUNT@/${DONE_COUNT}}"
 PREAMBLE="${PREAMBLE//@TASK@/${TASK}}"
 PREAMBLE="${PREAMBLE//@REPO@/${REPO}}"
-PREAMBLE="${PREAMBLE//@BASE@/${BASE:-main}}"
+_preamble_base="${BASE:-main}"
+_preamble_base_is_sha=0
+case "${_preamble_base}" in
+  *[!0123456789abcdefABCDEF]*|'') ;;
+  *) [ "${#_preamble_base}" -eq 40 ] && _preamble_base_is_sha=1 ;;
+esac
+if [ "${_preamble_base_is_sha}" = 1 ]; then
+  _preamble_base=$(printf '%s' "${_preamble_base}" | tr '[:upper:]' '[:lower:]')
+  if [ "${WHERE}" = "local" ]; then
+    _base_old="从 origin/@BASE@ 建"
+    _base_new="从基线提交 ${_preamble_base} 建"
+  else
+    _base_old="从 origin/@BASE@ 建分支 workro/${TASK}"
+    _base_new="从基线提交 ${_preamble_base} 建分支 workro/${TASK}（如克隆后缺少该提交先执行 git fetch --no-tags --depth=1 origin ${_preamble_base}，再执行 git checkout -b workro/${TASK} ${_preamble_base}；严禁从 origin/main 或其他更新提交开工）"
+  fi
+  case "${PREAMBLE}" in
+    *"${_base_old}"*) PREAMBLE="${PREAMBLE%%"${_base_old}"*}${_base_new}${PREAMBLE#*"${_base_old}"}" ;;
+  esac
+fi
+PREAMBLE="${PREAMBLE//@BASE@/${_preamble_base}}"
 
 pyrun() {
   _AD_MODE="$1" _AD_TMP="${TMP}" _AD_WHERE="${WHERE}" _AD_CLONE_DIR="${CLONE_DIR}" _AD_BASE_SHA="${BASE_SHA}" \

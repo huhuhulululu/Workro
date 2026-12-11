@@ -377,7 +377,7 @@ class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
             ({"ok": True, "result": {"state": "queued"}}, "running"),
             ({"ok": True, "result": {"state": "working"}}, "running"),
             ({"ok": True, "result": {"state": "running", "waitingOnHuman": True}}, "needs_human"),
-            ({"ok": True, "result": {"state": "succeeded", "waitingOnHuman": True}}, "needs_human"),
+            ({"ok": True, "result": {"state": "succeeded", "waitingOnHuman": True}}, "unknown"),
             ({"ok": False, "error": "not_found"}, "unknown"),
             ({"ok": True, "result": {}}, "unknown"),
             ({"ok": True, "result": {"state": ""}}, "unknown"),
@@ -532,6 +532,45 @@ class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
                     )
                     self.assertEqual((res.status, res.raw_state, res.waiting_on_human, res.reason), ("failed", state, False, f"orca_worker_{state}"))
 
+    def test_issue47_succeeded_waiting_on_human_stays_non_terminal_until_cleared(self) -> None:
+        """Issue #47: succeeded + waitingOnHuman is contradictory and must stay re-pollable.
+
+        A single needs_human classification makes the collector exit after one worker-show
+        and miss a later terminal observation inside the same deadline.
+        """
+        contradictory = orca_remote.parse_worker_show_response(
+            json.dumps({
+                "ok": True,
+                "result": {"dispatchId": "ctx_s47a", "state": "succeeded", "waitingOnHuman": True},
+            }),
+            expected_dispatch_id="ctx_s47a",
+        )
+        self.assertEqual(
+            (contradictory.status, contradictory.raw_state, contradictory.waiting_on_human, contradictory.reason),
+            ("unknown", "succeeded", True, "succeeded_waiting_on_human"),
+        )
+        self.assertTrue(orca_remote.is_non_terminal_unknown_poll(contradictory))
+        self.assertIn("succeeded_waiting_on_human", orca_remote.NON_TERMINAL_UNKNOWN_REASONS)
+
+        cleared = orca_remote.parse_worker_show_response(
+            json.dumps({
+                "ok": True,
+                "result": {"dispatchId": "ctx_s47a", "state": "succeeded", "waitingOnHuman": False},
+            }),
+            expected_dispatch_id="ctx_s47a",
+        )
+        self.assertEqual((cleared.status, cleared.raw_state, cleared.waiting_on_human, cleared.reason), ("done", "succeeded", False, None))
+        self.assertFalse(orca_remote.is_non_terminal_unknown_poll(cleared))
+
+        failed_after = orca_remote.parse_worker_show_response(
+            json.dumps({
+                "ok": True,
+                "result": {"dispatchId": "ctx_s47a", "state": "failed", "waitingOnHuman": False},
+            }),
+            expected_dispatch_id="ctx_s47a",
+        )
+        self.assertEqual((failed_after.status, failed_after.reason), ("failed", "orca_worker_failed"))
+
     def test_environment_binding_format_and_parse(self) -> None:
         self.assertEqual(
             orca_remote.format_environment_binding("remote-a-env", attempt_id=1),
@@ -553,14 +592,22 @@ class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
             orca_remote.parse_environment_binding("orca_env:remote-a-env"),
             ("remote-a-env", False),
         )
-        # Rework Medium (b): legacy `:attempt_task` suffix format accepted for reading only.
+        # Issue #47: the old `:attempt_task` suffix is not an alias for a shorter environment.
         self.assertEqual(
             orca_remote.parse_environment_binding("orca_env:remote-a-env:attempt_task"),
-            ("remote-a-env", True),
+            ("remote-a-env:attempt_task", False),
         )
         self.assertEqual(
             orca_remote.parse_environment_binding("orca_env:remote-a-env:attempt_task", expected_env="remote-a-env"),
-            ("remote-a-env", True),
+            ("remote-a-env:attempt_task", False),
+        )
+        self.assertEqual(
+            orca_remote.parse_environment_binding("orca_env:prod:attempt_task", expected_env="prod"),
+            ("prod:attempt_task", False),
+        )
+        self.assertNotEqual(
+            orca_remote.parse_environment_binding("orca_env:prod:attempt_task", expected_env="prod"),
+            ("prod", True),
         )
         # Issue #40 M2: valid env names ending in :attempt_task must round-trip without suffix collision.
         for env_name in ("prod:attempt_task", "a:b:attempt_task:attempt_task"):
