@@ -176,20 +176,18 @@ def _data_restriction_level(raw_data):
     """Return implied data_level restriction from self-reported node data, or None if not stricter."""
     if raw_data is None:
         return None
-    if type(raw_data) is not dict:
+    if type(raw_data) is not dict or (raw_data and set(raw_data) - _NODE_DATA_KEYS):
         return "local_only"
     if not raw_data:
         return None
-    if set(raw_data) - _NODE_DATA_KEYS:
-        return "local_only"
     repo_class = raw_data.get("repo_class")
     if repo_class == "phi":
         return "phi"
-    if "repo_class" in raw_data and repo_class != "normal":
-        return "local_only"
-    if "task_local_only" in raw_data and raw_data["task_local_only"] is not False:
-        return "local_only"
-    if "no_model_read" in raw_data and raw_data["no_model_read"] != []:
+    if any((
+        "repo_class" in raw_data and repo_class != "normal",
+        "task_local_only" in raw_data and raw_data["task_local_only"] is not False,
+        "no_model_read" in raw_data and raw_data["no_model_read"] != [],
+    )):
         return "local_only"
     return None
 
@@ -284,30 +282,23 @@ def _derive_node_data(repo, data_level, config):
 
 def _merge_stricter_node_data(derived, raw_data):
     """Combine derived NODE data with self-reported data; self-reported values may only tighten."""
-    if type(raw_data) is not dict:
+    if type(raw_data) is not dict or set(raw_data) - _NODE_DATA_KEYS:
         return None
     if not raw_data:
         return dict(derived)
-    if set(raw_data) - _NODE_DATA_KEYS:
+    specs = NODE_DATA["keys"]
+    if any(key in raw_data and not validate(raw_data[key], specs[key]) for key in ("no_model_read", "task_local_only", "repo_class")):
         return None
     merged = dict(derived)
-    if "no_model_read" in raw_data:
-        if not validate(raw_data["no_model_read"], NODE_DATA["keys"]["no_model_read"]):
-            return None
-        if raw_data["no_model_read"]:
-            merged["no_model_read"] = list(raw_data["no_model_read"])
-    if "task_local_only" in raw_data:
-        if not validate(raw_data["task_local_only"], NODE_DATA["keys"]["task_local_only"]):
-            return None
-        if raw_data["task_local_only"] is True:
-            merged["task_local_only"] = True
-    if "repo_class" in raw_data:
-        if not validate(raw_data["repo_class"], NODE_DATA["keys"]["repo_class"]):
-            return None
-        if raw_data["repo_class"] != "normal":
-            if merged["repo_class"] != "phi":
-                merged["repo_class"] = raw_data["repo_class"]
-            merged["task_local_only"] = True
+    if raw_data.get("no_model_read"):
+        merged["no_model_read"] = list(raw_data["no_model_read"])
+    if raw_data.get("task_local_only") is True:
+        merged["task_local_only"] = True
+    repo_class = raw_data.get("repo_class")
+    if repo_class not in (None, "normal"):
+        if merged["repo_class"] != "phi":
+            merged["repo_class"] = repo_class
+        merged["task_local_only"] = True
     return merged
 
 
@@ -340,6 +331,11 @@ def _project_node_for_route(node, handover_record, handover_event, config, *, in
     return projected
 
 
+def _ensure_default_stages(node, kind):
+    if "stages" not in node and "stage" not in node and kind in ("review", "implement"):
+        node["stages"] = [{"name": "review" if kind == "review" else "build"}]
+
+
 def _handover_repo_from_event(event):
     repo = event.get("repo") if isinstance(event, dict) else None
     if not isinstance(repo, str) or not repo.strip():
@@ -363,11 +359,7 @@ def _nodes_from_handover(event, state_dir=None, record=None):
                 item["base_sha"] = record["base_sha"]
             if "required_checks" not in item and "required_checks" in record:
                 item["required_checks"] = list(record["required_checks"])
-            if "stages" not in item and "stage" not in item:
-                if item.get("type") == "review":
-                    item["stages"] = [{"name": "review"}]
-                elif item.get("type") == "implement":
-                    item["stages"] = [{"name": "build"}]
+            _ensure_default_stages(item, item.get("type"))
             nodes.append(item)
         return nodes
     if record["kind"] == "implement" and (not isinstance(record.get("source"), dict) or not record["source"].get("plan_sha256") or not record["source"].get("approval")):
@@ -381,20 +373,17 @@ def _nodes_from_handover(event, state_dir=None, record=None):
     }
     if "risk" in event:
         node["risk"] = event["risk"]
-    if "review_role" in record:
-        node["review_role"] = record["review_role"]
-    if "base_sha" in record:
-        node["base_sha"] = record["base_sha"]
+    for key in ("review_role", "base_sha"):
+        if key in record:
+            node[key] = record[key]
     if "required_checks" in record:
         node["required_checks"] = list(record["required_checks"])
     if "stages" in record:
         node["stages"] = record["stages"]
     elif "stage" in record:
         node["stage"] = record["stage"]
-    elif record["kind"] == "review":
-        node["stages"] = [{"name": "review"}]
-    elif record["kind"] == "implement":
-        node["stages"] = [{"name": "build"}]
+    else:
+        _ensure_default_stages(node, record["kind"])
     if record["kind"] == "implement" and isinstance(record.get("source"), dict):
         source = record["source"]
         node["source"] = dict(source)
@@ -1028,9 +1017,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                 lane_id = result.get("lane_id")
                 if isinstance(lane_id, str) and lane_id.strip():
                     event["lane"] = lane_id.strip()
-                for key in ("fence", "attempt"):
-                    if state[key] >= 1:
-                        event[key] = state[key]
+                event.update({key: state[key] for key in ("fence", "attempt") if state[key] >= 1})
                 review_plan = _review_plan_from_route_result(result)
                 if review_plan is not None:
                     event["review_plan"] = review_plan

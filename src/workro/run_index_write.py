@@ -6,7 +6,7 @@ Public names are re-exported by :mod:`workro.run_index`.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, make_dataclass
 import fcntl
 import hashlib
 import json
@@ -30,47 +30,18 @@ _SQLITE_TIMEOUT_S = 30.0
 _SQLITE_BUSY_TIMEOUT_MS = 30000
 _MAX_CAS_RETRIES = 16
 
-_DESIGN_EVENT_TYPES: FrozenSet[str] = frozenset(
-    {
-        "submit",
-        "receipt",
-        "unknown_submitted",
-        "pr_opened",
-        "merge",
-        "worker_release",
-    }
-)
+_DESIGN_EVENT_TYPES: FrozenSet[str] = frozenset({
+    "submit", "receipt", "unknown_submitted", "pr_opened", "merge", "worker_release",
+})
 if not _DESIGN_EVENT_TYPES <= _ledger.EVENT_TYPES:
     raise RuntimeError("stage 1 event types must be a subset of ledger.EVENT_TYPES")
 PROJECTED_EVENT_TYPES: FrozenSet[str] = _ledger.EVENT_TYPES & _DESIGN_EVENT_TYPES
 
-_DESIGN_FIELDS: FrozenSet[str] = frozenset(
-    {
-        "type",
-        "node",
-        "repo",
-        "node_type",
-        "attempt",
-        "fence",
-        "timestamp",
-        "placement",
-        "lane",
-        "agent",
-        "model",
-        "launch_model",
-        "effort",
-        "family",
-        "risk",
-        "branch",
-        "sha",
-        "commit",
-        "pr_number",
-        "status",
-        "state",
-        "exit_code",
-        "usage",
-    }
-)
+_DESIGN_FIELDS: FrozenSet[str] = frozenset({
+    "type", "node", "repo", "node_type", "attempt", "fence", "timestamp", "placement", "lane",
+    "agent", "model", "launch_model", "effort", "family", "risk", "branch", "sha", "commit",
+    "pr_number", "status", "state", "exit_code", "usage",
+})
 if not _DESIGN_FIELDS <= _ledger.ALLOWED_KEYS:
     raise RuntimeError("stage 1 projected fields must be a subset of ledger.ALLOWED_KEYS")
 PROJECTED_FIELD_SCHEMAS: Dict[str, Tuple[str, Any]] = {
@@ -86,21 +57,11 @@ PROJECTED_USAGE_SCHEMAS: Dict[str, Tuple[str, Any]] = {
 }
 PROJECTED_USAGE_FIELDS: FrozenSet[str] = frozenset(PROJECTED_USAGE_SCHEMAS.keys())
 
-SKIP_REASONS: FrozenSet[str] = frozenset(
-    {
-        "truncated_line",
-        "invalid_utf8",
-        "malformed_json",
-        "non_object_json",
-        "missing_or_invalid_type",
-        "unknown_event_type",
-        "sensitive_value_rejected",
-        "invalid_field_schema",
-        "invalid_field_format",
-        "invalid_timestamp",
-        "invalid_usage",
-    }
-)
+SKIP_REASONS: FrozenSet[str] = frozenset({
+    "truncated_line", "invalid_utf8", "malformed_json", "non_object_json",
+    "missing_or_invalid_type", "unknown_event_type", "sensitive_value_rejected",
+    "invalid_field_schema", "invalid_field_format", "invalid_timestamp", "invalid_usage",
+})
 
 _URL_SCHEME_RE = re.compile(r"(?i)(?:https?|ssh|git|file|ftp)://")
 _PRIVATE_DOMAIN_SUFFIXES = (
@@ -131,75 +92,39 @@ class RunIndexError(ValueError):
     """Raised when an index path, state_dir input, or SQLite index check fails."""
 
 
-@dataclass(frozen=True)
-class _ProjectedRow:
-    source_id: str
-    line_no: int
-    run_id: str
-    event_type: str
-    node: Optional[str]
-    repo: Optional[str]
-    node_type: Optional[str]
-    attempt: Optional[int]
-    fence: Optional[int]
-    timestamp_epoch: Optional[float]
-    timestamp_iso: Optional[str]
-    placement: Optional[str]
-    lane: Optional[str]
-    agent: Optional[str]
-    model: Optional[str]
-    launch_model: Optional[str]
-    effort: Optional[str]
-    family: Optional[str]
-    risk: Optional[str]
-    branch: Optional[str]
-    sha: Optional[str]
-    commit_sha: Optional[str]
-    pr_number: Optional[int]
-    status: Optional[str]
-    state: Optional[str]
-    exit_code: Optional[int]
-    usage_input_tokens: Optional[int]
-    usage_output_tokens: Optional[int]
-    usage_cost_usd: Optional[float]
-    usage_duration_s: Optional[float]
+def _frozen_row(name: str, fields: Sequence[Tuple[str, Any]]):
+    return make_dataclass(name, list(fields), frozen=True)
 
 
-@dataclass(frozen=True)
-class _SkippedRow:
-    source_id: str
-    line_no: int
-    run_id: str
-    byte_offset: int
-    reason: str
-
-
-@dataclass(frozen=True)
-class _SourceWatermark:
-    source_id: str
-    run_id: str
-    file_dev: Optional[int]
-    file_ino: Optional[int]
-    scanned_size: int
-    next_offset: int
-    next_line_no: int
-
-
-@dataclass(frozen=True)
-class _SourceScanResult:
-    source_id: str
-    run_id: str
-    state_dir: str
-    file_dev: Optional[int]
-    file_ino: Optional[int]
-    scanned_size: int
-    scan_start_offset: int
-    next_offset: int
-    next_line_no: int
-    full_reset: bool
-    events: Tuple[_ProjectedRow, ...]
-    skipped: Tuple[_SkippedRow, ...]
-    cleared_skip_lines: Tuple[int, ...]
+# Field order is the SQLite insert order consumed by astuple.
+_ProjectedRow = _frozen_row("_ProjectedRow", (
+    ("source_id", str), ("line_no", int), ("run_id", str), ("event_type", str),
+    ("node", Optional[str]), ("repo", Optional[str]), ("node_type", Optional[str]),
+    ("attempt", Optional[int]), ("fence", Optional[int]),
+    ("timestamp_epoch", Optional[float]), ("timestamp_iso", Optional[str]),
+    ("placement", Optional[str]), ("lane", Optional[str]),
+    ("agent", Optional[str]), ("model", Optional[str]), ("launch_model", Optional[str]),
+    ("effort", Optional[str]), ("family", Optional[str]), ("risk", Optional[str]),
+    ("branch", Optional[str]), ("sha", Optional[str]), ("commit_sha", Optional[str]),
+    ("pr_number", Optional[int]), ("status", Optional[str]), ("state", Optional[str]),
+    ("exit_code", Optional[int]),
+    ("usage_input_tokens", Optional[int]), ("usage_output_tokens", Optional[int]),
+    ("usage_cost_usd", Optional[float]), ("usage_duration_s", Optional[float]),
+))
+_SkippedRow = _frozen_row("_SkippedRow", (
+    ("source_id", str), ("line_no", int), ("run_id", str), ("byte_offset", int), ("reason", str),
+))
+_SourceWatermark = _frozen_row("_SourceWatermark", (
+    ("source_id", str), ("run_id", str), ("file_dev", Optional[int]), ("file_ino", Optional[int]),
+    ("scanned_size", int), ("next_offset", int), ("next_line_no", int),
+))
+_SourceScanResult = _frozen_row("_SourceScanResult", (
+    ("source_id", str), ("run_id", str), ("state_dir", str),
+    ("file_dev", Optional[int]), ("file_ino", Optional[int]), ("scanned_size", int),
+    ("scan_start_offset", int), ("next_offset", int), ("next_line_no", int), ("full_reset", bool),
+    ("events", Tuple[_ProjectedRow, ...]), ("skipped", Tuple[_SkippedRow, ...]),
+    ("cleared_skip_lines", Tuple[int, ...]),
+))
 
 
 def _fire_hook(stage: str, context: Dict[str, Any]) -> None:
@@ -210,16 +135,6 @@ def _fire_hook(stage: str, context: Dict[str, Any]) -> None:
     hook = _facade._TEST_HOOK
     if hook is not None:
         hook(stage, context)
-
-
-def _skip_row(
-    source_id: str,
-    line_no: int,
-    run_id: str,
-    byte_offset: int,
-    reason: str,
-) -> _SkippedRow:
-    return _SkippedRow(source_id, line_no, run_id, byte_offset, reason)
 
 
 def _make_scan(
@@ -275,25 +190,6 @@ def _immediate(conn: sqlite3.Connection) -> Iterator[None]:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
-
-
-def _note_partial(
-    mode: str,
-    index_path: str,
-    idx: int,
-    scans: Sequence[_SourceScanResult],
-    scan: _SourceScanResult,
-) -> None:
-    _fire_hook(
-        "after_partial_insert",
-        {
-            "mode": mode,
-            "index_path": index_path,
-            "source_index": idx,
-            "source_count": len(scans),
-            "run_id": scan.run_id,
-        },
-    )
 
 
 def _get_process_lock(canonical_index_path: str) -> threading.RLock:
@@ -527,39 +423,28 @@ def _connect_readonly(canonical_index_path: str) -> sqlite3.Connection:
         raise RunIndexError(f"index database is unreadable or corrupted: {exc}") from exc
 
 
-def _create_table(conn: sqlite3.Connection, name: str, columns: str, extra: str = "") -> None:
-    tail = f", {extra}" if extra else ""
-    conn.execute(f"CREATE TABLE IF NOT EXISTS {name} ({columns}{tail})")
-
-
 def _ensure_schema(conn: sqlite3.Connection) -> None:
+    tables = (
+        ("index_meta", "key TEXT PRIMARY KEY, value TEXT NOT NULL", ""),
+        ("ledger_sources",
+         "source_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, file_dev INTEGER, file_ino INTEGER, "
+         "scanned_size INTEGER NOT NULL DEFAULT 0, next_offset INTEGER NOT NULL DEFAULT 0, "
+         "next_line_no INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL", ""),
+        ("events",
+         "source_id TEXT NOT NULL, line_no INTEGER NOT NULL, run_id TEXT NOT NULL, type TEXT NOT NULL, "
+         "node TEXT, repo TEXT, node_type TEXT, attempt INTEGER, fence INTEGER, timestamp_epoch REAL, "
+         "timestamp_iso TEXT, placement TEXT, lane TEXT, agent TEXT, model TEXT, launch_model TEXT, "
+         "effort TEXT, family TEXT, risk TEXT, branch TEXT, sha TEXT, commit_sha TEXT, pr_number INTEGER, "
+         "status TEXT, state TEXT, exit_code INTEGER, usage_input_tokens INTEGER, usage_output_tokens INTEGER, "
+         "usage_cost_usd REAL, usage_duration_s REAL", "PRIMARY KEY (source_id, line_no)"),
+        ("skipped_lines",
+         "source_id TEXT NOT NULL, line_no INTEGER NOT NULL, run_id TEXT NOT NULL, "
+         "byte_offset INTEGER NOT NULL, reason TEXT NOT NULL", "PRIMARY KEY (source_id, line_no)"),
+    )
     with _immediate(conn):
-        _create_table(conn, "index_meta", "key TEXT PRIMARY KEY, value TEXT NOT NULL")
-        _create_table(
-            conn,
-            "ledger_sources",
-            "source_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, file_dev INTEGER, file_ino INTEGER, "
-            "scanned_size INTEGER NOT NULL DEFAULT 0, next_offset INTEGER NOT NULL DEFAULT 0, "
-            "next_line_no INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL",
-        )
-        _create_table(
-            conn,
-            "events",
-            "source_id TEXT NOT NULL, line_no INTEGER NOT NULL, run_id TEXT NOT NULL, type TEXT NOT NULL, "
-            "node TEXT, repo TEXT, node_type TEXT, attempt INTEGER, fence INTEGER, timestamp_epoch REAL, "
-            "timestamp_iso TEXT, placement TEXT, lane TEXT, agent TEXT, model TEXT, launch_model TEXT, "
-            "effort TEXT, family TEXT, risk TEXT, branch TEXT, sha TEXT, commit_sha TEXT, pr_number INTEGER, "
-            "status TEXT, state TEXT, exit_code INTEGER, usage_input_tokens INTEGER, usage_output_tokens INTEGER, "
-            "usage_cost_usd REAL, usage_duration_s REAL",
-            "PRIMARY KEY (source_id, line_no)",
-        )
-        _create_table(
-            conn,
-            "skipped_lines",
-            "source_id TEXT NOT NULL, line_no INTEGER NOT NULL, run_id TEXT NOT NULL, "
-            "byte_offset INTEGER NOT NULL, reason TEXT NOT NULL",
-            "PRIMARY KEY (source_id, line_no)",
-        )
+        for name, columns, extra in tables:
+            tail = f", {extra}" if extra else ""
+            conn.execute(f"CREATE TABLE IF NOT EXISTS {name} ({columns}{tail})")
         for stmt in (
             "CREATE INDEX IF NOT EXISTS idx_events_run_id ON events (run_id)",
             "CREATE INDEX IF NOT EXISTS idx_events_type_status ON events (type, status)",
@@ -568,12 +453,11 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             "CREATE INDEX IF NOT EXISTS idx_skipped_run_id ON skipped_lines (run_id)",
         ):
             conn.execute(stmt)
-        meta_sql = (
+        conn.executemany(
             "INSERT INTO index_meta (key, value) VALUES (?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (("schema_version", _SCHEMA_VERSION), ("stage", "1")),
         )
-        conn.execute(meta_sql, ("schema_version", _SCHEMA_VERSION))
-        conn.execute(meta_sql, ("stage", "1"))
         conn.execute("COMMIT")
 
 
@@ -622,11 +506,14 @@ def _project_event(
     ledger event type outside Stage 1's projected subset, or
     ``(None, skip_reason)`` for an invalid/rejected event.
     """
+    def _bad(reason: str):
+        return None, reason
+
     raw_type = obj.get("type")
     if not isinstance(raw_type, str) or not raw_type:
-        return None, "missing_or_invalid_type"
+        return _bad("missing_or_invalid_type")
     if raw_type not in _ledger.EVENT_TYPES:
-        return None, "unknown_event_type"
+        return _bad("unknown_event_type")
     if raw_type not in PROJECTED_EVENT_TYPES:
         return None, None
 
@@ -640,42 +527,40 @@ def _project_event(
             _ledger._validate_scalar(key, val, kind, param)
         except _ledger.LedgerError as exc:
             msg = str(exc)
-            if "sensitive value" in msg or "control character" in msg:
-                return None, "sensitive_value_rejected"
-            return None, "invalid_field_schema"
+            sensitive = "sensitive value" in msg or "control character" in msg
+            return _bad("sensitive_value_rejected" if sensitive else "invalid_field_schema")
         if isinstance(val, str) and _has_forbidden_text(val):
-            return None, "sensitive_value_rejected"
+            return _bad("sensitive_value_rejected")
         projected[key] = val
 
     # Strict format checks beyond ledger._FIELD_SCHEMAS (Round 2 MEDIUM 3).
-    if "repo" in projected and not _is_strict_repo(projected["repo"]):
-        return None, "invalid_field_format"
-    if "branch" in projected and not _accept._is_valid_branch_name(projected["branch"]):
-        return None, "invalid_field_format"
+    if (
+        ("repo" in projected and not _is_strict_repo(projected["repo"]))
+        or ("branch" in projected and not _accept._is_valid_branch_name(projected["branch"]))
+    ):
+        return _bad("invalid_field_format")
     for sha_key in ("sha", "commit"):
-        if sha_key in projected:
-            try:
-                _ledger._validate_scalar(sha_key, projected[sha_key], "git_sha", None)
-            except _ledger.LedgerError:
-                return None, "invalid_field_format"
-    if "launch_model" in projected:
-        if not _types.valid_launch_model(projected["launch_model"], projected.get("model")):
-            return None, "invalid_field_format"
+        if sha_key not in projected:
+            continue
+        try:
+            _ledger._validate_scalar(sha_key, projected[sha_key], "git_sha", None)
+        except _ledger.LedgerError:
+            return _bad("invalid_field_format")
+    if "launch_model" in projected and not _types.valid_launch_model(projected["launch_model"], projected.get("model")):
+        return _bad("invalid_field_format")
 
-    ts_epoch: Optional[float] = None
-    ts_iso: Optional[str] = None
+    ts_epoch = ts_iso = None
     if "timestamp" in projected:
         parsed_ts = _export._parse_timestamp(projected["timestamp"])
         if parsed_ts is None:
-            return None, "invalid_timestamp"
-        ts_epoch = float(parsed_ts.timestamp())
-        ts_iso = _export._format_utc(parsed_ts)
+            return _bad("invalid_timestamp")
+        ts_epoch, ts_iso = float(parsed_ts.timestamp()), _export._format_utc(parsed_ts)
 
     usage_vals: Dict[str, Any] = {key: None for key in ("input_tokens", "output_tokens", "cost_usd", "duration_s")}
     if "usage" in obj:
         raw_usage = obj["usage"]
         if not isinstance(raw_usage, dict) or not raw_usage:
-            return None, "invalid_usage"
+            return _bad("invalid_usage")
         # Silently omit usage.source and any non-whitelisted subkeys (§3 / R1 MEDIUM 5).
         for ukey, (ukind, uparam) in PROJECTED_USAGE_SCHEMAS.items():
             if ukey not in raw_usage:
@@ -684,43 +569,28 @@ def _project_event(
             try:
                 _ledger._validate_scalar(f"usage.{ukey}", uval, ukind, uparam)
             except _ledger.LedgerError:
-                return None, "invalid_usage"
+                return _bad("invalid_usage")
             usage_vals[ukey] = float(uval) if ukind == "nonneg_num" else int(uval)
 
     # Placement/lane normalization (Round 2 LOW 2):
     # Only normalize local lane values from exec_local.LOCAL_LANES; preserve
     # explicit placement + lane on remote / cursor_cloud events.
-    raw_placement = projected.get("placement")
-    raw_lane = projected.get("lane")
+    raw_placement, raw_lane = projected.get("placement"), projected.get("lane")
     local_name = raw_placement in _exec_local.LOCAL_LANES
     if raw_lane is not None:
         norm_placement, norm_lane = ("local" if local_name else raw_placement), raw_lane
-    elif local_name:
-        norm_placement, norm_lane = "local", raw_placement
     else:
-        norm_placement, norm_lane = raw_placement, None
-    copied = {
-        name: projected.get(name)
-        for name in (
-            "node", "repo", "node_type", "attempt", "fence", "agent", "model", "launch_model",
-            "effort", "family", "risk", "branch", "sha", "pr_number", "status", "state", "exit_code",
-        )
-    }
+        norm_placement, norm_lane = ("local", raw_placement) if local_name else (raw_placement, None)
+    copied = {name: projected.get(name) for name in (
+        "node", "repo", "node_type", "attempt", "fence", "agent", "model", "launch_model", "effort",
+        "family", "risk", "branch", "sha", "pr_number", "status", "state", "exit_code",
+    )}
     return _ProjectedRow(
-        source_id=source_id,
-        line_no=line_no,
-        run_id=run_id,
-        event_type=projected["type"],
-        timestamp_epoch=ts_epoch,
-        timestamp_iso=ts_iso,
-        placement=norm_placement,
-        lane=norm_lane,
-        commit_sha=projected.get("commit"),
-        usage_input_tokens=usage_vals["input_tokens"],
-        usage_output_tokens=usage_vals["output_tokens"],
-        usage_cost_usd=usage_vals["cost_usd"],
-        usage_duration_s=usage_vals["duration_s"],
-        **copied,
+        source_id=source_id, line_no=line_no, run_id=run_id, event_type=projected["type"],
+        timestamp_epoch=ts_epoch, timestamp_iso=ts_iso, placement=norm_placement, lane=norm_lane,
+        commit_sha=projected.get("commit"), usage_input_tokens=usage_vals["input_tokens"],
+        usage_output_tokens=usage_vals["output_tokens"], usage_cost_usd=usage_vals["cost_usd"],
+        usage_duration_s=usage_vals["duration_s"], **copied,
     ), None
 
 
@@ -754,6 +624,27 @@ def _shared_ledger_lock_readonly(lock_path: str) -> Iterator[None]:
         return
     with _flock_open(fd, "rb", fcntl.LOCK_SH):
         yield
+
+
+def _classify_ledger_line(raw_line: bytes, source_id: str, line_no: int, run_id: str):
+    """Return (row, skip_reason, cleared). A non-Stage-1 event clears without a row."""
+    try:
+        text = raw_line.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "invalid_utf8", False
+    stripped = text.strip()
+    if not stripped:
+        return None, None, True
+    try:
+        parsed = json.loads(stripped, parse_constant=_reject_json_constant)
+    except ValueError:
+        return None, "malformed_json", False
+    if not isinstance(parsed, dict):
+        return None, "non_object_json", False
+    row, reason = _project_event(parsed, source_id=source_id, line_no=line_no, run_id=run_id)
+    if reason is not None:
+        return None, reason, False
+    return row, None, True
 
 
 def _scan_single_state_dir(
@@ -839,51 +730,21 @@ def _scan_single_state_dir(
         nl = data.find(b"\n", pos)
         line_byte_offset = start_offset + pos
         if nl == -1:
-            trailing = data[pos:]
-            if trailing:
-                # Trailing incomplete line without newline: skip with closed-set
-                # reason and keep next_offset at line_byte_offset so if the line
-                # is later completed, incremental update resumes cleanly.
-                skipped.append(
-                    _skip_row(source_id, line_no, run_id, line_byte_offset, "truncated_line")
-                )
-            next_offset = line_byte_offset
-            next_line_no = line_no
+            # Incomplete trailing line: resume at this offset once a newline arrives.
+            if data[pos:]:
+                skipped.append(_SkippedRow(source_id, line_no, run_id, line_byte_offset, "truncated_line"))
+            next_offset, next_line_no = line_byte_offset, line_no
             break
-
         raw_line = data[pos:nl]
         pos = nl + 1
-        next_offset = start_offset + pos
-        next_line_no = line_no + 1
-
-        reason: Optional[str] = None
-        row: Optional[_ProjectedRow] = None
-        try:
-            text = raw_line.decode("utf-8")
-        except UnicodeDecodeError:
-            reason = "invalid_utf8"
-        else:
-            stripped = text.strip()
-            if not stripped:
-                cleared_skip_lines.append(line_no)
-            else:
-                try:
-                    parsed = json.loads(stripped, parse_constant=_reject_json_constant)
-                except ValueError:
-                    reason = "malformed_json"
-                else:
-                    if not isinstance(parsed, dict):
-                        reason = "non_object_json"
-                    else:
-                        row, reason = _project_event(
-                            parsed, source_id=source_id, line_no=line_no, run_id=run_id,
-                        )
-                        if reason is None:
-                            cleared_skip_lines.append(line_no)
-                            if row is not None:
-                                events.append(row)
+        next_offset, next_line_no = start_offset + pos, line_no + 1
+        row, reason, clear = _classify_ledger_line(raw_line, source_id, line_no, run_id)
+        if clear:
+            cleared_skip_lines.append(line_no)
         if reason is not None:
-            skipped.append(_skip_row(source_id, line_no, run_id, line_byte_offset, reason))
+            skipped.append(_SkippedRow(source_id, line_no, run_id, line_byte_offset, reason))
+        elif row is not None:
+            events.append(row)
         line_no += 1
 
     return _make_scan(
@@ -915,40 +776,31 @@ _EVENT_INSERT_SQL = (
 )
 
 
+_SKIP_INSERT_SQL = (
+    "INSERT INTO skipped_lines (source_id, line_no, run_id, byte_offset, reason) "
+    "VALUES (?, ?, ?, ?, ?) ON CONFLICT(source_id, line_no) DO UPDATE SET "
+    "run_id = excluded.run_id, byte_offset = excluded.byte_offset, reason = excluded.reason"
+)
+_SOURCE_UPSERT_SQL = (
+    "INSERT INTO ledger_sources ("
+    "source_id, run_id, file_dev, file_ino, scanned_size, next_offset, next_line_no, updated_at"
+    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source_id) DO UPDATE SET "
+    "run_id = excluded.run_id, file_dev = excluded.file_dev, file_ino = excluded.file_ino, "
+    "scanned_size = excluded.scanned_size, next_offset = excluded.next_offset, "
+    "next_line_no = excluded.next_line_no, updated_at = excluded.updated_at"
+)
+
+
 def _executemany_rows(conn: sqlite3.Connection, sql: str, rows: Sequence[Any]) -> None:
     if rows:
         conn.executemany(sql, [astuple(row) for row in rows])
 
 
-def _insert_event_rows(conn: sqlite3.Connection, rows: Sequence[_ProjectedRow]) -> None:
-    _executemany_rows(conn, _EVENT_INSERT_SQL, rows)
-
-
-_SKIP_INSERT_SQL = (
-    "INSERT INTO skipped_lines (source_id, line_no, run_id, byte_offset, reason) "
-    "VALUES (?, ?, ?, ?, ?) "
-    "ON CONFLICT(source_id, line_no) DO UPDATE SET "
-    "run_id = excluded.run_id, byte_offset = excluded.byte_offset, reason = excluded.reason"
-)
-
-
-def _insert_skipped_rows(conn: sqlite3.Connection, rows: Sequence[_SkippedRow]) -> None:
-    _executemany_rows(conn, _SKIP_INSERT_SQL, rows)
-
-
 def _upsert_source_watermark(conn: sqlite3.Connection, scan: _SourceScanResult, now_ts: float) -> None:
-    conn.execute(
-        "INSERT INTO ledger_sources ("
-        "source_id, run_id, file_dev, file_ino, scanned_size, next_offset, next_line_no, updated_at"
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source_id) DO UPDATE SET "
-        "run_id = excluded.run_id, file_dev = excluded.file_dev, file_ino = excluded.file_ino, "
-        "scanned_size = excluded.scanned_size, next_offset = excluded.next_offset, "
-        "next_line_no = excluded.next_line_no, updated_at = excluded.updated_at",
-        (
-            scan.source_id, scan.run_id, scan.file_dev, scan.file_ino, scan.scanned_size,
-            scan.next_offset, scan.next_line_no, now_ts,
-        ),
-    )
+    conn.execute(_SOURCE_UPSERT_SQL, (
+        scan.source_id, scan.run_id, scan.file_dev, scan.file_ino, scan.scanned_size,
+        scan.next_offset, scan.next_line_no, now_ts,
+    ))
 
 
 def _phase1_scans(
@@ -996,12 +848,15 @@ def _commit_projected(
     """Insert one scan batch and commit. ``prepare`` runs first and returns whether to upsert the watermark."""
     for idx, scan in enumerate(scans):
         write_wm = True if prepare is None else bool(prepare(conn, scan))
-        _insert_event_rows(conn, scan.events)
-        _insert_skipped_rows(conn, scan.skipped)
+        _executemany_rows(conn, _EVENT_INSERT_SQL, scan.events)
+        _executemany_rows(conn, _SKIP_INSERT_SQL, scan.skipped)
         if write_wm:
             _upsert_source_watermark(conn, scan, now_ts)
         if note:
-            _note_partial(mode, index_path, idx, scans, scan)
+            _fire_hook("after_partial_insert", {
+                "mode": mode, "index_path": index_path, "source_index": idx,
+                "source_count": len(scans), "run_id": scan.run_id,
+            })
     _fire_hook("before_commit", {"mode": mode, "index_path": index_path})
     conn.execute("COMMIT")
 
@@ -1013,8 +868,8 @@ def _prepare_update_scan(
 ) -> bool:
     stored = stored_map.get(scan.source_id)
     if scan.full_reset:
-        conn.execute("DELETE FROM events WHERE source_id = ?", (scan.source_id,))
-        conn.execute("DELETE FROM skipped_lines WHERE source_id = ?", (scan.source_id,))
+        for table in ("events", "skipped_lines"):
+            conn.execute(f"DELETE FROM {table} WHERE source_id = ?", (scan.source_id,))
     elif scan.cleared_skip_lines:
         conn.executemany(
             "DELETE FROM skipped_lines WHERE source_id = ? AND line_no = ?",
@@ -1041,28 +896,21 @@ def _is_stale_against_stored(
         return False
     ledger_path = os.path.join(scan.state_dir, "ledger.jsonl")
     if scan.file_dev is None:
-        if stored.file_dev is not None and stored.scanned_size > 0 and os.path.lexists(ledger_path):
-            return True
-        return False
+        return stored.file_dev is not None and stored.scanned_size > 0 and os.path.lexists(ledger_path)
     same_inode = (
-        scan.file_ino is not None
-        and stored.file_dev == scan.file_dev
-        and stored.file_ino == scan.file_ino
+        scan.file_ino is not None and stored.file_dev == scan.file_dev and stored.file_ino == scan.file_ino
     )
-    if not same_inode:
-        if stored.file_dev is not None and stored.file_ino is not None:
-            try:
-                cur_st = os.lstat(ledger_path)
-            except OSError:
-                return False
-            if int(cur_st.st_dev) == stored.file_dev and int(cur_st.st_ino) == stored.file_ino:
-                return True
+    if same_inode:
+        if stored.scanned_size > scan.scanned_size:
+            return True
+        return not is_rebuild and not scan.full_reset and stored.next_offset != scan.scan_start_offset
+    if stored.file_dev is None or stored.file_ino is None:
         return False
-    if stored.scanned_size > scan.scanned_size:
-        return True
-    if not is_rebuild and not scan.full_reset and stored.next_offset != scan.scan_start_offset:
-        return True
-    return False
+    try:
+        cur_st = os.lstat(ledger_path)
+    except OSError:
+        return False
+    return int(cur_st.st_dev) == stored.file_dev and int(cur_st.st_ino) == stored.file_ino
 
 
 def _summarize_scans(mode: str, scans: Sequence[_SourceScanResult]) -> Dict[str, Any]:
@@ -1079,16 +927,25 @@ def _summarize_scans(mode: str, scans: Sequence[_SourceScanResult]) -> Dict[str,
     }
 
 
-def _replace_corrupt_database(
-    canonical_index_path: str,
-    scans: Sequence[_SourceScanResult],
-) -> None:
+def _sidecars(base: str, suffixes: Sequence[str] = ("", "-wal", "-shm")) -> Tuple[str, ...]:
+    return tuple(base + suffix for suffix in suffixes)
+
+
+def _unlink_sidecars(base: str, *, swallow: bool) -> None:
+    for path in _sidecars(base):
+        if not os.path.lexists(path):
+            continue
+        try:
+            os.unlink(path)
+        except OSError:
+            if not swallow:
+                raise
+
+
+def _replace_corrupt_database(canonical_index_path: str, scans: Sequence[_SourceScanResult]) -> None:
     """Recover an unreadable/corrupt SQLite file via atomic temp-file replacement."""
     tmp_path = f"{canonical_index_path}.rebuild.{os.getpid()}.{threading.get_ident()}.tmp"
-    for suffix in ("", "-wal", "-shm"):
-        side = tmp_path + suffix
-        if os.path.lexists(side):
-            os.unlink(side)
+    _unlink_sidecars(tmp_path, swallow=False)
     try:
         fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
         os.close(fd)
@@ -1110,18 +967,101 @@ def _replace_corrupt_database(
                 os.unlink(tmp_side)
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, canonical_index_path)
-        # Re-open once to ensure WAL sidecars exist with 0o600 permissions.
         verify_conn = _connect_writable(canonical_index_path)
         verify_conn.close()
         _ensure_index_file_and_permissions(canonical_index_path)
     finally:
-        for suffix in ("", "-wal", "-shm"):
-            p = tmp_path + suffix
-            if os.path.lexists(p):
-                try:
-                    os.unlink(p)
-                except OSError:
-                    pass
+        _unlink_sidecars(tmp_path, swallow=True)
+
+
+_DONE = object()
+_REPLACED = object()
+
+
+def _update_in_lock(canonical: str, scans: Sequence[_SourceScanResult]):
+    try:
+        conn = _connect_writable(canonical)
+    except sqlite3.DatabaseError as exc:
+        raise RunIndexError(f"index database is unreadable; run rebuild_index: {exc}") from exc
+    try:
+        _ensure_schema(conn)
+        with _immediate(conn):
+            stored_map = _load_watermarks_from_conn(conn)
+            if _scans_are_stale(scans, stored_map, is_rebuild=False):
+                conn.execute("ROLLBACK")
+                return stored_map
+            _commit_projected(
+                conn, scans, "update", canonical, time.time(), note=True,
+                prepare=lambda db, scan, _stored=stored_map: _prepare_update_scan(db, scan, _stored),
+            )
+            return _DONE
+    except sqlite3.DatabaseError as exc:
+        raise RunIndexError(f"index database error during update; run rebuild_index: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def _rebuild_in_lock(canonical: str, scans: Sequence[_SourceScanResult]):
+    corrupt = False
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = _connect_writable(canonical)
+        qc = conn.execute("PRAGMA quick_check").fetchone()
+        corrupt = qc is None or qc[0] != "ok"
+        if not corrupt:
+            _ensure_schema(conn)
+    except sqlite3.DatabaseError:
+        corrupt = True
+        if conn is not None:
+            conn.close()
+            conn = None
+    if corrupt:
+        if conn is not None:
+            conn.close()
+        _replace_corrupt_database(canonical, scans)
+        return _REPLACED
+    assert conn is not None
+    try:
+        with _immediate(conn):
+            stored_map = _load_watermarks_from_conn(conn)
+            if _scans_are_stale(scans, stored_map, is_rebuild=True):
+                conn.execute("ROLLBACK")
+                outcome = None
+            else:
+                for table in ("events", "skipped_lines", "ledger_sources"):
+                    conn.execute(f"DELETE FROM {table}")
+                _commit_projected(conn, scans, "rebuild", canonical, time.time(), note=True)
+                outcome = _DONE
+    except sqlite3.DatabaseError:
+        conn.close()
+        _replace_corrupt_database(canonical, scans)
+        return _REPLACED
+    conn.close()
+    return outcome
+
+
+def _sync_index(index_path: Any, state_dirs: Sequence[Any], *, rebuild: bool) -> Dict[str, Any]:
+    """Phase 1 scans outside the index lock; Phase 2 commits under it or retries."""
+    mode = "rebuild" if rebuild else "update"
+    canonical = _resolve_index_path(index_path, must_exist=False)
+    dirs = _normalize_state_dirs(state_dirs)
+    watermarks = None if rebuild else _read_existing_watermarks(canonical)
+    for _attempt in range(_MAX_CAS_RETRIES):
+        scans = _phase1_scans(
+            dirs, None if rebuild else watermarks, mode=mode, index_path=canonical, full_scan=rebuild,
+        )
+        with _phase2_index_lock(canonical):
+            _ensure_index_file_and_permissions(canonical)
+            outcome = _rebuild_in_lock(canonical, scans) if rebuild else _update_in_lock(canonical, scans)
+            if outcome is _REPLACED:
+                return _summarize_scans(mode, scans)
+            _ensure_index_file_and_permissions(canonical)
+            if outcome is _DONE:
+                return _summarize_scans(mode, scans)
+            if not rebuild:
+                watermarks = outcome
+        # Stale rebuild retries a full scan; stale update retries with the stored watermarks.
+    raise RunIndexError(f"{mode}_index exceeded concurrent retry limit")
 
 
 def update_index(index_path: Any, state_dirs: Sequence[Any]) -> Dict[str, Any]:
@@ -1131,45 +1071,7 @@ def update_index(index_path: Any, state_dirs: Sequence[Any]) -> Dict[str, Any]:
     lock (Phase 1), then applies projected rows inside a serialized SQLite
     ``BEGIN IMMEDIATE`` transaction with monotonic watermark checks (Phase 2).
     """
-    canonical_index_path = _resolve_index_path(index_path, must_exist=False)
-    dirs = _normalize_state_dirs(state_dirs)
-
-    watermarks = _read_existing_watermarks(canonical_index_path)
-    for _attempt in range(_MAX_CAS_RETRIES):
-        # Phase 1: Scan all ledgers read-only with NO index lock held.
-        scans = _phase1_scans(dirs, watermarks, mode="update", index_path=canonical_index_path, full_scan=False)
-
-        # Phase 2: Acquire index lock + SQLite BEGIN IMMEDIATE transaction.
-        retry_watermarks: Optional[Dict[str, _SourceWatermark]] = None
-        with _phase2_index_lock(canonical_index_path):
-            _ensure_index_file_and_permissions(canonical_index_path)
-            try:
-                conn = _connect_writable(canonical_index_path)
-            except sqlite3.DatabaseError as exc:
-                raise RunIndexError(f"index database is unreadable; run rebuild_index: {exc}") from exc
-            try:
-                _ensure_schema(conn)
-                with _immediate(conn):
-                    stored_map = _load_watermarks_from_conn(conn)
-                    if _scans_are_stale(scans, stored_map, is_rebuild=False):
-                        conn.execute("ROLLBACK")
-                        retry_watermarks = stored_map
-                    else:
-                        _commit_projected(
-                            conn, scans, "update", canonical_index_path, time.time(), note=True,
-                            prepare=lambda db, scan, _stored=stored_map: _prepare_update_scan(db, scan, _stored),
-                        )
-            except sqlite3.DatabaseError as exc:
-                raise RunIndexError(f"index database error during update; run rebuild_index: {exc}") from exc
-            finally:
-                conn.close()
-            _ensure_index_file_and_permissions(canonical_index_path)
-
-        if retry_watermarks is None:
-            return _summarize_scans("update", scans)
-        watermarks = retry_watermarks
-
-    raise RunIndexError("update_index exceeded concurrent retry limit")
+    return _sync_index(index_path, state_dirs, rebuild=False)
 
 
 def rebuild_index(index_path: Any, state_dirs: Sequence[Any]) -> Dict[str, Any]:
@@ -1183,62 +1085,5 @@ def rebuild_index(index_path: Any, state_dirs: Sequence[Any]) -> Dict[str, Any]:
     If the existing SQLite file itself is corrupted, recovers via atomic
     temp-file replacement under the Phase 2 lock.
     """
-    canonical_index_path = _resolve_index_path(index_path, must_exist=False)
-    dirs = _normalize_state_dirs(state_dirs)
-
-    for _attempt in range(_MAX_CAS_RETRIES):
-        # Phase 1: Full read-only scan from byte offset 0 with NO index lock held.
-        scans = _phase1_scans(dirs, None, mode="rebuild", index_path=canonical_index_path, full_scan=True)
-
-        # Phase 2: Transactional replacement with monotonic CAS guard.
-        stale_detected = False
-        with _phase2_index_lock(canonical_index_path):
-            _ensure_index_file_and_permissions(canonical_index_path)
-            corrupt_db = False
-            conn: Optional[sqlite3.Connection] = None
-            try:
-                conn = _connect_writable(canonical_index_path)
-                qc = conn.execute("PRAGMA quick_check").fetchone()
-                if qc is None or qc[0] != "ok":
-                    corrupt_db = True
-                else:
-                    _ensure_schema(conn)
-            except sqlite3.DatabaseError:
-                corrupt_db = True
-                if conn is not None:
-                    conn.close()
-                    conn = None
-
-            if corrupt_db:
-                if conn is not None:
-                    conn.close()
-                _replace_corrupt_database(canonical_index_path, scans)
-                return _summarize_scans("rebuild", scans)
-
-            assert conn is not None
-            try:
-                with _immediate(conn):
-                    stored_map = _load_watermarks_from_conn(conn)
-                    if _scans_are_stale(scans, stored_map, is_rebuild=True):
-                        conn.execute("ROLLBACK")
-                        stale_detected = True
-                    else:
-                        conn.execute("DELETE FROM events")
-                        conn.execute("DELETE FROM skipped_lines")
-                        conn.execute("DELETE FROM ledger_sources")
-                        _commit_projected(
-                            conn, scans, "rebuild", canonical_index_path, time.time(), note=True,
-                        )
-            except sqlite3.DatabaseError:
-                conn.close()
-                _replace_corrupt_database(canonical_index_path, scans)
-                return _summarize_scans("rebuild", scans)
-            else:
-                conn.close()
-            _ensure_index_file_and_permissions(canonical_index_path)
-
-        if not stale_detected:
-            return _summarize_scans("rebuild", scans)
-
-    raise RunIndexError("rebuild_index exceeded concurrent retry limit")
+    return _sync_index(index_path, state_dirs, rebuild=True)
 
