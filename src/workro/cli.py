@@ -17,7 +17,8 @@ from . import vm_adapter
 from .ledger import Ledger, LedgerError
 from .policy import ConfigFileError
 from .route import _valid_family, load_config, parse_repo_policy, route as route_node
-from .scheduler import GraphError, Scheduler
+from .model_lineage import infer_family_from_model
+from .scheduler import HIGH_RISK_REVIEW_ROLES, GraphError, Scheduler, replay_lineage
 from .schema import BOOLEAN, INTEGER, NODE, NODE_DATA, NODE_STAGE, TASK_SIZE, TEXT, validate
 
 STAGE_REF = NODE_STAGE
@@ -31,18 +32,21 @@ WRITER_SCHEMA = {
         "status": TEXT,
     },
 }
+RISK_SCHEMA = {"type": "str", "enum": {"small", "normal", "high"}}
+REVIEW_ROLE_SCHEMA = {"type": "str", "enum": set(HIGH_RISK_REVIEW_ROLES)}
 HANDOVER = {
     "type": "dict",
     "keys": {
         "item_ref": TEXT,
         "repo": TEXT,
         "acceptance": NODE["optional"]["acceptance"],
-        "risk_tier": {"type": "str", "enum": {"small", "normal", "high"}},
         "handed_at": TEXT,
         "kind": {"type": "str", "enum": {"review", "implement", "diagnose"}},
         "data_level": NODE["optional"]["data_level"],
     },
     "optional": {
+        "risk_tier": RISK_SCHEMA,
+        "review_role": REVIEW_ROLE_SCHEMA,
         "source": {"type": "dict", "keys": {"plan_sha256": TEXT, "approval": TEXT}},
         "writer": WRITER_SCHEMA,
         "writer_node": {"type": "dict", "keys": {"id": TEXT, "type": {"type": "str", "enum": {"implement"}}, "risk": {"type": "str", "enum": {"small", "normal", "high"}}, "actual_family": TEXT, "mainline": TEXT}},
@@ -61,12 +65,12 @@ HANDOVER = {
                     "hard_deps": {"type": "list", "item": TEXT},
                     "owned_files": {"type": "list", "item": TEXT},
                     "required_checks": {"type": "list", "item": TEXT},
-                    "risk": TEXT,
+                    "risk": RISK_SCHEMA,
+                    "review_role": REVIEW_ROLE_SCHEMA,
                     "mainline": TEXT,
                     "graph": TEXT,
                     "feature": TEXT,
                     "review_of": TEXT,
-                    "review_role": NODE["optional"]["review_role"],
                     "base_sha": TEXT,
                     "stages": {"type": "list", "item": STAGE_REF, "min": 1},
                     "stage": TEXT,
@@ -283,7 +287,7 @@ def _review_inherited_data_level(node, handover_record, target_handover, binding
         if "data_level" in binding:
             levels.append(binding["data_level"])
         return _stricter_data_level(*levels)
-    writer_ids = _draft_review_writer_ids(node, scheduler_nodes)
+    writer_ids = _draft_review_hard_implement_ids(node, scheduler_nodes)
     if not writer_ids:
         return "local_only"
     levels = []
@@ -410,13 +414,16 @@ def _nodes_from_handover(event, state_dir=None, record=None):
     node = {
         "id": record["item_ref"],
         "type": record["kind"],
-        "risk": event["risk"],
         "hard_deps": [],
         "owned_files": list(record.get("owned_files") or []),
         "data": node_data,
         "mainline": record["item_ref"],
         "repo": _handover_repo_from_event(event),
     }
+    if "risk" in event:
+        node["risk"] = event["risk"]
+    if "review_role" in record:
+        node["review_role"] = record["review_role"]
     if "base_sha" in record:
         node["base_sha"] = record["base_sha"]
     if "required_checks" in record:
@@ -509,20 +516,6 @@ def _draft_review_hard_implement_ids(node, by_id):
     return sorted(found)
 
 
-def _draft_review_writer_ids(node, by_id):
-    hard_impls = _draft_review_hard_implement_ids(node, by_id)
-    if not hard_impls:
-        return []
-    review_of = node.get("review_of")
-    if isinstance(review_of, str) and review_of.strip() in hard_impls:
-        return [review_of.strip()]
-    direct = [
-        dep for dep in (node.get("hard_deps") or ())
-        if isinstance(dep, str) and dep in by_id and by_id[dep].get("type") == "implement"
-    ]
-    return direct if direct else hard_impls
-
-
 def _validate_draft_split_reviews(nodes):
     by_id = {n["id"]: n for n in nodes if isinstance(n, dict) and isinstance(n.get("id"), str)}
     for node in nodes:
@@ -571,48 +564,60 @@ def _review_draft_count(events):
 
 def _scheduler_for(events, ledger, handover_id=None):
     handovers = _accepted_handovers(events)
-    if handover_id:
-        handovers = [event for event in handovers if event.get("node") == handover_id]
-    if not handovers:
+    if not handovers or (handover_id and not any(h.get("node") == handover_id for h in handovers)):
         raise GraphError("handover not found")
-    nodes = []
+    nodes, writer_bindings = [], {}
+    bindings = {ev["node"]: ev for ev in events if ev.get("type") == "graph_accepted"}
     replayed = workro_dispatch.replay_ledger_nodes(events)
     for handover in handovers:
-        graph_nodes = _nodes_from_handover(handover, ledger.state_dir)
-        binding = next((event for event in events if event.get("type") == "graph_accepted" and event.get("node") == handover.get("node")), None)
-        by_id = {n["id"]: n for n in graph_nodes if isinstance(n, dict) and isinstance(n.get("id"), str)}
-        for node in graph_nodes:
-            if node.get("type") == "implement":
-                st = replayed.get(node.get("id"))
+        binding = bindings[handover["node"]]
+        for node in _nodes_from_handover(handover, ledger.state_dir):
+            nid = node["id"]
+            if node["type"] == "implement":
+                st = replayed.get(nid)
                 if st and not st["unknown_submitted"] and _valid_family(st["completed_family"]):
                     node["actual"] = {"family": st["completed_family"]}
-            elif node.get("type") == "review":
-                if handover.get("node_type") == "review":
-                    if binding and binding.get("writer_node_id") and _valid_family(binding.get("family")):
-                        st = replayed.get(binding["writer_node_id"])
-                        actual_family = (
-                            st.get("completed_raw_family")
-                            if st and not st["unknown_submitted"] and st.get("completed_family_error")
-                            else binding["family"]
-                        )
-                        writer = {"actual_family": actual_family, "verified": True,
-                                  "verified_by": "ledger", "status": "verified"}
-                        if st and not st["unknown_submitted"] and st.get("has_completed_model"):
-                            completed_model = st["completed_model"]
-                            writer["model"] = completed_model.strip() if isinstance(completed_model, str) else completed_model
-                        node["writer"] = writer
-                else:
-                    writer_ids = _draft_review_writer_ids(node, by_id)
-                    families = [
-                        st["completed_family"]
-                        if (st := replayed.get(wid)) and not st["unknown_submitted"] else None
-                        for wid in writer_ids
-                    ]
-                    if writer_ids and all(_valid_family(fam) for fam in families) and len(set(families)) == 1:
-                        node["writer"] = {"actual_family": families[0], "verified": True,
-                                          "verified_by": "ledger", "status": "verified"}
-        nodes.extend(graph_nodes)
-    return Scheduler(nodes, ledger, review_drafts=_review_draft_count(events))
+            elif node["type"] == "review" and (wid := binding.get("writer_node_id")):
+                writer_bindings[nid] = wid
+                st = replayed.get(wid, {})
+                if _valid_family(binding.get("family")):
+                    writer = {"actual_family": binding["family"], "verified": True,
+                              "verified_by": "ledger", "status": "verified"}
+                    if not st.get("unknown_submitted"):
+                        if st.get("completed_family_error"):
+                            writer["actual_family"] = st["completed_raw_family"]
+                        if st.get("has_completed_model"):
+                            writer["model"] = st["completed_model"]
+                    node["writer"] = writer
+                if "risk" in binding:
+                    node["risk"] = binding["risk"]
+            nodes.append(node)
+    scheduler = Scheduler(nodes, ledger, review_drafts=_review_draft_count(events), writer_bindings=writer_bindings)
+    lineage = replay_lineage(events, scheduler.review_upstreams)
+    for nid, writer_ids in scheduler.review_upstreams.items():
+        has_high_writer = any(scheduler.nodes[wid].get("risk") == "high" for wid in writer_ids)
+        families = []
+        for wid in writer_ids:
+            evidence = lineage.get(wid, {})
+            if has_high_writer:
+                family = evidence.get("family") if evidence.get("receipt") else None
+            else:
+                family = scheduler.nodes[wid].get("actual", {}).get("family")
+            if not _valid_family(family):
+                if has_high_writer:
+                    scheduler.nodes[nid].pop("writer", None)
+                break
+            families.append(family)
+        else:
+            if not families:
+                continue
+            actual_families = sorted(set(families))
+            writer = {**scheduler.nodes[nid].get("writer", {}), "actual_families": actual_families,
+                      "verified": True, "verified_by": "ledger", "status": "verified"}
+            if len(actual_families) == 1:
+                writer["actual_family"] = actual_families[0]
+            scheduler.nodes[nid]["writer"] = writer
+    return scheduler
 
 
 def _find_node_context(events, ledger, node_id):
@@ -727,7 +732,9 @@ def main(argv=None, runner=None, gateway_runner=None):
         events = ledger.read_events()
         if args.command == "intake-handover":
             record = _load_json(args.file)
-            if not validate(record, HANDOVER):
+            if (not validate(record, HANDOVER)
+                    or (record["kind"] != "review" and ("risk_tier" not in record or "review_role" in record))
+                    or any("review_role" in node and node["type"] != "review" for node in record.get("draft_split", ()))):
                 raise ValueError("invalid handover")
             existing_item_refs, existing_split_ids = _handover_item_refs_and_split_ids(events, ledger.state_dir)
             new_item_ref = str(record["item_ref"])
@@ -758,7 +765,7 @@ def main(argv=None, runner=None, gateway_runner=None):
             persisted["data_level"] = record["data_level"]
             if record["kind"] == "implement":
                 persisted["source"] = record.get("source", {})
-            for key in ("writer", "writer_node", "owned_files", "required_checks", "stages", "stage", "base_sha"):
+            for key in ("writer", "writer_node", "owned_files", "required_checks", "stages", "stage", "base_sha", "review_role"):
                 if key in record:
                     persisted[key] = record[key]
             split_raw = None
@@ -771,12 +778,13 @@ def main(argv=None, runner=None, gateway_runner=None):
                 "node": record["item_ref"],
                 "repo": record["repo"],
                 "node_type": record["kind"],
-                "risk": record["risk_tier"],
                 "timestamp": record["handed_at"],
                 "graph": json.dumps(persisted, ensure_ascii=True, separators=(",", ":")),
                 "acceptance": record["acceptance"],
                 "data_level": record["data_level"],
             }
+            if "risk_tier" in record:
+                ev["risk"] = record["risk_tier"]
             if split_digest is not None:
                 split_dir = os.path.join(ledger.state_dir, "handover-splits")
                 os.makedirs(split_dir, exist_ok=True)
@@ -854,6 +862,11 @@ def main(argv=None, runner=None, gateway_runner=None):
                     bound_writer_family = _writer_receipt_family(events, writer_id)
                     if bound_writer_family is None:
                         raise GraphError("writer not in ledger", code="writer_not_in_ledger")
+                    _, writer, _ = _find_node_context(events, ledger, writer_id)
+                    writer_risk = writer.get("risk", "normal") if writer else "normal"
+                    if writer_risk == "high" and "risk" in nodes[0] and nodes[0]["risk"] != "high":
+                        raise GraphError("high-risk review cannot downgrade risk", code="review_risk_downgrade")
+                    nodes[0].setdefault("risk", writer_risk)
                     bound_review_data_level = _stricter_data_level(
                         _effective_handover_data_level(record, handover),
                         _writer_data_level_for_review(
@@ -865,7 +878,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                 occupied = _occupied_node_ids(events, ledger, exclude_handover=handover)
                 if str(record["item_ref"]) in occupied or any(str(node["id"]) in occupied for node in nodes):
                     raise GraphError("node id exists in ledger history", code="node_id_collision")
-                Scheduler(nodes, ledger)
+                Scheduler(nodes, ledger, enforce_high_risk_topology="draft_split" in record)
             except (GraphError, ValueError, KeyError, TypeError) as exc:
                 reason = getattr(exc, "code", None) or str(exc)
                 ledger.append({"type": "graph_rejected", "node": args.handover_id, "reason": reason})
@@ -877,6 +890,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                 accepted_event["family"] = bound_writer_family
                 accepted_event["writer_node_id"] = record["writer_node"]["id"]
                 accepted_event["data_level"] = bound_review_data_level
+                accepted_event["risk"] = nodes[0]["risk"]
             ledger.append(accepted_event)
             _emit({"accepted": True, "nodes": [node["id"] for node in nodes]})
             return 0
@@ -918,118 +932,129 @@ def main(argv=None, runner=None, gateway_runner=None):
                     ledger.append(event)
             return _emit_result(0, {"released": True, "node": args.node_id})
         if args.command == "route":
-            accepted = _accepted_handovers(events)
-            if not accepted:
-                return _route_excluded("graph_not_accepted")
-            target_handover = next((handover for handover in reversed(accepted) if any(node.get("id") == args.node_id for node in _nodes_from_handover(handover, ledger.state_dir))), None)
-            if target_handover is None:
-                return _route_excluded("unknown_node")
-            scheduler = _scheduler_for(events, ledger, target_handover.get("node"))
-            node = scheduler.nodes.get(args.node_id)
-            if node is None:
-                return _route_excluded("unknown_node")
-            snap = scheduler._replay_locked()
-            state = snap["states"][args.node_id]
-            if not state["active"] or state["done"] or state["unknown_submitted"]:
-                return _route_excluded("node_not_claimed")
-            if snap["active_submits"].get(args.node_id) is not None:
-                return _route_excluded("already_submitted")
-            binding = next((event for event in events if event.get("type") == "graph_accepted" and event.get("node") == target_handover.get("node")), None)
-            writer_node_id = binding.get("writer_node_id") if binding else None
-            if binding and writer_node_id:
-                writer_st = workro_dispatch.replay_ledger_nodes(events).get(writer_node_id)
-                if writer_st and not writer_st["unknown_submitted"] and writer_st.get("completed_family_error"):
-                    return _route_excluded(writer_st["completed_family_error"])
-                if _writer_binding_mismatched(events, writer_node_id, binding.get("family")):
-                    return _route_excluded("writer_family_mismatch")
-            review_excluded_families = frozenset()
-            if node.get("type") == "review":
-                detail = scheduler.review_exclusion(args.node_id, now=0)
-                if detail["blocked"]:
-                    blocked = detail["reason"]
-                    return _route_excluded(blocked, [{"cand": family, "reason": blocked} for family in sorted(detail["excluded"])])
-                review_excluded_families = detail["excluded"]
-            handover_record = _handover_record(target_handover, ledger.state_dir)
-            inherited_data_level = _review_inherited_data_level(
-                node,
-                handover_record,
-                target_handover,
-                binding,
-                events,
-                ledger.state_dir,
-                scheduler.nodes,
-            )
-            config = load_config()
-            if not isinstance(config, dict):
-                return _route_excluded("invalid_routing_config")
-            if "reason" in config:
-                return _route_excluded(config["reason"])
-            route_input = _project_node_for_route(
-                node,
-                handover_record,
-                target_handover,
-                config,
-                inherited_data_level=inherited_data_level,
-            )
-            if route_input is None:
-                return _route_excluded("invalid_node")
-            gateway_exec = gateway_runner if gateway_runner is not None else runner
-            try:
-                provider = keyallow.make_key_allow_provider(
-                    lanes_cfg=config["lanes"],
-                    routing_cfg=config["routing"],
-                    runner=gateway_exec,
-                    settings=config.get("settings"),
+            with ledger.exclusive_lock():
+                events = ledger.read_events()
+                accepted = _accepted_handovers(events)
+                if not accepted:
+                    return _route_excluded("graph_not_accepted")
+                target_handover = next((handover for handover in reversed(accepted) if any(node.get("id") == args.node_id for node in _nodes_from_handover(handover, ledger.state_dir))), None)
+                if target_handover is None:
+                    return _route_excluded("unknown_node")
+                scheduler = _scheduler_for(events, ledger, target_handover.get("node"))
+                node = scheduler.nodes.get(args.node_id)
+                if node is None:
+                    return _route_excluded("unknown_node")
+                snap = scheduler._replay_locked()
+                state = snap["states"][args.node_id]
+                if not state["active"] or state["done"] or state["unknown_submitted"]:
+                    return _route_excluded("node_not_claimed")
+                if snap["active_submits"].get(args.node_id) is not None:
+                    return _route_excluded("already_submitted")
+                binding = next((event for event in events if event.get("type") == "graph_accepted" and event.get("node") == target_handover.get("node")), None)
+                writer_node_id = binding.get("writer_node_id") if binding else None
+                if binding and writer_node_id:
+                    writer_st = workro_dispatch.replay_ledger_nodes(events).get(writer_node_id)
+                    if writer_st and not writer_st["unknown_submitted"] and writer_st.get("completed_family_error"):
+                        return _route_excluded(writer_st["completed_family_error"])
+                    if _writer_binding_mismatched(events, writer_node_id, binding.get("family")):
+                        return _route_excluded("writer_family_mismatch")
+                review_excluded_families = frozenset()
+                required_reviewer_families = None
+                if node.get("type") == "review":
+                    detail = scheduler.review_exclusion(args.node_id, now=0)
+                    if detail["blocked"]:
+                        blocked = detail["reason"]
+                        return _route_excluded(blocked, [{"cand": family, "reason": blocked} for family in sorted(detail["excluded"])])
+                    review_excluded_families = detail["excluded"]
+                    required_reviewer_families = detail["required_reviewer_families"]
+                handover_record = _handover_record(target_handover, ledger.state_dir)
+                inherited_data_level = _review_inherited_data_level(
+                    node,
+                    handover_record,
+                    target_handover,
+                    binding,
+                    events,
+                    ledger.state_dir,
+                    scheduler.nodes,
                 )
-            except ConfigFileError as exc:
-                return _route_excluded(str(exc))
-            snapshot_kwargs = {"key_allow_provider": provider}
-            if "limits" in config:
-                snapshot_kwargs["parsed_limits"] = readings.parse_limits(config["limits"])
-            if runner is not None:
-                snapshot_kwargs["run_cmd"] = runner
-            snapshot = readings.snapshot(**snapshot_kwargs)
-            if isinstance(snapshot, dict) and "reason" in snapshot:
-                return _route_excluded(snapshot["reason"])
-            if not isinstance(snapshot, dict) or not isinstance(snapshot.get("taken_at"), str) or not snapshot["taken_at"]:
-                raise ValueError("fresh snapshot required")
-            now = datetime.now(timezone.utc).isoformat()
-            result = workro_dispatch.route_after_dispatch_failures(
-                route_node, route_input, config, snapshot, now, events=events,
-                fence=state["fence"], attempt=state["attempt"], node_id=args.node_id,
-                review_excluded_families=review_excluded_families,
-            )
-            if not result.get("placement"):
-                excluded = result.get("excluded") if isinstance(result.get("excluded"), list) else None
-                return _route_excluded(result.get("reason", "blocked"), excluded)
-            event = {
-                "type": "route",
-                "node": args.node_id,
-                "placement": result["placement"],
-                "agent": result["agent"],
-                "model": result["model"],
-                "effort": result["effort"],
-                "account": result["account"],
-                "family": result["family"],
-                "single_legal_candidate": result["single_legal_candidate"],
-                "reason": "routed",
-            }
-            if "launch_model" in result:
-                event["launch_model"] = result["launch_model"]
-            if isinstance(result.get("lane_id"), str) and result["lane_id"].strip():
-                event["lane"] = result["lane_id"].strip()
-            if state["fence"] >= 1:
-                event["fence"] = state["fence"]
-            if state["attempt"] >= 1:
-                event["attempt"] = state["attempt"]
-            review_plan = _review_plan_from_route_result(result)
-            if review_plan is not None:
-                event["review_plan"] = review_plan
-            if isinstance(result.get("excluded"), list):
-                event["excluded"] = result["excluded"]
-            ledger.append(event)
-            _emit({"routed": True, "decision": result})
-            return 0
+                config = load_config()
+                if not isinstance(config, dict):
+                    return _route_excluded("invalid_routing_config")
+                if "reason" in config:
+                    return _route_excluded(config["reason"])
+                route_input = _project_node_for_route(
+                    node,
+                    handover_record,
+                    target_handover,
+                    config,
+                    inherited_data_level=inherited_data_level,
+                )
+                if route_input is None:
+                    return _route_excluded("invalid_node")
+                gateway_exec = gateway_runner if gateway_runner is not None else runner
+                try:
+                    provider = keyallow.make_key_allow_provider(
+                        lanes_cfg=config["lanes"],
+                        routing_cfg=config["routing"],
+                        runner=gateway_exec,
+                        settings=config.get("settings"),
+                    )
+                except ConfigFileError as exc:
+                    return _route_excluded(str(exc))
+                snapshot_kwargs = {"key_allow_provider": provider}
+                if "limits" in config:
+                    snapshot_kwargs["parsed_limits"] = readings.parse_limits(config["limits"])
+                if runner is not None:
+                    snapshot_kwargs["run_cmd"] = runner
+                snapshot = readings.snapshot(**snapshot_kwargs)
+                if isinstance(snapshot, dict) and "reason" in snapshot:
+                    return _route_excluded(snapshot["reason"])
+                if not isinstance(snapshot, dict) or not isinstance(snapshot.get("taken_at"), str) or not snapshot["taken_at"]:
+                    raise ValueError("fresh snapshot required")
+                now = datetime.now(timezone.utc).isoformat()
+                result = workro_dispatch.route_after_dispatch_failures(
+                    route_node, route_input, config, snapshot, now, events=events,
+                    fence=state["fence"], attempt=state["attempt"], node_id=args.node_id,
+                    review_excluded_families=review_excluded_families,
+                    required_reviewer_families=required_reviewer_families,
+                )
+                if not result.get("placement"):
+                    excluded = result.get("excluded") if isinstance(result.get("excluded"), list) else None
+                    return _route_excluded(result.get("reason", "blocked"), excluded)
+                if node.get("type") == "review":
+                    family = infer_family_from_model(result.get("model"))
+                    if family in review_excluded_families:
+                        return _route_excluded("no_eligible_reviewer_family")
+                    if family is None or family != result.get("family"):
+                        return _route_excluded("no_legal_candidate")
+                event = {
+                    "type": "route",
+                    "node": args.node_id,
+                    "placement": result["placement"],
+                    "agent": result["agent"],
+                    "model": result["model"],
+                    "effort": result["effort"],
+                    "account": result["account"],
+                    "family": result["family"],
+                    "single_legal_candidate": result["single_legal_candidate"],
+                    "reason": "routed",
+                }
+                if "launch_model" in result:
+                    event["launch_model"] = result["launch_model"]
+                if isinstance(result.get("lane_id"), str) and result["lane_id"].strip():
+                    event["lane"] = result["lane_id"].strip()
+                if state["fence"] >= 1:
+                    event["fence"] = state["fence"]
+                if state["attempt"] >= 1:
+                    event["attempt"] = state["attempt"]
+                review_plan = _review_plan_from_route_result(result)
+                if review_plan is not None:
+                    event["review_plan"] = review_plan
+                if isinstance(result.get("excluded"), list):
+                    event["excluded"] = result["excluded"]
+                ledger.append(event)
+                _emit({"routed": True, "decision": result})
+                return 0
         if args.command == "dispatch":
             return _emit_result(
                 *workro_dispatch.dispatch_node(

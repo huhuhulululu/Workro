@@ -167,6 +167,7 @@ class DispatchPlacementCapE2ETests(CliFlowMixin, unittest.TestCase):
     def _set_limits(self, *, total=5, by_placement=None) -> None:
         limits = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
         limits["local_workers"] = {"value": [6, 8], "source": "default-unsourced"}
+        limits["plane_caps"]["value"]["local"] = 8
         if total is None:
             limits.pop("max_inflight_dispatches", None)
         else:
@@ -332,6 +333,10 @@ class DispatchPlacementCapE2ETests(CliFlowMixin, unittest.TestCase):
     def test_total_cap_refuses_when_reached_across_placements_and_recovers_after_collect(self) -> None:
         """limits.json {total: 5, local: 1}: filling 5 slots across local/agy_cloud/vm_pro hits total cap."""
         self._set_limits(total=5, by_placement={"local": 1})
+        path = self.config_dir / "limits.json"
+        limits = json.loads(path.read_text())
+        limits["plane_caps"]["value"]["remote"] = 5
+        path.write_text(json.dumps(limits))
         self._intake_plan_claim_and_route_all(
             "item-e2e-total-cap",
             [

@@ -745,27 +745,81 @@ def generate_review_nodes(nodes):
     return result
 
 
-def _upstream_implement_ids(node, by_id, ancestors):
+BLIND_REVIEW_ROLES = {None, "blind_primary", "blind_secondary"}
+HIGH_RISK_REVIEW_ROLES = ("blind_primary", "blind_secondary", "security")
+
+
+def review_upstreams(node, by_id, ancestors, writer_bindings=None):
+    upstream = {dep for dep in node.get("hard_deps", ()) if by_id[dep]["type"] == "implement"}
     review_of = node.get("review_of")
-    if isinstance(review_of, str) and review_of in by_id:
-        if by_id[review_of].get("type") == "implement":
-            return [review_of]
-    direct = [
-        d for d in (node.get("hard_deps") or []) if d in by_id and by_id[d].get("type") == "implement"
-    ]
-    if direct:
-        return direct
-    return sorted(
-        d for d in ancestors.get(node["id"], ()) if d in by_id and by_id[d].get("type") == "implement"
-    )
+    if review_of in by_id and by_id[review_of]["type"] == "implement":
+        upstream.add(review_of)
+    if (writer := (writer_bindings or {}).get(node["id"])) in by_id:
+        upstream.add(writer)
+    return upstream or {dep for dep in ancestors[node["id"]] if by_id[dep]["type"] == "implement"}
 
 
-def _validate_review_topology(nodes, by_id, ancestors, *, require_reviews=False):
+def review_upstream_map(nodes, ancestors, writer_bindings=None):
+    return {nid: review_upstreams(node, nodes, ancestors, writer_bindings)
+            for nid, node in nodes.items() if node["type"] == "review"}
+
+
+def replay_lineage(events, upstreams=None):
+    """Current route/submit/receipt lineage, keyed by node, with bound terminal receipts."""
+    claims, live = {}, {}
+    for ev in events:
+        nid, kind = ev.get("node"), ev.get("type")
+        if kind == "claim" and not ({ev.get("state"), ev.get("status")} & {"heartbeat", "write_ahead"}):
+            claims[nid] = (ev.get("attempt"), ev.get("fence"))
+            live.pop(nid, None)
+            continue
+        attempt, fence = claims.get(nid, (None, None))
+        if ((attempt is not None and ev.get("attempt", attempt) != attempt)
+                or (fence is not None and ev.get("fence", fence) != fence)):
+            continue
+        state = live.get(nid, {})
+        if kind == "release" and ev.get("status") == "ownership_released":
+            continue  # The bound receipt determines whether the submission actually stopped.
+        if kind in ("release", "reject"):
+            live.pop(nid, None)
+            if kind == "reject" and ev.get("reason") == "review_rework":
+                for review, writers in (upstreams or {}).items():
+                    if nid in writers:
+                        live.pop(review, None)
+        elif kind == "unknown_submitted":
+            live[nid] = {**state, "unknown": True, "receipt": None}
+        elif not state.get("unknown"):
+            if kind == "route" and not state.get("receipt"):
+                # A route supersedes pre-submit evidence only before actual submission.
+                if state.get("submit"):
+                    continue
+                model = ev.get("model")
+                family = infer_family_from_model(model)
+                live[nid] = {"route_model": model, "family": family if family == ev.get("family") else None}
+            elif kind == "submit" and ev.get("status") == "submitted" and ev.get("state") in (None, "submitted"):
+                family = infer_family_from_model(ev.get("model", state.get("route_model")))
+                if family != ev.get("family") or (state and family != state.get("family")):
+                    family = None
+                live[nid] = {**state, "family": family, "submit": ev, "receipt": None}
+            elif kind == "receipt":
+                result = classify_bound_receipt(ev, state.get("submit"))
+                if result in ("failed", "needs_human"):
+                    live.pop(nid, None)
+                elif result == "done" and not state.get("receipt"):
+                    submit_model = state["submit"].get("model", state.get("route_model"))
+                    family = infer_family_from_model(ev.get("model", submit_model))
+                    if family != ev.get("family") or family != state.get("family"):
+                        family = None
+                    live[nid] = {**state, "family": family, "receipt": ev}
+    return live
+
+
+def _validate_review_topology(nodes, by_id, ancestors, *, require_reviews=False, enforce_high_risk_topology=False):
     reviews_by_impl = {n["id"]: [] for n in nodes if n.get("type") == "implement"}
     merge_targets = set()
     for n in nodes:
         if n.get("type") == "review":
-            for impl_id in _upstream_implement_ids(n, by_id, ancestors):
+            for impl_id in review_upstreams(n, by_id, ancestors):
                 if impl_id in reviews_by_impl:
                     reviews_by_impl[impl_id].append(n)
         elif n.get("type") == "merge":
@@ -776,6 +830,12 @@ def _validate_review_topology(nodes, by_id, ancestors, *, require_reviews=False)
     for impl_id, rev_nodes in reviews_by_impl.items():
         impl = by_id[impl_id]
         risk = impl.get("risk", "normal")
+        if risk == "high" and enforce_high_risk_topology:
+            if any("risk" in review and review["risk"] != "high" for review in rev_nodes):
+                raise GraphError("high-risk review cannot downgrade risk", code="review_risk_downgrade")
+            if sorted(str(r.get("review_role")) for r in rev_nodes) != sorted(HIGH_RISK_REVIEW_ROLES):
+                raise GraphError(f"high-risk node {impl_id!r} requires all three review roles", code="incomplete_review_topology")
+            continue
         must_check = require_reviews or bool(rev_nodes) or (impl_id in merge_targets)
         if not must_check:
             continue
@@ -785,7 +845,7 @@ def _validate_review_topology(nodes, by_id, ancestors, *, require_reviews=False)
                     f"{risk}-risk node {impl_id!r} requires at least 1 review node",
                     code="incomplete_review_topology",
                 )
-        elif risk == "high":
+        elif risk == "high" and require_reviews:
             security = [r for r in rev_nodes if r.get("review_role") == "security"]
             blind = [r for r in rev_nodes if r.get("review_role") != "security"]
             if len(blind) < 2 or len(security) < 1:
@@ -837,6 +897,8 @@ def resolve_review_exclusion(
     actual_families=None,
     ancestors=None,
     actual_errors=None,
+    upstreams=None,
+    lineage=None,
 ):
     """Derive reviewer family exclusions strictly from upstream writer actual/route state.
 
@@ -857,7 +919,10 @@ def resolve_review_exclusion(
     err_map = actual_errors or {}
     gw_map = gateway_groups or {}
 
-    writer_ids = _upstream_implement_ids(review_node, nodes_by_id, ancestors)
+    if upstreams is None:
+        upstreams = review_upstream_map(nodes_by_id, ancestors)
+    writer_ids = upstreams[review_node["id"]]
+    high_writers = {wid for wid in writer_ids if nodes_by_id[wid].get("risk") == "high"}
     if not writer_ids:
         writer = review_node.get("writer")
         if isinstance(writer, dict) and writer.get("verified") is True and writer.get("status") == "verified" and writer.get("verified_by") in {"gateway_usage", "ledger", "audit"}:
@@ -872,9 +937,12 @@ def resolve_review_exclusion(
                 return {"blocked": True, "reason": "unknown_writer_family", "excluded": frozenset(), "eligible": frozenset()}
             excluded = {actual_fam}
             eligible = pool - excluded
-            if review_node.get("risk") == "high" and len(eligible) < 2:
+            needs_two = review_node.get("risk") == "high" and review_node.get("review_role") != "security"
+            if needs_two and len(eligible) < 2:
                 return {"blocked": True, "reason": "insufficient_distinct_reviewer_families", "excluded": frozenset(excluded), "eligible": frozenset()}
-            return {"blocked": not bool(eligible), "reason": "no_eligible_reviewer_family" if not eligible else None, "excluded": frozenset(excluded), "eligible": frozenset(eligible)}
+            return {"blocked": not bool(eligible), "reason": "no_eligible_reviewer_family" if not eligible else None,
+                    "required_reviewer_families": 2 if needs_two else 1,
+                    "excluded": frozenset(excluded), "eligible": frozenset(eligible)}
         return {
             "blocked": True,
             "reason": "unknown_writer_family",
@@ -883,7 +951,7 @@ def resolve_review_exclusion(
         }
 
     writer_excluded = set()
-    for wid in writer_ids:
+    for wid in sorted(writer_ids):
         if wid in err_map:
             return {
                 "blocked": True,
@@ -893,7 +961,10 @@ def resolve_review_exclusion(
             }
         writer = nodes_by_id[wid]
         actual_fam = _normalize_family(actual_map.get(wid))
-        if actual_fam is None:
+        if high_writers and lineage is not None:
+            evidence = lineage.get(wid, {})
+            actual_fam = evidence.get("family") if evidence.get("receipt") else None
+        elif actual_fam is None:
             actual_obj = writer.get("actual")
             if isinstance(actual_obj, dict):
                 actual_fam, actual_err = _resolve_actual_obj(actual_obj)
@@ -942,7 +1013,7 @@ def resolve_review_exclusion(
         req_fam, route_err = _resolve_claimed_and_model(
             route.get("family"),
             route.get("model"),
-            allow_family_only="model" not in route,
+            allow_family_only=False,
         )
         if route_err is not None:
             return {
@@ -957,47 +1028,28 @@ def resolve_review_exclusion(
             writer_excluded.add(req_fam)
 
     excluded = set(writer_excluded)
-    writer_eligible = pool - writer_excluded
-
-    # High risk requires >= 2 distinct non-writer families for independent blind reviews (§8.1).
-    risk = review_node.get("risk")
-    if risk is None and writer_ids:
-        risk = nodes_by_id[writer_ids[0]].get("risk", "normal")
-    if risk == "high":
-        if len(writer_eligible) < 2:
-            return {
-                "blocked": True,
-                "reason": "insufficient_distinct_reviewer_families",
-                "excluded": frozenset(excluded),
-                "eligible": frozenset(),
-            }
-        # For a secondary blind review, also exclude any completed sibling blind review family.
-        if review_node.get("review_role") in ("blind_primary", "blind_secondary"):
-            for nid, other in nodes_by_id.items():
-                if nid == review_node["id"] or other.get("type") != "review":
+    live_sibling = False
+    if high_writers and review_node.get("review_role") in BLIND_REVIEW_ROLES:
+        for nid, other_writers in upstreams.items():
+            if (nid == review_node["id"] or not (high_writers & other_writers)
+                    or nodes_by_id[nid].get("review_role") not in BLIND_REVIEW_ROLES):
+                continue
+            if lineage is not None:
+                if nid not in lineage:
                     continue
-                if other.get("review_role") not in ("blind_primary", "blind_secondary"):
-                    continue
-                if set(_upstream_implement_ids(other, nodes_by_id, ancestors)) == set(writer_ids):
-                    if nid in err_map:
-                        return {
-                            "blocked": True,
-                            "reason": err_map[nid],
-                            "excluded": frozenset(excluded),
-                            "eligible": frozenset(),
-                        }
-                    sib_fam = _normalize_family(actual_map.get(nid))
-                    if sib_fam is None and isinstance(other.get("actual"), dict):
-                        sib_fam, sib_err = _resolve_actual_obj(other["actual"])
-                        if sib_err is not None:
-                            return {
-                                "blocked": True,
-                                "reason": sib_err,
-                                "excluded": frozenset(excluded),
-                                "eligible": frozenset(),
-                            }
-                    if sib_fam is not None:
-                        excluded.add(sib_fam)
+                sibling_family = lineage[nid].get("family")
+            else:
+                sibling_family = actual_map.get(nid)
+                if nid not in actual_map and nid not in err_map:
+                    actual = nodes_by_id[nid].get("actual")
+                    if not isinstance(actual, dict):
+                        continue
+                    sibling_family, _ = _resolve_actual_obj(actual)
+            if sibling_family is None or nid in err_map:
+                return {"blocked": True, "reason": "unverifiable_sibling_family",
+                        "excluded": frozenset(excluded), "eligible": frozenset()}
+            live_sibling = True
+            excluded.add(sibling_family)
 
     eligible = pool - excluded
     if not eligible:
@@ -1007,9 +1059,14 @@ def resolve_review_exclusion(
             "excluded": frozenset(excluded),
             "eligible": frozenset(),
         }
+    needs_two = bool(high_writers and not live_sibling and review_node.get("review_role") in BLIND_REVIEW_ROLES)
+    if needs_two and len(eligible) < 2:
+        return {"blocked": True, "reason": "two_reviewer_families_unavailable",
+                "excluded": frozenset(excluded), "eligible": frozenset(eligible)}
     return {
         "blocked": False,
         "reason": None,
+        "required_reviewer_families": 2 if needs_two else 1,
         "excluded": frozenset(excluded),
         "eligible": frozenset(eligible),
     }
@@ -1057,7 +1114,8 @@ def _compute_ancestors(by_id):
     return ancestors
 
 
-def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=None, unowned=(), check_owned_files=True):
+def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=None, unowned=(),
+                   check_owned_files=True, enforce_high_risk_topology=False):
     """Deterministically validate Plan §3.2 task-graph rules 1-8."""
     if not isinstance(nodes, (list, tuple)):
         raise GraphError("nodes must be a list", code="invalid_graph")
@@ -1187,7 +1245,8 @@ def validate_graph(nodes, *, require_reviews=False, approved_plans=None, now=Non
                 )
 
     # Rule 3 / §8.1 review topology validation
-    _validate_review_topology(nodes, by_id, ancestors, require_reviews=require_reviews)
+    _validate_review_topology(nodes, by_id, ancestors, require_reviews=require_reviews,
+                              enforce_high_risk_topology=enforce_high_risk_topology)
 
     # Rule 1 / P0-6: pairwise file overlap & shared resource conflict without transitive hard edge
     node_ids = list(by_id.keys())
@@ -1255,16 +1314,20 @@ class Scheduler:
         active_stack_layers=0,
         auto_generate_reviews=False,
         approved_plans=None,
+        enforce_high_risk_topology=False,
+        writer_bindings=None,
     ):
         if not isinstance(ledger, Ledger):
             raise TypeError("ledger must be a Ledger instance")
         if auto_generate_reviews:
             nodes = generate_review_nodes(nodes)
         self.ledger = ledger
-        validate_graph(nodes, approved_plans=approved_plans, check_owned_files=False)
+        validate_graph(nodes, approved_plans=approved_plans, check_owned_files=False,
+                       enforce_high_risk_topology=enforce_high_risk_topology)
         self.nodes = {n["id"]: dict(n) for n in nodes}
         self._node_order = [n["id"] for n in nodes]
         self._ancestors = _compute_ancestors(self.nodes)
+        self.review_upstreams = review_upstream_map(self.nodes, self._ancestors, writer_bindings)
         self.gateway_groups = dict(gateway_groups or {})
         self.candidate_families = (
             None if candidate_families is None else frozenset(candidate_families)
@@ -1542,6 +1605,8 @@ class Scheduler:
             "failure_samples": failure_samples,
             "shelved_features": shelved_features,
         }
+        if verify_writer_models:
+            snap["lineage"] = replay_lineage(events, self.review_upstreams)
         return snap, actual_errors
 
     def _replay_locked(self):
@@ -1561,7 +1626,6 @@ class Scheduler:
     def _compute_ready_and_blocked(self, snap, actual_errors=None):
         states = snap["states"]
         shelved_features = snap["shelved_features"]
-        actual_families = snap["actual_families"]
         backpressure = (
             self.review_drafts > 3 or self._active_stacked_layers(states) >= 1
         )
@@ -1590,15 +1654,7 @@ class Scheduler:
 
             out_node = dict(node)
             if node["type"] == "review":
-                excl = resolve_review_exclusion(
-                    node,
-                    self.nodes,
-                    gateway_groups=self.gateway_groups,
-                    candidate_families=self.candidate_families,
-                    actual_families=actual_families,
-                    ancestors=self._ancestors,
-                    actual_errors=actual_errors,
-                )
+                excl = self._review_exclusion(node, snap, actual_errors)
                 if excl["blocked"]:
                     blocked_reviews[nid] = excl["reason"]
                     continue
@@ -1655,15 +1711,15 @@ class Scheduler:
         with self.ledger.exclusive_lock():
             snap, actual_errors = self._replay_state_locked(verify_writer_models=True)
             node = self.nodes[node_id]
-            return resolve_review_exclusion(
-                node,
-                self.nodes,
-                gateway_groups=self.gateway_groups,
-                candidate_families=self.candidate_families,
-                actual_families=snap["actual_families"],
-                ancestors=self._ancestors,
-                actual_errors=actual_errors,
-            )
+            return self._review_exclusion(node, snap, actual_errors)
+
+    def _review_exclusion(self, node, snap, actual_errors):
+        return resolve_review_exclusion(
+            node, self.nodes, gateway_groups=self.gateway_groups,
+            candidate_families=self.candidate_families, actual_families=snap["actual_families"],
+            ancestors=self._ancestors, actual_errors=actual_errors,
+            upstreams=self.review_upstreams, lineage=snap["lineage"],
+        )
 
     def _build_claim_event(self, nid, attempt, fence, ts, lease_until):
         node = self.nodes[nid]

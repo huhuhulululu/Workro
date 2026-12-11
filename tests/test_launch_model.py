@@ -88,6 +88,35 @@ class LaunchModelTests(CliFlowMixin, unittest.TestCase):
             self.assertEqual((code, rows[0]["reason"]), (1, "route_launch_model_mismatch"))
             self.assertEqual(calls, [])
 
+    def test_dispatch_accepts_matching_launch_model_with_risk_effort(self):
+        self._assert_dispatch_risk_effort_launch_model("group/audit-b")
+
+    def test_dispatch_refuses_missing_launch_model_with_risk_effort(self):
+        self._assert_dispatch_risk_effort_launch_model(None)
+
+    def _assert_dispatch_risk_effort_launch_model(self, launch_model):
+        path = self.config_dir / "routing.json"
+        routing = json.loads(path.read_text(encoding="utf-8"))
+        rating = routing["ratings"][0]
+        rating["effort"] = {"small": "medium", "normal": "high", "high": "xhigh"}
+        if launch_model is not None:
+            rating["launch_model"] = launch_model
+        path.write_text(json.dumps(routing), encoding="utf-8")
+        self.intake_plan_claim(item_ref="impl-1")
+        self.assertEqual(self.route_node()[0], 0)
+        event = next(event for event in Ledger(self.state).read_events() if event["type"] == "route")
+        self.assertEqual((event["effort"], event.get("launch_model")), ("medium", launch_model))
+        self.set_launch_model("group/audit-b")
+        runner, calls = self.make_runner()
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        if launch_model is None:
+            self.assertEqual((code, rows[0].get("reason")), (1, "route_launch_model_mismatch"))
+            self.assertEqual(calls, [])
+        else:
+            self.assertEqual(code, 0, rows)
+            submit = next(event for event in Ledger(self.state).read_events() if event["type"] == "submit")
+            self.assertEqual(submit["launch_model"], launch_model)
+
     def test_write_ahead_binding_includes_launch_model(self):
         self.set_launch_model("group/audit-b")
         self.intake_plan_claim(item_ref="impl-1", owned_files=["src/app.py"])

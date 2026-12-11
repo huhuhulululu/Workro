@@ -100,6 +100,7 @@ class RouteTest(unittest.TestCase):
             "limits": {
                 "freshness_s": {"value": 600},
                 "local_workers": {"value": [2, 3]},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12},
             },
         }
@@ -915,6 +916,8 @@ class RouteBoundaryTest(unittest.TestCase):
                 ("agy", "google", "gemini-2.5-pro", "acct-c1"),
                 ("cursor", "cursor", "composer-2.5", "acct-e1"),
             ):
+                if agent == "agy" and remote_host == "remote-a":
+                    continue
                 cfg = {
                     "routing": {
                         "ratings": [
@@ -1058,6 +1061,7 @@ class RouteBoundaryTest(unittest.TestCase):
             "limits": {
                 "freshness_s": {"value": 600, "source": "default-unsourced"},
                 "local_workers": {"value": [2, 3], "source": "default-unsourced"},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12, "source": "default-unsourced"},
                 "agy_claude_5h_percent": {"value": 30, "source": "R:1128"},
             },
@@ -1166,15 +1170,20 @@ class RouteBoundaryTest(unittest.TestCase):
         self.assertNotEqual(self.run_route()["account"], "acct-paid")
 
     def test_p2_none_freshness_local_round_fail_closed(self):
-        for bad_limits in (None, {}, {"freshness_s": None}, {"freshness_s": {"value": None}}, {"freshness_s": {"value": True}}):
-            self.x["config"]["limits"] = bad_limits
-            self.assertEqual(self.run_route()["reason"], "no_legal_candidate")
-
-        self.x["config"]["limits"] = {
+        valid_limits = {
             "freshness_s": {"value": 600},
             "local_workers": {"value": [2, 3]},
+            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
             "external_procs": {"value": 12},
         }
+        for bad_limits in (None, {}):
+            self.x["config"]["limits"] = bad_limits
+            self.assertIn("plane_caps.value", self.run_route()["reason"])
+        for bad_freshness in (None, {"value": None}, {"value": True}):
+            self.x["config"]["limits"] = dict(valid_limits, freshness_s=bad_freshness)
+            self.assertEqual(self.run_route()["reason"], "no_legal_candidate")
+
+        self.x["config"]["limits"] = valid_limits
         # Review nodes blocked solely by local_capacity (including snapshot["local"]=None) now return backpressure.
         self.x["snapshot"]["local"] = None
         self.assertEqual(self.run_route()["reason"], "backpressure")
@@ -1352,15 +1361,17 @@ class RouteBoundaryTest(unittest.TestCase):
         catalog_pairs = {(entry["model"], entry["effort"]) for entry in catalog}
         for rating in routing["ratings"]:
             self.assertTrue(rating.get("id"))
+            self.assertEqual(rating["effort"], {"small": "medium", "normal": "high", "high": "xhigh"})
+            normal_effort = rating["effort"]["normal"]
             self.assertTrue(
-                is_allowed_rating_source(rating.get("source"), rating.get("model"), rating.get("effort")),
+                is_allowed_rating_source(rating.get("source"), rating.get("model"), normal_effort),
                 rating,
             )
             self.assertEqual(
                 rating.get("source"),
-                f"catalog/model-info.json#{rating['model']}/{rating['effort']}",
+                f"catalog/model-info.json#{rating['model']}/{normal_effort}",
             )
-            self.assertIn((rating["model"], rating["effort"]), catalog_pairs)
+            self.assertIn((rating["model"], normal_effort), catalog_pairs)
             self.assertIn(rating.get("family"), VALID_FAMILIES)
         for item in routing["disabled_models"]:
             self.assertIsInstance(item, dict)
@@ -1399,7 +1410,7 @@ class RouteBoundaryTest(unittest.TestCase):
             self.assertNotEqual(lane.get("status"), "live", "unprobed config lanes must not start live")
             self.assertTrue(isinstance(lane.get("source"), str) and lane["source"].strip(), f"missing source on {lane}")
             self.assertIn(lane["placement"], allowed_example_placements)
-            if lane["agent"] in ("claude", "agy", "cursor"):
+            if lane["agent"] in ("claude", "cursor"):
                 self.assertNotEqual(lane["placement"], "remote-a")
             if lane["status"] != "forbidden":
                 for field in ("status", "entry", "submit_point", "probe"):
@@ -1452,7 +1463,10 @@ class RouteBoundaryTest(unittest.TestCase):
 
         with config_test_dir() as local_dir:
             for name in ("routing", "limits"):
-                (Path(local_dir) / f"{name}.json").write_text(json.dumps(self.x["config"][name]))
+                doc = self.x["config"][name]
+                if name == "limits":
+                    doc = dict(doc, plane_caps={"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}})
+                (Path(local_dir) / f"{name}.json").write_text(json.dumps(doc))
             # Local policy WITHOUT legacy policy and WITHOUT trusted migration waiver => stays local-only.
             local_policy_no_legacy = {
                 "version": 1,
@@ -1923,6 +1937,7 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
             "limits": {
                 "freshness_s": {"value": 600},
                 "local_workers": {"value": [2, 3]},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12},
             },
             "readings_map": {"lanes": rmap_lanes, "providers": {}, "valid": True},
@@ -2182,6 +2197,24 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
             {"cand": "cursor-local/grok-4.7/acct-cur-1", "reason": "account_family_mismatch"},
             b_res_one["excluded"],
         )
+
+    def test_high_risk_multiple_writer_lineages_route_both_blind_steps(self):
+        ratings = [self._rating("cur-comp", "cursor", "cursor", "cursor", "composer", priority=0),
+                   self._rating("cur-grok", "cursor", "xai", "cursor", "grok-4.7", priority=1),
+                   self._rating("writer", "codex", "openai", "openai", "gpt-5.4", priority=2)]
+        node, config, snapshot = self._build_env(
+            ratings=ratings, accounts=[self._cursor_account("acct-cur-1"), self._cursor_account("acct-cur-2"),
+                                       self._codex_account("acct-oai-1")], model_families={"grok-4.7": "xai"},
+            include_grok_lane=False, include_codex_lane=True, risk="high", writer_family="google",
+        )
+        node["writer"]["actual_families"] = ["google", "openai"]
+        first = route(node, config, snapshot, self.NOW, required_reviewer_families=2)
+        self.assertEqual((first["family"], first["second_reviewer"]["family"]), ("cursor", "xai"))
+        second = route(node, config, snapshot, self.NOW, review_excluded_families={"cursor"}, required_reviewer_families=1)
+        self.assertEqual(second["family"], "xai")
+        config["routing"]["ratings"] = [ratings[0], ratings[2]]
+        refused = route(node, config, snapshot, self.NOW, required_reviewer_families=2)
+        self.assertEqual(refused["reason"], "two_reviewer_families_unavailable")
 
     def test_model_families_writer_family_exclusion(self):
         """Acceptance (5): writer and reviewer on the same mapped family are still refused (writer_family)."""
@@ -2466,6 +2499,7 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
             "limits": {
                 "freshness_s": {"value": 600},
                 "local_workers": {"value": [2, 3]},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12},
                 "agy_claude_5h_percent": {"value": 30},
             },

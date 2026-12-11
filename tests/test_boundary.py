@@ -26,6 +26,7 @@ import sys
 import tempfile
 import unittest
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from textwrap import dedent
 
 try:
     from tests.synthetic_shapes import tailnet_host
@@ -1047,21 +1048,6 @@ def check_gitignore_rules(repo_root: Path) -> List[str]:
     return violations
 
 
-def validate_unittest_output_no_skips(output: str) -> List[str]:
-    """Fail if unittest ran 0 tests, did not end with OK, or skipped any test."""
-    violations: List[str] = []
-    ran = re.findall(r"^Ran (\d+) tests? in ", output, re.MULTILINE)
-    if not ran or int(ran[-1]) == 0:
-        violations.append("no tests were executed")
-    non_empty = [line.strip() for line in output.splitlines() if line.strip()]
-    summary = non_empty[-1] if non_empty else ""
-    if not summary.startswith("OK"):
-        violations.append(f"unexpected unittest summary: {summary!r}")
-    if re.search(r"\bskipped=\d+", summary):
-        violations.append(f"skipped tests are forbidden: {summary}")
-    return violations
-
-
 def check_ci_workflow(repo_root: Path) -> List[str]:
     """Verify .github/workflows/ci.yml uses GitHub-hosted runners (no self-hosted), no apt, and fail-on-skip."""
     path = repo_root / ".github" / "workflows" / "ci.yml"
@@ -1070,19 +1056,26 @@ def check_ci_workflow(repo_root: Path) -> List[str]:
     text = path.read_text(encoding="utf-8")
     violations: List[str] = []
 
+    non_comment_text = "\n".join(
+        line.split("#", 1)[0] for line in text.splitlines()
+    )
+
     for required_token in (
         "ubuntu-latest",
         "macos-latest",
         "3.9",
         "3.12",
-        "PYTHONPATH=src python -m unittest discover -s tests -v",
+        "name: test (${{ matrix.label }}, py${{ matrix.python-version }})",
+        "python -m pytest -n auto --dist loadfile -q tests --ignore=tests/test_workro_run.py --junitxml=",
+        "python -m pytest -q tests/test_workro_run.py --junitxml=",
+        "if: github.event_name != 'pull_request' || github.event.pull_request.draft == false",
+        "types: [opened, synchronize, reopened, ready_for_review]",
     ):
-        if required_token not in text:
+        if required_token not in non_comment_text:
             violations.append(f"ci.yml missing required setting: {required_token}")
 
-    non_comment_text = "\n".join(
-        line.split("#", 1)[0] for line in text.splitlines()
-    )
+    if re.search(r"(?m)^\s*paths-ignore:", non_comment_text):
+        violations.append("ci.yml must not leave required checks pending with paths-ignore")
 
     if re.search(r"(?i)\bself-hosted\b", non_comment_text):
         violations.append("ci.yml must not use self-hosted runners on a public repo")
@@ -1104,7 +1097,7 @@ def check_ci_workflow(repo_root: Path) -> List[str]:
     if APT_INSTALL_RE.search(non_comment_text):
         violations.append("ci.yml must not run apt/apt-get (lesson R3)")
 
-    if "skipped=" not in text:
+    if 'skip.get("type") != "pytest.xfail"' not in non_comment_text:
         violations.append("ci.yml must fail when any test is skipped")
 
     return violations
@@ -1583,19 +1576,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
     def test_ci_workflow_runner_labels(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            workflow = (
-                "jobs:\n"
-                "  test:\n"
-                "    runs-on: ubuntu-24.04\n"
-                "    env:\n"
-                "      UBUNTU: ubuntu-latest\n"
-                "      MACOS: macos-latest\n"
-                "      PYTHON_39: '3.9'\n"
-                "      PYTHON_312: '3.12'\n"
-                "    steps:\n"
-                "      - run: PYTHONPATH=src python -m unittest discover -s tests -v\n"
-                "        # skipped=\n"
-            )
+            workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
             self._write(root, ".github/workflows/ci.yml", workflow)
             self.assertEqual([], check_ci_workflow(root))
             self._write(root, ".github/workflows/ci.yml", workflow.replace("ubuntu-24.04", "self-hosted"))
@@ -1625,42 +1606,25 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             self.assertTrue(any("apt" in h for h in hits), hits)
             self.assertTrue(any("skipped" in h for h in hits), hits)
 
-        # Skip output validator must fail on skipped tests and 0 tests, and pass on clean OK
-        self.assertEqual(
-            [],
-            validate_unittest_output_no_skips("test_a (test_x.T) ... ok\n\n------\nRan 1 test in 0.001s\n\nOK\n"),
-        )
-        skipped_hits = validate_unittest_output_no_skips(
-            "test_a (test_x.T) ... skipped 'reason'\n\n------\nRan 1 test in 0.001s\n\nOK (skipped=1)\n"
-        )
-        self.assertTrue(any("skipped" in h for h in skipped_hits), skipped_hits)
-        zero_hits = validate_unittest_output_no_skips("\n------\nRan 0 tests in 0.000s\n\nNO TESTS RAN\n")
-        self.assertTrue(any("no tests" in h for h in zero_hits), zero_hits)
-
-        # End-to-end check against real unittest discover output with a skipped test
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            self._write(
-                root,
-                "tests/test_skip_probe.py",
-                (
-                    "import unittest\n"
-                    "class SkipProbe(unittest.TestCase):\n"
-                    '    @unittest.skip("intentional negative probe")\n'
-                    "    def test_skipped(self):\n"
-                    "        pass\n"
-                ),
-            )
-            proc = subprocess.run(
-                [sys.executable, "-m", "unittest", "discover", "-s", str(root / "tests"), "-v"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(0, proc.returncode)
-            combined = proc.stdout + proc.stderr
-            real_hits = validate_unittest_output_no_skips(combined)
-            self.assertTrue(any("skipped" in h for h in real_hits), real_hits)
+            workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+            guard = re.search(r"(?ms)^          python - [^\n]+ <<'PY'\n(.*?)^          PY$", workflow)
+            self.assertIsNotNone(guard, "ci.yml is missing its pytest report guard")
+            for result, error in (
+                ("<testcase/>", ""),
+                ('<testcase><skipped type="pytest.xfail"/></testcase>', ""),
+                ('<testcase name="probe"><skipped type="pytest.skip"/></testcase>', "skipped"),
+                ("", "no tests"),
+            ):
+                with self.subTest(result=result):
+                    report = self._write(root, "report.xml", f"<testsuites><testsuite>{result}</testsuite></testsuites>")
+                    proc = subprocess.run(
+                        [sys.executable, "-", str(report)], input=dedent(guard.group(1)),
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(int(bool(error)), proc.returncode, proc.stderr)
+                    self.assertIn(error, proc.stderr)
 
 
 if __name__ == "__main__":

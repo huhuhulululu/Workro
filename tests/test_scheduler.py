@@ -75,7 +75,7 @@ def record_bound_completion(ledger, sched, node_id, claim, *, actual=None, now=1
     sub_ev = {"type": "submit", **common, "state": "submitted", "status": "submitted"}
     rec_ev = {"type": "receipt", **common, "state": "completed", "status": "completed", "exit_code": 0}
     if isinstance(actual, dict):
-        for k in ("family", "account", "placement", "agent"):
+        for k in ("family", "account", "placement", "agent", "model"):
             if actual.get(k):
                 sub_ev[k] = actual[k]
                 rec_ev[k] = actual[k]
@@ -238,7 +238,7 @@ class GraphValidationRulesTests(unittest.TestCase):
             "r-1", [], deps=["w-h"], typ="review", risk="high", review_role="blind_primary"
         )
         with self.assertRaises(GraphError) as ctx:
-            validate_graph([w_high, only_one])
+            validate_graph([w_high, only_one], enforce_high_risk_topology=True)
         self.assertEqual(ctx.exception.code, "incomplete_review_topology")
 
         # Missing security review also rejected
@@ -247,7 +247,7 @@ class GraphValidationRulesTests(unittest.TestCase):
             make_node("r-2", [], deps=["w-h"], typ="review", risk="high", review_role="blind_secondary"),
         ]
         with self.assertRaises(GraphError):
-            validate_graph([w_high] + two_blind)
+            validate_graph([w_high] + two_blind, enforce_high_risk_topology=True)
 
     # --- Rule 4 & Type Enum ---
     def test_rule4_readonly_nodes_must_have_empty_owned_files(self):
@@ -617,6 +617,73 @@ class SchedulerDurabilityLeaseAndFencingTests(unittest.TestCase):
 
 
 class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
+    def test_sibling_excluded_on_route_before_receipt(self):
+        for ending in ("release", "reject", "receipt", "needs_human", "unconfirmed", "unknown_submitted",
+                       "mismatch", "missing_model", "bad_submit", "bad_receipt"):
+            with self.subTest(ending=ending), tempfile.TemporaryDirectory() as state:
+                ledger = Ledger(state)
+                writer = make_node("w", risk="high")
+                primary = make_node("p", typ="review", deps=["w"], review_role="blind_primary")
+                secondary = make_node("s", typ="review", deps=["w"], review_role="blind_secondary")
+                security = make_node("sec", typ="review", deps=["w"], review_role="security")
+                scheduler = Scheduler([writer, primary, secondary, security], ledger)
+                record_bound_completion(ledger, scheduler, "w", scheduler.claim("w", now=1),
+                                        actual={"family": "openai", "model": "gpt-5.4"})
+                claim = scheduler.claim("p", now=120)
+                common = {"node": "p", "fence": claim["fence"], "attempt": claim["attempt"], "sample_ref": "ctx_review"}
+                route = {"type": "route", "family": "anthropic", **common}
+                if ending != "missing_model":
+                    route["model"] = "gpt-5.4" if ending == "mismatch" else "claude-sonnet-4-6"
+                ledger.append(route)
+                if ending not in {"mismatch", "missing_model"}:
+                    self.assertEqual(scheduler.review_exclusion("s")["excluded"], {"openai", "anthropic"})
+                    self.assertEqual(scheduler.review_exclusion("s")["required_reviewer_families"], 1)
+                self.assertEqual(scheduler.review_exclusion("sec")["excluded"], {"openai"})
+                if ending in {"receipt", "needs_human", "unconfirmed", "bad_receipt", "bad_submit"}:
+                    ledger.append({"type": "submit", "status": "submitted", "family": "google" if ending == "bad_submit" else "anthropic", **common})
+                if ending in {"release", "reject", "unknown_submitted"}:
+                    ledger.append({"type": ending, **common})
+                elif ending == "needs_human":
+                    ledger.append({"type": "receipt", "status": "needs_human", "exit_code": 20, **common})
+                elif ending == "unconfirmed":
+                    ledger.append_many([
+                        {"type": "receipt", "state": "writer_unconfirmed", "status": "needs_human", "exit_code": 20, **common},
+                        {"type": "release", "status": "ownership_released", **common},
+                    ])
+                elif ending in {"receipt", "bad_receipt"}:
+                    ledger.append({"type": "receipt", "status": "failed" if ending == "receipt" else "completed",
+                                   "exit_code": 1 if ending == "receipt" else 0, "family": "google", **common})
+                if ending in {"release", "reject", "receipt", "needs_human"}:
+                    self.assertEqual(scheduler.review_exclusion("s")["excluded"], {"openai"})
+                    self.assertEqual(scheduler.review_exclusion("s")["required_reviewer_families"], 2)
+                elif ending in {"unknown_submitted", "unconfirmed"}:
+                    self.assertEqual(scheduler.review_exclusion("s")["excluded"], {"openai", "anthropic"})
+                else:
+                    self.assertEqual(scheduler.review_exclusion("s")["reason"], "unverifiable_sibling_family")
+                    ledger.append({"type": "reject", **common})
+                    self.assertFalse(scheduler.review_exclusion("s")["blocked"])
+
+    def test_siblings_sharing_high_risk_implement_exclude_across_extra_deps(self):
+        self._assert_multi_writer_exclusion()
+
+    def test_upstream_unions_review_of_and_implement_hard_deps(self):
+        self._assert_multi_writer_exclusion()
+
+    def _assert_multi_writer_exclusion(self):
+        high = make_node("high", risk="high", actual={"family": "openai", "model": "gpt-5.4"})
+        low = make_node("low", actual={"family": "google", "model": "gemini-3"})
+        primary = make_node("primary", typ="review", risk="small", deps=["high", "low"], review_of="high",
+                            actual={"family": "anthropic", "model": "claude-sonnet-4-6"})
+        secondary = make_node("secondary", typ="review", deps=["high"])
+        transitive = make_node("via", typ="review", deps=["middle"], review_role="security")
+        middle = make_node("middle", typ="diagnose", deps=["high"])
+        by_id = {node["id"]: node for node in (high, low, primary, secondary, transitive, middle)}
+        self.assertEqual(resolve_review_exclusion(primary, by_id)["excluded"], {"openai", "google"})
+        self.assertEqual(resolve_review_exclusion(secondary, by_id)["excluded"], {"openai", "anthropic"})
+        self.assertEqual(resolve_review_exclusion(transitive, by_id)["excluded"], {"openai"})
+        del low["actual"]
+        self.assertTrue(resolve_review_exclusion(primary, by_id)["blocked"])
+
     def test_review_writer_family_missing_unknown_and_invalid_fail_closed(self):
         for family in (None, "unknown", "bogus"):
             node = make_node("review", typ="review", risk="normal", writer={"actual_family": family, "verified": True, "verified_by": "ledger", "status": "verified"}, stages=[{"name": "review"}], hard_deps=[])
@@ -764,8 +831,8 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
                 candidate_families={"openai", "google"},  # only 1 left after excluding openai
             )
             cw = sched.claim("w1", now=100.0)
-            record_bound_completion(ledger, sched, "w1", cw, actual={"family": "openai"}, now=110.0)
-            self.assertEqual(sched.ready(now=111.0), [])
+            record_bound_completion(ledger, sched, "w1", cw, actual={"family": "openai", "model": "gpt-5.4"}, now=110.0)
+            self.assertEqual([node["review_role"] for node in sched.ready(now=111.0)], ["security"])
 
         with tempfile.TemporaryDirectory() as d:
             ledger = Ledger(d)
@@ -776,10 +843,10 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
                 candidate_families={"openai", "google", "xai"},
             )
             cw = sched.claim("w1", now=100.0)
-            record_bound_completion(ledger, sched, "w1", cw, actual={"family": "openai"}, now=110.0)
+            record_bound_completion(ledger, sched, "w1", cw, actual={"family": "openai", "model": "gpt-5.4"}, now=110.0)
             c_b1 = sched.claim("rev-w1-blind-1", now=111.0)
             record_bound_completion(
-                ledger, sched, "rev-w1-blind-1", c_b1, actual={"family": "google"}, now=120.0
+                ledger, sched, "rev-w1-blind-1", c_b1, actual={"family": "google", "model": "gemini-3"}, now=120.0
             )
             by_id = {n["id"]: n for n in sched.ready(now=121.0)}
             self.assertEqual(by_id["rev-w1-blind-2"]["exclude_families"], ["google", "openai"])

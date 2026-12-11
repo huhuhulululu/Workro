@@ -16,11 +16,12 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from tests import config_test_dir
-from workro import readings
+from workro import dispatch, readings
 from workro.policy import policy_digest
-from workro.route import load_config, route
+from workro.route import ROUTE_ITEM_KEYS, load_config, route
 from workro.types import VALID_FAMILIES
 
 NOW = "2026-12-09T12:00:00Z"
@@ -236,6 +237,7 @@ def _build_env(
         "limits": {
             "freshness_s": {"value": freshness_s},
             "local_workers": {"value": [2, 3]},
+            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
             "external_procs": {"value": 12},
         },
         "readings_map": readings_map,
@@ -247,6 +249,176 @@ def _build_env(
         "local": {"state": "enough"} if local is None else local,
     }
     return config, snapshot
+
+
+class LiveLaneAvailabilityScenarios(unittest.TestCase):
+    def test_paused_lane_cannot_win_through_another_account(self):
+        self._assert_availability("暂停", 23, "paused")
+
+    def test_bound_lane_with_expired_reset_is_stale(self):
+        self._assert_availability("可用", 23, "reading_stale", reset="12-09T17:48Z")
+
+    def test_bound_lane_uses_only_fresh_available_account(self):
+        for status, window, reason, options in (
+            ("余量低", 23, "low_headroom", {}),
+            ("未知", 23, "unknown", {}),
+            ("可用", 9, "low_headroom", {}),
+            ("可用", 10, None, {}),
+            ("可用", 23, None, {}),
+            ("可用", 23, "reading_stale", {"stamp": "2026-12-09T17:30:00Z"}),
+            ("可用", 23, "reading_stale", {"stamp": "2026-12-09T17:47:29+99:00"}),
+            ("可用", 23, "reading_stale", {"capacity_rc": 1}),
+            ("可用", 23, "reading_stale", {"omit_account": True}),
+        ):
+            with self.subTest(status=status, window=window, options=options):
+                self._assert_availability(status, window, reason, **options)
+
+    def test_unbound_lane_keeps_legacy_selection_and_logs_debug_reason(self):
+        self._assert_availability("暂停", 23, None, unbound=True)
+
+    def _assert_availability(self, status, window, reason, *, stamp="2026-12-09T17:47:29Z",
+                             omit_account=False, capacity_rc=0, unbound=False, reset="12-09T22:47Z"):
+        summary = Path("tests/fixtures/readings/capacity_summary_normal.txt").read_text()
+        summary = summary.replace("2026-12-09T17:47:29Z", stamp)
+        summary = summary.replace("7 days 23%                可用     12-09T22:47Z",
+                                  f"7 days {window}%                {status}     {reset}")
+        if omit_account:
+            summary = summary.replace("codex    acct-c", "unsupported acct-c")
+        rating = _make_rating("writer", agent="codex", family="openai", group="group-a")
+        primary = dict(_make_lane("primary", agent="codex"), account_ref="acct-c")
+        if unbound:
+            del primary["account_ref"]
+        fallback = dict(_make_lane("fallback", agent="codex", priority=1), account_ref="acct-e")
+        config, _ = _build_env([rating], [primary, fallback], [_make_account("acct-c", lane="codex")])
+        now = datetime(2026, 12, 9, 17, 48, tzinfo=timezone.utc)
+        from tests.test_readings import EXAMPLE_MAP_PATH, _fake_runner
+        runner = _fake_runner(capacity_out=summary, capacity_rc=capacity_rc)
+        with config_test_dir() as cfg_dir:
+            map_path = Path(cfg_dir) / "readings-map.json"
+            map_path.write_bytes(EXAMPLE_MAP_PATH.read_bytes())
+            snapshot = readings.snapshot(now=now, run_cmd=runner, readings_map_path=map_path,
+                                         parsed_limits=readings.parse_limits(config["limits"]))
+        if unbound:
+            with self.assertLogs("workro.readings", level="DEBUG") as logs:
+                result = route(_make_node(), config, snapshot, now.isoformat())
+            self.assertIn("DEBUG:workro.readings:lane primary: no_account_ref", logs.output)
+            self.assertEqual(result["lane_id"], "primary")
+            return
+        result = route(_make_node(), config, snapshot, now.isoformat())
+        if reason:
+            expected = "fallback" if snapshot["capacity_fresh"] else None
+            self.assertEqual(result["lane_id"], expected)
+            self.assertIn(f"lane_unavailable:primary:{reason}", [row["reason"] for row in result["excluded"]])
+        else:
+            self.assertEqual((result["lane_id"], result["account"]), ("primary", "acct-c"))
+
+
+class CommittedRoutingScenarios(unittest.TestCase):
+    def setUp(self):
+        self.docs = {name: json.loads(Path(f"config/{name}.json").read_text())
+                     for name in ("routing", "lanes", "limits")}
+
+    def _inputs(self, lane_ids):
+        lanes = [dict(lane, status="live", key="direct")
+                 for lane in self.docs["lanes"]["lanes"] if lane["id"] in lane_ids]
+        accounts = [_make_account("acct-agy", lane="agy", family="google", group="Gemini Models"),
+                    _make_account("acct-codex", lane="codex", family="openai", group="openai")]
+        config, snapshot = _build_env(self.docs["routing"]["ratings"], lanes, accounts,
+                                      stages=self.docs["lanes"]["stages"])
+        config["routing"]["agent_placement_bans"] = list(self.docs["routing"]["agent_placement_bans"])
+        config["limits"] = self.docs["limits"]
+        return config, snapshot
+
+    def test_codex_writer_effort_tracks_risk(self):
+        config, snapshot = self._inputs({"codex-remote"})
+        for risk, effort in (("small", "medium"), ("normal", "high"), ("high", "xhigh")):
+            with self.subTest(risk=risk):
+                result = route(_make_node(stage="build", risk=risk), config, snapshot, NOW)
+                self.assertEqual((result["agent"], result["family"], result["effort"]),
+                                 ("codex", "openai", effort))
+                self.assertTrue(set(ROUTE_ITEM_KEYS) <= result.keys())
+        for unknown in ("unexpected", [], {}):
+            with self.subTest(unknown=unknown):
+                result = route(_make_node(stage="build", risk=unknown), config, snapshot, NOW)
+                self.assertEqual(result["reason"], "invalid_risk")
+
+    def test_agy_remote_routes_only_after_probe_and_without_stale_ban(self):
+        config, snapshot = self._inputs({"agy-remote"})
+        node = _make_node(stage="build")
+        lanes = self.docs["lanes"]["lanes"]
+        remote = next(lane for lane in lanes if lane["id"] == "agy-remote")
+        self.assertEqual(remote["status"], "entry_present_unprobed")
+        self.assertEqual(remote["placement"], "remote-a")
+        self.assertEqual(route(node, config, snapshot, NOW)["lane_id"], "agy-remote")
+        config["lanes"]["lanes"] = [remote]
+        self.assertIsNone(route(node, config, snapshot, NOW)["placement"])
+        config["lanes"]["lanes"] = [dict(remote, status="live", key="direct")]
+        config["routing"]["agent_placement_bans"] += [
+            {"agent": "agy", "placement": "remote-a", "source": "fixture"},
+        ]
+        result = route(node, config, snapshot, NOW)
+        self.assertTrue(any(item["reason"] == "agent_placement_banned" for item in result["excluded"]))
+
+    def test_malformed_effort_map_does_not_route_even_when_selected_tier_is_valid(self):
+        config, snapshot = self._inputs({"codex-remote"})
+        node = _make_node(stage="build", risk="small")
+        self.assertEqual(route(node, config, snapshot, NOW)["lane_id"], "codex-remote")
+        for rating in config["routing"]["ratings"]:
+            if rating["agent"] == "codex" and rating["task_type"] == "implement":
+                rating["effort"] = {"small": "medium", "normal": "high", "high": "invalid"}
+        result = route(node, config, snapshot, NOW)
+        self.assertIsNone(result["lane_id"])
+        self.assertIn("disabled_model", [entry["reason"] for entry in result["excluded"]])
+
+    def test_writers_prefer_cloud_then_remote_but_restricted_work_stays_local(self):
+        config, snapshot = self._inputs({"agy-cloud", "codex-remote", "agy-local"})
+        node = _make_node(stage="build")
+        self.assertEqual(route(node, config, snapshot, NOW)["lane_id"], "agy-cloud")
+        config["lanes"]["lanes"] = [lane for lane in config["lanes"]["lanes"] if lane["id"] != "agy-cloud"]
+        self.assertEqual(route(node, config, snapshot, NOW)["lane_id"], "codex-remote")
+        for restricted in (_make_node(stage="verify"), _make_node(stage="build", data_level="phi"),
+                           _make_node(stage="build", data_level="local_only")):
+            self.assertEqual(route(restricted, config, snapshot, NOW)["lane_id"], "agy-local")
+
+    def test_plane_caps_fail_closed_at_config_load_route_and_dispatch(self):
+        limits = self.docs["limits"]
+        caps = limits["plane_caps"]["value"]
+        config, snapshot = self._inputs({"codex-remote"})
+        node = _make_node(stage="build")
+        self.assertEqual(route(node, config, snapshot, NOW)["lane_id"], "codex-remote")
+        self.assertEqual(set(caps), {"cloud", "remote", "vm", "local"})
+        self.assertEqual(caps["local"], limits["local_workers"]["value"][-1])
+        with config_test_dir() as cfg_dir:
+            root = Path(cfg_dir)
+            for name, doc in self.docs.items():
+                (root / f"{name}.json").write_text(json.dumps(doc))
+            self.assertNotIn("reason", load_config(config_dir=cfg_dir))
+            with patch.object(dispatch.policy, "resolve_config_dir", return_value=root):
+                self.assertIsNone(dispatch._load_all_inflight_caps()[-1])
+            invalid_maps = [(None, "plane_caps.value"), (caps, "plane_caps.value"),
+                            ({"value": {key: cap for key, cap in caps.items() if key != "cloud"}}, "missing cloud"),
+                            ({"value": dict(caps, extra=1)}, "unexpected keys: extra"),
+                            ({"value": dict(caps, local=caps["local"] + 1)}, "plane_caps.value: local")]
+            invalid_maps.extend(({"value": dict(caps, remote=bad)}, "plane_caps.value: remote")
+                                for bad in (0, -1, True, 1.5, "2"))
+            for invalid, detail in invalid_maps:
+                with self.subTest(invalid=invalid):
+                    bad_limits = dict(limits)
+                    if invalid is None:
+                        del bad_limits["plane_caps"]
+                    else:
+                        bad_limits["plane_caps"] = invalid
+                    (root / "limits.json").write_text(json.dumps(bad_limits))
+                    reason = load_config(config_dir=cfg_dir)["reason"]
+                    self.assertTrue(reason.startswith("invalid threshold in limits.json: "), reason)
+                    self.assertIn(detail, reason)
+                    with patch.object(dispatch.policy, "resolve_config_dir", return_value=root):
+                        with self.subTest(entry="dispatch"):
+                            self.assertEqual(dispatch._load_all_inflight_caps(),
+                                             (None, None, None, reason))
+                    with self.subTest(entry="route"):
+                        result = route(node, dict(config, limits=bad_limits), snapshot, NOW)
+                        self.assertEqual(result.get("reason"), reason)
 
 
 class CapabilityFitAndOrderingScenarios(unittest.TestCase):
@@ -1157,6 +1329,7 @@ class InFlightCapAndTerminalReceiptScenarios(unittest.TestCase):
         limits_doc = {
             "freshness_s": {"value": 600},
             "local_workers": {"value": [1, 2]},
+            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 2}},
             "external_procs": {"value": 12},
         }
         cap_out = (

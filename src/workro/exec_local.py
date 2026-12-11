@@ -3799,6 +3799,16 @@ def accept_remote_writer(
                 now_evs = ledger.read_events()
             except (LedgerError, OSError, ValueError):
                 return _refuse_as(res, "ledger_write_failed")
+            proof, review_error = _accept.remote_high_risk_review_proof(
+                ledger, now_evs, node=node, repo=repo_key, base=base, tip=tip,
+                diff=res.decision.get("diff_sha256"),
+            )
+            if review_error:
+                res = _refuse_as(res, review_error)
+                _record(res)
+                return res
+            if proof:
+                res.decision.update(proof)
             if _accept.find_remote_accept(now_evs, node=node, repo=repo_key, base_sha=base, tip_sha=tip) is not None:
                 return _prior_accept_outcome(res)
             if _record(res) is None:

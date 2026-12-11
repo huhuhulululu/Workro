@@ -52,8 +52,18 @@ _unsafe_tmpdir = lambda roots=(): any(_in_repo(c, roots) for c in (tempfile.gett
 def _unlink_quiet(*paths: Optional[str]) -> None:
     for p in paths:
         with contextlib.suppress(FileNotFoundError): p and os.unlink(p)
+def is_rate_limit_receipt(event: Mapping[str, Any]) -> bool:
+    return (
+        event.get("type") == "receipt" and event.get("placement") == PLACEMENT
+        and event.get("state") == "before_submit_point" and event.get("status") == "backpressure"
+        and event.get("exit_code") in _RETRYABLE_CODES
+    )
+
+
 def _prior_retries(events: Sequence[Mapping[str, Any]], node_id: str) -> int:
-    return sum(1 for ev in events if ev.get("type") == "receipt" and ev.get("node") == node_id and ev.get("placement") == PLACEMENT and ev.get("state") == "before_submit_point" and ev.get("status") == "backpressure" and ev.get("exit_code") in _RETRYABLE_CODES)
+    return sum(1 for event in events if event.get("node") == node_id and is_rate_limit_receipt(event))
+
+
 def has_inflight_claim(state_dir, task_id, node_id):
     claim = os.path.join(state_dir, "cursor_claims", exec_local._safe_segment(task_id), exec_local._safe_segment(node_id), "in-flight.json")
     try:

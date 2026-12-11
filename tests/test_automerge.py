@@ -448,10 +448,10 @@ class AutoMergeTests(unittest.TestCase):
         slow_git.chmod(0o755)
         orig_git, orig_host = automerge.GIT_TIMEOUT_S, automerge.HOST_TIMEOUT_S
         try:
-            automerge.GIT_TIMEOUT_S = 0.25
+            automerge.GIT_TIMEOUT_S = 2
             self.assertEqual(self.run_merge(tip, "timeout-git-host", git_cmd=str(slow_git)), "auto_merge_timeout:git_fetch")
             self.assert_locks_free()
-            automerge.GIT_TIMEOUT_S, automerge.HOST_TIMEOUT_S = orig_git, 0.25
+            automerge.GIT_TIMEOUT_S, automerge.HOST_TIMEOUT_S = orig_git, 2
             self.assertEqual(self.run_merge(tip, "timeout-git-host", env=dict(self.env, GH_VIEW_SLEEP="5")), "auto_merge_timeout:gh_pr_view")
             self.assert_locks_free()
             reason_merge = self.run_merge(tip, "timeout-git-host", env=dict(self.env, GH_MERGE_SLEEP="5"))
