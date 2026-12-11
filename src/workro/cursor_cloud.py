@@ -55,6 +55,17 @@ def _unlink_quiet(*paths: Optional[str]) -> None:
         with contextlib.suppress(FileNotFoundError): p and os.unlink(p)
 def _prior_retries(events: Sequence[Mapping[str, Any]], node_id: str) -> int:
     return sum(1 for ev in events if ev.get("type") == "receipt" and ev.get("node") == node_id and ev.get("placement") == PLACEMENT and ev.get("state") == "before_submit_point" and ev.get("status") == "backpressure" and ev.get("exit_code") in _RETRYABLE_CODES)
+def has_inflight_claim(state_dir, task_id, node_id):
+    claim = os.path.join(state_dir, "cursor_claims", exec_local._safe_segment(task_id), exec_local._safe_segment(node_id), "in-flight.json")
+    try:
+        os.lstat(claim)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def _meta_path(state_dir: str, task_id: str, node_id: str, attempt_id: int) -> str:
     p = os.path.join(state_dir, "cursor_meta", exec_local._safe_segment(task_id), exec_local._safe_segment(node_id), f"attempt-{attempt_id}.json")
     if not exec_local._is_within_dir(p, state_dir): raise exec_local.ExecLocalError("cursor meta escapes state_dir", code="path_escapes_state_dir")
@@ -260,7 +271,7 @@ def _record_collect_receipt(ledger: _ledger.Ledger, execution: exec_local.Execut
     usage = exec_local._build_usage(None, duration_s=(dur if (dur := exec_local._compute_duration_s(submit_ts, rec_ts)) is not None else round(max(0.0, mono() - start_m), 6)))
     with ledger.exclusive_lock():
         if (re_err := remote_dispatch._submit_state(ledger.read_events(), execution)[1]): return re_err
-        ledger.append_terminal_receipt(remote_dispatch._event(execution, eff_pl, rec_ts, "receipt", usage=usage, **ev_kw), release_reason="failed" if ev_kw.get("status") == "failed" else None)
+        ledger.append(remote_dispatch._event(execution, eff_pl, rec_ts, "receipt", usage=usage, **ev_kw))
     return None
 def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, eff_p: str, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, review_spec: Optional[Dict[str, Any]] = None) -> Tuple[exec_local.ExecutionResult, Dict[str, Any]]:
     eff_t, out_info = (exec_local.DEFAULT_EXEC_TIMEOUT_S if timeout_s is None else timeout_s), {}
@@ -363,7 +374,7 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
     fail_reason = ("cursor_stale_head" if commit_sha in stale_shas else _verify_branch(lcfg.git_cmd, url, br, commit_sha, base_sha, eff_owned, state_dir, repo_roots, git_runner, accept.DEFAULT_CMD_TIMEOUT_S, push_credential=lcfg.push_credential, require_changes=(execution.node_type != "review"))) if commit_sha is not None else None
     if fail_reason in _CRED_REFUSE_ERRORS: return refuse(fail_reason)
     rec_ts = ts if now is not None else time.time()
-    if fail_reason: outcome, ev_kw, out_sha = "failed", dict(state="failed", status="failed", reason=fail_reason, exit_code=1), None
+    if fail_reason: outcome, ev_kw, out_sha = "failed", dict(state="writer_unconfirmed", status="failed", reason=fail_reason, exit_code=1), None
     elif commit_sha: outcome, ev_kw, out_sha = "pushed", dict(state="completed", status="completed", reason="pushed", exit_code=0, branch=br, commit=commit_sha), commit_sha
     else: outcome, ev_kw, out_sha = "timeout", dict(state="retryable_failed", status="backpressure", reason="cursor_cloud_collect_timeout", exit_code=124), None
     if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw)): return refuse(re_err)

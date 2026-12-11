@@ -341,6 +341,26 @@ class GraphValidationRulesTests(unittest.TestCase):
 
 
 class SchedulerDurabilityLeaseAndFencingTests(unittest.TestCase):
+    def test_batch_does_not_reclaim_two_failed_overlapping_writers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(directory)
+            nodes = [make_node("alpha", ["shared.py"]), make_node("beta", ["shared.py"])]
+            for node in nodes:
+                claim = Scheduler([node], ledger).claim(node["id"], now=100)
+                binding = {"node": node["id"], "attempt": claim["attempt"], "fence": claim["fence"], "sample_ref": node["id"]}
+                ledger.append_many([dict(binding, type="submit", status="submitted"), dict(binding, type="receipt", status="failed", exit_code=1)])
+            self.assertEqual(len(Scheduler(nodes, ledger).claim_batch(now=101)), 1)
+
+    def test_ownership_release_marker_never_clears_live_claim(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(directory)
+            scheduler = Scheduler([make_node("writer", ["shared.py"])], ledger)
+            claim = scheduler.claim("writer", now=100)
+            binding = {"node": "writer", "attempt": claim["attempt"], "fence": claim["fence"]}
+            ledger.append_many([dict(binding, type="submit", status="submitted", sample_ref="ctx_writer"), dict(binding, type="release", status="ownership_released", reason="audit marker")])
+            self.assertTrue(scheduler.claims["writer"]["active"])
+            self.assertEqual(scheduler._replay_locked()["active_submits"]["writer"]["sample_ref"], "ctx_writer")
+
     def test_failed_and_needs_human_ownership_is_reacquired_only_when_available(self):
         for state, status, exit_code in (("failed", "failed", 1), ("retryable_failed", "backpressure", 20)):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:

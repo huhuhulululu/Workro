@@ -97,7 +97,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         )
 
     def _prepare_and_dispatch(self, item_ref: str = "impl-ask", branch: str = "agy/impl-ask") -> exec_local.ExecutionResult:
-        self.intake_plan_claim(item_ref=item_ref, owned_files=["src/app.py"])
+        self.intake_plan_claim(item_ref=item_ref, owned_files=[f"src/{item_ref}.py"])
         rcode, rrows, _ = self.route_node(item_ref)
         self.assertEqual(rcode, 0, rrows)
         env_patch = {
@@ -126,7 +126,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         script.chmod(0o700)
         return script
 
-    def test_exit_20_extracts_ask_preserves_path_host_email_scrubs_secrets_bounds_size_and_stays_retryable(self) -> None:
+    def test_exit_20_extracts_ask_preserves_path_host_email_scrubs_secrets_and_holds_writer(self) -> None:
         ex = self._prepare_and_dispatch()
         ledger = Ledger(self.state)
         wait_stdout = "\n".join([
@@ -152,7 +152,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         for ev in events:
             self.assertEqual(validate_event(ev), ev)
         rcpt = [e for e in events if e["type"] == "receipt"][-1]
-        self.assertEqual((rcpt["status"], rcpt["state"], rcpt["exit_code"]), ("backpressure", "retryable_failed", 20))
+        self.assertEqual((rcpt["status"], rcpt["state"], rcpt["exit_code"]), ("needs_human", "writer_unconfirmed", 20))
         ask = rcpt["ask_lines"]
         self.assertEqual(ask[0], f"Blocked on src/workro/cli.py and {_SYNTH_HOME_PATH}")
         self.assertEqual(ask[1], f"See {_SYNTH_TILDE_PATH} on {_SYNTH_HOST} ({_SYNTH_EMAIL})")
@@ -218,7 +218,9 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual((cres.outcome, cres.exit_code), (exp_outcome, rc))
                 rcpt = [e for e in ledger.read_events() if e["type"] == "receipt"][-1]
                 self.assertNotIn("ask_lines", rcpt)
-                if rc in (20, 24):
+                if rc == 20:
+                    self.assertEqual((rcpt["status"], rcpt["state"]), ("needs_human", "writer_unconfirmed"))
+                elif rc == 24:
                     self.assertEqual((rcpt["status"], rcpt["state"]), ("backpressure", "retryable_failed"))
 
     def test_protocol_fields_inside_ask_ignored_and_invalid_utf8_decoded_tolerantly(self) -> None:

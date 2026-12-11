@@ -617,6 +617,22 @@ class WorkroRunDriverTests(unittest.TestCase):
         self.assertIn("Next command:", proc.stderr)
         self.assertEqual(self._read_log(self.workro_log), [])
 
+    def test_retry_reroutes_old_claim_and_never_resumes_released_node(self) -> None:
+        self._write_stubs(workro_overrides={"fail_at": {"cmd": "route", "node": "t1-impl", "rc": 1, "body": {"reason": "no_legal_candidate"}}})
+        state = ledger.Ledger(str(self.state_dir))
+        node = {"node": "t1-impl"}
+        state.append_many([dict(node, type="handover"), dict(node, type="graph_accepted"),
+                           dict(node, type="claim", attempt=1, fence=1, status="claimed"),
+                           dict(node, type="route", attempt=1, fence=1, placement="local", lane="failed-lane"),
+                           dict(node, type="receipt", attempt=1, state="before_submit_point", status="before_submit_point")])
+        retried = self._run_driver(["--retry-failed"])
+        self.assertIn("no_legal_candidate", retried.stderr)
+        self.assertEqual(self._read_log(self.workro_log), [["route", "t1-impl"]])
+        state.append(dict(node, type="release", status="released", attempt=1, fence=1))
+        stopped = self._run_driver(["--retry-failed"])
+        self.assertIn("was released", stopped.stderr)
+        self.assertEqual(self._read_log(self.workro_log), [["route", "t1-impl"]])
+
     def test_mid_step_failure_prints_next_command_and_stops(self) -> None:
         self._write_stubs(workro_overrides={"fail_at": {"cmd": "route", "node": "t1-rev", "rc": 1, "body": {"routed": False, "reason": "no_legal_candidate"}}})
         proc = self._run_driver()
@@ -1602,6 +1618,18 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         self.assertEqual(st["nodes"]["e7-impl"]["state"], "done")
         self.assertEqual(st["nodes"]["e7-rev"]["state"], "done")
 
+    def test_retry_preflight_allows_stopped_rated_lane_but_route_stays_fail_closed(self) -> None:
+        self._setup_real_stack(branch="agy/stopped-impl")
+        lanes_path = self.cfg_dir / "lanes.json"
+        lanes = json.loads(lanes_path.read_text())
+        lanes["lanes"][0]["status"] = "stopped"
+        lanes_path.write_text(json.dumps(lanes))
+        result = self._run_real_driver("stopped", extra_args=["--retry-failed"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("route stopped-impl", result.stderr)
+        self.assertNotIn("rated_lane_not_live", result.stderr)
+        self.assertEqual(self._parse_dispatch_calls(), [])
+
     def test_real_e2e_resume_already_submitted_and_resumable_next_command(self) -> None:
         # 1. Exact e7-impl case: remote writer already submitted in ledger -> re-running bin/workro-run
         #    with the same --run-id and --state-dir collects e7-impl without re-intaking or re-dispatching.
@@ -1653,12 +1681,11 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         self.assertEqual(len([e for e in events if e.get("node") == "e7-impl" and e.get("type") == "submit"]), 1)
         self.assertEqual(len([e for e in events if e.get("node") == "e7-impl" and e.get("type") == "receipt"]), 1)
 
-        # 2. A human hold prints a resumable command and an explicit retry uses another lane.
-        #    plain resume stops before claiming, and the explicit retry uses a fresh cloud task.
+        # 2. A human hold remains unsafe even with explicit retry and an available fallback.
         self.tearDown()
         self.setUp()
         branch2 = "agy/e8-impl-attempt-2"
-        tip2, _ = self._setup_real_stack(branch=branch2)
+        self._setup_real_stack(branch=branch2)
         lanes_path = self.cfg_dir / "lanes.json"
         lanes = json.loads(lanes_path.read_text())
         lanes["lanes"].append(dict(lanes["lanes"][0], id="agy-cloud-backup", priority=10))
@@ -1682,37 +1709,12 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         self.assertNotIn("--retry-failed", resume_argv)
         events_before = ledger.Ledger(str(self.state_dir)).read_events()
         calls_before = self._parse_dispatch_calls()
-        stopped = subprocess.run(resume_argv, env=self._e2e_env(), text=True, capture_output=True)
+        stopped = subprocess.run([*resume_argv, "--retry-failed"], env=self._e2e_env(), text=True, capture_output=True)
         self.assertNotEqual(stopped.returncode, 0)
-        self.assertIn("exit_code=20", stopped.stderr)
+        self.assertIn("writer not confirmed stopped", stopped.stderr)
         self.assertIn("needs_human", stopped.stderr)
         self.assertEqual(self._parse_dispatch_calls(), calls_before)
         self.assertEqual(ledger.Ledger(str(self.state_dir)).read_events(), events_before)
-        retry_argv = shlex.split(stopped.stderr.split("Next command: ", 1)[1].splitlines()[0])[1:]
-        self.assertEqual(retry_argv, [*resume_argv, "--retry-failed"])
-
-        proc_ok = subprocess.run(
-            retry_argv,
-            env=self._e2e_env({
-                "FAKE_DISPATCH_MODE": "ok",
-                "FAKE_TERMINAL": "term_00000000-0000-4000-8000-0000000000e8",
-                "FAKE_WAIT_RC": "0",
-                "FAKE_WAIT_COMMIT": tip2,
-            }),
-            text=True, capture_output=True, check=False,
-        )
-        self.assertEqual(proc_ok.returncode, 0, msg=f"stderr={proc_ok.stderr}\nstdout={proc_ok.stdout}")
-        self.assertEqual(proc_ok.stdout.strip(), f"https://github.com/{REPO_KEY}/pull/99")
-        calls = self._parse_dispatch_calls()
-        self.assertEqual([args[args.index("--task") + 1] for args in calls],
-                         ["e8-impl", "e8-impl", "e8-impl-attempt-2", "e8-impl-attempt-2"])
-        ev2 = ledger.Ledger(str(self.state_dir)).read_events()
-        self.assertEqual(len([e for e in ev2 if e.get("node") == "e8-impl" and e.get("type") == "handover"]), 1)
-        self.assertEqual(len([e for e in ev2 if e.get("node") == "e8-impl" and e.get("type") == "graph_accepted"]), 1)
-        self.assertEqual(len([e for e in ev2 if e.get("node") == "e8-impl" and e.get("type") == "submit"]), 2)
-        self.assertEqual([e["status"] for e in ev2 if e.get("node") == "e8-impl" and e.get("type") == "receipt"], ["backpressure", "completed"])
-        self.assertEqual([e["lane"] for e in ev2 if e.get("node") == "e8-impl" and e.get("type") == "route"], ["agy-cloud-codex", "agy-cloud-backup"])
-        self.assertTrue(any(e.get("type") == "release" and e.get("node") == "e8-impl" and e.get("reason") == "needs_human" for e in ev2))
 
         # 3. Collect pre-run refusal leaves node submitted; executing the printed Next command
         #    resumes straight at collect (never re-dispatches!) and completes PR.
@@ -1833,7 +1835,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         self.assertTrue(any(e.get("node") == "e12-rev" and e.get("type") == "receipt" and e.get("status") == "completed" for e in ev_nogo))
 
         # 2. Writer exit code is non-zero (both rc=1 failed and rc=20 needs_human) -> no PR is opened.
-        for label, wait_rc, exp_status in (("exit_1_failed", "1", "failed"), ("exit_20_needs_human", "20", "backpressure")):
+        for label, wait_rc, exp_status in (("exit_1_failed", "1", "failed"), ("exit_20_needs_human", "20", "needs_human")):
             with self.subTest(writer_exit=label):
                 self.tearDown()
                 self.setUp()

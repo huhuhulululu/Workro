@@ -81,7 +81,8 @@ class CliTests(unittest.TestCase):
                 if status == "unknown_submitted":
                     Ledger(self.state).append(dict(event, type=status, status="needs_you"))
                 before = Ledger(self.state).read_events()
-                self.assertNotEqual(self.invoke("release", node_id, "--reason", "superseded")[0], 0)
+                code, rows, _ = self.invoke("release", node_id, "--reason", "superseded")
+                self.assertEqual((code, rows[0]["reason"]), (1, "submission_live" if status == "submitted" else "unknown_submitted"))
                 self.assertEqual(Ledger(self.state).read_events(), before)
         self.assertEqual(self.invoke("release", "idle", "--reason", "superseded")[0], 0)
         event = Ledger(self.state).read_events()[-1]
@@ -91,6 +92,53 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
         self.assertEqual(self.invoke("plan", "replacement")[0], 0)
         self.assertEqual(self.invoke("next")[1][0]["node"], "replacement")
+
+    def test_release_checks_prior_write_ahead_cursor_marker_and_done(self):
+        self.write_handover(item_ref="writer", kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, owned_files=["writer.py"])
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "writer")[0], 0)
+        first = self.invoke("next")[1][0]
+        ledger = Ledger(self.state)
+        binding = {"node": "writer", "attempt": first["attempt"], "fence": first["fence"], "placement": "local_orca_worker"}
+        ledger.append_many([dict(binding, type="claim", state="write_ahead", status="write_ahead"), dict(binding, type="submit", status="rejected"), dict(binding, type="release", reason="lease_expired")])
+        second = self.invoke("next")[1][0]
+        self.assertEqual(second["attempt"], 2)
+        self.assertEqual(self.invoke("release", "writer", "--reason", "superseded")[1][0]["reason"], "submission_unknown")
+        ledger.append(dict(binding, type="receipt", state="before_submit_point", status="before_submit_point"))
+        self.assertEqual(self.invoke("release", "writer", "--reason", "superseded")[1][0]["reason"], "submission_unknown")
+        ledger.append(dict(binding, type="receipt", state="before_submit_point", status="submit_not_started"))
+        marker = os.path.join(self.state, "cursor_claims", "writer", "writer", "in-flight.json")
+        os.makedirs(os.path.dirname(marker))
+        os.symlink("missing-target", marker)
+        self.assertEqual(self.invoke("release", "writer", "--reason", "superseded")[1][0]["reason"], "submission_unknown")
+        os.unlink(marker)
+        second_binding = {"node": "writer", "attempt": second["attempt"], "fence": second["fence"], "sample_ref": "ctx_writer"}
+        ledger.append_many([dict(second_binding, type="submit", status="submitted"), dict(second_binding, type="receipt", status="completed", exit_code=0)])
+        self.assertEqual(self.invoke("release", "writer", "--reason", "superseded")[1][0]["reason"], "node_already_done")
+
+    def test_release_claimed_node_records_current_fence(self):
+        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, owned_files=["writer.py"])
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        claim = self.invoke("next")[1][0]
+        self.assertEqual(self.invoke("release", "item-1", "--reason", "no submission")[0], 0)
+        release = Ledger(self.state).read_events()[-1]
+        self.assertEqual((release["attempt"], release["fence"]), (claim["attempt"], claim["fence"]))
+        self.assertEqual(self.invoke("status")[1][0]["nodes"]["item-1"]["state"], "released")
+
+    def test_release_replays_legacy_remote_failures_as_live(self):
+        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, owned_files=["writer.py"])
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        claim = self.invoke("next")[1][0]
+        ledger = Ledger(self.state)
+        binding = {"node": "item-1", "node_type": "implement", "attempt": claim["attempt"], "fence": claim["fence"], "sample_ref": "term_writer", "placement": "vm_pro"}
+        ledger.append_many([dict(binding, type="submit", status="submitted"),
+                            dict(binding, type="receipt", status="backpressure", state="retryable_failed", exit_code=20, reason="needs_human"),
+                            dict(binding, type="release", status="ownership_released", reason="needs_human")])
+        self.assertEqual(self.invoke("status")[1][0]["nodes"]["item-1"]["state"], "claimed")
+        self.assertEqual(self.invoke("release", "item-1", "--reason", "operator request")[1][0]["reason"], "submission_live")
+        self.assertFalse(self.invoke("next")[1][0]["claimable"])
 
     def test_invalid_handover_is_not_written(self):
         self.write_handover(unknown="reject")

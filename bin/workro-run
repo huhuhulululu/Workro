@@ -236,7 +236,7 @@ def run_task(a, raw_argv, batch=False):
         evs = ledger.Ledger(sd).read_events()
         if any(e.get("node") == nid and e.get("type") == "release" and e.get("status") == "released" for e in evs):
             fail(f"{nid} was released", fmt_cmd(st_cmd, cfg_dir))
-        for bad_t in ("unknown_submitted", "dispatch_unknown", "graph_rejected"):
+        for bad_t in ("unknown_submitted", "graph_rejected"):
             if any(e.get("node") == nid and e.get("type") == bad_t for e in evs):
                 fail(f"{nid} is {bad_t} in ledger", fmt_cmd(st_cmd, cfg_dir))
         has_ho, has_plan = any(e.get("node") == nid and e.get("type") == "handover" for e in evs), any(e.get("node") == nid and e.get("type") == "graph_accepted" for e in evs)
@@ -245,13 +245,18 @@ def run_task(a, raw_argv, batch=False):
         rt_ev = next((e for e in reversed(tail) if e.get("node") == nid and e.get("type") == "route"), {})
         si = next((i for i in range(len(tail) - 1, -1, -1) if tail[i].get("node") == nid and tail[i].get("type") == "submit" and tail[i].get("status") == "submitted"), -1)
         sub_ev, post_claim, post_sub = (tail[si] if si >= 0 else {}), [e for e in tail if e.get("node") == nid], ([e for e in tail[si + 1:] if e.get("node") == nid] if si >= 0 else [])
-        rec_ev = next((e for e in reversed(post_sub) if e.get("type") == "receipt" and (e.get("status") not in ("before_submit_point", "backpressure") or scheduler.is_needs_human_receipt(e))), {})
+        rec_ev = next((e for e in reversed(post_sub) if e.get("type") == "receipt" and (not dispatch.is_before_submit_receipt(e) or scheduler.is_needs_human_receipt(e))), {})
+        if rec_ev and scheduler.is_unconfirmed_writer_receipt(rec_ev, sub_ev):
+            fail(f"{nid} writer not confirmed stopped: {rec_ev.get('reason')}", fmt_cmd(st_cmd, cfg_dir))
         if sub_ev and dispatch.remote_writer_ok(rec_ev, any(e.get("type") == "reject" for e in post_sub)):
             return dispatch.placement_of(rt_ev, sub_ev)
         if rec_ev and not a.retry_failed and not dispatch.remote_writer_ok(rec_ev, False):
             fail(f"{nid} stopped (exit_code={rec_ev.get('exit_code')}): {rec_ev.get('reason') or rec_ev.get('status')}", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
         pending_sub = bool(sub_ev) and not rec_ev and not any(e.get("type") in ("release", "reject") for e in post_sub)
-        active_claim = ci >= 0 and not rec_ev and not any(e.get("type") in ("release", "reject") or (e.get("type") == "receipt" and e.get("status") not in ("before_submit_point", "backpressure")) for e in post_claim)
+        prefailed = any(e.get("type") == "receipt" and e.get("state") == "before_submit_point" for e in post_claim)
+        if prefailed and not a.retry_failed:
+            fail(f"{nid} failed before submit", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
+        active_claim = ci >= 0 and not rec_ev and not any(e.get("type") in ("release", "reject") or (e.get("type") == "receipt" and not dispatch.is_before_submit_receipt(e)) for e in post_claim)
         if pending_sub:
             placement, disp, attempt = dispatch.placement_of(rt_ev, sub_ev), {"status": "submitted", "dispatch_id": sub_ev.get("sample_ref")}, int(sub_ev.get("attempt") or (evs[ci].get("attempt") if ci >= 0 else 1) or 1)
         else:
@@ -270,7 +275,7 @@ def run_task(a, raw_argv, batch=False):
                     fail(f"next did not claim {nid}: {nxt}", fmt_cmd(st_cmd, cfg_dir))
                 attempt, rt_ev = int(nxt.get("attempt") or 1), {}
             with _submit_lock if batch else nullcontext():
-                placement = rt_ev.get("placement") if (active_claim and isinstance(rt_ev.get("placement"), str) and rt_ev["placement"].strip()) else (run_json([*base, "route", nid], env, cfg_dir, f"route {nid}", st_cmd, capacity_wait=a.timeout if batch else 0).get("decision") or {}).get("placement")
+                placement = rt_ev.get("placement") if (active_claim and not a.retry_failed and isinstance(rt_ev.get("placement"), str) and rt_ev["placement"].strip()) else (run_json([*base, "route", nid], env, cfg_dir, f"route {nid}", st_cmd, capacity_wait=a.timeout if batch else 0).get("decision") or {}).get("placement")
                 if not isinstance(placement, str) or not placement.strip():
                     fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
                 exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))

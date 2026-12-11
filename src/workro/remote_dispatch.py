@@ -503,7 +503,7 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg["script"])))
         rc, stdout, stderr, run_err = _run_wait(argv, float(eff_timeout), runner)
         if run_err == "entry_exec_failed":
-            ledger.append(_event(dispatch, placement, ts, "receipt", include_fence=False, state="before_submit_point", status="before_submit_point", reason="before_submit_point:remote_dispatch_exec_failed"))
+            ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason="before_submit_point:remote_dispatch_exec_failed"))
             return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False, retryable=True, slot_kept=False, spec_file=spec_file, submit_point=SUBMIT_POINT, reason="remote_dispatch_exec_failed")
         term, br, parse_err = _parse_dispatch_stdout(stdout) if (run_err is None and rc == 0) else (None, None, None)
         unk = (
@@ -563,14 +563,13 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
         outcome, st = ("pushed", "completed") if rc == 0 else (("needs_human", "needs_human") if rc == 20 else ("failed", "failed"))
         reason = "pushed" if rc == 0 else _wait_failure_reason(rc, stderr)
         # Exit 24 remains collectable on the original terminal.
-        retry_wait = rc in (20, 24)
+        retry_wait = rc == 24
         usage = exec_local._build_usage(_parse_wait_usage(stdout), duration_s=exec_local._compute_duration_s(submit_ts, rec_ts), default_source="remote_script")
         ask_lines = _scrub_ask_lines(raw_ask) if rc == 20 else None
-        ledger.append_terminal_receipt(_event(execution, eff_placement, rec_ts, "receipt",
-                             state="retryable_failed" if retry_wait else st,
+        ledger.append(_event(execution, eff_placement, rec_ts, "receipt",
+                             state="retryable_failed" if retry_wait else ("writer_unconfirmed" if rc else st),
                              status="backpressure" if retry_wait else st,
-                             reason=reason, exit_code=rc, commit=commit_sha, usage=usage, ask_lines=ask_lines),
-                             release_reason=st if rc not in (0, 24) else None)
+                             reason=reason, exit_code=rc, commit=commit_sha, usage=usage, ask_lines=ask_lines))
         return CollectResult(outcome, term, tid, br, rc, reason, commit_sha)
 
 

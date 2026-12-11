@@ -884,7 +884,7 @@ def main(argv=None, runner=None, gateway_runner=None):
         if args.command == "release":
             with ledger.exclusive_lock():
                 fresh = ledger.read_events()
-                ctx, reason = workro_dispatch.load_node_state(ledger, args.node_id, _find_node_context)
+                ctx, reason = workro_dispatch.load_node_state(ledger, args.node_id, _find_node_context, reject_done=True)
                 if ctx is None:
                     return _emit_result(1, {"released": False, "reason": reason})
                 inflight, unknown = workro_dispatch._resolve_inflight_entries(fresh)
@@ -892,13 +892,8 @@ def main(argv=None, runner=None, gateway_runner=None):
                     reason = "unknown_submitted" if args.node_id in unknown else "submission_live"
                     return _emit_result(1, {"released": False, "reason": reason})
                 state, node = ctx["state"], ctx["node"]
-                for event in reversed(fresh):
-                    if event.get("node") != args.node_id or event.get("attempt") != state["attempt"]:
-                        continue
-                    if event.get("type") == "submit" or workro_dispatch.is_before_submit_receipt(event):
-                        break
-                    if event.get("type") == "claim" and event.get("status") == "write_ahead":
-                        return _emit_result(1, {"released": False, "reason": "submission_unknown"})
+                if workro_dispatch.unresolved_write_ahead(fresh, args.node_id) or cursor_cloud.has_inflight_claim(ledger.state_dir, workro_dispatch.node_task_id(node), args.node_id):
+                    return _emit_result(1, {"released": False, "reason": "submission_unknown"})
                 if not args.reason.strip():
                     return _emit_result(2, {"released": False, "reason": "release_reason_required"})
                 if state["status"] != "released":
@@ -978,8 +973,7 @@ def main(argv=None, runner=None, gateway_runner=None):
             if not isinstance(snapshot, dict) or not isinstance(snapshot.get("taken_at"), str) or not snapshot["taken_at"]:
                 raise ValueError("fresh snapshot required")
             now = datetime.now(timezone.utc).isoformat()
-            failed_lane = workro_dispatch.failed_lane_for_attempt(events, args.node_id, state["attempt"])
-            result = route_node(route_input, config, snapshot, now, inflight_by_lane=workro_dispatch.count_inflight_dispatches_by_lane(events), excluded_lanes=(failed_lane,) if failed_lane else ())
+            result = route_node(route_input, config, snapshot, now, inflight_by_lane=workro_dispatch.count_inflight_dispatches_by_lane(events), excluded_lanes=workro_dispatch.failed_lanes(events, args.node_id, state["attempt"]))
             if not result.get("placement"):
                 excluded = result.get("excluded") if isinstance(result.get("excluded"), list) else None
                 return _route_excluded(result.get("reason", "blocked"), excluded)

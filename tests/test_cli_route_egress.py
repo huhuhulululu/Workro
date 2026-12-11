@@ -534,7 +534,7 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
             ncode, nrows, _ = self.invoke("next")
             self.assertEqual((ncode, nrows[0]["claimable"], nrows[0]["attempt"]), (0, True, 2))
             rcode, rrows, _ = self._route_with_base("impl-retry-1", impl_base)
-            self.assertEqual((rcode, rrows[0]["decision"]["placement"]), (0, "vm_pro"))
+            self.assertEqual((rcode, rrows[0]["decision"]["placement"]), (0, "local"))
 
         # 2. Completed receipt on attempt 1 + reject -> next claims attempt 2 -> route succeeds remotely.
         with self.subTest(case="completed_then_rejected_redispatch"):

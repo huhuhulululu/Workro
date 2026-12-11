@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import accept, cursor_cloud, exec_local, policy, readings, remote_dispatch, route, vm_adapter
 from .ledger import Ledger
-from .scheduler import classify_bound_receipt
+from .scheduler import classify_bound_receipt, is_unconfirmed_writer_receipt
 
 DEFAULT_MAX_INFLIGHT_DISPATCHES = 3
 PLACEMENT_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_placement"
@@ -356,12 +356,14 @@ def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[s
                 st["active_submit"] = {
                     "attempt": ev.get("attempt"), "fence": ev.get("fence"),
                     "sample_ref": ev.get("sample_ref"), "placement": ev.get("placement"),
+                    "node_type": ev.get("node_type"),
                     "family": dispatch_family,
                 }
         elif etype == "release":
+            if ev.get("status") == "ownership_released" or (ev.get("status") == "released" and st["state"] == "done"):
+                continue
             if ev.get("fence") is None or not st["fence"] or ev.get("fence") == st["fence"]:
-                if ev.get("status") != "ownership_released":
-                    st.update({"state": "released" if ev.get("status") == "released" else "idle", "lease_holder": None, "lease_until": None, "routed_family": None})
+                st.update({"state": "released" if ev.get("status") == "released" else "idle", "lease_holder": None, "lease_until": None, "routed_family": None})
             sub = st["active_submit"]
             if sub is not None and (sub.get("fence") is None or ev.get("fence") == sub.get("fence")):
                 st["active_submit"] = None
@@ -392,20 +394,43 @@ def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[s
     return nodes
 
 
-def failed_lane_for_attempt(events, node_id, attempt):
-    previous_route = None
-    submit = None
+def failed_lanes(events, node_id, attempt):
+    routes, submits, failed = {}, {}, set()
     for event in events:
-        if event.get("node") != node_id or event.get("attempt") != attempt - 1:
+        number = event.get("attempt")
+        if event.get("node") != node_id or type(number) is not int or number > attempt:
             continue
         if event.get("type") == "route":
-            previous_route = event
+            routes[number] = event.get("lane")
         elif event.get("type") == "submit" and event.get("status") == "submitted":
-            submit = event
-        elif event.get("type") == "receipt" and submit and event.get("fence") == submit.get("fence"):
-            if classify_bound_receipt(event, submit) in ("failed", "needs_human"):
-                return submit.get("lane") or (previous_route or {}).get("lane")
-    return None
+            submits[number] = event
+        elif event.get("type") == "receipt":
+            submit = submits.get(number)
+            if (event.get("state") == "before_submit_point" and submit is None) or (
+                submit and event.get("fence") == submit.get("fence") and (
+                    classify_bound_receipt(event, submit) in ("failed", "needs_human")
+                    or is_unconfirmed_writer_receipt(event, submit) and event.get("sample_ref") == submit.get("sample_ref")
+                )
+            ):
+                lane = event.get("lane") or (submit or {}).get("lane") or routes.get(number)
+                if lane:
+                    failed.add(lane)
+    return failed
+
+
+def unresolved_write_ahead(events, node_id):
+    pending = set()
+    for event in events:
+        if event.get("node") != node_id:
+            continue
+        key = (event.get("attempt"), event.get("fence"), event.get("placement"))
+        if event.get("type") == "claim" and "write_ahead" in (event.get("status"), event.get("state")):
+            pending.add(key)
+        elif event.get("type") == "submit" and event.get("status") == "submitted" and event.get("state") in (None, "submitted"):
+            pending.discard(key)
+        elif event.get("type") == "receipt" and event.get("state") == "before_submit_point" and event.get("status") == "submit_not_started":
+            pending.discard(key)
+    return bool(pending)
 
 
 def _normalize_event_placement(raw: Any) -> Optional[str]:
@@ -474,6 +499,7 @@ def _resolve_inflight_entries(
                     "fence": sfence,
                     "sample_ref": ev.get("sample_ref"),
                     "placement": ev.get("placement"),
+                    "node_type": ev.get("node_type"),
                     "resolved_placement": rpl or _normalize_event_placement(ev.get("placement")),
                     "resolved_lane": rlane or _ev_lane(ev.get("lane")) or _ev_lane(ev.get("placement")),
                 })
@@ -715,6 +741,12 @@ def dispatch_node(
             exec_kwargs["timeout_s"] = float(timeout_s)
         result = exec_local.execute_local(validated, **exec_kwargs)
     accepted = result.submitted is True and result.status in ("submitted", "completed")
+    if result.status == "rejected" and result.submitted is False and not result.slot_kept:
+        with ledger.exclusive_lock():
+            if _recheck_under_lock() is None:
+                ledger.append({"type": "receipt", "node": node_id, "attempt": initial_attempt, "fence": initial_fence,
+                               "lane": exec_lane, "state": "before_submit_point", "status": "before_submit_point",
+                               "reason": "before_submit_point:dispatch_rejected"})
     outcome = (
         "dispatched" if accepted else
         "timed_out" if "timeout" in (result.reason or "") else

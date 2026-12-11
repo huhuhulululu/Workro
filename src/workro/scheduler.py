@@ -192,11 +192,19 @@ def is_needs_human_receipt(event):
     )
 
 
+def is_unconfirmed_writer_receipt(event, submit):
+    return event.get("state") == "writer_unconfirmed" or (
+        submit.get("node_type") == "implement"
+        and submit.get("placement") not in (None, "local", "local_orca_worker")
+        and (event.get("status") == "failed" or is_needs_human_receipt(event))
+    )
+
+
 def classify_bound_receipt(ev, active_submit):
     """Classify a terminal receipt bound to active_submit, or return None."""
     if active_submit is None:
         return None
-    if ev.get("state") == "before_submit_point" or ev.get("status") == "before_submit_point":
+    if ev.get("state") == "before_submit_point" or ev.get("status") == "before_submit_point" or is_unconfirmed_writer_receipt(ev, active_submit):
         return None
     if ev.get("status") == "backpressure" and not is_needs_human_receipt(ev):
         return None
@@ -1354,11 +1362,14 @@ class Scheduler:
                         "fence": ev["fence"],
                         "sample_ref": ev.get("sample_ref"),
                         "placement": ev.get("placement"),
+                        "node_type": ev.get("node_type"),
                         "family": ev.get("family"),
                     }
 
             elif etype == "release":
-                if (ev.get("status") == "released" and not st["unknown_submitted"]
+                if ev.get("status") == "ownership_released":
+                    continue
+                if (ev.get("status") == "released" and not st["unknown_submitted"] and not st["done"]
                     and ev.get("fence", 0) == st["fence"]):
                     st.update(active=False, lease_until=None, status="released")
                     active_submits[nid] = None

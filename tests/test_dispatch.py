@@ -17,6 +17,18 @@ _FAKE_REMOTE_SCRIPT = os.path.join(_REPO_ROOT, "tests", "fixtures", "remote_disp
 
 
 class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
+    def test_failed_lanes_survive_empty_attempt_and_pre_submit_refusal(self):
+        from workro.dispatch import failed_lanes
+        binding = {"node": "writer", "attempt": 1, "fence": 1, "sample_ref": "ctx_first"}
+        events = [dict(binding, type="route", lane="lane-a"), dict(binding, type="submit", status="submitted"),
+                  dict(binding, type="receipt", status="failed", exit_code=1),
+                  {"type": "route", "node": "writer", "attempt": 2, "lane": "lane-unused"}]
+        self.assertEqual(failed_lanes(events, "writer", 3), {"lane-a"})
+        events.extend([{"type": "route", "node": "writer", "attempt": 3, "lane": "lane-b"},
+                       {"type": "receipt", "node": "writer", "attempt": 3, "state": "before_submit_point"}])
+        self.assertEqual(failed_lanes(events, "writer", 3), {"lane-a", "lane-b"})
+        self.assertEqual(failed_lanes(events, "writer", 4), {"lane-a", "lane-b"})
+
     """Verify dispatch_node enforces max_inflight_dispatches_by_lane on pre-check and under-lock recheck."""
 
     def setUp(self) -> None:
