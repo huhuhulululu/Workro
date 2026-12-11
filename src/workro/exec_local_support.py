@@ -37,34 +37,19 @@ def default_runner(
     fsize = _FETCH_RLIMIT_FSIZE.get()
     preexec = _make_fsize_preexec(fsize) if (fsize is not None and resource is not None and hasattr(resource, "RLIMIT_FSIZE")) else None
     proc = subprocess.run(
-        list(argv),
-        cwd=cwd,
-        env=dict(env) if env is not None else None,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-        preexec_fn=preexec,
-        check=False,
+        list(argv), cwd=cwd, env=dict(env) if env is not None else None, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, preexec_fn=preexec, check=False,
     )
-    return CommandResult(
-        returncode=proc.returncode,
-        stdout=proc.stdout.decode("utf-8", "replace"),
-        stderr=proc.stderr.decode("utf-8", "replace"),
-    )
+    return CommandResult(proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace"))
 
 
 def _normalize_command_result(raw: Any) -> CommandResult:
     if isinstance(raw, CommandResult):
         rc, out, err = raw.returncode, raw.stdout, raw.stderr
-    elif isinstance(raw, tuple) and len(raw) == 2:
-        rc, out = raw
-        err = ""
-    elif isinstance(raw, tuple) and len(raw) == 3:
-        rc, out, err = raw
+    elif isinstance(raw, tuple) and len(raw) in (2, 3):
+        rc, out, err = (*raw, "")[:3]
     else:
         raise ExecLocalError("runner returned unsupported result type", code="invalid_runner_result")
-
     if not _is_strict_int(rc) or not isinstance(out, str) or not isinstance(err, str):
         raise ExecLocalError("runner returned malformed (returncode, stdout, stderr)", code="invalid_runner_result")
     return CommandResult(returncode=rc, stdout=out, stderr=err)
@@ -113,30 +98,22 @@ def check_local_saturation(
     proc_cap: Optional[int] = None
 
     def _sat(ok: bool, reason: Optional[str], state: str, aw: Optional[int], ep: Optional[int]) -> Dict[str, Any]:
-        return {
-            "ok": ok, "saturated": not ok, "reason": reason, "active_workers": aw, "external_procs": ep,
-            "state": state, "max_active_workers": worker_cap, "max_external_procs": proc_cap,
-        }
+        return {"ok": ok, "saturated": not ok, "reason": reason, "active_workers": aw, "external_procs": ep,
+                "state": state, "max_active_workers": worker_cap, "max_external_procs": proc_cap}
 
     if not limits.get("valid"):
         return _sat(False, limits["reason"], "unknown", None, None)
-
-    worker_cap = int(limits["max_active_workers"])
-    proc_cap = int(limits["max_external_procs"])
+    worker_cap, proc_cap = int(limits["max_active_workers"]), int(limits["max_external_procs"])
     soft_workers = limits.get("local_workers_soft")
 
-    def _readings_run_cmd(
-        argv: Sequence[str], timeout: Optional[float] = None, env: Optional[Dict[str, str]] = None,
-    ) -> Tuple[int, str]:
+    def _readings_run_cmd(argv: Sequence[str], timeout: Optional[float] = None, env: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
         res = _invoke_runner(runner, argv, cwd=None, env=env, timeout=timeout)
         return res.returncode, res.stdout
 
     try:
         snap = readings.snapshot(
-            now=now, parsed_limits=limits, capacity_script=capacity_script, orca_cmd=orca_cmd,
-            run_cmd=_readings_run_cmd,
-            readings_map_path=Path(readings_map_path) if readings_map_path is not None else None,
-            include_accounts=False,
+            now=now, parsed_limits=limits, capacity_script=capacity_script, orca_cmd=orca_cmd, run_cmd=_readings_run_cmd,
+            readings_map_path=Path(readings_map_path) if readings_map_path is not None else None, include_accounts=False,
         )
     except Exception:
         return _sat(False, "local_saturation_unknown", "unknown", None, None)
@@ -145,7 +122,6 @@ def check_local_saturation(
     local = snap.get("local") if isinstance(snap, Mapping) else None
     if not isinstance(local, Mapping):
         return _sat(False, "local_saturation_unknown", "unknown", None, None)
-
     active_workers, external_procs, state = local.get("active_workers"), local.get("external_procs"), local.get("state")
     aw = active_workers if _is_strict_int(active_workers) else None
     ep = external_procs if _is_strict_int(external_procs) else None
@@ -162,8 +138,7 @@ def check_local_saturation(
         if unsettled >= soft_workers:
             return _sat(False, "ledger_submitted_saturated", "exhausted", aw, ep)
     if state != "enough":
-        reason = "local_saturated" if state == "exhausted" else "local_saturation_unknown"
-        return _sat(False, reason, state, aw, ep)
+        return _sat(False, "local_saturated" if state == "exhausted" else "local_saturation_unknown", state, aw, ep)
     return _sat(True, None, "enough", aw, ep)
 
 
@@ -240,26 +215,14 @@ def _spec_leaf(dispatch: DispatchRecord, *, hop: Optional[int] = None) -> str:
     return f"attempt-{dispatch.attempt_id}-{safe_lane}.spec.txt"
 
 
-def _write_spec_file(
-    state_dir: str,
-    dispatch: DispatchRecord,
-    *,
-    readonly_review: bool = False,
-    hop: Optional[int] = None,
-) -> str:
+def _write_spec_file(state_dir: str, dispatch: DispatchRecord, *, readonly_review: bool = False, hop: Optional[int] = None) -> str:
     spec_path = _attempt_subpath(state_dir, "specs", dispatch, _spec_leaf(dispatch, hop=hop))
     if os.path.lexists(spec_path):
         raise ExecLocalError("spec file already exists for this attempt and lane", code="spec_file_already_exists")
     os.makedirs(os.path.dirname(spec_path), exist_ok=True)
     content = dispatch.spec_text
     if readonly_review:
-        lines = [
-            dispatch.spec_text,
-            "",
-            "---",
-            "mode: read-only",
-            f"base_sha: {dispatch.base_sha}",
-        ]
+        lines = [dispatch.spec_text, "", "---", "mode: read-only", f"base_sha: {dispatch.base_sha}"]
         if dispatch.tip_sha is not None:
             lines.append(f"tip_sha: {dispatch.tip_sha}")
         content = "\n".join(lines)
@@ -300,14 +263,8 @@ def _atomic_write_bytes(dest_path: str, payload: bytes) -> None:
 
 
 def _copy_report_artifact_to_state_dir(
-    src_path: Any,
-    *,
-    state_dir: str,
-    node_id: str,
-    attempt_id: int,
-    task_id: Optional[str] = None,
-    worktree_path: Optional[str] = None,
-    allow_verdict_location: bool = False,
+    src_path: Any, *, state_dir: str, node_id: str, attempt_id: int, task_id: Optional[str] = None,
+    worktree_path: Optional[str] = None, allow_verdict_location: bool = False,
 ) -> str:
     """Validate and copy a worker report artifact into state_dir; return state-dir-relative path."""
     if not _is_canonical_str(src_path) or not os.path.isabs(src_path) or "\\" in src_path:
@@ -316,34 +273,22 @@ def _copy_report_artifact_to_state_dir(
         raise ExecLocalError("report_path must not contain traversal or non-canonical segments", code="invalid_report_path")
     if os.path.islink(src_path):
         raise ExecLocalError("report_path must not be a symlink", code="report_artifact_symlink")
-
     src_real = os.path.realpath(src_path)
     src_syms = _symlink_ancestors(src_path) or set()
     allowed_base_syms: set = set()
-    in_worktree = False
-    wt_real: Optional[str] = None
-    wt_syms: set = set()
-    if (
-        _is_canonical_str(worktree_path)
-        and os.path.isabs(worktree_path)
-        and not os.path.islink(worktree_path)
-        and os.path.isdir(worktree_path)
-    ):
+    in_worktree, wt_real, wt_syms = False, None, set()
+    if (_is_canonical_str(worktree_path) and os.path.isabs(worktree_path) and not os.path.islink(worktree_path) and os.path.isdir(worktree_path)):
         wt_real = os.path.realpath(worktree_path)
         wt_syms = _symlink_ancestors(worktree_path) or set()
         allowed_base_syms.update(wt_syms)
         in_worktree = src_real.startswith(wt_real + os.sep)
-
-    in_verdict = False
     state_real = os.path.realpath(state_dir)
     state_syms = _symlink_ancestors(state_dir) or set()
+    in_verdict = False
     if allow_verdict_location and _is_canonical_str(task_id):
         assert task_id is not None
         allowed_base_syms.update(state_syms)
-        verdict_expected = os.path.join(
-            state_real, "verdicts", _safe_segment(task_id), _safe_segment(node_id), f"attempt-{attempt_id}.verdict.json",
-        )
-        in_verdict = src_real == verdict_expected
+        in_verdict = src_real == os.path.join(state_real, "verdicts", _safe_segment(task_id), _safe_segment(node_id), f"attempt-{attempt_id}.verdict.json")
 
     def _symlink_parent() -> None:
         raise ExecLocalError("report_path traverses a symlinked parent", code="report_artifact_symlink")
@@ -365,17 +310,10 @@ def _copy_report_artifact_to_state_dir(
         for sym in src_syms - allowed_base_syms:
             if _under(os.path.realpath(os.path.dirname(sym)), wt_real) or _under(os.path.realpath(os.path.dirname(sym)), state_real):
                 _symlink_parent()
-        raise ExecLocalError(
-            "report_path must reside inside recorded worktree or assigned review verdict location",
-            code="invalid_report_path",
-        )
-
+        raise ExecLocalError("report_path must reside inside recorded worktree or assigned review verdict location", code="invalid_report_path")
     data, read_err = _read_regular_bytes_nofollow(
-        Path(root_real) / rel_str,
-        max_bytes=MAX_REPORT_ARTIFACT_BYTES,
-        anchor_dir=Path(root_real),
-        reject_dir_symlinks=True,
-        require_single_link=True,
+        Path(root_real) / rel_str, max_bytes=MAX_REPORT_ARTIFACT_BYTES, anchor_dir=Path(root_real),
+        reject_dir_symlinks=True, require_single_link=True,
     )
     if read_err is not None or data is None:
         err_map = {
@@ -388,7 +326,6 @@ def _copy_report_artifact_to_state_dir(
         raise ExecLocalError(msg, code=code)
     if not data:
         raise ExecLocalError("report artifact is empty", code="report_artifact_empty")
-
     raw_ext = os.path.splitext(os.path.basename(src_path))[1].lower()
     ext = raw_ext if _SAFE_EXT_RE.match(raw_ext) else ".artifact"
     rel_path = f"reports/{_safe_segment(node_id)}/attempt-{attempt_id}{ext}"
@@ -396,21 +333,11 @@ def _copy_report_artifact_to_state_dir(
     return rel_path
 
 
-def _adapt_accept_runner(
-    runner: Optional[RunnerFn],
-    *,
-    default_timeout: Optional[float] = None,
-) -> Optional[Callable[..., AcceptCommandResult]]:
+def _adapt_accept_runner(runner: Optional[RunnerFn], *, default_timeout: Optional[float] = None) -> Optional[Callable[..., AcceptCommandResult]]:
     if runner is None:
         return None
 
-    def _wrapped(
-        argv: Sequence[str],
-        *,
-        cwd: Optional[str] = None,
-        env: Optional[Mapping[str, str]] = None,
-        timeout: Optional[float] = None,
-    ) -> AcceptCommandResult:
+    def _wrapped(argv: Sequence[str], *, cwd: Optional[str] = None, env: Optional[Mapping[str, str]] = None, timeout: Optional[float] = None) -> AcceptCommandResult:
         r = _invoke_runner(runner, argv, cwd=cwd, env=env, timeout=timeout if timeout is not None else default_timeout)
         return AcceptCommandResult(r.returncode, r.stdout, r.stderr)
 
@@ -418,53 +345,31 @@ def _adapt_accept_runner(
 
 
 def _verify_base_commit_in_repo(
-    target_repo_path: str,
-    base_sha: str,
-    runner: RunnerFn,
-    *,
-    git_cmd: str = "git",
-    state_dir: Optional[str] = None,
-    expected_rules_digest: Optional[str] = None,
-    verify_rules: bool = False,
+    target_repo_path: str, base_sha: str, runner: RunnerFn, *, git_cmd: str = "git", state_dir: Optional[str] = None,
+    expected_rules_digest: Optional[str] = None, verify_rules: bool = False,
 ) -> Optional[str]:
     if not os.path.isdir(target_repo_path):
         raise ExecLocalError("target repo directory does not exist", code="target_repo_missing")
     from workro import accept as _accept
-
     roots: List[str] = []
     verified_rules_digest: Optional[str] = None
     try:
         clean_dir, clean_home, f_err, _ = _accept._ensure_and_fetch_clean_repo(
-            Path(target_repo_path),
-            state_dir=state_dir,
-            runner=_adapt_accept_runner(runner, default_timeout=15.0),
-            snapshot_roots=roots,
-            git_cmd=git_cmd,
-            include_source_head=_accept._source_head_is_resolvable(Path(target_repo_path)),
+            Path(target_repo_path), state_dir=state_dir, runner=_adapt_accept_runner(runner, default_timeout=15.0),
+            snapshot_roots=roots, git_cmd=git_cmd, include_source_head=_accept._source_head_is_resolvable(Path(target_repo_path)),
         )
         if f_err is not None or clean_dir is None:
             raise ExecLocalError("failed to verify base_sha in target repo", code="base_commit_unverified")
         git_env = _clean_git_env(clean_home)
-        res = _invoke_runner(
-            runner,
-            [git_cmd, "-C", str(clean_dir), "rev-parse", "--verify", f"{base_sha}^{{commit}}"],
-            env=git_env,
-            timeout=15.0,
-        )
+        res = _invoke_runner(runner, [git_cmd, "-C", str(clean_dir), "rev-parse", "--verify", f"{base_sha}^{{commit}}"], env=git_env, timeout=15.0)
         if res.returncode != 0 or res.stdout.strip() != base_sha:
             raise ExecLocalError(f"base_sha {base_sha} not found in target repo", code="base_commit_not_found")
         if verify_rules:
             verified_rules_digest, rules_err = rule_bundle.verify_git_commit_rules(
-                clean_dir,
-                base_sha,
-                expected_rules_digest,
-                runner=runner,
-                git_cmd=git_cmd,
-                env=git_env,
-                timeout=15.0,
+                clean_dir, base_sha, expected_rules_digest, runner=runner, git_cmd=git_cmd, env=git_env, timeout=15.0,
             )
             if rules_err is not None or verified_rules_digest is None:
-                raise ExecLocalError( "committed AGENTS.md verification failed for base_sha", code=rules_err or rule_bundle.RULES_UNREADABLE_REASON, )
+                raise ExecLocalError("committed AGENTS.md verification failed for base_sha", code=rules_err or rule_bundle.RULES_UNREADABLE_REASON)
     except (OSError, subprocess.TimeoutExpired, ExecLocalError) as exc:
         if isinstance(exc, ExecLocalError):
             raise
@@ -509,10 +414,7 @@ def _mapping_has_post_submit_effects(obj: Any) -> bool:
 
 
 def _extract_error_code(
-    output: str,
-    stderr: str = "",
-    *,
-    known_codes: FrozenSet[str] = frozenset(),
+    output: str, stderr: str = "", *, known_codes: FrozenSet[str] = frozenset(),
 ) -> Tuple[Optional[str], bool]:
     """Return (error_code, has_post_submit_effects) from JSON or plain-text refusal output."""
     mentions_dispatch = "dispatchId=" in (output or "") or "dispatchId=" in (stderr or "")
@@ -522,8 +424,7 @@ def _extract_error_code(
     if doc is not None:
         result, err = doc.get("result"), doc.get("error")
         sections = (
-            doc, result, err,
-            err.get("data") if isinstance(err, Mapping) else None,
+            doc, result, err, err.get("data") if isinstance(err, Mapping) else None,
             result.get("dispatch") if isinstance(result, Mapping) else None,
         )
         effects = mentions_dispatch or any(_mapping_has_post_submit_effects(section) for section in sections)
@@ -531,7 +432,6 @@ def _extract_error_code(
         if code is None and isinstance(err, Mapping):
             code = err.get("code") or err.get("reject_code")
         return (code if _is_canonical_str(code) else None), effects
-
     combined = "\n".join(part for part in (stderr or "", output or "") if part)
     if not combined:
         return None, mentions_dispatch
@@ -546,11 +446,7 @@ def _extract_error_code(
 
 
 def _is_declared_pre_submit_refusal(
-    res: CommandResult,
-    lane_cfg: LaneConfig,
-    *,
-    has_artifact_or_dispatch: bool,
-    extra_reject_codes: FrozenSet[str] = frozenset(),
+    res: CommandResult, lane_cfg: LaneConfig, *, has_artifact_or_dispatch: bool, extra_reject_codes: FrozenSet[str] = frozenset(),
 ) -> bool:
     """Return True only when command output proves rejection prior to submit_point."""
     if res.returncode == 0 or has_artifact_or_dispatch or not (lane_cfg.reject_codes or extra_reject_codes):
@@ -561,12 +457,10 @@ def _is_declared_pre_submit_refusal(
         return False
     if err_code is not None and err_code in extra_reject_codes:
         return True
-    for declared in lane_cfg.reject_codes:
-        if _is_strict_int(declared) and res.returncode == declared:
-            return True
-        if isinstance(declared, str) and err_code is not None and err_code == declared:
-            return True
-    return False
+    return any(
+        (_is_strict_int(declared) and res.returncode == declared) or (isinstance(declared, str) and err_code == declared)
+        for declared in lane_cfg.reject_codes
+    )
 
 
 def _validate_non_repo_completion(output: str) -> Tuple[bool, Optional[str]]:
@@ -627,13 +521,14 @@ def _read_findings_usage(findings_file: str, state_dir: str) -> Any:
     return doc.get("usage") if doc is not None else None
 
 
-def _base_ledger_event(
-    event_type: str,
-    dispatch: DispatchRecord,
-    ts: float,
-    *,
-    include_fence: bool,
-) -> Dict[str, Any]:
+_LEDGER_COPY_FIELDS = (
+    "lane", "node_id", "task_id", "attempt_id", "base_sha", "target_repo_key", "node_type", "agent", "model",
+    "launch_model", "effort", "account_handle", "family", "fence", "branch", "rules_digest",
+)
+_READING_STATES = ("enough", "exhausted", "unknown")
+
+
+def _base_ledger_event(event_type: str, dispatch: DispatchRecord, ts: float, *, include_fence: bool) -> Dict[str, Any]:
     ev: Dict[str, Any] = {
         "type": event_type, "node": dispatch.node_id, "graph": dispatch.task_id, "feature": dispatch.task_id,
         "node_type": dispatch.node_type, "placement": dispatch.lane, "agent": dispatch.agent, "model": dispatch.model,
@@ -641,65 +536,31 @@ def _base_ledger_event(
         "attempt": dispatch.attempt_id, "timestamp": ts,
         "dispatched_at": datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
     }
-    optional = (
+    for key, val in (
         ("launch_model", dispatch.launch_model), ("branch", dispatch.branch), ("repo", dispatch.target_repo_key),
         ("sha", dispatch.base_sha), ("commit", dispatch.tip_sha), ("risk", dispatch.risk),
         ("diff_sha256", dispatch.diff_sha256), ("rules_digest", dispatch.rules_digest),
-    )
-    for key, val in optional:
+        ("fence", dispatch.fence if include_fence else None),
+    ):
         if val is not None:
             ev[key] = val
-    if include_fence and dispatch.fence is not None:
-        ev["fence"] = dispatch.fence
     return ev
 
 
-def _build_before_submit_receipt(
-    dispatch: DispatchRecord,
-    *,
-    submit_point: Optional[str],
-    reason: str,
-) -> Dict[str, Any]:
+def _build_before_submit_receipt(dispatch: DispatchRecord, *, submit_point: Optional[str], reason: str) -> Dict[str, Any]:
     return {
-        "kind": "before_submit_point",
-        "lane": dispatch.lane,
-        "lane_id": dispatch.lane,
-        "task_id": dispatch.task_id,
-        "node_id": dispatch.node_id,
-        "attempt_id": dispatch.attempt_id,
-        "submit_point": submit_point,
-        "reached_submit_point": False,
-        "submitted": False,
-        "reason": reason,
+        "kind": "before_submit_point", "lane": dispatch.lane, "lane_id": dispatch.lane, "task_id": dispatch.task_id,
+        "node_id": dispatch.node_id, "attempt_id": dispatch.attempt_id, "submit_point": submit_point,
+        "reached_submit_point": False, "submitted": False, "reason": reason,
     }
 
 
-def _result_from_dispatch(
-    dispatch: DispatchRecord,
-    *,
-    status: str,
-    submitted: Optional[bool],
-    retryable: bool,
-    slot_kept: bool,
-    **extra: Any,
-) -> ExecutionResult:
-    copied = {name: getattr(dispatch, name) for name in (
-        "lane", "node_id", "task_id", "attempt_id", "base_sha", "target_repo_key", "node_type", "agent", "model",
-        "launch_model", "effort", "account_handle", "family", "fence", "branch", "rules_digest",
-    )}
+def _result_from_dispatch(dispatch: DispatchRecord, *, status: str, submitted: Optional[bool], retryable: bool, slot_kept: bool, **extra: Any) -> ExecutionResult:
+    copied = {name: getattr(dispatch, name) for name in _LEDGER_COPY_FIELDS}
     return ExecutionResult(status=status, submitted=submitted, retryable=retryable, slot_kept=slot_kept, **copied, **extra)
 
 
-_READING_STATES = ("enough", "exhausted", "unknown")
-
-
-def _stamp_event(
-    ev: Dict[str, Any],
-    *,
-    readings_state: Optional[str] = None,
-    sample_ref: Any = None,
-    exit_code: Any = None,
-) -> Dict[str, Any]:
+def _stamp_event(ev: Dict[str, Any], *, readings_state: Optional[str] = None, sample_ref: Any = None, exit_code: Any = None) -> Dict[str, Any]:
     if readings_state in _READING_STATES:
         ev["readings_state"] = readings_state
     if sample_ref is not None:
@@ -709,84 +570,50 @@ def _stamp_event(
     return ev
 
 
+def _stamped_row(
+    event_type: str, dispatch: DispatchRecord, ts: float, *, include_fence: bool, state: str, status: str,
+    reason: Optional[str] = None, readings_state: Optional[str] = None, sample_ref: Any = None, exit_code: Any = None,
+) -> Dict[str, Any]:
+    ev = _base_ledger_event(event_type, dispatch, ts, include_fence=include_fence)
+    ev.update(state=state, status=status)
+    if reason is not None:
+        ev["reason"] = reason
+    return _stamp_event(ev, readings_state=readings_state, sample_ref=sample_ref, exit_code=exit_code)
+
+
 def _emit_before_submit(
-    ledger: Ledger,
-    dispatch: DispatchRecord,
-    ts: float,
-    *,
-    status: str,
-    reason: str,
-    submit_point: Optional[str],
-    readings_state: Optional[str] = None,
-    saturation: Optional[Dict[str, Any]] = None,
-    exit_code: Optional[int] = None,
+    ledger: Ledger, dispatch: DispatchRecord, ts: float, *, status: str, reason: str, submit_point: Optional[str],
+    readings_state: Optional[str] = None, saturation: Optional[Dict[str, Any]] = None, exit_code: Optional[int] = None,
     clears_write_ahead: bool = False,
 ) -> ExecutionResult:
-    ev = _base_ledger_event("receipt", dispatch, ts, include_fence=clears_write_ahead)
-    ev["state"] = "before_submit_point"
-    ev["status"] = "submit_not_started" if clears_write_ahead else status
-    ev["reason"] = f"before_submit_point:{reason}"
-    _stamp_event(ev, readings_state=readings_state, exit_code=exit_code)
-    ledger.append(ev)
-
-    receipt = _build_before_submit_receipt(dispatch, submit_point=submit_point, reason=reason)
+    ledger.append(_stamped_row(
+        "receipt", dispatch, ts, include_fence=clears_write_ahead, state="before_submit_point",
+        status="submit_not_started" if clears_write_ahead else status, reason=f"before_submit_point:{reason}",
+        readings_state=readings_state, exit_code=exit_code,
+    ))
     return _result_from_dispatch(
-        dispatch,
-        status=status,
-        submitted=False,
-        retryable=True,
-        slot_kept=False,
-        submit_point=submit_point,
-        reason=reason,
-        receipt=receipt,
-        saturation=saturation,
-        exit_code=exit_code,
+        dispatch, status=status, submitted=False, retryable=True, slot_kept=False, submit_point=submit_point, reason=reason,
+        receipt=_build_before_submit_receipt(dispatch, submit_point=submit_point, reason=reason), saturation=saturation, exit_code=exit_code,
     )
 
 
 def _emit_unknown_submitted(
-    ledger: Ledger,
-    dispatch: DispatchRecord,
-    ts: float,
-    *,
-    submit_point: str,
-    reason: str,
-    readings_state: Optional[str] = None,
-    saturation: Optional[Dict[str, Any]] = None,
-    dispatch_id: Optional[str] = None,
-    worktree_path: Optional[str] = None,
-    workdir_path: Optional[str] = None,
-    spec_file: Optional[str] = None,
-    exit_code: Optional[int] = None,
-    already_submitted: bool = False,
+    ledger: Ledger, dispatch: DispatchRecord, ts: float, *, submit_point: str, reason: str, readings_state: Optional[str] = None,
+    saturation: Optional[Dict[str, Any]] = None, dispatch_id: Optional[str] = None, worktree_path: Optional[str] = None,
+    workdir_path: Optional[str] = None, spec_file: Optional[str] = None, exit_code: Optional[int] = None, already_submitted: bool = False,
 ) -> ExecutionResult:
     events: List[Dict[str, Any]] = []
     if not already_submitted:
-        sub_ev = _base_ledger_event("submit", dispatch, ts, include_fence=True)
-        sub_ev["state"] = "submitted"
-        sub_ev["status"] = "submitted"
-        events.append(_stamp_event(sub_ev, readings_state=readings_state, sample_ref=dispatch_id))
-    unk_ev = _base_ledger_event("unknown_submitted", dispatch, ts, include_fence=True)
-    unk_ev["state"] = "unknown_submitted"
-    unk_ev["status"] = "needs_you"
-    unk_ev["reason"] = reason
-    events.append(_stamp_event(unk_ev, readings_state=readings_state, sample_ref=dispatch_id, exit_code=exit_code))
+        events.append(_stamped_row("submit", dispatch, ts, include_fence=True, state="submitted", status="submitted", readings_state=readings_state, sample_ref=dispatch_id))
+    events.append(_stamped_row(
+        "unknown_submitted", dispatch, ts, include_fence=True, state="unknown_submitted", status="needs_you", reason=reason,
+        readings_state=readings_state, sample_ref=dispatch_id, exit_code=exit_code,
+    ))
     ledger.append_many(events)
-
     return _result_from_dispatch(
-        dispatch,
-        status="unknown_submitted",
-        submitted=None,
-        retryable=False,
-        slot_kept=True,
-        dispatch_id=dispatch_id,
-        worktree_path=worktree_path,
-        workdir_path=workdir_path,
-        spec_file=spec_file,
-        submit_point=submit_point,
-        reason=reason,
-        saturation=saturation,
-        exit_code=exit_code,
+        dispatch, status="unknown_submitted", submitted=None, retryable=False, slot_kept=True, dispatch_id=dispatch_id,
+        worktree_path=worktree_path, workdir_path=workdir_path, spec_file=spec_file, submit_point=submit_point,
+        reason=reason, saturation=saturation, exit_code=exit_code,
     )
 
 
@@ -794,51 +621,25 @@ def _is_pre_exec_os_error(exc: OSError) -> bool:
     return exc.errno in (errno.ENOENT, errno.EACCES, errno.ENOTDIR, errno.EISDIR)
 
 
-def _append_write_ahead_claim(
-    ledger: Ledger,
-    dispatch: DispatchRecord,
-    lane_cfg: LaneConfig,
-    readings_state: Optional[str],
-    ts: float,
-) -> None:
+def _append_write_ahead_claim(ledger: Ledger, dispatch: DispatchRecord, lane_cfg: LaneConfig, readings_state: Optional[str], ts: float) -> None:
     """Persist durable write-ahead claim under ledger lock before invoking runner."""
-    ev = _base_ledger_event("claim", dispatch, ts, include_fence=True)
-    ev["state"] = "write_ahead"
-    ev["status"] = "write_ahead"
-    ev["reason"] = _entry_binding_tag(lane_cfg.entry)
-    ledger.append(_stamp_event(ev, readings_state=readings_state))
+    ledger.append(_stamped_row(
+        "claim", dispatch, ts, include_fence=True, state="write_ahead", status="write_ahead",
+        reason=_entry_binding_tag(lane_cfg.entry), readings_state=readings_state,
+    ))
 
 
 def _invoke_at_submit_point(
-    *,
-    prefix: str,
-    cmd: Sequence[str],
-    cwd: Optional[str],
-    env: Mapping[str, str],
-    timeout_s: float,
-    dispatch: DispatchRecord,
-    lane_cfg: LaneConfig,
-    ledger: Ledger,
-    runner: RunnerFn,
-    saturation: Dict[str, Any],
-    ts: float,
-    worktree_path: Optional[str] = None,
-    workdir_path: Optional[str] = None,
-    spec_file: Optional[str] = None,
+    *, prefix: str, cmd: Sequence[str], cwd: Optional[str], env: Mapping[str, str], timeout_s: float, dispatch: DispatchRecord,
+    lane_cfg: LaneConfig, ledger: Ledger, runner: RunnerFn, saturation: Dict[str, Any], ts: float,
+    worktree_path: Optional[str] = None, workdir_path: Optional[str] = None, spec_file: Optional[str] = None,
     pre_submit_check: Optional[Callable[[], Optional[str]]] = None,
 ) -> Tuple[Optional[CommandResult], Optional[ExecutionResult]]:
     """Append write-ahead claim then invoke lane entry with uniform pre-exec vs post-submit handling."""
     if pre_submit_check is not None:
         check_err = pre_submit_check()
         if check_err is not None:
-            return None, _result_from_dispatch(
-                dispatch,
-                status="rejected",
-                submitted=False,
-                retryable=False,
-                slot_kept=False,
-                reason=check_err,
-            )
+            return None, _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=check_err)
     _append_write_ahead_claim(ledger, dispatch, lane_cfg, saturation["state"], ts)
     try:
         return _invoke_runner(runner, cmd, cwd=cwd, env=env, timeout=timeout_s), None
@@ -847,98 +648,60 @@ def _invoke_at_submit_point(
     except OSError as exc:
         if _is_pre_exec_os_error(exc):
             return None, _emit_before_submit(
-                ledger,
-                dispatch,
-                ts,
-                status="before_submit_point",
-                reason=f"{prefix}_exec_failed",
-                clears_write_ahead=True,
-                submit_point=lane_cfg.submit_point,
-                readings_state=saturation["state"],
-                saturation=saturation,
+                ledger, dispatch, ts, status="before_submit_point", reason=f"{prefix}_exec_failed", clears_write_ahead=True,
+                submit_point=lane_cfg.submit_point, readings_state=saturation["state"], saturation=saturation,
             )
         reason = f"{prefix}_io_error"
     except Exception:
         reason = f"{prefix}_runner_error"
-
     return None, _emit_unknown_submitted(
-        ledger,
-        dispatch,
-        ts,
-        submit_point=lane_cfg.submit_point,
-        reason=reason,
-        readings_state=saturation["state"],
-        saturation=saturation,
-        worktree_path=worktree_path,
-        workdir_path=workdir_path,
-        spec_file=spec_file,
+        ledger, dispatch, ts, submit_point=lane_cfg.submit_point, reason=reason, readings_state=saturation["state"],
+        saturation=saturation, worktree_path=worktree_path, workdir_path=workdir_path, spec_file=spec_file,
     )
 
 
 def resolve_writer_node_id(
-    events: Sequence[Mapping[str, Any]],
-    review_node_id: str,
-    *,
-    node: Optional[Mapping[str, Any]] = None,
-    state_dir: Optional[str] = None,
+    events: Sequence[Mapping[str, Any]], review_node_id: str, *, node: Optional[Mapping[str, Any]] = None, state_dir: Optional[str] = None,
 ) -> Optional[str]:
     """Single resolver mapping a review node id to its bound implement writer node id."""
     if node is not None and _is_canonical_str(node.get("review_of")):
         return node["review_of"]
     for ev in reversed(events):
-        if (
-            ev.get("type") == "graph_accepted"
-            and ev.get("node") == review_node_id
-            and _is_canonical_str(ev.get("writer_node_id"))
-        ):
+        if ev.get("type") == "graph_accepted" and ev.get("node") == review_node_id and _is_canonical_str(ev.get("writer_node_id")):
             return ev["writer_node_id"]
     if state_dir is None:
         return None
     for ev in reversed(events):
-        if (
-            ev.get("type") == "handover"
-            and _is_canonical_str(ev.get("split_sha256"))
-            and _is_canonical_str(ev.get("node"))
-        ):
-            safe_id = hashlib.sha256(ev["node"].encode("utf-8")).hexdigest()
-            split_path = os.path.join(state_dir, "handover-splits", safe_id + ".json")
-            try:
-                raw = Path(split_path).read_bytes()
-                if hashlib.sha256(raw).hexdigest() != ev["split_sha256"]:
-                    continue
-                split_nodes = json.loads(raw.decode("utf-8"))
-            except (OSError, ValueError):
+        if ev.get("type") != "handover" or not _is_canonical_str(ev.get("split_sha256")) or not _is_canonical_str(ev.get("node")):
+            continue
+        split_path = os.path.join(state_dir, "handover-splits", hashlib.sha256(ev["node"].encode("utf-8")).hexdigest() + ".json")
+        try:
+            raw = Path(split_path).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != ev["split_sha256"]:
                 continue
-            if isinstance(split_nodes, list):
-                for item in split_nodes:
-                    if not isinstance(item, Mapping):
-                        continue
-                    review_of = item.get("review_of")
-                    if item.get("id") == review_node_id and item.get("type") == "review" and _is_canonical_str(review_of):
-                        return review_of
+            split_nodes = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(split_nodes, list):
+            continue
+        for item in split_nodes:
+            review_of = item.get("review_of") if isinstance(item, Mapping) else None
+            if isinstance(item, Mapping) and item.get("id") == review_node_id and item.get("type") == "review" and _is_canonical_str(review_of):
+                return review_of
     return None
 
 
 def _bound_writer_completed_pair(
-    events: Sequence[Mapping[str, Any]],
-    state_dir: str,
-    review_node_id: str,
+    events: Sequence[Mapping[str, Any]], state_dir: str, review_node_id: str,
 ) -> Tuple[Optional[Mapping[str, Any]], Optional[Mapping[str, Any]]]:
     """Return (submit_ev, completed_receipt_ev) for a review node's bound writer when a valid commit is recorded."""
     writer_id = resolve_writer_node_id(events, review_node_id, state_dir=state_dir)
     if writer_id is None:
         return None, None
-
-    sub_idx = -1
-    sub_ev: Optional[Mapping[str, Any]] = None
+    sub_idx, sub_ev = -1, None
     for idx, ev in enumerate(events):
-        if (
-            ev.get("type") == "submit"
-            and ev.get("node") == writer_id
-            and ev.get("status") == "submitted"
-            and ev.get("state") in (None, "submitted")
-            and (ev.get("node_type") == "implement" or ev.get("placement") == LANE_IMPLEMENT)
-        ):
+        if (ev.get("type") == "submit" and ev.get("node") == writer_id and ev.get("status") == "submitted"
+                and ev.get("state") in (None, "submitted") and (ev.get("node_type") == "implement" or ev.get("placement") == LANE_IMPLEMENT)):
             sub_idx, sub_ev = idx, ev
     if sub_ev is None:
         return None, None
@@ -946,13 +709,10 @@ def _bound_writer_completed_pair(
     if not _is_canonical_str(task_id):
         return None, None
     assert isinstance(task_id, str)
-    pending = {
-        key: sub_ev.get(src)
-        for key, src in (
-            ("node", "node"), ("attempt", "attempt"), ("lane", "placement"), ("dispatch_id", "sample_ref"),
-            ("node_type", "node_type"), ("fence", "fence"), ("repo", "repo"), ("sha", "sha"),
-        )
-    }
+    pending = {key: sub_ev.get(src) for key, src in (
+        ("node", "node"), ("attempt", "attempt"), ("lane", "placement"), ("dispatch_id", "sample_ref"),
+        ("node_type", "node_type"), ("fence", "fence"), ("repo", "repo"), ("sha", "sha"),
+    )}
     latest_rec: Optional[Mapping[str, Any]] = None
     for ev in events[sub_idx + 1 :]:
         if ev.get("node") == writer_id and ev.get("type") in ("unknown_submitted", "reject"):
@@ -960,9 +720,9 @@ def _bound_writer_completed_pair(
             continue
         if _is_bound_terminal_receipt(ev, pending, task_id):
             latest_rec = ev
+    commit = None if latest_rec is None else latest_rec.get("commit")
     if latest_rec is None or latest_rec.get("status") != "completed" or latest_rec.get("exit_code") != 0:
         return None, None
-    commit = latest_rec.get("commit")
     if _is_canonical_str(commit) and _HEX40_RE.match(commit.lower()):
         return sub_ev, latest_rec
     return None, None
