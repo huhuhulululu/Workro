@@ -5,7 +5,10 @@ Each test locks one rule. Removing that rule makes the test fail.
 
 import datetime
 import json
+import multiprocessing
 import os
+import queue
+import stat
 import tempfile
 import threading
 import unittest
@@ -41,6 +44,28 @@ def _obs(timestamp, output, files, commit, command=None, failed=False):
         item["command"] = command
         item["failed"] = failed
     return item
+
+
+def _claim_handoff_race_worker(directory, rounds, barrier, results):
+    # One OS process. Each round waits until the latch is clear, then races claim_handoff.
+    for round_index in range(rounds):
+        barrier.wait(10)
+        status = "ok"
+        handoff = None
+        detail = ""
+        try:
+            decision = claim_handoff(
+                directory, "latch.json", "hop.json", 101, 100, 0, 6
+            )
+            handoff = bool(decision.handoff)
+            detail = decision.reason
+        except Exception as exc:
+            status = "error"
+            detail = "%s: %s" % (type(exc).__name__, exc)
+        try:
+            results.put((round_index, status, handoff, detail))
+        finally:
+            barrier.wait(10)
 
 
 class ThresholdHandoffTests(unittest.TestCase):
@@ -164,6 +189,82 @@ class LatchAndStateTests(unittest.TestCase):
             with open(latch_path, encoding="utf-8") as handle:
                 latch = json.loads(handle.read())
             self.assertEqual(latch["hop"], 1)
+
+    def test_process_race_allows_one_handoff_each_round(self):
+        workers = 4
+        rounds = 3
+        ctx = multiprocessing.get_context("spawn")
+        barrier = ctx.Barrier(workers + 1)
+        results = ctx.Queue()
+        started = []
+        with tempfile.TemporaryDirectory() as raw:
+            # Temp roots may be symlinks (macOS /var -> /private/var). The latch
+            # refuses a symlink state directory, so resolve before any child opens it.
+            root = os.path.realpath(raw)
+            real_state = os.path.join(root, "state")
+            os.mkdir(real_state, 0o700)
+            alias = os.path.join(root, "alias")
+            os.symlink(real_state, alias)
+            directory = os.path.realpath(alias)
+            self.assertEqual(directory, real_state)
+            self.assertFalse(os.path.islink(directory))
+            self.assertTrue(stat.S_ISDIR(os.lstat(directory).st_mode))
+            processes = [
+                ctx.Process(
+                    target=_claim_handoff_race_worker,
+                    args=(directory, rounds, barrier, results),
+                )
+                for _ in range(workers)
+            ]
+            try:
+                for process in processes:
+                    process.start()
+                    started.append(process)
+                for round_index in range(rounds):
+                    barrier.wait(10)
+                    barrier.wait(10)
+                    round_results = [results.get(timeout=5) for _ in range(workers)]
+                    self.assertEqual(
+                        {item[0] for item in round_results},
+                        {round_index},
+                    )
+                    self.assertTrue(all(item[1] == "ok" for item in round_results))
+                    winners = [item for item in round_results if item[2] is True]
+                    losers = [item for item in round_results if item[2] is False]
+                    self.assertEqual(len(winners), 1)
+                    self.assertEqual(winners[0][3], "over_threshold")
+                    self.assertEqual(len(losers), workers - 1)
+                    self.assertTrue(all(item[3] == "inflight" for item in losers))
+                    names = sorted(os.listdir(directory))
+                    self.assertEqual(names, ["hop.json", "latch.json"])
+                    for name in names:
+                        path = os.path.join(directory, name)
+                        info = os.lstat(path)
+                        self.assertTrue(stat.S_ISREG(info.st_mode))
+                        self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+                        with open(path, encoding="utf-8") as handle:
+                            payload = json.loads(handle.read())
+                        self.assertEqual(payload["hop"], 1)
+                        self.assertEqual(payload["measured"], 101)
+                        self.assertEqual(payload["threshold"], 100)
+                    for name in names:
+                        os.unlink(os.path.join(directory, name))
+                    self.assertEqual(os.listdir(directory), [])
+            finally:
+                for process in started:
+                    process.join(timeout=3)
+                    if process.is_alive():
+                        process.terminate()
+                        process.join(timeout=3)
+                while True:
+                    try:
+                        results.get_nowait()
+                    except queue.Empty:
+                        break
+                results.close()
+                results.cancel_join_thread()
+        for process in started:
+            self.assertEqual(process.exitcode, 0)
 
     def test_state_file_is_mode_0600_and_atomic(self):
         with tempfile.TemporaryDirectory() as directory:
