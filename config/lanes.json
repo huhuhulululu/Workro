@@ -160,6 +160,20 @@
       "source": "R:1051, plan §7"
     },
     {
+      "id": "instabox-vm",
+      "agent": "vm",
+      "account_lane": "instabox",
+      "placement": "vm_pro",
+      "priority": 0,
+      "key": "direct",
+      "status": "entry_present_unprobed",
+      "entry": "scripts/vm/keyless_entry.py",
+      "submit_point": "lease acquired",
+      "reject_codes": [2, 3, 4, 5, "REJECTED_PREFLIGHT"],
+      "probe": "provider caps and egress gate",
+      "source": "docs/specs/keyless-vm-entry.md"
+    },
+    {
       "id": "gemini-app",
       "agent": "agy",
       "account_lane": "gemini",

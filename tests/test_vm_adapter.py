@@ -13,8 +13,12 @@ from workro import keyallow, vm_adapter
 from workro.policy import ConfigFileError
 from workro.vm_adapter import (
     DEFAULT_LONG_RUNNING_RULES,
+    KEYLESS_ENV_ALLOWLIST,
     MAX_ESTIMATED_MINUTES,
+    MAX_OUTPUT_LIMIT,
+    MAX_TIMEOUT_S,
     LeaseResult,
+    RunResult,
     VMLeaseAdapter,
     is_long_running,
     load_lease_entry,
@@ -611,6 +615,268 @@ class SubprocessSandboxTests(unittest.TestCase):
             self.assertEqual(adapter.acquire(), LeaseResult("leased", handle="lease-cap"))
             self.assertEqual(adapter.acquire().status, "unknown")
             self.assertEqual(adapter.acquire().status, "unknown")
+
+    def test_env_allowlist_rejects_forbidden_home_ssh_and_legacy_key_vars(self):
+        with config_test_dir() as tmp:
+            cfg_dir, _, _ = _write_fake_entry(Path(tmp), [])
+            for forbidden in ("HOME", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "WORKRO_VM_SSH_KEY", "VM_SSH_KEY"):
+                with self.subTest(forbidden=forbidden):
+                    with self.assertRaises(ValueError):
+                        VMLeaseAdapter(config_dir=cfg_dir, env_allowlist=(forbidden,))
+
+
+class AdapterRunAndLegacyKeyGuardTests(unittest.TestCase):
+    def test_adapter_run_result_mapping_timeout_and_env(self):
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            big_stdout = "x" * (80 * 1024)  # > 64 KiB default cap, within 1 MiB run budget
+            cfg_dir, _, state_dir = _write_fake_entry(
+                root,
+                [
+                    (0, json.dumps({
+                        "status": "exited", "exit_code": 0, "stdout": big_stdout,
+                        "stderr": "", "duration_ms": 120,
+                    })),
+                    (0, json.dumps({
+                        "status": "exited", "exit_code": 7, "stdout": "fail",
+                        "stderr": "trace", "duration_ms": 55,
+                    })),
+                    (0, json.dumps({
+                        "status": "timeout", "timed_out": True, "stdout": "partial",
+                        "duration_ms": 120000,
+                    })),
+                    (0, json.dumps({
+                        "status": "killed", "signal": 9, "oom_killed": True, "stdout": "",
+                    })),
+                    (4, json.dumps({
+                        "status": "error", "error": "provider_channel_down", "http_status": 503,
+                    })),
+                ],
+            )
+            adapter = VMLeaseAdapter(
+                config_dir=cfg_dir,
+                timeout=30.0,
+                env_allowlist=KEYLESS_ENV_ALLOWLIST,
+            )
+            lease = LeaseResult("leased", handle="lease-run-1")
+
+            seen_timeouts = []
+            real_run_capped = vm_adapter._run_capped_detail
+
+            def spy_run_capped(argv, timeout, env, max_bytes):
+                seen_timeouts.append((timeout, max_bytes))
+                return real_run_capped(argv, timeout, env, max_bytes)
+
+            with patch.object(vm_adapter, "_run_capped_detail", side_effect=spy_run_capped):
+                r_ok = adapter.run(
+                    lease, ["--tarball", "/tmp/a.tar", "--suite-cmd", "true"],
+                    suite_timeout=120, run_overhead_s=60.0,
+                )
+                r_nz = adapter.run(
+                    lease, ["--tarball", "/tmp/a.tar", "--suite-cmd", "false", "--timeout", "10"],
+                    suite_timeout=10, run_overhead_s=3595.0,
+                )
+                r_to = adapter.run(lease, suite_timeout=120)
+                r_kill = adapter.run(lease, suite_timeout=60)
+                r_err = adapter.run(lease, suite_timeout=60)
+
+            self.assertEqual(r_ok.status, "exited")
+            self.assertEqual(r_ok.exit_code, 0)
+            self.assertEqual(len(r_ok.stdout), 80 * 1024)
+            self.assertEqual(r_ok.duration_ms, 120)
+            self.assertFalse(r_ok.ambiguous)
+
+            self.assertEqual(r_nz.status, "exited")
+            self.assertEqual(r_nz.exit_code, 7)
+            self.assertEqual(r_nz.stderr, "trace")
+
+            self.assertEqual(r_to.status, "timeout")
+            self.assertTrue(r_to.timed_out)
+
+            self.assertEqual(r_kill.status, "killed")
+            self.assertEqual(r_kill.signal, 9)
+            self.assertTrue(r_kill.oom_killed)
+
+            self.assertEqual(r_err.status, "error")
+            self.assertEqual(r_err.error, "provider_channel_down")
+            self.assertEqual(r_err.http_status, 503)
+
+            # Outer timeout exceeds default 30s and caps at MAX_TIMEOUT_S; output budget defaults to MAX_OUTPUT_LIMIT.
+            self.assertEqual(seen_timeouts[0], (180.0, MAX_OUTPUT_LIMIT))
+            self.assertEqual(seen_timeouts[1], (MAX_TIMEOUT_S, MAX_OUTPUT_LIMIT))
+
+            # run() did not consume lease, and forwarded --timeout without duplication.
+            self.assertFalse(lease._consumed)
+            calls = _read_calls(state_dir)
+            self.assertEqual(calls[0], "[run][lease-run-1][--tarball][/tmp/a.tar][--suite-cmd][true][--timeout][120]")
+            self.assertEqual(calls[1], "[run][lease-run-1][--tarball][/tmp/a.tar][--suite-cmd][false][--timeout][10]")
+
+    def test_run_rejects_invalid_timeout_no_clamping_and_conflicting_args(self):
+        with config_test_dir() as tmp:
+            cfg_dir, _, state_dir = _write_fake_entry(Path(tmp), [
+                (0, json.dumps({"status": "exited", "exit_code": 0})),
+            ])
+            adapter = VMLeaseAdapter(config_dir=cfg_dir)
+            lease = LeaseResult("leased", handle="lease-to")
+
+            for bad_timeout in (0, -1, 601, 1000, True, False, 60.0, 12.5, "60", None, 10**400):
+                with self.subTest(bad_timeout=bad_timeout):
+                    with self.assertRaises(ValueError):
+                        adapter.run(lease, suite_timeout=bad_timeout)
+
+            for bad_overhead in (-1, -0.1, True, float("nan"), float("inf"), 3601, "10"):
+                with self.subTest(bad_overhead=bad_overhead):
+                    with self.assertRaises(ValueError):
+                        adapter.run(lease, suite_timeout=60, run_overhead_s=bad_overhead)
+
+            for bad_cap in (0, -1, True, 1.5, MAX_OUTPUT_LIMIT + 1):
+                with self.subTest(bad_cap=bad_cap):
+                    with self.assertRaises(ValueError):
+                        adapter.run(lease, suite_timeout=60, max_output_bytes=bad_cap)
+
+            for bad_args in (
+                ["--timeout", "61"],
+                ["--timeout=61"],
+                ["--timeout"],
+                "not-a-list",
+                ["--cmd", "bad\x00val"],
+            ):
+                with self.subTest(bad_args=bad_args):
+                    with self.assertRaises(ValueError):
+                        adapter.run(lease, bad_args, suite_timeout=60)
+
+            self.assertEqual(_read_calls(state_dir), [])
+
+    def test_run_requires_unconsumed_leased_handle(self):
+        with config_test_dir() as tmp:
+            cfg_dir, _, state_dir = _write_fake_entry(Path(tmp), [
+                (0, json.dumps({"status": "released"})),
+            ])
+            adapter = VMLeaseAdapter(config_dir=cfg_dir)
+
+            with self.assertRaises(ValueError):
+                adapter.run("lease-1", suite_timeout=30)
+            with self.assertRaises(ValueError):
+                adapter.run(LeaseResult("leased", handle="--bad"), suite_timeout=30)
+
+            for non_leased in (
+                LeaseResult("unknown"),
+                LeaseResult("denied"),
+                LeaseResult("cooling_down"),
+                LeaseResult("released", handle="lease-1"),
+            ):
+                with self.subTest(non_leased=non_leased):
+                    res = adapter.run(non_leased, suite_timeout=30)
+                    self.assertEqual(res.status, "error")
+                    self.assertEqual(res.error, "not_definitively_leased")
+            self.assertEqual(_read_calls(state_dir), [])
+
+            lease = LeaseResult("leased", handle="lease-once")
+            self.assertEqual(adapter.release(lease).status, "released")
+            after_rel = adapter.run(lease, suite_timeout=30)
+            self.assertEqual(after_rel.status, "error")
+            self.assertEqual(after_rel.error, "lease_already_consumed")
+            self.assertEqual(_read_calls(state_dir), ["[release][lease-once]"])
+
+    def test_run_fail_closed_on_malformed_contradictory_overflow_and_outer_timeout(self):
+        cases = [
+            ("empty_stdout", (0, ""), "malformed_run_output"),
+            ("invalid_json", (0, "{broken"), "malformed_run_output"),
+            ("duplicate_key", (0, '{"status":"error","status":"exited","exit_code":0}'), "malformed_run_output"),
+            ("invalid_utf8", (0, b"\xff\xfe"), "malformed_run_output"),
+            ("lease_status_not_run", (0, json.dumps({"status": "leased", "handle": "h1"})), "malformed_run_output"),
+            ("bool_exit_code", (0, json.dumps({"status": "exited", "exit_code": True})), "malformed_run_output"),
+            ("neg_duration", (0, json.dumps({"status": "exited", "exit_code": 0, "duration_ms": -1})), "malformed_run_output"),
+            ("exited_missing_code", (0, json.dumps({"status": "exited"})), "contradictory_exited_result"),
+            ("exited_with_timed_out", (0, json.dumps({"status": "exited", "exit_code": 0, "timed_out": True})), "contradictory_exited_result"),
+            ("exited_with_http_500", (0, json.dumps({"status": "exited", "exit_code": 0, "http_status": 500})), "contradictory_exited_result"),
+            ("timeout_with_false", (0, json.dumps({"status": "timeout", "timed_out": False})), "contradictory_timeout_result"),
+            ("ambiguous_exited", (0, json.dumps({"status": "exited", "exit_code": 0, "ambiguous": True})), "ambiguous_run_result"),
+            ("rc2_claiming_exited", (2, json.dumps({"status": "exited", "exit_code": 0})), "contradictory_run_rc_2"),
+            ("rc3_claiming_exited", (3, json.dumps({"status": "exited", "exit_code": 0})), "contradictory_run_rc_3"),
+            ("rc4_claiming_exited", (4, json.dumps({"status": "exited", "exit_code": 0})), "contradictory_run_rc_4"),
+            ("unexpected_rc_5", (5, json.dumps({"status": "exited", "exit_code": 0})), "unexpected_rc_5"),
+            ("unexpected_rc_1", (1, ""), "unexpected_rc_1"),
+            ("signal_sigterm", (0, "", "sigterm"), "unexpected_rc_-15"),
+            ("outer_timeout", (0, "", "hang"), "outer_timeout"),
+            ("output_flood", (0, "", "flood"), "output_overflow"),
+        ]
+        for label, resp, expected_err in cases:
+            with self.subTest(case=label), config_test_dir() as tmp:
+                cfg_dir, _, state_dir = _write_fake_entry(Path(tmp), [resp])
+                adapter = VMLeaseAdapter(config_dir=cfg_dir)
+                lease = LeaseResult("leased", handle="lease-fc")
+                ctx = _deterministic_timeout(state_dir / "ready_1") if label == "outer_timeout" else nullcontext()
+                with ctx:
+                    res = adapter.run(lease, suite_timeout=30, max_output_bytes=4096)
+                self.assertEqual(res.status, "error")
+                self.assertTrue(res.ambiguous)
+                self.assertEqual(res.error, expected_err)
+                if label == "outer_timeout":
+                    self.assertTrue(res.timed_out)
+                if label == "output_flood":
+                    self.assertTrue(res.truncated)
+
+    def test_run_exact_1mib_cap_passes_and_1mib_plus_1_overflows(self):
+        prefix = '{"status":"exited","exit_code":0,"stdout":"'
+        suffix = '"}'
+        exact_fill = MAX_OUTPUT_LIMIT - len(prefix) - len(suffix)
+        exact_1mib = prefix + ("a" * exact_fill) + suffix
+        self.assertEqual(len(exact_1mib.encode("utf-8")), MAX_OUTPUT_LIMIT)
+
+        with config_test_dir() as tmp:
+            cfg_dir, _, _ = _write_fake_entry(Path(tmp), [
+                (0, exact_1mib),
+                (0, exact_1mib + " "),
+            ])
+            adapter = VMLeaseAdapter(config_dir=cfg_dir)
+            lease = LeaseResult("leased", handle="lease-1mib")
+            r_exact = adapter.run(lease, suite_timeout=60)
+            self.assertEqual(r_exact.status, "exited")
+            self.assertEqual(r_exact.exit_code, 0)
+            self.assertEqual(len(r_exact.stdout), exact_fill)
+
+            r_over = adapter.run(lease, suite_timeout=60)
+            self.assertEqual(r_over.status, "error")
+            self.assertTrue(r_over.truncated)
+            self.assertEqual(r_over.error, "output_overflow")
+
+    def test_legacy_ssh_key_guard_refuses_acquire_and_run_with_zero_child_calls(self):
+        for var_name in ("WORKRO_VM_SSH_KEY", "VM_SSH_KEY"):
+            for val in ("/tmp/legacy-id", ""):
+                with self.subTest(var=var_name, val=val), config_test_dir() as tmp:
+                    cfg_dir, _, state_dir = _write_fake_entry(Path(tmp), [
+                        (0, json.dumps({"status": "leased", "handle": "lease-never"})),
+                    ])
+                    # Explicit env containing legacy key var (recorded in __init__ before _build_env).
+                    adapter = VMLeaseAdapter(
+                        env={"WORKRO_CONFIG_DIR": str(cfg_dir), var_name: val},
+                    )
+                    acq = adapter.acquire()
+                    self.assertEqual(acq, LeaseResult("denied", reason="legacy_ssh_key_forbidden"))
+                    run_res = adapter.run(LeaseResult("leased", handle="lease-x"), suite_timeout=30)
+                    self.assertEqual(run_res, RunResult(status="error", error="legacy_ssh_key_forbidden"))
+                    self.assertEqual(_read_calls(state_dir), [])
+
+                    # Implicit env (env=None): recorded from os.environ in __init__ AND re-checked on call.
+                    with patch.dict(os.environ, {var_name: val}, clear=False):
+                        a_init = VMLeaseAdapter(config_dir=cfg_dir)
+                    # Even after removing from os.environ, __init__ recorded it.
+                    self.assertEqual(a_init.acquire(), LeaseResult("denied", reason="legacy_ssh_key_forbidden"))
+                    self.assertEqual(
+                        a_init.run(LeaseResult("leased", handle="lease-x"), suite_timeout=30),
+                        RunResult(status="error", error="legacy_ssh_key_forbidden"),
+                    )
+
+                    # Clean at __init__ (env=None), then poisoned in os.environ before call.
+                    a_late = VMLeaseAdapter(config_dir=cfg_dir)
+                    with patch.dict(os.environ, {var_name: val}, clear=False):
+                        self.assertEqual(a_late.acquire(), LeaseResult("denied", reason="legacy_ssh_key_forbidden"))
+                        self.assertEqual(
+                            a_late.run(LeaseResult("leased", handle="lease-x"), suite_timeout=30),
+                            RunResult(status="error", error="legacy_ssh_key_forbidden"),
+                        )
+                    self.assertEqual(_read_calls(state_dir), [])
 
 
 if __name__ == "__main__":

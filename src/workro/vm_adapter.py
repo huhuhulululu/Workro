@@ -13,12 +13,13 @@ import json
 import math
 import os
 import selectors
+import signal
 import stat
 import subprocess
 import threading
 import time
 from types import MappingProxyType
-from typing import Optional
+from typing import Optional, Union
 
 from .keyallow import _is_strict_command
 from .policy import read_config_object, resolve_config_dir
@@ -30,11 +31,20 @@ DEFAULT_LONG_RUNNING_RULES = MappingProxyType({
 })
 MAX_ESTIMATED_MINUTES = 10080
 MAX_TIMEOUT_S = 3600.0
+MIN_SUITE_TIMEOUT_S = 1
+MAX_SUITE_TIMEOUT_S = 600
+DEFAULT_RUN_OVERHEAD_S = 60.0
 DEFAULT_MAX_OUTPUT_BYTES = 65536
 MAX_OUTPUT_LIMIT = 1048576
 QUIET_HTTP_CODES = frozenset({401, 403, 429})
 DENY_HTTP_CODES = frozenset({400, 404, 422})
+KEYLESS_ENV_ALLOWLIST = ("PROVIDER_CMD", "PROVIDER_REPO", "VM_STATE", "TMPDIR", "LANG", "LC_ALL")
+FORBIDDEN_LEGACY_KEY_VARS = frozenset({"WORKRO_VM_SSH_KEY", "VM_SSH_KEY"})
+FORBIDDEN_ENV_ALLOWLIST_VARS = frozenset({
+    "HOME", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "WORKRO_VM_SSH_KEY", "VM_SSH_KEY",
+})
 _VALID_STATUSES = frozenset({"leased", "denied", "cooling_down", "unknown", "released"})
+_VALID_RUN_STATUSES = frozenset({"exited", "timeout", "killed", "error"})
 _CONSUME_LOCK = threading.Lock()
 
 
@@ -45,6 +55,24 @@ class LeaseResult:
     reason: str = ""
     http_status: Optional[int] = None
     _consumed: bool = field(default=False, init=False, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class RunResult:
+    status: str
+    exit_code: Optional[int] = None
+    signal: Optional[Union[int, str]] = None
+    timed_out: bool = False
+    oom_killed: bool = False
+    truncated: bool = False
+    invalid_utf8: bool = False
+    stdout: str = ""
+    stderr: str = ""
+    error: str = ""
+    duration_ms: Optional[int] = None
+    raw_rc: Optional[int] = None
+    http_status: Optional[int] = None
+    ambiguous: bool = False
 
 
 def _clean_token(v, allow_dash=False):
@@ -102,10 +130,60 @@ def load_lease_entry(config_dir=None, env=None):
     return _validate_entry(cfg.get("vm_lease_entry"))
 
 
+def _has_forbidden_legacy_key_env(source_env):
+    if source_env is None:
+        return False
+    return any(
+        key in source_env and source_env.get(key) is not None
+        for key in FORBIDDEN_LEGACY_KEY_VARS
+    )
+
+
+def _valid_suite_timeout(v):
+    return type(v) is int and MIN_SUITE_TIMEOUT_S <= v <= MAX_SUITE_TIMEOUT_S
+
+
+def _valid_run_overhead(v):
+    if type(v) not in (int, float):
+        return False
+    try:
+        val = float(v)
+    except OverflowError:
+        return False
+    return math.isfinite(val) and 0.0 <= val <= MAX_TIMEOUT_S
+
+
+def _prepare_run_args(args, suite_timeout):
+    clean = _validate_args(args)
+    expected = str(suite_timeout)
+    found = False
+    idx = 0
+    while idx < len(clean):
+        tok = clean[idx]
+        if tok == "--":
+            break
+        if tok == "--timeout":
+            if idx + 1 >= len(clean) or clean[idx + 1] != expected:
+                raise ValueError("conflicting --timeout in run args")
+            found = True
+            idx += 2
+            continue
+        if tok.startswith("--timeout="):
+            if tok[len("--timeout="):] != expected:
+                raise ValueError("conflicting --timeout in run args")
+            found = True
+        idx += 1
+    if not found:
+        clean.extend(["--timeout", expected])
+    return clean
+
+
 def _build_env(source_env, allowlist):
     if (not isinstance(allowlist, (list, tuple, set, frozenset))
             or any(not _clean_token(k, True) or "=" in k for k in allowlist)):
         raise ValueError("env_allowlist must be a collection of clean variable names")
+    if any(k in FORBIDDEN_ENV_ALLOWLIST_VARS for k in allowlist):
+        raise ValueError("env_allowlist contains forbidden variable")
     src = os.environ if source_env is None else source_env
     raw_path = src.get("PATH") or os.environ.get("PATH") or os.defpath
     out = {"PATH": raw_path if (type(raw_path) is str and "\x00" not in raw_path) else os.defpath}
@@ -118,15 +196,31 @@ def _build_env(source_env, allowlist):
     return out
 
 
-def _run_capped(argv, timeout, env, max_bytes):
+def _kill_process_group(proc):
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_capped_detail(argv, timeout, env, max_bytes):
     deadline = time.monotonic() + timeout
     try:
         proc = subprocess.Popen(
             argv, shell=False, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+            start_new_session=(os.name == "posix"),
         )
     except OSError:
-        return None, None
+        return None, None, "spawn_failed"
     chunks, total = [], 0
     try:
         with selectors.DefaultSelector() as sel:
@@ -141,18 +235,27 @@ def _run_capped(argv, timeout, env, max_bytes):
                     break
                 total += len(data)
                 if total > max_bytes:
-                    proc.kill()
+                    _kill_process_group(proc)
                     proc.wait()
-                    return None, None
+                    return None, None, "output_overflow"
                 chunks.append(data)
         rc = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-    except (OSError, subprocess.TimeoutExpired):
-        proc.kill()
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
         proc.wait()
-        return None, None
+        return None, None, "outer_timeout"
+    except OSError:
+        _kill_process_group(proc)
+        proc.wait()
+        return None, None, "exec_failed"
     finally:
         proc.stdout.close()
-    return rc, b"".join(chunks)
+    return rc, b"".join(chunks), None
+
+
+def _run_capped(argv, timeout, env, max_bytes):
+    rc, raw, _ = _run_capped_detail(argv, timeout, env, max_bytes)
+    return rc, raw
 
 
 def _parse_output(raw):
@@ -170,6 +273,263 @@ def _parse_output(raw):
             or (doc.get("reason") is not None and type(doc["reason"]) is not str)):
         return None
     return doc
+
+
+def _parse_run_output(raw):
+    try:
+        text = raw.decode("utf-8", errors="strict").strip()
+        if not text:
+            return None
+        doc = json.loads(text, object_pairs_hook=unique_object)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if type(doc) is not dict:
+        return None
+    status = doc.get("status")
+    if type(status) is not str or status not in _VALID_RUN_STATUSES:
+        return None
+    sig = doc.get("signal")
+    if sig is not None and not (type(sig) is int or (type(sig) is str and bool(sig) and sig == sig.strip())):
+        return None
+    for int_field in ("exit_code", "raw_rc", "http_status"):
+        val = doc.get(int_field)
+        if val is not None and type(val) is not int:
+            return None
+    dur = doc.get("duration_ms")
+    if dur is not None and (type(dur) is not int or dur < 0):
+        return None
+    ver = doc.get("v")
+    if ver is not None and (type(ver) is not int or ver < 1):
+        return None
+    for bool_field in ("timed_out", "oom_killed", "truncated", "invalid_utf8", "ambiguous"):
+        val = doc.get(bool_field)
+        if val is not None and type(val) is not bool:
+            return None
+    for str_field in ("stdout", "stderr", "error", "reason"):
+        val = doc.get(str_field)
+        if val is not None and type(val) is not str:
+            return None
+    return doc
+
+
+def _map_run_result(rc, doc, *, fail_reason=None):
+    if rc is None:
+        err = fail_reason or "run_failed"
+        return RunResult(
+            status="error",
+            timed_out=(err == "outer_timeout"),
+            truncated=(err == "output_overflow"),
+            error=err,
+            ambiguous=True,
+        )
+    if rc not in (0, 2, 3, 4):
+        code = doc.get("http_status") if isinstance(doc, dict) else None
+        return RunResult(
+            status="error",
+            error=f"unexpected_rc_{rc}",
+            raw_rc=rc,
+            http_status=code,
+            ambiguous=True,
+        )
+    if doc is None:
+        return RunResult(
+            status="error",
+            error="malformed_run_output",
+            raw_rc=rc,
+            ambiguous=True,
+        )
+
+    st = doc["status"]
+    exit_code = doc.get("exit_code")
+    sig = doc.get("signal")
+    timed_out_raw = doc.get("timed_out")
+    timed_out = timed_out_raw if timed_out_raw is not None else (st == "timeout")
+    oom_killed = bool(doc.get("oom_killed", False))
+    truncated = bool(doc.get("truncated", False))
+    invalid_utf8 = bool(doc.get("invalid_utf8", False))
+    stdout = doc.get("stdout") or ""
+    stderr = doc.get("stderr") or ""
+    error = doc.get("error") or doc.get("reason") or ""
+    duration_ms = doc.get("duration_ms")
+    raw_rc = doc.get("raw_rc") if doc.get("raw_rc") is not None else rc
+    http_status = doc.get("http_status")
+    ambiguous = bool(doc.get("ambiguous", False))
+
+    if ambiguous:
+        return RunResult(
+            status="error",
+            exit_code=exit_code,
+            signal=sig,
+            timed_out=timed_out,
+            oom_killed=oom_killed,
+            truncated=truncated,
+            invalid_utf8=invalid_utf8,
+            stdout=stdout,
+            stderr=stderr,
+            error=error or "ambiguous_run_result",
+            duration_ms=duration_ms,
+            raw_rc=raw_rc,
+            http_status=http_status,
+            ambiguous=True,
+        )
+
+    if rc in (2, 3, 4):
+        if st != "error":
+            return RunResult(
+                status="error",
+                exit_code=exit_code,
+                signal=sig,
+                timed_out=timed_out,
+                oom_killed=oom_killed,
+                truncated=truncated,
+                invalid_utf8=invalid_utf8,
+                stdout=stdout,
+                stderr=stderr,
+                error=error or f"contradictory_run_rc_{rc}",
+                duration_ms=duration_ms,
+                raw_rc=raw_rc,
+                http_status=http_status,
+                ambiguous=True,
+            )
+        return RunResult(
+            status="error",
+            exit_code=exit_code,
+            signal=sig,
+            timed_out=timed_out,
+            oom_killed=oom_killed,
+            truncated=truncated,
+            invalid_utf8=invalid_utf8,
+            stdout=stdout,
+            stderr=stderr,
+            error=error or f"run_rc_{rc}",
+            duration_ms=duration_ms,
+            raw_rc=raw_rc,
+            http_status=http_status,
+            ambiguous=False,
+        )
+
+    # rc == 0 and not ambiguous
+    if st == "exited":
+        if exit_code is None or timed_out or oom_killed or error or http_status not in (None, 200):
+            return RunResult(
+                status="error",
+                exit_code=exit_code,
+                signal=sig,
+                timed_out=timed_out,
+                oom_killed=oom_killed,
+                truncated=truncated,
+                invalid_utf8=invalid_utf8,
+                stdout=stdout,
+                stderr=stderr,
+                error=error or "contradictory_exited_result",
+                duration_ms=duration_ms,
+                raw_rc=raw_rc,
+                http_status=http_status,
+                ambiguous=True,
+            )
+        return RunResult(
+            status="exited",
+            exit_code=exit_code,
+            signal=sig,
+            timed_out=False,
+            oom_killed=False,
+            truncated=truncated,
+            invalid_utf8=invalid_utf8,
+            stdout=stdout,
+            stderr=stderr,
+            error="",
+            duration_ms=duration_ms,
+            raw_rc=raw_rc,
+            http_status=http_status,
+            ambiguous=False,
+        )
+
+    if st == "timeout":
+        if timed_out_raw is False or http_status not in (None, 200):
+            return RunResult(
+                status="error",
+                exit_code=exit_code,
+                signal=sig,
+                timed_out=timed_out,
+                oom_killed=oom_killed,
+                truncated=truncated,
+                invalid_utf8=invalid_utf8,
+                stdout=stdout,
+                stderr=stderr,
+                error=error or "contradictory_timeout_result",
+                duration_ms=duration_ms,
+                raw_rc=raw_rc,
+                http_status=http_status,
+                ambiguous=True,
+            )
+        return RunResult(
+            status="timeout",
+            exit_code=exit_code,
+            signal=sig,
+            timed_out=True,
+            oom_killed=oom_killed,
+            truncated=truncated,
+            invalid_utf8=invalid_utf8,
+            stdout=stdout,
+            stderr=stderr,
+            error=error,
+            duration_ms=duration_ms,
+            raw_rc=raw_rc,
+            http_status=http_status,
+            ambiguous=False,
+        )
+
+    if st == "killed":
+        if http_status not in (None, 200):
+            return RunResult(
+                status="error",
+                exit_code=exit_code,
+                signal=sig,
+                timed_out=timed_out,
+                oom_killed=oom_killed,
+                truncated=truncated,
+                invalid_utf8=invalid_utf8,
+                stdout=stdout,
+                stderr=stderr,
+                error=error or "contradictory_killed_result",
+                duration_ms=duration_ms,
+                raw_rc=raw_rc,
+                http_status=http_status,
+                ambiguous=True,
+            )
+        return RunResult(
+            status="killed",
+            exit_code=exit_code,
+            signal=sig,
+            timed_out=timed_out,
+            oom_killed=oom_killed,
+            truncated=truncated,
+            invalid_utf8=invalid_utf8,
+            stdout=stdout,
+            stderr=stderr,
+            error=error,
+            duration_ms=duration_ms,
+            raw_rc=raw_rc,
+            http_status=http_status,
+            ambiguous=False,
+        )
+
+    return RunResult(
+        status="error",
+        exit_code=exit_code,
+        signal=sig,
+        timed_out=timed_out,
+        oom_killed=oom_killed,
+        truncated=truncated,
+        invalid_utf8=invalid_utf8,
+        stdout=stdout,
+        stderr=stderr,
+        error=error or "run_error",
+        duration_ms=duration_ms,
+        raw_rc=raw_rc,
+        http_status=http_status,
+        ambiguous=False,
+    )
 
 
 def _map_result(mode, rc, doc, handle=None):
@@ -205,10 +565,18 @@ class VMLeaseAdapter:
             raise ValueError("timeout must be a finite number in (0, 3600]")
         if type(max_output_bytes) is not int or not (1 <= max_output_bytes <= MAX_OUTPUT_LIMIT):
             raise ValueError("max_output_bytes must be an int in [1, 1048576]")
+        self._env_is_implicit = env is None
+        src_env = os.environ if env is None else env
+        self._legacy_ssh_key_present = _has_forbidden_legacy_key_env(src_env)
         self.entry = load_lease_entry(config_dir=config_dir, env=env)
         self.timeout = float(timeout)
         self.max_output_bytes = max_output_bytes
         self._child_env = _build_env(env, env_allowlist)
+
+    def _has_legacy_ssh_key(self):
+        return self._legacy_ssh_key_present or (
+            self._env_is_implicit and _has_forbidden_legacy_key_env(os.environ)
+        )
 
     def _exec(self, cmd, args):
         argv = [_validate_entry(self.entry), cmd] + _validate_args(args)
@@ -217,7 +585,36 @@ class VMLeaseAdapter:
 
     def acquire(self, args=()):
         """Statelessly call external acquire and map to leased/denied/cooling_down/unknown."""
+        if self._has_legacy_ssh_key():
+            return LeaseResult("denied", reason="legacy_ssh_key_forbidden")
         return _map_result("acquire", *self._exec("acquire", args))
+
+    def run(self, lease, args=(), *, suite_timeout, run_overhead_s=DEFAULT_RUN_OVERHEAD_S,
+            max_output_bytes=MAX_OUTPUT_LIMIT):
+        """Run a test suite on an unconsumed leased handle with dedicated timeout/output budgets."""
+        if type(lease) is not LeaseResult:
+            raise ValueError("run requires a LeaseResult")
+        if self._has_legacy_ssh_key():
+            return RunResult(status="error", error="legacy_ssh_key_forbidden")
+        if not _valid_suite_timeout(suite_timeout):
+            raise ValueError("suite_timeout must be an int in [1, 600]")
+        if not _valid_run_overhead(run_overhead_s):
+            raise ValueError("run_overhead_s must be a finite number in [0, 3600]")
+        if type(max_output_bytes) is not int or not (1 <= max_output_bytes <= MAX_OUTPUT_LIMIT):
+            raise ValueError("max_output_bytes must be an int in [1, 1048576]")
+        if lease.status != "leased":
+            return RunResult(status="error", error="not_definitively_leased")
+        if not _clean_token(lease.handle):
+            raise ValueError("leased handle must be a clean non-empty token")
+        with _CONSUME_LOCK:
+            if lease._consumed:
+                return RunResult(status="error", error="lease_already_consumed")
+        run_args = _prepare_run_args(args, suite_timeout)
+        outer_timeout = min(MAX_TIMEOUT_S, float(suite_timeout) + float(run_overhead_s))
+        argv = [_validate_entry(self.entry), "run", lease.handle] + run_args
+        rc, raw, fail_reason = _run_capped_detail(argv, outer_timeout, self._child_env, max_output_bytes)
+        doc = None if raw is None else _parse_run_output(raw)
+        return _map_run_result(rc, doc, fail_reason=fail_reason)
 
     def release(self, lease, args=()):
         """Send release once for a fresh leased LeaseResult; refuse reuse in any adapter."""
