@@ -1087,11 +1087,13 @@ def check_ci_workflow(repo_root: Path) -> List[str]:
     if re.search(r"(?i)\bself-hosted\b", non_comment_text):
         violations.append("ci.yml must not use self-hosted runners on a public repo")
 
-    allowed_runners = {"ubuntu-latest", "macos-latest", "${{ matrix.os }}"}
+    allowed_runners = {"ubuntu-latest", "ubuntu-24.04", "macos-latest", "${{ matrix.os }}"}
     for m in re.finditer(r"(?m)^\s*(?:runs-on|-\s*os|os):\s*([^\r\n]+)", non_comment_text):
         runner = m.group(1).strip().strip("'\"")
         if runner not in allowed_runners:
-            violations.append(f"ci.yml runner must be GitHub-hosted (ubuntu-latest/macos-latest), got {runner!r}")
+            violations.append(
+                f"ci.yml runner must be GitHub-hosted (ubuntu-latest/ubuntu-24.04/macos-latest), got {runner!r}"
+            )
 
     if (
         re.search(r"(?ms)os:\s*macos-latest\s*\n\s*python-version:\s*[\"']?3\.9[\"']?", non_comment_text)
@@ -1577,6 +1579,30 @@ class TestBoundaryRulesNegative(unittest.TestCase):
                     self.assertTrue(any("not readable" in h for h in perm_hits), perm_hits)
                 finally:
                     os.chmod(unreadable, 0o600)
+
+    def test_ci_workflow_runner_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            workflow = (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    env:\n"
+                "      UBUNTU: ubuntu-latest\n"
+                "      MACOS: macos-latest\n"
+                "      PYTHON_39: '3.9'\n"
+                "      PYTHON_312: '3.12'\n"
+                "    steps:\n"
+                "      - run: PYTHONPATH=src python -m unittest discover -s tests -v\n"
+                "        # skipped=\n"
+            )
+            self._write(root, ".github/workflows/ci.yml", workflow)
+            self.assertEqual([], check_ci_workflow(root))
+            self._write(root, ".github/workflows/ci.yml", workflow.replace("ubuntu-24.04", "self-hosted"))
+            self.assertIn(
+                "ci.yml must not use self-hosted runners on a public repo",
+                check_ci_workflow(root),
+            )
 
     def test_negative_ci_apt_and_skip_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
