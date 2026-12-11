@@ -1,0 +1,206 @@
+"""Read-only per-run bench report over ledger.jsonl and runs/."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .exec_local import _KNOWN_REMOTE_PLACEMENTS
+from .export import _ReadOnlyLedger, _open_regular_readonly, _parse_timestamp
+from .route import BASE_AGENT_ALLOWED_PLACEMENTS
+from .scheduler import is_needs_human_receipt
+
+_PLACEMENTS = _KNOWN_REMOTE_PLACEMENTS | {"local", "vm"} | set().union(*BASE_AGENT_ALLOWED_PLACEMENTS.values())
+
+_SUFFIXES = ("-accept-guard.json", "-handover.json", "-report.json", "-spec.md")
+
+def _owns(node: str, run_id: str) -> bool:
+    return node == run_id or node.startswith(run_id + "-")
+
+def _discover(state_dir: str):
+    runs_dir = os.path.join(state_dir, "runs")
+    if not os.path.isdir(runs_dir) or os.path.islink(runs_dir):
+        return [], {}
+    run_ids, bound = [], {}
+    for name in sorted(os.listdir(runs_dir)):
+        path = os.path.join(runs_dir, name)
+        if not os.path.isdir(path) or os.path.islink(path):
+            continue
+        run_ids.append(name)
+        for fname in os.listdir(path):
+            full = os.path.join(path, fname)
+            if not os.path.isfile(full) or os.path.islink(full):
+                continue
+            for suffix in _SUFFIXES:
+                if not fname.endswith(suffix) or len(fname) <= len(suffix):
+                    continue
+                node = fname[: -len(suffix)]
+                current = bound.get(node)
+                better = _owns(node, name) and not (_owns(node, current or "") and len(current or "") >= len(name))
+                if current is None or better:
+                    bound[node] = name
+                break
+    return run_ids, bound
+
+def _role(node: str, event: Mapping[str, Any]) -> Optional[str]:
+    kind = event.get("node_type")
+    if kind == "implement":
+        return "writer"
+    if kind == "review":
+        return "reviewer"
+    if node.endswith("-impl"):
+        return "writer"
+    return "reviewer" if "-rev" in node else None
+
+def _route(events: Sequence[Mapping[str, Any]], node: str, attempt: Any, fence: Any):
+    found = None
+    for event in events:
+        same = event.get("type") == "route" and event.get("node") == node
+        if same and event.get("attempt") == attempt and event.get("fence") == fence:
+            found = event
+    return found
+
+def _text(event: Optional[Mapping[str, Any]], key: str) -> Optional[str]:
+    raw = event.get(key) if event else None
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+def _slot(submit: Mapping[str, Any], route: Optional[Mapping[str, Any]]) -> Tuple[str, str]:
+    if route:
+        return _text(route, "lane") or "unknown", _text(route, "placement") or "unknown"
+    place = _text(submit, "placement")
+    return _text(submit, "lane") or "unknown", place if place in _PLACEMENTS else "unknown"
+
+def _wall_clock(events: Sequence[Mapping[str, Any]]) -> Optional[float]:
+    starts, ends = [], []
+    for event in events:
+        stamp = _parse_timestamp(event.get("timestamp"))
+        kind = event.get("type")
+        if stamp is None:
+            continue
+        if kind == "submit":
+            starts.append(stamp)
+        elif kind in ("receipt", "pr_opened"):
+            ends.append(stamp)
+    if not starts or not ends:
+        return None
+    return round((max(ends) - min(starts)).total_seconds(), 6)
+
+def _interrupt(event: Mapping[str, Any]) -> bool:
+    if event.get("type") != "receipt":
+        return False
+    reason, lines = event.get("reason"), event.get("ask_lines")
+    waiting = isinstance(reason, str) and reason.split(":", 1)[0] == "waiting_on_human"
+    asked = isinstance(lines, list) and any(isinstance(line, str) and line.strip() for line in lines)
+    return bool(is_needs_human_receipt(event) or waiting or asked)
+
+def _spend(events: Sequence[Mapping[str, Any]]) -> Any:
+    total = None
+    for event in events:
+        usage = event.get("usage")
+        cost = usage.get("cost_usd") if isinstance(usage, dict) else None
+        if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost < 0:
+            continue
+        total = float(cost) if total is None else total + float(cost)
+    return "unknown" if total is None else round(total, 6)
+
+def _summarize(run_id: str, events: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    writers: Dict[Tuple[str, str], int] = {}
+    reviewers: Dict[Tuple[str, str], int] = {}
+    local_writers = local_reviewers = 0
+    for event in events:
+        if event.get("type") != "submit":
+            continue
+        node = event.get("node")
+        if not isinstance(node, str) or not node:
+            continue
+        role = _role(node, event)
+        if role is None:
+            continue
+        lane, place = _slot(event, _route(events, node, event.get("attempt"), event.get("fence")))
+        bucket = writers if role == "writer" else reviewers
+        bucket[(lane, place)] = bucket.get((lane, place), 0) + 1
+        if place == "local":
+            local_writers += role == "writer"
+            local_reviewers += role == "reviewer"
+    groups = lambda counts: [{"lane": lane, "placement": place, "count": counts[(lane, place)]} for lane, place in sorted(counts)]
+    return {
+        "run_id": run_id,
+        "wall_clock_s": _wall_clock(events),
+        "writers": groups(writers),
+        "reviewers": groups(reviewers),
+        "local_writers": local_writers,
+        "local_reviewers": local_reviewers,
+        "rework_rounds": sum(1 for event in events if event.get("type") == "reject" and event.get("reason") == "review_rework"),
+        "human_interrupts": sum(1 for event in events if _interrupt(event)),
+        "prs_opened": sum(1 for event in events if event.get("type") == "pr_opened"),
+        "paid_spend": _spend(events),
+    }
+
+def _load(path: str):
+    fd = _open_regular_readonly(path)
+    events, skipped = [], 0
+    if fd is None:
+        return events, skipped
+    with os.fdopen(fd, "rb") as handle:
+        for raw in handle:
+            text = raw.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            try:
+                event = json.loads(text)
+            except json.JSONDecodeError:
+                event = None
+            if isinstance(event, dict):
+                events.append(event)
+            else:
+                skipped += 1
+    return events, skipped
+
+def build_bench_report(state_dir: Any) -> Dict[str, Any]:
+    raw = os.fspath(state_dir) if isinstance(state_dir, os.PathLike) else state_dir
+    ledger = _ReadOnlyLedger(raw)
+    root = ledger.state_dir
+    events, skipped = _load(ledger.path) if os.path.isdir(root) else ([], 0)
+    run_ids, bound = _discover(root)
+    grouped: Dict[str, List[Mapping[str, Any]]] = {run_id: [] for run_id in run_ids}
+    for event in events:
+        node = event.get("node")
+        if not isinstance(node, str) or not node:
+            continue
+        owned = [rid for rid in run_ids if _owns(node, rid)]
+        run_id = bound[node] if node in bound else (max(owned, key=len) if owned else None)
+        if run_id is not None:
+            grouped[run_id].append(event)
+    return {"runs": [_summarize(run_id, grouped[run_id]) for run_id in run_ids], "skipped_lines": skipped}
+
+def _num(value: float) -> str:
+    return f"{value:.6f}".rstrip("0").rstrip(".") or "0"
+
+def render_bench_report(state_dir: Any, *, as_json: bool = False) -> str:
+    report = build_bench_report(state_dir)
+    if as_json:
+        return json.dumps(report, sort_keys=True, ensure_ascii=True, separators=(",", ":")) + "\n"
+    trailer = f"skipped_lines: {report['skipped_lines']}\n"
+    if not report["runs"]:
+        return "runs: 0\n" + trailer
+    blocks = []
+    for row in report["runs"]:
+        wall, spend = row["wall_clock_s"], row["paid_spend"]
+        lines = [f"run_id: {row['run_id']}", f"wall_clock_s: {'none' if wall is None else _num(wall)}"]
+        for label in ("writers", "reviewers"):
+            rows = row[label]
+            if not rows:
+                lines.append(f"{label}: none")
+            lines.extend(f"{label}: lane={item['lane']} placement={item['placement']} count={item['count']}" for item in rows)
+        lines.extend([
+            f"local_writers: {row['local_writers']}",
+            f"local_reviewers: {row['local_reviewers']}",
+            f"rework_rounds: {row['rework_rounds']}",
+            f"human_interrupts: {row['human_interrupts']}",
+            f"prs_opened: {row['prs_opened']}",
+            f"paid_spend: {'unknown' if spend == 'unknown' else _num(spend)}",
+        ])
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks) + "\n\n" + trailer
