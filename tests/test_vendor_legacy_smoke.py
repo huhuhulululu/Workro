@@ -18,6 +18,7 @@ from tests.synthetic_shapes import mail_address
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VENDOR_ROOT = REPO_ROOT / "vendor" / "legacy"
 MANIFEST_PATH = VENDOR_ROOT / "MANIFEST.md"
+MANIFEST_DIR = VENDOR_ROOT / "manifest.d"
 AGY_DISPATCH = VENDOR_ROOT / "scripts" / "cloud" / "agy-dispatch.sh"
 CURSOR_DISPATCH = VENDOR_ROOT / "scripts" / "cloud" / "cursor-dispatch.sh"
 VM_LEASE = VENDOR_ROOT / "scripts" / "vm" / "lease.sh"
@@ -58,20 +59,188 @@ BLOCKED_TOOLS = ("orca", "ssh", "gh", "curl")
 TRAP_EXIT_CODE = 97
 
 
-def _parse_manifest_vendored_files(manifest_text):
-    """Extract ordered vendored file paths from the '已收录文件' section."""
-    in_vendored = False
-    listed = []
-    for line in manifest_text.splitlines():
-        if line.startswith("## "):
-            in_vendored = line.strip() == "## 已收录文件"
-            continue
-        if not in_vendored:
-            continue
-        match = re.match(r"^###\s+\d+\.\s+`(vendor/legacy/[^`]+)`\s*$", line.strip())
-        if match:
-            listed.append(match.group(1))
-    return listed
+REQUIRED_MANIFEST_ENV_VARS = (
+    "WORKRO_REMOTE_HOST",
+    "WORKRO_VENDOR_ROOT",
+    "WORKRO_REPO_POLICY",
+    "WORKRO_CLOUD_LANE_FILE",
+    "WORKRO_ATTACHED_REPOS",
+    "WORKRO_CURSOR_API_KEY_FILE",
+)
+_SHARD_HEADING_RE = re.compile(r"^#{1,6}\s+")
+_SHARD_PATH_HEADING_RE = re.compile(r"^#{1,6}\s+`(vendor/legacy/[^`]+)`\s*$")
+_SHARD_VENDOR_PATH_RE = re.compile(r"`(vendor/legacy/[^`]+)`")
+_SHARD_SOURCE_PATH_RE = re.compile(r"^\s*-\s*来源路径[：:]\s*\S", re.MULTILINE)
+_SHARD_SOURCE_COMMIT_RE = re.compile(r"^\s*-\s*来源提交[：:]\s*`[0-9a-f]{40}`\s*$", re.MULTILINE)
+_SHARD_REPO_ORIGINATED_RE = re.compile(r"^\s*-\s*来源路径[：:].*本仓新增", re.MULTILINE)
+
+
+def _mangle_vendor_relpath(vendored_path):
+    """Map 'vendor/legacy/a/b/c' to 'a__b__c.md'."""
+    prefix = "vendor/legacy/"
+    if not vendored_path.startswith(prefix):
+        raise ValueError(f"vendored path must start with {prefix!r}: {vendored_path!r}")
+    rel = vendored_path[len(prefix) :]
+    parts = rel.split("/")
+    if not rel or "\\" in rel or any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"invalid vendored path: {vendored_path!r}")
+    return "__".join(parts) + ".md"
+
+
+def _parse_manifest_shard(shard_text):
+    """Parse a single manifest.d/*.md shard for its vendored path heading and provenance."""
+    lines = shard_text.splitlines()
+    heading_paths = []
+    for line in lines:
+        if _SHARD_HEADING_RE.match(line):
+            heading_paths.extend(_SHARD_VENDOR_PATH_RE.findall(line))
+    first_line_match = _SHARD_PATH_HEADING_RE.match(lines[0]) if lines else None
+    return {
+        "paths": heading_paths,
+        "first_line_path": first_line_match.group(1) if first_line_match else None,
+        "has_source_path": bool(_SHARD_SOURCE_PATH_RE.search(shard_text)),
+        "has_source_commit": bool(_SHARD_SOURCE_COMMIT_RE.search(shard_text)),
+        "is_repo_originated": bool(_SHARD_REPO_ORIGINATED_RE.search(shard_text)),
+    }
+
+
+def _collect_manifest_errors(repo_root):
+    """Validate vendor/legacy/MANIFEST.md and vendor/legacy/manifest.d/*.md against disk."""
+    errors = []
+    vendor_root = repo_root / "vendor" / "legacy"
+    manifest_path = vendor_root / "MANIFEST.md"
+    manifest_dir = vendor_root / "manifest.d"
+
+    if vendor_root.is_symlink():
+        errors.append(("symlink", "vendor/legacy must not be a symlink"))
+        return errors
+    if not vendor_root.is_dir():
+        errors.append(("missing_vendor_root", "vendor/legacy directory missing"))
+        return errors
+
+    # Walk vendor/legacy without following symlinks; reject any symlink anywhere inside.
+    actual = set()
+    for dirpath, dirnames, filenames in os.walk(vendor_root, followlinks=False):
+        current = Path(dirpath)
+        kept_dirs = []
+        for dname in sorted(dirnames):
+            dpath = current / dname
+            if dpath.is_symlink():
+                errors.append(
+                    ("symlink", f"symlink forbidden under vendor/legacy: {dpath.relative_to(repo_root).as_posix()}")
+                )
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            fpath = current / fname
+            if fpath.is_symlink():
+                errors.append(
+                    ("symlink", f"symlink forbidden under vendor/legacy: {fpath.relative_to(repo_root).as_posix()}")
+                )
+                continue
+            if fpath == manifest_path or current == manifest_dir or manifest_dir in fpath.parents:
+                continue
+            if stat.S_ISREG(fpath.lstat().st_mode):
+                actual.add(fpath.relative_to(repo_root).as_posix())
+
+    # Validate MANIFEST.md index header, baseline commit, and required operator env vars.
+    if not manifest_path.exists() or manifest_path.is_symlink() or not stat.S_ISREG(manifest_path.lstat().st_mode):
+        errors.append(("missing_manifest", "vendor/legacy/MANIFEST.md must exist as a regular file"))
+    else:
+        manifest_text = manifest_path.read_text(encoding="utf-8")
+        if "manifest.d/" not in manifest_text:
+            errors.append(("missing_index_pointer", "MANIFEST.md must point to manifest.d/"))
+        header_text = manifest_text.split("## 已收录文件", 1)[0]
+        if not re.search(r"`[0-9a-f]{40}`", header_text):
+            errors.append(("missing_baseline_commit", "MANIFEST.md header must document a 40-hex baseline commit"))
+        for var_name in REQUIRED_MANIFEST_ENV_VARS:
+            if var_name not in manifest_text:
+                errors.append(("missing_env_var", f"MANIFEST.md missing required env var: {var_name}"))
+
+    # Validate manifest.d/*.md shards.
+    by_path = {}
+    shard_count = 0
+    if not manifest_dir.exists() or manifest_dir.is_symlink() or not manifest_dir.is_dir():
+        errors.append(("missing_manifest_dir", "vendor/legacy/manifest.d must exist as a directory"))
+    else:
+        for entry in sorted(manifest_dir.iterdir()):
+            if entry.is_symlink():
+                continue  # Already recorded by tree-wide symlink scan.
+            if not stat.S_ISREG(entry.lstat().st_mode) or entry.suffix != ".md":
+                errors.append(
+                    ("unexpected_manifest_entry", f"manifest.d entry must be a regular .md file: {entry.name}")
+                )
+                continue
+            shard_count += 1
+            shard_text = entry.read_text(encoding="utf-8")
+            info = _parse_manifest_shard(shard_text)
+
+            if len(info["paths"]) != 1:
+                errors.append(
+                    (
+                        "invalid_path_count",
+                        f"{entry.name}: expected exactly 1 vendored path heading, got {len(info['paths'])}: {info['paths']!r}",
+                    )
+                )
+            else:
+                rel_path = info["paths"][0]
+                if info["first_line_path"] != rel_path:
+                    errors.append(
+                        (
+                            "invalid_heading",
+                            f"{entry.name}: shard must start with a heading line naming `{rel_path}`",
+                        )
+                    )
+                try:
+                    expected_name = _mangle_vendor_relpath(rel_path)
+                except ValueError as exc:
+                    errors.append(("invalid_path", f"{entry.name}: {exc}"))
+                else:
+                    if entry.name != expected_name:
+                        errors.append(
+                            (
+                                "misnamed_shard",
+                                f"{entry.name}: expected filename {expected_name} for {rel_path}",
+                            )
+                        )
+                    by_path.setdefault(rel_path, []).append(entry.name)
+
+            if not info["has_source_path"]:
+                errors.append(("missing_source_path", f"{entry.name}: missing '- 来源路径：' line"))
+            if not (info["has_source_commit"] or info["is_repo_originated"]):
+                errors.append(
+                    (
+                        "missing_provenance",
+                        f"{entry.name}: must contain a 40-hex '- 来源提交：' line or '本仓新增' marker",
+                    )
+                )
+
+    for rel_path, shard_names in sorted(by_path.items()):
+        if len(shard_names) > 1:
+            errors.append(("duplicate_path", f"duplicate vendored path {rel_path} across shards: {shard_names}"))
+
+    if shard_count < 2:
+        errors.append(("too_few_shards", f"manifest.d/ must list vendored files, found {shard_count}"))
+
+    # Bijection between shard paths and regular vendored files on disk.
+    for rel_path in sorted(by_path):
+        disk_path = repo_root / rel_path
+        if rel_path not in actual or disk_path.is_symlink() or not disk_path.is_file():
+            errors.append(("extra_shard", f"shard entry missing regular vendored file on disk: {rel_path}"))
+
+    for rel_path in sorted(actual):
+        if rel_path not in by_path:
+            errors.append(("missing_shard", f"vendored file missing shard in manifest.d/: {rel_path}"))
+
+    return errors
+
+
+def _assert_vendor_manifest_valid(repo_root):
+    errors = _collect_manifest_errors(repo_root)
+    if errors:
+        detail = "\n".join(f"  [{code}] {msg}" for code, msg in errors)
+        raise AssertionError(f"vendor manifest validation failed:\n{detail}")
 
 
 TAIL_FILE = VENDOR_ROOT / "scripts" / "cloud" / "prompt-tail.md"
@@ -952,37 +1121,118 @@ class VendorLegacySmokeTests(unittest.TestCase):
 
     def test_d_manifest_matches_vendored_files_bijection(self):
         self.assertTrue(MANIFEST_PATH.is_file(), "vendor/legacy/MANIFEST.md must exist")
-        manifest_text = MANIFEST_PATH.read_text(encoding="utf-8")
-        listed = _parse_manifest_vendored_files(manifest_text)
-        self.assertGreaterEqual(len(listed), 2, "MANIFEST must list vendored files")
-        self.assertEqual(len(listed), len(set(listed)), f"duplicate entries in MANIFEST: {listed}")
+        self.assertTrue(MANIFEST_DIR.is_dir(), "vendor/legacy/manifest.d must exist")
+        _assert_vendor_manifest_valid(REPO_ROOT)
 
-        # Every file listed in MANIFEST exists as a regular file.
-        for rel in listed:
-            path = REPO_ROOT / rel
-            self.assertTrue(path.is_file(), f"MANIFEST entry missing on disk: {rel}")
-            self.assertFalse(path.is_symlink(), f"MANIFEST entry must not be a symlink: {rel}")
-            self.assertTrue(stat.S_ISREG(path.stat().st_mode))
+    def _copy_vendor_tree_for_manifest_test(self, name):
+        tmp_repo = self.tmp_root / f"manifest-case-{name}"
+        tmp_vendor = tmp_repo / "vendor" / "legacy"
+        shutil.copytree(VENDOR_ROOT, tmp_vendor, symlinks=True)
+        _assert_vendor_manifest_valid(tmp_repo)
+        return tmp_repo, tmp_vendor
 
-        # Every vendored file (other than MANIFEST.md) is listed in MANIFEST.
-        actual = sorted(
-            str(p.relative_to(REPO_ROOT).as_posix())
-            for p in VENDOR_ROOT.rglob("*")
-            if p.is_file() and p != MANIFEST_PATH
+    def test_d_manifest_negative_missing_shard(self):
+        tmp_repo, tmp_vendor = self._copy_vendor_tree_for_manifest_test("missing-shard")
+        (tmp_vendor / "manifest.d" / "scripts__vm__lease.sh.md").unlink()
+        errors = _collect_manifest_errors(tmp_repo)
+        self.assertEqual([code for code, _ in errors], ["missing_shard"], errors)
+        with self.assertRaises(AssertionError) as ctx:
+            _assert_vendor_manifest_valid(tmp_repo)
+        self.assertIn("missing_shard", str(ctx.exception))
+
+    def test_d_manifest_negative_extra_shard_for_nonexistent_file(self):
+        tmp_repo, tmp_vendor = self._copy_vendor_tree_for_manifest_test("extra-shard")
+        (tmp_vendor / "manifest.d" / "scripts__vm__does-not-exist.sh.md").write_text(
+            "# `vendor/legacy/scripts/vm/does-not-exist.sh`\n"
+            "- 来源路径：`scripts/vm/does-not-exist.sh`\n"
+            "- 来源提交：`20d0b3614d803a08c4439eebb516e8ae8371b4e7`\n",
+            encoding="utf-8",
         )
-        self.assertEqual(sorted(listed), actual)
+        errors = _collect_manifest_errors(tmp_repo)
+        self.assertEqual([code for code, _ in errors], ["extra_shard"], errors)
+        with self.assertRaises(AssertionError) as ctx:
+            _assert_vendor_manifest_valid(tmp_repo)
+        self.assertIn("extra_shard", str(ctx.exception))
 
-        # MANIFEST documents source commit SHA and required operator env vars.
-        self.assertRegex(manifest_text, r"`[0-9a-f]{40}`")
-        for var_name in (
-            "WORKRO_REMOTE_HOST",
-            "WORKRO_VENDOR_ROOT",
-            "WORKRO_REPO_POLICY",
-            "WORKRO_CLOUD_LANE_FILE",
-            "WORKRO_ATTACHED_REPOS",
-            "WORKRO_CURSOR_API_KEY_FILE",
-        ):
-            self.assertIn(var_name, manifest_text)
+    def test_d_manifest_negative_duplicate_path_across_shards(self):
+        tmp_repo, tmp_vendor = self._copy_vendor_tree_for_manifest_test("duplicate-path")
+        src_shard = tmp_vendor / "manifest.d" / "scripts__vm__lease.sh.md"
+        dup_shard = tmp_vendor / "manifest.d" / "scripts__vm__lease-dup.sh.md"
+        dup_shard.write_text(src_shard.read_text(encoding="utf-8"), encoding="utf-8")
+        errors = _collect_manifest_errors(tmp_repo)
+        codes = [code for code, _ in errors]
+        self.assertIn("duplicate_path", codes, errors)
+        with self.assertRaises(AssertionError) as ctx:
+            _assert_vendor_manifest_valid(tmp_repo)
+        self.assertIn("duplicate_path", str(ctx.exception))
+
+    def test_d_manifest_negative_misnamed_shard(self):
+        tmp_repo, tmp_vendor = self._copy_vendor_tree_for_manifest_test("misnamed-shard")
+        src_shard = tmp_vendor / "manifest.d" / "scripts__vm__lease.sh.md"
+        src_shard.rename(tmp_vendor / "manifest.d" / "wrong-name.md")
+        errors = _collect_manifest_errors(tmp_repo)
+        self.assertEqual([code for code, _ in errors], ["misnamed_shard"], errors)
+        with self.assertRaises(AssertionError) as ctx:
+            _assert_vendor_manifest_valid(tmp_repo)
+        self.assertIn("misnamed_shard", str(ctx.exception))
+
+    def test_d_manifest_negative_missing_provenance(self):
+        # 1. Vendored shard stripped of its 40-hex source commit (no 本仓新增 marker).
+        tmp_repo, tmp_vendor = self._copy_vendor_tree_for_manifest_test("missing-commit")
+        shard = tmp_vendor / "manifest.d" / "scripts__vm__lease.sh.md"
+        stripped = "\n".join(
+            line for line in shard.read_text(encoding="utf-8").splitlines() if "来源提交" not in line
+        ) + "\n"
+        shard.write_text(stripped, encoding="utf-8")
+        errors = _collect_manifest_errors(tmp_repo)
+        self.assertEqual([code for code, _ in errors], ["missing_provenance"], errors)
+        with self.assertRaises(AssertionError) as ctx:
+            _assert_vendor_manifest_valid(tmp_repo)
+        self.assertIn("missing_provenance", str(ctx.exception))
+
+        # 2. Short (39-hex) source commit is also rejected.
+        tmp_repo_short, tmp_vendor_short = self._copy_vendor_tree_for_manifest_test("short-commit")
+        shard_short = tmp_vendor_short / "manifest.d" / "scripts__vm__lease.sh.md"
+        shard_short.write_text(
+            shard_short.read_text(encoding="utf-8").replace(
+                "20d0b3614d803a08c4439eebb516e8ae8371b4e7",
+                "20d0b3614d803a08c4439eebb516e8ae8371b4e",
+            ),
+            encoding="utf-8",
+        )
+        errors_short = _collect_manifest_errors(tmp_repo_short)
+        self.assertEqual([code for code, _ in errors_short], ["missing_provenance"], errors_short)
+
+        # 3. Repo-originated shard stripped of 本仓新增 marker (and without 40-hex commit).
+        tmp_repo_orig, tmp_vendor_orig = self._copy_vendor_tree_for_manifest_test("missing-marker")
+        shard_orig = tmp_vendor_orig / "manifest.d" / "scripts__vm__suite-entry.sh.md"
+        shard_orig.write_text(
+            shard_orig.read_text(encoding="utf-8").replace("本仓新增", "本地脚本"),
+            encoding="utf-8",
+        )
+        errors_orig = _collect_manifest_errors(tmp_repo_orig)
+        self.assertEqual([code for code, _ in errors_orig], ["missing_provenance"], errors_orig)
+
+    def test_d_manifest_negative_multiple_paths_and_symlinks(self):
+        # 1. Shard declaring two vendored paths violates single-path-per-shard.
+        tmp_repo, tmp_vendor = self._copy_vendor_tree_for_manifest_test("two-paths")
+        shard = tmp_vendor / "manifest.d" / "scripts__vm__lease.sh.md"
+        shard.write_text(
+            shard.read_text(encoding="utf-8") + "\n# `vendor/legacy/scripts/vm/instabox-api.sh`\n",
+            encoding="utf-8",
+        )
+        errors = _collect_manifest_errors(tmp_repo)
+        self.assertIn("invalid_path_count", [code for code, _ in errors], errors)
+        with self.assertRaises(AssertionError):
+            _assert_vendor_manifest_valid(tmp_repo)
+
+        # 2. Symlink inside vendor/legacy is rejected.
+        tmp_repo_sym, tmp_vendor_sym = self._copy_vendor_tree_for_manifest_test("symlink")
+        (tmp_vendor_sym / "scripts" / "vm" / "sym.sh").symlink_to(tmp_vendor_sym / "scripts" / "vm" / "lease.sh")
+        errors_sym = _collect_manifest_errors(tmp_repo_sym)
+        self.assertEqual([code for code, _ in errors_sym], ["symlink"], errors_sym)
+        with self.assertRaises(AssertionError):
+            _assert_vendor_manifest_valid(tmp_repo_sym)
 
     def test_b_cursor_dispatch_usage_and_no_args_isolated(self):
         proc_help = self._run([self.bash_bin, str(CURSOR_DISPATCH), "--help"])

@@ -1,0 +1,24 @@
+# `vendor/legacy/scripts/cloud/agy-dispatch.sh`
+- 来源路径：`scripts/cloud/agy-dispatch.sh`
+- 来源提交：`20d0b3614d803a08c4439eebb516e8ae8371b4e7`
+- 角色：入口一（Agy 云端/本机派发、等待回收、额度只读查询与远端转发包装）
+- `wait` 在因提问文件退出 20 之前，把本轮已检查的任务分支尖上的 `CLOUD_ASK.md` 按 `ask-begin` / `ask| ` / `ask-end` 写到标准输出（先按 UTF-8 解码，非法字节换成 U+FFFD，再经既有 `scrub_cloud_secrets` 脱敏；`lines` 为 `str.splitlines()` 拆开后的行数，超过 60 行只输出前 60 行且 `truncated=1`；每行去掉除制表符外的 Cc 与全部 Cf，再按字符边界截到至多 400 字节，输出始终是合法 UTF-8；读不到则 `unreadable=1`），原有 `status=` 行与退出码不变
+- `--where local` 克隆建分支路径支持 `--base` 传入完整 40 位十六进制提交 SHA：若克隆后本地尚无该提交则经 `dgit fetch --no-tags --depth=1 origin <sha>` 拉取，核验为提交对象后以 `--detach` 检出并核对 `HEAD` 一致，再从中创建任务分支 `workro/<task>`；非 40 位十六进制基线仍保持原有 `origin/<base>` 行为，原有出机门、引用快照与允许写入清单守卫均不变
+- 脱敏改动（共 17 处）：
+  - `comment`: 文件头本机模式说明中写死的 Git SSH 远端前缀字面量替换为文字说明「GitHub SSH 地址前缀」
+  - `comment`: 文件头远端转发说明中写死的宿主目录脚本路径替换为 `${WORKRO_VENDOR_ROOT}/scripts/cloud/agy-dispatch.sh`，并注明远端主机由 `--host` 或 `WORKRO_REMOTE_HOST` 提供（未设失败关闭）
+  - `comment`: 退出码 10 与控制台登记注释中写死的本机工具设置与状态路径替换为 `WORKRO_AGY_SETTINGS_FILE` 与 `WORKRO_CONSOLE_STATE_DIR` 说明
+  - `constant`: 硬编码的已挂载仓库列表常量改为读取 `WORKRO_ATTACHED_REPOS`（云端模式未设置时失败关闭）
+  - `constant`: 写死的 Git SSH 远端前缀字面量改为由变量拼接并允许 `WORKRO_SSH_REMOTE_PREFIX` 覆盖（消除静态邮箱形态匹配）
+  - `constant`: 历史部署密钥默认路径改为读取 `WORKRO_DEPLOY_KEY_FILE`（无默认值）
+  - `constant`: 写死的 Agy 设置文件路径、控制台状态目录、云端任务状态目录与云端暂停开关文件路径分别替换为 `WORKRO_AGY_SETTINGS_FILE`、`WORKRO_CONSOLE_STATE_DIR`、`WORKRO_CLOUD_STATE_DIR`、`WORKRO_CLOUD_PAUSE_FILE`（均无默认值，使用时未设失败关闭或告警跳过可选登记）
+  - `constant`: 写死的仓策略路径、上云清单路径及私有仓库/绝对路径必填键列表分别替换为 `WORKRO_REPO_POLICY`、`WORKRO_CLOUD_LANE_FILE`、`WORKRO_POLICY_REQUIRED`（未设时由出机门失败关闭）
+  - `secret-regex`: 内置 `_C_SECRET_LB` 与 `_C_SECRET_RE` 密钥形态正则，移除对已删除 `vmrun.sh` 的静态读取依赖
+  - `host-forward-arg`: `host_forward` 解析 `--host` 缺省值/空值改为读取 `WORKRO_REMOTE_HOST` 并在未设时失败关闭
+  - `host-forward-path`: `host_forward` 远端执行脚本路径由硬编码宿主目录路径改为读取 `WORKRO_REMOTE_VENDOR_ROOT` / `WORKRO_VENDOR_ROOT`（未设失败关闭）
+  - `quota-host`: `run_quota` 解析 `--host` 缺省值/空值改为读取 `WORKRO_REMOTE_HOST`（未设失败关闭）
+  - `wait-host`: `run_wait` 解析 `--host` 缺省值/空值改为读取 `WORKRO_REMOTE_HOST`（未设失败关闭）
+  - `dispatch-host`: 主派发入口解析 `--host` 缺省值/空值改为读取 `WORKRO_REMOTE_HOST`（未设失败关闭）
+  - `local-git-email`: 本机独占克隆以 `Workro` 提交，邮箱使用 `users.noreply.github.com` 域下的 `noreply` 地址
+  - `fail-closed-pause`: 云端暂停开关检查在 `WORKRO_CLOUD_PAUSE_FILE` 未设时直接以退出码 `66` 失败关闭
+  - `fail-closed-state-settings`: 非远端转发模式（含显式 `--cwd`、`--where local` 与 `--dry-run`）在建临时目录、读凭据及调用任何外部命令前即校验 `WORKRO_CLOUD_STATE_DIR`（绝对路径且不含 `..`，未设/非法以退出码 `2` 失败关闭）；`check_trusted_workspace` 在 `WORKRO_AGY_SETTINGS_FILE` 未设时以退出码 `10` 失败关闭
