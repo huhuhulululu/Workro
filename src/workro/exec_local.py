@@ -1841,12 +1841,15 @@ def _verify_base_commit_in_repo(
     *,
     git_cmd: str = "git",
     state_dir: Optional[str] = None,
-) -> None:
+    expected_rules_digest: Optional[str] = None,
+    verify_rules: bool = False,
+) -> Optional[str]:
     if not os.path.isdir(target_repo_path):
         raise ExecLocalError("target repo directory does not exist", code="target_repo_missing")
     from workro import accept as _accept
 
     roots: List[str] = []
+    verified_rules_digest: Optional[str] = None
     try:
         clean_dir, clean_home, f_err, _ = _accept._ensure_and_fetch_clean_repo(
             Path(target_repo_path),
@@ -1858,12 +1861,30 @@ def _verify_base_commit_in_repo(
         )
         if f_err is not None or clean_dir is None:
             raise ExecLocalError("failed to verify base_sha in target repo", code="base_commit_unverified")
+        git_env = _clean_git_env(clean_home)
         res = _invoke_runner(
             runner,
             [git_cmd, "-C", str(clean_dir), "rev-parse", "--verify", f"{base_sha}^{{commit}}"],
-            env=_clean_git_env(clean_home),
+            env=git_env,
             timeout=15.0,
         )
+        if res.returncode != 0 or res.stdout.strip() != base_sha:
+            raise ExecLocalError(f"base_sha {base_sha} not found in target repo", code="base_commit_not_found")
+        if verify_rules:
+            verified_rules_digest, rules_err = rule_bundle.verify_git_commit_rules(
+                clean_dir,
+                base_sha,
+                expected_rules_digest,
+                runner=runner,
+                git_cmd=git_cmd,
+                env=git_env,
+                timeout=15.0,
+            )
+            if rules_err is not None or verified_rules_digest is None:
+                raise ExecLocalError(
+                    "committed AGENTS.md verification failed for base_sha",
+                    code=rules_err or rule_bundle.RULES_UNREADABLE_REASON,
+                )
     except (OSError, subprocess.TimeoutExpired, ExecLocalError) as exc:
         if isinstance(exc, ExecLocalError):
             raise
@@ -1871,8 +1892,7 @@ def _verify_base_commit_in_repo(
     finally:
         for root in roots:
             shutil.rmtree(root, ignore_errors=True)
-    if res.returncode != 0 or res.stdout.strip() != base_sha:
-        raise ExecLocalError(f"base_sha {base_sha} not found in target repo", code="base_commit_not_found")
+    return verified_rules_digest
 
 
 # ---------- Output Parsing & Pre-Submit Refusal Detection ----------
@@ -2571,18 +2591,6 @@ def _execute_local_locked(
             reason=env_err or "invalid_config",
             submit_point=(lane_cfg.submit_point if lane_cfg is not None else None),
         )
-    if dispatch.node_type not in NON_REPO_NODE_TYPES:
-        verified_digest, rules_err = rule_bundle.verify_checkout_rules(target_repo_path, dispatch.rules_digest)
-        if rules_err is not None or verified_digest is None:
-            return _result_from_dispatch(
-                dispatch,
-                status="rejected",
-                submitted=False,
-                retryable=False,
-                slot_kept=False,
-                reason=rules_err or rule_bundle.RULES_UNREADABLE_REASON,
-            )
-        dispatch = replace(dispatch, rules_digest=verified_digest)
     eff_timeout_s = (
         float(timeout_s)
         if timeout_s is not None
@@ -2651,9 +2659,10 @@ def _execute_local_locked(
                 if diff_err is not None or diff_sha is None: return bsub(diff_err or "diff_compute_failed")
                 ff, vf = _attempt_subpath(effective_state_dir, "review_findings", dispatch, "findings.json"), verdict_path_for(effective_state_dir, dispatch.task_id, dispatch.node_id, dispatch.attempt_id)
                 review_env = None if scratch_root is None else _scratch_review_git_env(scratch_root)
-                _, recheck_rules_err = rule_bundle.verify_checkout_rules(target_repo_path, dispatch.rules_digest)
-                if recheck_rules_err is not None:
-                    return _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=recheck_rules_err)
+                verified_audit_digest, recheck_rules_err = rule_bundle.verify_checkout_rules(cwd, dispatch.rules_digest)
+                if recheck_rules_err is not None or verified_audit_digest is None:
+                    return _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=recheck_rules_err or rule_bundle.RULES_UNREADABLE_REASON)
+                dispatch = replace(dispatch, rules_digest=verified_audit_digest)
                 before_load = load_telemetry.sample_local_load()
                 rr = review_entry.run_review(base=dispatch.base_sha, cwd=cwd, findings_file=ff, verdict_file=vf,
                     repo=dispatch.target_repo_key, tip=tip, diff_sha256=diff_sha, config_dir=eff_config_dir,
@@ -3134,11 +3143,31 @@ def _execute_local_orca_worker(
         )
 
     try:
-        _verify_base_commit_in_repo(
-            target_repo_path, dispatch.base_sha, runner, git_cmd=cfg.git_cmd, state_dir=state_dir
+        verified_digest = _verify_base_commit_in_repo(
+            target_repo_path,
+            dispatch.base_sha,
+            runner,
+            git_cmd=cfg.git_cmd,
+            state_dir=state_dir,
+            expected_rules_digest=dispatch.rules_digest,
+            verify_rules=True,
         )
+        assert verified_digest is not None
+        dispatch = replace(dispatch, rules_digest=verified_digest)
         spec_file = _write_spec_file(state_dir, dispatch, readonly_review=is_review)
     except (ExecLocalError, OSError) as exc:
+        if isinstance(exc, ExecLocalError) and exc.code in (
+            rule_bundle.RULES_UNREADABLE_REASON,
+            rule_bundle.RULES_MISMATCH_REASON,
+        ):
+            return _result_from_dispatch(
+                dispatch,
+                status="rejected",
+                submitted=False,
+                retryable=False,
+                slot_kept=False,
+                reason=exc.code,
+            )
         code = exc.code if isinstance(exc, ExecLocalError) else ("audit_setup_failed" if is_review else "spec_setup_failed")
         return _emit_before_submit(
             ledger,
@@ -3160,15 +3189,29 @@ def _execute_local_orca_worker(
         worktree_mode=worktree_mode,
         item=item,
     )
-    _, recheck_rules_err = rule_bundle.verify_checkout_rules(target_repo_path, dispatch.rules_digest)
-    if recheck_rules_err is not None:
+    try:
+        _verify_base_commit_in_repo(
+            target_repo_path,
+            dispatch.base_sha,
+            runner,
+            git_cmd=cfg.git_cmd,
+            state_dir=state_dir,
+            expected_rules_digest=dispatch.rules_digest,
+            verify_rules=True,
+        )
+    except ExecLocalError as exc:
+        recheck_code = (
+            exc.code
+            if exc.code in (rule_bundle.RULES_UNREADABLE_REASON, rule_bundle.RULES_MISMATCH_REASON)
+            else rule_bundle.RULES_UNREADABLE_REASON
+        )
         return _result_from_dispatch(
             dispatch,
             status="rejected",
             submitted=False,
             retryable=False,
             slot_kept=False,
-            reason=recheck_rules_err,
+            reason=recheck_code,
         )
     before_load = load_telemetry.sample_local_load()
     res, early = _invoke_at_submit_point(

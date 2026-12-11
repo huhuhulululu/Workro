@@ -426,27 +426,34 @@ def _wait_failure_reason(rc: int, stderr: str) -> str:
     return reason + (": [redacted]" if stderr.strip() else "")
 
 
-def _check_remote_worktree(cfg: Mapping[str, Any], timeout: float, runner) -> Optional[str]:
+def _check_remote_worktree(cfg: Mapping[str, Any], timeout: float, runner, *, expected_digest: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
     selector, host = cfg["worktree"], cfg["host"]
     path = selector.removeprefix("path:")
     if selector.startswith("id:") and "::" in selector:
         path = selector.split("::", 1)[1]
     if not path.startswith("/"):
-        return None
+        return None, None
     command = (
         f"cd -P {shlex.quote(path)} 2>/dev/null || exit 41; "
         "top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 41; "
-        '[ "$PWD" = "$top" ] || exit 41'
+        '[ "$PWD" = "$top" ] || exit 41; '
+        + rule_bundle.remote_worktree_rules_shell_check()
     )
     argv = ["sh", "-c", command]
     if host is not None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", host):
-            return "invalid_remote_host"
+            return None, "invalid_remote_host"
         argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, command]
-    rc, _, _, err = _run_wait(argv, min(10.0, timeout), runner)
+    rc, stdout, _, err = _run_wait(argv, min(10.0, timeout), runner)
     if err == "timeout":
-        return "remote_worktree_preflight_timeout"
-    return {0: None, 41: "remote_worktree_not_git"}.get(rc, "remote_worktree_preflight_failed")
+        return None, "remote_worktree_preflight_timeout"
+    if rc == 41:
+        return None, "remote_worktree_not_git"
+    if rc == 42:
+        return None, rule_bundle.RULES_UNREADABLE_REASON
+    if rc != 0:
+        return None, "remote_worktree_preflight_failed"
+    return rule_bundle.parse_remote_preflight_digest(stdout, expected_digest)
 
 
 def _is_restricted(handover: Optional[Mapping[str, Any]], node: Optional[Mapping[str, Any]], events: Sequence[Mapping[str, Any]], node_id: Optional[str] = None) -> bool:
@@ -529,15 +536,23 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
                else "missing_repo_or_base" if (not dispatch.target_repo_key or not eff_base) else "invalid_remote_base" if not _valid_tok(eff_base) else "missing_owned_files" if (dispatch.node_type == "implement" and not dispatch.owned_files) else "invalid_owned_files" if any(not _valid_tok(f) or f.startswith("/") for f in dispatch.owned_files) else "invalid_purpose" if (not exec_local._is_canonical_str(eff_purpose) or exec_local._contains_secret_shape(eff_purpose)) else block or (pre_submit_check() if pre_submit_check else None) or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, dispatch.launch_model or dispatch.model, eff_base, eff_purpose, cfg["where"], cfg["worktree"]) + ((cfg["host"],) if cfg["host"] is not None else ())) else None))
         if err:
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=(err == block and block != "ledger_unreadable"), reason=err)
-        if err := _check_remote_worktree(cfg, float(eff_timeout), runner):
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=err)
-        try:
-            lcfg_rules = exec_local.load_local_exec_config(config_dir=config_dir)
-        except exec_local.ExecLocalError as exc:
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=exc.code)
-        verified_digest, rules_err = rule_bundle.verify_checkout_rules(lcfg_rules.repos.get(dispatch.target_repo_key), dispatch.rules_digest)
-        if rules_err or not verified_digest:
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=rules_err or rule_bundle.RULES_UNREADABLE_REASON)
+        remote_digest, preflight_err = _check_remote_worktree(cfg, float(eff_timeout), runner, expected_digest=dispatch.rules_digest)
+        if preflight_err:
+            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=preflight_err)
+        if remote_digest is not None:
+            verified_digest = remote_digest
+        else:
+            try:
+                lcfg_rules = exec_local.load_local_exec_config(config_dir=config_dir)
+            except exec_local.ExecLocalError as exc:
+                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=exc.code)
+            repo_path = lcfg_rules.repos.get(dispatch.target_repo_key)
+            if dispatch.base_sha is not None:
+                verified_digest, rules_err = rule_bundle.verify_git_commit_rules(repo_path, dispatch.base_sha, dispatch.rules_digest, git_cmd=lcfg_rules.git_cmd)
+            else:
+                verified_digest, rules_err = rule_bundle.verify_checkout_rules(repo_path, dispatch.rules_digest)
+            if rules_err or not verified_digest:
+                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=rules_err or rule_bundle.RULES_UNREADABLE_REASON)
         dispatch = dataclasses.replace(dispatch, rules_digest=verified_digest)
         try:
             ts = _resolve_clock_ts(now, clock)

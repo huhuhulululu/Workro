@@ -320,7 +320,7 @@ def _make_fake_runner(
             )
             return CommandResult(returncode=probe_repo_list_rc, stdout=out)
 
-        # git commands (engine clean-repo fetch + base_sha verification; Orca creates worktrees)
+        # git commands (engine clean-repo fetch + base_sha & committed AGENTS.md verification; Orca creates worktrees)
         if cmd and cmd[0] == "git":
             if "init" in cmd or "fetch" in cmd:
                 return CommandResult(returncode=0, stdout="")
@@ -330,6 +330,22 @@ def _make_fake_runner(
                     if not base_exists:
                         return CommandResult(returncode=128, stdout="", stderr="fatal: Needed a single revision")
                     return CommandResult(returncode=0, stdout=ref.split("^", 1)[0] + "\n")
+            committed_agents = getattr(env_harness, "committed_agents_md", None)
+            if committed_agents is None and (env_harness.repo_dir / "AGENTS.md").is_file():
+                committed_agents = (env_harness.repo_dir / "AGENTS.md").read_bytes()
+            if "ls-tree" in cmd and cmd[-1] == "AGENTS.md":
+                if committed_agents is None or committed_agents is False:
+                    return CommandResult(returncode=0, stdout="")
+                mode = getattr(env_harness, "committed_agents_mode", "100644")
+                return CommandResult(returncode=0, stdout=f"{mode} blob {'1' * 40}\tAGENTS.md\n")
+            if "cat-file" in cmd and "-s" in cmd and cmd[-1].endswith(":AGENTS.md"):
+                if committed_agents is None or committed_agents is False:
+                    return CommandResult(returncode=128, stdout="", stderr="fatal: Not a valid object name")
+                return CommandResult(returncode=0, stdout=f"{len(committed_agents)}\n")
+            if "show" in cmd and cmd[-1].endswith(":AGENTS.md"):
+                if committed_agents is None or committed_agents is False:
+                    return CommandResult(returncode=128, stdout="", stderr="fatal: Path 'AGENTS.md' does not exist")
+                return CommandResult(returncode=0, stdout=committed_agents.decode("utf-8"))
             raise AssertionError(f"Unexpected git command: {cmd}")
 
         # orca orchestration worker-release
@@ -430,6 +446,13 @@ def _mp_race_worker(
             ref = cmd[-1]
             sha = BASE_SHA if ref == "HEAD" else ref.split("^", 1)[0]
             return CommandResult(returncode=0, stdout=f"{sha}\n")
+        if cmd and cmd[0] == "git" and "ls-tree" in cmd and cmd[-1] == "AGENTS.md":
+            return CommandResult(returncode=0, stdout=f"100644 blob {'1' * 40}\tAGENTS.md\n")
+        if cmd and cmd[0] == "git" and "cat-file" in cmd and "-s" in cmd and cmd[-1].endswith(":AGENTS.md"):
+            raw_a = (Path(repo_dir) / "AGENTS.md").read_bytes()
+            return CommandResult(returncode=0, stdout=f"{len(raw_a)}\n")
+        if cmd and cmd[0] == "git" and "show" in cmd and cmd[-1].endswith(":AGENTS.md"):
+            return CommandResult(returncode=0, stdout=(Path(repo_dir) / "AGENTS.md").read_text(encoding="utf-8"))
         if len(cmd) >= 3 and cmd[1] == "orchestration" and cmd[2] == "worker-start":
             with launch_count.get_lock():
                 launch_count.value += 1
@@ -2694,6 +2717,12 @@ class TestSubmitPointAndUnknownSubmitted(unittest.TestCase):
                 "        return CommandResult(0, '')\n"
                 "    if cmd and cmd[0] == 'git' and 'rev-parse' in cmd and '--verify' in cmd:\n"
                 "        return CommandResult(0, base_sha + '\\n')\n"
+                "    if cmd and cmd[0] == 'git' and 'ls-tree' in cmd and cmd[-1] == 'AGENTS.md':\n"
+                "        return CommandResult(0, '100644 blob ' + ('1' * 40) + '\\tAGENTS.md\\n')\n"
+                "    if cmd and cmd[0] == 'git' and 'cat-file' in cmd and '-s' in cmd and cmd[-1].endswith(':AGENTS.md'):\n"
+                "        return CommandResult(0, '16\\n')\n"
+                "    if cmd and cmd[0] == 'git' and 'show' in cmd and cmd[-1].endswith(':AGENTS.md'):\n"
+                "        return CommandResult(0, '# Synthetic rule\\n')\n"
                 "    if len(cmd) >= 3 and cmd[1] == 'orchestration' and cmd[2] == 'worker-start':\n"
                 "        lp = Path(state_dir) / 'ledger.jsonl'\n"
                 "        evs = [json.loads(ln) for ln in lp.read_text(encoding='utf-8').splitlines() if ln.strip()] if lp.is_file() else []\n"
@@ -3590,7 +3619,8 @@ class TestRound1SecurityNegatives(unittest.TestCase):
             git_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t.invalid")
             subprocess.run(["git", "init", "-q", str(writer_wt)], check=True)
             (writer_wt / "f.txt").write_text("a\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(writer_wt), "add", "f.txt"], check=True)
+            (writer_wt / "AGENTS.md").write_text("# Synthetic Repo Rules\nFollow task scope.\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(writer_wt), "add", "f.txt", "AGENTS.md"], check=True)
             subprocess.run(["git", "-C", str(writer_wt), "commit", "-q", "-m", "base"], check=True, env=git_env)
             base_s = subprocess.check_output(["git", "-C", str(writer_wt), "rev-parse", "HEAD"], text=True).strip()
             (writer_wt / "f.txt").write_text("b\n", encoding="utf-8")
@@ -3628,40 +3658,52 @@ class TestRound1SecurityNegatives(unittest.TestCase):
     def test_rules_binding_refuses_missing_agents_md_and_digest_mismatch_zero_launches(self) -> None:
         from workro import rule_bundle
 
-        # 1. Missing AGENTS.md refuses fail-closed with zero worker-start launches.
+        # 1. Uncommitted AGENTS.md on disk while base_sha lacks committed AGENTS.md refuses with zero worker launches.
         with config_test_dir() as td:
             h = _FakeEnv(Path(td))
-            (h.repo_dir / "AGENTS.md").unlink()
+            h.committed_agents_md = False  # type: ignore[attr-defined]
+            self.assertTrue((h.repo_dir / "AGENTS.md").is_file())
             runner = _make_fake_runner(h)
             res = execute_local(_make_valid_dispatch(LANE_IMPLEMENT), ledger=h.ledger, runner=runner, config_dir=h.config_dir, now=1700000600.0)
             self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, rule_bundle.RULES_UNREADABLE_REASON))
-            self.assertEqual(runner.calls, [])  # type: ignore[attr-defined]
+            ws_calls = [c for c in runner.calls if len(c["argv"]) >= 3 and c["argv"][2] == "worker-start" and "--help" not in c["argv"]]  # type: ignore[attr-defined]
+            self.assertEqual(ws_calls, [])
+            self.assertFalse((h.state_dir / "specs").exists())
             self.assertEqual(h.ledger.read_events(), [])
 
-        # 2. Mismatched rules_digest refuses fail-closed with zero launches.
+        # 2. Divergent uncommitted working-tree AGENTS.md vs committed base_sha refuses with zero launches.
         with config_test_dir() as td:
             h = _FakeEnv(Path(td))
+            h.committed_agents_md = b"# Committed rules\n"  # type: ignore[attr-defined]
+            (h.repo_dir / "AGENTS.md").write_text("# Uncommitted divergent rules\n", encoding="utf-8")
+            uncommitted_digest = rule_bundle.rules_digest(h.repo_dir)
             runner = _make_fake_runner(h)
             res = execute_local(
-                _make_valid_dispatch(LANE_IMPLEMENT, rules_digest="0" * 64),
+                _make_valid_dispatch(LANE_IMPLEMENT, rules_digest=uncommitted_digest),
                 ledger=h.ledger, runner=runner, config_dir=h.config_dir, now=1700000600.0,
             )
             self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, rule_bundle.RULES_MISMATCH_REASON))
-            self.assertEqual(runner.calls, [])  # type: ignore[attr-defined]
+            ws_calls = [c for c in runner.calls if len(c["argv"]) >= 3 and c["argv"][2] == "worker-start" and "--help" not in c["argv"]]  # type: ignore[attr-defined]
+            self.assertEqual(ws_calls, [])
+            self.assertFalse((h.state_dir / "specs").exists())
             self.assertEqual(h.ledger.read_events(), [])
 
-        # 3. TOCTOU mutation of AGENTS.md during probe refuses before worker-start launches.
+        # 3. TOCTOU change between initial base verify and worker-start launch refuses before worker-start launches.
         with config_test_dir() as td:
             h = _FakeEnv(Path(td))
             expected_digest = rule_bundle.rules_digest(h.repo_dir)
             base_runner = _make_fake_runner(h)
             worker_start_calls: List[List[str]] = []
+            show_count = 0
 
             def mutating_runner(argv, *, cwd=None, env=None, timeout=None):
+                nonlocal show_count
                 if len(argv) >= 3 and argv[2] == "worker-start" and "--help" not in argv:
                     worker_start_calls.append(list(argv))
-                if len(argv) >= 3 and argv[1] == "repo" and argv[2] == "list":
-                    (h.repo_dir / "AGENTS.md").write_text("# Changed mid-flight\n", encoding="utf-8")
+                if argv and argv[0] == "git" and "show" in argv and argv[-1].endswith(":AGENTS.md"):
+                    show_count += 1
+                    if show_count == 2:
+                        return CommandResult(0, "# Changed right before launch\n", "")
                 return base_runner(argv, cwd=cwd, env=env, timeout=timeout)
 
             res = execute_local(
@@ -3671,6 +3713,74 @@ class TestRound1SecurityNegatives(unittest.TestCase):
             self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, rule_bundle.RULES_MISMATCH_REASON))
             self.assertEqual(worker_start_calls, [])
             self.assertEqual(h.ledger.read_events(), [])
+
+        # 4. Script audit path verifies the launched cwd checkout (not target_repo_path) right before launch.
+        for case, expected_reason in (
+            ("audit_cwd_missing_agents", rule_bundle.RULES_UNREADABLE_REASON),
+            ("audit_cwd_divergent_agents", rule_bundle.RULES_MISMATCH_REASON),
+            ("audit_cwd_mutated_before_launch", rule_bundle.RULES_MISMATCH_REASON),
+        ):
+            with self.subTest(case=case), config_test_dir() as td:
+                h = _FakeEnv(Path(td))
+                target_digest = rule_bundle.rules_digest(h.repo_dir)
+                script = h.root / "fake_audit.sh"
+                script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(script, 0o755)
+                lanes = json.loads((h.config_dir / "lanes.json").read_text(encoding="utf-8"))
+                for lane in lanes["lanes"]:
+                    if lane["id"] == LANE_AUDIT:
+                        lane["entry"] = f"{script} review"
+                        lane["submit_point"] = "audit_entry_invoked"
+                (h.config_dir / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
+                h.write_exec_config(entries={"review_script": str(script), "review_reviewer": "rev-bot", "orca_cmd": "orca", "git_cmd": "git"})
+                writer_wt = h.root / "writer-wt"
+                writer_wt.mkdir()
+                git_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t.invalid")
+                subprocess.run(["git", "init", "-q", str(writer_wt)], check=True)
+                (writer_wt / "f.txt").write_text("a\n", encoding="utf-8")
+                if case == "audit_cwd_divergent_agents":
+                    (writer_wt / "AGENTS.md").write_text("# Divergent writer checkout rules\n", encoding="utf-8")
+                elif case == "audit_cwd_mutated_before_launch":
+                    (writer_wt / "AGENTS.md").write_bytes((h.repo_dir / "AGENTS.md").read_bytes())
+                subprocess.run(["git", "-C", str(writer_wt), "add", "."], check=True)
+                subprocess.run(["git", "-C", str(writer_wt), "commit", "-q", "-m", "base"], check=True, env=git_env)
+                base_s = subprocess.check_output(["git", "-C", str(writer_wt), "rev-parse", "HEAD"], text=True).strip()
+                (writer_wt / "f.txt").write_text("b\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(writer_wt), "add", "f.txt"], check=True)
+                subprocess.run(["git", "-C", str(writer_wt), "commit", "-q", "-m", "tip"], check=True, env=git_env)
+                tip_s = subprocess.check_output(["git", "-C", str(writer_wt), "rev-parse", "HEAD"], text=True).strip()
+                h.ledger.append({"type": "graph_accepted", "node": "n-srev-neg", "writer_node_id": "n-w-neg", "graph": "t-srev-neg"})
+                h.ledger.append({"type": "submit", "node": "n-w-neg", "node_type": "implement", "graph": "t-w-neg", "feature": "t-w-neg",
+                                 "placement": LANE_IMPLEMENT, "agent": "codex", "model": "gpt-5.4", "effort": "high",
+                                 "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1, "repo": "owner/demo-repo",
+                                 "sha": base_s, "sample_ref": "ctx_w_neg", "state": "submitted", "status": "submitted", "worktree_path": str(writer_wt)})
+                h.ledger.append({"type": "receipt", "node": "n-w-neg", "node_type": "implement", "graph": "t-w-neg", "feature": "t-w-neg",
+                                 "placement": LANE_IMPLEMENT, "agent": "codex", "model": "gpt-5.4", "effort": "high",
+                                 "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1, "repo": "owner/demo-repo",
+                                 "sha": base_s, "commit": tip_s, "sample_ref": "ctx_w_neg", "state": "completed", "status": "completed",
+                                 "exit_code": 0, "timestamp": 1700000500.0})
+                before_events = h.ledger.read_events()
+                infra = _make_fake_runner(h)
+                audit_launches: List[List[str]] = []
+
+                def sr_runner(argv, *, cwd=None, env=None, timeout=None):
+                    if argv[0] == str(script):
+                        audit_launches.append(list(argv))
+                        return CommandResult(0, "", "")
+                    if argv[0] == "git":
+                        res_g = exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+                        if case == "audit_cwd_mutated_before_launch" and "diff" in argv:
+                            (writer_wt / "AGENTS.md").write_text("# Mutated in cwd before review launch\n", encoding="utf-8")
+                        return res_g
+                    return infra(argv, cwd=cwd, env=env, timeout=timeout)
+
+                sr_res = execute_local(
+                    _make_valid_dispatch(LANE_AUDIT, node_id="n-srev-neg", task_id="t-srev-neg", base_sha=base_s, rules_digest=target_digest),
+                    ledger=h.ledger, runner=sr_runner, config_dir=h.config_dir, now=1700000510.0,
+                )
+                self.assertEqual((sr_res.status, sr_res.submitted, sr_res.reason), ("rejected", False, expected_reason))
+                self.assertEqual(audit_launches, [])
+                self.assertEqual(h.ledger.read_events(), before_events)
 
     def test_local_load_delta_and_rules_digest_recorded_and_old_ledger_supported(self) -> None:
         from workro import load_telemetry, rule_bundle

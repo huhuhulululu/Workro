@@ -2450,7 +2450,53 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
     def test_remote_rules_binding_refuses_missing_agents_md_and_mismatch_zero_launches(self) -> None:
         from workro import rule_bundle
 
-        ledger = Ledger(self.state)
+        # 1. Divergent remote worktree vs coordinator local repo: SSH preflight hashes remote AGENTS.md and refuses.
+        ssh = self.root / "ssh"
+        ssh.write_text('#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n', encoding="utf-8")
+        ssh.chmod(0o700)
+        remote_wt = self.root / "remote-wt"
+        remote_wt.mkdir()
+        self.init_synthetic_repo(remote_wt)
+        local_digest = rule_bundle.rules_digest(self.repo_dir)
+
+        # 1a. Remote worktree has divergent AGENTS.md while local repo has valid AGENTS.md -> rules_digest_mismatch.
+        (remote_wt / "AGENTS.md").write_text("# Divergent remote worktree rules\n", encoding="utf-8")
+        self._configure_remote_env(worktree=f"path:{remote_wt}")
+        self._prepare_remote_routed_node(item_ref="impl-rem-div")
+        before = self.ledger_bytes()
+        with patch.dict(os.environ, {"PATH": f"{self.root}:{os.environ['PATH']}", "FAKE_LOG": str(self.fake_log)}, clear=False):
+            code_d, rows_d, _ = self.invoke("dispatch", "impl-rem-div", "--spec-file", str(self.spec_file))
+        self.assertEqual((code_d, rows_d[0]["dispatched"], rows_d[0]["reason"]), (1, False, rule_bundle.RULES_MISMATCH_REASON))
+        self.assertEqual(_parse_fake_log(self.fake_log), [])
+        self.assertEqual(self.ledger_bytes(), before)
+
+        # 1b. Remote worktree missing AGENTS.md (and symlinked AGENTS.md) while local repo has valid AGENTS.md -> rules_file_unreadable.
+        (remote_wt / "AGENTS.md").unlink()
+        with patch.dict(os.environ, {"PATH": f"{self.root}:{os.environ['PATH']}", "FAKE_LOG": str(self.fake_log)}, clear=False):
+            code_m, rows_m, _ = self.invoke("dispatch", "impl-rem-div", "--spec-file", str(self.spec_file))
+        self.assertEqual((code_m, rows_m[0]["dispatched"], rows_m[0]["reason"]), (1, False, rule_bundle.RULES_UNREADABLE_REASON))
+        self.assertEqual(_parse_fake_log(self.fake_log), [])
+        self.assertEqual(self.ledger_bytes(), before)
+
+        (remote_wt / "AGENTS.md").symlink_to("src/app.py")
+        with patch.dict(os.environ, {"PATH": f"{self.root}:{os.environ['PATH']}", "FAKE_LOG": str(self.fake_log)}, clear=False):
+            code_s, rows_s, _ = self.invoke("dispatch", "impl-rem-div", "--spec-file", str(self.spec_file))
+        self.assertEqual((code_s, rows_s[0]["dispatched"], rows_s[0]["reason"]), (1, False, rule_bundle.RULES_UNREADABLE_REASON))
+        self.assertEqual(_parse_fake_log(self.fake_log), [])
+        self.assertEqual(self.ledger_bytes(), before)
+
+        # 1c. Matching remote worktree AGENTS.md succeeds and binds exact remote digest.
+        (remote_wt / "AGENTS.md").unlink()
+        (remote_wt / "AGENTS.md").write_bytes((self.repo_dir / "AGENTS.md").read_bytes())
+        with patch.dict(os.environ, {"PATH": f"{self.root}:{os.environ['PATH']}", "FAKE_LOG": str(self.fake_log)}, clear=False):
+            code_ok, rows_ok, _ = self.invoke("dispatch", "impl-rem-div", "--spec-file", str(self.spec_file))
+        self.assertEqual((code_ok, rows_ok[0]["status"], rows_ok[0]["rules_digest"]), (0, "submitted", local_digest))
+        self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
+
+        # 2. Direct execute_remote with opaque selector refuses mismatch and missing committed AGENTS.md.
+        self.fake_log.unlink(missing_ok=True)
+        self._configure_remote_env(worktree="synth-wt/slot-1")
+        ledger = Ledger(str(self.root / "state_direct_rem"))
         base_rec = exec_local.validate_dispatch(
             {
                 "node_id": "n-rem-rules", "task_id": "t-rem-rules", "attempt_id": 1,
@@ -2461,7 +2507,6 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             },
             config_dir=self.config_dir,
         )
-        # 1. Digest mismatch refuses fail-closed with zero script launches.
         with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
             res_mis = remote_dispatch.execute_remote(
                 base_rec, placement="vm_pro", ledger=ledger,
@@ -2472,13 +2517,16 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(_parse_fake_log(self.fake_log), [])
         self.assertEqual(ledger.read_events(), [])
 
-        # 2. Missing AGENTS.md refuses fail-closed with zero script launches.
-        (self.repo_dir / "AGENTS.md").unlink()
+        self.git(self.repo_dir, "rm", "-q", "AGENTS.md")
+        self.git(self.repo_dir, "commit", "-q", "-m", "drop committed agents")
+        no_agents_sha = self.git(self.repo_dir, "rev-parse", "HEAD")
+        # Leave uncommitted AGENTS.md on disk to prove committed blob is required.
+        (self.repo_dir / "AGENTS.md").write_text("# Uncommitted rules\n", encoding="utf-8")
         rec_none = exec_local.validate_dispatch(
             {
                 "node_id": "n-rem-rules", "task_id": "t-rem-rules", "attempt_id": 1,
                 "lane": "codex-vm", "agent": "codex", "model": "gpt-5.4", "effort": "high",
-                "account_handle": "acct-a1", "target_repo_key": self.REPO, "base_sha": self.base_sha,
+                "account_handle": "acct-a1", "target_repo_key": self.REPO, "base_sha": no_agents_sha,
                 "owned_files": ["src/app.py"], "spec_text": "Update app", "node_type": "implement",
                 "family": "openai", "fence": 1,
             },

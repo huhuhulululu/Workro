@@ -382,31 +382,39 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
 
 class DispatchRuleBindingAndLoadDeltaTests(CliFlowMixin, unittest.TestCase):
     def test_dispatch_missing_agents_md_refuses_zero_launches(self) -> None:
+        # Remove AGENTS.md from commit while leaving an uncommitted copy on disk:
+        # dispatch_node must refuse early (before invoking execute_local) based on committed base_sha.
+        self.git(self.repo_dir, "rm", "-q", "AGENTS.md")
+        self.git(self.repo_dir, "commit", "-q", "-m", "remove committed agents")
+        self.base_sha = self.git(self.repo_dir, "rev-parse", "HEAD")
+        (self.repo_dir / "AGENTS.md").write_text("# Uncommitted rules should not satisfy guard\n", encoding="utf-8")
         self.intake_plan_claim(item_ref="impl-no-rules", owned_files=["src/app.py"])
         self.assertEqual(self.route_node("impl-no-rules")[0], 0)
-        (self.repo_dir / "AGENTS.md").unlink()
         before = self.ledger_bytes()
         runner, calls = self.make_runner(dispatch_id="ctx_no_rules")
-        code, rows, _ = self.invoke("dispatch", "impl-no-rules", "--spec-file", str(self.spec_file), runner=runner)
+        with patch("workro.dispatch.exec_local.execute_local", side_effect=AssertionError("launcher must not be invoked")) as spy_exec:
+            code, rows, _ = self.invoke("dispatch", "impl-no-rules", "--spec-file", str(self.spec_file), runner=runner)
         self.assertEqual((code, rows[0]["dispatched"], rows[0]["reason"]), (1, False, "rules_file_unreadable"))
-        self.assertEqual(calls, [])
+        spy_exec.assert_not_called()
+        self.assertFalse(any(argv[:3] == ["orca", "orchestration", "worker-start"] for argv, _ in calls))
         self.assertEqual(self.ledger_bytes(), before)
 
     def test_dispatch_rules_digest_mismatch_at_launch_refuses_zero_launches(self) -> None:
+        import dataclasses
+
         self.intake_plan_claim(item_ref="impl-mismatch", owned_files=["src/app.py"])
         self.assertEqual(self.route_node("impl-mismatch")[0], 0)
         before = self.ledger_bytes()
         runner, calls = self.make_runner(dispatch_id="ctx_mismatch")
         real_exec = exec_local.execute_local
 
-        def mutate_before_exec(*args, **kwargs):
-            (self.repo_dir / "AGENTS.md").write_text("# Mutated Rules\n", encoding="utf-8")
-            return real_exec(*args, **kwargs)
+        def tamper_digest_before_exec(record, *args, **kwargs):
+            return real_exec(dataclasses.replace(record, rules_digest="0" * 64), *args, **kwargs)
 
-        with patch("workro.dispatch.exec_local.execute_local", side_effect=mutate_before_exec):
+        with patch("workro.dispatch.exec_local.execute_local", side_effect=tamper_digest_before_exec):
             code, rows, _ = self.invoke("dispatch", "impl-mismatch", "--spec-file", str(self.spec_file), runner=runner)
         self.assertEqual((code, rows[0]["dispatched"], rows[0]["reason"]), (1, False, "rules_digest_mismatch"))
-        self.assertEqual(calls, [])
+        self.assertFalse(any(argv[:3] == ["orca", "orchestration", "worker-start"] for argv, _ in calls))
         self.assertEqual(self.ledger_bytes(), before)
 
     def test_dispatch_report_accept_binds_rules_digest_and_local_load_delta(self) -> None:

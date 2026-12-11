@@ -823,6 +823,10 @@ def _resolve_dispatch_rules_digest(
     is_non_repo: bool,
     target_repo_key: Optional[str],
     cfg: Optional[exec_local.LocalExecConfig],
+    *,
+    resolved_base: Optional[str] = None,
+    target_placement: Optional[str] = None,
+    is_rework: bool = False,
 ) -> Tuple[Optional[str], Optional[exec_local.LocalExecConfig], Optional[str]]:
     if is_non_repo or not target_repo_key:
         return None, cfg, None
@@ -834,6 +838,11 @@ def _resolve_dispatch_rules_digest(
     repo_path = cfg.repos.get(target_repo_key)
     if repo_path is None:
         return None, cfg, None
+    if target_placement == cursor_cloud.PLACEMENT and is_rework:
+        return None, cfg, None
+    if resolved_base is not None:
+        digest, err = rule_bundle.verify_git_commit_rules(repo_path, resolved_base)
+        return digest, cfg, err
     digest, err = rule_bundle.verify_checkout_rules(repo_path)
     return digest, cfg, err
 
@@ -931,7 +940,11 @@ def dispatch_node(
         if not resolved_base:
             return _refuse_dispatch("missing_base_sha")
 
-    computed_rules_digest, cfg, rules_err = _resolve_dispatch_rules_digest(is_non_repo, target_repo_key, cfg)
+    is_rework = bool(node_type == "implement" and last_rework(initial_events, node_id))
+    computed_rules_digest, cfg, rules_err = _resolve_dispatch_rules_digest(
+        is_non_repo, target_repo_key, cfg,
+        resolved_base=resolved_base, target_placement=target_placement, is_rework=is_rework,
+    )
     if rules_err is not None:
         return _refuse_dispatch(rules_err)
 
