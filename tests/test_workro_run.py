@@ -1351,6 +1351,35 @@ class WorkroRunDagTests(unittest.TestCase):
                 fake.assert_not_called()
                 self.assertFalse(self.state.exists())
 
+    def test_incomparable_cross_wave_overlap_rejected_before_launch(self):
+        cases = (
+            ({"b": {"allowed_files": ["src/shared.py"]},
+              "c": {"depends_on": ["a"], "allowed_files": ["src/shared.py"]}}, "src/shared.py"),
+            ({"b": {"allowed_files": ["src/*/x.py"]},
+              "c": {"depends_on": ["a"], "allowed_files": ["src/a/b/x.py"]},
+              "a": {"depends_on": [], "allowed_files": ["lib/a.py"]}}, "src/*/x.py"),
+            ({"b": {"shared_resources": ["lockfile:pkg.lock"]},
+              "c": {"depends_on": ["a"], "shared_resources": ["lockfile:pkg.lock"]}}, "overlapping_shared_resources"),
+        )
+        for extra, diagnostic in cases:
+            with self.subTest(diagnostic=diagnostic):
+                fake = Mock()
+                fields = {"a": {"depends_on": []}, **extra}
+                self.assertIn(diagnostic, self.run_batch(fields, fake, 1))
+                fake.assert_not_called()
+                self.assertFalse(self.state.exists())
+
+    def test_ordered_overlap_still_runs(self):
+        seen = []
+
+        def execute(args, *_argv, **_kwargs):
+            seen.append(args.title)
+
+        self.run_batch({"a": {"depends_on": []}, "b": {"allowed_files": ["src/shared.py"]},
+                        "c": {"depends_on": ["b"], "allowed_files": ["src/shared.py"]}}, execute, 0)
+        self.assertCountEqual(seen, ["a", "b", "c"])
+        self.assertLess(seen.index("b"), seen.index("c"))
+
     def test_flat_batch_remains_concurrent_and_records_no_dependency_events(self):
         workers = Barrier(2, timeout=5)
         fake = Mock(side_effect=lambda *_args, **_kwargs: workers.wait())

@@ -203,6 +203,50 @@ def dependency_graph(specs: Sequence[Mapping[str, Any]]) -> Dict[str, Tuple[str,
     return {label: tuple(ids[dep] for dep in adj[idx]) for idx, label in enumerate(ids)}
 
 
+def _reject_unordered_overlaps(
+    entries: Mapping[str, Tuple[int, str, Mapping[str, Any]]],
+    deps: Mapping[str, Sequence[str]],
+    repo: str,
+) -> None:
+    """Reject file or shared-resource overlap unless a transitive dependency orders the pair.
+
+    Dynamic scheduling can run a later wave beside an unfinished, incomparable
+    root, so a static wave split is not enough. Ordering comes from
+    ``scheduler.validate_graph``; pattern overlap reuses ``owned_patterns_overlap``.
+    """
+    from workro.accept import owned_patterns_overlap
+    from workro.scheduler import GraphError, _compute_ancestors, validate_graph
+
+    nodes = [{
+        "id": node,
+        "type": "implement",
+        "repo": repo,
+        "owned_files": list(spec["allowed_files"]),
+        "shared_resources": spec.get("shared_resources"),
+        "source": {"plan_sha256": "0" * 64, "approval": "batch-validation"},
+        "hard_deps": list(deps[node]),
+    } for node, (_idx, _path, spec) in entries.items()]
+    try:
+        validate_graph(nodes)
+    except GraphError as exc:
+        raise ValueError(f"batch conflict: {exc}") from exc
+    by_id = {node["id"]: node for node in nodes}
+    ancestors = _compute_ancestors(by_id)
+    ids = list(by_id)
+    for pos, left in enumerate(ids):
+        for right in ids[pos + 1 :]:
+            if left in ancestors[right] or right in ancestors[left]:
+                continue
+            for path_a in by_id[left]["owned_files"]:
+                for path_b in by_id[right]["owned_files"]:
+                    if owned_patterns_overlap(path_a, path_b):
+                        raise ValueError(
+                            "batch conflict: nodes "
+                            f"{left!r} and {right!r} have overlapping owned_files "
+                            f"({path_a!r}, {path_b!r}) without hard_deps ordering"
+                        )
+
+
 def prepare_dependency_batch(
     paths: Sequence[str],
     repo: str,
@@ -211,9 +255,9 @@ def prepare_dependency_batch(
 ) -> Optional[Tuple[Dict[str, Tuple[int, str, Mapping[str, Any]]], Dict[str, Tuple[str, ...]]]]:
     """Return ``(entries, deps)`` when any spec declares ``depends_on``, else None.
 
-    Cycles, missing dependencies, and same-wave ``allowed_files`` overlaps raise
-    ``ValueError`` before launch. Unreadable JSON returns None so the flat loader
-    can emit its usual per-file diagnostic.
+    Cycles, missing dependencies, and overlaps between tasks that are not ordered
+    by a transitive dependency raise ``ValueError`` before launch. Unreadable JSON
+    returns None so the flat loader can emit its usual per-file diagnostic.
     """
     try:
         specs = [(idx, path, json.loads(Path(path).read_text(encoding="utf-8"))) for idx, path in enumerate(paths, 1)]
@@ -234,6 +278,7 @@ def prepare_dependency_batch(
     deps = dependency_graph(docs)
     if conflicts := check_parallel(docs, plan=True):
         raise ValueError(f"batch conflict: {json.dumps(conflicts)}")
+    _reject_unordered_overlaps(entries, deps, repo)
     for wave in group_waves(docs):
         validate_wave([(idx, path, {**spec, "hard_deps": []}) for idx, path, spec in (entries[node] for node in wave)], repo)
     return entries, deps
