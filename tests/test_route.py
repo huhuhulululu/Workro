@@ -2695,11 +2695,11 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
         }
         return node, config, snapshot
 
-    def test_deliverable_review_placements_constant_is_local_only(self):
+    def test_deliverable_review_placements_constant(self):
         from workro.route import DELIVERABLE_REVIEW_PLACEMENTS
 
         self.assertIsInstance(DELIVERABLE_REVIEW_PLACEMENTS, frozenset)
-        self.assertEqual(DELIVERABLE_REVIEW_PLACEMENTS, frozenset({"local"}))
+        self.assertEqual(DELIVERABLE_REVIEW_PLACEMENTS, frozenset({"local", "remote-a"}))
 
     def test_a_local_review_at_capacity_with_cloud_rating_returns_backpressure(self):
         extra = [

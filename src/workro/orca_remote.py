@@ -15,6 +15,7 @@ from . import exec_local, orca_probe, policy, remote_adapter
 PLACEMENT = "remote-a"
 SUPPORTED_AGENTS: FrozenSet[str] = frozenset({"codex", "grok"})
 SUBMIT_POINT = "orca_remote_worker_start_invoked"
+REVIEW_VERDICT_FILE = ".workro-review-verdict.json"
 ENV_RECORD_PREFIX = "orca_env:"
 
 DEFAULT_POLL_INTERVAL_S = 15.0
@@ -462,6 +463,7 @@ def compose_worker_spec(
     branch: str,
     base_ref: str,
     identity: WorkerIdentity,
+    review: Optional[Tuple[str, str, str]] = None,
 ) -> str:
     """Append remote-a Orca git identity, branch push, and final SHA instructions to the spec."""
     if not exec_local._is_canonical_str(branch) or not branch.startswith("workro/") or any(ch.isspace() for ch in branch):
@@ -477,6 +479,17 @@ def compose_worker_spec(
         f"- Push ONLY branch `{branch}` to `origin` (`git push origin HEAD:refs/heads/{branch}`). Never push any other branch or tag.",
         "- End your final report with the exact pushed commit SHA (`pushed_sha: <40-hex-sha>`).",
     ])
+    if review is not None:
+        repo, writer_branch, tip = review
+        footer += "\n".join([
+            "",
+            "For this review, the delivery instructions here override any verdict path in the task spec.",
+            f"- Fetch the writer branch `refs/heads/{writer_branch}` from origin and review immutable tip `{tip}` against `{base_ref}`.",
+            f"- Write `{REVIEW_VERDICT_FILE}` with exactly five JSON keys: `repo` ({repo}), `base` ({base_ref}), `tip` ({tip}), `diff_sha256`, and `verdict`.",
+            f"- Hash the UTF-8 output of `git -c core.quotepath=off diff --no-color --no-ext-diff {base_ref}..{tip}` with SHA-256.",
+            "- Use `approve` for a passing verdict or put the rejection findings in the verdict string.",
+            f"- Make a single commit directly on `{tip}` adding only `{REVIEW_VERDICT_FILE}`, then push it to the verdict branch above.",
+        ])
     return f"{base_prompt.rstrip()}\n\n{footer}\n"
 
 

@@ -1,0 +1,103 @@
+import dataclasses
+import json
+from pathlib import Path
+import subprocess
+import unittest
+
+from tests import test_orca_remote, test_remote_dispatch, test_route
+from tests.cli_harness import CliFlowMixin
+from tests.synthetic_shapes import mail_address
+from workro import accept, dispatch, exec_local, orca_remote, remote_dispatch, route
+from workro.ledger import Ledger
+
+
+class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
+    _write_orca_local_exec = test_remote_dispatch.RemoteAOrcaDispatchTests._write_orca_local_exec
+    _set_repo_policy = test_remote_dispatch.RemoteAOrcaDispatchTests._set_repo_policy
+    _make_record = test_remote_dispatch.RemoteAOrcaDispatchTests._make_record
+    _push_branch_commit = test_remote_dispatch.RemoteAOrcaDispatchTests._push_branch_commit
+
+    def test_routing_prefers_only_configured_cross_family_remote_reviews(self):
+        fixture = test_route.ReviewPlacementDeliveryTest()
+        node, config, snapshot = fixture._build_env(local_state="enough")
+        for lane in list(config["lanes"]["lanes"]):
+            if lane["placement"] == "local" and lane["agent"] in ("grok", "codex"):
+                config["lanes"]["lanes"].append(dict(lane, id=f"{lane['agent']}-remote", placement="remote-a", priority=99))
+        for enabled, agents, level, placement in (
+            (True, ["codex", "grok"], "normal", "remote-a"),
+            (True, ["codex"], "normal", "local"),
+            (False, ["grok"], "normal", "local"),
+            (True, ["grok"], "phi", "local"),
+        ):
+            with self.subTest(enabled=enabled, agents=agents, level=level):
+                config["orca_remote"] = test_orca_remote._valid_orca_dict(enabled=enabled, agents=agents)
+                decision = route.route(dict(node, data_level=level), config, snapshot, fixture.NOW)
+                self.assertEqual((decision["placement"], decision["family"]), (placement, "xai"), decision)
+
+    def test_collect_git_verdict_and_recheck_writer_diff(self):
+        self.bare_remote = self.root / "origin.git"
+        self.worker_email = mail_address("workro-bot", "example.invalid")
+        subprocess.run(["git", "clone", "--bare", "-q", self.repo_dir, self.bare_remote], check=True)
+        self._write_orca_local_exec()
+        writer_branch = "workro/writer"
+        tip = self._push_branch_commit(writer_branch)
+        worker = self.root / "push-work-workro_writer"
+        digest, _, err = accept.compute_diff_sha256(worker, self.base_sha, tip)
+        self.assertIsNone(err)
+        ledger = Ledger(self.state)
+        now, did = 1700000000, "ctx_review001"
+        writer = dict(node="writer", graph="writer", feature="writer", node_type="implement", attempt=1, fence=1,
+                      placement="remote-a", sample_ref="ctx_writer001", repo=self.REPO, sha=self.base_sha,
+                      branch=writer_branch, agent="codex", model="gpt-5.4", effort="high", account="acct-a1",
+                      family="openai", timestamp=now)
+        ledger.append_many([dict(writer, type="submit", state="submitted", status="submitted"),
+                            dict(writer, type="receipt", state="completed", status="completed", exit_code=0, commit=tip)])
+
+        def run(argv, **kwargs):
+            if argv[0] == "git":
+                self.assertFalse(Path(kwargs["cwd"]).is_relative_to(self.repo_dir))
+                if "-C" in argv:
+                    self.assertFalse(Path(argv[argv.index("-C") + 1]).is_relative_to(self.repo_dir))
+                return exec_local.default_runner(argv, **kwargs)
+            return exec_local.CommandResult(0, json.dumps({"ok": True, "result": {
+                "dispatchId": did, "state": "succeeded", "waitingOnHuman": False,
+            }}), "")
+
+        for name, verdict_digest, decision, expected in (
+            ("approve", digest, "approve", "pushed"),
+            ("reject", digest, "Reject: incorrect boundary condition", "pushed"),
+            ("mismatch", "0" * 64, "approve", "review_diff_hash_mismatch"),
+            ("extra-key", digest, "approve", "invalid_review_verdict"),
+            ("unpublished", None, None, "remote_writer_revision_unavailable"),
+        ):
+            with self.subTest(name=name):
+                node = f"review-{name}"
+                ledger.append({"type": "graph_accepted", "node": node, "writer_node_id": "writer"})
+                record = dataclasses.replace(self._make_record(agent="grok", model="grok-4", family="xai", node_id=node,
+                                                              task_id="review-task"), node_type="review", owned_files=())
+                if verdict_digest is None:
+                    self.git(worker, "push", "origin", "--delete", writer_branch)
+                execution = remote_dispatch.execute_remote(record, placement="remote-a", ledger=ledger,
+                    config_dir=self.config_dir, runner=run, git_runner=run, now=now)
+                if verdict_digest is None:
+                    self.assertEqual((execution.status, execution.reason), ("before_submit_point", expected))
+                    self.assertFalse(any(e["type"] == "submit" and e["node"] == node for e in ledger.read_events()))
+                    continue
+                self.assertEqual((execution.status, execution.branch), ("submitted", f"workro/rev-{node}"), execution)
+                self.assertIn(orca_remote.REVIEW_VERDICT_FILE, Path(execution.spec_file).read_text())
+                self.git(worker, "checkout", "--detach", tip)
+                doc = dict(repo=self.REPO, base=self.base_sha, tip=tip, diff_sha256=verdict_digest, verdict=decision)
+                if name == "extra-key":
+                    doc["summary"] = "unexpected field"
+                (worker / orca_remote.REVIEW_VERDICT_FILE).write_text(json.dumps(doc), encoding="utf-8")
+                self.git(worker, "add", orca_remote.REVIEW_VERDICT_FILE)
+                self.git(worker, "commit", "-m", "Review verdict")
+                self.git(worker, "push", "origin", f"HEAD:refs/heads/{execution.branch}")
+                code, (result,), _ = self.invoke("collect", node, runner=run)
+                self.assertEqual((code, result["reason"]), (0 if expected == "pushed" else 1, expected), result)
+                _, receipt, bad = dispatch.latest_node(ledger.read_events(), node)
+                if code == 0:
+                    collected, _ = dispatch.driver_review(self.state, node, receipt, bad, self.REPO, self.base_sha, tip, diff_sha256=digest)
+                    self.assertEqual(collected, doc)
+                else:
+                    self.assertNotIn("report_path", receipt)

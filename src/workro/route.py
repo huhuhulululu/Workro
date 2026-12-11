@@ -115,7 +115,7 @@ BASE_AGENT_ALLOWED_PLACEMENTS = {
     "cursor": frozenset({"cursor_cloud", "local"}),
 }
 # Placements that can deliver a review verdict; A2 lifts non-local lanes here one by one.
-DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local"})
+DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local", "remote-a"})
 DEFAULT_ACCOUNT_WINDOWS = {
     "subscription": {"required": ("5h", "7d"), "optional": ("30d",)},
     "paid": {"required": (), "optional": ("5h", "7d", "30d")},
@@ -708,6 +708,13 @@ def remote_dispatch_exclusion(agent, placement, orca_config=None):
             return None
         return "remote_a_orca_unconfigured"
     return "remote_a_requires_agy"
+
+
+def _review_placement_deliverable(lane, orca_config):
+    placement = lane.get("placement")
+    return placement in DELIVERABLE_REVIEW_PLACEMENTS and (
+        placement == "local" or (orca_config is not None and lane.get("agent") in orca_config.agents)
+    )
 
 
 def _placement_banned(agent, placement, routing):
@@ -1774,7 +1781,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 reason = "local_only"
             elif not restricted and constraint.startswith("host:") and lane.get("placement") != constraint[5:]:
                 reason = "placement_constraint"
-            elif node_type == "review" and lane.get("placement") not in DELIVERABLE_REVIEW_PLACEMENTS:
+            elif node_type == "review" and not _review_placement_deliverable(lane, orca_remote_cfg):
                 reason = "review_placement_not_deliverable"
             elif lane_id_str in lane_caps and lane_inflight.get(lane_id_str, 0) >= lane_caps[lane_id_str]:
                 reason = "lane_inflight_cap"
@@ -1892,6 +1899,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
 
     candidates.sort(
         key=lambda c: (
+            node_type == "review" and c[1].get("placement") != "remote-a",
             _work_kind_rank(c[0], node_work_kinds),
             _priority(c[1]) if node_type == "implement" else 0,
             _priority(c[0]),
@@ -1926,7 +1934,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 unvisited_reason = "local_only"
             elif not restricted and constraint.startswith("host:") and lane.get("placement") != constraint[5:]:
                 unvisited_reason = "placement_constraint"
-            elif node_type == "review" and lane.get("placement") not in DELIVERABLE_REVIEW_PLACEMENTS:
+            elif node_type == "review" and not _review_placement_deliverable(lane, orca_remote_cfg):
                 unvisited_reason = "review_placement_not_deliverable"
             else:
                 unvisited_reason = "capability_unrated"
