@@ -57,8 +57,8 @@ class BenchReportTests(unittest.TestCase):
 
     def test_missing_state_dir_is_empty_and_creates_nothing(self):
         missing = os.path.join(self.state, "absent")
-        self.assertEqual(render_bench_report(missing), "runs: 0\n")
-        self.assertEqual(json.loads(render_bench_report(missing, as_json=True)), {"runs": []})
+        self.assertEqual(render_bench_report(missing), "runs: 0\nskipped_lines: 0\n")
+        self.assertEqual(json.loads(render_bench_report(missing, as_json=True)), {"runs": [], "skipped_lines": 0})
         self.assertFalse(os.path.exists(missing))
 
     def test_cli_refuses_state_dir_inside_git_work_tree(self):
@@ -114,14 +114,17 @@ class BenchReportTests(unittest.TestCase):
         self.assertEqual(_snapshot(self.state), before)
         self.assertEqual((code, stderr, json.loads(stdout)), (0, "", payload))
         self.assertEqual((text_code, text_err, text_out), (0, "", text))
-        blocks = {block.splitlines()[0].split(": ", 1)[1]: block for block in text.strip().split("\n\n")}
+        self.assertTrue(text.endswith("\n\nskipped_lines: 0\n"))
+        body = text[: text.rindex("\n\nskipped_lines:")]
+        blocks = {block.splitlines()[0].split(": ", 1)[1]: block for block in body.strip().split("\n\n")}
         self.assertEqual(blocks, {
             "alpha": "\n".join([
                 "run_id: alpha",
                 "wall_clock_s: 104",
                 "writers: lane=lane-w placement=local count=2",
+                "writers: lane=local_orca_worker placement=local count=1",
                 "reviewers: lane=lane-r placement=local count=1",
-                "local_writers: 2",
+                "local_writers: 3",
                 "local_reviewers: 1",
                 "rework_rounds: 1",
                 "human_interrupts: 1",
@@ -207,9 +210,82 @@ class BenchReportTests(unittest.TestCase):
         self.assertEqual(by_id["alpha"]["paid_spend"], "unknown")
         self.assertEqual(by_id["beta"]["paid_spend"], 2)
         self.assertIsNone(by_id["quiet"]["wall_clock_s"])
-        self.assertEqual(sum(row["local_writers"] for row in payload["runs"]), 5)
+        self.assertEqual(payload["skipped_lines"], 0)
+        self.assertEqual(sum(row["local_writers"] for row in payload["runs"]), 6)
         self.assertEqual(sum(row["local_reviewers"] for row in payload["runs"]), 2)
         self.assertNotIn("stray", text)
+
+    def _mkdir(self, run_id):
+        os.makedirs(os.path.join(self.state, "runs", run_id))
+
+    def test_skips_truncated_nondict_and_invalid_utf8_lines(self):
+        self._mkdir("keep")
+        Ledger(self.state).append(
+            _event("submit", "keep-impl", 1, node_type="implement", placement="local", lane="lane-w", status="submitted")
+        )
+        with open(os.path.join(self.state, "ledger.jsonl"), "ab") as handle:
+            handle.write(b"\n{truncated\n[]\n\xff\n")
+        before = _snapshot(self.state)
+        text = render_bench_report(self.state)
+        payload = json.loads(render_bench_report(self.state, as_json=True))
+        self.assertEqual(_snapshot(self.state), before)
+        self.assertEqual(payload["skipped_lines"], 3)
+        self.assertIn("skipped_lines: 3\n", text)
+        self.assertEqual(payload["runs"][0]["writers"], [{"lane": "lane-w", "placement": "local", "count": 1}])
+
+    def test_unsubmitted_local_route_is_not_counted(self):
+        self._mkdir("solo")
+        Ledger(self.state).append(
+            _event("route", "solo-impl", 1, node_type="implement", placement="local", lane="lane-w", reason="routed")
+        )
+        row = json.loads(render_bench_report(self.state, as_json=True))["runs"][0]
+        self.assertEqual(row["writers"], [])
+        self.assertEqual(row["local_writers"], 0)
+        self.assertEqual(row["reviewers"], [])
+
+    def test_missing_placement_is_unknown_not_local(self):
+        self._mkdir("bare")
+        Ledger(self.state).append_many([
+            _event("route", "bare-impl", 1, attempt=9, fence=9, node_type="implement", placement="local", lane="lane-w", reason="routed"),
+            _event("submit", "bare-impl", 2, node_type="implement", status="submitted"),
+        ])
+        row = json.loads(render_bench_report(self.state, as_json=True))["runs"][0]
+        self.assertEqual(row["writers"], [{"lane": "unknown", "placement": "unknown", "count": 1}])
+        self.assertEqual(row["local_writers"], 0)
+
+    def test_local_attempt_stays_counted_after_remote_rework(self):
+        self._mkdir("move")
+        Ledger(self.state).append_many([
+            _event("submit", "move-impl", 1, node_type="implement", placement="local", lane="lane-w", status="submitted"),
+            _event("reject", "move-impl", 2, reason="review_rework"),
+            _event("route", "move-impl", 3, attempt=2, fence=2, node_type="implement", placement="cursor_cloud", lane="paid-lane", reason="routed"),
+            _event("submit", "move-impl", 4, attempt=2, fence=2, node_type="implement", status="submitted"),
+        ])
+        row = json.loads(render_bench_report(self.state, as_json=True))["runs"][0]
+        self.assertEqual(row["writers"], [
+            {"lane": "lane-w", "placement": "local", "count": 1},
+            {"lane": "paid-lane", "placement": "cursor_cloud", "count": 1},
+        ])
+        self.assertEqual(row["local_writers"], 1)
+        self.assertEqual(row["rework_rounds"], 1)
+
+    def test_needs_human_receipt_shapes_and_ignores_non_receipts(self):
+        self._mkdir("human")
+        Ledger(self.state).append_many([
+            _event("receipt", "human-impl", 1, node_type="implement", status="needs_human", reason="needs_human", exit_code=20),
+            _event("receipt", "human-impl", 2, node_type="implement", status="backpressure", state="retryable_failed", exit_code=20, reason="needs_human"),
+            _event("receipt", "human-impl", 3, node_type="implement", status="backpressure", state="retryable_failed", exit_code=20, reason="needs_human:detail"),
+            _event("receipt", "human-impl", 4, node_type="implement", status="failed", exit_code=20, reason="crash"),
+            _event("receipt", "human-impl", 5, node_type="implement", status="backpressure", exit_code=20, reason="needs_human"),
+            _event("submit", "human-impl", 6, node_type="implement", placement="local", lane="lane-w", status="needs_human", reason="needs_human"),
+        ])
+        with open(os.path.join(self.state, "ledger.jsonl"), "ab") as handle:
+            handle.write(
+                b'{"type":"submit","node":"human-impl","timestamp":7,"attempt":1,"fence":1,"status":"needs_human","reason":"waiting_on_human","ask_lines":["continue?"]}\n'
+            )
+        payload = json.loads(render_bench_report(self.state, as_json=True))
+        self.assertEqual(payload["runs"][0]["human_interrupts"], 3)
+        self.assertEqual(payload["skipped_lines"], 0)
 
 
 if __name__ == "__main__":

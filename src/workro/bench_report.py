@@ -5,18 +5,16 @@ from __future__ import annotations
 import json
 import math
 import os
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .dispatch import latest_route_event, placement_of
 from .exec_local import LOCAL_LANES
-from .export import _ReadOnlyLedger, _parse_timestamp
+from .export import _ReadOnlyLedger, _open_regular_readonly, _parse_timestamp
+from .scheduler import is_needs_human_receipt
 
 _SUFFIXES = ("-accept-guard.json", "-handover.json", "-report.json", "-spec.md")
 
-
 def _owns(node: str, run_id: str) -> bool:
     return node == run_id or node.startswith(run_id + "-")
-
 
 def _discover(state_dir: str):
     runs_dir = os.path.join(state_dir, "runs")
@@ -43,29 +41,41 @@ def _discover(state_dir: str):
                 break
     return run_ids, bound
 
-
-def _role(node: str, events: Sequence[Mapping[str, Any]]) -> Optional[str]:
-    kind = None
-    for event in events:
-        if event.get("node_type") == "implement":
-            kind = "writer"
-        elif event.get("node_type") == "review":
-            kind = "reviewer"
-    if kind is not None:
-        return kind
+def _role(node: str, event: Mapping[str, Any]) -> Optional[str]:
+    kind = event.get("node_type")
+    if kind == "implement":
+        return "writer"
+    if kind == "review":
+        return "reviewer"
     if node.endswith("-impl"):
         return "writer"
     return "reviewer" if "-rev" in node else None
 
+def _route(events: Sequence[Mapping[str, Any]], node: str, attempt: Any, fence: Any):
+    found = None
+    for event in events:
+        same = event.get("type") == "route" and event.get("node") == node
+        if same and event.get("attempt") == attempt and event.get("fence") == fence:
+            found = event
+    return found
 
-def _lane(route: Mapping[str, Any], submit: Mapping[str, Any]) -> str:
-    for event in (route, submit):
-        lane = event.get("lane")
-        if isinstance(lane, str) and lane.strip():
-            return lane.strip()
-    placement = submit.get("placement")
-    return placement if isinstance(placement, str) and placement in LOCAL_LANES else "unknown"
-
+def _slot(submit: Mapping[str, Any], route: Optional[Mapping[str, Any]]) -> Tuple[str, str]:
+    lane = place = None
+    for event in (submit, route or {}):
+        raw = event.get("lane")
+        if lane is None and isinstance(raw, str) and raw.strip():
+            lane = raw.strip()
+        raw = event.get("placement")
+        if place is None and isinstance(raw, str) and raw.strip():
+            token = raw.strip()
+            place = "local" if token == "local" or token in LOCAL_LANES else token
+    if lane is None:
+        for event in (submit, route or {}):
+            raw = event.get("placement")
+            if isinstance(raw, str) and raw.strip() in LOCAL_LANES:
+                lane = raw.strip()
+                break
+    return lane or "unknown", place or "unknown"
 
 def _wall_clock(events: Sequence[Mapping[str, Any]]) -> Optional[float]:
     starts, ends = [], []
@@ -82,14 +92,13 @@ def _wall_clock(events: Sequence[Mapping[str, Any]]) -> Optional[float]:
         return None
     return round((max(ends) - min(starts)).total_seconds(), 6)
 
-
 def _interrupt(event: Mapping[str, Any]) -> bool:
-    reason = event.get("reason")
-    if isinstance(reason, str) and reason.split(":", 1)[0] == "waiting_on_human":
-        return True
-    lines = event.get("ask_lines")
-    return isinstance(lines, list) and any(isinstance(line, str) and line.strip() for line in lines)
-
+    if event.get("type") != "receipt":
+        return False
+    reason, lines = event.get("reason"), event.get("ask_lines")
+    waiting = isinstance(reason, str) and reason.split(":", 1)[0] == "waiting_on_human"
+    asked = isinstance(lines, list) and any(isinstance(line, str) and line.strip() for line in lines)
+    return bool(is_needs_human_receipt(event) or waiting or asked)
 
 def _spend(events: Sequence[Mapping[str, Any]]) -> Any:
     total = None
@@ -101,31 +110,25 @@ def _spend(events: Sequence[Mapping[str, Any]]) -> Any:
         total = float(cost) if total is None else total + float(cost)
     return "unknown" if total is None else round(total, 6)
 
-
 def _summarize(run_id: str, events: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-    by_node: Dict[str, List[Mapping[str, Any]]] = {}
-    for event in events:
-        node = event.get("node")
-        if isinstance(node, str):
-            by_node.setdefault(node, []).append(event)
-    writers, reviewers = {}, {}
+    writers: Dict[Tuple[str, str], int] = {}
+    reviewers: Dict[Tuple[str, str], int] = {}
     local_writers = local_reviewers = 0
-    for node, node_events in by_node.items():
-        role = _role(node, node_events)
-        route = latest_route_event(node_events, node)[1] or {}
-        submit = next((event for event in reversed(node_events) if event.get("type") == "submit"), {})
-        if role is None or not (route or submit):
+    for event in events:
+        if event.get("type") != "submit":
             continue
-        placement = placement_of(route, submit)
+        node = event.get("node")
+        if not isinstance(node, str) or not node:
+            continue
+        role = _role(node, event)
+        if role is None:
+            continue
+        lane, place = _slot(event, _route(events, node, event.get("attempt"), event.get("fence")))
         bucket = writers if role == "writer" else reviewers
-        key = (_lane(route, submit), placement)
-        bucket[key] = bucket.get(key, 0) + 1
-        if placement != "local":
-            continue
-        if role == "writer":
-            local_writers += 1
-        else:
-            local_reviewers += 1
+        bucket[(lane, place)] = bucket.get((lane, place), 0) + 1
+        if place == "local":
+            local_writers += role == "writer"
+            local_reviewers += role == "reviewer"
     groups = lambda counts: [{"lane": lane, "placement": place, "count": counts[(lane, place)]} for lane, place in sorted(counts)]
     return {
         "run_id": run_id,
@@ -140,14 +143,33 @@ def _summarize(run_id: str, events: Sequence[Mapping[str, Any]]) -> Dict[str, An
         "paid_spend": _spend(events),
     }
 
+def _load(path: str):
+    fd = _open_regular_readonly(path)
+    events, skipped = [], 0
+    if fd is None:
+        return events, skipped
+    with os.fdopen(fd, "rb") as handle:
+        for raw in handle:
+            text = raw.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            try:
+                event = json.loads(text)
+            except json.JSONDecodeError:
+                event = None
+            if isinstance(event, dict):
+                events.append(event)
+            else:
+                skipped += 1
+    return events, skipped
 
 def build_bench_report(state_dir: Any) -> Dict[str, Any]:
     raw = os.fspath(state_dir) if isinstance(state_dir, os.PathLike) else state_dir
     ledger = _ReadOnlyLedger(raw)
     root = ledger.state_dir
-    events = ledger.read_events() if os.path.isdir(root) else []
+    events, skipped = _load(ledger.path) if os.path.isdir(root) else ([], 0)
     run_ids, bound = _discover(root)
-    grouped = {run_id: [] for run_id in run_ids}
+    grouped: Dict[str, List[Mapping[str, Any]]] = {run_id: [] for run_id in run_ids}
     for event in events:
         node = event.get("node")
         if not isinstance(node, str) or not node:
@@ -156,19 +178,18 @@ def build_bench_report(state_dir: Any) -> Dict[str, Any]:
         run_id = bound[node] if node in bound else (max(owned, key=len) if owned else None)
         if run_id is not None:
             grouped[run_id].append(event)
-    return {"runs": [_summarize(run_id, grouped[run_id]) for run_id in run_ids]}
-
+    return {"runs": [_summarize(run_id, grouped[run_id]) for run_id in run_ids], "skipped_lines": skipped}
 
 def _num(value: float) -> str:
     return f"{value:.6f}".rstrip("0").rstrip(".") or "0"
-
 
 def render_bench_report(state_dir: Any, *, as_json: bool = False) -> str:
     report = build_bench_report(state_dir)
     if as_json:
         return json.dumps(report, sort_keys=True, ensure_ascii=True, separators=(",", ":")) + "\n"
+    trailer = f"skipped_lines: {report['skipped_lines']}\n"
     if not report["runs"]:
-        return "runs: 0\n"
+        return "runs: 0\n" + trailer
     blocks = []
     for row in report["runs"]:
         wall, spend = row["wall_clock_s"], row["paid_spend"]
@@ -187,4 +208,4 @@ def render_bench_report(state_dir: Any, *, as_json: bool = False) -> str:
             f"paid_spend: {'unknown' if spend == 'unknown' else _num(spend)}",
         ])
         blocks.append("\n".join(lines))
-    return "\n\n".join(blocks) + "\n"
+    return "\n\n".join(blocks) + "\n\n" + trailer
