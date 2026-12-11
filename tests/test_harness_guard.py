@@ -117,6 +117,7 @@ class ThresholdHandoffTests(unittest.TestCase):
 
     def test_equal_size_does_not_create_state(self):
         with tempfile.TemporaryDirectory() as directory:
+            directory = os.path.realpath(directory)
             decision = claim_handoff(
                 directory, "latch.json", "hop.json", 100, 100, 0, 6
             )
@@ -128,6 +129,7 @@ class ThresholdHandoffTests(unittest.TestCase):
 class LatchAndStateTests(unittest.TestCase):
     def test_concurrent_latch_allows_one_handoff(self):
         with tempfile.TemporaryDirectory() as directory:
+            directory = os.path.realpath(directory)
             barrier = threading.Barrier(2)
             results = []
 
@@ -167,6 +169,7 @@ class LatchAndStateTests(unittest.TestCase):
 
     def test_state_file_is_mode_0600_and_atomic(self):
         with tempfile.TemporaryDirectory() as directory:
+            directory = os.path.realpath(directory)
             os.chmod(directory, 0o755)
             first = atomic_write_0600(directory, "hop.json", {"version": 1, "hop": 1})
             self.assertEqual(os.stat(directory).st_mode & 0o777, 0o700)
@@ -205,6 +208,7 @@ class LatchAndStateTests(unittest.TestCase):
 
     def test_failed_state_write_rolls_back_latch(self):
         with tempfile.TemporaryDirectory() as directory:
+            directory = os.path.realpath(directory)
             real_replace = guard.os.replace
 
             def fail_replace(src, dst):
@@ -461,6 +465,41 @@ class NightlyWrapTests(unittest.TestCase):
 
         # The input list is not reordered or rewritten.
         self.assertEqual(tasks[0]["id"], "new-low")
+
+
+class ParsingGuardTests(unittest.TestCase):
+    def test_non_ascii_digits_are_rejected(self):
+        # Unicode decimal digits are not sizes, limits, or clock fields.
+        arabic_101 = "\u0661\u0660\u0661"
+        fullwidth_100 = "\uff11\uff10\uff10"
+        self.assertEqual(decide_handoff(arabic_101, 100, 0, 6).reason, "invalid_size")
+        fallback = decide_handoff(101, fullwidth_100, 0, 6)
+        self.assertFalse(fallback.handoff)
+        self.assertEqual(fallback.threshold, DEFAULT_SIZE_THRESHOLD)
+        self.assertEqual(fallback.reason, "at_or_below_threshold")
+
+        tasks = [{"id": "one", "priority": 0, "age": 1}]
+        clocks = plan_nightly_wrap(
+            tasks,
+            now=_utc(8, 30, 0),
+            window_start="\uff10\uff18:\uff10\uff10",
+            window_end="\uff10\uff19:\uff10\uff10",
+            tz_offset_minutes=0,
+        )
+        self.assertFalse(clocks.in_window)
+        self.assertEqual(clocks.wrap_up, ())
+
+    def test_huge_digit_string_is_invalid(self):
+        # Past the integer-string limit this must not raise; it is not a safe int.
+        huge = "9" * 5000
+        threshold = decide_handoff(DEFAULT_SIZE_THRESHOLD + 1, huge, 0, 6)
+        self.assertTrue(threshold.handoff)
+        self.assertEqual(threshold.threshold, DEFAULT_SIZE_THRESHOLD)
+        self.assertEqual(threshold.reason, "over_threshold")
+        self.assertEqual(decide_handoff(huge, 100, 0, 6).reason, "invalid_size")
+        hops = decide_handoff(DEFAULT_SIZE_THRESHOLD + 1, 100, 0, huge)
+        self.assertTrue(hops.handoff)
+        self.assertEqual(hops.max_hops, DEFAULT_MAX_HOPS)
 
 
 if __name__ == "__main__":

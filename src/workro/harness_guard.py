@@ -4,7 +4,8 @@ Relay script rules: handoff only when size is strictly greater than the
 threshold; next hop is current + 1 and stops above the chain max; an
 in-flight latch blocks a second start; state is temp file + os.replace
 at mode 0600. Invalid positive integers fall back to 6 MiB and 6 hops
-(only 1..2^53-1). One observation never stops a worker.
+(only ASCII digits, 1..2^53-1). An over-long digit string is invalid.
+One observation never stops a worker.
 """
 
 import datetime
@@ -29,8 +30,8 @@ REASON_INVALID_SIZE, REASON_INVALID_HOP = "invalid_size", "invalid_hop"
 REASON_STALL, REASON_SPIN_OUTPUT = "stall", "spin_output"
 REASON_SPIN_COMMAND, REASON_CONTINUE = "spin_command", "continue"
 ACTION_PARK, ACTION_CONTINUE = "checkpoint_and_park", "continue"
-_CLOCK_RE = re.compile(r"(\d{1,2}):(\d{2})(?::(\d{2}))?")
-_DIGITS_RE = re.compile(r"\d+")
+_CLOCK_RE = re.compile(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", re.ASCII)
+_DIGITS_RE = re.compile(r"\d+", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -86,7 +87,10 @@ def _bounded_int(raw, minimum: int) -> Optional[int]:
     if isinstance(raw, int):
         number = raw
     elif isinstance(raw, str) and _DIGITS_RE.fullmatch(raw.strip()):
-        number = int(raw.strip())
+        try:
+            number = int(raw.strip())
+        except ValueError:
+            return None
     else:
         return None
     if number < minimum or number > MAX_SAFE_INT:
