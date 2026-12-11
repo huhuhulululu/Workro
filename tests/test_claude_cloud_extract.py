@@ -163,6 +163,9 @@ class ClaudeCloudExtractTests(unittest.TestCase):
                 self.assertGreaterEqual(len(argv), 3, argv)
                 self.assertTrue(argv[0].endswith("/claude"), argv)
                 self.assertEqual(argv[1], "--cloud", argv)
+                cloud_at = argv.index("--cloud")
+                self.assertGreater(len(argv), cloud_at + 1, argv)
+                self.assertFalse(argv[cloud_at + 1].startswith("-"), argv)
                 prompt = argv[2]
                 self.assertTrue(prompt.startswith("真实样本："), prompt)
                 self.assertIn(sample, prompt)
@@ -197,6 +200,46 @@ class ClaudeCloudExtractTests(unittest.TestCase):
         self.assertTrue(getattr(proc, "kept_log_exists", False), proc.stderr)
         self.assertIn("超时", proc.stderr)
 
+    def test_fake_claude_rejects_missing_or_option_prompt(self):
+        with tempfile.TemporaryDirectory(prefix="claude-cloud-argv-") as raw:
+            exe = Path(raw) / "claude"
+            _write_exec(exe, _FAKE_CLAUDE)
+            env = dict(_MIN_ENV)
+            missing = subprocess.run(
+                [str(exe), "--cloud"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertNotEqual(missing.returncode, 0, missing.stderr)
+            self.assertNotIn("sessfixture01", missing.stdout)
+            option = subprocess.run(
+                [str(exe), "--cloud", "--model", "sonnet"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertNotEqual(option.returncode, 0, option.stderr)
+            self.assertNotIn("sessfixture01", option.stdout)
+
+
+_FAKE_CLAUDE = """#!/usr/bin/python3
+import json, os, sys, time
+record = os.environ.get("CLAUDE_RECORD", "")
+if record:
+    with open(record, "w", encoding="utf-8") as fh:
+        json.dump({"argv": sys.argv, "env": dict(os.environ)}, fh)
+cloud_at = sys.argv.index("--cloud") if "--cloud" in sys.argv else -1
+if cloud_at < 0 or cloud_at + 1 >= len(sys.argv) or sys.argv[cloud_at + 1].startswith("-"):
+    sys.stderr.write("prompt token after --cloud is missing or an option\\n")
+    raise SystemExit(2)
+if os.environ.get("CLAUDE_FAKE_MODE") == "hang":
+    time.sleep(8)
+    raise SystemExit(0)
+sys.stdout.write("https://claude.ai/code/sessfixture01\\n")
+raise SystemExit(0)
+"""
+
 
 def _write_exec(path, text):
     path.write_text(text, encoding="utf-8")
@@ -214,21 +257,7 @@ def _run_claude_dispatch(model, sample, extra_env=None):
         home.mkdir()
         watch.mkdir()
         record_path = root / "claude-record.json"
-        _write_exec(
-            bindir / "claude",
-            """#!/usr/bin/python3
-import json, os, sys, time
-record = os.environ.get("CLAUDE_RECORD", "")
-if record:
-    with open(record, "w", encoding="utf-8") as fh:
-        json.dump({"argv": sys.argv, "env": dict(os.environ)}, fh)
-if os.environ.get("CLAUDE_FAKE_MODE") == "hang":
-    time.sleep(8)
-    raise SystemExit(0)
-sys.stdout.write("https://claude.ai/code/sessfixture01\\n")
-raise SystemExit(0)
-""",
-        )
+        _write_exec(bindir / "claude", _FAKE_CLAUDE)
         _write_exec(
             bindir / "git",
             """#!/bin/sh
