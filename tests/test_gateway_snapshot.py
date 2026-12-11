@@ -121,67 +121,105 @@ class ParityTests(unittest.TestCase):
             gs.load_json("{bad")
 
     def test_live_parity_with_legacy_module(self) -> None:
+        # Always assert parity against recorded expected outputs committed as fixtures;
+        # when WORKRO_LEGACY_CAPACITY_PY is set, additionally compare against the live legacy module.
         legacy = _load_legacy_capacity()
-        if legacy is None:
-            self.skipTest(f"{LEGACY_CAPACITY_ENV} not set")
 
         for case in self.expected["parse_time"]:
             raw = case["input"]
-            self.assertEqual(gs.parse_time(raw), legacy.parse_time(raw), f"input={raw!r}")
+            got = gs.parse_time(raw)
+            self.assertEqual(gs.iso(got), case["expected_iso"], f"input={raw!r}")
+            if legacy is not None:
+                self.assertEqual(got, legacy.parse_time(raw), f"input={raw!r}")
 
         for case in self.expected["parse_balance"]:
             raw = case["input"]
-            self.assertEqual(gs.parse_balance(raw), legacy.parse_balance(raw), f"input={raw!r}")
+            got = gs.parse_balance(raw)
+            self.assertEqual(got, case["expected"], f"input={raw!r}")
+            if legacy is not None:
+                self.assertEqual(got, legacy.parse_balance(raw), f"input={raw!r}")
         for special in (float("nan"), float("inf"), float("-inf")):
-            self.assertIsNone(legacy.parse_balance(special))
+            self.assertIsNone(gs.parse_balance(special))
+            if legacy is not None:
+                self.assertIsNone(legacy.parse_balance(special))
 
-        self.assertEqual(
-            gs.norm_quota(self.quota_in, "remote"),
-            legacy.norm_quota(self.quota_in, "remote"),
+        got_quota = gs.norm_quota(self.quota_in, "remote")
+        self.assertEqual(got_quota, self.expected["norm_quota_remote"])
+        if legacy is not None:
+            self.assertEqual(got_quota, legacy.norm_quota(self.quota_in, "remote"))
+
+        got_quota_mapped = gs.norm_quota(
+            self.quota_in, "remote", channel_of={"sub-alpha": "chan-alpha"}
         )
-        with patch.object(legacy, "CHANNEL_OF", {"sub-alpha": "chan-alpha"}):
-            self.assertEqual(
-                gs.norm_quota(self.quota_in, "remote", channel_of={"sub-alpha": "chan-alpha"}),
-                legacy.norm_quota(self.quota_in, "remote"),
-            )
+        self.assertEqual(
+            got_quota_mapped,
+            self.expected["norm_quota_mapped_sub_alpha_to_chan_alpha"],
+        )
+        if legacy is not None:
+            with patch.object(legacy, "CHANNEL_OF", {"sub-alpha": "chan-alpha"}):
+                self.assertEqual(
+                    got_quota_mapped, legacy.norm_quota(self.quota_in, "remote")
+                )
         for bad in ({}, "not-a-list", 42, None):
             with self.assertRaises(RuntimeError):
-                legacy.norm_quota(bad, "remote")
+                gs.norm_quota(bad, "remote")
+            if legacy is not None:
+                with self.assertRaises(RuntimeError):
+                    legacy.norm_quota(bad, "remote")
 
-        with patch.object(legacy, "GATEWAYS", {"gw-alpha", "gw-beta"}):
-            self.assertEqual(
-                gs.parse_models(self.models_in, gateways={"gw-alpha", "gw-beta"}),
-                legacy.parse_models(self.models_in),
-            )
-        with patch.object(legacy, "GATEWAYS", set()):
-            self.assertEqual(
-                gs.parse_models(self.models_in),
-                legacy.parse_models(self.models_in),
-            )
+        got_models_gw = gs.parse_models(self.models_in, gateways={"gw-alpha", "gw-beta"})
+        self.assertEqual(got_models_gw, self.expected["parse_models_with_gateways"])
+        if legacy is not None:
+            with patch.object(legacy, "GATEWAYS", {"gw-alpha", "gw-beta"}):
+                self.assertEqual(got_models_gw, legacy.parse_models(self.models_in))
+
+        got_models_bare = gs.parse_models(self.models_in)
+        self.assertEqual(got_models_bare, self.expected["parse_models_bare"])
+        if legacy is not None:
+            with patch.object(legacy, "GATEWAYS", set()):
+                self.assertEqual(got_models_bare, legacy.parse_models(self.models_in))
         for bad in ("", "header only\n", "  group/only-alias\n  auto/only-auto\n"):
             with self.assertRaises(RuntimeError):
-                legacy.parse_models(bad)
+                gs.parse_models(bad)
+            if legacy is not None:
+                with self.assertRaises(RuntimeError):
+                    legacy.parse_models(bad)
 
         got_usage = gs.parse_usage(self.usage_in)
-        self.assertEqual(got_usage, legacy.parse_usage(self.usage_in))
-        self.assertEqual(gs.usage_stats(got_usage), legacy.usage_stats(got_usage))
+        self.assertEqual(got_usage, self.expected["parse_usage"])
+        got_stats = gs.usage_stats(got_usage)
+        self.assertEqual(got_stats, self.expected["usage_stats"])
+        if legacy is not None:
+            self.assertEqual(got_usage, legacy.parse_usage(self.usage_in))
+            self.assertEqual(got_stats, legacy.usage_stats(got_usage))
         for bad in ("", "foo,bar\n1,2\n", "time,model\n2026-11-23T00:00:00Z,m1\n"):
             with self.assertRaises(RuntimeError):
-                legacy.parse_usage(bad)
+                gs.parse_usage(bad)
+            if legacy is not None:
+                with self.assertRaises(RuntimeError):
+                    legacy.parse_usage(bad)
 
         addr = mail_address("operator-one", "example.invalid")
         payload = {"note": f"contact {addr}", "items": [addr, 7, None]}
-        self.assertEqual(gs.scrub(payload), legacy.scrub(payload))
+        scrubbed = gs.scrub(payload)
         self.assertEqual(
-            gs.code("sub-alpha", "acct-1"),
-            legacy.code("sub-alpha", "acct-1"),
-        )
-        self.assertEqual(
-            gs.row("c", "a", "w", 0.5, None, False, "2026-11-23T00:00:00Z", "gw", kind="subscription"),
-            legacy.row("c", "a", "w", 0.5, None, False, "2026-11-23T00:00:00Z", "gw", kind="subscription"),
+            scrubbed,
+            {"note": "contact [redacted]", "items": ["[redacted]", 7, None]},
         )
         with self.assertRaises(RuntimeError):
-            legacy.load_json("{bad")
+            gs.load_json("{bad")
+        if legacy is not None:
+            self.assertEqual(scrubbed, legacy.scrub(payload))
+            self.assertEqual(
+                gs.code("sub-alpha", "acct-1"),
+                legacy.code("sub-alpha", "acct-1"),
+            )
+            self.assertEqual(
+                gs.row("c", "a", "w", 0.5, None, False, "2026-11-23T00:00:00Z", "gw", kind="subscription"),
+                legacy.row("c", "a", "w", 0.5, None, False, "2026-11-23T00:00:00Z", "gw", kind="subscription"),
+            )
+            with self.assertRaises(RuntimeError):
+                legacy.load_json("{bad")
 
 
 class FetchLayerTests(unittest.TestCase):
