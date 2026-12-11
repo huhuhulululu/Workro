@@ -1,0 +1,216 @@
+"""Synthetic ledger coverage for the read-only bench-report command."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from workro.bench_report import render_bench_report
+from workro.cli import main as cli_main
+from workro.ledger import Ledger
+
+
+def _event(kind, node, timestamp, **extra):
+    row = {
+        "type": kind,
+        "node": node,
+        "timestamp": timestamp,
+        "attempt": extra.pop("attempt", 1),
+        "fence": extra.pop("fence", 1),
+    }
+    row.update(extra)
+    return row
+
+
+def _snapshot(root):
+    found = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                found[os.path.relpath(full, root)] = ("link", os.readlink(full))
+            else:
+                with open(full, "rb") as handle:
+                    found[os.path.relpath(full, root)] = ("file", handle.read())
+    return found
+
+
+class BenchReportTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _invoke(self, args):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli_main(args)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_missing_state_dir_is_empty_and_creates_nothing(self):
+        missing = os.path.join(self.state, "absent")
+        self.assertEqual(render_bench_report(missing), "runs: 0\n")
+        self.assertEqual(json.loads(render_bench_report(missing, as_json=True)), {"runs": []})
+        self.assertFalse(os.path.exists(missing))
+
+    def test_cli_refuses_state_dir_inside_git_work_tree(self):
+        repo = str(Path(__file__).resolve().parents[1])
+        code, stdout, stderr = self._invoke(["bench-report", "--state-dir", repo, "--json"])
+        self.assertEqual(code, 2)
+        self.assertIn("git work tree", stderr + stdout)
+
+    def test_synthetic_ledger_reports_each_run(self):
+        for run_id in ("alpha", "batch", "batch-1", "beta", "custom", "gamma", "quiet"):
+            os.makedirs(os.path.join(self.state, "runs", run_id))
+        handover = os.path.join(self.state, "runs", "custom", "widget-impl-handover.json")
+        with open(handover, "w", encoding="utf-8") as handle:
+            handle.write("{}\n")
+        Ledger(self.state).append_many([
+            _event("route", "alpha-impl", 1000, node_type="implement", placement="local", lane="lane-w", reason="routed"),
+            _event("submit", "alpha-impl", 1001, node_type="implement", placement="local_orca_worker", status="submitted"),
+            _event("route", "alpha-b-impl", 1002, node_type="implement", placement="local", lane="lane-w", reason="routed"),
+            _event("submit", "alpha-b-impl", 1003, node_type="implement", placement="local_orca_worker", status="submitted"),
+            _event("receipt", "alpha-b-impl", 1004, node_type="implement", status="completed", exit_code=0),
+            _event("receipt", "alpha-impl", 1010, node_type="implement", status="completed", exit_code=0),
+            _event("reject", "alpha-impl", 1020, reason="review_rework"),
+            _event("submit", "alpha-impl", 1030, attempt=2, fence=2, node_type="implement", placement="local_orca_worker", status="submitted"),
+            _event("route", "alpha-rev", 1040, node_type="review", placement="local", lane="lane-r", reason="routed"),
+            _event("submit", "alpha-rev", 1041, node_type="review", placement="local_audit", status="submitted"),
+            _event("receipt", "alpha-rev", 1050, node_type="review", status="backpressure", state="retryable_failed", exit_code=20, reason="waiting_on_human", ask_lines=["continue?"]),
+            _event("receipt", "alpha-rev", 1060, node_type="review", status="completed", exit_code=0),
+            _event("receipt", "alpha-impl", 1100, attempt=2, fence=2, node_type="implement", status="completed", exit_code=0),
+            _event("pr_opened", "alpha-impl", 1105, node_type="implement", status="opened", pr_number=7),
+            _event("submit", "beta-impl", 2000, node_type="implement", placement="cursor_cloud", lane="paid-lane", status="submitted"),
+            _event("receipt", "beta-impl", 2060, node_type="implement", status="completed", exit_code=0, usage={"cost_usd": 1.5}),
+            _event("submit", "beta-rev", 2070, node_type="review", placement="cursor_cloud", lane="paid-lane", status="submitted"),
+            _event("receipt", "beta-rev", 2080, node_type="review", status="backpressure", exit_code=20, reason="needs_human", ask_lines=["continue?"]),
+            _event("receipt", "beta-rev", 2100, node_type="review", status="completed", exit_code=0, usage={"cost_usd": 0.5}),
+            _event("submit", "batch-impl", 10, node_type="implement", placement="local", lane="lane-w", status="submitted"),
+            _event("receipt", "batch-impl", 11, node_type="implement", status="completed", exit_code=0),
+            _event("submit", "batch-1-impl", 50, node_type="implement", placement="cursor_cloud", lane="paid-lane", status="submitted"),
+            _event("receipt", "batch-1-impl", 54, node_type="implement", status="completed", exit_code=0),
+            _event("submit", "widget-impl", "2026-12-09T10:00:00Z", node_type="implement", placement="local", lane="lane-w", status="submitted"),
+            _event("receipt", "widget-impl", "2026-12-09T10:00:02Z", node_type="implement", status="completed", exit_code=0),
+            _event("submit", "gamma-impl", 3000, node_type="implement", placement="local_orca_worker", status="submitted"),
+            _event("receipt", "gamma-impl", 3010, node_type="implement", status="completed", exit_code=0),
+            _event("submit", "gamma-rev", 3012, node_type="review", placement="local_audit", status="submitted"),
+            _event("receipt", "gamma-rev", 3020, node_type="review", status="completed", exit_code=0),
+            _event("submit", "stray-impl", 9, node_type="implement", placement="local", lane="lane-w", status="submitted"),
+            _event("receipt", "stray-impl", 12, node_type="implement", status="completed", exit_code=0),
+        ])
+        before = _snapshot(self.state)
+        text = render_bench_report(self.state)
+        payload = json.loads(render_bench_report(self.state, as_json=True))
+        code, stdout, stderr = self._invoke(["bench-report", "--state-dir", self.state, "--json"])
+        text_code, text_out, text_err = self._invoke(["--state-dir", self.state, "bench-report"])
+        self.assertEqual(_snapshot(self.state), before)
+        self.assertEqual((code, stderr, json.loads(stdout)), (0, "", payload))
+        self.assertEqual((text_code, text_err, text_out), (0, "", text))
+        blocks = {block.splitlines()[0].split(": ", 1)[1]: block for block in text.strip().split("\n\n")}
+        self.assertEqual(blocks, {
+            "alpha": "\n".join([
+                "run_id: alpha",
+                "wall_clock_s: 104",
+                "writers: lane=lane-w placement=local count=2",
+                "reviewers: lane=lane-r placement=local count=1",
+                "local_writers: 2",
+                "local_reviewers: 1",
+                "rework_rounds: 1",
+                "human_interrupts: 1",
+                "prs_opened: 1",
+                "paid_spend: unknown",
+            ]),
+            "batch": "\n".join([
+                "run_id: batch",
+                "wall_clock_s: 1",
+                "writers: lane=lane-w placement=local count=1",
+                "reviewers: none",
+                "local_writers: 1",
+                "local_reviewers: 0",
+                "rework_rounds: 0",
+                "human_interrupts: 0",
+                "prs_opened: 0",
+                "paid_spend: unknown",
+            ]),
+            "batch-1": "\n".join([
+                "run_id: batch-1",
+                "wall_clock_s: 4",
+                "writers: lane=paid-lane placement=cursor_cloud count=1",
+                "reviewers: none",
+                "local_writers: 0",
+                "local_reviewers: 0",
+                "rework_rounds: 0",
+                "human_interrupts: 0",
+                "prs_opened: 0",
+                "paid_spend: unknown",
+            ]),
+            "beta": "\n".join([
+                "run_id: beta",
+                "wall_clock_s: 100",
+                "writers: lane=paid-lane placement=cursor_cloud count=1",
+                "reviewers: lane=paid-lane placement=cursor_cloud count=1",
+                "local_writers: 0",
+                "local_reviewers: 0",
+                "rework_rounds: 0",
+                "human_interrupts: 1",
+                "prs_opened: 0",
+                "paid_spend: 2",
+            ]),
+            "custom": "\n".join([
+                "run_id: custom",
+                "wall_clock_s: 2",
+                "writers: lane=lane-w placement=local count=1",
+                "reviewers: none",
+                "local_writers: 1",
+                "local_reviewers: 0",
+                "rework_rounds: 0",
+                "human_interrupts: 0",
+                "prs_opened: 0",
+                "paid_spend: unknown",
+            ]),
+            "gamma": "\n".join([
+                "run_id: gamma",
+                "wall_clock_s: 20",
+                "writers: lane=local_orca_worker placement=local count=1",
+                "reviewers: lane=local_audit placement=local count=1",
+                "local_writers: 1",
+                "local_reviewers: 1",
+                "rework_rounds: 0",
+                "human_interrupts: 0",
+                "prs_opened: 0",
+                "paid_spend: unknown",
+            ]),
+            "quiet": "\n".join([
+                "run_id: quiet",
+                "wall_clock_s: none",
+                "writers: none",
+                "reviewers: none",
+                "local_writers: 0",
+                "local_reviewers: 0",
+                "rework_rounds: 0",
+                "human_interrupts: 0",
+                "prs_opened: 0",
+                "paid_spend: unknown",
+            ]),
+        })
+        by_id = {row["run_id"]: row for row in payload["runs"]}
+        self.assertEqual(list(by_id), ["alpha", "batch", "batch-1", "beta", "custom", "gamma", "quiet"])
+        self.assertEqual(by_id["alpha"]["wall_clock_s"], 104)
+        self.assertEqual(by_id["alpha"]["paid_spend"], "unknown")
+        self.assertEqual(by_id["beta"]["paid_spend"], 2)
+        self.assertIsNone(by_id["quiet"]["wall_clock_s"])
+        self.assertEqual(sum(row["local_writers"] for row in payload["runs"]), 5)
+        self.assertEqual(sum(row["local_reviewers"] for row in payload["runs"]), 2)
+        self.assertNotIn("stray", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,6 +11,7 @@ from . import delivery
 from . import dispatch as workro_dispatch
 from . import doctor as workro_doctor
 from . import export as workro_export
+from .bench_report import render_bench_report
 from . import keyallow
 from . import readings
 from . import cursor_cloud, remote_dispatch
@@ -730,6 +731,9 @@ def main(argv=None, runner=None, gateway_runner=None):
     command = sub.add_parser("export")
     command.add_argument("--state-dir", default=argparse.SUPPRESS)
     command.add_argument("-o", "--output", default=None)
+    command = sub.add_parser("bench-report")
+    command.add_argument("--state-dir", default=argparse.SUPPRESS)
+    command.add_argument("--json", action="store_true")
     try:
         args = parser.parse_args(argv)
         if args.command == "plan" and args.check_parallel is not None:
@@ -770,6 +774,9 @@ def main(argv=None, runner=None, gateway_runner=None):
                     fh.write(payload + "\n")
             else:
                 print(payload)
+            return 0
+        if args.command == "bench-report":
+            sys.stdout.write(render_bench_report(args.state_dir or _state_dir(), as_json=args.json))
             return 0
         ledger = Ledger(args.state_dir or _state_dir())
         if args.command != "collect":
