@@ -7,6 +7,7 @@ import hmac
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 from typing import Any, Callable, Mapping, Optional, Sequence, Tuple, Union
 
@@ -17,8 +18,15 @@ MAX_RULE_BYTES = 64 * 1024
 RULES_UNREADABLE_REASON = "rules_file_unreadable"
 RULES_MISMATCH_REASON = "rules_digest_mismatch"
 RULES_UNVERIFIABLE_REMOTE_SELECTOR_REASON = "rules_digest_unverifiable_remote_selector"
+REMOTE_WORKTREE_STALE_REASON = "remote_worktree_stale"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_HEX40_SHA = re.compile(r"\A[0-9a-f]{40}\Z")
 _COMMIT_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+
+
+def is_hex40_sha(value: Any) -> bool:
+    """Return True iff value is a strict lowercase 40-hex commit SHA."""
+    return isinstance(value, str) and bool(_HEX40_SHA.fullmatch(value))
 
 
 def rules_digest(repo_root: Union[str, Path]) -> str:
@@ -191,18 +199,49 @@ def verify_git_commit_rules(
     return verify_rules_bytes(blob_raw, expected_digest)
 
 
-def remote_worktree_rules_shell_check() -> str:
-    """Return a POSIX shell snippet that hashes a bounded non-symlink AGENTS.md in $PWD."""
+def remote_worktree_rules_shell_check(base_sha: Optional[str] = None) -> str:
+    """Return a POSIX shell snippet that hashes a bounded non-symlink AGENTS.md in $PWD.
+
+    When ``base_sha`` is provided, it must match a strict 40-hex commit SHA; the
+    snippet checks ``git cat-file -e <sha>^{commit}`` (exit 43 if absent) and
+    hashes ``git show <sha>:AGENTS.md`` read-only without modifying the worktree
+    (exit 42 if missing, non-blob, oversized, or unhashable).
+    """
+    if base_sha is None:
+        return (
+            "[ -f AGENTS.md ] && [ ! -L AGENTS.md ] || exit 42; "
+            "sz=$(wc -c < AGENTS.md 2>/dev/null | tr -d ' \\t\\r\\n') || exit 42; "
+            'case "$sz" in ""|*[!0-9]*) exit 42;; esac; '
+            f'[ "$sz" -le {MAX_RULE_BYTES} ] || exit 42; '
+            "if command -v sha256sum >/dev/null 2>&1; then d=$(sha256sum < AGENTS.md | awk '{print $1}'); "
+            "elif command -v shasum >/dev/null 2>&1; then d=$(shasum -a 256 < AGENTS.md | awk '{print $1}'); "
+            "elif command -v python3 >/dev/null 2>&1; then "
+            "d=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())' < AGENTS.md); "
+            "else exit 42; fi; "
+            'printf "rules_digest=%s\\n" "$d"'
+        )
+    if not is_hex40_sha(base_sha):
+        raise ValueError("base_sha must be a strict 40-hex commit SHA")
+    q_sha = shlex.quote(base_sha)
+    q_commit = shlex.quote(f"{base_sha}^{{commit}}")
+    q_spec = shlex.quote(f"{base_sha}:AGENTS.md")
     return (
-        "[ -f AGENTS.md ] && [ ! -L AGENTS.md ] || exit 42; "
-        "sz=$(wc -c < AGENTS.md 2>/dev/null | tr -d ' \\t\\r\\n') || exit 42; "
+        f"GIT_NO_LAZY_FETCH=1 git cat-file -e {q_commit} 2>/dev/null || exit 43; "
+        f"mode=$(GIT_NO_LAZY_FETCH=1 git ls-tree {q_sha} -- AGENTS.md 2>/dev/null | awk 'NR==1 && NF==4 && $2==\"blob\" && $4==\"AGENTS.md\" {{print $1}} END{{if(NR!=1) exit 1}}') || exit 42; "
+        'case "$mode" in 100644|100755) ;; *) exit 42;; esac; '
+        f"sz=$(GIT_NO_LAZY_FETCH=1 git cat-file -s {q_spec} 2>/dev/null | tr -d ' \\t\\r\\n') || exit 42; "
         'case "$sz" in ""|*[!0-9]*) exit 42;; esac; '
         f'[ "$sz" -le {MAX_RULE_BYTES} ] || exit 42; '
-        "if command -v sha256sum >/dev/null 2>&1; then d=$(sha256sum < AGENTS.md | awk '{print $1}'); "
-        "elif command -v shasum >/dev/null 2>&1; then d=$(shasum -a 256 < AGENTS.md | awk '{print $1}'); "
-        "elif command -v python3 >/dev/null 2>&1; then "
-        "d=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())' < AGENTS.md); "
+        f'out=$({{ {{ GIT_NO_LAZY_FETCH=1 git show {q_spec} 2>/dev/null; printf "show_rc=%s\\n" $? >&3; }} | {{ '
+        "if command -v sha256sum >/dev/null 2>&1; then d=$(sha256sum | awk '{print $1}') || exit 42; "
+        "elif command -v shasum >/dev/null 2>&1; then d=$(shasum -a 256 | awk '{print $1}') || exit 42; "
+        "elif command -v python3 >/dev/null 2>&1; then d=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())') || exit 42; "
         "else exit 42; fi; "
+        'printf "rules_digest=%s\\n" "$d"; } } 3>&1) || exit 42; '
+        'show_rc=$(printf "%s\\n" "$out" | awk -F= \'$1=="show_rc"{print $2}\'); '
+        '[ "$show_rc" = "0" ] || exit 42; '
+        'd=$(printf "%s\\n" "$out" | awk -F= \'$1=="rules_digest"{print $2}\'); '
+        '[ -n "$d" ] || exit 42; '
         'printf "rules_digest=%s\\n" "$d"'
     )
 
