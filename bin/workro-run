@@ -254,7 +254,7 @@ def run_task(a, raw_argv, batch=False):
             fail(f"{nid} stopped (exit_code={rec_ev.get('exit_code')}): {rec_ev.get('reason') or rec_ev.get('status')}", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
         pending_sub = bool(sub_ev) and not rec_ev and not any(e.get("type") in ("release", "reject") for e in post_sub)
         prefailed = any(e.get("type") == "receipt" and e.get("state") == "before_submit_point" for e in post_claim)
-        if prefailed and not a.retry_failed:
+        if prefailed and not pending_sub and not a.retry_failed:
             fail(f"{nid} failed before submit", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
         active_claim = ci >= 0 and not rec_ev and not any(e.get("type") in ("release", "reject") or (e.get("type") == "receipt" and not dispatch.is_before_submit_receipt(e)) for e in post_claim)
         if pending_sub:

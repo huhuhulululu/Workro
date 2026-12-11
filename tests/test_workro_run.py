@@ -1660,6 +1660,12 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             ["route", "e7-impl"],
             ["dispatch", "e7-impl", "--spec-file", str(spec_file)],
         ):
+            if subcmd[0] == "dispatch":
+                ledger.Ledger(str(self.state_dir)).append({
+                    "type": "receipt", "node": "e7-impl", "attempt": 1,
+                    "state": "before_submit_point", "status": "submit_not_started",
+                    "lane": "previous-lane", "reason": "before_submit_point:remote_dispatch_exec_failed",
+                })
             r = subprocess.run([workro_bin, "--state-dir", str(self.state_dir), *subcmd], env=env_d, text=True, capture_output=True, check=False)
             self.assertEqual(r.returncode, 0, msg=f"{subcmd}: {r.stdout}\n{r.stderr}")
         self.assertEqual(len(self._parse_dispatch_calls()), 1)
@@ -1679,7 +1685,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         events = ledger.Ledger(str(self.state_dir)).read_events()
         self.assertEqual(len([e for e in events if e.get("node") == "e7-impl" and e.get("type") == "handover"]), 1)
         self.assertEqual(len([e for e in events if e.get("node") == "e7-impl" and e.get("type") == "submit"]), 1)
-        self.assertEqual(len([e for e in events if e.get("node") == "e7-impl" and e.get("type") == "receipt"]), 1)
+        self.assertEqual([e["status"] for e in events if e.get("node") == "e7-impl" and e.get("type") == "receipt"], ["submit_not_started", "completed"])
 
         # 2. A human hold remains unsafe even with explicit retry and an available fallback.
         self.tearDown()

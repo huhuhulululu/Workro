@@ -912,15 +912,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                     ["wait", "--host", "synth-remote-host", "--terminal", "term-t-1", "--task", "impl-1", "--timeout", expected_arg],
                 )
 
-    def assert_dispatch_rejection_only(self, before_bytes):
-        after_bytes = self.ledger_bytes()
-        self.assertTrue(after_bytes.startswith(before_bytes))
-        rows = after_bytes[len(before_bytes):].splitlines()
-        self.assertEqual(len(rows), 1)
-        event = json.loads(rows[0])
-        self.assertEqual((event["type"], event["state"], event["reason"]), ("receipt", "before_submit_point", "before_submit_point:dispatch_rejected"))
-
-    def test_missing_or_invalid_operator_config_refused_with_no_submit(self) -> None:
+    def test_missing_or_invalid_operator_config_refused_with_zero_writes(self) -> None:
         non_exec = self.root / "non_exec.sh"
         non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         non_exec.chmod(0o644)
@@ -979,7 +971,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
                     code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
                 self.assertEqual((code, rows[0]["dispatched"], rows[0]["reason"]), (1, False, expected_reason))
-                self.assert_dispatch_rejection_only(before_bytes)
+                self.assertEqual(self.ledger_bytes(), before_bytes)
                 self.assertEqual(_parse_fake_log(self.fake_log), [])
 
         # Non-dict remote_dispatch and conflicting top-level vs nested keys refuse cleanly.
@@ -997,7 +989,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 before_bytes = self.ledger_bytes()
                 code_b, rows_b, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
                 self.assertEqual((code_b, rows_b[0]["dispatched"], rows_b[0]["reason"]), (1, False, exp_err))
-                self.assert_dispatch_rejection_only(before_bytes)
+                self.assertEqual(self.ledger_bytes(), before_bytes)
 
         # Symlinked local-exec.json and collect_remote missing config must also refuse cleanly.
         self.tearDown()
@@ -1010,7 +1002,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         before_bytes = self.ledger_bytes()
         code_s, rows_s, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
         self.assertEqual((code_s, rows_s[0]["dispatched"], rows_s[0]["reason"]), (1, False, "invalid_exec_config"))
-        self.assert_dispatch_rejection_only(before_bytes)
+        self.assertEqual(self.ledger_bytes(), before_bytes)
 
         # collect_remote refuses when remote config missing or execution not submitted.
         (self.config_dir / "local-exec.json").unlink()
@@ -2181,7 +2173,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
                     code, rows, _ = self.invoke("dispatch", "impl-bad-lane", "--spec-file", str(self.spec_file))
                 self.assertEqual((code, rows[0]["dispatched"], rows[0]["reason"]), (1, False, expected_reason))
-                self.assert_dispatch_rejection_only(before_bytes)
+                self.assertEqual(self.ledger_bytes(), before_bytes)
                 self.assertEqual(_parse_fake_log(self.fake_log), [])
 
         # Malformed remote_dispatch_by_lane also refuses an unrelated lane (never silently falls back to default host).
@@ -2197,7 +2189,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
             code_u, rows_u, _ = self.invoke("dispatch", "impl-vm-bad", "--spec-file", str(self.spec_file))
         self.assertEqual((code_u, rows_u[0]["dispatched"], rows_u[0]["reason"]), (1, False, "invalid_exec_config"))
-        self.assert_dispatch_rejection_only(before_bytes)
+        self.assertEqual(self.ledger_bytes(), before_bytes)
         self.assertEqual(_parse_fake_log(self.fake_log), [])
 
         # Override omitting worktree when default also omits worktree refuses as missing_remote_worktree.
@@ -2215,7 +2207,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
             code_w, rows_w, _ = self.invoke("dispatch", "impl-nowt", "--spec-file", str(self.spec_file))
         self.assertEqual((code_w, rows_w[0]["dispatched"], rows_w[0]["reason"]), (1, False, "missing_remote_worktree"))
-        self.assert_dispatch_rejection_only(before_bytes)
+        self.assertEqual(self.ledger_bytes(), before_bytes)
         self.assertEqual(_parse_fake_log(self.fake_log), [])
 
 

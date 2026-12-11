@@ -893,13 +893,10 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
 
         self._configure_cursor_env(dispatch_script=str(script_link))
         self._prepare_cursor_routed_node()
-        ledger = Ledger(self.state)
-        before = ledger.read_events()
+        before = self.ledger_bytes()
         code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
         self.assertEqual((code, rows[0]["status"], rows[0]["reason"]), (1, "rejected", "invalid_cursor_dispatch_script"))
-        events = ledger.read_events()
-        self.assertEqual(events[:-1], before)
-        self.assertEqual((events[-1]["state"], events[-1]["reason"]), ("before_submit_point", "before_submit_point:dispatch_rejected"))
+        self.assertEqual(self.ledger_bytes(), before)
         self.assertEqual(_parse_call_log(self.fake_log), [])
 
     def test_collect_head_stable_rule_and_no_local_repo_needed(self) -> None:

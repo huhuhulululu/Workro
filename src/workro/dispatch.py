@@ -741,12 +741,6 @@ def dispatch_node(
             exec_kwargs["timeout_s"] = float(timeout_s)
         result = exec_local.execute_local(validated, **exec_kwargs)
     accepted = result.submitted is True and result.status in ("submitted", "completed")
-    if result.status == "rejected" and result.submitted is False and not result.slot_kept:
-        with ledger.exclusive_lock():
-            if _recheck_under_lock() is None:
-                ledger.append({"type": "receipt", "node": node_id, "attempt": initial_attempt, "fence": initial_fence,
-                               "lane": exec_lane, "state": "before_submit_point", "status": "before_submit_point",
-                               "reason": "before_submit_point:dispatch_rejected"})
     outcome = (
         "dispatched" if accepted else
         "timed_out" if "timeout" in (result.reason or "") else
