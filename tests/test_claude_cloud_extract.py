@@ -1,7 +1,10 @@
 """Regression tests for vendored Claude cloud dispatch, precheck, and subscription guard."""
 
+import json
 import re
+import stat
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -144,6 +147,185 @@ class ClaudeCloudExtractTests(unittest.TestCase):
             self.assertTrue(text.startswith(f"# `{rel}`\n"), shard.name)
             self.assertIn(f"来源提交：`{SOURCE_COMMIT}`", text)
             self.assertIn("来源路径：", text)
+
+    def test_claude_cloud_argv_order_and_child_env(self):
+        sample = "argv order fixture"
+        cases = (
+            ("default", None),
+            ("sonnet", "sonnet"),
+            ("claude-sonnet-4-6", None),
+        )
+        for model, alias in cases:
+            with self.subTest(model=model):
+                proc, record = _run_claude_dispatch(model=model, sample=sample)
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                argv = record["argv"]
+                self.assertGreaterEqual(len(argv), 3, argv)
+                self.assertTrue(argv[0].endswith("/claude"), argv)
+                self.assertEqual(argv[1], "--cloud", argv)
+                prompt = argv[2]
+                self.assertTrue(prompt.startswith("真实样本："), prompt)
+                self.assertIn(sample, prompt)
+                self.assertIn("example/fixture", prompt)
+                if alias is None:
+                    self.assertNotIn("--model", argv)
+                    self.assertEqual(argv[3:], [])
+                else:
+                    self.assertEqual(argv[3:], ["--model", alias])
+                child = record["env"]
+                self.assertEqual(child.get("DISPATCH_SENTINEL"), "present")
+                for key in child:
+                    self.assertNotEqual(key, "CLAUDECODE")
+                    self.assertNotEqual(key, "CLAUDE_CONFIG_DIR")
+                    self.assertFalse(key.startswith("CLAUDE_CODE_"), key)
+                    self.assertFalse(key.startswith("ANTHROPIC_"), key)
+                receipt = json.loads(proc.stdout)
+                self.assertEqual(receipt["lane"], "claude-cloud")
+                self.assertEqual(receipt["dispatch_id"], "sessfixture01")
+
+    def test_claude_cloud_timeout_keeps_log(self):
+        proc, _record = _run_claude_dispatch(
+            model="default",
+            sample="timeout fixture",
+            extra_env={
+                "CLAUDE_FAKE_MODE": "hang",
+                "DISPATCH_CLAUDE_TIMEOUT_SEC": "1",
+            },
+        )
+        self.assertEqual(proc.returncode, 124, proc.stderr + proc.stdout)
+        self.assertIn("dispatch: claude log:", proc.stderr)
+        self.assertTrue(getattr(proc, "kept_log_exists", False), proc.stderr)
+        self.assertIn("超时", proc.stderr)
+
+
+def _write_exec(path, text):
+    path.write_text(text, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+
+
+def _run_claude_dispatch(model, sample, extra_env=None):
+    """Run claude-cloud dispatch against local stubs. No network and no watcher."""
+    with tempfile.TemporaryDirectory(prefix="claude-cloud-argv-") as raw:
+        root = Path(raw)
+        bindir = root / "bin"
+        home = root / "home"
+        watch = root / "watch"
+        bindir.mkdir()
+        home.mkdir()
+        watch.mkdir()
+        record_path = root / "claude-record.json"
+        _write_exec(
+            bindir / "claude",
+            """#!/usr/bin/python3
+import json, os, sys, time
+record = os.environ.get("CLAUDE_RECORD", "")
+if record:
+    with open(record, "w", encoding="utf-8") as fh:
+        json.dump({"argv": sys.argv, "env": dict(os.environ)}, fh)
+if os.environ.get("CLAUDE_FAKE_MODE") == "hang":
+    time.sleep(8)
+    raise SystemExit(0)
+sys.stdout.write("https://claude.ai/code/sessfixture01\\n")
+raise SystemExit(0)
+""",
+        )
+        _write_exec(
+            bindir / "git",
+            """#!/bin/sh
+if [ "$1" = "ls-remote" ]; then
+  printf 'ref: refs/heads/main\\tHEAD\\n'
+  printf '0123456789abcdef0123456789abcdef01234567\\trefs/heads/main\\n'
+  exit 0
+fi
+printf 'git stub refused\\n' >&2
+exit 99
+""",
+        )
+        _write_exec(
+            bindir / "check-spec",
+            """#!/usr/bin/python3
+import json, sys
+args = sys.argv[1:]
+if args and args[0] == "--dispatched":
+    raise SystemExit(0)
+if len(args) != 1:
+    raise SystemExit(2)
+raw = open(args[0], encoding="utf-8").read()
+pos = raw.find("{")
+if pos < 0:
+    raise SystemExit(2)
+try:
+    json.JSONDecoder().raw_decode(raw[pos:])
+except json.JSONDecodeError:
+    raise SystemExit(2)
+raise SystemExit(0)
+""",
+        )
+        _write_exec(root / "register.sh", "#!/bin/sh\nexit 0\n")
+        policy = root / "repo-policy.json"
+        policy.write_text(
+            '{"example/fixture":{"local_only":false}}\n',
+            encoding="utf-8",
+        )
+        lane = root / "cloud-lane.md"
+        lane.write_text("| example/fixture | fixture |\n", encoding="utf-8")
+        spec = root / "spec.json"
+        spec.write_text(
+            json.dumps(
+                {
+                    "repo": "example/fixture",
+                    "model": model,
+                    "sample": sample,
+                    "feature": "argvfix",
+                    "goal": "record argv",
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            "PATH": f"{bindir}:/usr/bin:/bin",
+            "HOME": str(home),
+            "TMPDIR": str(root),
+            "LC_ALL": "C",
+            "LANG": "C",
+            "CLAUDE_RECORD": str(record_path),
+            "CLAUDECODE": "1",
+            "CLAUDE_CODE_ENTRYPOINT": "cli",
+            "CLAUDE_CODE_SSE_PORT": "9",
+            "CLAUDE_CONFIG_DIR": str(root / "cfg"),
+            "ANTHROPIC_API_KEY": "dummy",
+            "ANTHROPIC_AUTH_TOKEN": "dummy",
+            "ANTHROPIC_BASE_URL": "dummy",
+            "DISPATCH_SENTINEL": "present",
+            "DISPATCH_CHECK_SPEC": str(bindir / "check-spec"),
+            "DISPATCH_REPO_POLICY": str(policy),
+            "DISPATCH_CLOUD_LANE": str(lane),
+            "DISPATCH_CAPACITY_SH": str(root / "missing-capacity.sh"),
+            "DISPATCH_CLAUDE_PAUSED": str(root / "not-paused"),
+            "DISPATCH_CLOUD_REGISTER_SH": str(root / "register.sh"),
+            "WATCH_STATE_DIR": str(watch),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.run(
+            ["/bin/bash", str(DISPATCH), "--spec-file", str(spec), "--lane", "claude-cloud"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        record = None
+        if record_path.is_file():
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+        if proc.returncode == 124:
+            kept = re.search(r"dispatch: claude log: (\S+)", proc.stderr)
+            if kept:
+                log_path = Path(kept.group(1))
+                proc.kept_log_exists = log_path.is_file()
+                proc.kept_log = str(log_path)
+        return proc, record
 
 
 if __name__ == "__main__":
