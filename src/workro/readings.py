@@ -1645,11 +1645,14 @@ _GATEWAY_WINDOW_KEYS = {
 
 
 def _gateway_key(raw: Any, group: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
-    if isinstance(raw, str) and raw in KNOWN_AGY_GROUP_WINDOWS:
+    if isinstance(raw, str) and "/" in raw:
         gname, win = raw.rsplit("/", 1)
-        if group not in (None, gname):
-            return None, None
-        return ("5h" if win.lower().startswith("5") else "7d"), gname
+        if raw in KNOWN_AGY_GROUP_WINDOWS or (gname and not win):
+            if group not in (None, gname):
+                return None, None
+            if not win:
+                return None, gname
+            return ("5h" if win.lower().startswith("5") else "7d"), gname
     if not isinstance(raw, str):
         return None, None
     return _GATEWAY_WINDOW_KEYS.get(raw.strip().lower()), None
