@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from collections.abc import Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, wait
 import graphlib
 import json
 from pathlib import Path
@@ -156,7 +158,7 @@ def _spec_deps(spec: Mapping[str, Any], label: str) -> List[str]:
 
 
 def _normalize_specs(
-    specs: Sequence[Mapping[str, Any]],
+    specs: Sequence[Mapping[str, Any]], *, require_known_deps: bool = False,
 ) -> Tuple[List[str], List[List[str]], Dict[int, List[int]]]:
     if isinstance(specs, (str, bytes)) or not isinstance(specs, Sequence):
         raise ValueError("specs must be a sequence of task-spec mappings")
@@ -185,12 +187,92 @@ def _normalize_specs(
         seen: Set[int] = set()
         for dep in dep_names:
             target_idx = index_by_id.get(dep)
+            if target_idx is None and require_known_deps:
+                raise ValueError(f"task {ids[idx]!r} references missing dependency {dep!r}")
             if target_idx is not None and target_idx not in seen:
                 seen.add(target_idx)
                 targets.append(target_idx)
         adj[idx] = targets
 
     return ids, files_by_idx, adj
+
+
+def dependency_graph(specs: Sequence[Mapping[str, Any]]) -> Dict[str, Tuple[str, ...]]:
+    """Return normalized task predecessors, requiring every dependency to be present."""
+    ids, _, adj = _normalize_specs(specs, require_known_deps=True)
+    return {label: tuple(ids[dep] for dep in adj[idx]) for idx, label in enumerate(ids)}
+
+
+def prepare_dependency_batch(
+    paths: Sequence[str],
+    repo: str,
+    validate_wave: Any,
+    parse_placement: Any,
+) -> Optional[Tuple[Dict[str, Tuple[int, str, Mapping[str, Any]]], Dict[str, Tuple[str, ...]]]]:
+    """Return ``(entries, deps)`` when any spec declares ``depends_on``, else None.
+
+    Cycles, missing dependencies, and same-wave ``allowed_files`` overlaps raise
+    ``ValueError`` before launch. Unreadable JSON returns None so the flat loader
+    can emit its usual per-file diagnostic.
+    """
+    try:
+        specs = [(idx, path, json.loads(Path(path).read_text(encoding="utf-8"))) for idx, path in enumerate(paths, 1)]
+    except (OSError, ValueError):
+        return None
+    if not any(isinstance(spec, dict) and "depends_on" in spec for _, _, spec in specs):
+        return None
+    entries: Dict[str, Tuple[int, str, Mapping[str, Any]]] = {}
+    for idx, path, spec in specs:
+        if not isinstance(spec, dict) or any(not isinstance(spec.get(key), str) or not spec[key].strip() for key in ("id", "task_file", "title")):
+            raise ValueError(f"{path}: expected non-empty id, task_file and title")
+        if "placement_constraint" in spec and parse_placement(spec["placement_constraint"])[0] is not None:
+            raise ValueError(f"{path}: invalid placement_constraint {spec['placement_constraint']!r}")
+        if "allowed_files" not in spec:
+            raise ValueError(f"{path}: missing required field 'allowed_files'")
+        entries[spec["id"].strip()] = (idx, path, spec)
+    docs = [spec for _, _, spec in specs]
+    deps = dependency_graph(docs)
+    if conflicts := check_parallel(docs, plan=True):
+        raise ValueError(f"batch conflict: {json.dumps(conflicts)}")
+    for wave in group_waves(docs):
+        validate_wave([(idx, path, {**spec, "hard_deps": []}) for idx, path, spec in (entries[node] for node in wave)], repo)
+    return entries, deps
+
+
+def drive_dependency_batch(pool: Any, worker: Any, entries: Mapping[str, Any], deps: Mapping[str, Sequence[str]], cap: int, history: Any, batch: str) -> bool:
+    """Launch ready specs up to ``cap`` and skip dependents of a failed upstream."""
+    sorter = graphlib.TopologicalSorter(deps)
+    sorter.prepare()
+    events = {node: {"type": "supervisor_message", "graph": batch, "feature": node, "sample_ref": f"{batch}-{entry[0]}"} for node, entry in entries.items()}
+    history.append_many([{**event, "status": "planned", "reason": f"depends_on={json.dumps(deps[node])}"} for node, event in events.items()])
+    ready: deque[str] = deque()
+    active: Dict[Any, str] = {}
+    failed: Dict[str, str] = {}
+    while sorter.is_active():
+        ready.extend(sorter.get_ready())
+        while ready and len(active) < cap:
+            node = ready.popleft()
+            upstream = next((failed[dep] for dep in deps[node] if dep in failed), None)
+            if upstream is None:
+                active[pool.submit(worker, entries[node])] = node
+                continue
+            reason = f"upstream task {upstream!r} failed"
+            history.append({**events[node], "status": "skipped", "reason": reason})
+            print(f"[{batch}] skipped {node!r}: {reason}", file=sys.stderr)
+            failed[node] = upstream
+            sorter.done(node)
+            ready.extend(sorter.get_ready())
+        if not active:
+            continue
+        done, _pending = wait(set(active), return_when=FIRST_COMPLETED)
+        for future in done:
+            node = active.pop(future)
+            ok = future.result()
+            history.append({**events[node], "status": "succeeded" if ok else "failed"})
+            if not ok:
+                failed[node] = node
+            sorter.done(node)
+    return not failed
 
 
 def _canonical_cycle(nodes: Sequence[str]) -> List[str]:
@@ -310,9 +392,8 @@ def check_parallel(
     """Return a list of parallel-safety conflicts (file overlaps and dependency cycles).
 
     Default (plan=False): unconditional single-wave check. Every pair of specs
-    in the given set is checked for allowed_files overlap; depends_on does NOT
-    excuse overlap because a single bin/workro-run batch launches all specs
-    concurrently.
+    in the given set is checked for allowed_files overlap, even when the specs
+    declare depends_on.
 
     Whole-plan mode (plan=True): groups specs into sequential dependency waves
     via graphlib.TopologicalSorter and checks allowed_files overlap only inside

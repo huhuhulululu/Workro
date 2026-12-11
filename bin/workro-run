@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
-from workro import accept, automerge, cli, dispatch, exec_local, ledger, orca_probe, policy, remote_dispatch, route, scheduler, scopecheck  # noqa: E402
+from workro import accept, automerge, cli, dispatch, exec_local, ledger, orca_probe, plan_check, policy, remote_dispatch, route, scheduler, scopecheck  # noqa: E402
 _task = local()
 _submit_lock, _accept_lock, _merge_stop = Lock(), Lock(), Event()
 def fail(reason: str, next_cmd: str | None = None, rc: int = 1) -> None:
@@ -19,24 +19,18 @@ def fail(reason: str, next_cmd: str | None = None, rc: int = 1) -> None:
     if next_cmd: print(f"Next command: {next_cmd}", file=sys.stderr)
     raise SystemExit(rc or 1)
 def parse_json(text: str) -> dict:
-    try:
-        obj = json.loads(text) if text.strip() else {}
-        return obj if isinstance(obj, dict) else {}
-    except json.JSONDecodeError:
-        return {}
+    try: obj = json.loads(text) if text.strip() else {}; return obj if isinstance(obj, dict) else {}
+    except json.JSONDecodeError: return {}
 def sh(cmd: list[str], env: dict[str, str], cwd: str | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
-    try:
-        return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=False, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+    try: return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=False, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc: return subprocess.CompletedProcess(cmd, 127, "", str(exc))
 def fmt_cmd(cmd: list[str], cfg_dir: str) -> str:
     return f"WORKRO_CONFIG_DIR={shlex.quote(cfg_dir)} {shlex.join(cmd)}"
 def _git_err(p: subprocess.CompletedProcess[str]) -> str:
     return accept._redact_error_text(p.stderr.strip() or p.stdout.strip() or f"rc={p.returncode}")
 def run_ok(cmd: list[str], env: dict[str, str], step: str, next_cmd: str, cwd: str | None = None) -> str:
     p = sh(cmd, env, cwd=cwd)
-    if p.returncode != 0:
-        fail(f"{step} failed: {_git_err(p)}", next_cmd, p.returncode)
+    if p.returncode != 0: fail(f"{step} failed: {_git_err(p)}", next_cmd, p.returncode)
     return p.stdout
 def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False) -> dict:
     deadline = time.monotonic() + capacity_wait
@@ -178,7 +172,9 @@ def main(argv: list[str] | None = None) -> None:
         p.error("--task-spec cannot be combined with single-task input flags")
     batch = a.run_id or f"run-{time.time_ns()}-{os.getpid()}"
     try:
-        specs, worker_cap = dispatch.prepare_batch(a.task_spec, a.repo, levels, a.config_dir, example_dir=ROOT / "config")
+        dag = plan_check.prepare_dependency_batch(a.task_spec, a.repo, dispatch.validate_batch_specs, route.parse_run_placement_constraint)
+        specs, worker_cap = (list(dag[0].values()), dispatch.batch_worker_cap(a.config_dir, example_dir=ROOT / "config")) if dag else dispatch.prepare_batch(a.task_spec, a.repo, levels, a.config_dir, example_dir=ROOT / "config")
+        if dag: sd = os.path.realpath(os.path.abspath(os.path.expanduser(a.state_dir or os.environ.get("WORKRO_STATE_DIR") or os.path.join(policy.resolve_config_dir(a.config_dir), "state")))); history, batch_resume = ledger.Ledger(sd), build_resume_cmd(raw_argv, batch, sd)
     except ValueError as exc:
         fail(str(exc))
     def worker(entry):
@@ -195,12 +191,15 @@ def main(argv: list[str] | None = None) -> None:
             print(f"[{rid}] Next command: gh pr list --repo {shlex.quote(a.repo)}")
             return True
         except (Exception, SystemExit) as exc:
-            print(f"[{rid}] {filename}: {exc}\n[{rid}] Next command: {shlex.join(cmd)}", file=sys.stderr)
+            print(f"[{rid}] {filename}: {exc}\n[{rid}] Next command: {shlex.join(batch_resume if dag else cmd)}", file=sys.stderr)
             return False
         finally:
             _task.hook = None
     with ThreadPoolExecutor(max_workers=min(worker_cap, len(specs))) as pool:
-        raise SystemExit(0 if all(list(pool.map(worker, specs))) else 1)
+        if dag is None: raise SystemExit(0 if all(list(pool.map(worker, specs))) else 1)
+        try: ok = plan_check.drive_dependency_batch(pool, worker, dag[0], dag[1], worker_cap, history, batch)
+        except (OSError, ledger.LedgerError) as exc: fail(f"batch ledger: {exc}")
+    raise SystemExit(0 if ok else 1)
 def run_task(a, raw_argv, batch=False):
     task_path = Path(a.task_file)
     raw_task = task_path.read_text(encoding="utf-8") if task_path.is_file() else ""
