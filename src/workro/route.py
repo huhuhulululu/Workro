@@ -115,7 +115,7 @@ BASE_AGENT_ALLOWED_PLACEMENTS = {
     "cursor": frozenset({"cursor_cloud", "local"}),
 }
 # Placements that can deliver a review verdict; A2 lifts non-local lanes here one by one.
-DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local", "remote-a"})
+DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local", "remote-a", "agy_cloud"})
 DEFAULT_ACCOUNT_WINDOWS = {
     "subscription": {"required": ("5h", "7d"), "optional": ("30d",)},
     "paid": {"required": (), "optional": ("5h", "7d", "30d")},
@@ -752,9 +752,11 @@ def remote_dispatch_exclusion(agent, placement, orca_config=None):
 
 def _review_placement_deliverable(lane, orca_config):
     placement = lane.get("placement")
-    return placement in DELIVERABLE_REVIEW_PLACEMENTS and (
-        placement == "local" or (orca_config is not None and lane.get("agent") in orca_config.agents)
-    )
+    if placement not in DELIVERABLE_REVIEW_PLACEMENTS:
+        return False
+    if placement in ("local", "agy_cloud"):
+        return True
+    return orca_config is not None and lane.get("agent") in orca_config.agents
 
 
 def _placement_banned(agent, placement, routing):

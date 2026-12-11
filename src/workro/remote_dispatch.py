@@ -412,6 +412,92 @@ def _orca_review_branch(node_id: str, attempt: int) -> str:
     return f"workro/rev-{node_id.replace(':', '%3A')}{suffix}"
 
 
+_AGY_REVIEW_TASK_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+
+
+def _agy_review_task(node_id: str, attempt: int) -> Optional[str]:
+    """agy-dispatch.sh only pushes refs/heads/workro/<task> and rejects other task tokens."""
+    branch = _orca_review_branch(node_id, attempt)
+    task = branch[len("workro/"):] if branch.startswith("workro/") else ""
+    if f"workro/{task}" != branch or _AGY_REVIEW_TASK_RE.fullmatch(task) is None:
+        return None
+    return task
+
+
+def _bind_agy_cloud_review(dispatch, events, ledger, config_dir, git_runner):
+    """Point an agy-cloud review at the #70 verdict branch, or return a fail-closed reason."""
+    task = _agy_review_task(dispatch.node_id, dispatch.attempt_id)
+    if task is None:
+        return None, "", "invalid_remote_branch"
+    branch = f"workro/{task}"
+    writer, receipt = exec_local._bound_writer_completed_pair(events, ledger.state_dir, dispatch.node_id)
+    tip = accept._normalize_git_sha(receipt.get("commit")) if receipt else None
+    submit_branch = writer.get("branch") if writer else None
+    writer_branch = receipt.get("branch", submit_branch) if receipt else None
+    if (
+        tip is None or not writer or writer.get("repo") != dispatch.target_repo_key
+        or not accept._is_valid_branch_name(writer_branch)
+        or exec_local._contains_sensitive_ledger_value(writer_branch)
+        or submit_branch not in (None, writer_branch) or writer_branch == branch
+    ):
+        return None, "", "missing_remote_writer_revision"
+    if dispatch.tip_sha is not None and accept._normalize_git_sha(dispatch.tip_sha) != tip:
+        return None, "", "review_tip_mismatch"
+    remote_tip, ref_err = _ls_remote_commit(
+        dispatch.target_repo_key, writer_branch, config_dir=config_dir, git_runner=git_runner,
+    )
+    if ref_err or remote_tip != tip:
+        return None, "", "remote_writer_revision_unavailable"
+    _, ref_err = _ls_remote_commit(dispatch.target_repo_key, branch, config_dir=config_dir, git_runner=git_runner)
+    if ref_err != "remote_commit_not_found":
+        return None, "", "remote_review_branch_unavailable"
+    base_ref = dispatch.base_sha
+    push = (
+        f"- Push ONLY branch `{branch}` to `origin` (`git push origin HEAD:refs/heads/{branch}`). "
+        "Never push any other branch or tag."
+    )
+    extra = "\n\n" + push + "\n" + orca_remote.review_verdict_instructions(
+        dispatch.target_repo_key, writer_branch, tip, base_ref,
+    ) + "\n"
+    files = dispatch.owned_files
+    if orca_remote.REVIEW_VERDICT_FILE not in files:
+        files = (*files, orca_remote.REVIEW_VERDICT_FILE)
+    bound = dataclasses.replace(dispatch, tip_sha=tip, branch=branch, owned_files=files)
+    return bound, extra, None
+
+
+def _review_record_reason(execution, sub_ev, branch) -> Optional[str]:
+    """Shared review-collect gate for the Orca and agy-cloud paths. None when not a review."""
+    if execution.node_type != "review" and not (isinstance(sub_ev, Mapping) and sub_ev.get("node_type") == "review"):
+        return None
+    if not isinstance(sub_ev, Mapping):
+        return "missing_submit"
+    mismatch = branch != sub_ev.get("branch")
+    record_bad = (sub_ev.get("node_type") != "review" or (execution.node_type, execution.target_repo_key, execution.base_sha, execution.fence) != ("review", sub_ev.get("repo"), sub_ev.get("sha"), sub_ev.get("fence"))
+        or not accept._is_valid_repo_name(sub_ev.get("repo")) or any(accept._normalize_git_sha(sub_ev.get(key)) is None for key in ("sha", "commit")))
+    return "invalid_remote_branch" if mismatch and not record_bad else ("invalid_review_dispatch_record" if record_bad or mismatch else None)
+
+def _commit_recorded_verdict(ledger, execution, sub_ev, raw: bytes):
+    """Under the caller's exclusive lock: cross-check recorded families, then write the verdict once."""
+    writer, receipt = exec_local._bound_writer_completed_pair(ledger.read_events(), ledger.state_dir, sub_ev.get("node"))
+    trusted = lambda claimed, model: fam if (fam := accept.normalize_family(claimed)) and fam == accept.infer_family_from_model(model) else None
+    writer_fam = trusted(writer.get("family"), writer.get("model")) if isinstance(writer, Mapping) else None
+    reviewer_fam = trusted(sub_ev.get("family"), sub_ev.get("model"))
+    tip_ok = bool(receipt) and accept._normalize_git_sha(receipt.get("commit")) == accept._normalize_git_sha(sub_ev.get("commit"))
+    fam = None if writer_fam and reviewer_fam and writer_fam != reviewer_fam and tip_ok else ("review_tip_mismatch" if writer_fam and reviewer_fam and not tip_ok else ("same_family_reviewer" if writer_fam and writer_fam == reviewer_fam and tip_ok else "unknown_reviewer_family"))
+    if fam:
+        return None, fam
+    try:
+        path = exec_local.verdict_path_for(ledger.state_dir, execution.task_id, execution.node_id, execution.attempt_id)
+        if accept._validate_verdict_path(path, state_dir=ledger.state_dir)[2] or os.path.islink(path) or (os.path.isfile(path) and pathlib.Path(path).read_bytes() != raw):
+            raise ValueError("verdict already recorded")
+        if not os.path.isfile(path):
+            exec_local._atomic_write_bytes(path, raw)
+        return os.path.relpath(path, ledger.state_dir), None
+    except (OSError, ValueError, exec_local.ExecLocalError):
+        return None, "review_verdict_write_failed"
+
+
 def _host_binding(host: Optional[str]) -> str:
     return HOST_BINDING_NONE if host is None else "remote_host_sha256:" + hashlib.sha256(host.encode()).hexdigest()
 
@@ -1601,13 +1687,8 @@ def _collect_orca_remote(
         expected_branch = _orca_review_branch(execution.node_id, execution.attempt_id) if is_review else f"workro/{task}"
         if br != expected_branch or (is_review and br != sub_ev.get("branch")):
             return refuse("invalid_remote_branch")
-        if is_review and (
-            (execution.node_type, execution.target_repo_key, execution.base_sha, execution.fence)
-            != ("review", sub_ev.get("repo"), sub_ev.get("sha"), sub_ev.get("fence"))
-            or not accept._is_valid_repo_name(sub_ev.get("repo"))
-            or any(accept._normalize_git_sha(sub_ev.get(key)) is None for key in ("sha", "commit"))
-        ):
-            return refuse("invalid_review_dispatch_record")
+        if (record_err := _review_record_reason(execution, sub_ev, br)):
+            return refuse(record_err)
         eff_cfg = dataclasses.replace(orca_cfg, environment=recorded_env)
         eff_placement = sub_pl
         submit_ts = sub_ev.get("timestamp")
@@ -1753,15 +1834,9 @@ def _collect_orca_remote(
         if (re_err := _submit_state(ledger.read_events(), execution)[1]):
             return refuse(re_err)
         report = {}
-        if verdict_raw is not None and not timed_out:
-            try:
-                path = exec_local.verdict_path_for(ledger.state_dir, tid, execution.node_id, execution.attempt_id)
-                if accept._validate_verdict_path(path, state_dir=ledger.state_dir)[2]:
-                    raise ValueError("invalid verdict destination")
-                exec_local._atomic_write_bytes(path, verdict_raw)
-                report["report_path"] = os.path.relpath(path, ledger.state_dir)
-            except (OSError, ValueError, exec_local.ExecLocalError):
-                commit_err = "review_verdict_write_failed"
+        if verdict_raw is not None and not timed_out and commit_err is None:
+            stored, fin_err = _commit_recorded_verdict(ledger, execution, sub_ev, verdict_raw)
+            commit_err, verdict_raw, report["report_path"] = (fin_err, None, None) if fin_err else (None, verdict_raw, stored)
         if timed_out:
             ledger.append(_event(execution, eff_placement, rec_ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason="collect_timeout", exit_code=poll_rc))
             result = CollectResult("needs_human", did, tid, br, poll_rc, "collect_timeout")
@@ -1890,14 +1965,24 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         if preflight_err or not remote_digest:
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(preflight_err or rule_bundle.RULES_UNREADABLE_REASON))
         dispatch = dataclasses.replace(dispatch, rules_digest=remote_digest)
+        review_extra = ""
+        if dispatch.node_type == "review" and placement == "agy_cloud":
+            bound, review_extra, review_err = _bind_agy_cloud_review(dispatch, events, ledger, config_dir, git_runner)
+            if review_err or bound is None:
+                return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False, retryable=True, slot_kept=False, reason=(review_err or "missing_remote_writer_revision"))
+            dispatch = bound
         try:
             ts = _resolve_clock_ts(now, clock)
-            prompt = _compose_remote_prompt(dispatch, handover, node, events, cfg["wait_timeout_s"], now=ts)
+            prompt = _compose_remote_prompt(dispatch, handover, node, events, cfg["wait_timeout_s"], now=ts) + review_extra
             spec_file = exec_local._write_spec_file(_ledger.resolve_state_dir(ledger.state_dir), dataclasses.replace(dispatch, spec_text=prompt), readonly_review=(dispatch.node_type == "review"))
         except (exec_local.ExecLocalError, _ledger.LedgerError, OSError) as exc:
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else "spec_setup_failed")))
-        task = _cloud_task(dispatch.task_id, dispatch.attempt_id)
-        expected_branch = f"workro/{task}"
+        if dispatch.node_type == "review" and placement == "agy_cloud":
+            expected_branch = dispatch.branch or ""
+            task = expected_branch[len("workro/"):] if expected_branch.startswith("workro/") else ""
+        else:
+            task = _cloud_task(dispatch.task_id, dispatch.attempt_id)
+            expected_branch = f"workro/{task}"
         binding = _host_binding(cfg["host"])
         if dispatch.attempt_id > 1:
             binding += ":attempt_task"
@@ -1979,7 +2064,15 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
         if bound_host.endswith(":attempt_task"):
             bound_host = bound_host.removesuffix(":attempt_task")
             task = _cloud_task(tid, execution.attempt_id)
-        if br != f"workro/{task}":
+        if (record_err := _review_record_reason(execution, sub_ev, br)):
+            return refuse(record_err)
+        agy_review = isinstance(sub_ev, Mapping) and sub_ev.get("node_type") == "review" and sub_ev.get("placement") == "agy_cloud"
+        if agy_review:
+            expected = _orca_review_branch(execution.node_id, execution.attempt_id)
+            if br != expected or _agy_review_task(execution.node_id, execution.attempt_id) is None:
+                return refuse("invalid_remote_branch")
+            task = expected[len("workro/"):]
+        elif br != f"workro/{task}":
             return refuse("invalid_remote_branch")
         if (bound_host.startswith("remote_host_sha256:") or bound_host == HOST_BINDING_NONE) and bound_host != _host_binding(cfg["host"]):
             return refuse("remote_host_changed")
@@ -1998,12 +2091,31 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
     load_delta = load_telemetry.delta_from_before(before_load)
     sha, bad = _parse_wait_commit(stdout, br) if (run_err is None and rc == 0) else (None, False)
     commit_sha, commit_err = (None, "conflicting_remote_commit") if bad else ((sha, None) if (sha or run_err is not None or rc != 0) else _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner))
+    verdict_raw = None
+    report_path = None
+    if agy_review and run_err is None and rc == 0 and commit_err is None:
+        if not commit_sha:
+            commit_err = "remote_commit_not_found"
+        else:
+            verdict_raw, v_err = _read_orca_review_verdict(
+                sub_ev, br, commit_sha, ledger.state_dir, config_dir, git_runner,
+                time.monotonic() + float(eff_t), time.monotonic,
+            )
+            if v_err or not verdict_raw:
+                commit_err, verdict_raw = (v_err or "invalid_review_verdict"), None
     raw_ask = _split_wait_stdout(stdout)[1] if (run_err is None and rc == 20) else None
     if (run_err is not None or rc != 0 or commit_err is not None) and raw_ask is None:
         _print_cloud_ask(wt_path)
     with ledger.exclusive_lock():
         if (re_err := _submit_state(ledger.read_events(), execution)[1]):
             return refuse(re_err)
+        if agy_review and verdict_raw is not None and commit_err is None:
+            stored, fin_err = _commit_recorded_verdict(ledger, execution, sub_ev, verdict_raw)
+            commit_err, verdict_raw, report_path = (fin_err, None, None) if fin_err else (None, verdict_raw, stored)
+        if agy_review and rc == 0 and run_err is None and (commit_err or not verdict_raw):
+            reason = commit_err or "invalid_review_verdict"
+            ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="failed", status="failed", reason=reason, exit_code=1, rules_digest=eff_rules_digest, local_load_delta=load_delta))
+            return CollectResult("failed", term, tid, br, 1, reason)
         if run_err is not None or rc is None or commit_err is not None:
             ledger.append(_event(execution, eff_placement, rec_ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=(reason := f"collect_{commit_err or run_err or 'error'}"), exit_code=rc))
             return CollectResult("needs_human" if run_err == "timeout" else "failed", term, tid, br, rc, reason)
@@ -2017,7 +2129,7 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
                              state="retryable_failed" if retry_wait else ("writer_unconfirmed" if rc else st),
                              status="backpressure" if retry_wait else st,
                              reason=reason, exit_code=rc, commit=commit_sha, usage=usage, ask_lines=ask_lines,
-                             rules_digest=eff_rules_digest, local_load_delta=load_delta))
+                             rules_digest=eff_rules_digest, local_load_delta=load_delta, report_path=report_path))
         return CollectResult(outcome, term, tid, br, rc, reason, commit_sha)
 
 
