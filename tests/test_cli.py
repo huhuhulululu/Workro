@@ -2899,17 +2899,34 @@ class PlanCheckAliasTests(unittest.TestCase):
             alias, direct = self._codes(["plan", "--check-parallel", invalid], [invalid])
             self.assertEqual(alias, direct)
             self.assertEqual(alias, 1)
-            waved = [
-                {"id": "w1", "allowed_files": ["src/workro/cli.py"]},
-                {"id": "w2", "allowed_files": ["src/workro/cli.py"], "depends_on": ["w1"]},
-            ]
-            wave = self._write(root, "wave.json", waved)
-            alias, direct = self._codes(
-                ["plan", "--check-parallel", "--plan", wave],
-                ["--plan", wave],
-            )
+            alias, direct = self._codes(["plan", "--check-parallel=" + valid], [valid])
             self.assertEqual(alias, direct)
             self.assertEqual(alias, 0)
+
+    def _reject(self, argv):
+        from io import StringIO
+        out, err = StringIO(), StringIO()
+        with patch("sys.stdout", out), patch("sys.stderr", err):
+            code = cli.main(argv)
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        return code, rows, err.getvalue()
+
+    def test_check_parallel_rejects_dropped_specs(self):
+        cases = (
+            ["plan", "h1", "--check-parallel", "a.json"],
+            ["plan", "--check-parallel=a.json", "b.json"],
+            ["plan", "a.json", "--check-parallel", "b.json"],
+            ["plan", "--check-parallel", "a.json", "--", "b.json"],
+            ["plan", "--check-parallel=a.json", "--check-parallel=b.json"],
+            ["plan", "--check-parallel"],
+        )
+        for argv in cases:
+            with self.subTest(argv=argv):
+                code, rows, _ = self._reject(argv)
+                self.assertEqual(code, 2)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["reason"], "invalid_arguments")
+                self.assertTrue(rows[0]["error"])
 
     def test_plan_help_lists_check_parallel(self):
         from io import StringIO
