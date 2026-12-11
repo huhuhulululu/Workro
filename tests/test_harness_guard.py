@@ -9,6 +9,7 @@ import multiprocessing
 import os
 import queue
 import stat
+import sys
 import tempfile
 import threading
 import unittest
@@ -139,6 +140,36 @@ class ThresholdHandoffTests(unittest.TestCase):
         self.assertEqual(decide_handoff("+101", 100, 0, 6).reason, "invalid_size")
         self.assertEqual(decide_handoff(101.0, 100, 0, 6).reason, "invalid_size")
         self.assertEqual(decide_handoff(101, 100, True, 6).reason, "invalid_hop")
+
+    def test_non_ascii_digits_are_rejected(self):
+        # Arabic-Indic ١٠١ is 101. It must not count as a measured size.
+        arabic = "\u0661\u0660\u0661"
+        measured = decide_handoff(" %s " % arabic, 100, 0, 6)
+        self.assertFalse(measured.handoff)
+        self.assertEqual(measured.reason, "invalid_size")
+        self.assertIsNone(measured.measured)
+
+        # Fullwidth １００ must not become the threshold. 101 is under the 6 MiB default.
+        fullwidth = "\uff11\uff10\uff10"
+        fallback = decide_handoff(101, fullwidth, 0, 6)
+        self.assertFalse(fallback.handoff)
+        self.assertEqual(fallback.threshold, DEFAULT_SIZE_THRESHOLD)
+        self.assertEqual(fallback.reason, "at_or_below_threshold")
+
+    def test_oversized_digit_string_is_invalid(self):
+        # Past the interpreter's digit limit this must not raise ValueError.
+        limit = sys.get_int_max_str_digits()
+        huge = "9" * ((limit + 1) if limit else 4301)
+        rejected = decide_handoff(huge, 100, 0, 6)
+        self.assertFalse(rejected.handoff)
+        self.assertEqual(rejected.reason, "invalid_size")
+        self.assertIsNone(rejected.measured)
+
+        fallback = decide_handoff(DEFAULT_SIZE_THRESHOLD + 1, huge, 0, huge)
+        self.assertTrue(fallback.handoff)
+        self.assertEqual(fallback.threshold, DEFAULT_SIZE_THRESHOLD)
+        self.assertEqual(fallback.max_hops, DEFAULT_MAX_HOPS)
+        self.assertEqual(fallback.reason, "over_threshold")
 
     def test_equal_size_does_not_create_state(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -453,6 +484,30 @@ class StopTests(unittest.TestCase):
             decide_stop(one_ok, stall_seconds=100, spin_repeat=3).reason, "continue"
         )
 
+    def test_invalid_observation_fields_are_rejected(self):
+        good = _obs(0, "out", "files", "sha")
+        bad_times = (
+            _obs("1", "out", "files", "sha"),
+            _obs(None, "out", "files", "sha"),
+            _obs(-1, "out", "files", "sha"),
+            _obs(-0.1, "out", "files", "sha"),
+            guard.Observation(-1, "out", "files", "sha"),
+            guard.Observation(float("nan"), "out", "files", "sha"),
+        )
+        for item in bad_times:
+            with self.assertRaises(ValueError):
+                decide_stop([good, item])
+        bad_digests = (
+            _obs(1, 1, "files", "sha"),
+            _obs(1, "out", None, "sha"),
+            _obs(1, "out", "files", b"sha"),
+            guard.Observation(1.0, "out", "files", None),
+            guard.Observation(1.0, None, "files", "sha"),
+        )
+        for item in bad_digests:
+            with self.assertRaises(ValueError):
+                decide_stop([good, item])
+
 
 class NightlyWrapTests(unittest.TestCase):
     def _tasks(self):
@@ -562,6 +617,39 @@ class NightlyWrapTests(unittest.TestCase):
 
         # The input list is not reordered or rewritten.
         self.assertEqual(tasks[0]["id"], "new-low")
+
+    def test_non_ascii_clock_digits_park_nothing(self):
+        # Fullwidth 08:00-09:00 must not match. 08:30 would be inside ASCII bounds.
+        tasks = self._tasks()
+        plan = plan_nightly_wrap(
+            tasks, now=_utc(8, 30, 0),
+            window_start="\uff10\uff18:\uff10\uff10",
+            window_end="\uff10\uff19:\uff10\uff10",
+            tz_offset_minutes=0,
+        )
+        self.assertFalse(plan.in_window)
+        self.assertEqual(plan.wrap_up, ())
+        self.assertEqual(len(plan.continue_tasks), len(tasks))
+
+    def test_out_of_range_timestamp_parks_nothing(self):
+        # Any successful conversion falls inside 00:00-24:00. NaN and infinity do not.
+        tasks = self._tasks()
+        baseline = plan_nightly_wrap(
+            tasks, now=float("nan"), window_start="00:00", window_end="24:00",
+            tz_offset_minutes=0,
+        )
+        self.assertFalse(baseline.in_window)
+        self.assertEqual(baseline.wrap_up, ())
+        self.assertEqual(len(baseline.continue_tasks), len(tasks))
+        for raw in (
+            float("nan"), float("inf"), float("-inf"),
+            1e20, -1e20, 253402300800.0, -(2 ** 63),
+        ):
+            plan = plan_nightly_wrap(
+                tasks, now=raw, window_start="00:00", window_end="24:00",
+                tz_offset_minutes=0,
+            )
+            self.assertEqual(plan, baseline, raw)
 
 
 if __name__ == "__main__":
