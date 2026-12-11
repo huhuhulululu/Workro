@@ -37,6 +37,7 @@
     },
     {
       "id": "rev-high-1",
+      "review_role": "blind_primary",
       "type": "review",
       "risk": "high",
       "graph": "g-synth-3",
@@ -51,6 +52,22 @@
     },
     {
       "id": "rev-high-2",
+      "review_role": "blind_secondary",
+      "type": "review",
+      "risk": "high",
+      "graph": "g-synth-3",
+      "hard_deps": ["impl-high-1"],
+      "review_of": "impl-high-1",
+      "owned_files": [],
+      "data": {
+        "repo_class": "normal",
+        "task_local_only": false,
+        "no_model_read": []
+      }
+    },
+    {
+      "id": "rev-high-3",
+      "review_role": "security",
       "type": "review",
       "risk": "high",
       "graph": "g-synth-3",

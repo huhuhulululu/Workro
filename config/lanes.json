@@ -118,6 +118,20 @@
       "source": "P-026"
     },
     {
+      "id": "agy-remote",
+      "agent": "agy",
+      "account_lane": "agy",
+      "placement": "remote-a",
+      "priority": 2,
+      "key": "gateway",
+      "status": "entry_present_unprobed",
+      "entry": "orca orchestration worker-start",
+      "submit_point": "dispatch accepted",
+      "reject_codes": [17, "REJECTED_PREFLIGHT"],
+      "probe": "entry connectivity and identity",
+      "source": "W1-B1"
+    },
+    {
       "id": "grok-remote",
       "agent": "grok",
       "account_lane": "grok",

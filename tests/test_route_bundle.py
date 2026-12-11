@@ -142,6 +142,7 @@ def _pool_to_fixtures(pool, rules, task_type="implement"):
         "limits": {
             "freshness_s": {"value": 86400},
             "local_workers": {"value": [2, 3]},
+            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
             "external_procs": {"value": 12},
         },
         "repo_policy": _bundle_repo_policy({"bundle-repo": {"local_only": False}}),
@@ -381,6 +382,13 @@ class ServedFamilyTest(unittest.TestCase):
 
 class ReviewerTopologyTest(unittest.TestCase):
     """Rule 3: reviewer count and family/account constraints."""
+
+    def test_writer_lane_priority_beats_rating_priority(self):
+        config, snapshot = _pool_to_fixtures(base_pool(), synth_rules())
+        for lane in config["lanes"]["lanes"]:
+            lane["priority"] = 0 if lane["id"] == "lane-w-xai" else 1
+        result = route(_task_to_node(base_task()), config, snapshot, BUNDLE_NOW)
+        self.assertEqual(result["writer"]["cand"], "w-xai")
 
     def test_normal_risk_one_cross_family_reviewer(self):
         ok = build_bundle(base_task(risk="normal"), base_pool(), synth_rules())
@@ -1294,10 +1302,11 @@ class BundleSlotIdentityTest(unittest.TestCase):
                 }],
             },
             "limits": {
-            "freshness_s": {"value": 86400},
-            "local_workers": {"value": [2, 3]},
-            "external_procs": {"value": 12},
-        },
+                "freshness_s": {"value": 86400},
+                "local_workers": {"value": [2, 3]},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
+                "external_procs": {"value": 12},
+            },
             "repo_policy": _bundle_repo_policy({"bundle-repo": {"local_only": False}}),
         }
         snapshot = {

@@ -116,7 +116,7 @@ class ModelLineageTests(unittest.TestCase):
                 account["family"] = "cursor"
 
         result = route.route(node, case["config"], case["snapshot"], case["now"])
-        self.assertIn({"cand": "codex-local/gpt-5.4/acct-a5", "reason": "family_mismatch"}, result["excluded"])
+        self.assertIn({"cand": "codex-local/gpt-5.4/acct-a5", "reason": "writer_family"}, result["excluded"])
         self.assertEqual(result.get("model"), "grok-4")
 
     def test_non_bundle_review_excludes_verified_writer_model_family(self) -> None:
@@ -188,6 +188,31 @@ class ModelLineageTests(unittest.TestCase):
 
                 self.assertIsNone(result["placement"], result)
                 self.assertEqual(result["reason"], "invalid_review_excluded_families", result)
+
+    def test_direct_review_rejects_invalid_writer_families_and_required_count(self) -> None:
+        case = load_replay_fixture("R1")
+        node = case["node"]
+        writer = node["writer"]
+        for extra, reason in (
+            ({"actual_families": None}, "writer_group_unknown"),
+            ({"actual_families": []}, "writer_group_unknown"),
+            ({"actual_families": "openai"}, "writer_group_unknown"),
+            ({"actual_families": [["openai"]]}, "writer_group_unknown"),
+            ({"actual_families": ["openai"], "actual_family": "bogus"}, "writer_group_unknown"),
+            ({"actual_families": ["google"], "actual_family": "openai"}, "contradictory_writer_family"),
+            ({"actual_families": ["google"], "actual_family": None, "served_model": "gpt-5.4"},
+             "contradictory_writer_family"),
+        ):
+            with self.subTest(extra=extra):
+                node["writer"] = {**writer, **extra}
+                result = route.route(node, case["config"], case["snapshot"], case["now"])
+                self.assertEqual((result["placement"], result["reason"]), (None, reason))
+        node["writer"] = writer
+        for count in (0, 3, "2", 2.0, True, []):
+            with self.subTest(count=count):
+                result = route.route(node, case["config"], case["snapshot"], case["now"],
+                                     required_reviewer_families=count)
+                self.assertEqual((result["placement"], result["reason"]), (None, "invalid_required_reviewer_families"))
 
     def test_review_exclusions_do_not_bypass_explicit_writer_validation(self) -> None:
         case = load_replay_fixture("R1")
@@ -909,7 +934,7 @@ class ModelLineageTests(unittest.TestCase):
                 {
                     "type": "receipt", "node": "w1", "graph": "g-lineage", "node_type": "implement",
                     "attempt": 1, "fence": 1, "timestamp": 102.0, "state": "completed", "status": "completed",
-                    "exit_code": 0, "sample_ref": "ctx_h3_w1",
+                    "exit_code": 0, "sample_ref": "ctx_h3_w1", "family": "anthropic",
                 },
                 {
                     "type": "claim", "node": "rev-w1-blind-1", "graph": "g-lineage", "node_type": "review",
@@ -933,12 +958,12 @@ class ModelLineageTests(unittest.TestCase):
             )
             excl = sched.review_exclusion("rev-w1-blind-2", now=120.0)
             self.assertTrue(excl["blocked"])
-            self.assertEqual(excl["reason"], "contradictory_writer_family")
+            self.assertEqual(excl["reason"], "unverifiable_sibling_family")
             self.assertEqual(excl["eligible"], frozenset())
             self.assertNotIn("rev-w1-blind-2", [n["id"] for n in sched.ready(now=120.0)])
             self.assertEqual(
                 sched.blocked_reviews(now=120.0).get("rev-w1-blind-2"),
-                "contradictory_writer_family",
+                "unverifiable_sibling_family",
             )
 
         # Direct resolve_review_exclusion also resolves other["actual"] through _resolve_claimed_and_model.
@@ -951,7 +976,7 @@ class ModelLineageTests(unittest.TestCase):
             candidate_families=frozenset({"anthropic", "openai", "google", "cursor"}),
         )
         self.assertTrue(excl_direct["blocked"])
-        self.assertEqual(excl_direct["reason"], "contradictory_writer_family")
+        self.assertEqual(excl_direct["reason"], "unverifiable_sibling_family")
 
         by_id["rev-w1-blind-1"]["actual"] = {"model": "gpt-5.4"}
         excl_inferred = resolve_review_exclusion(
@@ -1127,7 +1152,7 @@ class ModelLineageTests(unittest.TestCase):
                 self.assertFalse(excl["blocked"], excl)
                 self.assertEqual(excl["excluded"], frozenset({"google"}))
 
-        # 2. route={"group": "gw-multi"} without model excludes every family in gw-multi.
+        # 2. A gateway group alone leaves writer lineage unknown.
         w_multi = _make_node("w1", route={"group": "gw-multi"})
         excl_multi = resolve_review_exclusion(
             r1,
@@ -1135,10 +1160,9 @@ class ModelLineageTests(unittest.TestCase):
             gateway_groups={"gw-multi": ["openai", "google"]},
             candidate_families=DEFAULT_CANDIDATE_FAMILIES,
         )
-        self.assertFalse(excl_multi["blocked"], excl_multi)
-        self.assertEqual(excl_multi["excluded"], frozenset({"openai", "google"}))
+        self.assertEqual(excl_multi["reason"], "unknown_writer_family")
 
-        # 3. route={"family": "openai", "group": "auto/codex"} without model excludes group + requested family.
+        # 3. A family label without a model also leaves lineage unknown.
         w_fam_only = _make_node("w1", route={"family": "openai", "group": "auto/codex"})
         excl_fam = resolve_review_exclusion(
             r1,
@@ -1146,8 +1170,7 @@ class ModelLineageTests(unittest.TestCase):
             gateway_groups={"auto/codex": ["openai", "xai"]},
             candidate_families=DEFAULT_CANDIDATE_FAMILIES,
         )
-        self.assertFalse(excl_fam["blocked"], excl_fam)
-        self.assertEqual(excl_fam["excluded"], frozenset({"openai", "xai"}))
+        self.assertEqual(excl_fam["reason"], "unknown_writer_family")
 
         # 4. Real contradictions and explicit null models still block.
         w_contra_actual = _make_node(

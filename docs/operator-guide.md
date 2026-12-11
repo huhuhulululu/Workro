@@ -21,8 +21,8 @@
 | 远端 `collect` 退出码 `24` | `ref_scope_or_snapshot`：缺少派前引用快照或远端引用范围核查失败；账本记 `state: "retryable_failed"` / `status: "backpressure"`（非 `unknown_submitted`），返回 `retryable: true` 且仍绑定原终端 | stderr 脱敏 `reason` 与目标仓/挂载仓远端引用列表 | **只重收，切勿重新 `dispatch`**；核查并恢复异常引用或补齐快照状态后，运行 `workro collect <node>` 或用原 `--run-id`/`--state-dir` 重跑 `bin/workro-run`，在同一终端继续收集 |
 | `remote_host_changed` | `workro collect <node>`（`remote_dispatch.collect_remote`）发现按当前 `local-exec.json` 解析出的主机绑定（`remote_dispatch._host_binding`，含 `remote_dispatch.host` 与 `remote_dispatch_by_lane.<lane>.host`）与账本 `submit` 记录的绑定不一致（包括有 `host` 派发后改用无 `host` 配置回收，以及无 `host` 派发绑定 `remote_host_none` 后改用有 `host` 配置回收），拒绝执行 `wait`（不写账本） | `WORKRO_CONFIG_DIR/local-exec.json` 的 `remote_dispatch` / `remote_dispatch_by_lane` 与账本 `submit` 事件 `reason` | 将配置恢复为派发时的原 `host` 或原无 `host` 覆盖（见第 8 节）后再运行 `workro collect <node>` |
 | `invalid_verdict_schema` | 审查裁决 JSON 不符合严格 5 键模式（仅允许 `repo`、`base`、`tip`、`diff_sha256`、`verdict`，不可多键/少键，且 `repo` 为 `owner/name`、`base`/`tip` 为合法 SHA、`diff_sha256` 为 64 位十六进制） | `<state_dir>/verdicts/...` 对应裁决文件（及 `receipt.report_path`）、`accept` 输出的 `detail` | 修正或重跑审查节点，确保输出精确 5 键且各字段格式与写者 `base`/`tip` 匹配 |
-| `workro_inflight_cap` | 账本在途派发数已达 `limits.json` 上限：总量 `>= max_inflight_dispatches`（默认 `3`），或目标 `placement` 在途数 `>= max_inflight_dispatches_by_placement[<placement>]`（两者**同时生效**）。`workro dispatch` 零写入拒派（退出码 `1`，`dispatched: false`、`dispatch_outcome: "refused"`、`reason: "workro_inflight_cap"`）；`bin/workro-run` 不自动等待重试，直接以 `rc=1` 退出并在 stderr 打印 `workro-run: dispatch <node> failed (rc=1): workro_inflight_cap` 与 `Next command: ...` | `workro --state-dir <state_dir> status`、`<state_dir>/ledger.jsonl`（未收终态 `receipt` 的 `submit` 及占槽的 `unknown_submitted`/`backpressure`）、`WORKRO_CONFIG_DIR/limits.json`、`bin/workro-run` stderr | 等待现有在途任务完成并写入终态 `receipt`（或排查卡住的 `unknown_submitted` 槽位）；若硬件确有余量，按第 6 节同时调高 `limits.json` 的 `max_inflight_dispatches` 与对应 `max_inflight_dispatches_by_placement`（单台 4 核远端主机建议不超过 `5`，继续扩容应分流到另一个 `placement`），再重跑 `Next command` 或按原 `--run-id`/`--state-dir` 续跑 |
-| `invalid threshold in limits.json` | `limits.json` 中阈值格式不合法（例如 `max_inflight_dispatches` 非正整数，或 `max_inflight_dispatches_by_placement` 映射/包装对象畸形）时**失败关闭**，`workro dispatch` 零写入拒派（退出码 `1`，不启动写者/远端脚本）；若 `local_workers`/`external_procs` 等基础阈值畸形则会在 `route` 阶段即被拒 | `WORKRO_CONFIG_DIR/limits.json`、`bin/workro-run` stderr（`dispatch <node> failed (rc=1): invalid threshold in limits.json`） | 按第 6 节修正 `limits.json`：确保 `max_inflight_dispatches` 为正整数、`max_inflight_dispatches_by_placement` 键为不含空白的非空字符串且值为严格正整数（包装形式仅允许 `value`/`source`/`trial_until`），修好后重试 |
+| `workro_inflight_cap` | 账本在途派发数已达 `limits.json` 上限：总量 `>= max_inflight_dispatches`（默认四个平面上限之和），或目标 `placement` 在途数 `>= max_inflight_dispatches_by_placement[<placement>]`；`remote` 还限制所有非本机在途派发。`workro dispatch` 零写入拒派（退出码 `1`，`dispatched: false`、`dispatch_outcome: "refused"`、`reason: "workro_inflight_cap"`）；`bin/workro-run` 非批处理模式不自动等待重试，直接以 `rc=1` 退出并在 stderr 打印 `workro-run: dispatch <node> failed (rc=1): workro_inflight_cap` 与 `Next command: ...` | `workro --state-dir <state_dir> status`、`<state_dir>/ledger.jsonl`（未收终态 `receipt` 的 `submit` 及占槽的 `unknown_submitted`/`backpressure`）、`WORKRO_CONFIG_DIR/limits.json`、`bin/workro-run` stderr | 等待现有在途任务完成并写入终态 `receipt`（或排查卡住的 `unknown_submitted` 槽位）；若硬件确有余量，按第 6 节同时调高 `limits.json` 的 `max_inflight_dispatches` 与对应 `max_inflight_dispatches_by_placement`（单台 4 核远端主机建议不超过 `5`，继续扩容应分流到另一个 `placement`），再重跑 `Next command` 或按原 `--run-id`/`--state-dir` 续跑 |
+| `invalid threshold in limits.json` | `limits.json` 中阈值格式不合法（例如 `max_inflight_dispatches` 非正整数，或 `max_inflight_dispatches_by_placement` 映射/包装对象畸形）时**失败关闭**，`workro dispatch` 零写入拒派（退出码 `1`，不启动写者/远端脚本）；缺失或畸形的 `plane_caps` 也会在 `route` 阶段被拒，错误指出对应的平面键 | `WORKRO_CONFIG_DIR/limits.json`、`bin/workro-run` stderr（`dispatch <node> failed (rc=1): invalid threshold in limits.json`） | 按第 6 节修正 `limits.json`：先检查 `plane_caps.value`，再确保 `max_inflight_dispatches` 为正整数、`max_inflight_dispatches_by_placement` 键为不含空白的非空字符串且值为严格正整数（包装形式仅允许 `value`/`source`/`trial_until`），修好后重试 |
 | `cursor_cloud_rate_limit` / `cursor_cloud_retry_cap` | `cursor_cloud` 派发脚本返回退出码 `8`（限流）且 stdout 未产出有效 `agent` 时，记 `before_submit_point`/`backpressure` 回执并释放写前声明（可重试，重试自动改用带 attempt 后缀的分支 `cursor/<task>-attempt-<n>`）；单节点累计达到 `3` 次可重试退避后继续派发会以 `cursor_cloud_retry_cap` 零写入拒绝 | `<state_dir>/ledger.jsonl`、`workro dispatch` 输出与 stderr 脱敏尾行 | 稍后重试；触及 `cursor_cloud_retry_cap` 后勿强行重试同一节点，详见第 9 节 |
 | `cursor_cloud_network`（退出码 `9`） | `cursor_cloud` 派发脚本返回退出码 `9`（网络异常）时，因请求可能已抵达远端，**不可自动重试**，记入 `unknown_submitted`（`status: "needs_you"`，保留槽位） | `workro status`、`<state_dir>/ledger.jsonl`、远端 Cursor 代理控制台与目标仓远端分支 | **严禁直接重新 `dispatch`**；先人工核实远端是否已创建代理或推送分支后再处置，详见第 9 节 |
 | `cursor_stale_head` / `cursor_head_not_descendant` / `cursor_out_of_scope` / `cursor_fetch_failed` | `cursor_cloud.collect_cursor_cloud` 在 `<state_dir>/cursor_scratch/` 临时裸仓预检失败：远端分支仍是派发前旧头或等于基线（`cursor_stale_head`）、拉取失败（`cursor_fetch_failed`）、远端提交不是派发 `base_sha` 的后代（`cursor_head_not_descendant`）、或改动路径越出 `owned_files`/命中禁止的 `.git` 路径（`cursor_out_of_scope`）；均写终态 `failed` 回执 | `<state_dir>/ledger.jsonl`、`workro collect <node>` 输出、远端分支提交历史与 `owned_files` | 核查远端分支相对派发 `base_sha` 的提交与改动范围，修复或另开新节点重新派发（详见第 9 节） |
@@ -152,12 +152,14 @@ bin/workro-run \
 
 | 键 | 必填 / 默认 | 作用与校验规则 |
 |---|---|---|
-| `max_inflight_dispatches` | 可选（默认 `3`） | **全局总量上限**（所有 `placement` 合计）。须为严格正整数（`> 0`，拒绝 `0`/负数/布尔/浮点/字符串）；支持直接写整数或包装形式 `{"value": <正整数>, "source": "..."}`。 |
+| `plane_caps` | 必填 | 仅接受 `{"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}}`；四个平面须齐全且值为严格正整数，`local` 须等于 `local_workers` 硬上限。可选 `source`、`trial_until` 元数据。 |
+| `max_inflight_dispatches` | 可选（默认四个平面上限之和） | **全局总量上限**（所有 `placement` 合计）。须为严格正整数（`> 0`，拒绝 `0`/负数/布尔/浮点/字符串）；支持直接写整数或包装形式 `{"value": <正整数>, "source": "..."}`。 |
 | `max_inflight_dispatches_by_placement` | 可选（默认不设分位点上限） | **按 `placement` 的分位点上限映射**（例如 `{"local": 3, "agy_cloud": 5}`），**在全局总量 `max_inflight_dispatches` 之外叠加生效**。键须为不含空白的非空 `placement` 名，值须为严格正整数；空对象 `{}` 合法且等同不设分位点上限。支持直接写对象或包装形式 `{"value": {...}, "source": "..."}`（包装对象仅允许 `value`、`source`、`trial_until` 键，其中 `value` 须为映射对象，可选 `source`/`trial_until` 须为非空无首尾空白字符串，不得混入其他键）。 |
 
 ### 6.1 校验、计数与失败关闭规则
 
-- **总量与分位点同时生效**：派发前先检查全局在途总数 `>= max_inflight_dispatches`；未超总量时，若目标 `placement` 在 `max_inflight_dispatches_by_placement` 中有配置，再检查该 `placement` 在途数 `>= cap[placement]`。未列入映射的 `placement` 无单独上限，但仍受全局总量 `max_inflight_dispatches` 约束。因此若把 `agy_cloud` 设为 `5` 却省略 `max_inflight_dispatches`，默认总量 `3` 仍会在第 4 个并发派发时拒派；要同时跑本机 `3` 与远端 `5`，须同步调高 `max_inflight_dispatches`（如 `8`）。
+- **总量与分位点同时生效**：派发将 `plane_caps.value` 合入分位点上限，同名键取较小值；`remote` 同时限制全部非本机在途派发。全局总量上限与分位点上限叠加。批处理有 `plane_caps` 时以四个平面上限之和限制并发；旧配置仅在计算批处理池大小且未配置 `plane_caps` 时回退到 `local_workers` 硬上限。
+- **平面配置失败关闭**：加载配置、路由及派发均拒绝缺失或畸形的 `plane_caps`，错误会指出缺失或无效的平面键。
 - **占槽与释槽边界**：从写入 `submit`（`status: "submitted"`）起占槽，直到收到绑定的终态 `receipt` 才释放。调度 `claim`、租约 `release`、可重收 `backpressure`/`before_submit_point` 回执（如远端 `collect` 退出码 `20`/`24`）以及 `unknown_submitted` **都不会**释放槽位。`local` 会统计所有路由到 `placement: "local"` 的本机通道（包括自定义本机 lane ID）。
 - **畸形配置失败关闭（fail closed）**：若 `max_inflight_dispatches` 非正整数，或 `max_inflight_dispatches_by_placement` 不是映射对象、含空键/空白键、含 `0`/负数/布尔/浮点/字符串/嵌套对象值，或包装对象缺 `value`/带非法键/非字符串元数据，`workro dispatch` 会直接拒派（退出码 `1`，`reason: "invalid threshold in limits.json"`），不写任何账本事件、不启动写者或远端脚本。
 
@@ -169,6 +171,7 @@ bin/workro-run \
 {
   "freshness_s": { "value": 600, "source": "default-unsourced" },
   "local_workers": { "value": [2, 3], "source": "default-unsourced" },
+  "plane_caps": { "value": { "cloud": 3, "remote": 5, "vm": 3, "local": 3 } },
   "external_procs": { "value": 12, "source": "ops" },
   "max_inflight_dispatches": { "value": 8, "source": "ops" },
   "max_inflight_dispatches_by_placement": {
@@ -181,7 +184,7 @@ bin/workro-run \
 }
 ```
 
-扁平形式（同样被 `src/workro/dispatch.py` 接受，仅列出相关键）：
+仅可选的派发上限支持扁平形式（`plane_caps` 仍须保持包装形式）：
 
 ```json
 {
@@ -195,7 +198,7 @@ bin/workro-run \
 
 ### 6.3 拒派在 `bin/workro-run` 输出中的表现
 
-触及总量或分位点上限时，`workro dispatch` 返回退出码 `1` 并向 stdout 输出 JSON（如 `{"dispatched": false, "dispatch_outcome": "refused", "reason": "workro_inflight_cap"}`），账本零写入。`bin/workro-run` 不会对 `workro_inflight_cap` 自动等待重试，而是直接以退出码 `1` 失败并在 **stderr** 输出：
+触及总量或分位点上限时，`workro dispatch` 返回退出码 `1` 并向 stdout 输出 JSON（如 `{"dispatched": false, "dispatch_outcome": "refused", "reason": "workro_inflight_cap"}`），账本零写入。非批处理模式下，`bin/workro-run` 不会对 `workro_inflight_cap` 自动等待重试，而是直接以退出码 `1` 失败并在 **stderr** 输出：
 
 ```text
 workro-run: dispatch <node> failed (rc=1): workro_inflight_cap

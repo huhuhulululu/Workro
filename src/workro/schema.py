@@ -75,7 +75,8 @@ WINDOWS = {"type": "dict", "keys": {
 ACCOUNT = {"type": "dict", "keys": {"lane": TEXT, "account": TEXT, "family": TEXT, "group": TEXT,
     "paid": BOOLEAN, "state": {"type": "str", "enum": {"enough", "exhausted", "unknown"}},
     "windows": {"type": "map", "key": TEXT, "value": NONNEG_NUMBER}},
-    "optional": {"cooldown_until": NULLABLE_TEXT, "reset_at": NULLABLE_TEXT}}
+    "optional": {"cooldown_until": NULLABLE_TEXT, "reset_at": NULLABLE_TEXT,
+                 "capacity_unavailable": {"type": "str", "enum": {"paused", "low_headroom", "unknown"}}}}
 
 POLICY_ENTRY = {"type": "dict", "keys": {"local_only": BOOLEAN}, "optional": {
     "repo_class": TEXT, "source": TEXT, "no_self_merge": BOOLEAN, "require_visual": BOOLEAN}}
@@ -99,7 +100,7 @@ REJECT_CODE = {"any_of": [TEXT, {"type": "int"}]}
 REJECT_CODES = {"type": "list", "item": REJECT_CODE, "unique": True, "min": 1}
 _LANE_BASE_KEYS = {"id": TEXT, "agent": TEXT, "placement": TEXT}
 _LANE_BASE_OPTIONAL = {
-    "account_lane": TEXT, "priority": INTEGER, "key": TEXT, "source": TEXT,
+    "account_lane": TEXT, "account_ref": TEXT, "priority": INTEGER, "key": TEXT, "source": TEXT,
     "paused": BOOLEAN, "timeout_s": {"type": "number", "gt": 0},
     "orca_agent": {"type": "str", "enum": VALID_ORCA_AGENTS},
 }
@@ -120,14 +121,16 @@ STAGE = {"type": "dict", "keys": {"name": TEXT, "placement_constraint": TEXT}}
 LANES = {"type": "dict", "keys": {"stages": {"type": "list", "item": STAGE, "unique": True, "min": 1}, "lanes": {"type": "list", "item": LANE, "unique": True, "min": 1}}}
 ALLOWED_WORK_KINDS = frozenset({"frontend", "plugin", "multi_file", "host_verify"})
 WORK_KINDS = {"type": "list", "item": {"type": "str", "enum": ALLOWED_WORK_KINDS}, "unique": True, "min": 1}
-RATING = {"type": "dict", "keys": {"id": TEXT, "source": TEXT, "task_type": TEXT, "agent": TEXT, "family": TEXT, "group": TEXT, "model": TEXT, "effort": {"type": "str", "enum": {"low", "medium", "high", "xhigh"}}, "priority": INTEGER}, "optional": {"roles": TEXT_LIST, "tiers": TEXT_LIST, "lane_vendor": TEXT, "metered": BOOLEAN, "work_kinds": WORK_KINDS, "launch_model": TEXT}}
+EFFORT = {"type": "str", "enum": {"low", "medium", "high", "xhigh"}}
+RISK_EFFORT = {"type": "dict", "keys": {tier: EFFORT for tier in ("small", "normal", "high")}}
+RATING = {"type": "dict", "keys": {"id": TEXT, "source": TEXT, "task_type": TEXT, "agent": TEXT, "family": TEXT, "group": TEXT, "model": TEXT, "effort": {"any_of": [EFFORT, RISK_EFFORT]}, "priority": INTEGER}, "optional": {"roles": TEXT_LIST, "tiers": TEXT_LIST, "lane_vendor": TEXT, "metered": BOOLEAN, "work_kinds": WORK_KINDS, "launch_model": TEXT}}
 TIER_TABLE_ENTRY = {"type": "dict", "keys": {"task_type": TEXT, "tier": TEXT}, "optional": {"min_lines": INTEGER, "max_lines": INTEGER}}
 PAID_ALLOW_ENTRY = {"type": "dict", "keys": {"family": TEXT, "quota_group": TEXT, "model_prefix": TEXT}}
 MODEL_FAMILY_ENTRY = {"type": "dict", "keys": {"prefix": TEXT, "family": TEXT}}
 ROUTING = {"type": "dict", "keys": {"ratings": {"type": "list", "item": RATING, "unique": True}, "groups": GROUPS, "group_members": MEMBERS}, "optional": {"paid_accounts": PAID_REGISTER, "account_windows": WINDOWS, "group_sources": {"type": "map", "key": TEXT, "value": TEXT}, "disabled_models": {"type": "list", "item": {"type": "dict", "keys": {"model": TEXT, "source": TEXT}}, "unique": True}, "agent_placement_bans": {"type": "list", "item": {"type": "dict", "keys": {"agent": TEXT, "placement": TEXT, "source": TEXT}}, "unique": True}, "tier_table": {"type": "list", "item": TIER_TABLE_ENTRY}, "paid_allow": {"type": "list", "item": PAID_ALLOW_ENTRY}, "model_family": {"type": "list", "item": MODEL_FAMILY_ENTRY}}}
 
 NODE_STAGE = {"type": "dict", "keys": {"name": TEXT}}
-WRITER = {"type": "dict", "keys": {}, "optional": {"actual_family": TEXT, "verified": BOOLEAN, "actual_verified": BOOLEAN, "verified_by": TEXT, "status": TEXT, "model": TEXT, "served_model": TEXT}}
+WRITER = {"type": "dict", "keys": {}, "optional": {"actual_family": TEXT, "actual_families": FAMILY_LIST, "verified": BOOLEAN, "actual_verified": BOOLEAN, "verified_by": TEXT, "status": TEXT, "model": TEXT, "served_model": TEXT}}
 NODE_DATA = {"type": "dict", "keys": {"repo_class": TEXT, "task_local_only": BOOLEAN, "no_model_read": {"type": "list", "item": TEXT, "unique": True}}}
 TASK_SIZE = {"type": "dict", "keys": {"estimate_lines": INTEGER}}
 REVIEW_ROLE = {"type": "str", "enum": {"blind_accept", "blind_cross_family", "blind_primary", "blind_secondary", "security"}}

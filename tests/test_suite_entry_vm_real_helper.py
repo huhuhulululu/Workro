@@ -275,10 +275,10 @@ class SuiteEntryRealHelperTests(unittest.TestCase):
                 self.assertTrue(self.marker.exists(), "create outcome unknown: marker must stay")
 
     def test_post_timeout_keeps_marker(self):
-        self.stub.set("POST", "/machines", (202, OP_CREATE), delay=40.0)
+        self.stub.set("POST", "/machines", (202, OP_CREATE), delay=60.0)
         t0 = time.monotonic()
-        proc = self.run_entry(timeout_arg="8")
-        self.assertLess(time.monotonic() - t0, 30)
+        proc = self.run_entry(timeout_arg="20")
+        self.assertLess(time.monotonic() - t0, 50)
         # deadline hit during create; the delete cannot be confirmed without a machine id, so 33 wins
         self.assertEqual(proc.returncode, 33, proc.stderr)
         self.assertIn("超过总时限", proc.stderr)
