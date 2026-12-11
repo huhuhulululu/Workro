@@ -248,14 +248,18 @@ class OrcaRemoteIdAndArgvTests(unittest.TestCase):
                 spec_file="relative/spec.md",
             )
 
+        show_argv = orca_remote.build_worker_show_argv(cfg, "ctx_abc123")
         self.assertEqual(
-            orca_remote.build_worker_show_argv(cfg, "ctx_abc123"),
-            ["orca", "orchestration", "worker-show", "--dispatch", "ctx_abc123", "--json"],
+            show_argv,
+            ["orca", "orchestration", "worker-show", "--environment", "remote-a-env", "--dispatch", "ctx_abc123", "--json"],
         )
+        self.assertNotIn("--on", show_argv)
+        rel_argv = orca_remote.build_worker_release_argv(cfg, "ctx_abc123")
         self.assertEqual(
-            orca_remote.build_worker_release_argv(cfg, "ctx_abc123"),
-            ["orca", "orchestration", "worker-release", "--dispatch", "ctx_abc123"],
+            rel_argv,
+            ["orca", "orchestration", "worker-release", "--environment", "remote-a-env", "--dispatch", "ctx_abc123"],
         )
+        self.assertNotIn("--on", rel_argv)
         self.assertFalse(hasattr(orca_remote, "build_worker_list_argv"))
         self.assertFalse(hasattr(orca_remote, "build_task_list_argv"))
         self.assertFalse(hasattr(orca_remote, "reconcile_by_task_title"))
@@ -403,6 +407,111 @@ class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
             expected_dispatch_id="ctx_mine001",
         )
         self.assertEqual((exact.status, exact.dispatch_id), ("done", "ctx_mine001"))
+
+    def test_worker_show_server_record_and_non_bool_waiting_on_human_are_non_terminal(self) -> None:
+        server_rec = orca_remote.parse_worker_show_response(
+            json.dumps({
+                "ok": True,
+                "result": {
+                    "dispatchId": "ctx_sr001",
+                    "state": "ready",
+                    "stage": "server_record",
+                    "server": "remote-a-env",
+                    "asOf": "2026-12-11T00:00:00Z",
+                    "waitingOnHuman": "unknown",
+                },
+            }),
+            expected_dispatch_id="ctx_sr001",
+        )
+        self.assertEqual((server_rec.status, server_rec.raw_state, server_rec.reason), ("unknown", "ready", "server_record"))
+        self.assertTrue(orca_remote.is_non_terminal_unknown_poll(server_rec))
+
+        # Cached server_record claiming succeeded must still be non-terminal unknown, never done.
+        server_rec_done = orca_remote.parse_worker_show_response(
+            json.dumps({
+                "ok": True,
+                "result": {
+                    "dispatchId": "ctx_sr001",
+                    "state": "succeeded",
+                    "stage": "server_record",
+                },
+            }),
+            expected_dispatch_id="ctx_sr001",
+        )
+        self.assertEqual((server_rec_done.status, server_rec_done.raw_state, server_rec_done.reason), ("unknown", "succeeded", "server_record"))
+        self.assertTrue(orca_remote.is_non_terminal_unknown_poll(server_rec_done))
+
+        # Dispatch ID mismatch stays terminal fail-closed even on server_record.
+        server_rec_wrong_id = orca_remote.parse_worker_show_response(
+            json.dumps({
+                "ok": True,
+                "result": {
+                    "dispatchId": "ctx_other99",
+                    "state": "ready",
+                    "stage": "server_record",
+                    "waitingOnHuman": "unknown",
+                },
+            }),
+            expected_dispatch_id="ctx_sr001",
+        )
+        self.assertEqual((server_rec_wrong_id.status, server_rec_wrong_id.reason), ("unknown", "dispatch_id_mismatch"))
+        self.assertFalse(orca_remote.is_non_terminal_unknown_poll(server_rec_wrong_id))
+
+        # String "unknown" or other non-bool waitingOnHuman is non-terminal unknown (poll again), never success.
+        wait_unk = orca_remote.parse_worker_show_response(
+            json.dumps({"ok": True, "result": {"dispatchId": "ctx_sr001", "state": "succeeded", "waitingOnHuman": "unknown"}}),
+            expected_dispatch_id="ctx_sr001",
+        )
+        self.assertEqual((wait_unk.status, wait_unk.raw_state, wait_unk.reason), ("unknown", "succeeded", "waiting_on_human_unknown"))
+        self.assertTrue(orca_remote.is_non_terminal_unknown_poll(wait_unk))
+
+        wait_other = orca_remote.parse_worker_show_response(
+            json.dumps({"ok": True, "result": {"dispatchId": "ctx_sr001", "state": "succeeded", "waitingOnHuman": "yes"}}),
+            expected_dispatch_id="ctx_sr001",
+        )
+        self.assertEqual((wait_other.status, wait_other.raw_state, wait_other.reason), ("unknown", "succeeded", "invalid_waiting_on_human"))
+        self.assertTrue(orca_remote.is_non_terminal_unknown_poll(wait_other))
+
+        # Live remote record (stage/liveness/activity/terminalState, no waitingOnHuman string) parses normally.
+        live_running = orca_remote.parse_worker_show_response(
+            json.dumps({
+                "ok": True,
+                "result": {
+                    "dispatchId": "ctx_sr001",
+                    "state": "running",
+                    "stage": "live",
+                    "liveness": "alive",
+                    "activity": "working",
+                    "terminalState": "open",
+                },
+            }),
+            expected_dispatch_id="ctx_sr001",
+        )
+        self.assertEqual((live_running.status, live_running.raw_state, live_running.reason), ("running", "running", None))
+        self.assertFalse(orca_remote.is_non_terminal_unknown_poll(live_running))
+
+        live_done = orca_remote.parse_worker_show_response(
+            json.dumps({
+                "ok": True,
+                "result": {
+                    "dispatchId": "ctx_sr001",
+                    "state": "succeeded",
+                    "stage": "settled",
+                    "liveness": "exited",
+                    "activity": "idle",
+                    "terminalState": "closed",
+                },
+            }),
+            expected_dispatch_id="ctx_sr001",
+        )
+        self.assertEqual((live_done.status, live_done.raw_state, live_done.reason), ("done", "succeeded", None))
+        self.assertFalse(orca_remote.is_non_terminal_unknown_poll(live_done))
+
+        # Other malformed payloads remain terminal unknown (not retryable).
+        for bad_stdout in ("{corrupt", json.dumps({"ok": False, "error": "not_found"}), json.dumps({"ok": True, "result": {"dispatchId": "ctx_sr001"}})):
+            bad_res = orca_remote.parse_worker_show_response(bad_stdout, expected_dispatch_id="ctx_sr001")
+            self.assertEqual(bad_res.status, "unknown")
+            self.assertFalse(orca_remote.is_non_terminal_unknown_poll(bad_res))
 
     def test_issue40_m3_failed_state_with_waiting_on_human_maps_to_needs_human(self) -> None:
         for state in ("failed", "cancelled", "abandoned"):

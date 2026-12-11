@@ -1681,7 +1681,8 @@ def _collect_orca_remote(
             poll.status == "needs_human"
             and poll.raw_state in orca_remote._FAILED_STATES
         )
-        if poll.status != "running" and not contradictory_waiting:
+        non_terminal_unknown = orca_remote.is_non_terminal_unknown_poll(poll)
+        if poll.status != "running" and not contradictory_waiting and not non_terminal_unknown:
             break
         remaining = deadline - mono()
         if remaining <= 0:
