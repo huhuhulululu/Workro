@@ -114,23 +114,11 @@ def _parse_wait_usage(stdout: str) -> Optional[Dict[str, Any]]:
             else: val = raw_v
             if val is None or parsed.setdefault(key, val) != val: return None
     return parsed or None
-def _ls_remote_commit(
-    repo: Optional[str],
-    branch: str,
-    *,
-    config_dir,
-    git_runner,
-    timeout_s: Optional[float] = None,
-    deadline: Optional[float] = None,
-    monotonic: Optional[Callable[[], float]] = None,
-) -> Tuple[Optional[str], Optional[str]]:
+def _ls_remote_commit(repo: Optional[str], branch: str, *, config_dir, git_runner, timeout_s: Optional[float] = None, deadline: Optional[float] = None, monotonic: Optional[Callable[[], float]] = None) -> Tuple[Optional[str], Optional[str]]:
     from . import cursor_cloud
-
     mono = monotonic or time.monotonic
-
-    def _expired() -> bool:
+    def _expired():
         return deadline is not None and (deadline - mono()) <= 0
-
     try:
         lcfg = exec_local.load_local_exec_config(config_dir=config_dir)
     except exec_local.ExecLocalError as exc:
@@ -142,38 +130,19 @@ def _ls_remote_commit(
         home = os.path.realpath(tmp)
         if cursor_cloud._in_repo(home, repo_roots):
             return None, "tmpdir_inside_repo"
-        cred_args: Tuple[str, ...] = ()
-        git_env = accept._clean_git_env(home)
+        cred_args, git_env = (), accept._clean_git_env(home)
         url_https_host = accept._https_push_url_host(url)
-        raw_cred_host = (
-            lcfg.push_credential.get("host")
-            if isinstance(lcfg.push_credential, Mapping)
-            else getattr(lcfg.push_credential, "host", None)
-        )
-        if (
-            lcfg.push_credential is not None
-            and url_https_host is not None
-            and isinstance(raw_cred_host, str)
-            and raw_cred_host.strip().lower() == url_https_host
-        ):
-            cred, cred_err = accept.parse_push_credential(
-                lcfg.push_credential, forbidden_roots=(*repo_roots, home)
-            )
+        raw_cred_host = lcfg.push_credential.get("host") if isinstance(lcfg.push_credential, Mapping) else getattr(lcfg.push_credential, "host", None)
+        if (lcfg.push_credential is not None and url_https_host is not None and isinstance(raw_cred_host, str) and raw_cred_host.strip().lower() == url_https_host):
+            cred, cred_err = accept.parse_push_credential(lcfg.push_credential, forbidden_roots=(*repo_roots, home))
             if cred_err or cred is None:
                 return None, ("deadline_exceeded" if _expired() else (cred_err or "invalid_push_credential"))
             push_env, env_err = accept._push_git_env(home, cred)
             if env_err or push_env is None:
                 return None, ("deadline_exceeded" if _expired() else (env_err or "invalid_push_credential"))
-            cred_args = (
-                "-c", f"credential.https://{cred.host}.helper=",
-                "-c", f"credential.https://{cred.host}.helper={cred.helper}",
-            )
+            cred_args = ("-c", f"credential.https://{cred.host}.helper=", "-c", f"credential.https://{cred.host}.helper={cred.helper}")
             git_env = {**push_env, "TMPDIR": home}
-        wrapped_runner = None if git_runner is None else (
-            lambda argv, **kw: (r.returncode, r.stdout, r.stderr)
-            if isinstance((r := git_runner(argv, **kw)), exec_local.CommandResult)
-            else r
-        )
+        wrapped_runner = None if git_runner is None else (lambda argv, **kw: (r.returncode, r.stdout, r.stderr) if isinstance((r := git_runner(argv, **kw)), exec_local.CommandResult) else r)
         eff_timeout = accept.DEFAULT_CMD_TIMEOUT_S if timeout_s is None else float(timeout_s)
         if deadline is not None:
             rem = deadline - mono()
@@ -182,13 +151,7 @@ def _ls_remote_commit(
             eff_timeout = min(eff_timeout, rem)
         elif eff_timeout <= 0:
             return None, "deadline_exceeded"
-        res, err = accept._invoke_runner(
-            wrapped_runner,
-            [lcfg.git_cmd, "-c", "protocol.ext.allow=never", *cred_args, "ls-remote", "--", url, f"refs/heads/{branch}"],
-            cwd=home,
-            env=git_env,
-            timeout=eff_timeout,
-        )
+        res, err = accept._invoke_runner(wrapped_runner, [lcfg.git_cmd, "-c", "protocol.ext.allow=never", *cred_args, "ls-remote", "--", url, f"refs/heads/{branch}"], cwd=home, env=git_env, timeout=eff_timeout)
     lines = [ln.strip().split() for ln in res.stdout.splitlines() if ln.strip()] if (not err and res and res.returncode == 0) else None
     if lines is None:
         return None, "ls_remote_failed"
@@ -424,46 +387,48 @@ def _agy_review_task(node_id: str, attempt: int) -> Optional[str]:
     return task
 
 
+def _review_target(dispatch, events, state_dir, review_branch, config_dir, git_runner, *, branch_collision, **ls_kw):
+    """Return (tip, writer_branch, reason). branch_collision is 'missing' for agy-cloud and 'invalid' for Orca."""
+    writer, receipt = exec_local._bound_writer_completed_pair(events, state_dir, dispatch.node_id)
+    tip = accept._normalize_git_sha(receipt.get("commit")) if receipt else None
+    submit_branch = writer.get("branch") if writer else None
+    writer_branch = receipt.get("branch", submit_branch) if receipt else None
+    missing = (tip is None or not writer or writer.get("repo") != dispatch.target_repo_key
+        or not accept._is_valid_branch_name(writer_branch) or exec_local._contains_sensitive_ledger_value(writer_branch)
+        or submit_branch not in (None, writer_branch))
+    tip_bad = dispatch.tip_sha is not None and accept._normalize_git_sha(dispatch.tip_sha) != tip
+    if branch_collision == "missing":
+        reason = "missing_remote_writer_revision" if missing or writer_branch == review_branch else ("review_tip_mismatch" if tip_bad else None)
+    elif missing:
+        reason = "missing_remote_writer_revision"
+    elif tip_bad:
+        reason = "review_tip_mismatch"
+    elif not accept._is_valid_branch_name(review_branch) or writer_branch == review_branch:
+        reason = "invalid_remote_branch"
+    else:
+        reason = None
+    if reason:
+        return tip, writer_branch, reason
+    remote_tip, ref_err = _ls_remote_commit(dispatch.target_repo_key, writer_branch, config_dir=config_dir, git_runner=git_runner, **ls_kw)
+    if ref_err or remote_tip != tip:
+        return tip, writer_branch, "remote_writer_revision_unavailable"
+    _, ref_err = _ls_remote_commit(dispatch.target_repo_key, review_branch, config_dir=config_dir, git_runner=git_runner, **ls_kw)
+    return tip, writer_branch, (None if ref_err == "remote_commit_not_found" else "remote_review_branch_unavailable")
+
+
 def _bind_agy_cloud_review(dispatch, events, ledger, config_dir, git_runner):
     """Point an agy-cloud review at the #70 verdict branch, or return a fail-closed reason."""
     task = _agy_review_task(dispatch.node_id, dispatch.attempt_id)
     if task is None:
         return None, "", "invalid_remote_branch"
     branch = f"workro/{task}"
-    writer, receipt = exec_local._bound_writer_completed_pair(events, ledger.state_dir, dispatch.node_id)
-    tip = accept._normalize_git_sha(receipt.get("commit")) if receipt else None
-    submit_branch = writer.get("branch") if writer else None
-    writer_branch = receipt.get("branch", submit_branch) if receipt else None
-    if (
-        tip is None or not writer or writer.get("repo") != dispatch.target_repo_key
-        or not accept._is_valid_branch_name(writer_branch)
-        or exec_local._contains_sensitive_ledger_value(writer_branch)
-        or submit_branch not in (None, writer_branch) or writer_branch == branch
-    ):
-        return None, "", "missing_remote_writer_revision"
-    if dispatch.tip_sha is not None and accept._normalize_git_sha(dispatch.tip_sha) != tip:
-        return None, "", "review_tip_mismatch"
-    remote_tip, ref_err = _ls_remote_commit(
-        dispatch.target_repo_key, writer_branch, config_dir=config_dir, git_runner=git_runner,
-    )
-    if ref_err or remote_tip != tip:
-        return None, "", "remote_writer_revision_unavailable"
-    _, ref_err = _ls_remote_commit(dispatch.target_repo_key, branch, config_dir=config_dir, git_runner=git_runner)
-    if ref_err != "remote_commit_not_found":
-        return None, "", "remote_review_branch_unavailable"
-    base_ref = dispatch.base_sha
-    push = (
-        f"- Push ONLY branch `{branch}` to `origin` (`git push origin HEAD:refs/heads/{branch}`). "
-        "Never push any other branch or tag."
-    )
-    extra = "\n\n" + push + "\n" + orca_remote.review_verdict_instructions(
-        dispatch.target_repo_key, writer_branch, tip, base_ref,
-    ) + "\n"
-    files = dispatch.owned_files
-    if orca_remote.REVIEW_VERDICT_FILE not in files:
-        files = (*files, orca_remote.REVIEW_VERDICT_FILE)
-    bound = dataclasses.replace(dispatch, tip_sha=tip, branch=branch, owned_files=files)
-    return bound, extra, None
+    tip, writer_branch, reason = _review_target(dispatch, events, ledger.state_dir, branch, config_dir, git_runner, branch_collision="missing")
+    if reason:
+        return None, "", reason
+    push = (f"- Push ONLY branch `{branch}` to `origin` (`git push origin HEAD:refs/heads/{branch}`). " "Never push any other branch or tag.")
+    extra = "\n\n" + push + "\n" + orca_remote.review_verdict_instructions(dispatch.target_repo_key, writer_branch, tip, dispatch.base_sha) + "\n"
+    files = dispatch.owned_files if orca_remote.REVIEW_VERDICT_FILE in dispatch.owned_files else (*dispatch.owned_files, orca_remote.REVIEW_VERDICT_FILE)
+    return dataclasses.replace(dispatch, tip_sha=tip, branch=branch, owned_files=files), extra, None
 
 
 def _review_record_reason(execution, sub_ev, branch) -> Optional[str]:
@@ -595,50 +560,26 @@ def _wait_failure_reason(rc: int, stderr: str) -> str:
 _SAFE_REMOTE_BASE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/-]{0,255}\Z")
 
 
-def _check_remote_worktree(
-    cfg: Mapping[str, Any],
-    timeout: float,
-    runner,
-    *,
-    expected_digest: Optional[str] = None,
-    base: Optional[str] = None,
-    check_rules: bool = True,
-) -> Tuple[Optional[str], Optional[str]]:
+def _check_remote_worktree(cfg: Mapping[str, Any], timeout: float, runner, *, expected_digest: Optional[str] = None, base: Optional[str] = None, check_rules: bool = True) -> Tuple[Optional[str], Optional[str]]:
     selector, host = cfg["worktree"], cfg["host"]
-    path = selector.removeprefix("path:")
-    if selector.startswith("id:") and "::" in selector:
-        path = selector.split("::", 1)[1]
+    path = selector.split("::", 1)[1] if selector.startswith("id:") and "::" in selector else selector.removeprefix("path:")
     if not path.startswith("/"):
         return None, rule_bundle.RULES_UNVERIFIABLE_REMOTE_SELECTOR_REASON
-    command = (
-        f"cd -P {shlex.quote(path)} 2>/dev/null || exit 41; "
-        "top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 41; "
-        '[ "$PWD" = "$top" ] || exit 41'
-    )
+    command = (f"cd -P {shlex.quote(path)} 2>/dev/null || exit 41; top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 41; " '[ "$PWD" = "$top" ] || exit 41')
     if check_rules:
-        if base is None:
-            rules_check = rule_bundle.remote_worktree_rules_shell_check()
-        elif rule_bundle.is_hex40_sha(base):
-            rules_check = rule_bundle.remote_worktree_rules_shell_check(base_sha=base)
-        elif isinstance(base, str) and _valid_tok(base) and _SAFE_REMOTE_BASE_RE.fullmatch(base):
-            rules_check = rule_bundle.remote_worktree_rules_shell_check()
-        else:
+        use_sha = rule_bundle.is_hex40_sha(base)
+        if not (base is None or use_sha or (isinstance(base, str) and _valid_tok(base) and _SAFE_REMOTE_BASE_RE.fullmatch(base))):
             return None, "invalid_remote_base"
-        command += "; " + rules_check
-    argv = ["sh", "-c", command]
-    if host is not None:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", host):
-            return None, "invalid_remote_host"
-        argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, command]
+        command += "; " + rule_bundle.remote_worktree_rules_shell_check(**({"base_sha": base} if use_sha else {}))
+    if host is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", host):
+        return None, "invalid_remote_host"
+    argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, command] if host is not None else ["sh", "-c", command]
     rc, stdout, _, err = _run_wait(argv, min(10.0, timeout), runner)
     if err == "timeout":
         return None, "remote_worktree_preflight_timeout"
-    if rc == 41:
-        return None, "remote_worktree_not_git"
-    if rc == 42:
-        return None, rule_bundle.RULES_UNREADABLE_REASON
-    if rc == 43:
-        return None, rule_bundle.REMOTE_WORKTREE_STALE_REASON
+    mapped = {41: "remote_worktree_not_git", 42: rule_bundle.RULES_UNREADABLE_REASON, 43: rule_bundle.REMOTE_WORKTREE_STALE_REASON}.get(rc)
+    if mapped:
+        return None, mapped
     if rc != 0:
         return None, "remote_worktree_preflight_failed"
     if not check_rules:
@@ -755,10 +696,7 @@ def has_pending_orca_release(events: Sequence[Mapping[str, Any]], node_id: str) 
     return _pending_orca_failed_release_receipt(after, sub_ev) is not None
 
 
-def _unsettled_released_orca_failure(
-    after_events: Sequence[Mapping[str, Any]],
-    sub_ev: Optional[Mapping[str, Any]],
-) -> Optional[Tuple[Optional[Mapping[str, Any]], Mapping[str, Any]]]:
+def _unsettled_released_orca_failure(after_events: Sequence[Mapping[str, Any]], sub_ev: Optional[Mapping[str, Any]]) -> Optional[Tuple[Optional[Mapping[str, Any]], Mapping[str, Any]]]:
     """Return (failed_receipt_or_None, worker_release_ev) when a confirmed Orca worker_release lacks its follow-up receipt/release."""
     if not isinstance(sub_ev, Mapping) or not orca_remote.is_orca_submit_event(sub_ev):
         return None
@@ -766,21 +704,11 @@ def _unsettled_released_orca_failure(
     rel_ev = _confirmed_orca_release(after_events, sub_att, sub_did, sub_fence)
     if rel_ev is None:
         return None
-    if any(
-        ev.get("type") == "receipt"
-        and ev.get("status") == "completed"
-        and (ev.get("attempt"), ev.get("sample_ref"), ev.get("fence")) == (sub_att, sub_did, sub_fence)
-        for ev in after_events
-    ):
+    same = lambda ev: (ev.get("attempt"), ev.get("sample_ref"), ev.get("fence")) == (sub_att, sub_did, sub_fence)
+    loose = lambda ev: sub_fence is None or ev.get("fence") in (None, sub_fence)
+    if any(ev.get("type") == "receipt" and ev.get("status") == "completed" and same(ev) for ev in after_events):
         return None
-    if any(
-        (
-            (ev.get("type") == "release" and ev.get("status") == "released")
-            or ev.get("type") == "reject"
-        )
-        and (sub_fence is None or ev.get("fence") in (None, sub_fence))
-        for ev in after_events
-    ):
+    if any(((ev.get("type") == "release" and ev.get("status") == "released") or ev.get("type") == "reject") and loose(ev) for ev in after_events):
         return None
     failed_rec = _bound_failed_receipt(after_events, sub_att, sub_did, sub_fence)
     if failed_rec is not None and _has_attempt_failed_release(after_events, sub_fence):
@@ -788,18 +716,10 @@ def _unsettled_released_orca_failure(
     return failed_rec, rel_ev
 
 
-def _collect_unsettled_released_orca_events(
-    events: Sequence[Mapping[str, Any]],
-    *,
-    node_id: Optional[str] = None,
-    now: Optional[float] = None,
-) -> List[Dict[str, Any]]:
-    target_nodes = (
-        [node_id]
-        if isinstance(node_id, str) and node_id
-        else sorted({ev["node"] for ev in events if isinstance(ev.get("node"), str) and ev["node"]})
-    )
+def _collect_unsettled_released_orca_events(events: Sequence[Mapping[str, Any]], *, node_id: Optional[str] = None, now: Optional[float] = None) -> List[Dict[str, Any]]:
+    target_nodes = [node_id] if isinstance(node_id, str) and node_id else sorted({ev["node"] for ev in events if isinstance(ev.get("node"), str) and ev["node"]})
     to_append: List[Dict[str, Any]] = []
+    kept = ("node", "graph", "feature", "node_type", "placement", "lane", "agent", "model", "launch_model", "effort", "account", "family", "attempt", "fence", "sample_ref", "branch", "repo", "sha", "rules_digest")
     for nid in target_nodes:
         if any(ev.get("type") == "unknown_submitted" and ev.get("node") == nid for ev in events):
             continue
@@ -814,34 +734,11 @@ def _collect_unsettled_released_orca_events(
         failed_rec, rel_ev = unsettled
         ts_val = now if now is not None else (rel_ev.get("timestamp") if isinstance(rel_ev.get("timestamp"), (int, float)) else time.time())
         fail_reason = str((failed_rec.get("reason") if failed_rec else None) or rel_ev.get("reason") or "orca_worker_failed")
-        base_fields = {
-            k: sub_ev[k]
-            for k in (
-                "node", "graph", "feature", "node_type", "placement", "lane",
-                "agent", "model", "launch_model", "effort", "account", "family",
-                "attempt", "fence", "sample_ref", "branch", "repo", "sha", "rules_digest",
-            )
-            if k in sub_ev and sub_ev[k] is not None
-        }
+        base_fields = {k: sub_ev[k] for k in kept if k in sub_ev and sub_ev[k] is not None}
         if failed_rec is None:
-            to_append.append({
-                **base_fields,
-                "type": "receipt",
-                "state": "failed",
-                "status": "failed",
-                "reason": fail_reason,
-                "exit_code": 1,
-                "timestamp": ts_val,
-            })
-        has_claim_release = _has_attempt_failed_release(after, sub_ev.get("fence"))
-        if not has_claim_release:
-            to_append.append({
-                **base_fields,
-                "type": "release",
-                "status": "attempt_failed",
-                "reason": fail_reason,
-                "timestamp": ts_val,
-            })
+            to_append.append({**base_fields, "type": "receipt", "state": "failed", "status": "failed", "reason": fail_reason, "exit_code": 1, "timestamp": ts_val})
+        if not _has_attempt_failed_release(after, sub_ev.get("fence")):
+            to_append.append({**base_fields, "type": "release", "status": "attempt_failed", "reason": fail_reason, "timestamp": ts_val})
     return to_append
 
 
@@ -1071,21 +968,7 @@ def _spawn_orca_subprocess(
     return _run_wait(argv, eff_timeout, runner, require_complete_stderr=require_complete_stderr, env=env)
 
 
-def _verify_orca_rules_digest_bounded(
-    git_cmd: str,
-    url: str,
-    base_ref: Optional[str],
-    base_sha: Optional[str],
-    state_dir: Optional[str],
-    repo_roots: Sequence[str],
-    git_runner,
-    timeout: float,
-    *,
-    expected_digest: Optional[str] = None,
-    push_credential=None,
-    deadline: Optional[float] = None,
-    monotonic: Optional[Callable[[], float]] = None,
-) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+def _verify_orca_rules_digest_bounded(git_cmd: str, url: str, base_ref: Optional[str], base_sha: Optional[str], state_dir: Optional[str], repo_roots: Sequence[str], git_runner, timeout: float, *, expected_digest: Optional[str] = None, push_credential=None, deadline: Optional[float] = None, monotonic: Optional[Callable[[], float]] = None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Orca-only deadline-aware remote rules verifier (leaves cursor_cloud._verify_remote_rules_digest untouched for Agy/Cursor)."""
     from . import cursor_cloud
     if not state_dir or not url:
@@ -1093,27 +976,24 @@ def _verify_orca_rules_digest_bounded(
     mono = monotonic or time.monotonic
     eff_deadline = (mono() + float(timeout)) if deadline is None else deadline
     expired = [False]
-
-    def _rem() -> Optional[float]:
+    def _rem():
         rem = eff_deadline - mono()
         if rem <= 0:
             expired[0] = True
             return None
         return min(float(timeout), rem)
-
+    def _fail(reason):
+        return None, None, ("deadline_exceeded" if expired[0] else reason)
     start_sha = cursor_cloud._valid_sha(base_ref) if isinstance(base_ref, str) else None
-    fetch_ref: Optional[str] = start_sha
+    fetch_ref = start_sha
     if start_sha is None:
         if not isinstance(base_ref, str) or not base_ref:
-            start_sha = cursor_cloud._valid_sha(base_sha)
-            fetch_ref = start_sha
+            start_sha = fetch_ref = cursor_cloud._valid_sha(base_sha)
         else:
             ls_t = _rem()
             if ls_t is None:
                 return None, None, "deadline_exceeded"
-            resolved_sha, ls_err = cursor_cloud._poll_ls_remote(
-                git_cmd, url, base_ref, git_runner, ls_t, repo_roots, strict=True, push_credential=push_credential
-            )
+            resolved_sha, ls_err = cursor_cloud._poll_ls_remote(git_cmd, url, base_ref, git_runner, ls_t, repo_roots, strict=True, push_credential=push_credential)
             if ls_err in cursor_cloud._CRED_REFUSE_ERRORS:
                 return None, None, ls_err
             if ls_err or not resolved_sha:
@@ -1136,24 +1016,20 @@ def _verify_orca_rules_digest_bounded(
         cred_args, fetch_env, cred_err = cursor_cloud._remote_git_opts(url, push_credential, home, scratch, (*repo_roots, scratch))
         if cred_err:
             return None, None, (cred_err if cred_err in cursor_cloud._CRED_REFUSE_ERRORS else rule_bundle.RULES_UNREADABLE_REASON)
-
         def _invoke_git(argv, *, env):
             t = _rem()
-            if t is None:
-                return None, "timeout"
-            return accept._invoke_runner(fn, argv, cwd=home, env=env, timeout=t)
-
+            return (None, "timeout") if t is None else accept._invoke_runner(fn, argv, cwd=home, env=env, timeout=t)
         run = lambda *a: _invoke_git([git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], env=cursor_cloud._git_env(home, scratch))
         ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
         if not ok(run("init", "--bare", "-q", bare)):
-            return None, None, ("deadline_exceeded" if expired[0] else rule_bundle.RULES_UNREADABLE_REASON)
-        if not ok(_invoke_git([git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true", *cred_args, "fetch", "--depth=1", "--no-tags", f"--filter=blob:limit={rule_bundle.MAX_RULE_BYTES + 1}", "--", url, fetch_ref], env=fetch_env)):
-            return None, None, ("deadline_exceeded" if expired[0] else rule_bundle.RULES_UNREADABLE_REASON)
+            return _fail(rule_bundle.RULES_UNREADABLE_REASON)
+        fetch_argv = [git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true", *cred_args, "fetch", "--depth=1", "--no-tags", f"--filter=blob:limit={rule_bundle.MAX_RULE_BYTES + 1}", "--", url, fetch_ref]
+        if not ok(_invoke_git(fetch_argv, env=fetch_env)):
+            return _fail(rule_bundle.RULES_UNREADABLE_REASON)
         if not ok(rev := run("-C", bare, "rev-parse", "--verify", "FETCH_HEAD^{commit}")):
-            return None, None, ("deadline_exceeded" if expired[0] else rule_bundle.RULES_MISMATCH_REASON)
+            return _fail(rule_bundle.RULES_MISMATCH_REASON)
         if cursor_cloud._valid_sha(rev[0].stdout.strip()) != start_sha:
             return None, None, rule_bundle.RULES_MISMATCH_REASON
-
         def _rules_runner(argv, **kw):
             t = _rem()
             if t is None:
@@ -1161,20 +1037,12 @@ def _verify_orca_rules_digest_bounded(
             clamped = min(float(kw.get("timeout", t)), t)
             if fn is not None:
                 return fn(argv, **{**kw, "timeout": clamped})
-            proc = subprocess.run(
-                list(argv), cwd=kw.get("cwd"), env=kw.get("env"),
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                timeout=clamped, check=False,
-            )
+            proc = subprocess.run(list(argv), cwd=kw.get("cwd"), env=kw.get("env"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=clamped, check=False)
             return proc.returncode, proc.stdout, proc.stderr
-
         t_rules = _rem()
         if t_rules is None:
             return None, None, "deadline_exceeded"
-        digest, rerr = rule_bundle.verify_git_commit_rules(
-            bare, start_sha, expected_digest,
-            runner=_rules_runner, git_cmd=git_cmd, cwd=home, env=cursor_cloud._git_env(home, scratch), timeout=t_rules,
-        )
+        digest, rerr = rule_bundle.verify_git_commit_rules(bare, start_sha, expected_digest, runner=_rules_runner, git_cmd=git_cmd, cwd=home, env=cursor_cloud._git_env(home, scratch), timeout=t_rules)
         if expired[0]:
             return None, None, "deadline_exceeded"
         if rerr or not digest:
@@ -1217,51 +1085,44 @@ def _verify_orca_base_rules_digest(
     )
 
 
-def _execute_orca_remote(
-    dispatch: exec_local.DispatchRecord,
-    *,
-    placement: str,
-    ledger: _ledger.Ledger,
-    handover=None,
-    node=None,
-    purpose=None,
-    config_dir=None,
-    runner=None,
-    git_runner=None,
-    now=None,
-    clock: Optional[Callable[[], float]] = None,
-    timeout_s=None,
-    pre_submit_check=None,
-    monotonic: Optional[Callable[[], float]] = None,
-) -> exec_local.ExecutionResult:
+_DONE_FLAGS = {
+    "rejected": (False, False, False),
+    "before_submit_point": (False, True, False),
+    "submitted": (True, False, True),
+    "unknown_submitted": (None, False, True),
+    "failed": (False, False, False),
+}
+
+
+def _done(rec, status, reason=None, **kw):
+    submitted, retryable, slot_kept = _DONE_FLAGS[status]
+    return exec_local._result_from_dispatch(rec, status=status, submitted=kw.pop("submitted", submitted), retryable=kw.pop("retryable", retryable), slot_kept=kw.pop("slot_kept", slot_kept), reason=reason, **kw)
+
+
+def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
     """Invoke Orca supervised worker CLI for remote-a Codex/Grok and record in ledger."""
     orca_cfg, orca_err = orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=(runner is None))
     if orca_err == "orca_command_not_executable":
-        return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=orca_err)
+        return _done(dispatch, "rejected", orca_err)
     if reason := remote_dispatch_exclusion(dispatch.agent, placement, orca_config=orca_cfg):
-        return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=reason)
+        return _done(dispatch, "rejected", reason)
     if orca_err or orca_cfg is None or not orca_cfg.enabled:
-        return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(orca_err or "remote_a_orca_unconfigured"))
+        return _done(dispatch, "rejected", orca_err or "remote_a_orca_unconfigured")
     if dispatch.launch_model is not None and not exec_local.valid_launch_model(dispatch.launch_model, dispatch.model):
-        return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="invalid_launch_model")
+        return _done(dispatch, "rejected", "invalid_launch_model")
     if dispatch.launch_model is not None:
         try:
             exec_local._validate_launch_model(dispatch.launch_model, dispatch.model, config_dir, lane=dispatch.lane)
         except exec_local.ExecLocalError as exc:
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=exc.code)
+            return _done(dispatch, "rejected", exc.code)
     eff_timeout = orca_cfg.timeouts.submit_s if timeout_s is None else timeout_s
     eff_purpose = purpose if purpose is not None else ((node.get("purpose") if isinstance(node, Mapping) and node.get("purpose") is not None else None) or f"{dispatch.node_type}:{dispatch.node_id}")
     with ledger.exclusive_lock():
         block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
         events = [] if block == "ledger_unreadable" else ledger.read_events()
         prior_attempt_terminal = any(
-            ev.get("node") == dispatch.node_id
-            and ev.get("attempt") == dispatch.attempt_id
-            and (dispatch.fence is None or ev.get("fence") == dispatch.fence)
-            and (
-                (ev.get("type") == "receipt" and ev.get("status") == "failed")
-                or (ev.get("type") == "release" and ev.get("status") == "attempt_failed")
-            )
+            ev.get("node") == dispatch.node_id and ev.get("attempt") == dispatch.attempt_id and (dispatch.fence is None or ev.get("fence") == dispatch.fence)
+            and ((ev.get("type") == "receipt" and ev.get("status") == "failed") or (ev.get("type") == "release" and ev.get("status") == "attempt_failed"))
             for ev in events
         )
         eff_base = (node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None) or orca_cfg.base or dispatch.base_sha
@@ -1283,50 +1144,18 @@ def _execute_orca_remote(
             or block or (pre_submit_check() if pre_submit_check else None)
         )
         if err:
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=(err == block and block != "ledger_unreadable"), reason=err)
+            return _done(dispatch, "rejected", err, slot_kept=(err == block and block != "ledger_unreadable"))
         assert initial_policy_snap is not None and repo_selector is not None
-        gate_snapshot = _OrcaSubmitGateSnapshot(
-            repo_policy_snap=initial_policy_snap,
-            orca_environment=orca_cfg.environment,
-            orca_agents=orca_cfg.agents,
-            orca_command=orca_cfg.command,
-            repo_selector=repo_selector,
-        )
-        final_gate = lambda: _recheck_orca_egress_policy(
-            dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, snapshot=gate_snapshot
-        )
+        gate_snapshot = _OrcaSubmitGateSnapshot(repo_policy_snap=initial_policy_snap, orca_environment=orca_cfg.environment, orca_agents=orca_cfg.agents, orca_command=orca_cfg.command, repo_selector=repo_selector)
+        final_gate = lambda: _recheck_orca_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, snapshot=gate_snapshot)
         mono = monotonic or time.monotonic
         submit_deadline = mono() + float(eff_timeout)
-        review = None
-        expected_branch = f"workro/{_cloud_task(dispatch.task_id, dispatch.attempt_id)}"
+        review, expected_branch = None, f"workro/{_cloud_task(dispatch.task_id, dispatch.attempt_id)}"
         if dispatch.node_type == "review":
-            writer, receipt = exec_local._bound_writer_completed_pair(events, ledger.state_dir, dispatch.node_id)
-            tip = accept._normalize_git_sha(receipt.get("commit")) if receipt else None
-            submit_branch = writer.get("branch") if writer else None
-            writer_branch = receipt.get("branch", submit_branch) if receipt else None
             expected_branch = _orca_review_branch(dispatch.node_id, dispatch.attempt_id)
-            reason = None
-            if (tip is None or not writer or writer.get("repo") != dispatch.target_repo_key
-                or not accept._is_valid_branch_name(writer_branch) or exec_local._contains_sensitive_ledger_value(writer_branch)
-                or submit_branch not in (None, writer_branch)):
-                reason = "missing_remote_writer_revision"
-            elif dispatch.tip_sha is not None and accept._normalize_git_sha(dispatch.tip_sha) != tip:
-                reason = "review_tip_mismatch"
-            elif not accept._is_valid_branch_name(expected_branch) or writer_branch == expected_branch:
-                reason = "invalid_remote_branch"
-            else:
-                remote_tip, ref_err = _ls_remote_commit(dispatch.target_repo_key, writer_branch, config_dir=config_dir,
-                    git_runner=git_runner, deadline=submit_deadline, monotonic=mono)
-                if ref_err or remote_tip != tip:
-                    reason = "remote_writer_revision_unavailable"
-                else:
-                    _, ref_err = _ls_remote_commit(dispatch.target_repo_key, expected_branch, config_dir=config_dir,
-                        git_runner=git_runner, deadline=submit_deadline, monotonic=mono)
-                    if ref_err != "remote_commit_not_found":
-                        reason = "remote_review_branch_unavailable"
+            tip, writer_branch, reason = _review_target(dispatch, events, ledger.state_dir, expected_branch, config_dir, git_runner, branch_collision="invalid", deadline=submit_deadline, monotonic=mono)
             if reason:
-                return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False,
-                    retryable=True, slot_kept=False, reason=reason)
+                return _done(dispatch, "before_submit_point", reason)
             review = (dispatch.target_repo_key, writer_branch, tip)
             dispatch = dataclasses.replace(dispatch, tip_sha=tip)
         is_rework, rework_sha, rework_err = _resolve_remote_rework_base(dispatch, events)
@@ -1337,71 +1166,43 @@ def _execute_orca_remote(
             if rem_rules <= 0:
                 return None, "orca_submit_timeout"
             verified_sha, digest, rules_err = _verify_orca_base_rules_digest(
-                dispatch, base_ref, ledger=ledger, config_dir=config_dir, git_runner=git_runner,
-                timeout_s=min(float(eff_timeout), rem_rules), expected_digest=expected_digest,
-                deadline=submit_deadline, monotonic=mono,
-                **({} if override is None else {"base_sha_override": override}),
+                dispatch, base_ref, ledger=ledger, config_dir=config_dir, git_runner=git_runner, timeout_s=min(float(eff_timeout), rem_rules),
+                expected_digest=expected_digest, deadline=submit_deadline, monotonic=mono, **({} if override is None else {"base_sha_override": override}),
             )
-            expect = base_ref if override is None else override
             if rules_err == "deadline_exceeded":
                 return None, "orca_submit_timeout"
-            if rules_err or not digest or verified_sha != expect:
+            if rules_err or not digest or verified_sha != (base_ref if override is None else override):
                 return None, (rules_err or "rules_file_unreadable")
             return digest, None
 
         if is_rework:
             if rework_err or not rework_sha:
-                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rework_err or "rework_base_moved"))
+                return _done(dispatch, "rejected", rework_err or "rework_base_moved")
             remote_digest, rules_fail = _rules_digest_or_reason(rework_sha, override=rework_sha)
-            if rules_fail:
-                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=rules_fail)
             eff_base = rework_sha
         else:
             pinned_base, updated_dispatch, base_err = _pin_immutable_base(dispatch, eff_base)
             if base_err or not pinned_base or updated_dispatch is None:
-                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(base_err or "missing_base_sha"))
-            dispatch = updated_dispatch
-            eff_base = pinned_base
+                return _done(dispatch, "rejected", base_err or "missing_base_sha")
+            dispatch, eff_base = updated_dispatch, pinned_base
             remote_digest, rules_fail = _rules_digest_or_reason(eff_base)
-            if rules_fail:
-                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=rules_fail)
+        if rules_fail:
+            return _done(dispatch, "rejected", rules_fail)
         # Re-check policy, data_level, Orca enabled/agents, and deadline right after git fetch (before writing spec).
         if post_fetch_err := final_gate():
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=post_fetch_err)
+            return _done(dispatch, "rejected", post_fetch_err)
         if submit_deadline - mono() <= 0:
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="orca_submit_timeout")
+            return _done(dispatch, "rejected", "orca_submit_timeout")
         dispatch = dataclasses.replace(dispatch, rules_digest=remote_digest)
         try:
             ts = _resolve_clock_ts(now, clock)
             base_prompt = dispatch.spec_text if review else _compose_remote_prompt(dispatch, handover, node, events, orca_cfg.timeouts.collect_s, now=ts)
-            worker_spec = orca_remote.compose_worker_spec(
-                base_prompt,
-                branch=expected_branch,
-                base_ref=eff_base,
-                identity=orca_cfg.worker_identity,
-                review=review,
-            )
-            spec_file = exec_local._write_spec_file(
-                _ledger.resolve_state_dir(ledger.state_dir),
-                dataclasses.replace(dispatch, spec_text=worker_spec),
-                readonly_review=(dispatch.node_type == "review"),
-            )
-            task_title = orca_remote.build_task_title(dispatch.task_id, dispatch.node_id, dispatch.attempt_id)
-            argv = orca_remote.build_worker_start_argv(
-                orca_cfg,
-                repo_key=dispatch.target_repo_key,
-                agent=dispatch.agent,
-                task_title=task_title,
-                spec_file=spec_file,
-                model=dispatch.launch_model or dispatch.model,
-            )
+            worker_spec = orca_remote.compose_worker_spec(base_prompt, branch=expected_branch, base_ref=eff_base, identity=orca_cfg.worker_identity, review=review)
+            spec_file = exec_local._write_spec_file(_ledger.resolve_state_dir(ledger.state_dir), dataclasses.replace(dispatch, spec_text=worker_spec), readonly_review=(dispatch.node_type == "review"))
+            argv = orca_remote.build_worker_start_argv(orca_cfg, repo_key=dispatch.target_repo_key, agent=dispatch.agent, task_title=orca_remote.build_task_title(dispatch.task_id, dispatch.node_id, dispatch.attempt_id), spec_file=spec_file, model=dispatch.launch_model or dispatch.model)
         except (exec_local.ExecLocalError, _ledger.LedgerError, OSError, ValueError) as exc:
-            reason = (
-                exc.code if isinstance(exc, exec_local.ExecLocalError)
-                else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError)
-                      else ("secret_in_argv" if isinstance(exc, ValueError) and str(exc) == "secret_in_argv" else "spec_setup_failed"))
-            )
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=reason)
+            reason = exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else ("secret_in_argv" if isinstance(exc, ValueError) and str(exc) == "secret_in_argv" else "spec_setup_failed"))
+            return _done(dispatch, "rejected", reason)
         binding = orca_remote.format_environment_binding(orca_cfg.environment, attempt_id=dispatch.attempt_id)
         before_load = load_telemetry.sample_local_load()
         # Re-check policy, data_level, Orca enabled/agents, and deadline after spec/telemetry I/O and before write-ahead claim.
@@ -1410,50 +1211,40 @@ def _execute_orca_remote(
                 os.unlink(spec_file)
             except OSError:
                 pass
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=reason)
+            return _done(dispatch, "rejected", reason)
         if pre_claim_err := final_gate():
             return _unlink_reject(pre_claim_err)
         if submit_deadline - mono() <= 0:
             return _unlink_reject("orca_submit_timeout")
         ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(orca_cfg.command)))
-        # Unified Orca spawn helper builds scrubbed env first, then executes final_gate + deadline check
-        # as the very last step before Popen/runner with zero I/O in between.
-        rc, stdout, stderr, run_err = _spawn_orca_subprocess(
-            argv,
-            runner=runner,
-            timeout_s=float(eff_timeout),
-            deadline=submit_deadline,
-            monotonic=mono,
-            require_complete_stderr=True,
-            pre_spawn_gate=final_gate,
-        )
+        # Spawn builds scrubbed env, then runs final_gate and the deadline check as the last step before Popen.
+        rc, stdout, stderr, run_err = _spawn_orca_subprocess(argv, runner=runner, timeout_s=float(eff_timeout), deadline=submit_deadline, monotonic=mono, require_complete_stderr=True, pre_spawn_gate=final_gate)
+
+        def _gate_reject(reason, *, exit_code=None):
+            extra = {} if exit_code is None else {"exit_code": exit_code}
+            ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=f"before_submit_point:{reason}", **extra))
+            return _done(dispatch, "rejected", reason, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, **extra)
+
         if isinstance(run_err, str) and run_err.startswith("pre_spawn_gate:"):
-            gate_reason = run_err.split(":", 1)[1]
-            ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=f"before_submit_point:{gate_reason}"))
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, reason=gate_reason)
+            return _gate_reject(run_err.split(":", 1)[1])
         if run_err == "deadline_exceeded":
-            ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason="before_submit_point:orca_submit_timeout"))
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, reason="orca_submit_timeout")
+            return _gate_reject("orca_submit_timeout")
         verdict = orca_remote.classify_submit_outcome(rc, stdout, stderr, run_err)
         if verdict.outcome == "rejected":
-            rej_reason = verdict.reason or "orca_submit_rejected"
-            ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=f"before_submit_point:{rej_reason}", exit_code=rc))
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, reason=rej_reason, exit_code=rc)
+            return _gate_reject(verdict.reason or "orca_submit_rejected", exit_code=rc)
         if verdict.outcome == "submitted" and verdict.dispatch_id:
             sub = dataclasses.replace(dispatch, branch=expected_branch)
             ledger.append(_event(sub, placement, ts, "submit", state="submitted", status="submitted", sample_ref=verdict.dispatch_id, branch=expected_branch, exit_code=0, reason=binding, local_load_before=before_load))
-            return exec_local._result_from_dispatch(sub, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=verdict.dispatch_id, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, exit_code=0)
-        # Terminal failure for this attempt: record dispatch_id (if seen) and Orca environment,
-        # never resubmit this attempt, and release its slot through normal terminal-failure accounting.
-        unk_ledger_reason = f"orca_submit_unknown:env={orca_cfg.environment}"
-        fail_rc = rc if (isinstance(rc, int) and rc != 0) else 1
+            return _done(sub, "submitted", dispatch_id=verdict.dispatch_id, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, exit_code=0)
+        # Terminal failure: record dispatch_id (if seen) and Orca environment, never resubmit, release the slot.
+        unk_ledger_reason, fail_rc = f"orca_submit_unknown:env={orca_cfg.environment}", (rc if (isinstance(rc, int) and rc != 0) else 1)
         failed_disp = dataclasses.replace(dispatch, branch=expected_branch)
         ledger.append_many([
             _event(failed_disp, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=unk_ledger_reason, sample_ref=verdict.dispatch_id, branch=expected_branch, exit_code=fail_rc),
             _event(failed_disp, placement, ts, "receipt", state="failed", status="failed", reason=unk_ledger_reason, sample_ref=verdict.dispatch_id, branch=expected_branch, exit_code=fail_rc),
             _event(failed_disp, placement, ts, "release", status="attempt_failed", reason=unk_ledger_reason, sample_ref=verdict.dispatch_id, branch=expected_branch),
         ])
-        return exec_local._result_from_dispatch(failed_disp, status="failed", submitted=False, retryable=False, slot_kept=False, dispatch_id=verdict.dispatch_id, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, reason="orca_submit_unknown", exit_code=rc)
+        return _done(failed_disp, "failed", "orca_submit_unknown", dispatch_id=verdict.dispatch_id, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, exit_code=rc)
 
 
 def _classify_collect_backend(
@@ -1488,77 +1279,29 @@ def _classify_collect_backend(
     return "agy", None
 
 
-def _release_orca_worker(
-    orca_cfg: orca_remote.OrcaRemoteConfig,
-    execution: exec_local.ExecutionResult,
-    dispatch_id: str,
-    *,
-    eff_placement: str,
-    ledger: _ledger.Ledger,
-    runner,
-    rec_ts: float,
-    timeout_s: Optional[float] = None,
-    deadline: Optional[float] = None,
-    monotonic: Optional[Callable[[], float]] = None,
-    config_dir: Any = None,
-    release_claim_reason: Optional[str] = None,
-) -> Dict[str, Any]:
+def _release_orca_worker(orca_cfg: orca_remote.OrcaRemoteConfig, execution: exec_local.ExecutionResult, dispatch_id: str, *, eff_placement: str, ledger: _ledger.Ledger, runner, rec_ts: float, timeout_s: Optional[float] = None, deadline: Optional[float] = None, monotonic: Optional[Callable[[], float]] = None, config_dir: Any = None, release_claim_reason: Optional[str] = None) -> Dict[str, Any]:
     if orca_cfg is None or not orca_cfg.enabled:
         return {"released": False, "status": "refused", "reason": "remote_a_orca_unconfigured"}
     eff_timeout = float(orca_cfg.timeouts.release_s) if timeout_s is None else float(timeout_s)
-    release_argv = orca_remote.build_worker_release_argv(orca_cfg, dispatch_id)
-
     def _release_gate() -> Optional[str]:
         if config_dir is None:
             return None if orca_cfg.enabled else "remote_a_orca_unconfigured"
         cur_orca, cur_err = orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=False)
         if cur_err or cur_orca is None or not cur_orca.enabled:
             return "remote_a_orca_unconfigured"
-        if cur_orca.environment != orca_cfg.environment:
-            return "orca_environment_changed"
-        return None
-
-    rc, _, _, run_err = _spawn_orca_subprocess(
-        release_argv,
-        runner=runner,
-        timeout_s=eff_timeout,
-        deadline=deadline,
-        monotonic=monotonic,
-        pre_spawn_gate=_release_gate,
-    )
+        return "orca_environment_changed" if cur_orca.environment != orca_cfg.environment else None
+    rc, _, _, run_err = _spawn_orca_subprocess(orca_remote.build_worker_release_argv(orca_cfg, dispatch_id), runner=runner, timeout_s=eff_timeout, deadline=deadline, monotonic=monotonic, pre_spawn_gate=_release_gate)
     if isinstance(run_err, str) and run_err.startswith("pre_spawn_gate:"):
         return {"released": False, "status": "refused", "reason": run_err.split(":", 1)[1]}
     if run_err == "deadline_exceeded":
-        rc = None
-        rel_state, rel_status, rel_reason = "release_pending", "release_failed", "orca_worker_release_deadline_exceeded"
+        rc, rel_state, rel_status, rel_reason = None, "release_pending", "release_failed", "orca_worker_release_deadline_exceeded"
     elif run_err is None and rc == 0:
         rel_state, rel_status, rel_reason = "released", "released", None
     else:
-        rel_state, rel_status = "release_pending", "release_failed"
-        rel_reason = f"orca_worker_release_{run_err or f'exit_{rc}'}"
-    ev = _event(
-        execution,
-        eff_placement,
-        rec_ts,
-        "worker_release",
-        sample_ref=dispatch_id,
-        state=rel_state,
-        status=rel_status,
-        reason=rel_reason,
-        exit_code=rc,
-    )
+        rel_state, rel_status, rel_reason = "release_pending", "release_failed", f"orca_worker_release_{run_err or f'exit_{rc}'}"
+    ev = _event(execution, eff_placement, rec_ts, "worker_release", sample_ref=dispatch_id, state=rel_state, status=rel_status, reason=rel_reason, exit_code=rc)
     if release_claim_reason is not None and rel_status == "released":
-        claim_rel_ev = _event(
-            execution,
-            eff_placement,
-            rec_ts,
-            "release",
-            status="attempt_failed",
-            reason=release_claim_reason,
-            sample_ref=dispatch_id,
-            branch=execution.branch,
-        )
-        ledger.append_many([ev, claim_rel_ev])
+        ledger.append_many([ev, _event(execution, eff_placement, rec_ts, "release", status="attempt_failed", reason=release_claim_reason, sample_ref=dispatch_id, branch=execution.branch)])
     else:
         ledger.append(ev)
     return ev
@@ -1619,32 +1362,14 @@ def _read_orca_review_verdict(sub, branch, commit, state_dir, config_dir, git_ru
         return None, "invalid_review_verdict"
 
 
-def _collect_orca_remote(
-    execution: exec_local.ExecutionResult,
-    *,
-    ledger: _ledger.Ledger,
-    timeout_s: Optional[float] = None,
-    placement=None,
-    config_dir=None,
-    runner=None,
-    git_runner=None,
-    now=None,
-    sleep: Optional[Callable[[float], None]] = None,
-    monotonic: Optional[Callable[[], float]] = None,
-) -> CollectResult:
+def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Ledger, timeout_s: Optional[float] = None, placement=None, config_dir=None, runner=None, git_runner=None, now=None, sleep: Optional[Callable[[float], None]] = None, monotonic: Optional[Callable[[], float]] = None) -> CollectResult:
     """Poll Orca worker-show within one shared deadline, resolve SHA via ls-remote, record receipt, and release worker."""
     did, tid, br = execution.dispatch_id, execution.task_id, execution.branch
     refuse = lambda r: CollectResult("refused", did, tid, br, None, r)
     orca_cfg, orca_err = orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=(runner is None))
     try:
         ts = exec_local._resolve_now(now)
-        ids_ok = bool(
-            did and tid and br
-            and orca_remote.is_valid_dispatch_id(did)
-            and exec_local._validate_identifier(tid, "task_id")
-            and accept._is_valid_branch_name(br)
-            and not exec_local._contains_sensitive_ledger_value(br)
-        )
+        ids_ok = bool(did and tid and br and orca_remote.is_valid_dispatch_id(did) and exec_local._validate_identifier(tid, "task_id") and accept._is_valid_branch_name(br) and not exec_local._contains_sensitive_ledger_value(br))
     except (ValueError, exec_local.ExecLocalError):
         ts, ids_ok = None, False
     eff_t = (orca_cfg.timeouts.collect_s if orca_cfg else None) if timeout_s is None else timeout_s
@@ -1658,7 +1383,6 @@ def _collect_orca_remote(
     if err:
         return refuse(err)
     assert orca_cfg is not None and did is not None and tid is not None and br is not None and eff_t is not None and ts is not None
-
     pending_failed_rec: Optional[Mapping[str, Any]] = None
     unsettled_released: Optional[Tuple[Optional[Mapping[str, Any]], Mapping[str, Any]]] = None
     with ledger.exclusive_lock():
@@ -1675,9 +1399,7 @@ def _collect_orca_remote(
             return refuse("remote_placement_mismatch")
         if execution.agent is not None and execution.agent != sub_agent:
             return refuse("remote_agent_mismatch")
-        recorded_env, is_attempt_task = orca_remote.parse_environment_binding(
-            sub_ev.get("reason"), expected_env=orca_cfg.environment
-        )
+        recorded_env, is_attempt_task = orca_remote.parse_environment_binding(sub_ev.get("reason"), expected_env=orca_cfg.environment)
         if recorded_env is None:
             return refuse("missing_recorded_orca_environment")
         if recorded_env != orca_cfg.environment:
@@ -1689,55 +1411,32 @@ def _collect_orca_remote(
             return refuse("invalid_remote_branch")
         if (record_err := _review_record_reason(execution, sub_ev, br)):
             return refuse(record_err)
-        eff_cfg = dataclasses.replace(orca_cfg, environment=recorded_env)
-        eff_placement = sub_pl
-        submit_ts = sub_ev.get("timestamp")
-        before_load = sub_ev.get("local_load_before")
+        eff_cfg, eff_placement = dataclasses.replace(orca_cfg, environment=recorded_env), sub_pl
+        submit_ts, before_load = sub_ev.get("timestamp"), sub_ev.get("local_load_before")
         raw_rd = execution.rules_digest or sub_ev.get("rules_digest")
         eff_rules_digest = raw_rd if (isinstance(raw_rd, str) and exec_local._HEX64_RE.match(raw_rd)) else None
-        sub_idx = next(
-            (
-                i for i in range(len(all_events) - 1, -1, -1)
-                if all_events[i] is sub_ev or all_events[i] == sub_ev
-            ),
-            -1,
-        )
+        sub_idx = next((i for i in range(len(all_events) - 1, -1, -1) if all_events[i] is sub_ev or all_events[i] == sub_ev), -1)
         after_sub = [e for e in all_events[sub_idx + 1:] if e.get("node") == execution.node_id] if sub_idx >= 0 else []
         unsettled_released = _unsettled_released_orca_failure(after_sub, sub_ev)
         pending_failed_rec = None if unsettled_released is not None else _pending_orca_failed_release_receipt(after_sub, sub_ev)
-
-    mono = monotonic or time.monotonic
-    slp = sleep or time.sleep
+    mono, slp = monotonic or time.monotonic, sleep or time.sleep
     deadline = mono() + float(eff_t)
 
-    # Crash recovery: durable worker_release=released exists without its follow-up receipt/release.
-    # Complete them idempotently once without re-invoking Orca CLI.
+    def _release(when, reason):
+        return _release_orca_worker(eff_cfg, execution, did, eff_placement=eff_placement, ledger=ledger, runner=runner, rec_ts=when, timeout_s=float(eff_cfg.timeouts.release_s), deadline=deadline, monotonic=mono, config_dir=config_dir, release_claim_reason=reason)
+
+    # Crash recovery: durable worker_release=released without its follow-up receipt/release. Complete once, do not re-invoke Orca.
     if unsettled_released is not None:
         rec_ts = ts if now is not None else time.time()
         failed_rec, rel_ev_prev = unsettled_released
         fail_reason = str((failed_rec.get("reason") if failed_rec else None) or rel_ev_prev.get("reason") or "orca_worker_failed")
         reconcile_released_orca_failures(ledger, node_id=execution.node_id, now=rec_ts)
         return CollectResult("failed", did, tid, br, 1, fail_reason)
-
-    # Medium (a): if a previous collect recorded a verified failed receipt but worker-release failed
-    # transiently (release_pending), retry worker-release directly and free slot/claim atomically once confirmed.
+    # A verified failed receipt whose worker-release stayed release_pending: retry release and free the slot once confirmed.
     if pending_failed_rec is not None:
         rec_ts = ts if now is not None else time.time()
         fail_reason = str(pending_failed_rec.get("reason") or "orca_worker_failed")
-        rel_ev = _release_orca_worker(
-            eff_cfg,
-            execution,
-            did,
-            eff_placement=eff_placement,
-            ledger=ledger,
-            runner=runner,
-            rec_ts=rec_ts,
-            timeout_s=float(eff_cfg.timeouts.release_s),
-            deadline=deadline,
-            monotonic=mono,
-            config_dir=config_dir,
-            release_claim_reason=fail_reason,
-        )
+        rel_ev = _release(rec_ts, fail_reason)
         if rel_ev.get("status") == "refused":
             return refuse(str(rel_ev.get("reason") or "remote_a_orca_unconfigured"))
         if rel_ev.get("status") == "released":
@@ -1748,25 +1447,12 @@ def _collect_orca_remote(
         cur_orca, cur_err = orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=False)
         if cur_err or cur_orca is None or not cur_orca.enabled:
             return "remote_a_orca_unconfigured"
-        if cur_orca.environment != recorded_env:
-            return "orca_environment_changed"
-        return None
+        return "orca_environment_changed" if cur_orca.environment != recorded_env else None
 
     show_argv = orca_remote.build_worker_show_argv(eff_cfg, did)
-    poll: Optional[orca_remote.WorkerPollResult] = None
-    poll_rc: Optional[int] = None
-    poll_err: Optional[str] = None
-    timed_out = False
-
+    poll, poll_rc, poll_err, timed_out = None, None, None, False
     while True:
-        rc, stdout, _, run_err = _spawn_orca_subprocess(
-            show_argv,
-            runner=runner,
-            timeout_s=float(eff_cfg.timeouts.poll_s),
-            deadline=deadline,
-            monotonic=mono,
-            pre_spawn_gate=_collect_gate,
-        )
+        rc, stdout, _, run_err = _spawn_orca_subprocess(show_argv, runner=runner, timeout_s=float(eff_cfg.timeouts.poll_s), deadline=deadline, monotonic=mono, pre_spawn_gate=_collect_gate)
         if isinstance(run_err, str) and run_err.startswith("pre_spawn_gate:"):
             return refuse(run_err.split(":", 1)[1])
         if run_err == "deadline_exceeded":
@@ -1774,10 +1460,8 @@ def _collect_orca_remote(
             break
         poll_rc = rc
         if run_err == "timeout":
-            if deadline - mono() <= 0:
-                timed_out = True
-                break
-            poll_err = "orca_poll_timeout"
+            timed_out = deadline - mono() <= 0
+            poll_err = None if timed_out else "orca_poll_timeout"
             break
         if run_err is not None or rc is None:
             poll_err = f"orca_poll_{run_err or 'error'}"
@@ -1789,10 +1473,7 @@ def _collect_orca_remote(
             timed_out = True
             break
         poll = orca_remote.parse_worker_show_response(stdout, expected_dispatch_id=did)
-        contradictory_waiting = (
-            poll.status == "needs_human"
-            and poll.raw_state in orca_remote._FAILED_STATES
-        )
+        contradictory_waiting = poll.status == "needs_human" and poll.raw_state in orca_remote._FAILED_STATES
         non_terminal_unknown = orca_remote.is_non_terminal_unknown_poll(poll)
         if poll.status != "running" and not contradictory_waiting and not non_terminal_unknown:
             break
@@ -1801,42 +1482,25 @@ def _collect_orca_remote(
             timed_out = True
             break
         slp(min(float(eff_cfg.poll_interval_s), remaining))
-
     rec_ts = ts if now is not None else time.time()
     load_delta = load_telemetry.delta_from_before(before_load)
     usage = exec_local._build_usage(None, duration_s=exec_local._compute_duration_s(submit_ts, rec_ts), default_source="remote_script")
-
-    commit_sha: Optional[str] = None
-    commit_err: Optional[str] = None
-    verdict_raw = None
+    commit_sha, commit_err, verdict_raw = None, None, None
     if not timed_out and poll_err is None and poll is not None and poll.status == "done":
-        commit_sha, commit_err = _ls_remote_commit(
-            execution.target_repo_key,
-            br,
-            config_dir=config_dir,
-            git_runner=git_runner,
-            timeout_s=float(accept.DEFAULT_CMD_TIMEOUT_S),
-            deadline=deadline,
-            monotonic=mono,
-        )
+        commit_sha, commit_err = _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner, timeout_s=float(accept.DEFAULT_CMD_TIMEOUT_S), deadline=deadline, monotonic=mono)
         if is_review and commit_sha:
-            verdict_raw, commit_err = _read_orca_review_verdict(
-                sub_ev, br, commit_sha, ledger.state_dir, config_dir, git_runner, deadline, mono
-            )
+            verdict_raw, commit_err = _read_orca_review_verdict(sub_ev, br, commit_sha, ledger.state_dir, config_dir, git_runner, deadline, mono)
         if commit_err == "deadline_exceeded" or mono() > deadline:
-            timed_out = True
-            commit_sha = None
-            commit_err = None
-
-    should_release = False
-    release_claim_reason: Optional[str] = None
+            timed_out, commit_sha, commit_err = True, None, None
+    should_release, release_claim_reason = False, None
     with ledger.exclusive_lock():
         if (re_err := _submit_state(ledger.read_events(), execution)[1]):
             return refuse(re_err)
-        report = {}
+        report: Dict[str, Any] = {}
         if verdict_raw is not None and not timed_out and commit_err is None:
             stored, fin_err = _commit_recorded_verdict(ledger, execution, sub_ev, verdict_raw)
             commit_err, verdict_raw, report["report_path"] = (fin_err, None, None) if fin_err else (None, verdict_raw, stored)
+        common = {"usage": usage, "rules_digest": eff_rules_digest, "local_load_delta": load_delta}
         if timed_out:
             ledger.append(_event(execution, eff_placement, rec_ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason="collect_timeout", exit_code=poll_rc))
             result = CollectResult("needs_human", did, tid, br, poll_rc, "collect_timeout")
@@ -1845,49 +1509,30 @@ def _collect_orca_remote(
             ledger.append(_event(execution, eff_placement, rec_ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=reason, exit_code=poll_rc))
             result = CollectResult("failed", did, tid, br, poll_rc, reason)
         elif poll.status == "needs_human":
-            # Non-terminal resumable receipt: status=backpressure with reason=waiting_on_human keeps submit re-pollable and unreleased.
-            ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="retryable_failed", status="backpressure", reason="waiting_on_human", exit_code=20, usage=usage, rules_digest=eff_rules_digest, local_load_delta=load_delta))
+            # Non-terminal resumable receipt: backpressure/waiting_on_human stays re-pollable and unreleased.
+            ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="retryable_failed", status="backpressure", reason="waiting_on_human", exit_code=20, **common))
             result = CollectResult("needs_human", did, tid, br, 20, "waiting_on_human")
         elif poll.status == "failed":
             fail_reason = poll.reason or "orca_worker_failed"
-            ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="failed", status="failed", reason=fail_reason, exit_code=1, usage=usage, rules_digest=eff_rules_digest, local_load_delta=load_delta))
-            result = CollectResult("failed", did, tid, br, 1, fail_reason)
-            should_release = True
-            release_claim_reason = fail_reason
+            ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="failed", status="failed", reason=fail_reason, exit_code=1, **common))
+            result, should_release, release_claim_reason = CollectResult("failed", did, tid, br, 1, fail_reason), True, fail_reason
         elif commit_err in ("ls_remote_failed", "review_fetch_failed", "review_verdict_write_failed"):
             reason, exit_code = f"collect_{commit_err}", (23 if commit_err == "ls_remote_failed" else 24)
-            ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="retryable_failed", status="backpressure", reason=reason, exit_code=exit_code, usage=usage, rules_digest=eff_rules_digest, local_load_delta=load_delta))
+            ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="retryable_failed", status="backpressure", reason=reason, exit_code=exit_code, **common))
             result = CollectResult("failed", did, tid, br, exit_code, reason)
         elif is_review and commit_err:
-            ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="failed", status="failed", reason=commit_err, exit_code=1, usage=usage, rules_digest=eff_rules_digest, local_load_delta=load_delta))
-            result = CollectResult("failed", did, tid, br, 1, commit_err)
-            should_release = True
-            release_claim_reason = commit_err
+            ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="failed", status="failed", reason=commit_err, exit_code=1, **common))
+            result, should_release, release_claim_reason = CollectResult("failed", did, tid, br, 1, commit_err), True, commit_err
         elif commit_err is not None or not commit_sha:
             # Unsuccessful SHA collection: fail closed and never release the worker.
             reason = f"collect_{commit_err or 'remote_commit_not_found'}"
             ledger.append(_event(execution, eff_placement, rec_ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=reason, exit_code=0))
             result = CollectResult("failed", did, tid, br, 0, reason)
         else:
-            ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="completed", status="completed", reason="pushed", exit_code=0, commit=commit_sha, usage=usage, rules_digest=eff_rules_digest, local_load_delta=load_delta, **report))
-            result = CollectResult("pushed", did, tid, br, 0, "pushed", commit_sha)
-            should_release = True
-
+            ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="completed", status="completed", reason="pushed", exit_code=0, commit=commit_sha, **common, **report))
+            result, should_release = CollectResult("pushed", did, tid, br, 0, "pushed", commit_sha), True
     if should_release:
-        _release_orca_worker(
-            eff_cfg,
-            execution,
-            did,
-            eff_placement=eff_placement,
-            ledger=ledger,
-            runner=runner,
-            rec_ts=rec_ts,
-            timeout_s=float(eff_cfg.timeouts.release_s),
-            deadline=deadline,
-            monotonic=mono,
-            config_dir=config_dir,
-            release_claim_reason=release_claim_reason,
-        )
+        _release(rec_ts, release_claim_reason)
     return result
 
 
@@ -2133,9 +1778,7 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
         return CollectResult(outcome, term, tid, br, rc, reason, commit_sha)
 
 
-def load_submitted_remote_execution(
-    events: Sequence[Mapping[str, Any]], node_id: str
-) -> Tuple[Optional[exec_local.ExecutionResult], Optional[str], Optional[str]]:
+def load_submitted_remote_execution(events: Sequence[Mapping[str, Any]], node_id: str) -> Tuple[Optional[exec_local.ExecutionResult], Optional[str], Optional[str]]:
     """Load the pending non-local submitted ExecutionResult for node_id from ledger events."""
     if not exec_local._is_canonical_str(node_id):
         return None, None, "invalid_node_id"
@@ -2149,15 +1792,16 @@ def load_submitted_remote_execution(
         return None, None, ("not_submitted" if any(ev.get("node") == node_id for ev in events) else "unknown_node")
     sub_idx, sub_ev = sub_pair
     placement, lane = sub_ev.get("placement"), sub_ev.get("lane")
-    if placement == "local" or placement in exec_local.LOCAL_LANES or not exec_local._is_canonical_str(lane):
-        return None, None, "local_placement"
-    if not _valid_tok(placement) or (route_ev is not None and (route_ev.get("placement") != placement or route_ev.get("lane") != lane)):
-        return None, None, "invalid_remote_submit"
+    localish = placement == "local" or placement in exec_local.LOCAL_LANES or not exec_local._is_canonical_str(lane)
+    bad_submit = not _valid_tok(placement) or (route_ev is not None and (route_ev.get("placement") != placement or route_ev.get("lane") != lane))
+    if localish or bad_submit:
+        return None, None, ("local_placement" if localish else "invalid_remote_submit")
     after = [ev for ev in tail[sub_idx + 1:] if ev.get("node") == node_id]
     sub_fence, sub_att, sub_did = sub_ev.get("fence"), sub_ev.get("attempt"), sub_ev.get("sample_ref")
     if any(ev.get("type") == "unknown_submitted" and ev.get("node") == node_id for ev in events):
         return None, None, "unknown_submitted"
-    if any(ev.get("type") == "receipt" and (ev.get("attempt"), ev.get("sample_ref"), ev.get("fence")) == (sub_att, sub_did, sub_fence) and (ev.get("status") not in ("before_submit_point", "backpressure") or is_needs_human_receipt(ev)) for ev in after):
+    bound_ids = lambda ev: (ev.get("attempt"), ev.get("sample_ref"), ev.get("fence")) == (sub_att, sub_did, sub_fence)
+    if any(ev.get("type") == "receipt" and bound_ids(ev) and (ev.get("status") not in ("before_submit_point", "backpressure") or is_needs_human_receipt(ev)) for ev in after):
         if _pending_orca_failed_release_receipt(after, sub_ev) is None and _unsettled_released_orca_failure(after, sub_ev) is None:
             return None, None, "already_collected"
     if any(ev.get("type") in ("release", "reject") and (sub_fence is None or ev.get("fence") in (None, sub_fence)) for ev in after):
@@ -2167,13 +1811,4 @@ def load_submitted_remote_execution(
     if not (exec_local._is_canonical_str(sub_did) and exec_local._is_canonical_str(task_id) and exec_local._is_canonical_str(branch) and exec_local._is_strict_int(sub_att) and sub_att >= 1):
         return None, None, "invalid_remote_submit"
     raw_wt = sub_ev.get("worktree_path")
-    return exec_local.ExecutionResult(
-        status="submitted", submitted=True, retryable=False, slot_kept=True, lane=lane, node_id=node_id,
-        task_id=task_id, attempt_id=sub_att, dispatch_id=sub_did,
-        worktree_path=(raw_wt if exec_local._is_canonical_str(raw_wt) else None),
-        base_sha=sub_ev.get("sha"), target_repo_key=sub_ev.get("repo"), node_type=sub_ev.get("node_type"),
-        agent=sub_ev.get("agent"), model=sub_ev.get("model"), effort=sub_ev.get("effort"),
-        launch_model=sub_ev.get("launch_model"),
-        rules_digest=sub_ev.get("rules_digest"),
-        account_handle=sub_ev.get("account"), family=sub_ev.get("family"), fence=sub_fence, branch=branch,
-    ), placement, None
+    return exec_local.ExecutionResult(status="submitted", submitted=True, retryable=False, slot_kept=True, lane=lane, node_id=node_id, task_id=task_id, attempt_id=sub_att, dispatch_id=sub_did, worktree_path=(raw_wt if exec_local._is_canonical_str(raw_wt) else None), base_sha=sub_ev.get("sha"), target_repo_key=sub_ev.get("repo"), node_type=sub_ev.get("node_type"), agent=sub_ev.get("agent"), model=sub_ev.get("model"), effort=sub_ev.get("effort"), launch_model=sub_ev.get("launch_model"), rules_digest=sub_ev.get("rules_digest"), account_handle=sub_ev.get("account"), family=sub_ev.get("family"), fence=sub_fence, branch=branch), placement, None
