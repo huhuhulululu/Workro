@@ -23,7 +23,7 @@ class CommittedExamplesTest(unittest.TestCase):
             "lanes.json": "87904008e9e1feb483a36b01b46ae137bcda7a4d58599561f57a872e17abf32f",
             "limits.json": "466eabc36fb0c2c71897267d44da38e007b1778f22521b0b82c16c4a4911d3e5",
             "repo-policy.json": "d507b9cec10d0bf598b699e1f5956674a2bfe1df3c6d5b1816be823a43dbde83",
-            "routing.json": "729a32fad718c03e90275688e72fe11fcfcf75ea89261f299c97dbf8e6eb79f8",
+            "routing.json": "61af6e501541ccb7475785ca18797dfeb1ca3f446e4e8742f04dc644d4fd7882",
         }
         self.assertEqual({p.name for p in EXAMPLES.glob("*.json")}, expected.keys())
         for name, digest in expected.items():
