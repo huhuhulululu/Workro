@@ -358,7 +358,11 @@ class VendorLegacySmokeTests(unittest.TestCase):
             "LC_ALL": "C",
         }
         if extra:
-            env.update(extra)
+            for key, val in extra.items():
+                if val is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = val
         return env
 
     def _run(self, args, extra_env=None):
@@ -487,58 +491,63 @@ class VendorLegacySmokeTests(unittest.TestCase):
         self.assertIn("policy_unavailable", proc.stderr)
 
     def test_c_owner_path_env_vars_fail_closed_when_unset(self):
-        # 1. agy-dispatch.sh: unset WORKRO_CLOUD_PAUSE_FILE fails closed (rc 66).
+        # 1-2. agy-dispatch.sh: when HOME is unset or non-absolute, no defaults apply
+        #      (even if XDG_STATE_HOME is set), preserving fail-closed behaviour.
         prompt_file, full_env = self._agy_dry_run_setup()
-        no_pause = dict(full_env)
-        no_pause.pop("WORKRO_CLOUD_PAUSE_FILE")
-        proc_pause = self._run(
-            [
-                self.bash_bin,
-                str(AGY_DISPATCH),
-                "--repo",
-                "owner/name",
-                "--task",
-                "t1",
-                "--prompt-file",
-                str(prompt_file),
-                "--model",
-                "m1",
-                "--dry-run",
-                "--where",
-                "cloud",
-            ],
-            extra_env=no_pause,
-        )
-        self._assert_no_blocked_calls(proc_pause)
-        self.assertEqual(proc_pause.returncode, 66, proc_pause.stderr)
-        self.assertIn("WORKRO_CLOUD_PAUSE_FILE", proc_pause.stderr)
+        xdg_dir = self.tmp_root / "ignored-xdg-without-abs-home"
+        for bad_home in (None, "", "relative/home"):
+            # 1. unset WORKRO_CLOUD_PAUSE_FILE fails closed (rc 66).
+            no_pause = dict(full_env, HOME=bad_home, XDG_STATE_HOME=str(xdg_dir))
+            no_pause.pop("WORKRO_CLOUD_PAUSE_FILE")
+            proc_pause = self._run(
+                [
+                    self.bash_bin,
+                    str(AGY_DISPATCH),
+                    "--repo",
+                    "owner/name",
+                    "--task",
+                    "t1",
+                    "--prompt-file",
+                    str(prompt_file),
+                    "--model",
+                    "m1",
+                    "--dry-run",
+                    "--where",
+                    "cloud",
+                ],
+                extra_env=no_pause,
+            )
+            self._assert_no_blocked_calls(proc_pause)
+            self.assertEqual(proc_pause.returncode, 66, f"bad_home={bad_home!r} stderr={proc_pause.stderr!r}")
+            self.assertIn("WORKRO_CLOUD_PAUSE_FILE", proc_pause.stderr)
 
-        # 2. agy-dispatch.sh: unset WORKRO_CLOUD_STATE_DIR fails closed (rc 2).
-        no_state = dict(full_env)
-        no_state.pop("WORKRO_CLOUD_STATE_DIR")
-        proc_state = self._run(
-            [
-                self.bash_bin,
-                str(AGY_DISPATCH),
-                "--repo",
-                "owner/name",
-                "--task",
-                "t1",
-                "--prompt-file",
-                str(prompt_file),
-                "--model",
-                "m1",
-                "--dry-run",
-                "--where",
-                "cloud",
-            ],
-            extra_env=no_state,
-        )
-        self._assert_no_blocked_calls(proc_state)
-        self.assertEqual(proc_state.returncode, 2, proc_state.stderr)
-        self.assertIn("WORKRO_CLOUD_STATE_DIR", proc_state.stderr)
+            # 2. unset WORKRO_CLOUD_STATE_DIR fails closed (rc 2).
+            no_state = dict(full_env, HOME=bad_home, XDG_STATE_HOME=str(xdg_dir))
+            no_state.pop("WORKRO_CLOUD_STATE_DIR")
+            proc_state = self._run(
+                [
+                    self.bash_bin,
+                    str(AGY_DISPATCH),
+                    "--repo",
+                    "owner/name",
+                    "--task",
+                    "t1",
+                    "--prompt-file",
+                    str(prompt_file),
+                    "--model",
+                    "m1",
+                    "--dry-run",
+                    "--where",
+                    "cloud",
+                ],
+                extra_env=no_state,
+            )
+            self._assert_no_blocked_calls(proc_state)
+            self.assertEqual(proc_state.returncode, 2, f"bad_home={bad_home!r} stderr={proc_state.stderr!r}")
+            self.assertIn("WORKRO_CLOUD_STATE_DIR", proc_state.stderr)
 
-        # 3. agy-dispatch.sh: unset WORKRO_AGY_SETTINGS_FILE fails closed (rc 10).
+        # 3. agy-dispatch.sh: unset WORKRO_AGY_SETTINGS_FILE with missing default settings file
+        #    still fails closed (rc 10) without auto-writing trust config.
         no_settings = dict(full_env)
         no_settings.pop("WORKRO_AGY_SETTINGS_FILE")
         proc_settings = self._run(
@@ -561,7 +570,9 @@ class VendorLegacySmokeTests(unittest.TestCase):
         )
         self._assert_no_blocked_calls(proc_settings)
         self.assertEqual(proc_settings.returncode, 10, proc_settings.stderr)
-        self.assertIn("WORKRO_AGY_SETTINGS_FILE", proc_settings.stderr)
+        expected_default_settings = self.fake_home / ".gemini" / "antigravity-cli" / "settings.json"
+        self.assertIn(str(expected_default_settings), proc_settings.stderr)
+        self.assertFalse(expected_default_settings.exists())
 
         # 4. instabox-api.sh: unset WORKRO_VM_STATE_BASE, WORKRO_INSTABOX_KEY_DIR, and
         #    WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX fail closed (rc 2).
@@ -715,16 +726,28 @@ class VendorLegacySmokeTests(unittest.TestCase):
             ("--where", "local", "--key-file", str(local_key), "--dry-run"),
             ("--where", "local", "--key-file", str(local_key)),
         )
-        bad_values = (None, "", "relative/state", "/tmp/../escape", "/")
+        # Explicit invalid WORKRO_CLOUD_STATE_DIR values fail closed even with absolute HOME;
+        # unset/empty values fail closed when HOME is unset or relative; invalid XDG_STATE_HOME
+        # also fails closed through the same state-dir validation before any external call.
+        bad_cases = (
+            ("explicit-rel", str(self.fake_home), None, "relative/state"),
+            ("explicit-dotdot", str(self.fake_home), None, "/tmp/../escape"),
+            ("explicit-root", str(self.fake_home), None, "/"),
+            ("unset-no-home", None, None, None),
+            ("empty-no-home", None, None, ""),
+            ("unset-rel-home", "relative/home", None, None),
+            ("empty-rel-home", "relative/home", None, ""),
+            ("xdg-rel", str(self.fake_home), "relative/xdg", None),
+            ("xdg-dotdot", str(self.fake_home), "/tmp/../escape", None),
+        )
 
-        for bidx, bad in enumerate(bad_values):
+        for bidx, (label, home_val, xdg_val, state_val) in enumerate(bad_cases):
             for idx, mode_args in enumerate(mode_arg_sets):
                 if trap_log.exists():
                     trap_log.unlink()
                 case_tmp = self.tmp_root / f"agy-notmp-{bidx}-{idx}"
                 case_tmp.mkdir(parents=True, exist_ok=True)
                 env = {
-                    "HOME": str(self.fake_home),
                     "TMPDIR": str(case_tmp),
                     "PATH": str(trap_dir),
                     "LC_ALL": "C",
@@ -733,8 +756,12 @@ class VendorLegacySmokeTests(unittest.TestCase):
                     "WORKRO_AGY_SETTINGS_FILE": full_env["WORKRO_AGY_SETTINGS_FILE"],
                     "WORKRO_CLOUD_PAUSE_FILE": full_env["WORKRO_CLOUD_PAUSE_FILE"],
                 }
-                if bad is not None:
-                    env["WORKRO_CLOUD_STATE_DIR"] = bad
+                if home_val is not None:
+                    env["HOME"] = home_val
+                if xdg_val is not None:
+                    env["XDG_STATE_HOME"] = xdg_val
+                if state_val is not None:
+                    env["WORKRO_CLOUD_STATE_DIR"] = state_val
                 proc = subprocess.run(
                     [
                         str(trap_dir / "bash"),
@@ -755,40 +782,334 @@ class VendorLegacySmokeTests(unittest.TestCase):
                     text=True,
                     timeout=30,
                 )
-                self.assertEqual(proc.returncode, 2, f"bad={bad!r} mode={mode_args} stderr={proc.stderr!r}")
+                self.assertEqual(proc.returncode, 2, f"case={label} mode={mode_args} stderr={proc.stderr!r}")
                 self.assertIn("WORKRO_CLOUD_STATE_DIR", proc.stderr)
-                self.assertEqual(list(case_tmp.iterdir()), [], f"temp dir created for bad={bad!r} mode={mode_args}")
+                self.assertEqual(list(case_tmp.iterdir()), [], f"temp dir created for case={label} mode={mode_args}")
                 invoked = trap_log.read_text(encoding="utf-8") if trap_log.exists() else ""
-                self.assertEqual(invoked, "", f"external command ran for bad={bad!r} mode={mode_args}: {invoked!r}")
+                self.assertEqual(invoked, "", f"external command ran for case={label} mode={mode_args}: {invoked!r}")
 
-        # wait without --task-dir must also fail closed before running python3/orca.
-        if trap_log.exists():
-            trap_log.unlink()
-        proc_wait = subprocess.run(
-            [
-                str(trap_dir / "bash"),
-                str(AGY_DISPATCH),
-                "wait",
-                "--terminal",
-                "term-1",
-                "--task",
-                "t1",
-            ],
-            cwd=str(self.tmp_root),
-            env={
+        # wait without --task-dir must also fail closed before running python3/orca when
+        # HOME is unset/relative or WORKRO_CLOUD_STATE_DIR is invalid.
+        wait_bad_envs = (
+            {"TMPDIR": str(self.fake_tmpdir), "PATH": str(trap_dir), "LC_ALL": "C"},
+            {"HOME": "relative/home", "TMPDIR": str(self.fake_tmpdir), "PATH": str(trap_dir), "LC_ALL": "C"},
+            {
                 "HOME": str(self.fake_home),
+                "WORKRO_CLOUD_STATE_DIR": "relative/state",
                 "TMPDIR": str(self.fake_tmpdir),
                 "PATH": str(trap_dir),
                 "LC_ALL": "C",
             },
-            capture_output=True,
-            text=True,
-            timeout=30,
         )
-        self.assertEqual(proc_wait.returncode, 2, proc_wait.stderr)
-        self.assertIn("WORKRO_CLOUD_STATE_DIR", proc_wait.stderr)
-        invoked = trap_log.read_text(encoding="utf-8") if trap_log.exists() else ""
-        self.assertEqual(invoked, "", f"external command ran in wait without state dir: {invoked!r}")
+        for wait_env in wait_bad_envs:
+            if trap_log.exists():
+                trap_log.unlink()
+            proc_wait = subprocess.run(
+                [
+                    str(trap_dir / "bash"),
+                    str(AGY_DISPATCH),
+                    "wait",
+                    "--terminal",
+                    "term-1",
+                    "--task",
+                    "t1",
+                ],
+                cwd=str(self.tmp_root),
+                env=wait_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc_wait.returncode, 2, f"wait_env={wait_env!r} stderr={proc_wait.stderr!r}")
+            self.assertIn("WORKRO_CLOUD_STATE_DIR", proc_wait.stderr)
+            invoked = trap_log.read_text(encoding="utf-8") if trap_log.exists() else ""
+            self.assertEqual(invoked, "", f"external command ran in wait without valid state dir: {invoked!r}")
+
+    def test_c_agy_dispatch_safe_defaults_under_fake_home(self):
+        prompt_file, full_env = self._agy_dry_run_setup()
+        policy_only_env = {
+            "WORKRO_REPO_POLICY": full_env["WORKRO_REPO_POLICY"],
+            "WORKRO_CLOUD_LANE_FILE": full_env["WORKRO_CLOUD_LANE_FILE"],
+        }
+        real_home = Path(os.path.realpath(str(self.fake_home)))
+        default_state_dir = self.fake_home / ".local" / "state" / "workro-cloud"
+        default_launch_dir = default_state_dir / "agy-launch"
+        default_launch_real = real_home / ".local" / "state" / "workro-cloud" / "agy-launch"
+        default_pause_file = self.fake_home / ".local" / "state" / "workro-cloud-paused"
+        default_settings_file = self.fake_home / ".gemini" / "antigravity-cli" / "settings.json"
+
+        default_settings_file.parent.mkdir(parents=True, exist_ok=True)
+        default_settings_file.write_text(
+            json.dumps({"trustedWorkspaces": [str(default_launch_real)]}),
+            encoding="utf-8",
+        )
+
+        # 1. All three variables unset -> resolves to defaults under fake HOME.
+        cloud_args = [
+            self.bash_bin,
+            str(AGY_DISPATCH),
+            "--repo",
+            "owner/name",
+            "--task",
+            "t1",
+            "--prompt-file",
+            str(prompt_file),
+            "--model",
+            "m1",
+            "--dry-run",
+            "--where",
+            "cloud",
+        ]
+        proc_cloud = self._run(cloud_args, extra_env=policy_only_env)
+        self._assert_no_blocked_calls(proc_cloud)
+        self.assertEqual(proc_cloud.returncode, 0, proc_cloud.stderr)
+        self.assertTrue(default_launch_dir.is_dir(), "default state launch dir was not created")
+        self.assertEqual(json.loads(proc_cloud.stdout)["cwd"], str(default_launch_real))
+
+        # Local dry-run also resolves state dir default under fake HOME.
+        local_args = [*cloud_args[:-1], "local"]
+        proc_local = self._run(local_args, extra_env=policy_only_env)
+        self._assert_no_blocked_calls(proc_local)
+        self.assertEqual(proc_local.returncode, 0, proc_local.stderr)
+        self.assertIn(str(default_state_dir / "agy-work"), json.loads(proc_local.stdout)["cwd"])
+
+        # 2. Explicitly empty values also take the same defaults.
+        empty_env = dict(
+            policy_only_env,
+            WORKRO_CLOUD_STATE_DIR="",
+            WORKRO_CLOUD_PAUSE_FILE="",
+            WORKRO_AGY_SETTINGS_FILE="",
+        )
+        proc_empty = self._run(cloud_args, extra_env=empty_env)
+        self._assert_no_blocked_calls(proc_empty)
+        self.assertEqual(proc_empty.returncode, 0, proc_empty.stderr)
+        self.assertEqual(json.loads(proc_empty.stdout)["cwd"], str(default_launch_real))
+
+        # 3. Default pause file is actively checked (both regular file and dangling symlink).
+        default_pause_file.write_text("paused\n", encoding="utf-8")
+        proc_paused = self._run(cloud_args, extra_env=policy_only_env)
+        self._assert_no_blocked_calls(proc_paused)
+        self.assertEqual(proc_paused.returncode, 66, proc_paused.stderr)
+        self.assertIn(str(default_pause_file), proc_paused.stderr)
+        default_pause_file.unlink()
+
+        default_pause_file.symlink_to(self.tmp_root / "nonexistent-pause-target")
+        proc_pause_sym = self._run(cloud_args, extra_env=policy_only_env)
+        self._assert_no_blocked_calls(proc_pause_sym)
+        self.assertEqual(proc_pause_sym.returncode, 66, proc_pause_sym.stderr)
+        self.assertIn(str(default_pause_file), proc_pause_sym.stderr)
+        default_pause_file.unlink()
+
+        # 4. Default settings file is actively checked (untrusted workspace rejected with rc 10).
+        default_settings_file.write_text(json.dumps({"trustedWorkspaces": []}), encoding="utf-8")
+        proc_untrusted = self._run(cloud_args, extra_env=policy_only_env)
+        self._assert_no_blocked_calls(proc_untrusted)
+        self.assertEqual(proc_untrusted.returncode, 10, proc_untrusted.stderr)
+        self.assertIn(str(default_settings_file), proc_untrusted.stderr)
+        default_settings_file.write_text(
+            json.dumps({"trustedWorkspaces": [str(default_launch_real)]}),
+            encoding="utf-8",
+        )
+
+        # 5. Existing symlink refusal applies to defaulted launch directory.
+        default_launch_dir.rmdir()
+        sym_target = self.tmp_root / "sym-launch-target"
+        sym_target.mkdir()
+        default_launch_dir.symlink_to(sym_target)
+        proc_launch_sym = self._run(cloud_args, extra_env=policy_only_env)
+        self._assert_no_blocked_calls(proc_launch_sym)
+        self.assertEqual(proc_launch_sym.returncode, 66, proc_launch_sym.stderr)
+        self.assertIn("符号链接", proc_launch_sym.stderr)
+
+    def test_c_agy_dispatch_safe_defaults_honour_xdg_state_home(self):
+        prompt_file, full_env = self._agy_dry_run_setup()
+        xdg_state = self.tmp_root / "custom-xdg-state"
+        xdg_state.mkdir()
+        xdg_state_real = Path(os.path.realpath(str(xdg_state)))
+        xdg_launch_real = xdg_state_real / "workro-cloud" / "agy-launch"
+        xdg_pause_file = xdg_state / "workro-cloud-paused"
+
+        # Plant a decoy pause file under $HOME/.local/state to prove XDG_STATE_HOME takes precedence.
+        home_state = self.fake_home / ".local" / "state"
+        home_state.mkdir(parents=True, exist_ok=True)
+        (home_state / "workro-cloud-paused").write_text("decoy\n", encoding="utf-8")
+
+        default_settings_file = self.fake_home / ".gemini" / "antigravity-cli" / "settings.json"
+        default_settings_file.parent.mkdir(parents=True, exist_ok=True)
+        default_settings_file.write_text(
+            json.dumps({"trustedWorkspaces": [str(xdg_launch_real)]}),
+            encoding="utf-8",
+        )
+
+        xdg_env = {
+            "WORKRO_REPO_POLICY": full_env["WORKRO_REPO_POLICY"],
+            "WORKRO_CLOUD_LANE_FILE": full_env["WORKRO_CLOUD_LANE_FILE"],
+            "XDG_STATE_HOME": str(xdg_state),
+        }
+        cloud_args = [
+            self.bash_bin,
+            str(AGY_DISPATCH),
+            "--repo",
+            "owner/name",
+            "--task",
+            "t1",
+            "--prompt-file",
+            str(prompt_file),
+            "--model",
+            "m1",
+            "--dry-run",
+            "--where",
+            "cloud",
+        ]
+        proc = self._run(cloud_args, extra_env=xdg_env)
+        self._assert_no_blocked_calls(proc)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["cwd"], str(xdg_launch_real))
+        self.assertFalse((home_state / "workro-cloud").exists())
+
+        # Local dry-run also honours XDG_STATE_HOME for state dir.
+        proc_local = self._run([*cloud_args[:-1], "local"], extra_env=xdg_env)
+        self._assert_no_blocked_calls(proc_local)
+        self.assertEqual(proc_local.returncode, 0, proc_local.stderr)
+        self.assertIn(str(xdg_state / "workro-cloud" / "agy-work"), json.loads(proc_local.stdout)["cwd"])
+
+        # Pause file under XDG_STATE_HOME blocks dispatch with rc 66.
+        xdg_pause_file.write_text("paused\n", encoding="utf-8")
+        proc_paused = self._run(cloud_args, extra_env=xdg_env)
+        self._assert_no_blocked_calls(proc_paused)
+        self.assertEqual(proc_paused.returncode, 66, proc_paused.stderr)
+        self.assertIn(str(xdg_pause_file), proc_paused.stderr)
+
+    def test_c_agy_dispatch_explicit_env_overrides_defaults_and_xdg(self):
+        prompt_file, full_env = self._agy_dry_run_setup()
+        xdg_state = self.tmp_root / "xdg-override-decoy"
+        xdg_state.mkdir()
+        xdg_launch_real = Path(os.path.realpath(str(xdg_state))) / "workro-cloud" / "agy-launch"
+        home_state = self.fake_home / ".local" / "state"
+        home_state.mkdir(parents=True, exist_ok=True)
+        # Plant pause decoys at both default locations and malformed JSON at default settings path.
+        (home_state / "workro-cloud-paused").write_text("decoy\n", encoding="utf-8")
+        xdg_pause_decoy = xdg_state / "workro-cloud-paused"
+        xdg_pause_decoy.write_text("decoy\n", encoding="utf-8")
+        default_settings_file = self.fake_home / ".gemini" / "antigravity-cli" / "settings.json"
+        default_settings_file.parent.mkdir(parents=True, exist_ok=True)
+        default_settings_file.write_text("{not-valid-json", encoding="utf-8")
+
+        explicit_env = dict(full_env, XDG_STATE_HOME=str(xdg_state))
+        explicit_launch_real = os.path.realpath(
+            str(Path(full_env["WORKRO_CLOUD_STATE_DIR"]) / "agy-launch")
+        )
+        cloud_args = [
+            self.bash_bin,
+            str(AGY_DISPATCH),
+            "--repo",
+            "owner/name",
+            "--task",
+            "t1",
+            "--prompt-file",
+            str(prompt_file),
+            "--model",
+            "m1",
+            "--dry-run",
+            "--where",
+            "cloud",
+        ]
+        # Falsifiable controls: removing each explicit override falls back to the defaulted path.
+        no_explicit_pause = dict(explicit_env)
+        no_explicit_pause.pop("WORKRO_CLOUD_PAUSE_FILE")
+        proc_def_pause = self._run(cloud_args, extra_env=no_explicit_pause)
+        self._assert_no_blocked_calls(proc_def_pause)
+        self.assertEqual(proc_def_pause.returncode, 66, proc_def_pause.stderr)
+        self.assertIn(str(xdg_pause_decoy), proc_def_pause.stderr)
+
+        no_explicit_settings = dict(explicit_env)
+        no_explicit_settings.pop("WORKRO_AGY_SETTINGS_FILE")
+        proc_def_settings = self._run(cloud_args, extra_env=no_explicit_settings)
+        self._assert_no_blocked_calls(proc_def_settings)
+        self.assertEqual(proc_def_settings.returncode, 10, proc_def_settings.stderr)
+        self.assertIn(str(default_settings_file), proc_def_settings.stderr)
+
+        xdg_trust_settings = self.tmp_root / "xdg-trust-settings.json"
+        xdg_trust_settings.write_text(
+            json.dumps({"trustedWorkspaces": [str(xdg_launch_real)]}),
+            encoding="utf-8",
+        )
+        no_explicit_state = dict(explicit_env, WORKRO_AGY_SETTINGS_FILE=str(xdg_trust_settings))
+        no_explicit_state.pop("WORKRO_CLOUD_STATE_DIR")
+        proc_def_state = self._run(cloud_args, extra_env=no_explicit_state)
+        self._assert_no_blocked_calls(proc_def_state)
+        self.assertEqual(proc_def_state.returncode, 0, proc_def_state.stderr)
+        self.assertEqual(json.loads(proc_def_state.stdout)["cwd"], str(xdg_launch_real))
+
+        # All three explicit values win over both $HOME defaults and XDG_STATE_HOME decoys.
+        proc = self._run(cloud_args, extra_env=explicit_env)
+        self._assert_no_blocked_calls(proc)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["cwd"], explicit_launch_real)
+
+        # Explicit pause file is the one enforced.
+        explicit_pause = Path(full_env["WORKRO_CLOUD_PAUSE_FILE"])
+        explicit_pause.write_text("paused\n", encoding="utf-8")
+        proc_paused = self._run(cloud_args, extra_env=explicit_env)
+        self._assert_no_blocked_calls(proc_paused)
+        self.assertEqual(proc_paused.returncode, 66, proc_paused.stderr)
+        self.assertIn(str(explicit_pause), proc_paused.stderr)
+
+    def test_c_agy_dispatch_policy_still_fails_closed_with_defaults_active(self):
+        prompt_file, full_env = self._agy_dry_run_setup()
+        real_home = Path(os.path.realpath(str(self.fake_home)))
+        default_launch_real = real_home / ".local" / "state" / "workro-cloud" / "agy-launch"
+        default_settings_file = self.fake_home / ".gemini" / "antigravity-cli" / "settings.json"
+        default_settings_file.parent.mkdir(parents=True, exist_ok=True)
+        default_settings_file.write_text(
+            json.dumps({"trustedWorkspaces": [str(default_launch_real)]}),
+            encoding="utf-8",
+        )
+
+        cloud_args = [
+            self.bash_bin,
+            str(AGY_DISPATCH),
+            "--repo",
+            "owner/name",
+            "--task",
+            "t1",
+            "--prompt-file",
+            str(prompt_file),
+            "--model",
+            "m1",
+            "--dry-run",
+            "--where",
+            "cloud",
+        ]
+        # Positive control: with policy and lane provided and the three defaulted vars unset,
+        # dry-run succeeds via the defaults (fails if any default is reverted).
+        proc_ok = self._run(
+            cloud_args,
+            extra_env={
+                "WORKRO_REPO_POLICY": full_env["WORKRO_REPO_POLICY"],
+                "WORKRO_CLOUD_LANE_FILE": full_env["WORKRO_CLOUD_LANE_FILE"],
+            },
+        )
+        self._assert_no_blocked_calls(proc_ok)
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+
+        # With the three defaulted vars unset and WORKRO_REPO_POLICY unset, egress gate still refuses (rc 66).
+        proc_no_policy = self._run(
+            cloud_args,
+            extra_env={"WORKRO_CLOUD_LANE_FILE": full_env["WORKRO_CLOUD_LANE_FILE"]},
+        )
+        self._assert_no_blocked_calls(proc_no_policy)
+        self.assertEqual(proc_no_policy.returncode, 66, proc_no_policy.stderr)
+        self.assertIn("policy_unavailable", proc_no_policy.stderr)
+
+        # With the three defaulted vars unset and WORKRO_CLOUD_LANE_FILE unset, egress gate still refuses (rc 66).
+        proc_no_lane = self._run(
+            cloud_args,
+            extra_env={"WORKRO_REPO_POLICY": full_env["WORKRO_REPO_POLICY"]},
+        )
+        self._assert_no_blocked_calls(proc_no_lane)
+        self.assertEqual(proc_no_lane.returncode, 66, proc_no_lane.stderr)
+        self.assertIn("lane_unavailable", proc_no_lane.stderr)
 
     def test_c_remote_host_negative_when_vars_set_reaches_ssh_stub(self):
         # Falsifiability control: when both WORKRO_REMOTE_HOST and WORKRO_VENDOR_ROOT
