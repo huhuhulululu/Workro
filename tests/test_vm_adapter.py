@@ -1,8 +1,11 @@
 from contextlib import contextmanager, nullcontext
+import fcntl
 import json
 import math
 import os
 from pathlib import Path
+import signal
+import sys
 import threading
 import time
 import unittest
@@ -946,6 +949,144 @@ class AdapterRunAndLegacyKeyGuardTests(unittest.TestCase):
                             RunResult(status="error", error="legacy_ssh_key_forbidden"),
                         )
                     self.assertEqual(_read_calls(state_dir), [])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    def test_f5_timeout_and_cancel_kill_and_reap_grandchild_delete_helper(self):
+        # F5 regression: adapter timeout, cancel, and detached-helper release paths must start
+        # subprocesses in their own session/process group, kill the whole group, wait/reap it,
+        # and never report teardown complete while a delete helper is still running.
+        def _lock_is_free(lock_path: Path) -> bool:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return True
+            finally:
+                os.close(fd)
+
+        def _pid_alive(pid: int) -> bool:
+            try:
+                os.kill(pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+
+        helper_code = (
+            "import fcntl, os, sys, time\n"
+            "lock_p, pid_p = sys.argv[1], sys.argv[2]\n"
+            "fd = os.open(lock_p, os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "with open(pid_p, 'w', encoding='utf-8') as fh:\n"
+            "    fh.write(str(os.getpid()))\n"
+            "    fh.flush()\n"
+            "time.sleep(60)\n"
+        )
+
+        # 1. Detached delete helper outliving a rc=0 leader MUST NOT cause adapter to report 'released';
+        #    adapter must wait until timeout, kill & reap the grandchild helper, and return 'unknown'.
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            helper_py = root / "delete_helper.py"
+            helper_py.write_text(helper_code, encoding="utf-8")
+            lock_path = root / "detached.lock"
+            pid_path = root / "detached.pid"
+            entry = root / "fake-detached-release"
+            entry.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                f'"{sys.executable}" "{helper_py}" "{lock_path}" "{pid_path}" </dev/null >/dev/null 2>&1 &\n'
+                f'while [ ! -s "{pid_path}" ]; do sleep 0.01; done\n'
+                'printf \'{"status":"released","handle":"%s"}\\n\' "$2"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            entry.chmod(0o755)
+            cfg_dir = root / "cfg"
+            cfg_dir.mkdir()
+            (cfg_dir / "config.json").write_text(json.dumps({"vm_lease_entry": str(entry)}), encoding="utf-8")
+
+            gc_pid = None
+            try:
+                adapter = VMLeaseAdapter(config_dir=cfg_dir, timeout=0.6)
+                rel = adapter.release(LeaseResult("leased", handle="lease-detached"))
+                self.assertEqual(
+                    rel.status,
+                    "unknown",
+                    "adapter must never report teardown complete while a delete helper still runs",
+                )
+                gc_pid = int(pid_path.read_text(encoding="utf-8").strip())
+                self.assertTrue(_lock_is_free(lock_path), "detached delete helper lock must be released after timeout")
+                self.assertFalse(_pid_alive(gc_pid), "detached delete helper must be dead and reaped")
+            finally:
+                if gc_pid is not None:
+                    try:
+                        os.kill(gc_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+        # 2. Cancel path (KeyboardInterrupt during select) MUST kill & reap the whole child group.
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            helper_py = root / "cancel_helper.py"
+            helper_py.write_text(helper_code, encoding="utf-8")
+            lock_path = root / "cancel.lock"
+            pid_path = root / "cancel.pid"
+            entry = root / "fake-cancel-entry"
+            entry.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                f'"{sys.executable}" "{helper_py}" "{lock_path}" "{pid_path}" </dev/null >/dev/null 2>&1 &\n'
+                f'while [ ! -s "{pid_path}" ]; do sleep 0.01; done\n'
+                "exec sleep 60\n",
+                encoding="utf-8",
+            )
+            entry.chmod(0o755)
+
+            real_selector_cls = vm_adapter.selectors.DefaultSelector
+
+            class _CancelOnReadySelector:
+                def __init__(self):
+                    self._inner = real_selector_cls()
+
+                def __enter__(self):
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *exc):
+                    return self._inner.__exit__(*exc)
+
+                def register(self, fileobj, events, data=None):
+                    return self._inner.register(fileobj, events, data)
+
+                def select(self, timeout=None):
+                    deadline = time.monotonic() + 5.0
+                    while not pid_path.is_file() or not pid_path.read_text(encoding="utf-8").strip():
+                        if time.monotonic() >= deadline:
+                            raise AssertionError("grandchild helper did not start")
+                        time.sleep(0.01)
+                    raise KeyboardInterrupt("simulated cancel")
+
+            gc_pid = None
+            try:
+                with patch.object(vm_adapter.selectors, "DefaultSelector", _CancelOnReadySelector):
+                    with self.assertRaises(KeyboardInterrupt):
+                        vm_adapter._run_proc_capped(
+                            [str(entry)], 10.0, {"PATH": os.environ.get("PATH", os.defpath)}, 4096
+                        )
+                gc_pid = int(pid_path.read_text(encoding="utf-8").strip())
+                self.assertTrue(_lock_is_free(lock_path), "grandchild delete helper lock must be released on cancel")
+                self.assertFalse(_pid_alive(gc_pid), "grandchild delete helper must be dead and reaped on cancel")
+            finally:
+                if gc_pid is not None:
+                    try:
+                        os.kill(gc_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
 
 
 if __name__ == "__main__":

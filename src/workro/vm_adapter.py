@@ -204,55 +204,129 @@ def _build_env(source_env, allowlist):
     return out
 
 
-def _kill_process_group(proc, *, graceful_s=0.5):
-    """Terminate a child process group cleanly (SIGTERM grace, then SIGKILL)."""
-    if os.name != "posix":
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        return
-    if graceful_s > 0:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=graceful_s)
-        except subprocess.TimeoutExpired:
-            pass
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except OSError:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-
-
-def _terminate_child(proc, *, new_session, graceful_s):
-    if new_session:
-        _kill_process_group(proc, graceful_s=graceful_s)
+def _reap_process_group(proc, *, reap_timeout_s=2.0):
+    """SIGKILL every process in proc's process group and wait/reap before returning."""
+    if os.name == "posix":
+        pgid = proc.pid
+        deadline = time.monotonic() + max(0.0, float(reap_timeout_s))
+        while True:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                break
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                break
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=0.05)
+                except subprocess.TimeoutExpired:
+                    pass
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                pass
+            except OSError:
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
     else:
         try:
             proc.kill()
         except OSError:
             pass
+    if proc.poll() is None:
+        try:
+            proc.wait()
+        except OSError:
+            pass
+
+
+def _kill_process_group(proc, *, graceful_s=0.5, escalate_sig=None, reap_timeout_s=2.0):
+    """Terminate a child process group cleanly (graceful signal, then SIGKILL + reap)."""
+    if os.name != "posix":
+        _reap_process_group(proc, reap_timeout_s=reap_timeout_s)
+        return
+    if graceful_s > 0:
+        if escalate_sig is not None:
+            term_s = min(0.1, graceful_s / 2.0)
+            esc_s = max(0.0, graceful_s - term_s)
+        else:
+            term_s = graceful_s
+            esc_s = 0.0
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            if proc.poll() is None:
+                try:
+                    proc.wait()
+                except OSError:
+                    pass
+            return
+        except OSError:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=term_s)
+            except subprocess.TimeoutExpired:
+                pass
+        if escalate_sig is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, escalate_sig)
+            except ProcessLookupError:
+                if proc.poll() is None:
+                    try:
+                        proc.wait()
+                    except OSError:
+                        pass
+                return
+            except OSError:
+                pass
+            if esc_s > 0 and proc.poll() is None:
+                try:
+                    proc.wait(timeout=esc_s)
+                except subprocess.TimeoutExpired:
+                    pass
+    _reap_process_group(proc, reap_timeout_s=reap_timeout_s)
+
+
+def _wait_process_group_exit(pgid, deadline, argv, timeout):
+    """Wait until no processes remain in pgid; raise TimeoutExpired if deadline elapses."""
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        except OSError:
+            return
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        time.sleep(min(0.01, rem))
 
 
 def _run_proc_capped(
     argv, timeout, env, max_stdout_bytes, *,
     capture_stderr=False, max_stderr_bytes=65536, on_spawn=None,
-    graceful_kill_s=0.5, new_session=True, cwd=None,
+    graceful_kill_s=0.5, escalate_sig=None, cwd=None,
 ):
-    """Run argv with monotonic timeout and capped output (optional own process group)."""
+    """Run argv in its own process group/session with monotonic timeout, capped output, and full group reap."""
     deadline = time.monotonic() + max(0.0, float(timeout))
     stderr_target = subprocess.PIPE if capture_stderr else subprocess.DEVNULL
-    use_new_session = bool(new_session and os.name == "posix")
+    use_new_session = os.name == "posix"
+    eff_escalate = (
+        getattr(signal, "SIGUSR1", None)
+        if (escalate_sig is None and graceful_kill_s > 0 and use_new_session)
+        else escalate_sig
+    )
     try:
         proc = subprocess.Popen(
             list(argv), shell=False, stdin=subprocess.DEVNULL,
@@ -290,8 +364,7 @@ def _run_proc_capped(
                             continue
                         out_total += len(data)
                         if out_total > max_stdout_bytes:
-                            _terminate_child(proc, new_session=use_new_session, graceful_s=graceful_kill_s)
-                            proc.wait()
+                            _kill_process_group(proc, graceful_s=graceful_kill_s, escalate_sig=eff_escalate)
                             return None, None, b"".join(err_chunks), "output_overflow"
                         out_chunks.append(data)
                     else:
@@ -305,14 +378,17 @@ def _run_proc_capped(
                             err_chunks.append(keep)
                             err_total += len(keep)
         rc = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        if use_new_session:
+            _wait_process_group_exit(proc.pid, deadline, argv, timeout)
     except subprocess.TimeoutExpired:
-        _terminate_child(proc, new_session=use_new_session, graceful_s=graceful_kill_s)
-        proc.wait()
+        _kill_process_group(proc, graceful_s=graceful_kill_s, escalate_sig=eff_escalate)
         return None, None, b"".join(err_chunks), "outer_timeout"
     except OSError:
-        _terminate_child(proc, new_session=use_new_session, graceful_s=graceful_kill_s)
-        proc.wait()
+        _kill_process_group(proc, graceful_s=graceful_kill_s, escalate_sig=eff_escalate)
         return None, None, b"".join(err_chunks), "exec_failed"
+    except BaseException:
+        _kill_process_group(proc, graceful_s=0.0)
+        raise
     finally:
         if on_spawn is not None:
             on_spawn(None)

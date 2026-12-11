@@ -109,7 +109,10 @@ with (STATE / "calls.jsonl").open("a", encoding="utf-8") as fh:
     }}) + "\\n")
 
 if argv == ["--list"]:
-    sys.stdout.write(json.dumps({{"providers": CFG.get("providers", [])}}) + "\\n")
+    if "list_providers_doc" in CFG:
+        sys.stdout.write(json.dumps(CFG["list_providers_doc"]) + "\\n")
+    else:
+        sys.stdout.write(json.dumps({{"providers": CFG.get("providers", [])}}) + "\\n")
     sys.exit(CFG.get("list_providers_rc", 0))
 
 if len(argv) < 2:
@@ -124,9 +127,10 @@ def _spawn_grandchild(marker_name):
 
 if act == "accounts":
     a_rc = CFG.get("accounts_rc", 0)
+    if "accounts_doc" in CFG:
+        sys.stdout.write(json.dumps(CFG["accounts_doc"]) + "\\n")
+        sys.exit(a_rc)
     if a_rc != 0:
-        if "accounts_doc" in CFG:
-            sys.stdout.write(json.dumps(CFG["accounts_doc"]) + "\\n")
         sys.exit(a_rc)
     sys.stdout.write(json.dumps({{"accounts": CFG.get("accounts", [])}}) + "\\n")
     sys.exit(0)
@@ -1376,6 +1380,187 @@ class KeylessEntryTests(unittest.TestCase):
                         pass
             finally:
                 conn.close()
+
+    def test_f4_zero_exit_quiet_http_stops_quietly_no_exec_no_delete(self):
+        # F4 regression: provider wrapper exiting 0 while reporting HTTP 401/403/429 on push
+        # MUST stop quietly (record cooldown + quiet_stop, no exec-json, no delete on release).
+        for code in (429, 401, 403):
+            with self.subTest(push_http_status=code), config_test_dir() as tmp:
+                root = Path(tmp)
+                cfg = _default_provider_cfg()
+                provider, cfg_path, p_state = _write_fake_provider(root, cfg)
+                vm_state = root / "state"
+                tarball = _make_tarball(root / "repo.tar")
+                env = {
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "PROVIDER_CMD": str(provider),
+                    "PROVIDER_REPO": "example/repo",
+                    "VM_STATE": str(vm_state),
+                }
+                rc_acq, acq, _ = _run_shim_cli(["acquire"], env=env)
+                self.assertEqual(rc_acq, 0)
+                handle = acq["handle"]
+
+                # Provider wrapper exits 0 on push but reports quiet HTTP status in JSON payload.
+                cfg["push"] = {"rc": 0, "doc": {"status": "ok", "http_status": code, "retry_after": 600}}
+                cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+                rc_run, doc_run, _ = _run_shim_cli(
+                    ["run", handle, "--tarball", str(tarball), "--suite-cmd", "true", "--timeout", "30"],
+                    env=env,
+                )
+                expected_run_rc = 3 if code == 429 else 4
+                self.assertEqual(rc_run, expected_run_rc, f"zero-exit push HTTP {code} must stop quietly: {doc_run}")
+                self.assertEqual(doc_run["status"], "error")
+                self.assertEqual(doc_run["error"], "provider_cooldown_triggered")
+                self.assertEqual(doc_run["http_status"], code)
+                self.assertTrue(doc_run["ambiguous"])
+
+                # No exec-json call may be dispatched after push reports 401/403/429.
+                calls = _read_provider_calls(p_state)
+                self.assertEqual(
+                    [c for c in calls if len(c["argv"]) >= 2 and c["argv"][1] == "exec-json"],
+                    [],
+                    "exec-json must not be called after zero-exit quiet HTTP status on push",
+                )
+
+                # Cooldown and quiet_stop must be persisted, and run_claim cleared.
+                cd_rows = _db_query(vm_state, "SELECT http_status, post_create, reason FROM cooldown")
+                self.assertEqual(len(cd_rows), 1)
+                self.assertEqual(cd_rows[0]["http_status"], code)
+                self.assertEqual(cd_rows[0]["post_create"], 1)
+                self.assertEqual(cd_rows[0]["reason"], "push_cooldown")
+                slot_rows = _db_query(vm_state, "SELECT quiet_stop, quiet_stop_http_status FROM slot")
+                self.assertEqual(slot_rows[0]["quiet_stop"], 1)
+                self.assertEqual(slot_rows[0]["quiet_stop_http_status"], code)
+                self.assertEqual(_db_query(vm_state, "SELECT * FROM run_claim"), [])
+
+                # Subsequent release MUST NOT dispatch delete and MUST keep slot retained.
+                rc_rel, doc_rel, _ = _run_shim_cli(["release", handle], env=env)
+                self.assertEqual(rc_rel, 4)
+                self.assertTrue(doc_rel["ambiguous"])
+                self.assertEqual(doc_rel["http_status"], code)
+                self.assertEqual(doc_rel["reason"], "cooldown_active")
+                calls_after_rel = _read_provider_calls(p_state)
+                self.assertEqual(
+                    [c for c in calls_after_rel if len(c["argv"]) >= 2 and c["argv"][1] == "delete"],
+                    [],
+                    "release must not dispatch delete after zero-exit quiet HTTP status on push",
+                )
+                self.assertEqual(len(_db_query(vm_state, "SELECT * FROM slot")), 1)
+
+        # Also verify zero-exit HTTP 429 on probe steps (caps, accounts, slots) and reconcile list.
+        for step in ("caps", "accounts", "slots"):
+            with self.subTest(probe_step=step), config_test_dir() as tmp:
+                root = Path(tmp)
+                cfg = _default_provider_cfg()
+                if step == "caps":
+                    cfg["caps"]["http_status"] = 429
+                elif step == "accounts":
+                    cfg["accounts_doc"] = {"accounts": ["acct-1"], "http_status": 429}
+                elif step == "slots":
+                    cfg["slots"]["http_status"] = 429
+                provider, _, p_state = _write_fake_provider(root, cfg)
+                vm_state = root / "state"
+                env = {
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "PROVIDER_CMD": str(provider),
+                    "PROVIDER_REPO": "example/repo",
+                    "VM_STATE": str(vm_state),
+                }
+                rc_acq, doc_acq, _ = _run_shim_cli(["acquire"], env=env)
+                self.assertEqual(rc_acq, 3, f"zero-exit {step} 429 must trigger cooldown: {doc_acq}")
+                self.assertEqual(doc_acq["status"], "cooling_down")
+                self.assertEqual(doc_acq["http_status"], 429)
+                self.assertEqual(
+                    [c for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2 and c["argv"][1] == "create"],
+                    [],
+                )
+                self.assertEqual(_db_query(vm_state, "SELECT http_status FROM cooldown")[0]["http_status"], 429)
+
+        with self.subTest(step="reconcile_list"), config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            cfg["create"] = {"rc": 5, "doc": {"ambiguous": True}}
+            provider, cfg_path, p_state = _write_fake_provider(root, cfg)
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            rc_acq, _, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc_acq, 5)
+            corr_id = _db_query(vm_state, "SELECT correlation_id FROM slot")[0]["correlation_id"]
+            cfg["list"] = {
+                "rc": 0,
+                "doc": {
+                    "authoritative": True,
+                    "machines": [{"vm_id": "vm-orphan", "correlation_id": corr_id, "ownership": "own"}],
+                    "http_status": 429,
+                },
+            }
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            rc_rec, doc_rec, _ = _run_shim_cli(["reconcile"], env=env)
+            self.assertEqual(rc_rec, 4)
+            self.assertEqual(doc_rec["http_status"], 429)
+            self.assertEqual(
+                [c for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2 and c["argv"][1] == "delete"],
+                [],
+                "reconcile must not dispatch delete when list reports zero-exit 429",
+            )
+            self.assertEqual(_db_query(vm_state, "SELECT http_status FROM cooldown")[0]["http_status"], 429)
+
+    def test_f5_shim_delete_timeout_kills_and_reaps_grandchild_delete_helper(self):
+        # F5 regression: when shim's --delete-timeout expires first, the entire delete provider
+        # process group (including its grandchild helper) MUST be killed and reaped before shim exits.
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            cfg["delete"] = {"rc": 0, "spawn_grandchild_and_hang": True}
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            cfg_dir = _write_adapter_config(root, provider_cmd=provider)
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "WORKRO_CONFIG_DIR": str(cfg_dir),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            acq_adapter = VMLeaseAdapter(env=env, timeout=30.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
+            lease = acq_adapter.acquire()
+            self.assertEqual(lease.status, "leased")
+
+            # Outer adapter timeout (15s) is much larger than shim's --delete-timeout (1s),
+            # so shim's own delete timeout fires first.
+            dpids = None
+            try:
+                rel_adapter = VMLeaseAdapter(env=env, timeout=15.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
+                rel = rel_adapter.release(lease, args=["--delete-timeout", "1"])
+                self.assertEqual(rel.status, "unknown")
+                dpids = json.loads((p_state / "delete_pids.json").read_text(encoding="utf-8"))
+                self.assertFalse(
+                    _pid_alive(dpids["provider_pid"]),
+                    "provider delete leader must be dead and reaped when --delete-timeout expires",
+                )
+                self.assertFalse(
+                    _pid_alive(dpids["grandchild_pid"]),
+                    "grandchild delete helper must be killed and reaped before shim exits on --delete-timeout",
+                )
+                self.assertIn(
+                    _db_query(vm_state, "SELECT state FROM slot")[0]["state"],
+                    ("retained", "releasing"),
+                    "slot must remain occupied after delete timeout",
+                )
+            finally:
+                if dpids:
+                    for key in ("grandchild_pid", "provider_pid"):
+                        try:
+                            os.kill(dpids[key], signal.SIGKILL)
+                        except OSError:
+                            pass
 
 
 if __name__ == "__main__":

@@ -413,6 +413,14 @@ def _verify_db_inode(conn: sqlite3.Connection, sess_fd: int, sess_path: Path, ex
         raise OSError("state db inode mismatch")
 
 
+def _set_db_busy_timeout(conn: sqlite3.Connection, deadline: float) -> None:
+    rem_s = deadline - time.monotonic()
+    if rem_s <= 0:
+        raise sqlite3.OperationalError("operation deadline exceeded")
+    rem_ms = min(MAX_DB_BUSY_MS, max(1, int(rem_s * 1000)))
+    conn.execute(f"PRAGMA busy_timeout = {rem_ms}")
+
+
 def _open_state_db(sess_fd: int, sess_path: Path, deadline: float) -> sqlite3.Connection:
     _validate_db_files(sess_fd)
     try:
@@ -435,13 +443,11 @@ def _open_state_db(sess_fd: int, sess_path: Path, deadline: float) -> sqlite3.Co
         try:
             _verify_db_inode(conn, sess_fd, sess_path, expected_stat)
             while True:
-                rem_s = deadline - time.monotonic()
-                if rem_s <= 0:
-                    raise sqlite3.OperationalError("operation deadline exceeded")
-                conn.execute(f"PRAGMA busy_timeout = {min(MAX_DB_BUSY_MS, max(1, int(rem_s * 1000)))}")
+                _set_db_busy_timeout(conn, deadline)
                 try:
                     conn.execute("PRAGMA journal_mode = WAL")
                     conn.execute("PRAGMA synchronous = FULL")
+                    _set_db_busy_timeout(conn, deadline)
                     conn.execute("BEGIN IMMEDIATE")
                     try:
                         for stmt in _SCHEMA_STMTS:
@@ -471,11 +477,7 @@ def _open_state_db(sess_fd: int, sess_path: Path, deadline: float) -> sqlite3.Co
 
 @contextmanager
 def _tx(conn: sqlite3.Connection, deadline: float) -> Iterator[sqlite3.Connection]:
-    rem_s = deadline - time.monotonic()
-    if rem_s <= 0:
-        raise sqlite3.OperationalError("operation deadline exceeded")
-    rem_ms = min(MAX_DB_BUSY_MS, max(1, int(rem_s * 1000)))
-    conn.execute(f"PRAGMA busy_timeout = {rem_ms}")
+    _set_db_busy_timeout(conn, deadline)
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
@@ -570,14 +572,14 @@ def _set_active_provider(proc: Optional[subprocess.Popen]) -> None:
 
 def _handle_term_signal(signum: int, _frame: Any) -> None:
     if _ACTIVE_PROVIDER_PROC is not None:
-        _kill_process_group(_ACTIVE_PROVIDER_PROC, graceful_s=0.0)
+        _kill_process_group(_ACTIVE_PROVIDER_PROC, graceful_s=0.0, reap_timeout_s=0.3)
     os._exit(128 + signum)
 
 
 def _run_provider(
     argv: Sequence[str], *, deadline: float, cap_s: Optional[float] = None,
     max_stdout_bytes: int = CONTROL_MAX_STDOUT_BYTES, extra_env: Optional[Dict[str, str]] = None,
-    new_session: bool = True, cwd: Optional[str] = None,
+    cwd: Optional[str] = None,
 ) -> Tuple[Optional[int], bytes, Optional[str]]:
     rem = deadline - time.monotonic()
     if rem <= 0:
@@ -588,7 +590,7 @@ def _run_provider(
     rc, out, _, fail = _run_proc_capped(
         argv, min(rem, cap_s) if cap_s is not None else rem, child_env, max_stdout_bytes,
         capture_stderr=False, on_spawn=_set_active_provider, graceful_kill_s=0.0,
-        new_session=new_session, cwd=cwd,
+        cwd=cwd,
     )
     return rc, (out or b""), ("provider_timeout" if fail == "outer_timeout" else fail)
 
@@ -788,20 +790,6 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
     if env_err:
         return _emit({"status": "denied", "reason": env_err}, 2)
 
-    explicit = args.provider or os.environ.get("PROVIDER_ID")
-    if explicit is not None:
-        if not _PROVIDER_ID_RE.fullmatch(explicit):
-            return _emit({"status": "denied", "reason": "invalid_provider_id"}, 2)
-        providers = [explicit]
-    else:
-        rc, out, _ = _run_provider([provider_cmd, "--list"], deadline=deadline)
-        providers = _parse_token_list(out, "providers", _PROVIDER_ID_RE) if rc == 0 else None
-        if not providers:
-            return _emit({"status": "denied", "reason": "provider_contract_unverified"}, 2)
-
-    chosen: Optional[Tuple[str, str, Dict[str, Any]]] = None
-    saw_mode_b = saw_saturated = saw_egress = saw_contract_err = False
-
     def _probe_cooldown(pid: str, account: Optional[str], doc: Optional[Dict[str, Any]], reason: str) -> Optional[int]:
         code, ra = _http_and_retry(doc)
         if code in QUIET_HTTP_CODES:
@@ -810,15 +798,32 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
             return _emit({"status": "cooling_down", "http_status": code, "reason": "provider_cooldown"}, 3)
         return None
 
+    explicit = args.provider or os.environ.get("PROVIDER_ID")
+    if explicit is not None:
+        if not _PROVIDER_ID_RE.fullmatch(explicit):
+            return _emit({"status": "denied", "reason": "invalid_provider_id"}, 2)
+        providers = [explicit]
+    else:
+        rc, out, _ = _run_provider([provider_cmd, "--list"], deadline=deadline)
+        cd_rc = _probe_cooldown("provider", None, _decode_json_object(out), "list_providers_cooldown")
+        if cd_rc is not None:
+            return cd_rc
+        providers = _parse_token_list(out, "providers", _PROVIDER_ID_RE) if rc == 0 else None
+        if not providers:
+            return _emit({"status": "denied", "reason": "provider_contract_unverified"}, 2)
+
+    chosen: Optional[Tuple[str, str, Dict[str, Any]]] = None
+    saw_mode_b = saw_saturated = saw_egress = saw_contract_err = False
+
     def _probe_caps(pid: str, account: Optional[str]) -> Tuple[Optional[Dict[str, Any]], Optional[int]]:
         nonlocal saw_mode_b, saw_egress, saw_contract_err
         argv = [provider_cmd, pid, "caps"] + ([account] if account is not None else [])
         c_rc, c_out, _ = _run_provider(argv, deadline=deadline)
         c_doc = _decode_json_object(c_out)
+        cd_rc = _probe_cooldown(pid, account, c_doc, "caps_cooldown")
+        if cd_rc is not None:
+            return None, cd_rc
         if c_rc != 0:
-            cd_rc = _probe_cooldown(pid, account, c_doc, "caps_cooldown")
-            if cd_rc is not None:
-                return None, cd_rc
             if c_rc == 2 and isinstance(c_doc, dict) and c_doc.get("egress_denied") is True:
                 saw_egress = True
             else:
@@ -844,11 +849,11 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
             continue
 
         rc, out, _ = _run_provider([provider_cmd, pid, "accounts"], deadline=deadline)
+        doc = _decode_json_object(out)
+        cd_rc = _probe_cooldown(pid, None, doc, "accounts_cooldown")
+        if cd_rc is not None:
+            return cd_rc
         if rc != 0:
-            doc = _decode_json_object(out)
-            cd_rc = _probe_cooldown(pid, None, doc, "accounts_cooldown")
-            if cd_rc is not None:
-                return cd_rc
             if rc == 2 and isinstance(doc, dict) and doc.get("egress_denied") is True:
                 saw_egress = True
             else:
@@ -868,10 +873,10 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
 
             s_rc, s_out, _ = _run_provider([provider_cmd, pid, "slots", account], deadline=deadline)
             s_doc = _decode_json_object(s_out)
+            cd_rc = _probe_cooldown(pid, account, s_doc, "slots_cooldown")
+            if cd_rc is not None:
+                return cd_rc
             if s_rc != 0:
-                cd_rc = _probe_cooldown(pid, account, s_doc, "slots_cooldown")
-                if cd_rc is not None:
-                    return cd_rc
                 saw_contract_err = True; continue
             total_slots = _validate_slots_doc(s_doc)
             if total_slots is None:
@@ -1014,11 +1019,11 @@ def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connecti
             [provider_cmd, pid, "push", vm_id, staged_name, remote_tar],
             deadline=deadline, cap_s=PUSH_TIMEOUT_CAP_S, cwd=push_cwd,
         )
+        p_doc = _decode_json_object(p_out)
+        code, ra = _http_and_retry(p_doc)
+        if code in QUIET_HTTP_CODES:
+            return _record_cooldown_and_clear_claim(code, ra, "push_cooldown")
         if p_rc != 0:
-            p_doc = _decode_json_object(p_out)
-            code, ra = _http_and_retry(p_doc)
-            if code in QUIET_HTTP_CODES:
-                return _record_cooldown_and_clear_claim(code, ra, "push_cooldown")
             _clear_run_claim()
             if p_rc == 2:
                 return _emit_run_err("egress_denied" if (isinstance(p_doc, dict) and p_doc.get("egress_denied") is True) else "push_denied", 2)
@@ -1100,8 +1105,8 @@ def _cmd_release(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
         pid, account, vm_id = ids
         conn.execute("UPDATE slot SET state = 'releasing', claim_pid = ?, claim_token = ? WHERE id = 1 AND handle = ? AND state = 'leased'", (os.getpid(), claim_token, args.handle))
 
-    # Run provider delete in shim's own process group (new_session=False) so adapter SIGKILL kills both (Finding 5).
-    d_rc, d_out, d_fail = _run_provider([provider_cmd, pid, "delete", vm_id, account], deadline=deadline, new_session=False)
+    # Start delete in its own process group/session so timeout/cancel kills & reaps all delete helpers (Finding 5).
+    d_rc, d_out, d_fail = _run_provider([provider_cmd, pid, "delete", vm_id, account], deadline=deadline)
     code, ra = _http_and_retry(_decode_json_object(d_out))
 
     with _tx(conn, deadline):
@@ -1157,13 +1162,15 @@ def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float)
         conn.execute("UPDATE slot SET state = 'retained', claim_pid = NULL, claim_token = NULL WHERE id = 1 AND owner_token = ? AND claim_token = ?", (owner_token, claim_token))
 
     l_rc, l_out, l_fail = _run_provider([provider_cmd, pid, "list", account, corr_id], deadline=deadline)
-    if l_rc != 0:
-        code, ra = _http_and_retry(_decode_json_object(l_out))
+    code, ra = _http_and_retry(_decode_json_object(l_out))
+    if code in QUIET_HTTP_CODES:
         with _tx(conn, deadline):
             _revert_retained()
-            if code in QUIET_HTTP_CODES:
-                _persist_cooldown_in_tx(conn, provider=pid, account=account, http_status=code, handle=handle, post_create=True, reason="reconcile_list_cooldown", retry_after_s=ra)
-                return _emit({"ambiguous": True, "http_status": code, "reason": "reconcile_cooldown"}, 4)
+            _persist_cooldown_in_tx(conn, provider=pid, account=account, http_status=code, handle=handle, post_create=True, reason="reconcile_list_cooldown", retry_after_s=ra)
+            return _emit({"ambiguous": True, "http_status": code, "reason": "reconcile_cooldown"}, 4)
+    if l_rc != 0:
+        with _tx(conn, deadline):
+            _revert_retained()
         return _emit({"ambiguous": True, "reason": l_fail or "reconcile_list_failed"}, 5)
 
     rows = _parse_authoritative_list(l_out)
@@ -1267,8 +1274,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     signal.signal(sig, signal.SIG_IGN)
                 except (OSError, ValueError):
                     pass
+        sig_usr1 = getattr(signal, "SIGUSR1", None)
+        if sig_usr1 is not None:
+            try:
+                signal.signal(sig_usr1, _handle_term_signal)
+            except (OSError, ValueError):
+                pass
     else:
-        for sig_name in ("SIGINT", "SIGTERM"):
+        for sig_name in ("SIGINT", "SIGTERM", "SIGUSR1"):
             sig = getattr(signal, sig_name, None)
             if sig is not None:
                 try:
