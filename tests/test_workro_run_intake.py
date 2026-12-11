@@ -435,6 +435,40 @@ class WorkroRunIntakeScopeAndFallbackStubTests(unittest.TestCase):
             return []
         return [json.loads(ln) for ln in self.workro_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
 
+    def test_intake_allows_unittest_discover_with_non_python_fixtures(self) -> None:
+        _init_git_repo(
+            self.repo_dir,
+            self.home,
+            {
+                "src/workro/example.py": "example_setting = 1\n",
+                "tests/test_example.py": "from workro.example import example_setting\n",
+                "tests/test_example_extra.py": "import workro.example\n",
+                "tests/fixtures/example/settings.txt": "sample value: 1\n",
+                "tests/fixtures/example/driver.sh": "printf '%s\\n' sample\n",
+            },
+        )
+        task_file = self.tmp / "task-discover.md"
+        task_file.write_text("Update `example_setting` and its tests.\n", encoding="utf-8")
+
+        proc = self._run_driver([
+            "--task-file", str(task_file),
+            "--repo", REPO_KEY,
+            "--allowed-file", "src/workro/example.py",
+            "--allowed-file", "tests/test_example.py",
+            "--allowed-file", "tests/test_example_extra.py",
+            "--verify", "python3 -m unittest discover -s tests",
+            "--data-level", "normal",
+            "--title", "verify the test suite",
+            "--state-dir", str(self.state_dir),
+            "--run-id", "sc-discover",
+            "--poll-interval", "0.01",
+            "--timeout", "5",
+        ])
+
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+        self.assertNotIn("not-parseable-test:", proc.stderr)
+        self.assertIn("dispatch", [call[2] for call in self._workro_calls()])
+
     def test_intake_refuses_outside_reference_before_any_dispatch_and_prints_details(self) -> None:
         task_file = self.tmp / "task-outside.md"
         task_file.write_text(
