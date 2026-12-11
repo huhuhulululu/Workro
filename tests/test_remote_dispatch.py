@@ -2472,6 +2472,45 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(self.ledger_bytes(), before_bytes)
         self.assertEqual(_parse_fake_log(self.fake_log), [])
 
+    def test_same_attempt_remote_pre_submit_failure_reroutes_to_local_without_spec_collision(self) -> None:
+        self._prepare_remote_routed_node(item_ref="impl-reroute")
+
+        # First lane (codex-vm) writes its spec file and fails before submit (proven pre-launch exit 9 + absent ref).
+        def remote_pre_fail(argv, **kwargs):
+            if "ls-remote" in argv:
+                return 0, "", ""
+            return 9, "", "proven pre-launch rejection"
+
+        code1, rows1, _ = self.invoke(
+            "dispatch", "impl-reroute", "--spec-file", str(self.spec_file), runner=remote_pre_fail
+        )
+        self.assertEqual((code1, rows1[0]["status"], rows1[0]["failure_class"]), (1, "before_submit_point", "pre_submit_failure"))
+        remote_spec = rows1[0]["spec_file"]
+        self.assertIsNotNone(remote_spec)
+        self.assertTrue(Path(remote_spec).is_file())
+        self.assertTrue(remote_spec.endswith("attempt-1-codex-vm.spec.txt"))
+
+        # Engine reroutes within the SAME attempt (attempt=1, fence=1) to local_orca_worker.
+        rcode, rrows, _ = self.route_node("impl-reroute")
+        self.assertEqual((rcode, rrows[0]["decision"]["lane_id"], rrows[0]["decision"]["placement"]), (0, "local_orca_worker", "local"))
+
+        # Second lane launches without spec_file_already_exists collision and writes its own lane-scoped spec file.
+        local_runner, local_calls = self.make_runner()
+        code2, rows2, _ = self.invoke(
+            "dispatch", "impl-reroute", "--spec-file", str(self.spec_file), runner=local_runner
+        )
+        self.assertEqual(code2, 0, rows2)
+        self.assertTrue(rows2[0]["dispatched"])
+        self.assertEqual((rows2[0]["status"], rows2[0]["lane"], rows2[0]["attempt_id"]), ("submitted", "local_orca_worker", 1))
+        local_spec = rows2[0]["spec_file"]
+        self.assertIsNotNone(local_spec)
+        self.assertTrue(Path(local_spec).is_file())
+        self.assertTrue(local_spec.endswith("attempt-1-local_orca_worker.spec.txt"))
+        self.assertNotEqual(local_spec, remote_spec)
+        ws_calls = [c for c, _ in local_calls if c[:3] == ["orca", "orchestration", "worker-start"]]
+        self.assertEqual(len(ws_calls), 1)
+        self.assertEqual(ws_calls[0][ws_calls[0].index("--spec-file") + 1], local_spec)
+
 
 if __name__ == "__main__":
     unittest.main()
