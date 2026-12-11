@@ -60,7 +60,7 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         local_exec["remote_dispatch"] = {
             "script": _FAKE_REMOTE_SCRIPT,
             "host": "synth-remote-host",
-            "worktree": "synth-wt/slot-1",
+            "worktree": f"id:wt-1::{self.repo_dir}",
             "where": "cloud",
             "wait_timeout_s": 5400,
         }
@@ -141,6 +141,9 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         base_runner, calls = self.make_runner(dispatch_id=dispatch_id)
 
         def dual(cmd, **kwargs):
+            if cmd and cmd[0] == "ssh":
+                p = subprocess.run(["/bin/sh", "-c", cmd[-1]], capture_output=True, text=True, check=False)
+                return exec_local.CommandResult(p.returncode, p.stdout, p.stderr)
             if cmd and cmd[0] == _FAKE_REMOTE_SCRIPT:
                 calls.append(list(cmd))
                 out = json.dumps(
@@ -363,6 +366,9 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
             base_runner, calls = self.make_runner(dispatch_id=dispatch_id)
 
             def runner(cmd, **kwargs):
+                if cmd and cmd[0] == "ssh":
+                    p = subprocess.run(["/bin/sh", "-c", cmd[-1]], capture_output=True, text=True, check=False)
+                    return exec_local.CommandResult(p.returncode, p.stdout, p.stderr)
                 if cmd and cmd[0] == _FAKE_REMOTE_SCRIPT:
                     calls.append(list(cmd))
                     task = cmd[cmd.index("--task") + 1]
@@ -406,6 +412,85 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         with patch.object(exec_local, "_count_ledger_submitted_unsettled", return_value=0):
             code_ok, rows_ok, _ = self.invoke("dispatch", "loc-2", "--spec-file", str(self.spec_file), runner=r_l2)
         self.assertEqual((code_ok, rows_ok[0]["dispatched"]), (0, True), rows_ok)
+
+
+class DispatchRuleBindingAndLoadDeltaTests(CliFlowMixin, unittest.TestCase):
+    def test_dispatch_missing_agents_md_refuses_zero_launches(self) -> None:
+        # Remove AGENTS.md from commit while leaving an uncommitted copy on disk:
+        # dispatch_node must refuse early (before invoking execute_local) based on committed base_sha.
+        self.git(self.repo_dir, "rm", "-q", "AGENTS.md")
+        self.git(self.repo_dir, "commit", "-q", "-m", "remove committed agents")
+        self.base_sha = self.git(self.repo_dir, "rev-parse", "HEAD")
+        (self.repo_dir / "AGENTS.md").write_text("# Uncommitted rules should not satisfy guard\n", encoding="utf-8")
+        self.intake_plan_claim(item_ref="impl-no-rules", owned_files=["src/app.py"])
+        self.assertEqual(self.route_node("impl-no-rules")[0], 0)
+        before = self.ledger_bytes()
+        runner, calls = self.make_runner(dispatch_id="ctx_no_rules")
+        with patch("workro.dispatch.exec_local.execute_local", side_effect=AssertionError("launcher must not be invoked")) as spy_exec:
+            code, rows, _ = self.invoke("dispatch", "impl-no-rules", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual((code, rows[0]["dispatched"], rows[0]["reason"]), (1, False, "rules_file_unreadable"))
+        spy_exec.assert_not_called()
+        self.assertFalse(any(argv[:3] == ["orca", "orchestration", "worker-start"] for argv, _ in calls))
+        self.assertEqual(self.ledger_bytes(), before)
+
+    def test_dispatch_rules_digest_mismatch_at_launch_refuses_zero_launches(self) -> None:
+        import dataclasses
+
+        self.intake_plan_claim(item_ref="impl-mismatch", owned_files=["src/app.py"])
+        self.assertEqual(self.route_node("impl-mismatch")[0], 0)
+        before = self.ledger_bytes()
+        runner, calls = self.make_runner(dispatch_id="ctx_mismatch")
+        real_exec = exec_local.execute_local
+
+        def tamper_digest_before_exec(record, *args, **kwargs):
+            return real_exec(dataclasses.replace(record, rules_digest="0" * 64), *args, **kwargs)
+
+        with patch("workro.dispatch.exec_local.execute_local", side_effect=tamper_digest_before_exec):
+            code, rows, _ = self.invoke("dispatch", "impl-mismatch", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual((code, rows[0]["dispatched"], rows[0]["reason"]), (1, False, "rules_digest_mismatch"))
+        self.assertFalse(any(argv[:3] == ["orca", "orchestration", "worker-start"] for argv, _ in calls))
+        self.assertEqual(self.ledger_bytes(), before)
+
+    def test_dispatch_report_accept_binds_rules_digest_and_local_load_delta(self) -> None:
+        from pathlib import Path
+        from workro import load_telemetry, rule_bundle
+
+        expected_digest = rule_bundle.rules_digest(self.repo_dir)
+        before_sample = {"loadavg": [1.0, 2.0, 3.0], "writer_processes": 1}
+        after_sample = {"loadavg": [2.25, 1.5, 3.0], "writer_processes": 3}
+        self.intake_plan_claim(item_ref="impl-rules-ok", owned_files=["src/app.py"])
+        self.assertEqual(self.route_node("impl-rules-ok")[0], 0)
+        runner, _ = self.make_runner(dispatch_id="ctx_rules_ok")
+        with patch.object(load_telemetry, "sample_local_load", return_value=before_sample):
+            dcode, drows, _ = self.invoke("dispatch", "impl-rules-ok", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(dcode, 0, drows)
+        self.assertEqual(drows[0]["rules_digest"], expected_digest)
+
+        wt = Path(drows[0]["worktree_path"])
+        (wt / "src/app.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
+        self.git(wt, "add", "src/app.py")
+        self.git(wt, "commit", "-m", "implement impl-rules-ok")
+        tip_sha = self.git(wt, "rev-parse", "HEAD")
+
+        self.report_file.write_text(json.dumps({"dispatch_id": "ctx_rules_ok", "exit_code": 0}), encoding="utf-8")
+        with patch.object(load_telemetry, "sample_local_load", return_value=after_sample):
+            rcode, rrows, _ = self.invoke("report", "impl-rules-ok", "--file", str(self.report_file))
+        self.assertEqual(rcode, 0, rrows)
+        self.assertEqual(rrows[0]["rules_digest"], expected_digest)
+
+        events = Ledger(self.state).read_events()
+        sub_ev = next(e for e in reversed(events) if e["type"] == "submit" and e["node"] == "impl-rules-ok")
+        rec_ev = next(e for e in reversed(events) if e["type"] == "receipt" and e["node"] == "impl-rules-ok")
+        self.assertEqual(sub_ev["rules_digest"], expected_digest)
+        self.assertEqual(sub_ev["local_load_before"], before_sample)
+        self.assertEqual(rec_ev["rules_digest"], expected_digest)
+        self.assertEqual(rec_ev["local_load_delta"], {"loadavg": [1.25, -0.5, 0.0], "writer_processes": 2})
+
+        self.seed_trusted_review(wt, tip_sha, review_node="rev-rules-ok")
+        acode, arows, _ = self.invoke("accept", "impl-rules-ok", "--review-node", "rev-rules-ok", runner=runner)
+        self.assertEqual(acode, 0, arows)
+        self.assertEqual(arows[0]["rules_digest"], expected_digest)
+        self.assertEqual(arows[0]["ledger_event"]["rules_digest"], expected_digest)
 
 
 if __name__ == "__main__":

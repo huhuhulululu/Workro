@@ -4341,8 +4341,30 @@ if [ "${WHERE}" = "local" ]; then
   CLONE_DIR=$(mktemp -d "${C_STATE_DIR}/agy-work/${TASK}.XXXXXX") || die 2 "无法创建克隆目录"
   CLONE_DIR=$(cd "${CLONE_DIR}" && pwd -P) || die 2 "无法取得克隆目录物理路径"
   dgit clone -q --no-tags -- "${REMOTE}" "${CLONE_DIR}" > /dev/null 2>&1 || die 2 "克隆 ${REPO} 失败（本机执行模式）"
-  "${C_GIT}" -C "${CLONE_DIR}" checkout -q -b "${BRANCH}" "origin/${BASE:-main}" > /dev/null 2>&1 \
-    || die 2 "无法从 origin/${BASE:-main} 建任务分支 ${BRANCH}"
+  _base_ref="${BASE:-main}"
+  _base_is_sha=0
+  case "${_base_ref}" in
+    *[!0123456789abcdefABCDEF]*|'') ;;
+    *) [ "${#_base_ref}" -eq 40 ] && _base_is_sha=1 ;;
+  esac
+  if [ "${_base_is_sha}" = 1 ]; then
+    if ! "${C_GIT}" -C "${CLONE_DIR}" cat-file -e "${_base_ref}^{commit}" 2>/dev/null; then
+      dgit -C "${CLONE_DIR}" fetch -q --no-tags --depth=1 origin "${_base_ref}" > /dev/null 2>&1 \
+        || die 2 "无法从远端获取基线提交 ${_base_ref}"
+    fi
+    [ "$("${C_GIT}" -C "${CLONE_DIR}" cat-file -t "${_base_ref}" 2>/dev/null)" = "commit" ] \
+      || die 2 "基线提交 ${_base_ref} 不存在或不是提交对象"
+    "${C_GIT}" -C "${CLONE_DIR}" checkout -q --detach "${_base_ref}" > /dev/null 2>&1 \
+      || die 2 "无法检出基线提交 ${_base_ref}"
+    _base_low=$(printf '%s' "${_base_ref}" | tr '[:upper:]' '[:lower:]')
+    _head_sha=$("${C_GIT}" -C "${CLONE_DIR}" rev-parse HEAD 2>/dev/null) || die 2 "读不到基线提交"
+    [ "${_head_sha}" = "${_base_low}" ] || die 2 "检出后的基线提交 ${_head_sha} 与指定的 ${_base_ref} 不符"
+    "${C_GIT}" -C "${CLONE_DIR}" checkout -q -b "${BRANCH}" > /dev/null 2>&1 \
+      || die 2 "无法从基线提交 ${_base_ref} 建任务分支 ${BRANCH}"
+  else
+    "${C_GIT}" -C "${CLONE_DIR}" checkout -q -b "${BRANCH}" "origin/${_base_ref}" > /dev/null 2>&1 \
+      || die 2 "无法从 origin/${_base_ref} 建任务分支 ${BRANCH}"
+  fi
   "${C_GIT}" -C "${CLONE_DIR}" config user.name Workro && \
     "${C_GIT}" -C "${CLONE_DIR}" config user.email "noreply@${C_GIT_NOREPLY_DOMAIN}" || die 2 "无法设置克隆的提交身份"
   BASE_SHA=$("${C_GIT}" -C "${CLONE_DIR}" rev-parse HEAD) || die 2 "读不到基线提交"

@@ -8,7 +8,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from workro.rule_bundle import MAX_RULE_BYTES, rules_digest, verify_rules_digest
+from workro.rule_bundle import (
+    MAX_RULE_BYTES,
+    RULES_MISMATCH_REASON,
+    RULES_UNREADABLE_REASON,
+    rules_digest,
+    verify_checkout_rules,
+    verify_rules_digest,
+)
 
 
 class RuleBundleTests(unittest.TestCase):
@@ -137,3 +144,60 @@ class RuleBundleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "too_large"):
                 rules_digest(self.root)
             rules.read.assert_called_once_with(MAX_RULE_BYTES + 1)
+
+    def test_verify_checkout_rules_reason_codes_fail_closed(self):
+        self.assertEqual(verify_checkout_rules(self.root), (self.digest, None))
+        self.assertEqual(verify_checkout_rules(self.root, self.digest), (self.digest, None))
+        self.assertEqual(verify_checkout_rules(self.root, "0" * 64), (None, RULES_MISMATCH_REASON))
+        self.assertEqual(verify_checkout_rules(self.root, "not-a-digest"), (None, RULES_MISMATCH_REASON))
+        self.assertEqual(verify_checkout_rules(None, self.digest), (None, RULES_UNREADABLE_REASON))
+        self.rules.unlink()
+        self.assertEqual(verify_checkout_rules(self.root), (None, RULES_UNREADABLE_REASON))
+        self.assertEqual(verify_checkout_rules(self.root, self.digest), (None, RULES_UNREADABLE_REASON))
+
+    def test_verify_git_commit_rules_and_remote_preflight_parser(self):
+        import subprocess
+        from workro.rule_bundle import parse_remote_preflight_digest, verify_git_commit_rules
+
+        git_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_AUTHOR_NAME": "workro-test",
+            "GIT_AUTHOR_EMAIL": "workro-test.invalid",
+            "GIT_COMMITTER_NAME": "workro-test",
+            "GIT_COMMITTER_EMAIL": "workro-test.invalid",
+        }
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True, env=git_env)
+        (self.root / "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "app.py"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "no agents"], check=True, env=git_env)
+        sha_no_agents = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+        # Uncommitted AGENTS.md on disk must NOT satisfy verify_git_commit_rules.
+        self.assertEqual(verify_git_commit_rules(self.root, sha_no_agents), (None, RULES_UNREADABLE_REASON))
+
+        # Commit AGENTS.md and verify exact bytes match.
+        subprocess.run(["git", "-C", str(self.root), "add", "AGENTS.md"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "add agents"], check=True, env=git_env)
+        sha_with_agents = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+        self.assertEqual(verify_git_commit_rules(self.root, sha_with_agents), (self.digest, None))
+        self.assertEqual(verify_git_commit_rules(self.root, sha_with_agents, self.digest), (self.digest, None))
+        self.assertEqual(verify_git_commit_rules(self.root, sha_with_agents, "0" * 64), (None, RULES_MISMATCH_REASON))
+        # Mutable ref names are rejected.
+        self.assertEqual(verify_git_commit_rules(self.root, "HEAD"), (None, RULES_UNREADABLE_REASON))
+
+        # Symlinked AGENTS.md in commit (mode 120000) is rejected.
+        self.rules.unlink()
+        self.rules.symlink_to("app.py")
+        subprocess.run(["git", "-C", str(self.root), "add", "AGENTS.md"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "symlink agents"], check=True, env=git_env)
+        sha_symlink = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+        self.assertEqual(verify_git_commit_rules(self.root, sha_symlink), (None, RULES_UNREADABLE_REASON))
+
+        # Remote preflight digest parser checks.
+        self.assertEqual(parse_remote_preflight_digest(f"rules_digest={self.digest}\n"), (self.digest, None))
+        self.assertEqual(parse_remote_preflight_digest(f"rules_digest={self.digest}\n", self.digest), (self.digest, None))
+        self.assertEqual(parse_remote_preflight_digest(f"rules_digest={self.digest}\n", "0" * 64), (None, RULES_MISMATCH_REASON))
+        self.assertEqual(parse_remote_preflight_digest("no digest here\n"), (None, RULES_UNREADABLE_REASON))
+        self.assertEqual(
+            parse_remote_preflight_digest(f"rules_digest={self.digest}\nrules_digest={self.digest}\n"),
+            (None, RULES_UNREADABLE_REASON),
+        )

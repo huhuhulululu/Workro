@@ -335,6 +335,30 @@ class LaunchModelTests(CliFlowMixin, unittest.TestCase):
 class RemoteLaunchModelTests(CliFlowMixin, unittest.TestCase):
     _configure_remote_env = remote_tests.RemoteDispatchAdapterTests._configure_remote_env
 
+    def setUp(self) -> None:
+        super().setUp()
+        self.ssh_bin = self.root / "fake_ssh_bin"
+        self.ssh_bin.mkdir(exist_ok=True)
+        fake_ssh = self.ssh_bin / "ssh"
+        fake_ssh.write_text(
+            '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n',
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(0o700)
+        self._path_patch = patch.dict(
+            os.environ,
+            {"PATH": f"{self.ssh_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+        )
+        self._path_patch.start()
+        self.default_worktree = f"id:wt-1::{self.repo_dir}"
+
+    def tearDown(self) -> None:
+        path_patch = getattr(self, "_path_patch", None)
+        if path_patch is not None:
+            path_patch.stop()
+            self._path_patch = None
+        super().tearDown()
+
     def test_remote_rejects_invalid_and_secret_launch_models(self):
         self._configure_remote_env()
         raw = local_tests._make_valid_dispatch()

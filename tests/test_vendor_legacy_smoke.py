@@ -726,6 +726,101 @@ class VendorLegacySmokeTests(unittest.TestCase):
         self.assertEqual(git("-C", clone, "show", "-s", "--format=%an <%ae>"),
                          f"Workro <{mail_address('noreply', 'users.noreply.github.com')}>")
 
+    def test_agy_local_dispatch_supports_branch_and_sha40_base(self):
+        prompt, base_env = self._agy_dry_run_setup()
+        base_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="file")
+        for tool in ("git", "chmod", "perl"):
+            (self.fake_bin / tool).symlink_to(shutil.which(tool))
+
+        def git(*args):
+            result = self._run(["git", *args], base_env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        origin = self.tmp_root / "origin-sha.git"
+        work = self.tmp_root / "work-sha"
+        git("init", "--bare", "-q", str(origin))
+        git("-C", str(origin), "symbolic-ref", "HEAD", "refs/heads/main")
+        git("clone", "-q", str(origin), str(work))
+        git("-C", str(work), "checkout", "-q", "-b", "main")
+        (work / "README.md").write_text("base\n", encoding="utf-8")
+        git("-C", str(work), "add", "README.md")
+        git("-C", str(work), "-c", "user.name=fixture", "-c", "user.email=fixture.invalid",
+            "commit", "-q", "-m", "base")
+        main_sha = git("-C", str(work), "rev-parse", "HEAD")
+        git("-C", str(work), "push", "-q", "origin", "main")
+
+        # Create an additional commit pushed only to a non-branch ref so git clone --no-tags
+        # over file:// does not fetch it initially, exercising dgit fetch --depth=1 origin <sha>.
+        (work / "README.md").write_text("rework\n", encoding="utf-8")
+        git("-C", str(work), "add", "README.md")
+        git("-C", str(work), "-c", "user.name=fixture", "-c", "user.email=fixture.invalid",
+            "commit", "-q", "-m", "rework-tip")
+        pr_sha = git("-C", str(work), "rev-parse", "HEAD")
+        git("-C", str(work), "push", "-q", "origin", f"{pr_sha}:refs/pull/19/head")
+
+        git("config", "--global", f"url.file://{origin}.insteadOf", "https://github.com/owner/name.git")
+        orca_log = self.tmp_root / "orca-sha-calls.log"
+        for tool, body in {
+            "agy": 'printf "m1\\tfixture model\\n"',
+            "expect": "exit 1",
+            "orca": (
+                '[ "$1 $2" = "terminal create" ] || exit 1\n'
+                f'printf "%s\\n" "$*" >> "{orca_log}"\n'
+                'for dir in "$WORKRO_CLOUD_STATE_DIR"/agy-tasks/*; do : > "$dir/driver.ready"; done\n'
+                "printf '%s\\n' '{\"terminal\":\"term-sha\"}'"
+            ),
+        }.items():
+            stub = self.fake_bin / tool
+            stub.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+            stub.chmod(0o755)
+
+        def run_case(case_id, task_id, base_arg):
+            state_dir = self.tmp_root / f"state-{case_id}"
+            refs_dir = self.tmp_root / f"refs-{case_id}"
+            env = dict(base_env, WORKRO_CLOUD_STATE_DIR=str(state_dir))
+            if orca_log.exists():
+                orca_log.unlink()
+            proc = self._run(
+                [
+                    self.bash_bin,
+                    str(AGY_DISPATCH),
+                    "--where", "local",
+                    "--repo", "owner/name",
+                    "--task", task_id,
+                    "--model", "m1",
+                    "--base", base_arg,
+                    "--refs-dir", str(refs_dir),
+                    "--prompt-file", str(prompt),
+                ],
+                env,
+            )
+            return proc, state_dir, refs_dir
+
+        for case_id, task_id, base_arg, expected_sha in (
+            ("branch", "t-branch", "main", main_sha),
+            ("sha-main", "t-sha-main", main_sha, main_sha),
+            ("sha-fetch", "t-sha-fetch", pr_sha, pr_sha),
+        ):
+            proc, state_dir, refs_dir = run_case(case_id, task_id, base_arg)
+            self.assertEqual(proc.returncode, 0, f"{case_id}: {proc.stderr}")
+            self.assertIn(f"terminal=term-sha branch=workro/{task_id}", proc.stdout.splitlines())
+            self.assertTrue(orca_log.exists(), f"{case_id}: orca terminal create did not run")
+            self.assertTrue(list(refs_dir.iterdir()), f"{case_id}: ref snapshot was not written")
+            meta_file, = (state_dir / "agy-tasks").glob("*/meta.json")
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertEqual(meta["branch"], f"workro/{task_id}")
+            self.assertEqual(meta["base_sha"], expected_sha)
+            clone = meta["clone_dir"]
+            self.assertEqual(git("-C", clone, "symbolic-ref", "HEAD"), f"refs/heads/workro/{task_id}")
+            self.assertEqual(git("-C", clone, "rev-parse", "HEAD"), expected_sha)
+
+        # Negative control: nonexistent 40-hex SHA fails closed with exit 2 before terminal creation.
+        missing_sha = "f" * 40
+        proc_bad, _, _ = run_case("sha-missing", "t-sha-missing", missing_sha)
+        self.assertEqual(proc_bad.returncode, 2, proc_bad.stderr)
+        self.assertFalse(orca_log.exists(), "orca terminal create must not run when SHA base is missing")
+
     def test_d_composed_prompt_tail_by_where(self):
         proc_cloud = self._agy_dry_run("cloud")
         self._assert_no_blocked_calls(proc_cloud)

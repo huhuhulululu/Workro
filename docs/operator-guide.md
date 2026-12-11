@@ -381,7 +381,7 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 
 ### 8.4 宿主机 `worktree` 必须为专用 Orca worktree（严禁指向已注册仓库）
 
-- 对绝对路径、`path:<绝对路径>` 和 `id:<project-id>::<绝对路径>`，派发前在实际运行脚本的宿主机检查目录是否为 Git 工作树根目录；有 `host` 时经非交互 SSH，无 `host` 时在本机检查。`remote_worktree_not_git` 表示该路径不是工作树根目录；`remote_worktree_preflight_failed` / `remote_worktree_preflight_timeout` 表示未能完成检查。检查失败不会启动任务或记为已提交。其他 Orca 选择器仍由 Orca 解析。
+- 宿主机 `worktree` 选择器必须包含绝对路径（绝对路径、`path:<绝对路径>` 或 `id:<project-id>::<绝对路径>`）；派发前会在实际运行脚本的宿主机检查该目录是否为 Git 工作树根目录并读取校验工作树内 `AGENTS.md` 的规则摘要（有 `host` 时经非交互 SSH，无 `host` 时在本机检查）。非绝对选择器会在派发前失败即关闭拒绝（`rules_digest_unverifiable_remote_selector`）；`remote_worktree_not_git` 表示该路径不是工作树根目录，`rules_file_unreadable` / `rules_digest_mismatch` 表示 `AGENTS.md` 不可读或与期望摘要不一致，`remote_worktree_preflight_failed` / `remote_worktree_preflight_timeout` 表示未能完成检查。以上任一检查失败均不会启动任务或记为已提交。
 - `remote_push_or_verify_failed`（退出码 23）表示 `where: local` 的任务克隆推送失败，或推送后远端分支未通过核验。该原因码不包含原始输出；在宿主机用保留的克隆检查已有分支状态和已配置的非交互写权限，不要盲目重派。
 - 原生 Agy 云端派发时，宿主机 `remote_dispatch_by_lane.<lane>.worktree`（或继承自 `remote_dispatch.worktree`）所指的 Orca 工作区选择器（如 `id:<project-id>::<path>`）**必须是一个专用于云端派发终端的独立 Orca worktree**，**绝不能**指向 `local-exec.json` 中 `repos["owner/name"]` 已注册的主仓库检出目录。
 - 原因：`agy-dispatch.sh` 会在 `--worktree` 指定的 Orca 工作区中创建终端并运行 `agy --remote-agent`。复用已注册主仓会与本机写者/审查者的工作树隔离与 `preflight` 路径校验冲突，也容易引入脏工作树或终端竞争；使用专用 Orca worktree 可确保云端派发终端与本地仓库检出完全隔离。
@@ -397,7 +397,7 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 | 键 | 是否必填 / 默认值 | 说明与校验规则 |
 |---|---|---|
 | `dispatch_script` | 派发必填（`require_script=True`）；回收可选（`require_script=False`） | 已安装的 Cursor 派发脚本绝对路径（占位示例 `/path/to/cursor-dispatch.sh`）。经 `cursor_cloud._valid_script` 与 `remote_adapter.validate_entry_path` 校验：必须为绝对路径、不含 `..`、不是 shell/解释器启动器、不含密钥形态；路径祖先不得含符号链接（仅放行解析到 `/private/...` 的系统符号链接 `/tmp`、`/var`、`/etc`）；`os.lstat` 必须为常规文件（`S_ISREG`，拒绝符号链接及非普通文件），且 `check_exec=True` 时须具备可执行权限 |
-| `base` | 可选（默认 `None`） | 传给脚本 `--base` 的基线分支/引用标识（优先级：`node["base"]` > `cursor_cloud.base` > `dispatch.base_sha`），经 `remote_dispatch._valid_tok` 校验 |
+| `base` | 可选（默认 `None`） | 派发前用于解析起始提交并核验已提交 `AGENTS.md` 摘要的基线分支/引用标识（优先级：`node["base"]` > `cursor_cloud.base` > `dispatch.base_sha`，经 `remote_dispatch._valid_tok` 校验）；实际传给脚本 `--base` 的是已核验的不可变起始提交 SHA（`start_sha`），而非可变分支名 |
 | `wait_timeout_s` | 可选（默认 `5400.0`，即 `DEFAULT_WAIT_TIMEOUT_S`） | 回收阶段等待远端分支头稳定的超时秒数，须为 `0 < v <= 86400.0` 的数值（拒绝布尔值） |
 | `poll_s` | 可选（默认 `15.0`，即 `DEFAULT_POLL_S`） | 回收阶段 `git ls-remote` 轮询间隔秒数，须为有限数值且 `0 < v <= 3600.0`（拒绝布尔值） |
 
@@ -442,7 +442,7 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 
 ### 9.2 无 Shell 直接调用与执行隔离（`cursor_cloud._run_script`、`cursor_cloud.execute_cursor_cloud`）
 
-- **无 Shell 直接执行**：`cursor_cloud._run_script` 直接使用 `subprocess.run(list(argv), ...)`（`shell=False`）调用已安装的 Cursor 派发脚本，不经过任何 shell 解析；参数顺序为 `[dispatch_script, "--repo", repo, "--task", task, "--prompt-file", spec_file, "--model", model, (可选 "--base", eff_base), "--purpose", eff_purpose]`。
+- **无 Shell 直接执行**：`cursor_cloud._run_script` 直接使用 `subprocess.run(list(argv), ...)`（`shell=False`）调用已安装的 Cursor 派发脚本，不经过任何 shell 解析；参数顺序为 `[dispatch_script, "--repo", repo, "--task", task, "--prompt-file", spec_file, "--model", model, "--base", start_sha, "--purpose", eff_purpose]`，其中 `--base` 始终传入已完成 `AGENTS.md` 摘要核验的不可变起始提交 SHA（`start_sha`）。
 - **执行前 inode 复核**：`execute_cursor_cloud` 在写入 spec/claim 前以 `os.lstat` 记录脚本 `(st_dev, st_ino)`，`_run_script` 在启动子进程前再次调用 `_valid_script` 并复核 `(st_dev, st_ino)` 一致，防止派发前脚本被替换为符号链接或其他文件。
 - **显式环境变量白名单**：`cursor_cloud._clean_env` 仅透传 `_ENV_ALLOW`（`PATH`、`HOME`、`TMPDIR`、`LANG` 与 `LC_ALL`/`LC_CTYPE`/`LC_COLLATE`/`LC_MESSAGES`/`LC_MONETARY`/`LC_NUMERIC`/`LC_TIME`），不透传宿主凭据变量；argv 亦禁止 NUL 与密钥形态（`secret_in_argv`）。
 - **写前独占声明与派前头探测**：调用脚本前会在 `<state_dir>/cursor_claims/` 独占写入 `in-flight.json`（崩溃残留声明以 `prior_attempt_pending_claim` 拦截重复派发），并先用 `cursor_cloud._poll_ls_remote`（`strict=True`）精确查询 `refs/heads/workro/<task>` 记录 `pre_head`；成功时将 `owned_files`、`base_sha`、`pre_head` 写入 `<state_dir>/cursor_meta/`，并在账本 `submit` 事件的 `reason` 记 `pre_head:<sha>` 或 `pre_head:absent`。返回结果与账本均不写入 `spec_file` 绝对路径。

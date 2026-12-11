@@ -35,7 +35,7 @@
   "remote_dispatch": {
     "script": "/path/to/agy-dispatch.sh",
     "host": "host-x",
-    "worktree": "id:wt-1",
+    "worktree": "id:wt-1::/path/to/remote-repo",
     "where": "cloud",
     "wait_timeout_s": 5400
   }

@@ -162,7 +162,8 @@ def _init_git_repo(path: Path) -> tuple[str, str]:
 
     git("init", "-b", "main")
     (path / "f.txt").write_text("base\n", encoding="utf-8")
-    git("add", "f.txt")
+    (path / "AGENTS.md").write_text("# Synthetic Repo Rules\nFollow task scope.\n", encoding="utf-8")
+    git("add", "f.txt", "AGENTS.md")
     git("commit", "-m", "base")
     base_sha = git("rev-parse", "HEAD")
     (path / "f.txt").write_text("tip\n", encoding="utf-8")

@@ -303,6 +303,7 @@ class AcceptResult:
     reviews: Tuple[ReviewEvidenceResult, ...] = ()
     verify: Optional[VerifyResult] = None
     ledger_event: Optional[Dict[str, Any]] = None
+    rules_digest: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -3084,6 +3085,7 @@ def _build_whitelisted_event(
     fence: Optional[int] = None,
     family: Optional[str] = None,
     model: Optional[str] = None,
+    rules_digest: Optional[str] = None,
     routing: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     ev: Dict[str, Any] = {"type": event_type, "timestamp": timestamp}
@@ -3102,6 +3104,7 @@ def _build_whitelisted_event(
         "status": status,
         "family": family,
         "model": model,
+        "rules_digest": rules_digest,
     }
     for k, v in str_fields.items():
         if isinstance(v, str) and v.strip():
@@ -3406,6 +3409,7 @@ def accept_worker_result(
     routing: Optional[Mapping[str, Any]] = None,
     worker_report: Optional[Mapping[str, Any]] = None,
     audit_capture: Optional[Mapping[str, Any]] = None,
+    rules_digest: Optional[str] = None,
     runner: Optional[RunnerFn] = None,
     now: Optional[float] = None,
 ) -> AcceptResult:
@@ -3449,6 +3453,7 @@ def accept_worker_result(
             routing=routing,
             worker_report=worker_report,
             audit_capture=audit_capture,
+            rules_digest=rules_digest,
             runner=runner,
             now=now,
             snapshot_roots=snapshot_roots,
@@ -3488,6 +3493,7 @@ def _accept_worker_result_impl(
     routing: Optional[Mapping[str, Any]] = None,
     worker_report: Optional[Mapping[str, Any]] = None,
     audit_capture: Optional[Mapping[str, Any]] = None,
+    rules_digest: Optional[str] = None,
     runner: Optional[RunnerFn] = None,
     now: Optional[float] = None,
     snapshot_roots: List[str],
@@ -3680,6 +3686,7 @@ def _accept_worker_result_impl(
         if rres.diff_sha256 != intake.diff_sha256:
             return _reject("diff_hash_mismatch", "recomputed review diff_sha256 mismatches intake diff_sha256", family=rres.served_family, model=rres.served_model)
 
+        eff_review_rules_digest = _normalize_sha256(rules_digest)
         try:
             ev = _build_whitelisted_event(
                 "accept",
@@ -3699,6 +3706,7 @@ def _accept_worker_result_impl(
                 fence=fence,
                 family=rres.served_family,
                 model=rres.served_model,
+                rules_digest=eff_review_rules_digest,
                 routing=routing,
             )
         except LedgerError as exc:
@@ -3728,7 +3736,7 @@ def _accept_worker_result_impl(
                 ledger.append(ev)
             except (LedgerError, OSError) as exc:
                 return _reject("ledger_write_failed", str(exc), family=rres.served_family, model=rres.served_model)
-        return AcceptResult(ok=True, event_type="accept", intake=intake, reviews=(rres,), ledger_event=ev)
+        return AcceptResult(ok=True, event_type="accept", intake=intake, reviews=(rres,), ledger_event=ev, rules_digest=eff_review_rules_digest)
 
     # Write node Gate 2a: Never accept inline verdicts!
     if verdict is not None or reviews is not None:
@@ -3929,6 +3937,20 @@ def _accept_worker_result_impl(
             verify_res=verify,
         )
 
+    eff_rules_digest = _normalize_sha256(rules_digest)
+    if eff_rules_digest is None:
+        for ev in reversed(ledger_events):
+            if (
+                ev.get("type") in ("receipt", "submit")
+                and ev.get("node") == clean_node
+                and (attempt is None or ev.get("attempt") == attempt)
+                and (fence is None or ev.get("fence") == fence)
+            ):
+                cand_rd = _normalize_sha256(ev.get("rules_digest"))
+                if cand_rd is not None:
+                    eff_rules_digest = cand_rd
+                    break
+
     try:
         accept_ev = _build_whitelisted_event(
             "accept",
@@ -3948,6 +3970,7 @@ def _accept_worker_result_impl(
             fence=fence,
             family=eff_writer_family,
             model=eff_writer_model,
+            rules_digest=eff_rules_digest,
             routing=routing,
         )
     except LedgerError as exc:
@@ -3985,6 +4008,7 @@ def _accept_worker_result_impl(
         reviews=tuple(review_results),
         verify=verify,
         ledger_event=accept_ev,
+        rules_digest=eff_rules_digest,
     )
 
 
