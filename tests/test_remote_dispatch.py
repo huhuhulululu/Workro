@@ -3622,6 +3622,10 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((cres.outcome, cres.terminal, cres.commit, cres.exit_code), ("pushed", "ctx_col001", real_sha, 0))
         self.assertNotEqual(cres.commit, bogus_sha)
         self.assertEqual([c[2] for c in calls], ["worker-show", "worker-show", "worker-release"])
+        for c in calls:
+            self.assertIn("--environment", c)
+            self.assertEqual(c[c.index("--environment") + 1], "remote-a-env")
+            self.assertNotIn("--on", c)
         events = ledger.read_events()
         self.assertEqual([e["type"] for e in events[-2:]], ["receipt", "worker_release"])
         self.assertEqual(events[-2]["commit"], real_sha)
@@ -4081,6 +4085,10 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         )
         self.assertEqual((cres_ok.outcome, cres_ok.commit), ("pushed", real_sha))
         self.assertEqual([c[2] for c in calls], ["worker-show", "worker-show", "worker-release"])
+        for c in calls:
+            self.assertIn("--environment", c)
+            self.assertEqual(c[c.index("--environment") + 1], "remote-a-env")
+            self.assertNotIn("--on", c)
 
         # 2. Private HTTPS repo with push_credential passes credential helper & passthrough env to git ls-remote.
         helper_bin = self.root / "fake-cred-helper"
@@ -5228,6 +5236,147 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         events_to = ledger_to.read_events()
         self.assertEqual(workro_dispatch.count_inflight_dispatches_by_placement(events_to), {"remote-a": 1})
         self.assertFalse(any(e["type"] in ("worker_release", "release") for e in events_to))
+
+    def test_collect_passes_environment_and_repolls_server_record_unknown_non_terminal(self) -> None:
+        """worker-show/worker-release pass --environment; server_record and non-bool waitingOnHuman re-poll within deadline, never success/release."""
+        from workro import dispatch as workro_dispatch
+
+        real_sha = self._push_branch_commit("workro/t-sr")
+        # 1. Cached server_record + waitingOnHuman="unknown" re-polls until live remote record reports succeeded.
+        ledger = Ledger(str(self.root / "state-sr-ok"))
+        sub = remote_dispatch.execute_remote(
+            self._make_record(node_id="n-sr-ok", task_id="t-sr"),
+            placement="remote-a",
+            ledger=ledger,
+            config_dir=self.config_dir,
+            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_sr001"}}), ""),
+            now=1700000000.0,
+        )
+        calls: List[List[str]] = []
+        poll_seq = [
+            json.dumps({
+                "ok": True,
+                "result": {
+                    "dispatchId": "ctx_sr001",
+                    "state": "ready",
+                    "stage": "server_record",
+                    "server": "remote-a-env",
+                    "asOf": "2026-12-11T00:00:00Z",
+                    "waitingOnHuman": "unknown",
+                },
+            }),
+            json.dumps({
+                "ok": True,
+                "result": {
+                    "dispatchId": "ctx_sr001",
+                    "state": "ready",
+                    "waitingOnHuman": "unknown",
+                },
+            }),
+            json.dumps({
+                "ok": True,
+                "result": {
+                    "dispatchId": "ctx_sr001",
+                    "state": "succeeded",
+                    "stage": "settled",
+                    "liveness": "exited",
+                    "activity": "idle",
+                    "terminalState": "closed",
+                },
+            }),
+        ]
+        now_m = [100.0]
+
+        def resolving_runner(argv, **kwargs):
+            calls.append(list(argv))
+            if "worker-show" in argv:
+                return exec_local.CommandResult(0, poll_seq.pop(0), "")
+            if "worker-release" in argv:
+                return exec_local.CommandResult(0, "", "")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        cres = remote_dispatch.collect_remote(
+            sub,
+            ledger=ledger,
+            placement="remote-a",
+            config_dir=self.config_dir,
+            timeout_s=30.0,
+            runner=resolving_runner,
+            now=1700000010.0,
+            sleep=lambda s: now_m.__setitem__(0, now_m[0] + s),
+            monotonic=lambda: now_m[0],
+        )
+        self.assertEqual((cres.outcome, cres.commit), ("pushed", real_sha))
+        self.assertEqual([c[2] for c in calls], ["worker-show", "worker-show", "worker-show", "worker-release"])
+        for c in calls:
+            self.assertIn("--environment", c)
+            self.assertEqual(c[c.index("--environment") + 1], "remote-a-env")
+            self.assertNotIn("--on", c)
+
+        # 2. Persistent server_record / non-bool waitingOnHuman (even with state="succeeded") keeps polling until deadline -> collect_timeout, 0 release.
+        for label, payload in (
+            (
+                "server-record",
+                {
+                    "ok": True,
+                    "result": {
+                        "dispatchId": "ctx_sr002",
+                        "state": "succeeded",
+                        "stage": "server_record",
+                        "server": "remote-a-env",
+                        "asOf": "2026-12-11T00:00:00Z",
+                        "waitingOnHuman": "unknown",
+                    },
+                },
+            ),
+            (
+                "non-bool-wait",
+                {
+                    "ok": True,
+                    "result": {
+                        "dispatchId": "ctx_sr002",
+                        "state": "succeeded",
+                        "waitingOnHuman": "unknown",
+                    },
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                ledger_to = Ledger(str(self.root / f"state-sr-to-{label}"))
+                sub_to = remote_dispatch.execute_remote(
+                    self._make_record(node_id=f"n-sr-to-{label}", task_id="t-sr"),
+                    placement="remote-a",
+                    ledger=ledger_to,
+                    config_dir=self.config_dir,
+                    runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_sr002"}}), ""),
+                    now=1700000000.0,
+                )
+                calls_to: List[List[str]] = []
+                now_to = [200.0]
+
+                def stuck_runner(argv, **kwargs):
+                    calls_to.append(list(argv))
+                    if "worker-show" in argv:
+                        return exec_local.CommandResult(0, json.dumps(payload), "")
+                    raise AssertionError(f"must not release on non-terminal unknown: {argv}")
+
+                cres_to = remote_dispatch.collect_remote(
+                    sub_to,
+                    ledger=ledger_to,
+                    placement="remote-a",
+                    config_dir=self.config_dir,
+                    timeout_s=12.0,
+                    runner=stuck_runner,
+                    now=1700000020.0,
+                    sleep=lambda s: now_to.__setitem__(0, now_to[0] + s),
+                    monotonic=lambda: now_to[0],
+                )
+                self.assertEqual((cres_to.outcome, cres_to.reason, cres_to.commit), ("needs_human", "collect_timeout", None))
+                self.assertGreaterEqual(len(calls_to), 3)
+                self.assertTrue(all(c[2] == "worker-show" for c in calls_to))
+                events_sr_to = ledger_to.read_events()
+                self.assertEqual(workro_dispatch.count_inflight_dispatches_by_placement(events_sr_to), {"remote-a": 1})
+                self.assertFalse(any(e["type"] in ("worker_release", "release") for e in events_sr_to))
 
     def test_issue40_n1_agy_ls_remote_failure_reports_retryable_false_when_unknown_submitted(self) -> None:
         """Issue #40 N1: CLI workro collect for Agy ls-remote failure reports retryable=False (locked by unknown_submitted)."""

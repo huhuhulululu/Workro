@@ -62,6 +62,11 @@ _SUBMISSION_ID_EVIDENCE_RE = re.compile(
     r'(?!(?:null|none)\b|""(?![^"])|\'\'(?![^\'])|[,}\]]|$)\S'
 )
 _FAILED_STATES = frozenset({"failed", "cancelled", "abandoned"})
+NON_TERMINAL_UNKNOWN_REASONS: FrozenSet[str] = frozenset({
+    "server_record",
+    "waiting_on_human_unknown",
+    "invalid_waiting_on_human",
+})
 _SAFE_ERR_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -537,12 +542,17 @@ def build_worker_start_argv(
 def build_worker_show_argv(cfg: OrcaRemoteConfig, dispatch_id: str) -> List[str]:
     if not cfg.enabled:
         raise ValueError("remote_a_orca_unconfigured")
+    env_val, env_err = validate_environment(cfg.environment)
+    if env_err or env_val is None:
+        raise ValueError(env_err or "invalid_orca_environment")
     if not is_valid_dispatch_id(dispatch_id):
         raise ValueError(f"invalid dispatch_id: {dispatch_id!r}")
     return _assert_safe_argv([
         cfg.command,
         "orchestration",
         "worker-show",
+        "--environment",
+        env_val,
         "--dispatch",
         dispatch_id,
         "--json",
@@ -552,12 +562,17 @@ def build_worker_show_argv(cfg: OrcaRemoteConfig, dispatch_id: str) -> List[str]
 def build_worker_release_argv(cfg: OrcaRemoteConfig, dispatch_id: str) -> List[str]:
     if not cfg.enabled:
         raise ValueError("remote_a_orca_unconfigured")
+    env_val, env_err = validate_environment(cfg.environment)
+    if env_err or env_val is None:
+        raise ValueError(env_err or "invalid_orca_environment")
     if not is_valid_dispatch_id(dispatch_id):
         raise ValueError(f"invalid dispatch_id: {dispatch_id!r}")
     return _assert_safe_argv([
         cfg.command,
         "orchestration",
         "worker-release",
+        "--environment",
+        env_val,
         "--dispatch",
         dispatch_id,
     ])
@@ -701,6 +716,11 @@ def classify_submit_outcome(
     return SubmitClassification("unknown_submitted", None, f"orca_submit_exit_{rc}")
 
 
+def is_non_terminal_unknown_poll(poll: WorkerPollResult) -> bool:
+    """Return True when an ``unknown`` poll result is non-terminal and should be re-polled within deadline."""
+    return poll.status == "unknown" and poll.reason in NON_TERMINAL_UNKNOWN_REASONS
+
+
 def parse_worker_show_response(
     stdout: str,
     *,
@@ -738,17 +758,41 @@ def parse_worker_show_response(
         raw_title = result.get("task_title")
     title = raw_title if isinstance(raw_title, str) and raw_title.strip() else None
 
-    raw_waiting = result.get("waitingOnHuman")
-    if raw_waiting is not None and not isinstance(raw_waiting, bool):
-        return WorkerPollResult(status="unknown", dispatch_id=valid_did, reason="invalid_waiting_on_human")
-    waiting = raw_waiting is True
-
     raw_state = result.get("state")
     if raw_state is None and isinstance(result.get("worker"), Mapping):
         raw_state = result["worker"].get("state")
-    if not exec_local._is_canonical_str(raw_state):
+    norm_state = raw_state.lower() if exec_local._is_canonical_str(raw_state) else None
+
+    raw_stage = result.get("stage")
+    if isinstance(raw_stage, str) and raw_stage.strip().lower() == "server_record":
+        return WorkerPollResult(
+            status="unknown",
+            raw_state=norm_state,
+            waiting_on_human=False,
+            dispatch_id=valid_did,
+            task_title=title,
+            reason="server_record",
+        )
+
+    raw_waiting = result.get("waitingOnHuman")
+    if raw_waiting is not None and not isinstance(raw_waiting, bool):
+        wait_reason = (
+            "waiting_on_human_unknown"
+            if isinstance(raw_waiting, str) and raw_waiting.strip().lower() == "unknown"
+            else "invalid_waiting_on_human"
+        )
+        return WorkerPollResult(
+            status="unknown",
+            raw_state=norm_state,
+            waiting_on_human=False,
+            dispatch_id=valid_did,
+            task_title=title,
+            reason=wait_reason,
+        )
+    waiting = raw_waiting is True
+
+    if norm_state is None:
         return WorkerPollResult(status="unknown", dispatch_id=valid_did, reason="missing_worker_state")
-    norm_state = raw_state.lower()
 
     if waiting:
         return WorkerPollResult(
