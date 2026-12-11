@@ -158,8 +158,14 @@ class ThresholdHandoffTests(unittest.TestCase):
 
     def test_oversized_digit_string_is_invalid(self):
         # Past the interpreter's digit limit this must not raise ValueError.
-        limit = sys.get_int_max_str_digits()
-        huge = "9" * ((limit + 1) if limit else 4301)
+        # The helper is 3.11+ and only some 3.9/3.10 patches (not 3.9.6).
+        getter = getattr(sys, "get_int_max_str_digits", None)
+        limit = getter() if getter is not None else 0
+        # Stay past MAX_SAFE_INT when the cap is missing or smaller than 16 digits.
+        width = (limit + 1) if limit else 4301
+        if width < 17:
+            width = 17
+        huge = "9" * width
         rejected = decide_handoff(huge, 100, 0, 6)
         self.assertFalse(rejected.handoff)
         self.assertEqual(rejected.reason, "invalid_size")
@@ -491,8 +497,12 @@ class StopTests(unittest.TestCase):
             _obs(None, "out", "files", "sha"),
             _obs(-1, "out", "files", "sha"),
             _obs(-0.1, "out", "files", "sha"),
+            _obs(10 ** 400, "out", "files", "sha"),
+            _obs(-(10 ** 400), "out", "files", "sha"),
             guard.Observation(-1, "out", "files", "sha"),
             guard.Observation(float("nan"), "out", "files", "sha"),
+            guard.Observation(10 ** 400, "out", "files", "sha"),
+            guard.Observation(-(10 ** 400), "out", "files", "sha"),
         )
         for item in bad_times:
             with self.assertRaises(ValueError):
@@ -507,6 +517,43 @@ class StopTests(unittest.TestCase):
         for item in bad_digests:
             with self.assertRaises(ValueError):
                 decide_stop([good, item])
+
+    def test_observation_instance_checks_command_and_failed(self):
+        # A built Observation must reject the same fields a mapping rejects.
+        # Non-bool failed used to count as a command spin instead of ValueError.
+        built = [
+            guard.Observation(1.0, "out", "files", "sha", command=123, failed="no"),
+            guard.Observation(2.0, "out", "files", "sha", command=123, failed="no"),
+        ]
+        mapped = []
+        for item in built:
+            row = _obs(item.timestamp, item.output_digest, item.files_digest, item.commit_sha)
+            row["command"] = item.command
+            row["failed"] = item.failed
+            mapped.append(row)
+        with self.assertRaises(ValueError) as built_error:
+            decide_stop(built, spin_repeat=2)
+        with self.assertRaises(ValueError) as mapped_error:
+            decide_stop(mapped, spin_repeat=2)
+        self.assertEqual(str(built_error.exception), "failed must be a bool")
+        self.assertEqual(str(built_error.exception), str(mapped_error.exception))
+
+        bad_command = guard.Observation(1.0, "out", "files", "sha", command=123, failed=True)
+        mapped_command = _obs(1.0, "out", "files", "sha", command=123, failed=True)
+        with self.assertRaises(ValueError) as built_command:
+            decide_stop([bad_command], spin_repeat=2)
+        with self.assertRaises(ValueError) as map_command:
+            decide_stop([mapped_command], spin_repeat=2)
+        self.assertEqual(str(built_command.exception), "command must be a string")
+        self.assertEqual(str(built_command.exception), str(map_command.exception))
+
+        valid = [
+            guard.Observation(0.0, "a", "tree", "sha", command="pytest", failed=True),
+            guard.Observation(1.0, "b", "tree", "sha", command="pytest", failed=True),
+        ]
+        decision = decide_stop(valid, stall_seconds=100, spin_repeat=2)
+        self.assertTrue(decision.stop)
+        self.assertEqual(decision.reason, "spin_command")
 
 
 class NightlyWrapTests(unittest.TestCase):
@@ -644,6 +691,7 @@ class NightlyWrapTests(unittest.TestCase):
         for raw in (
             float("nan"), float("inf"), float("-inf"),
             1e20, -1e20, 253402300800.0, -(2 ** 63),
+            10 ** 400, -(10 ** 400),
         ):
             plan = plan_nightly_wrap(
                 tasks, now=raw, window_start="00:00", window_end="24:00",

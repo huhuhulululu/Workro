@@ -265,14 +265,23 @@ def _drop_latch(path: str) -> None:
         pass
 
 
-def _require_observation_values(timestamp, output_digest, files_digest, commit_sha) -> None:
+def _is_finite_real(value) -> bool:
+    # bool is an int. A huge int overflows when math.isfinite converts it to float.
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError):
+        return False
+
+
+def _require_observation_values(timestamp, output_digest, files_digest, commit_sha, command, failed) -> None:
     # Mappings and already-built Observation values share one public check.
-    if (
-        isinstance(timestamp, bool)
-        or not isinstance(timestamp, (int, float))
-        or not math.isfinite(timestamp)
-        or timestamp < 0
-    ):
+    if not isinstance(failed, bool):
+        raise ValueError("failed must be a bool")
+    if command is not None and not isinstance(command, str):
+        raise ValueError("command must be a string")
+    if not _is_finite_real(timestamp) or timestamp < 0:
         raise ValueError("timestamp must be a finite number")
     for label, value in (
         ("output_digest", output_digest),
@@ -285,21 +294,20 @@ def _require_observation_values(timestamp, output_digest, files_digest, commit_s
 
 def _observation(item) -> Observation:
     if isinstance(item, Observation):
-        _require_observation_values(item.timestamp, item.output_digest, item.files_digest, item.commit_sha)
+        _require_observation_values(
+            item.timestamp, item.output_digest, item.files_digest, item.commit_sha,
+            item.command, item.failed,
+        )
         return item
     if not isinstance(item, Mapping):
         raise TypeError("observation must be a mapping")
     failed = item.get("failed", False)
     command = item.get("command")
     timestamp = item.get("timestamp")
-    if not isinstance(failed, bool):
-        raise ValueError("failed must be a bool")
-    if command is not None and not isinstance(command, str):
-        raise ValueError("command must be a string")
     output_digest = item.get("output_digest")
     files_digest = item.get("files_digest")
     commit_sha = item.get("commit_sha")
-    _require_observation_values(timestamp, output_digest, files_digest, commit_sha)
+    _require_observation_values(timestamp, output_digest, files_digest, commit_sha, command, failed)
     return Observation(float(timestamp), output_digest, files_digest, commit_sha, command, failed)
 
 
@@ -397,9 +405,10 @@ def _clock_seconds(value) -> Optional[int]:
 def _local_seconds(now, offset) -> Optional[float]:
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < -840 or offset > 840:
         return None
-    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
-        return None
     # Out-of-range epochs are invalid input, the same as NaN and infinity.
+    # math.isfinite overflows on integers past the float range, before fromtimestamp.
+    if not _is_finite_real(now):
+        return None
     try:
         local = datetime.datetime.fromtimestamp(now, datetime.timezone.utc) + datetime.timedelta(minutes=offset)
     except (OverflowError, OSError, ValueError):
