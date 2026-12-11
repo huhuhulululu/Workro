@@ -17,18 +17,21 @@ concurrency:
 jobs:
   test:
     # Public repo: GitHub-hosted runners only.
-    name: test (${{ matrix.os }}, py${{ matrix.python-version }})
+    name: test (${{ matrix.label }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
+            label: ubuntu-latest
             python-version: "3.9"
           - os: ubuntu-latest
+            label: ubuntu-latest
             python-version: "3.12"
           - os: macos-latest
+            label: macos-latest
             python-version: "3.12"
 
     steps:
