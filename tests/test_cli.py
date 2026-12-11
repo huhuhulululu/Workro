@@ -2862,5 +2862,91 @@ class CliRoutePlacementConstraintTests(CliFlowMixin, unittest.TestCase):
         self.assertTrue(rows_ok[0]["dispatched"])
 
 
+class PlanCheckAliasTests(unittest.TestCase):
+    def _codes(self, cli_argv, check_argv):
+        from io import StringIO
+        from workro.plan_check import main as plan_check_main
+        out, err = StringIO(), StringIO()
+        with patch("sys.stdout", out), patch("sys.stderr", err):
+            alias = cli.main(cli_argv)
+        out, err = StringIO(), StringIO()
+        with patch("sys.stdout", out), patch("sys.stderr", err):
+            direct = plan_check_main(check_argv)
+        return alias, direct
+
+    def _write(self, root, name, payload):
+        path = os.path.join(root, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        return path
+
+    def test_check_parallel_alias_returns_plan_check_exit_code(self):
+        import tempfile
+        valid_doc = [
+            {"id": "t1", "allowed_files": ["src/a.py"], "verify": ["python3 -m unittest"], "data_level": "normal"},
+            {"id": "t2", "allowed_files": ["src/b.py"], "verify": ["python3 -m unittest"], "data_level": "normal"},
+        ]
+        invalid_doc = [
+            {"id": "t1", "allowed_files": ["src/a.py"], "verify": ["python3 -m unittest"], "data_level": "normal"},
+            {"id": "t2", "allowed_files": ["src/a.py"], "verify": ["python3 -m unittest"], "data_level": "normal"},
+        ]
+        with tempfile.TemporaryDirectory(prefix="workro-plan-alias-") as root:
+            valid = self._write(root, "valid.json", valid_doc)
+            invalid = self._write(root, "invalid.json", invalid_doc)
+            alias, direct = self._codes(["plan", "--check-parallel", valid], [valid])
+            self.assertEqual(alias, direct)
+            self.assertEqual(alias, 0)
+            alias, direct = self._codes(["plan", "--check-parallel", invalid], [invalid])
+            self.assertEqual(alias, direct)
+            self.assertEqual(alias, 1)
+            alias, direct = self._codes(["plan", "--check-parallel=" + valid], [valid])
+            self.assertEqual(alias, direct)
+            self.assertEqual(alias, 0)
+
+    def _reject(self, argv):
+        from io import StringIO
+        out, err = StringIO(), StringIO()
+        with patch("sys.stdout", out), patch("sys.stderr", err):
+            code = cli.main(argv)
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        return code, rows, err.getvalue()
+
+    def test_check_parallel_rejects_dropped_specs(self):
+        cases = (
+            ["plan", "h1", "--check-parallel", "a.json"],
+            ["plan", "--check-parallel=a.json", "b.json"],
+            ["plan", "a.json", "--check-parallel", "b.json"],
+            ["plan", "--check-parallel", "a.json", "--", "b.json"],
+            ["plan", "--check-parallel=a.json", "--check-parallel=b.json"],
+            ["plan", "--check-parallel"],
+        )
+        for argv in cases:
+            with self.subTest(argv=argv):
+                code, rows, _ = self._reject(argv)
+                self.assertEqual(code, 2)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["reason"], "invalid_arguments")
+                self.assertTrue(rows[0]["error"])
+
+    def test_plan_help_lists_check_parallel(self):
+        from io import StringIO
+        buf = StringIO()
+        with patch("sys.stdout", buf):
+            with self.assertRaises(SystemExit) as caught:
+                cli.main(["plan", "--help"])
+        self.assertIn(caught.exception.code, (0, None))
+        self.assertIn("--check-parallel", buf.getvalue())
+
+    def test_plan_without_handover_id_stays_invalid_arguments(self):
+        from io import StringIO
+        out, err = StringIO(), StringIO()
+        with patch("sys.stdout", out), patch("sys.stderr", err):
+            code = cli.main(["plan"])
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(code, 2)
+        self.assertEqual(rows[0]["reason"], "invalid_arguments")
+        self.assertEqual(rows[0]["error"], "the following arguments are required: handover_id")
+
+
 if __name__ == "__main__":
     unittest.main()
