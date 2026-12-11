@@ -542,6 +542,7 @@ def _resolve_inflight_entries(
                     "node_type": ev.get("node_type"),
                     "resolved_placement": rpl or _normalize_event_placement(ev.get("placement")),
                     "resolved_lane": rlane or _ev_lane(ev.get("lane")) or _ev_lane(ev.get("placement")),
+                    "failed_receipt_seen": False,
                 })
         elif etype == "receipt":
             for idx, sub in enumerate(inflight):
@@ -552,8 +553,26 @@ def _resolve_inflight_entries(
                 if classify_bound_receipt(ev, sub) is not None:
                     inflight.pop(idx)
                     break
-        # TODO(PR #31): once `worker_release` lands in ledger.py, pop the matching inflight
-        # dispatch (by node + sample_ref/dispatch_id) when `etype == "worker_release"`.
+                if (
+                    ev.get("status") == "failed"
+                    and (sub["attempt"] is None or ev.get("attempt") == sub["attempt"])
+                    and (sub["sample_ref"] is None or ev.get("sample_ref") == sub["sample_ref"])
+                ):
+                    sub["failed_receipt_seen"] = True
+                    break
+        elif etype == "worker_release":
+            if ev.get("status") in ("released", "stopped_and_released"):
+                for idx, sub in enumerate(inflight):
+                    if sub["node"] != node or not sub.get("failed_receipt_seen"):
+                        continue
+                    if sub["fence"] is not None and ev.get("fence") != sub["fence"]:
+                        continue
+                    if sub["attempt"] is not None and ev.get("attempt") is not None and ev.get("attempt") != sub["attempt"]:
+                        continue
+                    if sub["sample_ref"] is not None and ev.get("sample_ref") != sub["sample_ref"]:
+                        continue
+                    inflight.pop(idx)
+                    break
     return inflight, unknown_nodes
 
 
@@ -1177,12 +1196,14 @@ def report_node(
         )
         if sub_err or sub_ev is None:
             return 1, {"reported": False, "reason": sub_err or "missing_submit"}
-        if remote_dispatch._uses_orca_remote(sub_ev.get("agent"), sub_ev.get("placement")) or (
-            isinstance(sub_ev.get("reason"), str) and sub_ev["reason"].startswith(remote_dispatch.orca_remote.ENV_RECORD_PREFIX)
-        ):
+        if remote_dispatch.orca_remote.is_orca_submit_event(sub_ev):
             orca_cfg, orca_err = remote_dispatch.orca_remote.load_orca_remote_config(check_exec=False)
             if orca_err or orca_cfg is None or not orca_cfg.enabled:
                 return 1, {"reported": False, "reason": "remote_a_orca_unconfigured"}
+            return 1, {"reported": False, "reason": "remote_collect_required"}
+        _, rt_ev = latest_route_event(ctx["events"], node_id)
+        if placement_of(rt_ev or {}, sub_ev) != "local":
+            return 1, {"reported": False, "reason": "remote_collect_required"}
         if existing_rec is not None:
             return 1, {"reported": False, "reason": "already_reported"}
         try:
