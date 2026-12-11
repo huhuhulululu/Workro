@@ -1420,7 +1420,7 @@ class TestKeyAllowReadingsAndRouteIntegration(unittest.TestCase):
             )
             res_ok = workro_route.route(node, cfg, snap_with_keyallow, now_iso)
             self.assertEqual(res_ok["agent"], "codex")
-            self.assertEqual(res_ok["model"], "gpt-6.2-astra")
+            self.assertEqual(res_ok["model"], "gpt-6.2-sol")
             self.assertEqual(res_ok["account"], "acct-c2")
             self.assertEqual(res_ok["placement"], "local")
             self.assertIn(

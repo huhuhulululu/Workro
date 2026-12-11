@@ -128,23 +128,23 @@
     },
     {
       "id": "implement-codex",
-      "source": "catalog/model-info.json#gpt-6.2-astra/high",
+      "source": "catalog/model-info.json#gpt-6.2-sol/high",
       "task_type": "implement",
       "agent": "codex",
       "family": "openai",
       "group": "openai",
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.2-sol",
       "effort": {"small": "medium", "normal": "high", "high": "xhigh"},
       "priority": 3
     },
     {
       "id": "review-codex",
-      "source": "catalog/model-info.json#gpt-6.2-astra/high",
+      "source": "catalog/model-info.json#gpt-6.2-sol/high",
       "task_type": "review",
       "agent": "codex",
       "family": "openai",
       "group": "openai",
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.2-sol",
       "effort": {"small": "medium", "normal": "high", "high": "xhigh"},
       "priority": 0
     },
@@ -194,12 +194,12 @@
     },
     {
       "id": "diagnose-codex",
-      "source": "catalog/model-info.json#gpt-6.2-astra/high",
+      "source": "catalog/model-info.json#gpt-6.2-sol/high",
       "task_type": "diagnose",
       "agent": "codex",
       "family": "openai",
       "group": "openai",
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.2-sol",
       "effort": {"small": "medium", "normal": "high", "high": "xhigh"},
       "priority": 1
     }

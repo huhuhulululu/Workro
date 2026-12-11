@@ -1469,7 +1469,7 @@ class RouteBoundaryTest(unittest.TestCase):
             node["stages"] = [{"name": "review"}]
             res = route(node, cfg, self.x["snapshot"], self.x["now"])
             self.assertEqual(res["reason"], "no_legal_candidate")
-            self.assertIn({"cand": "codex-remote/gpt-6.2-astra", "reason": "local_only"}, res["excluded"])
+            self.assertIn({"cand": "codex-remote/gpt-6.2-sol", "reason": "local_only"}, res["excluded"])
 
         with config_test_dir() as local_dir:
             for name in ("routing", "limits"):
