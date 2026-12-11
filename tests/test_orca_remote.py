@@ -1,4 +1,4 @@
-"""Unit tests for workro.orca_remote (config validation, argv builders, JSON parsing, state mapping, reconcile)."""
+"""Unit tests for workro.orca_remote (config validation, argv builders, JSON parsing, state mapping, env binding)."""
 from __future__ import annotations
 
 import json
@@ -197,13 +197,12 @@ class OrcaRemoteIdAndArgvTests(unittest.TestCase):
             ["orca", "orchestration", "worker-show", "--dispatch", "ctx_abc123", "--json"],
         )
         self.assertEqual(
-            orca_remote.build_worker_list_argv(cfg),
-            ["orca", "orchestration", "worker-list", "--on", "remote-a-env", "--limit", "100", "--json"],
-        )
-        self.assertEqual(
             orca_remote.build_worker_release_argv(cfg, "ctx_abc123"),
             ["orca", "orchestration", "worker-release", "--dispatch", "ctx_abc123"],
         )
+        self.assertFalse(hasattr(orca_remote, "build_worker_list_argv"))
+        self.assertFalse(hasattr(orca_remote, "build_task_list_argv"))
+        self.assertFalse(hasattr(orca_remote, "reconcile_by_task_title"))
         with self.assertRaises(ValueError):
             orca_remote.build_worker_show_argv(cfg, "bad_id")
         with self.assertRaises(ValueError):
@@ -224,7 +223,7 @@ class OrcaRemoteIdAndArgvTests(unittest.TestCase):
         self.assertIn("pushed_sha", spec)
 
 
-class OrcaRemoteParsingAndReconcileTests(unittest.TestCase):
+class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
     def test_submit_response_and_classification(self) -> None:
         did, err = orca_remote.parse_submit_response(json.dumps({"ok": True, "result": {"dispatchId": "ctx_abc123"}}))
         self.assertEqual((did, err), ("ctx_abc123", None))
@@ -332,156 +331,39 @@ class OrcaRemoteParsingAndReconcileTests(unittest.TestCase):
         )
         self.assertEqual((exact.status, exact.dispatch_id), ("done", "ctx_mine001"))
 
-    def test_reconcile_paginated_full_schema_via_task_list(self) -> None:
-        """Finding 4 regression: worker-list omits taskTitle in real Orca; follow pagination & resolve via task-list."""
-        cfg, err = orca_remote.parse_orca_remote_config(_valid_orca_dict())
-        self.assertIsNone(err)
-        assert cfg is not None
-
-        seen = []
-
-        def fake_run(argv, timeout):
-            seen.append(list(argv))
-            if "worker-list" in argv:
-                self.assertIn("--full", argv)
-                if "--cursor" not in argv:
-                    return (
-                        0,
-                        json.dumps({
-                            "ok": True,
-                            "result": {
-                                "workers": [
-                                    {"dispatchId": "ctx_page1row", "taskId": "task_111", "runId": "run_aaa111"},
-                                ],
-                                "page": {"limit": 100, "total": 2, "hasMore": True, "nextCursor": "cur_page_2"},
-                            },
-                        }),
-                        "",
-                        None,
-                    )
-                self.assertEqual(argv[argv.index("--cursor") + 1], "cur_page_2")
-                return (
-                    0,
-                    json.dumps({
-                        "ok": True,
-                        "result": {
-                            "workers": [
-                                {"dispatchId": "ctx_page2hit", "taskId": "task_222", "runId": "run_bbb222"},
-                            ],
-                            "page": {"limit": 100, "total": 2, "hasMore": False, "nextCursor": None},
-                        },
-                    }),
-                    "",
-                    None,
-                )
-            if "task-list" in argv:
-                rid = argv[argv.index("--run") + 1]
-                if rid == "run_aaa111":
-                    return 0, json.dumps({"ok": True, "result": {"runId": rid, "tasks": [{"id": "task_111", "status": "done", "title": "other"}]}}), "", None
-                if rid == "run_bbb222":
-                    return 0, json.dumps({"ok": True, "result": {"runId": rid, "tasks": [{"id": "task_222", "status": "in_progress", "title": "workro:t2:n2:a1"}]}}), "", None
-            if "worker-show" in argv:
-                return (
-                    0,
-                    json.dumps({"ok": True, "result": {"dispatchId": "ctx_page2hit", "state": "running", "waitingOnHuman": False}}),
-                    "",
-                    None,
-                )
-            raise AssertionError(f"unexpected command: {argv}")
-
-        rec = orca_remote.reconcile_by_task_title(cfg, task_title="workro:t2:n2:a1", run_cmd=fake_run)
-        self.assertTrue(rec.found)
-        self.assertEqual(rec.dispatch_id, "ctx_page2hit")
-        assert rec.poll is not None
-        self.assertEqual(rec.poll.status, "running")
-        self.assertEqual([a[2] for a in seen], ["worker-list", "worker-list", "task-list", "task-list", "worker-show"])
-
-        # Cursor cycle protection fails closed
-        cycle_out = json.dumps({
-            "ok": True,
-            "result": {"workers": [], "nextCursor": "cur_loop"},
-        })
-        rec_cyc = orca_remote.reconcile_by_task_title(
-            cfg,
-            task_title="workro:t2:n2:a1",
-            run_cmd=lambda argv, t: (0, cycle_out, "", None),
+    def test_environment_binding_format_and_parse(self) -> None:
+        self.assertEqual(
+            orca_remote.format_environment_binding("remote-a-env", attempt_id=1),
+            "orca_env:remote-a-env",
         )
-        self.assertFalse(rec_cyc.found)
-        self.assertEqual(rec_cyc.reason, "reconcile_cursor_cycle")
-
-    def test_reconcile_by_task_title_uses_list_and_show_only(self) -> None:
-        cfg, err = orca_remote.parse_orca_remote_config(_valid_orca_dict())
-        self.assertIsNone(err)
-        assert cfg is not None
-
-        seen = []
-
-        def fake_run(argv, timeout):
-            seen.append(list(argv))
-            if "worker-list" in argv:
-                return (
-                    0,
-                    json.dumps({
-                        "ok": True,
-                        "result": {
-                            "workers": [
-                                {"dispatchId": "ctx_other999", "taskTitle": "workro:other:n:a1"},
-                                {"dispatchId": "ctx_found123", "taskTitle": "workro:t1:n1:a1"},
-                            ]
-                        },
-                    }),
-                    "",
-                    None,
-                )
-            if "worker-show" in argv:
-                return (
-                    0,
-                    json.dumps({"ok": True, "result": {"dispatchId": "ctx_found123", "state": "succeeded", "waitingOnHuman": False}}),
-                    "",
-                    None,
-                )
-            raise AssertionError(f"unexpected command: {argv}")
-
-        rec = orca_remote.reconcile_by_task_title(cfg, task_title="workro:t1:n1:a1", run_cmd=fake_run)
-        self.assertTrue(rec.found)
-        self.assertEqual(rec.dispatch_id, "ctx_found123")
-        assert rec.poll is not None
-        self.assertEqual(rec.poll.status, "done")
-        self.assertEqual([a[2] for a in seen], ["worker-list", "worker-show"])
-        self.assertFalse(any("worker-start" in a for a in seen))
-
-    def test_reconcile_ambiguous_or_invalid_id_fails_closed(self) -> None:
-        cfg, _ = orca_remote.parse_orca_remote_config(_valid_orca_dict())
-        assert cfg is not None
-
-        ambiguous_out = json.dumps({
-            "ok": True,
-            "result": {
-                "workers": [
-                    {"dispatchId": "ctx_dup1", "taskTitle": "workro:t1:n1:a1"},
-                    {"dispatchId": "ctx_dup2", "taskTitle": "workro:t1:n1:a1"},
-                ]
-            },
-        })
-        rec = orca_remote.reconcile_by_task_title(
-            cfg,
-            task_title="workro:t1:n1:a1",
-            run_cmd=lambda argv, timeout: (0, ambiguous_out, "", None),
+        self.assertEqual(
+            orca_remote.format_environment_binding("remote-a-env", attempt_id=2),
+            "orca_env:remote-a-env:attempt_task",
         )
-        self.assertFalse(rec.found)
-        self.assertEqual(rec.reason, "reconcile_ambiguous")
-
-        bad_id_out = json.dumps({
-            "ok": True,
-            "result": {"workers": [{"dispatchId": "BAD_ID", "taskTitle": "workro:t1:n1:a1"}]},
-        })
-        rec_bad = orca_remote.reconcile_by_task_title(
-            cfg,
-            task_title="workro:t1:n1:a1",
-            run_cmd=lambda argv, timeout: (0, bad_id_out, "", None),
+        self.assertEqual(
+            orca_remote.parse_environment_binding("orca_env:remote-a-env"),
+            ("remote-a-env", False),
         )
-        self.assertFalse(rec_bad.found)
-        self.assertEqual(rec_bad.reason, "reconcile_invalid_dispatch_id")
+        self.assertEqual(
+            orca_remote.parse_environment_binding("orca_env:remote-a-env:attempt_task"),
+            ("remote-a-env", True),
+        )
+        with self.assertRaises(ValueError):
+            orca_remote.format_environment_binding("local")
+        with self.assertRaises(ValueError):
+            orca_remote.format_environment_binding("-bad")
+        for bad in (
+            None,
+            "",
+            "remote-a-env",
+            "orca_env:",
+            "orca_env:local",
+            "orca_env:bad env",
+            "orca_env_sha256:" + ("a" * 64),
+            "remote_host_sha256:" + ("a" * 64),
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(orca_remote.parse_environment_binding(bad), (None, False))
 
 
 if __name__ == "__main__":

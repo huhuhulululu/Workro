@@ -21,6 +21,7 @@
 | 远端 `collect` 退出码 `24` | `ref_scope_or_snapshot`：缺少派前引用快照或远端引用范围核查失败；账本记 `state: "retryable_failed"` / `status: "backpressure"`（非 `unknown_submitted`），返回 `retryable: true` 且仍绑定原终端 | stderr 脱敏 `reason` 与目标仓/挂载仓远端引用列表 | **只重收，切勿重新 `dispatch`**；核查并恢复异常引用或补齐快照状态后，运行 `workro collect <node>` 或用原 `--run-id`/`--state-dir` 重跑 `bin/workro-run`，在同一终端继续收集 |
 | `remote_a_requires_agy` | `remote-a` 仅允许 `agy`（经 `agy-dispatch.sh`）以及已配置合法 `orca` 块的 `codex`/`grok`（经 Orca 受监督 worker CLI）。`claude`、`cursor` 等其余代理保持排除，已记账的旧路由也会在启动前被拒绝 | `workro route` 的 `excluded`、`workro dispatch` 的 `reason` | 重新路由至可用的本机通道，或使用符合任务条件的 `agy-remote` / 已配置 `orca` 块的 `codex-remote`/`grok-remote` |
 | `remote_a_orca_unconfigured` | `remote-a` 上的 `codex`/`grok` 需要 `WORKRO_CONFIG_DIR/local-exec.json` 中存在合法的顶层 `orca` 块（且对应代理列在 `orca.agents` 中）；缺少或校验失败时路由、体检与派发均失败关闭 | `WORKRO_CONFIG_DIR/local-exec.json` 的 `orca` 块、`workro route` 的 `excluded`、`workro doctor` 的 findings | 在 `local-exec.json` 补齐并校验 `orca` 块（见第 8.5 节），或改用其他可用通道 |
+| `orca_submit_unknown` | `remote-a` 的 `orca orchestration worker-start` 超时、被信号中止或返回不确定结果时，当前 attempt 记为终态失败（记录观测到的 `dispatchId`（如有）与 Orca 环境，通过正常终态失败记账释放槽位，**绝不重提同一 attempt**）；但远端可能已有受监督 worker 启动并仍在运行 | `<state_dir>/ledger.jsonl` 中对应 attempt 的 `orca_submit_unknown:env=<environment>` 记录、远端 Orca worker 列表 | 先运行 `orca orchestration worker-list --on <environment> --json` 检查是否残留仍在运行的 worker，必要时用 `orca orchestration worker-show --dispatch <id> --json` 与 `worker-stop`/`worker-release` 清理后，再按常规重试下一 attempt（`bin/workro-run --retry-failed`） |
 | `remote_host_changed` | `workro collect <node>`（`remote_dispatch.collect_remote`）发现按当前 `local-exec.json` 解析出的主机绑定（`remote_dispatch._host_binding`，含 `remote_dispatch.host` 与 `remote_dispatch_by_lane.<lane>.host`）与账本 `submit` 记录的绑定不一致（包括有 `host` 派发后改用无 `host` 配置回收，以及无 `host` 派发绑定 `remote_host_none` 后改用有 `host` 配置回收），拒绝执行 `wait`（不写账本） | `WORKRO_CONFIG_DIR/local-exec.json` 的 `remote_dispatch` / `remote_dispatch_by_lane` 与账本 `submit` 事件 `reason` | 将配置恢复为派发时的原 `host` 或原无 `host` 覆盖（见第 8 节）后再运行 `workro collect <node>` |
 | `invalid_verdict_schema` | 审查裁决 JSON 不符合严格 5 键模式（仅允许 `repo`、`base`、`tip`、`diff_sha256`、`verdict`，不可多键/少键，且 `repo` 为 `owner/name`、`base`/`tip` 为合法 SHA、`diff_sha256` 为 64 位十六进制） | `<state_dir>/verdicts/...` 对应裁决文件（及 `receipt.report_path`）、`accept` 输出的 `detail` | 修正或重跑审查节点，确保输出精确 5 键且各字段格式与写者 `base`/`tip` 匹配 |
 | `workro_inflight_cap` | 账本在途派发数已达 `limits.json` 上限：总量 `>= max_inflight_dispatches`（默认四个平面上限之和），或目标 `placement` 在途数 `>= max_inflight_dispatches_by_placement[<placement>]`；`remote` 还限制所有非本机在途派发。`workro dispatch` 零写入拒派（退出码 `1`，`dispatched: false`、`dispatch_outcome: "refused"`、`reason: "workro_inflight_cap"`）；`bin/workro-run` 非批处理模式不自动等待重试，直接以 `rc=1` 退出并在 stderr 打印 `workro-run: dispatch <node> failed (rc=1): workro_inflight_cap` 与 `Next command: ...` | `workro --state-dir <state_dir> status`、`<state_dir>/ledger.jsonl`（未收终态 `receipt` 的 `submit` 及占槽的 `unknown_submitted`/`backpressure`）、`WORKRO_CONFIG_DIR/limits.json`、`bin/workro-run` stderr | 等待现有在途任务完成并写入终态 `receipt`（或排查卡住的 `unknown_submitted` 槽位）；若硬件确有余量，按第 6 节同时调高 `limits.json` 的 `max_inflight_dispatches` 与对应 `max_inflight_dispatches_by_placement`（单台 4 核远端主机建议不超过 `5`，继续扩容应分流到另一个 `placement`），再重跑 `Next command` 或按原 `--run-id`/`--state-dir` 续跑 |
@@ -389,14 +390,14 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 
 ### 8.5 `remote-a` 经 Orca 受监督 worker 跑 Codex 与 Grok（`orca_remote`）
 
-`remote-a` 上的 `agy` 仍保持经 `agy-dispatch.sh` 派发不变；当 `WORKRO_CONFIG_DIR/local-exec.json` 存在合法的顶层 `orca` 对象时，`remote-a` 上的 `codex` 与 `grok` 会经由 Orca 受监督 worker CLI（`worker-start` / `worker-show` / `worker-list` / `worker-release`，全程参数数组无 shell）派发、轮询与释放，`claude` 与 `cursor` 仍保持排除。缺少或畸形配置时，`route.remote_dispatch_exclusion`、`workro doctor` 与 `remote_dispatch.execute_remote` 统一报 `remote_a_orca_unconfigured`。
+`remote-a` 上的 `agy` 仍保持经 `agy-dispatch.sh` 派发不变；当 `WORKRO_CONFIG_DIR/local-exec.json` 存在合法的顶层 `orca` 对象时，`remote-a` 上的 `codex` 与 `grok` 会经由 Orca 受监督 worker CLI（`worker-start` / `worker-show` / `worker-release`，全程参数数组无 shell）派发、轮询与释放，`claude` 与 `cursor` 仍保持排除。缺少或畸形配置时，`route.remote_dispatch_exclusion`、`workro doctor` 与 `remote_dispatch.execute_remote` 统一报 `remote_a_orca_unconfigured`。
 
 `local-exec.json` 的 `orca` 块字段（仅允许下列键，未知键失败关闭）：
 
 | 键 | 是否必填 / 默认值 | 说明与校验规则 |
 |---|---|---|
 | `command` | 必填 | Orca CLI 命令名（如 `"orca"`）或绝对可执行路径；禁止 shell/解释器启动器、相对路径与空白 |
-| `environment` | 必填 | 传给 `worker-start --on <environment>` 与 `worker-list --on <environment>` 的远端环境名（禁止 `"local"`） |
+| `environment` | 必填 | 传给 `worker-start --on <environment>` 的远端环境名（禁止 `"local"`），并持久化记录在账本 `submit` 事件中用于回收绑定校验 |
 | `repo_selectors` / `repo_selector` | 至少一项必填 | 传给 `--repo <selector>` 的 Orca 仓选择器（`id:<project-id>` 或 `name:<name>`）；优先按 `repo_selectors[<owner/name>]` 查找，缺项回退 `repo_selector` |
 | `agents` | 必填 | 允许在 `remote-a` 经 Orca 运行的非空去重列表，仅允许 `"codex"` 与 `"grok"` 的子集 |
 | `worker_identity` | 必填 | 中性提交身份对象 `{"name": "...", "email": "..."}`，写入任务 spec 指示远端 worker 提交身份，绝不写入命令行或账本 |
@@ -420,7 +421,8 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 }
 ```
 
-- **回收与对账安全规则**：`collect_remote` 轮询 `worker-show --dispatch <id> --json`（`succeeded` → 完成、`failed`/`cancelled`/`abandoned` → 失败、`waitingOnHuman: true` → `needs_human`、未知或不可解析 → `unknown`，绝不判成功）；完成后只信任 `git ls-remote` 读出的 `refs/heads/workro/<task>` 提交 SHA，绝不信任 worker 自报的 `lastReport`；终态回收后尽最大努力调用一次 `worker-release` 并记入 `worker_release` 账本事件。若 `worker-start` 超时或返回不确定错误，记录 `unknown_submitted` 且同一 attempt 禁止二次提交，只能经 `reconcile_remote`（`worker-list`/`worker-show` 按任务标题查找）对账。
+- **回收与环境绑定规则**：`submit` 事件持久化记录派发时的 Orca 环境（`orca_env:<environment>`），`collect_remote` 严格按提交记录的 `placement`/`agent` 与环境执行（绝不跨 Agy 与 Orca 路径，若当前配置环境变化则直接失败关闭报 `orca_environment_changed`）。单次回收内所有 `worker-show`、`git ls-remote` 与 `worker-release` 共用同一截止时间；`worker-show` 返回的 `dispatchId` 必须与记录句柄一致，`waitingOnHuman: true` 记为非终态可续收回执且不释放 worker，完成后只信任 `git ls-remote` 读出的 `refs/heads/workro/<task>` 提交 SHA（绝不信任 `lastReport`），且仅在 SHA 核验成功或 worker 终态失败后尽最大努力调用一次 `worker-release`（记入 `worker_release`）。
+- **`orca_submit_unknown` 运维处置（不做自动对账）**：当 `worker-start` 超时、被信号中止或返回不确定结果时，引擎将该 attempt 记为终态失败（原因 `orca_submit_unknown`，账本记录观测到的 `dispatchId`（如有）与 Orca 环境 `orca_submit_unknown:env=<environment>`），**绝不重提该 attempt**，并通过正常终态失败记账释放槽位（不影响并发上限、后续新 attempt 与 `bin/workro-run --retry-failed` 续跑）。由于请求可能已抵达远端并留下正在运行的 worker，运维人员在重试前应先执行 `orca orchestration worker-list --on <environment> --json` 核查远端是否有对应任务残留 worker；若存在，可用 `orca orchestration worker-show --dispatch <id> --json` 确认状态并按需执行 `orca orchestration worker-stop --dispatch <id>` / `worker-release --dispatch <id>`。
 
 ## 9. Cursor 云端落点（`cursor_cloud`）
 
