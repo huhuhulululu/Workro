@@ -231,7 +231,7 @@ def _consume_route(
     return ridx, rev, consumed, None
 
 
-def _load_allowed_models_by_agent(consumed=None, node_type=None) -> Tuple[Optional[Dict[str, Tuple[str, ...]]], Optional[str]]:
+def _load_allowed_models_by_agent(consumed=None, node_type=None, *, risk="normal") -> Tuple[Optional[Dict[str, Tuple[str, ...]]], Optional[str]]:
     try:
         routing = policy.read_config_object(policy.resolve_config_dir() / "routing.json")
     except policy.ConfigFileError as exc:
@@ -245,7 +245,8 @@ def _load_allowed_models_by_agent(consumed=None, node_type=None) -> Tuple[Option
     if consumed is not None:
         matches = [rating for rating in ratings if isinstance(rating, Mapping)
                    and rating.get("task_type") == node_type
-                   and all(rating.get(key) == consumed[key] for key in ("agent", "model", "effort", "family"))]
+                   and all(rating.get(key) == consumed[key] for key in ("agent", "model", "family"))
+                   and route._resolve_rating_effort(rating.get("effort"), risk)[0] == consumed["effort"]]
         if (not matches and "launch_model" in consumed) or any(("launch_model" in rating) != ("launch_model" in consumed)
                               or rating.get("launch_model") != consumed.get("launch_model") for rating in matches):
             return None, "route_launch_model_mismatch"
@@ -284,7 +285,8 @@ def _load_all_inflight_caps() -> Tuple[Optional[int], Optional[Dict[str, int]], 
     )
     placement_caps, map_ok = _parse_placement_inflight_caps(limits_doc)
     lane_caps, lane_ok = _parse_lane_inflight_caps(limits_doc)
-    if not total_ok or not map_ok or not lane_ok or placement_caps is None or lane_caps is None:
+    if (not total_ok or not map_ok or not lane_ok or placement_caps is None or lane_caps is None
+            or not route._valid_plane_caps(limits_doc)):
         return None, None, None, "invalid threshold in limits.json"
     return total_cap, placement_caps, lane_caps, None
 
@@ -624,7 +626,8 @@ def dispatch_node(
     if _inflight_cap_exceeded(initial_events, target_placement, inflight_cap, placement_caps, exec_lane, lane_caps):
         return _refuse_dispatch("workro_inflight_cap")
 
-    allowed_models, models_err = _load_allowed_models_by_agent(consumed, node_type)
+    risk = node.get("risk", "normal")
+    allowed_models, models_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
     if models_err is not None or allowed_models is None:
         return _refuse_dispatch(models_err or "invalid_model_config")
 
@@ -665,7 +668,7 @@ def dispatch_node(
     except exec_local.ExecLocalError as exc:
         return _refuse_dispatch(exc.code)
     def _recheck_under_lock() -> Optional[str]:
-        _, config_err = _load_allowed_models_by_agent(consumed, node_type)
+        _, config_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
         if config_err:
             return config_err
         cur, cur_err = load_node_state(ledger, node_id, find_node_context, reject_done=True)

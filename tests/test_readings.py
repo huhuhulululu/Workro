@@ -301,6 +301,15 @@ class TestReadingsSchemaAndParsing(ReadingsFixtureTest):
 class TestReadingsNegativeRules(ReadingsFixtureTest):
     """Negative tests: removing any rule turns its test red."""
 
+    def test_paused_agy_rows_keep_capacity_unavailability(self):
+        summary = _fixture_text("capacity_summary_normal.txt")
+        summary = summary.replace("部分受限   12-13T13:54Z", "暂停     12-13T13:54Z")
+        now = datetime(2026, 12, 9, 17, 48, tzinfo=timezone.utc)
+        rows = readings.parse_capacity_summary(summary, now=now)
+        agy = [row for row in rows if row["lane"] == "agy"]
+        self.assertEqual(len(agy), 2)
+        self.assertEqual([row.get("capacity_unavailable") for row in agy], ["paused", "paused"])
+
     def test_negative_partial_restricted_agy_never_marks_non_enough_group_enough(self):
         """Rule: 部分受限 must be per-group; only groups explicitly marked 够用 can be enough."""
         now = datetime(2026, 12, 30, 23, 56, 0, tzinfo=timezone.utc)
@@ -1475,10 +1484,10 @@ class TestReadingsG2G12G13Fixes(ReadingsFixtureTest):
             root = Path(cfg_dir)
             for name in ("routing", "lanes", "limits"):
                 (root / f"{name}.json").write_text(json.dumps(x["config"][name]))
+            self.assertNotIn("reason", load_config(config_dir=cfg_dir))
             (root / "readings-map.json").write_text("{corrupt-json", encoding="utf-8")
             cfg = load_config(config_dir=cfg_dir)
-        self.assertIn("reason", cfg)
-        self.assertNotIn("readings_map", cfg)
+        self.assertEqual(cfg, {"reason": "config file invalid JSON: readings-map.json"})
 
     def test_guard_removal_lanes_cfg_lookup_caught(self):
         rmap = {"lanes": {}, "providers": {}, "valid": True}

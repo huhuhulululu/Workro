@@ -235,6 +235,7 @@
         "value": [2, 3],
         "source": "default-unsourced"
       },
+      "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
       "external_procs": {
         "value": 12,
         "source": "default-unsourced"

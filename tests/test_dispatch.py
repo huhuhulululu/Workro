@@ -43,6 +43,7 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         (self.config_dir / "local-exec.json").write_text(json.dumps(local_exec), encoding="utf-8")
         limits = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
         limits["local_workers"] = {"value": [6, 8], "source": "default-unsourced"}
+        limits["plane_caps"]["local"] = 8
         limits["max_inflight_dispatches"] = 6
         limits[workro_dispatch.PLACEMENT_INFLIGHT_CAP_KEY] = {"local": 4, "agy_cloud": 4}
         (self.config_dir / "limits.json").write_text(json.dumps(limits), encoding="utf-8")

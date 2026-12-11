@@ -44,6 +44,16 @@ def _parse_inflight_cap_map(limits_doc, key, min_val=1):
     return caps, True
 
 
+def _valid_plane_caps(limits):
+    from .readings import _parse_local_workers
+
+    caps, caps_ok = _parse_inflight_cap_map(limits, PLANE_CAP_KEY)
+    if not caps_ok or caps.keys() != PLANES:
+        return False
+    _, local_max, workers_ok = _parse_local_workers(limits)
+    return workers_ok and caps["local"] == local_max
+
+
 def _data_level_requires_local_only(node):
     return node.get("data_level", "normal") != "normal"
 
@@ -276,6 +286,15 @@ def _normalize_effort(effort):
     return norm
 
 
+def _resolve_rating_effort(effort, risk):
+    if isinstance(effort, dict):
+        if isinstance(risk, str) and risk in ALLOWED_RISKS and validate(effort, RISK_EFFORT):
+            return effort[risk], effort["normal"]
+        return None, None
+    normalized = _normalize_effort(effort)
+    return normalized, normalized
+
+
 def _validate_work_kinds(obj):
     if "work_kinds" not in obj:
         return None, frozenset()
@@ -465,7 +484,7 @@ def _invalid_launch_models(routing):
 
 def load_config(config_dir=None, example_dir=None, env=None):
     """Load operator routing config and expose the first unreadable required file."""
-    from .readings import _parse_local_workers, load_readings_map
+    from .readings import load_readings_map
 
     config = {}
     for name in ("routing", "lanes", "limits"):
@@ -480,10 +499,7 @@ def load_config(config_dir=None, example_dir=None, env=None):
             return {"reason": f"invalid_launch_model ({', '.join(invalid)})"}
         if name == "limits":
             limits = config[name]
-            plane_caps, caps_ok = _parse_inflight_cap_map(limits, PLANE_CAP_KEY)
-            _, local_max, workers_ok = _parse_local_workers(limits)
-            if (not caps_ok or plane_caps.keys() != PLANES or not workers_ok
-                    or plane_caps["local"] != local_max
+            if (not _valid_plane_caps(limits)
                     or not _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)[1]):
                 return {"reason": "invalid threshold in limits.json"}
     local_dir = resolve_config_dir(config_dir, env)
@@ -1367,8 +1383,9 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
     if not _valid_lanes_config(raw_lanes_cfg):
         return blocked("invalid_lanes_config", _invalid_lanes_excluded(raw_lanes_cfg), taken, task_id=task_id)
 
-    lane_caps, lane_caps_ok = _parse_inflight_cap_map(config.get("limits"), LANE_INFLIGHT_CAP_KEY, min_val=0)
-    if not lane_caps_ok or lane_caps is None:
+    limits = config.get("limits")
+    lane_caps, lane_caps_ok = _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)
+    if not lane_caps_ok or lane_caps is None or not _valid_plane_caps(limits):
         return blocked("invalid threshold in limits.json", readings_at=taken, task_id=task_id)
     lane_inflight = inflight_by_lane if isinstance(inflight_by_lane, Mapping) else {}
 
@@ -1410,15 +1427,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
         rating_work_kinds = rating_work_kinds_map[idx]
         raw_model = rating.get("model")
         norm_model = _normalize_model(raw_model, disabled_models)
-        effort = rating.get("effort")
-        if isinstance(effort, dict):
-            if validate(effort, RISK_EFFORT):
-                norm_effort = effort[risk]
-                source_effort = effort["normal"]
-            else:
-                norm_effort = source_effort = None
-        else:
-            norm_effort = source_effort = _normalize_effort(effort)
+        norm_effort, source_effort = _resolve_rating_effort(rating.get("effort"), risk)
         rating_id = _norm_str(rating.get("id"))
         rating_source = rating.get("source")
         rating_family = rating.get("family")

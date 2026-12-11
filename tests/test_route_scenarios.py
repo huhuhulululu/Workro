@@ -16,9 +16,10 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from tests import config_test_dir
-from workro import readings
+from workro import dispatch, readings
 from workro.policy import policy_digest
 from workro.route import ROUTE_ITEM_KEYS, load_config, route
 from workro.types import VALID_FAMILIES
@@ -254,6 +255,9 @@ class LiveLaneAvailabilityScenarios(unittest.TestCase):
     def test_paused_lane_cannot_win_through_another_account(self):
         self._assert_availability("暂停", 23, "paused")
 
+    def test_bound_lane_with_expired_reset_is_stale(self):
+        self._assert_availability("可用", 23, "reading_stale", reset="12-09T17:48Z")
+
     def test_bound_lane_uses_only_fresh_available_account(self):
         for status, window, reason, options in (
             ("余量低", 23, "low_headroom", {}),
@@ -273,10 +277,11 @@ class LiveLaneAvailabilityScenarios(unittest.TestCase):
         self._assert_availability("暂停", 23, None, unbound=True)
 
     def _assert_availability(self, status, window, reason, *, stamp="2026-12-09T17:47:29Z",
-                             omit_account=False, capacity_rc=0, unbound=False):
+                             omit_account=False, capacity_rc=0, unbound=False, reset="12-09T22:47Z"):
         summary = Path("tests/fixtures/readings/capacity_summary_normal.txt").read_text()
         summary = summary.replace("2026-12-09T17:47:29Z", stamp)
-        summary = summary.replace("7 days 23%                可用", f"7 days {window}%                {status}")
+        summary = summary.replace("7 days 23%                可用     12-09T22:47Z",
+                                  f"7 days {window}%                {status}     {reset}")
         if omit_account:
             summary = summary.replace("codex    acct-c", "unsupported acct-c")
         rating = _make_rating("writer", agent="codex", family="openai", group="group-a")
@@ -354,6 +359,17 @@ class CommittedRoutingScenarios(unittest.TestCase):
         result = route(node, config, snapshot, NOW)
         self.assertTrue(any(item["reason"] == "agent_placement_banned" for item in result["excluded"]))
 
+    def test_malformed_effort_map_does_not_route_even_when_selected_tier_is_valid(self):
+        config, snapshot = self._inputs({"codex-remote"})
+        node = _make_node(stage="build", risk="small")
+        self.assertEqual(route(node, config, snapshot, NOW)["lane_id"], "codex-remote")
+        for rating in config["routing"]["ratings"]:
+            if rating["agent"] == "codex" and rating["task_type"] == "implement":
+                rating["effort"] = {"small": "medium", "normal": "high", "high": "invalid"}
+        result = route(node, config, snapshot, NOW)
+        self.assertIsNone(result["lane_id"])
+        self.assertIn("disabled_model", [entry["reason"] for entry in result["excluded"]])
+
     def test_writers_prefer_cloud_then_remote_but_restricted_work_stays_local(self):
         config, snapshot = self._inputs({"agy-cloud", "codex-remote", "agy-local"})
         node = _make_node(stage="build")
@@ -364,9 +380,12 @@ class CommittedRoutingScenarios(unittest.TestCase):
                            _make_node(stage="build", data_level="local_only")):
             self.assertEqual(route(restricted, config, snapshot, NOW)["lane_id"], "agy-local")
 
-    def test_plane_caps_fail_closed_at_config_load(self):
+    def test_plane_caps_fail_closed_at_config_load_route_and_dispatch(self):
         limits = self.docs["limits"]
         caps = limits["plane_caps"]["value"]
+        config, snapshot = self._inputs({"codex-remote"})
+        node = _make_node(stage="build")
+        self.assertEqual(route(node, config, snapshot, NOW)["lane_id"], "codex-remote")
         self.assertEqual(set(caps), {"cloud", "remote", "vm", "local"})
         self.assertEqual(caps["local"], limits["local_workers"]["value"][-1])
         with config_test_dir() as cfg_dir:
@@ -374,6 +393,8 @@ class CommittedRoutingScenarios(unittest.TestCase):
             for name, doc in self.docs.items():
                 (root / f"{name}.json").write_text(json.dumps(doc))
             self.assertNotIn("reason", load_config(config_dir=cfg_dir))
+            with patch.object(dispatch.policy, "resolve_config_dir", return_value=root):
+                self.assertIsNone(dispatch._load_all_inflight_caps()[-1])
             invalid_maps = [None, {key: cap for key, cap in caps.items() if key != "cloud"}]
             invalid_maps.extend(dict(caps, remote=bad) for bad in (0, -1, True, 1.5, "2"))
             invalid_maps.append(dict(caps, local=caps["local"] + 1))
@@ -386,6 +407,13 @@ class CommittedRoutingScenarios(unittest.TestCase):
                         bad_limits["plane_caps"] = dict(limits["plane_caps"], value=invalid)
                     (root / "limits.json").write_text(json.dumps(bad_limits))
                     self.assertEqual(load_config(config_dir=cfg_dir)["reason"], "invalid threshold in limits.json")
+                    with patch.object(dispatch.policy, "resolve_config_dir", return_value=root):
+                        with self.subTest(entry="dispatch"):
+                            self.assertEqual(dispatch._load_all_inflight_caps(),
+                                             (None, None, None, "invalid threshold in limits.json"))
+                    with self.subTest(entry="route"):
+                        result = route(node, dict(config, limits=bad_limits), snapshot, NOW)
+                        self.assertEqual(result.get("reason"), "invalid threshold in limits.json")
 
 
 class CapabilityFitAndOrderingScenarios(unittest.TestCase):
@@ -1296,6 +1324,7 @@ class InFlightCapAndTerminalReceiptScenarios(unittest.TestCase):
         limits_doc = {
             "freshness_s": {"value": 600},
             "local_workers": {"value": [1, 2]},
+            "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 2},
             "external_procs": {"value": 12},
         }
         cap_out = (

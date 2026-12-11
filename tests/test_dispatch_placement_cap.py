@@ -83,6 +83,7 @@ class PlacementCapUnitTests(unittest.TestCase):
             base = {
                 "freshness_s": {"value": 600},
                 "local_workers": {"value": [2, 3]},
+                "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
                 "external_procs": {"value": 12},
             }
             with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(cfg_dir)}):
@@ -155,6 +156,7 @@ class PlacementCapUnitTests(unittest.TestCase):
             base = {
                 "freshness_s": {"value": 600},
                 "local_workers": {"value": [2, 3]},
+                "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
                 "external_procs": {"value": 12},
                 "max_inflight_dispatches": 5,
             }
@@ -196,6 +198,7 @@ class PlacementCapDispatchFlowTests(CliFlowMixin, unittest.TestCase):
         # Raise local_workers soft/hard thresholds so exec_local saturation does not mask dispatch inflight caps.
         limits = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
         limits["local_workers"] = {"value": [6, 8], "source": "default-unsourced"}
+        limits["plane_caps"]["local"] = 8
         (self.config_dir / "limits.json").write_text(json.dumps(limits), encoding="utf-8")
 
     def _set_limits(self, *, total=None, by_placement=None) -> None:
