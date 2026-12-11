@@ -718,7 +718,9 @@ def main(argv=None, runner=None, gateway_runner=None):
     command.add_argument("--remote", default="origin")
     command.add_argument("--require-check", action="append", dest="required_checks", default=None)
     sub.add_parser("status")
-    sub.add_parser("reconcile")
+    command = sub.add_parser("reconcile")
+    command.add_argument("node_id", nargs="?", default=None)
+    command.add_argument("--timeout", dest="timeout_s", type=float, default=None)
     command = sub.add_parser("doctor")
     command.add_argument("--gateway", action="store_true", default=False)
     command = sub.add_parser("export")
@@ -827,9 +829,40 @@ def main(argv=None, runner=None, gateway_runner=None):
             _emit({"accepted": True, "handover_id": record["item_ref"]})
             return 0
         if args.command == "reconcile":
-            print("not implemented", file=sys.stderr)
-            _emit({"error": "not implemented"})
-            return 1
+            if not args.node_id:
+                print("not implemented", file=sys.stderr)
+                _emit({"error": "not implemented"})
+                return 1
+            execution, placement, err = remote_dispatch.load_unknown_remote_execution(events, args.node_id)
+            if err or execution is None:
+                return _emit_result(1, {
+                    "reconciled": False, "collected": False, "status": "failed", "outcome": "refused",
+                    "node_id": args.node_id, "task_id": None, "terminal": None,
+                    "branch": None, "commit": None, "exit_code": None, "reason": err or "not_unknown_submitted",
+                })
+            cmd_runner = workro_dispatch.adapt_command_runner(runner)
+            cres = remote_dispatch.reconcile_remote(
+                execution,
+                ledger=ledger,
+                placement=placement,
+                runner=cmd_runner,
+                git_runner=cmd_runner,
+                timeout_s=args.timeout_s,
+            )
+            reconciled = cres.outcome in ("pushed", "running", "needs_human", "failed")
+            collected = cres.outcome == "pushed" and bool(cres.commit)
+            status = (
+                "completed" if collected
+                else ("running" if cres.outcome == "running"
+                      else ("needs_human" if cres.outcome == "needs_human" else "failed"))
+            )
+            return _emit_result(0 if cres.outcome in ("pushed", "running") else 1, {
+                "reconciled": reconciled, "collected": collected,
+                "retryable": cres.reason in ("waiting_on_human", "reconcile_ls_remote_failed"),
+                "status": status, "outcome": cres.outcome,
+                "node_id": args.node_id, "task_id": cres.task_id, "terminal": cres.terminal,
+                "branch": cres.branch, "commit": cres.commit, "exit_code": cres.exit_code, "reason": cres.reason,
+            })
         if args.command == "plan":
             handover = _find_handover(events, args.handover_id)
             if handover is None:
@@ -1119,7 +1152,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                 else ("needs_human" if cres.outcome == "needs_human" else "failed")
             )
             return _emit_result(0 if status == "completed" else 1, {
-                "retryable": cres.exit_code == 24 or (placement == cursor_cloud.PLACEMENT and cres.outcome == "timeout"), "collected": status == "completed", "status": status, "outcome": cres.outcome,
+                "retryable": cres.exit_code == 24 or cres.reason in ("waiting_on_human", "collect_ls_remote_failed") or (placement == cursor_cloud.PLACEMENT and cres.outcome == "timeout"), "collected": status == "completed", "status": status, "outcome": cres.outcome,
                 "node_id": args.node_id, "task_id": cres.task_id, "terminal": cres.terminal,
                 "branch": cres.branch, "commit": cres.commit, "exit_code": cres.exit_code, "reason": cres.reason,
             })

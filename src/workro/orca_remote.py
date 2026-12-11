@@ -24,8 +24,12 @@ DEFAULT_POLL_TIMEOUT_S = 30.0
 DEFAULT_COLLECT_TIMEOUT_S = 5400.0
 DEFAULT_RELEASE_TIMEOUT_S = 30.0
 MAX_OUTPUT_BYTES = remote_adapter.DEFAULT_MAX_OUTPUT_BYTES
+MAX_LIST_PAGES = 50
+MAX_TASK_LIST_RUNS = 50
 
 DISPATCH_ID_RE = re.compile(r"^ctx_[a-z0-9]{1,64}$")
+_RUN_ID_RE = re.compile(r"^run_[A-Za-z0-9_-]{1,64}$")
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _CMD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _REPO_NAME_SELECTOR_RE = re.compile(r"^name:[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
@@ -36,18 +40,13 @@ _EMAIL_RE = re.compile(
 _BLOCKED_CMDS = frozenset({
     "", "env", "sh", "bash", "zsh", "dash", "ash", "ksh", "csh", "tcsh", "fish", "python", "python3",
 })
-_AMBIGUOUS_ERROR_CODES = frozenset({
-    "timeout",
-    "timed_out",
-    "request_timeout",
-    "gateway_timeout",
-    "network_error",
-    "connection_lost",
-    "connection_reset",
-    "internal_error",
-    "service_unavailable",
-    "transport_error",
-    "unknown",
+PRE_SUBMIT_ERROR_CODES: FrozenSet[str] = orca_probe.PRE_SUBMIT_ERROR_CODES | frozenset({
+    "invalid_repo",
+    "environment_not_found",
+    "invalid_environment",
+    "unknown_environment",
+    "invalid_task_title",
+    "spec_file_not_found",
 })
 _ALLOWED_ORCA_KEYS = frozenset({
     "command",
@@ -483,10 +482,16 @@ def build_worker_show_argv(cfg: OrcaRemoteConfig, dispatch_id: str) -> List[str]
     ])
 
 
-def build_worker_list_argv(cfg: OrcaRemoteConfig, *, limit: int = 100) -> List[str]:
+def build_worker_list_argv(
+    cfg: OrcaRemoteConfig,
+    *,
+    limit: int = 100,
+    cursor: Optional[str] = None,
+    full: bool = False,
+) -> List[str]:
     if type(limit) is not int or not (1 <= limit <= 100):
         raise ValueError("limit must be an integer in 1..100")
-    return _assert_safe_argv([
+    argv = [
         cfg.command,
         "orchestration",
         "worker-list",
@@ -494,6 +499,32 @@ def build_worker_list_argv(cfg: OrcaRemoteConfig, *, limit: int = 100) -> List[s
         cfg.environment,
         "--limit",
         str(limit),
+    ]
+    if cursor is not None:
+        if (
+            not exec_local._is_canonical_str(cursor)
+            or cursor.startswith("-")
+            or any(ch.isspace() for ch in cursor)
+            or len(cursor) > 512
+            or exec_local._contains_secret_shape(cursor)
+        ):
+            raise ValueError("invalid pagination cursor")
+        argv.extend(["--cursor", cursor])
+    argv.append("--json")
+    if full:
+        argv.append("--full")
+    return _assert_safe_argv(argv)
+
+
+def build_task_list_argv(cfg: OrcaRemoteConfig, *, run_id: str) -> List[str]:
+    if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
+        raise ValueError(f"invalid run_id: {run_id!r}")
+    return _assert_safe_argv([
+        cfg.command,
+        "orchestration",
+        "task-list",
+        "--run",
+        run_id,
         "--json",
     ])
 
@@ -567,13 +598,26 @@ def parse_submit_response(stdout: str) -> Tuple[Optional[str], Optional[str]]:
     return raw_id, None
 
 
+def _error_effects_applied(doc: Mapping[str, Any]) -> bool:
+    if doc.get("effectsApplied") is True:
+        return True
+    err_field = doc.get("error")
+    if isinstance(err_field, Mapping):
+        if err_field.get("effectsApplied") is True:
+            return True
+        data = err_field.get("data")
+        if isinstance(data, Mapping) and data.get("effectsApplied") is True:
+            return True
+    return False
+
+
 def classify_submit_outcome(
     rc: Optional[int],
     stdout: str,
     stderr: str,
     run_err: Optional[str],
 ) -> SubmitClassification:
-    """Classify worker-start result into submitted, rejected, or unknown_submitted."""
+    """Classify worker-start result fail-closed: only proven pre-submit validation errors are rejected."""
     if run_err == "entry_exec_failed":
         return SubmitClassification("rejected", None, "orca_exec_failed")
     if run_err is not None or rc is None:
@@ -585,9 +629,16 @@ def classify_submit_outcome(
             return SubmitClassification("submitted", dispatch_id, None)
         return SubmitClassification("unknown_submitted", None, parse_err or "invalid_orca_output")
 
-    # rc != 0: check for any evidence that a dispatch was created or an ambiguous transport failure occurred.
+    # Killed by signal: never assume pre-submit!
+    if rc < 0:
+        return SubmitClassification(
+            "unknown_submitted",
+            dispatch_id if is_valid_dispatch_id(dispatch_id) else None,
+            f"orca_submit_signal_{-rc}",
+        )
+
     has_id_evidence = bool(dispatch_id) or bool(_SUBMISSION_ID_EVIDENCE_RE.search(f"{stdout}\n{stderr}"))
-    doc, _ = _parse_bounded_json_obj(stdout)
+    doc, doc_err = _parse_bounded_json_obj(stdout)
     err_code = _extract_error_code(doc) if isinstance(doc, Mapping) else None
     if has_id_evidence:
         return SubmitClassification(
@@ -595,16 +646,26 @@ def classify_submit_outcome(
             dispatch_id if is_valid_dispatch_id(dispatch_id) else None,
             f"orca_submit_nonzero_with_id:{err_code}" if err_code else "orca_submit_nonzero_with_id",
         )
-    if err_code in _AMBIGUOUS_ERROR_CODES:
+    if (
+        doc_err is None
+        and isinstance(doc, Mapping)
+        and doc.get("ok") is False
+        and not _error_effects_applied(doc)
+        and err_code in PRE_SUBMIT_ERROR_CODES
+    ):
+        return SubmitClassification("rejected", None, f"orca_submit_rejected:{err_code}")
+
+    if err_code:
         return SubmitClassification("unknown_submitted", None, f"orca_submit_{err_code}")
-    if any(tok in stderr.lower() for tok in ("timed out", "timeout", "connection reset", "broken pipe")):
-        return SubmitClassification("unknown_submitted", None, "orca_submit_transport_uncertain")
-    reason = f"orca_submit_rejected:{err_code}" if err_code else f"orca_submit_rejected_exit_{rc}"
-    return SubmitClassification("rejected", None, reason)
+    return SubmitClassification("unknown_submitted", None, f"orca_submit_exit_{rc}")
 
 
-def parse_worker_show_response(stdout: str) -> WorkerPollResult:
-    """Parse ``worker-show --json`` into normalized status (never success on unknown/unparsable)."""
+def parse_worker_show_response(
+    stdout: str,
+    *,
+    expected_dispatch_id: Optional[str] = None,
+) -> WorkerPollResult:
+    """Parse ``worker-show --json`` into normalized status (never success on unknown/unparsable/mismatched ID)."""
     doc, err = _parse_bounded_json_obj(stdout)
     if err or doc is None:
         return WorkerPollResult(status="unknown", reason=err or "invalid_worker_show_json")
@@ -619,11 +680,17 @@ def parse_worker_show_response(stdout: str) -> WorkerPollResult:
         return WorkerPollResult(status="unknown", reason="invalid_worker_show_json")
 
     raw_did = result.get("dispatchId")
+    if raw_did is None and isinstance(result.get("dispatch"), Mapping):
+        raw_did = result["dispatch"].get("id")
+    if raw_did is None and isinstance(result.get("worker"), Mapping):
+        raw_did = result["worker"].get("dispatchId")
     valid_did: Optional[str] = None
     if raw_did is not None:
         if not is_valid_dispatch_id(raw_did):
             return WorkerPollResult(status="unknown", reason="invalid_dispatch_id")
         valid_did = raw_did
+    if expected_dispatch_id is not None and valid_did != expected_dispatch_id:
+        return WorkerPollResult(status="unknown", dispatch_id=valid_did, reason="dispatch_id_mismatch")
 
     raw_title = result.get("taskTitle")
     if raw_title is None:
@@ -636,6 +703,8 @@ def parse_worker_show_response(stdout: str) -> WorkerPollResult:
     waiting = raw_waiting is True
 
     raw_state = result.get("state")
+    if raw_state is None and isinstance(result.get("worker"), Mapping):
+        raw_state = result["worker"].get("state")
     if not exec_local._is_canonical_str(raw_state):
         return WorkerPollResult(status="unknown", dispatch_id=valid_did, reason="missing_worker_state")
     norm_state = raw_state.lower()
@@ -697,6 +766,29 @@ def _extract_worker_list_rows(doc: Mapping[str, Any]) -> Optional[List[Mapping[s
     return rows
 
 
+def _extract_next_cursor(doc: Mapping[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    result = doc.get("result")
+    if type(result) is not dict:
+        return None, None
+    raw_cursor: Any = result.get("nextCursor")
+    page = result.get("page")
+    if raw_cursor is None and isinstance(page, Mapping):
+        if page.get("hasMore") is False:
+            return None, None
+        raw_cursor = page.get("nextCursor")
+    if raw_cursor is None or raw_cursor == "":
+        return None, None
+    if (
+        not exec_local._is_canonical_str(raw_cursor)
+        or raw_cursor.startswith("-")
+        or any(ch.isspace() for ch in raw_cursor)
+        or len(raw_cursor) > 512
+        or exec_local._contains_secret_shape(raw_cursor)
+    ):
+        return None, "invalid_cursor"
+    return raw_cursor, None
+
+
 def _row_task_title(row: Mapping[str, Any]) -> Optional[str]:
     for key in ("taskTitle", "task_title", "title"):
         val = row.get(key)
@@ -707,7 +799,54 @@ def _row_task_title(row: Mapping[str, Any]) -> Optional[str]:
         val = task_obj.get("title")
         if isinstance(val, str) and val.strip():
             return val.strip()
+    proj = row.get("projection")
+    if isinstance(proj, Mapping):
+        val = proj.get("taskTitle") or proj.get("title")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
     return None
+
+
+def _row_dispatch_id(row: Mapping[str, Any]) -> Any:
+    raw_did = row.get("dispatchId")
+    if raw_did is None:
+        raw_did = row.get("dispatch_id")
+    if raw_did is None and isinstance(row.get("projection"), Mapping):
+        raw_did = row["projection"].get("dispatchId")
+    return raw_did
+
+
+def _row_run_and_task_ids(row: Mapping[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    run_id = row.get("runId")
+    task_id = row.get("taskId")
+    proj = row.get("projection")
+    if isinstance(proj, Mapping):
+        if run_id is None:
+            run_id = proj.get("runId")
+        if task_id is None:
+            task_id = proj.get("taskId")
+    valid_run = run_id if (isinstance(run_id, str) and _RUN_ID_RE.fullmatch(run_id)) else None
+    valid_task = task_id if (isinstance(task_id, str) and _TASK_ID_RE.fullmatch(task_id)) else None
+    return valid_run, valid_task
+
+
+def parse_worker_list_page(
+    stdout: str,
+) -> Tuple[Optional[List[Mapping[str, Any]]], Optional[str], Optional[str]]:
+    """Parse one page of ``worker-list --json [--full]`` returning ``(rows, next_cursor, err)``."""
+    doc, err = _parse_bounded_json_obj(stdout)
+    if err or doc is None:
+        return None, None, err or "invalid_worker_list_json"
+    if doc.get("ok") is not True:
+        code = _extract_error_code(doc)
+        return None, None, f"orca_worker_list_error:{code}" if code else "orca_worker_list_not_ok"
+    rows = _extract_worker_list_rows(doc)
+    if rows is None:
+        return None, None, "invalid_worker_list_json"
+    next_cursor, cur_err = _extract_next_cursor(doc)
+    if cur_err:
+        return None, None, cur_err
+    return rows, next_cursor, None
 
 
 def parse_worker_list_matches(
@@ -715,31 +854,56 @@ def parse_worker_list_matches(
     *,
     task_title: str,
 ) -> Tuple[Optional[List[str]], Optional[str]]:
-    """Find all valid dispatchIds matching ``task_title`` in ``worker-list --json`` output."""
-    doc, err = _parse_bounded_json_obj(stdout)
-    if err or doc is None:
+    """Find all valid dispatchIds matching ``task_title`` directly in one ``worker-list`` page."""
+    rows, _, err = parse_worker_list_page(stdout)
+    if err or rows is None:
         return None, err or "invalid_worker_list_json"
-    if doc.get("ok") is not True:
-        code = _extract_error_code(doc)
-        return None, f"orca_worker_list_error:{code}" if code else "orca_worker_list_not_ok"
-    rows = _extract_worker_list_rows(doc)
-    if rows is None:
-        return None, "invalid_worker_list_json"
 
     matches: List[str] = []
     seen = set()
     for row in rows:
         if _row_task_title(row) != task_title:
             continue
-        raw_did = row.get("dispatchId")
-        if raw_did is None:
-            raw_did = row.get("dispatch_id")
+        raw_did = _row_dispatch_id(row)
         if not is_valid_dispatch_id(raw_did):
             return None, "invalid_dispatch_id"
         if raw_did not in seen:
             seen.add(raw_did)
             matches.append(raw_did)
     return matches, None
+
+
+def parse_task_list_matches(
+    stdout: str,
+    *,
+    task_title: str,
+) -> Tuple[Optional[List[str]], Optional[str]]:
+    """Parse ``task-list --run <runId> --json`` and return task IDs matching ``task_title``."""
+    doc, err = _parse_bounded_json_obj(stdout)
+    if err or doc is None:
+        return None, err or "invalid_task_list_json"
+    if doc.get("ok") is not True:
+        code = _extract_error_code(doc)
+        return None, f"orca_task_list_error:{code}" if code else "orca_task_list_not_ok"
+    result = doc.get("result")
+    if isinstance(result, list):
+        tasks = result
+    elif type(result) is dict and isinstance(result.get("tasks"), list):
+        tasks = result["tasks"]
+    else:
+        return None, "invalid_task_list_json"
+    matched: List[str] = []
+    for item in tasks:
+        if not isinstance(item, Mapping):
+            return None, "invalid_task_list_json"
+        if item.get("title") != task_title:
+            continue
+        tid = item.get("id")
+        if not isinstance(tid, str) or not _TASK_ID_RE.fullmatch(tid):
+            return None, "invalid_task_id"
+        if tid not in matched:
+            matched.append(tid)
+    return matched, None
 
 
 def reconcile_by_task_title(
@@ -749,16 +913,75 @@ def reconcile_by_task_title(
     run_cmd: Callable[[Sequence[str], float], Tuple[Optional[int], str, str, Optional[str]]],
     timeout_s: Optional[float] = None,
 ) -> ReconcileResult:
-    """Reconcile an unknown submit strictly via worker-list + worker-show (never worker-start)."""
+    """Reconcile an unknown submit via paginated worker-list (--full) + task-list/worker-show (never worker-start)."""
     eff_t = float(cfg.timeouts.poll_s if timeout_s is None else timeout_s)
-    list_argv = build_worker_list_argv(cfg)
-    rc, stdout, _, run_err = run_cmd(list_argv, eff_t)
-    if run_err is not None or rc != 0:
-        return ReconcileResult(False, None, None, f"reconcile_list_{run_err or f'exit_{rc}'}")
+    all_rows: List[Mapping[str, Any]] = []
+    cursor: Optional[str] = None
+    seen_cursors = set()
 
-    matches, parse_err = parse_worker_list_matches(stdout, task_title=task_title)
-    if parse_err is not None or matches is None:
-        return ReconcileResult(False, None, None, f"reconcile_{parse_err or 'invalid_list'}")
+    for _ in range(MAX_LIST_PAGES):
+        list_argv = build_worker_list_argv(cfg, cursor=cursor, full=True)
+        rc, stdout, _, run_err = run_cmd(list_argv, eff_t)
+        if run_err is not None or rc != 0:
+            return ReconcileResult(False, None, None, f"reconcile_list_{run_err or f'exit_{rc}'}")
+        rows, next_cursor, parse_err = parse_worker_list_page(stdout)
+        if parse_err is not None or rows is None:
+            return ReconcileResult(False, None, None, f"reconcile_{parse_err or 'invalid_list'}")
+        all_rows.extend(rows)
+        if next_cursor is None:
+            break
+        if next_cursor in seen_cursors:
+            return ReconcileResult(False, None, None, "reconcile_cursor_cycle")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    else:
+        return ReconcileResult(False, None, None, "reconcile_page_limit")
+
+    matches: List[str] = []
+    seen_dids = set()
+    run_ids: List[str] = []
+    seen_runs = set()
+    rows_by_task: Dict[Tuple[str, str], List[Mapping[str, Any]]] = {}
+
+    for row in all_rows:
+        inline_title = _row_task_title(row)
+        if inline_title is not None:
+            if inline_title == task_title:
+                raw_did = _row_dispatch_id(row)
+                if not is_valid_dispatch_id(raw_did):
+                    return ReconcileResult(False, None, None, "reconcile_invalid_dispatch_id")
+                if raw_did not in seen_dids:
+                    seen_dids.add(raw_did)
+                    matches.append(raw_did)
+            continue
+        rid, tid = _row_run_and_task_ids(row)
+        if rid and tid:
+            rows_by_task.setdefault((rid, tid), []).append(row)
+            if rid not in seen_runs:
+                seen_runs.add(rid)
+                run_ids.append(rid)
+
+    # Real Orca worker-list omits taskTitle; resolve via task-list --run <runId> --json -> taskId -> dispatchId.
+    if not matches and run_ids:
+        if len(run_ids) > MAX_TASK_LIST_RUNS:
+            return ReconcileResult(False, None, None, "reconcile_run_limit")
+        for rid in run_ids:
+            t_argv = build_task_list_argv(cfg, run_id=rid)
+            t_rc, t_out, _, t_err = run_cmd(t_argv, eff_t)
+            if t_err is not None or t_rc != 0:
+                return ReconcileResult(False, None, None, f"reconcile_task_list_{t_err or f'exit_{t_rc}'}")
+            matched_tids, t_parse_err = parse_task_list_matches(t_out, task_title=task_title)
+            if t_parse_err is not None or matched_tids is None:
+                return ReconcileResult(False, None, None, f"reconcile_{t_parse_err or 'invalid_task_list'}")
+            for tid in matched_tids:
+                for row in rows_by_task.get((rid, tid), ()):
+                    raw_did = _row_dispatch_id(row)
+                    if not is_valid_dispatch_id(raw_did):
+                        return ReconcileResult(False, None, None, "reconcile_invalid_dispatch_id")
+                    if raw_did not in seen_dids:
+                        seen_dids.add(raw_did)
+                        matches.append(raw_did)
+
     if not matches:
         return ReconcileResult(False, None, None, "reconcile_not_found")
     if len(matches) > 1:
@@ -768,6 +991,11 @@ def reconcile_by_task_title(
     show_argv = build_worker_show_argv(cfg, dispatch_id)
     show_rc, show_out, _, show_err = run_cmd(show_argv, eff_t)
     if show_err is not None or show_rc != 0:
-        return ReconcileResult(True, dispatch_id, WorkerPollResult("unknown", dispatch_id=dispatch_id, reason=f"orca_poll_{show_err or f'exit_{show_rc}'}"), None)
-    poll = parse_worker_show_response(show_out)
+        return ReconcileResult(
+            True,
+            dispatch_id,
+            WorkerPollResult("unknown", dispatch_id=dispatch_id, reason=f"orca_poll_{show_err or f'exit_{show_rc}'}"),
+            None,
+        )
+    poll = parse_worker_show_response(show_out, expected_dispatch_id=dispatch_id)
     return ReconcileResult(True, dispatch_id, poll, None)

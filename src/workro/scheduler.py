@@ -788,6 +788,17 @@ def replay_lineage(events, upstreams=None):
                         live.pop(review, None)
         elif kind == "unknown_submitted":
             live[nid] = {**state, "unknown": True, "receipt": None}
+        elif (
+            kind == "submit"
+            and ev.get("status") == "submitted"
+            and ev.get("state") == "reconciled"
+            and isinstance(ev.get("sample_ref"), str)
+            and bool(ev["sample_ref"].strip())
+        ):
+            family = infer_family_from_model(ev.get("model", state.get("route_model")))
+            if family != ev.get("family") or (state and state.get("family") and family != state.get("family")):
+                family = None
+            live[nid] = {**state, "unknown": False, "family": family, "submit": ev, "receipt": None}
         elif not state.get("unknown"):
             if kind == "route" and not state.get("receipt"):
                 # A route supersedes pre-submit evidence only before actual submission.
@@ -1478,16 +1489,32 @@ class Scheduler:
                     actual_errors.pop(nid, None)
 
             elif etype == "submit":
+                is_reconciled_submit = (
+                    st["unknown_submitted"]
+                    and ev.get("state") == "reconciled"
+                    and isinstance(ev.get("sample_ref"), str)
+                    and bool(ev["sample_ref"].strip())
+                )
                 if (
                     st["active"]
                     and not st["done"]
-                    and not st["unknown_submitted"]
+                    and (not st["unknown_submitted"] or is_reconciled_submit)
                     and ev.get("fence") == st["fence"]
                     and _is_strict_int(ev.get("attempt"))
                     and ev["attempt"] == st["attempt"]
                     and ev.get("status") == "submitted"
-                    and ev.get("state") in (None, "submitted")
+                    and ev.get("state") in (None, "submitted", "reconciled")
                 ):
+                    if is_reconciled_submit:
+                        st["unknown_submitted"] = False
+                        st["status"] = "claimed"
+                        report_key = (nid, st["attempt"], st["fence"])
+                        if report_key in needs_you_seen:
+                            needs_you_seen.discard(report_key)
+                            needs_you[:] = [
+                                item for item in needs_you
+                                if (item["node"], item["attempt"], item["fence"]) != report_key
+                            ]
                     active_submits[nid] = {
                         "attempt": ev["attempt"],
                         "fence": ev["fence"],

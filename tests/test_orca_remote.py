@@ -244,6 +244,36 @@ class OrcaRemoteParsingAndReconcileTests(unittest.TestCase):
             orca_remote.classify_submit_outcome(1, json.dumps({"ok": False, "error": "repo_not_found"}), "", None).outcome,
             "rejected",
         )
+        # Finding 1 regressions: signal kill, empty/non-JSON nonzero, unlisted error, effectsApplied=True -> unknown_submitted
+        self.assertEqual(
+            orca_remote.classify_submit_outcome(-9, "", "", None).outcome,
+            "unknown_submitted",
+        )
+        self.assertEqual(
+            orca_remote.classify_submit_outcome(-15, "", "terminated", None).outcome,
+            "unknown_submitted",
+        )
+        self.assertEqual(
+            orca_remote.classify_submit_outcome(1, "", "", None).outcome,
+            "unknown_submitted",
+        )
+        self.assertEqual(
+            orca_remote.classify_submit_outcome(1, "not json", "crash", None).outcome,
+            "unknown_submitted",
+        )
+        self.assertEqual(
+            orca_remote.classify_submit_outcome(1, json.dumps({"ok": False, "error": "server_crashed"}), "", None).outcome,
+            "unknown_submitted",
+        )
+        self.assertEqual(
+            orca_remote.classify_submit_outcome(
+                1,
+                json.dumps({"ok": False, "error": {"code": "repo_not_found", "data": {"effectsApplied": True}}}),
+                "",
+                None,
+            ).outcome,
+            "unknown_submitted",
+        )
         self.assertEqual(
             orca_remote.classify_submit_outcome(None, "", "", "timeout").outcome,
             "unknown_submitted",
@@ -285,6 +315,99 @@ class OrcaRemoteParsingAndReconcileTests(unittest.TestCase):
                 self.assertEqual(res.status, expected_status)
         self.assertEqual(orca_remote.parse_worker_show_response("{not valid json").status, "unknown")
         self.assertEqual(orca_remote.parse_worker_show_response("").status, "unknown")
+        # Finding 6 regression: expected_dispatch_id requires matching dispatchId in response
+        mismatch = orca_remote.parse_worker_show_response(
+            json.dumps({"ok": True, "result": {"dispatchId": "ctx_other999", "state": "succeeded"}}),
+            expected_dispatch_id="ctx_mine001",
+        )
+        self.assertEqual((mismatch.status, mismatch.reason), ("unknown", "dispatch_id_mismatch"))
+        missing_did = orca_remote.parse_worker_show_response(
+            json.dumps({"ok": True, "result": {"state": "succeeded"}}),
+            expected_dispatch_id="ctx_mine001",
+        )
+        self.assertEqual((missing_did.status, missing_did.reason), ("unknown", "dispatch_id_mismatch"))
+        exact = orca_remote.parse_worker_show_response(
+            json.dumps({"ok": True, "result": {"dispatchId": "ctx_mine001", "state": "succeeded"}}),
+            expected_dispatch_id="ctx_mine001",
+        )
+        self.assertEqual((exact.status, exact.dispatch_id), ("done", "ctx_mine001"))
+
+    def test_reconcile_paginated_full_schema_via_task_list(self) -> None:
+        """Finding 4 regression: worker-list omits taskTitle in real Orca; follow pagination & resolve via task-list."""
+        cfg, err = orca_remote.parse_orca_remote_config(_valid_orca_dict())
+        self.assertIsNone(err)
+        assert cfg is not None
+
+        seen = []
+
+        def fake_run(argv, timeout):
+            seen.append(list(argv))
+            if "worker-list" in argv:
+                self.assertIn("--full", argv)
+                if "--cursor" not in argv:
+                    return (
+                        0,
+                        json.dumps({
+                            "ok": True,
+                            "result": {
+                                "workers": [
+                                    {"dispatchId": "ctx_page1row", "taskId": "task_111", "runId": "run_aaa111"},
+                                ],
+                                "page": {"limit": 100, "total": 2, "hasMore": True, "nextCursor": "cur_page_2"},
+                            },
+                        }),
+                        "",
+                        None,
+                    )
+                self.assertEqual(argv[argv.index("--cursor") + 1], "cur_page_2")
+                return (
+                    0,
+                    json.dumps({
+                        "ok": True,
+                        "result": {
+                            "workers": [
+                                {"dispatchId": "ctx_page2hit", "taskId": "task_222", "runId": "run_bbb222"},
+                            ],
+                            "page": {"limit": 100, "total": 2, "hasMore": False, "nextCursor": None},
+                        },
+                    }),
+                    "",
+                    None,
+                )
+            if "task-list" in argv:
+                rid = argv[argv.index("--run") + 1]
+                if rid == "run_aaa111":
+                    return 0, json.dumps({"ok": True, "result": {"runId": rid, "tasks": [{"id": "task_111", "status": "done", "title": "other"}]}}), "", None
+                if rid == "run_bbb222":
+                    return 0, json.dumps({"ok": True, "result": {"runId": rid, "tasks": [{"id": "task_222", "status": "in_progress", "title": "workro:t2:n2:a1"}]}}), "", None
+            if "worker-show" in argv:
+                return (
+                    0,
+                    json.dumps({"ok": True, "result": {"dispatchId": "ctx_page2hit", "state": "running", "waitingOnHuman": False}}),
+                    "",
+                    None,
+                )
+            raise AssertionError(f"unexpected command: {argv}")
+
+        rec = orca_remote.reconcile_by_task_title(cfg, task_title="workro:t2:n2:a1", run_cmd=fake_run)
+        self.assertTrue(rec.found)
+        self.assertEqual(rec.dispatch_id, "ctx_page2hit")
+        assert rec.poll is not None
+        self.assertEqual(rec.poll.status, "running")
+        self.assertEqual([a[2] for a in seen], ["worker-list", "worker-list", "task-list", "task-list", "worker-show"])
+
+        # Cursor cycle protection fails closed
+        cycle_out = json.dumps({
+            "ok": True,
+            "result": {"workers": [], "nextCursor": "cur_loop"},
+        })
+        rec_cyc = orca_remote.reconcile_by_task_title(
+            cfg,
+            task_title="workro:t2:n2:a1",
+            run_cmd=lambda argv, t: (0, cycle_out, "", None),
+        )
+        self.assertFalse(rec_cyc.found)
+        self.assertEqual(rec_cyc.reason, "reconcile_cursor_cycle")
 
     def test_reconcile_by_task_title_uses_list_and_show_only(self) -> None:
         cfg, err = orca_remote.parse_orca_remote_config(_valid_orca_dict())
