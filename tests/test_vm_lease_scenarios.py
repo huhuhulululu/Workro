@@ -379,7 +379,7 @@ class VmLeaseScenarioTableTests(unittest.TestCase):
             rel = adapter.release(lease)
             self.assertEqual(rel.status, "released")
             actions = [c["argv"][1] for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2]
-            self.assertEqual(actions, ["accounts", "caps", "slots", "create", "push", "exec-json", "delete"])
+            self.assertEqual(actions, ["caps", "accounts", "caps", "slots", "create", "push", "exec-json", "delete"])
 
     def test_scenario_keyless_run_429_persists_cooldown_and_skips_release_delete(self) -> None:
         with config_test_dir() as tmp:

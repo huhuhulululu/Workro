@@ -234,18 +234,30 @@ def _kill_process_group(proc, *, graceful_s=0.5):
             pass
 
 
+def _terminate_child(proc, *, new_session, graceful_s):
+    if new_session:
+        _kill_process_group(proc, graceful_s=graceful_s)
+    else:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def _run_proc_capped(
     argv, timeout, env, max_stdout_bytes, *,
-    capture_stderr=False, max_stderr_bytes=65536, on_spawn=None, graceful_kill_s=0.5,
+    capture_stderr=False, max_stderr_bytes=65536, on_spawn=None,
+    graceful_kill_s=0.5, new_session=True, cwd=None,
 ):
-    """Run argv in its own process group with monotonic timeout and capped output."""
+    """Run argv with monotonic timeout and capped output (optional own process group)."""
     deadline = time.monotonic() + max(0.0, float(timeout))
     stderr_target = subprocess.PIPE if capture_stderr else subprocess.DEVNULL
+    use_new_session = bool(new_session and os.name == "posix")
     try:
         proc = subprocess.Popen(
             list(argv), shell=False, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=stderr_target, env=env,
-            start_new_session=(os.name == "posix"),
+            cwd=cwd, start_new_session=use_new_session,
         )
     except OSError:
         return None, None, b"", "spawn_failed"
@@ -278,7 +290,7 @@ def _run_proc_capped(
                             continue
                         out_total += len(data)
                         if out_total > max_stdout_bytes:
-                            _kill_process_group(proc, graceful_s=graceful_kill_s)
+                            _terminate_child(proc, new_session=use_new_session, graceful_s=graceful_kill_s)
                             proc.wait()
                             return None, None, b"".join(err_chunks), "output_overflow"
                         out_chunks.append(data)
@@ -294,11 +306,11 @@ def _run_proc_capped(
                             err_total += len(keep)
         rc = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
-        _kill_process_group(proc, graceful_s=graceful_kill_s)
+        _terminate_child(proc, new_session=use_new_session, graceful_s=graceful_kill_s)
         proc.wait()
         return None, None, b"".join(err_chunks), "outer_timeout"
     except OSError:
-        _kill_process_group(proc, graceful_s=graceful_kill_s)
+        _terminate_child(proc, new_session=use_new_session, graceful_s=graceful_kill_s)
         proc.wait()
         return None, None, b"".join(err_chunks), "exec_failed"
     finally:
@@ -320,13 +332,21 @@ def _run_capped(argv, timeout, env, max_bytes):
     return rc, raw
 
 
-def _parse_output(raw):
+def _decode_json_object(raw, *, allow_empty=False):
+    """Strictly decode UTF-8 bytes into a single duplicate-key-free JSON object."""
     try:
         text = raw.decode("utf-8", errors="strict").strip()
-        doc = json.loads(text, object_pairs_hook=unique_object) if text else {}
+        if not text:
+            return {} if allow_empty else None
+        doc = json.loads(text, object_pairs_hook=unique_object)
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
-    if (type(doc) is not dict
+    return doc if type(doc) is dict else None
+
+
+def _parse_output(raw):
+    doc = _decode_json_object(raw, allow_empty=True)
+    if (doc is None
             or ("ambiguous" in doc and type(doc["ambiguous"]) is not bool)
             or (doc.get("http_status") is not None and type(doc["http_status"]) is not int)
             or (doc.get("status") is not None
@@ -338,14 +358,8 @@ def _parse_output(raw):
 
 
 def _parse_run_output(raw):
-    try:
-        text = raw.decode("utf-8", errors="strict").strip()
-        if not text:
-            return None
-        doc = json.loads(text, object_pairs_hook=unique_object)
-    except (UnicodeDecodeError, ValueError, RecursionError):
-        return None
-    if type(doc) is not dict:
+    doc = _decode_json_object(raw, allow_empty=False)
+    if doc is None:
         return None
     status = doc.get("status")
     if type(status) is not str or status not in _VALID_RUN_STATUSES:
@@ -353,24 +367,17 @@ def _parse_run_output(raw):
     sig = doc.get("signal")
     if sig is not None and not (type(sig) is int or (type(sig) is str and bool(sig) and sig == sig.strip())):
         return None
-    for int_field in ("exit_code", "raw_rc", "http_status"):
-        val = doc.get(int_field)
-        if val is not None and type(val) is not int:
-            return None
-    dur = doc.get("duration_ms")
-    if dur is not None and (type(dur) is not int or dur < 0):
+    if any(doc.get(k) is not None and type(doc.get(k)) is not int for k in ("exit_code", "raw_rc", "http_status")):
         return None
-    ver = doc.get("v")
-    if ver is not None and (type(ver) is not int or ver < 1):
+    if doc.get("duration_ms") is not None and (type(doc["duration_ms"]) is not int or doc["duration_ms"] < 0):
         return None
-    for bool_field in ("timed_out", "oom_killed", "truncated", "invalid_utf8", "ambiguous"):
-        val = doc.get(bool_field)
-        if val is not None and type(val) is not bool:
-            return None
-    for str_field in ("stdout", "stderr", "error", "reason"):
-        val = doc.get(str_field)
-        if val is not None and type(val) is not str:
-            return None
+    if doc.get("v") is not None and (type(doc["v"]) is not int or doc["v"] < 1):
+        return None
+    if any(doc.get(k) is not None and type(doc.get(k)) is not bool
+           for k in ("timed_out", "oom_killed", "truncated", "invalid_utf8", "ambiguous")):
+        return None
+    if any(doc.get(k) is not None and type(doc.get(k)) is not str for k in ("stdout", "stderr", "error", "reason")):
+        return None
     return doc
 
 
@@ -378,11 +385,8 @@ def _map_run_result(rc, doc, *, fail_reason=None):
     if rc is None:
         err = fail_reason or "run_failed"
         return RunResult(
-            status="error",
-            timed_out=(err == "outer_timeout"),
-            truncated=(err == "output_overflow"),
-            error=err,
-            ambiguous=True,
+            status="error", timed_out=(err == "outer_timeout"),
+            truncated=(err == "output_overflow"), error=err, ambiguous=True,
         )
     if rc not in (0, 2, 3, 4):
         code = doc.get("http_status") if isinstance(doc, dict) else None
@@ -408,28 +412,31 @@ def _map_run_result(rc, doc, *, fail_reason=None):
         "ambiguous": bool(doc.get("ambiguous", False)),
     }
 
+    def _build(status, **overrides):
+        return RunResult(status=status, **{**base, **overrides})
+
     if base["ambiguous"]:
-        return RunResult(status="error", **{**base, "error": base["error"] or "ambiguous_run_result", "ambiguous": True})
+        return _build("error", error=base["error"] or "ambiguous_run_result", ambiguous=True)
     if rc in (2, 3, 4):
-        if st != "error":
-            return RunResult(status="error", **{**base, "error": base["error"] or f"contradictory_run_rc_{rc}", "ambiguous": True})
-        return RunResult(status="error", **{**base, "error": base["error"] or f"run_rc_{rc}", "ambiguous": False})
+        contradictory = st != "error"
+        default_err = f"contradictory_run_rc_{rc}" if contradictory else f"run_rc_{rc}"
+        return _build("error", error=base["error"] or default_err, ambiguous=contradictory)
 
     # rc == 0 and not ambiguous
+    bad_http = base["http_status"] not in (None, 200)
     if st == "exited":
-        if (base["exit_code"] is None or base["timed_out"] or base["oom_killed"]
-                or base["error"] or base["http_status"] not in (None, 200)):
-            return RunResult(status="error", **{**base, "error": base["error"] or "contradictory_exited_result", "ambiguous": True})
-        return RunResult(status="exited", **{**base, "timed_out": False, "oom_killed": False, "error": "", "ambiguous": False})
+        if base["exit_code"] is None or base["timed_out"] or base["oom_killed"] or base["error"] or bad_http:
+            return _build("error", error=base["error"] or "contradictory_exited_result", ambiguous=True)
+        return _build("exited", timed_out=False, oom_killed=False, error="", ambiguous=False)
     if st == "timeout":
-        if timed_out_raw is False or base["http_status"] not in (None, 200):
-            return RunResult(status="error", **{**base, "error": base["error"] or "contradictory_timeout_result", "ambiguous": True})
-        return RunResult(status="timeout", **{**base, "timed_out": True, "ambiguous": False})
+        if timed_out_raw is False or bad_http:
+            return _build("error", error=base["error"] or "contradictory_timeout_result", ambiguous=True)
+        return _build("timeout", timed_out=True, ambiguous=False)
     if st == "killed":
-        if base["http_status"] not in (None, 200):
-            return RunResult(status="error", **{**base, "error": base["error"] or "contradictory_killed_result", "ambiguous": True})
-        return RunResult(status="killed", **{**base, "ambiguous": False})
-    return RunResult(status="error", **{**base, "error": base["error"] or "run_error", "ambiguous": False})
+        if bad_http:
+            return _build("error", error=base["error"] or "contradictory_killed_result", ambiguous=True)
+        return _build("killed", ambiguous=False)
+    return _build("error", error=base["error"] or "run_error", ambiguous=False)
 
 
 def _map_result(mode, rc, doc, handle=None):
