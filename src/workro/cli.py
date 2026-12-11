@@ -1058,8 +1058,11 @@ def main(argv=None, runner=None, gateway_runner=None):
                     "reason": err or "not_submitted",
                 })
             cmd_runner = workro_dispatch.adapt_command_runner(runner)
-            owned = (_find_node_context(events, ledger, args.node_id)[1] or {}).get("owned_files")
-            cres = cursor_cloud.collect_cursor_cloud(execution, ledger=ledger, placement=placement, git_runner=cmd_runner, owned_files=owned) if placement == cursor_cloud.PLACEMENT else remote_dispatch.collect_remote(execution, ledger=ledger, placement=placement, runner=cmd_runner, git_runner=cmd_runner)
+            if placement == cursor_cloud.PLACEMENT:
+                owned = (_find_node_context(events, ledger, args.node_id)[1] or {}).get("owned_files")
+                cres = cursor_cloud.collect_cursor_cloud(execution, ledger=ledger, placement=placement, git_runner=cmd_runner, owned_files=owned)
+            else:
+                cres = remote_dispatch.collect_remote(execution, ledger=ledger, placement=placement, runner=cmd_runner, git_runner=cmd_runner)
             status = "completed" if cres.outcome == "pushed" and cres.commit else ("needs_human" if cres.outcome == "needs_human" else "failed")
             post_events = ledger.read_events()
             has_unknown = any(ev.get("type") == "unknown_submitted" and ev.get("node") == args.node_id for ev in post_events)

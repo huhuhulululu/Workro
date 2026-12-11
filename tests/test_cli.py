@@ -376,6 +376,61 @@ class CliTests(unittest.TestCase):
                 self.assertTrue(fresh_rows[0]["claimable"])
                 self.assertEqual(fresh_rows[0]["node"], "fresh")
 
+    def test_collect_orca_remote_with_overlapping_handover_exits_zero(self):
+        # Two accepted implement handovers may own the same file. Overlap
+        # validation runs only when collect takes the cursor_cloud branch.
+        self.write_handover(
+            item_ref="orca-a",
+            kind="implement",
+            source={"plan_sha256": "a" * 64, "approval": "approval-1"},
+            owned_files=["shared.py"],
+        )
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "orca-a")[0], 0)
+        claim = self.invoke("next")[1][0]
+        self.assertTrue(claim["claimable"])
+        self.assertEqual(claim["node"], "orca-a")
+
+        self.write_handover(
+            item_ref="orca-b",
+            kind="implement",
+            source={"plan_sha256": "b" * 64, "approval": "approval-2"},
+            owned_files=["shared.py"],
+        )
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "orca-b")[0], 0)
+        overlap_code, overlap_rows, _ = self.invoke("next")
+        self.assertEqual(overlap_code, 2)
+        self.assertIn("overlapping_owned_files", overlap_rows[0]["error"])
+
+        Ledger(self.state).append({
+            "type": "submit",
+            "node": "orca-a",
+            "graph": "orca-a",
+            "feature": "orca-a",
+            "node_type": "implement",
+            "attempt": claim["attempt"],
+            "fence": claim["fence"],
+            "placement": "remote-a",
+            "lane": "grok-remote",
+            "agent": "grok",
+            "branch": "workro/orca-a",
+            "sample_ref": "ctx_orca_a",
+            "state": "submitted",
+            "status": "submitted",
+            "timestamp": 10.0,
+        })
+        pushed = cli.remote_dispatch.CollectResult(
+            "pushed", "term_orca_a", "orca-a", "workro/orca-a", 0, "pushed", "a" * 40,
+        )
+        with patch("workro.cli.remote_dispatch.collect_remote", return_value=pushed) as collect:
+            code, rows, err = self.invoke("collect", "orca-a")
+        self.assertEqual(code, 0, (rows, err))
+        self.assertEqual(rows[0]["status"], "completed")
+        self.assertEqual(rows[0]["outcome"], "pushed")
+        self.assertEqual(rows[0]["commit"], "a" * 40)
+        self.assertEqual(collect.call_args.kwargs["placement"], "remote-a")
+
     def test_release_refuses_nonexistent_and_non_releasable_nodes_even_with_overlap(self):
         # Create two overlapping stale nodes plus non-releasable (done, live, unknown_submitted) and unplanned nodes.
         self.write_handover(
