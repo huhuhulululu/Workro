@@ -5894,7 +5894,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         self.assertFalse(workro_scheduler.is_unconfirmed_writer_receipt(rec_ev_ov, sub_ev_ov, following_events=evs_ov))
 
     def test_rework1_mb_legacy_attempt2_suffix_binding_collected_for_reading(self) -> None:
-        """PR #42 Rework Medium (b): attempt-2 submit written with legacy `orca_env:<env>:attempt_task` format is accepted for reading."""
+        """Issue #47: legacy `orca_env:<env>:attempt_task` is no longer an alias and fails closed."""
         real_sha = self._push_branch_commit("workro/t-leg2-attempt-2")
         ledger = Ledger(str(self.root / "state-rw1-mb"))
         ledger.append({
@@ -5925,7 +5925,8 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         cres = remote_dispatch.collect_remote(
             ex, ledger=ledger, placement="remote-a", config_dir=self.config_dir, runner=ok_runner, now=1700000010.0
         )
-        self.assertEqual((cres.outcome, cres.commit, cres.branch), ("pushed", real_sha, "workro/t-leg2-attempt-2"))
+        self.assertEqual((cres.outcome, cres.reason, cres.commit), ("refused", "orca_environment_changed", None))
+        self.assertEqual(len(real_sha), 40)
 
     def test_rework1_md_submit_preflight_stops_git_commands_after_budget_expires(self) -> None:
         """PR #42 Rework Medium (d): cursor_cloud._verify_remote_rules_digest checks deadline before each git subprocess."""
