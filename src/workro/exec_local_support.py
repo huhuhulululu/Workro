@@ -108,125 +108,63 @@ def check_local_saturation(
     ledger: Optional[Ledger] = None,
 ) -> Dict[str, Any]:
     """Read local saturation through workro.readings via the single injectable runner."""
-    lim_path = Path(limits_path) if limits_path is not None else None
-    rmap_path = Path(readings_map_path) if readings_map_path is not None else None
-    limits = readings.load_limits(lim_path)
-    limits_valid = bool(limits.get("valid"))
-    def _sat_result(
-        ok: bool,
-        reason: Optional[str],
-        state: str,
-        aw: Optional[int],
-        ep: Optional[int],
-        *,
-        worker_cap: Optional[int] = None,
-        proc_cap: Optional[int] = None,
-    ) -> Dict[str, Any]:
+    limits = readings.load_limits(Path(limits_path) if limits_path is not None else None)
+    worker_cap: Optional[int] = None
+    proc_cap: Optional[int] = None
+
+    def _sat(ok: bool, reason: Optional[str], state: str, aw: Optional[int], ep: Optional[int]) -> Dict[str, Any]:
         return {
-            "ok": ok,
-            "saturated": not ok,
-            "reason": reason,
-            "active_workers": aw,
-            "external_procs": ep,
-            "state": state,
-            "max_active_workers": worker_cap,
-            "max_external_procs": proc_cap,
+            "ok": ok, "saturated": not ok, "reason": reason, "active_workers": aw, "external_procs": ep,
+            "state": state, "max_active_workers": worker_cap, "max_external_procs": proc_cap,
         }
 
-    if not limits_valid:
-        return _sat_result(False, limits["reason"], "unknown", None, None)
+    if not limits.get("valid"):
+        return _sat(False, limits["reason"], "unknown", None, None)
 
-    max_workers = int(limits["max_active_workers"])
-    max_procs = int(limits["max_external_procs"])
+    worker_cap = int(limits["max_active_workers"])
+    proc_cap = int(limits["max_external_procs"])
     soft_workers = limits.get("local_workers_soft")
 
     def _readings_run_cmd(
-        argv: Sequence[str],
-        timeout: Optional[float] = None,
-        env: Optional[Dict[str, str]] = None,
+        argv: Sequence[str], timeout: Optional[float] = None, env: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, str]:
         res = _invoke_runner(runner, argv, cwd=None, env=env, timeout=timeout)
         return res.returncode, res.stdout
 
-    def _sat_result_with_caps(
-        ok: bool,
-        reason: Optional[str],
-        state: str,
-        aw: Optional[int],
-        ep: Optional[int],
-    ) -> Dict[str, Any]:
-        return _sat_result(
-            ok, reason, state, aw, ep, worker_cap=max_workers, proc_cap=max_procs,
-        )
-
     try:
         snap = readings.snapshot(
-            now=now,
-            parsed_limits=limits,
-            capacity_script=capacity_script,
-            orca_cmd=orca_cmd,
+            now=now, parsed_limits=limits, capacity_script=capacity_script, orca_cmd=orca_cmd,
             run_cmd=_readings_run_cmd,
-            readings_map_path=rmap_path,
+            readings_map_path=Path(readings_map_path) if readings_map_path is not None else None,
             include_accounts=False,
         )
     except Exception:
-        return _sat_result_with_caps(False, "local_saturation_unknown", "unknown", None, None)
-
+        return _sat(False, "local_saturation_unknown", "unknown", None, None)
     if isinstance(snap, Mapping) and "reason" in snap:
-        return _sat_result_with_caps(False, snap["reason"], "unknown", None, None)
+        return _sat(False, snap["reason"], "unknown", None, None)
     local = snap.get("local") if isinstance(snap, Mapping) else None
     if not isinstance(local, Mapping):
-        return _sat_result_with_caps(False, "local_saturation_unknown", "unknown", None, None)
+        return _sat(False, "local_saturation_unknown", "unknown", None, None)
 
-    active_workers = local.get("active_workers")
-    external_procs = local.get("external_procs")
-    state = local.get("state")
-
-    if (
-        not _is_strict_int(active_workers)
-        or active_workers < 0
-        or not _is_strict_int(external_procs)
-        or external_procs < 0
-        or state not in ("enough", "exhausted", "unknown")
-    ):
-        return _sat_result_with_caps(
-            False,
-            "local_saturation_unknown",
-            "unknown",
-            active_workers if _is_strict_int(active_workers) else None,
-            external_procs if _is_strict_int(external_procs) else None,
-        )
-
-    if active_workers >= max_workers:
-        return _sat_result_with_caps(False, "active_workers_saturated", "exhausted", active_workers, external_procs)
-
-    if external_procs >= max_procs:
-        return _sat_result_with_caps(False, "external_procs_saturated", "exhausted", active_workers, external_procs)
-
+    active_workers, external_procs, state = local.get("active_workers"), local.get("external_procs"), local.get("state")
+    aw = active_workers if _is_strict_int(active_workers) else None
+    ep = external_procs if _is_strict_int(external_procs) else None
+    if aw is None or aw < 0 or ep is None or ep < 0 or state not in ("enough", "exhausted", "unknown"):
+        return _sat(False, "local_saturation_unknown", "unknown", aw, ep)
+    if aw >= worker_cap:
+        return _sat(False, "active_workers_saturated", "exhausted", aw, ep)
+    if ep >= proc_cap:
+        return _sat(False, "external_procs_saturated", "exhausted", aw, ep)
     if ledger is not None and isinstance(soft_workers, int):
-        ledger_unsettled = _count_ledger_submitted_unsettled(ledger)
-        if ledger_unsettled is None:
-            return _sat_result_with_caps(
-                False,
-                "ledger_unreadable",
-                "unknown",
-                active_workers,
-                external_procs,
-            )
-        if ledger_unsettled >= soft_workers:
-            return _sat_result_with_caps(
-                False,
-                "ledger_submitted_saturated",
-                "exhausted",
-                active_workers,
-                external_procs,
-            )
-
+        unsettled = _count_ledger_submitted_unsettled(ledger)
+        if unsettled is None:
+            return _sat(False, "ledger_unreadable", "unknown", aw, ep)
+        if unsettled >= soft_workers:
+            return _sat(False, "ledger_submitted_saturated", "exhausted", aw, ep)
     if state != "enough":
         reason = "local_saturated" if state == "exhausted" else "local_saturation_unknown"
-        return _sat_result_with_caps(False, reason, state, active_workers, external_procs)
-
-    return _sat_result_with_caps(True, None, "enough", active_workers, external_procs)
+        return _sat(False, reason, state, aw, ep)
+    return _sat(True, None, "enough", aw, ep)
 
 
 # ---------- Path & Worktree Isolation ----------
@@ -236,6 +174,12 @@ def _safe_segment(token: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", token)
 
 
+def _require_under_state(path: str, state_dir: str, what: str) -> str:
+    if not _is_within_dir(path, state_dir):
+        raise ExecLocalError(f"{what} escapes WORKRO_STATE_DIR", code="path_escapes_state_dir")
+    return path
+
+
 _WT_HANDLE_RE = re.compile(r"^wt_[0-9a-f]{16}$")
 
 def _worktree_handle_for(worktree_path: str) -> str:
@@ -243,9 +187,7 @@ def _worktree_handle_for(worktree_path: str) -> str:
 
 def _register_worktree_handle(state_dir: str, worktree_path: str) -> str:
     handle = _worktree_handle_for(worktree_path)
-    dest = os.path.join(state_dir, "worktree-handles", f"{handle}.json")
-    if not _is_within_dir(dest, state_dir):
-        raise ExecLocalError("computed handle path escapes WORKRO_STATE_DIR", code="path_escapes_state_dir")
+    dest = _require_under_state(os.path.join(state_dir, "worktree-handles", f"{handle}.json"), state_dir, "computed handle path")
     _atomic_write_bytes(dest, (json.dumps({"worktree_path": worktree_path}, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8"))
     return handle
 
@@ -263,16 +205,11 @@ def _resolve_worktree_handle(state_dir: str, handle: Any) -> Optional[str]:
 
 def verdict_path_for(state_dir: str, task_id: str, node_id: str, attempt_id: int) -> str:
     """Canonical review verdict path under WORKRO_STATE_DIR shared by exec_local and accept/delivery."""
-    path = os.path.join(
+    return _require_under_state(
+        os.path.join(state_dir, "verdicts", _safe_segment(task_id), _safe_segment(node_id), f"attempt-{attempt_id}.verdict.json"),
         state_dir,
-        "verdicts",
-        _safe_segment(task_id),
-        _safe_segment(node_id),
-        f"attempt-{attempt_id}.verdict.json",
+        "computed verdict path",
     )
-    if not _is_within_dir(path, state_dir):
-        raise ExecLocalError("computed verdict path escapes WORKRO_STATE_DIR", code="path_escapes_state_dir")
-    return path
 
 
 def _attempt_subpath(state_dir: str, category: str, dispatch: DispatchRecord, leaf: Optional[str] = None) -> str:
@@ -282,10 +219,11 @@ def _attempt_subpath(state_dir: str, category: str, dispatch: DispatchRecord, le
         _safe_segment(dispatch.task_id),
         _safe_segment(dispatch.node_id),
     )
-    target = os.path.join(base, leaf if leaf is not None else f"attempt-{dispatch.attempt_id}")
-    if not _is_within_dir(target, state_dir):
-        raise ExecLocalError("computed state path escapes WORKRO_STATE_DIR", code="path_escapes_state_dir")
-    return target
+    return _require_under_state(
+        os.path.join(base, leaf if leaf is not None else f"attempt-{dispatch.attempt_id}"),
+        state_dir,
+        "computed state path",
+    )
 
 
 def _spec_leaf(dispatch: DispatchRecord, *, hop: Optional[int] = None) -> str:
@@ -403,38 +341,34 @@ def _copy_report_artifact_to_state_dir(
         assert task_id is not None
         allowed_base_syms.update(state_syms)
         verdict_expected = os.path.join(
-            state_real,
-            "verdicts",
-            _safe_segment(task_id),
-            _safe_segment(node_id),
-            f"attempt-{attempt_id}.verdict.json",
+            state_real, "verdicts", _safe_segment(task_id), _safe_segment(node_id), f"attempt-{attempt_id}.verdict.json",
         )
         in_verdict = src_real == verdict_expected
 
+    def _symlink_parent() -> None:
+        raise ExecLocalError("report_path traverses a symlinked parent", code="report_artifact_symlink")
+
+    def _under(parent: str, root: Optional[str]) -> bool:
+        return root is not None and (parent == root or parent.startswith(root + os.sep))
+
     if in_worktree or in_verdict:
-        base_syms = wt_syms if in_worktree else state_syms
-        if not src_syms.issubset(base_syms):
-            raise ExecLocalError("report_path traverses a symlinked parent", code="report_artifact_symlink")
+        if not src_syms.issubset(wt_syms if in_worktree else state_syms):
+            _symlink_parent()
         root_real = wt_real if in_worktree else state_real
         raw_base = worktree_path if in_worktree else os.path.normpath(state_dir)
         assert root_real is not None and raw_base is not None
-        rel_str = (
-            src_path[len(raw_base) + 1 :] if src_path.startswith(raw_base + "/")
-            else src_path[len(root_real) + 1 :] if src_path.startswith(root_real + "/")
-            else ""
-        )
+        prefix = raw_base if src_path.startswith(raw_base + "/") else root_real if src_path.startswith(root_real + "/") else ""
+        rel_str = src_path[len(prefix) + 1 :] if prefix else ""
         if not rel_str:
-            raise ExecLocalError("report_path traverses a symlinked parent", code="report_artifact_symlink")
+            _symlink_parent()
     else:
         for sym in src_syms - allowed_base_syms:
-            sym_parent_real = os.path.realpath(os.path.dirname(sym))
-            if (
-                (wt_real is not None and (sym_parent_real == wt_real or sym_parent_real.startswith(wt_real + os.sep)))
-                or sym_parent_real == state_real
-                or sym_parent_real.startswith(state_real + os.sep)
-            ):
-                raise ExecLocalError("report_path traverses a symlinked parent", code="report_artifact_symlink")
-        raise ExecLocalError( "report_path must reside inside recorded worktree or assigned review verdict location", code="invalid_report_path", )
+            if _under(os.path.realpath(os.path.dirname(sym)), wt_real) or _under(os.path.realpath(os.path.dirname(sym)), state_real):
+                _symlink_parent()
+        raise ExecLocalError(
+            "report_path must reside inside recorded worktree or assigned review verdict location",
+            code="invalid_report_path",
+        )
 
     data, read_err = _read_regular_bytes_nofollow(
         Path(root_real) / rel_str,
@@ -458,10 +392,7 @@ def _copy_report_artifact_to_state_dir(
     raw_ext = os.path.splitext(os.path.basename(src_path))[1].lower()
     ext = raw_ext if _SAFE_EXT_RE.match(raw_ext) else ".artifact"
     rel_path = f"reports/{_safe_segment(node_id)}/attempt-{attempt_id}{ext}"
-    dest_path = os.path.join(state_dir, rel_path)
-    if not _is_within_dir(dest_path, state_dir):
-        raise ExecLocalError("computed report artifact path escapes WORKRO_STATE_DIR", code="path_escapes_state_dir")
-    _atomic_write_bytes(dest_path, data)
+    _atomic_write_bytes(_require_under_state(os.path.join(state_dir, rel_path), state_dir, "computed report artifact path"), data)
     return rel_path
 
 
@@ -570,19 +501,11 @@ def parse_dispatch_id(output: str) -> Optional[str]:
 def _mapping_has_post_submit_effects(obj: Any) -> bool:
     if not isinstance(obj, Mapping):
         return False
-    if (
-        obj.get("effects")
-        or obj.get("residualResources")
-        or obj.get("effectsApplied") is True
-        or obj.get("submitted") is True
-        or obj.get("reached_submit_point") is True
-    ):
-        return True
-    for key in ("dispatchId", "dispatch_id"):
-        val = obj.get(key)
-        if isinstance(val, str) and val.strip():
-            return True
-    return False
+    flagged = (
+        obj.get("effects") or obj.get("residualResources") or obj.get("effectsApplied") is True
+        or obj.get("submitted") is True or obj.get("reached_submit_point") is True
+    )
+    return bool(flagged) or any(isinstance(obj.get(key), str) and obj.get(key).strip() for key in ("dispatchId", "dispatch_id"))
 
 
 def _extract_error_code(
@@ -593,18 +516,15 @@ def _extract_error_code(
 ) -> Tuple[Optional[str], bool]:
     """Return (error_code, has_post_submit_effects) from JSON or plain-text refusal output."""
     mentions_dispatch = "dispatchId=" in (output or "") or "dispatchId=" in (stderr or "")
-    doc = _try_parse_json_obj(output)
-    if doc is None and stderr:
-        doc = _try_parse_json_obj(stderr)
+    doc = _try_parse_json_obj(output) or (_try_parse_json_obj(stderr) if stderr else None)
     if doc is not None:
-        result = doc.get("result")
-        err = doc.get("error")
-        err_data = err.get("data") if isinstance(err, Mapping) else None
-        disp = result.get("dispatch") if isinstance(result, Mapping) else None
-        effects = mentions_dispatch or any(
-            _mapping_has_post_submit_effects(section)
-            for section in (doc, result, err, err_data, disp)
+        result, err = doc.get("result"), doc.get("error")
+        sections = (
+            doc, result, err,
+            err.get("data") if isinstance(err, Mapping) else None,
+            result.get("dispatch") if isinstance(result, Mapping) else None,
         )
+        effects = mentions_dispatch or any(_mapping_has_post_submit_effects(section) for section in sections)
         code = doc.get("code") or doc.get("error_code") or doc.get("reject_code")
         if code is None and isinstance(err, Mapping):
             code = err.get("code") or err.get("reject_code")
@@ -614,10 +534,9 @@ def _extract_error_code(
     if not combined:
         return None, mentions_dispatch
     kv_match = re.search(r"(?<![A-Za-z0-9_])(?:error_code|reject_code|code)\s*[:=]\s*([A-Za-z0-9_.-]+)", combined)
-    if kv_match:
-        cand = kv_match.group(1)
-        if _is_canonical_str(cand):
-            return cand, mentions_dispatch
+    cand = kv_match.group(1) if kv_match else None
+    if _is_canonical_str(cand):
+        return cand, mentions_dispatch
     for known in sorted(known_codes):
         if re.search(rf"(?<![A-Za-z0-9_]){re.escape(known)}(?![A-Za-z0-9_])", combined):
             return known, mentions_dispatch
@@ -632,13 +551,9 @@ def _is_declared_pre_submit_refusal(
     extra_reject_codes: FrozenSet[str] = frozenset(),
 ) -> bool:
     """Return True only when command output proves rejection prior to submit_point."""
-    if res.returncode == 0 or has_artifact_or_dispatch:
+    if res.returncode == 0 or has_artifact_or_dispatch or not (lane_cfg.reject_codes or extra_reject_codes):
         return False
-    if not lane_cfg.reject_codes and not extra_reject_codes:
-        return False
-    str_codes = frozenset(
-        code for code in lane_cfg.reject_codes if isinstance(code, str)
-    ) | extra_reject_codes
+    str_codes = frozenset(code for code in lane_cfg.reject_codes if isinstance(code, str)) | extra_reject_codes
     err_code, has_effects = _extract_error_code(res.stdout, res.stderr, known_codes=str_codes)
     if has_effects:
         return False
@@ -655,24 +570,19 @@ def _is_declared_pre_submit_refusal(
 def _validate_non_repo_completion(output: str) -> Tuple[bool, Optional[str]]:
     """Validate structured completion reply from local_non_repo entry."""
     doc = _try_parse_json_obj(output)
-    if doc is None:
+    if doc is None or doc.get("ok") is not True:
         return False, None
-    if doc.get("ok") is not True:
-        return False, None
-    did_candidates: List[Any] = [doc.get("dispatchId"), doc.get("dispatch_id")]
-    res = doc.get("result")
-    if isinstance(res, Mapping):
-        did_candidates.extend([res.get("dispatchId"), res.get("dispatch_id")])
-        disp = res.get("dispatch")
-        if isinstance(disp, Mapping):
-            did_candidates.extend([disp.get("id"), disp.get("dispatchId"), disp.get("dispatch_id")])
-    for cand in did_candidates:
+    res = doc.get("result") if isinstance(doc.get("result"), Mapping) else {}
+    disp = res.get("dispatch") if isinstance(res, Mapping) and isinstance(res.get("dispatch"), Mapping) else {}
+    candidates = (
+        doc.get("dispatchId"), doc.get("dispatch_id"), res.get("dispatchId"), res.get("dispatch_id"),
+        disp.get("id"), disp.get("dispatchId"), disp.get("dispatch_id"),
+    )
+    for cand in candidates:
         if cand is not None:
             return (True, cand) if _is_valid_dispatch_id(cand) else (False, None)
-    status = doc.get("status")
-    if status in ("ok", "completed") or (isinstance(res, Mapping) and res.get("status") in ("ok", "completed")):
-        return True, None
-    return False, None
+    statuses = (doc.get("status"), res.get("status") if isinstance(doc.get("result"), Mapping) else None)
+    return (True, None) if any(status in ("ok", "completed") for status in statuses) else (False, None)
 
 
 # ---------- Ledger Event & Receipt Builders ----------
@@ -778,6 +688,25 @@ def _result_from_dispatch(
     return ExecutionResult(status=status, submitted=submitted, retryable=retryable, slot_kept=slot_kept, **copied, **extra)
 
 
+_READING_STATES = ("enough", "exhausted", "unknown")
+
+
+def _stamp_event(
+    ev: Dict[str, Any],
+    *,
+    readings_state: Optional[str] = None,
+    sample_ref: Any = None,
+    exit_code: Any = None,
+) -> Dict[str, Any]:
+    if readings_state in _READING_STATES:
+        ev["readings_state"] = readings_state
+    if sample_ref is not None:
+        ev["sample_ref"] = sample_ref
+    if exit_code is not None and _is_strict_int(exit_code):
+        ev["exit_code"] = exit_code
+    return ev
+
+
 def _emit_before_submit(
     ledger: Ledger,
     dispatch: DispatchRecord,
@@ -795,10 +724,7 @@ def _emit_before_submit(
     ev["state"] = "before_submit_point"
     ev["status"] = "submit_not_started" if clears_write_ahead else status
     ev["reason"] = f"before_submit_point:{reason}"
-    if readings_state in ("enough", "exhausted", "unknown"):
-        ev["readings_state"] = readings_state
-    if exit_code is not None and _is_strict_int(exit_code):
-        ev["exit_code"] = exit_code
+    _stamp_event(ev, readings_state=readings_state, exit_code=exit_code)
     ledger.append(ev)
 
     receipt = _build_before_submit_receipt(dispatch, submit_point=submit_point, reason=reason)
@@ -837,23 +763,12 @@ def _emit_unknown_submitted(
         sub_ev = _base_ledger_event("submit", dispatch, ts, include_fence=True)
         sub_ev["state"] = "submitted"
         sub_ev["status"] = "submitted"
-        if readings_state in ("enough", "exhausted", "unknown"):
-            sub_ev["readings_state"] = readings_state
-        if dispatch_id is not None:
-            sub_ev["sample_ref"] = dispatch_id
-        events.append(sub_ev)
-
+        events.append(_stamp_event(sub_ev, readings_state=readings_state, sample_ref=dispatch_id))
     unk_ev = _base_ledger_event("unknown_submitted", dispatch, ts, include_fence=True)
     unk_ev["state"] = "unknown_submitted"
     unk_ev["status"] = "needs_you"
     unk_ev["reason"] = reason
-    if readings_state in ("enough", "exhausted", "unknown"):
-        unk_ev["readings_state"] = readings_state
-    if dispatch_id is not None:
-        unk_ev["sample_ref"] = dispatch_id
-    if exit_code is not None and _is_strict_int(exit_code):
-        unk_ev["exit_code"] = exit_code
-    events.append(unk_ev)
+    events.append(_stamp_event(unk_ev, readings_state=readings_state, sample_ref=dispatch_id, exit_code=exit_code))
     ledger.append_many(events)
 
     return _result_from_dispatch(
@@ -889,9 +804,7 @@ def _append_write_ahead_claim(
     ev["state"] = "write_ahead"
     ev["status"] = "write_ahead"
     ev["reason"] = _entry_binding_tag(lane_cfg.entry)
-    if readings_state in ("enough", "exhausted", "unknown"):
-        ev["readings_state"] = readings_state
-    ledger.append(ev)
+    ledger.append(_stamp_event(ev, readings_state=readings_state))
 
 
 def _invoke_at_submit_point(
@@ -996,13 +909,11 @@ def resolve_writer_node_id(
                 continue
             if isinstance(split_nodes, list):
                 for item in split_nodes:
-                    if (
-                        isinstance(item, Mapping)
-                        and item.get("id") == review_node_id
-                        and item.get("type") == "review"
-                        and _is_canonical_str(item.get("review_of"))
-                    ):
-                        return item["review_of"]
+                    if not isinstance(item, Mapping):
+                        continue
+                    review_of = item.get("review_of")
+                    if item.get("id") == review_node_id and item.get("type") == "review" and _is_canonical_str(review_of):
+                        return review_of
     return None
 
 
@@ -1034,14 +945,11 @@ def _bound_writer_completed_pair(
         return None, None
     assert isinstance(task_id, str)
     pending = {
-        "node": sub_ev.get("node"),
-        "attempt": sub_ev.get("attempt"),
-        "lane": sub_ev.get("placement"),
-        "dispatch_id": sub_ev.get("sample_ref"),
-        "node_type": sub_ev.get("node_type"),
-        "fence": sub_ev.get("fence"),
-        "repo": sub_ev.get("repo"),
-        "sha": sub_ev.get("sha"),
+        key: sub_ev.get(src)
+        for key, src in (
+            ("node", "node"), ("attempt", "attempt"), ("lane", "placement"), ("dispatch_id", "sample_ref"),
+            ("node_type", "node_type"), ("fence", "fence"), ("repo", "repo"), ("sha", "sha"),
+        )
     }
     latest_rec: Optional[Mapping[str, Any]] = None
     for ev in events[sub_idx + 1 :]:

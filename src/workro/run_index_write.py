@@ -222,6 +222,39 @@ def _skip_row(
     return _SkippedRow(source_id, line_no, run_id, byte_offset, reason)
 
 
+def _make_scan(
+    source_id: str,
+    run_id: str,
+    state_dir: str,
+    *,
+    file_dev: Optional[int] = None,
+    file_ino: Optional[int] = None,
+    scanned_size: int = 0,
+    scan_start_offset: int = 0,
+    next_offset: int = 0,
+    next_line_no: int = 1,
+    full_reset: bool = False,
+    events: Sequence[_ProjectedRow] = (),
+    skipped: Sequence[_SkippedRow] = (),
+    cleared_skip_lines: Sequence[int] = (),
+) -> _SourceScanResult:
+    return _SourceScanResult(
+        source_id=source_id,
+        run_id=run_id,
+        state_dir=state_dir,
+        file_dev=file_dev,
+        file_ino=file_ino,
+        scanned_size=scanned_size,
+        scan_start_offset=scan_start_offset,
+        next_offset=next_offset,
+        next_line_no=next_line_no,
+        full_reset=full_reset,
+        events=tuple(events),
+        skipped=tuple(skipped),
+        cleared_skip_lines=tuple(cleared_skip_lines),
+    )
+
+
 def _absent_ledger_scan(
     source_id: str,
     run_id: str,
@@ -229,21 +262,7 @@ def _absent_ledger_scan(
     *,
     full_reset: bool,
 ) -> _SourceScanResult:
-    return _SourceScanResult(
-        source_id=source_id,
-        run_id=run_id,
-        state_dir=state_dir,
-        file_dev=None,
-        file_ino=None,
-        scanned_size=0,
-        scan_start_offset=0,
-        next_offset=0,
-        next_line_no=1,
-        full_reset=full_reset,
-        events=(),
-        skipped=(),
-        cleared_skip_lines=(),
-    )
+    return _make_scan(source_id, run_id, state_dir, full_reset=full_reset)
 
 
 @contextmanager
@@ -301,16 +320,15 @@ def _has_private_host(text: str) -> bool:
 def _has_forbidden_text(value: str) -> bool:
     if _ledger._CONTROL_CHAR_RE.search(value) or _ledger.has_disallowed_control_or_format_char(value):
         return True
-    for _kind, pattern in _ledger._SENSITIVE_PATTERNS:
-        if pattern.search(value):
-            return True
-    if value.startswith(("/", "\\")) or _export._ABS_PATH_RE.search(value):
+    if any(pattern.search(value) for _kind, pattern in _ledger._SENSITIVE_PATTERNS):
         return True
-    if _URL_SCHEME_RE.search(value):
-        return True
-    if _PRIVATE_IPV4_RE.search(value) or _has_private_host(value):
-        return True
-    return False
+    return bool(
+        value.startswith(("/", "\\"))
+        or _export._ABS_PATH_RE.search(value)
+        or _URL_SCHEME_RE.search(value)
+        or _PRIVATE_IPV4_RE.search(value)
+        or _has_private_host(value)
+    )
 
 
 def _is_strict_repo(value: str) -> bool:
@@ -324,21 +342,30 @@ def _is_strict_repo(value: str) -> bool:
     return True
 
 
+def _as_path_text(value: Any, type_error: str, empty_error: str, control_label: Optional[str] = None) -> str:
+    if isinstance(value, os.PathLike):
+        raw = os.fspath(value)
+    elif isinstance(value, str):
+        raw = value
+    else:
+        raise RunIndexError(type_error)
+    if not isinstance(raw, str) or not raw.strip():
+        raise RunIndexError(empty_error)
+    if control_label is not None and _ledger._CONTROL_CHAR_RE.search(raw):
+        raise RunIndexError(f"{control_label} contains disallowed control characters")
+    return raw
+
+
 def _resolve_index_path(index_path: Any, *, must_exist: bool = False) -> str:
     """Validate strict opt-in index_path (non-empty, non-symlink leaf, outside git)."""
     if index_path is None:
         raise RunIndexError("index_path is required (strict opt-in; no default path)")
-    if isinstance(index_path, os.PathLike):
-        raw = os.fspath(index_path)
-    elif isinstance(index_path, str):
-        raw = index_path
-    else:
-        raise RunIndexError("index_path must be a string or PathLike")
-    if not isinstance(raw, str) or not raw.strip():
-        raise RunIndexError("index_path must be a non-empty path (strict opt-in)")
-    if _ledger._CONTROL_CHAR_RE.search(raw):
-        raise RunIndexError("index_path contains disallowed control characters")
-
+    raw = _as_path_text(
+        index_path,
+        "index_path must be a string or PathLike",
+        "index_path must be a non-empty path (strict opt-in)",
+        "index_path",
+    )
     expanded = os.path.abspath(os.path.expanduser(raw.strip()))
     parent_raw, leaf = os.path.split(expanded)
     if not leaf or leaf in (".", ".."):
@@ -347,9 +374,7 @@ def _resolve_index_path(index_path: Any, *, must_exist: bool = False) -> str:
     candidate = os.path.join(real_parent, leaf)
 
     if os.path.lexists(candidate):
-        st = os.lstat(candidate)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise RunIndexError("index_path must be a regular file, not a symlink or directory")
+        _reject_nonregular(candidate, "index_path must be a regular file, not a symlink or directory")
     elif must_exist:
         raise RunIndexError("index file does not exist")
 
@@ -358,20 +383,22 @@ def _resolve_index_path(index_path: Any, *, must_exist: bool = False) -> str:
     return candidate
 
 
+def _reject_nonregular(path: str, message: str) -> None:
+    if not os.path.lexists(path):
+        return
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RunIndexError(message)
+
+
 def _check_regular_or_absent(path: str, label: str) -> None:
-    if os.path.lexists(path):
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise RunIndexError(f"{label} must be a regular file, not a symlink or special file")
+    _reject_nonregular(path, f"{label} must be a regular file, not a symlink or special file")
 
 
 def _ensure_private_file_mode(path: str) -> None:
-    if os.path.lexists(path):
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise RunIndexError("index sidecar must be a regular file")
-        if stat.S_IMODE(st.st_mode) != 0o600:
-            os.chmod(path, 0o600)
+    _reject_nonregular(path, "index sidecar must be a regular file")
+    if os.path.lexists(path) and stat.S_IMODE(os.lstat(path).st_mode) != 0o600:
+        os.chmod(path, 0o600)
 
 
 def _ensure_index_file_and_permissions(canonical_index_path: str) -> None:
@@ -397,16 +424,12 @@ def _normalize_state_dirs(state_dirs: Any) -> List[str]:
         raise RunIndexError("state_dirs must be an iterable of directory paths")
     seen: Dict[str, str] = {}
     for entry in state_dirs:
-        if isinstance(entry, os.PathLike):
-            raw = os.fspath(entry)
-        elif isinstance(entry, str):
-            raw = entry
-        else:
-            raise RunIndexError("each state_dir must be a string or PathLike")
-        if not isinstance(raw, str) or not raw.strip():
-            raise RunIndexError("state_dir entries must be non-empty paths")
-        if _ledger._CONTROL_CHAR_RE.search(raw):
-            raise RunIndexError("state_dir contains disallowed control characters")
+        raw = _as_path_text(
+            entry,
+            "each state_dir must be a string or PathLike",
+            "state_dir entries must be non-empty paths",
+            "state_dir",
+        )
         real_dir = os.path.realpath(os.path.abspath(os.path.expanduser(raw.strip())))
         if os.path.exists(real_dir) and not os.path.isdir(real_dir):
             raise RunIndexError("state_dir must be a directory")
@@ -422,14 +445,7 @@ def _source_id_for_state_dir(real_state_dir: str) -> str:
 
 def derive_run_id(state_dir: Any) -> str:
     """Return a canonical, path-free ``run_id`` handle for ``state_dir``."""
-    if isinstance(state_dir, os.PathLike):
-        raw = os.fspath(state_dir)
-    elif isinstance(state_dir, str):
-        raw = state_dir
-    else:
-        raise RunIndexError("state_dir must be a string or PathLike")
-    if not isinstance(raw, str) or not raw.strip():
-        raise RunIndexError("state_dir must be a non-empty path")
+    raw = _as_path_text(state_dir, "state_dir must be a string or PathLike", "state_dir must be a non-empty path")
     real_dir = os.path.realpath(os.path.abspath(os.path.expanduser(raw.strip())))
     digest = hashlib.sha256(real_dir.encode("utf-8")).hexdigest()[:12]
     base = os.path.basename(real_dir.rstrip(os.sep))
@@ -465,22 +481,16 @@ def _phase2_index_lock(canonical_index_path: str) -> Iterator[None]:
             fd = os.open(lock_path, flags, 0o600)
         except OSError as exc:
             raise RunIndexError(f"cannot open index lock file: {exc}") from exc
-        fh = None
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise RunIndexError("index lock file must be a regular file")
             os.fchmod(fd, 0o600)
-            fh = os.fdopen(fd, "r+b")
+            owned = fd
             fd = -1
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
+            with _flock_open(owned, "r+b", fcntl.LOCK_EX):
                 yield
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         finally:
-            if fh is not None:
-                fh.close()
-            elif fd >= 0:
+            if fd >= 0:
                 os.close(fd)
 
 
@@ -517,93 +527,53 @@ def _connect_readonly(canonical_index_path: str) -> sqlite3.Connection:
         raise RunIndexError(f"index database is unreadable or corrupted: {exc}") from exc
 
 
+def _create_table(conn: sqlite3.Connection, name: str, columns: str, extra: str = "") -> None:
+    tail = f", {extra}" if extra else ""
+    conn.execute(f"CREATE TABLE IF NOT EXISTS {name} ({columns}{tail})")
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     with _immediate(conn):
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS index_meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            )
-            """
+        _create_table(conn, "index_meta", "key TEXT PRIMARY KEY, value TEXT NOT NULL")
+        _create_table(
+            conn,
+            "ledger_sources",
+            "source_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, file_dev INTEGER, file_ino INTEGER, "
+            "scanned_size INTEGER NOT NULL DEFAULT 0, next_offset INTEGER NOT NULL DEFAULT 0, "
+            "next_line_no INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL",
         )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS ledger_sources (
-                source_id TEXT PRIMARY KEY,
-                run_id TEXT NOT NULL,
-                file_dev INTEGER,
-                file_ino INTEGER,
-                scanned_size INTEGER NOT NULL DEFAULT 0,
-                next_offset INTEGER NOT NULL DEFAULT 0,
-                next_line_no INTEGER NOT NULL DEFAULT 1,
-                updated_at REAL NOT NULL
-            )
-            """
+        _create_table(
+            conn,
+            "events",
+            "source_id TEXT NOT NULL, line_no INTEGER NOT NULL, run_id TEXT NOT NULL, type TEXT NOT NULL, "
+            "node TEXT, repo TEXT, node_type TEXT, attempt INTEGER, fence INTEGER, timestamp_epoch REAL, "
+            "timestamp_iso TEXT, placement TEXT, lane TEXT, agent TEXT, model TEXT, launch_model TEXT, "
+            "effort TEXT, family TEXT, risk TEXT, branch TEXT, sha TEXT, commit_sha TEXT, pr_number INTEGER, "
+            "status TEXT, state TEXT, exit_code INTEGER, usage_input_tokens INTEGER, usage_output_tokens INTEGER, "
+            "usage_cost_usd REAL, usage_duration_s REAL",
+            "PRIMARY KEY (source_id, line_no)",
         )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS events (
-                source_id TEXT NOT NULL,
-                line_no INTEGER NOT NULL,
-                run_id TEXT NOT NULL,
-                type TEXT NOT NULL,
-                node TEXT,
-                repo TEXT,
-                node_type TEXT,
-                attempt INTEGER,
-                fence INTEGER,
-                timestamp_epoch REAL,
-                timestamp_iso TEXT,
-                placement TEXT,
-                lane TEXT,
-                agent TEXT,
-                model TEXT,
-                launch_model TEXT,
-                effort TEXT,
-                family TEXT,
-                risk TEXT,
-                branch TEXT,
-                sha TEXT,
-                commit_sha TEXT,
-                pr_number INTEGER,
-                status TEXT,
-                state TEXT,
-                exit_code INTEGER,
-                usage_input_tokens INTEGER,
-                usage_output_tokens INTEGER,
-                usage_cost_usd REAL,
-                usage_duration_s REAL,
-                PRIMARY KEY (source_id, line_no)
-            )
-            """
+        _create_table(
+            conn,
+            "skipped_lines",
+            "source_id TEXT NOT NULL, line_no INTEGER NOT NULL, run_id TEXT NOT NULL, "
+            "byte_offset INTEGER NOT NULL, reason TEXT NOT NULL",
+            "PRIMARY KEY (source_id, line_no)",
         )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS skipped_lines (
-                source_id TEXT NOT NULL,
-                line_no INTEGER NOT NULL,
-                run_id TEXT NOT NULL,
-                byte_offset INTEGER NOT NULL,
-                reason TEXT NOT NULL,
-                PRIMARY KEY (source_id, line_no)
-            )
-            """
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_run_id ON events (run_id)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_type_status ON events (type, status)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_repo_commit ON events (repo, commit_sha)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_branch ON events (branch)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_skipped_run_id ON skipped_lines (run_id)")
-        conn.execute(
-            "INSERT INTO index_meta (key, value) VALUES ('schema_version', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (_SCHEMA_VERSION,),
-        )
-        conn.execute(
-            "INSERT INTO index_meta (key, value) VALUES ('stage', '1') "
+        for stmt in (
+            "CREATE INDEX IF NOT EXISTS idx_events_run_id ON events (run_id)",
+            "CREATE INDEX IF NOT EXISTS idx_events_type_status ON events (type, status)",
+            "CREATE INDEX IF NOT EXISTS idx_events_repo_commit ON events (repo, commit_sha)",
+            "CREATE INDEX IF NOT EXISTS idx_events_branch ON events (branch)",
+            "CREATE INDEX IF NOT EXISTS idx_skipped_run_id ON skipped_lines (run_id)",
+        ):
+            conn.execute(stmt)
+        meta_sql = (
+            "INSERT INTO index_meta (key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
         )
+        conn.execute(meta_sql, ("schema_version", _SCHEMA_VERSION))
+        conn.execute(meta_sql, ("stage", "1"))
         conn.execute("COMMIT")
 
 
@@ -701,12 +671,7 @@ def _project_event(
         ts_epoch = float(parsed_ts.timestamp())
         ts_iso = _export._format_utc(parsed_ts)
 
-    usage_vals: Dict[str, Any] = {
-        "input_tokens": None,
-        "output_tokens": None,
-        "cost_usd": None,
-        "duration_s": None,
-    }
+    usage_vals: Dict[str, Any] = {key: None for key in ("input_tokens", "output_tokens", "cost_usd", "duration_s")}
     if "usage" in obj:
         raw_usage = obj["usage"]
         if not isinstance(raw_usage, dict) or not raw_usage:
@@ -725,51 +690,56 @@ def _project_event(
     # Placement/lane normalization (Round 2 LOW 2):
     # Only normalize local lane values from exec_local.LOCAL_LANES; preserve
     # explicit placement + lane on remote / cursor_cloud events.
-    raw_placement: Optional[str] = projected.get("placement")
-    raw_lane: Optional[str] = projected.get("lane")
+    raw_placement = projected.get("placement")
+    raw_lane = projected.get("lane")
+    local_name = raw_placement in _exec_local.LOCAL_LANES
     if raw_lane is not None:
-        norm_placement = "local" if raw_placement in _exec_local.LOCAL_LANES else raw_placement
-        norm_lane: Optional[str] = raw_lane
-    elif raw_placement in _exec_local.LOCAL_LANES:
-        norm_placement = "local"
-        norm_lane = raw_placement
+        norm_placement, norm_lane = ("local" if local_name else raw_placement), raw_lane
+    elif local_name:
+        norm_placement, norm_lane = "local", raw_placement
     else:
-        norm_placement = raw_placement
-        norm_lane = None
-
-    row = _ProjectedRow(
+        norm_placement, norm_lane = raw_placement, None
+    copied = {
+        name: projected.get(name)
+        for name in (
+            "node", "repo", "node_type", "attempt", "fence", "agent", "model", "launch_model",
+            "effort", "family", "risk", "branch", "sha", "pr_number", "status", "state", "exit_code",
+        )
+    }
+    return _ProjectedRow(
         source_id=source_id,
         line_no=line_no,
         run_id=run_id,
         event_type=projected["type"],
-        node=projected.get("node"),
-        repo=projected.get("repo"),
-        node_type=projected.get("node_type"),
-        attempt=projected.get("attempt"),
-        fence=projected.get("fence"),
         timestamp_epoch=ts_epoch,
         timestamp_iso=ts_iso,
         placement=norm_placement,
         lane=norm_lane,
-        agent=projected.get("agent"),
-        model=projected.get("model"),
-        launch_model=projected.get("launch_model"),
-        effort=projected.get("effort"),
-        family=projected.get("family"),
-        risk=projected.get("risk"),
-        branch=projected.get("branch"),
-        sha=projected.get("sha"),
         commit_sha=projected.get("commit"),
-        pr_number=projected.get("pr_number"),
-        status=projected.get("status"),
-        state=projected.get("state"),
-        exit_code=projected.get("exit_code"),
         usage_input_tokens=usage_vals["input_tokens"],
         usage_output_tokens=usage_vals["output_tokens"],
         usage_cost_usd=usage_vals["cost_usd"],
         usage_duration_s=usage_vals["duration_s"],
-    )
-    return row, None
+        **copied,
+    ), None
+
+
+@contextmanager
+def _flock_open(fd: int, mode: str, how: int) -> Iterator[None]:
+    """fdopen + flock, closing the descriptor once on every exit including fdopen failure."""
+    try:
+        fh = os.fdopen(fd, mode)
+    except Exception:
+        os.close(fd)
+        raise
+    try:
+        fcntl.flock(fh.fileno(), how)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        fh.close()
 
 
 @contextmanager
@@ -782,20 +752,8 @@ def _shared_ledger_lock_readonly(lock_path: str) -> Iterator[None]:
     if fd is None:
         yield
         return
-    fh = None
-    try:
-        fh = os.fdopen(fd, "rb")
-        fd = -1
-        fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-    finally:
-        if fh is not None:
-            fh.close()
-        elif fd >= 0:
-            os.close(fd)
+    with _flock_open(fd, "rb", fcntl.LOCK_SH):
+        yield
 
 
 def _scan_single_state_dir(
@@ -810,13 +768,9 @@ def _scan_single_state_dir(
     ledger_path = os.path.join(real_state_dir, "ledger.jsonl")
     lock_path = ledger_path + ".lock"
 
+    absent_reset = full_scan or (watermark is not None and watermark.scanned_size > 0)
     if not os.path.exists(real_state_dir):
-        return _absent_ledger_scan(
-            source_id,
-            run_id,
-            real_state_dir,
-            full_reset=full_scan or (watermark is not None and watermark.scanned_size > 0),
-        )
+        return _absent_ledger_scan(source_id, run_id, real_state_dir, full_reset=absent_reset)
 
     with _shared_ledger_lock_readonly(lock_path):
         try:
@@ -824,21 +778,7 @@ def _scan_single_state_dir(
         except _ledger.LedgerError as exc:
             raise RunIndexError(f"invalid ledger file: {exc}") from exc
         if fd is None:
-            return _SourceScanResult(
-                source_id=source_id,
-                run_id=run_id,
-                state_dir=real_state_dir,
-                file_dev=None,
-                file_ino=None,
-                scanned_size=0,
-                scan_start_offset=0,
-                next_offset=0,
-                next_line_no=1,
-                full_reset=full_scan or (watermark is not None and watermark.scanned_size > 0),
-                events=(),
-                skipped=(),
-                cleared_skip_lines=(),
-            )
+            return _absent_ledger_scan(source_id, run_id, real_state_dir, full_reset=absent_reset)
         fh = None
         try:
             st = os.fstat(fd)
@@ -856,20 +796,11 @@ def _scan_single_state_dir(
             )
             if same_file and watermark is not None and file_size == watermark.scanned_size:
                 # Fast path: file unchanged since last scan.
-                return _SourceScanResult(
-                    source_id=source_id,
-                    run_id=run_id,
-                    state_dir=real_state_dir,
-                    file_dev=file_dev,
-                    file_ino=file_ino,
-                    scanned_size=file_size,
-                    scan_start_offset=watermark.next_offset,
-                    next_offset=watermark.next_offset,
+                return _make_scan(
+                    source_id, run_id, real_state_dir,
+                    file_dev=file_dev, file_ino=file_ino, scanned_size=file_size,
+                    scan_start_offset=watermark.next_offset, next_offset=watermark.next_offset,
                     next_line_no=watermark.next_line_no,
-                    full_reset=False,
-                    events=(),
-                    skipped=(),
-                    cleared_skip_lines=(),
                 )
 
             if same_file and watermark is not None:
@@ -925,59 +856,41 @@ def _scan_single_state_dir(
         next_offset = start_offset + pos
         next_line_no = line_no + 1
 
+        reason: Optional[str] = None
+        row: Optional[_ProjectedRow] = None
         try:
             text = raw_line.decode("utf-8")
         except UnicodeDecodeError:
-            skipped.append(_skip_row(source_id, line_no, run_id, line_byte_offset, "invalid_utf8"))
-            line_no += 1
-            continue
-
-        stripped = text.strip()
-        if not stripped:
-            cleared_skip_lines.append(line_no)
-            line_no += 1
-            continue
-
-        try:
-            parsed = json.loads(stripped, parse_constant=_reject_json_constant)
-        except ValueError:
-            skipped.append(_skip_row(source_id, line_no, run_id, line_byte_offset, "malformed_json"))
-            line_no += 1
-            continue
-
-        if not isinstance(parsed, dict):
-            skipped.append(_skip_row(source_id, line_no, run_id, line_byte_offset, "non_object_json"))
-            line_no += 1
-            continue
-
-        row, skip_reason = _project_event(
-            parsed,
-            source_id=source_id,
-            line_no=line_no,
-            run_id=run_id,
-        )
-        if skip_reason is not None:
-            skipped.append(_skip_row(source_id, line_no, run_id, line_byte_offset, skip_reason))
+            reason = "invalid_utf8"
         else:
-            cleared_skip_lines.append(line_no)
-            if row is not None:
-                events.append(row)
+            stripped = text.strip()
+            if not stripped:
+                cleared_skip_lines.append(line_no)
+            else:
+                try:
+                    parsed = json.loads(stripped, parse_constant=_reject_json_constant)
+                except ValueError:
+                    reason = "malformed_json"
+                else:
+                    if not isinstance(parsed, dict):
+                        reason = "non_object_json"
+                    else:
+                        row, reason = _project_event(
+                            parsed, source_id=source_id, line_no=line_no, run_id=run_id,
+                        )
+                        if reason is None:
+                            cleared_skip_lines.append(line_no)
+                            if row is not None:
+                                events.append(row)
+        if reason is not None:
+            skipped.append(_skip_row(source_id, line_no, run_id, line_byte_offset, reason))
         line_no += 1
 
-    return _SourceScanResult(
-        source_id=source_id,
-        run_id=run_id,
-        state_dir=real_state_dir,
-        file_dev=file_dev,
-        file_ino=file_ino,
-        scanned_size=observed_end,
-        scan_start_offset=start_offset,
-        next_offset=next_offset,
-        next_line_no=next_line_no,
-        full_reset=full_reset,
-        events=tuple(events),
-        skipped=tuple(skipped),
-        cleared_skip_lines=tuple(cleared_skip_lines),
+    return _make_scan(
+        source_id, run_id, real_state_dir,
+        file_dev=file_dev, file_ino=file_ino, scanned_size=observed_end,
+        scan_start_offset=start_offset, next_offset=next_offset, next_line_no=next_line_no,
+        full_reset=full_reset, events=events, skipped=skipped, cleared_skip_lines=cleared_skip_lines,
     )
 
 
@@ -1002,10 +915,13 @@ _EVENT_INSERT_SQL = (
 )
 
 
+def _executemany_rows(conn: sqlite3.Connection, sql: str, rows: Sequence[Any]) -> None:
+    if rows:
+        conn.executemany(sql, [astuple(row) for row in rows])
+
+
 def _insert_event_rows(conn: sqlite3.Connection, rows: Sequence[_ProjectedRow]) -> None:
-    if not rows:
-        return
-    conn.executemany(_EVENT_INSERT_SQL, [astuple(r) for r in rows])
+    _executemany_rows(conn, _EVENT_INSERT_SQL, rows)
 
 
 _SKIP_INSERT_SQL = (
@@ -1017,37 +933,100 @@ _SKIP_INSERT_SQL = (
 
 
 def _insert_skipped_rows(conn: sqlite3.Connection, rows: Sequence[_SkippedRow]) -> None:
-    if not rows:
-        return
-    conn.executemany(_SKIP_INSERT_SQL, [astuple(r) for r in rows])
+    _executemany_rows(conn, _SKIP_INSERT_SQL, rows)
 
 
 def _upsert_source_watermark(conn: sqlite3.Connection, scan: _SourceScanResult, now_ts: float) -> None:
     conn.execute(
-        """
-        INSERT INTO ledger_sources (
-            source_id, run_id, file_dev, file_ino, scanned_size, next_offset,
-            next_line_no, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(source_id) DO UPDATE SET
-            run_id = excluded.run_id,
-            file_dev = excluded.file_dev,
-            file_ino = excluded.file_ino,
-            scanned_size = excluded.scanned_size,
-            next_offset = excluded.next_offset,
-            next_line_no = excluded.next_line_no,
-            updated_at = excluded.updated_at
-        """,
+        "INSERT INTO ledger_sources ("
+        "source_id, run_id, file_dev, file_ino, scanned_size, next_offset, next_line_no, updated_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source_id) DO UPDATE SET "
+        "run_id = excluded.run_id, file_dev = excluded.file_dev, file_ino = excluded.file_ino, "
+        "scanned_size = excluded.scanned_size, next_offset = excluded.next_offset, "
+        "next_line_no = excluded.next_line_no, updated_at = excluded.updated_at",
         (
-            scan.source_id,
-            scan.run_id,
-            scan.file_dev,
-            scan.file_ino,
-            scan.scanned_size,
-            scan.next_offset,
-            scan.next_line_no,
-            now_ts,
+            scan.source_id, scan.run_id, scan.file_dev, scan.file_ino, scan.scanned_size,
+            scan.next_offset, scan.next_line_no, now_ts,
         ),
+    )
+
+
+def _phase1_scans(
+    dirs: Sequence[str],
+    watermarks: Optional[Mapping[str, _SourceWatermark]],
+    *,
+    mode: str,
+    index_path: str,
+    full_scan: bool,
+) -> List[_SourceScanResult]:
+    scans = [
+        _scan_single_state_dir(
+            real_dir,
+            None if watermarks is None else watermarks.get(_source_id_for_state_dir(real_dir)),
+            full_scan=full_scan,
+        )
+        for real_dir in dirs
+    ]
+    _fire_hook("after_phase1_scan", {"mode": mode, "index_path": index_path, "scans": scans})
+    return scans
+
+
+def _scans_are_stale(
+    scans: Sequence[_SourceScanResult],
+    stored_map: Mapping[str, _SourceWatermark],
+    *,
+    is_rebuild: bool,
+) -> bool:
+    return any(
+        _is_stale_against_stored(scan, stored_map.get(scan.source_id), is_rebuild=is_rebuild)
+        for scan in scans
+    )
+
+
+def _commit_projected(
+    conn: sqlite3.Connection,
+    scans: Sequence[_SourceScanResult],
+    mode: str,
+    index_path: str,
+    now_ts: float,
+    *,
+    note: bool,
+    prepare: Optional[Any] = None,
+) -> None:
+    """Insert one scan batch and commit. ``prepare`` runs first and returns whether to upsert the watermark."""
+    for idx, scan in enumerate(scans):
+        write_wm = True if prepare is None else bool(prepare(conn, scan))
+        _insert_event_rows(conn, scan.events)
+        _insert_skipped_rows(conn, scan.skipped)
+        if write_wm:
+            _upsert_source_watermark(conn, scan, now_ts)
+        if note:
+            _note_partial(mode, index_path, idx, scans, scan)
+    _fire_hook("before_commit", {"mode": mode, "index_path": index_path})
+    conn.execute("COMMIT")
+
+
+def _prepare_update_scan(
+    conn: sqlite3.Connection,
+    scan: _SourceScanResult,
+    stored_map: Mapping[str, _SourceWatermark],
+) -> bool:
+    stored = stored_map.get(scan.source_id)
+    if scan.full_reset:
+        conn.execute("DELETE FROM events WHERE source_id = ?", (scan.source_id,))
+        conn.execute("DELETE FROM skipped_lines WHERE source_id = ?", (scan.source_id,))
+    elif scan.cleared_skip_lines:
+        conn.executemany(
+            "DELETE FROM skipped_lines WHERE source_id = ? AND line_no = ?",
+            [(scan.source_id, line_no) for line_no in scan.cleared_skip_lines],
+        )
+    return (
+        stored is None
+        or scan.full_reset
+        or stored.file_dev != scan.file_dev
+        or stored.file_ino != scan.file_ino
+        or scan.scanned_size > stored.scanned_size
+        or scan.next_offset != stored.next_offset
     )
 
 
@@ -1088,19 +1067,15 @@ def _is_stale_against_stored(
 
 def _summarize_scans(mode: str, scans: Sequence[_SourceScanResult]) -> Dict[str, Any]:
     reasons: Dict[str, int] = {}
-    events_inserted = 0
-    lines_skipped = 0
     for scan in scans:
-        events_inserted += len(scan.events)
         for skipped in scan.skipped:
-            lines_skipped += 1
             reasons[skipped.reason] = reasons.get(skipped.reason, 0) + 1
     return {
         "mode": mode,
         "sources_scanned": len(scans),
-        "events_inserted": events_inserted,
-        "lines_skipped": lines_skipped,
-        "skipped_reasons": {k: reasons[k] for k in sorted(reasons)},
+        "events_inserted": sum(len(scan.events) for scan in scans),
+        "lines_skipped": sum(reasons.values()),
+        "skipped_reasons": {key: reasons[key] for key in sorted(reasons)},
     }
 
 
@@ -1111,23 +1086,17 @@ def _replace_corrupt_database(
     """Recover an unreadable/corrupt SQLite file via atomic temp-file replacement."""
     tmp_path = f"{canonical_index_path}.rebuild.{os.getpid()}.{threading.get_ident()}.tmp"
     for suffix in ("", "-wal", "-shm"):
-        p = tmp_path + suffix
-        if os.path.lexists(p):
-            os.unlink(p)
+        side = tmp_path + suffix
+        if os.path.lexists(side):
+            os.unlink(side)
     try:
         fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
         os.close(fd)
         conn = _connect_writable(tmp_path)
         try:
             _ensure_schema(conn)
-            now_ts = time.time()
             with _immediate(conn):
-                for scan in scans:
-                    _insert_event_rows(conn, scan.events)
-                    _insert_skipped_rows(conn, scan.skipped)
-                    _upsert_source_watermark(conn, scan, now_ts)
-                _fire_hook("before_commit", {"mode": "rebuild_replace", "index_path": canonical_index_path})
-                conn.execute("COMMIT")
+                _commit_projected(conn, scans, "rebuild_replace", canonical_index_path, time.time(), note=False)
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         finally:
             conn.close()
@@ -1168,18 +1137,7 @@ def update_index(index_path: Any, state_dirs: Sequence[Any]) -> Dict[str, Any]:
     watermarks = _read_existing_watermarks(canonical_index_path)
     for _attempt in range(_MAX_CAS_RETRIES):
         # Phase 1: Scan all ledgers read-only with NO index lock held.
-        scans = [
-            _scan_single_state_dir(
-                d,
-                watermarks.get(_source_id_for_state_dir(d)),
-                full_scan=False,
-            )
-            for d in dirs
-        ]
-        _fire_hook(
-            "after_phase1_scan",
-            {"mode": "update", "index_path": canonical_index_path, "scans": scans},
-        )
+        scans = _phase1_scans(dirs, watermarks, mode="update", index_path=canonical_index_path, full_scan=False)
 
         # Phase 2: Acquire index lock + SQLite BEGIN IMMEDIATE transaction.
         retry_watermarks: Optional[Dict[str, _SourceWatermark]] = None
@@ -1188,59 +1146,21 @@ def update_index(index_path: Any, state_dirs: Sequence[Any]) -> Dict[str, Any]:
             try:
                 conn = _connect_writable(canonical_index_path)
             except sqlite3.DatabaseError as exc:
-                raise RunIndexError(
-                    f"index database is unreadable; run rebuild_index: {exc}"
-                ) from exc
+                raise RunIndexError(f"index database is unreadable; run rebuild_index: {exc}") from exc
             try:
                 _ensure_schema(conn)
-                now_ts = time.time()
                 with _immediate(conn):
                     stored_map = _load_watermarks_from_conn(conn)
-                    if any(
-                        _is_stale_against_stored(scan, stored_map.get(scan.source_id), is_rebuild=False)
-                        for scan in scans
-                    ):
+                    if _scans_are_stale(scans, stored_map, is_rebuild=False):
                         conn.execute("ROLLBACK")
                         retry_watermarks = stored_map
                     else:
-                        for idx, scan in enumerate(scans):
-                            stored = stored_map.get(scan.source_id)
-                            if scan.full_reset:
-                                conn.execute(
-                                    "DELETE FROM events WHERE source_id = ?",
-                                    (scan.source_id,),
-                                )
-                                conn.execute(
-                                    "DELETE FROM skipped_lines WHERE source_id = ?",
-                                    (scan.source_id,),
-                                )
-                            elif scan.cleared_skip_lines:
-                                conn.executemany(
-                                    "DELETE FROM skipped_lines WHERE source_id = ? AND line_no = ?",
-                                    [(scan.source_id, ln) for ln in scan.cleared_skip_lines],
-                                )
-                            _insert_event_rows(conn, scan.events)
-                            _insert_skipped_rows(conn, scan.skipped)
-                            should_update_wm = (
-                                stored is None
-                                or scan.full_reset
-                                or stored.file_dev != scan.file_dev
-                                or stored.file_ino != scan.file_ino
-                                or scan.scanned_size > stored.scanned_size
-                                or scan.next_offset != stored.next_offset
-                            )
-                            if should_update_wm:
-                                _upsert_source_watermark(conn, scan, now_ts)
-                            _note_partial("update", canonical_index_path, idx, scans, scan)
-                        _fire_hook(
-                            "before_commit",
-                            {"mode": "update", "index_path": canonical_index_path},
+                        _commit_projected(
+                            conn, scans, "update", canonical_index_path, time.time(), note=True,
+                            prepare=lambda db, scan, _stored=stored_map: _prepare_update_scan(db, scan, _stored),
                         )
-                        conn.execute("COMMIT")
             except sqlite3.DatabaseError as exc:
-                raise RunIndexError(
-                    f"index database error during update; run rebuild_index: {exc}"
-                ) from exc
+                raise RunIndexError(f"index database error during update; run rebuild_index: {exc}") from exc
             finally:
                 conn.close()
             _ensure_index_file_and_permissions(canonical_index_path)
@@ -1268,11 +1188,7 @@ def rebuild_index(index_path: Any, state_dirs: Sequence[Any]) -> Dict[str, Any]:
 
     for _attempt in range(_MAX_CAS_RETRIES):
         # Phase 1: Full read-only scan from byte offset 0 with NO index lock held.
-        scans = [_scan_single_state_dir(d, None, full_scan=True) for d in dirs]
-        _fire_hook(
-            "after_phase1_scan",
-            {"mode": "rebuild", "index_path": canonical_index_path, "scans": scans},
-        )
+        scans = _phase1_scans(dirs, None, mode="rebuild", index_path=canonical_index_path, full_scan=True)
 
         # Phase 2: Transactional replacement with monotonic CAS guard.
         stale_detected = False
@@ -1301,29 +1217,18 @@ def rebuild_index(index_path: Any, state_dirs: Sequence[Any]) -> Dict[str, Any]:
 
             assert conn is not None
             try:
-                now_ts = time.time()
                 with _immediate(conn):
                     stored_map = _load_watermarks_from_conn(conn)
-                    if any(
-                        _is_stale_against_stored(scan, stored_map.get(scan.source_id), is_rebuild=True)
-                        for scan in scans
-                    ):
+                    if _scans_are_stale(scans, stored_map, is_rebuild=True):
                         conn.execute("ROLLBACK")
                         stale_detected = True
                     else:
                         conn.execute("DELETE FROM events")
                         conn.execute("DELETE FROM skipped_lines")
                         conn.execute("DELETE FROM ledger_sources")
-                        for idx, scan in enumerate(scans):
-                            _insert_event_rows(conn, scan.events)
-                            _insert_skipped_rows(conn, scan.skipped)
-                            _upsert_source_watermark(conn, scan, now_ts)
-                            _note_partial("rebuild", canonical_index_path, idx, scans, scan)
-                        _fire_hook(
-                            "before_commit",
-                            {"mode": "rebuild", "index_path": canonical_index_path},
+                        _commit_projected(
+                            conn, scans, "rebuild", canonical_index_path, time.time(), note=True,
                         )
-                        conn.execute("COMMIT")
             except sqlite3.DatabaseError:
                 conn.close()
                 _replace_corrupt_database(canonical_index_path, scans)
