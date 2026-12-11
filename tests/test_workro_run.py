@@ -1556,7 +1556,8 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             limits_path = self.cfg_dir / "limits.json"
             limits = json.loads(limits_path.read_text())
             limits["local_workers"]["value"] = [1, 1]
-            limits["plane_caps"]["value"].update(local=1, remote=1)
+            # Off-machine wins until the cloud cap is full; the next writer then stays local.
+            limits["plane_caps"]["value"].update(local=1, remote=1, cloud=1)
             limits_path.write_text(json.dumps(limits))
         specs = []
         for index in range(2):

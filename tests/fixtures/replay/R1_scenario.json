@@ -31,6 +31,6 @@
   ],
   "negative_control": {
     "mutate": "exhaust_all_openai_subscriptions",
-    "expect_route": {"account": "acct-paid", "agent": "codex"}
+    "expect_route": {"account": "acct-b1", "agent": "grok", "placement": "local"}
   }
 }

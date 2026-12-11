@@ -202,6 +202,14 @@ def _valid_family(value):
     return isinstance(value, str) and value in VALID_FAMILIES
 
 
+def _family_unhashable(value):
+    try:
+        hash(value)
+    except TypeError:
+        return True
+    return False
+
+
 def _valid_reject_codes(codes):
     if not isinstance(codes, list) or not codes:
         return False
@@ -479,25 +487,8 @@ def _has_duplicate_lane_ids(lanes_cfg):
     return _seen_duplicate(lanes, "id")
 
 
-def _without_soft_caps(lanes_cfg):
-    """Drop optional per-lane soft_cap so schema stays closed. None means the value is malformed."""
-    if not isinstance(lanes_cfg, dict) or not isinstance(lanes_cfg.get("lanes"), list):
-        return lanes_cfg
-    cleaned, changed = [], False
-    for lane in lanes_cfg["lanes"]:
-        if isinstance(lane, dict) and "soft_cap" in lane:
-            val = lane["soft_cap"]
-            if type(val) is not int or val < 0:
-                return None
-            changed = True
-            lane = {k: v for k, v in lane.items() if k != "soft_cap"}
-        cleaned.append(lane)
-    return {**lanes_cfg, "lanes": cleaned} if changed else lanes_cfg
-
-
 def _valid_lanes_config(lanes_cfg):
-    cleaned = _without_soft_caps(lanes_cfg)
-    return cleaned is not None and validate(cleaned, _LANES) and not _has_duplicate_lane_ids(cleaned)
+    return validate(lanes_cfg, _LANES) and not _has_duplicate_lane_ids(lanes_cfg)
 
 
 def _stage_name_from(explicit):
@@ -1007,8 +998,7 @@ def parse_repo_policy(policy, legacy_policy=None):
 
 
 def parse_stage_register(lanes):
-    lanes = _without_soft_caps(lanes)
-    if lanes is None or not validate(lanes, _STAGE_CONFIG) or _has_duplicate_lane_ids(lanes):
+    if not validate(lanes, _STAGE_CONFIG) or _has_duplicate_lane_ids(lanes):
         return None
     indexed = _index_stage_register(lanes.get("stages"))
     if not indexed:
@@ -1017,8 +1007,7 @@ def parse_stage_register(lanes):
 
 
 def parse_node_egress(node, lanes):
-    lanes = _without_soft_caps(lanes)
-    if lanes is None or not validate(node, NODE) or not validate(lanes, _STAGE_CONFIG) or _has_duplicate_lane_ids(lanes):
+    if not validate(node, NODE) or not validate(lanes, _STAGE_CONFIG) or _has_duplicate_lane_ids(lanes):
         return None
     data = node.get("data")
     if not isinstance(data, dict) or data.get("no_model_read") != []:
@@ -1304,8 +1293,7 @@ def _partition_high_risk(candidates, task_id=None):
 
 def _invalid_lanes_excluded(lanes_cfg):
     """Collect offending lane/stage identifiers when lanes_cfg fails schema.LANES."""
-    lanes_cfg = _without_soft_caps(lanes_cfg)
-    if lanes_cfg is None or not isinstance(lanes_cfg, dict):
+    if not isinstance(lanes_cfg, dict):
         return [{"cand": "lanes", "reason": "invalid_lanes_config"}]
     out = []
     for key, item_schema, id_field in (("lanes", _LANE, "id"), ("stages", STAGE, "name")):
@@ -1707,7 +1695,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                         acct_name is None or acct_name in invalid_accounts
                         or not strict_reading_token(account.get("lane"))
                         or not strict_reading_token(account.get("account"))
-                        or acct_name == "unknown") else None,
+                        or acct_name == "unknown" or _family_unhashable(acct_family)) else None,
                     lambda: "writer_family" if acct_family in forbidden or derived_family in forbidden else None,
                     lambda: "account_family_mismatch" if (
                         not _valid_family(acct_family) or acct_family != rating_family) else None,
@@ -1745,43 +1733,29 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 if permitted and all(a.get("state") == "exhausted" and not _reading_reset_stale(a, now_dt) for a in permitted):
                     excluded.append({"cand": label, "reason": "key_allows_only_exhausted"})
 
-    def _off_machine(c):
-        return _plane_of(c[1].get("placement")) not in ("", "local")
+    def _plane_ratio(plane):
+        if not plane or not isinstance(plane_loads, Mapping):
+            return math.inf
+        raw = plane_loads.get(plane, 0)
+        if type(raw) is not int or raw < 0:
+            return math.inf
+        cap = plane_caps.get(plane) if isinstance(plane_caps, Mapping) else None
+        if cap is None:
+            return raw / 1
+        return raw / cap if type(cap) is int and cap > 0 else math.inf
 
-    def _rank_prefix(c):
-        lane = c[1]
-        return ( node_type == "review" and lane.get("placement") != "remote-a", _work_kind_rank(c[0], node_work_kinds),
-            _priority(lane) if node_type == "implement" else 0, _priority(c[0]), _priority(lane),
-            c[2].get("paid") is True, )
-
-    def _rank_tail(c):
-        lane = c[1]
-        lid = lane.get("id", "")
-        return (-c[3], c[2].get("account", ""), _positive_count(lane_inflight, lid), lid, c[0].get("id", ""))
-
-    # Spread only reorders off-machine candidates that already tie on kind, priority, and paid.
-    healthy = {_plane_of(c[1].get("placement")) for c in candidates if _off_machine(c) and not _weekly_behind(c[2])}
-
-    def _spread_tuple(c):
-        lane = c[1]
+    def _rank_key(cand):
+        rating, lane, account, remaining = cand[0], cand[1], cand[2], cand[3]
         lid = lane.get("id", "")
         plane = _plane_of(lane.get("placement"))
-        cap = lane.get("soft_cap")
-        behind = _weekly_behind(c[2]) and any(other != plane for other in healthy)
-        over = type(cap) is int and cap >= 0 and _positive_count(lane_inflight, lid) >= cap
-        return (behind, _positive_count(plane_loads, plane), over)
+        return (
+            account.get("paid") is True, plane == "local", _work_kind_rank(rating, node_work_kinds),
+            _weekly_behind(account), _plane_ratio(plane), _priority(rating), _priority(lane),
+            -remaining if _is_finite_number(remaining) else math.inf, account.get("account", ""),
+            _positive_count(lane_inflight, lid), lid, rating.get("id", ""),
+        )
 
-    candidates.sort(key=lambda c: _rank_prefix(c) + _rank_tail(c))
-    buckets = {}
-    for idx, cand in enumerate(candidates):
-        if _off_machine(cand):
-            buckets.setdefault(_rank_prefix(cand), []).append(idx)
-    for idxs in buckets.values():
-        if len(idxs) < 2:
-            continue
-        ranked = sorted((candidates[i] for i in idxs), key=lambda c: _spread_tuple(c) + _rank_tail(c))
-        for idx, cand in zip(idxs, ranked):
-            candidates[idx] = cand
+    candidates.sort(key=_rank_key)
 
     if not candidates and matched_lanes:
         for lane in matched_lanes:
