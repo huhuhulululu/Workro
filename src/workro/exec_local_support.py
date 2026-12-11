@@ -516,7 +516,9 @@ def _extract_error_code(
 ) -> Tuple[Optional[str], bool]:
     """Return (error_code, has_post_submit_effects) from JSON or plain-text refusal output."""
     mentions_dispatch = "dispatchId=" in (output or "") or "dispatchId=" in (stderr or "")
-    doc = _try_parse_json_obj(output) or (_try_parse_json_obj(stderr) if stderr else None)
+    doc = _try_parse_json_obj(output)
+    if doc is None and stderr:
+        doc = _try_parse_json_obj(stderr)
     if doc is not None:
         result, err = doc.get("result"), doc.get("error")
         sections = (
