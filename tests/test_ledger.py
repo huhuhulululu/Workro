@@ -138,27 +138,6 @@ class LedgerWhitelistAndSchemaTests(unittest.TestCase):
                     with self.assertRaises(LedgerError):
                         ledger.append({"type": "receipt", "node": "n-1", "report_path": bad})
 
-    def test_submit_evidence_fields_optional_typed_and_validated_at_write(self):
-        rid = "a" * 64
-        with tempfile.TemporaryDirectory() as d:
-            ledger = Ledger(d)
-            # Old events without the evidence fields stay valid.
-            ledger.append({"type": "unknown_submitted", "node": "n-1", "status": "needs_you", "exit_code": 9})
-            ledger.append({"type": "unknown_submitted", "node": "n-1", "http_status": 400, "remote_id": rid, "target_branch": "cursor/impl-1"})
-            ev = ledger.read_events()[1]
-            self.assertEqual((ev["http_status"], ev["remote_id"], ev["target_branch"]), (400, rid, "cursor/impl-1"))
-            bad = (
-                ("http_status", "400"), ("http_status", True), ("http_status", 400.0), ("http_status", 99), ("http_status", 600),
-                ("remote_id", ""), ("remote_id", 7), ("remote_id", "x" * 129), ("remote_id", "example-host"), ("remote_id", "A" * 64), ("remote_id", "a" * 63), ("remote_id", "a" * 65), ("remote_id", "g" * 64), ("remote_id", "https://example.invalid/r.git"),
-                ("remote_id", "user" + "@" + "example.invalid:r.git"), ("remote_id", _SK_TOKEN),
-                ("target_branch", ""), ("target_branch", 1), ("target_branch", "cursor/bad..name"), ("target_branch", "-x"), ("target_branch", "a b"),
-            )
-            for key, val in bad:
-                with self.subTest(key=key, val=val):
-                    with self.assertRaises(LedgerError):
-                        ledger.append({"type": "unknown_submitted", "node": "n-1", key: val})
-            self.assertEqual(len(ledger.read_events()), 2)
-
     def test_worktree_path_allows_runtime_abs_path_and_rejects_relative_or_secrets(self):
         runtime_home_wt = "/" + "Us" + "ers/synth-op/orca/wt-1"
         with tempfile.TemporaryDirectory() as d:

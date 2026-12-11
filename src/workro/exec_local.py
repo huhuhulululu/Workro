@@ -52,6 +52,7 @@ from workro.accept import (
 from workro import review_entry
 from workro.export import _parse_timestamp
 from workro.ledger import EVENT_TYPES, Ledger, LedgerError, resolve_state_dir
+from workro.model_lineage import infer_family_from_model
 from workro import orca_probe, readings
 from workro.policy import ConfigFileError, read_config_object, resolve_config_dir
 from workro.scheduler import FORBIDDEN_OWNED_FILES, GraphError, validate_owned_entry
@@ -399,36 +400,33 @@ def _is_valid_timeout_s(val: Any) -> bool:
     )
 
 
+_AGENT_COMPAT_FAMILIES: Mapping[str, FrozenSet[str]] = {
+    "codex": frozenset({"openai"}),
+    "grok": frozenset({"xai"}),
+    "cursor": frozenset({"cursor"}),
+    "claude": frozenset({"anthropic"}),
+    "agy": frozenset({"google", "anthropic"}),
+}
+
+
 def _compatible_families(agent: str, model: str) -> FrozenSet[str]:
-    if agent == "codex":
-        return frozenset({"openai"})
-    if agent == "grok":
-        return frozenset({"xai"})
-    if agent == "cursor":
-        return frozenset({"cursor"})
-    if agent == "claude":
-        return frozenset({"anthropic"})
-    if agent == "agy":
-        if model.startswith("claude-"):
-            return frozenset({"anthropic"})
-        if model.startswith("gemini-"):
-            return frozenset({"google"})
-        return frozenset({"google", "anthropic"})
-    raise ExecLocalError(f"cannot infer family for agent {agent!r}", code="invalid_agent")
+    allowed = _AGENT_COMPAT_FAMILIES.get(agent)
+    if allowed is None:
+        raise ExecLocalError(f"cannot infer family for agent {agent!r}", code="invalid_agent")
+    inferred = infer_family_from_model(model)
+    if inferred is not None:
+        return frozenset({inferred})
+    return allowed
 
 
 def _infer_family(agent: str, model: str) -> str:
-    if agent == "codex":
-        return "openai"
-    if agent == "grok":
-        return "xai"
-    if agent == "cursor":
-        return "cursor"
-    if agent == "claude":
-        return "anthropic"
-    if agent == "agy":
-        return "anthropic" if model.startswith("claude-") else "google"
-    raise ExecLocalError(f"cannot infer family for agent {agent!r}", code="invalid_agent")
+    allowed = _AGENT_COMPAT_FAMILIES.get(agent)
+    if allowed is None:
+        raise ExecLocalError(f"cannot infer family for agent {agent!r}", code="invalid_agent")
+    inferred = infer_family_from_model(model)
+    if inferred is not None:
+        return inferred
+    return "google" if agent == "agy" else next(iter(allowed))
 
 
 def _load_allowed_models_from_routing(
