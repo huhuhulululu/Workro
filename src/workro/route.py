@@ -427,9 +427,15 @@ def _resolve_forbidden_families(node, node_type, routing):
     writer = node.get("writer")
     if not isinstance(writer, dict):
         return "writer_group_unknown", None
-    actual = writer.get("actual_family")
-    if _writer_actual_verified(writer) and _valid_family(actual):
-        return None, frozenset({actual})
+    if _writer_actual_verified(writer):
+        actual = writer.get("actual_family")
+        if node.get("bundle_assign") is not True and ("served_model" in writer or "model" in writer):
+            model = writer.get("served_model", writer.get("model"))
+            actual = infer_family_from_model(model)
+            if actual is None:
+                return "unknown_writer_family", None
+        if _valid_family(actual):
+            return None, frozenset({actual})
 
     group = writer.get("group")
     groups = routing.get("groups")
@@ -1249,7 +1255,7 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None):
     return None
 
 
-def route(node, config, snapshot, now, inflight_by_lane=None):
+def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded_families=()):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -1337,6 +1343,9 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
     writer_err, forbidden = _resolve_forbidden_families(node, node_type, routing)
     if writer_err is not None:
         return blocked(writer_err, readings_at=taken, task_id=task_id)
+
+    if node_type == "review":
+        forbidden = forbidden.union(review_excluded_families)
 
     readings_map = config.get("readings_map") if isinstance(config.get("readings_map"), dict) else None
     if isinstance(readings_map, dict) and not readings_map.get("valid"):

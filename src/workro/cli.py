@@ -916,11 +916,13 @@ def main(argv=None, runner=None, gateway_runner=None):
                     return _route_excluded(writer_st["completed_family_error"])
                 if _writer_binding_mismatched(events, writer_node_id, binding.get("family")):
                     return _route_excluded("writer_family_mismatch")
+            review_excluded_families = frozenset()
             if node.get("type") == "review":
                 detail = scheduler.review_exclusion(args.node_id, now=0)
                 if detail["blocked"]:
                     blocked = detail["reason"]
                     return _route_excluded(blocked, [{"cand": family, "reason": blocked} for family in sorted(detail["excluded"])])
+                review_excluded_families = detail["excluded"]
             handover_record = _handover_record(target_handover, ledger.state_dir)
             inherited_data_level = _review_inherited_data_level(
                 node,
@@ -966,7 +968,11 @@ def main(argv=None, runner=None, gateway_runner=None):
             if not isinstance(snapshot, dict) or not isinstance(snapshot.get("taken_at"), str) or not snapshot["taken_at"]:
                 raise ValueError("fresh snapshot required")
             now = datetime.now(timezone.utc).isoformat()
-            result = route_node(route_input, config, snapshot, now, inflight_by_lane=workro_dispatch.count_inflight_dispatches_by_lane(events))
+            result = route_node(
+                route_input, config, snapshot, now,
+                inflight_by_lane=workro_dispatch.count_inflight_dispatches_by_lane(events),
+                review_excluded_families=review_excluded_families,
+            )
             if not result.get("placement"):
                 excluded = result.get("excluded") if isinstance(result.get("excluded"), list) else None
                 return _route_excluded(result.get("reason", "blocked"), excluded)

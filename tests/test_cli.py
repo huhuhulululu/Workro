@@ -773,6 +773,28 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rows[0]["reason"], "synthetic_block")
         self.assertIn("excluded", rows[0])
 
+    def test_route_applies_blind_sibling_family_exclusion(self):
+        self._prepare_route()
+        fixtures = Path(__file__).parent / "fixtures" / "cli"
+        config = json.loads((fixtures / "config.json").read_text(encoding="utf-8"))
+        snapshot = json.loads((fixtures / "snapshot.json").read_text(encoding="utf-8"))
+        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        detail = {
+            "blocked": False, "reason": None,
+            "excluded": frozenset({"anthropic", "openai"}),
+            "eligible": frozenset({"xai", "google", "cursor"}),
+        }
+        with patch("workro.cli.Scheduler.review_exclusion", return_value=detail), \
+                patch("workro.cli.load_config", return_value=config), \
+                patch("workro.cli.readings.snapshot", return_value=snapshot):
+            code, rows, _ = self.invoke("route", "item-1")
+
+        self.assertEqual(code, 0, rows)
+        decision = rows[0]["decision"]
+        self.assertEqual(decision["family"], "xai", decision)
+        self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "writer_family"}, decision["excluded"])
+        self.assertIn({"cand": "claude-local/claude-sonnet-4-6", "reason": "writer_family"}, decision["excluded"])
+
     def test_g1_route_refusal_includes_excluded_list(self):
         self._prepare_route()
         fixture_dir = Path(__file__).parent / "fixtures" / "cli"

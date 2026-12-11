@@ -119,6 +119,18 @@ class ModelLineageTests(unittest.TestCase):
         self.assertIn({"cand": "codex-local/gpt-5.4/acct-a5", "reason": "family_mismatch"}, result["excluded"])
         self.assertEqual(result.get("model"), "grok-4")
 
+    def test_non_bundle_review_excludes_verified_writer_model_family(self) -> None:
+        for writer_models in ({"model": "gpt-5.4"}, {"model": "composer-2", "served_model": "gpt-5.4"}):
+            with self.subTest(writer_models=writer_models):
+                case = load_replay_fixture("R1")
+                node = case["node"]
+                node["writer"].update(actual_family="cursor", **writer_models)
+
+                result = route.route(node, case["config"], case["snapshot"], case["now"])
+
+                self.assertEqual(result.get("family"), "xai", result)
+                self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "writer_family"}, result["excluded"])
+
     def test_unverified_writer_cannot_claim_family_for_null_model(self) -> None:
         review = _make_node("review", typ="review", deps=["writer"])
         for field in ("route", "actual"):
