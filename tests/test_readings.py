@@ -13,6 +13,7 @@ from unittest.mock import patch
 from tests import config_test_dir
 from tests.replay_helpers import REPLAY_READINGS_MAP
 
+from workro import gateway_snapshot
 from workro import readings
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -2068,6 +2069,106 @@ class TestCapacitySourceConfig(ReadingsFixtureTest):
                     self.assertEqual(snap["reason"], expected_reason)
                     self.assertEqual(snap["accounts"], [])
                     self.assertEqual(snap["local"]["state"], "unknown")
+
+    def test_unset_script_uses_gateway_snapshot_and_explicit_script_wins(self):
+        now = datetime(2026, 12, 9, 17, 48, tzinfo=timezone.utc)
+        cfg = self.limits_path.parent
+        gateway = cfg / "gw-bin"
+        gateway.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (cfg / "config.json").write_text(json.dumps({"gateway_cmd": str(gateway)}), encoding="utf-8")
+        quota = json.dumps([{"provider": "codex", "user": "acct-env1", "readAt": "2026-12-09T17:47:29Z", "kind": "subscription", "windows": [{"name": "5 hours", "remaining": 90, "resetsAt": "2026-12-09T22:47:00Z"}, {"name": "7 days", "remaining": 70, "resetsAt": "2026-12-16T17:47:00Z"}]}])
+        calls = []
+
+        def gw_runner(argv, timeout_s, max_output_bytes, env):
+            calls.append(list(argv))
+            return (0, quota, None) if "quota" in argv else (1, "", "unused")
+
+        local = _fake_runner(
+            ps_comm_out=_fixture_text("ps_comm.txt"), ps_args_out=_fixture_text("ps_args.txt"),
+        )
+
+        def no_script(argv, timeout=None, env=None):
+            if argv and argv[0] == "bash":
+                raise AssertionError("capacity script must not run")
+            return local(argv, timeout=timeout, env=env)
+
+        cleaned = dict(os.environ)
+        cleaned.pop("WORKRO_CAPACITY_SCRIPT", None)
+        with patch.dict(os.environ, cleaned, clear=True):
+            snap = readings.snapshot(
+                limits_path=self.limits_path, now=now, run_cmd=no_script, gateway_runner=gw_runner,
+            )
+        account = snap["accounts"][0]
+        self.assertNotIn("reason", snap)
+        self.assertTrue(snap["capacity_fresh"])
+        self.assertEqual(
+            (account["lane"], account["state"], account["windows"]["5h"], account["windows"]["7d"], account["account"]),
+            ("codex", "enough", 90, 70, gateway_snapshot.code("codex", "acct-env1")),
+        )
+        self.assertTrue(any(argv[1:] == ["quota", "--json"] for argv in calls))
+
+        def forbid_gw(*_args):
+            raise AssertionError("explicit script must not fall back to gateway")
+
+        missing = readings.snapshot(
+            limits_path=self.limits_path, now=now, capacity_script=str(cfg / "missing-cap.sh"),
+            run_cmd=no_script, gateway_runner=forbid_gw,
+        )
+        self.assertEqual(missing["reason"], "capacity_source_missing")
+        seen = []
+
+        def script_runner(argv, timeout=None, env=None):
+            seen.append(list(argv))
+            return local(argv, timeout=timeout, env=env)
+
+        with patch.dict(os.environ, {"WORKRO_CAPACITY_SCRIPT": str(self.capacity_script)}):
+            explicit = readings.snapshot(
+                limits_path=self.limits_path, now=now, run_cmd=script_runner, gateway_runner=forbid_gw,
+            )
+        self.assertNotIn("reason", explicit)
+        self.assertEqual(seen[0][:3], ["bash", str(self.capacity_script), "summary"])
+
+    def test_untimed_account_does_not_inherit_timed_zero_quota(self):
+        now = datetime(2026, 12, 9, 17, 48, tzinfo=timezone.utc)
+        cfg = self.limits_path.parent
+        gateway = cfg / "gw-bin"
+        gateway.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (cfg / "config.json").write_text(json.dumps({"gateway_cmd": str(gateway)}), encoding="utf-8")
+        quota = json.dumps([
+            {"provider": "agy", "user": "timed-zero", "readAt": "2026-12-09T17:47:29Z", "kind": "subscription",
+             "windows": [{"name": "5 hours", "remaining": 0, "resetsAt": "2026-12-09T22:47:00Z"},
+                         {"name": "7 days", "remaining": 0, "resetsAt": "2026-12-16T17:47:00Z"}]},
+            {"provider": "agy", "user": "untimed-open", "kind": "subscription",
+             "windows": [{"name": "5 hours", "remaining": 90, "resetsAt": "2026-12-09T22:47:00Z"},
+                         {"name": "7 days", "remaining": 70, "resetsAt": "2026-12-16T17:47:00Z"}]},
+        ])
+
+        def gw_runner(argv, timeout_s, max_output_bytes, env):
+            return (0, quota, None) if "quota" in argv else (1, "", "unused")
+
+        local = _fake_runner(ps_comm_out=_fixture_text("ps_comm.txt"), ps_args_out=_fixture_text("ps_args.txt"))
+        cleaned = dict(os.environ)
+        cleaned.pop("WORKRO_CAPACITY_SCRIPT", None)
+        with patch.dict(os.environ, cleaned, clear=True):
+            snap = readings.snapshot(limits_path=self.limits_path, now=now, run_cmd=local, gateway_runner=gw_runner)
+        timed = gateway_snapshot.code("agy", "timed-zero")
+        untimed = gateway_snapshot.code("agy", "untimed-open")
+        by_account = {row["account"]: row for row in snap["accounts"]}
+        self.assertEqual(by_account[timed]["state"], "exhausted")
+        self.assertEqual(by_account[untimed]["state"], "unknown")
+        self.assertEqual(snap["taken_at"], "2026-12-09T17:47:29Z")
+        self.assertTrue(snap["capacity_fresh"])
+        from tests.test_route import RouteDirectLaneTest
+        from workro.route import route
+        routed = RouteDirectLaneTest()._fixture()
+        routed["snapshot"]["accounts"] = snap["accounts"]
+        routed["snapshot"]["taken_at"] = snap["taken_at"]
+        routed["snapshot"]["capacity_fresh"] = snap["capacity_fresh"]
+        routed["config"]["routing"]["ratings"][0]["group"] = "group-a"
+        routed["now"] = "2026-12-09T17:48:00Z"
+        result = route(routed["node"], routed["config"], routed["snapshot"], routed["now"])
+        self.assertNotEqual(result.get("account"), untimed)
+        self.assertIn("capacity_unknown", [item["reason"] for item in result.get("excluded") or []])
 
     def test_no_src_file_references_old_default_capacity_path(self):
         old_rel = "/".join(("workflow", "scripts", "fleet", "capacity.sh"))

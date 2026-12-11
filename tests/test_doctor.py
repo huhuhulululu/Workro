@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import unittest
+from unittest.mock import patch
 
 from tests import config_test_dir
 from workro import cli
@@ -759,6 +760,24 @@ class DoctorTest(unittest.TestCase):
                 ("plane_caps_invalid", "error"),
                 ("capacity_source_missing", "warn"),
             ],
+        )
+
+
+    def test_gateway_config_is_capacity_source_without_executing(self) -> None:
+        self._write_clean_base(with_gateway=True)
+        os.environ.pop("WORKRO_CAPACITY_SCRIPT", None)
+        with patch("workro.gateway_snapshot.subprocess.Popen", side_effect=AssertionError("no exec")):
+            code, stdout, stderr = self._invoke()
+        self.assertEqual((code, stderr, json.loads(stdout)), (0, "", {"ok": True, "findings": []}))
+        nonexec = self.cap_dir / "nonexec-with-gateway.sh"
+        nonexec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        nonexec.chmod(0o644)
+        os.environ["WORKRO_CAPACITY_SCRIPT"] = str(nonexec)
+        code2, stdout2, stderr2 = self._invoke()
+        finding = json.loads(stdout2)["findings"][0]
+        self.assertEqual(
+            (code2, stderr2, finding["check"], finding["severity"]),
+            (0, "", "capacity_source_not_executable", "warn"),
         )
 
 

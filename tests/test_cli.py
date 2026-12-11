@@ -1607,6 +1607,70 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rows[0]["nodes"]["node-1"]["state"], "unknown_submitted")
         self.assertTrue(rows[0]["nodes"]["node-1"]["unknown_submitted"])
 
+    def test_init_copies_templates_refuses_overwrite_and_runs_doctor(self):
+        from workro.policy import default_example_dir
+
+        dest = Path(self.tmp.name) / "operator-config"
+        cleaned = dict(os.environ)
+        cleaned.pop("WORKRO_CAPACITY_SCRIPT", None)
+        cleaned["WORKRO_CONFIG_DIR"] = self.tmp.name
+        with patch.dict(os.environ, cleaned, clear=True):
+            code, rows, err = self.invoke("init", "--config-dir", str(dest))
+            self.assertEqual(code, 0, (rows, err))
+            self.assertTrue(rows[0]["ok"])
+            self.assertEqual(rows[0]["findings"][0]["check"], "capacity_source_missing")
+            src = default_example_dir()
+            names = sorted(path.name for path in src.glob("*.json"))
+            before = {name: (dest / name).read_bytes() for name in names}
+            self.assertTrue(names)
+            self.assertEqual(before, {name: (src / name).read_bytes() for name in names})
+            code2, rows2, err2 = self.invoke("init", "--config-dir", str(dest))
+            self.assertEqual((code2, rows2[0]["reason"]), (2, "exists"), err2)
+            self.assertEqual({name: (dest / name).read_bytes() for name in names}, before)
+            self.assertTrue(all((dest / name).stat().st_mode & 0o777 == 0o600 for name in names))
+            (dest / names[0]).write_bytes(b"{}\n")
+            code3, rows3, err3 = self.invoke("init", "--config-dir", str(dest))
+            self.assertEqual((code3, rows3[0]["reason"]), (2, "exists"), err3)
+            self.assertEqual((dest / names[0]).read_bytes(), b"{}\n")
+
+    def test_init_refuses_symlink_ancestor_without_writing(self):
+        root = Path(self.tmp.name) / "link-root"
+        real = root / "real"
+        real.mkdir(parents=True)
+        link = root / "link"
+        link.symlink_to(real, target_is_directory=True)
+        dest = link / "operator-config"
+        cleaned = dict(os.environ)
+        cleaned.pop("WORKRO_CAPACITY_SCRIPT", None)
+        with patch.dict(os.environ, cleaned, clear=True):
+            code, rows, err = self.invoke("init", "--config-dir", str(dest))
+        self.assertEqual(code, 2, (rows, err))
+        self.assertEqual(rows[0]["reason"], "config_dir_invalid")
+        self.assertFalse((real / "operator-config").exists())
+        self.assertEqual(list(real.iterdir()), [])
+
+    def test_init_race_after_preflight_does_not_clobber(self):
+        from workro.policy import default_example_dir
+
+        dest = Path(self.tmp.name) / "race-config"
+        names = sorted(path.name for path in default_example_dir().glob("*.json"))
+        planted = dest / names[0]
+        real_open = os.open
+
+        def racing(path, flags, mode=0o777, *args, **kwargs):
+            if flags & os.O_CREAT and os.fspath(path) == os.fspath(planted) and not os.path.lexists(path):
+                fd = real_open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.write(fd, b"planted\n")
+                os.close(fd)
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        cleaned = dict(os.environ)
+        cleaned.pop("WORKRO_CAPACITY_SCRIPT", None)
+        with patch.dict(os.environ, cleaned, clear=True), patch("workro.doctor.os.open", racing):
+            code, rows, err = self.invoke("init", "--config-dir", str(dest))
+        self.assertEqual(code, 2, (rows, err))
+        self.assertEqual(rows[0]["reason"], "exists")
+        self.assertEqual(planted.read_bytes(), b"planted\n")
 
 
 class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):

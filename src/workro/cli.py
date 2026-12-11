@@ -721,6 +721,8 @@ def main(argv=None, runner=None, gateway_runner=None):
     command.add_argument("--require-check", action="append", dest="required_checks", default=None)
     sub.add_parser("status")
     sub.add_parser("reconcile")
+    command = sub.add_parser("init")
+    command.add_argument("--config-dir", default=None)
     command = sub.add_parser("doctor")
     command.add_argument("--gateway", action="store_true", default=False)
     command = sub.add_parser("export")
@@ -733,6 +735,16 @@ def main(argv=None, runner=None, gateway_runner=None):
         _emit({"error": str(exc), "reason": "invalid_arguments"})
         return 2
     try:
+        if args.command == "init":
+            try:
+                dest = workro_doctor.install_config_templates(args.config_dir)
+            except ConfigFileError as exc:
+                print(str(exc), file=sys.stderr)
+                _emit({"ok": False, "reason": exc.kind, "error": str(exc)})
+                return 2
+            report = workro_doctor.run_doctor(config_dir=dest)
+            _emit(report)
+            return 0 if report["ok"] else 1
         if args.command == "doctor":
             gateway_exec = gateway_runner if gateway_runner is not None else runner
             report = workro_doctor.run_doctor(
