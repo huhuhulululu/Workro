@@ -176,10 +176,25 @@ C_LOCAL_AGY_MODE="auto"
 C_GIT_NOREPLY_DOMAIN="users.noreply.github.com"
 # 历史常量（云端模式改用 Antigravity GitHub 插件凭据后不再读取或发送任何部署密钥；由运维环境提供，不内置默认路径）
 C_KEY_FILE="${WORKRO_DEPLOY_KEY_FILE:-}"
-C_AGY_SETTINGS="${WORKRO_AGY_SETTINGS_FILE:-}"
+# 当 HOME 已设且为绝对路径时，仅给状态目录、暂停开关与 Agy 设置文件提供默认值（显式值优先；其余策略/远端变量保持失败关闭）
+_C_DEFAULT_STATE_DIR=""
+_C_DEFAULT_PAUSE_FILE=""
+_C_DEFAULT_AGY_SETTINGS=""
+case "${HOME}" in
+  /*)
+    _C_HOME_NORM="${HOME}"
+    while [ "${_C_HOME_NORM%/}" != "${_C_HOME_NORM}" ]; do _C_HOME_NORM="${_C_HOME_NORM%/}"; done
+    _C_STATE_BASE="${XDG_STATE_HOME:-${_C_HOME_NORM}/.local/state}"
+    while [ "${_C_STATE_BASE%/}" != "${_C_STATE_BASE}" ]; do _C_STATE_BASE="${_C_STATE_BASE%/}"; done
+    _C_DEFAULT_STATE_DIR="${_C_STATE_BASE}/workro-cloud"
+    _C_DEFAULT_PAUSE_FILE="${_C_STATE_BASE}/workro-cloud-paused"
+    _C_DEFAULT_AGY_SETTINGS="${_C_HOME_NORM}/.gemini/antigravity-cli/settings.json"
+    ;;
+esac
+C_AGY_SETTINGS="${WORKRO_AGY_SETTINGS_FILE:-${_C_DEFAULT_AGY_SETTINGS}}"
 C_CONSOLE_STATE="${WORKRO_CONSOLE_STATE_DIR:-}"
-C_STATE_DIR="${WORKRO_CLOUD_STATE_DIR:-}"
-C_CLOUD_PAUSE_FILE="${WORKRO_CLOUD_PAUSE_FILE:-}"
+C_STATE_DIR="${WORKRO_CLOUD_STATE_DIR:-${_C_DEFAULT_STATE_DIR}}"
+C_CLOUD_PAUSE_FILE="${WORKRO_CLOUD_PAUSE_FILE:-${_C_DEFAULT_PAUSE_FILE}}"
 C_LAUNCH_DIR="${C_STATE_DIR:+${C_STATE_DIR}/agy-launch}"
 C_EGRESS_GATE="${HERE}/../lib/egress-gate.sh"
 C_REPO_POLICY="${WORKRO_REPO_POLICY:-}"
