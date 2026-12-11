@@ -649,7 +649,8 @@ class DispatchEntryTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(frows[0]["taskId"], "task_synth_2")
         self.assertEqual(frows[0]["reportPath"], fail_report)
         fevents = Ledger(self.state).read_events()
-        self.assertEqual((fevents[-2]["type"], fevents[-2]["status"], fevents[-2]["exit_code"]), ("receipt", "failed", 1))
+        self.assertEqual((fevents[-3]["type"], fevents[-3]["status"], fevents[-3]["exit_code"]), ("receipt", "failed", 1))
+        self.assertEqual((fevents[-2]["type"], fevents[-2]["status"], fevents[-2]["reason"]), ("release", "ownership_released", "failed"))
         self.assertEqual(fevents[-1]["type"], "worker_release")
         for ev in fevents:
             self.assertEqual(validate_event(ev), ev)

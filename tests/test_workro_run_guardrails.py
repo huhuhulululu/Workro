@@ -123,8 +123,8 @@ class BatchGuardrailTests(unittest.TestCase):
         for config, spec_count, expected in (
             ({"local_workers": {"value": [1, 2]}}, 4, 2),
             ({"local_workers": {"value": [1, 3]}}, 2, 2),
-            ({"local_workers": {"value": [1, 3]}, "plane_caps": {"value": {"local": 1}}}, 3, 1),
-            ({"local_workers": {"value": [1, 2]}, "plane_caps": {"local": 2, "remote": 1}}, 5, 3),
+            ({"local_workers": {"value": [1, 1]}, "plane_caps": {"value": {"local": 1, "remote": 1, "cloud": 1, "vm": 1}}}, 6, 4),
+            ({"local_workers": {"value": [1, 2]}, "plane_caps": {"value": {"local": 2, "remote": 1, "cloud": 1, "vm": 1}}}, 3, 3),
         ):
             with self.subTest(config=config, spec_count=spec_count):
                 (self.root / "limits.json").write_text(json.dumps(config))
@@ -136,7 +136,7 @@ class BatchGuardrailTests(unittest.TestCase):
                 pool.assert_called_once_with(max_workers=expected)
 
     def test_batch_rejects_empty_or_invalid_plane_caps_before_dispatch(self):
-        for bad_caps in ({}, {"value": {}}, {"local": 0}, {"local": -1}, "bad"):
+        for bad_caps in ({}, {"value": {}}, {"value": {"local": 2, "remote": 0, "cloud": 1, "vm": 1}}, "bad"):
             with self.subTest(bad_caps=bad_caps):
                 (self.root / "limits.json").write_text(json.dumps({"local_workers": {"value": [1, 2]}, "plane_caps": bad_caps}))
                 with patch.dict(self.driver, {"run_task": Mock()}) as namespace:

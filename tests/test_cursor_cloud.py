@@ -134,7 +134,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 '  exit 0\n'
                 'fi\n'
                 'AGENT="${FAKE_AGENT:-bc_synth_001}"\n'
-                'BRANCH="${FAKE_BRANCH:-cursor/$TASK}"\n'
+                'BRANCH="${FAKE_BRANCH:-workro/$TASK}"\n'
                 'URL="${FAKE_URL:-https://cursor.example/agents/$AGENT}"\n'
                 'printf "dispatching cloud agent\\nagent=%s branch=%s url=%s\\n" "$AGENT" "$BRANCH" "$URL"\n'
             )
@@ -383,7 +383,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertTrue(row["dispatched"])
                 self.assertEqual(row["status"], "submitted")
                 self.assertEqual(row["dispatch_id"], "bc_agent-42")
-                self.assertEqual(row["branch"], "cursor/impl-1")
+                self.assertEqual(row["branch"], "workro/impl-1")
                 # Absolute spec_file path must never leak into persisted result, ledger, or export.
                 self.assertIsNone(row["spec_file"])
 
@@ -400,7 +400,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                         "--task", "impl-1",
                         "--prompt-file", str(prompt_path),
                         "--model", model,
-                        "--base", "main",
+                        "--base", self.base_sha,
                         "--purpose", "implement:impl-1",
                     ],
                 )
@@ -419,7 +419,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 clock_state, mono, slp = self._fake_clock(1000.0)
                 git_calls: List[Tuple[List[str], Optional[str], Optional[Dict[str, str]]]] = []
                 fake_git = self._fake_verify_git_runner(
-                    lambda cmd, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/cursor/impl-1\n", ""),
+                    lambda cmd, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/workro/impl-1\n", ""),
                     commit_sha=_SHA_A,
                     changed_paths=("src/app.py",),
                     recorded=git_calls,
@@ -435,7 +435,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(crow["status"], "completed")
                 self.assertEqual(crow["outcome"], "pushed")
                 self.assertEqual(crow["terminal"], "bc_agent-42")
-                self.assertEqual(crow["branch"], "cursor/impl-1")
+                self.assertEqual(crow["branch"], "workro/impl-1")
                 self.assertEqual(crow["commit"], _SHA_A)
                 ls_calls = [c for c in git_calls if "ls-remote" in c[0]]
                 self.assertEqual(len(ls_calls), 2)
@@ -453,7 +453,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 for gcmd, _, _ in ls_calls:
                     self.assertEqual(
                         gcmd,
-                        ["git", "-c", "protocol.ext.allow=never", "ls-remote", "--", self.bare_remote.as_uri(), "refs/heads/cursor/impl-1"],
+                        ["git", "-c", "protocol.ext.allow=never", "ls-remote", "--", self.bare_remote.as_uri(), "refs/heads/workro/impl-1"],
                     )
                 # No dispatch script re-invocation during collect (no API calls).
                 self.assertEqual(len(_parse_call_log(self.fake_log)), 1)
@@ -466,8 +466,8 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(len(submits), 1)
                 self.assertEqual(len(receipts), 1)
                 self.assertEqual(submits[0]["reason"], "pre_head:absent")
-                self.assertEqual((submits[0]["placement"], submits[0]["sample_ref"], submits[0]["branch"]), ("cursor_cloud", "bc_agent-42", "cursor/impl-1"))
-                self.assertEqual((receipts[0]["status"], receipts[0]["branch"], receipts[0]["commit"], receipts[0]["sample_ref"]), ("completed", "cursor/impl-1", _SHA_A, "bc_agent-42"))
+                self.assertEqual((submits[0]["placement"], submits[0]["sample_ref"], submits[0]["branch"]), ("cursor_cloud", "bc_agent-42", "workro/impl-1"))
+                self.assertEqual((receipts[0]["status"], receipts[0]["branch"], receipts[0]["commit"], receipts[0]["sample_ref"]), ("completed", "workro/impl-1", _SHA_A, "bc_agent-42"))
                 self.assertEqual(receipts[0]["usage"]["source"], "unavailable")
                 self.assertIsInstance(receipts[0]["usage"]["duration_s"], (int, float))
                 self.assertTrue(workro_dispatch.remote_writer_ok(receipts[0], False))
@@ -559,14 +559,14 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         _, status_rows, _ = self.invoke("status")
         self.assertEqual(status_rows[0]["nodes"]["impl-1"]["state"], "claimed")
 
-        # Retry after exit 8 uses attempt-suffixed task/branch cursor/impl-1-attempt-2 and succeeds.
+        # Retry after exit 8 uses attempt-suffixed task/branch workro/impl-1-attempt-2 and succeeds.
         self._set_fake_ctrl(FAKE_AGENT="bc_retry_8")
         code2, rows2, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
         self.assertEqual(code2, 0, rows2)
         self.assertTrue(rows2[0]["dispatched"])
         self.assertEqual(rows2[0]["status"], "submitted")
         self.assertEqual(rows2[0]["dispatch_id"], "bc_retry_8")
-        self.assertEqual(rows2[0]["branch"], "cursor/impl-1-attempt-2")
+        self.assertEqual(rows2[0]["branch"], "workro/impl-1-attempt-2")
         calls = _parse_call_log(self.fake_log)
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0]["argv"][calls[0]["argv"].index("--task") + 1], "impl-1")
@@ -610,7 +610,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.tearDown()
         self.setUp()
         self._prepare_cursor_routed_node()
-        self._set_fake_ctrl(FAKE_EXIT="8", FAKE_STDOUT="agent=bc_ambig branch=cursor/impl-1 url=https://cursor.example/a")
+        self._set_fake_ctrl(FAKE_EXIT="8", FAKE_STDOUT="agent=bc_ambig branch=workro/impl-1 url=https://cursor.example/a")
         c_amb, r_amb, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
         self.assertEqual((c_amb, r_amb[0]["status"], r_amb[0]["retryable"]), (1, "unknown_submitted", False))
 
@@ -715,7 +715,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 config_dir=self.config_dir, now=1700000000.0,
                 runner=lambda argv, cwd=None, env=None, timeout=None: (
                     captured_dispatch_env.update(env or {}),
-                    exec_local.CommandResult(0, "agent=bc_e1 branch=cursor/env-1 url=https://cursor.example/e1\n"),
+                    exec_local.CommandResult(0, "agent=bc_e1 branch=workro/env-1 url=https://cursor.example/e1\n"),
                 )[1],
             )
         self.assertEqual(r_env.status, "submitted")
@@ -728,7 +728,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         seen_git_calls: List[Tuple[List[str], Optional[str], Optional[Dict[str, str]]]] = []
         _, mono, slp = self._fake_clock(200.0)
         fake_git = self._fake_verify_git_runner(
-            lambda cmd, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/cursor/impl-1\n", ""),
+            lambda cmd, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/workro/impl-1\n", ""),
             commit_sha=_SHA_A,
             recorded=seen_git_calls,
         )
@@ -768,16 +768,17 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
 
         # Negative samples: invalid agent id charset / wrong branch / bad url in stdout.
         for bad_out, expected_err in (
-            ("agent=../escape branch=cursor/t1 url=https://cursor.example/a", "invalid_cursor_agent"),
-            ("agent=bad/slash branch=cursor/t1 url=https://cursor.example/a", "invalid_cursor_agent"),
-            (f"agent={_SYNTH_SECRET} branch=cursor/t1 url=https://cursor.example/a", "invalid_cursor_agent"),
+            ("agent=../escape branch=workro/t1 url=https://cursor.example/a", "invalid_cursor_agent"),
+            ("agent=bad/slash branch=workro/t1 url=https://cursor.example/a", "invalid_cursor_agent"),
+            (f"agent={_SYNTH_SECRET} branch=workro/t1 url=https://cursor.example/a", "invalid_cursor_agent"),
+            ("agent=bc_1 branch=cursor/t1 url=https://cursor.example/a", "invalid_cursor_branch"),
             ("agent=bc_1 branch=main url=https://cursor.example/a", "invalid_cursor_branch"),
-            ("agent=bc_1 branch=cursor/other url=https://cursor.example/a", "invalid_cursor_branch"),
-            ("agent=bc_1 branch=cursor/t1 url=ftp://cursor.example/a", "invalid_cursor_url"),
-            ("agent=bc_1 branch=cursor/t1", "missing_cursor_url"),
+            ("agent=bc_1 branch=workro/other url=https://cursor.example/a", "invalid_cursor_branch"),
+            ("agent=bc_1 branch=workro/t1 url=ftp://cursor.example/a", "invalid_cursor_url"),
+            ("agent=bc_1 branch=workro/t1", "missing_cursor_url"),
         ):
             with self.subTest(stdout=bad_out):
-                _, _, err = cursor_cloud._parse_dispatch_stdout(bad_out, "cursor/t1")
+                _, _, err = cursor_cloud._parse_dispatch_stdout(bad_out, "workro/t1")
                 self.assertEqual(err, expected_err)
 
     def test_symlink_and_non_regular_dispatch_script_rejected(self) -> None:
@@ -824,15 +825,15 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             handover={"node": "impl-1", "data_level": "normal"},
             config_dir=self.config_dir, now=1700000000.0,
         )
-        self.assertEqual((ex.status, ex.branch), ("submitted", "cursor/impl-1"))
+        self.assertEqual((ex.status, ex.branch), ("submitted", "workro/impl-1"))
 
         responses = [
             exec_local.CommandResult(0, "", ""),                                  # 1: branch absent
-            exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/cursor/impl-1\n"), # 2: first SHA_A
-            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/cursor/impl-1\n"), # 3: head moved to SHA_B
+            exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/workro/impl-1\n"), # 2: first SHA_A
+            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/workro/impl-1\n"), # 3: head moved to SHA_B
             exec_local.CommandResult(128, "", "transient net error"),             # 4: error breaks stability
-            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/cursor/impl-1\n"), # 5: 1st consecutive SHA_B
-            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/cursor/impl-1\n"), # 6: 2nd consecutive SHA_B -> done
+            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/workro/impl-1\n"), # 5: 1st consecutive SHA_B
+            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/workro/impl-1\n"), # 6: 2nd consecutive SHA_B -> done
         ]
         seen_calls: List[Tuple[List[str], Optional[str], Optional[Dict[str, str]]]] = []
         fake_git = self._fake_verify_git_runner(
@@ -848,7 +849,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         )
         self.assertEqual(cres.outcome, "pushed")
         self.assertEqual(cres.commit, _SHA_B)
-        self.assertEqual(cres.branch, "cursor/impl-1")
+        self.assertEqual(cres.branch, "workro/impl-1")
         self.assertEqual(cres.exit_code, 0)
         ls_cwds = [os.path.realpath(cwd or "") for cmd, cwd, _ in seen_calls if "ls-remote" in cmd]
         self.assertEqual(len(ls_cwds), 6)
@@ -858,7 +859,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         receipts = [ev for ev in ledger.read_events() if ev["type"] == "receipt"]
         self.assertEqual(len(receipts), 1)
         self.assertEqual(receipts[0]["commit"], _SHA_B)
-        self.assertEqual(receipts[0]["branch"], "cursor/impl-1")
+        self.assertEqual(receipts[0]["branch"], "workro/impl-1")
         self.assertEqual(receipts[0]["usage"], {"duration_s": 55.0, "source": "unavailable"})
 
     def test_collect_real_bare_repo_pre_review_checks_and_cleanup(self) -> None:
@@ -874,7 +875,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self._prepare_cursor_routed_node(owned_files=["src/app.py"])
         code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
         self.assertEqual(code, 0, rows)
-        good_sha = self._make_clone_and_push("cursor/impl-1", files={"src/app.py": "print('updated')\n"}, tag="good")
+        good_sha = self._make_clone_and_push("workro/impl-1", files={"src/app.py": "print('updated')\n"}, tag="good")
         observed_cwds: List[str] = []
 
         def spy_real_git(cmd, cwd=None, env=None, timeout=None):
@@ -899,7 +900,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.tearDown()
         self.setUp()
         self._configure_cursor_env(wait_timeout_s=60, poll_s=1)
-        stale_sha = self._make_clone_and_push("cursor/impl-1", files={"src/app.py": "print('stale')\n"}, tag="stale")
+        stale_sha = self._make_clone_and_push("workro/impl-1", files={"src/app.py": "print('stale')\n"}, tag="stale")
         self._prepare_cursor_routed_node(owned_files=["src/app.py"])
         code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
         self.assertEqual(code, 0, rows)
@@ -914,6 +915,10 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         recs = [ev for ev in Ledger(self.state).read_events() if ev["type"] == "receipt"]
         self.assertEqual(len(recs), 1)
         self.assertFalse(workro_dispatch.remote_writer_ok(recs[0], False))
+        self.assertEqual(recs[0]["state"], "writer_unconfirmed")
+        self.assertFalse(any(ev["type"] == "release" for ev in Ledger(self.state).read_events()))
+        self.assertEqual(self.invoke("release", "impl-1", "--reason", "requested")[1][0]["reason"], "submission_live")
+        self.assertFalse(self.invoke("next")[1][0]["claimable"])
 
         # 3a. Unrelated orphan head -> non-retryable cursor_head_not_descendant, scratch removed.
         # 3b. Rebased head (diverged from parent of base_sha) -> non-retryable cursor_head_not_descendant, scratch removed.
@@ -933,7 +938,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 self._prepare_cursor_routed_node(owned_files=["src/app.py"])
                 self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
                 self._make_clone_and_push(
-                    "cursor/impl-1",
+                    "workro/impl-1",
                     files={"src/app.py": f"print('{label}')\n"},
                     orphan=is_orphan,
                     parent_ref=(None if is_orphan else parent_sha),
@@ -955,7 +960,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self._configure_cursor_env(wait_timeout_s=60, poll_s=1)
         self._prepare_cursor_routed_node(owned_files=["src/app.py"])
         self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
-        self._make_clone_and_push("cursor/impl-1", files={"src/app.py": "ok\n", "outside.py": "sneaky\n"}, tag="oos")
+        self._make_clone_and_push("workro/impl-1", files={"src/app.py": "ok\n", "outside.py": "sneaky\n"}, tag="oos")
         _, mono, slp = self._fake_clock(10.0)
         with patch("workro.cursor_cloud.time.sleep", side_effect=slp), patch(
             "workro.cursor_cloud.time.monotonic", side_effect=mono
@@ -976,7 +981,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self._configure_cursor_env(wait_timeout_s=60, poll_s=1)
         self._prepare_cursor_routed_node(owned_files=["src/**"])
         self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
-        self._make_clone_and_push("cursor/impl-1", rename=("outside.py", "src/new_in_scope.py"), tag="rename")
+        self._make_clone_and_push("workro/impl-1", rename=("outside.py", "src/new_in_scope.py"), tag="rename")
         _, mono, slp = self._fake_clock(10.0)
         with patch("workro.cursor_cloud.time.sleep", side_effect=slp), patch(
             "workro.cursor_cloud.time.monotonic", side_effect=mono
@@ -993,7 +998,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         fake_ssh.write_text(
             f"#!{sys.executable}\nimport sys\n"
             f"open({str(log_file)!r}, 'a').write('invoked\\n')\n"
-            "p = ('1' * 40 + ' refs/heads/cursor/impl-1\\0multi_ack\\n').encode()\n"
+            "p = ('1' * 40 + ' refs/heads/workro/impl-1\\0multi_ack\\n').encode()\n"
             "sys.stdout.buffer.write(f'{len(p)+4:04x}'.encode() + p + b'0000')\n",
             encoding="utf-8",
         )
@@ -1007,11 +1012,26 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         repo_subdir = self.repo_dir / "nested"
         repo_subdir.mkdir()
 
+        agents_bytes = (self.repo_dir / "AGENTS.md").read_bytes()
+
+        def _stub_git(cmd, cwd=None, env=None, timeout=None):
+            if "ls-remote" in cmd:
+                return exec_local.CommandResult(0, f"{self.base_sha}\trefs/heads/main\n" if cmd[-1] == "refs/heads/main" else "", "")
+            if "rev-parse" in cmd and "FETCH_HEAD^{commit}" in cmd:
+                return exec_local.CommandResult(0, f"{self.base_sha}\n", "")
+            if "ls-tree" in cmd:
+                return exec_local.CommandResult(0, f"100644 blob {'1' * 40}\tAGENTS.md\n", "")
+            if "cat-file" in cmd and "-s" in cmd:
+                return exec_local.CommandResult(0, f"{len(agents_bytes)}\n", "")
+            if "show" in cmd:
+                return exec_local.CommandResult(0, agents_bytes.decode("utf-8"), "")
+            return exec_local.CommandResult(0, "", "")
+
         ledger = Ledger(self.state)
         ex = cursor_cloud.execute_cursor_cloud(
             self._make_record(), placement="cursor_cloud", ledger=ledger,
             handover={"node": "impl-1", "data_level": "normal"}, config_dir=self.config_dir,
-            git_runner=lambda *a, **kw: exec_local.CommandResult(0, "", ""), now=1700000000.0,
+            git_runner=_stub_git, now=1700000000.0,
         )
         self.assertEqual(ex.status, "submitted")
 
@@ -1051,7 +1071,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(called, [])
 
         # Real git collect against local bare remote with ambient GIT_DIR/GIT_WORK_TREE succeeds in zero-repo context.
-        good_sha = self._make_clone_and_push("cursor/impl-1", files={"src/app.py": "print('iso')\n"}, tag="iso")
+        good_sha = self._make_clone_and_push("workro/impl-1", files={"src/app.py": "print('iso')\n"}, tag="iso")
         self._configure_cursor_env(push_url=self.bare_remote.as_uri(), poll_s=0.01, wait_timeout_s=60)
         with patch.dict(os.environ, {"GIT_DIR": str(self.repo_dir / ".git"), "GIT_WORK_TREE": str(self.repo_dir)}, clear=False):
             cres_real = cursor_cloud.collect_cursor_cloud(
@@ -1062,16 +1082,16 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
     def test_collect_rejects_null_oid_malformed_shas_and_decoy_refs(self) -> None:
         # Finding 5 + exact-ref decoy negative test: null OIDs, malformed SHAs, and decoy x/refs/heads/<branch> lines give no head.
         bad_outputs = (
-            ("null_oid_40", f"{'0' * 40}\trefs/heads/cursor/impl-1\n"),
-            ("null_oid_64", f"{'0' * 64}\trefs/heads/cursor/impl-1\n"),
-            ("short_hex", "deadbeef\trefs/heads/cursor/impl-1\n"),
-            ("len_39", f"{'1' * 39}\trefs/heads/cursor/impl-1\n"),
-            ("len_41", f"{'1' * 41}\trefs/heads/cursor/impl-1\n"),
-            ("non_hex_40", f"{'g' * 40}\trefs/heads/cursor/impl-1\n"),
-            ("len_63", f"{'a' * 63}\trefs/heads/cursor/impl-1\n"),
-            ("len_65", f"{'a' * 65}\trefs/heads/cursor/impl-1\n"),
-            ("decoy_prefix_only", f"{_SHA_A}\tx/refs/heads/cursor/impl-1\n"),
-            ("decoy_plus_real_two_lines", f"{_SHA_A}\tx/refs/heads/cursor/impl-1\n{_SHA_A}\trefs/heads/cursor/impl-1\n"),
+            ("null_oid_40", f"{'0' * 40}\trefs/heads/workro/impl-1\n"),
+            ("null_oid_64", f"{'0' * 64}\trefs/heads/workro/impl-1\n"),
+            ("short_hex", "deadbeef\trefs/heads/workro/impl-1\n"),
+            ("len_39", f"{'1' * 39}\trefs/heads/workro/impl-1\n"),
+            ("len_41", f"{'1' * 41}\trefs/heads/workro/impl-1\n"),
+            ("non_hex_40", f"{'g' * 40}\trefs/heads/workro/impl-1\n"),
+            ("len_63", f"{'a' * 63}\trefs/heads/workro/impl-1\n"),
+            ("len_65", f"{'a' * 65}\trefs/heads/workro/impl-1\n"),
+            ("decoy_prefix_only", f"{_SHA_A}\tx/refs/heads/workro/impl-1\n"),
+            ("decoy_plus_real_two_lines", f"{_SHA_A}\tx/refs/heads/workro/impl-1\n{_SHA_A}\trefs/heads/workro/impl-1\n"),
         )
         for label, ls_out in bad_outputs:
             with self.subTest(case=label):
@@ -1103,10 +1123,10 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             handover={"node": "impl-1", "data_level": "normal"}, config_dir=self.config_dir, now=1700000000.0,
         )
         seq = [
-            exec_local.CommandResult(0, f"{_SHA64}\trefs/heads/cursor/impl-1\n"),
-            exec_local.CommandResult(0, f"{'0' * 40}\trefs/heads/cursor/impl-1\n"),
-            exec_local.CommandResult(0, f"{_SHA64}\trefs/heads/cursor/impl-1\n"),
-            exec_local.CommandResult(0, f"{_SHA64}\trefs/heads/cursor/impl-1\n"),
+            exec_local.CommandResult(0, f"{_SHA64}\trefs/heads/workro/impl-1\n"),
+            exec_local.CommandResult(0, f"{'0' * 40}\trefs/heads/workro/impl-1\n"),
+            exec_local.CommandResult(0, f"{_SHA64}\trefs/heads/workro/impl-1\n"),
+            exec_local.CommandResult(0, f"{_SHA64}\trefs/heads/workro/impl-1\n"),
         ]
         _, mono, slp = self._fake_clock(0.0)
         cres = cursor_cloud.collect_cursor_cloud(
@@ -1126,8 +1146,8 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
 
         t1_responses = [
             exec_local.CommandResult(0, "", ""),
-            exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/cursor/impl-1\n"),
-            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/cursor/impl-1\n"),
+            exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/workro/impl-1\n"),
+            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/workro/impl-1\n"),
         ]
         clock1, mono1, slp1 = self._fake_clock(0.0)
 
@@ -1140,7 +1160,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertFalse(r1[0]["collected"])
         self.assertEqual(r1[0]["outcome"], "timeout")
         self.assertEqual(r1[0]["terminal"], "bc_same_77")
-        self.assertEqual(r1[0]["branch"], "cursor/impl-1")
+        self.assertEqual(r1[0]["branch"], "workro/impl-1")
         self.assertIsNone(r1[0]["commit"])
         self.assertEqual(r1[0]["reason"], "cursor_cloud_collect_timeout")
         self.assertEqual(clock1["sleeps"], [40.0, 20.0])
@@ -1157,7 +1177,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         _, mono2, slp2 = self._fake_clock(100.0)
         t2_calls: List[Tuple[List[str], Optional[str], Optional[Dict[str, str]]]] = []
         git_ready = self._fake_verify_git_runner(
-            lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/cursor/impl-1\n"),
+            lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/workro/impl-1\n"),
             commit_sha=_SHA_B,
             recorded=t2_calls,
         )
@@ -1168,7 +1188,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             c2, r2, _ = self.invoke("collect", "impl-1", runner=git_ready)
         self.assertEqual(c2, 0, r2)
         self.assertTrue(r2[0]["collected"])
-        self.assertEqual((r2[0]["terminal"], r2[0]["branch"], r2[0]["commit"]), ("bc_same_77", "cursor/impl-1", _SHA_B))
+        self.assertEqual((r2[0]["terminal"], r2[0]["branch"], r2[0]["commit"]), ("bc_same_77", "workro/impl-1", _SHA_B))
         self.assertEqual(len([c for c in t2_calls if "ls-remote" in c[0]]), 2)
 
     def test_config_validation_and_non_cursor_remote_dispatch_preserved(self) -> None:
@@ -1209,7 +1229,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
 
         loaded, pl, lerr = remote_dispatch.load_submitted_remote_execution(Ledger(self.state).read_events(), "impl-1")
         self.assertIsNone(lerr)
-        self.assertEqual((pl, loaded.dispatch_id, loaded.branch), ("cursor_cloud", "bc_synth_001", "cursor/impl-1"))
+        self.assertEqual((pl, loaded.dispatch_id, loaded.branch), ("cursor_cloud", "bc_synth_001", "workro/impl-1"))
 
         ledger2 = Ledger(str(self.root / "state_att2"))
         # Without repo_push_urls, execute_cursor_cloud also refuses pre-dispatch check cleanly.
@@ -1228,7 +1248,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             handover={"node": "impl-2", "data_level": "normal"},
             config_dir=self.config_dir, now=1700000100.0,
         )
-        self.assertEqual((ex2.status, ex2.branch), ("submitted", "cursor/impl-2-attempt-2"))
+        self.assertEqual((ex2.status, ex2.branch), ("submitted", "workro/impl-2-attempt-2"))
 
     def test_push_credential_scoped_to_ls_remote_and_fetch_only(self) -> None:
         fake_helper = self.root / "fake-cred-helper.sh"
@@ -1242,8 +1262,20 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         ledger = Ledger(self.state)
         precheck_calls: List[Tuple[List[str], Optional[str], Optional[Dict[str, str]]]] = []
 
+        agents_bytes = (self.repo_dir / "AGENTS.md").read_bytes()
+
         def precheck_git(cmd, cwd=None, env=None, timeout=None):
             precheck_calls.append((list(cmd), cwd, dict(env) if env else None))
+            if "ls-remote" in cmd:
+                return exec_local.CommandResult(0, f"{self.base_sha}\trefs/heads/main\n" if cmd[-1] == "refs/heads/main" else "", "")
+            if "rev-parse" in cmd and "FETCH_HEAD^{commit}" in cmd:
+                return exec_local.CommandResult(0, f"{self.base_sha}\n", "")
+            if "ls-tree" in cmd:
+                return exec_local.CommandResult(0, f"100644 blob {'1' * 40}\tAGENTS.md\n", "")
+            if "cat-file" in cmd and "-s" in cmd:
+                return exec_local.CommandResult(0, f"{len(agents_bytes)}\n", "")
+            if "show" in cmd:
+                return exec_local.CommandResult(0, agents_bytes.decode("utf-8"), "")
             return exec_local.CommandResult(0, "", "")
 
         with patch.dict(
@@ -1256,16 +1288,17 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 handover={"node": "impl-1", "data_level": "normal"},
                 config_dir=self.config_dir, git_runner=precheck_git, now=1700000000.0,
             )
-        self.assertEqual((ex.status, ex.branch), ("submitted", "cursor/impl-1"))
-        self.assertEqual(len(precheck_calls), 1)
-        pcmd, pcwd, penv = precheck_calls[0]
+        self.assertEqual((ex.status, ex.branch), ("submitted", "workro/impl-1"))
+        ls_precheck = [c for c in precheck_calls if "ls-remote" in c[0] and c[0][-1] == "refs/heads/workro/impl-1"]
+        self.assertEqual(len(ls_precheck), 1)
+        pcmd, pcwd, penv = ls_precheck[0]
         self.assertEqual(
             pcmd,
             [
                 "git", "-c", "protocol.ext.allow=never",
                 "-c", "credential.https://git.example.com.helper=",
                 "-c", f"credential.https://git.example.com.helper={fake_helper}",
-                "ls-remote", "--", private_url, "refs/heads/cursor/impl-1",
+                "ls-remote", "--", private_url, "refs/heads/workro/impl-1",
             ],
         )
         assert penv is not None
@@ -1273,6 +1306,10 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertNotEqual(os.path.realpath(penv["HOME"]), str(self.fake_home))
         self.assertEqual(penv.get("GIT_CONFIG_GLOBAL"), os.devnull)
         self.assertEqual(penv.get("GIT_CONFIG_NOSYSTEM"), "1")
+        remote_calls = [c for c in precheck_calls if "ls-remote" in c[0] or "fetch" in c[0]]
+        self.assertGreaterEqual(len(remote_calls), 2)
+        for rcmd, _, _ in remote_calls:
+            self.assertIn(f"credential.https://git.example.com.helper={fake_helper}", rcmd)
         self.assertEqual(penv.get("GH_CONFIG_DIR"), gh_cfg_dir)
         self.assertNotIn("CURSOR_API_KEY", penv)
         self.assertNotIn("GH_TOKEN", penv)
@@ -1286,7 +1323,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         # Collect passes host-scoped credential helper ONLY to ls-remote and fetch while HOME stays replaced.
         collect_calls: List[Tuple[List[str], Optional[str], Optional[Dict[str, str]]]] = []
         fake_git = self._fake_verify_git_runner(
-            lambda cmd, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/cursor/impl-1\n", ""),
+            lambda cmd, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/workro/impl-1\n", ""),
             commit_sha=_SHA_A, changed_paths=("src/app.py",), recorded=collect_calls,
         )
         _, mono, slp = self._fake_clock(100.0)
@@ -1397,7 +1434,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 self._configure_cursor_env(wait_timeout_s=60, poll_s=1)
                 self._prepare_cursor_routed_node(owned_files=owned)
                 self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
-                self._make_clone_and_push("cursor/impl-1", tag=label, **push_kw)
+                self._make_clone_and_push("workro/impl-1", tag=label, **push_kw)
                 seen_diffs: List[List[str]] = []
 
                 def spy_git(cmd, cwd=None, env=None, timeout=None):
@@ -1433,7 +1470,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             config_dir=self.config_dir, now=1700000000.0,
         )
         self.assertEqual(ex_rev.status, "submitted")
-        rev_sha = self._make_clone_and_push("cursor/rev-1", empty=True, tag="rev_empty")
+        rev_sha = self._make_clone_and_push("workro/rev-1", empty=True, tag="rev_empty")
         _, mono, slp = self._fake_clock(10.0)
         cres_rev = cursor_cloud.collect_cursor_cloud(
             ex_rev, ledger=ledger, config_dir=self.config_dir, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono,
@@ -1455,7 +1492,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 self._configure_cursor_env(wait_timeout_s=60, poll_s=1)
                 self._prepare_cursor_routed_node(owned_files=owned)
                 self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
-                sha = self._make_clone_and_push("cursor/impl-1", index_blobs={path: "x = 1\n"}, tag=label)
+                sha = self._make_clone_and_push("workro/impl-1", index_blobs={path: "x = 1\n"}, tag=label)
                 _, mono, slp = self._fake_clock(10.0)
                 with patch("workro.cursor_cloud.time.sleep", side_effect=slp), patch(
                     "workro.cursor_cloud.time.monotonic", side_effect=mono
@@ -1474,7 +1511,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self._configure_cursor_env(wait_timeout_s=60, poll_s=1)
         self._prepare_cursor_routed_node(owned_files=["src/app.py"])
         self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
-        good_sha = self._make_clone_and_push("cursor/impl-1", files={"src/app.py": "print('blobless')\n"}, tag="blobless")
+        good_sha = self._make_clone_and_push("workro/impl-1", files={"src/app.py": "print('blobless')\n"}, tag="blobless")
         fetch_cmds: List[List[str]] = []
         blob_lines_after_fetch: List[str] = []
 
@@ -1517,7 +1554,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 self._configure_cursor_env(wait_timeout_s=60, poll_s=1)
                 self._prepare_cursor_routed_node(owned_files=owned)
                 self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
-                self._make_clone_and_push("cursor/impl-1", files={forbidden_path: "*.py filter=evil\n"}, tag=label)
+                self._make_clone_and_push("workro/impl-1", files={forbidden_path: "*.py filter=evil\n"}, tag=label)
                 _, mono, slp = self._fake_clock(10.0)
                 with patch("workro.cursor_cloud.time.sleep", side_effect=slp), patch(
                     "workro.cursor_cloud.time.monotonic", side_effect=mono
@@ -1844,12 +1881,12 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             self.assertNotIn(bad, raw_ledger_net2)
 
     def _setup_attempt1_rejected_for_rework(self, *, base_cfg: Optional[str] = "main") -> str:
-        """Complete attempt 1 via CLI, push a real commit to cursor/impl-1, collect, and reject for rework."""
+        """Complete attempt 1 via CLI, push a real commit to workro/impl-1, collect, and reject for rework."""
         self._configure_cursor_env(base=base_cfg, wait_timeout_s=60, poll_s=1)
         self._prepare_cursor_routed_node(owned_files=["src/app.py"])
         code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
         self.assertEqual(code, 0, rows)
-        tip1 = self._make_clone_and_push("cursor/impl-1", files={"src/app.py": "print('attempt 1')\n"}, tag="att1")
+        tip1 = self._make_clone_and_push("workro/impl-1", files={"src/app.py": "print('attempt 1')\n"}, tag="att1")
         _, mono, slp = self._fake_clock(10.0)
         with patch("workro.cursor_cloud.time.sleep", side_effect=slp), patch(
             "workro.cursor_cloud.time.monotonic", side_effect=mono
@@ -1889,7 +1926,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 parent = tip1
                 for idx in range(extra_empty_commits):
                     parent = self._make_clone_and_push(
-                        "cursor/impl-1", empty=True, parent_ref=parent, tag=f"{label}_{idx}"
+                        "workro/impl-1", empty=True, parent_ref=parent, tag=f"{label}_{idx}"
                     )
                 if extra_empty_commits:
                     self.assertNotEqual(parent, tip1)
@@ -1910,14 +1947,13 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                         "--branch", "workro/impl-1-attempt-2",
                     )
                 self.assertEqual(dcode, 0, drows)
-                self.assertEqual((drows[0]["status"], drows[0]["branch"]), ("submitted", "cursor/impl-1-attempt-2"))
+                self.assertEqual((drows[0]["status"], drows[0]["branch"]), ("submitted", "workro/impl-1-attempt-2"))
                 calls = _parse_call_log(self.fake_log)
                 self.assertEqual(len(calls), 2)
                 rework_argv = calls[1]["argv"]
                 self.assertEqual(rework_argv[rework_argv.index("--task") + 1], "impl-1-attempt-2")
-                self.assertEqual(rework_argv[rework_argv.index("--base") + 1], "cursor/impl-1")
-                self.assertNotEqual(rework_argv[rework_argv.index("--base") + 1], tip1)
-                self.assertNotEqual(rework_argv[rework_argv.index("--base") + 1], parent)
+                self.assertEqual(rework_argv[rework_argv.index("--base") + 1], parent)
+                self.assertNotEqual(rework_argv[rework_argv.index("--base") + 1], "workro/impl-1")
 
                 # Git never ran in the registered repo or process cwd, and scratch bare repo was cleaned up.
                 self.assertGreaterEqual(len(observed_git_cwds), 4)
@@ -1930,7 +1966,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
 
                 # Collect on attempt 2 succeeds when rework builds on the remote tip (even after empty extra commits).
                 tip2 = self._make_clone_and_push(
-                    "cursor/impl-1-attempt-2",
+                    "workro/impl-1-attempt-2",
                     files={"src/app.py": f"print('attempt 2 {label}')\n"},
                     parent_ref=parent,
                     tag=f"att2_{label}",
@@ -1940,26 +1976,26 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                     "workro.cursor_cloud.time.monotonic", side_effect=mono
                 ):
                     cc2, cr2, _ = self.invoke("collect", "impl-1")
-                self.assertEqual((cc2, cr2[0]["outcome"], cr2[0]["commit"], cr2[0]["branch"]), (0, "pushed", tip2, "cursor/impl-1-attempt-2"))
+                self.assertEqual((cc2, cr2[0]["outcome"], cr2[0]["commit"], cr2[0]["branch"]), (0, "pushed", tip2, "workro/impl-1-attempt-2"))
 
     def test_rework_dispatch_refuses_moved_nonempty_revert_merge_and_fetch_failure(self) -> None:
         proc_cwd = os.path.realpath(os.getcwd())
 
         def _mutate_nonempty(tip1: str) -> None:
-            self._make_clone_and_push("cursor/impl-1", files={"src/app.py": "print('sneaky')\n"}, parent_ref=tip1, tag="nonempty")
+            self._make_clone_and_push("workro/impl-1", files={"src/app.py": "print('sneaky')\n"}, parent_ref=tip1, tag="nonempty")
 
         def _mutate_nonempty_then_revert(tip1: str) -> None:
-            mid = self._make_clone_and_push("cursor/impl-1", files={"src/app.py": "print('sneaky')\n"}, parent_ref=tip1, tag="mid_bad")
-            self._make_clone_and_push("cursor/impl-1", files={"src/app.py": "print('attempt 1')\n"}, parent_ref=mid, tag="reverted_tree")
+            mid = self._make_clone_and_push("workro/impl-1", files={"src/app.py": "print('sneaky')\n"}, parent_ref=tip1, tag="mid_bad")
+            self._make_clone_and_push("workro/impl-1", files={"src/app.py": "print('attempt 1')\n"}, parent_ref=mid, tag="reverted_tree")
 
         def _mutate_diverged(tip1: str) -> None:
-            self._make_clone_and_push("cursor/impl-1", files={"src/app.py": "print('force pushed')\n"}, parent_ref=self.base_sha, tag="diverged")
+            self._make_clone_and_push("workro/impl-1", files={"src/app.py": "print('force pushed')\n"}, parent_ref=self.base_sha, tag="diverged")
 
         def _mutate_rollback(tip1: str) -> None:
-            self.git(self.bare_remote, "update-ref", "refs/heads/cursor/impl-1", self.base_sha)
+            self.git(self.bare_remote, "update-ref", "refs/heads/workro/impl-1", self.base_sha)
 
         def _mutate_deleted(tip1: str) -> None:
-            self.git(self.bare_remote, "update-ref", "-d", "refs/heads/cursor/impl-1")
+            self.git(self.bare_remote, "update-ref", "-d", "refs/heads/workro/impl-1")
 
         def _mutate_merge_unrelated_ours(tip1: str) -> None:
             other = self._make_clone_and_push("other-unrelated", files={"outside.py": "x = 1\n"}, parent_ref=self.base_sha, tag="unrelated")
@@ -1976,7 +2012,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                     "GIT_COMMITTER_NAME": "A", "GIT_COMMITTER_EMAIL": "a" + "@" + "example.invalid",
                 },
             ).decode().strip()
-            self.git(work, "push", "-q", "-f", str(self.bare_remote), f"{merge_sha}:refs/heads/cursor/impl-1")
+            self.git(work, "push", "-q", "-f", str(self.bare_remote), f"{merge_sha}:refs/heads/workro/impl-1")
 
         cases = (
             ("non_empty_extra_commit", _mutate_nonempty, None),
@@ -2029,11 +2065,11 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(list(scratch_dir.iterdir()) if scratch_dir.exists() else [], [])
 
         # Without a ledger review_rework reject or completed receipt, attempt >= 2 must NOT enter the rework path
-        # (no fallback to caller-supplied base_sha even when a matching cursor/<task> branch exists on remote).
+        # (no fallback to caller-supplied base_sha even when a matching workro/<task> branch exists on remote).
         self.tearDown()
         self.setUp()
         self._configure_cursor_env(base=None, wait_timeout_s=60, poll_s=1)
-        caller_tip = self._make_clone_and_push("cursor/no-ledger-rw", files={"src/app.py": "print('caller')\n"}, tag="no_ledger")
+        caller_tip = self._make_clone_and_push("workro/no-ledger-rw", files={"src/app.py": "print('caller')\n"}, tag="no_ledger")
         empty_ledger = Ledger(str(self.root / "state_no_ledger_rw"))
         seen_git: List[List[str]] = []
 
@@ -2048,12 +2084,12 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             node={"base": caller_tip}, config_dir=self.config_dir,
             git_runner=spy_git_no_ledger, now=1700000150.0,
         )
-        self.assertEqual((res_no_rw.status, res_no_rw.branch), ("submitted", "cursor/no-ledger-rw-attempt-2"), res_no_rw)
+        self.assertEqual((res_no_rw.status, res_no_rw.branch), ("submitted", "workro/no-ledger-rw-attempt-2"), res_no_rw)
         no_rw_argv = _parse_call_log(self.fake_log)[-1]["argv"]
         self.assertEqual(no_rw_argv[no_rw_argv.index("--base") + 1], caller_tip)
-        self.assertNotEqual(no_rw_argv[no_rw_argv.index("--base") + 1], "cursor/no-ledger-rw")
-        self.assertFalse(any("fetch" in c for c in seen_git), seen_git)
-        self.assertEqual([c[-1] for c in seen_git if "ls-remote" in c], ["refs/heads/cursor/no-ledger-rw-attempt-2"])
+        self.assertNotEqual(no_rw_argv[no_rw_argv.index("--base") + 1], "workro/no-ledger-rw")
+        self.assertFalse(any("workro/no-ledger-rw" in " ".join(c) for c in seen_git if "fetch" in c), seen_git)
+        self.assertEqual([c[-1] for c in seen_git if "ls-remote" in c], ["refs/heads/workro/no-ledger-rw-attempt-2"])
 
         # Mismatched caller base_sha vs ledger review_rework reject commit refuses rework_base_moved.
         mismatch_ledger = Ledger(str(self.root / "state_mismatch_rej"))
@@ -2098,7 +2134,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                     ).decode().strip()
                 else:
                     target_sha = sibling_sha
-                self.git(work, "push", "-q", "-f", str(self.bare_remote), f"{target_sha}:refs/heads/cursor/impl-1")
+                self.git(work, "push", "-q", "-f", str(self.bare_remote), f"{target_sha}:refs/heads/workro/impl-1")
 
                 before_ledger = self.ledger_bytes()
                 calls_before = len(_parse_call_log(self.fake_log))
@@ -2138,7 +2174,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         max_att1_tid = "a" * cursor_cloud.MAX_TASK_LEN                          # 48 chars -> 58 at attempt 2 & 9
 
         # Max-length task id (38 chars) passes at attempt 2 and attempt 9, staying within 48 chars.
-        tip_max = self._make_clone_and_push(f"cursor/{max_rework_tid}", files={"src/app.py": "print('max')\n"}, tag="max38")
+        tip_max = self._make_clone_and_push(f"workro/{max_rework_tid}", files={"src/app.py": "print('max')\n"}, tag="max38")
         for att in (2, 9):
             with self.subTest(case="max_fits", attempt=att):
                 ledger = Ledger(str(self.root / f"state_cap_ok_{att}"))
@@ -2147,7 +2183,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                     "node_type": "implement", "placement": "cursor_cloud", "lane": "cursor-cloud",
                     "agent": "cursor", "model": "composer-2.5", "effort": "high", "account": "acct-c1",
                     "family": "cursor", "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha,
-                    "branch": f"cursor/{max_rework_tid}", "sample_ref": "bc_att1", "state": "submitted",
+                    "branch": f"workro/{max_rework_tid}", "sample_ref": "bc_att1", "state": "submitted",
                     "status": "submitted", "timestamp": 1700000001.0,
                 })
                 ledger.append({
@@ -2155,7 +2191,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                     "node_type": "implement", "placement": "cursor_cloud", "lane": "cursor-cloud",
                     "agent": "cursor", "model": "composer-2.5", "effort": "high", "account": "acct-c1",
                     "family": "cursor", "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha,
-                    "branch": f"cursor/{max_rework_tid}", "commit": tip_max, "sample_ref": "bc_att1",
+                    "branch": f"workro/{max_rework_tid}", "commit": tip_max, "sample_ref": "bc_att1",
                     "state": "completed", "status": "completed", "exit_code": 0, "timestamp": 1700000005.0,
                 })
                 ledger.append({
@@ -2173,10 +2209,10 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 )
                 expected_task = f"{max_rework_tid}-attempt-{att}"
                 self.assertEqual(len(expected_task), 48)
-                self.assertEqual((res.status, res.submitted, res.branch), ("submitted", True, f"cursor/{expected_task}"), res)
+                self.assertEqual((res.status, res.submitted, res.branch), ("submitted", True, f"workro/{expected_task}"), res)
                 last_argv = _parse_call_log(self.fake_log)[-1]["argv"]
                 self.assertEqual(last_argv[last_argv.index("--task") + 1], expected_task)
-                self.assertEqual(last_argv[last_argv.index("--base") + 1], f"cursor/{max_rework_tid}")
+                self.assertEqual(last_argv[last_argv.index("--base") + 1], tip_max)
 
         # Attempt 1 with a 48-char task_id still fits and succeeds (attempt 1 unchanged).
         ledger_att1 = Ledger(str(self.root / "state_cap_att1_48"))
@@ -2188,7 +2224,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             config_dir=self.config_dir,
             now=1700000250.0,
         )
-        self.assertEqual((res_att1.status, res_att1.submitted, res_att1.branch), ("submitted", True, f"cursor/{max_att1_tid}"), res_att1)
+        self.assertEqual((res_att1.status, res_att1.submitted, res_att1.branch), ("submitted", True, f"workro/{max_att1_tid}"), res_att1)
 
         # Over-length targets refuse cleanly before git or dispatch script runs (no unknown_submitted).
         over_cases = (
@@ -2267,15 +2303,15 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 [
                     str(script_dry), "--repo", self.REPO, "--task", task_val,
                     "--prompt-file", str(prompt_f), "--model", "composer-2.5",
-                    "--base", f"cursor/{max_rework_tid}", "--dry-run",
+                    "--base", f"workro/{max_rework_tid}", "--dry-run",
                 ],
                 cwd=str(self.root), env=dry_env, capture_output=True, text=True, timeout=30, check=False,
             )
             self.assertEqual(proc.returncode, expected_rc, f"task={task_val} len={len(task_val)} stderr={proc.stderr!r}")
             if expected_rc == 0:
                 doc = json.loads(proc.stdout)
-                self.assertEqual(doc["source"]["ref"], f"cursor/{max_rework_tid}")
-                self.assertEqual(doc["target"]["branchName"], f"cursor/{task_val}")
+                self.assertEqual(doc["source"]["ref"], f"workro/{max_rework_tid}")
+                self.assertEqual(doc["target"]["branchName"], f"workro/{task_val}")
 
     def test_fetched_bare_and_blob_read_disable_git_hooks_path(self) -> None:
         tip1 = self._setup_attempt1_rejected_for_rework(base_cfg="main")
@@ -2322,6 +2358,193 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             any(blob_pre[i : i + 2] == hooks_pair for i in range(len(blob_pre) - 1)),
             f"cat-file argv missing {hooks_pair!r}: {blob_argvs[0]!r}",
         )
+
+    def test_cursor_cloud_rules_binding_refuses_missing_agents_md_and_mismatch_zero_launches(self) -> None:
+        import hashlib
+        from workro import rule_bundle
+
+        ledger = Ledger(self.state)
+        local_digest = rule_bundle.rules_digest(self.repo_dir)
+
+        # 1. Cloud-only mode (include_repos=False) digest mismatch refuses fail-closed with zero script launches.
+        self._configure_cursor_env(include_repos=False, wait_timeout_s=100, poll_s=10)
+        res_cloud_mis = cursor_cloud.execute_cursor_cloud(
+            self._make_record(rules_digest="0" * 64), placement="cursor_cloud", ledger=ledger,
+            handover={"node": "impl-1", "data_level": "normal"},
+            config_dir=self.config_dir, now=1700000900.0,
+        )
+        self.assertEqual((res_cloud_mis.status, res_cloud_mis.submitted, res_cloud_mis.reason), ("rejected", False, rule_bundle.RULES_MISMATCH_REASON))
+        self.assertEqual(_parse_call_log(self.fake_log), [])
+        self.assertEqual(ledger.read_events(), [])
+
+        # 2. Divergent remote main vs local checkout (include_repos=True): local AGENTS.md matches expected_digest,
+        #    but remote main has different AGENTS.md -> refuses with rules_digest_mismatch and zero launches.
+        self._configure_cursor_env(include_repos=True, wait_timeout_s=100, poll_s=10)
+        self._make_clone_and_push("main", files={"AGENTS.md": "# Divergent remote main rules\n"}, parent_ref=self.base_sha, tag="div_main")
+        res_div = cursor_cloud.execute_cursor_cloud(
+            self._make_record(rules_digest=local_digest), placement="cursor_cloud", ledger=ledger,
+            handover={"node": "impl-1", "data_level": "normal"},
+            config_dir=self.config_dir, now=1700000900.0,
+        )
+        self.assertEqual((res_div.status, res_div.submitted, res_div.reason), ("rejected", False, rule_bundle.RULES_MISMATCH_REASON))
+        self.assertEqual(_parse_call_log(self.fake_log), [])
+        self.assertEqual(ledger.read_events(), [])
+
+        # 3. Remote main has symlinked AGENTS.md (git mode 120000) while local checkout has regular AGENTS.md -> refused!
+        sym_clone = self.root / "sym_clone"
+        subprocess.run(["git", "clone", "-q", str(self.bare_remote), str(sym_clone)], check=True)
+        (sym_clone / "AGENTS.md").unlink()
+        (sym_clone / "AGENTS.md").symlink_to("src/app.py")
+        self.git(sym_clone, "add", "AGENTS.md")
+        self.git(sym_clone, "commit", "-q", "-m", "symlink agents on remote main")
+        self.git(sym_clone, "push", "-q", "origin", "HEAD:refs/heads/main")
+        for inc_repos in (True, False):
+            with self.subTest(symlink_include_repos=inc_repos):
+                self._configure_cursor_env(include_repos=inc_repos, wait_timeout_s=100, poll_s=10)
+                res_sym = cursor_cloud.execute_cursor_cloud(
+                    self._make_record(), placement="cursor_cloud", ledger=ledger,
+                    handover={"node": "impl-1", "data_level": "normal"},
+                    config_dir=self.config_dir, now=1700000900.0,
+                )
+                self.assertEqual((res_sym.status, res_sym.submitted, res_sym.reason), ("rejected", False, rule_bundle.RULES_UNREADABLE_REASON))
+                self.assertEqual(_parse_call_log(self.fake_log), [])
+                self.assertEqual(ledger.read_events(), [])
+
+        # 4. Remote main lacks AGENTS.md while local repo still has AGENTS.md -> refused with zero launches!
+        self.git(sym_clone, "rm", "-q", "AGENTS.md")
+        self.git(sym_clone, "commit", "-q", "-m", "drop agents on remote main")
+        self.git(sym_clone, "push", "-q", "origin", "HEAD:refs/heads/main")
+        self._configure_cursor_env(include_repos=True, wait_timeout_s=100, poll_s=10)
+        self.assertTrue((self.repo_dir / "AGENTS.md").is_file())
+        res_miss = cursor_cloud.execute_cursor_cloud(
+            self._make_record(), placement="cursor_cloud", ledger=ledger,
+            handover={"node": "impl-1", "data_level": "normal"},
+            config_dir=self.config_dir, now=1700000900.0,
+        )
+        self.assertEqual((res_miss.status, res_miss.submitted, res_miss.reason), ("rejected", False, rule_bundle.RULES_UNREADABLE_REASON))
+        self.assertEqual(_parse_call_log(self.fake_log), [])
+        self.assertEqual(ledger.read_events(), [])
+
+        # 5. Rework binds rules_digest to the rework commit (after base replacement), refusing divergent digest and zero launches.
+        self.tearDown()
+        self.setUp()
+        tip1 = self._setup_attempt1_rejected_for_rework(base_cfg="main")
+        # Push a divergent AGENTS.md to main while workro/impl-1 still has original AGENTS.md (and vice versa).
+        main_new_bytes = b"# Main moved after attempt 1\n"
+        main_new_digest = hashlib.sha256(main_new_bytes).hexdigest()
+        self._make_clone_and_push("main", files={"AGENTS.md": main_new_bytes.decode("utf-8")}, parent_ref=self.base_sha, tag="rw_main_moved")
+        rw_ledger = Ledger(self.state)
+        calls_before = len(_parse_call_log(self.fake_log))
+        # Pinning main's new digest on rework attempt 2 MUST refuse because rework starts from workro/impl-1 (tip1), not main!
+        res_rw_mis = cursor_cloud.execute_cursor_cloud(
+            self._make_record(node_id="impl-1", task_id="impl-1", attempt_id=2, base_sha=tip1, fence=2, rules_digest=main_new_digest),
+            placement="cursor_cloud", ledger=rw_ledger,
+            handover={"node": "impl-1", "data_level": "normal"},
+            config_dir=self.config_dir, now=1700000950.0,
+        )
+        self.assertEqual((res_rw_mis.status, res_rw_mis.submitted, res_rw_mis.reason), ("rejected", False, rule_bundle.RULES_MISMATCH_REASON))
+        self.assertEqual(len(_parse_call_log(self.fake_log)), calls_before)
+
+        # Without pinned mismatch, rework binds to tip1's rules_digest (NOT main's new digest)
+        # and passes the verified immutable start_sha as --base (never the mutable branch name).
+        res_rw_ok = cursor_cloud.execute_cursor_cloud(
+            self._make_record(node_id="impl-1", task_id="impl-1", attempt_id=2, base_sha=tip1, fence=2),
+            placement="cursor_cloud", ledger=rw_ledger,
+            handover={"node": "impl-1", "data_level": "normal"},
+            config_dir=self.config_dir, now=1700000950.0,
+        )
+        self.assertEqual(res_rw_ok.status, "submitted")
+        self.assertEqual(res_rw_ok.rules_digest, rule_bundle.rules_digest(self.repo_dir))
+        self.assertNotEqual(res_rw_ok.rules_digest, main_new_digest)
+        rw_ok_argv = _parse_call_log(self.fake_log)[-1]["argv"]
+        self.assertEqual(rw_ok_argv[rw_ok_argv.index("--base") + 1], tip1)
+        self.assertNotEqual(rw_ok_argv[rw_ok_argv.index("--base") + 1], "workro/impl-1")
+
+        # 6. Mutable ref race: if remote main advances between rules verification and launch, refuse with zero launches.
+        self.tearDown()
+        self.setUp()
+        race_ledger = Ledger(self.state)
+        main_ls_seen = 0
+
+        def racing_git(cmd, cwd=None, env=None, timeout=None):
+            nonlocal main_ls_seen
+            res = accept.default_runner(cmd, cwd=cwd, env=env, timeout=timeout)
+            if "ls-remote" in cmd and cmd[-1] == "refs/heads/main":
+                main_ls_seen += 1
+                if main_ls_seen == 2:
+                    return exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/main\n", "")
+            return res
+
+        res_race = cursor_cloud.execute_cursor_cloud(
+            self._make_record(), placement="cursor_cloud", ledger=race_ledger,
+            handover={"node": "impl-1", "data_level": "normal"},
+            config_dir=self.config_dir, git_runner=racing_git, now=1700000960.0,
+        )
+        self.assertEqual((res_race.status, res_race.submitted, res_race.reason), ("rejected", False, rule_bundle.RULES_MISMATCH_REASON))
+        self.assertEqual(_parse_call_log(self.fake_log), [])
+        self.assertEqual(race_ledger.read_events(), [])
+
+    def test_cursor_cloud_rules_digest_and_local_load_delta_on_receipt_and_old_ledger(self) -> None:
+        from workro import load_telemetry, rule_bundle
+
+        expected_digest = rule_bundle.rules_digest(self.repo_dir)
+        before_sample = {"loadavg": [1.5, 2.0, 2.5], "writer_processes": 3}
+        after_sample = {"loadavg": [2.0, 2.5, 2.0], "writer_processes": 1}
+        ledger = Ledger(self.state)
+        with patch.object(load_telemetry, "sample_local_load", return_value=before_sample):
+            ex = cursor_cloud.execute_cursor_cloud(
+                self._make_record(rules_digest=expected_digest), placement="cursor_cloud", ledger=ledger,
+                handover={"node": "impl-1", "data_level": "normal"},
+                config_dir=self.config_dir, now=1700001000.0,
+            )
+        self.assertEqual((ex.status, ex.rules_digest), ("submitted", expected_digest))
+        responses = [
+            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/workro/impl-1\n"),
+            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/workro/impl-1\n"),
+        ]
+        fake_git = self._fake_verify_git_runner(lambda cmd, **kw: responses.pop(0), commit_sha=_SHA_B)
+        _, mono, slp = self._fake_clock(100.0)
+        with patch.object(load_telemetry, "sample_local_load", return_value=after_sample):
+            cres = cursor_cloud.collect_cursor_cloud(
+                ex, ledger=ledger, config_dir=self.config_dir, git_runner=fake_git,
+                now=1700001025.0, sleep_fn=slp, monotonic_fn=mono,
+            )
+        self.assertEqual(cres.outcome, "pushed")
+        events = ledger.read_events()
+        sub_ev = next(e for e in events if e["type"] == "submit")
+        rec_ev = next(e for e in events if e["type"] == "receipt")
+        self.assertEqual(sub_ev["rules_digest"], expected_digest)
+        self.assertEqual(sub_ev["local_load_before"], before_sample)
+        self.assertEqual(rec_ev["rules_digest"], expected_digest)
+        self.assertEqual(rec_ev["local_load_delta"], {"loadavg": [0.5, 0.5, -0.5], "writer_processes": -2})
+
+        # Legacy cursor_cloud submit without rules_digest / local_load_before still collects cleanly.
+        legacy_ledger = Ledger(str(self.root / "legacy_cursor_state"))
+        legacy_ledger.append({
+            "type": "submit", "node": "impl-old", "graph": "impl-old", "feature": "impl-old",
+            "node_type": "implement", "placement": "cursor_cloud", "lane": "cursor-cloud",
+            "agent": "cursor", "model": "composer-2.5", "effort": "high", "account": "acct-c1",
+            "family": "cursor", "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha,
+            "branch": "workro/impl-old", "sample_ref": "bc_old_1", "state": "submitted",
+            "status": "submitted", "reason": "pre_head:absent", "timestamp": 1700001100.0,
+        })
+        ex_old, _, err_old = remote_dispatch.load_submitted_remote_execution(legacy_ledger.read_events(), "impl-old")
+        self.assertIsNone(err_old)
+        assert ex_old is not None
+        responses2 = [
+            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/workro/impl-old\n"),
+            exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/workro/impl-old\n"),
+        ]
+        fake_git2 = self._fake_verify_git_runner(lambda cmd, **kw: responses2.pop(0), commit_sha=_SHA_B)
+        _, mono2, slp2 = self._fake_clock(200.0)
+        cres_old = cursor_cloud.collect_cursor_cloud(
+            ex_old, ledger=legacy_ledger, config_dir=self.config_dir, git_runner=fake_git2,
+            now=1700001120.0, sleep_fn=slp2, monotonic_fn=mono2, owned_files=["src/app.py"],
+        )
+        self.assertEqual(cres_old.outcome, "pushed")
+        rec_old = next(e for e in legacy_ledger.read_events() if e["type"] == "receipt")
+        self.assertNotIn("rules_digest", rec_old)
+        self.assertNotIn("local_load_delta", rec_old)
 
 
 if __name__ == "__main__":

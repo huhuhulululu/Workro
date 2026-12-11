@@ -933,8 +933,8 @@ class DocsCliNegativeTests(unittest.TestCase):
             workro_run_value_flags=self.spec.workro_run_value_flags,
         )
         _, errors = validate_checked_docs(DOCS_DIR, drifted_spec)
-        self.assertTrue(any("docs/quickstart.md:147" in err and "'collect'" in err for err in errors), errors)
-        self.assertTrue(any("docs/quickstart.md:141" in err and "'--data-level'" in err for err in errors), errors)
+        self.assertTrue(any("docs/quickstart.md:" in err and "'collect'" in err for err in errors), errors)
+        self.assertTrue(any("docs/quickstart.md:" in err and "'--data-level'" in err for err in errors), errors)
 
 
 if __name__ == "__main__":

@@ -659,5 +659,115 @@ class LedgerEmailPatternTimingTests(unittest.TestCase):
                     validate_event({"type": "receipt", "node": "n-1", "reason": shape})
 
 
+class LedgerRuleBindingAndLoadTelemetryTests(unittest.TestCase):
+    def test_rules_digest_and_local_load_fields_validate_and_roundtrip(self):
+        digest = "a" * 64
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            submit_ev = {
+                "type": "submit",
+                "node": "n-1",
+                "attempt": 1,
+                "fence": 1,
+                "state": "submitted",
+                "status": "submitted",
+                "rules_digest": digest,
+                "local_load_before": {"loadavg": [1.0, 2.0, 3.0], "writer_processes": 2},
+            }
+            receipt_ev = {
+                "type": "receipt",
+                "node": "n-1",
+                "attempt": 1,
+                "fence": 1,
+                "state": "completed",
+                "status": "completed",
+                "exit_code": 0,
+                "rules_digest": digest,
+                "local_load_delta": {"loadavg": [-0.5, 0.25, 0.0], "writer_processes": -1},
+            }
+            receipt_null_ev = {
+                "type": "receipt",
+                "node": "n-2",
+                "attempt": 1,
+                "fence": 1,
+                "state": "completed",
+                "status": "completed",
+                "exit_code": 0,
+                "local_load_delta": {"loadavg": None, "writer_processes": None},
+            }
+            ledger.append_many([submit_ev, receipt_ev, receipt_null_ev])
+            events = ledger.read_events()
+            self.assertEqual(events, [submit_ev, receipt_ev, receipt_null_ev])
+
+    def test_invalid_rules_digest_and_local_load_rejected(self):
+        for bad_digest in ("", "A" * 64, "a" * 63, "a" * 65, "g" * 64, 123, None):
+            with self.subTest(bad_digest=bad_digest):
+                with self.assertRaises(LedgerError):
+                    validate_event({"type": "submit", "node": "n-1", "rules_digest": bad_digest})
+        for bad_before in (
+            None,
+            {},
+            {"loadavg": [-0.1, 0.0, 0.0], "writer_processes": 0},
+            {"loadavg": [1.0, 2.0, 3.0], "writer_processes": -1},
+            {"loadavg": [1.0, 2.0], "writer_processes": 0},
+            {"loadavg": [1.0, float("nan"), 3.0], "writer_processes": 0},
+            {"loadavg": [1.0, 2.0, 3.0], "writer_processes": True},
+            {"loadavg": [1.0, 2.0, 3.0], "writer_processes": 0, "extra": 1},
+        ):
+            with self.subTest(bad_before=bad_before):
+                with self.assertRaises(LedgerError):
+                    validate_event({"type": "submit", "node": "n-1", "local_load_before": bad_before})
+        for bad_delta in (
+            None,
+            {"loadavg": [1.0, 2.0], "writer_processes": 0},
+            {"loadavg": [1.0, float("inf"), 3.0], "writer_processes": 0},
+            {"loadavg": [True, 0.0, 0.0], "writer_processes": 0},
+            {"loadavg": [0.0, 0.0, 0.0], "writer_processes": False},
+        ):
+            with self.subTest(bad_delta=bad_delta):
+                with self.assertRaises(LedgerError):
+                    validate_event({"type": "receipt", "node": "n-1", "local_load_delta": bad_delta})
+
+    def test_old_ledger_without_rules_digest_or_local_load_fields_still_loads(self):
+        from workro import dispatch as workro_dispatch, remote_dispatch
+
+        legacy_events = [
+            {"type": "claim", "node": "n-old", "attempt": 1, "fence": 1, "agent": "codex"},
+            {
+                "type": "route", "node": "n-old", "attempt": 1, "fence": 1,
+                "placement": "vm_pro", "lane": "codex-vm", "agent": "codex",
+                "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
+            },
+            {
+                "type": "submit", "node": "n-old", "graph": "g-old", "feature": "g-old",
+                "node_type": "implement", "placement": "vm_pro", "lane": "codex-vm",
+                "agent": "codex", "model": "gpt-5.4", "effort": "high",
+                "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1,
+                "repo": "example/synth-repo", "sha": "a" * 40, "branch": "agy/g-old",
+                "sample_ref": "term_old_1", "state": "submitted", "status": "submitted",
+                "timestamp": 1700000000.0,
+            },
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            with open(ledger.path, "w", encoding="utf-8") as fh:
+                for ev in legacy_events:
+                    fh.write(json.dumps(ev) + "\n")
+            loaded = ledger.read_events()
+            self.assertEqual(len(loaded), 3)
+            for ev in loaded:
+                self.assertEqual(validate_event(ev), ev)
+                self.assertNotIn("rules_digest", ev)
+                self.assertNotIn("local_load_before", ev)
+                self.assertNotIn("local_load_delta", ev)
+            replayed = workro_dispatch.replay_ledger_nodes(loaded)
+            self.assertEqual(replayed["n-old"]["state"], "claimed")
+            ex, placement, err = remote_dispatch.load_submitted_remote_execution(loaded, "n-old")
+            self.assertIsNone(err)
+            self.assertEqual(placement, "vm_pro")
+            assert ex is not None
+            self.assertIsNone(ex.rules_digest)
+
+
 if __name__ == "__main__":
     unittest.main()

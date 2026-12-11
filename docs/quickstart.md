@@ -18,7 +18,7 @@
 | `repo-policy.json` | `version`（正整数）、`sha256`（对去掉 `sha256` 的规范 JSON 求 SHA-256，可用 `workro.policy.policy_digest` 生成）、`repos.<owner/name>`（`local_only`，可选 `repo_class`/`source`/`require_visual`/`no_self_merge`）、`legacy_policy_path`（同目录文件名，或改由 `config.json` 的 `legacy_repo_policy_path` 指定） | 两份策略取最严并集：只有 `repo-policy.json` 与所指 legacy 文件**同时**显式声明 `"local_only": false`（且 `repo_class` 为 `"normal"` 或省略）才允许非本机出机。 |
 | `accept-policy.json` | `repos.<owner/name>`（`verify_commands` 非空列表，可选 `repo`、`required_checks`），或顶层 `verify_commands` | 给 `bin/workro-run` 传 `--verify` 时，预检会自动原子写入 `repos.<owner/name>.verify_commands`；未传 `--verify` 时须已配置。 |
 
-`workro route` 与 `workro dispatch` 还会读取同目录伴随文件：`limits.json`（**必填**，含 `freshness_s`/`local_workers`/`external_procs`/`agy_claude_5h_percent`，以及 `src/workro/dispatch.py` 读取的在途派发上限 `max_inflight_dispatches`（全局总量，默认 `3`）与 `max_inflight_dispatches_by_placement`（可选按 `placement` 分位点映射，如 `{"local": 3, "agy_cloud": 5}`，在总量之外叠加校验；映射或阈值畸形时失败关闭报 `invalid threshold in limits.json`））；`readings-map.json`（可选，缺省时账号 `group` 为 `"unknown"` 无法匹配 `routing.json`）；`config.json`（可选，`gateway_cmd`/`gateway_prefix`/`legacy_repo_policy_path`）；`keyallow-map.json`（任意活通道 `key != "direct"` 时必填，`{"lanes":{"<account_lane>":"<provider>"}}`）。容量脚本路径取 `WORKRO_CAPACITY_SCRIPT`（本机派单亦可读 `local-exec.json` 的 `entries.capacity_script`）。
+`workro route` 与 `workro dispatch` 还会读取同目录伴随文件：`limits.json`（**必填**，含 `freshness_s`/`local_workers`/`plane_caps`/`external_procs`/`agy_claude_5h_percent`，以及 `src/workro/dispatch.py` 读取的在途派发上限 `max_inflight_dispatches`（全局总量，默认四个平面上限之和）与 `max_inflight_dispatches_by_placement`（可选按 `placement` 分位点映射，如 `{"local": 3, "agy_cloud": 5}`，在总量之外叠加校验；映射或阈值畸形时失败关闭报 `invalid threshold in limits.json`））；`readings-map.json`（可选，缺省时账号 `group` 为 `"unknown"` 无法匹配 `routing.json`）；`config.json`（可选，`gateway_cmd`/`gateway_prefix`/`legacy_repo_policy_path`）；`keyallow-map.json`（任意活通道 `key != "direct"` 时必填，`{"lanes":{"<account_lane>":"<provider>"}}`）。容量脚本路径取 `WORKRO_CAPACITY_SCRIPT`（本机派单亦可读 `local-exec.json` 的 `entries.capacity_script`）。
 
 ### 最小配置示例（全占位符，结构已用 `src/workro/` 校验）
 
@@ -35,7 +35,7 @@
   "remote_dispatch": {
     "script": "/path/to/agy-dispatch.sh",
     "host": "host-x",
-    "worktree": "id:wt-1",
+    "worktree": "id:wt-1::/path/to/remote-repo",
     "where": "cloud",
     "wait_timeout_s": 5400
   }
@@ -77,10 +77,11 @@
 {"repos": {"owner/name": {"local_only": false, "repo_class": "normal"}}}
 // accept-policy.json
 {"repos": {"owner/name": {"repo": "owner/name", "verify_commands": ["python3 -I -B -m unittest"]}}}
-// limits.json（支持 {"value": ..., "source": ...} 包装形式或扁平值；max_inflight_dispatches 默认 3，max_inflight_dispatches_by_placement 可选）
+// limits.json（plane_caps 必须使用 value 包装；可选在途上限支持包装或扁平形式）
 {
   "freshness_s": {"value": 600, "source": "default-unsourced"},
   "local_workers": {"value": [2, 3], "source": "default-unsourced"},
+  "plane_caps": {"value": {"cloud": 3, "remote": 5, "vm": 3, "local": 3}},
   "external_procs": {"value": 12, "source": "ops"},
   "max_inflight_dispatches": {"value": 8, "source": "ops"},
   "max_inflight_dispatches_by_placement": {
@@ -91,7 +92,8 @@
 ```
 
 > **在途派发上限说明（`limits.json`，以 `src/workro/dispatch.py` 为准）**：
-> - `max_inflight_dispatches` 为全局在途总量上限（可选，正整数，默认 `3`）；`max_inflight_dispatches_by_placement` 为可选的按 `placement` 上限映射（如 `{"local": 3, "agy_cloud": 5}`），**在总量上限之外叠加校验**——因此把 `agy_cloud` 调到 `5` 时也须同步调高 `max_inflight_dispatches`（如 `8`），否则默认总量 `3` 仍会拦截第 4 个并发派发。两键均支持 `{"value": ..., "source": ...}` 包装形式（`max_inflight_dispatches_by_placement` 包装对象仅允许 `value`/`source`/`trial_until`）或直接写扁平整数/对象；映射畸形（非对象、空白键、非正整数/布尔/浮点值、非法包装结构等）会**失败关闭**并在派发时拒绝（`reason: "invalid threshold in limits.json"`，零账本写入）。
+> - `plane_caps` 必须使用 `value` 包装，且包含 `cloud`、`remote`、`vm`、`local` 四个严格正整数；`local` 必须等于 `local_workers` 硬上限。缺失或无效的平面会在路由及派发前被拒绝，错误指出对应的键。
+> - `max_inflight_dispatches` 默认取四个平面上限之和；可选 `max_inflight_dispatches_by_placement` 与平面上限同名时取较小值。`remote` 还限制所有非本机派发的总数。
 > - 触及总量或分位点上限时，`workro dispatch` 以退出码 `1` 零写入拒派（原因码 `workro_inflight_cap`），`bin/workro-run` 不会自动等待重试，而是在 stderr 打印 `workro-run: dispatch <node> failed (rc=1): workro_inflight_cap` 及 `Next command: ...` 后退出（`--task-spec` 批量模式还会附带 `[<run_id>-<index>]` 错误行）。
 > - **容量参考**：实测一台 4 核远端主机可承载 `5` 个并发写者，最初几分钟负载峰值接近核数的 `2.7` 倍（约 `2.7x`）；超出该并发规模的扩容应分流到另一个 `placement`（独立远端主机/位点），不要继续拔高单台 4 核主机的上限。详见 [operator-guide.md](operator-guide.md)。
 
@@ -109,6 +111,7 @@
 | `--state-dir` | 可选（默认 `WORKRO_STATE_DIR` 或 `<config_dir>/state`） | 账本与运行产物目录 |
 | `--risk` | 可选（默认 `small`） | `small`、`normal` 或 `high` |
 | `--run-id` | 可选（默认 `run-<UTC>-<pid>`） | 运行标识；中断续跑或重收远端结果时传原 `--run-id` 与 `--state-dir` |
+| `--retry-failed` | 可选 | 以原 `--run-id` 重试已确认停止的失败节点；避开该节点此前所有失败的通道 |
 | `--base-branch` | 可选（默认 `main`） | PR 基线分支 |
 | `--base-sha` | 可选（默认目标仓 `HEAD^{commit}`） | 基线提交 SHA |
 | `--plan-file` | 可选（默认 `--task-file`） | 计算 `plan_sha256` 的来源文件 |
@@ -122,8 +125,8 @@
 3. **plan**（`workro plan`）：展开 `draft_split` 并校验任务图（无环、`owned_files` 不相交、审查节点绑定写者家族等）。`intake-handover` 允许 `size` 不带 `reuses`，但 `plan` 要求 implement 节点在声明 `size` 时附带 `size.reuses`（可为空列表），且 `owned_files` 非空时须有非空 `repo`；非 normal 数据不得远端钉扎 `placement_constraint`。常见拒绝码：`missing_reuses_declaration`、`missing_repo`、`empty_graph`、`non_normal_data_on_remote_placement`。最小合法块：`"size": {"estimate_lines": 80, "reuses": ["邻近模块 wc -l 样本"]}`。通过后追加 `graph_accepted`。
 4. **next**（`workro next`）：重放账本认领就绪节点，生成带 `attempt`/`fence` 租约的 `claim`。
 5. **route**（`workro route`）：加载配置、实时读数与 `key_allow`，确定 `placement`/`lane`/`agent`/`model`/`effort`/`account`，追加 `route`。
-6. **dispatch**（`workro dispatch --spec-file`）：核对认领、路由与 `limits.json` 在途上限（总量 `max_inflight_dispatches` 默认 `3`，叠加可选 `max_inflight_dispatches_by_placement`；超限时零写入拒派并报 `workro_inflight_cap`，映射畸形时失败关闭报 `invalid threshold in limits.json`）；本机经 `exec_local` 调 Orca，非本机经 `remote_dispatch.script` 派发并记 `submit`（提交后结果不明记 `unknown_submitted`）。
-7. **collect / report**：非本机写者调 `workro collect <node>`（沿派发时绑定的主机运行 `agy-dispatch.sh wait --host ...` 并解析远端提交 SHA，成功记 `receipt`；`wait` 退出码 `20`/`24` 记可重收 `backpressure` 且保持原终端绑定、输出 `retryable: true`，处理提示后可直接重跑 `workro collect <node>` 或按原 `--run-id`/`--state-dir` 续跑 `bin/workro-run` 继续收集同一终端，切勿重新 `dispatch`）；本机写者轮询 Orca `worker-show`/`inbox` 并调 `workro report <node> --file`。
+6. **dispatch**（`workro dispatch --spec-file`）：核对认领、路由与 `limits.json` 在途上限（总量 `max_inflight_dispatches` 默认四个平面上限之和，叠加可选 `max_inflight_dispatches_by_placement`；超限时零写入拒派并报 `workro_inflight_cap`，映射畸形时失败关闭报 `invalid threshold in limits.json`）；本机经 `exec_local` 调 Orca，非本机经 `remote_dispatch.script` 派发并记 `submit`（提交后结果不明记 `unknown_submitted`）。
+7. **collect / report**：非本机写者调 `workro collect <node>`，本机写者轮询 Orca `worker-show`/`inbox` 并调 `workro report <node> --file`。`wait` 退出码 `24` 可重收原终端；`20`（`needs_human`）和其他未证实写者已停止的失败保留写入范围，不能用 `--retry-failed` 绕过。明确停止的失败才可重试。
 8. **review**：驱动自动生成绑定写者 `actual_family` 的 `<run_id>-rev` 交接并走完同套路由/派发/回收流程，产出 5 键审查裁决 JSON（`<state_dir>/verdicts/...`）。注：本机写者+本机审查、远端写者+本机审查已有 `tests/test_workro_run.py` 覆盖；非本机审查端到端当前 `未验证`。
 9. **accept**（本机写者路径）：依次运行 `workro accept <rev_id>` 与 `workro accept <impl_id>`，核验工作树 git 隔离、改动范围、异家族审查证据，并在干净检出中复跑 `verify_commands`。
 10. **open-pr**：本机写者运行 `workro open-pr <impl_id> --title ... --base ...`（校验 `accept`/检查/依赖后推分支并开 PR）；非本机写者由驱动校验写者/审查回执与 5 键通过裁决（`approve`/`approved`/`pass`/`passed`/`go`/`ok`）后直接调 `gh pr create`。
@@ -142,7 +145,7 @@ WORKRO_CONFIG_DIR=/path/to/workro-config \
   --state-dir /path/to/workro-state \
   --title "docs: 示例变更"
 
-# 远端 collect 返回 wait 退出码 20/24（retryable: true）时，处理后在同一终端重收（切勿重新 dispatch 或新开 --run-id）
+# 远端 collect 返回 wait 退出码 24（retryable: true）时，以原 --run-id 续跑或重收同一终端
 WORKRO_CONFIG_DIR=/path/to/workro-config \
   workro --state-dir /path/to/workro-state collect <node>
 
@@ -152,3 +155,5 @@ WORKRO_CONFIG_DIR=/path/to/workro-config \
   --task-file /path/to/task.md --repo owner/name --allowed-file docs/example.md \
   --data-level normal --title "docs: 示例变更"
 ```
+
+要放弃非运行节点，可用 `workro --state-dir <state_dir> release <node> --reason <text>`。释放会记账，不会终止进程；仍在运行、无法确认已停止、提交状态未知或已完成的节点会被拒绝。

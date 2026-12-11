@@ -78,6 +78,7 @@ class CliFlowMixin:
         (src / "app.py").write_text("def answer():\n    return 41\n", encoding="utf-8")
         (src / "other.py").write_text("VALUE = 1\n", encoding="utf-8")
         (src / "part2.py").write_text("def part2():\n    return 1\n", encoding="utf-8")
+        (repo / "AGENTS.md").write_text("# Synthetic Repo Rules\nFollow task scope.\n", encoding="utf-8")
         self.git(repo, "add", ".")
         self.git(repo, "commit", "-m", "init synthetic repo")
         return self.git(repo, "rev-parse", "HEAD")
@@ -138,6 +139,7 @@ class CliFlowMixin:
             limits = {
                 "freshness_s": {"value": 600, "source": "default-unsourced"},
                 "local_workers": {"value": [2, 3], "source": "default-unsourced"},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12, "source": "default-unsourced"},
             }
         if local_exec is None:

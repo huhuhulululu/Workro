@@ -14,14 +14,27 @@ from .policy import (ConfigFileError, load_json_config, load_repo_policy, merge_
                      validate_routing_catalog, _entry_explicitly_allows_egress)
 from .scheduler import _resolve_claimed_and_model
 from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, strict_reading_token, valid_launch_model
+from .readings import restrict_lane_accounts
 from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, WORK_KINDS,
                      GROUPS, MEMBERS, PAID_REGISTER, WINDOWS, ACCOUNT, LANE, LANES,
-                     STAGE, ROUTING, NODE, STAGE_CONFIG, REPO_POLICY, LEGACY_POLICY)
+                     STAGE, ROUTING, RISK_EFFORT, NODE, STAGE_CONFIG, REPO_POLICY, LEGACY_POLICY)
 
-ALLOWED_RISKS = frozenset({"small", "normal", "high"})
+ALLOWED_RISKS = frozenset(RISK_EFFORT["keys"])
 ALLOWED_DATA_LEVELS = frozenset({"normal", "phi", "local_only"})
 LANE_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_lane"
+PLANE_CAP_KEY = "plane_caps"
+PLANES = frozenset({"cloud", "remote", "vm", "local"})
 _LIMIT_MAP_WRAPPER_KEYS = frozenset({"value", "source", "trial_until"})
+
+
+def _clean_cap_string(value):
+    return (isinstance(value, str) and bool(value) and value == value.strip()
+            and not any(ord(char) < 32 or ord(char) == 127 for char in value))
+
+
+def _valid_cap_wrapper(raw):
+    return (raw.keys() <= _LIMIT_MAP_WRAPPER_KEYS and type(raw.get("value")) is dict
+            and all(_clean_cap_string(value) for key, value in raw.items() if key != "value"))
 
 
 def _parse_inflight_cap_map(limits_doc, key, min_val=1):
@@ -30,17 +43,41 @@ def _parse_inflight_cap_map(limits_doc, key, min_val=1):
     raw = limits_doc[key]
     if type(raw) is not dict:
         return None, False
-    clean = lambda s: isinstance(s, str) and bool(s) and s == s.strip() and not any(ord(c) < 32 or ord(c) == 127 for c in s)
     if "value" in raw:
-        if not set(raw.keys()).issubset(_LIMIT_MAP_WRAPPER_KEYS) or type(raw["value"]) is not dict or any(not clean(raw[k]) for k in raw if k != "value"):
+        if not _valid_cap_wrapper(raw):
             return None, False
         raw = raw["value"]
     caps = {}
     for k, val in raw.items():
-        if not clean(k) or any(ch.isspace() for ch in k) or type(val) is not int or val < min_val:
+        if not _clean_cap_string(k) or any(ch.isspace() for ch in k) or type(val) is not int or val < min_val:
             return None, False
         caps[k] = val
     return caps, True
+
+
+def _parse_plane_caps(limits):
+    from .readings import _parse_local_workers
+
+    prefix = "invalid threshold in limits.json: plane_caps"
+    raw = limits.get(PLANE_CAP_KEY) if isinstance(limits, Mapping) else None
+    if type(raw) is not dict or type(raw.get("value")) is not dict:
+        return None, f"{prefix}.value must be an object containing cloud, local, remote, vm"
+    values = raw["value"]
+    missing = PLANES - values.keys()
+    if missing:
+        return None, f"{prefix}.value missing " + ", ".join(sorted(missing))
+    unexpected = values.keys() - PLANES
+    if unexpected:
+        return None, f"{prefix}.value has unexpected keys: " + ", ".join(sorted(map(str, unexpected)))
+    for plane in sorted(PLANES):
+        if type(values[plane]) is not int or values[plane] < 1:
+            return None, f"{prefix}.value: {plane} must be a positive integer"
+    if not _valid_cap_wrapper(raw):
+        return None, f"{prefix} has invalid wrapper metadata"
+    _, local_max, workers_ok = _parse_local_workers(limits)
+    if not workers_ok or values["local"] != local_max:
+        return None, f"{prefix}.value: local must match the valid local_workers hard cap"
+    return dict(values), None
 
 
 def _data_level_requires_local_only(node):
@@ -74,7 +111,7 @@ def is_allowed_rating_source(source, model=None, effort=None):
 TRUSTED_VERIFICATION_SOURCES = frozenset({"gateway_usage", "ledger", "audit"})
 BASE_AGENT_ALLOWED_PLACEMENTS = {
     "claude": frozenset({"claude_cloud", "agy_cloud", "local"}),
-    "agy": frozenset({"agy_cloud", "local"}),
+    "agy": frozenset({"agy_cloud", "remote-a", "local"}),
     "cursor": frozenset({"cursor_cloud", "local"}),
 }
 # Placements that can deliver a review verdict; A2 lifts non-local lanes here one by one.
@@ -273,6 +310,15 @@ def _normalize_effort(effort):
     if low in BANNED_MODEL_EFFORT or "fast" in low:
         return None
     return norm
+
+
+def _resolve_rating_effort(effort, risk):
+    if isinstance(effort, dict):
+        if isinstance(risk, str) and risk in ALLOWED_RISKS and validate(effort, RISK_EFFORT):
+            return effort[risk], effort["normal"]
+        return None, None
+    normalized = _normalize_effort(effort)
+    return normalized, normalized
 
 
 def _validate_work_kinds(obj):
@@ -497,8 +543,13 @@ def load_config(config_dir=None, example_dir=None, env=None):
             return {"reason": str(exc)}
         if name == "routing" and (invalid := _invalid_launch_models(config[name])):
             return {"reason": f"invalid_launch_model ({', '.join(invalid)})"}
-        if name == "limits" and not _parse_inflight_cap_map(config[name], LANE_INFLIGHT_CAP_KEY, min_val=0)[1]:
-            return {"reason": "invalid threshold in limits.json"}
+        if name == "limits":
+            limits = config[name]
+            _, plane_error = _parse_plane_caps(limits)
+            if plane_error:
+                return {"reason": plane_error}
+            if not _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)[1]:
+                return {"reason": "invalid threshold in limits.json"}
     local_dir = resolve_config_dir(config_dir, env)
     try:
         config["settings"] = read_optional_config_object(local_dir / "config.json")
@@ -510,7 +561,37 @@ def load_config(config_dir=None, example_dir=None, env=None):
     if not readings_map.get("valid"):
         return {"reason": readings_map.get("reason", "invalid readings-map.json")}
     config["readings_map"] = readings_map
+    from . import orca_remote
+
+    orca_cfg, _ = orca_remote.load_orca_remote_config(config_dir=local_dir, check_exec=False)
+    config["orca_remote"] = orca_cfg
     return config
+
+
+def _resolve_orca_remote_config(config):
+    if not isinstance(config, Mapping):
+        return None
+    from . import orca_remote
+
+    raw = config.get("orca_remote")
+    if raw is None and isinstance(config.get("local_exec"), Mapping):
+        raw = config["local_exec"].get("orca")
+    return orca_remote.coerce_valid_config(raw)
+
+
+def remote_dispatch_exclusion(agent, placement, orca_config=None):
+    if placement != "remote-a":
+        return None
+    if agent == "agy":
+        return None
+    from . import orca_remote
+
+    if agent in orca_remote.SUPPORTED_AGENTS:
+        cfg = orca_remote.coerce_valid_config(orca_config)
+        if cfg is not None and agent in cfg.agents:
+            return None
+        return "remote_a_orca_unconfigured"
+    return "remote_a_requires_agy"
 
 
 def _placement_banned(agent, placement, routing):
@@ -952,11 +1033,11 @@ def may_egress(node, policy, stages):
             and constraint not in ("local_only", "host:local"))
 
 
-def _key_allowed(allowed_list, key, account_name, model):
+def _key_allow_match(allowed_list, key, account_name, model):
     if _norm_str(key) is None or account_name is None or _norm_str(model) is None:
-        return False
+        return None
     if not all(isinstance(entry, dict) for entry in allowed_list):
-        return False
+        return None
     matches = [
         entry
         for entry in allowed_list
@@ -964,7 +1045,21 @@ def _key_allowed(allowed_list, key, account_name, model):
         and entry.get("account") == account_name
         and entry.get("model") == model
     ]
-    return len(matches) == 1 and matches[0].get("allowed") is True
+    return matches[0] if len(matches) == 1 else None
+
+
+def _key_allowed(allowed_list, key, account_name, model):
+    match = _key_allow_match(allowed_list, key, account_name, model)
+    return match is not None and match.get("allowed") is True
+
+
+def _key_exclusion_reason(match):
+    if (match is not None
+            and match.get("allowed") is False
+            and type(match.get("why")) is str
+            and match.get("why") == "not_in_catalog"):
+        return "model_not_in_catalog"
+    return "key_not_allowed"
 
 
 def _local_capacity_ok(snapshot, config, fresh):
@@ -1107,6 +1202,7 @@ def _legal_tuple_to_bundle_candidate(entry, node_work_kinds=frozenset()):
         "roles": list(rating.get("roles") or ()),
         "tiers": list(rating.get("tiers") or ()),
         "priority": rating.get("priority", 999),
+        "lane_priority": _priority(lane),
         "work_kind_rank": _work_kind_rank(rating, node_work_kinds),
         "lane_vendor": _norm_str(rating.get("lane_vendor")) or _norm_str(lane.get("placement")),
         "paid": paid,
@@ -1270,7 +1366,8 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None):
     return None
 
 
-def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded_families=(), required_reviewer_families=None):
+def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(),
+          review_excluded_families=(), required_reviewer_families=None):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -1321,7 +1418,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
         node["data"] = dict(node.get("data") or {})
         node["data"].update({"task_local_only": True, "repo_class": "normal"})
 
-    if "risk" in node and node["risk"] not in ALLOWED_RISKS:
+    risk = node.get("risk", "normal")
+    if not isinstance(risk, str) or risk not in ALLOWED_RISKS:
         return blocked("invalid_risk", readings_at=taken, task_id=task_id)
     wk_err, node_work_kinds = _validate_work_kinds(node)
     if wk_err is not None:
@@ -1394,7 +1492,11 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
     if not _valid_lanes_config(raw_lanes_cfg):
         return blocked("invalid_lanes_config", _invalid_lanes_excluded(raw_lanes_cfg), taken, task_id=task_id)
 
-    lane_caps, lane_caps_ok = _parse_inflight_cap_map(config.get("limits"), LANE_INFLIGHT_CAP_KEY, min_val=0)
+    limits = config.get("limits")
+    lane_caps, lane_caps_ok = _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)
+    _, plane_error = _parse_plane_caps(limits)
+    if plane_error:
+        return blocked(plane_error, readings_at=taken, task_id=task_id)
     if not lane_caps_ok or lane_caps is None:
         return blocked("invalid threshold in limits.json", readings_at=taken, task_id=task_id)
     lane_inflight = inflight_by_lane if isinstance(inflight_by_lane, Mapping) else {}
@@ -1427,6 +1529,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
     excluded = []
     candidates = []
     local_capacity_blocked = []
+    orca_remote_cfg = _resolve_orca_remote_config(config)
 
     for idx, rating in enumerate(ratings):
         if not isinstance(rating, dict) or rating.get("task_type") != node_type:
@@ -1437,7 +1540,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
         rating_work_kinds = rating_work_kinds_map[idx]
         raw_model = rating.get("model")
         norm_model = _normalize_model(raw_model, disabled_models)
-        norm_effort = _normalize_effort(rating.get("effort"))
+        norm_effort, source_effort = _resolve_rating_effort(rating.get("effort"), risk)
         rating_id = _norm_str(rating.get("id"))
         rating_source = rating.get("source")
         rating_family = rating.get("family")
@@ -1457,13 +1560,15 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
             lane_id_str = lane.get("id") if isinstance(lane.get("id"), str) else ""
             label = lane_id_str + "/" + str(norm_model if norm_model is not None else raw_model)
             reason = None
-            if norm_model is None or norm_effort is None:
+            if lane_id_str in excluded_lanes:
+                reason = "previous_attempt_failed"
+            elif norm_model is None or norm_effort is None:
                 reason = "disabled_model"
             elif _lane_paused(lane, now_dt):
                 reason = "lane_paused"
             elif lane.get("status") == "forbidden":
                 reason = "lane_forbidden"
-            elif rating_id is None or not is_allowed_rating_source(rating_source, norm_model, norm_effort) or rating_group is None:
+            elif rating_id is None or not is_allowed_rating_source(rating_source, norm_model, source_effort) or rating_group is None:
                 reason = "capability_unrated"
             elif not _valid_family(rating_family):
                 reason = "invalid_family"
@@ -1487,6 +1592,10 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
                 reason = "review_placement_not_deliverable"
             elif lane_id_str in lane_caps and lane_inflight.get(lane_id_str, 0) >= lane_caps[lane_id_str]:
                 reason = "lane_inflight_cap"
+            else:
+                reason = remote_dispatch_exclusion(
+                    rating_agent, lane.get("placement"), orca_config=orca_remote_cfg
+                )
 
             if reason:
                 excluded.append({"cand": label, "reason": reason})
@@ -1500,6 +1609,12 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
                 if expected_account_lane is not None
                 else []
             )
+            lane_accounts, availability = restrict_lane_accounts(
+                lane, lane_accounts, fresh=fresh, now_dt=now_dt, capacity_fresh=snapshot.get("capacity_fresh"),
+            )
+            if availability is not None:
+                excluded.append({"cand": label, "reason": f"lane_unavailable:{lane_id_str}:{availability}"})
+                continue
             if not lane_accounts:
                 excluded.append({"cand": label, "reason": "account_reading_missing"})
                 continue
@@ -1527,7 +1642,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
                         state = "unknown"
                         remaining = None
 
-                key_ok = direct or _key_allowed(allowed, lane.get("key"), acct_name, norm_model)
+                key_match = None if direct else _key_allow_match(allowed, lane.get("key"), acct_name, norm_model)
+                key_ok = direct or (key_match is not None and key_match.get("allowed") is True)
                 cooldown_raw = account.get("cooldown_until")
                 in_cooldown = False
                 if cooldown_raw is not None:
@@ -1552,7 +1668,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
                 elif state != "enough":
                     acct_reason = "capacity_" + state
                 elif not key_ok:
-                    acct_reason = "key_not_allowed"
+                    acct_reason = _key_exclusion_reason(key_match)
                 elif in_cooldown:
                     acct_reason = "cooldown"
                 elif paid_val is True and not may_choose_paid(
@@ -1591,6 +1707,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
     candidates.sort(
         key=lambda c: (
             _work_kind_rank(c[0], node_work_kinds),
+            _priority(c[1]) if node_type == "implement" else 0,
             _priority(c[0]),
             _priority(c[1]),
             c[2].get("paid") is True,
@@ -1790,9 +1907,10 @@ def _bundle_slot(candidate):
     return slot if isinstance(slot, tuple) and len(slot) == 3 else None
 
 
-def _bundle_sort_key(candidate):
+def _bundle_sort_key(candidate, *, writer=False):
     return (
         candidate.get("work_kind_rank", 0),
+        candidate.get("lane_priority", 999) if writer else 0,
         _priority({"priority": candidate.get("priority", 999)}),
         _bundle_cand_id(candidate) or "",
     )
@@ -1834,7 +1952,7 @@ def _bundle_filter_role_tier(legal_candidates, tier, role):
             excluded.append({"cand": cid, "reason": "tier_mismatch"})
             continue
         kept.append(raw)
-    kept.sort(key=_bundle_sort_key)
+    kept.sort(key=lambda candidate: _bundle_sort_key(candidate, writer=role == "writer"))
     return kept, excluded
 
 

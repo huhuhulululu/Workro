@@ -1,1 +1,1 @@
-{"freshness_s": 600, "local_workers": [2, 3], "external_procs": 12}
+{"freshness_s": 600, "local_workers": [2, 3], "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}}, "external_procs": 12}

@@ -32,7 +32,7 @@
 #   通过后才经 ssh（BatchMode、连接超时 C_SSH_CONNECT_TIMEOUT 秒）执行对方已部署的
 #   ${WORKRO_VENDOR_ROOT}/scripts/cloud/agy-dispatch.sh（由 WORKRO_VENDOR_ROOT 或 WORKRO_REMOTE_VENDOR_ROOT 指定，未设则失败关闭），子动作与其余参数原样转发（去掉 --host）；--prompt-file 的内容经 ssh
 #   标准输入送到对方 mktemp 文件，用后删除（对方脚本再做完整校验）；AGY_QUOTA_MIN_PCT 已设置时一并转发。
-#   远端运维配置仅按白名单转发：本地已设 WORKRO_REMOTE_<NAME>（NAME 限于 REPO_POLICY、CLOUD_LANE_FILE、LOCAL_GIT_EMAIL、
+#   远端运维配置仅按白名单转发：本地已设 WORKRO_REMOTE_<NAME>（NAME 限于 REPO_POLICY、CLOUD_LANE_FILE、
 #   POLICY_REQUIRED、ATTACHED_REPOS、SSH_REMOTE_PREFIX）时以 WORKRO_<NAME> 传入远端；未设不转发，不透传其余环境。用的是对方的 orca、agy、
 #   部署密钥与账户额度；--out、--refs-dir、--cwd、--key-file 等路径按对方机器解释。包装层不读任何密钥。
 #   包装层自身的退出码：12 服务器不可达或 ssh 连接中断（ssh 退出 255）；69 对方未部署脚本或版本不含本功能；
@@ -49,7 +49,7 @@
 #   bash scripts/cloud/agy-dispatch.sh wait --terminal <handle> --task <任务 id> \
 #        [--repo <owner/name>] [--out <输出文件>] [--timeout <秒，缺省 7200>] [--poll <秒，缺省 10>] \
 #        [--done-marker <完成标记，缺省 AGY-SHIP-OK>] [--session <会话 id>] \
-#        [--task-dir <任务目录>] [--branch <分支名，缺省 agy/<任务 id>>] [--stall <秒，缺省 600>] \
+#        [--task-dir <任务目录>] [--branch <分支名，缺省 workro/<任务 id>>] [--stall <秒，缺省 600>] \
 #        [--board-id <看板条目 id，缺省取 meta.json 或 --task>] [--keep-clone]
 #
 # wait 的完成判定（任一满足即完成）：
@@ -63,7 +63,7 @@
 #   但 agent read 没有「这一轮是否结束」的字段可依（仓内与 orca 帮助均无记载），代理是否停下仍看画面。
 #
 # 退出码（派发）：
-#   0   成功（stdout 末行 terminal=<handle> branch=agy/<任务 id>，stderr 打印一行 dispatch-record）
+#   0   成功（stdout 末行 terminal=<handle> branch=workro/<任务 id>，stderr 打印一行 dispatch-record）
 #   2   环境错误（缺 python3/orca/agy/expect/驱动脚本（缺 expect 时报错附安装命令）、本机模式 --key-file 缺失/符号链接/权限非 0600、
 #       缺密钥形态扫描源或其不命中已知样例、扫描出错、引用快照失败）
 #   3   余量不足（agy -p /usage --output-format json 的 Gemini 组周窗口或 5 小时窗口低于阈值，
@@ -103,7 +103,7 @@
 #          shell 提示符（单独的 $ / % / #、bash-3.2$ 这类、user@host 开头以 $ / % / # 结尾），状态行为「需要人工介入」
 #   远端查询（ls-remote）失败的那一轮按未知处理：不算「无新提交」，不触发 20 / 21 / 22，连续计数清零
 #   23  本机执行模式推送任务分支失败，或推送后 ls-remote 读到的提交与本地不符；处理同 20（克隆目录保留）
-#   24  云端模式事后引用范围核查失败：目标仓除 refs/heads/agy/<task> 外的引用、或任一已挂载仓的任意引用被新建/移动/删除，
+#   24  云端模式事后引用范围核查失败：目标仓除 refs/heads/workro/<task> 外的引用、或任一已挂载仓的任意引用被新建/移动/删除，
 #       或事后 ls-remote 无法完成核查（任务目录写入 ref-scope-violation.json，拒绝报成功，关闭终端）
 #   124 超时（已尝试关闭终端、核对并结束驱动、发桌面通知）
 #   64  用法或参数错误
@@ -165,7 +165,7 @@ C_MAX_ENTERS="6"
 C_ENTER_WAIT="45"
 C_REMOTE_PREFIX="https://github.com/"
 # 云端项目已挂载仓库清单（空格分隔 owner/name）：派发前与回收后对目标仓及这些已挂载仓逐一做 git ls-remote 快照比对，
-# 除目标仓 refs/heads/agy/<task> 外任一引用被新建、移动或删除即判越权并拒绝报成功（rc 24）。
+# 除目标仓 refs/heads/workro/<task> 外任一引用被新建、移动或删除即判越权并拒绝报成功（rc 24）。
 C_ATTACHED_REPOS="${WORKRO_ATTACHED_REPOS:-}"
 # 本机执行模式给了 --key-file 时克隆与推送走的地址前缀（经 GIT_SSH_COMMAND 指定部署密钥）。
 _C_SSH_GIT_USER="git"
@@ -173,12 +173,28 @@ _C_SSH_GIT_HOST="github.com"
 C_SSH_REMOTE_PREFIX="${WORKRO_SSH_REMOTE_PREFIX:-${_C_SSH_GIT_USER}@${_C_SSH_GIT_HOST}:}"
 # 本机执行模式的 agy 权限参数：auto 模式自动批准工作区内的编辑、命令按 agy 自己的规则审查（不跳过权限确认）。
 C_LOCAL_AGY_MODE="auto"
+C_GIT_NOREPLY_DOMAIN="users.noreply.github.com"
 # 历史常量（云端模式改用 Antigravity GitHub 插件凭据后不再读取或发送任何部署密钥；由运维环境提供，不内置默认路径）
 C_KEY_FILE="${WORKRO_DEPLOY_KEY_FILE:-}"
-C_AGY_SETTINGS="${WORKRO_AGY_SETTINGS_FILE:-}"
+# 当 HOME 已设且为绝对路径时，仅给状态目录、暂停开关与 Agy 设置文件提供默认值（显式值优先；其余策略/远端变量保持失败关闭）
+_C_DEFAULT_STATE_DIR=""
+_C_DEFAULT_PAUSE_FILE=""
+_C_DEFAULT_AGY_SETTINGS=""
+case "${HOME}" in
+  /*)
+    _C_HOME_NORM="${HOME}"
+    while [ "${_C_HOME_NORM%/}" != "${_C_HOME_NORM}" ]; do _C_HOME_NORM="${_C_HOME_NORM%/}"; done
+    _C_STATE_BASE="${XDG_STATE_HOME:-${_C_HOME_NORM}/.local/state}"
+    while [ "${_C_STATE_BASE%/}" != "${_C_STATE_BASE}" ]; do _C_STATE_BASE="${_C_STATE_BASE%/}"; done
+    _C_DEFAULT_STATE_DIR="${_C_STATE_BASE}/workro-cloud"
+    _C_DEFAULT_PAUSE_FILE="${_C_STATE_BASE}/workro-cloud-paused"
+    _C_DEFAULT_AGY_SETTINGS="${_C_HOME_NORM}/.gemini/antigravity-cli/settings.json"
+    ;;
+esac
+C_AGY_SETTINGS="${WORKRO_AGY_SETTINGS_FILE:-${_C_DEFAULT_AGY_SETTINGS}}"
 C_CONSOLE_STATE="${WORKRO_CONSOLE_STATE_DIR:-}"
-C_STATE_DIR="${WORKRO_CLOUD_STATE_DIR:-}"
-C_CLOUD_PAUSE_FILE="${WORKRO_CLOUD_PAUSE_FILE:-}"
+C_STATE_DIR="${WORKRO_CLOUD_STATE_DIR:-${_C_DEFAULT_STATE_DIR}}"
+C_CLOUD_PAUSE_FILE="${WORKRO_CLOUD_PAUSE_FILE:-${_C_DEFAULT_PAUSE_FILE}}"
 C_LAUNCH_DIR="${C_STATE_DIR:+${C_STATE_DIR}/agy-launch}"
 C_EGRESS_GATE="${HERE}/../lib/egress-gate.sh"
 C_REPO_POLICY="${WORKRO_REPO_POLICY:-}"
@@ -470,7 +486,7 @@ host_origin_after_forward() {
       *[!A-Za-z0-9._-]*) return 0 ;;
     esac
     [ -n "${hf_repo}" ] && [ -n "${hf_task}" ] || return 0
-    [ -n "${branch}" ] || branch="agy/${hf_task}"
+    [ -n "${branch}" ] || branch="workro/${hf_task}"
     [ -n "${hf_purpose}" ] || hf_purpose="agy-dispatch ${hf_task}"
     local reg_args=(--event dispatch --model "${hf_model}" --machine "${host}")
     [ -z "${hf_base}" ] || reg_args+=(--base "${hf_base}")
@@ -502,7 +518,7 @@ host_origin_after_forward() {
     [ -n "${purpose}" ] || purpose="${lp}"
   fi
   [ -n "${repo}" ] || return 0
-  [ -n "${branch}" ] || branch="agy/${hf_task}"
+  [ -n "${branch}" ] || branch="workro/${hf_task}"
   [ -n "${purpose}" ] || purpose="agy-dispatch ${hf_task}"
 
   local status_line="" st_label="" st_commit="" note=""
@@ -672,9 +688,6 @@ host_forward() {
   fi
   if [ -n "${WORKRO_REMOTE_CLOUD_LANE_FILE+x}" ]; then
     envp="${envp}WORKRO_CLOUD_LANE_FILE=$(sq "${WORKRO_REMOTE_CLOUD_LANE_FILE}") "
-  fi
-  if [ -n "${WORKRO_REMOTE_LOCAL_GIT_EMAIL+x}" ]; then
-    envp="${envp}WORKRO_LOCAL_GIT_EMAIL=$(sq "${WORKRO_REMOTE_LOCAL_GIT_EMAIL}") "
   fi
   if [ -n "${WORKRO_REMOTE_POLICY_REQUIRED+x}" ]; then
     envp="${envp}WORKRO_POLICY_REQUIRED=$(sq "${WORKRO_REMOTE_POLICY_REQUIRED}") "
@@ -965,7 +978,7 @@ EOF_META
     META_REFS_BEFORE="${TASK_DIR}/refs-before.json"
   fi
   local WAIT_SECRET_RE="${_C_SECRET_RE}"
-  [ -n "${BRANCH}" ] || BRANCH="agy/${TASK}"
+  [ -n "${BRANCH}" ] || BRANCH="workro/${TASK}"
   local WAIT_BOARD_ID="${BOARD_ID:-${META_BOARD_ID:-${TASK}}}"
   local WAIT_BOARD_FILE="${META_BOARD_FILE}"
   if [ -z "${WAIT_BOARD_FILE}" ]; then
@@ -3221,7 +3234,7 @@ if [ -n "${BASE}" ]; then
     || die 64 "基线分支名不合法"
 fi
 [ -n "${PURPOSE}" ] || PURPOSE="agy-dispatch ${TASK}"
-BRANCH="agy/${TASK}"
+BRANCH="workro/${TASK}"
 
 # 非远端转发模式在任何外部命令、临时目录、出机门与凭据读取之前强制校验状态目录（含显式 --cwd、--where local、--dry-run）
 if [ "${HAVE_HOST}" != 1 ]; then
@@ -3772,7 +3785,7 @@ def build():
         plan = {
             "repo": E["_AD_REPO"],
             "task": E["_AD_TASK"],
-            "branch": "agy/" + E["_AD_TASK"],
+            "branch": "workro/" + E["_AD_TASK"],
             "base": E.get("_AD_BASE") or "main",
             "model": E["_AD_MODEL"],
             "where": "local",
@@ -3789,7 +3802,7 @@ def build():
         plan = {
             "repo": E["_AD_REPO"],
             "task": E["_AD_TASK"],
-            "branch": "agy/" + E["_AD_TASK"],
+            "branch": "workro/" + E["_AD_TASK"],
             "base": E.get("_AD_BASE") or "main",
             "model": E["_AD_MODEL"],
             "cwd": real_cwd,
@@ -3963,7 +3976,7 @@ def write_meta():
     meta = {
         "task": E["_AD_TASK"],
         "repo": E["_AD_REPO"],
-        "branch": "agy/" + E["_AD_TASK"],
+        "branch": "workro/" + E["_AD_TASK"],
         "base": E.get("_AD_BASE") or "main",
         "model": E["_AD_MODEL"],
         "terminal": handle,
@@ -4039,24 +4052,24 @@ EOT
 read -r -d '' PREAMBLE <<'EOT'
 【Agy 云端执行者固定约束（脚本自动加入，优先于下文）】
 - GitHub 凭据约定：云端环境已预置 Antigravity GitHub 插件凭据（按项目范围授权，无需等待或配置任何部署私钥）；直接使用现有凭据执行 git 操作，未挂载仓库会返回 403，遇 403 即停止并汇报。
-- 直接使用现有凭据从 https://github.com/@REPO@ 克隆仓库，从 origin/@BASE@ 建分支 agy/@TASK@。
-- 只推 agy/@TASK@ 这一个分支；不开 PR；不推默认分支 main；不 force-push；不打 tag、不删分支、不改仓库设置。
+- 直接使用现有凭据从 https://github.com/@REPO@ 克隆仓库，从 origin/@BASE@ 建分支 workro/@TASK@。
+- 只推 workro/@TASK@ 这一个分支；不开 PR；不推默认分支 main；不 force-push；不打 tag、不删分支、不改仓库设置。
 - 不新增依赖；不改下文任务书「允许写入的文件」清单外的文件（CLOUD_ASK.md 除外，仅用于提问）。
 - 验收在 macOS（自带 bash 3.2、BSD 工具、python 3.9）上运行，代码在 Linux 上也要能运行：禁用 GNU 独有选项与 macOS 缺失命令（详情见自动附上的共用结尾 prompt-tail.md）；确需双平台 stat 时先试 -c 再退 -f（顺序不可颠倒）；路径比较两侧都取物理路径（cd "$p" && pwd -P）；python 一律 python3 -I -B。
 - 先跑验收命令记下基线；改完再跑，必须全绿才算完成。
-- 推送后用 git ls-remote origin refs/heads/agy/@TASK@ 核对，并在最终回复里贴出该行。
-- 最终汇报最后单独一行输出：把 @DONE_WORDS@ @DONE_COUNT@个词用连字符连起来，后面空一格跟分支名 agy/@TASK@。
+- 推送后用 git ls-remote origin refs/heads/workro/@TASK@ 核对，并在最终回复里贴出该行。
+- 最终汇报最后单独一行输出：把 @DONE_WORDS@ @DONE_COUNT@个词用连字符连起来，后面空一格跟分支名 workro/@TASK@。
 EOT
 # 本机执行模式的固定前言：不送密钥、不克隆、不推送（由脚本在回收时核对并推送）。
 read -r -d '' PREAMBLE_LOCAL <<'EOT'
 【Agy 本机执行者固定约束（脚本自动加入，优先于下文）】
-- 当前目录是脚本为本任务新建的独占克隆，已检出分支 agy/@TASK@（从 origin/@BASE@ 建）。只在当前目录工作，不碰目录外的任何文件（包括家目录、其他仓库与系统目录）。
-- 只提交不推送：改完在 agy/@TASK@ 上提交（提交说明中文，不带署名行）；不要 git push、不开 PR、不切换或新建其他分支、不改 git 远端与配置。推送由脚本在核对改动范围后完成。
+- 当前目录是脚本为本任务新建的独占克隆，已检出分支 workro/@TASK@（从 origin/@BASE@ 建）。只在当前目录工作，不碰目录外的任何文件（包括家目录、其他仓库与系统目录）。
+- 只提交不推送：改完在 workro/@TASK@ 上提交（提交说明中文，不带署名行）；不要 git push、不开 PR、不切换或新建其他分支、不改 git 远端与配置。推送由脚本在核对改动范围后完成。
 - 不用 sudo；不启动或停止任何服务（systemctl、launchctl、docker、常驻后台进程都不碰）；不安装软件，不新增依赖。
 - 不改下文任务书「允许写入的文件」清单外的文件（CLOUD_ASK.md 除外，仅用于提问）；越界的改动不会被推送。
 - 验收在 macOS（自带 bash 3.2、BSD 工具、python 3.9）上运行，代码在 Linux 上也要能运行：禁用 GNU 独有选项与 macOS 缺失命令（详情见自动附上的共用结尾 prompt-tail.md）；确需双平台 stat 时先试 -c 再退 -f（顺序不可颠倒）；路径比较两侧都取物理路径（cd "$p" && pwd -P）；python 一律 python3 -I -B。
 - 先跑验收命令记下基线；改完再跑，必须全绿才算完成。
-- 最终汇报最后单独一行输出：把 @DONE_WORDS@ @DONE_COUNT@个词用连字符连起来，后面空一格跟分支名 agy/@TASK@。
+- 最终汇报最后单独一行输出：把 @DONE_WORDS@ @DONE_COUNT@个词用连字符连起来，后面空一格跟分支名 workro/@TASK@。
 EOT
 [ "${WHERE}" != "local" ] || PREAMBLE="${PREAMBLE_LOCAL}"
 # 完成标记按词用顿号列出（跟随 --done-marker），词数写成中文数字。
@@ -4225,7 +4238,7 @@ dgit() {
   fi
 }
 
-# ---- 5 引用快照（失败关闭；记录派发前 agy/<task> 的基线 SHA 供 wait 判定新提交）----
+# ---- 5 引用快照（失败关闭；记录派发前 workro/<task> 的基线 SHA 供 wait 判定新提交）----
 REMOTE="${C_REMOTE_PREFIX}${REPO}.git"
 if [ "${WHERE}" = "local" ] && [ -n "${KEY_FILE}" ]; then
   REMOTE="${C_SSH_REMOTE_PREFIX}${REPO}.git"
@@ -4343,10 +4356,32 @@ if [ "${WHERE}" = "local" ]; then
   CLONE_DIR=$(mktemp -d "${C_STATE_DIR}/agy-work/${TASK}.XXXXXX") || die 2 "无法创建克隆目录"
   CLONE_DIR=$(cd "${CLONE_DIR}" && pwd -P) || die 2 "无法取得克隆目录物理路径"
   dgit clone -q --no-tags -- "${REMOTE}" "${CLONE_DIR}" > /dev/null 2>&1 || die 2 "克隆 ${REPO} 失败（本机执行模式）"
-  "${C_GIT}" -C "${CLONE_DIR}" checkout -q -b "${BRANCH}" "origin/${BASE:-main}" > /dev/null 2>&1 \
-    || die 2 "无法从 origin/${BASE:-main} 建任务分支 ${BRANCH}"
-  "${C_GIT}" -C "${CLONE_DIR}" config user.name agy-local && \
-    "${C_GIT}" -C "${CLONE_DIR}" config user.email "${WORKRO_LOCAL_GIT_EMAIL:?set by operator config}" || die 2 "无法设置克隆的提交身份"
+  _base_ref="${BASE:-main}"
+  _base_is_sha=0
+  case "${_base_ref}" in
+    *[!0123456789abcdefABCDEF]*|'') ;;
+    *) [ "${#_base_ref}" -eq 40 ] && _base_is_sha=1 ;;
+  esac
+  if [ "${_base_is_sha}" = 1 ]; then
+    if ! "${C_GIT}" -C "${CLONE_DIR}" cat-file -e "${_base_ref}^{commit}" 2>/dev/null; then
+      dgit -C "${CLONE_DIR}" fetch -q --no-tags --depth=1 origin "${_base_ref}" > /dev/null 2>&1 \
+        || die 2 "无法从远端获取基线提交 ${_base_ref}"
+    fi
+    [ "$("${C_GIT}" -C "${CLONE_DIR}" cat-file -t "${_base_ref}" 2>/dev/null)" = "commit" ] \
+      || die 2 "基线提交 ${_base_ref} 不存在或不是提交对象"
+    "${C_GIT}" -C "${CLONE_DIR}" checkout -q --detach "${_base_ref}" > /dev/null 2>&1 \
+      || die 2 "无法检出基线提交 ${_base_ref}"
+    _base_low=$(printf '%s' "${_base_ref}" | tr '[:upper:]' '[:lower:]')
+    _head_sha=$("${C_GIT}" -C "${CLONE_DIR}" rev-parse HEAD 2>/dev/null) || die 2 "读不到基线提交"
+    [ "${_head_sha}" = "${_base_low}" ] || die 2 "检出后的基线提交 ${_head_sha} 与指定的 ${_base_ref} 不符"
+    "${C_GIT}" -C "${CLONE_DIR}" checkout -q -b "${BRANCH}" > /dev/null 2>&1 \
+      || die 2 "无法从基线提交 ${_base_ref} 建任务分支 ${BRANCH}"
+  else
+    "${C_GIT}" -C "${CLONE_DIR}" checkout -q -b "${BRANCH}" "origin/${_base_ref}" > /dev/null 2>&1 \
+      || die 2 "无法从 origin/${_base_ref} 建任务分支 ${BRANCH}"
+  fi
+  "${C_GIT}" -C "${CLONE_DIR}" config user.name Workro && \
+    "${C_GIT}" -C "${CLONE_DIR}" config user.email "noreply@${C_GIT_NOREPLY_DOMAIN}" || die 2 "无法设置克隆的提交身份"
   BASE_SHA=$("${C_GIT}" -C "${CLONE_DIR}" rev-parse HEAD) || die 2 "读不到基线提交"
   [ -z "${BEFORE_BRANCH_SHA}" ] || printf 'WARN: 远端已有 %s，推送时可能因历史不同被拒（退出 23）\n' "${BRANCH}" >&2
 fi

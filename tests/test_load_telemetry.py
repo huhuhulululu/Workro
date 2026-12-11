@@ -61,3 +61,25 @@ class LocalLoadTests(unittest.TestCase):
                     self.assertEqual(load_telemetry.local_load_delta(before, after), {
                         "loadavg": None, "writer_processes": 1,
                     })
+
+    def test_parse_and_delta_from_before_handle_missing_or_valid_samples(self):
+        before = {"loadavg": [1.0, 2.0, 3.0], "writer_processes": 2}
+        after = {"loadavg": [1.5, 1.5, 3.0], "writer_processes": 1}
+        with patch.object(load_telemetry, "sample_local_load", return_value=after) as sample:
+            self.assertEqual(
+                load_telemetry.delta_from_before(before),
+                {"loadavg": [0.5, -0.5, 0.0], "writer_processes": -1},
+            )
+            sample.assert_called_once_with()
+        with patch.object(load_telemetry, "sample_local_load") as sample:
+            for absent_or_bad in (
+                None,
+                {},
+                {"loadavg": [1.0, 2.0], "writer_processes": 1},
+                {"loadavg": [1.0, float("nan"), 3.0], "writer_processes": 1},
+                {"loadavg": [1.0, 2.0, 3.0], "writer_processes": True},
+                {"loadavg": [1.0, 2.0, 3.0], "writer_processes": 1, "extra": 0},
+            ):
+                with self.subTest(raw=absent_or_bad):
+                    self.assertIsNone(load_telemetry.delta_from_before(absent_or_bad))
+            sample.assert_not_called()

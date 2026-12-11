@@ -33,6 +33,7 @@ def _write_exec(path: Path, body: str) -> None:
 def _init_git_repo(repo_dir: Path) -> str:
     repo_dir.mkdir(parents=True, exist_ok=True)
     (repo_dir / "note.txt").write_text("hello\n", encoding="utf-8")
+    (repo_dir / "AGENTS.md").write_text("# Synthetic Repo Rules\nFollow task scope.\n", encoding="utf-8")
     env = {
         "PATH": os.environ.get("PATH", ""),
         "HOME": str(repo_dir.parent),
@@ -539,6 +540,7 @@ class WorkroRunMixedDataLevelEndToEndTests(unittest.TestCase):
         limits = {
             "freshness_s": {"value": 600, "source": "default-unsourced"},
             "local_workers": {"value": [4, 4], "source": "default-unsourced"},
+            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 4}},
             "external_procs": {"value": 9999, "source": "default-unsourced"},
         }
         local_exec = {
@@ -550,7 +552,7 @@ class WorkroRunMixedDataLevelEndToEndTests(unittest.TestCase):
             "remote_dispatch": {
                 "script": str(FAKE_AGY_DISPATCH),
                 "host": "synth-remote-host",
-                "worktree": "synth-wt/slot-1",
+                "worktree": f"id:wt-1::{self.repo_dir}",
                 "where": "cloud",
                 "wait_timeout_s": 60,
             },
@@ -596,6 +598,10 @@ class WorkroRunMixedDataLevelEndToEndTests(unittest.TestCase):
             self.stub_bin / "gh",
             FAKE_GH_TEMPLATE.format(python=sys.executable, state_file=str(self.gh_state), log_file=str(self.gh_log)),
         )
+        _write_exec(
+            self.stub_bin / "ssh",
+            '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n',
+        )
         return tip_sha, diff_sha
 
     def _env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -622,7 +628,7 @@ class WorkroRunMixedDataLevelEndToEndTests(unittest.TestCase):
         return calls
 
     def test_batch_mixes_local_only_and_cloud_tasks_end_to_end(self) -> None:
-        branch = "agy/mix-cloud-impl"
+        branch = "workro/mix-2-impl"
         tip_sha, _ = self._setup_stack(branch)
 
         spec_local = self.tmp / "spec-local.json"

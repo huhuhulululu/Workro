@@ -815,6 +815,7 @@ class WorkroRunReviewFallbackRealStackTests(unittest.TestCase):
             self.home,
             {
                 "src/scoped.py": "scoped_sym = 1\n",
+                "AGENTS.md": "# Synthetic Repo Rules\nFollow task scope.\n",
             },
         )
         self.bare_remote = self.tmp / "remote.git"
@@ -859,6 +860,7 @@ class WorkroRunReviewFallbackRealStackTests(unittest.TestCase):
         limits = {
             "freshness_s": {"value": 600, "source": "default-unsourced"},
             "local_workers": {"value": [4, 4], "source": "default-unsourced"},
+            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 4}},
             "external_procs": {"value": 9999, "source": "default-unsourced"},
         }
         local_exec = {

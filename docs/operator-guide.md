@@ -19,11 +19,14 @@
 | `git_push_failed` | `open-pr` 从干净仓向 `repo_push_urls` 推分支失败（远端拒绝、认证失败、凭据助手配置错误或无权限） | `local-exec.json` 的 `repo_push_urls` 与 `push_credential`、命令 stderr 脱敏详情 | 核对 `repo_push_urls` 主机与 `push_credential.host` 一致及助手可执行；若走系统钥匙串见下文第 3 节；`open-pr` 推送失败不会作废已有 `accept`，修好后重跑 `open-pr` |
 | 远端 `collect` 退出码 `20` | `needs_human`：代理提问（`CLOUD_ASK.md`）、卡住无新提交或本地改动越界；账本记 `state: "retryable_failed"` / `status: "backpressure"`（非 `unknown_submitted`），返回 `retryable: true` 且仍绑定原终端 | stderr 打印的 `CLOUD_ASK.md`、脱敏 `reason`、远端终端画面与日志 | **只重收，切勿重新 `dispatch`**；人工回复/处理后运行 `workro collect <node>` 或用原 `--run-id`/`--state-dir` 重跑 `bin/workro-run`，在同一终端继续收集 |
 | 远端 `collect` 退出码 `24` | `ref_scope_or_snapshot`：缺少派前引用快照或远端引用范围核查失败；账本记 `state: "retryable_failed"` / `status: "backpressure"`（非 `unknown_submitted`），返回 `retryable: true` 且仍绑定原终端 | stderr 脱敏 `reason` 与目标仓/挂载仓远端引用列表 | **只重收，切勿重新 `dispatch`**；核查并恢复异常引用或补齐快照状态后，运行 `workro collect <node>` 或用原 `--run-id`/`--state-dir` 重跑 `bin/workro-run`，在同一终端继续收集 |
+| `remote_a_requires_agy` | `remote-a` 仅允许 `agy`（经 `agy-dispatch.sh`）以及已配置合法 `orca` 块的 `codex`/`grok`（经 Orca 受监督 worker CLI）。`claude`、`cursor` 等其余代理保持排除，已记账的旧路由也会在启动前被拒绝 | `workro route` 的 `excluded`、`workro dispatch` 的 `reason` | 重新路由至可用的本机通道，或使用符合任务条件的 `agy-remote` / 已配置 `orca` 块的 `codex-remote`/`grok-remote` |
+| `remote_a_orca_unconfigured` | `remote-a` 上的 `codex`/`grok` 属于**实验性（experimental）**路径（see the follow-up issue linked from PR #38），需要 `WORKRO_CONFIG_DIR/local-exec.json` 中存在合法顶层 `orca` 块、显式设置 `"enabled": true`（必填布尔值，默认 `false`），且对应代理列在 `orca.agents` 中；缺失、未启用或校验失败时路由、体检、派发、回收、回执与释放均失败关闭 | `WORKRO_CONFIG_DIR/local-exec.json` 的 `orca` 块、`workro route` 的 `excluded`、`workro doctor` 的 findings | 若暂不启用实验性 Orca 路径，保持省略或 `"enabled": false` 并改用其他可用通道；若确需试用，在 `local-exec.json` 补齐 `orca` 块并显式设 `"enabled": true`（见第 8.5 节） |
+| `orca_submit_unknown` | `remote-a` 的 `orca orchestration worker-start` 超时、被信号中止或返回不确定结果时，当前 attempt 记为终态失败（记录观测到的 `dispatchId`（如有）与 Orca 环境，通过正常终态失败记账释放槽位，**绝不重提同一 attempt**）；但远端可能已有受监督 worker 启动并仍在运行 | `<state_dir>/ledger.jsonl` 中对应 attempt 的 `orca_submit_unknown:env=<environment>` 记录、远端 Orca worker 列表 | 先运行 `orca orchestration worker-list --on <environment> --json` 检查是否残留仍在运行的 worker，必要时用 `orca orchestration worker-show --dispatch <id> --json` 与 `worker-stop`/`worker-release` 清理后，再按常规重试下一 attempt（`bin/workro-run --retry-failed`） |
 | `remote_host_changed` | `workro collect <node>`（`remote_dispatch.collect_remote`）发现按当前 `local-exec.json` 解析出的主机绑定（`remote_dispatch._host_binding`，含 `remote_dispatch.host` 与 `remote_dispatch_by_lane.<lane>.host`）与账本 `submit` 记录的绑定不一致（包括有 `host` 派发后改用无 `host` 配置回收，以及无 `host` 派发绑定 `remote_host_none` 后改用有 `host` 配置回收），拒绝执行 `wait`（不写账本） | `WORKRO_CONFIG_DIR/local-exec.json` 的 `remote_dispatch` / `remote_dispatch_by_lane` 与账本 `submit` 事件 `reason` | 将配置恢复为派发时的原 `host` 或原无 `host` 覆盖（见第 8 节）后再运行 `workro collect <node>` |
 | `invalid_verdict_schema` | 审查裁决 JSON 不符合严格 5 键模式（仅允许 `repo`、`base`、`tip`、`diff_sha256`、`verdict`，不可多键/少键，且 `repo` 为 `owner/name`、`base`/`tip` 为合法 SHA、`diff_sha256` 为 64 位十六进制） | `<state_dir>/verdicts/...` 对应裁决文件（及 `receipt.report_path`）、`accept` 输出的 `detail` | 修正或重跑审查节点，确保输出精确 5 键且各字段格式与写者 `base`/`tip` 匹配 |
-| `workro_inflight_cap` | 账本在途派发数已达 `limits.json` 上限：总量 `>= max_inflight_dispatches`（默认 `3`），或目标 `placement` 在途数 `>= max_inflight_dispatches_by_placement[<placement>]`（两者**同时生效**）。`workro dispatch` 零写入拒派（退出码 `1`，`dispatched: false`、`dispatch_outcome: "refused"`、`reason: "workro_inflight_cap"`）；`bin/workro-run` 不自动等待重试，直接以 `rc=1` 退出并在 stderr 打印 `workro-run: dispatch <node> failed (rc=1): workro_inflight_cap` 与 `Next command: ...` | `workro --state-dir <state_dir> status`、`<state_dir>/ledger.jsonl`（未收终态 `receipt` 的 `submit` 及占槽的 `unknown_submitted`/`backpressure`）、`WORKRO_CONFIG_DIR/limits.json`、`bin/workro-run` stderr | 等待现有在途任务完成并写入终态 `receipt`（或排查卡住的 `unknown_submitted` 槽位）；若硬件确有余量，按第 6 节同时调高 `limits.json` 的 `max_inflight_dispatches` 与对应 `max_inflight_dispatches_by_placement`（单台 4 核远端主机建议不超过 `5`，继续扩容应分流到另一个 `placement`），再重跑 `Next command` 或按原 `--run-id`/`--state-dir` 续跑 |
-| `invalid threshold in limits.json` | `limits.json` 中阈值格式不合法（例如 `max_inflight_dispatches` 非正整数，或 `max_inflight_dispatches_by_placement` 映射/包装对象畸形）时**失败关闭**，`workro dispatch` 零写入拒派（退出码 `1`，不启动写者/远端脚本）；若 `local_workers`/`external_procs` 等基础阈值畸形则会在 `route` 阶段即被拒 | `WORKRO_CONFIG_DIR/limits.json`、`bin/workro-run` stderr（`dispatch <node> failed (rc=1): invalid threshold in limits.json`） | 按第 6 节修正 `limits.json`：确保 `max_inflight_dispatches` 为正整数、`max_inflight_dispatches_by_placement` 键为不含空白的非空字符串且值为严格正整数（包装形式仅允许 `value`/`source`/`trial_until`），修好后重试 |
-| `cursor_cloud_rate_limit` / `cursor_cloud_retry_cap` | `cursor_cloud` 派发脚本返回退出码 `8`（限流）且 stdout 未产出有效 `agent` 时，记 `before_submit_point`/`backpressure` 回执并释放写前声明（可重试，重试自动改用带 attempt 后缀的分支 `cursor/<task>-attempt-<n>`）；单节点累计达到 `3` 次可重试退避后继续派发会以 `cursor_cloud_retry_cap` 零写入拒绝 | `<state_dir>/ledger.jsonl`、`workro dispatch` 输出与 stderr 脱敏尾行 | 稍后重试；触及 `cursor_cloud_retry_cap` 后勿强行重试同一节点，详见第 9 节 |
+| `workro_inflight_cap` | 账本在途派发数已达 `limits.json` 上限：总量 `>= max_inflight_dispatches`（默认四个平面上限之和），或目标 `placement` 在途数 `>= max_inflight_dispatches_by_placement[<placement>]`；`remote` 还限制所有非本机在途派发。`workro dispatch` 零写入拒派（退出码 `1`，`dispatched: false`、`dispatch_outcome: "refused"`、`reason: "workro_inflight_cap"`）；`bin/workro-run` 非批处理模式不自动等待重试，直接以 `rc=1` 退出并在 stderr 打印 `workro-run: dispatch <node> failed (rc=1): workro_inflight_cap` 与 `Next command: ...` | `workro --state-dir <state_dir> status`、`<state_dir>/ledger.jsonl`（未收终态 `receipt` 的 `submit` 及占槽的 `unknown_submitted`/`backpressure`）、`WORKRO_CONFIG_DIR/limits.json`、`bin/workro-run` stderr | 等待现有在途任务完成并写入终态 `receipt`（或排查卡住的 `unknown_submitted` 槽位）；若硬件确有余量，按第 6 节同时调高 `limits.json` 的 `max_inflight_dispatches` 与对应 `max_inflight_dispatches_by_placement`（单台 4 核远端主机建议不超过 `5`，继续扩容应分流到另一个 `placement`），再重跑 `Next command` 或按原 `--run-id`/`--state-dir` 续跑 |
+| `invalid threshold in limits.json` | `limits.json` 中阈值格式不合法（例如 `max_inflight_dispatches` 非正整数，或 `max_inflight_dispatches_by_placement` 映射/包装对象畸形）时**失败关闭**，`workro dispatch` 零写入拒派（退出码 `1`，不启动写者/远端脚本）；缺失或畸形的 `plane_caps` 也会在 `route` 阶段被拒，错误指出对应的平面键 | `WORKRO_CONFIG_DIR/limits.json`、`bin/workro-run` stderr（`dispatch <node> failed (rc=1): invalid threshold in limits.json`） | 按第 6 节修正 `limits.json`：先检查 `plane_caps.value`，再确保 `max_inflight_dispatches` 为正整数、`max_inflight_dispatches_by_placement` 键为不含空白的非空字符串且值为严格正整数（包装形式仅允许 `value`/`source`/`trial_until`），修好后重试 |
+| `cursor_cloud_rate_limit` / `cursor_cloud_retry_cap` | `cursor_cloud` 派发脚本返回退出码 `8`（限流）且 stdout 未产出有效 `agent` 时，记 `before_submit_point`/`backpressure` 回执并释放写前声明（可重试，重试自动改用带 attempt 后缀的分支 `workro/<task>-attempt-<n>`）；单节点累计达到 `3` 次可重试退避后继续派发会以 `cursor_cloud_retry_cap` 零写入拒绝 | `<state_dir>/ledger.jsonl`、`workro dispatch` 输出与 stderr 脱敏尾行 | 稍后重试；触及 `cursor_cloud_retry_cap` 后勿强行重试同一节点，详见第 9 节 |
 | `cursor_cloud_network`（退出码 `9`） | `cursor_cloud` 派发脚本返回退出码 `9`（网络异常）时，因请求可能已抵达远端，**不可自动重试**，记入 `unknown_submitted`（`status: "needs_you"`，保留槽位） | `workro status`、`<state_dir>/ledger.jsonl`、远端 Cursor 代理控制台与目标仓远端分支 | **严禁直接重新 `dispatch`**；先人工核实远端是否已创建代理或推送分支后再处置，详见第 9 节 |
 | `cursor_stale_head` / `cursor_head_not_descendant` / `cursor_out_of_scope` / `cursor_fetch_failed` | `cursor_cloud.collect_cursor_cloud` 在 `<state_dir>/cursor_scratch/` 临时裸仓预检失败：远端分支仍是派发前旧头或等于基线（`cursor_stale_head`）、拉取失败（`cursor_fetch_failed`）、远端提交不是派发 `base_sha` 的后代（`cursor_head_not_descendant`）、或改动路径越出 `owned_files`/命中禁止的 `.git` 路径（`cursor_out_of_scope`）；均写终态 `failed` 回执 | `<state_dir>/ledger.jsonl`、`workro collect <node>` 输出、远端分支提交历史与 `owned_files` | 核查远端分支相对派发 `base_sha` 的提交与改动范围，修复或另开新节点重新派发（详见第 9 节） |
 | `cursor_cloud_collect_timeout`（退出码 `124`） | `cursor_cloud.collect_cursor_cloud` 在 `wait_timeout_s` 内未观测到连续两次 `git ls-remote` 一致的稳定头，写可重收 `backpressure` 回执（`state: "retryable_failed"`、`retryable: true`） | `<state_dir>/ledger.jsonl`、`WORKRO_CONFIG_DIR/local-exec.json` 的 `cursor_cloud.wait_timeout_s`/`poll_s` | **只重收，切勿重新 `dispatch`**；确认远端任务仍在运行或已推送后重跑 `workro collect <node>`（详见第 9 节） |
@@ -78,7 +81,6 @@
 | `WORKRO_REMOTE_VENDOR_ROOT` | 远端机器上的 `vendor/legacy` 根目录路径（用于定位远端 `${remote_vendor_root}/scripts/cloud/agy-dispatch.sh`，优先于 `WORKRO_VENDOR_ROOT`） | 远端目录布局与本机不同时必填；与 `WORKRO_VENDOR_ROOT` 均未设时失败关闭 | `/path/to/remote-workro/vendor/legacy` |
 | `WORKRO_REMOTE_REPO_POLICY` | `--host` 转发时映射为远端 `WORKRO_REPO_POLICY`（远端仓库策略 JSON 文件路径） | 未设时不转发；远端未另配时远端出机门失败关闭 | `/path/to/remote-config/legacy-repo-policy.json` |
 | `WORKRO_REMOTE_CLOUD_LANE_FILE` | `--host` 转发时映射为远端 `WORKRO_CLOUD_LANE_FILE`（远端允许上云仓库清单文件路径） | 未设时不转发；远端未另配时远端出机门失败关闭 | `/path/to/remote-config/cloud-lane.md` |
-| `WORKRO_REMOTE_LOCAL_GIT_EMAIL` | `--host` 转发时映射为远端 `WORKRO_LOCAL_GIT_EMAIL`（远端 `--where local` 建独占克隆时设置的 `git config user.email`） | 远端使用 `--where local` 时必填；未设时不转发，远端未配时失败关闭 | `<operator-git-email>` |
 | `WORKRO_REMOTE_POLICY_REQUIRED` | `--host` 转发时映射为远端 `WORKRO_POLICY_REQUIRED`（空格分隔的策略文件必含条目键，防止策略文件被清空或漏条目） | **可选**；未设时不转发 | `owner/repo-a owner/repo-b` |
 
 > 说明：远端使用 `--where cloud` 时，`host_forward` 白名单另支持 `WORKRO_REMOTE_ATTACHED_REPOS`（映射为远端 `WORKRO_ATTACHED_REPOS`，无附加仓时可显式设为空串 `""`）及可选的 `WORKRO_REMOTE_SSH_REMOTE_PREFIX`（映射为远端 `WORKRO_SSH_REMOTE_PREFIX`）。
@@ -101,7 +103,6 @@ WORKRO_REMOTE_HOST="host-x"
 WORKRO_REMOTE_VENDOR_ROOT="/path/to/remote-workro/vendor/legacy"
 WORKRO_REMOTE_REPO_POLICY="/path/to/remote-config/legacy-repo-policy.json"
 WORKRO_REMOTE_CLOUD_LANE_FILE="/path/to/remote-config/cloud-lane.md"
-WORKRO_REMOTE_LOCAL_GIT_EMAIL="<operator-git-email>"
 # 可选：策略文件必含条目键（空格分隔）
 # WORKRO_REMOTE_POLICY_REQUIRED="owner/repo-a owner/repo-b"
 ```
@@ -152,12 +153,14 @@ bin/workro-run \
 
 | 键 | 必填 / 默认 | 作用与校验规则 |
 |---|---|---|
-| `max_inflight_dispatches` | 可选（默认 `3`） | **全局总量上限**（所有 `placement` 合计）。须为严格正整数（`> 0`，拒绝 `0`/负数/布尔/浮点/字符串）；支持直接写整数或包装形式 `{"value": <正整数>, "source": "..."}`。 |
+| `plane_caps` | 必填 | 仅接受 `{"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}}`；四个平面须齐全且值为严格正整数，`local` 须等于 `local_workers` 硬上限。可选 `source`、`trial_until` 元数据。 |
+| `max_inflight_dispatches` | 可选（默认四个平面上限之和） | **全局总量上限**（所有 `placement` 合计）。须为严格正整数（`> 0`，拒绝 `0`/负数/布尔/浮点/字符串）；支持直接写整数或包装形式 `{"value": <正整数>, "source": "..."}`。 |
 | `max_inflight_dispatches_by_placement` | 可选（默认不设分位点上限） | **按 `placement` 的分位点上限映射**（例如 `{"local": 3, "agy_cloud": 5}`），**在全局总量 `max_inflight_dispatches` 之外叠加生效**。键须为不含空白的非空 `placement` 名，值须为严格正整数；空对象 `{}` 合法且等同不设分位点上限。支持直接写对象或包装形式 `{"value": {...}, "source": "..."}`（包装对象仅允许 `value`、`source`、`trial_until` 键，其中 `value` 须为映射对象，可选 `source`/`trial_until` 须为非空无首尾空白字符串，不得混入其他键）。 |
 
 ### 6.1 校验、计数与失败关闭规则
 
-- **总量与分位点同时生效**：派发前先检查全局在途总数 `>= max_inflight_dispatches`；未超总量时，若目标 `placement` 在 `max_inflight_dispatches_by_placement` 中有配置，再检查该 `placement` 在途数 `>= cap[placement]`。未列入映射的 `placement` 无单独上限，但仍受全局总量 `max_inflight_dispatches` 约束。因此若把 `agy_cloud` 设为 `5` 却省略 `max_inflight_dispatches`，默认总量 `3` 仍会在第 4 个并发派发时拒派；要同时跑本机 `3` 与远端 `5`，须同步调高 `max_inflight_dispatches`（如 `8`）。
+- **总量与分位点同时生效**：派发将 `plane_caps.value` 合入分位点上限，同名键取较小值；`remote` 同时限制全部非本机在途派发。全局总量上限与分位点上限叠加。批处理有 `plane_caps` 时以四个平面上限之和限制并发；旧配置仅在计算批处理池大小且未配置 `plane_caps` 时回退到 `local_workers` 硬上限。
+- **平面配置失败关闭**：加载配置、路由及派发均拒绝缺失或畸形的 `plane_caps`，错误会指出缺失或无效的平面键。
 - **占槽与释槽边界**：从写入 `submit`（`status: "submitted"`）起占槽，直到收到绑定的终态 `receipt` 才释放。调度 `claim`、租约 `release`、可重收 `backpressure`/`before_submit_point` 回执（如远端 `collect` 退出码 `20`/`24`）以及 `unknown_submitted` **都不会**释放槽位。`local` 会统计所有路由到 `placement: "local"` 的本机通道（包括自定义本机 lane ID）。
 - **畸形配置失败关闭（fail closed）**：若 `max_inflight_dispatches` 非正整数，或 `max_inflight_dispatches_by_placement` 不是映射对象、含空键/空白键、含 `0`/负数/布尔/浮点/字符串/嵌套对象值，或包装对象缺 `value`/带非法键/非字符串元数据，`workro dispatch` 会直接拒派（退出码 `1`，`reason: "invalid threshold in limits.json"`），不写任何账本事件、不启动写者或远端脚本。
 
@@ -169,6 +172,7 @@ bin/workro-run \
 {
   "freshness_s": { "value": 600, "source": "default-unsourced" },
   "local_workers": { "value": [2, 3], "source": "default-unsourced" },
+  "plane_caps": { "value": { "cloud": 3, "remote": 5, "vm": 3, "local": 3 } },
   "external_procs": { "value": 12, "source": "ops" },
   "max_inflight_dispatches": { "value": 8, "source": "ops" },
   "max_inflight_dispatches_by_placement": {
@@ -181,7 +185,7 @@ bin/workro-run \
 }
 ```
 
-扁平形式（同样被 `src/workro/dispatch.py` 接受，仅列出相关键）：
+仅可选的派发上限支持扁平形式（`plane_caps` 仍须保持包装形式）：
 
 ```json
 {
@@ -195,7 +199,7 @@ bin/workro-run \
 
 ### 6.3 拒派在 `bin/workro-run` 输出中的表现
 
-触及总量或分位点上限时，`workro dispatch` 返回退出码 `1` 并向 stdout 输出 JSON（如 `{"dispatched": false, "dispatch_outcome": "refused", "reason": "workro_inflight_cap"}`），账本零写入。`bin/workro-run` 不会对 `workro_inflight_cap` 自动等待重试，而是直接以退出码 `1` 失败并在 **stderr** 输出：
+触及总量或分位点上限时，`workro dispatch` 返回退出码 `1` 并向 stdout 输出 JSON（如 `{"dispatched": false, "dispatch_outcome": "refused", "reason": "workro_inflight_cap"}`），账本零写入。非批处理模式下，`bin/workro-run` 不会对 `workro_inflight_cap` 自动等待重试，而是直接以退出码 `1` 失败并在 **stderr** 输出：
 
 ```text
 workro-run: dispatch <node> failed (rc=1): workro_inflight_cap
@@ -379,10 +383,50 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 
 ### 8.4 宿主机 `worktree` 必须为专用 Orca worktree（严禁指向已注册仓库）
 
-- 对绝对路径、`path:<绝对路径>` 和 `id:<project-id>::<绝对路径>`，派发前在实际运行脚本的宿主机检查目录是否为 Git 工作树根目录；有 `host` 时经非交互 SSH，无 `host` 时在本机检查。`remote_worktree_not_git` 表示该路径不是工作树根目录；`remote_worktree_preflight_failed` / `remote_worktree_preflight_timeout` 表示未能完成检查。检查失败不会启动任务或记为已提交。其他 Orca 选择器仍由 Orca 解析。
+- 宿主机 `worktree` 选择器必须包含绝对路径（绝对路径、`path:<绝对路径>` 或 `id:<project-id>::<绝对路径>`）；派发前会在实际运行脚本的宿主机检查该目录是否为 Git 工作树根目录并读取校验工作树内 `AGENTS.md` 的规则摘要（有 `host` 时经非交互 SSH，无 `host` 时在本机检查）。非绝对选择器会在派发前失败即关闭拒绝（`rules_digest_unverifiable_remote_selector`）；`remote_worktree_not_git` 表示该路径不是工作树根目录，`rules_file_unreadable` / `rules_digest_mismatch` 表示 `AGENTS.md` 不可读或与期望摘要不一致，`remote_worktree_preflight_failed` / `remote_worktree_preflight_timeout` 表示未能完成检查。以上任一检查失败均不会启动任务或记为已提交。
 - `remote_push_or_verify_failed`（退出码 23）表示 `where: local` 的任务克隆推送失败，或推送后远端分支未通过核验。该原因码不包含原始输出；在宿主机用保留的克隆检查已有分支状态和已配置的非交互写权限，不要盲目重派。
 - 原生 Agy 云端派发时，宿主机 `remote_dispatch_by_lane.<lane>.worktree`（或继承自 `remote_dispatch.worktree`）所指的 Orca 工作区选择器（如 `id:<project-id>::<path>`）**必须是一个专用于云端派发终端的独立 Orca worktree**，**绝不能**指向 `local-exec.json` 中 `repos["owner/name"]` 已注册的主仓库检出目录。
 - 原因：`agy-dispatch.sh` 会在 `--worktree` 指定的 Orca 工作区中创建终端并运行 `agy --remote-agent`。复用已注册主仓会与本机写者/审查者的工作树隔离与 `preflight` 路径校验冲突，也容易引入脏工作树或终端竞争；使用专用 Orca worktree 可确保云端派发终端与本地仓库检出完全隔离。
+
+### 8.5 `remote-a` 经 Orca 受监督 worker 跑 Codex 与 Grok（`orca_remote`，实验性 / Experimental）
+
+> **实验性路径（Experimental）**：`remote-a` 经 Orca 受监督 worker CLI 运行 `codex`/`grok` 当前为实验性功能（see the follow-up issue linked from PR #38）。默认关闭；仅当 `WORKRO_CONFIG_DIR/local-exec.json` 顶层 `orca` 块显式设置 `"enabled": true` 时才放行，否则 `route` 保持返回 `remote_a_orca_unconfigured`，且派发（submit）、回收（collect）、回执（report）与释放（release）入口均不可达。
+
+`remote-a` 上的 `agy` 仍保持经 `agy-dispatch.sh` 派发不变；当 `WORKRO_CONFIG_DIR/local-exec.json` 存在合法的顶层 `orca` 对象且显式 `"enabled": true` 时，`remote-a` 上的 `codex` 与 `grok` 会经由 Orca 受监督 worker CLI（`worker-start` / `worker-show` / `worker-release`，全程参数数组无 shell）派发、轮询与释放，`claude` 与 `cursor` 仍保持排除。缺少配置、未启用（`"enabled": false` 或省略）或畸形配置时，`route.remote_dispatch_exclusion`、`workro doctor` 与 Orca 入口（submit/collect/report/release）统一失败关闭报 `remote_a_orca_unconfigured`。
+
+`local-exec.json` 的 `orca` 块字段（仅允许下列键，未知键失败关闭）：
+
+| 键 | 是否必填 / 默认值 | 说明与校验规则 |
+|---|---|---|
+| `enabled` | 必填布尔值（默认 `false`） | 实验性硬门开关，必须为布尔值且显式设为 `true` 才允许进入 `remote-a` Orca 路径；省略或 `false` 时返回 `remote_a_orca_unconfigured`，非布尔值报 `invalid_orca_enabled` |
+| `command` | 必填 | Orca CLI 命令名（如 `"orca"`）或绝对可执行路径；禁止 shell/解释器启动器、相对路径与空白 |
+| `environment` | 必填 | 传给 `worker-start --on <environment>` 的远端环境名（禁止 `"local"`），并持久化记录在账本 `submit` 事件中用于回收绑定校验 |
+| `repo_selectors` / `repo_selector` | 至少一项必填 | 传给 `--repo <selector>` 的 Orca 仓选择器（`id:<project-id>` 或 `name:<name>`）；优先按 `repo_selectors[<owner/name>]` 查找，缺项回退 `repo_selector` |
+| `agents` | 必填 | 允许在 `remote-a` 经 Orca 运行的非空去重列表，仅允许 `"codex"` 与 `"grok"` 的子集 |
+| `worker_identity` | 必填 | 中性提交身份对象 `{"name": "...", "email": "..."}`，写入任务 spec 指示远端 worker 提交身份，绝不写入命令行或账本 |
+| `poll_interval_s` | 可选（默认 `15`） | `worker-show` 轮询间隔秒数（`0 < v <= 3600`），受总回收截止时间约束 |
+| `timeouts` | 可选 | 超时配置对象，仅允许 `submit_s`（默认 `120`）、`poll_s`（默认 `30`）、`collect_s`（默认 `5400`）、`release_s`（默认 `30`） |
+| `base` | 可选 | 默认基线引用（未指定时回退节点 `base` / `dispatch.base_sha`） |
+
+通用配置占位示例（`local-exec.json` 片段）：
+
+```json
+{
+  "orca": {
+    "enabled": false,
+    "command": "orca",
+    "environment": "remote-a-env",
+    "repo_selectors": { "owner/name": "id:proj-remote-demo" },
+    "agents": ["codex", "grok"],
+    "worker_identity": { "name": "Workro", "email": "workro@localhost" },
+    "poll_interval_s": 15,
+    "timeouts": { "submit_s": 120, "poll_s": 30, "collect_s": 5400, "release_s": 30 }
+  }
+}
+```
+
+- **回收与环境绑定规则**：`submit` 事件持久化记录派发时的 Orca 环境（`orca_env:<environment>`），`collect_remote` 严格按提交记录的 `placement`/`agent` 与环境执行（绝不跨 Agy 与 Orca 路径，若当前配置环境变化则直接失败关闭报 `orca_environment_changed`）。单次回收内所有 `worker-show`、`git ls-remote` 与 `worker-release` 共用同一截止时间；`worker-show` 返回的 `dispatchId` 必须与记录句柄一致，`waitingOnHuman: true` 记为非终态可续收回执且不释放 worker，完成后只信任 `git ls-remote` 读出的 `refs/heads/workro/<task>` 提交 SHA（绝不信任 `lastReport`），且仅在 SHA 核验成功或 worker 终态失败后尽最大努力调用一次 `worker-release`（记入 `worker_release`）。
+- **`orca_submit_unknown` 运维处置（不做自动对账）**：当 `worker-start` 超时、被信号中止或返回不确定结果时，引擎将该 attempt 记为终态失败（原因 `orca_submit_unknown`，账本记录观测到的 `dispatchId`（如有）与 Orca 环境 `orca_submit_unknown:env=<environment>`），**绝不重提该 attempt**，并通过正常终态失败记账释放槽位（不影响并发上限、后续新 attempt 与 `bin/workro-run --retry-failed` 续跑）。由于请求可能已抵达远端并留下正在运行的 worker，运维人员在重试前应先执行 `orca orchestration worker-list --on <environment> --json` 核查远端是否有对应任务残留 worker；若存在，可用 `orca orchestration worker-show --dispatch <id> --json` 确认状态并按需执行 `orca orchestration worker-stop --dispatch <id>` / `worker-release --dispatch <id>`。
 
 ## 9. Cursor 云端落点（`cursor_cloud`）
 
@@ -395,7 +439,7 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 | 键 | 是否必填 / 默认值 | 说明与校验规则 |
 |---|---|---|
 | `dispatch_script` | 派发必填（`require_script=True`）；回收可选（`require_script=False`） | 已安装的 Cursor 派发脚本绝对路径（占位示例 `/path/to/cursor-dispatch.sh`）。经 `cursor_cloud._valid_script` 与 `remote_adapter.validate_entry_path` 校验：必须为绝对路径、不含 `..`、不是 shell/解释器启动器、不含密钥形态；路径祖先不得含符号链接（仅放行解析到 `/private/...` 的系统符号链接 `/tmp`、`/var`、`/etc`）；`os.lstat` 必须为常规文件（`S_ISREG`，拒绝符号链接及非普通文件），且 `check_exec=True` 时须具备可执行权限 |
-| `base` | 可选（默认 `None`） | 传给脚本 `--base` 的基线分支/引用标识（优先级：`node["base"]` > `cursor_cloud.base` > `dispatch.base_sha`），经 `remote_dispatch._valid_tok` 校验 |
+| `base` | 可选（默认 `None`） | 派发前用于解析起始提交并核验已提交 `AGENTS.md` 摘要的基线分支/引用标识（优先级：`node["base"]` > `cursor_cloud.base` > `dispatch.base_sha`，经 `remote_dispatch._valid_tok` 校验）；实际传给脚本 `--base` 的是已核验的不可变起始提交 SHA（`start_sha`），而非可变分支名 |
 | `wait_timeout_s` | 可选（默认 `5400.0`，即 `DEFAULT_WAIT_TIMEOUT_S`） | 回收阶段等待远端分支头稳定的超时秒数，须为 `0 < v <= 86400.0` 的数值（拒绝布尔值） |
 | `poll_s` | 可选（默认 `15.0`，即 `DEFAULT_POLL_S`） | 回收阶段 `git ls-remote` 轮询间隔秒数，须为有限数值且 `0 < v <= 3600.0`（拒绝布尔值） |
 
@@ -440,11 +484,11 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 
 ### 9.2 无 Shell 直接调用与执行隔离（`cursor_cloud._run_script`、`cursor_cloud.execute_cursor_cloud`）
 
-- **无 Shell 直接执行**：`cursor_cloud._run_script` 直接使用 `subprocess.run(list(argv), ...)`（`shell=False`）调用已安装的 Cursor 派发脚本，不经过任何 shell 解析；参数顺序为 `[dispatch_script, "--repo", repo, "--task", task, "--prompt-file", spec_file, "--model", model, (可选 "--base", eff_base), "--purpose", eff_purpose]`。
+- **无 Shell 直接执行**：`cursor_cloud._run_script` 直接使用 `subprocess.run(list(argv), ...)`（`shell=False`）调用已安装的 Cursor 派发脚本，不经过任何 shell 解析；参数顺序为 `[dispatch_script, "--repo", repo, "--task", task, "--prompt-file", spec_file, "--model", model, "--base", start_sha, "--purpose", eff_purpose]`，其中 `--base` 始终传入已完成 `AGENTS.md` 摘要核验的不可变起始提交 SHA（`start_sha`）。
 - **执行前 inode 复核**：`execute_cursor_cloud` 在写入 spec/claim 前以 `os.lstat` 记录脚本 `(st_dev, st_ino)`，`_run_script` 在启动子进程前再次调用 `_valid_script` 并复核 `(st_dev, st_ino)` 一致，防止派发前脚本被替换为符号链接或其他文件。
 - **显式环境变量白名单**：`cursor_cloud._clean_env` 仅透传 `_ENV_ALLOW`（`PATH`、`HOME`、`TMPDIR`、`LANG` 与 `LC_ALL`/`LC_CTYPE`/`LC_COLLATE`/`LC_MESSAGES`/`LC_MONETARY`/`LC_NUMERIC`/`LC_TIME`），不透传宿主凭据变量；argv 亦禁止 NUL 与密钥形态（`secret_in_argv`）。
-- **写前独占声明与派前头探测**：调用脚本前会在 `<state_dir>/cursor_claims/` 独占写入 `in-flight.json`（崩溃残留声明以 `prior_attempt_pending_claim` 拦截重复派发），并先用 `cursor_cloud._poll_ls_remote`（`strict=True`）精确查询 `refs/heads/cursor/<task>` 记录 `pre_head`；成功时将 `owned_files`、`base_sha`、`pre_head` 写入 `<state_dir>/cursor_meta/`，并在账本 `submit` 事件的 `reason` 记 `pre_head:<sha>` 或 `pre_head:absent`。返回结果与账本均不写入 `spec_file` 绝对路径。
-- **标准输出解析（`cursor_cloud._parse_dispatch_stdout`）**：仅解析 stdout 最后一个非空行，要求严格包含 `agent=<id>`、`branch=cursor/<task>`（精确匹配期望分支）与 `url=http(s)://...`。
+- **写前独占声明与派前头探测**：调用脚本前会在 `<state_dir>/cursor_claims/` 独占写入 `in-flight.json`（崩溃残留声明以 `prior_attempt_pending_claim` 拦截重复派发），并先用 `cursor_cloud._poll_ls_remote`（`strict=True`）精确查询 `refs/heads/workro/<task>` 记录 `pre_head`；成功时将 `owned_files`、`base_sha`、`pre_head` 写入 `<state_dir>/cursor_meta/`，并在账本 `submit` 事件的 `reason` 记 `pre_head:<sha>` 或 `pre_head:absent`。返回结果与账本均不写入 `spec_file` 绝对路径。
+- **标准输出解析（`cursor_cloud._parse_dispatch_stdout`）**：仅解析 stdout 最后一个非空行，要求严格包含 `agent=<id>`、`branch=workro/<task>`（精确匹配期望分支）与 `url=http(s)://...`。
 
 ### 9.3 退出码映射与重试策略（`cursor_cloud._EXIT_REASONS`、`cursor_cloud._failure_reason`、`cursor_cloud.execute_cursor_cloud`）
 
@@ -452,7 +496,7 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 |---|---|---|---|
 | 启动前 `entry_exec_failed` | `cursor_cloud_exec_failed` | 记 `receipt`（`state: "before_submit_point"`, `status: "before_submit_point"`），释放 claim 与 prompt 文件 | 可重试（`retryable: true`，`slot_kept: false`）；检查脚本路径与权限后重试 |
 | `0`（stdout 解析通过） | `submitted`（`submit.reason` 记 `pre_head:...`） | 写 `claim(write_ahead)` + `submit(submitted)`，释放 claim | 正常进入 `workro collect <node>` 等待回收 |
-| `8`（且 stdout 无有效 `agent`） | `cursor_cloud_rate_limit` | 记 `receipt`（`state: "before_submit_point"`, `status: "backpressure"`, `exit_code: 8`），释放 claim 与 prompt 文件 | **唯一可重试脚本退出码**（`_RETRYABLE_CODES = {8}`）：重试时通过 `remote_dispatch._cloud_task(task_id, attempt_id + prior_n)` 自动生成带 attempt 后缀的分支 `cursor/<task>-attempt-<n>`；单节点上限 **`MAX_RETRIES_PER_NODE = 3`**（由 `cursor_cloud._prior_retries` 统计），第 3 次失败后 `retryable` 置为 `false`，继续派发零写入拒绝并报 `cursor_cloud_retry_cap` |
+| `8`（且 stdout 无有效 `agent`） | `cursor_cloud_rate_limit` | 记 `receipt`（`state: "before_submit_point"`, `status: "backpressure"`, `exit_code: 8`），释放 claim 与 prompt 文件 | **唯一可重试脚本退出码**（`_RETRYABLE_CODES = {8}`）：重试时通过 `remote_dispatch._cloud_task(task_id, attempt_id + prior_n)` 自动生成带 attempt 后缀的分支 `workro/<task>-attempt-<n>`；单节点上限 **`MAX_RETRIES_PER_NODE = 3`**（由 `cursor_cloud._prior_retries` 统计），第 3 次失败后 `retryable` 置为 `false`，继续派发零写入拒绝并报 `cursor_cloud_retry_cap` |
 | `9` | `cursor_cloud_network` | 写 `claim(write_ahead)` + `submit(submitted)` + `unknown_submitted`（`status: "needs_you"`, `exit_code: 9`） | **不可重试（需人工介入）**：网络错误发生在发请求之后，远端可能已创建代理；保持槽位锁定（`slot_kept: true`），严禁直接重新 `dispatch`，须人工核实远端状态 |
 | `2` | `cursor_cloud_env` | `unknown_submitted`（`status: "needs_you"`, `slot_kept: true`） | 不可自动重试，排查脚本运行环境与密钥文件后人工处置 |
 | `3` | `cursor_cloud_quota` | `unknown_submitted`（`status: "needs_you"`, `slot_kept: true`） | 不可自动重试，检查 Cursor 额度/窗口后人工处置 |

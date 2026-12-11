@@ -65,7 +65,7 @@ class InactiveLaneNullFieldsTests(unittest.TestCase):
         self.assertTrue(schema.validate(lanes_doc, schema.STAGE_CONFIG))
 
         for lane in lanes_doc["lanes"]:
-            if lane["id"] == "codex-remote":
+            if lane["id"] == "agy-remote":
                 lane["status"] = "live"
                 lane["key"] = "direct"
             elif lane["id"] == "claude-cloud":
@@ -74,8 +74,8 @@ class InactiveLaneNullFieldsTests(unittest.TestCase):
                 lane["reject_codes"] = None
                 lane["probe"] = None
 
-        ratings = [_make_rating("rate-codex", agent="codex", family=FAM_A, group="grp-a", priority=0)]
-        accounts = [_make_account("acct-c1", lane="codex", family=FAM_A, group="grp-a", windows={"5h": 80, "7d": 80})]
+        ratings = [_make_rating("rate-agy", agent="agy", family=FAM_A, group="grp-a", priority=0)]
+        accounts = [_make_account("acct-agy", lane="agy", family=FAM_A, group="grp-a", windows={"5h": 80, "7d": 80})]
         config, snapshot = _build_env(
             ratings,
             lanes_doc["lanes"],
@@ -94,7 +94,7 @@ class InactiveLaneNullFieldsTests(unittest.TestCase):
             )
         )
         res = route(node, config, snapshot, NOW)
-        self.assertEqual((res["lane_id"], res["placement"]), ("codex-remote", "remote-a"))
+        self.assertEqual((res["lane_id"], res["placement"]), ("agy-remote", "remote-a"))
 
     def test_forbidden_and_stopped_null_lanes_preserve_egress_and_are_never_selected(self):
         for status, expected_reason in (("forbidden", "lane_forbidden"), ("stopped", "lane_not_live")):
@@ -573,7 +573,7 @@ class DriverPreflightLanesTests(unittest.TestCase):
     def test_real_e2e_driver_egresses_with_null_inactive_lanes_and_stops_on_malformed_enabled_lane(self):
         # 1. Valid forbidden/stopped lanes with null fields do not block preflight or remote egress.
         ok_harness = self._new_real_e2e_harness()
-        branch = "agy/e-null-ok"
+        branch = "workro/e-null-ok-impl"
         tip_sha, _ = ok_harness._setup_real_stack(branch=branch)
         lanes_path = ok_harness.cfg_dir / "lanes.json"
         lanes_doc = json.loads(lanes_path.read_text(encoding="utf-8"))

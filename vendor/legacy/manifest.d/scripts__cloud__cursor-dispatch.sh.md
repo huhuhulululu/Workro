@@ -1,0 +1,11 @@
+# `vendor/legacy/scripts/cloud/cursor-dispatch.sh`
+- 来源路径：`scripts/cloud/cursor-dispatch.sh`
+- 来源提交：`20d0b3614d803a08c4439eebb516e8ae8371b4e7`
+- 角色：入口三（Cursor 云端代理派发；复用已收录的 `prompt-tail.md`、`egress-gate.sh`、`policy.sh`，内置密钥形态正则；退出码：`0` 成功、`2` 环境错误或未设密钥文件路径、`3` 额度/计费类拒绝、`4` 认证失败、`5` 其他 HTTP 非 2xx、`6` 非 JSON、`7` 缺代理 id、`8` 限流 429、`9` 网络错误、`64` 用法或参数/任务书校验错、`65` 命中密钥形态或含本机密钥、`66` 出机门拒绝）
+- 脱敏改动（共 6 处）：
+  - `comment`: 文件头环境影响说明移除由 `HOME` 推导默认密钥文件与登记簿路径的表述，改为说明由 `WORKRO_CURSOR_API_KEY_FILE`（未设失败关闭）、`WORKRO_CONSOLE_STATE_DIR`（未设跳过可选登记）及出机门策略环境变量提供配置
+  - `constant`: 硬编码的 Cursor API 密钥文件路径常量替换为 `WORKRO_CURSOR_API_KEY_FILE`（未设为空，读取时失败关闭）
+  - `constant`: 硬编码的控制台状态目录常量替换为 `WORKRO_CONSOLE_STATE_DIR`（无默认值，未设时跳过可选登记并告警）
+  - `constant`: 写死的仓策略路径、上云清单路径及私有仓库/绝对路径必填键列表分别替换为 `WORKRO_REPO_POLICY`、`WORKRO_CLOUD_LANE_FILE`、`WORKRO_POLICY_REQUIRED`（未设时由出机门失败关闭）
+  - `secret-regex`: 内置 `_C_SECRET_LB` 与 `_C_SECRET_RE` 密钥形态正则，移除对已删除 `vmrun.sh` 的静态读取依赖
+  - `function`: 嵌入 Python 的 `read_key` 在 `_CD_KEY_FILE`（来自 `WORKRO_CURSOR_API_KEY_FILE`）未设、非当前用户拥有的 `0600` 普通文件或为符号链接时直接以退出码 `2` 失败关闭（不回退默认路径，不打印路径或密钥）

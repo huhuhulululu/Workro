@@ -88,6 +88,35 @@ class LaunchModelTests(CliFlowMixin, unittest.TestCase):
             self.assertEqual((code, rows[0]["reason"]), (1, "route_launch_model_mismatch"))
             self.assertEqual(calls, [])
 
+    def test_dispatch_accepts_matching_launch_model_with_risk_effort(self):
+        self._assert_dispatch_risk_effort_launch_model("group/audit-b")
+
+    def test_dispatch_refuses_missing_launch_model_with_risk_effort(self):
+        self._assert_dispatch_risk_effort_launch_model(None)
+
+    def _assert_dispatch_risk_effort_launch_model(self, launch_model):
+        path = self.config_dir / "routing.json"
+        routing = json.loads(path.read_text(encoding="utf-8"))
+        rating = routing["ratings"][0]
+        rating["effort"] = {"small": "medium", "normal": "high", "high": "xhigh"}
+        if launch_model is not None:
+            rating["launch_model"] = launch_model
+        path.write_text(json.dumps(routing), encoding="utf-8")
+        self.intake_plan_claim(item_ref="impl-1")
+        self.assertEqual(self.route_node()[0], 0)
+        event = next(event for event in Ledger(self.state).read_events() if event["type"] == "route")
+        self.assertEqual((event["effort"], event.get("launch_model")), ("medium", launch_model))
+        self.set_launch_model("group/audit-b")
+        runner, calls = self.make_runner()
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        if launch_model is None:
+            self.assertEqual((code, rows[0].get("reason")), (1, "route_launch_model_mismatch"))
+            self.assertEqual(calls, [])
+        else:
+            self.assertEqual(code, 0, rows)
+            submit = next(event for event in Ledger(self.state).read_events() if event["type"] == "submit")
+            self.assertEqual(submit["launch_model"], launch_model)
+
     def test_write_ahead_binding_includes_launch_model(self):
         self.set_launch_model("group/audit-b")
         self.intake_plan_claim(item_ref="impl-1", owned_files=["src/app.py"])
@@ -302,9 +331,311 @@ class LaunchModelTests(CliFlowMixin, unittest.TestCase):
             ledger.append({"type": "submit", "launch_model": "group/audit-b"})
         self.assertEqual(ledger.read_events(), [])
 
+    def test_valid_launch_model_qualified_accepts_and_rejects_shapes(self):
+        for value, model in (
+            ("acme-gw/codex/gpt-6.2-sol", "gpt-6.2-sol"),
+            ("acme-gw/codex/gpt-6.2-sol-high", "gpt-6.2-sol"),
+            ("acme-gw/agy-cli/gemini-4-neon-high.2", "gemini-4-neon"),
+            ("a/b/gpt-6.2-sol", "gpt-6.2-sol"),
+            ("a" * 63 + "/" + "b" * 63 + "/gpt-6.2-sol", "gpt-6.2-sol"),
+            ("gpt-6.2-sol", "gpt-6.2-sol"),
+            ("gpt-6.2-sol-high", "gpt-6.2-sol"),
+            ("group/audit-b", "gpt-6.2-sol"),
+        ):
+            with self.subTest(valid=value):
+                self.assertTrue(valid_launch_model(value, model))
+
+        invalid_cases = (
+            # Fewer or more than three segments
+            "acme-gw/gpt-6.2-sol",
+            "codex/gpt-6.2-sol",
+            "acme-gw/codex/extra/gpt-6.2-sol",
+            "acme-gw/codex/group/audit-b",
+            # Empty segments
+            "/codex/gpt-6.2-sol",
+            "acme-gw//gpt-6.2-sol",
+            "acme-gw/codex/",
+            "acme-gw/codex/gpt-6.2-sol/",
+            "//",
+            # Forbidden tokens / group/ inside qualified form
+            "auto/codex/gpt-6.2-sol",
+            "acme-gw/auto/gpt-6.2-sol",
+            "acme-gw/codex/auto",
+            "default/codex/gpt-6.2-sol",
+            "acme-gw/default/gpt-6.2-sol",
+            "acme-gw/codex/default",
+            "inherit/codex/gpt-6.2-sol",
+            "acme-gw/inherit/gpt-6.2-sol",
+            "acme-gw/codex/inherit",
+            "group/codex/gpt-6.2-sol",
+            "acme-gw/group/gpt-6.2-sol",
+            # Anything with "fast"
+            "fast/codex/gpt-6.2-sol",
+            "acme-fast/codex/gpt-6.2-sol",
+            "acme-gw/fast/gpt-6.2-sol",
+            "acme-gw/codex-fast/gpt-6.2-sol",
+            "acme-gw/codex/gpt-6.2-sol-fast",
+            "acme-gw/codex/gpt-6.2-sol-myfast",
+            # Uppercase
+            "Acme-gw/codex/gpt-6.2-sol",
+            "acme-gw/Codex/gpt-6.2-sol",
+            "acme-gw/codex/GPT-6.2-sol",
+            # Whitespace
+            " acme-gw/codex/gpt-6.2-sol",
+            "acme-gw/codex/gpt-6.2-sol ",
+            "acme-gw/codex/gpt-6.2-sol\n",
+            "acme-gw/ codex/gpt-6.2-sol",
+            "acme-gw/codex/gpt-6.2-sol\t",
+            # Bad prefix/provider token syntax or length > 63
+            "-gw/codex/gpt-6.2-sol",
+            "acme-gw/-codex/gpt-6.2-sol",
+            "acme.gw/codex/gpt-6.2-sol",
+            "acme_gw/codex/gpt-6.2-sol",
+            "a" * 64 + "/codex/gpt-6.2-sol",
+            "acme-gw/" + "b" * 64 + "/gpt-6.2-sol",
+            # Launch segment does not match rating model
+            "acme-gw/codex/other-model",
+            "acme-gw/codex/gpt-6.2-sol-",
+            "acme-gw/codex/gpt-6.2-sol--x",
+            "acme-gw/codex/gpt-6.2-solx",
+        )
+        for value in invalid_cases:
+            with self.subTest(invalid=value):
+                self.assertFalse(valid_launch_model(value, "gpt-6.2-sol"))
+        for bad_model in ("auto", "fast", "default", "inherit"):
+            with self.subTest(bad_model=bad_model):
+                self.assertFalse(valid_launch_model(f"acme-gw/codex/{bad_model}", bad_model))
+                self.assertFalse(valid_launch_model(f"acme-gw/codex/{bad_model}-1", bad_model))
+
+    def test_ledger_and_dispatch_consume_route_accept_qualified_launch_model(self):
+        qualified = "acme-gw/codex/gpt-6.2-sol"
+        qualified_suffix = "acme-gw/codex/gpt-6.2-sol-high"
+        ledger = Ledger(self.state)
+        for kind in ("route", "submit", "receipt"):
+            for value in (qualified, qualified_suffix):
+                with self.subTest(kind=kind, value=value):
+                    ledger.append({"type": kind, "model": "gpt-6.2-sol", "launch_model": value})
+        self.assertEqual(len(ledger.read_events()), 6)
+        for bad in (
+            "acme-gw/gpt-6.2-sol",
+            "acme-gw/codex/extra/gpt-6.2-sol",
+            "auto/codex/gpt-6.2-sol",
+            "Acme-gw/codex/gpt-6.2-sol",
+            "acme-gw/codex/gpt-6.2-sol-fast",
+            "group/codex/gpt-6.2-sol",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(LedgerError):
+                validate_event({"type": "submit", "model": "gpt-6.2-sol", "launch_model": bad})
+
+        event = {
+            "type": "route", "node": "node", "fence": 1, "lane": "local_orca_worker",
+            "placement": "local", "agent": "codex", "model": "gpt-6.2-sol",
+            "effort": "high", "account": "acct", "family": "openai",
+            "launch_model": qualified,
+        }
+        _, _, consumed, err = dispatch._consume_route([{}, event], "node", 1, 0, {})
+        self.assertIsNone(err)
+        self.assertEqual(consumed["launch_model"], qualified)
+        for bad in ("acme-gw/gpt-6.2-sol", "auto/codex/gpt-6.2-sol", "acme-gw/codex/gpt-6.2-sol-fast"):
+            with self.subTest(consume_bad=bad):
+                bad_event = dict(event, launch_model=bad)
+                self.assertEqual(dispatch._consume_route([{}, bad_event], "node", 1, 0, {})[-1], "invalid_launch_model")
+
+    def test_qualified_launch_model_config_validation_prefix_and_provider(self):
+        models = {"codex": ("gpt-5.4",), "claude": ("claude-sonnet-4-6",)}
+        with config_test_dir() as directory:
+            cfg = Path(os.path.realpath(directory))
+            routing = json.loads((self.config_dir / "routing.json").read_text(encoding="utf-8"))
+            lanes = json.loads((self.config_dir / "lanes.json").read_text(encoding="utf-8"))
+            lanes["lanes"].append({
+                "id": "agy-claude",
+                "agent": "claude",
+                "account_lane": "agy",
+                "placement": "local",
+                "priority": 2,
+                "key": "gateway",
+                "status": "live",
+                "entry": "orca orchestration worker-start",
+                "submit_point": "orca_worker_start_invoked",
+                "reject_codes": [17, "REJECTED_PREFLIGHT"],
+            })
+            (cfg / "routing.json").write_text(json.dumps(routing), encoding="utf-8")
+            (cfg / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
+
+            # Missing config.json / keyallow-map.json: existing forms still work, qualified rejected.
+            for legacy in ("gpt-5.4", "gpt-5.4-high", "group/audit-b"):
+                rec = exec_local.validate_dispatch(
+                    local_tests._make_valid_dispatch(launch_model=legacy),
+                    allowed_models_by_agent=models,
+                    config_dir=cfg,
+                )
+                self.assertEqual(rec.launch_model, legacy)
+            with self.assertRaises(exec_local.ExecLocalError) as error:
+                exec_local.validate_dispatch(
+                    local_tests._make_valid_dispatch(launch_model="acme-gw/codex/gpt-5.4"),
+                    allowed_models_by_agent=models,
+                    config_dir=cfg,
+                )
+            self.assertEqual(error.exception.code, "invalid_launch_model")
+
+            # Configure gateway_prefix only (missing keyallow-map.json): qualified still rejected.
+            (cfg / "config.json").write_text(json.dumps({"gateway_prefix": "acme-gw"}), encoding="utf-8")
+            with self.assertRaises(exec_local.ExecLocalError) as error:
+                exec_local.validate_dispatch(
+                    local_tests._make_valid_dispatch(launch_model="acme-gw/codex/gpt-5.4"),
+                    allowed_models_by_agent=models,
+                    config_dir=cfg,
+                )
+            self.assertEqual(error.exception.code, "invalid_launch_model")
+
+            # Configure keyallow-map.json: matching prefix + lane provider accepted.
+            (cfg / "keyallow-map.json").write_text(
+                json.dumps({"lanes": {"codex": "codex", "agy": "agy-cli", "claude": "anthropic"}}),
+                encoding="utf-8",
+            )
+            for valid_q in ("acme-gw/codex/gpt-5.4", "acme-gw/codex/gpt-5.4-high"):
+                rec = exec_local.validate_dispatch(
+                    local_tests._make_valid_dispatch(launch_model=valid_q),
+                    allowed_models_by_agent=models,
+                    config_dir=cfg,
+                )
+                self.assertEqual(rec.launch_model, valid_q)
+
+            # Direct _validate_launch_model requires lane/agent context for qualified form.
+            exec_local._validate_launch_model("acme-gw/codex/gpt-5.4", "gpt-5.4", cfg, lane="codex")
+            with self.assertRaises(exec_local.ExecLocalError) as error:
+                exec_local._validate_launch_model("acme-gw/codex/gpt-5.4", "gpt-5.4", cfg)
+            self.assertEqual(error.exception.code, "invalid_launch_model")
+
+            # Wrong prefix and wrong provider rejected.
+            for rejected_q in ("other-gw/codex/gpt-5.4", "acme-gw/openai/gpt-5.4", "acme-gw/anthropic/gpt-5.4"):
+                with self.subTest(rejected=rejected_q), self.assertRaises(exec_local.ExecLocalError) as error:
+                    exec_local.validate_dispatch(
+                        local_tests._make_valid_dispatch(launch_model=rejected_q),
+                        allowed_models_by_agent=models,
+                        config_dir=cfg,
+                    )
+                self.assertEqual(error.exception.code, "invalid_launch_model")
+
+            # Lane with distinct account_lane (agy-claude -> agy -> agy-cli) enforces agy-cli, not anthropic.
+            agy_claude_dispatch = local_tests._make_valid_dispatch(
+                lane="agy-claude",
+                node_type="implement",
+                agent="claude",
+                model="claude-sonnet-4-6",
+                family="anthropic",
+                launch_model="acme-gw/agy-cli/claude-sonnet-4-6",
+            )
+            rec = exec_local.validate_dispatch(agy_claude_dispatch, allowed_models_by_agent=models, config_dir=cfg)
+            self.assertEqual(rec.launch_model, "acme-gw/agy-cli/claude-sonnet-4-6")
+            with self.assertRaises(exec_local.ExecLocalError) as error:
+                exec_local.validate_dispatch(
+                    dict(agy_claude_dispatch, launch_model="acme-gw/anthropic/claude-sonnet-4-6"),
+                    allowed_models_by_agent=models,
+                    config_dir=cfg,
+                )
+            self.assertEqual(error.exception.code, "invalid_launch_model")
+
+            # Disabled base launch model inside qualified form is rejected.
+            routing["disabled_models"] = [{"model": "gpt-5.4-high", "source": "test"}]
+            (cfg / "routing.json").write_text(json.dumps(routing), encoding="utf-8")
+            with self.assertRaises(exec_local.ExecLocalError) as error:
+                exec_local.validate_dispatch(
+                    local_tests._make_valid_dispatch(launch_model="acme-gw/codex/gpt-5.4-high"),
+                    allowed_models_by_agent=models,
+                    config_dir=cfg,
+                )
+            self.assertEqual(error.exception.code, "invalid_launch_model")
+
+    def test_qualified_launch_model_local_dispatch_argv_and_rejections(self):
+        (self.config_dir / "config.json").write_text(
+            json.dumps({"gateway_prefix": "acme-gw"}),
+            encoding="utf-8",
+        )
+        (self.config_dir / "keyallow-map.json").write_text(
+            json.dumps({"lanes": {"codex": "codex", "claude": "anthropic"}}),
+            encoding="utf-8",
+        )
+        for value in ("acme-gw/codex/gpt-5.4", "acme-gw/codex/gpt-5.4-high"):
+            with self.subTest(value=value):
+                self.set_launch_model(value)
+                self.intake_plan_claim(item_ref="impl-1", owned_files=["src/app.py"])
+                code, rows, _ = self.route_node()
+                self.assertEqual(code, 0, rows)
+                self.assertEqual(rows[0]["decision"]["model"], "gpt-5.4")
+                self.assertEqual(rows[0]["decision"]["launch_model"], value)
+                runner, calls = self.make_runner()
+                code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+                self.assertEqual(code, 0, rows)
+                argv = next(cmd for cmd, _ in calls if cmd[:3] == ["orca", "orchestration", "worker-start"])
+                self.assertEqual(argv[argv.index("--model") + 1], value)
+                self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
+                code, rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
+                self.assertEqual(code, 0, rows)
+                events = Ledger(self.state).read_events()
+                for kind in ("route", "submit", "receipt"):
+                    event = next(event for event in events if event["type"] == kind)
+                    self.assertEqual((event["model"], event["launch_model"]), ("gpt-5.4", value))
+                self.tearDown()
+                self.setUp()
+                (self.config_dir / "config.json").write_text(
+                    json.dumps({"gateway_prefix": "acme-gw"}),
+                    encoding="utf-8",
+                )
+                (self.config_dir / "keyallow-map.json").write_text(
+                    json.dumps({"lanes": {"codex": "codex", "claude": "anthropic"}}),
+                    encoding="utf-8",
+                )
+
+        # Wrong prefix or wrong provider fails closed at dispatch boundary without launching worker.
+        for bad_value in ("other-gw/codex/gpt-5.4", "acme-gw/openai/gpt-5.4"):
+            with self.subTest(bad_dispatch=bad_value):
+                self.set_launch_model(bad_value)
+                self.intake_plan_claim(item_ref="impl-1", owned_files=["src/app.py"])
+                code, rows, _ = self.route_node()
+                self.assertEqual(code, 0, rows)
+                runner, calls = self.make_runner()
+                code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+                self.assertEqual((code, rows[0]["reason"]), (1, "invalid_launch_model"))
+                self.assertEqual(calls, [])
+                self.tearDown()
+                self.setUp()
+                (self.config_dir / "config.json").write_text(
+                    json.dumps({"gateway_prefix": "acme-gw"}),
+                    encoding="utf-8",
+                )
+                (self.config_dir / "keyallow-map.json").write_text(
+                    json.dumps({"lanes": {"codex": "codex", "claude": "anthropic"}}),
+                    encoding="utf-8",
+                )
+
 
 class RemoteLaunchModelTests(CliFlowMixin, unittest.TestCase):
     _configure_remote_env = remote_tests.RemoteDispatchAdapterTests._configure_remote_env
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ssh_bin = self.root / "fake_ssh_bin"
+        self.ssh_bin.mkdir(exist_ok=True)
+        fake_ssh = self.ssh_bin / "ssh"
+        fake_ssh.write_text(
+            '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n',
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(0o700)
+        self._path_patch = patch.dict(
+            os.environ,
+            {"PATH": f"{self.ssh_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+        )
+        self._path_patch.start()
+        self.default_worktree = f"id:wt-1::{self.repo_dir}"
+
+    def tearDown(self) -> None:
+        path_patch = getattr(self, "_path_patch", None)
+        if path_patch is not None:
+            path_patch.stop()
+            self._path_patch = None
+        super().tearDown()
 
     def test_remote_rejects_invalid_and_secret_launch_models(self):
         self._configure_remote_env()
@@ -337,7 +668,7 @@ class RemoteLaunchModelTests(CliFlowMixin, unittest.TestCase):
 
         def spy_runner(argv, **kwargs):
             calls.append(list(argv))
-            return (0, "TERMINAL=term-x\nBRANCH=agy/x\n", "")
+            return (0, "TERMINAL=term-x\nBRANCH=workro/x\n", "")
 
         secret_launch = "group/sk-" + "synthsecret1234567890"
         result = remote_tests.remote_dispatch.execute_remote(
@@ -366,7 +697,7 @@ class RemoteLaunchModelTests(CliFlowMixin, unittest.TestCase):
                 code, rows, _ = self.route_node()
                 self.assertEqual(code, 0, rows)
                 env = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok",
-                       "FAKE_TERMINAL": "term-launch", "FAKE_BRANCH": "agy/impl-launch",
+                       "FAKE_TERMINAL": "term-launch", "FAKE_BRANCH": "workro/impl-1",
                        "FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": remote_tests._SYNTH_COMMIT}
                 with patch.dict(os.environ, env):
                     code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))

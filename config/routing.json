@@ -24,11 +24,6 @@
       "source": "P-025"
     },
     {
-      "agent": "agy",
-      "placement": "remote-a",
-      "source": "plan §6.3"
-    },
-    {
       "agent": "cursor",
       "placement": "remote-a",
       "source": "plan §6.3"
@@ -106,7 +101,7 @@
       "family": "google",
       "group": "Gemini Models",
       "model": "gemini-4-neon",
-      "effort": "high",
+      "effort": {"small": "medium", "normal": "high", "high": "xhigh"},
       "priority": 0
     },
     {
@@ -117,7 +112,7 @@
       "family": "cursor",
       "group": "cursor",
       "model": "composer-2.5",
-      "effort": "high",
+      "effort": {"small": "medium", "normal": "high", "high": "xhigh"},
       "priority": 1
     },
     {
@@ -128,18 +123,29 @@
       "family": "xai",
       "group": "xai",
       "model": "grok-4.7",
-      "effort": "high",
+      "effort": {"small": "medium", "normal": "high", "high": "xhigh"},
       "priority": 2
     },
     {
+      "id": "implement-codex",
+      "source": "catalog/model-info.json#gpt-6.2-sol/high",
+      "task_type": "implement",
+      "agent": "codex",
+      "family": "openai",
+      "group": "openai",
+      "model": "gpt-6.2-sol",
+      "effort": {"small": "medium", "normal": "high", "high": "xhigh"},
+      "priority": 3
+    },
+    {
       "id": "review-codex",
-      "source": "catalog/model-info.json#gpt-6.2-astra/high",
+      "source": "catalog/model-info.json#gpt-6.2-sol/high",
       "task_type": "review",
       "agent": "codex",
       "family": "openai",
       "group": "openai",
-      "model": "gpt-6.2-astra",
-      "effort": "high",
+      "model": "gpt-6.2-sol",
+      "effort": {"small": "medium", "normal": "high", "high": "xhigh"},
       "priority": 0
     },
     {
@@ -150,7 +156,7 @@
       "family": "xai",
       "group": "xai",
       "model": "grok-4.7",
-      "effort": "high",
+      "effort": {"small": "medium", "normal": "high", "high": "xhigh"},
       "priority": 1
     },
     {
@@ -161,7 +167,7 @@
       "family": "google",
       "group": "Gemini Models",
       "model": "gemini-4-neon",
-      "effort": "high",
+      "effort": {"small": "medium", "normal": "high", "high": "xhigh"},
       "priority": 2
     },
     {
@@ -172,7 +178,7 @@
       "family": "anthropic",
       "group": "anthropic",
       "model": "claude-fable-5-2",
-      "effort": "high",
+      "effort": {"small": "medium", "normal": "high", "high": "xhigh"},
       "priority": 3
     },
     {
@@ -183,18 +189,18 @@
       "family": "xai",
       "group": "xai",
       "model": "grok-4.7",
-      "effort": "high",
+      "effort": {"small": "medium", "normal": "high", "high": "xhigh"},
       "priority": 0
     },
     {
       "id": "diagnose-codex",
-      "source": "catalog/model-info.json#gpt-6.2-astra/high",
+      "source": "catalog/model-info.json#gpt-6.2-sol/high",
       "task_type": "diagnose",
       "agent": "codex",
       "family": "openai",
       "group": "openai",
-      "model": "gpt-6.2-astra",
-      "effort": "high",
+      "model": "gpt-6.2-sol",
+      "effort": {"small": "medium", "normal": "high", "high": "xhigh"},
       "priority": 1
     }
   ]

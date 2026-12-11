@@ -110,7 +110,8 @@ class ReadingsFixtureTest(unittest.TestCase):
 
 class TestReadingsSchemaAndParsing(ReadingsFixtureTest):
     def _assert_valid_snapshot_schema(self, snap):
-        self.assertEqual(set(snap.keys()), {"taken_at", "accounts", "key_allow", "local"})
+        self.assertEqual(set(snap.keys()), {"taken_at", "capacity_fresh", "accounts", "key_allow", "local"})
+        self.assertIs(type(snap["capacity_fresh"]), bool)
         self.assertRegex(snap["taken_at"], ISO_UTC_RE)
         self.assertIsInstance(snap["accounts"], list)
         self.assertIsInstance(snap["key_allow"], list)
@@ -132,7 +133,7 @@ class TestReadingsSchemaAndParsing(ReadingsFixtureTest):
 
         for acct in snap["accounts"]:
             self.assertEqual(
-                set(acct.keys()),
+                set(acct.keys()) - {"capacity_unavailable"},
                 {
                     "lane",
                     "account",
@@ -165,11 +166,12 @@ class TestReadingsSchemaAndParsing(ReadingsFixtureTest):
                 self.assertRegex(acct["reset_at"], ISO_UTC_RE)
 
         for entry in snap["key_allow"]:
-            self.assertEqual(set(entry.keys()), {"key", "account", "model", "allowed"})
+            self.assertEqual(set(entry.keys()), {"key", "account", "model", "allowed", "why"})
             self.assertIsInstance(entry["key"], str)
             self.assertIsInstance(entry["account"], str)
             self.assertIsInstance(entry["model"], str)
             self.assertTrue(entry["allowed"] is None or isinstance(entry["allowed"], bool))
+            self.assertIn(entry["why"], {"served", "not_served", "not_in_catalog", "unknown"})
 
         # Ensure zero emails anywhere in serialized snapshot.
         raw_json = json.dumps(snap, ensure_ascii=False)
@@ -299,6 +301,15 @@ class TestReadingsSchemaAndParsing(ReadingsFixtureTest):
 
 class TestReadingsNegativeRules(ReadingsFixtureTest):
     """Negative tests: removing any rule turns its test red."""
+
+    def test_paused_agy_rows_keep_capacity_unavailability(self):
+        summary = _fixture_text("capacity_summary_normal.txt")
+        summary = summary.replace("部分受限   12-13T13:54Z", "暂停     12-13T13:54Z")
+        now = datetime(2026, 12, 9, 17, 48, tzinfo=timezone.utc)
+        rows = readings.parse_capacity_summary(summary, now=now)
+        agy = [row for row in rows if row["lane"] == "agy"]
+        self.assertEqual(len(agy), 2)
+        self.assertEqual([row.get("capacity_unavailable") for row in agy], ["paused", "paused"])
 
     def test_negative_partial_restricted_agy_never_marks_non_enough_group_enough(self):
         """Rule: 部分受限 must be per-group; only groups explicitly marked 够用 can be enough."""
@@ -1169,6 +1180,257 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
         self.assertTrue(snap["key_allow"])
         for row in snap["key_allow"]:
             self.assertIsNone(row["allowed"])
+            self.assertEqual(row["why"], "unknown")
+
+    def test_key_allow_why_passthrough_validation_and_stale_downgrade(self):
+        """readings.snapshot carries validated why through and downgrades invalid or stale rows to unknown."""
+        fresh_now = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)
+        cap_fresh = _fixture_text("capacity_summary_normal.txt")
+
+        # 1. Positive pass-through for every valid (allowed, why) pair.
+        def valid_provider(_accounts):
+            return [
+                {"key": "gateway", "account": "acct-c", "model": "gpt-5.4", "allowed": True, "why": "served"},
+                {"key": "gateway", "account": "acct-c", "model": "gpt-5.2", "allowed": False, "why": "not_served"},
+                {"key": "gateway", "account": "acct-c", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+                {"key": "gateway", "account": "acct-c", "model": "gpt-5.0", "allowed": None, "why": "unknown"},
+            ]
+
+        snap_ok = readings.snapshot(
+            limits_path=self.limits_path,
+            now=fresh_now,
+            run_cmd=_fake_runner(
+                capacity_out=cap_fresh,
+                ps_comm_out=_fixture_text("ps_comm.txt"),
+                ps_args_out=_fixture_text("ps_args.txt"),
+            ),
+            key_allow_provider=valid_provider,
+        )
+        self.assertEqual(
+            snap_ok["key_allow"],
+            [
+                {"key": "gateway", "account": "acct-c", "model": "gpt-5.4", "allowed": True, "why": "served"},
+                {"key": "gateway", "account": "acct-c", "model": "gpt-5.2", "allowed": False, "why": "not_served"},
+                {"key": "gateway", "account": "acct-c", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+                {"key": "gateway", "account": "acct-c", "model": "gpt-5.0", "allowed": None, "why": "unknown"},
+            ],
+        )
+
+        # 2. Negative validation: mismatched why, unknown/padded/non-str why, or non-bool allowed => why='unknown'.
+        def bad_why_provider(_accounts):
+            return [
+                {"key": "gateway", "account": "acct-c", "model": "m-true-nic", "allowed": True, "why": "not_in_catalog"},
+                {"key": "gateway", "account": "acct-c", "model": "m-true-ns", "allowed": True, "why": "not_served"},
+                {"key": "gateway", "account": "acct-c", "model": "m-true-bogus", "allowed": True, "why": "bogus"},
+                {"key": "gateway", "account": "acct-c", "model": "m-true-missing", "allowed": True},
+                {"key": "gateway", "account": "acct-c", "model": "m-false-served", "allowed": False, "why": "served"},
+                {"key": "gateway", "account": "acct-c", "model": "m-false-padded", "allowed": False, "why": " not_in_catalog "},
+                {"key": "gateway", "account": "acct-c", "model": "m-false-int", "allowed": False, "why": 123},
+                {"key": "gateway", "account": "acct-c", "model": "m-false-missing", "allowed": False},
+                {"key": "gateway", "account": "acct-c", "model": "m-none-nic", "allowed": None, "why": "not_in_catalog"},
+                {"key": "gateway", "account": "acct-c", "model": "m-int1-served", "allowed": 1, "why": "served"},
+                {"key": "gateway", "account": "acct-c", "model": "m-int0-nic", "allowed": 0, "why": "not_in_catalog"},
+                {"key": "gateway", "account": "acct-c", "model": "m-str-nic", "allowed": "false", "why": "not_in_catalog"},
+            ]
+
+        snap_bad = readings.snapshot(
+            limits_path=self.limits_path,
+            now=fresh_now,
+            run_cmd=_fake_runner(
+                capacity_out=cap_fresh,
+                ps_comm_out=_fixture_text("ps_comm.txt"),
+                ps_args_out=_fixture_text("ps_args.txt"),
+            ),
+            key_allow_provider=bad_why_provider,
+        )
+        by_model = {row["model"]: (row["allowed"], row["why"]) for row in snap_bad["key_allow"]}
+        self.assertEqual(
+            by_model,
+            {
+                "m-true-nic": (True, "unknown"),
+                "m-true-ns": (True, "unknown"),
+                "m-true-bogus": (True, "unknown"),
+                "m-true-missing": (True, "unknown"),
+                "m-false-served": (False, "unknown"),
+                "m-false-padded": (False, "unknown"),
+                "m-false-int": (False, "unknown"),
+                "m-false-missing": (False, "unknown"),
+                "m-none-nic": (None, "unknown"),
+                "m-int1-served": (None, "unknown"),
+                "m-int0-nic": (None, "unknown"),
+                "m-str-nic": (None, "unknown"),
+            },
+        )
+
+        # 3. Negative stale downgrade: stale capacity forces allowed=None AND why='unknown'.
+        stale_now = datetime(2026, 12, 9, 17, 40, 1, tzinfo=timezone.utc)
+        snap_stale = readings.snapshot(
+            limits_path=self.limits_path,
+            now=stale_now,
+            run_cmd=_fake_runner(
+                capacity_out=_fixture_text("capacity_summary_stale.txt"),
+                ps_comm_out=_fixture_text("ps_comm.txt"),
+                ps_args_out=_fixture_text("ps_args.txt"),
+            ),
+            key_allow_provider=valid_provider,
+        )
+        self.assertEqual(len(snap_stale["key_allow"]), 4)
+        for row in snap_stale["key_allow"]:
+            self.assertIsNone(row["allowed"], row)
+            self.assertEqual(row["why"], "unknown", row)
+
+    def test_end_to_end_snapshot_then_route_excludes_model_not_in_catalog(self):
+        """Production path: readings.snapshot with keyallow provider -> route excludes missing catalog member as model_not_in_catalog."""
+        from workro import keyallow
+        from workro import route as workro_route
+        from workro.policy import policy_digest
+
+        now = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)
+        now_iso = "2026-12-09T17:48:00Z"
+        cap_out = (
+            "实时余量（阈值 10%，生成于 2026-12-09T17:47:29Z）\n"
+            "通道       账户      关键窗口剩余                     状态     重置/恢复      来源\n"
+            "codex    acct-c1   5 hours 100% · 7 days 60%        可用     12-09T22:47Z 实测/remote\n"
+        )
+        gw_out = (
+            "  Group Paid    group/paid    order · stays turn   gw/openai/gpt-6.2-astra:high\n"
+            "  Group Codex   group/codex   order · stays turn   gw/codex/gpt-5.4:high\n"
+        )
+        orca_empty = json.dumps({"ok": True, "result": {"workers": []}})
+
+        def runner(argv, timeout=None, env=None):
+            cmd_str = " ".join(argv)
+            if "capacity.sh" in cmd_str:
+                return 0, cap_out
+            if "worker-list" in argv:
+                return 0, orca_empty
+            if argv and argv[0] == "ps":
+                return 0, ("  201 S claude\n" if "stat=,comm=" in cmd_str else "  201 claude -p one\n")
+            if argv == ["/opt/workro-example/bin/gw", "groups"]:
+                return 0, gw_out
+            raise AssertionError("Unexpected command: %r" % (argv,))
+
+        lanes_cfg = {
+            "stages": [{"name": "review", "placement_constraint": "any"}],
+            "lanes": [
+                {
+                    "id": "codex-local",
+                    "agent": "codex",
+                    "account_lane": "codex",
+                    "placement": "local",
+                    "priority": 1,
+                    "key": "gateway",
+                    "status": "live",
+                    "entry": "orca orchestration worker-start",
+                    "submit_point": "dispatch accepted",
+                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
+                    "probe": "entry connectivity",
+                },
+            ],
+        }
+        routing_cfg = json.loads((REPO_ROOT / "config" / "routing.json").read_text(encoding="utf-8"))
+        routing_cfg["group_members"] = {"openai": ["acct-c1"]}
+        routing_cfg["ratings"] = [
+            {
+                "id": "review-codex-missing",
+                "source": "owner line",
+                "task_type": "review",
+                "agent": "codex",
+                "family": "openai",
+                "group": "openai",
+                "model": "gpt-6.2-astra",
+                "effort": "high",
+                "priority": 0,
+            },
+            {
+                "id": "review-codex-served",
+                "source": "owner line",
+                "task_type": "review",
+                "agent": "codex",
+                "family": "openai",
+                "group": "openai",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "priority": 1,
+            },
+        ]
+        legacy = {"repos": {"example/repo": {"local_only": True}}}
+        repo_policy = {
+            "version": 1,
+            "repos": {"example/repo": {"local_only": True}},
+            "legacy_policy": legacy,
+        }
+        repo_policy["sha256"] = policy_digest(repo_policy)
+        limits_cfg = json.loads((REPO_ROOT / "config" / "limits.json").read_text(encoding="utf-8"))
+        rmap = {
+            "lanes": {"codex": {"group": "openai", "required_windows": ["5h", "7d"]}},
+            "providers": {},
+            "valid": True,
+        }
+        cfg = {
+            "lanes": lanes_cfg,
+            "routing": routing_cfg,
+            "repo_policy": repo_policy,
+            "limits": limits_cfg,
+            "readings_map": rmap,
+        }
+        node = {
+            "id": "n-e2e-not-in-catalog",
+            "type": "review",
+            "risk": "normal",
+            "repo": "example/repo",
+            "stages": [{"name": "review"}],
+            "data": {"repo_class": "normal", "task_local_only": True, "no_model_read": []},
+            "writer": {
+                "actual_family": "google",
+                "verified": True,
+                "verified_by": "ledger",
+                "status": "verified",
+            },
+        }
+
+        with config_test_dir() as raw_tmp:
+            cfg_dir = Path(os.path.realpath(raw_tmp))
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"gateway_cmd": "/opt/workro-example/bin/gw", "gateway_prefix": "gw"}),
+                encoding="utf-8",
+            )
+            (cfg_dir / "keyallow-map.json").write_text(
+                json.dumps({"lanes": {"codex": "codex", "openai": "openai"}}),
+                encoding="utf-8",
+            )
+            rmap_path = cfg_dir / "readings-map.json"
+            rmap_path.write_text(json.dumps({"lanes": rmap["lanes"], "providers": {}}), encoding="utf-8")
+            limits_path = cfg_dir / "limits.json"
+            limits_path.write_text(
+                json.dumps({
+                    "freshness_s": {"value": 600},
+                    "local_workers": {"value": [2, 3]},
+                    "external_procs": {"value": 12},
+                }),
+                encoding="utf-8",
+            )
+            provider = keyallow.make_key_allow_provider(
+                lanes_cfg=lanes_cfg,
+                routing_cfg=routing_cfg,
+                config_dir=cfg_dir,
+                runner=runner,
+            )
+            snap = readings.snapshot(
+                limits_path=limits_path,
+                now=now,
+                run_cmd=runner,
+                readings_map_path=rmap_path,
+                key_allow_provider=provider,
+            )
+            result = workro_route.route(node, cfg, snap, now_iso)
+            self.assertEqual(result["agent"], "codex")
+            self.assertEqual(result["model"], "gpt-5.4")
+            self.assertEqual(result["account"], "acct-c1")
+            self.assertIn(
+                {"cand": "codex-local/gpt-6.2-astra/acct-c1", "reason": "model_not_in_catalog"},
+                result["excluded"],
+            )
 
     def test_negative_local_orca_or_ps_failure_yields_unknown(self):
         """Rule: local probe failure in Orca or ps yields null count and state='unknown'."""
@@ -1474,10 +1736,10 @@ class TestReadingsG2G12G13Fixes(ReadingsFixtureTest):
             root = Path(cfg_dir)
             for name in ("routing", "lanes", "limits"):
                 (root / f"{name}.json").write_text(json.dumps(x["config"][name]))
+            self.assertNotIn("reason", load_config(config_dir=cfg_dir))
             (root / "readings-map.json").write_text("{corrupt-json", encoding="utf-8")
             cfg = load_config(config_dir=cfg_dir)
-        self.assertIn("reason", cfg)
-        self.assertNotIn("readings_map", cfg)
+        self.assertEqual(cfg, {"reason": "config file invalid JSON: readings-map.json"})
 
     def test_guard_removal_lanes_cfg_lookup_caught(self):
         rmap = {"lanes": {}, "providers": {}, "valid": True}

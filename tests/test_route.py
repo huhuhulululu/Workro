@@ -100,6 +100,7 @@ class RouteTest(unittest.TestCase):
             "limits": {
                 "freshness_s": {"value": 600},
                 "local_workers": {"value": [2, 3]},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12},
             },
         }
@@ -915,6 +916,8 @@ class RouteBoundaryTest(unittest.TestCase):
                 ("agy", "google", "gemini-2.5-pro", "acct-c1"),
                 ("cursor", "cursor", "composer-2.5", "acct-e1"),
             ):
+                if agent == "agy" and remote_host == "remote-a":
+                    continue
                 cfg = {
                     "routing": {
                         "ratings": [
@@ -1058,6 +1061,7 @@ class RouteBoundaryTest(unittest.TestCase):
             "limits": {
                 "freshness_s": {"value": 600, "source": "default-unsourced"},
                 "local_workers": {"value": [2, 3], "source": "default-unsourced"},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12, "source": "default-unsourced"},
                 "agy_claude_5h_percent": {"value": 30, "source": "R:1128"},
             },
@@ -1166,15 +1170,20 @@ class RouteBoundaryTest(unittest.TestCase):
         self.assertNotEqual(self.run_route()["account"], "acct-paid")
 
     def test_p2_none_freshness_local_round_fail_closed(self):
-        for bad_limits in (None, {}, {"freshness_s": None}, {"freshness_s": {"value": None}}, {"freshness_s": {"value": True}}):
-            self.x["config"]["limits"] = bad_limits
-            self.assertEqual(self.run_route()["reason"], "no_legal_candidate")
-
-        self.x["config"]["limits"] = {
+        valid_limits = {
             "freshness_s": {"value": 600},
             "local_workers": {"value": [2, 3]},
+            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
             "external_procs": {"value": 12},
         }
+        for bad_limits in (None, {}):
+            self.x["config"]["limits"] = bad_limits
+            self.assertIn("plane_caps.value", self.run_route()["reason"])
+        for bad_freshness in (None, {"value": None}, {"value": True}):
+            self.x["config"]["limits"] = dict(valid_limits, freshness_s=bad_freshness)
+            self.assertEqual(self.run_route()["reason"], "no_legal_candidate")
+
+        self.x["config"]["limits"] = valid_limits
         # Review nodes blocked solely by local_capacity (including snapshot["local"]=None) now return backpressure.
         self.x["snapshot"]["local"] = None
         self.assertEqual(self.run_route()["reason"], "backpressure")
@@ -1328,7 +1337,7 @@ class RouteBoundaryTest(unittest.TestCase):
         self.assertEqual(self.run_route()["agent"], "agy")
 
     def test_stage_and_task_local_only(self):
-        # Review nodes reject non-local remote-a with review_placement_not_deliverable even under host:remote-a; verify implement still honors host:remote-a.
+        # Review requires a deliverable verdict even when its stage requests remote-a.
         self.x["config"]["lanes"]["lanes"][0]["placement"] = "remote-a"
         self.x["node"]["data"]["task_local_only"] = True
         self.assertEqual(self.run_route()["agent"], "grok")
@@ -1338,13 +1347,130 @@ class RouteBoundaryTest(unittest.TestCase):
         self.assertIsNone(res_rev_remote["placement"])
         self.assertEqual(res_rev_remote["reason"], "no_legal_candidate")
         self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "review_placement_not_deliverable"}, res_rev_remote["excluded"])
-        impl_node = dict(self.x["node"], type="implement")
-        impl_node.pop("writer", None)
-        impl_cfg = {**self.x["config"], "routing": {**self.x["config"]["routing"], "ratings": [dict(r, task_type="implement") for r in self.x["config"]["routing"]["ratings"]]}}
-        self.assertEqual(route(impl_node, impl_cfg, self.x["snapshot"], self.x["now"])["agent"], "codex")
         self.x["config"]["lanes"]["stages"][0]["placement_constraint"] = "local_only"
         self.assertEqual(self.run_route()["agent"], "grok")
 
+
+    def test_remote_a_implement_routes_only_agy(self):
+        node = dict(self.x["node"], type="implement")
+        node.pop("writer")
+        config = self.x["config"]
+        for rating in config["routing"]["ratings"]:
+            rating["task_type"] = "implement"
+        config["lanes"]["stages"][0]["placement_constraint"] = "host:remote-a"
+        for lane in config["lanes"]["lanes"]:
+            lane.update(id=f"{lane['agent']}-remote", placement="remote-a")
+        result = route(node, config, self.x["snapshot"], self.x["now"])
+        self.assertEqual(result["lane_id"], "agy-remote")
+        for candidate in ("codex-remote/gpt-5.4", "grok-remote/grok-4"):
+            self.assertIn({"cand": candidate, "reason": "remote_a_orca_unconfigured"}, result["excluded"])
+
+    def test_remote_a_orca_allows_codex_and_grok_only_with_valid_config(self):
+        import copy
+        from workro.route import remote_dispatch_exclusion
+
+        valid_orca = {
+            "enabled": True,
+            "command": "orca",
+            "environment": "remote-a-env",
+            "repo_selectors": {"example/repo": "id:proj-remote-1"},
+            "agents": ["codex", "grok"],
+            "worker_identity": {"name": "Workro", "email": "workro@localhost"},
+        }
+        disabled_orca = dict(valid_orca, enabled=False)
+        omitted_enabled_orca = {k: v for k, v in valid_orca.items() if k != "enabled"}
+        # Direct exclusion checks
+        self.assertIsNone(remote_dispatch_exclusion("agy", "remote-a"))
+        self.assertIsNone(remote_dispatch_exclusion("agy", "remote-a", orca_config=valid_orca))
+        self.assertEqual(remote_dispatch_exclusion("codex", "remote-a"), "remote_a_orca_unconfigured")
+        self.assertEqual(remote_dispatch_exclusion("grok", "remote-a"), "remote_a_orca_unconfigured")
+        self.assertEqual(remote_dispatch_exclusion("codex", "remote-a", orca_config=disabled_orca), "remote_a_orca_unconfigured")
+        self.assertEqual(remote_dispatch_exclusion("grok", "remote-a", orca_config=disabled_orca), "remote_a_orca_unconfigured")
+        self.assertEqual(remote_dispatch_exclusion("codex", "remote-a", orca_config=omitted_enabled_orca), "remote_a_orca_unconfigured")
+        self.assertEqual(remote_dispatch_exclusion("grok", "remote-a", orca_config=omitted_enabled_orca), "remote_a_orca_unconfigured")
+        self.assertIsNone(remote_dispatch_exclusion("codex", "remote-a", orca_config=valid_orca))
+        self.assertIsNone(remote_dispatch_exclusion("grok", "remote-a", orca_config=valid_orca))
+        self.assertEqual(remote_dispatch_exclusion("claude", "remote-a", orca_config=valid_orca), "remote_a_requires_agy")
+        self.assertEqual(remote_dispatch_exclusion("cursor", "remote-a", orca_config=valid_orca), "remote_a_requires_agy")
+        # Invalid or partial orca config stays closed
+        self.assertEqual(remote_dispatch_exclusion("codex", "remote-a", orca_config={"command": "bash"}), "remote_a_orca_unconfigured")
+        codex_only = dict(valid_orca, agents=["codex"])
+        self.assertIsNone(remote_dispatch_exclusion("codex", "remote-a", orca_config=codex_only))
+        self.assertEqual(remote_dispatch_exclusion("grok", "remote-a", orca_config=codex_only), "remote_a_orca_unconfigured")
+
+        # Full route(): codex and grok become routable on remote-a with valid config; claude/cursor stay excluded
+        node = dict(self.x["node"], type="implement")
+        node.pop("writer")
+        config = copy.deepcopy(self.x["config"])
+        for rating in config["routing"]["ratings"]:
+            rating["task_type"] = "implement"
+        config["routing"]["ratings"].append({
+            "id": "impl-cursor", "source": "owner line", "task_type": "implement",
+            "agent": "cursor", "family": "openai", "group": "openai",
+            "model": "composer-1", "effort": "high", "priority": 0,
+        })
+        config["lanes"]["stages"][0]["placement_constraint"] = "host:remote-a"
+        for lane in config["lanes"]["lanes"]:
+            lane.update(id=f"{lane['agent']}-remote", placement="remote-a")
+        config["lanes"]["lanes"].append(dict(config["lanes"]["lanes"][0], id="cursor-remote", agent="cursor", account_lane="cursor", placement="remote-a"))
+
+        # With valid orca config for codex & grok (and agy lower priority):
+        config["orca_remote"] = valid_orca
+        for lane in config["lanes"]["lanes"]:
+            if lane["agent"] == "codex":
+                lane["priority"] = 0
+            elif lane["agent"] == "grok":
+                lane["priority"] = 1
+            elif lane["agent"] == "agy":
+                lane["priority"] = 2
+        res_codex = route(node, config, self.x["snapshot"], self.x["now"])
+        self.assertEqual((res_codex["lane_id"], res_codex["agent"], res_codex["placement"]), ("codex-remote", "codex", "remote-a"))
+        self.assertTrue(any(e["cand"].startswith("claude-remote/") and e["reason"] == "agent_placement_banned" for e in res_codex["excluded"]))
+        self.assertIn({"cand": "cursor-remote/composer-1", "reason": "agent_placement_banned"}, res_codex["excluded"])
+
+        # Grok routes on remote-a when codex is omitted from orca agents
+        config_grok = copy.deepcopy(config)
+        config_grok["orca_remote"] = dict(valid_orca, agents=["grok"])
+        res_grok = route(node, config_grok, self.x["snapshot"], self.x["now"])
+        self.assertEqual((res_grok["lane_id"], res_grok["agent"], res_grok["placement"]), ("grok-remote", "grok", "remote-a"))
+        self.assertIn({"cand": "codex-remote/gpt-5.4", "reason": "remote_a_orca_unconfigured"}, res_grok["excluded"])
+
+        # PHI / non-normal data_level still refused on remote-a even with valid orca config
+        phi_node = dict(node, data_level="phi")
+        res_phi = route(phi_node, config, self.x["snapshot"], self.x["now"])
+        self.assertIsNone(res_phi["placement"])
+        self.assertEqual(res_phi["reason"], "data_level_local_only")
+
+        # Repo policy local_only still refuses remote-a even with valid orca config
+        pol_cfg = copy.deepcopy(config)
+        pol_cfg["repo_policy"] = {
+            "version": 1,
+            "repos": {"example/repo": {"local_only": True, "repo_class": "phi"}},
+            "legacy_policy": {"repos": {"example/repo": {"local_only": True, "repo_class": "phi"}}},
+        }
+        pol_cfg["repo_policy"]["sha256"] = policy_digest(pol_cfg["repo_policy"])
+        res_pol = route(node, pol_cfg, self.x["snapshot"], self.x["now"])
+        self.assertIsNone(res_pol["placement"])
+        self.assertIn({"cand": "codex-remote/gpt-5.4", "reason": "local_only"}, res_pol["excluded"])
+
+        # load_config populates config["orca_remote"] when local-exec.json has a valid orca block
+        with config_test_dir() as cfg_dir:
+            root = Path(cfg_dir)
+            for name in ("routing.json", "lanes.json", "limits.json"):
+                (root / name).write_bytes((Path(__file__).resolve().parents[1] / "config" / name).read_bytes())
+            loaded_no_exec = load_config(config_dir=root)
+            self.assertNotIn("reason", loaded_no_exec)
+            self.assertIsNone(loaded_no_exec.get("orca_remote"))
+            (root / "local-exec.json").write_text(json.dumps({"orca": disabled_orca}), encoding="utf-8")
+            loaded_disabled = load_config(config_dir=root)
+            self.assertNotIn("reason", loaded_disabled)
+            self.assertIsNone(loaded_disabled.get("orca_remote"))
+            (root / "local-exec.json").write_text(json.dumps({"orca": valid_orca}), encoding="utf-8")
+            loaded_with_orca = load_config(config_dir=root)
+            self.assertNotIn("reason", loaded_with_orca)
+            self.assertIsNotNone(loaded_with_orca.get("orca_remote"))
+            self.assertIsNone(remote_dispatch_exclusion("codex", "remote-a", orca_config=loaded_with_orca["orca_remote"]))
+            self.assertIsNone(remote_dispatch_exclusion("grok", "remote-a", orca_config=loaded_with_orca["orca_remote"]))
 
     def test_config_metadata_complete(self):
         routing = json.loads(Path("config/routing.json").read_text())
@@ -1352,15 +1478,17 @@ class RouteBoundaryTest(unittest.TestCase):
         catalog_pairs = {(entry["model"], entry["effort"]) for entry in catalog}
         for rating in routing["ratings"]:
             self.assertTrue(rating.get("id"))
+            self.assertEqual(rating["effort"], {"small": "medium", "normal": "high", "high": "xhigh"})
+            normal_effort = rating["effort"]["normal"]
             self.assertTrue(
-                is_allowed_rating_source(rating.get("source"), rating.get("model"), rating.get("effort")),
+                is_allowed_rating_source(rating.get("source"), rating.get("model"), normal_effort),
                 rating,
             )
             self.assertEqual(
                 rating.get("source"),
-                f"catalog/model-info.json#{rating['model']}/{rating['effort']}",
+                f"catalog/model-info.json#{rating['model']}/{normal_effort}",
             )
-            self.assertIn((rating["model"], rating["effort"]), catalog_pairs)
+            self.assertIn((rating["model"], normal_effort), catalog_pairs)
             self.assertIn(rating.get("family"), VALID_FAMILIES)
         for item in routing["disabled_models"]:
             self.assertIsInstance(item, dict)
@@ -1399,7 +1527,7 @@ class RouteBoundaryTest(unittest.TestCase):
             self.assertNotEqual(lane.get("status"), "live", "unprobed config lanes must not start live")
             self.assertTrue(isinstance(lane.get("source"), str) and lane["source"].strip(), f"missing source on {lane}")
             self.assertIn(lane["placement"], allowed_example_placements)
-            if lane["agent"] in ("claude", "agy", "cursor"):
+            if lane["agent"] in ("claude", "cursor"):
                 self.assertNotEqual(lane["placement"], "remote-a")
             if lane["status"] != "forbidden":
                 for field in ("status", "entry", "submit_point", "probe"):
@@ -1448,11 +1576,14 @@ class RouteBoundaryTest(unittest.TestCase):
             node["stages"] = [{"name": "review"}]
             res = route(node, cfg, self.x["snapshot"], self.x["now"])
             self.assertEqual(res["reason"], "no_legal_candidate")
-            self.assertIn({"cand": "codex-remote/gpt-6.2-astra", "reason": "local_only"}, res["excluded"])
+            self.assertIn({"cand": "codex-remote/gpt-6.2-sol", "reason": "local_only"}, res["excluded"])
 
         with config_test_dir() as local_dir:
             for name in ("routing", "limits"):
-                (Path(local_dir) / f"{name}.json").write_text(json.dumps(self.x["config"][name]))
+                doc = self.x["config"][name]
+                if name == "limits":
+                    doc = dict(doc, plane_caps={"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}})
+                (Path(local_dir) / f"{name}.json").write_text(json.dumps(doc))
             # Local policy WITHOUT legacy policy and WITHOUT trusted migration waiver => stays local-only.
             local_policy_no_legacy = {
                 "version": 1,
@@ -1923,6 +2054,7 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
             "limits": {
                 "freshness_s": {"value": 600},
                 "local_workers": {"value": [2, 3]},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12},
             },
             "readings_map": {"lanes": rmap_lanes, "providers": {}, "valid": True},
@@ -2484,6 +2616,7 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
             "limits": {
                 "freshness_s": {"value": 600},
                 "local_workers": {"value": [2, 3]},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12},
                 "agy_claude_5h_percent": {"value": 30},
             },
@@ -2960,5 +3093,228 @@ class FloatBalanceGateTest(unittest.TestCase):
         self.assertEqual(impl_res.get("agent"), "agy", impl_res)
         self.assertEqual(impl_res.get("lane_id"), "agy-local", impl_res)
         self.assertEqual(impl_res.get("account"), "acct-agy1", impl_res)
+
+
+class TestKeyAllowWhyRouting(unittest.TestCase):
+    """Distinguish model_not_in_catalog from key_not_allowed without loosening allow checks."""
+
+    def _base_fixture(self):
+        from tests.test_replay import fixture
+
+        x = fixture("R1")
+        codex_lane = next(
+            dict(lane) for lane in x["config"]["lanes"]["lanes"] if lane["id"] == "codex-local"
+        )
+        codex_lane.update({"key": "gateway", "status": "live", "placement": "local"})
+        x["config"]["lanes"]["stages"] = [{"name": "build", "placement_constraint": "any"}]
+        x["config"]["lanes"]["lanes"] = [codex_lane]
+        x["config"]["routing"]["ratings"] = [
+            {
+                "id": "impl-codex-astra",
+                "source": "owner line",
+                "task_type": "implement",
+                "agent": "codex",
+                "family": "openai",
+                "group": "openai",
+                "model": "gpt-6.2-astra",
+                "effort": "high",
+                "priority": 1,
+            },
+            {
+                "id": "impl-codex-fallback",
+                "source": "owner line",
+                "task_type": "implement",
+                "agent": "codex",
+                "family": "openai",
+                "group": "openai",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "priority": 2,
+            },
+        ]
+        x["config"]["routing"]["group_members"] = {"openai": ["acct-a1"]}
+        x["snapshot"]["accounts"] = [
+            {
+                "lane": "codex",
+                "account": "acct-a1",
+                "family": "openai",
+                "group": "openai",
+                "paid": False,
+                "state": "enough",
+                "windows": {"5h": 80, "7d": 70},
+                "cooldown_until": None,
+                "reset_at": None,
+            }
+        ]
+        x["snapshot"]["local"] = {"state": "enough"}
+        x["node"] = {
+            "id": "n-why-test",
+            "type": "implement",
+            "risk": "normal",
+            "repo": "example/repo",
+            "stages": [{"name": "build"}],
+            "data": {"repo_class": "normal", "task_local_only": True, "no_model_read": []},
+        }
+        return x
+
+    def test_not_in_catalog_excludes_model_and_selects_second_served_rated_model(self):
+        from workro import keyallow
+
+        x = self._base_fixture()
+        catalog = keyallow.parse_groups_output(
+            "  Group Paid    group/paid    order · stays turn   gw/openai/gpt-6.2-astra:high\n"
+            "  Group Codex   group/codex   order · stays turn   gw/codex/gpt-5.4:high\n"
+        )
+        entries = keyallow.evaluate_key_allow(
+            x["snapshot"]["accounts"],
+            catalog=catalog,
+            lane_to_provider={"codex": "codex", "openai": "openai"},
+            lane_keys=keyallow.extract_lane_keys(x["config"]["lanes"]),
+            rated_models={"codex": ["gpt-6.2-astra", "gpt-5.4"]},
+            gateway_prefix="gw",
+        )
+        by_model = {e["model"]: (e["allowed"], e["why"]) for e in entries}
+        self.assertEqual(
+            by_model,
+            {
+                "gpt-6.2-astra": (False, "not_in_catalog"),
+                "gpt-5.4": (True, "served"),
+            },
+        )
+
+        x["snapshot"]["key_allow"] = entries
+        res = route(x["node"], x["config"], x["snapshot"], x["now"])
+        self.assertEqual(res["agent"], "codex")
+        self.assertEqual(res["model"], "gpt-5.4")
+        self.assertEqual(res["account"], "acct-a1")
+        self.assertIn(
+            {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "model_not_in_catalog"},
+            res["excluded"],
+        )
+
+    def test_not_served_unknown_old_format_and_ambiguous_entries_stay_key_not_allowed(self):
+        from workro import keyallow
+
+        # 1. Explicit not_served member from keyallow => why='not_served' and route reason key_not_allowed.
+        x_ns = self._base_fixture()
+        ns_catalog = keyallow.parse_groups_output(
+            "  Group Codex   group/codex   order · stays turn   "
+            "gw/codex/gpt-6.2-astra (not served: Codex is off) → gw/codex/gpt-5.4:high\n"
+        )
+        ns_entries = keyallow.evaluate_key_allow(
+            x_ns["snapshot"]["accounts"],
+            catalog=ns_catalog,
+            lane_to_provider={"codex": "codex"},
+            lane_keys=keyallow.extract_lane_keys(x_ns["config"]["lanes"]),
+            rated_models={"codex": ["gpt-6.2-astra", "gpt-5.4"]},
+            gateway_prefix="gw",
+        )
+        self.assertEqual(
+            {e["model"]: (e["allowed"], e["why"]) for e in ns_entries},
+            {"gpt-6.2-astra": (False, "not_served"), "gpt-5.4": (True, "served")},
+        )
+        x_ns["snapshot"]["key_allow"] = ns_entries
+        res_ns = route(x_ns["node"], x_ns["config"], x_ns["snapshot"], x_ns["now"])
+        self.assertEqual(res_ns["model"], "gpt-5.4")
+        self.assertIn(
+            {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "key_not_allowed"},
+            res_ns["excluded"],
+        )
+
+        # 2. Old-format snapshot entries without 'why' behave identically to today (key_not_allowed).
+        for old_allowed in (False, None):
+            x_old = self._base_fixture()
+            x_old["snapshot"]["key_allow"] = [
+                {"key": "gateway", "account": "acct-a1", "model": "gpt-6.2-astra", "allowed": old_allowed},
+                {"key": "gateway", "account": "acct-a1", "model": "gpt-5.4", "allowed": True},
+            ]
+            res_old = route(x_old["node"], x_old["config"], x_old["snapshot"], x_old["now"])
+            self.assertEqual(res_old["model"], "gpt-5.4")
+            self.assertIn(
+                {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "key_not_allowed"},
+                res_old["excluded"],
+            )
+
+        # 3. Unknown catalog (catalog=None) yields allowed=None, why='unknown', stays key_not_allowed and blocks all.
+        x_unk = self._base_fixture()
+        unk_entries = keyallow.evaluate_key_allow(
+            x_unk["snapshot"]["accounts"],
+            catalog=None,
+            lane_to_provider={"codex": "codex"},
+            lane_keys=keyallow.extract_lane_keys(x_unk["config"]["lanes"]),
+            rated_models={"codex": ["gpt-6.2-astra", "gpt-5.4"]},
+            gateway_prefix="gw",
+        )
+        self.assertEqual(
+            {e["model"]: (e["allowed"], e["why"]) for e in unk_entries},
+            {"gpt-6.2-astra": (None, "unknown"), "gpt-5.4": (None, "unknown")},
+        )
+        x_unk["snapshot"]["key_allow"] = unk_entries
+        res_unk = route(x_unk["node"], x_unk["config"], x_unk["snapshot"], x_unk["now"])
+        self.assertEqual(res_unk["reason"], "no_legal_candidate")
+        self.assertEqual(
+            res_unk["excluded"],
+            [
+                {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "key_not_allowed"},
+                {"cand": "codex-local/gpt-5.4/acct-a1", "reason": "key_not_allowed"},
+            ],
+        )
+
+        # 4. Duplicate matching entries with why='not_in_catalog' (non-single match) stay key_not_allowed.
+        x_dup = self._base_fixture()
+        x_dup["snapshot"]["key_allow"] = [
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-5.4", "allowed": True, "why": "served"},
+        ]
+        res_dup = route(x_dup["node"], x_dup["config"], x_dup["snapshot"], x_dup["now"])
+        self.assertEqual(res_dup["model"], "gpt-5.4")
+        self.assertIn(
+            {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "key_not_allowed"},
+            res_dup["excluded"],
+        )
+
+        # 5. Malformed allowed=None with why='not_in_catalog' stays key_not_allowed (never model_not_in_catalog).
+        x_mal = self._base_fixture()
+        x_mal["snapshot"]["key_allow"] = [
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-6.2-astra", "allowed": None, "why": "not_in_catalog"},
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-5.4", "allowed": True, "why": "served"},
+        ]
+        res_mal = route(x_mal["node"], x_mal["config"], x_mal["snapshot"], x_mal["now"])
+        self.assertEqual(res_mal["model"], "gpt-5.4")
+        self.assertIn(
+            {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "key_not_allowed"},
+            res_mal["excluded"],
+        )
+
+        # 6. Order of checks preserved: exhausted capacity still beats model_not_in_catalog; model_not_in_catalog beats cooldown.
+        x_ord = self._base_fixture()
+        x_ord["snapshot"]["accounts"][0]["state"] = "exhausted"
+        x_ord["snapshot"]["accounts"][0]["windows"] = {"5h": 0, "7d": 70}
+        x_ord["snapshot"]["key_allow"] = [
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+        ]
+        res_exh = route(x_ord["node"], x_ord["config"], x_ord["snapshot"], x_ord["now"])
+        self.assertIn(
+            {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "capacity_exhausted"},
+            res_exh["excluded"],
+        )
+
+        x_cd = self._base_fixture()
+        x_cd["snapshot"]["accounts"][0]["cooldown_until"] = "2099-01-01T00:00:00Z"
+        x_cd["snapshot"]["key_allow"] = [
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-5.4", "allowed": True, "why": "served"},
+        ]
+        res_cd = route(x_cd["node"], x_cd["config"], x_cd["snapshot"], x_cd["now"])
+        self.assertIn(
+            {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "model_not_in_catalog"},
+            res_cd["excluded"],
+        )
+        self.assertIn(
+            {"cand": "codex-local/gpt-5.4/acct-a1", "reason": "cooldown"},
+            res_cd["excluded"],
+        )
+
 
 

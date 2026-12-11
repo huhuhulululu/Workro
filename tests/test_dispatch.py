@@ -17,6 +17,30 @@ _FAKE_REMOTE_SCRIPT = os.path.join(_REPO_ROOT, "tests", "fixtures", "remote_disp
 
 
 class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
+    def test_failed_lanes_survive_empty_attempt_and_pre_submit_refusal(self):
+        from workro.dispatch import failed_lanes
+        binding = {"node": "writer", "attempt": 1, "fence": 1, "sample_ref": "ctx_first"}
+        events = [dict(binding, type="route", lane="lane-a"), dict(binding, type="submit", status="submitted"),
+                  dict(binding, type="receipt", status="failed", exit_code=1),
+                  {"type": "route", "node": "writer", "attempt": 2, "lane": "lane-unused"}]
+        self.assertEqual(failed_lanes(events, "writer", 3), {"lane-a"})
+        events.extend([{"type": "route", "node": "writer", "attempt": 3, "lane": "lane-b"},
+                       {"type": "receipt", "node": "writer", "attempt": 3, "state": "before_submit_point"}])
+        self.assertEqual(failed_lanes(events, "writer", 3), {"lane-a", "lane-b"})
+        self.assertEqual(failed_lanes(events, "writer", 4), {"lane-a", "lane-b"})
+
+        events.extend([
+            dict(binding, type="dispatch_failed", status="pre_submit_failure", lane="lane-c"),
+            dict(binding, type="dispatch_failed", status="pre_submit_failure", lane="lane-d", attempt=4, fence=4),
+        ])
+        router = unittest.mock.Mock(return_value={"placement": "local"})
+        workro_dispatch.route_after_dispatch_failures(
+            router, {"id": "writer"}, {}, {}, "now", events=events, fence=4, attempt=4,
+            review_excluded_families={"openai", "anthropic"},
+        )
+        self.assertEqual(router.call_args.kwargs["excluded_lanes"], {"lane-a", "lane-b", "lane-c", "lane-d"})
+        self.assertEqual(router.call_args.kwargs["review_excluded_families"], {"openai", "anthropic"})
+
     """Verify dispatch_node enforces max_inflight_dispatches_by_lane on pre-check and under-lock recheck."""
 
     def setUp(self) -> None:
@@ -36,13 +60,14 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         local_exec["remote_dispatch"] = {
             "script": _FAKE_REMOTE_SCRIPT,
             "host": "synth-remote-host",
-            "worktree": "synth-wt/slot-1",
+            "worktree": f"id:wt-1::{self.repo_dir}",
             "where": "cloud",
             "wait_timeout_s": 5400,
         }
         (self.config_dir / "local-exec.json").write_text(json.dumps(local_exec), encoding="utf-8")
         limits = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
         limits["local_workers"] = {"value": [6, 8], "source": "default-unsourced"}
+        limits["plane_caps"]["value"]["local"] = 8
         limits["max_inflight_dispatches"] = 6
         limits[workro_dispatch.PLACEMENT_INFLIGHT_CAP_KEY] = {"local": 4, "agy_cloud": 4}
         (self.config_dir / "limits.json").write_text(json.dumps(limits), encoding="utf-8")
@@ -116,6 +141,9 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         base_runner, calls = self.make_runner(dispatch_id=dispatch_id)
 
         def dual(cmd, **kwargs):
+            if cmd and cmd[0] == "ssh":
+                p = subprocess.run(["/bin/sh", "-c", cmd[-1]], capture_output=True, text=True, check=False)
+                return exec_local.CommandResult(p.returncode, p.stdout, p.stderr)
             if cmd and cmd[0] == _FAKE_REMOTE_SCRIPT:
                 calls.append(list(cmd))
                 out = json.dumps(
@@ -320,7 +348,8 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         limits = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
         limits.pop("max_inflight_dispatches", None)
         limits.pop(workro_dispatch.PLACEMENT_INFLIGHT_CAP_KEY, None)
-        limits["plane_caps"] = {"value": {"local": 1, "remote": 2}, "source": "ops"}
+        limits["local_workers"] = {"value": [1, 1]}
+        limits["plane_caps"] = {"value": {"local": 1, "remote": 2, "cloud": 1, "vm": 1}, "source": "ops"}
         (self.config_dir / "limits.json").write_text(json.dumps(limits), encoding="utf-8")
 
         self.intake_plan_claim(
@@ -333,23 +362,27 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         self._claim_and_route("vm-1", placement="vm_pro", lane="codex-vm", account="acct-a1")
         self._claim_and_route("cld-2", placement="agy_cloud", lane="agy-lane-1", account="acct-a2")
 
-        def make_runner(dispatch_id: str = "ctx_p_1", term: str = "term_p_1", branch: str = "agy/remote-1"):
+        def make_runner(dispatch_id: str = "ctx_p_1", term: str = "term_p_1"):
             base_runner, calls = self.make_runner(dispatch_id=dispatch_id)
 
             def runner(cmd, **kwargs):
+                if cmd and cmd[0] == "ssh":
+                    p = subprocess.run(["/bin/sh", "-c", cmd[-1]], capture_output=True, text=True, check=False)
+                    return exec_local.CommandResult(p.returncode, p.stdout, p.stderr)
                 if cmd and cmd[0] == _FAKE_REMOTE_SCRIPT:
                     calls.append(list(cmd))
-                    return exec_local.CommandResult(0, f"terminal={term} branch={branch}\n", "")
+                    task = cmd[cmd.index("--task") + 1]
+                    return exec_local.CommandResult(0, f"terminal={term} branch=workro/{task}\n", "")
                 return base_runner(cmd, **kwargs)
 
             return runner, calls
 
-        # 1. Local 1/1 succeeds (total=1/3).
+        # 1. Local 1/1 succeeds (total=1/5).
         r_l1, _ = make_runner(dispatch_id="ctx_pl_l1")
         code, rows, _ = self.invoke("dispatch", "loc-1", "--spec-file", str(self.spec_file), runner=r_l1)
         self.assertEqual(code, 0, rows)
 
-        # 2. Second local dispatch MUST be refused even though total=1 < 3 (local plane cap is 1).
+        # 2. Second local dispatch is refused below the total cap.
         before = self.ledger_bytes()
         r_l2, calls_l2 = make_runner(dispatch_id="ctx_pl_l2")
         code2, rows2, _ = self.invoke("dispatch", "loc-2", "--spec-file", str(self.spec_file), runner=r_l2)
@@ -357,27 +390,107 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(self.ledger_bytes(), before)
         self.assertEqual(calls_l2, [])
 
-        # 3. Remote 1/2 (agy_cloud) and 2/2 (vm_pro) both succeed (total=3/3).
-        r_c1, _ = make_runner(term="term_pl_c1", branch="agy/cld-1")
+        # 3. Remote 1/2 (agy_cloud) and 2/2 (vm_pro) both succeed (total=3/5).
+        r_c1, _ = make_runner(term="term_pl_c1")
         self.assertEqual(self.invoke("dispatch", "cld-1", "--spec-file", str(self.spec_file), runner=r_c1)[0], 0)
-        r_v1, _ = make_runner(term="term_pl_v1", branch="agy/vm-1")
+        r_v1, _ = make_runner(term="term_pl_v1")
         self.assertEqual(self.invoke("dispatch", "vm-1", "--spec-file", str(self.spec_file), runner=r_v1)[0], 0)
 
-        # 4. Complete loc-1 -> frees local slot (total=2/3, local=0/1, remote=2/2).
+        # 4. Complete loc-1 -> frees local slot (total=2/5, local=0/1, remote=2/2).
         self.report_file.write_text(json.dumps({"dispatch_id": "ctx_pl_l1", "exit_code": 0}), encoding="utf-8")
         self.assertEqual(self.invoke("report", "loc-1", "--file", str(self.report_file))[0], 0)
 
-        # 5. Third remote dispatch MUST be refused even though total=2 < 3 (remote plane cap is 2).
+        # 5. Third remote dispatch is refused below the total cap.
         before = self.ledger_bytes()
-        r_c2, calls_c2 = make_runner(term="term_pl_c2", branch="agy/cld-2")
+        r_c2, calls_c2 = make_runner(term="term_pl_c2")
         code_c2, rows_c2, _ = self.invoke("dispatch", "cld-2", "--spec-file", str(self.spec_file), runner=r_c2)
         self.assertEqual((code_c2, rows_c2[0]["dispatched"], rows_c2[0]["reason"]), (1, False, "workro_inflight_cap"))
         self.assertEqual(self.ledger_bytes(), before)
         self.assertEqual(calls_c2, [])
 
-        # 6. Meanwhile loc-2 now succeeds (local=0/1, total=2/3).
-        code_ok, rows_ok, _ = self.invoke("dispatch", "loc-2", "--spec-file", str(self.spec_file), runner=r_l2)
+        # 6. Meanwhile loc-2 now succeeds (local=0/1, total=2/5).
+        with patch.object(exec_local, "_count_ledger_submitted_unsettled", return_value=0):
+            code_ok, rows_ok, _ = self.invoke("dispatch", "loc-2", "--spec-file", str(self.spec_file), runner=r_l2)
         self.assertEqual((code_ok, rows_ok[0]["dispatched"]), (0, True), rows_ok)
+
+
+class DispatchRuleBindingAndLoadDeltaTests(CliFlowMixin, unittest.TestCase):
+    def test_dispatch_missing_agents_md_refuses_zero_launches(self) -> None:
+        # Remove AGENTS.md from commit while leaving an uncommitted copy on disk:
+        # dispatch_node must refuse early (before invoking execute_local) based on committed base_sha.
+        self.git(self.repo_dir, "rm", "-q", "AGENTS.md")
+        self.git(self.repo_dir, "commit", "-q", "-m", "remove committed agents")
+        self.base_sha = self.git(self.repo_dir, "rev-parse", "HEAD")
+        (self.repo_dir / "AGENTS.md").write_text("# Uncommitted rules should not satisfy guard\n", encoding="utf-8")
+        self.intake_plan_claim(item_ref="impl-no-rules", owned_files=["src/app.py"])
+        self.assertEqual(self.route_node("impl-no-rules")[0], 0)
+        before = self.ledger_bytes()
+        runner, calls = self.make_runner(dispatch_id="ctx_no_rules")
+        with patch("workro.dispatch.exec_local.execute_local", side_effect=AssertionError("launcher must not be invoked")) as spy_exec:
+            code, rows, _ = self.invoke("dispatch", "impl-no-rules", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual((code, rows[0]["dispatched"], rows[0]["reason"]), (1, False, "rules_file_unreadable"))
+        spy_exec.assert_not_called()
+        self.assertFalse(any(argv[:3] == ["orca", "orchestration", "worker-start"] for argv, _ in calls))
+        self.assertEqual(self.ledger_bytes(), before)
+
+    def test_dispatch_rules_digest_mismatch_at_launch_refuses_zero_launches(self) -> None:
+        import dataclasses
+
+        self.intake_plan_claim(item_ref="impl-mismatch", owned_files=["src/app.py"])
+        self.assertEqual(self.route_node("impl-mismatch")[0], 0)
+        before = self.ledger_bytes()
+        runner, calls = self.make_runner(dispatch_id="ctx_mismatch")
+        real_exec = exec_local.execute_local
+
+        def tamper_digest_before_exec(record, *args, **kwargs):
+            return real_exec(dataclasses.replace(record, rules_digest="0" * 64), *args, **kwargs)
+
+        with patch("workro.dispatch.exec_local.execute_local", side_effect=tamper_digest_before_exec):
+            code, rows, _ = self.invoke("dispatch", "impl-mismatch", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual((code, rows[0]["dispatched"], rows[0]["reason"]), (1, False, "rules_digest_mismatch"))
+        self.assertFalse(any(argv[:3] == ["orca", "orchestration", "worker-start"] for argv, _ in calls))
+        self.assertEqual(self.ledger_bytes(), before)
+
+    def test_dispatch_report_accept_binds_rules_digest_and_local_load_delta(self) -> None:
+        from pathlib import Path
+        from workro import load_telemetry, rule_bundle
+
+        expected_digest = rule_bundle.rules_digest(self.repo_dir)
+        before_sample = {"loadavg": [1.0, 2.0, 3.0], "writer_processes": 1}
+        after_sample = {"loadavg": [2.25, 1.5, 3.0], "writer_processes": 3}
+        self.intake_plan_claim(item_ref="impl-rules-ok", owned_files=["src/app.py"])
+        self.assertEqual(self.route_node("impl-rules-ok")[0], 0)
+        runner, _ = self.make_runner(dispatch_id="ctx_rules_ok")
+        with patch.object(load_telemetry, "sample_local_load", return_value=before_sample):
+            dcode, drows, _ = self.invoke("dispatch", "impl-rules-ok", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(dcode, 0, drows)
+        self.assertEqual(drows[0]["rules_digest"], expected_digest)
+
+        wt = Path(drows[0]["worktree_path"])
+        (wt / "src/app.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
+        self.git(wt, "add", "src/app.py")
+        self.git(wt, "commit", "-m", "implement impl-rules-ok")
+        tip_sha = self.git(wt, "rev-parse", "HEAD")
+
+        self.report_file.write_text(json.dumps({"dispatch_id": "ctx_rules_ok", "exit_code": 0}), encoding="utf-8")
+        with patch.object(load_telemetry, "sample_local_load", return_value=after_sample):
+            rcode, rrows, _ = self.invoke("report", "impl-rules-ok", "--file", str(self.report_file))
+        self.assertEqual(rcode, 0, rrows)
+        self.assertEqual(rrows[0]["rules_digest"], expected_digest)
+
+        events = Ledger(self.state).read_events()
+        sub_ev = next(e for e in reversed(events) if e["type"] == "submit" and e["node"] == "impl-rules-ok")
+        rec_ev = next(e for e in reversed(events) if e["type"] == "receipt" and e["node"] == "impl-rules-ok")
+        self.assertEqual(sub_ev["rules_digest"], expected_digest)
+        self.assertEqual(sub_ev["local_load_before"], before_sample)
+        self.assertEqual(rec_ev["rules_digest"], expected_digest)
+        self.assertEqual(rec_ev["local_load_delta"], {"loadavg": [1.25, -0.5, 0.0], "writer_processes": 2})
+
+        self.seed_trusted_review(wt, tip_sha, review_node="rev-rules-ok")
+        acode, arows, _ = self.invoke("accept", "impl-rules-ok", "--review-node", "rev-rules-ok", runner=runner)
+        self.assertEqual(acode, 0, arows)
+        self.assertEqual(arows[0]["rules_digest"], expected_digest)
+        self.assertEqual(arows[0]["ledger_event"]["rules_digest"], expected_digest)
 
 
 if __name__ == "__main__":

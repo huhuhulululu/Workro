@@ -12,6 +12,7 @@ from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .types import strict_reading_token
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -89,6 +90,7 @@ _TERMINAL_WORKER_STATES = frozenset({
 _HEADER_TS_RE = re.compile(
     r"生成于\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))"
 )
+_HEADER_THRESHOLD_RE = re.compile(r"阈值\s*(\d+(?:\.\d+)?)%")
 _ROW_TAIL_RE = re.compile(
     r"^(?P<detail>.+)\s+"
     r"(?P<status>可用|暂停|余量低|未知|部分受限)\s+"
@@ -379,7 +381,10 @@ def _parse_iso(raw: str) -> Optional[datetime]:
         tz_clean = tz_raw[1:].replace(":", "")
         if len(tz_clean) != 4:
             return None
-        tz = timezone(timedelta(hours=sign * int(tz_clean[:2]), minutes=sign * int(tz_clean[2:])))
+        hours, minutes = int(tz_clean[:2]), int(tz_clean[2:])
+        if hours > 23 or minutes > 59:
+            return None
+        tz = timezone(sign * timedelta(hours=hours, minutes=minutes))
     try:
         dt = datetime(year, month, day, hour, minute, second, tzinfo=tz).astimezone(timezone.utc)
     except ValueError:
@@ -885,6 +890,58 @@ def _normalize_account_handle(raw: str) -> Optional[str]:
     return handle
 
 
+def _mark_capacity_availability(row, status, threshold, required_windows, detail):
+    if status == "暂停":
+        row["capacity_unavailable"] = "paused"
+    elif status == "余量低":
+        row["capacity_unavailable"] = "low_headroom"
+    elif status == "未知":
+        row["capacity_unavailable"] = "unknown"
+    elif row["state"] == "exhausted":
+        row["capacity_unavailable"] = "low_headroom"
+    elif row["state"] != "enough" or threshold is None:
+        row["capacity_unavailable"] = "unknown"
+    else:
+        for window in required_windows:
+            if window == "balance":
+                continue
+            if window in KNOWN_AGY_GROUP_WINDOWS:
+                value = _parse_agy_named_window_pct(detail, window)
+            else:
+                value = row["windows"].get("7d" if window == "weekly" else window)
+            if value is None:
+                row["capacity_unavailable"] = "unknown"
+                break
+            if value < threshold:
+                row["capacity_unavailable"] = "low_headroom"
+                break
+
+
+def restrict_lane_accounts(lane, accounts, *, fresh, now_dt, capacity_fresh):
+    """Bind a lane to its configured summary account without falling back to another account."""
+    if "account_ref" not in lane:
+        logging.getLogger(__name__).debug("lane %s: no_account_ref", lane["id"])
+        return accounts, None
+    account_ref = lane["account_ref"]
+    bound = [row for row in accounts if row.get("account") == account_ref]
+    if not fresh or now_dt is None or capacity_fresh is not True or not bound:
+        return [], "reading_stale"
+    if len(bound) != 1:
+        return [], "unknown"
+    row = bound[0]
+    reset = row.get("reset_at")
+    if reset is not None:
+        reset_at = _parse_iso(reset)
+        if reset_at is None or reset_at <= now_dt:
+            return [], "reading_stale"
+    reason = row.get("capacity_unavailable")
+    if reason in ("paused", "low_headroom", "unknown"):
+        return [], reason
+    if "capacity_unavailable" in row or row.get("state") != "enough":
+        return [], "unknown"
+    return bound, None
+
+
 def parse_capacity_summary(
     text: str,
     now: Optional[datetime] = None,
@@ -953,6 +1010,8 @@ def _parse_capacity_summary_with_meta(
 
     ref_dt = generated_at or now_dt
     lines = (text or "").splitlines()
+    threshold_match = _HEADER_THRESHOLD_RE.search("\n".join(lines[:5]))
+    threshold = _parse_pct_number(threshold_match.group(1)) if threshold_match else None
     table_start = None
     for idx, line in enumerate(lines):
         if line.strip().startswith("通道") and "账户" in line and "状态" in line:
@@ -1018,9 +1077,10 @@ def _parse_capacity_summary_with_meta(
         reset_at = _parse_reset_at(m.group("reset"), ref_dt)
 
         if lane == "agy":
-            accounts.extend(
-                _parse_agy_row(account, detail, status, reset_at, req_windows=meta["required_windows"])
-            )
+            rows = _parse_agy_row(account, detail, status, reset_at, req_windows=meta["required_windows"])
+            for row in rows:
+                _mark_capacity_availability(row, status, threshold, meta["required_windows"], detail)
+            accounts.extend(rows)
             continue
 
         # Required windows and paid flag come strictly from the lane and trusted local map,
@@ -1046,18 +1106,10 @@ def _parse_capacity_summary_with_meta(
             # '未知', '部分受限' on non-agy lane, or anything unexpected => unknown.
             state = "unknown"
 
-        accounts.append(
-            _make_account(
-                lane=lane,
-                account=account,
-                state=state,
-                family=meta["family"],
-                group=meta["group"],
-                paid=paid,
-                windows=windows,
-                reset_at=reset_at,
-            )
-        )
+        row = _make_account(lane=lane, account=account, state=state, family=meta["family"],
+                            group=meta["group"], paid=paid, windows=windows, reset_at=reset_at)
+        _mark_capacity_availability(row, status, threshold, req_windows, detail)
+        accounts.append(row)
 
     if not is_fresh or map_invalid:
         for acct in accounts:
@@ -1344,6 +1396,8 @@ def _collect_accounts(
     except (OSError, subprocess.TimeoutExpired):
         return [], None, False
 
+    if not isinstance(out, str):
+        return [], None, False
     accounts, generated_at, is_fresh = _parse_capacity_summary_with_meta(
         out, now=now_dt, freshness_s=freshness_s, readings_map=readings_map
     )
@@ -1478,6 +1532,16 @@ def _collect_local(
     }
 
 
+def _normalize_key_allow_why(allowed_val: Optional[bool], raw_why: Any) -> str:
+    if allowed_val is None or type(raw_why) is not str:
+        return "unknown"
+    if allowed_val is True:
+        return "served" if raw_why == "served" else "unknown"
+    if allowed_val is False:
+        return raw_why if raw_why in ("not_served", "not_in_catalog") else "unknown"
+    return "unknown"
+
+
 def _build_key_allow(
     accounts: Sequence[Dict[str, Any]],
     is_fresh: bool,
@@ -1503,6 +1567,7 @@ def _build_key_allow(
                 allowed_val = row.get("allowed")
                 if not is_fresh or not isinstance(allowed_val, bool):
                     allowed_val = None
+                why_val = _normalize_key_allow_why(allowed_val, row.get("why"))
                 model_val = str(row.get("model") or "*").strip()
                 if _EMAIL_RE.search(model_val) or _SECRET_RE.search(model_val):
                     model_val = "*"
@@ -1511,6 +1576,7 @@ def _build_key_allow(
                     "account": _sanitize_handle(str(row.get("account") or "unknown")),
                     "model": model_val or "*",
                     "allowed": allowed_val,
+                    "why": why_val,
                 })
             return out
 
@@ -1526,6 +1592,7 @@ def _build_key_allow(
             "account": acct["account"],
             "model": "%s/*" % acct["lane"],
             "allowed": None,
+            "why": "unknown",
         })
     return rows
 
@@ -1602,6 +1669,7 @@ def snapshot(
     )
     result = {
         "taken_at": _iso_utc(taken_dt),
+        "capacity_fresh": cap_fresh,
         "accounts": accounts,
         "key_allow": key_allow,
         "local": local,

@@ -141,6 +141,7 @@ def _build_fixture(ratings=None, lanes=None, accounts=None, local_only=False, st
         "limits": {
             "freshness_s": {"value": 600},
             "local_workers": {"value": [2, 3]},
+            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
             "external_procs": {"value": 12},
         },
     }
@@ -311,17 +312,17 @@ class WorkKindsRoutingTest(unittest.TestCase):
 
     def test_non_host_verify_work_kinds_still_allow_remote_egress(self):
         ratings = [
-            _make_rating("impl-codex", "codex", "openai", "gpt-5.4", priority=0, work_kinds=["frontend"]),
+            _make_rating("impl-agy", "agy", "google", "gemini-2.5-pro", priority=0, work_kinds=["frontend"]),
         ]
         lanes = [
-            _make_lane("codex-remote", "codex", placement="remote-a", priority=0),
-            _make_lane("codex-local", "codex", placement="local", priority=5),
+            _make_lane("agy-remote", "agy", placement="remote-a", priority=0),
+            _make_lane("agy-local", "agy", placement="local", priority=5),
         ]
         node, config, snapshot = _build_fixture(ratings=ratings, lanes=lanes, local_only=False)
         node["work_kinds"] = ["frontend"]
         result = route(node, config, snapshot, NOW)
         self.assertEqual(result["placement"], "remote-a")
-        self.assertEqual(result["lane_id"], "codex-remote")
+        self.assertEqual(result["lane_id"], "agy-remote")
 
         # Direct egress gate check agrees with route().
         policy = parse_repo_policy(config["repo_policy"])
