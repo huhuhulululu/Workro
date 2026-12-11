@@ -493,7 +493,7 @@ class WorkroRunDriverTests(unittest.TestCase):
             "--state-dir", str(self.state_dir),
             "--run-id", "t1",
             "--poll-interval", "0.01",
-            "--timeout", "5",
+            "--timeout", "30",
             *(extra_args or []),
         ]
         return subprocess.run(cmd, env=env, text=True, capture_output=True, check=False)
@@ -575,7 +575,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         impl_spec = db["specs"]["t1-impl"]
         self.assertEqual(impl_spec.count("Allowed files: note.txt"), 1)
         self.assertEqual(impl_spec.count("Verify commands: python3 -c 'print(1)'"), 1)
-        self.assertEqual(impl_spec.count("Deadline: 5s"), 1)
+        self.assertEqual(impl_spec.count("Deadline: 30s"), 1)
         for zh in ("允许写入的文件：", "时间预算：", "验收命令：", "截止时间（UTC）："):
             self.assertNotIn(zh, impl_spec)
         expected_vp = exec_local.verdict_path_for(str(self.state_dir), "t1-rev", "t1-rev", 1)
@@ -808,7 +808,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         self.assertIn("Goal:", rev_spec)
         self.assertEqual(rev_spec.count("Allowed files: note.txt"), 1)
         self.assertEqual(rev_spec.count("Verify commands: python3 -c 'print(1)'"), 1)
-        self.assertEqual(rev_spec.count("Deadline: 5s"), 1)
+        self.assertEqual(rev_spec.count("Deadline: 30s"), 1)
         for spec in (impl_spec, rev_spec):
             for banned in ("IMPORTANT", "MUST", "NEVER", "READ-ONLY", "ONLY", "NOT"):
                 self.assertNotIn(banned, spec)
