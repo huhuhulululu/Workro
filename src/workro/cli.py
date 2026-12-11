@@ -948,7 +948,10 @@ def main(argv=None, runner=None, gateway_runner=None):
             if not isinstance(snapshot, dict) or not isinstance(snapshot.get("taken_at"), str) or not snapshot["taken_at"]:
                 raise ValueError("fresh snapshot required")
             now = datetime.now(timezone.utc).isoformat()
-            result = route_node(route_input, config, snapshot, now, inflight_by_lane=workro_dispatch.count_inflight_dispatches_by_lane(events))
+            result = workro_dispatch.route_after_dispatch_failures(
+                route_node, route_input, config, snapshot, now, events=events,
+                fence=state["fence"], attempt=state["attempt"], node_id=args.node_id,
+            )
             if not result.get("placement"):
                 excluded = result.get("excluded") if isinstance(result.get("excluded"), list) else None
                 return _route_excluded(result.get("reason", "blocked"), excluded)

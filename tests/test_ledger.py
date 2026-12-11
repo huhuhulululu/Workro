@@ -108,6 +108,8 @@ class LedgerWhitelistAndSchemaTests(unittest.TestCase):
             "claim",
             "route",
             "submit",
+            "dispatch_failed",
+            "dispatch_unknown",
             "receipt",
             "unknown_submitted",
             "review",
@@ -125,8 +127,40 @@ class LedgerWhitelistAndSchemaTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             ledger = Ledger(d)
             for etype in sorted(expected):
-                ledger.append({"type": etype, "node": "n-1"})
+                if etype in ("dispatch_failed", "dispatch_unknown"):
+                    status = "pre_submit_failure" if etype == "dispatch_failed" else "submission_unknown"
+                    ledger.append({"type": etype, "node": "n-1", "lane": "lane-1", "attempt": 1, "fence": 1, "reason": "fixture", "status": status})
+                else:
+                    ledger.append({"type": etype, "node": "n-1"})
             self.assertEqual(len(ledger.read_events()), len(expected))
+
+    def test_dispatch_failed_and_dispatch_unknown_required_fields(self):
+        for etype, status, wrong in (
+            ("dispatch_failed", "pre_submit_failure", "submission_unknown"),
+            ("dispatch_unknown", "submission_unknown", "pre_submit_failure"),
+        ):
+            base = {"type": etype, "node": "n-1", "lane": "lane-1", "attempt": 1, "fence": 1, "reason": "fixture", "status": status}
+            self.assertEqual(validate_event(base), base)
+            with_ev = dict(base, exit_code=7, sample_ref="term_1", branch="agy/n-1")
+            self.assertEqual(validate_event(with_ev), with_ev)
+            for key in ("node", "lane", "attempt", "fence", "reason", "status"):
+                with self.subTest(etype=etype, missing=key):
+                    with self.assertRaises(LedgerError):
+                        validate_event({k: v for k, v in base.items() if k != key})
+            for bad_patch in (
+                {"status": wrong},
+                {"status": "other"},
+                {"attempt": 0},
+                {"attempt": True},
+                {"fence": 0},
+                {"fence": "1"},
+                {"lane": "   "},
+                {"reason": ""},
+                {"extra_field": "x"},
+            ):
+                with self.subTest(etype=etype, bad=bad_patch):
+                    with self.assertRaises(LedgerError):
+                        validate_event({**base, **bad_patch})
 
     def test_report_path_allows_relative_and_rejects_absolute_or_traversal(self):
         with tempfile.TemporaryDirectory() as d:
