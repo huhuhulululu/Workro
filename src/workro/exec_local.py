@@ -2996,7 +2996,7 @@ def _materialize_review_scratch(state_dir: str, cfg: LocalExecConfig, repo_key: 
         except (OSError, ExecLocalError): return None, "review_scratch_fetch_failed"
         return (res, None) if res.returncode == 0 else (res if return_res_on_fail else None, "review_scratch_fetch_failed")
     if (err := _git(["init", "-q", "--template="], local_env)[1]) is not None: return scratch_root, None, err
-    fetch_args = ["-c", "protocol.ext.allow=never", "-c", "fetch.unpackLimit=1", *cred_args, "fetch", "-q", "--no-tags", "--", push_url, f"+refs/heads/{branch}:refs/remotes/workro/target"]
+    fetch_args = ["-c", "protocol.ext.allow=never", "-c", "fetch.unpackLimit=1", *cred_args, "fetch", "-q", "--no-tags", "--no-auto-gc", "--", push_url, f"+refs/heads/{branch}:refs/remotes/workro/target"]
     tok = _FETCH_RLIMIT_FSIZE.set(REVIEW_SCRATCH_MAX_FETCH_BYTES)
     try:
         fetch_res, fetch_err = _git(fetch_args, fetch_env, return_res_on_fail=True)
