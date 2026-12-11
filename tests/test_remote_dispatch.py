@@ -2105,6 +2105,215 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(frows[0]["reason"], "remote_dispatch_egress_gate: cloud egress failed:ls_remote_failed")
         self.assertEqual(frows[0]["terminal_reason"], "submission_unknown")
 
+    def test_agy_cloud_pins_mutable_base_to_recorded_sha_when_main_advances(self) -> None:
+        # Real-world incident regression: local-exec configures base="main" on agy-cloud,
+        # while origin/main advances after the engine recorded base_sha. Dispatch must pass
+        # the immutable recorded base_sha (not "main") so the cloud writer branches from the
+        # recorded baseline and accept_remote_writer evaluates only the writer's own changes.
+        git_home = self.root / "git-home-drift"
+        git_home.mkdir()
+        git_env = {
+            **os.environ,
+            "HOME": str(git_home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "fixture",
+            "GIT_AUTHOR_EMAIL": "fixture.invalid",
+            "GIT_COMMITTER_NAME": "fixture",
+            "GIT_COMMITTER_EMAIL": "fixture.invalid",
+        }
+
+        def run_git(cwd: Path, *args: str) -> str:
+            p = subprocess.run(["git", "-C", str(cwd), *args], env=git_env, capture_output=True, text=True, check=False)
+            self.assertEqual(p.returncode, 0, f"git {args} failed: {p.stderr}")
+            return p.stdout.strip()
+
+        bare = self.root / "origin-drift.git"
+        bare.mkdir()
+        run_git(bare, "init", "--bare", "-q")
+        run_git(bare, "symbolic-ref", "HEAD", "refs/heads/main")
+        run_git(self.repo_dir, "push", "-q", str(bare), "HEAD:refs/heads/main")
+        recorded_base = self.base_sha
+
+        # Advance origin/main with two unrelated PR commits (#48, #17) touching out-of-scope files.
+        upstream = self.root / "upstream-advance"
+        subprocess.run(["git", "clone", "-q", str(bare), str(upstream)], env=git_env, check=True)
+        (upstream / "pr48_unrelated.py").write_text("pr48 = 1\n", encoding="utf-8")
+        run_git(upstream, "add", "pr48_unrelated.py")
+        run_git(upstream, "commit", "-q", "-m", "merge #48")
+        (upstream / "pr17_unrelated.py").write_text("pr17 = 1\n", encoding="utf-8")
+        run_git(upstream, "add", "pr17_unrelated.py")
+        run_git(upstream, "commit", "-q", "-m", "merge #17")
+        moved_main_sha = run_git(upstream, "rev-parse", "HEAD")
+        run_git(upstream, "push", "-q", "origin", "HEAD:refs/heads/main")
+        self.assertNotEqual(moved_main_sha, recorded_base)
+
+        # Configure push URL to bare remote and agy-cloud lane with mutable base="main".
+        le = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
+        le["repo_push_urls"][self.REPO] = f"file://{bare}"
+        (self.config_dir / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
+        self._add_cloud_lane_and_overrides(
+            {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "base": "main", "wait_timeout_s": 1800}},
+            cloud_priority=0,
+            vm_priority=1,
+        )
+
+        self.intake_plan_claim(item_ref="impl-drift", owned_files=["src/app.py"])
+        rcode, rrows, _ = self.route_node("impl-drift")
+        self.assertEqual((rcode, rrows[0]["decision"]["lane_id"], rrows[0]["decision"]["placement"]), (0, "agy-cloud", "agy_cloud"))
+
+        env_cloud = {
+            "FAKE_LOG": str(self.fake_log),
+            "FAKE_DISPATCH_MODE": "ok",
+            "FAKE_TERMINAL": "term-drift-1",
+            "FAKE_BRANCH": "workro/impl-drift",
+        }
+        with patch.dict(os.environ, env_cloud, clear=False):
+            dcode, drows, _ = self.invoke("dispatch", "impl-drift", "--spec-file", str(self.spec_file))
+        self.assertEqual((dcode, drows[0]["status"], drows[0]["branch"]), (0, "submitted", "workro/impl-drift"))
+
+        calls = _parse_fake_log(self.fake_log)
+        self.assertEqual(len(calls), 1)
+        d_argv = calls[0]["argv"]
+        dispatched_base = d_argv[d_argv.index("--base") + 1]
+        self.assertEqual(dispatched_base, recorded_base)
+        self.assertNotEqual(dispatched_base, "main")
+
+        # Cloud writer clones origin and branches from the dispatched --base (immutable SHA),
+        # modifies only allowed file src/app.py, and pushes workro/impl-drift.
+        writer_clone = self.root / "cloud-writer-clone"
+        subprocess.run(["git", "clone", "-q", str(bare), str(writer_clone)], env=git_env, check=True)
+        run_git(writer_clone, "checkout", "-q", "-b", "workro/impl-drift", dispatched_base)
+        (writer_clone / "src" / "app.py").write_text("print('in-scope fix')\n", encoding="utf-8")
+        run_git(writer_clone, "add", "src/app.py")
+        run_git(writer_clone, "commit", "-q", "-m", "in-scope cloud fix")
+        tip_sha = run_git(writer_clone, "rev-parse", "HEAD")
+        run_git(writer_clone, "push", "-q", "origin", "HEAD:refs/heads/workro/impl-drift")
+
+        ledger = Ledger(self.state)
+        res = exec_local.accept_remote_writer(
+            state_dir=self.state,
+            config_dir=str(self.config_dir),
+            repo_key=self.REPO,
+            branch="workro/impl-drift",
+            expected_base=recorded_base,
+            tip_sha=tip_sha,
+            allowed_files=["src/app.py"],
+            verify_commands=[[sys.executable, "-c", "print('ok')"]],
+            timeout_s=30.0,
+            ledger=ledger,
+            node="impl-drift",
+        )
+        self.assertTrue(res.accepted, res.decision)
+        self.assertEqual(res.reason, "ok")
+        self.assertEqual((res.decision["changed_files"], res.decision["out_of_scope_files"]), (1, 0))
+
+        # Negative control: if a writer had instead branched from moved origin/main (old --base main bug),
+        # the same single-file edit would pull in #48/#17 and fail with out_of_scope_file.
+        run_git(writer_clone, "checkout", "-q", "-b", "workro/impl-drift-bad", moved_main_sha)
+        (writer_clone / "src" / "app.py").write_text("print('drifted fix')\n", encoding="utf-8")
+        run_git(writer_clone, "add", "src/app.py")
+        run_git(writer_clone, "commit", "-q", "-m", "drifted cloud fix")
+        drifted_tip = run_git(writer_clone, "rev-parse", "HEAD")
+        run_git(writer_clone, "push", "-q", "origin", "HEAD:refs/heads/workro/impl-drift-bad")
+
+        bad_ledger = Ledger(str(self.root / "state-drift-neg"))
+        bad_ledger.append({
+            "type": "submit", "node": "impl-drift-bad", "node_type": "implement",
+            "attempt": 1, "fence": 1, "status": "submitted", "state": "submitted",
+            "sha": recorded_base, "branch": "workro/impl-drift-bad",
+            "repo": self.REPO, "placement": "agy_cloud", "timestamp": 1.0,
+        })
+        bad_res = exec_local.accept_remote_writer(
+            state_dir=str(self.root / "state-drift-neg"),
+            config_dir=str(self.config_dir),
+            repo_key=self.REPO,
+            branch="workro/impl-drift-bad",
+            expected_base=recorded_base,
+            tip_sha=drifted_tip,
+            allowed_files=["src/app.py"],
+            verify_commands=[[sys.executable, "-c", "print('ok')"]],
+            timeout_s=30.0,
+            ledger=bad_ledger,
+            node="impl-drift-bad",
+        )
+        self.assertFalse(bad_res.accepted)
+        self.assertEqual(bad_res.reason, "out_of_scope_file")
+        self.assertEqual(bad_res.decision["out_of_scope_files"], 2)
+
+    def test_agy_cloud_and_remote_a_immutable_base_validation_and_normalization(self) -> None:
+        self._add_cloud_lane_and_overrides(
+            {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "base": "main"}},
+            cloud_priority=0,
+            vm_priority=1,
+        )
+        # 1. Missing / non-40-hex / all-zero dispatch.base_sha on agy_cloud fails closed before launch.
+        for bad_sha in (None, "main", "0" * 40, "a" * 64):
+            with self.subTest(bad_sha=bad_sha):
+                ledger_bad = Ledger(str(self.root / f"state-bad-base-{str(bad_sha)[:6]}"))
+                self.fake_log.unlink(missing_ok=True)
+                rec = exec_local.DispatchRecord(
+                    node_id="impl-bad-base", task_id="impl-bad-base", attempt_id=1, lane="agy-cloud",
+                    agent="agy", model="gemini-2.5-pro", effort="high", account_handle="acct-a1",
+                    target_repo_key=self.REPO, base_sha=bad_sha, owned_files=("src/app.py",),
+                    spec_text="Bounded spec", node_type="implement", family="google", fence=1,
+                )
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+                    res = remote_dispatch.execute_remote(rec, placement="agy_cloud", ledger=ledger_bad, config_dir=self.config_dir)
+                self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, "missing_base_sha"))
+                self.assertEqual(_parse_fake_log(self.fake_log), [])
+                self.assertEqual(ledger_bad.read_events(), [])
+
+        # 2. Explicit conflicting 40-hex node["base"] fails closed with base_mismatch.
+        other_sha = "1" * 40 if self.base_sha != "1" * 40 else "2" * 40
+        ledger_mis = Ledger(str(self.root / "state-base-mismatch"))
+        self.fake_log.unlink(missing_ok=True)
+        rec_ok = exec_local.DispatchRecord(
+            node_id="impl-mismatch", task_id="impl-mismatch", attempt_id=1, lane="agy-cloud",
+            agent="agy", model="gemini-2.5-pro", effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+            spec_text="Bounded spec", node_type="implement", family="google", fence=1,
+        )
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+            res_mis = remote_dispatch.execute_remote(
+                rec_ok, placement="agy_cloud", ledger=ledger_mis,
+                node={"base": other_sha}, config_dir=self.config_dir,
+            )
+        self.assertEqual((res_mis.status, res_mis.submitted, res_mis.reason), ("rejected", False, "base_mismatch"))
+        self.assertEqual(_parse_fake_log(self.fake_log), [])
+        self.assertEqual(ledger_mis.read_events(), [])
+
+        # 3. Uppercase 40-hex dispatch.base_sha + node["base"]="main" normalizes and pins to lowercase SHA.
+        ledger_up = Ledger(str(self.root / "state-base-upper"))
+        self.fake_log.unlink(missing_ok=True)
+        rec_up = dataclasses.replace(rec_ok, node_id="impl-upper", task_id="impl-upper", base_sha=self.base_sha.upper())
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_BRANCH": "workro/impl-upper"}, clear=False):
+            res_up = remote_dispatch.execute_remote(
+                rec_up, placement="agy_cloud", ledger=ledger_up,
+                node={"base": "main"}, config_dir=self.config_dir,
+            )
+        self.assertEqual((res_up.status, res_up.submitted), ("submitted", True))
+        up_argv = _parse_fake_log(self.fake_log)[0]["argv"]
+        self.assertEqual(up_argv[up_argv.index("--base") + 1], self.base_sha)
+        sub_up = next(e for e in ledger_up.read_events() if e["type"] == "submit")
+        self.assertEqual(sub_up["sha"], self.base_sha)
+
+        # 4. remote-a agy with configured base="main" also pins --base to recorded dispatch.base_sha.
+        self._configure_remote_env(base="main")
+        ledger_ra = Ledger(str(self.root / "state-remote-a-pin"))
+        self.fake_log.unlink(missing_ok=True)
+        rec_ra = exec_local.DispatchRecord(
+            node_id="impl-ra-pin", task_id="impl-ra-pin", attempt_id=1, lane="agy-remote",
+            agent="agy", model="gemini-2.5-pro", effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+            spec_text="Bounded spec", node_type="implement", family="google", fence=1,
+        )
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_BRANCH": "workro/impl-ra-pin"}, clear=False):
+            res_ra = remote_dispatch.execute_remote(rec_ra, placement="remote-a", ledger=ledger_ra, config_dir=self.config_dir)
+        self.assertEqual((res_ra.status, res_ra.submitted), ("submitted", True))
+        ra_argv = _parse_fake_log(self.fake_log)[0]["argv"]
+        self.assertEqual(ra_argv[ra_argv.index("--base") + 1], self.base_sha)
+
     def test_nonzero_dispatch_reroute_only_when_reference_is_absent(self):
         ref = "refs/heads/workro/impl-1"
         for outcome, launch_reply, ref_reply, detail in (
@@ -6364,6 +6573,134 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((res_bad.status, res_bad.submitted, res_bad.reason), ("rejected", False, "invalid_launch_model"))
         self.assertEqual(orca_calls, [])
         self.assertEqual(ledger_bad.read_events(), [])
+
+    def test_orca_remote_a_pins_mutable_main_base_to_recorded_sha_when_main_advances(self) -> None:
+        # PR #56 review Finding 1: Orca remote-a path must pin its worker-start spec base
+        # to the recorded dispatch.base_sha even when orca.base / node["base"] is "main"
+        # and origin/main has already advanced with out-of-scope commits.
+        git_home = self.root / "git-home-orca-drift"
+        git_home.mkdir()
+        git_env = {
+            **os.environ,
+            "HOME": str(git_home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "fixture",
+            "GIT_AUTHOR_EMAIL": "fixture.invalid",
+            "GIT_COMMITTER_NAME": "fixture",
+            "GIT_COMMITTER_EMAIL": "fixture.invalid",
+        }
+
+        def run_git(cwd: Path, *args: str) -> str:
+            p = subprocess.run(["git", "-C", str(cwd), *args], env=git_env, capture_output=True, text=True, check=False)
+            self.assertEqual(p.returncode, 0, f"git {args} failed: {p.stderr}")
+            return p.stdout.strip()
+
+        recorded_base = self.base_sha
+        run_git(self.bare_remote, "config", "uploadpack.allowReachableSHA1InWant", "true")
+        run_git(self.bare_remote, "symbolic-ref", "HEAD", "refs/heads/main")
+        # Ensure bare_remote has refs/heads/main at recorded_base, then advance origin/main.
+        run_git(self.repo_dir, "push", "-q", "-f", str(self.bare_remote), "HEAD:refs/heads/main")
+
+        upstream = self.root / "orca-upstream-advance"
+        subprocess.run(["git", "clone", "-q", str(self.bare_remote), str(upstream)], env=git_env, check=True)
+        (upstream / "pr48_unrelated.py").write_text("pr48 = 1\n", encoding="utf-8")
+        run_git(upstream, "add", "pr48_unrelated.py")
+        run_git(upstream, "commit", "-q", "-m", "merge #48")
+        (upstream / "pr17_unrelated.py").write_text("pr17 = 1\n", encoding="utf-8")
+        run_git(upstream, "add", "pr17_unrelated.py")
+        run_git(upstream, "commit", "-q", "-m", "merge #17")
+        moved_main_sha = run_git(upstream, "rev-parse", "HEAD")
+        run_git(upstream, "push", "-q", "origin", "HEAD:refs/heads/main")
+        self.assertNotEqual(moved_main_sha, recorded_base)
+
+        # Configure orca.base = "main" (mutable branch) and dispatch with base_sha = recorded_base.
+        self._write_orca_local_exec(orca_overrides={"base": "main"})
+        orca_calls: List[List[str]] = []
+
+        def fake_orca_runner(argv, **kwargs):
+            orca_calls.append(list(argv))
+            return exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_orcapin1"}}), "")
+
+        ledger = Ledger(str(self.root / "state-orca-pin"))
+        rec = self._make_record(node_id="n-orca-pin", task_id="t-orca-pin")
+        res = remote_dispatch.execute_remote(
+            rec,
+            placement="remote-a",
+            ledger=ledger,
+            node={"base": "main"},
+            config_dir=self.config_dir,
+            runner=fake_orca_runner,
+            now=1700001500.0,
+        )
+        self.assertEqual((res.status, res.submitted), ("submitted", True))
+        self.assertEqual(len(orca_calls), 1)
+        spec_path = Path(orca_calls[0][orca_calls[0].index("--spec-file") + 1])
+        spec_text = spec_path.read_text(encoding="utf-8")
+        self.assertIn(f"- Base ref/commit: {recorded_base}", spec_text)
+        self.assertNotIn(moved_main_sha, spec_text)
+        self.assertNotIn("- Base ref/commit: main", spec_text)
+
+        sub_ev = next(e for e in ledger.read_events() if e["type"] == "submit" and e["node"] == "n-orca-pin")
+        self.assertEqual(sub_ev["sha"], recorded_base)
+
+        # Simulate Orca worker branching from the pinned Base ref/commit in worker_spec,
+        # modifying only allowed file src/app.py, pushing, and running accept_remote_writer.
+        worker_clone = self.root / "orca-worker-clone"
+        subprocess.run(["git", "clone", "-q", str(self.bare_remote), str(worker_clone)], env=git_env, check=True)
+        run_git(worker_clone, "checkout", "-q", "-b", "workro/t-orca-pin", recorded_base)
+        (worker_clone / "src" / "app.py").write_text("print('orca pinned fix')\n", encoding="utf-8")
+        run_git(worker_clone, "add", "src/app.py")
+        run_git(worker_clone, "commit", "-q", "-m", "orca in-scope fix")
+        tip_sha = run_git(worker_clone, "rev-parse", "HEAD")
+        run_git(worker_clone, "push", "-q", "origin", "HEAD:refs/heads/workro/t-orca-pin")
+
+        acc = exec_local.accept_remote_writer(
+            state_dir=str(self.root / "state-orca-pin"),
+            config_dir=str(self.config_dir),
+            repo_key=self.REPO,
+            branch="workro/t-orca-pin",
+            expected_base=recorded_base,
+            tip_sha=tip_sha,
+            allowed_files=["src/app.py"],
+            verify_commands=[[sys.executable, "-c", "print('ok')"]],
+            timeout_s=30.0,
+            ledger=ledger,
+            node="n-orca-pin",
+        )
+        self.assertTrue(acc.accepted, acc.decision)
+        self.assertEqual(acc.reason, "ok")
+        self.assertEqual((acc.decision["changed_files"], acc.decision["out_of_scope_files"]), (1, 0))
+
+        # Negative controls: invalid/missing dispatch.base_sha -> missing_base_sha; conflicting 40-hex node["base"] -> base_mismatch.
+        for bad_sha in (None, "main", "0" * 40):
+            with self.subTest(bad_sha=bad_sha):
+                orca_calls.clear()
+                ledger_b = Ledger(str(self.root / f"state-orca-bad-{str(bad_sha)[:6]}"))
+                bad_rec = dataclasses.replace(rec, node_id="n-orca-bad", task_id="t-orca-bad", base_sha=bad_sha)
+                res_b = remote_dispatch.execute_remote(
+                    bad_rec, placement="remote-a", ledger=ledger_b,
+                    config_dir=self.config_dir, runner=fake_orca_runner, now=1700001510.0,
+                )
+                self.assertEqual((res_b.status, res_b.submitted, res_b.reason), ("rejected", False, "missing_base_sha"))
+                self.assertEqual(orca_calls, [])
+                self.assertEqual(ledger_b.read_events(), [])
+
+        orca_calls.clear()
+        other_sha = "1" * 40 if recorded_base != "1" * 40 else "2" * 40
+        ledger_m = Ledger(str(self.root / "state-orca-mis"))
+        res_m = remote_dispatch.execute_remote(
+            dataclasses.replace(rec, node_id="n-orca-mis", task_id="t-orca-mis"),
+            placement="remote-a",
+            ledger=ledger_m,
+            node={"base": other_sha},
+            config_dir=self.config_dir,
+            runner=fake_orca_runner,
+            now=1700001520.0,
+        )
+        self.assertEqual((res_m.status, res_m.submitted, res_m.reason), ("rejected", False, "base_mismatch"))
+        self.assertEqual(orca_calls, [])
+        self.assertEqual(ledger_m.read_events(), [])
 
 
 if __name__ == "__main__":
