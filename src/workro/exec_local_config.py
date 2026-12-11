@@ -1,0 +1,474 @@
+from __future__ import annotations
+from workro.exec_local_validate import *
+
+# ---------- Config Loading (WORKRO_CONFIG_DIR) ----------
+
+def _read_regular_json(path: Path, *, missing_code: str, invalid_code: str) -> Dict[str, Any]:
+    try:
+        return read_config_object(path)
+    except ConfigFileError as exc:
+        if exc.kind == "config_dir_invalid":
+            code = exc.kind
+        else:
+            code = missing_code if exc.kind == "missing" else invalid_code
+        raise ExecLocalError(str(exc), code=code) from exc
+
+
+def _validate_abs_config_path(raw: Any, field: str, code: str) -> str:
+    if not _is_canonical_str(raw) or not os.path.isabs(raw):
+        raise ExecLocalError(f"{field} must be a canonical absolute path", code=code)
+    return raw
+
+
+def _config_mapping(doc: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    raw = doc.get(key, {})
+    if not isinstance(raw, Mapping):
+        raise ExecLocalError(f"exec config {key!r} must be a mapping", code="invalid_exec_config")
+    return raw
+
+
+def _require_repo_key(key: Any, where: str) -> None:
+    if not _is_canonical_str(key) or ".." in key or not _REPO_KEY_RE.match(key):
+        raise ExecLocalError(f"invalid repo key in {where}: {key!r}", code="invalid_exec_config")
+
+
+def _parse_local_exec_config_doc(doc: Mapping[str, Any]) -> LocalExecConfig:
+    if not isinstance(doc, Mapping):
+        raise ExecLocalError("local exec config must be a mapping", code="invalid_exec_config")
+
+    repos: Dict[str, str] = {}
+    for key, path_val in _config_mapping(doc, "repos").items():
+        _require_repo_key(key, "exec config")
+        repos[key] = _validate_abs_config_path(path_val, f"repos[{key!r}]", "invalid_exec_config")
+
+    raw_entries = _config_mapping(doc, "entries")
+    non_repo_raw = raw_entries.get("local_non_repo")
+    non_repo_entry = (
+        _validate_abs_config_path(non_repo_raw, "entries.local_non_repo", "invalid_non_repo_entry_path")
+        if non_repo_raw is not None else None
+    )
+    orca_raw = raw_entries.get("orca_cmd")
+    if orca_raw is None:
+        orca_cmd = (os.environ.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
+    elif not _is_canonical_str(orca_raw):
+        raise ExecLocalError("entries.orca_cmd must be a canonical string", code="invalid_exec_config")
+    else:
+        orca_cmd = orca_raw
+    git_raw = raw_entries.get("git_cmd")
+    if git_raw is None:
+        git_cmd = "git"
+    elif not _is_canonical_str(git_raw):
+        raise ExecLocalError("entries.git_cmd must be a canonical string", code="invalid_exec_config")
+    else:
+        git_cmd = git_raw
+    cap_raw = raw_entries.get("capacity_script")
+    capacity_script = (
+        _validate_abs_config_path(cap_raw, "entries.capacity_script", "invalid_exec_config")
+        if cap_raw is not None else None
+    )
+
+    repo_selectors: Dict[str, str] = {}
+    for key, sel_val in _config_mapping(doc, "repo_selectors").items():
+        _require_repo_key(key, "repo_selectors")
+        if not orca_probe.is_valid_repo_selector(sel_val):
+            raise ExecLocalError( f"repo_selectors[{key!r}] must use Orca id:<project_id> format: {sel_val!r}", code="invalid_exec_config", )
+        repo_selectors[key] = sel_val
+
+    worktree_selectors: Dict[str, str] = {}
+    for key, wt_val in _config_mapping(doc, "worktree_selectors").items():
+        _require_repo_key(key, "worktree_selectors")
+        if not _is_canonical_str(wt_val) or wt_val not in orca_probe.VALID_WORKTREE_MODES:
+            raise ExecLocalError( f"worktree_selectors[{key!r}] must be one of {sorted(orca_probe.VALID_WORKTREE_MODES)}", code="invalid_exec_config", )
+        worktree_selectors[key] = wt_val
+
+    agents: Dict[str, str] = {}
+    for agent_key, orca_agent_val in _config_mapping(doc, "agents").items():
+        if not _is_canonical_str(agent_key) or agent_key not in VALID_AGENTS:
+            raise ExecLocalError(f"invalid agent key in exec config: {agent_key!r}", code="invalid_exec_config")
+        if not orca_probe.is_valid_orca_agent(orca_agent_val):
+            raise ExecLocalError(f"invalid Orca agent id for {agent_key!r}: {orca_agent_val!r}", code="invalid_exec_config")
+        agents[agent_key] = orca_agent_val
+
+    repo_push_urls: Dict[str, str] = {}
+    for key, url_val in _config_mapping(doc, "repo_push_urls").items():
+        _require_repo_key(key, "repo_push_urls")
+        if not _is_valid_push_url(url_val):
+            raise ExecLocalError(f"invalid push URL for {key!r} in repo_push_urls", code="invalid_exec_config")
+        repo_push_urls[key] = url_val
+
+    push_credential: Optional[PushCredential] = None
+    if "push_credential" in doc:
+        push_credential, cred_err = parse_push_credential(doc["push_credential"], forbidden_roots=tuple(repos.values()))
+        if cred_err is not None or push_credential is None:
+            raise ExecLocalError(f"invalid push_credential in local-exec.json: {cred_err}", code="invalid_exec_config")
+
+    return LocalExecConfig(
+        repos=repos, non_repo_entry=non_repo_entry, orca_cmd=orca_cmd, git_cmd=git_cmd,
+        capacity_script=capacity_script, repo_selectors=repo_selectors, worktree_selectors=worktree_selectors,
+        agents=agents, repo_push_urls=repo_push_urls, push_credential=push_credential,
+    )
+
+
+def load_local_exec_config(
+    config_dir: Optional[Union[str, Path]] = None,
+    *,
+    config_path: Optional[Union[str, Path]] = None,
+) -> LocalExecConfig:
+    """Load local repo paths and external entry scripts from WORKRO_CONFIG_DIR/local-exec.json."""
+    if config_path is not None:
+        path = Path(config_path)
+    else:
+        base = resolve_config_dir(config_dir)
+        path = base / "local-exec.json"
+    doc = _read_regular_json(path, missing_code="missing_exec_config", invalid_code="invalid_exec_config")
+    return _parse_local_exec_config_doc(doc)
+
+
+def load_lanes_config(
+    config_dir: Optional[Union[str, Path]] = None,
+    *,
+    lanes_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, LaneConfig]:
+    """Load trusted lanes from an explicit path or the operator config directory."""
+    path = Path(lanes_path) if lanes_path is not None else resolve_config_dir(config_dir) / "lanes.json"
+    doc = _read_regular_json(path, missing_code="missing_lanes_config", invalid_code="invalid_lanes_config")
+    return _parse_lanes_config_doc(doc)
+
+
+def _resolve_trusted_lane(
+    dispatch: DispatchRecord,
+    lanes_map: Mapping[str, LaneConfig],
+) -> LaneConfig:
+    lane_cfg = lanes_map.get(dispatch.lane)
+    if lane_cfg is None:
+        raise ExecLocalError(f"lane {dispatch.lane!r} missing from trusted lanes config", code="lane_not_configured")
+    if lane_cfg.placement != "local":
+        raise ExecLocalError( f"trusted lane {dispatch.lane!r} placement is {lane_cfg.placement!r}, not 'local'", code="lane_not_local", )
+    if lane_cfg.status != "live":
+        raise ExecLocalError( f"trusted lane {dispatch.lane!r} status is {lane_cfg.status!r}, not 'live'", code="lane_not_live", )
+    if not _is_canonical_str(lane_cfg.submit_point):
+        raise ExecLocalError( f"trusted lane {dispatch.lane!r} missing submit_point", code="missing_submit_point", )
+    if dispatch.submit_point is not None and dispatch.submit_point != lane_cfg.submit_point:
+        raise ExecLocalError( f"dispatch submit_point {dispatch.submit_point!r} contradicts trusted lane {lane_cfg.submit_point!r}", code="contradictory_submit_point", )
+    for item in lane_cfg.reject_codes:
+        if not ((_is_strict_int(item) and item != 0) or _is_canonical_str(item)):
+            raise ExecLocalError( f"trusted lane {dispatch.lane!r} has invalid reject_code {item!r}", code="invalid_lanes_config", )
+    if lane_cfg.agent is not None and lane_cfg.agent != dispatch.agent:
+        raise ExecLocalError( f"dispatch agent {dispatch.agent!r} contradicts trusted lane agent {lane_cfg.agent!r}", code="contradictory_lane_agent", )
+    if lane_cfg.orca_agent is not None and not orca_probe.is_valid_orca_agent(lane_cfg.orca_agent):
+        raise ExecLocalError( f"trusted lane {dispatch.lane!r} has invalid orca_agent {lane_cfg.orca_agent!r}", code="invalid_lanes_config", )
+    if lane_cfg.timeout_s is not None and not _is_valid_timeout_s(lane_cfg.timeout_s):
+        raise ExecLocalError( f"trusted lane {dispatch.lane!r} has invalid timeout_s {lane_cfg.timeout_s!r}", code="invalid_lanes_config", )
+    return lane_cfg
+
+
+def _resolve_orca_agent(dispatch: DispatchRecord, lane_cfg: LaneConfig, cfg: LocalExecConfig) -> str:
+    """Resolve Orca --agent id strictly from lane registry, exec config, or valid identity."""
+    candidate = lane_cfg.orca_agent
+    if candidate is None:
+        candidate = cfg.agents.get(dispatch.agent)
+    if candidate is None and orca_probe.is_valid_orca_agent(dispatch.agent):
+        candidate = dispatch.agent
+    if not orca_probe.is_valid_orca_agent(candidate):
+        raise ExecLocalError( f"no valid Orca agent configured for {dispatch.agent!r} on lane {lane_cfg.lane_id!r}", code="agent_unconfigured", )
+    assert candidate is not None
+    return candidate
+
+
+def _is_trusted_executable(exe: str) -> bool:
+    """Return True iff exe is a clean absolute path or a bare command name (no relative paths)."""
+    if not _is_canonical_str(exe) or "\\" in exe:
+        return False
+    if os.path.isabs(exe):
+        if exe.endswith("/"):
+            return False
+        parts = exe.split("/")
+        return all(p not in (".", "..") for p in parts)
+    if "/" in exe:
+        return False
+    return bool(_BARE_CMD_RE.match(exe))
+
+
+def _verify_entry_binding(cmd_prefix: Sequence[str], lane_cfg: LaneConfig) -> None:
+    """Bind the invoked command prefix strictly to the trusted lane's declared entry."""
+    if not cmd_prefix or not _is_canonical_str(cmd_prefix[0]) or not _is_canonical_str(lane_cfg.entry):
+        raise ExecLocalError("invalid command or trusted lane entry", code="entry_binding_mismatch")
+
+    if cmd_prefix[0] == lane_cfg.entry:
+        declared_exe = lane_cfg.entry
+    else:
+        entry_tokens = lane_cfg.entry.split()
+        if (
+            len(entry_tokens) > 1
+            and cmd_prefix[0] == entry_tokens[0]
+            and list(cmd_prefix[: len(entry_tokens)]) == entry_tokens
+        ):
+            declared_exe = entry_tokens[0]
+        else:
+            raise ExecLocalError( f"runner argv[0] {cmd_prefix[0]!r} does not match trusted lane entry {lane_cfg.entry!r}", code="entry_binding_mismatch", )
+
+    if not _is_trusted_executable(declared_exe) or not _is_trusted_executable(cmd_prefix[0]):
+        raise ExecLocalError( f"trusted lane entry executable {declared_exe!r} must be an absolute path or bare command name", code="untrusted_lane_entry", )
+
+
+def _event_matches_task(ev: Mapping[str, Any], dispatch: DispatchRecord) -> bool:
+    graph = ev.get("graph")
+    feature = ev.get("feature")
+    if graph is not None or feature is not None:
+        return graph == dispatch.task_id or feature == dispatch.task_id
+    return ev.get("node") == dispatch.node_id
+
+
+def _is_valid_ledger_timestamp(val: Any) -> bool:
+    if isinstance(val, str):
+        return _is_canonical_str(val)
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0
+
+
+def _is_bound_terminal_receipt(
+    ev: Mapping[str, Any],
+    pending_submit: Mapping[str, Any],
+    task_id: str,
+) -> bool:
+    """Return True iff ev is a complete, terminal receipt strictly bound to pending_submit."""
+    if ev.get("type") != "receipt":
+        return False
+
+    state = ev.get("state")
+    status = ev.get("status")
+    if is_unconfirmed_writer_receipt(ev, {**pending_submit, "placement": pending_submit["lane"]}):
+        return False
+    if is_needs_human_receipt(ev):
+        state = status = "failed"
+    if state == "before_submit_point" or status in ("before_submit_point", "backpressure"):
+        return False
+    if status not in ("completed", "failed") or state != status:
+        return False
+
+    exit_code = ev.get("exit_code")
+    if not _is_strict_int(exit_code):
+        return False
+    if (status == "completed" and exit_code != 0) or (status == "failed" and exit_code == 0):
+        return False
+
+    # Required schema fields must all be present and valid.
+    if not (
+        _is_canonical_str(ev.get("node"))
+        and ev.get("node") == pending_submit["node"]
+        and ev.get("graph") == task_id
+        and ev.get("feature") == task_id
+        and _is_strict_int(ev.get("attempt"))
+        and ev.get("attempt") >= 1
+        and ev.get("attempt") == pending_submit["attempt"]
+        and _is_canonical_str(ev.get("placement"))
+        and ev.get("placement") == pending_submit["lane"]
+        and _is_canonical_str(ev.get("node_type"))
+        and ev.get("node_type") == pending_submit["node_type"]
+        and ev.get("agent") in VALID_AGENTS
+        and _is_canonical_str(ev.get("model"))
+        and ev["model"].lower() not in FORBIDDEN_MODELS
+        and ev.get("effort") in VALID_EFFORTS
+        and _is_canonical_str(ev.get("account"))
+        and ev["account"].lower() != "unknown"
+        and bool(_HANDLE_RE.match(ev["account"]))
+        and ev.get("family") in VALID_FAMILIES
+        and _is_valid_ledger_timestamp(ev.get("timestamp"))
+    ):
+        return False
+
+    # Bind to the exact dispatch_id (sample_ref) recorded by the submit event.
+    sub_dispatch_id = pending_submit["dispatch_id"]
+    rec_dispatch_id = ev.get("sample_ref")
+    if (
+        pending_submit.get("node_type") == "implement"
+        or pending_submit["lane"] == LANE_IMPLEMENT
+        or sub_dispatch_id is not None
+    ):
+        if not _is_valid_dispatch_id(sub_dispatch_id) or rec_dispatch_id != sub_dispatch_id:
+            return False
+    elif rec_dispatch_id is not None:
+        return False
+
+    # Bind optional provenance fields when present on the submit event.
+    for opt_key in ("fence", "repo", "sha"):
+        if pending_submit[opt_key] is not None and ev.get(opt_key) != pending_submit[opt_key]:
+            return False
+
+    return True
+
+
+def _entry_binding_tag(entry: str) -> str:
+    digest = hashlib.sha256(entry.encode("utf-8")).hexdigest()[:16]
+    return f"write_ahead_entry:{digest}"
+
+
+def _is_write_ahead_claim(ev: Mapping[str, Any]) -> bool:
+    reason = ev.get("reason")
+    return (
+        ev.get("type") == "claim"
+        and ev.get("state") == "write_ahead"
+        and ev.get("status") == "write_ahead"
+        and isinstance(reason, str)
+        and reason.startswith("write_ahead_entry:")
+    )
+
+
+def _matches_pending_submit_identity(ev: Mapping[str, Any], pending_submit: Mapping[str, Any]) -> bool:
+    if ev.get("node") != pending_submit["node"]:
+        return False
+    if pending_submit["attempt"] is not None and ev.get("attempt") != pending_submit["attempt"]:
+        return False
+    if pending_submit["fence"] is not None and ev.get("fence") != pending_submit["fence"]:
+        return False
+    sub_did = pending_submit["dispatch_id"]
+    return bool(_is_valid_dispatch_id(sub_did) and ev.get("sample_ref") == sub_did)
+
+
+def _is_bound_failed_receipt_for_release(ev: Mapping[str, Any], pending_submit: Mapping[str, Any]) -> bool:
+    """True when ev is a bound failed receipt for pending_submit awaiting confirmed worker_release."""
+    if ev.get("type") != "receipt" or ev.get("status") != "failed":
+        return False
+    return _matches_pending_submit_identity(ev, pending_submit)
+
+
+def _is_bound_worker_release(ev: Mapping[str, Any], pending_submit: Mapping[str, Any]) -> bool:
+    """True when ev is a confirmed worker_release (or operator override) settling a failed submitted attempt."""
+    if ev.get("type") != "worker_release" or ev.get("status") not in ("released", "stopped_and_released", "operator_override"):
+        return False
+    if not pending_submit.get("failed_receipt_seen"):
+        return False
+    return _matches_pending_submit_identity(ev, pending_submit)
+
+
+def _count_ledger_submitted_unsettled(ledger: Ledger) -> Optional[int]:
+    """Count ledger-wide submitted-but-not-settled attempts (submits + unknown_submitted)."""
+    try:
+        events = ledger.read_events()
+    except (LedgerError, OSError):
+        return None
+
+    pending_submits: List[Dict[str, Any]] = []
+    unsettled_unknown = 0
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            return None
+        ev_type = ev.get("type")
+        if not isinstance(ev_type, str) or ev_type not in EVENT_TYPES:
+            return None
+        if ev_type == "unknown_submitted":
+            unsettled_unknown += 1
+            continue
+        if ev_type == "submit":
+            task_id = ev.get("graph") if isinstance(ev.get("graph"), str) else ev.get("feature")
+            if not isinstance(task_id, str):
+                continue
+            pending_submits.append({
+                "node": ev.get("node"),
+                "attempt": ev.get("attempt"),
+                "lane": ev.get("placement"),
+                "dispatch_id": ev.get("sample_ref"),
+                "node_type": ev.get("node_type"),
+                "fence": ev.get("fence"),
+                "repo": ev.get("repo"),
+                "sha": ev.get("sha"),
+                "task_id": task_id,
+                "failed_receipt_seen": False,
+            })
+            continue
+        if ev_type == "worker_release":
+            for idx, sub in enumerate(pending_submits):
+                if _is_bound_worker_release(ev, sub):
+                    pending_submits.pop(idx)
+                    break
+            continue
+        if ev_type != "receipt":
+            continue
+        task_id = ev.get("graph") if isinstance(ev.get("graph"), str) else ev.get("feature")
+        if not isinstance(task_id, str):
+            continue
+        for idx, sub in enumerate(pending_submits):
+            if sub["task_id"] == task_id and _is_bound_terminal_receipt(ev, sub, task_id):
+                pending_submits.pop(idx)
+                break
+            if sub["task_id"] == task_id and _is_bound_failed_receipt_for_release(ev, sub):
+                sub["failed_receipt_seen"] = True
+                break
+
+    return unsettled_unknown + len(pending_submits)
+
+
+def _pop_matching_claim(pending_claims: List[Dict[str, Any]], matched: Mapping[str, Any]) -> None:
+    for cidx, cl in enumerate(pending_claims):
+        if (
+            cl["node"] == matched["node"]
+            and cl["attempt"] == matched["attempt"]
+            and cl["lane"] == matched["lane"]
+        ):
+            pending_claims.pop(cidx)
+            break
+
+
+def _check_ledger_dispatch_allowed(ledger: Ledger, dispatch: DispatchRecord) -> Optional[str]:
+    """Fail closed if ledger is unreadable or task has pending write-ahead claim / submit / unknown_submitted."""
+    try:
+        events = ledger.read_events()
+    except (LedgerError, OSError):
+        return "ledger_unreadable"
+
+    pending_claims: List[Dict[str, Any]] = []
+    pending_submits: List[Dict[str, Any]] = []
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            return "ledger_unreadable"
+        ev_type = ev.get("type")
+        if not isinstance(ev_type, str) or ev_type not in EVENT_TYPES:
+            return "ledger_unreadable"
+        if not _event_matches_task(ev, dispatch):
+            continue
+        if ev_type == "unknown_submitted":
+            return "prior_attempt_unknown_submitted"
+        if _is_write_ahead_claim(ev):
+            pending_claims.append({
+                "node": ev.get("node"),
+                "attempt": ev.get("attempt"),
+                "lane": ev.get("placement"),
+                "fence": ev.get("fence"),
+            })
+        elif ev_type == "submit":
+            pending_submits.append({
+                "node": ev.get("node"),
+                "attempt": ev.get("attempt"),
+                "lane": ev.get("placement"),
+                "dispatch_id": ev.get("sample_ref"),
+                "node_type": ev.get("node_type"),
+                "fence": ev.get("fence"),
+                "repo": ev.get("repo"),
+                "sha": ev.get("sha"),
+                "failed_receipt_seen": False,
+            })
+        elif ev_type == "worker_release":
+            for idx, sub in enumerate(pending_submits):
+                if _is_bound_worker_release(ev, sub):
+                    matched = pending_submits.pop(idx)
+                    _pop_matching_claim(pending_claims, matched)
+                    break
+        elif ev_type == "receipt":
+            if ev.get("state") == "before_submit_point" and ev.get("status") == "submit_not_started":
+                pending_claims = [claim for claim in pending_claims if (claim["node"], claim["attempt"], claim["lane"], claim["fence"]) != (ev.get("node"), ev.get("attempt"), ev.get("placement"), ev.get("fence"))]
+                continue
+            for idx, sub in enumerate(pending_submits):
+                if _is_bound_terminal_receipt(ev, sub, dispatch.task_id):
+                    matched = pending_submits.pop(idx)
+                    _pop_matching_claim(pending_claims, matched)
+                    break
+                if _is_bound_failed_receipt_for_release(ev, sub):
+                    sub["failed_receipt_seen"] = True
+                    break
+
+    if pending_submits:
+        return "prior_attempt_pending_submit"
+    if pending_claims:
+        return "prior_attempt_pending_claim"
+    return None
+
+__all__ = [n for n in globals() if not n.startswith("__")]
