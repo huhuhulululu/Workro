@@ -7,6 +7,15 @@ from .accept_policy import *
 from .accept_store import *
 from .accept_fs import *
 
+def _run_checked(runner, argv, *, cwd=None, env=None, timeout=None):
+    """Return (ok_result, raw_result, error). ok_result is set only when returncode is 0."""
+    res, err = _invoke_runner(runner, argv, cwd=cwd, env=env, timeout=timeout)
+    ok = err is None and res is not None and res.returncode == 0
+    return (res if ok else None), res, err
+
+def _stderr_detail(err, res, fallback):
+    return err or (res.stderr.strip() if res else fallback)
+
 def _inspect_worktree_impl(
     worker_path: Union[str, Path],
     base_sha: str,
@@ -31,31 +40,14 @@ def _inspect_worktree_impl(
 
     wt_git: Optional[ValidatedWorktreeGit] = None
 
-    def _fail(
-        reason: str,
-        detail: str,
-        *,
-        tip: Optional[str] = None,
-        changed: Tuple[str, ...] = (),
-        vf: Optional[str] = None,
-        violations: Tuple[str, ...] = (),
-    ) -> Tuple[IntakeResult, Optional[ValidatedWorktreeGit], Optional[Path], Optional[str], Optional[str]]:
+    def _fail(reason: str, detail: str, **kw: Any):
         return (
             IntakeResult(
-                ok=False,
-                reason=reason,
-                detail=detail,
-                base_sha=norm_base,
-                tip_sha=tip,
-                changed_files=changed,
-                verdict_file=vf,
-                readonly=readonly,
-                violations=violations,
+                ok=False, reason=reason, detail=detail, base_sha=norm_base, readonly=readonly,
+                tip_sha=kw.get("tip"), changed_files=kw.get("changed", ()),
+                verdict_file=kw.get("vf"), violations=kw.get("violations", ()),
             ),
-            wt_git,
-            None,
-            None,
-            None,
+            wt_git, None, None, None,
         )
 
     norm_expected_tip: Optional[str] = None
@@ -143,33 +135,29 @@ def _inspect_worktree_impl(
 
     git_env = _clean_git_env(clean_home)
 
-    anc_res, anc_err = _invoke_runner(
-        runner,
-        ["git", "-C", str(clean_repo_dir), "merge-base", "--is-ancestor", norm_base, tip_sha],
-        env=git_env,
+    anc_ok, _, anc_err = _run_checked(
+        runner, ["git", "-C", str(clean_repo_dir), "merge-base", "--is-ancestor", norm_base, tip_sha], env=git_env,
     )
-    if anc_err is not None or anc_res is None or anc_res.returncode != 0:
+    if anc_ok is None:
         return _fail("base_not_ancestor", anc_err or f"base {norm_base} is not an ancestor of tip {tip_sha}", tip=tip_sha)
 
-    diff_raw_res, diff_raw_err = _invoke_runner(
+    diff_ok, diff_raw_res, diff_raw_err = _run_checked(
         runner,
         ["git", "-C", str(clean_repo_dir), "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", norm_base, tip_sha],
         env=git_env,
     )
-    if diff_raw_err is not None or diff_raw_res is None or diff_raw_res.returncode != 0:
-        return _fail("git_error", diff_raw_err or (diff_raw_res.stderr.strip() if diff_raw_res else "git diff --raw failed"), tip=tip_sha)
-    committed_rows, diff_parse_err = _parse_git_diff_raw_z(diff_raw_res.stdout)
+    if diff_ok is None:
+        return _fail("git_error", _stderr_detail(diff_raw_err, diff_raw_res, "git diff --raw failed"), tip=tip_sha)
+    committed_rows, diff_parse_err = _parse_git_diff_raw_z(diff_ok.stdout)
     if diff_parse_err is not None:
         return _fail("git_error", diff_parse_err, tip=tip_sha)
 
-    ls_tree_res, ls_tree_err = _invoke_runner(
-        runner,
-        ["git", "-C", str(clean_repo_dir), "-c", "core.quotepath=off", "ls-tree", "-r", "-z", tip_sha],
-        env=git_env,
+    ls_ok, ls_tree_res, ls_tree_err = _run_checked(
+        runner, ["git", "-C", str(clean_repo_dir), "-c", "core.quotepath=off", "ls-tree", "-r", "-z", tip_sha], env=git_env,
     )
-    if ls_tree_err is not None or ls_tree_res is None or ls_tree_res.returncode != 0:
-        return _fail("git_error", ls_tree_err or (ls_tree_res.stderr.strip() if ls_tree_res else "git ls-tree failed"), tip=tip_sha)
-    tip_tree, tree_parse_err = _parse_git_ls_tree_z(ls_tree_res.stdout)
+    if ls_ok is None:
+        return _fail("git_error", _stderr_detail(ls_tree_err, ls_tree_res, "git ls-tree failed"), tip=tip_sha)
+    tip_tree, tree_parse_err = _parse_git_ls_tree_z(ls_ok.stdout)
     if tree_parse_err is not None:
         return _fail("git_error", tree_parse_err, tip=tip_sha)
 
@@ -360,25 +348,18 @@ def _command_is_allowed_read(command: str) -> bool:
         return len(tokens) == 4 and tokens[1] == "-n" and bool(_SAFE_SED_RANGE_RE.match(tokens[2])) and not tokens[3].startswith("-")
     return exe in ALLOWED_READ_EXECUTABLES
 
+def _diff_body_candidates(text: str) -> List[str]:
+    bodies = [text]
+    if text.startswith(("+", "-")) and not text.startswith(("+++ ", "--- ")):
+        bodies.append(text[1:])
+    return bodies
+
 def _extract_exact_line_candidates(out_line: str) -> Tuple[str, ...]:
-    cands: List[str] = [out_line]
-    if out_line.startswith(("+", "-")) and not out_line.startswith(("+++ ", "--- ")):
-        cands.append(out_line[1:])
-
-    m_tab = _LINE_NUM_TAB_RE.match(out_line)
-    if m_tab:
-        rest = m_tab.group(1)
-        cands.append(rest)
-        if rest.startswith(("+", "-")) and not rest.startswith(("+++ ", "--- ")):
-            cands.append(rest[1:])
-
-    m_grep = _GREP_LINE_PREFIX_RE.match(out_line)
-    if m_grep:
-        rest = m_grep.group(1)
-        cands.append(rest)
-        if rest.startswith(("+", "-")) and not rest.startswith(("+++ ", "--- ")):
-            cands.append(rest[1:])
-
+    cands = _diff_body_candidates(out_line)
+    for pattern in (_LINE_NUM_TAB_RE, _GREP_LINE_PREFIX_RE):
+        match = pattern.match(out_line)
+        if match:
+            cands.extend(_diff_body_candidates(match.group(1)))
     return tuple(cands)
 
 def _find_read_evidence_match(
@@ -427,33 +408,15 @@ def verify_review_evidence(
     if norm_expected_base is None:
         return ReviewEvidenceResult(ok=False, reason="invalid_base_sha", detail="expected_base must be a valid commit SHA")
 
-    def _fail(
-        reason: str,
-        detail: str,
-        *,
-        stale: bool = False,
-        repo_val: Optional[str] = None,
-        base_val: Optional[str] = None,
-        tip_val: Optional[str] = None,
-        diff_val: Optional[str] = None,
-        rev_node: Optional[str] = None,
-        sess: Optional[str] = None,
-        fam: Optional[str] = None,
-        model: Optional[str] = None,
-    ) -> ReviewEvidenceResult:
+    def _fail(reason: str, detail: str, **kw: Any) -> ReviewEvidenceResult:
+        repo_val, base_val = kw.get("repo_val"), kw.get("base_val")
         return ReviewEvidenceResult(
-            ok=False,
-            reason=reason,
-            detail=detail,
-            stale=stale,
+            ok=False, reason=reason, detail=detail, stale=kw.get("stale", False),
             repo=norm_expected_repo if repo_val is None else (repo_val or None),
             base_sha=norm_expected_base if base_val is None else (base_val or None),
-            tip_sha=tip_val,
-            diff_sha256=diff_val,
-            review_node=rev_node,
-            session=sess,
-            served_family=fam,
-            served_model=model,
+            tip_sha=kw.get("tip_val"), diff_sha256=kw.get("diff_val"),
+            review_node=kw.get("rev_node"), session=kw.get("sess"),
+            served_family=kw.get("fam"), served_model=kw.get("model"),
         )
 
     # 1. Strict verdict schema (exact 5 keys, zero aliases, zero self-declared trust fields).
@@ -633,32 +596,46 @@ def _create_pinned_snapshot(
         shutil.rmtree(tmp_root, ignore_errors=True)
         return None, None, None, VerifyResult(ok=False, reason=reason, detail=detail, red_class="infra_red", failed_command=cmd, exit_code=rc)
 
-    clone_res, clone_err = _invoke_runner(
-        runner,
+    def _git_step(argv, label, fallback, reason="checkout_failed", use_stderr=True):
+        ok, res, err = _run_checked(runner, argv, env=git_env, timeout=timeout_s)
+        if ok is not None:
+            return ok, None
+        if err:
+            detail = err
+        elif use_stderr and res is not None:
+            detail = res.stderr.strip()
+        else:
+            detail = fallback
+        return None, _snap_fail(reason, detail, label, res.returncode if res is not None else -1)
+
+    _clone, failed = _git_step(
         ["git", "-c", "protocol.ext.allow=never", "clone", "--no-hardlinks", "--no-checkout", "--template=", "--", str(clean_repo_path), checkout_dir],
-        env=git_env, timeout=timeout_s,
+        "git clone", "git clone failed",
     )
-    if clone_err is not None or clone_res is None or clone_res.returncode != 0:
-        return _snap_fail("checkout_failed", clone_err or (clone_res.stderr.strip() if clone_res else "git clone failed"), "git clone", clone_res.returncode if clone_res else -1)
+    if failed:
+        return failed
     shutil.rmtree(os.path.join(checkout_dir, ".git", "hooks"), ignore_errors=True)
-
-    co_res, co_err = _invoke_runner(
-        runner,
+    _checkout, failed = _git_step(
         ["git", "-C", checkout_dir, "-c", "core.symlinks=false", "checkout", "--detach", tip_sha],
-        env=git_env, timeout=timeout_s,
+        "git checkout", "git checkout failed",
     )
-    if co_err is not None or co_res is None or co_res.returncode != 0:
-        return _snap_fail("checkout_failed", co_err or (co_res.stderr.strip() if co_res else "git checkout failed"), "git checkout", co_res.returncode if co_res else -1)
+    if failed:
+        return failed
 
-    head_res, head_err = _invoke_runner(runner, ["git", "-C", checkout_dir, "rev-parse", "--verify", "HEAD^{commit}"], env=git_env, timeout=timeout_s)
-    checked_tip = _normalize_git_sha(head_res.stdout.strip()) if (head_err is None and head_res is not None and head_res.returncode == 0) else None
+    head_ok, _head_res, head_err = _run_checked(
+        runner, ["git", "-C", checkout_dir, "rev-parse", "--verify", "HEAD^{commit}"], env=git_env, timeout=timeout_s,
+    )
+    checked_tip = _normalize_git_sha(head_ok.stdout.strip()) if head_ok is not None else None
     if checked_tip != tip_sha:
         return _snap_fail("checkout_failed", head_err or f"clean checkout HEAD {checked_tip!r} != expected tip {tip_sha!r}", "git rev-parse", 1)
 
     if base_sha is not None:
-        anc_res, anc_err = _invoke_runner(runner, ["git", "-C", checkout_dir, "merge-base", "--is-ancestor", base_sha, tip_sha], env=git_env, timeout=timeout_s)
-        if anc_err is not None or anc_res is None or anc_res.returncode != 0:
-            return _snap_fail("base_not_ancestor", anc_err or "base is not ancestor of tip in pinned snapshot", "git merge-base", anc_res.returncode if anc_res else -1)
+        _ancestor, failed = _git_step(
+            ["git", "-C", checkout_dir, "merge-base", "--is-ancestor", base_sha, tip_sha],
+            "git merge-base", "base is not ancestor of tip in pinned snapshot", "base_not_ancestor", False,
+        )
+        if failed:
+            return failed
 
     return tmp_root, checkout_dir, clean_home, None
 
@@ -671,36 +648,28 @@ def _execute_verify_commands_in_checkout(
     timeout_s: float,
 ) -> VerifyResult:
     ran: List[str] = []
+
+    def _stop(reason: str, detail: str, rc: int) -> VerifyResult:
+        return VerifyResult(
+            ok=False, reason=reason, detail=detail, red_class=reason,
+            failed_command=display, exit_code=rc, commands_run=tuple(ran),
+        )
+
     for argv, env_ov, display in parsed_cmds:
         ran.append(display)
-        cmd_env = _safe_verify_env(env_ov, clean_home)
-        res, err = _invoke_runner(runner, argv, cwd=checkout_dir, env=cmd_env, timeout=timeout_s)
+        ok, res, err = _run_checked(
+            runner, argv, cwd=checkout_dir, env=_safe_verify_env(env_ov, clean_home), timeout=timeout_s,
+        )
+        if ok is not None:
+            continue
         if err is not None or res is None:
             red = classify_failure({"step": display, "exit_reason": err or "runner unavailable"})
-            return VerifyResult(
-                ok=False,
-                reason=red,
-                detail=err or "verify command execution failed",
-                red_class=red,
-                failed_command=display,
-                exit_code=-1,
-                commands_run=tuple(ran),
-            )
-        if res.returncode != 0:
-            combined_err = "\n".join(p for p in (res.stderr.strip(), res.stdout.strip()) if p)
-            summary = {"step": display, "exit_reason": combined_err or f"exit_code={res.returncode}"}
-            red = classify_failure(summary)
-            if red not in VALID_RED_CLASSES:
-                red = "test_red"
-            return VerifyResult(
-                ok=False,
-                reason=red,
-                detail=f"verify command exited {res.returncode}",
-                red_class=red,
-                failed_command=display,
-                exit_code=res.returncode,
-                commands_run=tuple(ran),
-            )
+            return _stop(red, err or "verify command execution failed", -1)
+        combined_err = "\n".join(part for part in (res.stderr.strip(), res.stdout.strip()) if part)
+        red = classify_failure({"step": display, "exit_reason": combined_err or f"exit_code={res.returncode}"})
+        if red not in VALID_RED_CLASSES:
+            red = "test_red"
+        return _stop(red, f"verify command exited {res.returncode}", res.returncode)
     return VerifyResult(ok=True, commands_run=tuple(ran))
 
 def run_verify_commands(
