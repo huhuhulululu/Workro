@@ -1,0 +1,10 @@
+实时余量（阈值 10%，生成于 2026-12-30T23:55:00Z）
+通道       账户      关键窗口剩余                                   状态     重置/恢复             来源
+codex    acct-low1 5 hours 100% · 7 days 5%                 余量低    01-02T03:04Z      实测/remote
+agy      acct-agy2 Gemini Models/weekly 60% · Gemini Models/5h 80% · Claude and GPT models/weekly - · Claude and GPT models/5h - · 够用的组：Gemini Models（Gemini Models 确认够用，Claude and GPT models 未知） 可用     -                 实测/agy
+agy      acct-agy3 Gemini Models/weekly 50% · Claude and GPT models/weekly 0% 部分受限   01-03T01:00Z      实测/agy
+agy      acct-agy4 Gemini Models/weekly - · 够用的组：无（Gemini Models 未知，Claude and GPT models 未知） 未知     -                 实测/agy
+claude   -       -                                        未知     -                 claude：读取失败（退出码 1）
+
+按服务商（近 24 小时）
+  读不到：超时

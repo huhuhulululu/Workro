@@ -1,0 +1,7 @@
+[project]
+name = "workro"
+version = "0.1.0"
+description = "Deterministic task graph validation, resource-aware routing, scheduling, and append-only ledger for Workro."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []

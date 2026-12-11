@@ -1,0 +1,2 @@
+# Git SSH remote examples in the existing boundary regression fixture use the public GitHub service account.
+tests/test_boundary.py:git@github[.]com

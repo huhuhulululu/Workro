@@ -1,0 +1,4 @@
+{
+  "gateway_cmd": "/opt/workro-example/bin/gw",
+  "gateway_prefix": "gw"
+}

@@ -1,0 +1,36 @@
+{
+  "item_ref": "fixture-review",
+  "repo": "example/repo",
+  "acceptance": [
+    "synthetic acceptance"
+  ],
+  "data_level": "normal",
+  "risk_tier": "small",
+  "handed_at": "2026-12-09T10:00:00Z",
+  "kind": "review",
+  "writer_node": {
+    "id": "fixture-writer",
+    "type": "implement",
+    "risk": "small",
+    "actual_family": "google",
+    "mainline": "fixture-main"
+  },
+  "draft_split": [
+    {
+      "id": "split-a",
+      "type": "diagnose",
+      "hard_deps": [],
+      "owned_files": [],
+      "data": {}
+    },
+    {
+      "id": "split-b",
+      "type": "diagnose",
+      "hard_deps": [
+        "split-a"
+      ],
+      "owned_files": [],
+      "data": {}
+    }
+  ]
+}

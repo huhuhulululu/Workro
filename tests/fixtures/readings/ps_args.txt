@@ -1,0 +1,16 @@
+  101 claude --model sonnet
+  102 claude -p summarize
+  103 codex
+  104 codex exec --full-auto task
+  105 cursor-agent --print hello
+  106 cursor-agent-worker --internal
+  107 cursor-agent acp
+  108 grok agent stdio
+  109 grok --prompt check
+  110 agy acp
+  111 agy -p check
+  112 node /opt/bin/codex exec task
+  113 claude -p zombie
+  114 python3 -c print(1)
+  115 env FOO=1 orca-provider-exec -- agy -p run
+  116 bash /opt/bin/grok --message hi

@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "sha256": "8c03416d2645bf8fc60af3a51c7ed2dfc6f0117ff1ea756909feafd2b26b03bf",
+  "repos": {
+    "phi-repo-a": {
+      "local_only": true,
+      "source": "R:1139"
+    },
+    "phi-repo-b": {
+      "local_only": true,
+      "source": "PHI"
+    },
+    "phi-repo-c": {
+      "local_only": true,
+      "source": "PHI"
+    },
+    "example/repo": {
+      "local_only": true,
+      "source": "default-unsourced"
+    }
+  }
+}

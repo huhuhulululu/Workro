@@ -1,0 +1,50 @@
+{
+  "item_ref": "synth-item-1",
+  "repo": "example/product-repo",
+  "acceptance": [
+    "synthetic acceptance criteria only",
+    "machine-checkable commands listed in required_checks pass"
+  ],
+  "data_level": "normal",
+  "risk_tier": "normal",
+  "handed_at": "2026-12-09T12:00:00Z",
+  "kind": "implement",
+  "source": {
+    "plan_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "approval": "synth-approval-1"
+  },
+  "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "owned_files": ["src/feature/**"],
+  "required_checks": ["unit"],
+  "stages": [{"name": "build"}],
+  "draft_split": [
+    {
+      "id": "impl-a",
+      "type": "implement",
+      "hard_deps": [],
+      "owned_files": ["src/feature/**"],
+      "source": {
+        "plan_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "approval": "synth-approval-1"
+      },
+      "data": {
+        "repo_class": "normal",
+        "task_local_only": false,
+        "no_model_read": []
+      },
+      "size": {"estimate_lines": 80, "reuses": ["src/feature patterns"]}
+    },
+    {
+      "id": "rev-a",
+      "type": "review",
+      "graph": "g-synth-1",
+      "hard_deps": ["impl-a"],
+      "owned_files": [],
+      "data": {
+        "repo_class": "normal",
+        "task_local_only": false,
+        "no_model_read": []
+      }
+    }
+  ]
+}

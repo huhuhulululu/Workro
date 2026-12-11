@@ -1,0 +1,201 @@
+{
+  "disabled_models": [
+    {
+      "model": "auto",
+      "source": "P-023"
+    },
+    {
+      "model": "fast",
+      "source": "P-037"
+    },
+    {
+      "model": "default",
+      "source": "P-023"
+    },
+    {
+      "model": "inherit",
+      "source": "P-023"
+    }
+  ],
+  "agent_placement_bans": [
+    {
+      "agent": "claude",
+      "placement": "remote-a",
+      "source": "P-025"
+    },
+    {
+      "agent": "agy",
+      "placement": "remote-a",
+      "source": "plan §6.3"
+    },
+    {
+      "agent": "cursor",
+      "placement": "remote-a",
+      "source": "plan §6.3"
+    }
+  ],
+  "groups": {
+    "openai": [
+      "openai"
+    ],
+    "anthropic": [
+      "anthropic"
+    ],
+    "google": [
+      "google"
+    ],
+    "Gemini Models": [
+      "google"
+    ],
+    "xai": [
+      "xai"
+    ],
+    "cursor": [
+      "cursor"
+    ]
+  },
+  "group_sources": {
+    "openai": "P-027",
+    "anthropic": "plan §6.2",
+    "google": "plan §6.2",
+    "Gemini Models": "plan §6.2",
+    "xai": "plan §6.2",
+    "cursor": "plan §6.2"
+  },
+  "group_members": {},
+  "tier_table": [
+    {"task_type": "implement", "max_lines": 350, "tier": "bounded_fix"},
+    {"task_type": "implement", "min_lines": 351, "tier": "block_impl"},
+    {"task_type": "review", "tier": "review_std"}
+  ],
+  "paid_allow": [],
+  "model_family": [
+    {"prefix": "gemini-", "family": "google"},
+    {"prefix": "gpt-", "family": "openai"},
+    {"prefix": "claude-", "family": "anthropic"},
+    {"prefix": "grok-", "family": "xai"},
+    {"prefix": "composer-", "family": "cursor"}
+  ],
+  "account_windows": {
+    "subscription": {
+      "required": [
+        "5h",
+        "7d"
+      ],
+      "optional": [
+        "30d"
+      ],
+      "source": "plan §4.1, R:1128"
+    },
+    "paid": {
+      "required": [],
+      "optional": [
+        "5h",
+        "7d",
+        "30d"
+      ],
+      "source": "default-unsourced"
+    }
+  },
+  "ratings": [
+    {
+      "id": "implement-agy",
+      "source": "catalog/model-info.json#gemini-4-neon/high",
+      "task_type": "implement",
+      "agent": "agy",
+      "family": "google",
+      "group": "Gemini Models",
+      "model": "gemini-4-neon",
+      "effort": "high",
+      "priority": 0
+    },
+    {
+      "id": "implement-cursor",
+      "source": "catalog/model-info.json#composer-2.5/high",
+      "task_type": "implement",
+      "agent": "cursor",
+      "family": "cursor",
+      "group": "cursor",
+      "model": "composer-2.5",
+      "effort": "high",
+      "priority": 1
+    },
+    {
+      "id": "implement-grok",
+      "source": "catalog/model-info.json#grok-4.7/high",
+      "task_type": "implement",
+      "agent": "grok",
+      "family": "xai",
+      "group": "xai",
+      "model": "grok-4.7",
+      "effort": "high",
+      "priority": 2
+    },
+    {
+      "id": "review-codex",
+      "source": "catalog/model-info.json#gpt-6.2-astra/high",
+      "task_type": "review",
+      "agent": "codex",
+      "family": "openai",
+      "group": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "high",
+      "priority": 0
+    },
+    {
+      "id": "review-grok",
+      "source": "catalog/model-info.json#grok-4.7/high",
+      "task_type": "review",
+      "agent": "grok",
+      "family": "xai",
+      "group": "xai",
+      "model": "grok-4.7",
+      "effort": "high",
+      "priority": 1
+    },
+    {
+      "id": "review-agy",
+      "source": "catalog/model-info.json#gemini-4-neon/high",
+      "task_type": "review",
+      "agent": "agy",
+      "family": "google",
+      "group": "Gemini Models",
+      "model": "gemini-4-neon",
+      "effort": "high",
+      "priority": 2
+    },
+    {
+      "id": "review-claude",
+      "source": "catalog/model-info.json#claude-fable-5-2/high",
+      "task_type": "review",
+      "agent": "claude",
+      "family": "anthropic",
+      "group": "anthropic",
+      "model": "claude-fable-5-2",
+      "effort": "high",
+      "priority": 3
+    },
+    {
+      "id": "diagnose-grok",
+      "source": "catalog/model-info.json#grok-4.7/high",
+      "task_type": "diagnose",
+      "agent": "grok",
+      "family": "xai",
+      "group": "xai",
+      "model": "grok-4.7",
+      "effort": "high",
+      "priority": 0
+    },
+    {
+      "id": "diagnose-codex",
+      "source": "catalog/model-info.json#gpt-6.2-astra/high",
+      "task_type": "diagnose",
+      "agent": "codex",
+      "family": "openai",
+      "group": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "high",
+      "priority": 1
+    }
+  ]
+}

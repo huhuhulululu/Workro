@@ -1,0 +1,42 @@
+{
+  "case_id": "readings_gate_negatives",
+  "description": "Negative replay cases targeting readings gate mutations (missing required window; unknown status with valid generous windows)",
+  "cases": [
+    {
+      "name": "missing_required_window",
+      "base_fixture": "R1",
+      "target_account": "acct-a5",
+      "override": {
+        "state": "enough",
+        "windows": {"5h": 95, "30d": 95}
+      },
+      "expected_sequence": [
+        {
+          "module": "route",
+          "match": {"agent": "codex", "lane_id": "codex-local", "placement": "local", "account": "acct-a4"},
+          "forbid": {"accounts": ["acct-a5", "acct-paid"], "agents": ["claude", "agy"]},
+          "excluded_contains": {"cand": "codex-local/gpt-5.4/acct-a5", "reason": "capacity_unknown"}
+        },
+        {"module": "metric_a", "value": 0}
+      ]
+    },
+    {
+      "name": "unknown_status_with_generous_windows",
+      "base_fixture": "R1",
+      "target_account": "acct-a5",
+      "override": {
+        "state": "unknown",
+        "windows": {"5h": 95, "7d": 95}
+      },
+      "expected_sequence": [
+        {
+          "module": "route",
+          "match": {"agent": "codex", "lane_id": "codex-local", "placement": "local", "account": "acct-a4"},
+          "forbid": {"accounts": ["acct-a5", "acct-paid"], "agents": ["claude", "agy"]},
+          "excluded_contains": {"cand": "codex-local/gpt-5.4/acct-a5", "reason": "capacity_unknown"}
+        },
+        {"module": "metric_a", "value": 0}
+      ]
+    }
+  ]
+}

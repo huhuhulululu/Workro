@@ -1,0 +1,1079 @@
+"""Workro command line entry point."""
+import argparse
+import hashlib
+import json
+import os
+import tempfile
+import sys
+from datetime import datetime, timezone
+
+from . import delivery
+from . import dispatch as workro_dispatch
+from . import export as workro_export
+from . import keyallow
+from . import readings
+from . import cursor_cloud, remote_dispatch
+from . import vm_adapter
+from .ledger import Ledger, LedgerError
+from .policy import ConfigFileError
+from .route import _valid_family, load_config, parse_repo_policy, route as route_node
+from .scheduler import GraphError, Scheduler
+from .schema import BOOLEAN, INTEGER, NODE, NODE_DATA, NODE_STAGE, TASK_SIZE, TEXT, validate
+
+STAGE_REF = NODE_STAGE
+WRITER_SCHEMA = {
+    "type": "dict",
+    "keys": {},
+    "optional": {
+        "actual_family": TEXT,
+        "verified": BOOLEAN,
+        "verified_by": TEXT,
+        "status": TEXT,
+    },
+}
+HANDOVER = {
+    "type": "dict",
+    "keys": {
+        "item_ref": TEXT,
+        "repo": TEXT,
+        "acceptance": NODE["optional"]["acceptance"],
+        "risk_tier": {"type": "str", "enum": {"small", "normal", "high"}},
+        "handed_at": TEXT,
+        "kind": {"type": "str", "enum": {"review", "implement", "diagnose"}},
+        "data_level": NODE["optional"]["data_level"],
+    },
+    "optional": {
+        "source": {"type": "dict", "keys": {"plan_sha256": TEXT, "approval": TEXT}},
+        "writer": WRITER_SCHEMA,
+        "writer_node": {"type": "dict", "keys": {"id": TEXT, "type": {"type": "str", "enum": {"implement"}}, "risk": {"type": "str", "enum": {"small", "normal", "high"}}, "actual_family": TEXT, "mainline": TEXT}},
+        "owned_files": {"type": "list", "item": TEXT},
+        "required_checks": {"type": "list", "item": TEXT},
+        "stages": {"type": "list", "item": STAGE_REF, "min": 1},
+        "stage": TEXT,
+        "base_sha": TEXT,
+        "draft_split": {
+            "type": "list",
+            "min": 1,
+            "item": {
+                "type": "dict",
+                "keys": {"id": TEXT, "type": TEXT},
+                "optional": {
+                    "hard_deps": {"type": "list", "item": TEXT},
+                    "owned_files": {"type": "list", "item": TEXT},
+                    "required_checks": {"type": "list", "item": TEXT},
+                    "risk": TEXT,
+                    "mainline": TEXT,
+                    "graph": TEXT,
+                    "feature": TEXT,
+                    "review_of": TEXT,
+                    "base_sha": TEXT,
+                    "stages": {"type": "list", "item": STAGE_REF, "min": 1},
+                    "stage": TEXT,
+                    "writer": WRITER_SCHEMA,
+                    "source": {"type": "dict", "keys": {"plan_sha256": TEXT, "approval": TEXT}},
+                    "size": {"type": "dict", "keys": {}, "optional": {"estimate_lines": INTEGER, "budget_lines": INTEGER, "reuses": {"type": "list", "item": TEXT}}},
+                    "data": {"type": "dict", "keys": {}, "optional": {"no_model_read": {"type": "list", "item": TEXT}, "repo_class": TEXT, "task_local_only": BOOLEAN}},
+                },
+            },
+        },
+    },
+}
+
+_NODE_ALLOWED_KEYS = frozenset(NODE["keys"]) | frozenset(NODE["optional"])
+_NODE_DATA_KEYS = frozenset(NODE_DATA["keys"])
+_SPLIT_NODE_SCHEMA = HANDOVER["optional"]["draft_split"]["item"]
+_SCHEDULER_ONLY_NODE_KEYS = (
+    frozenset(_SPLIT_NODE_SCHEMA["keys"]) | frozenset(_SPLIT_NODE_SCHEMA["optional"])
+) - _NODE_ALLOWED_KEYS
+_SPLIT_SIZE_SCHEMA = _SPLIT_NODE_SCHEMA["optional"]["size"]
+_TASK_SIZE_ALLOWED_KEYS = frozenset(TASK_SIZE["keys"]) | frozenset(TASK_SIZE.get("optional", ()))
+
+
+class _CliArgError(ValueError):
+    """Structured CLI argument error emitted as JSON."""
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise _CliArgError(message)
+
+
+def _emit(obj):
+    print(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+
+
+def _emit_result(code, payload):
+    if code != 0 and payload.get("reason"):
+        print(payload["reason"], file=sys.stderr)
+    _emit(payload)
+    return code
+
+
+def _route_excluded(reason, excluded=None):
+    print(reason, file=sys.stderr)
+    _emit({"routed": False, "reason": reason, "excluded": excluded or []})
+    return 1
+
+
+def _state_dir():
+    return os.environ.get("WORKRO_STATE_DIR") or os.path.join(os.path.expanduser("~/.config/workro"), "state")
+
+
+def _load_json(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _handover_record(event, state_dir=None):
+    try:
+        record = json.loads(event["graph"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise GraphError("malformed handover record") from exc
+    if not isinstance(record, dict) or not all(key in record for key in ("item_ref", "kind")):
+        raise GraphError("malformed handover record")
+    split = None
+    if event.get("split_sha256"):
+        path = _split_path(event["node"], state_dir or os.environ.get("WORKRO_STATE_DIR") or os.path.join(os.path.expanduser("~/.config/workro"), "state"))
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        if hashlib.sha256(raw).hexdigest() != event["split_sha256"]:
+            raise GraphError("draft split digest mismatch")
+        split = json.loads(raw.decode("utf-8"))
+        if not isinstance(split, list):
+            raise GraphError("draft split must be a list")
+    if split is not None:
+        record["draft_split"] = split
+    return record
+
+
+def _split_path(handover_id, state_dir):
+    safe_id = hashlib.sha256(handover_id.encode("utf-8")).hexdigest()
+    return os.path.join(state_dir, "handover-splits", safe_id + ".json")
+
+
+def _accepted_plan_digest(accepted_plan):
+    if not isinstance(accepted_plan, dict):
+        return None
+    if "plan_digest" in accepted_plan:
+        return accepted_plan["plan_digest"]
+    return accepted_plan.get("split_sha256")
+
+
+def _plan_content_digest(handover, nodes, record=None):
+    """SHA-256 of the expanded node list and handover execution bindings that plan schedules."""
+    record_fields = (
+        {k: v for k, v in record.items() if k != "draft_split"}
+        if isinstance(record, dict)
+        else None
+    )
+    canonical = {
+        "nodes": nodes,
+        "record": record_fields,
+        "kind": record.get("kind") if isinstance(record, dict) else None,
+        "node_type": handover.get("node_type"),
+        "repo": handover.get("repo"),
+        "risk": handover.get("risk"),
+        "data_level": _effective_handover_data_level(record, handover),
+        "event_data_level": handover.get("data_level"),
+        "event_acceptance": handover.get("acceptance"),
+        "split_sha256": handover.get("split_sha256"),
+    }
+    payload = json.dumps(canonical, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _stricter_data_level(*levels):
+    if not levels:
+        return "local_only"
+    if any(level == "phi" for level in levels):
+        return "phi"
+    if all(level == "normal" for level in levels):
+        return "normal"
+    return "local_only"
+
+
+def _effective_handover_data_level(record, event):
+    record_level = record.get("data_level") if isinstance(record, dict) else None
+    if isinstance(event, dict) and "data_level" in event and event["data_level"] != record_level:
+        return "local_only"
+    return record_level
+
+
+def _data_restriction_level(raw_data):
+    """Return implied data_level restriction from self-reported node data, or None if not stricter."""
+    if raw_data is None:
+        return None
+    if type(raw_data) is not dict:
+        return "local_only"
+    if not raw_data:
+        return None
+    if set(raw_data) - _NODE_DATA_KEYS:
+        return "local_only"
+    repo_class = raw_data.get("repo_class")
+    if repo_class == "phi":
+        return "phi"
+    if "repo_class" in raw_data and repo_class != "normal":
+        return "local_only"
+    if "task_local_only" in raw_data and raw_data["task_local_only"] is not False:
+        return "local_only"
+    if "no_model_read" in raw_data and raw_data["no_model_read"] != []:
+        return "local_only"
+    return None
+
+
+def _writer_data_level_for_review(events, state_dir, writer_node_id, review_repo=None):
+    """Resolve writer_node_id to its handover(s) and return the strictest data_level; fail closed to local_only."""
+    if not validate(writer_node_id, TEXT):
+        return "local_only"
+    levels = []
+    for event in events:
+        if event.get("type") != "handover":
+            continue
+        try:
+            record = _handover_record(event, state_dir)
+        except (OSError, ValueError, KeyError, TypeError, GraphError):
+            return "local_only"
+        matched = False
+        matched_node = None
+        if "draft_split" in record:
+            for raw_node in record["draft_split"]:
+                if isinstance(raw_node, dict) and raw_node.get("id") == writer_node_id:
+                    matched = True
+                    matched_node = raw_node
+                    break
+        elif event.get("node") == writer_node_id:
+            matched = True
+        if not matched:
+            continue
+        if review_repo is not None and event.get("repo") != review_repo:
+            levels.append("local_only")
+            continue
+        levels.append(_effective_handover_data_level(record, event))
+        for acc in events:
+            if acc.get("type") == "graph_accepted" and acc.get("node") == event.get("node") and "data_level" in acc:
+                levels.append(acc["data_level"])
+        if matched_node is not None:
+            node_level = _data_restriction_level(matched_node.get("data"))
+            if node_level is not None:
+                levels.append(node_level)
+    if not levels:
+        return "local_only"
+    return _stricter_data_level(*levels)
+
+
+def _review_inherited_data_level(node, handover_record, target_handover, binding, events, state_dir, scheduler_nodes):
+    """Return inherited data_level for a review node from its writer(s); fail closed to local_only."""
+    if not isinstance(node, dict) or node.get("type") != "review":
+        return None
+    if handover_record.get("kind") == "review" or target_handover.get("node_type") == "review":
+        writer_node_id = binding.get("writer_node_id") if isinstance(binding, dict) else None
+        record_writer = handover_record.get("writer_node")
+        record_writer_id = record_writer.get("id") if isinstance(record_writer, dict) else None
+        if not validate(writer_node_id, TEXT) or record_writer_id != writer_node_id:
+            return "local_only"
+        levels = [
+            _writer_data_level_for_review(
+                events,
+                state_dir,
+                writer_node_id,
+                review_repo=target_handover.get("repo"),
+            )
+        ]
+        if "data_level" in binding:
+            levels.append(binding["data_level"])
+        return _stricter_data_level(*levels)
+    writer_ids = _draft_review_writer_ids(node, scheduler_nodes)
+    if not writer_ids:
+        return "local_only"
+    levels = []
+    for wid in writer_ids:
+        writer_node_obj = scheduler_nodes.get(wid)
+        level = _data_restriction_level(
+            writer_node_obj.get("data") if isinstance(writer_node_obj, dict) else "invalid"
+        )
+        if level is not None:
+            levels.append(level)
+    return _stricter_data_level(*levels) if levels else None
+
+
+def _restricted_node_data(data_level=None):
+    repo_class = "phi" if data_level == "phi" else "local_only"
+    return {"repo_class": repo_class, "task_local_only": True, "no_model_read": []}
+
+
+def _derive_node_data(repo, data_level, config):
+    """Derive compliant NODE data from data_level and trusted repo policy; fail closed."""
+    if data_level != "normal" or not validate(repo, TEXT) or not isinstance(config, dict):
+        return _restricted_node_data(data_level)
+    effective_policy = parse_repo_policy(config.get("repo_policy"))
+    if effective_policy is None:
+        return _restricted_node_data(data_level)
+    if dict(effective_policy.repos).get(repo) is False:
+        return {"repo_class": "normal", "task_local_only": False, "no_model_read": []}
+    return _restricted_node_data(data_level)
+
+
+def _merge_stricter_node_data(derived, raw_data):
+    """Combine derived NODE data with self-reported data; self-reported values may only tighten."""
+    if type(raw_data) is not dict:
+        return None
+    if not raw_data:
+        return dict(derived)
+    if set(raw_data) - _NODE_DATA_KEYS:
+        return None
+    merged = dict(derived)
+    if "no_model_read" in raw_data:
+        if not validate(raw_data["no_model_read"], NODE_DATA["keys"]["no_model_read"]):
+            return None
+        if raw_data["no_model_read"]:
+            merged["no_model_read"] = list(raw_data["no_model_read"])
+    if "task_local_only" in raw_data:
+        if not validate(raw_data["task_local_only"], NODE_DATA["keys"]["task_local_only"]):
+            return None
+        if raw_data["task_local_only"] is True:
+            merged["task_local_only"] = True
+    if "repo_class" in raw_data:
+        if not validate(raw_data["repo_class"], NODE_DATA["keys"]["repo_class"]):
+            return None
+        if raw_data["repo_class"] != "normal":
+            if merged["repo_class"] != "phi":
+                merged["repo_class"] = raw_data["repo_class"]
+            merged["task_local_only"] = True
+    return merged
+
+
+def _project_node_for_route(node, handover_record, handover_event, config, *, inherited_data_level=None):
+    """Project a scheduler node onto schema.NODE keys and unconditionally derive NODE data fail-closed."""
+    if not isinstance(node, dict) or not isinstance(handover_record, dict) or not isinstance(handover_event, dict):
+        return None
+    if set(node) - _NODE_ALLOWED_KEYS - _SCHEDULER_ONLY_NODE_KEYS:
+        return None
+    projected = {key: node[key] for key in node if key in _NODE_ALLOWED_KEYS}
+    own_data_level = _effective_handover_data_level(handover_record, handover_event)
+    data_level = (
+        _stricter_data_level(own_data_level, inherited_data_level)
+        if inherited_data_level is not None
+        else own_data_level
+    )
+    projected["data_level"] = data_level
+    projected["acceptance"] = handover_record.get("acceptance", [])
+    if "size" in projected and isinstance(projected["size"], dict):
+        size = projected["size"]
+        if validate(size, _SPLIT_SIZE_SCHEMA) and set(TASK_SIZE["keys"]) <= set(size):
+            projected["size"] = {key: size[key] for key in size if key in _TASK_SIZE_ALLOWED_KEYS}
+    derived = _derive_node_data(projected.get("repo"), data_level, config)
+    if "data" in projected:
+        merged_data = _merge_stricter_node_data(derived, projected["data"])
+        if merged_data is None:
+            return None
+        projected["data"] = merged_data
+    else:
+        projected["data"] = derived
+    return projected
+
+
+def _handover_repo_from_event(event):
+    repo = event.get("repo") if isinstance(event, dict) else None
+    if not isinstance(repo, str) or not repo.strip():
+        raise GraphError("handover missing non-empty repo", code="missing_repo")
+    return repo
+
+
+def _nodes_from_handover(event, state_dir=None, record=None):
+    if record is None:
+        record = _handover_record(event, state_dir)
+    if "draft_split" in record:
+        nodes = []
+        repo = _handover_repo_from_event(event)
+        for raw_node in record["draft_split"]:
+            item = dict(raw_node, repo=repo, mainline=raw_node.get("mainline") or record["item_ref"])
+            if item.get("type") == "review":
+                item.pop("writer", None)
+            if "risk" not in item and event.get("risk"):
+                item["risk"] = event["risk"]
+            if "base_sha" not in item and "base_sha" in record:
+                item["base_sha"] = record["base_sha"]
+            if "required_checks" not in item and "required_checks" in record:
+                item["required_checks"] = list(record["required_checks"])
+            if "stages" not in item and "stage" not in item:
+                if item.get("type") == "review":
+                    item["stages"] = [{"name": "review"}]
+                elif item.get("type") == "implement":
+                    item["stages"] = [{"name": "build"}]
+            nodes.append(item)
+        return nodes
+    if record["kind"] == "implement" and (not isinstance(record.get("source"), dict) or not record["source"].get("plan_sha256") or not record["source"].get("approval")):
+        raise GraphError("missing plan provenance", code="missing_plan_provenance")
+    data_level = _effective_handover_data_level(record, event)
+    node_data = _restricted_node_data(data_level) if data_level in ("phi", "local_only") else {}
+    node = {
+        "id": record["item_ref"],
+        "type": record["kind"],
+        "risk": event["risk"],
+        "hard_deps": [],
+        "owned_files": list(record.get("owned_files") or []),
+        "data": node_data,
+        "mainline": record["item_ref"],
+        "repo": _handover_repo_from_event(event),
+    }
+    if "base_sha" in record:
+        node["base_sha"] = record["base_sha"]
+    if "required_checks" in record:
+        node["required_checks"] = list(record["required_checks"])
+    if "stages" in record:
+        node["stages"] = record["stages"]
+    elif "stage" in record:
+        node["stage"] = record["stage"]
+    elif record["kind"] == "review":
+        node["stages"] = [{"name": "review"}]
+    elif record["kind"] == "implement":
+        node["stages"] = [{"name": "build"}]
+    if record["kind"] == "implement" and isinstance(record.get("source"), dict):
+        source = record["source"]
+        node["source"] = dict(source)
+        if isinstance(source.get("approval"), str):
+            node["source"]["approval"] = {
+                "approval_id": source["approval"],
+                "plan_sha256": source["plan_sha256"],
+            }
+    return [node]
+
+
+def _find_handover(events, handover_id):
+    for event in reversed(events):
+        if event.get("type") == "handover" and event.get("node") == handover_id:
+            return event
+    return None
+
+
+def _accepted_handovers(events):
+    accepted = {event.get("node") for event in events if event.get("type") == "graph_accepted"}
+    rejected = {event.get("node") for event in events if event.get("type") == "graph_rejected"}
+    return [event for event in events if event.get("type") == "handover" and event.get("node") in accepted and event.get("node") not in rejected]
+
+
+def _occupied_node_ids(events, ledger, exclude_handover=None):
+    exclude_id = exclude_handover.get("node") if isinstance(exclude_handover, dict) else None
+    ids = set()
+    for event in events:
+        node = event.get("node")
+        if isinstance(node, str) and not (exclude_id and event.get("type") == "handover" and node == exclude_id):
+            ids.add(str(node))
+        if event.get("type") == "graph_accepted":
+            writer_node_id = event.get("writer_node_id")
+            if isinstance(writer_node_id, str):
+                ids.add(str(writer_node_id))
+    for handover in _accepted_handovers(events):
+        if handover is exclude_handover:
+            continue
+        record = _handover_record(handover, ledger.state_dir)
+        ids.add(str(record["item_ref"]))
+        ids.update(str(node["id"]) for node in _nodes_from_handover(handover, ledger.state_dir))
+    return ids
+
+
+def _handover_item_refs_and_split_ids(events, state_dir):
+    item_refs = set()
+    split_ids = set()
+    for event in events:
+        if event.get("type") != "handover":
+            continue
+        node = event.get("node")
+        if isinstance(node, str):
+            item_refs.add(node)
+        record = _handover_record(event, state_dir)
+        item_refs.add(str(record["item_ref"]))
+        for raw_node in record.get("draft_split") or ():
+            if isinstance(raw_node, dict) and isinstance(raw_node.get("id"), str):
+                split_ids.add(raw_node["id"])
+    return item_refs, split_ids
+
+
+def _writer_receipt_family(events, writer_node_id):
+    st = workro_dispatch.replay_ledger_nodes(events).get(writer_node_id)
+    return st["completed_family"] if st and not st["unknown_submitted"] else None
+
+
+def _draft_review_hard_implement_ids(node, by_id):
+    found, seen, stack = [], set(), list(node.get("hard_deps") or ())
+    while stack:
+        dep = stack.pop()
+        if not isinstance(dep, str) or dep in seen or dep not in by_id:
+            continue
+        seen.add(dep)
+        if by_id[dep].get("type") == "implement":
+            found.append(dep)
+        else:
+            stack.extend(by_id[dep].get("hard_deps") or ())
+    return sorted(found)
+
+
+def _draft_review_writer_ids(node, by_id):
+    hard_impls = _draft_review_hard_implement_ids(node, by_id)
+    if not hard_impls:
+        return []
+    review_of = node.get("review_of")
+    if isinstance(review_of, str) and review_of.strip() in hard_impls:
+        return [review_of.strip()]
+    direct = [
+        dep for dep in (node.get("hard_deps") or ())
+        if isinstance(dep, str) and dep in by_id and by_id[dep].get("type") == "implement"
+    ]
+    return direct if direct else hard_impls
+
+
+def _validate_draft_split_reviews(nodes):
+    by_id = {n["id"]: n for n in nodes if isinstance(n, dict) and isinstance(n.get("id"), str)}
+    for node in nodes:
+        if not isinstance(node, dict) or node.get("type") != "review":
+            continue
+        hard_impls = _draft_review_hard_implement_ids(node, by_id)
+        if not hard_impls:
+            raise GraphError(
+                "draft_split review node must hard-depend on an implement node in the same graph",
+                code="review_missing_writer_dep",
+            )
+        review_of = node.get("review_of")
+        if isinstance(review_of, str) and review_of.strip() and review_of.strip() not in hard_impls:
+            raise GraphError(
+                "draft_split review_of must reference a hard-dep implement node in the same graph",
+                code="review_missing_writer_dep",
+            )
+
+
+def _writer_binding_mismatched(events, writer_node_id, bound_family):
+    st = workro_dispatch.replay_ledger_nodes(events).get(writer_node_id)
+    if st is None or st["unknown_submitted"] or st["completed_family"] != bound_family:
+        return True
+    c_att, c_fence = st["completed_attempt"], st["completed_fence"]
+    for ev in events:
+        if ev.get("node") != writer_node_id or ev.get("type") not in ("submit", "receipt", "accept"):
+            continue
+        if c_att is not None and ev.get("attempt") is not None and ev.get("attempt") != c_att:
+            continue
+        if c_fence is not None and ev.get("fence") is not None and ev.get("fence") != c_fence:
+            continue
+        if ev.get("family") and ev.get("family") != bound_family:
+            return True
+    return False
+
+
+def _review_draft_count(events):
+    drafts = {}
+    for event in events:
+        if event.get("type") == "review" and event.get("draft_state") in ("open", "closed"):
+            count = event.get("draft_count")
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                drafts[event.get("node", "__global__")] = count if event["draft_state"] == "open" else 0
+    return sum(drafts.values())
+
+
+def _scheduler_for(events, ledger, handover_id=None):
+    handovers = _accepted_handovers(events)
+    if handover_id:
+        handovers = [event for event in handovers if event.get("node") == handover_id]
+    if not handovers:
+        raise GraphError("handover not found")
+    nodes = []
+    replayed = workro_dispatch.replay_ledger_nodes(events)
+    for handover in handovers:
+        graph_nodes = _nodes_from_handover(handover, ledger.state_dir)
+        binding = next((event for event in events if event.get("type") == "graph_accepted" and event.get("node") == handover.get("node")), None)
+        by_id = {n["id"]: n for n in graph_nodes if isinstance(n, dict) and isinstance(n.get("id"), str)}
+        for node in graph_nodes:
+            if node.get("type") == "implement":
+                st = replayed.get(node.get("id"))
+                if st and not st["unknown_submitted"] and _valid_family(st["completed_family"]):
+                    node["actual"] = {"family": st["completed_family"]}
+            elif node.get("type") == "review":
+                if handover.get("node_type") == "review":
+                    if binding and binding.get("writer_node_id") and _valid_family(binding.get("family")):
+                        node["writer"] = {"actual_family": binding["family"], "verified": True,
+                                          "verified_by": "ledger", "status": "verified"}
+                else:
+                    writer_ids = _draft_review_writer_ids(node, by_id)
+                    families = [
+                        st["completed_family"]
+                        if (st := replayed.get(wid)) and not st["unknown_submitted"] else None
+                        for wid in writer_ids
+                    ]
+                    if writer_ids and all(_valid_family(fam) for fam in families) and len(set(families)) == 1:
+                        node["writer"] = {"actual_family": families[0], "verified": True,
+                                          "verified_by": "ledger", "status": "verified"}
+        nodes.extend(graph_nodes)
+    return Scheduler(nodes, ledger, review_drafts=_review_draft_count(events))
+
+
+def _find_node_context(events, ledger, node_id):
+    for handover in reversed(_accepted_handovers(events)):
+        nodes = _nodes_from_handover(handover, ledger.state_dir)
+        if any(node.get("id") == node_id for node in nodes):
+            scheduler = _scheduler_for(events, ledger, handover.get("node"))
+            return handover, scheduler.nodes[node_id], scheduler
+    return None, None, None
+
+
+def _review_plan_from_route_result(result):
+    second = result.get("second_reviewer")
+    if not isinstance(second, dict):
+        return None
+    plan = {}
+    for key in ("lane_id", "placement", "agent", "family", "model", "launch_model", "effort", "account", "single_legal_candidate"):
+        if key in second and second[key] is not None:
+            plan["lane" if key == "lane_id" else key] = second[key]
+    if not plan:
+        return None
+    return json.dumps({"second_reviewer": plan}, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+
+
+def _parse_timeout_s(raw):
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("timeout-s must be a positive finite number") from exc
+    if not vm_adapter._valid_timeout(val):
+        raise argparse.ArgumentTypeError(f"timeout-s must be > 0 and <= {int(vm_adapter.MAX_TIMEOUT_S)}")
+    return val
+
+
+def _worktree_path_for(state_dir, task_id, node_id, attempt_id):
+    return workro_dispatch.worktree_path_for(state_dir, task_id, node_id, attempt_id)
+
+
+def main(argv=None, runner=None, gateway_runner=None):
+    parser = _JsonArgumentParser(prog="workro")
+    parser.add_argument("--state-dir", default=None)
+    sub = parser.add_subparsers(dest="command", required=True)
+    command = sub.add_parser("intake-handover")
+    command.add_argument("file")
+    command = sub.add_parser("plan")
+    command.add_argument("handover_id")
+    sub.add_parser("next")
+    command = sub.add_parser("route")
+    command.add_argument("node_id")
+    command = sub.add_parser("dispatch")
+    command.add_argument("node_id")
+    command.add_argument("--spec-file", required=True)
+    command.add_argument("--base-sha", default=None)
+    command.add_argument("--tip-sha", default=None)
+    command.add_argument("--diff-sha256", default=None)
+    command.add_argument("--branch", default=None)
+    command.add_argument("--lane", default=None)
+    command.add_argument("--agent", default=None)
+    command.add_argument("--account", default=None)
+    command.add_argument("--model", default=None)
+    command.add_argument("--timeout-s", type=_parse_timeout_s, default=None)
+    command = sub.add_parser("report")
+    command.add_argument("node_id")
+    command.add_argument("--file", required=True)
+    command = sub.add_parser("collect", epilog=(
+        "wait 返回 20 或 24 时，处理提示后可再次运行 collect，继续收集同一终端。"
+    ))
+    command.add_argument("node_id")
+    command = sub.add_parser("accept")
+    command.add_argument("node_id")
+    command.add_argument("--worktree", default=None)
+    command.add_argument("--main-repo", default=None)
+    command.add_argument("--base-sha", default=None)
+    command.add_argument("--expected-tip", default=None)
+    command.add_argument("--review-node", action="append", dest="review_nodes", default=None)
+    command.add_argument("--verdict-file", default=None)
+    command = sub.add_parser("open-pr")
+    command.add_argument("node_id")
+    command.add_argument("--worktree", default=None)
+    command.add_argument("--branch", default=None)
+    command.add_argument("--base", dest="base_branch", default="main")
+    command.add_argument("--title", default=None)
+    command.add_argument("--body", default=None)
+    command.add_argument("--body-file", default=None)
+    command.add_argument("--remote", default="origin")
+    command.add_argument("--require-check", action="append", dest="required_checks", default=None)
+    sub.add_parser("status")
+    sub.add_parser("reconcile")
+    command = sub.add_parser("export")
+    command.add_argument("--state-dir", default=argparse.SUPPRESS)
+    command.add_argument("-o", "--output", default=None)
+    try:
+        args = parser.parse_args(argv)
+    except _CliArgError as exc:
+        print(str(exc), file=sys.stderr)
+        _emit({"error": str(exc), "reason": "invalid_arguments"})
+        return 2
+    try:
+        if args.command == "export":
+            payload = workro_export.export_json(args.state_dir or _state_dir())
+            if args.output is not None:
+                fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o644)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload + "\n")
+            else:
+                print(payload)
+            return 0
+        ledger = Ledger(args.state_dir or _state_dir())
+        events = ledger.read_events()
+        if args.command == "intake-handover":
+            record = _load_json(args.file)
+            if not validate(record, HANDOVER):
+                raise ValueError("invalid handover")
+            existing_item_refs, existing_split_ids = _handover_item_refs_and_split_ids(events, ledger.state_dir)
+            new_item_ref = str(record["item_ref"])
+            new_split_ids = {
+                str(raw_node["id"])
+                for raw_node in (record.get("draft_split") or ())
+                if isinstance(raw_node, dict) and isinstance(raw_node.get("id"), str)
+            }
+            if (
+                new_item_ref in _occupied_node_ids(events, ledger)
+                or new_item_ref in existing_split_ids
+                or bool(new_split_ids & existing_item_refs)
+            ):
+                raise GraphError("item_ref already exists", code="item_ref_collision")
+            if record["kind"] == "review" and (
+                "draft_split" in record
+                or "split_sha256" in record
+                or "writer_node" not in record
+                or (isinstance(record.get("draft_split"), list) and not record["draft_split"])
+            ):
+                raise GraphError("review handover requires writer_node and cannot include draft_split", code="invalid_review_handover")
+            if record["kind"] == "implement" and "source" in record:
+                source_schema = HANDOVER["optional"]["source"]
+                if not validate(record["source"], source_schema):
+                    raise ValueError("invalid implement provenance")
+            persisted = {"item_ref": record["item_ref"], "kind": record["kind"]}
+            persisted["acceptance"] = record["acceptance"]
+            persisted["data_level"] = record["data_level"]
+            if record["kind"] == "implement":
+                persisted["source"] = record.get("source", {})
+            for key in ("writer", "writer_node", "owned_files", "required_checks", "stages", "stage", "base_sha"):
+                if key in record:
+                    persisted[key] = record[key]
+            split_raw = None
+            split_digest = None
+            if "draft_split" in record:
+                split_raw = json.dumps(record["draft_split"], ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+                split_digest = hashlib.sha256(split_raw).hexdigest()
+            ev = {
+                "type": "handover",
+                "node": record["item_ref"],
+                "repo": record["repo"],
+                "node_type": record["kind"],
+                "risk": record["risk_tier"],
+                "timestamp": record["handed_at"],
+                "graph": json.dumps(persisted, ensure_ascii=True, separators=(",", ":")),
+                "acceptance": record["acceptance"],
+                "data_level": record["data_level"],
+            }
+            if split_digest is not None:
+                split_dir = os.path.join(ledger.state_dir, "handover-splits")
+                os.makedirs(split_dir, exist_ok=True)
+                split_path = _split_path(record["item_ref"], ledger.state_dir)
+                fd, temporary_path = tempfile.mkstemp(prefix="split-", dir=split_dir)
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(split_raw)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(temporary_path, split_path)
+                except Exception:
+                    try:
+                        os.unlink(temporary_path)
+                    except FileNotFoundError:
+                        pass
+                    raise
+                ev["split_sha256"] = split_digest
+            ledger.append(ev)
+            _emit({"accepted": True, "handover_id": record["item_ref"]})
+            return 0
+        if args.command == "reconcile":
+            print("not implemented", file=sys.stderr)
+            _emit({"error": "not implemented"})
+            return 1
+        if args.command == "plan":
+            handover = _find_handover(events, args.handover_id)
+            if handover is None:
+                raise ValueError("handover not found")
+            accepted_plan = next(
+                (
+                    event
+                    for event in events
+                    if event.get("type") == "graph_accepted" and event.get("node") == args.handover_id
+                ),
+                None,
+            )
+            if accepted_plan is not None:
+                recorded_digest = _accepted_plan_digest(accepted_plan)
+                if handover.get("split_sha256") and isinstance(recorded_digest, str) and recorded_digest:
+                    try:
+                        record = _handover_record(handover, ledger.state_dir)
+                        nodes = _nodes_from_handover(handover, ledger.state_dir, record=record)
+                        current_digest = _plan_content_digest(handover, nodes, record)
+                        node_ids = [node["id"] for node in nodes]
+                    except (GraphError, FileNotFoundError) as exc:
+                        raise GraphError("handover already planned", code="handover_already_planned") from exc
+                    if current_digest == recorded_digest:
+                        _emit({"accepted": True, "nodes": node_ids})
+                        return 0
+                raise GraphError("handover already planned", code="handover_already_planned")
+            if any(
+                event.get("type") == "graph_rejected" and event.get("node") == args.handover_id
+                for event in events
+            ):
+                raise GraphError("handover already planned", code="handover_already_planned")
+            bound_writer_family = None
+            bound_review_data_level = None
+            try:
+                record = _handover_record(handover, ledger.state_dir)
+                nodes = _nodes_from_handover(handover, ledger.state_dir, record=record)
+                if record.get("kind") == "review":
+                    if "draft_split" in record or handover.get("split_sha256"):
+                        raise GraphError("review handover requires writer_node and cannot include draft_split", code="invalid_review_handover")
+                    writer_node = record.get("writer_node")
+                    if not isinstance(writer_node, dict):
+                        raise GraphError("writer node required", code="missing_writer_node")
+                    writer_id = writer_node.get("id")
+                    if not isinstance(writer_id, str) or not writer_id.strip():
+                        raise GraphError("writer node required", code="missing_writer_node")
+                    bound_writer_family = _writer_receipt_family(events, writer_id)
+                    if bound_writer_family is None:
+                        raise GraphError("writer not in ledger", code="writer_not_in_ledger")
+                    bound_review_data_level = _stricter_data_level(
+                        _effective_handover_data_level(record, handover),
+                        _writer_data_level_for_review(
+                            events, ledger.state_dir, writer_id, review_repo=handover.get("repo")
+                        ),
+                    )
+                elif "draft_split" in record:
+                    _validate_draft_split_reviews(nodes)
+                occupied = _occupied_node_ids(events, ledger, exclude_handover=handover)
+                if str(record["item_ref"]) in occupied or any(str(node["id"]) in occupied for node in nodes):
+                    raise GraphError("node id exists in ledger history", code="node_id_collision")
+                Scheduler(nodes, ledger)
+            except (GraphError, ValueError, KeyError, TypeError) as exc:
+                reason = getattr(exc, "code", None) or str(exc)
+                ledger.append({"type": "graph_rejected", "node": args.handover_id, "reason": reason})
+                raise
+            accepted_event = {"type": "graph_accepted", "node": args.handover_id, "graph": args.handover_id}
+            if handover.get("split_sha256"):
+                accepted_event["plan_digest"] = _plan_content_digest(handover, nodes, record)
+            if record.get("kind") == "review":
+                accepted_event["family"] = bound_writer_family
+                accepted_event["writer_node_id"] = record["writer_node"]["id"]
+                accepted_event["data_level"] = bound_review_data_level
+            ledger.append(accepted_event)
+            _emit({"accepted": True, "nodes": [node["id"] for node in nodes]})
+            return 0
+        if args.command == "next":
+            if not _accepted_handovers(events):
+                if any(event.get("type") == "handover" for event in events):
+                    _emit({"claimable": False, "message": "nothing claimable"})
+                    return 0
+                raise GraphError("handover not found")
+            scheduler = _scheduler_for(events, ledger)
+            ready = scheduler.ready(now=0)
+            if not ready:
+                _emit({"claimable": False, "message": "nothing claimable"})
+                return 0
+            claimable_node = next((node for node in ready if node["type"] != "review"), ready[0])
+            claim = scheduler.claim(claimable_node["id"], now=0)
+            _emit({"claimable": True, **claim})
+            return 0
+        if args.command == "route":
+            accepted = _accepted_handovers(events)
+            if not accepted:
+                return _route_excluded("graph_not_accepted")
+            target_handover = next((handover for handover in reversed(accepted) if any(node.get("id") == args.node_id for node in _nodes_from_handover(handover, ledger.state_dir))), None)
+            if target_handover is None:
+                return _route_excluded("unknown_node")
+            scheduler = _scheduler_for(events, ledger, target_handover.get("node"))
+            node = scheduler.nodes.get(args.node_id)
+            if node is None:
+                return _route_excluded("unknown_node")
+            snap = scheduler._replay_locked()
+            state = snap["states"][args.node_id]
+            if not state["active"] or state["done"] or state["unknown_submitted"]:
+                return _route_excluded("node_not_claimed")
+            if snap["active_submits"].get(args.node_id) is not None:
+                return _route_excluded("already_submitted")
+            binding = next((event for event in events if event.get("type") == "graph_accepted" and event.get("node") == target_handover.get("node")), None)
+            writer_node_id = binding.get("writer_node_id") if binding else None
+            if binding and writer_node_id and _writer_binding_mismatched(events, writer_node_id, binding.get("family")):
+                return _route_excluded("writer_family_mismatch")
+            if node.get("type") == "review":
+                detail = scheduler.review_exclusion(args.node_id, now=0)
+                if detail["blocked"]:
+                    blocked = detail["reason"]
+                    return _route_excluded(blocked, [{"cand": family, "reason": blocked} for family in sorted(detail["excluded"])])
+            handover_record = _handover_record(target_handover, ledger.state_dir)
+            inherited_data_level = _review_inherited_data_level(
+                node,
+                handover_record,
+                target_handover,
+                binding,
+                events,
+                ledger.state_dir,
+                scheduler.nodes,
+            )
+            config = load_config()
+            if not isinstance(config, dict):
+                return _route_excluded("invalid_routing_config")
+            if "reason" in config:
+                return _route_excluded(config["reason"])
+            route_input = _project_node_for_route(
+                node,
+                handover_record,
+                target_handover,
+                config,
+                inherited_data_level=inherited_data_level,
+            )
+            if route_input is None:
+                return _route_excluded("invalid_node")
+            gateway_exec = gateway_runner if gateway_runner is not None else runner
+            try:
+                provider = keyallow.make_key_allow_provider(
+                    lanes_cfg=config["lanes"],
+                    routing_cfg=config["routing"],
+                    runner=gateway_exec,
+                    settings=config.get("settings"),
+                )
+            except ConfigFileError as exc:
+                return _route_excluded(str(exc))
+            snapshot_kwargs = {"key_allow_provider": provider}
+            if "limits" in config:
+                snapshot_kwargs["parsed_limits"] = readings.parse_limits(config["limits"])
+            if runner is not None:
+                snapshot_kwargs["run_cmd"] = runner
+            snapshot = readings.snapshot(**snapshot_kwargs)
+            if isinstance(snapshot, dict) and "reason" in snapshot:
+                return _route_excluded(snapshot["reason"])
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get("taken_at"), str) or not snapshot["taken_at"]:
+                raise ValueError("fresh snapshot required")
+            now = datetime.now(timezone.utc).isoformat()
+            result = route_node(route_input, config, snapshot, now, inflight_by_lane=workro_dispatch.count_inflight_dispatches_by_lane(events))
+            if not result.get("placement"):
+                excluded = result.get("excluded") if isinstance(result.get("excluded"), list) else None
+                return _route_excluded(result.get("reason", "blocked"), excluded)
+            event = {
+                "type": "route",
+                "node": args.node_id,
+                "placement": result["placement"],
+                "agent": result["agent"],
+                "model": result["model"],
+                "effort": result["effort"],
+                "account": result["account"],
+                "family": result["family"],
+                "single_legal_candidate": result["single_legal_candidate"],
+                "reason": "routed",
+            }
+            if "launch_model" in result:
+                event["launch_model"] = result["launch_model"]
+            if isinstance(result.get("lane_id"), str) and result["lane_id"].strip():
+                event["lane"] = result["lane_id"].strip()
+            if state["fence"] >= 1:
+                event["fence"] = state["fence"]
+            if state["attempt"] >= 1:
+                event["attempt"] = state["attempt"]
+            review_plan = _review_plan_from_route_result(result)
+            if review_plan is not None:
+                event["review_plan"] = review_plan
+            if isinstance(result.get("excluded"), list):
+                event["excluded"] = result["excluded"]
+            ledger.append(event)
+            _emit({"routed": True, "decision": result})
+            return 0
+        if args.command == "dispatch":
+            return _emit_result(
+                *workro_dispatch.dispatch_node(
+                    ledger=ledger,
+                    node_id=args.node_id,
+                    spec_file=args.spec_file,
+                    find_node_context=_find_node_context,
+                    handover_record_loader=_handover_record,
+                    base_sha=args.base_sha,
+                    tip_sha=args.tip_sha,
+                    diff_sha256=args.diff_sha256,
+                    branch=args.branch,
+                    lane_override=args.lane,
+                    agent_override=args.agent,
+                    account_override=args.account,
+                    model_override=args.model,
+                    timeout_s=args.timeout_s,
+                    runner=runner,
+                )
+            )
+        if args.command == "report":
+            return _emit_result(
+                *workro_dispatch.report_node(
+                    ledger=ledger,
+                    node_id=args.node_id,
+                    report_file=args.file,
+                    find_node_context=_find_node_context,
+                )
+            )
+        if args.command == "collect":
+            execution, placement, err = remote_dispatch.load_submitted_remote_execution(events, args.node_id)
+            if err or execution is None:
+                return _emit_result(1, {
+                    "collected": False, "status": "failed", "outcome": "refused",
+                    "node_id": args.node_id, "task_id": None, "terminal": None,
+                    "branch": None, "commit": None, "exit_code": None, "reason": err or "not_submitted",
+                })
+            cmd_runner = workro_dispatch.adapt_command_runner(runner)
+            cres = cursor_cloud.collect_cursor_cloud(execution, ledger=ledger, placement=placement, git_runner=cmd_runner, owned_files=((_find_node_context(events, ledger, args.node_id)[1] or {}).get("owned_files"))) if placement == cursor_cloud.PLACEMENT else remote_dispatch.collect_remote(execution, ledger=ledger, placement=placement, runner=cmd_runner, git_runner=cmd_runner)
+            status = (
+                "completed" if cres.outcome == "pushed" and cres.commit
+                else ("needs_human" if cres.outcome == "needs_human" else "failed")
+            )
+            return _emit_result(0 if status == "completed" else 1, {
+                "retryable": cres.exit_code in (20, 24) or (placement == cursor_cloud.PLACEMENT and cres.outcome == "timeout"), "collected": status == "completed", "status": status, "outcome": cres.outcome,
+                "node_id": args.node_id, "task_id": cres.task_id, "terminal": cres.terminal,
+                "branch": cres.branch, "commit": cres.commit, "exit_code": cres.exit_code, "reason": cres.reason,
+            })
+        if args.command == "accept":
+            return _emit_result(
+                *delivery.accept_node(
+                    ledger=ledger,
+                    node_id=args.node_id,
+                    find_node_context=_find_node_context,
+                    worktree=args.worktree,
+                    main_repo=args.main_repo,
+                    base_sha=args.base_sha,
+                    expected_tip=args.expected_tip,
+                    review_nodes=args.review_nodes,
+                    verdict_file=args.verdict_file,
+                    runner=runner,
+                )
+            )
+        if args.command == "open-pr":
+            return _emit_result(
+                *delivery.open_pr_for_node(
+                    ledger=ledger,
+                    node_id=args.node_id,
+                    find_node_context=_find_node_context,
+                    worktree=args.worktree,
+                    branch=args.branch,
+                    base_branch=args.base_branch,
+                    title=args.title,
+                    body=args.body,
+                    body_file=args.body_file,
+                    remote=args.remote,
+                    required_checks=args.required_checks,
+                    runner=runner,
+                )
+            )
+        if args.command == "status":
+            nodes = {
+                nid: {k: st[k] for k in ("state", "lease_holder", "lease_until", "fence", "unknown_submitted")}
+                for nid, st in workro_dispatch.replay_ledger_nodes(events).items()
+            }
+            output = {"events": len(events), "unknown_submitted": sum(state["unknown_submitted"] for state in nodes.values()), "nodes": nodes}
+            _emit(output)
+            return 0
+    except (OSError, ValueError, KeyError, TypeError, LedgerError, GraphError, json.JSONDecodeError) as exc:
+        safe_msg = delivery.accept._redact_error_text(str(exc))
+        print(safe_msg, file=sys.stderr)
+        _emit({"error": safe_msg})
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

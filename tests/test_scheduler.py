@@ -1,0 +1,949 @@
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from workro.ledger import Ledger
+from workro.redclass import classify_failure
+from workro.scheduler import (
+    NODE_TYPES,
+    GraphError,
+    Scheduler,
+    generate_review_nodes,
+    paths_overlap,
+    resolve_review_exclusion,
+    validate_graph,
+)
+
+VALID_SHA = "a" * 64
+OTHER_SHA = "b" * 64
+FIXTURE_R3 = os.path.join(
+    os.path.dirname(__file__), "fixtures", "redclass", "r3.json"
+)
+
+
+def make_node(
+    node_id,
+    files=None,
+    deps=None,
+    typ="implement",
+    stack=0,
+    risk="normal",
+    mainline="goal-1",
+    graph="g-1",
+    **extra,
+):
+    node = {
+        "id": node_id,
+        "graph": graph,
+        "owned_files": list(files) if files is not None else [],
+        "hard_deps": list(deps) if deps is not None else [],
+        "soft_order": [],
+        "type": typ,
+        "risk": risk,
+        "stack_depth": stack,
+        "mainline": mainline,
+        "stages": [{"name": "build", "placement_constraint": "any"}],
+        "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+        "size": {"estimate_lines": 50, "budget_lines": 100, "reuses": ["synthetic-reuse-basis"]},
+        "repo": "example/synth-repo",
+    }
+    if typ == "implement":
+        node["source"] = {"plan_sha256": VALID_SHA, "approval": "appr-001"}
+    else:
+        node["source"] = {"plan_sha256": None, "approval": None}
+    node.update(extra)
+    return node
+
+
+def record_bound_completion(ledger, sched, node_id, claim, *, actual=None, now=110.0):
+    """Record a real bound submit + completed receipt pair as dispatch/report does."""
+    node = sched.nodes[node_id]
+    dispatch_id = f"ctx_test_{node_id}_{claim['attempt']}_{claim['fence']}"
+    common = {
+        "node": node_id,
+        "node_type": node["type"],
+        "attempt": claim["attempt"],
+        "fence": claim["fence"],
+        "timestamp": now,
+        "sample_ref": dispatch_id,
+    }
+    if node.get("graph"):
+        common["graph"] = node["graph"]
+    sub_ev = {"type": "submit", **common, "state": "submitted", "status": "submitted"}
+    rec_ev = {"type": "receipt", **common, "state": "completed", "status": "completed", "exit_code": 0}
+    if isinstance(actual, dict):
+        for k in ("family", "account", "placement", "agent"):
+            if actual.get(k):
+                sub_ev[k] = actual[k]
+                rec_ev[k] = actual[k]
+    ledger.append_many([sub_ev, rec_ev])
+    return sched.complete(node_id, claim["fence"], now=now)
+
+
+def _concurrent_claim_worker(state_dir, nodes, result_queue):
+    ledger = Ledger(state_dir)
+    sched = Scheduler(nodes, ledger)
+    try:
+        claim = sched.claim("a", lease_seconds=600, now=100.0)
+        result_queue.put(("ok", claim["fence"], claim["attempt"]))
+    except GraphError as exc:
+        result_queue.put(("err", exc.code))
+
+
+class GraphValidationRulesTests(unittest.TestCase):
+    # --- P0-6: normalized path & glob/prefix overlap, shared resources, cycles, transitive deps ---
+    def test_rule1_normalized_paths_and_glob_prefix_overlap_rejected(self):
+        overlap_pairs = [
+            (["src/a.py"], ["./src/a.py"]),
+            (["src/x/../a.py"], ["src/a.py"]),
+            (["src/a"], ["src/a/b.py"]),
+            (["src/a/"], ["src/a/b.py"]),
+            (["src/a/"], ["src/**/*.py"]),
+            (["src/a/b"], ["src/*/b/c.py"]),
+            (["src/a/**"], ["src/a/b/c.py"]),
+            (["src/**/*.py"], ["src/sub/foo.py"]),
+            (["src/*.py"], ["src/foo.py"]),
+            (["src/test_*.py"], ["src/*_auth.py"]),
+        ]
+        for f1, f2 in overlap_pairs:
+            self.assertTrue(paths_overlap(f1[0], f2[0]), msg=f"{f1} vs {f2}")
+            with self.assertRaises(GraphError, msg=f"should reject {f1} vs {f2}"):
+                validate_graph([make_node("a", f1), make_node("b", f2)])
+
+    def test_rule1_disjoint_paths_and_globs_allowed(self):
+        disjoint_pairs = [
+            (["src/a"], ["src/ab"]),
+            (["src/a.py"], ["src/b.py"]),
+            (["src/a/**"], ["src/b/**"]),
+            (["src/*"], ["src/sub/a.py"]),
+            (["src/*.py"], ["src/sub/a.py"]),
+            (["src/*.py"], ["src/*.js"]),
+            (["src/**/*.py"], ["src/sub/a.md"]),
+            (["src/a*.py"], ["src/b*.py"]),
+        ]
+        for f1, f2 in disjoint_pairs:
+            self.assertFalse(paths_overlap(f1[0], f2[0]), msg=f"{f1} vs {f2}")
+            self.assertTrue(validate_graph([make_node("a", f1), make_node("b", f2)]))
+
+    def test_rule1_implicit_shared_resources_conflict_without_hard_edge(self):
+        resource_cases = [
+            ({"kind": "lockfile", "name": "package-lock.json"}, "lockfile:./package-lock.json"),
+            ({"kind": "migration_seq", "name": "db-main"}, {"kind": "migration_seq", "name": "db-main"}),
+            ("generated_artifact:dist/schema.json", {"kind": "generated_artifact", "name": "./dist/schema.json"}),
+            ({"kind": "deploy_target", "name": "staging"}, "deploy_target:staging"),
+        ]
+        for r1, r2 in resource_cases:
+            a = make_node("a", ["src/a.py"], shared_resources=[r1])
+            b = make_node("b", ["src/b.py"], shared_resources=[r2])
+            with self.assertRaises(GraphError, msg=f"should reject shared resource {r1} / {r2}"):
+                validate_graph([a, b])
+            # With hard dep edge it becomes legal
+            b_ordered = make_node("b", ["src/b.py"], deps=["a"], shared_resources=[r2])
+            self.assertTrue(validate_graph([a, b_ordered]))
+
+    def test_rule1_transitive_hard_dep_allows_overlapping_files(self):
+        a = make_node("a", ["src/shared.py"])
+        b = make_node("b", ["src/other.py"], deps=["a"])
+        c = make_node("c", ["src/shared.py"], deps=["b"])
+        self.assertTrue(validate_graph([a, b, c]))
+
+    def test_cycle_detection_rejects_self_and_multi_node_cycles(self):
+        with self.assertRaises(GraphError) as ctx_self:
+            validate_graph([make_node("a", ["src/a.py"], deps=["a"])])
+        self.assertEqual(ctx_self.exception.code, "cyclic_dependencies")
+
+        a = make_node("a", ["src/a.py"], deps=["c"])
+        b = make_node("b", ["src/b.py"], deps=["a"])
+        c = make_node("c", ["src/c.py"], deps=["b"])
+        with self.assertRaises(GraphError) as ctx_cycle:
+            validate_graph([a, b, c])
+        self.assertEqual(ctx_cycle.exception.code, "cyclic_dependencies")
+
+    # --- Rule 2: implement vs macOS host acceptance split ---
+    def test_rule2_implement_mixed_with_host_accept_rejected_and_split_accepted(self):
+        bad_stage = make_node(
+            "a",
+            ["src/a.py"],
+            stages=[
+                {"name": "build", "placement_constraint": "any"},
+                {"name": "host_accept", "placement_constraint": "local_only"},
+            ],
+        )
+        with self.assertRaises(GraphError) as ctx1:
+            validate_graph([bad_stage])
+        self.assertEqual(ctx1.exception.code, "host_accept_must_be_separate_node")
+
+        bad_macos_lock = make_node(
+            "a",
+            ["src/a.py"],
+            stages=[{"name": "build", "placement_constraint": "host:macos"}],
+        )
+        with self.assertRaises(GraphError) as ctx2:
+            validate_graph([bad_macos_lock])
+        self.assertEqual(ctx2.exception.code, "host_accept_must_be_separate_node")
+
+        bad_flag = make_node("a", ["src/a.py"], host_accept=True)
+        with self.assertRaises(GraphError):
+            validate_graph([bad_flag])
+
+        # Split into implement + host_accept passes
+        impl = make_node("a", ["src/a.py"])
+        accept = make_node(
+            "ha",
+            [],
+            deps=["a"],
+            typ="host_accept",
+            stages=[{"name": "host_accept", "placement_constraint": "host:macos"}],
+        )
+        self.assertTrue(validate_graph([impl, accept]))
+
+    # --- Rule 3 / P0-5: draft exclude_family forbidden, risk tier review generation & topology ---
+    def test_rule3_draft_exclude_family_rejected(self):
+        w = make_node("w1", ["src/a.py"])
+        r = make_node("r1", [], deps=["w1"], typ="review", exclude_family="google")
+        with self.assertRaises(GraphError) as ctx:
+            validate_graph([w, r])
+        self.assertEqual(ctx.exception.code, "draft_exclude_family_forbidden")
+
+    def test_rule3_generate_review_nodes_per_risk_tier_8_1(self):
+        w_small = make_node("w-s", ["src/s.py"], risk="small")
+        expanded_s = generate_review_nodes([w_small])
+        reviews_s = [n for n in expanded_s if n["type"] == "review"]
+        self.assertEqual(len(reviews_s), 1)
+        self.assertEqual(reviews_s[0]["review_role"], "blind_accept")
+        self.assertTrue(reviews_s[0]["zero_token_smoke"])
+        self.assertNotIn("exclude_family", reviews_s[0])
+
+        w_norm = make_node("w-n", ["src/n.py"], risk="normal")
+        expanded_n = generate_review_nodes([w_norm])
+        reviews_n = [n for n in expanded_n if n["type"] == "review"]
+        self.assertEqual(len(reviews_n), 1)
+        self.assertEqual(reviews_n[0]["review_role"], "blind_cross_family")
+
+        w_high = make_node("w-h", ["src/h.py"], risk="high")
+        expanded_h = generate_review_nodes([w_high])
+        reviews_h = [n for n in expanded_h if n["type"] == "review"]
+        self.assertEqual(len(reviews_h), 3)
+        roles = {n["review_role"] for n in reviews_h}
+        self.assertEqual(roles, {"blind_primary", "blind_secondary", "security"})
+        self.assertTrue(all(n.get("requires_owner_confirm") for n in reviews_h))
+        self.assertTrue(validate_graph(expanded_h, require_reviews=True))
+
+    def test_rule3_incomplete_high_risk_review_topology_rejected(self):
+        w_high = make_node("w-h", ["src/h.py"], risk="high")
+        only_one = make_node(
+            "r-1", [], deps=["w-h"], typ="review", risk="high", review_role="blind_primary"
+        )
+        with self.assertRaises(GraphError) as ctx:
+            validate_graph([w_high, only_one])
+        self.assertEqual(ctx.exception.code, "incomplete_review_topology")
+
+        # Missing security review also rejected
+        two_blind = [
+            make_node("r-1", [], deps=["w-h"], typ="review", risk="high", review_role="blind_primary"),
+            make_node("r-2", [], deps=["w-h"], typ="review", risk="high", review_role="blind_secondary"),
+        ]
+        with self.assertRaises(GraphError):
+            validate_graph([w_high] + two_blind)
+
+    # --- Rule 4 & Type Enum ---
+    def test_rule4_readonly_nodes_must_have_empty_owned_files(self):
+        for ro_type in ("review", "diagnose", "host_accept", "merge", "replay"):
+            with self.assertRaises(GraphError):
+                validate_graph([make_node("n1", ["src/x.py"], typ=ro_type)])
+
+    def test_node_type_enum_enforced(self):
+        self.assertEqual(
+            NODE_TYPES,
+            frozenset({"implement", "review", "diagnose", "host_accept", "merge", "replay"}),
+        )
+        for bad_type in ("conflict", "prep", "unknown", "", None, 42):
+            with self.assertRaises(GraphError) as ctx:
+                validate_graph([make_node("n1", [], typ=bad_type)])
+            self.assertEqual(ctx.exception.code, "invalid_node_type")
+
+    # --- Rule 5 + P2 None-safe & budget_lines=0 ---
+    def test_rule5_oversized_and_budget_lines_zero_and_none_safe(self):
+        # > 2x rejected; == 2x allowed
+        ok_at_2x = make_node("a", ["src/a.py"], size={"estimate_lines": 200, "budget_lines": 100, "reuses": ["synthetic-reuse-basis"]})
+        self.assertTrue(validate_graph([ok_at_2x]))
+        bad_over = make_node("a", ["src/a.py"], size={"estimate_lines": 201, "budget_lines": 100, "reuses": ["synthetic-reuse-basis"]})
+        with self.assertRaises(GraphError):
+            validate_graph([bad_over])
+
+        # P2: budget_lines == 0 must NOT be skipped as falsy
+        bad_zero_budget = make_node("a", ["src/a.py"], size={"estimate_lines": 1, "budget_lines": 0, "reuses": ["synthetic-reuse-basis"]})
+        with self.assertRaises(GraphError):
+            validate_graph([bad_zero_budget])
+        ok_zero_budget = make_node("a", ["src/a.py"], size={"estimate_lines": 0, "budget_lines": 0, "reuses": ["synthetic-reuse-basis"]})
+        self.assertTrue(validate_graph([ok_zero_budget]))
+
+        # P2: None-safe data and size
+        none_fields = make_node("a", ["src/a.py"], data=None, size=None)
+        self.assertTrue(validate_graph([none_fields]))
+
+    # --- Rule 6: plan provenance & approval validation ---
+    def test_rule6_implement_plan_provenance_strict(self):
+        bad_sources = [
+            None,
+            {},
+            {"plan_sha256": None, "approval": "appr-1"},
+            {"plan_sha256": "", "approval": "appr-1"},
+            {"plan_sha256": "short-not-sha", "approval": "appr-1"},
+            {"plan_sha256": VALID_SHA, "approval": None},
+            {"plan_sha256": VALID_SHA, "approval": "   "},
+            {
+                "plan_sha256": VALID_SHA,
+                "approval": {
+                    "approval_id": "appr-1",
+                    "plan_sha256": OTHER_SHA,
+                    "expires_at": 9999999999,
+                },
+            },
+        ]
+        for src in bad_sources:
+            with self.assertRaises(GraphError, msg=f"expected rejection for source={src!r}"):
+                validate_graph([make_node("a", ["src/a.py"], source=src)])
+
+        # Expired approval rejected when now >= expires_at
+        expiring = make_node(
+            "a",
+            ["src/a.py"],
+            source={
+                "plan_sha256": VALID_SHA,
+                "approval": {
+                    "approval_id": "appr-1",
+                    "plan_sha256": VALID_SHA,
+                    "target_version": "v1",
+                    "expires_at": 500,
+                },
+            },
+        )
+        self.assertTrue(validate_graph([expiring], now=499))
+        with self.assertRaises(GraphError) as ctx:
+            validate_graph([expiring], now=500)
+        self.assertEqual(ctx.exception.code, "approval_expired")
+
+    # --- Rule 8 + P2 error code ---
+    def test_rule8_no_model_read_error_code_file_isolation_unavailable(self):
+        n = make_node(
+            "a",
+            ["src/a.py"],
+            data={"repo_class": "normal", "no_model_read": ["secrets/private.env"]},
+        )
+        with self.assertRaises(GraphError) as ctx:
+            validate_graph([n])
+        self.assertEqual(ctx.exception.code, "file_isolation_unavailable")
+        self.assertIn("file_isolation_unavailable", str(ctx.exception))
+
+
+class SchedulerDurabilityLeaseAndFencingTests(unittest.TestCase):
+    def test_p0_1_durable_replay_across_restart_and_second_instance(self):
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            nodes = [make_node("a", ["src/a.py"]), make_node("b", ["src/b.py"])]
+            s1 = Scheduler(nodes, ledger)
+            s2 = Scheduler(nodes, ledger)
+
+            c1 = s1.claim("a", lease_seconds=600, now=100.0)
+            self.assertEqual(c1["attempt"], 1)
+            self.assertEqual(c1["fence"], 1)
+
+            # Second pre-existing instance cannot re-claim 'a'
+            self.assertEqual({n["id"] for n in s2.ready(now=100.0)}, {"b"})
+            with self.assertRaises(GraphError):
+                s2.claim("a", lease_seconds=600, now=100.0)
+
+            # Restarted instance also sees 'a' claimed and fence preserved
+            s3 = Scheduler(nodes, Ledger(d))
+            self.assertEqual({n["id"] for n in s3.ready(now=100.0)}, {"b"})
+            c2 = s3.claim("b", lease_seconds=600, now=101.0)
+            self.assertEqual(c2["fence"], 2)
+
+            # Every claim wrote a ledger event
+            events = ledger.read_events()
+            self.assertEqual([e["type"] for e in events], ["claim", "claim"])
+
+    def test_p0_1_atomic_batch_claim_and_cross_process_exclusivity(self):
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            nodes = [make_node("a", ["src/a.py"]), make_node("b", ["src/b.py"])]
+            sched = Scheduler(nodes, ledger)
+            batch = sched.claim_batch(lease_seconds=600, now=100.0)
+            self.assertEqual({c["node"] for c in batch}, {"a", "b"})
+            self.assertEqual(len(ledger.read_events()), 2)
+            # Second instance sees nothing ready
+            self.assertEqual(Scheduler(nodes, Ledger(d)).ready(now=100.0), [])
+
+        # Two OS processes racing to claim the same node: strictly 1 winner
+        with tempfile.TemporaryDirectory() as d:
+            nodes = [make_node("a", ["src/a.py"])]
+            ctx = multiprocessing.get_context("spawn")
+            q = ctx.Queue()
+            procs = [
+                ctx.Process(target=_concurrent_claim_worker, args=(d, nodes, q))
+                for _ in range(2)
+            ]
+            for p in procs:
+                p.start()
+            for p in procs:
+                p.join()
+                self.assertEqual(p.exitcode, 0)
+            results = [q.get(), q.get()]
+            oks = [r for r in results if r[0] == "ok"]
+            errs = [r for r in results if r[0] == "err"]
+            self.assertEqual(len(oks), 1)
+            self.assertEqual(len(errs), 1)
+
+    def test_p0_2_now_not_frozen_at_init_and_heartbeat_extends_lease(self):
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            nodes = [make_node("a", ["src/a.py"])]
+            # Passing now to __init__ must not be accepted (never frozen at init)
+            with self.assertRaises(TypeError):
+                Scheduler(nodes, ledger, now=100.0)
+
+            sched = Scheduler(nodes, ledger)
+            c = sched.claim("a", lease_seconds=50, now=100.0)
+            self.assertEqual(c["lease_until"], 150.0)
+
+            # Expire before lease_until does nothing
+            self.assertEqual(sched.expire("a", "stopped", now=149.0), "not_expired")
+            self.assertEqual(sched.ready(now=149.0), [])
+
+            # Heartbeat extends lease_until and persists to ledger
+            self.assertTrue(sched.heartbeat("a", lease_seconds=50, now=140.0))
+            restarted = Scheduler(nodes, Ledger(d))
+            self.assertEqual(restarted.claims["a"]["lease_until"], 190.0)
+            # Heartbeat with stale fence is rejected and does not extend lease
+            self.assertFalse(
+                restarted.heartbeat("a", lease_seconds=500, now=145.0, fence=c["fence"] - 1)
+            )
+            self.assertEqual(restarted.claims["a"]["lease_until"], 190.0)
+            # At 160 (past original 150, before extended 190), still not expired!
+            self.assertEqual(restarted.expire("a", "stopped", now=160.0), "not_expired")
+
+            # At 190, remote running keeps the slot
+            self.assertEqual(restarted.expire("a", "running", now=190.0), "running")
+            self.assertEqual(restarted.ready(now=190.0), [])
+
+            # At 195, remote stopped writes release event and frees slot
+            self.assertEqual(restarted.expire("a", "stopped", now=195.0), "released")
+            events = ledger.read_events()
+            self.assertEqual(events[-1]["type"], "release")
+            self.assertEqual(events[-1]["node"], "a")
+
+            # Next claim increments attempt (2) and fence monotonically and persists
+            c2 = restarted.claim("a", lease_seconds=50, now=200.0)
+            self.assertEqual(c2["attempt"], 2)
+            self.assertGreater(c2["fence"], c["fence"])
+            restarted2 = Scheduler(nodes, Ledger(d))
+            self.assertEqual(restarted2.claims["a"]["attempt"], 2)
+
+    def test_p0_2_unknown_submitted_marks_one_needs_you_and_keeps_slot_forever(self):
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            nodes = [make_node("a", ["src/a.py"]), make_node("b", ["src/b.py"])]
+            sched = Scheduler(nodes, ledger)
+            c = sched.claim("a", lease_seconds=10, now=100.0)
+
+            res = sched.expire("a", "unknown", now=110.0)
+            self.assertEqual(res, "unknown_submitted")
+            self.assertEqual(len(sched.needs_you_reports), 1)
+            self.assertEqual(sched.needs_you_reports[0]["node"], "a")
+
+            # Repeated expire() does not free slot or duplicate Needs-you report
+            self.assertEqual(sched.expire("a", "unknown", now=200.0), "unknown_submitted")
+            self.assertEqual(sched.expire("a", "stopped", now=250.0), "unknown_submitted")
+            self.assertEqual(len(sched.needs_you_reports), 1)
+            unknown_events = [
+                e for e in ledger.read_events() if e["type"] == "unknown_submitted"
+            ]
+            self.assertEqual(len(unknown_events), 1)
+
+            # Slot kept forever even after restart: never in ready(), never re-claimable
+            restarted = Scheduler(nodes, Ledger(d))
+            self.assertEqual({n["id"] for n in restarted.ready(now=500.0)}, {"b"})
+            with self.assertRaises(GraphError):
+                restarted.claim("a", lease_seconds=10, now=500.0)
+            # Heartbeat on unknown_submitted also rejected
+            self.assertFalse(restarted.heartbeat("a", lease_seconds=10, now=500.0))
+
+    def test_p0_3_complete_rejects_stale_fence_and_unknown_submitted_writes_receipt(self):
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            nodes = [make_node("a", ["src/a.py"]), make_node("b", ["src/b.py"], deps=["a"])]
+            sched = Scheduler(nodes, ledger)
+            c1 = sched.claim("a", lease_seconds=10, now=100.0)
+            sched.expire("a", "stopped", now=110.0)
+            c2 = sched.claim("a", lease_seconds=10, now=120.0)
+            self.assertGreater(c2["fence"], c1["fence"])
+
+            # Stale fence discarded and complete() rejects without changing state
+            self.assertFalse(sched.accept_receipt("a", c1["fence"]))
+            before_count = len(ledger.read_events())
+            with self.assertRaises(GraphError) as ctx_stale:
+                sched.complete("a", c1["fence"], now=125.0)
+            self.assertEqual(ctx_stale.exception.code, "stale_fence")
+            self.assertEqual(len(ledger.read_events()), before_count)
+            self.assertFalse(sched.claims["a"]["done"])
+
+            # Valid fence WITHOUT dispatch/submit must refuse (E1: never synthesize submit or receipt)
+            self.assertTrue(sched.accept_receipt("a", c2["fence"]))
+            ledger_path = Path(d) / "ledger.jsonl"
+            before_bytes = ledger_path.read_bytes()
+            with self.assertRaises(GraphError) as ctx_no_sub:
+                sched.complete("a", c2["fence"], actual={"family": "openai"}, now=126.0)
+            self.assertEqual(ctx_no_sub.exception.code, "missing_submit")
+            self.assertFalse(sched.claims["a"]["done"])
+            self.assertEqual(ledger_path.read_bytes(), before_bytes)
+
+            # Submit alone without a bound success receipt also refuses without writing ledger
+            dispatch_id = f"ctx_test_a_{c2['attempt']}_{c2['fence']}"
+            ledger.append({
+                "type": "submit", "node": "a", "graph": "g-1", "node_type": "implement",
+                "attempt": c2["attempt"], "fence": c2["fence"], "timestamp": 125.5,
+                "state": "submitted", "status": "submitted", "sample_ref": dispatch_id,
+            })
+            before_bytes = ledger_path.read_bytes()
+            with self.assertRaises(GraphError) as ctx_no_rec:
+                sched.complete("a", c2["fence"], actual={"family": "openai"}, now=126.0)
+            self.assertEqual(ctx_no_rec.exception.code, "missing_receipt")
+            self.assertFalse(sched.claims["a"]["done"])
+            self.assertEqual(ledger_path.read_bytes(), before_bytes)
+
+            # Real bound receipt completes the node, unlocking dependent 'b'; complete() confirms it
+            ledger.append({
+                "type": "receipt", "node": "a", "graph": "g-1", "node_type": "implement",
+                "attempt": c2["attempt"], "fence": c2["fence"], "timestamp": 126.0,
+                "state": "completed", "status": "completed", "exit_code": 0,
+                "sample_ref": dispatch_id, "family": "openai", "account": "acct-a1",
+            })
+            receipt = sched.complete("a", c2["fence"], now=126.0)
+            self.assertEqual(receipt["type"], "receipt")
+            self.assertEqual(ledger.read_events()[-1]["type"], "receipt")
+            # Expire on a done node must do nothing
+            self.assertEqual(sched.expire("a", "stopped", now=999.0), "done")
+            self.assertEqual({n["id"] for n in sched.ready(now=127.0)}, {"b"})
+
+            # unknown_submitted node rejects complete() even with matching fence
+            cb = sched.claim("b", lease_seconds=10, now=130.0)
+            sched.expire("b", "unknown", now=140.0)
+            before_count = len(ledger.read_events())
+            self.assertFalse(sched.accept_receipt("b", cb["fence"]))
+            with self.assertRaises(GraphError) as ctx_unk:
+                sched.complete("b", cb["fence"], now=145.0)
+            self.assertEqual(ctx_unk.exception.code, "unknown_submitted_locked")
+            self.assertEqual(len(ledger.read_events()), before_count)
+            self.assertFalse(sched.claims["b"]["done"])
+
+    def test_b6_failed_receipt_followed_by_unknown_submitted_excluded_from_ready_and_claim(self):
+        """B6 scheduler guard: failed receipt is retryable alone, but followed by unknown_submitted stays excluded from ready() and claim()."""
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            nodes = [make_node("a", ["src/a.py"]), make_node("b", ["src/b.py"])]
+            sched = Scheduler(nodes, ledger)
+            c1 = sched.claim("a", lease_seconds=10, now=100.0)
+            ledger.append({
+                "type": "submit", "node": "a", "graph": "g-1", "node_type": "implement",
+                "attempt": c1["attempt"], "fence": c1["fence"], "timestamp": 101.0,
+                "state": "submitted", "status": "submitted", "sample_ref": "ctx_b6_sched",
+            })
+            ledger.append({
+                "type": "receipt", "node": "a", "graph": "g-1", "node_type": "implement",
+                "attempt": c1["attempt"], "fence": c1["fence"], "timestamp": 102.0,
+                "state": "failed", "status": "failed", "exit_code": 1,
+                "sample_ref": "ctx_b6_sched", "family": "openai", "account": "acct-a1",
+            })
+            # Control: failed receipt alone leaves node retryable in ready().
+            self.assertEqual({n["id"] for n in sched.ready(now=103.0)}, {"a", "b"})
+
+            # After worker_release(release_failed) + unknown_submitted, node 'a' stays locked and excluded from ready() even across restart.
+            ledger.append({
+                "type": "worker_release", "node": "a", "graph": "g-1", "node_type": "implement",
+                "attempt": c1["attempt"], "fence": c1["fence"], "timestamp": 103.0,
+                "state": "release_failed", "status": "release_failed", "reason": "worker_stop_nonzero",
+                "sample_ref": "ctx_b6_sched",
+            })
+            ledger.append({
+                "type": "unknown_submitted", "node": "a", "graph": "g-1", "node_type": "implement",
+                "attempt": c1["attempt"], "fence": c1["fence"], "timestamp": 103.5,
+                "state": "unknown_submitted", "status": "unknown_submitted", "reason": "worker_stop_nonzero",
+                "sample_ref": "ctx_b6_sched",
+            })
+            restarted = Scheduler(nodes, Ledger(d))
+            self.assertEqual({n["id"] for n in restarted.ready(now=200.0)}, {"b"})
+            with self.assertRaises(GraphError):
+                restarted.claim("a", lease_seconds=10, now=200.0)
+
+
+class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
+    def test_review_writer_family_missing_unknown_and_invalid_fail_closed(self):
+        for family in (None, "unknown", "bogus"):
+            node = make_node("review", typ="review", risk="normal", writer={"actual_family": family, "verified": True, "verified_by": "ledger", "status": "verified"}, stages=[{"name": "review"}], hard_deps=[])
+            result = resolve_review_exclusion(node, {"review": node})
+            self.assertTrue(result["blocked"], family)
+            self.assertEqual(result["reason"], "unknown_writer_family")
+
+    def test_high_risk_external_writer_keeps_two_family_requirement(self):
+        node = make_node("review", typ="review", risk="high", writer={"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"}, stages=[{"name": "review"}], hard_deps=[])
+        result = resolve_review_exclusion(node, {"review": node}, candidate_families={"google", "anthropic"})
+        self.assertTrue(result["blocked"])
+        self.assertEqual(result["reason"], "insufficient_distinct_reviewer_families")
+
+    def test_p0_5_review_exclusion_derives_from_actual_and_blocks_unknowns(self):
+        # 1. Verified actual.family excludes only writer's actual family
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            w = make_node("w1", ["src/a.py"], risk="normal")
+            r = make_node("r1", [], deps=["w1"], typ="review", risk="normal")
+            sched = Scheduler(
+                [w, r],
+                ledger,
+                candidate_families={"openai", "anthropic", "google", "xai"},
+            )
+            cw = sched.claim("w1", now=100.0)
+            record_bound_completion(ledger, sched, "w1", cw, actual={"family": "openai"}, now=110.0)
+            ready = sched.ready(now=111.0)
+            self.assertEqual([n["id"] for n in ready], ["r1"])
+            self.assertEqual(ready[0]["exclude_families"], ["openai"])
+
+            # Survives restart (actual.family replayed from receipt event)
+            restarted = Scheduler(
+                [w, r],
+                Ledger(d),
+                candidate_families={"openai", "anthropic", "google", "xai"},
+            )
+            ready2 = restarted.ready(now=112.0)
+            self.assertEqual([n["id"] for n in ready2], ["r1"])
+            self.assertEqual(ready2[0]["exclude_families"], ["openai"])
+
+        # 2. Unknown actual family + unknown or empty gateway group => BLOCK review
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            w = make_node(
+                "w1",
+                ["src/a.py"],
+                route={"family": "openai", "group": "auto/mystery"},
+            )
+            r = make_node("r1", [], deps=["w1"], typ="review")
+            sched = Scheduler(
+                [w, r],
+                ledger,
+                gateway_groups={"auto/empty": []},
+                candidate_families={"openai", "anthropic", "google"},
+            )
+            cw = sched.claim("w1", now=100.0)
+            # Completed without verified actual.family
+            record_bound_completion(ledger, sched, "w1", cw, now=110.0)
+            self.assertEqual(sched.ready(now=111.0), [])
+            self.assertIn("r1", sched.blocked_reviews(now=111.0))
+            with self.assertRaises(GraphError):
+                sched.claim("r1", now=111.0)
+
+        # Empty gateway group also blocks
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            w = make_node(
+                "w1",
+                ["src/a.py"],
+                route={"family": "openai", "group": "auto/empty"},
+            )
+            r = make_node("r1", [], deps=["w1"], typ="review")
+            sched = Scheduler(
+                [w, r],
+                ledger,
+                gateway_groups={"auto/empty": []},
+                candidate_families={"openai", "anthropic", "google"},
+            )
+            cw = sched.claim("w1", now=100.0)
+            record_bound_completion(ledger, sched, "w1", cw, now=110.0)
+            self.assertEqual(sched.ready(now=111.0), [])
+
+        # 3. Unknown actual family + known non-empty gateway group excludes requested + group
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            w = make_node(
+                "w1",
+                ["src/a.py"],
+                route={"family": "openai", "group": "auto/codex"},
+            )
+            r = make_node("r1", [], deps=["w1"], typ="review")
+            sched = Scheduler(
+                [w, r],
+                ledger,
+                gateway_groups={"auto/codex": ["openai", "xai"]},
+                candidate_families={"openai", "xai", "google"},
+            )
+            cw = sched.claim("w1", now=100.0)
+            record_bound_completion(ledger, sched, "w1", cw, now=110.0)
+            ready = sched.ready(now=111.0)
+            self.assertEqual([n["id"] for n in ready], ["r1"])
+            self.assertEqual(ready[0]["exclude_families"], ["openai", "xai"])
+            self.assertEqual(ready[0]["eligible_families"], ["google"])
+
+        # 4. Nothing left after exclusion => BLOCK review
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            w = make_node(
+                "w1",
+                ["src/a.py"],
+                route={"family": "openai", "group": "auto/codex"},
+            )
+            r = make_node("r1", [], deps=["w1"], typ="review")
+            sched = Scheduler(
+                [w, r],
+                ledger,
+                gateway_groups={"auto/codex": ["openai", "xai"]},
+                candidate_families={"openai", "xai"},
+            )
+            cw = sched.claim("w1", now=100.0)
+            record_bound_completion(ledger, sched, "w1", cw, now=110.0)
+            self.assertEqual(sched.ready(now=111.0), [])
+            self.assertEqual(
+                sched.blocked_reviews(now=111.0)["r1"], "no_eligible_reviewer_family"
+            )
+
+        # 5. Direct helper never trusts a spoofed exclude_family on review node
+        spoofed = make_node("r1", [], deps=["w1"], typ="review", exclude_family="google")
+        writer = make_node("w1", ["src/a.py"], actual={"family": "openai"})
+        excl = resolve_review_exclusion(
+            spoofed,
+            {"w1": writer, "r1": spoofed},
+            candidate_families={"openai", "google", "xai"},
+        )
+        self.assertEqual(excl["excluded"], frozenset({"openai"}))
+        self.assertNotIn("google", excl["excluded"])
+
+        # 6. High risk needs 2 distinct non-writer families; <2 blocks; blind_secondary excludes blind_primary
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            nodes = generate_review_nodes([make_node("w1", ["src/a.py"], risk="high")])
+            sched = Scheduler(
+                nodes,
+                ledger,
+                candidate_families={"openai", "google"},  # only 1 left after excluding openai
+            )
+            cw = sched.claim("w1", now=100.0)
+            record_bound_completion(ledger, sched, "w1", cw, actual={"family": "openai"}, now=110.0)
+            self.assertEqual(sched.ready(now=111.0), [])
+
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            nodes = generate_review_nodes([make_node("w1", ["src/a.py"], risk="high")])
+            sched = Scheduler(
+                nodes,
+                ledger,
+                candidate_families={"openai", "google", "xai"},
+            )
+            cw = sched.claim("w1", now=100.0)
+            record_bound_completion(ledger, sched, "w1", cw, actual={"family": "openai"}, now=110.0)
+            c_b1 = sched.claim("rev-w1-blind-1", now=111.0)
+            record_bound_completion(
+                ledger, sched, "rev-w1-blind-1", c_b1, actual={"family": "google"}, now=120.0
+            )
+            by_id = {n["id"]: n for n in sched.ready(now=121.0)}
+            self.assertEqual(by_id["rev-w1-blind-2"]["exclude_families"], ["google", "openai"])
+            self.assertEqual(by_id["rev-w1-blind-2"]["eligible_families"], ["xai"])
+
+    def test_p1_backpressure_claim_batch_enforces_stacked_prep_limit_atomically(self):
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            n_stack1 = make_node("s1", ["src/s1.py"], stack=1)
+            n_impl0 = make_node("i0", ["src/i0.py"], stack=0)
+            n_diag = make_node("d1", [], typ="diagnose")
+            sched = Scheduler([n_impl0, n_stack1, n_diag], ledger)
+            batch = sched.claim_batch(now=100.0)
+            claimed_ids = {c["node"] for c in batch}
+            # Claims diagnose + first legal stack_depth=1 node, stops before second implement i0
+            self.assertEqual(claimed_ids, {"d1", "s1"})
+            self.assertEqual(sched.ready(now=101.0), [])
+
+    def test_p1_backpressure_never_starves_first_stack_depth_1_node(self):
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            n_stack1 = make_node("s1", ["src/s1.py"], stack=1)
+            n_impl0 = make_node("i0", ["src/i0.py"], stack=0)
+            n_diag = make_node("d1", [], typ="diagnose")
+            sched = Scheduler([n_stack1, n_impl0, n_diag], ledger)
+
+            # First legal stack_depth=1 node MUST NOT be starved
+            ready_ids = [n["id"] for n in sched.ready(now=100.0)]
+            self.assertIn("s1", ready_ids)
+
+            # Claiming s1 makes active stacked prep layers == 1 => blocks new implement nodes
+            cs1 = sched.claim("s1", now=100.0)
+            ready_after = [n["id"] for n in sched.ready(now=101.0)]
+            self.assertEqual(ready_after, ["d1"])
+            with self.assertRaises(GraphError):
+                sched.claim("i0", now=101.0)
+
+            # Completing s1 lifts stacked prep backpressure => i0 becomes ready
+            record_bound_completion(ledger, sched, "s1", cs1, now=110.0)
+            self.assertIn("i0", [n["id"] for n in sched.ready(now=111.0)])
+
+            # review_drafts == 3 allowed, review_drafts == 4 blocks implement but keeps diagnose
+            sched.review_drafts = 3
+            self.assertIn("i0", [n["id"] for n in sched.ready(now=112.0)])
+            sched.review_drafts = 4
+            self.assertEqual([n["id"] for n in sched.ready(now=112.0)], ["d1"])
+            with self.assertRaises(GraphError):
+                sched.claim("i0", now=112.0)
+
+    def test_p1_fill_order_overflow_ci_priority_0_and_invalid_mainline_shelved(self):
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            w = make_node("w0", ["src/w0.py"])
+            r = make_node("r0", [], deps=["w0"], typ="review")
+            ov = make_node("ov0", [], typ="replay", overflow_ci=True)
+            diag = make_node("d0", [], typ="diagnose")
+            impl = make_node("i0", ["src/i0.py"])
+            no_mainline_impl = make_node("shelved-i", ["src/sh.py"], mainline="")
+            no_mainline_diag = make_node("shelved-d", [], typ="diagnose", mainline=None)
+
+            sched = Scheduler(
+                [impl, diag, ov, w, r, no_mainline_impl, no_mainline_diag],
+                ledger,
+                candidate_families={"openai", "google"},
+            )
+            # Complete w0 so review r0 is ready
+            cw = sched.claim("w0", now=100.0)
+            record_bound_completion(ledger, sched, "w0", cw, actual={"family": "openai"}, now=105.0)
+
+            ready = sched.ready(now=106.0)
+            ready_ids = [n["id"] for n in ready]
+            # Shelved nodes without valid mainline must not appear or be claimable
+            self.assertNotIn("shelved-i", ready_ids)
+            self.assertNotIn("shelved-d", ready_ids)
+            self.assertEqual(sched.shelved_mainline_nodes, frozenset({"shelved-i", "shelved-d"}))
+            with self.assertRaises(GraphError) as ctx:
+                sched.claim("shelved-i", now=106.0)
+            self.assertEqual(ctx.exception.code, "node_shelved_no_mainline")
+
+            # Priority 0: overflow_ci & review before Priority 1: diagnose before Priority 2: implement
+            self.assertEqual(set(ready_ids[:2]), {"r0", "ov0"})
+            self.assertEqual(ready_ids[2], "d0")
+            self.assertEqual(ready_ids[3], "i0")
+
+    def test_p1_rule7_record_red_validates_shelves_at_3_keeps_sample_and_r3_does_not_count(self):
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            n = make_node("i1", ["src/a.py"], feature="feat-login")
+            sched = Scheduler([n], ledger)
+
+            # Invalid classification rejected
+            with self.assertRaises(GraphError) as ctx:
+                sched.record_red("feat-login", "flaky", now=100.0)
+            self.assertEqual(ctx.exception.code, "invalid_red_class")
+
+            # R3 fixture via record_failure classifies as infra_red and never counts
+            with open(FIXTURE_R3, "r", encoding="utf-8") as fh:
+                r3 = json.load(fh)
+            for t in range(5):
+                self.assertEqual(classify_failure(r3), "infra_red")
+                self.assertFalse(
+                    sched.record_failure(
+                        "feat-login", r3, sample_ref="ci-job-r3", now=100.0 + t
+                    )
+                )
+            self.assertEqual([x["id"] for x in sched.ready(now=110.0)], ["i1"])
+
+            # 3 test_red rounds shelve feature key and retain minimal failure sample ref
+            self.assertFalse(
+                sched.record_red("feat-login", "test_red", sample_ref="fail-sample-1", now=120.0)
+            )
+            self.assertFalse(
+                sched.record_red("feat-login", "test_red", sample_ref="fail-sample-2", now=121.0)
+            )
+            self.assertTrue(
+                sched.record_red("feat-login", "test_red", sample_ref="fail-sample-3", now=122.0)
+            )
+
+            # Shelved feature refused by ready() and claim()
+            self.assertEqual(sched.ready(now=123.0), [])
+            with self.assertRaises(GraphError) as ctx_sh:
+                sched.claim("i1", now=123.0)
+            self.assertEqual(ctx_sh.exception.code, "feature_shelved")
+            self.assertEqual(
+                sched.shelved_features["feat-login"]["sample_ref"], "fail-sample-3"
+            )
+
+            # Shelving + minimal failure sample reference persist across restart
+            restarted = Scheduler([n], Ledger(d))
+            self.assertEqual(restarted.ready(now=124.0), [])
+            self.assertEqual(
+                restarted.shelved_features["feat-login"]["sample_ref"], "fail-sample-3"
+            )
+            with self.assertRaises(GraphError):
+                restarted.claim("i1", now=124.0)
+
+    def test_soft_order_does_not_block_ready(self):
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            a = make_node("a", ["src/a.py"])
+            b = make_node("b", ["src/b.py"], soft_order=["a"])
+            sched = Scheduler([a, b], ledger)
+            self.assertEqual({n["id"] for n in sched.ready(now=100.0)}, {"a", "b"})
+
+    def test_review_exclusion_uses_submit_family_never_receipt_self_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(d)
+            nodes = [
+                make_node("w1", ["src/a.py"]),
+                make_node("rev-w1", [], deps=["w1"], typ="review", review_of="w1"),
+            ]
+            sched = Scheduler(nodes, ledger)
+            cw = sched.claim("w1", now=100.0)
+            did = "ctx_sub_fam_1"
+            ledger.append_many([
+                {
+                    "type": "submit", "node": "w1", "graph": "g-1", "node_type": "implement",
+                    "attempt": cw["attempt"], "fence": cw["fence"], "timestamp": 101.0,
+                    "state": "submitted", "status": "submitted", "sample_ref": did,
+                    "family": "openai",
+                },
+                {
+                    "type": "receipt", "node": "w1", "graph": "g-1", "node_type": "implement",
+                    "attempt": cw["attempt"], "fence": cw["fence"], "timestamp": 102.0,
+                    "state": "completed", "status": "completed", "exit_code": 0,
+                    "sample_ref": did, "family": "google",
+                },
+            ])
+            excl = sched.review_exclusion("rev-w1", now=103.0)
+            self.assertFalse(excl["blocked"])
+            self.assertEqual(excl["excluded"], frozenset({"openai"}))
+            self.assertIn("google", excl["eligible"])
+
+        # Submit without family must NOT fall back to receipt's self-reported family.
+        with tempfile.TemporaryDirectory() as d2:
+            ledger2 = Ledger(d2)
+            nodes2 = [
+                make_node("w1", ["src/a.py"]),
+                make_node("rev-w1", [], deps=["w1"], typ="review", review_of="w1"),
+            ]
+            sched2 = Scheduler(nodes2, ledger2)
+            cw2 = sched2.claim("w1", now=100.0)
+            did2 = "ctx_sub_nofam_1"
+            ledger2.append_many([
+                {
+                    "type": "submit", "node": "w1", "graph": "g-1", "node_type": "implement",
+                    "attempt": cw2["attempt"], "fence": cw2["fence"], "timestamp": 101.0,
+                    "state": "submitted", "status": "submitted", "sample_ref": did2,
+                },
+                {
+                    "type": "receipt", "node": "w1", "graph": "g-1", "node_type": "implement",
+                    "attempt": cw2["attempt"], "fence": cw2["fence"], "timestamp": 102.0,
+                    "state": "completed", "status": "completed", "exit_code": 0,
+                    "sample_ref": did2, "family": "google",
+                },
+            ])
+            excl2 = sched2.review_exclusion("rev-w1", now=103.0)
+            self.assertTrue(excl2["blocked"])
+            self.assertEqual(excl2["reason"], "unknown_writer_family_and_gateway_group")
+
+
+if __name__ == "__main__":
+    unittest.main()

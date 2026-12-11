@@ -1,0 +1,31 @@
+{
+  "lanes": [
+    {
+      "id": "local_orca_worker",
+      "placement": "local",
+      "status": "live",
+      "entry": "orca orchestration worker-start",
+      "submit_point": "orca_worker_start_invoked",
+      "reject_codes": [17, "REJECTED_PREFLIGHT"],
+      "source": "plan §7"
+    },
+    {
+      "id": "local_audit",
+      "placement": "local",
+      "status": "live",
+      "entry": "/opt/workro-example/bin/audit-entry.sh",
+      "submit_point": "audit_entry_invoked",
+      "reject_codes": [17, "REJECTED_PREFLIGHT"],
+      "source": "plan §7"
+    },
+    {
+      "id": "local_non_repo",
+      "placement": "local",
+      "status": "live",
+      "entry": "/opt/workro-example/bin/non-repo-entry.sh",
+      "submit_point": "non_repo_entry_invoked",
+      "reject_codes": [17, "REJECTED_PREFLIGHT"],
+      "source": "plan §7"
+    }
+  ]
+}

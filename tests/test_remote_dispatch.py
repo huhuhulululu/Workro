@@ -1,0 +1,2221 @@
+"""Tests for non-local dispatch adapter (workro.remote_dispatch + dispatch.py hook)."""
+
+from __future__ import annotations
+
+import datetime
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional
+import unittest
+from unittest.mock import patch
+
+from tests.cli_harness import CliFlowMixin
+from tests.synthetic_shapes import (
+    linux_home_path,
+    macos_home_path,
+    mail_address,
+    private_host,
+    private_ipv4,
+    scp_remote,
+    tailnet_host,
+    tilde_home_path,
+    windows_home_path,
+)
+from workro import exec_local, orca_probe, remote_dispatch
+from workro.ledger import Ledger, validate_event
+from workro.policy import policy_digest
+
+FAKE_SCRIPT = Path(__file__).resolve().parent / "fixtures" / "remote_dispatch" / "fake_agy_dispatch.sh"
+_SYNTH_SECRET = "sk" + "-synthsecret1234567890"
+_EXPECTED_SAMPLE_LINE = "真实样本：无（仅合成夹具与桩，不含任何真实数据与凭据）"
+_EXPECTED_CADENCE_LINE = "推送节奏与时间盒：每完成一组改动即推送进展，截止时间前完成最终推送并列出未完成项而非继续推进；不做无边界扫查，仅运行指定的定向测试"
+_SYNTH_COMMIT = "1234567890abcdef1234567890abcdef12345678"
+
+
+def _signed_policy(repos: dict, legacy: dict) -> dict:
+    doc = {"version": 1, "repos": repos, "legacy_policy": legacy}
+    doc["sha256"] = policy_digest(doc)
+    return doc
+
+
+def _parse_fake_log(path: Path) -> List[Dict[str, Any]]:
+    if not path.exists():
+        return []
+    calls: List[Dict[str, Any]] = []
+    cur: Optional[Dict[str, Any]] = None
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line == "CALL":
+            cur = {"argv": [], "stdin_bytes": None}
+            calls.append(cur)
+        elif cur is not None and line.startswith("ARG="):
+            cur["argv"].append(line[4:])
+        elif cur is not None and line.startswith("STDIN_BYTES="):
+            cur["stdin_bytes"] = int(line.split("=", 1)[1])
+    return calls
+
+
+class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.fake_log = self.root / "fake_calls.log"
+        self.fake_env_log = self.root / "fake_env.log"
+        self._configure_remote_env()
+
+    def _configure_remote_env(
+        self,
+        *,
+        script: Optional[str] = str(FAKE_SCRIPT),
+        host: Optional[str] = "synth-remote-host",
+        worktree: Optional[str] = "synth-wt/slot-1",
+        wait_timeout_s: Optional[Any] = 5400,
+        where: Optional[str] = "local",
+        base: Optional[str] = None,
+        push_url: Optional[str] = None,
+        nested_all: bool = False,
+        include_local_lane: bool = True,
+    ) -> None:
+        lanes = [
+            {
+                "id": "codex-vm", "agent": "codex", "account_lane": "codex",
+                "placement": "vm_pro", "priority": 0, "key": "direct", "status": "live",
+                "entry": "scripts/cloud/agy-dispatch.sh",
+                "submit_point": "remote_dispatch_invoked",
+                "reject_codes": [17, "REJECTED_PREFLIGHT"],
+                "probe": "fixture probe", "source": "plan §7",
+            }
+        ]
+        if include_local_lane:
+            lanes.append({
+                "id": "local_orca_worker", "agent": "codex", "account_lane": "codex",
+                "placement": "local", "priority": 2, "key": "direct", "status": "live",
+                "entry": "orca orchestration worker-start",
+                "submit_point": "orca_worker_start_invoked",
+                "reject_codes": [17, "REJECTED_PREFLIGHT"],
+                "probe": "fixture probe", "source": "plan §7",
+            })
+        lanes_doc = {
+            "stages": [
+                {"name": "build", "placement_constraint": "any"},
+                {"name": "review", "placement_constraint": "any"},
+            ],
+            "lanes": lanes,
+        }
+        local_exec: Dict[str, Any] = {
+            "repos": {self.REPO: str(self.repo_dir)},
+            "repo_push_urls": {self.REPO: push_url or f"https://github.com/{self.REPO}.git"},
+            "repo_selectors": {self.REPO: f"id:{self.REPO_PROJECT_ID}"},
+            "entries": {"orca_cmd": "orca", "git_cmd": "git"},
+        }
+        rd: Dict[str, Any] = {}
+        if nested_all:
+            if script is not None:
+                rd["script"] = script
+            if host is not None:
+                rd["host"] = host
+        else:
+            if script is not None:
+                local_exec["remote_dispatch_script"] = script
+            if host is not None:
+                local_exec["remote_host"] = host
+        if worktree is not None:
+            rd["worktree"] = worktree
+        if wait_timeout_s is not None:
+            rd["wait_timeout_s"] = wait_timeout_s
+        if where is not None:
+            rd["where"] = where
+        if base is not None:
+            rd["base"] = base
+        if rd:
+            local_exec["remote_dispatch"] = rd
+        self.write_operator_configs(lanes=lanes_doc, local_exec=local_exec)
+        legacy = {"repos": {self.REPO: {"local_only": False, "repo_class": "normal"}}}
+        (self.config_dir / "legacy-policy.json").write_text(json.dumps(legacy), encoding="utf-8")
+        (self.config_dir / "config.json").write_text(
+            json.dumps({"legacy_repo_policy_path": "legacy-policy.json"}), encoding="utf-8"
+        )
+        (self.config_dir / "repo-policy.json").write_text(
+            json.dumps(_signed_policy({self.REPO: {"local_only": False, "repo_class": "normal"}}, legacy)),
+            encoding="utf-8",
+        )
+
+    def _prepare_remote_routed_node(
+        self, item_ref: str = "impl-1", owned_files: Optional[List[str]] = None
+    ) -> None:
+        self.intake_plan_claim(item_ref=item_ref, owned_files=owned_files or ["src/app.py"])
+        code, rows, _ = self.route_node(item_ref)
+        self.assertEqual(code, 0, rows)
+        self.assertEqual(rows[0]["decision"]["placement"], "vm_pro")
+        self.assertEqual(rows[0]["decision"]["lane_id"], "codex-vm")
+
+    def _execution_from_dispatch_row(self, row: dict) -> exec_local.ExecutionResult:
+        fields = {k: row[k] for k in exec_local.ExecutionResult.__dataclass_fields__ if k in row}
+        return exec_local.ExecutionResult(**fields)
+
+    def test_dispatch_parse_ok_records_ledger_closes_stdin_scrubs_env_and_blocks_dup(self) -> None:
+        self._prepare_remote_routed_node()
+        env_patch = {
+            "FAKE_LOG": str(self.fake_log),
+            "FAKE_ENV_LOG": str(self.fake_env_log),
+            "FAKE_DISPATCH_MODE": "ok",
+            "FAKE_TERMINAL": "term-remote-42",
+            "FAKE_BRANCH": "agy/impl-1-r1",
+            "OPENAI_API_KEY": _SYNTH_SECRET,
+            "GH_TOKEN": "gh" + "p_synth1234567890abcdef",
+        }
+        with patch.dict(os.environ, env_patch, clear=False):
+            code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+        self.assertEqual(code, 0, rows)
+        row = rows[0]
+        self.assertTrue(row["dispatched"])
+        self.assertEqual(row["dispatch_outcome"], "dispatched")
+        self.assertEqual(row["status"], "submitted")
+        self.assertEqual(row["dispatch_id"], "term-remote-42")
+        self.assertEqual(row["branch"], "agy/impl-1-r1")
+        self.assertEqual(row["task_id"], "impl-1")
+
+        calls = _parse_fake_log(self.fake_log)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["stdin_bytes"], 0)
+        argv = calls[0]["argv"]
+        prompt_path = Path(argv[argv.index("--prompt-file") + 1])
+        # Placement vm_pro MUST yield operator-configured --where (local), never vm_pro.
+        self.assertEqual(
+            argv,
+            [
+                "--host", "synth-remote-host",
+                "--where", "local",
+                "--worktree", "synth-wt/slot-1",
+                "--repo", self.REPO,
+                "--task", "impl-1",
+                "--prompt-file", str(prompt_path),
+                "--model", "gpt-5.4",
+                "--base", self.base_sha,
+                "--purpose", "implement:impl-1",
+            ],
+        )
+        self.assertTrue(prompt_path.is_file())
+        self.assertEqual(stat.S_IMODE(prompt_path.stat().st_mode), 0o600)
+        prompt_lines = prompt_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(prompt_lines[0], _EXPECTED_SAMPLE_LINE)
+        self.assertEqual(prompt_lines[1], "允许写入的文件：src/app.py")
+        self.assertNotIn("route_", "\n".join(prompt_lines))
+
+        child_env = self.fake_env_log.read_text(encoding="utf-8")
+        self.assertNotIn("OPENAI_API_KEY=", child_env)
+        self.assertNotIn("GH_TOKEN=", child_env)
+
+        events = Ledger(self.state).read_events()
+        for ev in events:
+            self.assertEqual(validate_event(ev), ev)
+        submits = [ev for ev in events if ev["type"] == "submit"]
+        self.assertEqual(len(submits), 1)
+        self.assertEqual(submits[0]["sample_ref"], "term-remote-42")
+        self.assertEqual(submits[0]["branch"], "agy/impl-1-r1")
+        self.assertEqual(submits[0]["graph"], "impl-1")
+        self.assertEqual(submits[0]["placement"], "vm_pro")
+        self.assertEqual(submits[0]["lane"], "codex-vm")
+        raw_ledger = (Path(self.state) / "ledger.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("synth-remote-host", raw_ledger)
+        self.assertNotIn("synth-wt/slot-1", raw_ledger)
+        self.assertNotIn(str(FAKE_SCRIPT), raw_ledger)
+
+        # Duplicate dispatch refused without re-invoking script or modifying ledger.
+        before_bytes = self.ledger_bytes()
+        with patch.dict(os.environ, env_patch, clear=False):
+            code2, rows2, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+        self.assertEqual((code2, rows2[0]["dispatched"], rows2[0]["reason"]), (1, False, "prior_attempt_pending_submit"))
+        self.assertEqual(self.ledger_bytes(), before_bytes)
+        self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
+
+    def test_prompt_header_allowed_files_where_mapping_and_operator_config_passthrough(self) -> None:
+        # Routed placement vm_pro still passes configured --where (cloud) and all operator fields.
+        self._configure_remote_env(
+            nested_all=True,
+            host="synth-nested-host",
+            worktree="synth-repo/wt-nested",
+            where="cloud",
+            base="release/v1",
+            wait_timeout_s=5400,
+        )
+        self._prepare_remote_routed_node(
+            item_ref="impl-multi", owned_files=["src/app.py", "tests/test_app.py"]
+        )
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok"}, clear=False):
+            code, rows, _ = self.invoke("dispatch", "impl-multi", "--spec-file", str(self.spec_file))
+        self.assertEqual(code, 0, rows)
+        self.assertEqual(rows[0]["branch"], "agy/impl-multi")
+        calls = _parse_fake_log(self.fake_log)
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]["argv"]
+        prompt_path = Path(argv[argv.index("--prompt-file") + 1])
+        self.assertEqual(
+            argv,
+            [
+                "--host", "synth-nested-host",
+                "--where", "cloud",
+                "--worktree", "synth-repo/wt-nested",
+                "--repo", self.REPO,
+                "--task", "impl-multi",
+                "--prompt-file", str(prompt_path),
+                "--model", "gpt-5.4",
+                "--base", "release/v1",
+                "--purpose", "implement:impl-multi",
+            ],
+        )
+        lines = prompt_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[0], _EXPECTED_SAMPLE_LINE)
+        self.assertEqual(lines[1], "允许写入的文件：src/app.py, tests/test_app.py")
+        self.assertEqual(lines[2], "时间预算：5400s")
+        self.assertRegex(
+            lines[3],
+            rf"^{remote_dispatch.DEADLINE_UTC_PREFIX}\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}:\d{{2}}:\d{{2}}Z$",
+        )
+        self.assertEqual(lines[4], _EXPECTED_CADENCE_LINE)
+        self.assertEqual(lines.count(_EXPECTED_CADENCE_LINE), 1)
+        self.assertEqual(lines[5], remote_dispatch.ACCEPTANCE_ENV_LINE)
+        self.assertEqual(lines.count(remote_dispatch.ACCEPTANCE_ENV_LINE), 1)
+        self.assertEqual(lines[6], "验收命令：checks pass")
+        self.assertEqual(sum(ln.startswith("验收命令：") for ln in lines[:8]), 1)
+        generated_hdr = "\n".join(lines[: lines.index("")])
+        for word in ("IMPORTANT", "MUST", "NEVER"):
+            self.assertNotIn(word, generated_hdr)
+
+        # Direct prompt helper test with explicit verify_commands, deadline, custom wait_timeout_s, and injected clock.
+        rec_prompt = exec_local.DispatchRecord(
+            node_id="n-style", task_id="t-style", attempt_id=1, lane="codex-vm",
+            agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+            spec_text="Goal: implement feature", node_type="implement", family="openai", fence=1, branch="workro/n-style",
+        )
+        styled = remote_dispatch._compose_remote_prompt(
+            rec_prompt,
+            {"node": "n-style", "data_level": "normal", "verify_commands": ["python3 -m unittest"], "deadline": "2026-12-10T04:30:00Z"},
+            None, [], 1800.0,
+            clock=lambda: 1700000000.0,
+        )
+        self.assertEqual(
+            styled.splitlines()[:8],
+            [
+                _EXPECTED_SAMPLE_LINE,
+                "允许写入的文件：src/app.py",
+                "时间预算：1800s",
+                "截止时间（UTC）：2023-11-14T22:43:20Z",
+                _EXPECTED_CADENCE_LINE,
+                remote_dispatch.ACCEPTANCE_ENV_LINE,
+                "验收命令：python3 -m unittest",
+                "截止时间：2026-12-10T04:30:00Z",
+            ],
+        )
+        self.assertEqual(styled.splitlines().count(remote_dispatch.ACCEPTANCE_ENV_LINE), 1)
+        for word in ("IMPORTANT", "MUST", "NEVER"):
+            self.assertNotIn(word, styled)
+
+        # Negative-sample proof: fake script exits 64 without valid --where, --worktree, or prompt lines.
+        good_prompt = self.root / "good_prompt.txt"
+        good_prompt.write_text(f"{_EXPECTED_SAMPLE_LINE}\n允许写入的文件：src/app.py\n", encoding="utf-8")
+        bad_no_sample = self.root / "bad_no_sample.txt"
+        bad_no_sample.write_text("允许写入的文件：src/app.py\n\nBody\n", encoding="utf-8")
+        bad_no_allow = self.root / "bad_no_allow.txt"
+        bad_no_allow.write_text(f"{_EXPECTED_SAMPLE_LINE}\n\nBody\n", encoding="utf-8")
+        for bad_args in (
+            ["--where", "vm_pro", "--prompt-file", str(good_prompt), "--worktree", "wt-1"],
+            ["--where", "local", "--prompt-file", str(bad_no_sample), "--worktree", "wt-1"],
+            ["--where", "local", "--prompt-file", str(bad_no_allow), "--worktree", "wt-1"],
+            ["--where", "local", "--prompt-file", str(good_prompt)],
+        ):
+            res = subprocess.run(
+                [str(FAKE_SCRIPT), *bad_args],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 64, bad_args)
+
+        # Direct normal-only assertion: _compose_remote_prompt refuses non-normal data levels.
+        rec = exec_local.DispatchRecord(
+            node_id="n-priv", task_id="t-priv", attempt_id=1, lane="codex-vm",
+            agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+            spec_text="Bounded spec", node_type="implement", family="openai", fence=1, branch="workro/n-priv",
+        )
+        for bad_handover, bad_node in (
+            ({"node": "n-priv", "data_level": "phi"}, None),
+            ({"node": "n-priv", "data_level": "local_only"}, None),
+            (None, {"id": "n-priv", "data_level": "phi"}),
+        ):
+            with self.assertRaises(AssertionError):
+                remote_dispatch._compose_remote_prompt(rec, bad_handover, bad_node, [])
+
+    def test_remote_prompt_states_verify_commands_once_with_acceptance_fallback(self) -> None:
+        fixed_ts = datetime.datetime(2026, 12, 10, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+        rec = exec_local.DispatchRecord(
+            node_id="n-vf", task_id="t-vf", attempt_id=1, lane="codex-vm",
+            agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py", "tests/test_app.py"),
+            spec_text=f"Goal: keep facts single-copy\nBase: {self.base_sha}\n",
+            node_type="implement", family="openai", fence=1, branch="workro/n-vf",
+        )
+        from_acc = remote_dispatch._compose_remote_prompt(
+            rec,
+            {"node": "n-vf", "data_level": "normal", "acceptance": ["python3 -m unittest", "python3 scripts/leak_scan.py"]},
+            None, [], 1800.0, now=fixed_ts,
+        )
+        hdr = from_acc.splitlines()[: from_acc.splitlines().index("")]
+        self.assertEqual(
+            hdr,
+            [
+                _EXPECTED_SAMPLE_LINE,
+                "允许写入的文件：src/app.py, tests/test_app.py",
+                "时间预算：1800s",
+                "截止时间（UTC）：2026-12-10T12:30:00Z",
+                _EXPECTED_CADENCE_LINE,
+                remote_dispatch.ACCEPTANCE_ENV_LINE,
+                "验收命令：python3 -m unittest; python3 scripts/leak_scan.py",
+            ],
+        )
+        self.assertEqual(from_acc.count("允许写入的文件："), 1)
+        self.assertEqual(from_acc.count("验收命令："), 1)
+        self.assertEqual(from_acc.count("时间预算："), 1)
+        self.assertEqual(from_acc.count(remote_dispatch.DEADLINE_UTC_PREFIX), 1)
+        for dup in ("Allowed files:", "Verify commands:", "Deadline:", "截止时间："):
+            self.assertNotIn(dup, from_acc)
+
+        # Explicit verify_commands takes precedence over acceptance without duplicating 验收命令：.
+        both = remote_dispatch._compose_remote_prompt(
+            rec,
+            {"node": "n-vf", "data_level": "normal", "verify_commands": ["pytest"], "acceptance": ["other"]},
+            None, [], 1800.0, now=fixed_ts,
+        )
+        self.assertEqual(both.count("验收命令："), 1)
+        self.assertIn("验收命令：pytest", both.splitlines())
+        self.assertNotIn("other", both)
+
+        # Whitespace-only verify_commands falls back cleanly to acceptance; absent both emits none.
+        ws_fallback = remote_dispatch._compose_remote_prompt(
+            rec,
+            {"node": "n-vf", "data_level": "normal", "verify_commands": ["  "], "acceptance": ["python3 -m unittest"]},
+            None, [], 1800.0, now=fixed_ts,
+        )
+        self.assertEqual(ws_fallback.count("验收命令："), 1)
+        self.assertIn("验收命令：python3 -m unittest", ws_fallback.splitlines())
+
+        neither = remote_dispatch._compose_remote_prompt(
+            rec, {"node": "n-vf", "data_level": "normal"}, None, [], 1800.0, now=fixed_ts,
+        )
+        self.assertNotIn("验收命令：", neither)
+
+    def test_remote_prompt_carries_macos_realpath_env_fact_once(self) -> None:
+        env_line = remote_dispatch.ACCEPTANCE_ENV_LINE
+        self.assertNotIn("\n", env_line)
+        self.assertIn("macOS", env_line)
+        self.assertIn("os.path.realpath", env_line)
+        self.assertIn("符号链接", env_line)
+        for word in ("IMPORTANT", "MUST", "NEVER"):
+            self.assertNotIn(word, env_line)
+
+        rec = exec_local.DispatchRecord(
+            node_id="n-env", task_id="t-env", attempt_id=1, lane="codex-vm",
+            agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+            spec_text="Goal: verify acceptance env fact", node_type="implement", family="openai",
+            fence=1, branch="workro/n-env",
+        )
+        composed = remote_dispatch._compose_remote_prompt(rec, {"node": "n-env", "data_level": "normal"}, None, [])
+        composed_lines = composed.splitlines()
+        header_lines = composed_lines[: composed_lines.index("")]
+        self.assertEqual(composed_lines[0], _EXPECTED_SAMPLE_LINE)
+        self.assertEqual(composed_lines.count(env_line), 1)
+        self.assertEqual(composed.count(env_line), 1)
+        self.assertEqual(header_lines.count(env_line), 1)
+
+        # End-to-end dispatch writes the exact same single fact line into --prompt-file.
+        self._prepare_remote_routed_node(item_ref="impl-env")
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok"}, clear=False):
+            code, rows, _ = self.invoke("dispatch", "impl-env", "--spec-file", str(self.spec_file))
+        self.assertEqual(code, 0, rows)
+        argv = _parse_fake_log(self.fake_log)[0]["argv"]
+        prompt_text = Path(argv[argv.index("--prompt-file") + 1]).read_text(encoding="utf-8")
+        prompt_lines = prompt_text.splitlines()
+        self.assertEqual(prompt_lines[0], _EXPECTED_SAMPLE_LINE)
+        self.assertEqual(prompt_lines.count(env_line), 1)
+        self.assertEqual(prompt_text.count(env_line), 1)
+
+    def test_remote_prompt_states_push_cadence_and_timebox_once_directly_after_deadline(self) -> None:
+        fixed_ts = datetime.datetime(2026, 12, 10, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+        for label, spec_text, handover in (
+            ("plain_spec", "Goal: bounded change", {"node": "n-cad", "data_level": "normal"}),
+            (
+                "with_verify_and_free_text",
+                "Goal: unique-marker-alpha-999\nDetails: do not interpolate into cadence line",
+                {"node": "n-cad", "data_level": "normal", "verify_commands": ["python3 -m unittest tests.test_app"]},
+            ),
+        ):
+            with self.subTest(case=label):
+                rec = exec_local.DispatchRecord(
+                    node_id="n-cad", task_id="t-cad", attempt_id=1, lane="codex-vm",
+                    agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
+                    target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+                    spec_text=spec_text, node_type="implement", family="openai",
+                    fence=1, branch="workro/n-cad",
+                )
+                composed = remote_dispatch._compose_remote_prompt(rec, handover, None, [], 1800.0, now=fixed_ts)
+                lines = composed.splitlines()
+                header = lines[: lines.index("")]
+                dl_idx = [i for i, ln in enumerate(header) if ln.startswith(remote_dispatch.DEADLINE_UTC_PREFIX)]
+                self.assertEqual(dl_idx, [3])
+                self.assertEqual(header[dl_idx[0] + 1], _EXPECTED_CADENCE_LINE)
+                self.assertEqual(lines.count(_EXPECTED_CADENCE_LINE), 1)
+                self.assertEqual(composed.count(_EXPECTED_CADENCE_LINE), 1)
+                self.assertEqual(composed.count("推送节奏与时间盒："), 1)
+                self.assertNotIn("unique-marker-alpha-999", header[dl_idx[0] + 1])
+                for word in ("IMPORTANT", "MUST", "NEVER"):
+                    self.assertNotIn(word, header[dl_idx[0] + 1])
+
+        # End-to-end dispatch writes the exact same fixed line once, directly after the UTC deadline line.
+        self._prepare_remote_routed_node(item_ref="impl-cad")
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok"}, clear=False):
+            code, rows, _ = self.invoke("dispatch", "impl-cad", "--spec-file", str(self.spec_file))
+        self.assertEqual(code, 0, rows)
+        argv = _parse_fake_log(self.fake_log)[0]["argv"]
+        prompt_text = Path(argv[argv.index("--prompt-file") + 1]).read_text(encoding="utf-8")
+        prompt_lines = prompt_text.splitlines()
+        dl_idx = next(i for i, ln in enumerate(prompt_lines) if ln.startswith(remote_dispatch.DEADLINE_UTC_PREFIX))
+        self.assertEqual(prompt_lines[dl_idx + 1], _EXPECTED_CADENCE_LINE)
+        self.assertEqual(prompt_lines.count(_EXPECTED_CADENCE_LINE), 1)
+        self.assertEqual(prompt_text.count(_EXPECTED_CADENCE_LINE), 1)
+
+    def test_remote_prompt_states_deterministic_utc_deadline_next_to_budget(self) -> None:
+        rec = exec_local.DispatchRecord(
+            node_id="n-dl", task_id="t-dl", attempt_id=1, lane="codex-vm",
+            agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+            spec_text="Goal: plan against absolute UTC deadline", node_type="implement",
+            family="openai", fence=1, branch="workro/n-dl",
+        )
+        handover = {"node": "n-dl", "data_level": "normal"}
+        cases = (
+            ("default_5400", "2026-12-10T10:00:00Z", 5400.0, "时间预算：5400s", "2026-12-10T11:30:00Z"),
+            ("custom_1800", "2026-12-10T10:00:00Z", 1800.0, "时间预算：1800s", "2026-12-10T10:30:00Z"),
+            ("day_rollover", "2026-12-10T23:30:00Z", 5400.0, "时间预算：5400s", "2026-12-11T01:00:00Z"),
+            ("year_rollover", "2026-12-31T23:00:00Z", 5400.0, "时间预算：5400s", "2027-01-01T00:30:00Z"),
+            ("fractional_wait", "2026-12-10T10:00:00Z", 1800.4, "时间预算：1801s", "2026-12-10T10:30:00Z"),
+        )
+        for label, start_iso, wait_s, exp_budget, exp_dl_iso in cases:
+            with self.subTest(case=label):
+                start_ts = datetime.datetime.fromisoformat(start_iso.replace("Z", "+00:00")).timestamp()
+                clock_calls: List[int] = []
+
+                def _clock() -> float:
+                    clock_calls.append(1)
+                    return start_ts
+
+                prompt = remote_dispatch._compose_remote_prompt(rec, handover, None, [], wait_s, clock=_clock)
+                self.assertEqual(len(clock_calls), 1)
+                lines = prompt.splitlines()
+                header = lines[: lines.index("")]
+                self.assertEqual(
+                    header,
+                    [
+                        _EXPECTED_SAMPLE_LINE,
+                        "允许写入的文件：src/app.py",
+                        exp_budget,
+                        f"{remote_dispatch.DEADLINE_UTC_PREFIX}{exp_dl_iso}",
+                        _EXPECTED_CADENCE_LINE,
+                        remote_dispatch.ACCEPTANCE_ENV_LINE,
+                    ],
+                )
+                parsed = datetime.datetime.fromisoformat(exp_dl_iso.replace("Z", "+00:00"))
+                self.assertEqual(parsed.tzinfo, datetime.timezone.utc)
+                for word in ("IMPORTANT", "MUST", "NEVER"):
+                    self.assertNotIn(word, "\n".join(header))
+
+        # Explicit now takes precedence over clock without calling clock.
+        should_not_call: List[int] = []
+        now_ts = datetime.datetime(2026, 12, 10, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+        via_now = remote_dispatch._compose_remote_prompt(
+            rec, handover, None, [], 3600.0, now=now_ts, clock=lambda: (should_not_call.append(1), 0.0)[1]
+        )
+        self.assertEqual(should_not_call, [])
+        self.assertEqual(via_now.splitlines()[2:4], ["时间预算：3600s", "截止时间（UTC）：2026-12-10T13:00:00Z"])
+
+        # Output is always UTC regardless of local TZ.
+        orig_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "Asia/Shanghai"
+            if hasattr(time, "tzset"):
+                time.tzset()
+            tz_prompt = remote_dispatch._compose_remote_prompt(rec, handover, None, [], 5400.0, clock=lambda: now_ts)
+            self.assertEqual(tz_prompt.splitlines()[3], "截止时间（UTC）：2026-12-10T13:30:00Z")
+        finally:
+            if orig_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = orig_tz
+            if hasattr(time, "tzset"):
+                time.tzset()
+
+    def test_execute_remote_uses_injected_clock_for_prompt_deadline_and_ledger(self) -> None:
+        self._configure_remote_env(wait_timeout_s=7200)
+        self._prepare_remote_routed_node(item_ref="impl-clk")
+        ledger = Ledger(self.state)
+        fixed_ts = datetime.datetime(2026, 12, 10, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+        clock_ticks: List[int] = []
+
+        def _fake_clock() -> float:
+            clock_ticks.append(1)
+            return fixed_ts
+
+        rec = exec_local.DispatchRecord(
+            node_id="impl-clk", task_id="impl-clk", attempt_id=1, lane="codex-vm",
+            agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+            spec_text="Goal: deterministic clock dispatch", node_type="implement",
+            family="openai", fence=1, branch="workro/impl-clk",
+        )
+        env_patch = {
+            "FAKE_LOG": str(self.fake_log),
+            "FAKE_DISPATCH_MODE": "ok",
+            "FAKE_TERMINAL": "term-clk-1",
+            "FAKE_BRANCH": "agy/impl-clk",
+        }
+        with patch.dict(os.environ, env_patch, clear=False):
+            res = remote_dispatch.execute_remote(rec, placement="vm_pro", ledger=ledger, clock=_fake_clock)
+        self.assertEqual(res.status, "submitted")
+        self.assertEqual(len(clock_ticks), 1)
+
+        calls = _parse_fake_log(self.fake_log)
+        self.assertEqual(len(calls), 1)
+        prompt_path = Path(os.path.realpath(calls[0]["argv"][calls[0]["argv"].index("--prompt-file") + 1]))
+        lines = prompt_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            lines[:6],
+            [
+                _EXPECTED_SAMPLE_LINE,
+                "允许写入的文件：src/app.py",
+                "时间预算：7200s",
+                "截止时间（UTC）：2026-12-10T14:00:00Z",
+                _EXPECTED_CADENCE_LINE,
+                remote_dispatch.ACCEPTANCE_ENV_LINE,
+            ],
+        )
+        events = ledger.read_events()
+        submits = [ev for ev in events if ev["type"] == "submit" and ev["node"] == "impl-clk"]
+        self.assertEqual(len(submits), 1)
+        self.assertEqual(submits[0]["timestamp"], fixed_ts)
+
+        # CLI dispatch path picks up clock via exec_local.time.time and writes exact UTC deadline.
+        self.tearDown()
+        self.setUp()
+        self._configure_remote_env(wait_timeout_s=5400)
+        self._prepare_remote_routed_node(item_ref="impl-cli-clk")
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok"}, clear=False), \
+                patch.object(exec_local.time, "time", return_value=fixed_ts):
+            code, rows, _ = self.invoke("dispatch", "impl-cli-clk", "--spec-file", str(self.spec_file))
+        self.assertEqual(code, 0, rows)
+        cli_calls = _parse_fake_log(self.fake_log)
+        cli_prompt = Path(os.path.realpath(cli_calls[0]["argv"][cli_calls[0]["argv"].index("--prompt-file") + 1]))
+        self.assertEqual(
+            cli_prompt.read_text(encoding="utf-8").splitlines()[2:6],
+            [
+                "时间预算：5400s",
+                "截止时间（UTC）：2026-12-10T13:30:00Z",
+                _EXPECTED_CADENCE_LINE,
+                remote_dispatch.ACCEPTANCE_ENV_LINE,
+            ],
+        )
+
+        # Invalid clock values fail closed with zero ledger writes and zero script invocations.
+        for bad_label, bad_val in (
+            ("none", None),
+            ("negative", -1.0),
+            ("nan", float("nan")),
+            ("overflow", 1e20),
+        ):
+            with self.subTest(invalid_clock=bad_label):
+                self.tearDown()
+                self.setUp()
+                self._prepare_remote_routed_node(item_ref="impl-bad-clk")
+                bad_ledger = Ledger(self.state)
+                before_bytes = self.ledger_bytes()
+                bad_rec = exec_local.DispatchRecord(
+                    node_id="impl-bad-clk", task_id="impl-bad-clk", attempt_id=1, lane="codex-vm",
+                    agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
+                    target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+                    spec_text="Goal: invalid clock", node_type="implement",
+                    family="openai", fence=1, branch="workro/impl-bad-clk",
+                )
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+                    bad_res = remote_dispatch.execute_remote(
+                        bad_rec, placement="vm_pro", ledger=bad_ledger, clock=lambda v=bad_val: v
+                    )
+                self.assertEqual((bad_res.status, bad_res.submitted, bad_res.reason), ("rejected", False, "invalid_timestamp"))
+                self.assertEqual(self.ledger_bytes(), before_bytes)
+                self.assertEqual(_parse_fake_log(self.fake_log), [])
+
+    def test_missing_terminal_branch_crash_and_timeout_record_unknown_submitted_no_redispatch(self) -> None:
+        cases = (
+            ("missing_terminal", {"FAKE_DISPATCH_MODE": "missing_terminal"}, None, "missing_remote_terminal", "dispatch_failed"),
+            ("missing_branch", {"FAKE_DISPATCH_MODE": "missing_branch"}, None, "missing_remote_branch", "dispatch_failed"),
+            ("conflict_terminal", {"FAKE_DISPATCH_MODE": "conflict_terminal"}, None, "invalid_remote_terminal", "dispatch_failed"),
+            ("conflict_terminal_oneline", {"FAKE_DISPATCH_MODE": "conflict_terminal_oneline"}, None, "invalid_remote_terminal", "dispatch_failed"),
+            ("bad_branch", {"FAKE_DISPATCH_MODE": "bad_branch"}, None, "invalid_remote_branch", "dispatch_failed"),
+            ("prose_only", {"FAKE_DISPATCH_MODE": "prose_only"}, None, "missing_remote_terminal", "dispatch_failed"),
+            ("crash_after_launch", {"FAKE_DISPATCH_MODE": "crash", "FAKE_DISPATCH_RC": "7"}, None, "remote_dispatch_orca_terminal", "dispatch_failed"),
+            ("timeout_after_launch", {"FAKE_DISPATCH_MODE": "ok", "FAKE_SLEEP": "5"}, "0.2", "remote_dispatch_timeout", "timed_out"),
+        )
+        for label, extra_env, timeout_arg, expected_reason, expected_outcome in cases:
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                self._prepare_remote_routed_node()
+                env_patch = {"FAKE_LOG": str(self.fake_log), **extra_env}
+                cmd = ["dispatch", "impl-1", "--spec-file", str(self.spec_file)]
+                if timeout_arg is not None:
+                    cmd.extend(["--timeout-s", timeout_arg])
+                with patch.dict(os.environ, env_patch, clear=False):
+                    code, rows, _ = self.invoke(*cmd)
+                self.assertEqual(code, 1, rows)
+                self.assertFalse(rows[0]["dispatched"])
+                self.assertEqual(rows[0]["status"], "unknown_submitted")
+                self.assertEqual(rows[0]["reason"], expected_reason)
+                self.assertEqual(rows[0]["dispatch_outcome"], expected_outcome)
+
+                events = Ledger(self.state).read_events()
+                for ev in events:
+                    self.assertEqual(validate_event(ev), ev)
+                self.assertEqual(len([e for e in events if e["type"] == "unknown_submitted"]), 1)
+                _, st_rows, _ = self.invoke("status")
+                self.assertTrue(st_rows[0]["nodes"]["impl-1"]["unknown_submitted"])
+
+                # Second dispatch MUST be refused and NEVER re-invoke script.
+                before_bytes = self.ledger_bytes()
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok"}, clear=False):
+                    code2, rows2, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+                self.assertEqual((code2, rows2[0]["reason"]), (1, "unknown_submitted"))
+                self.assertEqual(self.ledger_bytes(), before_bytes)
+                self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
+
+    def test_collect_wait_maps_exit_0_20_other_and_timeout_to_ledger(self) -> None:
+        cases = (
+            ("exit_0_pushed", {"FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": _SYNTH_COMMIT, "FAKE_BRANCH": "agy/impl-wait"}, 5.0, "pushed", "pushed", 0, _SYNTH_COMMIT, "done", False),
+            ("exit_20_needs_human", {"FAKE_WAIT_RC": "20"}, 5.0, "needs_human", "needs_human", 20, None, "claimed", False),
+            ("exit_1_failed", {"FAKE_WAIT_RC": "1"}, 5.0, "failed", "failed", 1, None, "failed", False),
+            ("exit_24", {"FAKE_WAIT_RC": "24"}, 5.0, "failed", "ref_scope_or_snapshot", 24, None, "claimed", False),
+            ("exit_124", {"FAKE_WAIT_RC": "124"}, 5.0, "failed", "timeout", 124, None, "failed", False),
+            ("exit_42_failed", {"FAKE_WAIT_RC": "42"}, 5.0, "failed", "failed", 42, None, "failed", False),
+            ("wait_timeout", {"FAKE_WAIT_RC": "0", "FAKE_SLEEP": "5"}, 0.2, "needs_human", "collect_timeout", None, None, "unknown_submitted", True),
+        )
+        for label, wait_env, timeout_s, exp_outcome, exp_reason, exp_rc, exp_commit, exp_status, exp_unknown in cases:
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                self._prepare_remote_routed_node()
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-w-1", "FAKE_BRANCH": "agy/impl-wait"}, clear=False):
+                    dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+                self.assertEqual(dcode, 0, drows)
+                execution = self._execution_from_dispatch_row(drows[0])
+                ledger = Ledger(self.state)
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), **wait_env}, clear=False):
+                    cres = remote_dispatch.collect_remote(execution, ledger=ledger, timeout_s=timeout_s)
+                self.assertEqual(cres.outcome, exp_outcome)
+                self.assertEqual(cres.reason, exp_reason)
+                self.assertEqual(cres.exit_code, exp_rc)
+                self.assertEqual(cres.commit, exp_commit)
+                self.assertEqual(cres.terminal, "term-w-1")
+                self.assertEqual(cres.branch, "agy/impl-wait")
+                self.assertEqual(cres.task_id, "impl-1")
+
+                calls = _parse_fake_log(self.fake_log)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[1]["stdin_bytes"], 0)
+                exp_timeout_arg = str(max(1, int(timeout_s if timeout_s >= 1 else 1)))
+                self.assertEqual(
+                    calls[1]["argv"],
+                    ["wait", "--host", "synth-remote-host", "--terminal", "term-w-1", "--task", "impl-1", "--timeout", exp_timeout_arg],
+                )
+
+                events = ledger.read_events()
+                for ev in events:
+                    self.assertEqual(validate_event(ev), ev)
+                if exp_rc is not None:
+                    receipts = [e for e in events if e["type"] == "receipt"]
+                    self.assertEqual(len(receipts), 1)
+                    self.assertEqual(receipts[0]["exit_code"], exp_rc)
+                    self.assertEqual(receipts[0]["reason"], exp_reason)
+                    self.assertEqual(receipts[0]["branch"], "agy/impl-wait")
+                    self.assertEqual(receipts[0]["sample_ref"], "term-w-1")
+                    self.assertEqual(receipts[0].get("commit"), exp_commit)
+                _, st_rows, _ = self.invoke("status")
+                self.assertEqual(st_rows[0]["nodes"]["impl-1"]["state"], exp_status)
+                self.assertEqual(st_rows[0]["nodes"]["impl-1"]["unknown_submitted"], exp_unknown)
+
+                if exp_rc in (20, 24):
+                    self.assertEqual(receipts[0]["state"], "retryable_failed")
+                    with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0", "FAKE_BRANCH": "agy/impl-wait"}):
+                        code, rows, _ = self.invoke("collect", "impl-1")
+                    self.assertEqual((code, rows[0]["status"]), (0, "completed"), rows)
+                    self.assertEqual(_parse_fake_log(self.fake_log)[-1]["argv"][:4], calls[1]["argv"][:4])
+                    self.assertEqual(self.invoke("status")[1][0]["nodes"]["impl-1"]["state"], "done")
+                    continue
+
+                # Second collect_remote must be refused without re-invoking wait.
+                before_bytes = self.ledger_bytes()
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0"}, clear=False):
+                    cres2 = remote_dispatch.collect_remote(execution, ledger=ledger, timeout_s=5.0)
+                self.assertEqual(cres2.outcome, "refused")
+                self.assertEqual(self.ledger_bytes(), before_bytes)
+                self.assertEqual(len(_parse_fake_log(self.fake_log)), 2)
+
+                if exp_unknown:
+                    ncode, nrows, _ = self.invoke("next")
+                    self.assertEqual((ncode, nrows[0]["claimable"]), (0, False))
+                elif exp_outcome == "failed":
+                    ncode, nrows, _ = self.invoke("next")
+                    self.assertEqual((ncode, nrows[0]["claimable"], nrows[0]["attempt"]), (0, True, 2))
+
+    def test_collect_host_change_and_scrubbed_wait_stderr(self) -> None:
+        script = self.root / "wait-error.sh"
+        script.write_text(
+            '#!/bin/sh\nif [ "$1" = wait ]; then\n'
+            '  printf "%s\\n" "missing refs-before snapshot: /synthetic/opaque credential=fixture" >&2\n'
+            '  exit 24\nfi\n'
+            f'exec "{FAKE_SCRIPT}" "$@"\n', encoding="utf-8",
+        )
+        script.chmod(0o700)
+        self._configure_remote_env(script=str(script))
+        self._prepare_remote_routed_node()
+        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
+        before = self.ledger_bytes()
+        self._configure_remote_env(script=str(script), host="other-host")
+        self.assertEqual(self.invoke("collect", "impl-1")[1][0]["reason"], "remote_host_changed")
+        self.assertEqual(self.ledger_bytes(), before)
+        self._configure_remote_env(script=str(script))
+        code, rows, _ = self.invoke("collect", "impl-1")
+        self.assertEqual((code, rows[0]["exit_code"]), (1, 24))
+        reason = "ref_scope_or_snapshot: missing refs-before snapshot"
+        self.assertEqual(rows[0]["reason"], reason)
+        self.assertEqual(Ledger(self.state).read_events()[-1]["reason"], reason)
+        self.assertTrue(self.invoke("collect", "impl-1")[1][0]["retryable"])
+
+    def test_collect_ls_remote_commit_fallback_and_missing_commit_fail_closed(self) -> None:
+        # Build a local bare 'remote' repo with a real branch commit; never touch registered repo.
+        bare = self.root / "remote_bare.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        scratch = self.root / "push_src"
+        subprocess.run(["git", "clone", str(self.repo_dir), str(scratch)], check=True, capture_output=True)
+        git_env = dict(os.environ, GIT_AUTHOR_NAME="workro-test", GIT_AUTHOR_EMAIL="workro-test.invalid", GIT_COMMITTER_NAME="workro-test", GIT_COMMITTER_EMAIL="workro-test.invalid")
+        (scratch / "src").mkdir(exist_ok=True)
+        (scratch / "src" / "app.py").write_text("print('remote')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(scratch), "add", "src/app.py"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(scratch), "commit", "-m", "remote change"], check=True, env=git_env, capture_output=True)
+        pushed_sha = subprocess.check_output(["git", "-C", str(scratch), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(scratch), "push", str(bare), "HEAD:refs/heads/agy/impl-lsr"], check=True, capture_output=True)
+
+        # 1. Wait prints no full 40-hex commit -> falls back to git ls-remote <push_url> refs/heads/<branch> without registered-repo git.
+        self._configure_remote_env(push_url=bare.as_uri())
+        self._prepare_remote_routed_node()
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-lsr-1", "FAKE_BRANCH": "agy/impl-lsr"}, clear=False):
+            dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+        self.assertEqual(dcode, 0, drows)
+        execution = self._execution_from_dispatch_row(drows[0])
+        git_calls: List[Dict[str, Any]] = []
+        def _spy_git(argv, *, cwd=None, env=None, timeout=None):
+            git_calls.append({"argv": list(argv), "cwd": cwd, "env": dict(env or {})})
+            proc = subprocess.run(argv, cwd=cwd, env=env, timeout=timeout, capture_output=True, text=True, check=False)
+            return proc.returncode, proc.stdout, proc.stderr
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0", "FAKE_WAIT_STDOUT": f"status=done commit={pushed_sha[:7]}"}, clear=False):
+            cres = remote_dispatch.collect_remote(execution, ledger=Ledger(self.state), timeout_s=5.0, git_runner=_spy_git)
+        self.assertEqual((cres.outcome, cres.exit_code, cres.branch, cres.commit), ("pushed", 0, "agy/impl-lsr", pushed_sha))
+        self.assertEqual(len(git_calls), 1)
+        self.assertIn("ls-remote", git_calls[0]["argv"])
+        self.assertNotIn(str(self.repo_dir), " ".join(git_calls[0]["argv"]))
+        self.assertNotEqual(os.path.realpath(git_calls[0]["cwd"]), os.path.realpath(str(self.repo_dir)))
+        self.assertEqual(git_calls[0]["env"].get("GIT_CONFIG_NOSYSTEM"), "1")
+        receipts = [e for e in Ledger(self.state).read_events() if e["type"] == "receipt"]
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual((receipts[0]["commit"], receipts[0]["branch"], receipts[0]["exit_code"]), (pushed_sha, "agy/impl-lsr", 0))
+        _, st_rows, _ = self.invoke("status")
+        self.assertEqual(st_rows[0]["nodes"]["impl-1"]["state"], "done")
+
+        # 2. Missing branch on remote bare repo fails closed -> unknown_submitted (never falsely done).
+        self.tearDown()
+        self.setUp()
+        bare2 = self.root / "remote_empty.git"
+        subprocess.run(["git", "init", "--bare", str(bare2)], check=True, capture_output=True)
+        self._configure_remote_env(push_url=bare2.as_uri())
+        self._prepare_remote_routed_node()
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-lsr-2", "FAKE_BRANCH": "agy/missing-br"}, clear=False):
+            dcode2, drows2, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+        self.assertEqual(dcode2, 0, drows2)
+        exec2 = self._execution_from_dispatch_row(drows2[0])
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0", "FAKE_WAIT_STDOUT": f"status=done terminal=term-lsr-2 branch=agy/missing-br commit={_SYNTH_COMMIT[:7]}"}, clear=False):
+            cres2 = remote_dispatch.collect_remote(exec2, ledger=Ledger(self.state), timeout_s=5.0)
+        self.assertEqual((cres2.outcome, cres2.reason, cres2.commit), ("failed", "collect_remote_commit_not_found", None))
+        _, st_rows2, _ = self.invoke("status")
+        self.assertEqual(st_rows2[0]["nodes"]["impl-1"]["state"], "unknown_submitted")
+
+    def test_collect_prints_cloud_ask_on_failure_and_ignores_symlink(self) -> None:
+        self._prepare_remote_routed_node()
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-ask-1", "FAKE_BRANCH": "agy/impl-ask"}, clear=False):
+            dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+        self.assertEqual(dcode, 0, drows)
+        wt_dir = self.root / "worker_ask_dir"
+        wt_dir.mkdir()
+        (wt_dir / "CLOUD_ASK.md").write_text("Question: scope mismatch on file X\n", encoding="utf-8")
+        execution = exec_local.ExecutionResult(**{**{k: drows[0][k] for k in exec_local.ExecutionResult.__dataclass_fields__ if k in drows[0]}, "worktree_path": str(wt_dir)})
+        buf = io.StringIO()
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "20"}, clear=False), patch("sys.stderr", buf):
+            cres = remote_dispatch.collect_remote(execution, ledger=Ledger(self.state), timeout_s=5.0)
+        self.assertEqual((cres.outcome, cres.reason), ("needs_human", "needs_human"))
+        self.assertIn("Question: scope mismatch on file X", buf.getvalue())
+
+        # Symlinked CLOUD_ASK.md must be ignored (nofollow).
+        sym_dir = self.root / "worker_sym_dir"
+        sym_dir.mkdir()
+        outside = self.root / "outside.txt"
+        outside.write_text("should-not-print\n", encoding="utf-8")
+        (sym_dir / "CLOUD_ASK.md").symlink_to(outside)
+        buf2 = io.StringIO()
+        with patch("sys.stderr", buf2):
+            remote_dispatch._print_cloud_ask(str(sym_dir))
+        self.assertEqual(buf2.getvalue(), "")
+
+    def test_collect_uses_operator_wait_timeout_default(self) -> None:
+        for label, cfg_timeout, expected_arg in (
+            ("configured_5400", 5400, "5400"),
+            ("configured_7200", 7200, "7200"),
+            ("omitted_defaults_5400", None, "5400"),
+        ):
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                self._configure_remote_env(wait_timeout_s=cfg_timeout)
+                self._prepare_remote_routed_node()
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-t-1", "FAKE_BRANCH": "agy/impl-t1"}, clear=False):
+                    dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+                self.assertEqual(dcode, 0, drows)
+                execution = self._execution_from_dispatch_row(drows[0])
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": _SYNTH_COMMIT, "FAKE_BRANCH": "agy/impl-t1"}, clear=False):
+                    cres = remote_dispatch.collect_remote(execution, ledger=Ledger(self.state))
+                self.assertEqual((cres.outcome, cres.exit_code, cres.commit), ("pushed", 0, _SYNTH_COMMIT))
+                calls = _parse_fake_log(self.fake_log)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(
+                    calls[1]["argv"],
+                    ["wait", "--host", "synth-remote-host", "--terminal", "term-t-1", "--task", "impl-1", "--timeout", expected_arg],
+                )
+
+    def test_missing_or_invalid_operator_config_refused_with_zero_writes(self) -> None:
+        non_exec = self.root / "non_exec.sh"
+        non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        non_exec.chmod(0o644)
+        cases = (
+            ("missing_exec_json", None, None, "wt-1", "local", None, None, True, "missing_exec_config"),
+            ("missing_script", None, "synth-remote-host", "wt-1", "local", None, None, False, "missing_remote_dispatch_script"),
+            ("missing_host", str(FAKE_SCRIPT), None, "wt-1", "local", None, None, False, "missing_remote_host"),
+            ("missing_worktree", str(FAKE_SCRIPT), "synth-remote-host", None, "local", None, None, False, "missing_remote_worktree"),
+            ("empty_worktree", str(FAKE_SCRIPT), "synth-remote-host", "", "local", None, None, False, "missing_remote_worktree"),
+            ("missing_where", str(FAKE_SCRIPT), "synth-remote-host", "wt-1", None, None, None, False, "missing_remote_where"),
+            ("empty_where", str(FAKE_SCRIPT), "synth-remote-host", "wt-1", "", None, None, False, "missing_remote_where"),
+            ("invalid_where_placement", str(FAKE_SCRIPT), "synth-remote-host", "wt-1", "vm_pro", None, None, False, "invalid_remote_where"),
+            ("invalid_where_flag", str(FAKE_SCRIPT), "synth-remote-host", "wt-1", "-cloud", None, None, False, "invalid_remote_where"),
+            ("invalid_worktree_flag", str(FAKE_SCRIPT), "synth-remote-host", "-bad-wt", "local", None, None, False, "invalid_remote_worktree"),
+            ("invalid_worktree_space", str(FAKE_SCRIPT), "synth-remote-host", "bad wt", "local", None, None, False, "invalid_remote_worktree"),
+            ("invalid_worktree_dotdot", str(FAKE_SCRIPT), "synth-remote-host", "a/../b", "local", None, None, False, "invalid_remote_worktree"),
+            ("secret_in_worktree", str(FAKE_SCRIPT), "synth-remote-host", _SYNTH_SECRET, "local", None, None, False, "invalid_remote_worktree"),
+            ("relative_script", "./fake_agy_dispatch.sh", "synth-remote-host", "wt-1", "local", None, None, False, "invalid_remote_dispatch_script"),
+            ("blocked_shell", "/bin/sh", "synth-remote-host", "wt-1", "local", None, None, False, "invalid_remote_dispatch_script"),
+            ("non_executable_script", str(non_exec), "synth-remote-host", "wt-1", "local", None, None, False, "remote_dispatch_script_not_executable"),
+            ("invalid_host_flag", str(FAKE_SCRIPT), "-bad-host", "wt-1", "local", None, None, False, "invalid_remote_host"),
+            ("invalid_host_space", str(FAKE_SCRIPT), "bad host", "wt-1", "local", None, None, False, "invalid_remote_host"),
+            ("secret_in_host", str(FAKE_SCRIPT), _SYNTH_SECRET, "wt-1", "local", None, None, False, "invalid_remote_host"),
+            ("invalid_base", str(FAKE_SCRIPT), "synth-remote-host", "wt-1", "local", "../main", None, False, "invalid_remote_base"),
+            ("invalid_wait_timeout_zero", str(FAKE_SCRIPT), "synth-remote-host", "wt-1", "local", None, 0, False, "invalid_wait_timeout_s"),
+            ("invalid_wait_timeout_bool", str(FAKE_SCRIPT), "synth-remote-host", "wt-1", "local", None, True, False, "invalid_wait_timeout_s"),
+        )
+        for label, script_val, host_val, wt_val, where_val, base_val, wto_val, unlink_cfg, expected_reason in cases:
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                self._prepare_remote_routed_node()
+                if unlink_cfg:
+                    (self.config_dir / "local-exec.json").unlink()
+                else:
+                    le = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
+                    for k in ("remote_dispatch_script", "remote_host", "remote_worktree", "remote_where", "remote_dispatch"):
+                        le.pop(k, None)
+                    if script_val is not None:
+                        le["remote_dispatch_script"] = script_val
+                    if host_val is not None:
+                        le["remote_host"] = host_val
+                    rd: Dict[str, Any] = {}
+                    if wt_val is not None:
+                        rd["worktree"] = wt_val
+                    if where_val is not None:
+                        rd["where"] = where_val
+                    if base_val is not None:
+                        rd["base"] = base_val
+                    if wto_val is not None:
+                        rd["wait_timeout_s"] = wto_val
+                    if rd:
+                        le["remote_dispatch"] = rd
+                    (self.config_dir / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
+                before_bytes = self.ledger_bytes()
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+                    code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+                self.assertEqual((code, rows[0]["dispatched"], rows[0]["reason"]), (1, False, expected_reason))
+                self.assertEqual(self.ledger_bytes(), before_bytes)
+                self.assertEqual(_parse_fake_log(self.fake_log), [])
+
+        # Non-dict remote_dispatch and conflicting top-level vs nested keys refuse cleanly.
+        for bad_label, patch_fn, exp_err in (
+            ("non_dict_remote_dispatch", lambda le: le.__setitem__("remote_dispatch", "bad"), "invalid_exec_config"),
+            ("conflicting_host", lambda le: le["remote_dispatch"].__setitem__("host", "other-host"), "invalid_remote_host"),
+        ):
+            with self.subTest(case=bad_label):
+                self.tearDown()
+                self.setUp()
+                self._prepare_remote_routed_node()
+                le = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
+                patch_fn(le)
+                (self.config_dir / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
+                before_bytes = self.ledger_bytes()
+                code_b, rows_b, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+                self.assertEqual((code_b, rows_b[0]["dispatched"], rows_b[0]["reason"]), (1, False, exp_err))
+                self.assertEqual(self.ledger_bytes(), before_bytes)
+
+        # Symlinked local-exec.json and collect_remote missing config must also refuse cleanly.
+        self.tearDown()
+        self.setUp()
+        self._prepare_remote_routed_node()
+        target_cfg = self.root / "real_exec.json"
+        target_cfg.write_text((self.config_dir / "local-exec.json").read_text(encoding="utf-8"), encoding="utf-8")
+        (self.config_dir / "local-exec.json").unlink()
+        (self.config_dir / "local-exec.json").symlink_to(target_cfg)
+        before_bytes = self.ledger_bytes()
+        code_s, rows_s, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+        self.assertEqual((code_s, rows_s[0]["dispatched"], rows_s[0]["reason"]), (1, False, "invalid_exec_config"))
+        self.assertEqual(self.ledger_bytes(), before_bytes)
+
+        # collect_remote refuses when remote config missing or execution not submitted.
+        (self.config_dir / "local-exec.json").unlink()
+        submitted_ex = exec_local.ExecutionResult(
+            status="submitted", submitted=True, retryable=False, slot_kept=True,
+            lane="codex-vm", node_id="impl-1", task_id="impl-1", attempt_id=1,
+            dispatch_id="term-cfg-1", branch="agy/impl-1", node_type="implement",
+            agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
+            family="openai", fence=1, target_repo_key=self.REPO, base_sha=self.base_sha,
+        )
+        cres_missing = remote_dispatch.collect_remote(submitted_ex, ledger=Ledger(self.state), timeout_s=5.0)
+        self.assertEqual((cres_missing.outcome, cres_missing.reason), ("refused", "missing_exec_config"))
+        unsub_ex = exec_local.ExecutionResult(status="rejected", submitted=False, retryable=False, slot_kept=False)
+        cres_unsub = remote_dispatch.collect_remote(unsub_ex, ledger=Ledger(self.state), timeout_s=5.0)
+        self.assertEqual((cres_unsub.outcome, cres_unsub.reason), ("refused", "not_submitted"))
+
+    def test_phi_and_local_only_never_sent_remote(self) -> None:
+        # 1. Existing route egress gate blocks phi/local_only when only remote lanes exist.
+        for level in ("phi", "local_only"):
+            with self.subTest(layer="route_egress", data_level=level):
+                self.tearDown()
+                self.setUp()
+                self._configure_remote_env(include_local_lane=False)
+                handover = {
+                    "item_ref": f"priv-{level}", "repo": self.REPO, "acceptance": ["ok"],
+                    "data_level": level, "risk_tier": "small", "handed_at": "2026-12-09T10:00:00Z",
+                    "kind": "implement", "source": {"plan_sha256": self.PLAN_SHA, "approval": "appr-1"},
+                    "base_sha": self.base_sha, "owned_files": ["src/app.py"],
+                }
+                self.handover_file.write_text(json.dumps(handover), encoding="utf-8")
+                self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+                self.assertEqual(self.invoke("plan", f"priv-{level}")[0], 0)
+                self.assertEqual(self.invoke("next")[0], 0)
+                rcode, rrows, _ = self.route_node(f"priv-{level}")
+                self.assertEqual((rcode, rrows[0]["routed"], rrows[0]["reason"]), (1, False, "data_level_local_only"))
+
+                # 2. Defense-in-depth: even with a forged non-local route in ledger, dispatch refuses.
+                Ledger(self.state).append({
+                    "type": "route", "node": f"priv-{level}", "fence": 1, "lane": "codex-vm",
+                    "placement": "vm_pro", "agent": "codex", "model": "gpt-5.4", "effort": "high",
+                    "account": "acct-a1", "family": "openai", "single_legal_candidate": True, "reason": "forged",
+                })
+                before_bytes = self.ledger_bytes()
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+                    dcode, drows, _ = self.invoke("dispatch", f"priv-{level}", "--spec-file", str(self.spec_file))
+                self.assertEqual((dcode, drows[0]["dispatched"], drows[0]["reason"]), (1, False, "data_level_local_only"))
+                self.assertEqual(self.ledger_bytes(), before_bytes)
+                self.assertEqual(_parse_fake_log(self.fake_log), [])
+                self.assertFalse((Path(self.state) / "specs").exists())
+
+    def test_local_placement_unchanged_even_when_remote_config_present(self) -> None:
+        # Local lane wins when priority is lower (0 < 5) and still uses Orca worker-start, never remote script.
+        lanes_doc = json.loads((self.config_dir / "lanes.json").read_text(encoding="utf-8"))
+        for lane in lanes_doc["lanes"]:
+            lane["priority"] = 0 if lane["placement"] == "local" else 5
+        (self.config_dir / "lanes.json").write_text(json.dumps(lanes_doc), encoding="utf-8")
+
+        self.intake_plan_claim(item_ref="impl-local", owned_files=["src/app.py"])
+        rcode, rrows, _ = self.route_node("impl-local")
+        self.assertEqual((rcode, rrows[0]["decision"]["placement"]), (0, "local"))
+
+        runner, calls = self.make_runner()
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+            dcode, drows, _ = self.invoke("dispatch", "impl-local", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(dcode, 0, drows)
+        self.assertTrue(drows[0]["dispatched"])
+        self.assertEqual(drows[0]["dispatch_id"], self.DISPATCH_ID)
+        self.assertEqual(_parse_fake_log(self.fake_log), [])
+        self.assertEqual(len([c for c, _ in calls if c[:3] == ["orca", "orchestration", "worker-start"]]), 1)
+
+    def test_no_shell_expansion_and_secret_in_purpose_refused(self) -> None:
+        pwn = self.root / "pwned_marker"
+        ledger = Ledger(self.state)
+        record = exec_local.DispatchRecord(
+            node_id="impl-1", task_id="impl-1", attempt_id=1, lane="codex-vm",
+            agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+            spec_text="Bounded spec", node_type="implement", family="openai", fence=1, branch="workro/impl-1",
+        )
+        # Secret in purpose refused with zero writes and zero invocation.
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+            bad_res = remote_dispatch.execute_remote(
+                record, placement="vm_pro", ledger=ledger, purpose=f"fix {_SYNTH_SECRET}"
+            )
+        self.assertEqual((bad_res.status, bad_res.reason), ("rejected", "invalid_purpose"))
+        self.assertEqual(_parse_fake_log(self.fake_log), [])
+
+        # Shell metacharacters passed verbatim in argv list (no shell execution).
+        tricky = f"; touch {pwn} $(echo bad)"
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok"}, clear=False):
+            ok_res = remote_dispatch.execute_remote(record, placement="vm_pro", ledger=ledger, purpose=tricky)
+        self.assertEqual(ok_res.status, "submitted")
+        self.assertFalse(pwn.exists())
+        calls = _parse_fake_log(self.fake_log)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["argv"][calls[0]["argv"].index("--purpose") + 1], tricky)
+
+    def test_parse_dispatch_stdout_one_line_multiline_and_edge_cases(self) -> None:
+        uuid_term = "term_00000000-0000-4000-8000-000000000042"
+        tail_sha = "0123456789abcdef" * 4
+        real_dispatch_stdout = (
+            "WARN: 控制台登记失败，不影响退出码\n"
+            "agy-dispatch --host：转发到 synth-remote-host 执行（用对方的 orca、agy 与额度）\n"
+            f'dispatch-record {{"tail_appended":true,"tail_sha256":"{tail_sha}","sample":"{_EXPECTED_SAMPLE_LINE}"}}\n'
+            "clone=/var/tmp/agy-work/synth-clone-1\n"
+            f"terminal={uuid_term} branch=agy/impl-1\n"
+        )
+        reordered_with_json_decoy = (
+            "WARN: 看板回写失败（branch=main）\n"
+            f"terminal={uuid_term} branch=agy/impl-1\n"
+            f'dispatch-record {{"tail_appended":true,"tail_sha256":"{tail_sha}","sample":"terminal=term_fake branch=main"}}\n'
+            "clone=/var/tmp/agy-work/dir with spaces\n"
+        )
+        valid_cases = (
+            ("real_full_dispatch_stdout", real_dispatch_stdout, (uuid_term, "agy/impl-1", None)),
+            ("reordered_with_json_decoy", reordered_with_json_decoy, (uuid_term, "agy/impl-1", None)),
+            ("real_one_line", f"terminal={uuid_term} branch=agy/impl-1\n", (uuid_term, "agy/impl-1", None)),
+            ("preamble_and_trailing_blanks", f"info: base branch=main\nterminal={uuid_term} branch=agy/impl-1\n\n  \n", (uuid_term, "agy/impl-1", None)),
+            ("reversed_order_tabs_crlf", f"  branch=agy/impl-1\t  terminal={uuid_term}  \r\n", (uuid_term, "agy/impl-1", None)),
+            ("extra_kv_token", f"status=ok terminal={uuid_term} branch=agy/impl-1\n", (uuid_term, "agy/impl-1", None)),
+            ("separate_lines", f"terminal={uuid_term}\nbranch=agy/impl-1\n", (uuid_term, "agy/impl-1", None)),
+            ("separate_lines_reversed", f"branch=agy/impl-1\nterminal={uuid_term}\n", (uuid_term, "agy/impl-1", None)),
+            ("separate_lines_with_preamble", f"info: base branch=main\nterminal={uuid_term}\nbranch=agy/impl-1\n", (uuid_term, "agy/impl-1", None)),
+        )
+        for label, stdout, expected in valid_cases:
+            with self.subTest(valid=label):
+                self.assertEqual(remote_dispatch._parse_dispatch_stdout(stdout), expected)
+
+        invalid_cases = (
+            ("empty", "", (None, None, "missing_remote_terminal")),
+            ("blank_only", "   \n\n", (None, None, "missing_remote_terminal")),
+            ("json_dispatch_record_only", 'dispatch-record {"sample":"terminal=term_fake branch=agy/fake"}\n', (None, None, "missing_remote_terminal")),
+            ("conflict_terminal_oneline", "terminal=term-1 terminal=term-2 branch=agy/impl-1\n", (None, None, "invalid_remote_terminal")),
+            ("conflict_terminal_two_full_lines", "terminal=term-1 branch=agy/impl-1\nterminal=term-2 branch=agy/impl-1\n", (None, None, "invalid_remote_terminal")),
+            ("conflict_branch_oneline", "terminal=term-1 branch=agy/a branch=agy/b\n", (None, None, "invalid_remote_branch")),
+            ("conflict_terminal_multiline", "terminal=term-1\nterminal=term-2\nbranch=agy/impl-1\n", (None, None, "invalid_remote_terminal")),
+            ("empty_terminal_oneline", "terminal= branch=agy/impl-1\n", (None, None, "invalid_remote_terminal")),
+            ("empty_branch_oneline", "terminal=term-1 branch=\n", (None, None, "invalid_remote_branch")),
+            ("space_in_branch_oneline", "terminal=term-1 branch=agy/bad branch\n", (None, None, "invalid_remote_terminal")),
+            ("space_in_terminal_oneline", "terminal=term 1 branch=agy/impl-1\n", (None, None, "invalid_remote_terminal")),
+            ("space_in_branch_multiline", "terminal=term-1\nbranch=agy/bad branch\n", ("term-1", None, "invalid_remote_branch")),
+            ("bad_branch_oneline", "terminal=term-1 branch=-bad-branch\n", ("term-1", None, "invalid_remote_branch")),
+            ("dotdot_terminal", "terminal=term..1 branch=agy/impl-1\n", (None, None, "invalid_remote_terminal")),
+            ("secret_terminal", f"terminal={_SYNTH_SECRET} branch=agy/impl-1\n", (None, None, "invalid_remote_terminal")),
+            ("secret_branch", f"terminal=term-1 branch=agy/{_SYNTH_SECRET}\n", ("term-1", None, "invalid_remote_branch")),
+        )
+        for label, stdout, expected in invalid_cases:
+            with self.subTest(invalid=label):
+                self.assertEqual(remote_dispatch._parse_dispatch_stdout(stdout), expected)
+
+        # Wait stdout parsing: full 40-hex commit from ls-remote line; never 7-char status commit; ignore JSON.
+        other_sha = "abcdef1234567890abcdef1234567890abcdef12"
+        real_wait_stdout = (
+            "agy-dispatch --host：转发到 synth-remote-host 执行（用对方的 orca、agy 与额度）\n"
+            f"远端候选提交 {_SYNTH_COMMIT[:7]}（等待代理停下或收尾标记）\n"
+            f"ls-remote: {_SYNTH_COMMIT}\trefs/heads/agy/impl-1\n"
+            f"status=done terminal={uuid_term} branch=agy/impl-1 commit={_SYNTH_COMMIT[:7]}\n"
+        )
+        self.assertEqual(remote_dispatch._parse_wait_commit(real_wait_stdout, "agy/impl-1"), (_SYNTH_COMMIT, False))
+        self.assertEqual(
+            remote_dispatch._parse_wait_commit(
+                f'dispatch-record {{"note":"commit={other_sha}"}}\n{real_wait_stdout}',
+                "agy/impl-1",
+            ),
+            (_SYNTH_COMMIT, False),
+        )
+        short_only_wait = (
+            "agy-dispatch --host：转发到 synth-remote-host 执行（用对方的 orca、agy 与额度）\n"
+            f"远端候选提交 {_SYNTH_COMMIT[:7]}（等待代理停下或收尾标记）\n"
+            f"status=done terminal={uuid_term} branch=agy/impl-1 commit={_SYNTH_COMMIT[:7]}\n"
+        )
+        self.assertEqual(remote_dispatch._parse_wait_commit(short_only_wait, "agy/impl-1"), (None, False))
+        self.assertEqual(remote_dispatch._parse_wait_commit(real_wait_stdout, "agy/other-task"), (None, False))
+
+        # Fake script output contract check for both dispatch and wait phases.
+        sample_prompt = self.root / "contract_prompt.txt"
+        sample_prompt.write_text(f"{_EXPECTED_SAMPLE_LINE}\n允许写入的文件：src/app.py\n", encoding="utf-8")
+        d_proc = subprocess.run(
+            [str(FAKE_SCRIPT), "--where", "local", "--worktree", "wt-1", "--prompt-file", str(sample_prompt), "--task", "impl-1", "--host", "synth-remote-host"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(d_proc.returncode, 0, d_proc.stderr)
+        d_lines = d_proc.stdout.splitlines()
+        self.assertEqual(len(d_lines), 4, d_lines)
+        self.assertEqual(d_lines[0], "agy-dispatch --host：转发到 synth-remote-host 执行（用对方的 orca、agy 与额度）")
+        self.assertTrue(d_lines[1].startswith("dispatch-record {") and d_lines[1].endswith("}"), d_lines[1])
+        self.assertTrue(d_lines[2].startswith("clone=/"), d_lines[2])
+        self.assertRegex(d_lines[3], r"^terminal=term_[0-9a-f-]+ branch=agy/impl-1$")
+
+        w_proc = subprocess.run(
+            [str(FAKE_SCRIPT), "wait", "--terminal", uuid_term, "--task", "impl-1", "--timeout", "60"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(w_proc.returncode, 0, w_proc.stderr)
+        w_lines = w_proc.stdout.splitlines()
+        self.assertEqual(len(w_lines), 4, w_lines)
+        self.assertEqual(w_lines[0], "agy-dispatch --host：转发到 synth-remote-host 执行（用对方的 orca、agy 与额度）")
+        self.assertEqual(w_lines[1], f"远端候选提交 {_SYNTH_COMMIT[:7]}（等待代理停下或收尾标记）")
+        self.assertEqual(w_lines[2], f"ls-remote: {_SYNTH_COMMIT}\trefs/heads/agy/impl-1")
+        self.assertEqual(w_lines[3], f"status=done terminal={uuid_term} branch=agy/impl-1 commit={_SYNTH_COMMIT[:7]}")
+
+        # End-to-end dispatch + collect round-trip with real shapes (incl. WARN, reordered, multiline).
+        for mode, extra_env in (
+            ("ok", {"FAKE_WARN": "控制台登记失败，不影响退出码"}),
+            ("ok_reordered", {}),
+            ("ok_multiline", {}),
+        ):
+            with self.subTest(e2e_mode=mode):
+                self.tearDown()
+                self.setUp()
+                self._prepare_remote_routed_node(item_ref="impl-1")
+                env_patch = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": mode, **extra_env}
+                with patch.dict(os.environ, env_patch, clear=False):
+                    code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+                self.assertEqual(code, 0, rows)
+                self.assertRegex(rows[0]["dispatch_id"], r"^term_[0-9a-f-]+$")
+                self.assertEqual(rows[0]["branch"], "agy/impl-1")
+                self.assertNotEqual(rows[0]["branch"], "workro/impl-1")
+                execution = self._execution_from_dispatch_row(rows[0])
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0"}, clear=False):
+                    cres = remote_dispatch.collect_remote(execution, ledger=Ledger(self.state), timeout_s=5.0)
+                self.assertEqual((cres.outcome, cres.exit_code, cres.branch, cres.commit), ("pushed", 0, "agy/impl-1", _SYNTH_COMMIT))
+                events = Ledger(self.state).read_events()
+                submits = [ev for ev in events if ev["type"] == "submit"]
+                receipts = [ev for ev in events if ev["type"] == "receipt"]
+                self.assertEqual(len(submits), 1)
+                self.assertEqual((submits[0]["sample_ref"], submits[0]["branch"]), (rows[0]["dispatch_id"], "agy/impl-1"))
+                self.assertEqual(len(receipts), 1)
+                self.assertEqual((receipts[0]["branch"], receipts[0]["commit"]), ("agy/impl-1", _SYNTH_COMMIT))
+
+    def test_cli_dispatch_then_collect_completed_uses_config_timeout_and_unlocks_review(self) -> None:
+        for label, cfg_timeout, expected_timeout_arg in (
+            ("configured_7200", 7200, "7200"),
+            ("omitted_default_5400", None, "5400"),
+        ):
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                self._configure_remote_env(wait_timeout_s=cfg_timeout)
+                lanes_doc = json.loads((self.config_dir / "lanes.json").read_text(encoding="utf-8"))
+                lanes_doc["lanes"][0]["placement"] = "agy_cloud"
+                lanes_doc["lanes"].append({
+                    "id": "local_audit", "agent": "claude", "account_lane": "claude",
+                    "placement": "local", "priority": 2, "key": "direct", "status": "live",
+                    "entry": "orca orchestration worker-start",
+                    "submit_point": "orca_worker_start_invoked",
+                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
+                    "probe": "fixture probe", "source": "plan §7",
+                })
+                (self.config_dir / "lanes.json").write_text(json.dumps(lanes_doc), encoding="utf-8")
+
+                self.intake_plan_claim(item_ref="impl-1", owned_files=["src/app.py"])
+                rcode, rrows, _ = self.route_node("impl-1")
+                self.assertEqual((rcode, rrows[0]["decision"]["placement"]), (0, "agy_cloud"))
+
+                env_patch = {
+                    "FAKE_LOG": str(self.fake_log),
+                    "FAKE_DISPATCH_MODE": "ok",
+                    "FAKE_TERMINAL": "term_cloud_01",
+                    "FAKE_BRANCH": "agy/impl-cloud",
+                    "FAKE_WAIT_RC": "0",
+                    "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
+                }
+                with patch.dict(os.environ, env_patch, clear=False):
+                    dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+                self.assertEqual((dcode, drows[0]["status"], drows[0]["branch"]), (0, "submitted", "agy/impl-cloud"))
+
+                with patch.dict(os.environ, env_patch, clear=False):
+                    ccode, crows, _ = self.invoke("collect", "impl-1")
+                self.assertEqual(ccode, 0, crows)
+                self.assertEqual(crows[0]["status"], "completed")
+                self.assertTrue(crows[0]["collected"])
+                self.assertEqual(crows[0]["branch"], "agy/impl-cloud")
+                self.assertEqual(crows[0]["commit"], _SYNTH_COMMIT)
+                self.assertEqual(crows[0]["exit_code"], 0)
+                self.assertEqual(crows[0]["terminal"], "term_cloud_01")
+
+                calls = _parse_fake_log(self.fake_log)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(
+                    calls[1]["argv"],
+                    ["wait", "--host", "synth-remote-host", "--terminal", "term_cloud_01", "--task", "impl-1", "--timeout", expected_timeout_arg],
+                )
+
+                events = Ledger(self.state).read_events()
+                for ev in events:
+                    self.assertEqual(validate_event(ev), ev)
+                _, st_rows, _ = self.invoke("status")
+                self.assertEqual(st_rows[0]["nodes"]["impl-1"]["state"], "done")
+                self.assertFalse(st_rows[0]["nodes"]["impl-1"]["unknown_submitted"])
+
+                # Duplicate collect refuses without touching ledger or re-invoking fake script.
+                before_bytes = self.ledger_bytes()
+                with patch.dict(os.environ, env_patch, clear=False):
+                    ccode2, crows2, _ = self.invoke("collect", "impl-1")
+                self.assertEqual((ccode2, crows2[0]["status"], crows2[0]["reason"]), (1, "failed", "already_collected"))
+                self.assertEqual(self.ledger_bytes(), before_bytes)
+                self.assertEqual(len(_parse_fake_log(self.fake_log)), 2)
+
+                # Collected remote writer receipt unlocks standalone review with writer-family exclusion.
+                rev_ho = {
+                    "item_ref": "rev-1", "repo": self.REPO, "acceptance": ["review passes"],
+                    "data_level": "normal", "risk_tier": "small", "handed_at": "2026-12-10T01:00:00Z",
+                    "kind": "review", "base_sha": self.base_sha,
+                    "writer_node": {"id": "impl-1", "type": "implement", "risk": "small", "actual_family": "openai", "mainline": "impl-1"},
+                }
+                self.handover_file.write_text(json.dumps(rev_ho), encoding="utf-8")
+                self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+                self.assertEqual(self.invoke("plan", "rev-1")[0], 0)
+                self.assertEqual(self.invoke("next")[1][0]["node"], "rev-1")
+                rev_rc, rev_rows, _ = self.route_node("rev-1")
+                self.assertEqual((rev_rc, rev_rows[0]["decision"]["family"]), (0, "anthropic"))
+
+    def test_cli_collect_wait_exit_20_exit_1_timeout_and_retry(self) -> None:
+        # 1. Wait exit 20 -> needs_human, then retry the same terminal.
+        self._prepare_remote_routed_node()
+        base_env = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-20", "FAKE_BRANCH": "agy/impl-20"}
+        with patch.dict(os.environ, base_env, clear=False):
+            self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
+        with patch.dict(os.environ, {**base_env, "FAKE_WAIT_RC": "20"}, clear=False):
+            ccode, crows, _ = self.invoke("collect", "impl-1")
+        self.assertEqual(ccode, 1, crows)
+        self.assertEqual(crows[0]["status"], "needs_human")
+        self.assertFalse(crows[0]["collected"])
+        self.assertEqual(crows[0]["branch"], "agy/impl-20")
+        self.assertIsNone(crows[0]["commit"])
+        self.assertEqual(crows[0]["exit_code"], 20)
+        self.assertEqual(crows[0]["reason"], "needs_human")
+        _, st_rows, _ = self.invoke("status")
+        self.assertFalse(st_rows[0]["nodes"]["impl-1"]["unknown_submitted"])
+        with patch.dict(os.environ, {**base_env, "FAKE_WAIT_RC": "0"}):
+            self.assertEqual(self.invoke("collect", "impl-1")[0], 0)
+        self.assertEqual(len(_parse_fake_log(self.fake_log)), 3)
+
+        # 2. Wait exit 1 -> failed, exit non-zero; re-claim attempt 2 -> dispatch -> collect succeeds.
+        self.tearDown()
+        self.setUp()
+        self._prepare_remote_routed_node()
+        env_a1 = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-a1", "FAKE_BRANCH": "agy/impl-a1"}
+        with patch.dict(os.environ, env_a1, clear=False):
+            self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
+        with patch.dict(os.environ, {**env_a1, "FAKE_WAIT_RC": "1"}, clear=False):
+            fc, frows, _ = self.invoke("collect", "impl-1")
+        self.assertEqual((fc, frows[0]["status"], frows[0]["branch"], frows[0]["commit"], frows[0]["exit_code"]), (1, "failed", "agy/impl-a1", None, 1))
+        nc, nrows, _ = self.invoke("next")
+        self.assertEqual((nc, nrows[0]["claimable"], nrows[0]["attempt"]), (0, True, 2))
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        # Before attempt 2 is dispatched, collect refuses as not_submitted (does not pick up attempt 1).
+        pre_c, pre_rows, _ = self.invoke("collect", "impl-1")
+        self.assertEqual((pre_c, pre_rows[0]["status"], pre_rows[0]["reason"]), (1, "failed", "not_submitted"))
+        env_a2 = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-a2", "FAKE_BRANCH": "agy/impl-a2", "FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": _SYNTH_COMMIT}
+        with patch.dict(os.environ, env_a2, clear=False):
+            self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
+            sc, srows, _ = self.invoke("collect", "impl-1")
+        self.assertEqual((sc, srows[0]["status"], srows[0]["branch"], srows[0]["commit"]), (0, "completed", "agy/impl-a2", _SYNTH_COMMIT))
+
+        # 3. Wait timeout (from operator config wait_timeout_s) -> needs_human, exit non-zero.
+        self.tearDown()
+        self.setUp()
+        self._configure_remote_env(wait_timeout_s=0.2)
+        self._prepare_remote_routed_node()
+        env_to = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-to", "FAKE_BRANCH": "agy/impl-to"}
+        with patch.dict(os.environ, env_to, clear=False):
+            self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
+        with patch.dict(os.environ, {**env_to, "FAKE_WAIT_RC": "0", "FAKE_SLEEP": "5"}, clear=False):
+            tc, trows, _ = self.invoke("collect", "impl-1")
+        self.assertEqual((tc, trows[0]["status"], trows[0]["branch"], trows[0]["commit"], trows[0]["reason"]), (1, "needs_human", "agy/impl-to", None, "collect_timeout"))
+
+    def test_cli_collect_refuses_local_nodes_and_unsubmitted_nodes(self) -> None:
+        # Unknown node refuses cleanly.
+        before_bytes = self.ledger_bytes()
+        uc, urows, _ = self.invoke("collect", "no-such-node")
+        self.assertEqual((uc, urows[0]["status"], urows[0]["branch"], urows[0]["commit"], urows[0]["reason"]), (1, "failed", None, None, "unknown_node"))
+        self.assertEqual(self.ledger_bytes(), before_bytes)
+
+        # Remotely routed but not yet dispatched refuses cleanly.
+        self._prepare_remote_routed_node(item_ref="impl-pending")
+        before_bytes = self.ledger_bytes()
+        pc, prows, _ = self.invoke("collect", "impl-pending")
+        self.assertEqual((pc, prows[0]["status"], prows[0]["reason"]), (1, "failed", "not_submitted"))
+        self.assertEqual(self.ledger_bytes(), before_bytes)
+
+        # Local node (routed and dispatched) refuses cleanly without invoking remote script.
+        self.tearDown()
+        self.setUp()
+        lanes_doc = json.loads((self.config_dir / "lanes.json").read_text(encoding="utf-8"))
+        for lane in lanes_doc["lanes"]:
+            lane["priority"] = 0 if lane["placement"] == "local" else 5
+        (self.config_dir / "lanes.json").write_text(json.dumps(lanes_doc), encoding="utf-8")
+        self.intake_plan_claim(item_ref="impl-local", owned_files=["src/app.py"])
+        self.assertEqual(self.route_node("impl-local")[0], 0)
+        before_bytes = self.ledger_bytes()
+        lc1, lrows1, _ = self.invoke("collect", "impl-local")
+        self.assertEqual((lc1, lrows1[0]["status"], lrows1[0]["reason"]), (1, "failed", "local_placement"))
+        self.assertEqual(self.ledger_bytes(), before_bytes)
+        runner, _ = self.make_runner()
+        self.assertEqual(self.invoke("dispatch", "impl-local", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+        before_bytes = self.ledger_bytes()
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+            lc2, lrows2, _ = self.invoke("collect", "impl-local")
+        self.assertEqual((lc2, lrows2[0]["status"], lrows2[0]["branch"], lrows2[0]["commit"], lrows2[0]["reason"]), (1, "failed", None, None, "local_placement"))
+        self.assertEqual(self.ledger_bytes(), before_bytes)
+        self.assertEqual(_parse_fake_log(self.fake_log), [])
+
+        # Direct-seeded local submit (custom local lane without route/lane) also refuses as local_placement.
+        Ledger(self.state).append({
+            "type": "submit", "node": "impl-seeded-local", "graph": "impl-seeded-local",
+            "attempt": 1, "fence": 1, "placement": "custom_local_lane", "status": "submitted",
+            "state": "submitted", "sample_ref": "ctx_local_99", "branch": "workro/impl-seeded-local",
+        })
+        before_bytes = self.ledger_bytes()
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+            lc3, lrows3, _ = self.invoke("collect", "impl-seeded-local")
+        self.assertEqual((lc3, lrows3[0]["status"], lrows3[0]["reason"]), (1, "failed", "local_placement"))
+        self.assertEqual(self.ledger_bytes(), before_bytes)
+        self.assertEqual(_parse_fake_log(self.fake_log), [])
+
+    def test_cli_collect_ls_remote_commit_fallback(self) -> None:
+        bare = self.root / "cli_bare.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        scratch = self.root / "cli_push_src"
+        subprocess.run(["git", "clone", str(self.repo_dir), str(scratch)], check=True, capture_output=True)
+        git_env = dict(os.environ, GIT_AUTHOR_NAME="workro-test", GIT_AUTHOR_EMAIL="workro-test.invalid", GIT_COMMITTER_NAME="workro-test", GIT_COMMITTER_EMAIL="workro-test.invalid")
+        (scratch / "src" / "app.py").write_text("print('cli-lsr')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(scratch), "add", "src/app.py"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(scratch), "commit", "-m", "cli remote change"], check=True, env=git_env, capture_output=True)
+        pushed_sha = subprocess.check_output(["git", "-C", str(scratch), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(scratch), "push", str(bare), "HEAD:refs/heads/agy/impl-cli-lsr"], check=True, capture_output=True)
+
+        self._configure_remote_env(push_url=bare.as_uri())
+        self._prepare_remote_routed_node()
+        env_d = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-cli-lsr", "FAKE_BRANCH": "agy/impl-cli-lsr"}
+        with patch.dict(os.environ, env_d, clear=False):
+            self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
+        with patch.dict(os.environ, {**env_d, "FAKE_WAIT_RC": "0", "FAKE_WAIT_STDOUT": f"status=done commit={pushed_sha[:7]}"}, clear=False):
+            ccode, crows, _ = self.invoke("collect", "impl-1")
+        self.assertEqual((ccode, crows[0]["status"], crows[0]["branch"], crows[0]["commit"]), (0, "completed", "agy/impl-cli-lsr", pushed_sha))
+
+    def test_collect_remote_receipt_usage_unavailable_and_present(self) -> None:
+        # 1. Real agy-dispatch.sh wait output (no tokens) -> usage.source="unavailable" with duration_s.
+        self._prepare_remote_routed_node(item_ref="impl-u-unavail")
+        ledger = Ledger(self.state)
+        rec_u = exec_local.DispatchRecord(
+            node_id="impl-u-unavail", task_id="impl-u-unavail", attempt_id=1, lane="codex-vm",
+            agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+            spec_text="Bounded spec", node_type="implement", family="openai", fence=1, branch="workro/impl-u-unavail",
+        )
+        env_base = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-u1", "FAKE_BRANCH": "agy/impl-u-unavail"}
+        with patch.dict(os.environ, env_base, clear=False):
+            ex_u = remote_dispatch.execute_remote(rec_u, placement="vm_pro", ledger=ledger, now=1700000000.0)
+        self.assertEqual(ex_u.status, "submitted")
+        with patch.dict(os.environ, {**env_base, "FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": _SYNTH_COMMIT}, clear=False):
+            cres_u = remote_dispatch.collect_remote(ex_u, ledger=ledger, timeout_s=5.0, now=1700000120.5)
+        self.assertEqual(cres_u.outcome, "pushed")
+        rcpt_u = next(e for e in ledger.read_events() if e["type"] == "receipt" and e["node"] == "impl-u-unavail")
+        self.assertEqual(rcpt_u["usage"], {"duration_s": 120.5, "source": "unavailable"})
+
+        # 2. Script output emitting JSON usage line -> recorded with tokens/cost/duration_s and source="remote_script".
+        self.tearDown()
+        self.setUp()
+        self._prepare_remote_routed_node(item_ref="impl-u-json")
+        ledger2 = Ledger(self.state)
+        rec_j = exec_local.DispatchRecord(
+            node_id="impl-u-json", task_id="impl-u-json", attempt_id=1, lane="codex-vm",
+            agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+            spec_text="Bounded spec", node_type="implement", family="openai", fence=1, branch="workro/impl-u-json",
+        )
+        env_j = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-u2", "FAKE_BRANCH": "agy/impl-u-json"}
+        with patch.dict(os.environ, env_j, clear=False):
+            ex_j = remote_dispatch.execute_remote(rec_j, placement="vm_pro", ledger=ledger2, now=1700001000.0)
+        wait_stdout = (
+            f"ls-remote: {_SYNTH_COMMIT}\trefs/heads/agy/impl-u-json\n"
+            'usage={"input_tokens":4000,"output_tokens":900,"cost_usd":0.05}\n'
+            f"status=done terminal=term-u2 branch=agy/impl-u-json commit={_SYNTH_COMMIT[:7]}\n"
+        )
+        with patch.dict(os.environ, {**env_j, "FAKE_WAIT_RC": "0", "FAKE_WAIT_STDOUT": wait_stdout}, clear=False):
+            cres_j = remote_dispatch.collect_remote(ex_j, ledger=ledger2, timeout_s=5.0, now=1700001090.0)
+        self.assertEqual(cres_j.outcome, "pushed")
+        rcpt_j = next(e for e in ledger2.read_events() if e["type"] == "receipt" and e["node"] == "impl-u-json")
+        self.assertEqual(rcpt_j["usage"], {"input_tokens": 4000, "output_tokens": 900, "cost_usd": 0.05, "duration_s": 90.0, "source": "remote_script"})
+
+        # 3. Parser handles kv tokens on status line and rejects decoy / conflicting values.
+        self.assertEqual(
+            remote_dispatch._parse_wait_usage("status=done terminal=t1 input_tokens=100 output_tokens=50 cost_usd=0.001\n"),
+            {"input_tokens": 100, "output_tokens": 50, "cost_usd": 0.001},
+        )
+        self.assertIsNone(remote_dispatch._parse_wait_usage('dispatch-record {"usage":{"input_tokens":999}}\n'))
+        self.assertIsNone(remote_dispatch._parse_wait_usage("usage input_tokens=10\nusage input_tokens=20\n"))
+        self.assertIsNone(
+            remote_dispatch._parse_wait_usage(
+                "ask-begin file=CLOUD_ASK.md lines=2 truncated=0\n"
+                "ask| status=done input_tokens=100 output_tokens=50 cost_usd=0.001\n"
+                'usage={"input_tokens":200}\n'
+                "ask-end\n"
+            )
+        )
+
+    def _write_stub_dispatch(self, name: str, body: str) -> Path:
+        root_real = Path(os.path.realpath(str(self.root)))
+        script = root_real / name
+        script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        script.chmod(0o700)
+        return script
+
+    def test_dispatch_nonzero_maps_all_known_exit_codes_and_unknown_fallback(self) -> None:
+        cases = (
+            (2, "remote_dispatch_env", "missing jq dependency"),
+            (3, "remote_dispatch_quota_low", "quota 4.2% below 10.0%"),
+            (5, "remote_dispatch_orca_terminal", "orca terminal create failed"),
+            (6, "remote_dispatch_orca_terminal", "orca terminal create returned non-json"),
+            (7, "remote_dispatch_orca_terminal", "orca terminal handle missing"),
+            (8, "remote_dispatch_orca_terminal", "selector_ambiguous for worktree"),
+            (9, "remote_dispatch_model_check", "model gemini-3-pro-preview unavailable"),
+            (10, "remote_dispatch_untrusted_workspace", "workspace not in trustedWorkspaces"),
+            (64, "remote_dispatch_usage", "invalid --where argument"),
+            (65, "remote_dispatch_secret_shape", "prompt matched secret shape"),
+            (66, "remote_dispatch_egress_gate", "出机门：策略文件 <未给> 读不到或不是 JSON 对象"),
+            (42, "remote_dispatch_nonzero_after_submit", "unexpected failure"),
+            (66, "remote_dispatch_egress_gate", ""),
+        )
+        for rc, expected_prefix, err_line in cases:
+            with self.subTest(rc=rc, has_stderr=bool(err_line)):
+                self.tearDown()
+                self.setUp()
+                body = (f'printf "%s\\n" "$TEST_ERR_LINE" >&2\n' if err_line else "") + f"exit {rc}\n"
+                stub = self._write_stub_dispatch(f"dispatch_rc_{rc}.sh", body)
+                self._configure_remote_env(script=str(stub))
+                self._prepare_remote_routed_node()
+                env_patch = {"TEST_ERR_LINE": err_line} if err_line else {}
+                with patch.dict(os.environ, env_patch, clear=False):
+                    code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+                expected_reason = f"{expected_prefix}: {err_line}" if err_line else expected_prefix
+                self.assertEqual(code, 1, rows)
+                self.assertFalse(rows[0]["dispatched"])
+                self.assertEqual(rows[0]["status"], "unknown_submitted")
+                self.assertEqual(rows[0]["exit_code"], rc)
+                self.assertEqual(rows[0]["reason"], expected_reason)
+
+                events = Ledger(self.state).read_events()
+                for ev in events:
+                    self.assertEqual(validate_event(ev), ev)
+                unks = [ev for ev in events if ev["type"] == "unknown_submitted"]
+                self.assertEqual(len(unks), 1)
+                self.assertEqual((unks[0]["exit_code"], unks[0]["reason"]), (rc, expected_reason))
+
+                before = self.ledger_bytes()
+                code2, rows2, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+                self.assertEqual((code2, rows2[0]["reason"]), (1, "unknown_submitted"))
+                self.assertEqual(self.ledger_bytes(), before)
+
+    def test_dispatch_nonzero_scrubs_paths_tokens_emails_hostnames_and_caps_stderr_tail(self) -> None:
+        # Build synthetic sensitive-shaped samples through tests.synthetic_shapes.
+        home_policy = macos_home_path("alice", ".config", "workro", "repo-policy.json")
+        linux_path = linux_home_path("op", "workro", "policy.json")
+        tilde_path = tilde_home_path(".config", "workro", "repo-policy.json")
+        rel_path = "scripts/lib/egress-gate.sh"
+        win_path = windows_home_path("bob", "policy.json")
+        tok_sk = "sk" + "-synthsecret1234567890"
+        tok_gh = "gh" + "p_synth1234567890abcdef"
+        tok_pat = "github_" + "pat_11ABCDEF1234567890"
+        tok_akia = "AK" + "IAIOSFODNN7EXAMPLE"
+        tok_bearer = "Bearer " + "Ab3Cd6Ef9Gh2Ij5Kl8Mn1Op4"
+        tok_entropy = "Ab3Cd6Ef9Gh2Ij5K" + "l8Mn1Op4Qr7St0Uv3Wx6"
+        tok_hex = "0123456789abcdef" + "fedcba9876543210"
+        priv_kv = "PRI" + "VATE_KEY=supersecretval"
+        email_addr = mail_address("alice", "example.com")
+        ssh_scp = scp_remote("git", "github.com", "org/repo.git")
+        host_ts = tailnet_host("box", "tail123")
+        host_local = private_host("macbook", "local")
+        host_internal = private_host("srv01", "internal")
+        host_lan = private_host("nas01", "lan")
+        host_pub = "api.example.com:8443"
+        host_ip4_bare = private_ipv4(10, 20, 30, 40)
+        host_ip4 = private_ipv4(10, 20, 30, 40, port=22)
+        host_ip6 = "2001:db8::1"
+        url_val = "https://api.example.com/v1/dispatch?key=secretval"
+
+        # 1. Real case: exit 66 egress gate missing policy file preserves message and scrubs path.
+        real_egress_err = (
+            f"出机门：策略文件 {home_policy} 读不到或不是 JSON 对象，失败即关闭（查：jq . {home_policy}）"
+        )
+        stub66 = self._write_stub_dispatch("dispatch_egress66.sh", 'printf "%s\\n" "$TEST_STDERR" >&2\nexit 66\n')
+        self._configure_remote_env(script=str(stub66))
+        self._prepare_remote_routed_node()
+        with patch.dict(os.environ, {"TEST_STDERR": real_egress_err}, clear=False):
+            code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+        self.assertEqual((code, rows[0]["exit_code"]), (1, 66))
+        reason = rows[0]["reason"]
+        self.assertTrue(reason.startswith("remote_dispatch_egress_gate: "), reason)
+        self.assertIn("策略文件", reason)
+        self.assertIn("读不到或不是 JSON 对象", reason)
+        self.assertNotIn(home_policy, reason)
+        self.assertNotIn("alice", reason)
+        raw_ledger = (Path(self.state) / "ledger.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn(home_policy, raw_ledger)
+        self.assertNotIn("alice", raw_ledger)
+        for ev in Ledger(self.state).read_events():
+            self.assertEqual(validate_event(ev), ev)
+
+        # 2. Direct scrubber + runner path: every sensitive shape is scrubbed and never leaks.
+        noisy_lines = (
+            f"paths {home_policy} {linux_path} {tilde_path} ./cfg/policy.json {rel_path} {win_path}",
+            f"tokens {tok_sk} {tok_gh} {tok_pat} {tok_akia} Authorization: {tok_bearer} token=val99 {priv_kv} {tok_entropy} {tok_hex}",
+            f"contacts {email_addr} {ssh_scp} {url_val}",
+            f"hosts {host_ts} {host_local} {host_internal} {host_lan} {host_pub} {host_ip4} {host_ip6} synth-remote-host connect to host bare-box port 22",
+            "\x1b[31m\x00missing policy file\x1b[0m",
+        )
+        forbidden = (
+            home_policy, linux_path, tilde_path, "./cfg/policy.json", rel_path, win_path,
+            tok_sk, tok_gh, tok_pat, tok_akia, "Ab3Cd6Ef9Gh2Ij5Kl8Mn1Op4", "val99", "supersecretval",
+            tok_entropy, tok_hex, email_addr, "alice", ssh_scp, host_ts, host_local, host_internal,
+            host_lan, "api.example.com", host_ip4_bare, host_ip6, "synth-remote-host", "bare-box",
+            "secretval", "\x1b", "\x00",
+        )
+        for line in noisy_lines:
+            scrubbed = remote_dispatch._scrub_stderr_tail(line, redact_literals=("synth-remote-host", "synth-wt/slot-1"))
+            for bad in forbidden:
+                self.assertNotIn(bad, scrubbed, msg=f"leaked {bad!r} in {scrubbed!r}")
+        self.assertEqual(remote_dispatch._scrub_stderr_tail("\x1b[31m\x00missing policy file\x1b[0m"), "missing policy file")
+
+        # 3. Huge (> 8KB) stderr with a secret crossing the 4096-byte rolling boundary stays bounded and clean.
+        self.tearDown()
+        self.setUp()
+        boundary_secret = tok_sk + "EXTRA"
+        huge_stderr = ("x" * 4088) + boundary_secret + "\n" + ("y" * 200) + "\nmissing policy file at " + home_policy + "\n"
+        ledger = Ledger(self.state)
+        rec = exec_local.DispatchRecord(
+            node_id="impl-huge", task_id="impl-huge", attempt_id=1, lane="codex-vm",
+            agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+            spec_text="Bounded spec", node_type="implement", family="openai", fence=1, branch="workro/impl-huge",
+        )
+        res_huge = remote_dispatch.execute_remote(
+            rec,
+            placement="vm_pro",
+            ledger=ledger,
+            runner=lambda argv, **kw: exec_local.CommandResult(66, "", huge_stderr),
+        )
+        self.assertEqual((res_huge.status, res_huge.exit_code), ("unknown_submitted", 66))
+        self.assertTrue(res_huge.reason.startswith("remote_dispatch_egress_gate: "), res_huge.reason)
+        self.assertIn("missing policy file", res_huge.reason)
+        self.assertLessEqual(len(res_huge.reason), len("remote_dispatch_egress_gate: ") + remote_dispatch._STDERR_TAIL_LIMIT)
+        for bad in (home_policy, tok_sk, boundary_secret, "alice"):
+            self.assertNotIn(bad, res_huge.reason)
+        for ev in ledger.read_events():
+            self.assertEqual(validate_event(ev), ev)
+
+        # 4. Real subprocess huge single-line stderr (no newlines, > 5KB) trims safely without leaking.
+        self.tearDown()
+        self.setUp()
+        stub_big = self._write_stub_dispatch(
+            "dispatch_big.sh",
+            f'"{sys.executable}" -I -B -c \'import sys; sys.stderr.write("A"*4090 + "{tok_sk}" + " missing policy file " + "{home_policy}")\'\nexit 66\n',
+        )
+        self._configure_remote_env(script=str(stub_big))
+        self._prepare_remote_routed_node()
+        code_b, rows_b, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+        self.assertEqual((code_b, rows_b[0]["exit_code"]), (1, 66))
+        self.assertTrue(rows_b[0]["reason"].startswith("remote_dispatch_egress_gate: "), rows_b[0]["reason"])
+        self.assertIn("missing policy file", rows_b[0]["reason"])
+        self.assertNotIn(tok_sk, rows_b[0]["reason"])
+        self.assertNotIn(home_policy, rows_b[0]["reason"])
+        for ev in Ledger(self.state).read_events():
+            self.assertEqual(validate_event(ev), ev)
+
+    def test_driver_workro_run_surfaces_dispatch_exit_reason_and_scrubbed_stderr(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        driver = repo_root / "bin" / "workro-run"
+        root_real = Path(os.path.realpath(str(self.root)))
+        fake_home = root_real / "home"
+        fake_home.mkdir(exist_ok=True)
+        stub_bin = root_real / "stub_bin"
+        stub_bin.mkdir(exist_ok=True)
+        state_dir = root_real / "driver_state"
+        task_file = root_real / "task.md"
+        task_file.write_text("Fix egress gate error reporting.\n", encoding="utf-8")
+
+        home_policy = macos_home_path("alice", ".config", "workro", "repo-policy.json")
+        tok_sk = "sk" + "-driverleak1234567890"
+        email_addr = mail_address("driver", "example.com")
+        host_ts = tailnet_host("driver-box", "tail9")
+        stub_dispatch = self._write_stub_dispatch(
+            "driver_egress_fail.sh",
+            'printf "%s\\n" "$DRIVER_TEST_ERR" >&2\nexit 66\n',
+        )
+        self._configure_remote_env(script=str(stub_dispatch), include_local_lane=False)
+        (self.config_dir / "routing.json").write_text(
+            json.dumps({
+                "ratings": [
+                    {
+                        "id": "impl-codex",
+                        "source": "catalog/model-info.json#gpt-6.2-astra/high",
+                        "task_type": "implement",
+                        "agent": "codex",
+                        "family": "openai",
+                        "group": "openai",
+                        "model": "gpt-6.2-astra",
+                        "effort": "high",
+                        "priority": 0,
+                    },
+                ],
+                "groups": {"openai": ["openai"]},
+                "group_members": {"openai": ["acct-a1"]},
+            }),
+            encoding="utf-8",
+        )
+
+        # Fake orca supporting only preflight (worker-start --help and repo list).
+        flags_text = " ".join(sorted(orca_probe.REQUIRED_WORKER_START_FLAGS))
+        agents_text = " ".join(sorted(orca_probe.VALID_ORCA_AGENTS))
+        repo_real = os.path.realpath(str(self.repo_dir))
+        repo_list_json = json.dumps({
+            "id": "req_1",
+            "ok": True,
+            "result": {"repos": [{"id": self.REPO_PROJECT_ID, "path": repo_real}], "repoIconIds": {}},
+        })
+        fake_orca = stub_bin / "orca"
+        fake_orca.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "repo" ] && [ "$2" = "list" ]; then\n'
+            f"  printf '%s\\n' '{repo_list_json}'\n"
+            "  exit 0\n"
+            "fi\n"
+            f'printf "%s %s\\n" "{flags_text}" "{agents_text}"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_orca.chmod(0o700)
+
+        cap_script = root_real / "fake_cap.sh"
+        cap_script.write_text(
+            "#!/bin/sh\n"
+            'now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")\n'
+            "printf '实时余量（阈值 10%%，生成于 %s）\\n' \"$now\"\n"
+            "printf '通道       账户      关键窗口剩余                                   状态     重置/恢复             来源\\n'\n"
+            "printf 'codex    acct-a1   5 hours 100%% · 7 days 80%%                可用     -                 实测/remote\\n'\n",
+            encoding="utf-8",
+        )
+        cap_script.chmod(0o700)
+
+        err_msg = (
+            f"出机门：策略文件 {home_policy} 读不到或不是 JSON 对象 "
+            f"(host={host_ts} user={email_addr} {tok_sk})"
+        )
+        env = {
+            "PATH": f"{stub_bin}{os.pathsep}{repo_root / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
+            "HOME": str(fake_home),
+            "TMPDIR": str(root_real),
+            "WORKRO_CONFIG_DIR": os.path.realpath(str(self.config_dir)),
+            "WORKRO_CAPACITY_SCRIPT": str(cap_script),
+            "PYTHONPATH": str(repo_root / "src"),
+            "DRIVER_TEST_ERR": err_msg,
+        }
+        proc = subprocess.run(
+            [
+                sys.executable, "-B", str(driver),
+                "--task-file", str(task_file),
+                "--repo", self.REPO,
+                "--allowed-file", "src/app.py",
+                "--verify", "true",
+                "--data-level", "normal",
+                "--title", "test: egress gate error",
+                "--run-id", "eg66",
+                "--state-dir", str(state_dir),
+            ],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("remote_dispatch_egress_gate", proc.stderr)
+        self.assertIn("策略文件", proc.stderr)
+        self.assertIn("读不到或不是 JSON 对象", proc.stderr)
+        for secret in (home_policy, "alice", tok_sk, email_addr, host_ts):
+            self.assertNotIn(secret, proc.stderr)
+            self.assertNotIn(secret, proc.stdout)
+
+        events = Ledger(str(state_dir)).read_events()
+        for ev in events:
+            self.assertEqual(validate_event(ev), ev)
+        unks = [ev for ev in events if ev["type"] == "unknown_submitted"]
+        self.assertEqual(len(unks), 1)
+        self.assertEqual(unks[0]["exit_code"], 66)
+        self.assertTrue(unks[0]["reason"].startswith("remote_dispatch_egress_gate: "), unks[0]["reason"])
+        self.assertIn("策略文件", unks[0]["reason"])
+        raw_ledger = (state_dir / "ledger.jsonl").read_text(encoding="utf-8")
+        for secret in (home_policy, "alice", tok_sk, email_addr, host_ts):
+            self.assertNotIn(secret, raw_ledger)
+
+    def _add_cloud_lane_and_overrides(
+        self,
+        by_lane: Any,
+        *,
+        cloud_priority: int = 0,
+        vm_priority: int = 1,
+        keep_default_host: bool = True,
+        keep_default_worktree: bool = True,
+    ) -> None:
+        lanes_doc = json.loads((self.config_dir / "lanes.json").read_text(encoding="utf-8"))
+        for lane in lanes_doc["lanes"]:
+            if lane["id"] == "codex-vm":
+                lane["priority"] = vm_priority
+        if not any(lane["id"] == "agy-cloud" for lane in lanes_doc["lanes"]):
+            lanes_doc["lanes"].append({
+                "id": "agy-cloud", "agent": "codex", "account_lane": "codex",
+                "placement": "agy_cloud", "priority": cloud_priority, "key": "direct", "status": "live",
+                "entry": "scripts/cloud/agy-dispatch.sh",
+                "submit_point": "remote_dispatch_invoked",
+                "reject_codes": [17, "REJECTED_PREFLIGHT"],
+                "probe": "fixture probe", "source": "plan §7",
+            })
+        else:
+            for lane in lanes_doc["lanes"]:
+                if lane["id"] == "agy-cloud":
+                    lane["priority"] = cloud_priority
+        (self.config_dir / "lanes.json").write_text(json.dumps(lanes_doc), encoding="utf-8")
+
+        le = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
+        if not keep_default_host:
+            le.pop("remote_host", None)
+            if isinstance(le.get("remote_dispatch"), dict):
+                le["remote_dispatch"].pop("host", None)
+        if not keep_default_worktree and isinstance(le.get("remote_dispatch"), dict):
+            le["remote_dispatch"].pop("worktree", None)
+        if by_lane is not None:
+            le["remote_dispatch_by_lane"] = by_lane
+        else:
+            le.pop("remote_dispatch_by_lane", None)
+        (self.config_dir / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
+
+    def test_lane_override_without_host_omits_host_for_dispatch_and_wait_while_other_lane_unchanged(self) -> None:
+        # 1. Lane with no-host override omits --host for both dispatch and wait, merges defaults, and records remote_host_none.
+        self._add_cloud_lane_and_overrides(
+            {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "wait_timeout_s": 1800}},
+            cloud_priority=0,
+            vm_priority=1,
+        )
+        self.intake_plan_claim(item_ref="impl-cloud", owned_files=["src/app.py"])
+        rcode, rrows, _ = self.route_node("impl-cloud")
+        self.assertEqual((rcode, rrows[0]["decision"]["lane_id"], rrows[0]["decision"]["placement"]), (0, "agy-cloud", "agy_cloud"))
+
+        env_cloud = {
+            "FAKE_LOG": str(self.fake_log),
+            "FAKE_DISPATCH_MODE": "ok",
+            "FAKE_TERMINAL": "term-cloud-nohost-1",
+            "FAKE_BRANCH": "agy/impl-cloud-1",
+            "FAKE_WAIT_RC": "0",
+            "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
+        }
+        with patch.dict(os.environ, env_cloud, clear=False):
+            dcode, drows, _ = self.invoke("dispatch", "impl-cloud", "--spec-file", str(self.spec_file))
+        self.assertEqual((dcode, drows[0]["status"], drows[0]["branch"]), (0, "submitted", "agy/impl-cloud-1"))
+
+        calls = _parse_fake_log(self.fake_log)
+        self.assertEqual(len(calls), 1)
+        d_argv = calls[0]["argv"]
+        self.assertNotIn("--host", d_argv)
+        prompt_path = Path(os.path.realpath(d_argv[d_argv.index("--prompt-file") + 1]))
+        self.assertEqual(
+            d_argv,
+            [
+                "--where", "cloud",
+                "--worktree", "synth-wt/slot-1",
+                "--repo", self.REPO,
+                "--task", "impl-cloud",
+                "--prompt-file", d_argv[d_argv.index("--prompt-file") + 1],
+                "--model", "gpt-5.4",
+                "--base", self.base_sha,
+                "--purpose", "implement:impl-cloud",
+            ],
+        )
+        self.assertIn("时间预算：1800s", prompt_path.read_text(encoding="utf-8").splitlines())
+
+        events = Ledger(self.state).read_events()
+        for ev in events:
+            self.assertEqual(validate_event(ev), ev)
+        sub_cloud = next(e for e in events if e["type"] == "submit" and e["node"] == "impl-cloud")
+        self.assertEqual(sub_cloud["reason"], remote_dispatch.HOST_BINDING_NONE)
+        self.assertEqual(sub_cloud["lane"], "agy-cloud")
+
+        with patch.dict(os.environ, env_cloud, clear=False):
+            ccode, crows, _ = self.invoke("collect", "impl-cloud")
+        self.assertEqual((ccode, crows[0]["status"], crows[0]["commit"]), (0, "completed", _SYNTH_COMMIT))
+        calls = _parse_fake_log(self.fake_log)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("--host", calls[1]["argv"])
+        self.assertEqual(
+            calls[1]["argv"],
+            ["wait", "--terminal", "term-cloud-nohost-1", "--task", "impl-cloud", "--timeout", "1800"],
+        )
+
+        # 2. Lane WITHOUT override (codex-vm) stays completely unchanged (keeps default host, where, and wait_timeout_s).
+        self.tearDown()
+        self.setUp()
+        self._add_cloud_lane_and_overrides(
+            {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "wait_timeout_s": 1800}},
+            cloud_priority=5,
+            vm_priority=0,
+        )
+        self._prepare_remote_routed_node(item_ref="impl-vm")
+        env_vm = {
+            "FAKE_LOG": str(self.fake_log),
+            "FAKE_DISPATCH_MODE": "ok",
+            "FAKE_TERMINAL": "term-vm-1",
+            "FAKE_BRANCH": "agy/impl-vm-1",
+            "FAKE_WAIT_RC": "0",
+            "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
+        }
+        with patch.dict(os.environ, env_vm, clear=False):
+            dcode_v, drows_v, _ = self.invoke("dispatch", "impl-vm", "--spec-file", str(self.spec_file))
+            ccode_v, crows_v, _ = self.invoke("collect", "impl-vm")
+        self.assertEqual((dcode_v, drows_v[0]["status"]), (0, "submitted"))
+        self.assertEqual((ccode_v, crows_v[0]["status"], crows_v[0]["commit"]), (0, "completed", _SYNTH_COMMIT))
+        v_calls = _parse_fake_log(self.fake_log)
+        self.assertEqual(len(v_calls), 2)
+        self.assertEqual(v_calls[0]["argv"][:6], ["--host", "synth-remote-host", "--where", "local", "--worktree", "synth-wt/slot-1"])
+        self.assertEqual(
+            v_calls[1]["argv"],
+            ["wait", "--host", "synth-remote-host", "--terminal", "term-vm-1", "--task", "impl-vm", "--timeout", "5400"],
+        )
+        sub_vm = next(e for e in Ledger(self.state).read_events() if e["type"] == "submit" and e["node"] == "impl-vm")
+        self.assertEqual(sub_vm["reason"], remote_dispatch._host_binding("synth-remote-host"))
+
+        # 3. No default host at all: override lane works without host, while non-override lane still requires host.
+        self.tearDown()
+        self.setUp()
+        self._add_cloud_lane_and_overrides(
+            {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "worktree": "cloud-wt/slot-2", "base": "release/v2"}},
+            keep_default_host=False,
+            keep_default_worktree=False,
+        )
+        cfg_cloud, err_cloud = remote_dispatch.load_remote_config(config_dir=self.config_dir, check_exec=True, lane="agy-cloud")
+        self.assertIsNone(err_cloud)
+        self.assertEqual(
+            cfg_cloud,
+            {
+                "script": str(FAKE_SCRIPT),
+                "host": None,
+                "worktree": "cloud-wt/slot-2",
+                "where": "cloud",
+                "base": "release/v2",
+                "wait_timeout_s": 5400.0,
+            },
+        )
+        cfg_vm, err_vm = remote_dispatch.load_remote_config(config_dir=self.config_dir, check_exec=True, lane="codex-vm")
+        self.assertEqual((cfg_vm, err_vm), (None, "missing_remote_host"))
+
+        # 4. Lane override WITH explicit host uses that host and binds to it, plus no-host attempt > 1 & nonzero exit work cleanly.
+        self.tearDown()
+        self.setUp()
+        self._add_cloud_lane_and_overrides(
+            {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "host": "alt-remote-host"}},
+            cloud_priority=0,
+            vm_priority=1,
+        )
+        self.intake_plan_claim(item_ref="impl-alt", owned_files=["src/app.py"])
+        self.assertEqual(self.route_node("impl-alt")[0], 0)
+        env_alt = {
+            "FAKE_LOG": str(self.fake_log),
+            "FAKE_DISPATCH_MODE": "ok",
+            "FAKE_TERMINAL": "term-alt-1",
+            "FAKE_BRANCH": "agy/impl-alt",
+            "FAKE_WAIT_RC": "0",
+            "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
+        }
+        with patch.dict(os.environ, env_alt, clear=False):
+            self.assertEqual(self.invoke("dispatch", "impl-alt", "--spec-file", str(self.spec_file))[0], 0)
+            self.assertEqual(self.invoke("collect", "impl-alt")[0], 0)
+        alt_calls = _parse_fake_log(self.fake_log)
+        self.assertEqual(alt_calls[0]["argv"][:4], ["--host", "alt-remote-host", "--where", "cloud"])
+        self.assertEqual(alt_calls[1]["argv"][:3], ["wait", "--host", "alt-remote-host"])
+
+        # No-host nonzero dispatch exit does not crash on redact_literals and records unknown_submitted cleanly.
+        self.tearDown()
+        self.setUp()
+        stub_fail = self._write_stub_dispatch("cloud_fail.sh", 'printf "cloud egress failed\\n" >&2\nexit 66\n')
+        self._add_cloud_lane_and_overrides(
+            {"agy-cloud": {"script": str(stub_fail), "where": "cloud"}},
+            cloud_priority=0,
+            vm_priority=1,
+        )
+        self.intake_plan_claim(item_ref="impl-fail", owned_files=["src/app.py"])
+        self.assertEqual(self.route_node("impl-fail")[0], 0)
+        fcode, frows, _ = self.invoke("dispatch", "impl-fail", "--spec-file", str(self.spec_file))
+        self.assertEqual((fcode, frows[0]["status"], frows[0]["exit_code"]), (1, "unknown_submitted", 66))
+        self.assertEqual(frows[0]["reason"], "remote_dispatch_egress_gate: cloud egress failed")
+
+    def test_collect_refuses_host_to_no_host_and_no_host_to_host_binding_mismatch(self) -> None:
+        # Direction A: host-bound submission collected under no-host config is refused as remote_host_changed.
+        self._prepare_remote_routed_node(item_ref="impl-h2n")
+        env_a = {
+            "FAKE_LOG": str(self.fake_log),
+            "FAKE_DISPATCH_MODE": "ok",
+            "FAKE_TERMINAL": "term-h2n-1",
+            "FAKE_BRANCH": "agy/impl-h2n",
+            "FAKE_WAIT_RC": "0",
+            "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
+        }
+        with patch.dict(os.environ, env_a, clear=False):
+            self.assertEqual(self.invoke("dispatch", "impl-h2n", "--spec-file", str(self.spec_file))[0], 0)
+        self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
+
+        # Switch codex-vm to a no-host lane override.
+        self._add_cloud_lane_and_overrides(
+            {"codex-vm": {"script": str(FAKE_SCRIPT), "where": "cloud"}},
+            cloud_priority=5,
+            vm_priority=0,
+        )
+        before_a = self.ledger_bytes()
+        with patch.dict(os.environ, env_a, clear=False):
+            ccode_a, crows_a, _ = self.invoke("collect", "impl-h2n")
+        self.assertEqual((ccode_a, crows_a[0]["status"], crows_a[0]["reason"]), (1, "failed", "remote_host_changed"))
+        self.assertEqual(self.ledger_bytes(), before_a)
+        self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
+
+        # Direction B: no-host submission collected under host-bound config (both via fallback and via explicit host) is refused.
+        self.tearDown()
+        self.setUp()
+        self._add_cloud_lane_and_overrides(
+            {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud"}},
+            cloud_priority=0,
+            vm_priority=1,
+        )
+        self.intake_plan_claim(item_ref="impl-n2h", owned_files=["src/app.py"])
+        self.assertEqual(self.route_node("impl-n2h")[0], 0)
+        env_b = {
+            "FAKE_LOG": str(self.fake_log),
+            "FAKE_DISPATCH_MODE": "ok",
+            "FAKE_TERMINAL": "term-n2h-1",
+            "FAKE_BRANCH": "agy/impl-n2h",
+            "FAKE_WAIT_RC": "0",
+            "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
+        }
+        with patch.dict(os.environ, env_b, clear=False):
+            self.assertEqual(self.invoke("dispatch", "impl-n2h", "--spec-file", str(self.spec_file))[0], 0)
+        self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
+
+        # B1: remove lane override so agy-cloud falls back to default host.
+        self._add_cloud_lane_and_overrides(None, cloud_priority=0, vm_priority=1)
+        before_b = self.ledger_bytes()
+        with patch.dict(os.environ, env_b, clear=False):
+            ccode_b1, crows_b1, _ = self.invoke("collect", "impl-n2h")
+        self.assertEqual((ccode_b1, crows_b1[0]["status"], crows_b1[0]["reason"]), (1, "failed", "remote_host_changed"))
+        self.assertEqual(self.ledger_bytes(), before_b)
+        self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
+
+        # B2: add explicit host to lane override.
+        self._add_cloud_lane_and_overrides(
+            {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "host": "synth-remote-host"}},
+            cloud_priority=0,
+            vm_priority=1,
+        )
+        with patch.dict(os.environ, env_b, clear=False):
+            ccode_b2, crows_b2, _ = self.invoke("collect", "impl-n2h")
+        self.assertEqual((ccode_b2, crows_b2[0]["status"], crows_b2[0]["reason"]), (1, "failed", "remote_host_changed"))
+        self.assertEqual(self.ledger_bytes(), before_b)
+        self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
+
+        # Restoring no-host override allows collect to succeed without --host.
+        self._add_cloud_lane_and_overrides(
+            {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud"}},
+            cloud_priority=0,
+            vm_priority=1,
+        )
+        with patch.dict(os.environ, env_b, clear=False):
+            ccode_ok, crows_ok, _ = self.invoke("collect", "impl-n2h")
+        self.assertEqual((ccode_ok, crows_ok[0]["status"], crows_ok[0]["commit"]), (0, "completed", _SYNTH_COMMIT))
+        calls_b = _parse_fake_log(self.fake_log)
+        self.assertEqual(len(calls_b), 2)
+        self.assertNotIn("--host", calls_b[1]["argv"])
+
+        # Attempt >= 2 with no-host records remote_host_none:attempt_task, refuses host mismatch, and collects with attempt task.
+        self.tearDown()
+        self.setUp()
+        self._add_cloud_lane_and_overrides(
+            {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud"}},
+            cloud_priority=0,
+            vm_priority=1,
+        )
+        ledger = Ledger(self.state)
+        rec_a2 = exec_local.DispatchRecord(
+            node_id="impl-a2", task_id="impl-a2", attempt_id=2, lane="agy-cloud",
+            agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+            spec_text="Goal: attempt 2 cloud", node_type="implement",
+            family="openai", fence=2, branch="workro/impl-a2",
+        )
+        env_a2 = {
+            "FAKE_LOG": str(self.fake_log),
+            "FAKE_DISPATCH_MODE": "ok",
+            "FAKE_TERMINAL": "term-a2-cloud",
+            "FAKE_BRANCH": "agy/impl-a2",
+            "FAKE_WAIT_RC": "0",
+            "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
+        }
+        with patch.dict(os.environ, env_a2, clear=False):
+            ex_a2 = remote_dispatch.execute_remote(rec_a2, placement="agy_cloud", ledger=ledger)
+        self.assertEqual(ex_a2.status, "submitted")
+        sub_a2 = next(e for e in ledger.read_events() if e["type"] == "submit" and e["node"] == "impl-a2")
+        self.assertEqual(sub_a2["reason"], f"{remote_dispatch.HOST_BINDING_NONE}:attempt_task")
+        self._add_cloud_lane_and_overrides(None, cloud_priority=0, vm_priority=1)
+        cres_bad = remote_dispatch.collect_remote(ex_a2, ledger=ledger, timeout_s=5.0)
+        self.assertEqual((cres_bad.outcome, cres_bad.reason), ("refused", "remote_host_changed"))
+        self._add_cloud_lane_and_overrides(
+            {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud"}},
+            cloud_priority=0,
+            vm_priority=1,
+        )
+        with patch.dict(os.environ, env_a2, clear=False):
+            cres_ok = remote_dispatch.collect_remote(ex_a2, ledger=ledger, timeout_s=5.0)
+        self.assertEqual((cres_ok.outcome, cres_ok.commit), ("pushed", _SYNTH_COMMIT))
+        a2_calls = _parse_fake_log(self.fake_log)
+        self.assertEqual(a2_calls[1]["argv"], ["wait", "--terminal", "term-a2-cloud", "--task", "impl-a2-attempt-2", "--timeout", "5"])
+
+    def test_malformed_and_secret_shaped_remote_dispatch_by_lane_refused_without_fallback(self) -> None:
+        root_real = Path(os.path.realpath(str(self.root)))
+        non_exec = root_real / "non_exec_lane_dispatch.sh"
+        non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        non_exec.chmod(0o600)
+        gh_secret = "gh" + "p_synth1234567890abcdef"
+        secret_script = f"/tmp/{_SYNTH_SECRET}/agy-dispatch.sh"
+
+        cases = (
+            ("not_object_str", "bad", "invalid_exec_config"),
+            ("not_object_list", ["agy-cloud"], "invalid_exec_config"),
+            ("not_object_int", 42, "invalid_exec_config"),
+            ("not_object_bool", True, "invalid_exec_config"),
+            ("entry_not_object_str", {"agy-cloud": "bad"}, "invalid_exec_config"),
+            ("entry_not_object_list", {"agy-cloud": []}, "invalid_exec_config"),
+            ("entry_not_object_null", {"agy-cloud": None}, "invalid_exec_config"),
+            ("bad_lane_key_empty", {"": {"script": str(FAKE_SCRIPT), "where": "cloud"}}, "invalid_exec_config"),
+            ("bad_lane_key_flag", {"-agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud"}}, "invalid_exec_config"),
+            ("bad_lane_key_space", {"agy cloud": {"script": str(FAKE_SCRIPT), "where": "cloud"}}, "invalid_exec_config"),
+            ("secret_in_lane_key", {_SYNTH_SECRET: {"script": str(FAKE_SCRIPT), "where": "cloud"}}, "invalid_exec_config"),
+            ("unknown_key", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "bogus": 1}}, "invalid_exec_config"),
+            ("relative_script", {"agy-cloud": {"script": "./agy-dispatch.sh", "where": "cloud"}}, "invalid_remote_dispatch_script"),
+            ("blocked_shell_script", {"agy-cloud": {"script": "/bin/sh", "where": "cloud"}}, "invalid_remote_dispatch_script"),
+            ("empty_script", {"agy-cloud": {"script": "", "where": "cloud"}}, "missing_remote_dispatch_script"),
+            ("non_exec_script", {"agy-cloud": {"script": str(non_exec), "where": "cloud"}}, "remote_dispatch_script_not_executable"),
+            ("bad_where_placement", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "vm_pro"}}, "invalid_remote_where"),
+            ("bad_where_flag", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "-cloud"}}, "invalid_remote_where"),
+            ("empty_where", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": ""}}, "missing_remote_where"),
+            ("empty_host", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "host": ""}}, "invalid_remote_host"),
+            ("flag_host", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "host": "-bad-host"}}, "invalid_remote_host"),
+            ("space_host", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "host": "bad host"}}, "invalid_remote_host"),
+            ("int_host", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "host": 123}}, "invalid_remote_host"),
+            ("bad_worktree_dotdot", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "worktree": "a/../b"}}, "invalid_remote_worktree"),
+            ("bad_worktree_flag", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "worktree": "-wt"}}, "invalid_remote_worktree"),
+            ("bad_base_dotdot", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "base": "../main"}}, "invalid_remote_base"),
+            ("bad_timeout_zero", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "wait_timeout_s": 0}}, "invalid_wait_timeout_s"),
+            ("bad_timeout_bool", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "wait_timeout_s": True}}, "invalid_wait_timeout_s"),
+            ("secret_in_host", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "host": _SYNTH_SECRET}}, "invalid_remote_host"),
+            ("secret_gh_in_host", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "host": gh_secret}}, "invalid_remote_host"),
+            ("secret_in_script", {"agy-cloud": {"script": secret_script, "where": "cloud"}}, "invalid_remote_dispatch_script"),
+            ("secret_in_worktree", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "worktree": _SYNTH_SECRET}}, "invalid_remote_worktree"),
+            ("secret_in_base", {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "base": _SYNTH_SECRET}}, "invalid_remote_base"),
+        )
+        for label, bad_by_lane, expected_reason in cases:
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                # Re-create non_exec if tearDown deleted self.root.
+                if label == "non_exec_script":
+                    cur_root = Path(os.path.realpath(str(self.root)))
+                    ne = cur_root / "non_exec_lane_dispatch.sh"
+                    ne.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    ne.chmod(0o600)
+                    bad_by_lane = {"agy-cloud": {"script": str(ne), "where": "cloud"}}
+                self._add_cloud_lane_and_overrides(bad_by_lane, cloud_priority=0, vm_priority=1)
+                self.intake_plan_claim(item_ref="impl-bad-lane", owned_files=["src/app.py"])
+                self.assertEqual(self.route_node("impl-bad-lane")[0], 0)
+                before_bytes = self.ledger_bytes()
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+                    code, rows, _ = self.invoke("dispatch", "impl-bad-lane", "--spec-file", str(self.spec_file))
+                self.assertEqual((code, rows[0]["dispatched"], rows[0]["reason"]), (1, False, expected_reason))
+                self.assertEqual(self.ledger_bytes(), before_bytes)
+                self.assertEqual(_parse_fake_log(self.fake_log), [])
+
+        # Malformed remote_dispatch_by_lane also refuses an unrelated lane (never silently falls back to default host).
+        self.tearDown()
+        self.setUp()
+        self._add_cloud_lane_and_overrides(
+            {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud", "extra": "bad"}},
+            cloud_priority=5,
+            vm_priority=0,
+        )
+        self._prepare_remote_routed_node(item_ref="impl-vm-bad")
+        before_bytes = self.ledger_bytes()
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+            code_u, rows_u, _ = self.invoke("dispatch", "impl-vm-bad", "--spec-file", str(self.spec_file))
+        self.assertEqual((code_u, rows_u[0]["dispatched"], rows_u[0]["reason"]), (1, False, "invalid_exec_config"))
+        self.assertEqual(self.ledger_bytes(), before_bytes)
+        self.assertEqual(_parse_fake_log(self.fake_log), [])
+
+        # Override omitting worktree when default also omits worktree refuses as missing_remote_worktree.
+        self.tearDown()
+        self.setUp()
+        self._add_cloud_lane_and_overrides(
+            {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "cloud"}},
+            cloud_priority=0,
+            vm_priority=1,
+            keep_default_worktree=False,
+        )
+        self.intake_plan_claim(item_ref="impl-nowt", owned_files=["src/app.py"])
+        self.assertEqual(self.route_node("impl-nowt")[0], 0)
+        before_bytes = self.ledger_bytes()
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
+            code_w, rows_w, _ = self.invoke("dispatch", "impl-nowt", "--spec-file", str(self.spec_file))
+        self.assertEqual((code_w, rows_w[0]["dispatched"], rows_w[0]["reason"]), (1, False, "missing_remote_worktree"))
+        self.assertEqual(self.ledger_bytes(), before_bytes)
+        self.assertEqual(_parse_fake_log(self.fake_log), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

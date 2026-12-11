@@ -1,0 +1,21 @@
+{
+  "item_ref": "synth-item-4",
+  "repo": "org-x/repo-y",
+  "acceptance": [
+    "synthetic review verdict cites repo, base, tip, and diff_sha256",
+    "reviewer family differs from external writer family"
+  ],
+  "data_level": "normal",
+  "risk_tier": "normal",
+  "handed_at": "2026-12-09T12:30:00Z",
+  "kind": "review",
+  "base_sha": "5555555555555555555555555555555555555555",
+  "stages": [{"name": "review"}],
+  "writer_node": {
+    "id": "ext-writer-4",
+    "type": "implement",
+    "risk": "normal",
+    "actual_family": "fam-a",
+    "mainline": "synth-main-4"
+  }
+}

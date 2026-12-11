@@ -1,0 +1,28 @@
+实时余量（阈值 10%，生成于 2026-12-09T17:47:29Z）
+通道       账户      关键窗口剩余                                   状态     重置/恢复             来源
+cursor   acct-a    Cursor Models 20% · Other Models 0% · Grok Bot 86% · Total 1 可用     12-13T05:11Z      实测/remote
+grok     acct-b    7 days 0%                                暂停     12-11T04:27Z      实测/remote
+codex    acct-c    5 hours 100% · 7 days 23%                可用     12-09T22:47Z      实测/remote
+codex    acct-d    5 hours 100% · 7 days 0%                 暂停     12-10T07:43Z      实测/remote
+codex    acct-e    5 hours 100% · 7 days 37%                可用     12-09T22:47Z      实测/remote
+codex    acct-f    5 hours 100% · 7 days 43%                可用     12-09T22:47Z      实测/remote
+codex    acct-g    5 hours 98% · 7 days 0%                  暂停     12-10T11:33Z      实测/remote
+anthropic acct-h   余额≈$50.00（网关估）                           可用     -                 实测/remote
+openai   acct-i    余额≈$-1.00（网关估）                           暂停     -                 实测/remote
+openai   acct-j    余额≈$25.00（网关估）                           可用     -                 实测/remote
+gemini   acct-k    余额≈$10.00（网关估）                           可用     -                 实测/remote
+gemini   acct-l    余额≈$20.00（网关估）                           可用     -                 实测/remote
+gemini   acct-m    余额≈$50.00（网关估）                           可用     -                 实测/remote
+provider-a acct-n  余额≈$40.00（网关估）                           可用     -                 实测/remote
+other-prov acct-o  余额≈$-1.00（网关估）                           暂停     -                 实测/remote
+agy      acct-p    Gemini Models/weekly 53% · Gemini Models/5h 74% · Claude and GPT models/weekly 0% · Claude and GPT models/5h 88% · 够用的组：Gemini Models（Gemini Models 确认够用，Claude and GPT models 确认不够） 部分受限   12-13T13:54Z      实测/agy
+claude   acct-q    weekly 42% · 缺5 hours                    未知     -                 实测/claude
+
+按服务商（近 24 小时）
+服务商        模型数    调用      花费        最近成功              非成功      余量口径
+provider-a 2      10      $1.00     12-09T17:47Z      0%       无余额数据，按花费估
+cursor     10     5       $0.50     12-09T11:46Z      0%       订阅实测
+grok       4      2       $0.00     -                 100%     订阅实测
+codex      4      2       $0.00     -                 100%     订阅实测
+
+异常：无

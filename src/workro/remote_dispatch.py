@@ -1,0 +1,619 @@
+"""Thin non-local dispatch and wait adapter over operator-configured agy-dispatch.sh."""
+from __future__ import annotations
+import collections, dataclasses, datetime, hashlib, math, os, pathlib, re, selectors, subprocess, sys, tempfile, time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from . import accept, exec_local, ledger as _ledger, policy, remote_adapter, vm_adapter
+DEFAULT_COLLECT_TIMEOUT_S, SUBMIT_POINT, VALID_WHERES, NO_REAL_SAMPLES_LINE, ALLOWED_FILES_PREFIX = 5400.0, "remote_dispatch_invoked", ("cloud", "local"), "真实样本：无（仅合成夹具与桩，不含任何真实数据与凭据）", "允许写入的文件："
+DEADLINE_UTC_PREFIX = "截止时间（UTC）："
+ACCEPTANCE_ENV_LINE = "验收环境：macOS，临时目录位于符号链接下，测试使用临时目录前需用 os.path.realpath 解析为真实路径"
+CollectResult = collections.namedtuple("CollectResult", "outcome terminal task_id branch exit_code reason commit", defaults=(None, None, None))
+_valid_tok = lambda v: exec_local._is_canonical_str(v) and ".." not in v and not v.startswith("-") and not any(c.isspace() for c in v) and not exec_local._contains_secret_shape(v)
+_valid_wait_timeout = lambda v: type(v) in (int, float) and 0 < v <= 86400.0
+HOST_BINDING_NONE = "remote_host_none"
+def _validate_remote_field(fn: Callable[[Any], Any], raw: Any) -> Any:
+    try:
+        val = fn(raw)
+    except ValueError:
+        return None
+    if val is None or (isinstance(val, str) and exec_local._contains_secret_shape(val)):
+        return None
+    return val
+def load_remote_config(config_dir=None, *, check_exec: bool = False, lane: Optional[str] = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Load remote_dispatch settings strictly from WORKRO_CONFIG_DIR/local-exec.json."""
+    try:
+        doc = exec_local._read_regular_json(policy.resolve_config_dir(config_dir) / "local-exec.json", missing_code="missing_exec_config", invalid_code="invalid_exec_config")
+    except exec_local.ExecLocalError as exc:
+        return None, exc.code
+    if (rd := doc.get("remote_dispatch")) is not None and type(rd) is not dict:
+        return None, "invalid_exec_config"
+    if (by_lane := doc.get("remote_dispatch_by_lane")) is not None and type(by_lane) is not dict:
+        return None, "invalid_exec_config"
+    rd, cfg, tok = (rd or {}), {"host": None, "base": None, "wait_timeout_s": DEFAULT_COLLECT_TIMEOUT_S}, (lambda v: v if _valid_tok(v) else None)
+    fields = (("remote_dispatch_script", "script", True, remote_adapter.validate_entry_path, "remote_dispatch_script"), ("remote_host", "host", True, remote_adapter.validate_handle, "remote_host"), ("remote_worktree", "worktree", True, tok, "remote_worktree"), ("remote_where", "where", True, lambda v: v if v in VALID_WHERES else None, "remote_where"), ("remote_base", "base", False, tok, "remote_base"), ("remote_wait_timeout_s", "wait_timeout_s", False, lambda v: float(v) if _valid_wait_timeout(v) else None, "wait_timeout_s"))
+    by_sub = {sub: (req, fn, ek) for _, sub, req, fn, ek in fields}
+    for lk, lv in (by_lane or {}).items():
+        if not _valid_tok(lk) or type(lv) is not dict or not set(lv).issubset(by_sub):
+            return None, "invalid_exec_config"
+        for sub, val in lv.items():
+            if val is None:
+                continue
+            req, fn, ek = by_sub[sub]
+            if val == "" and req and sub != "host":
+                return None, f"missing_{ek}"
+            if _validate_remote_field(fn, val) is None:
+                return None, f"invalid_{ek}"
+    ov = by_lane.get(lane) if (by_lane and isinstance(lane, str)) else None
+    for top, sub, req, fn, ek in fields:
+        a, b = doc.get(top), rd.get(sub)
+        if a is not None and b is not None and (isinstance(a, bool) != isinstance(b, bool) or a != b):
+            return None, f"invalid_{ek}"
+        default_raw = b if b is not None else a
+        raw = (ov.get("host") if sub == "host" else (ov[sub] if sub in ov else default_raw)) if ov is not None else default_raw
+        if raw in (None, "") and req and not (ov is not None and sub == "host"):
+            return None, f"missing_{ek}"
+        if raw is not None:
+            if (val := _validate_remote_field(fn, raw)) is None:
+                return None, f"invalid_{ek}"
+            cfg[sub] = val
+    return (None, "remote_dispatch_script_not_executable") if (check_exec and (not os.path.isfile(cfg["script"]) or not os.access(cfg["script"], os.X_OK))) else (cfg, None)
+def _parse_dispatch_stdout(stdout: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    kv: Dict[str, str] = {}
+    for raw in stdout.splitlines():
+        if not (s := raw.strip()) or s.startswith(("dispatch-record", "{")):
+            continue
+        parts = s.split()
+        toks = parts if all(k and sep for k, sep, _ in (p.partition("=") for p in parts)) else (s,)
+        for k, sep, v in (tok.partition("=") for tok in toks):
+            if sep and k in ("terminal", "branch") and (not v or kv.setdefault(k, v) != v):
+                return None, None, f"invalid_remote_{k}"
+    return ((None, None, "missing_remote_terminal" if not t else "invalid_remote_terminal") if (not (t := kv.get("terminal")) or ".." in t or not remote_adapter._TOKEN_RE.fullmatch(t) or exec_local._contains_sensitive_ledger_value(t))
+            else (t, None, "missing_remote_branch" if not b else "invalid_remote_branch") if (not (b := kv.get("branch")) or not accept._is_valid_branch_name(b) or exec_local._contains_sensitive_ledger_value(b)) else (t, b, None))
+def _split_wait_stdout(stdout: str) -> Tuple[List[str], Optional[List[str]]]:
+    outside: List[str] = []
+    ask: Optional[List[str]] = None
+    cur: Optional[List[str]] = None
+    for raw in stdout.replace("\r\n", "\n").split("\n"):
+        if cur is not None:
+            if raw == "ask-end":
+                if ask is None:
+                    ask = cur
+                cur = None
+            elif raw.startswith("ask| "):
+                cur.append(raw[5:])
+        elif raw == "ask-begin" or raw.startswith("ask-begin "):
+            cur = []
+        else:
+            outside.append(raw)
+    return outside, ask
+def _parse_wait_commit(stdout: str, branch: str) -> Tuple[Optional[str], bool]:
+    ref, found = f"refs/heads/{branch}", set()
+    for parts in ((s[10:].strip() if s.startswith("ls-remote:") else s).split() for raw in _split_wait_stdout(stdout)[0] if (s := raw.strip()) and not s.startswith(("dispatch-record", "{", "ask| "))):
+        found.update(sha for c in (([parts[0]] if len(parts) == 2 and parts[1] == ref else []) + [t.split("=", 1)[1] for t in parts if t.startswith(("commit=", "sha="))]) if (sha := accept._normalize_git_sha(c)))
+    return (None, True) if len(found) > 1 else ((next(iter(found)), False) if found else (None, False))
+
+
+def _parse_wait_usage(stdout: str) -> Optional[Dict[str, Any]]:
+    parsed: Dict[str, Any] = {}
+    for raw in _split_wait_stdout(stdout)[0]:
+        if not (s := raw.strip()) or s.startswith("dispatch-record"): continue
+        if s.startswith("usage={") and s.endswith("}") and (doc := exec_local._try_parse_json_obj(s[6:])) is not None:
+            items = [(k, v) for k, v in doc.items() if k in ("input_tokens", "output_tokens", "cost_usd", "duration_s", "source")]
+        elif s.startswith(("status=", "usage ")):
+            items = [("source" if k == "usage_source" else k, v) for k, sep, v in (t.partition("=") for t in s.split()) if sep and k in ("input_tokens", "output_tokens", "cost_usd", "duration_s", "usage_source")]
+        else: continue
+        for key, raw_v in items:
+            if isinstance(raw_v, bool): return None
+            if isinstance(raw_v, str) and key != "source":
+                try: val: Any = int(raw_v) if (key in ("input_tokens", "output_tokens") and raw_v.isdigit()) else (float(raw_v) if key in ("cost_usd", "duration_s") else None)
+                except ValueError: val = None
+            else: val = raw_v
+            if val is None or parsed.setdefault(key, val) != val: return None
+    return parsed or None
+def _ls_remote_commit(repo: Optional[str], branch: str, *, config_dir, git_runner) -> Tuple[Optional[str], Optional[str]]:
+    try:
+        lcfg = exec_local.load_local_exec_config(config_dir=config_dir)
+    except exec_local.ExecLocalError as exc:
+        return None, exc.code
+    if not repo or not accept._is_valid_push_url(url := lcfg.repo_push_urls.get(repo)):
+        return None, "missing_push_url"
+    with tempfile.TemporaryDirectory(prefix="workro-lsr-") as home:
+        res, err = accept._invoke_runner(git_runner, [lcfg.git_cmd, "-c", "protocol.ext.allow=never", "ls-remote", "--", url, f"refs/heads/{branch}"], cwd=home, env=accept._clean_git_env(home))
+    lines = [ln.strip().split() for ln in res.stdout.splitlines() if ln.strip()] if (not err and res and res.returncode == 0) else None
+    return (None, "ls_remote_failed") if lines is None else ((sha, None) if (len(lines) == 1 and len(lines[0]) == 2 and lines[0][1] == f"refs/heads/{branch}" and (sha := accept._normalize_git_sha(lines[0][0]))) else (None, "remote_commit_not_found"))
+_DISPATCH_EXIT_REASONS: Mapping[int, str] = {
+    2: "remote_dispatch_env", 3: "remote_dispatch_quota_low",
+    5: "remote_dispatch_orca_terminal", 6: "remote_dispatch_orca_terminal",
+    7: "remote_dispatch_orca_terminal", 8: "remote_dispatch_orca_terminal",
+    9: "remote_dispatch_model_check", 10: "remote_dispatch_untrusted_workspace",
+    64: "remote_dispatch_usage", 65: "remote_dispatch_secret_shape",
+    66: "remote_dispatch_egress_gate",
+}
+_STDERR_TAIL_LIMIT = 160
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_ASK_SEP_SPACE_RE = re.compile(r"[\u2028\u2029]")
+_ASK_LINE_SEP_RE = re.compile(r"\r\n|[\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+_STOP = r"\s\"'`<>()\[\]{}（）【】《》，。；：,;:"
+_PSTOP = rf"[^{_STOP}]"
+_URL_RE = re.compile(rf"(?i)\b(?:https?|ssh|git|ftp|sftp|file)://[^\s\"'`<>()\[\]{{}}（）【】《》，。；：]+")
+_PEM_RE = re.compile(r"(?i)-----BEGIN[^-\r\n]*-----|" + "PRI" + "VATE" + r"[\s_-]+" + "KE" + "Y")
+_SECRET_TOK_RE = re.compile(
+    r"(?<![A-Za-z0-9])" + "sk" + r"-[\w-]+"
+    r"|(?<![A-Za-z0-9_])(?:" + "|".join(["gh" + "p", "gh" + "o", "gh" + "u", "gh" + "s", "gh" + "r"]) + r")_[\w]+"
+    r"|(?<![A-Za-z0-9_])" + "github_" + "pat_" + r"[\w]+"
+    r"|(?<![A-Za-z0-9])" + "AK" + "IA" + r"[0-9A-Za-z]{4,}"
+    r"|(?<![A-Za-z0-9])" + "AI" + "za" + r"[0-9A-Za-z_-]{16,}"
+    r"|(?<![A-Za-z0-9_])xox[baprs]-[A-Za-z0-9-]+"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?\b"
+)
+_AUTH_HDR_RE = re.compile(r"(?i)\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._+/=-]+")
+_AUTH_KV_RE = re.compile(rf"(?i)\b(?:token|secret|password|passwd|private[_-]?key|api[_-]?key|access[_-]?key|auth(?:orization)?|credential|cookie|session[_-]?id)\s*[=:]\s*{_PSTOP}+")
+_EMAIL_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])[\w.%+-]+@[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?)*(?::{_PSTOP}+)?"
+)
+_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])~[^/{_STOP}]*/{_PSTOP}*"
+    rf"|(?<![A-Za-z0-9_])\.{{1,2}}/{_PSTOP}+"
+    rf"|(?<![A-Za-z0-9_])/{_PSTOP}+"
+    rf"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/]{_PSTOP}+"
+    r"|(?:[A-Za-z0-9._-]+/){2,}[A-Za-z0-9._-]+"
+    r"|\b[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,10}\b"
+)
+_IP_RE = re.compile(
+    r"(?i)\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b"
+    r"|\[[0-9a-f:]+:[0-9a-f:]+\](?::\d{1,5})?"
+    r"|(?<![A-Za-z0-9:])(?:(?:[0-9a-f]{1,4}:){1,7}:|::)[0-9a-f:]*[0-9a-f](?![A-Za-z0-9:])"
+    r"|(?<![A-Za-z0-9:])(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}(?![A-Za-z0-9:])"
+)
+_HOST_CTX_RE = re.compile(r"(?i)((?:--host|resolve\s+hostname|to\s+host)\s+|\b(?:host|hostname|server)\s*[=:]\s*|(?:转发到|服务器)\s*)([A-Za-z0-9][A-Za-z0-9._-]*)")
+_HOST_TLDS = "|".join((
+    "ts" + r"\." + "net", "local", "internal", "lan", "corp", "home", "arpa", "intranet", "localdomain",
+    "invalid", "test", "example", "localhost", "com", "net", "org", "io", "dev", "app", "cloud", "ai", "co",
+    "me", "edu", "gov", "mil", "int", "info", "biz", "xyz", "site", "online", "tech", "systems", "services",
+    "network", "host", "server", "cn", "uk", "de", "jp", "fr", "ca", "au", "us", "eu", "ru", "kr", "in", "sg", "hk", "tw", "nl", "se", "ch",
+))
+_HOST_TLD_RE = re.compile(r"(?i)(?<![A-Za-z0-9_.-])(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.(?:" + _HOST_TLDS + r"))(?::\d{1,5})?(?![A-Za-z0-9_.-])")
+_FILE_EXTS = frozenset({"json", "jsonl", "md", "sh", "py", "txt", "yaml", "yml", "toml", "log", "exp", "cfg", "ini", "conf", "env", "csv", "tsv"})
+_DOTTED_HOST_RE = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?){2,}(?::\d{1,5})?(?![A-Za-z0-9_.-])")
+_OPAQUE_TOK_RE = re.compile(r"[A-Za-z0-9_+/=-]{20,}")
+
+
+def _redact_dotted_host(match: re.Match) -> str:
+    tld = match.group(0).split(":", 1)[0].rsplit(".", 1)[-1].lower()
+    return "[redacted]" if (tld.isalpha() and len(tld) >= 2 and tld not in _FILE_EXTS) else match.group(0)
+
+
+def _redact_opaque_token(match: re.Match) -> str:
+    val = match.group(0)
+    if re.fullmatch(r"[0-9a-fA-F]{20,}", val):
+        return "[redacted]"
+    has_u, has_l, has_d = any(c.isupper() for c in val), any(c.islower() for c in val), any(c.isdigit() for c in val)
+    if has_d and (has_u or has_l) and (has_u or max((len(p) for p in val.split("-")), default=0) >= 16):
+        return "[redacted]"
+    if len(val) >= 32 and has_u and has_l and not re.fullmatch(r"(?:[A-Z][a-z]+){2,}", val):
+        return "[redacted]"
+    return val
+
+
+def _scrub_stderr_line(line: str, redact_literals: Sequence[str] = ()) -> str:
+    text = _CTRL_RE.sub(" ", _ANSI_RE.sub("", line))
+    for lit in sorted({s for s in redact_literals if isinstance(s, str) and s}, key=len, reverse=True):
+        pat = re.escape(lit) if ("/" in lit or "\\" in lit) else (rf"(?<![A-Za-z0-9._-]){re.escape(lit)}(?![A-Za-z0-9._-])" if len(lit) >= 2 else "")
+        if pat:
+            text = re.sub(pat, "[redacted]", text)
+    for rx in (_URL_RE, _AUTH_HDR_RE, _AUTH_KV_RE, _PEM_RE, _SECRET_TOK_RE, _EMAIL_RE, _PATH_RE, _IP_RE):
+        text = rx.sub("[redacted]", text)
+    text = _DOTTED_HOST_RE.sub(_redact_dotted_host, _HOST_TLD_RE.sub("[redacted]", _HOST_CTX_RE.sub(r"\1[redacted]", text)))
+    return " ".join(_OPAQUE_TOK_RE.sub(_redact_opaque_token, text).split())
+
+
+def _scrub_stderr_tail(stderr: str, redact_literals: Sequence[str] = (), *, limit: int = _STDERR_TAIL_LIMIT) -> str:
+    lines = [s for raw in stderr.splitlines() if (s := _scrub_stderr_line(raw, redact_literals))]
+    if not lines:
+        return "[redacted]" if stderr.strip() else ""
+    picked, total = [], 0
+    for ln in reversed(lines):
+        add = len(ln) + (2 if picked else 0)
+        if picked and total + add > limit:
+            break
+        picked.append(ln)
+        total += add
+    tail = "; ".join(reversed(picked))
+    if len(tail) > limit:
+        tail = tail[: max(1, limit - 3)].rstrip() + "..."
+    if any(pat.search(tail) for _, pat in _ledger._SENSITIVE_PATTERNS) or exec_local._contains_sensitive_ledger_value(tail):
+        return "[redacted]"
+    return tail
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int = _ledger.ASK_MAX_LINE_BYTES) -> str:
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return encoded.decode("utf-8")
+    cut = max_bytes
+    while cut > 0 and (encoded[cut] & 0xC0) == 0x80:
+        cut -= 1
+    return encoded[:cut].decode("utf-8")
+
+
+def _scrub_ask_lines(lines: Optional[Sequence[str]]) -> Optional[List[str]]:
+    if not lines:
+        return None
+    cleaned: List[str] = []
+    for raw in lines[:_ledger.ASK_MAX_LINES]:
+        text = _ASK_SEP_SPACE_RE.sub(" ", _ANSI_RE.sub("", raw))
+        text = "".join(ch for ch in text if not _ledger.is_disallowed_ask_char(ch))
+        for rx in (_AUTH_HDR_RE, _AUTH_KV_RE, _PEM_RE, _SECRET_TOK_RE):
+            text = rx.sub("[redacted]", text)
+        if any(pat.search(text) for kind, pat in _ledger._SENSITIVE_PATTERNS if kind.startswith("secret_")):
+            text = "[redacted]"
+        text = _truncate_utf8_bytes(text, _ledger.ASK_MAX_LINE_BYTES)
+        if any(pat.search(text) for kind, pat in _ledger._SENSITIVE_PATTERNS if kind.startswith("secret_")):
+            text = "[redacted]"
+        cleaned.append(text)
+    return cleaned
+
+
+def scrub_ask_text(raw: bytes | str) -> Optional[List[str]]:
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else raw
+    text = _ASK_LINE_SEP_RE.sub("\n", text)
+    lines = text[:-1].split("\n") if text.endswith("\n") else ([] if not text else text.split("\n"))
+    return _scrub_ask_lines(lines)
+
+
+def print_cloud_ask(
+    sd: str,
+    nid: str,
+    git_cmd: str,
+    push_url: str,
+    push_cred: Any,
+    env: Mapping[str, str],
+    repo_path: str,
+    latest_node_fn: Callable[[List[Dict[str, Any]], str], Tuple[Dict[str, Any], Dict[str, Any], bool]],
+    git_remote_opts_fn: Callable[[str, Any, Dict[str, str], str, Tuple[str, ...]], Tuple[List[str], Dict[str, str], Optional[str]]],
+) -> None:
+    try:
+        sub, rec, _ = latest_node_fn(_ledger.Ledger(sd).read_events(), nid)
+        wt = sub.get("worktree_path")
+        if isinstance(wt, str) and os.path.isabs(wt) and not os.path.islink(wt):
+            raw, err = accept._read_regular_bytes_nofollow(pathlib.Path(wt, "CLOUD_ASK.md"), max_bytes=65536, anchor_dir=pathlib.Path(wt))
+            if err is None and raw:
+                lines = scrub_ask_text(raw)
+                if lines and any(ln.strip() for ln in lines):
+                    print(f"CLOUD_ASK.md ({nid}):\n" + "\n".join(lines), file=sys.stderr)
+            return
+        branch = rec.get("branch") or sub.get("branch")
+        if accept._is_valid_branch_name(branch) and accept._is_valid_push_url(push_url):
+            with tempfile.TemporaryDirectory(prefix="workro-ask-") as tmp_dir:
+                cred_args, git_env, cred_err = git_remote_opts_fn(push_url, push_cred, dict(env), tmp_dir, (repo_path, tmp_dir))
+                if not cred_err:
+                    init_p = subprocess.run([git_cmd, "init", "-q", "--bare", tmp_dir], cwd=tmp_dir, env=git_env, capture_output=True, check=False, timeout=5)
+                    fetch_p = subprocess.run([git_cmd, "--git-dir", tmp_dir, "-c", "protocol.ext.allow=never", *cred_args, "fetch", "-q", "--depth=1", "--no-tags", "--", push_url, f"refs/heads/{branch}"], cwd=tmp_dir, env=git_env, capture_output=True, check=False, timeout=10) if init_p.returncode == 0 else None
+                    if fetch_p is not None and fetch_p.returncode == 0:
+                        cat = subprocess.run([git_cmd, "--git-dir", tmp_dir, "cat-file", "-p", "FETCH_HEAD:CLOUD_ASK.md"], cwd=tmp_dir, env=git_env, capture_output=True, check=False, timeout=5)
+                        if cat.returncode == 0 and cat.stdout:
+                            lines = scrub_ask_text(cat.stdout[:65536])
+                            if lines and any(ln.strip() for ln in lines):
+                                print(f"CLOUD_ASK.md ({nid}):\n" + "\n".join(lines), file=sys.stderr)
+    except Exception:
+        pass
+
+
+def latest_ask_lines(events: Sequence[Mapping[str, Any]], node_id: str) -> Optional[List[str]]:
+    si = next((i for i in range(len(events) - 1, -1, -1) if events[i].get("node") == node_id and events[i].get("type") == "submit" and events[i].get("status") == "submitted"), -1)
+    last = next((e for e in reversed(events[si + 1:] if si >= 0 else events) if e.get("node") == node_id and e.get("type") in ("receipt", "unknown_submitted")), None)
+    ask = last.get("ask_lines") if last and last.get("type") == "receipt" and last.get("exit_code") == 20 else None
+    return list(ask) if isinstance(ask, list) and ask and all(isinstance(x, str) for x in ask) else None
+
+
+def _dispatch_failure_reason(rc: int, stderr: str, *, redact_literals: Sequence[str] = ()) -> str:
+    base = _DISPATCH_EXIT_REASONS.get(rc, "remote_dispatch_nonzero_after_submit")
+    tail = _scrub_stderr_tail(stderr, redact_literals)
+    return f"{base}: {tail}" if tail else base
+
+
+def _cloud_task(task_id: str, attempt: int) -> str:
+    return task_id if attempt == 1 else f"{task_id}-attempt-{attempt}"
+
+
+def _host_binding(host: Optional[str]) -> str:
+    return HOST_BINDING_NONE if host is None else "remote_host_sha256:" + hashlib.sha256(host.encode()).hexdigest()
+
+
+def _decode_wait_stdout(raw: bytes) -> str:
+    """Decode stdout strictly as UTF-8 outside ask blocks, replacing invalid bytes only inside them."""
+    out: List[str] = []
+    in_ask = False
+    for raw_line in raw.split(b"\n"):
+        stripped = raw_line[:-1] if raw_line.endswith(b"\r") else raw_line
+        if in_ask:
+            if stripped == b"ask-end":
+                in_ask = False
+                out.append(raw_line.decode("utf-8"))
+            else:
+                out.append(raw_line.decode("utf-8", errors="replace"))
+        elif stripped == b"ask-begin" or stripped.startswith(b"ask-begin "):
+            in_ask = True
+            out.append(raw_line.decode("utf-8"))
+        else:
+            out.append(raw_line.decode("utf-8"))
+    return "\n".join(out)
+
+
+def _run_wait(argv, timeout, runner):
+    """Keep stdout bounded and drain only a rolling tail of untrusted stderr."""
+    env = exec_local._scrubbed_worker_env()
+    try:
+        if runner is not None:
+            res = exec_local._invoke_runner(runner, argv, cwd=None, env=env, timeout=timeout)
+            raw_err = res.stderr or ""
+            if len(raw_err) > 4096:
+                raw_err = raw_err[-4096:]
+                raw_err = raw_err.split("\n", 1)[1] if "\n" in raw_err else (raw_err.split(None, 1)[1] if any(c.isspace() for c in raw_err) else "[redacted]")
+            return res.returncode, res.stdout, raw_err, None
+        deadline = time.monotonic() + timeout
+        stdout, stderr, stderr_trimmed = bytearray(), bytearray(), False
+        with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env) as proc:
+            try:
+                with selectors.DefaultSelector() as sel:
+                    for stream in (proc.stdout, proc.stderr):
+                        sel.register(stream, selectors.EVENT_READ)
+                    while sel.get_map():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not (ready := sel.select(remaining)):
+                            raise subprocess.TimeoutExpired(argv, timeout)
+                        for key, _ in ready:
+                            chunk = os.read(key.fd, 8192)
+                            if not chunk:
+                                sel.unregister(key.fd)
+                            elif key.fileobj is proc.stderr:
+                                stderr.extend(chunk)
+                                if len(stderr) > 4096:
+                                    stderr_trimmed = True
+                                    del stderr[:-4096]
+                            else:
+                                stdout.extend(chunk)
+                                if len(stdout) > remote_adapter.DEFAULT_MAX_OUTPUT_BYTES:
+                                    return None, "", "", "output_too_large"
+                rc = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                err_text = stderr.decode(errors="replace")
+                if stderr_trimmed:
+                    err_text = err_text.split("\n", 1)[1] if "\n" in err_text else (err_text.split(None, 1)[1] if any(c.isspace() for c in err_text) else "[redacted]")
+                return rc, _decode_wait_stdout(bytes(stdout)), err_text, None
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    except UnicodeDecodeError:
+        return None, "", "", "invalid_utf8"
+    except subprocess.TimeoutExpired:
+        return None, "", "", "timeout"
+    except OSError as exc:
+        return None, "", "", "entry_exec_failed" if exec_local._is_pre_exec_os_error(exc) else "exec_error"
+    except Exception:
+        return None, "", "", "runner_error"
+
+
+def _wait_failure_reason(rc: int, stderr: str) -> str:
+    reason = {20: "needs_human", 24: "ref_scope_or_snapshot", 124: "timeout"}.get(rc, "failed")
+    # Copy only fixed diagnostic phrases. Paths, identifiers and arbitrary tokens
+    # may occur anywhere in legacy stderr, including in seemingly ordinary text.
+    phrases = ("缺少发起前引用快照", "missing refs-before snapshot", "远端引用越权变更或无法核查",
+               "需要人工介入", "连接中断", "connection refused", "permission denied", "超时")
+    for line in reversed(stderr.lower().splitlines()):
+        for phrase in phrases:
+            if phrase in line:
+                return f"{reason}: {phrase}"
+    return reason + (": [redacted]" if stderr.strip() else "")
+
+
+def _is_restricted(handover: Optional[Mapping[str, Any]], node: Optional[Mapping[str, Any]], events: Sequence[Mapping[str, Any]], node_id: Optional[str] = None) -> bool:
+    data, nids = (node.get("data") if isinstance(node, Mapping) else None), {x for x in (node_id, handover.get("node") if isinstance(handover, Mapping) else None) if x}
+    return ((handover is not None and handover.get("data_level") != "normal") or any(e.get("type") == "graph_accepted" and e.get("node") in nids and e.get("data_level", "normal") != "normal" for e in events) or (isinstance(node, Mapping) and node.get("data_level") not in (None, "normal")) or (isinstance(data, Mapping) and (data.get("task_local_only") is True or data.get("repo_class") not in (None, "normal") or bool(data.get("no_model_read")))))
+def _resolve_clock_ts(now: Optional[float] = None, clock: Optional[Callable[[], float]] = None) -> float:
+    if now is not None:
+        return exec_local._resolve_now(now)
+    if clock is not None:
+        val = clock()
+        if val is None:
+            raise exec_local.ExecLocalError("invalid timestamp", code="invalid_timestamp")
+        return exec_local._resolve_now(val)
+    return exec_local._resolve_now(None)
+
+
+def _format_utc_deadline(ts: float, wait_timeout_s: float) -> str:
+    try:
+        dt = datetime.datetime.fromtimestamp(ts + float(wait_timeout_s), tz=datetime.timezone.utc)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise exec_local.ExecLocalError("invalid timestamp", code="invalid_timestamp") from exc
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _compose_remote_prompt(
+    dispatch: exec_local.DispatchRecord,
+    handover: Optional[Mapping[str, Any]],
+    node: Optional[Mapping[str, Any]],
+    events: Sequence[Mapping[str, Any]],
+    wait_timeout_s: float = DEFAULT_COLLECT_TIMEOUT_S,
+    *,
+    now: Optional[float] = None,
+    clock: Optional[Callable[[], float]] = None,
+) -> str:
+    assert not _is_restricted(handover, node, events, dispatch.node_id), "remote prompt requires normal data_level"
+    pick = lambda k: (node.get(k) if isinstance(node, Mapping) and node.get(k) else None) or (handover.get(k) if isinstance(handover, Mapping) and handover.get(k) else None)
+    clean_cmds = lambda xs: [v.strip() for v in xs if isinstance(v, str) and v.strip()] if isinstance(xs, (list, tuple)) else []
+    verify, dl = clean_cmds(pick("verify_commands")) or clean_cmds(pick("acceptance")), pick("deadline")
+    deadline_utc = _format_utc_deadline(_resolve_clock_ts(now, clock), wait_timeout_s)
+    return "\n".join(
+        [
+            NO_REAL_SAMPLES_LINE,
+            f"{ALLOWED_FILES_PREFIX}{', '.join(dispatch.owned_files)}",
+            f"时间预算：{int(math.ceil(wait_timeout_s))}s",
+            f"{DEADLINE_UTC_PREFIX}{deadline_utc}",
+            "推送节奏与时间盒：每完成一组改动即推送进展，截止时间前完成最终推送并列出未完成项而非继续推进；不做无边界扫查，仅运行指定的定向测试",
+            ACCEPTANCE_ENV_LINE,
+        ]
+        + ([f"验收命令：{'; '.join(verify)}"] if verify else [])
+        + ([f"截止时间：{dl.strip()}"] if isinstance(dl, str) and dl.strip() else [])
+    ) + f"\n\n{dispatch.spec_text}"
+def _print_cloud_ask(wt: Optional[str]) -> None:
+    if wt and not (pair := accept._read_regular_bytes_nofollow(pathlib.Path(wt) / "CLOUD_ASK.md", max_bytes=65536, anchor_dir=pathlib.Path(wt)))[1] and pair[0]:
+        lines = scrub_ask_text(pair[0])
+        if lines and any(ln.strip() for ln in lines):
+            print("\n".join(lines), file=sys.stderr)
+def _event(rec: Any, placement: str, ts: float, ev_type: str, **extra: Any) -> Dict[str, Any]:
+    inc = extra.pop("include_fence", True)
+    base = exec_local._base_ledger_event(ev_type, rec, ts, include_fence=inc) if isinstance(rec, exec_local.DispatchRecord) else {"type": ev_type, "node": rec.node_id, "graph": rec.task_id, "feature": rec.task_id, "node_type": rec.node_type, "agent": rec.agent, "model": rec.model, "effort": rec.effort, "account": rec.account_handle, "family": rec.family, "attempt": rec.attempt_id, "timestamp": ts, "sample_ref": rec.dispatch_id, "branch": rec.branch, "repo": rec.target_repo_key, "sha": rec.base_sha, "fence": rec.fence if inc else None}
+    return {k: v for k, v in {**base, "placement": placement, "lane": rec.lane, "launch_model": rec.launch_model, **extra}.items() if v is not None}
+def _submit_state(events: Sequence[Mapping[str, Any]], ex: exec_local.ExecutionResult) -> Tuple[Optional[Mapping[str, Any]], Optional[str]]:
+    sub = next(((i, e) for i in range(len(events) - 1, -1, -1) for e in (events[i],) if e.get("type") == "submit" and (e.get("node"), e.get("attempt"), e.get("sample_ref")) == (ex.node_id, ex.attempt_id, ex.dispatch_id)), None)
+    after = [e for e in events[sub[0] + 1 :] if e.get("node") == ex.node_id] if sub else []
+    return (None, None) if not sub else (sub[1], ("unknown_submitted" if any(e.get("type") == "unknown_submitted" and e.get("fence") == ex.fence for e in after) else ("already_collected" if any(e.get("type") == "receipt" and e.get("status") != "backpressure" and (e.get("attempt"), e.get("sample_ref")) == (ex.attempt_id, ex.dispatch_id) for e in after) else None)))
+def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None) -> exec_local.ExecutionResult:
+    """Invoke operator-configured agy-dispatch.sh for non-local placement and record in ledger."""
+    if dispatch.launch_model is not None and not exec_local.valid_launch_model(dispatch.launch_model, dispatch.model):
+        return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="invalid_launch_model")
+    if dispatch.launch_model is not None:
+        try:
+            exec_local._validate_launch_model(dispatch.launch_model, dispatch.model, config_dir)
+        except exec_local.ExecLocalError as exc:
+            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=exc.code)
+    eff_timeout, eff_purpose = (exec_local.DEFAULT_EXEC_TIMEOUT_S if timeout_s is None else timeout_s), (purpose if purpose is not None else ((node.get("purpose") if isinstance(node, Mapping) and node.get("purpose") is not None else None) or f"{dispatch.node_type}:{dispatch.node_id}"))
+    with ledger.exclusive_lock():
+        cfg, cfg_err = load_remote_config(config_dir=config_dir, check_exec=(runner is None), lane=dispatch.lane)
+        block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
+        events, eff_base = ([] if block == "ledger_unreadable" else ledger.read_events()), ((node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None) or (cfg["base"] if cfg else None) or dispatch.base_sha)
+        err = ("invalid_timeout" if not vm_adapter._valid_timeout(eff_timeout) else "invalid_remote_placement" if (not _valid_tok(placement) or placement == "local" or exec_local._contains_sensitive_ledger_value(placement)) else "ledger_unreadable" if block == "ledger_unreadable" else "data_level_local_only" if _is_restricted(handover, node, events, dispatch.node_id) else (cfg_err or "invalid_exec_config") if (cfg_err or not cfg)
+               else "missing_repo_or_base" if (not dispatch.target_repo_key or not eff_base) else "invalid_remote_base" if not _valid_tok(eff_base) else "missing_owned_files" if (dispatch.node_type == "implement" and not dispatch.owned_files) else "invalid_owned_files" if any(not _valid_tok(f) or f.startswith("/") for f in dispatch.owned_files) else "invalid_purpose" if (not exec_local._is_canonical_str(eff_purpose) or exec_local._contains_secret_shape(eff_purpose)) else block or (pre_submit_check() if pre_submit_check else None) or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, dispatch.launch_model or dispatch.model, eff_base, eff_purpose, cfg["where"], cfg["worktree"]) + ((cfg["host"],) if cfg["host"] is not None else ())) else None))
+        if err:
+            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=(err == block and block != "ledger_unreadable"), reason=err)
+        try:
+            ts = _resolve_clock_ts(now, clock)
+            prompt = _compose_remote_prompt(dispatch, handover, node, events, cfg["wait_timeout_s"], now=ts)
+            spec_file = exec_local._write_spec_file(_ledger.resolve_state_dir(ledger.state_dir), dataclasses.replace(dispatch, spec_text=prompt), readonly_review=(dispatch.node_type == "review"))
+        except (exec_local.ExecLocalError, _ledger.LedgerError, OSError) as exc:
+            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else "spec_setup_failed")))
+        task = _cloud_task(dispatch.task_id, dispatch.attempt_id)
+        binding = _host_binding(cfg["host"])
+        if dispatch.attempt_id > 1:
+            binding += ":attempt_task"
+        host_args = ["--host", cfg["host"]] if cfg["host"] is not None else []
+        argv = [cfg["script"], *host_args, "--where", cfg["where"], "--worktree", cfg["worktree"], "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.launch_model or dispatch.model, "--base", eff_base, "--purpose", eff_purpose]
+        ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg["script"])))
+        rc, stdout, stderr, run_err = _run_wait(argv, float(eff_timeout), runner)
+        if run_err == "entry_exec_failed":
+            ledger.append(_event(dispatch, placement, ts, "receipt", include_fence=False, state="before_submit_point", status="before_submit_point", reason="before_submit_point:remote_dispatch_exec_failed"))
+            return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False, retryable=True, slot_kept=False, spec_file=spec_file, submit_point=SUBMIT_POINT, reason="remote_dispatch_exec_failed")
+        term, br, parse_err = _parse_dispatch_stdout(stdout) if (run_err is None and rc == 0) else (None, None, None)
+        unk = (
+            f"remote_dispatch_{run_err or 'error'}" if (run_err is not None or rc is None)
+            else (_dispatch_failure_reason(rc, stderr, redact_literals=tuple(x for x in (cfg["host"], cfg["worktree"], cfg["script"]) if x)) if rc != 0
+                  else (parse_err or (None if (term and br) else "invalid_remote_output")))
+        )
+        if unk or not term or not br:
+            ledger.append_many([_event(dispatch, placement, ts, "submit", state="submitted", status="submitted", sample_ref=term), _event(dispatch, placement, ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=unk, sample_ref=term, exit_code=rc)])
+            return exec_local._result_from_dispatch(dispatch, status="unknown_submitted", submitted=None, retryable=False, slot_kept=True, dispatch_id=term, spec_file=spec_file, submit_point=SUBMIT_POINT, reason=unk, exit_code=rc)
+        ledger.append(_event(sub := dataclasses.replace(dispatch, branch=br), placement, ts, "submit", state="submitted", status="submitted", sample_ref=term, branch=br, exit_code=0, reason=binding))
+        return exec_local._result_from_dispatch(sub, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=term, spec_file=spec_file, submit_point=SUBMIT_POINT, exit_code=0)
+def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Ledger, timeout_s: Optional[float] = None, placement=None, config_dir=None, runner=None, git_runner=None, now=None) -> CollectResult:
+    """Run `agy-dispatch.sh wait`, resolve commit SHA, and record result in ledger."""
+    term, tid, br, refuse = execution.dispatch_id, execution.task_id, execution.branch, (lambda r: CollectResult("refused", execution.dispatch_id, execution.task_id, execution.branch, None, r))
+    cfg, cfg_err = load_remote_config(config_dir=config_dir, check_exec=(runner is None), lane=execution.lane)
+    try:
+        ts, ids_ok = exec_local._resolve_now(now), bool(term and tid and br and remote_adapter.validate_handle(term) and exec_local._validate_identifier(tid, "task_id") and accept._is_valid_branch_name(br) and not exec_local._contains_sensitive_ledger_value(br))
+    except (ValueError, exec_local.ExecLocalError):
+        ts, ids_ok = None, False
+    eff_t = (cfg["wait_timeout_s"] if cfg else None) if timeout_s is None else timeout_s
+    if (err := ("not_submitted" if (execution.status != "submitted" or execution.submitted is not True or not (term and tid and br)) else "invalid_timeout" if (timeout_s is not None and not _valid_wait_timeout(timeout_s)) else "invalid_collect_args" if (not ids_ok or ts is None) else (cfg_err or "invalid_exec_config") if (cfg_err or not cfg) else None)):
+        return refuse(err)
+    with ledger.exclusive_lock():
+        sub_ev, st_err = _submit_state(ledger.read_events(), execution)
+        if st_err:
+            return refuse(st_err)
+        # Old submissions predate host binding and use the operator-configured host.
+        bound_host = sub_ev.get("reason", "") if sub_ev else ""
+        # Earlier versions used the unsuffixed task even for attempts >= 2.
+        task = tid
+        if bound_host.endswith(":attempt_task"):
+            bound_host = bound_host.removesuffix(":attempt_task")
+            task = _cloud_task(tid, execution.attempt_id)
+        if (bound_host.startswith("remote_host_sha256:") or bound_host == HOST_BINDING_NONE) and bound_host != _host_binding(cfg["host"]):
+            return refuse("remote_host_changed")
+        eff_placement, wt_path = (placement or (sub_ev.get("placement") if sub_ev else None) or execution.lane or "remote"), (execution.worktree_path or (sub_ev.get("worktree_path") if sub_ev else None))
+        submit_ts = sub_ev.get("timestamp") if sub_ev else None
+    host_args = ["--host", cfg["host"]] if cfg["host"] is not None else []
+    argv = [cfg["script"], "wait", *host_args, "--terminal", term, "--task", task,
+            "--timeout", str(max(1, math.ceil(eff_t)))]
+    if any("\x00" in arg or exec_local._contains_secret_shape(arg) for arg in argv):
+        return refuse("secret_in_argv")
+    rc, stdout, stderr, run_err = _run_wait(argv, float(eff_t), runner)
+    rec_ts = ts if now is not None else time.time()
+    sha, bad = _parse_wait_commit(stdout, br) if (run_err is None and rc == 0) else (None, False)
+    commit_sha, commit_err = (None, "conflicting_remote_commit") if bad else ((sha, None) if (sha or run_err is not None or rc != 0) else _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner))
+    raw_ask = _split_wait_stdout(stdout)[1] if (run_err is None and rc == 20) else None
+    if (run_err is not None or rc != 0 or commit_err is not None) and raw_ask is None:
+        _print_cloud_ask(wt_path)
+    with ledger.exclusive_lock():
+        if (re_err := _submit_state(ledger.read_events(), execution)[1]):
+            return refuse(re_err)
+        if run_err is not None or rc is None or commit_err is not None:
+            ledger.append(_event(execution, eff_placement, rec_ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=(reason := f"collect_{commit_err or run_err or 'error'}"), exit_code=rc))
+            return CollectResult("needs_human" if run_err == "timeout" else "failed", term, tid, br, rc, reason)
+        outcome, st = ("pushed", "completed") if rc == 0 else (("needs_human", "needs_human") if rc == 20 else ("failed", "failed"))
+        reason = "pushed" if rc == 0 else _wait_failure_reason(rc, stderr)
+        # Backpressure receipts keep the scheduler's active submit bound to this terminal.
+        retry_wait = rc in (20, 24)
+        usage = exec_local._build_usage(_parse_wait_usage(stdout), duration_s=exec_local._compute_duration_s(submit_ts, rec_ts), default_source="remote_script")
+        ask_lines = _scrub_ask_lines(raw_ask) if rc == 20 else None
+        ledger.append(_event(execution, eff_placement, rec_ts, "receipt",
+                             state="retryable_failed" if retry_wait else st,
+                             status="backpressure" if retry_wait else st,
+                             reason=reason, exit_code=rc, commit=commit_sha, usage=usage, ask_lines=ask_lines))
+        return CollectResult(outcome, term, tid, br, rc, reason, commit_sha)
+
+
+def load_submitted_remote_execution(
+    events: Sequence[Mapping[str, Any]], node_id: str
+) -> Tuple[Optional[exec_local.ExecutionResult], Optional[str], Optional[str]]:
+    """Load the pending non-local submitted ExecutionResult for node_id from ledger events."""
+    if not exec_local._is_canonical_str(node_id):
+        return None, None, "invalid_node_id"
+    claim_idx = next((i for i in range(len(events) - 1, -1, -1) for ev in (events[i],) if ev.get("type") == "claim" and ev.get("node") == node_id and ev.get("status") not in ("heartbeat", "write_ahead") and ev.get("state") != "write_ahead"), -1)
+    claim_ev = events[claim_idx] if claim_idx >= 0 else None
+    claim_fence, claim_attempt = (claim_ev.get("fence"), claim_ev.get("attempt")) if claim_ev is not None else (None, None)
+    tail = events[claim_idx + 1:] if claim_idx >= 0 else events
+    route_ev = next((ev for ev in reversed(tail) if ev.get("type") == "route" and ev.get("node") == node_id and (claim_fence is None or ev.get("fence") in (None, claim_fence))), None)
+    if route_ev is not None and route_ev.get("placement") == "local":
+        return None, None, "local_placement"
+    sub_pair = next(((i, ev) for i in range(len(tail) - 1, -1, -1) for ev in (tail[i],) if ev.get("type") == "submit" and ev.get("node") == node_id and ev.get("status") == "submitted" and ev.get("state") in (None, "submitted") and (claim_fence is None or ev.get("fence") == claim_fence) and (claim_attempt is None or ev.get("attempt") == claim_attempt)), None)
+    if sub_pair is None:
+        if any(ev.get("type") == "unknown_submitted" and ev.get("node") == node_id for ev in events):
+            return None, None, "unknown_submitted"
+        return None, None, ("not_submitted" if any(ev.get("node") == node_id for ev in events) else "unknown_node")
+    sub_idx, sub_ev = sub_pair
+    placement, lane = sub_ev.get("placement"), sub_ev.get("lane")
+    if placement == "local" or placement in exec_local.LOCAL_LANES or not exec_local._is_canonical_str(lane):
+        return None, None, "local_placement"
+    if not _valid_tok(placement) or (route_ev is not None and (route_ev.get("placement") != placement or route_ev.get("lane") != lane)):
+        return None, None, "invalid_remote_submit"
+    after = [ev for ev in tail[sub_idx + 1:] if ev.get("node") == node_id]
+    sub_fence, sub_att, sub_did = sub_ev.get("fence"), sub_ev.get("attempt"), sub_ev.get("sample_ref")
+    if any(ev.get("type") == "unknown_submitted" and ev.get("node") == node_id for ev in events):
+        return None, None, "unknown_submitted"
+    if any(ev.get("type") == "receipt" and (ev.get("attempt"), ev.get("sample_ref")) == (sub_att, sub_did) and ev.get("status") not in ("before_submit_point", "backpressure") for ev in after):
+        return None, None, "already_collected"
+    if any(ev.get("type") in ("release", "reject") and (sub_fence is None or ev.get("fence") in (None, sub_fence)) for ev in after):
+        return None, None, "not_submitted"
+    task_id, branch = sub_ev.get("graph") or sub_ev.get("feature"), sub_ev.get("branch")
+    if not (exec_local._is_canonical_str(sub_did) and exec_local._is_canonical_str(task_id) and exec_local._is_canonical_str(branch) and exec_local._is_strict_int(sub_att) and sub_att >= 1):
+        return None, None, "invalid_remote_submit"
+    raw_wt = sub_ev.get("worktree_path")
+    return exec_local.ExecutionResult(
+        status="submitted", submitted=True, retryable=False, slot_kept=True, lane=lane, node_id=node_id,
+        task_id=task_id, attempt_id=sub_att, dispatch_id=sub_did,
+        worktree_path=(raw_wt if exec_local._is_canonical_str(raw_wt) else None),
+        base_sha=sub_ev.get("sha"), target_repo_key=sub_ev.get("repo"), node_type=sub_ev.get("node_type"),
+        agent=sub_ev.get("agent"), model=sub_ev.get("model"), effort=sub_ev.get("effort"),
+        launch_model=sub_ev.get("launch_model"),
+        account_handle=sub_ev.get("account"), family=sub_ev.get("family"), fence=sub_fence, branch=branch,
+    ), placement, None

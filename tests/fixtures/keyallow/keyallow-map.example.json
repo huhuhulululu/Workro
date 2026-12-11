@@ -1,0 +1,11 @@
+{
+  "lanes": {
+    "codex": "codex",
+    "grok": "grok",
+    "cursor": "cursor",
+    "agy": "agy-cli",
+    "claude": "anthropic",
+    "openai": "openai",
+    "anthropic": "anthropic"
+  }
+}

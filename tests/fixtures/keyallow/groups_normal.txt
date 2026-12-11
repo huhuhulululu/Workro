@@ -1,0 +1,5 @@
+  主组 Alpha               group/alpha   order · stays turn     gw/codex/model-x@256k:xhigh → off/codex/model-x → gw/openai/model-x (not served: OpenAI (key) is off)
+  Model Name 5.2 found     auto/beta     fast · stays turn      gw/grok/model-y:low · gw/cursor/model-z@128k · cursor/model-z
+  Group Gamma              group/gamma   smart                  gw/agy-cli/model-w → anthropic/model-v (not served: Provider (beta) is off)
+  Group Delta              group/delta   order no member ready  gw/openai/model-u (not served) · openai/model-u (not served: Direct is off)
+  Group Epsilon            auto/epsilon  pace no member ready   gw/codex/model-x:low · agy-cli/model-w

@@ -1,0 +1,558 @@
+"""Append-only JSONL ledger with single-writer flock and strict whitelist validation."""
+
+from contextlib import contextmanager
+import fcntl
+import json
+import math
+import os
+import re
+import threading
+import time
+import unicodedata
+from .types import valid_launch_model
+
+EVENT_TYPES = frozenset(
+    {
+        "handover",
+        "supervisor_message",
+        "graph_accepted",
+        "graph_rejected",
+        "claim",
+        "route",
+        "submit",
+        "receipt",
+        "unknown_submitted",
+        "review",
+        "accept",
+        "reject",
+        "pr_opened",
+        "pr_open_failed",
+        "product_check",
+        "merge",
+        "cancel",
+        "release",
+        "worker_release",
+    }
+)
+
+_NODE_TYPES = frozenset(
+    {"implement", "review", "diagnose", "host_accept", "merge", "replay"}
+)
+_RISK_LEVELS = frozenset({"small", "normal", "high"})
+_READINGS_STATES = frozenset({"enough", "exhausted", "unknown"})
+REVIEW_VERDICTS = frozenset({"approve", "reject", "unparseable", "missing", "late"})
+_REVIEW_NONCE_RE = re.compile(r"^[0-9a-f]{24,64}$")
+_GIT_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+_VERDICT_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_REVIEW_DISPATCH_KEYS = frozenset({"review_nonce", "receipt_sha", "dispatched_agent_id", "review_verdict_file"})
+_REVIEW_RECEIPT_KEYS = frozenset({"review_verdict", "review_findings"})
+
+# Assemble sensitive detection patterns from fragments so static repo boundary
+# scanners never flag literals inside this module.
+_SK_PREFIX = "sk" + "-"
+_GH_PREFIXES = "|".join(
+    ["gh" + "p", "gh" + "o", "gh" + "u", "gh" + "s", "gh" + "r"]
+)
+_GHPAT_PREFIX = "github_" + "pat_"
+_AKIA_PREFIX = "AK" + "IA"
+_PRIVATE_KEY_PREFIX = "PRI" + "VATE"
+_PRIVATE_KEY_SUFFIX = "KE" + "Y"
+_PATH_ROOTS = "|".join(["Us" + "ers", "ho" + "me", "pri" + "vate", "va" + "r"])
+_TS_NET_SUFFIX = r"\." + "ts" + r"\." + "net"
+
+_SENSITIVE_PATTERNS = (
+    (
+        "secret_sk",
+        re.compile(
+            r"(?<![A-Za-z0-9])" + re.escape(_SK_PREFIX) + r"[\w-]+", re.UNICODE
+        ),
+    ),
+    (
+        "secret_github",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:"
+            + _GH_PREFIXES
+            + r")_[\w]+|(?<![A-Za-z0-9_])"
+            + re.escape(_GHPAT_PREFIX)
+            + r"[\w]+",
+            re.UNICODE,
+        ),
+    ),
+    (
+        "secret_akia",
+        re.compile(r"(?<![A-Za-z0-9])" + _AKIA_PREFIX + r"[0-9A-Za-z]{4,}"),
+    ),
+    (
+        "secret_private_key",
+        re.compile(r"(?i)" + _PRIVATE_KEY_PREFIX + r"[\s_-]+" + _PRIVATE_KEY_SUFFIX),
+    ),
+    (
+        "email",
+        # Anchored local-part start: a long no-@ run fails in O(N), not O(N^2).
+        re.compile(r"(?<![\w.%+-])[\w.%+-]+@[\w-]+(?:\.[\w-]+)+", re.UNICODE),
+    ),
+    (
+        "abs_path",
+        re.compile(r"(?i)/(?:" + _PATH_ROOTS + r")/"),
+    ),
+    (
+        "tilde_path",
+        re.compile(r"(?<![A-Za-z0-9_])~[^/\s]*/"),
+    ),
+    (
+        "tailnet_host",
+        re.compile(r"(?i)" + _TS_NET_SUFFIX + r"\b"),
+    ),
+)
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00\r\n]")
+ASK_MAX_LINES = 60
+ASK_MAX_LINE_BYTES = 400
+_REMOTE_ID_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_HANDLE_VAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_USAGE_SCHEMA = {"input_tokens": ("nonneg_int", None), "output_tokens": ("nonneg_int", None),
+                 "cost_usd": ("nonneg_num", None), "duration_s": ("nonneg_num", None), "source": ("str", None)}
+
+# Declared schema per top-level whitelisted key.
+# Kinds:
+#   "str"            : non-empty str
+#   "enum:<set>"     : non-empty str in enum set
+#   "pos_int"        : strict int (not bool) >= 1
+#   "int"            : strict int (not bool)
+#   "nonneg_num"     : strict int|float (not bool), finite, >= 0
+#   "time"           : finite nonneg int|float (not bool) OR non-empty str
+#   "bool"           : strict bool
+#   "excluded_list"  : list of dicts with exact keys {"cand": str, "reason": str}
+_FIELD_SCHEMAS = {
+    "type": ("enum", EVENT_TYPES),
+    "node": ("str", None),
+    "graph": ("str", None),
+    "writer_node_id": ("str", None),
+    "repo": ("str", None),
+    "node_type": ("enum", _NODE_TYPES),
+    "risk": ("enum", _RISK_LEVELS),
+    "placement": ("str", None),
+    "agent": ("str", None),
+    "model": ("str", None),
+    "launch_model": ("str", None),
+    "effort": ("str", None),
+    "account": ("str", None),
+    "family": ("str", None),
+    "acceptance": ("str_list", None),
+    "data_level": ("enum", frozenset({"normal", "phi", "local_only"})),
+    "feature": ("str", None),
+    "sample_ref": ("str", None),
+    "attempt": ("pos_int", None),
+    "fence": ("pos_int", None),
+    "timestamp": ("time", None),
+    "expires_at": ("time", None),
+    "lease_until": ("time", None),
+    "exit_code": ("int", None),
+    "pr": ("pos_int", None),
+    "pr_number": ("pos_int", None),
+    "commit": ("str", None),
+    "sha": ("str", None),
+    "diff_sha256": ("str", None),
+    "readings_state": ("enum", _READINGS_STATES),
+    "state": ("str", None),
+    "reason": ("str", None),
+    "status": ("str", None),
+    "single_legal_candidate": ("bool", None),
+    "lock_wait_s": ("nonneg_num", None),
+    "excluded": ("excluded_list", {"cand": ("str", None), "reason": ("str", None)}),
+    "draft_count": ("int", None),
+    "draft_state": ("enum", frozenset({"open", "closed"})),
+    "split_sha256": ("str", None),
+    "plan_digest": ("str", None),
+    "lane": ("str", None),
+    "branch": ("str", None),
+    "dispatched_at": ("time", None),
+    "review_plan": ("str", None),
+    "report_path": ("rel_path", None),
+    "worktree_path": ("abs_runtime_path", None),
+    "worktree_handle": ("handle", None),
+    "usage": ("dict", _USAGE_SCHEMA),
+    "ask_lines": ("ask_lines", None),
+    "review_nonce": ("review_nonce", None),
+    "receipt_sha": ("git_sha", None),
+    "dispatched_agent_id": ("handle", None),
+    "review_verdict_file": ("verdict_file", None),
+    "review_verdict": ("enum", REVIEW_VERDICTS),
+    "review_findings": ("review_findings", None),
+    "http_status": ("http_status", None),
+    "remote_id": ("remote_id", None),
+    "target_branch": ("branch_name", None),
+}
+
+ALLOWED_KEYS = frozenset(_FIELD_SCHEMAS.keys())
+
+
+class LedgerError(ValueError):
+    """Raised when a ledger path, event schema, or sensitive-value check fails."""
+
+
+def _is_strict_int(val):
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_finite_number(val):
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+    )
+
+
+def is_disallowed_ask_char(ch):
+    return ch != "\t" and unicodedata.category(ch) in ("Cc", "Cf")
+
+
+def has_disallowed_control_or_format_char(text, *, allow_tab_newline=False):
+    for ch in text:
+        if allow_tab_newline and ch in ("\t", "\n"):
+            continue
+        if unicodedata.category(ch) in ("Cc", "Cf") or ch in ("\u2028", "\u2029"):
+            return True
+    return False
+
+
+def _scan_raw_string(key, value):
+    if _CONTROL_CHAR_RE.search(value):
+        raise LedgerError(f"disallowed control character in field {key!r}")
+    for kind, pattern in _SENSITIVE_PATTERNS:
+        if pattern.search(value):
+            raise LedgerError(f"sensitive value ({kind}) rejected in field {key!r}")
+
+
+def _validate_scalar(key, value, kind, param):
+    if value is None:
+        raise LedgerError(f"field {key!r} must not be None")
+    if isinstance(value, (dict, list, tuple, set)):
+        raise LedgerError(f"undeclared nested container in field {key!r}")
+
+    if kind == "str":
+        if not isinstance(value, str) or not value.strip():
+            raise LedgerError(f"field {key!r} must be a non-empty string")
+        _scan_raw_string(key, value)
+        return
+
+    if kind == "rel_path":
+        if not isinstance(value, str) or not value or value != value.strip():
+            raise LedgerError(f"field {key!r} must be a canonical relative path")
+        _scan_raw_string(key, value)
+        if value.startswith("/") or value.startswith("~") or "\\" in value or ":" in value.split("/", 1)[0]:
+            raise LedgerError(f"field {key!r} must be state-dir-relative, not absolute")
+        if any(part in ("", ".", "..") for part in value.split("/")):
+            raise LedgerError(f"field {key!r} contains invalid relative path segment")
+        return
+
+    if kind == "abs_runtime_path":
+        if not isinstance(value, str) or not value or value != value.strip():
+            raise LedgerError(f"field {key!r} must be a canonical absolute runtime path")
+        if _CONTROL_CHAR_RE.search(value):
+            raise LedgerError(f"disallowed control character in field {key!r}")
+        for pat_kind, pattern in _SENSITIVE_PATTERNS:
+            if pat_kind == "abs_path":
+                continue
+            if pattern.search(value):
+                raise LedgerError(f"sensitive value ({pat_kind}) rejected in field {key!r}")
+        if not value.startswith("/") or "\\" in value or any(part == ".." for part in value.split("/")):
+            raise LedgerError(f"field {key!r} must be a clean absolute path")
+        return
+
+    if kind == "enum":
+        if not isinstance(value, str) or value not in param:
+            raise LedgerError(f"invalid value for enum field {key!r}: {value!r}")
+        _scan_raw_string(key, value)
+        return
+
+    if kind == "handle":
+        if not isinstance(value, str) or ".." in value or not _HANDLE_VAL_RE.fullmatch(value):
+            raise LedgerError(f"field {key!r} must be a non-path handle")
+        _scan_raw_string(key, value)
+        return
+    if kind == "review_nonce":
+        if not isinstance(value, str) or len(value) % 2 != 0 or not _REVIEW_NONCE_RE.fullmatch(value):
+            raise LedgerError(f"field {key!r} must be a lowercase hex nonce of >= 96 bits")
+        return
+    if kind == "git_sha":
+        if not isinstance(value, str) or not _GIT_SHA_RE.fullmatch(value) or not value.strip("0"):
+            raise LedgerError(f"field {key!r} must be a non-zero lowercase hex git SHA")
+        return
+    if kind == "verdict_file":
+        if (
+            not isinstance(value, str)
+            or ".." in value
+            or has_disallowed_control_or_format_char(value)
+            or not _VERDICT_FILE_RE.fullmatch(value)
+        ):
+            raise LedgerError(f"field {key!r} must be a single safe relative filename")
+        _scan_raw_string(key, value)
+        return
+    if kind == "http_status":
+        if not _is_strict_int(value) or not 100 <= value <= 599:
+            raise LedgerError(f"field {key!r} must be an int HTTP status in 100..599")
+        return
+    if kind == "remote_id":
+        if not isinstance(value, str) or not _REMOTE_ID_RE.fullmatch(value):
+            raise LedgerError(f"field {key!r} must be 64 lower-case hex characters")
+        return
+    if kind == "branch_name":
+        from .accept import _is_valid_branch_name  # lazy: accept imports ledger
+
+        if not isinstance(value, str) or len(value) > 255 or not _is_valid_branch_name(value):
+            raise LedgerError(f"field {key!r} must be a valid branch name")
+        _scan_raw_string(key, value)
+        return
+    if kind == "pos_int":
+        if not _is_strict_int(value) or value < 1:
+            raise LedgerError(f"field {key!r} must be an int >= 1")
+        return
+    if kind == "nonneg_int":
+        if not _is_strict_int(value) or value < 0:
+            raise LedgerError(f"field {key!r} must be an int >= 0")
+        return
+
+    if kind == "int":
+        if not _is_strict_int(value):
+            raise LedgerError(f"field {key!r} must be an int")
+        return
+
+    if kind == "nonneg_num":
+        if not _is_finite_number(value) or value < 0:
+            raise LedgerError(f"field {key!r} must be a finite number >= 0")
+        return
+
+    if kind == "bool":
+        if not isinstance(value, bool):
+            raise LedgerError(f"field {key!r} must be a bool")
+        return
+
+    if kind == "time":
+        if isinstance(value, str):
+            if not value.strip():
+                raise LedgerError(f"field {key!r} must be a non-empty timestamp")
+            _scan_raw_string(key, value)
+            return
+        if _is_finite_number(value) and value >= 0:
+            return
+        raise LedgerError(f"field {key!r} must be a finite number >= 0 or ISO string")
+
+    raise LedgerError(f"unknown schema kind {kind!r} for field {key!r}")
+
+
+def _validate_dict_against_schema(obj, schema, *, path_prefix="", require_all=False):
+    if not isinstance(obj, dict):
+        raise LedgerError(f"expected dict at {path_prefix or 'event'}")
+    for k in obj:
+        if not isinstance(k, str):
+            raise LedgerError(f"non-string key {k!r} at {path_prefix or 'event'}")
+        if k not in schema:
+            full = f"{path_prefix}.{k}" if path_prefix else k
+            raise LedgerError(f"unknown event key: {full!r}")
+    if require_all:
+        missing = [k for k in schema if k not in obj]
+        if missing:
+            raise LedgerError(
+                f"missing required keys at {path_prefix or 'event'}: {missing!r}"
+            )
+    for k, v in obj.items():
+        full = f"{path_prefix}.{k}" if path_prefix else k
+        kind, param = schema[k]
+        if kind == "excluded_list":
+            if not isinstance(v, list):
+                raise LedgerError(f"field {full!r} must be a list")
+            for idx, item in enumerate(v):
+                _validate_dict_against_schema(
+                    item,
+                    param,
+                    path_prefix=f"{full}[{idx}]",
+                    require_all=True,
+                )
+        elif kind == "str_list":
+            if not isinstance(v, list) or not v or not all(isinstance(item, str) and item for item in v):
+                raise LedgerError(f"field {full!r} must be a non-empty string list")
+        elif kind in ("ask_lines", "review_findings"):
+            if not isinstance(v, list) or not 1 <= len(v) <= ASK_MAX_LINES or not all(isinstance(item, str) for item in v):
+                raise LedgerError(f"field {full!r} must be 1..{ASK_MAX_LINES} strings of at most {ASK_MAX_LINE_BYTES} UTF-8 bytes")
+            for item in v:
+                try:
+                    item_bytes = len(item.encode("utf-8"))
+                except UnicodeEncodeError as exc:
+                    raise LedgerError(f"invalid unicode in field {full!r}") from exc
+                if item_bytes > ASK_MAX_LINE_BYTES:
+                    raise LedgerError(f"field {full!r} must be 1..{ASK_MAX_LINES} strings of at most {ASK_MAX_LINE_BYTES} UTF-8 bytes")
+                bad_chars = (
+                    has_disallowed_control_or_format_char(item, allow_tab_newline=True)
+                    if kind == "review_findings"
+                    else any(is_disallowed_ask_char(ch) for ch in item)
+                )
+                if bad_chars:
+                    raise LedgerError(f"disallowed control or format character in field {full!r}")
+                for pat_kind, pattern in _SENSITIVE_PATTERNS:
+                    if pat_kind.startswith("secret_") and pattern.search(item):
+                        raise LedgerError(f"sensitive value ({pat_kind}) rejected in field {full!r}")
+        elif kind == "dict":
+            if not isinstance(v, dict) or not v:
+                raise LedgerError(f"field {full!r} must be a non-empty dict")
+            _validate_dict_against_schema(v, param, path_prefix=full, require_all=False)
+        else:
+            _validate_scalar(full, v, kind, param)
+
+
+def validate_event(event):
+    """Validate an event dict recursively against the Plan §10.1/§18 whitelist."""
+    if not isinstance(event, dict):
+        raise LedgerError("event must be a dict")
+    if "type" not in event:
+        raise LedgerError("event missing required 'type'")
+    if event.get("type") == "submit" and event.get("node_type") == "review" and "worktree_path" in event:
+        raise LedgerError("review submit must not carry absolute worktree_path")
+    if "launch_model" in event and not valid_launch_model(event["launch_model"], event.get("model")):
+        raise LedgerError("invalid launch_model for model")
+    if "ask_lines" in event and not (
+        event.get("type") == "receipt"
+        and _is_strict_int(event.get("exit_code"))
+        and event.get("exit_code") == 20
+    ):
+        raise LedgerError("ask_lines is only allowed on receipt events with exit_code == 20")
+    if _REVIEW_DISPATCH_KEYS.intersection(event) and not (
+        event.get("node_type") == "review"
+        and event.get("type") in ("submit", "unknown_submitted", "receipt")
+    ):
+        raise LedgerError("review dispatch fields are only allowed on review submit/unknown_submitted/receipt events")
+    if _REVIEW_RECEIPT_KEYS.intersection(event) and not (
+        event.get("node_type") == "review" and event.get("type") == "receipt"
+    ):
+        raise LedgerError("review_verdict and review_findings are only allowed on review receipt events")
+    if event.get("type") == "submit" and "review_nonce" in event:
+        exp = event.get("expires_at")
+        if not _is_finite_number(exp) or exp < 0:
+            raise LedgerError("review submit with review_nonce requires finite non-negative expires_at")
+    _validate_dict_against_schema(event, _FIELD_SCHEMAS, require_all=False)
+    return event
+
+
+def _is_inside_git_work_tree(path):
+    resolved = os.path.realpath(os.path.abspath(path))
+    git_work_tree = os.environ.get("GIT_WORK_TREE", "").strip()
+    if git_work_tree:
+        wt_real = os.path.realpath(os.path.abspath(os.path.expanduser(git_work_tree)))
+        if resolved == wt_real or resolved.startswith(wt_real + os.sep):
+            return True
+
+    cur = resolved
+    while True:
+        if os.path.basename(cur) == ".git":
+            return True
+        if os.path.lexists(os.path.join(cur, ".git")):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def resolve_state_dir(state_dir=None):
+    """Resolve ledger state dir, falling back to ~/.local/state/workro on empty env."""
+    if state_dir is not None:
+        if not isinstance(state_dir, str):
+            raise LedgerError("state_dir must be a string path")
+        raw = state_dir.strip()
+    else:
+        raw = ""
+    if not raw:
+        raw = (os.environ.get("WORKRO_STATE_DIR") or "").strip()
+    if not raw:
+        raw = os.path.join(os.path.expanduser("~"), ".local", "state", "workro")
+    expanded = os.path.expanduser(raw)
+    resolved = os.path.realpath(os.path.abspath(expanded))
+    if _is_inside_git_work_tree(resolved):
+        raise LedgerError("state_dir must not be inside a git work tree")
+    return resolved
+
+
+class Ledger:
+    """Single-writer flock-protected append-only JSONL ledger."""
+
+    def __init__(self, state_dir=None):
+        self.state_dir = resolve_state_dir(state_dir)
+        os.makedirs(self.state_dir, exist_ok=True)
+        self.path = os.path.join(self.state_dir, "ledger.jsonl")
+        self.lock_path = self.path + ".lock"
+        self._thread_lock = threading.RLock()
+        self._lock_depth = 0
+        self._lock_file = None
+        self.last_lock_wait_s = 0.0
+
+    @contextmanager
+    def exclusive_lock(self):
+        """Acquire a re-entrant exclusive flock across processes and threads."""
+        with self._thread_lock:
+            if self._lock_depth == 0:
+                t0 = time.monotonic()
+                fh = open(self.lock_path, "a+", encoding="utf-8")
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                except Exception:
+                    fh.close()
+                    raise
+                self.last_lock_wait_s = time.monotonic() - t0
+                self._lock_file = fh
+            self._lock_depth += 1
+            try:
+                yield self
+            finally:
+                self._lock_depth -= 1
+                if self._lock_depth == 0 and self._lock_file is not None:
+                    fh = self._lock_file
+                    self._lock_file = None
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        fh.close()
+
+    def append(self, event):
+        """Validate and atomically append a single whitelisted event."""
+        self.append_many([event])
+
+    def append_many(self, events):
+        """Validate all events up front and append them atomically under flock."""
+        if not isinstance(events, (list, tuple)):
+            raise LedgerError("events must be a list or tuple")
+        if not events:
+            return
+        lines = []
+        for ev in events:
+            validate_event(ev)
+            lines.append(
+                json.dumps(ev, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+            )
+        payload = "\n".join(lines) + "\n"
+        with self.exclusive_lock():
+            with open(self.path, "a", encoding="utf-8") as out:
+                out.write(payload)
+                out.flush()
+                os.fsync(out.fileno())
+
+    def read_events(self):
+        """Read all committed ledger events under the single-writer lock."""
+        with self.exclusive_lock():
+            if not os.path.exists(self.path):
+                return []
+            events = []
+            with open(self.path, "r", encoding="utf-8") as fh:
+                for lineno, raw in enumerate(fh, start=1):
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        raise LedgerError(
+                            f"corrupt JSONL at line {lineno}: {exc}"
+                        ) from exc
+                    if not isinstance(obj, dict):
+                        raise LedgerError(f"non-dict ledger line at {lineno}")
+                    events.append(obj)
+            return events

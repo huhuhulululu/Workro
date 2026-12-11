@@ -1,0 +1,763 @@
+[
+  {
+    "family": "anthropic",
+    "vendor": "Anthropic",
+    "model": "claude-fable-5-2",
+    "effort": "xhigh",
+    "positioning": "Frontier reasoning, complex orchestration, and hard-problem review; reserve for highest-difficulty tasks",
+    "best_for": [
+      "review",
+      "diagnose",
+      "block_impl"
+    ],
+    "avoid_for": [
+      "bounded_fix",
+      "replay"
+    ],
+    "evidence": [
+      {
+        "benchmark": "Artificial Analysis Intelligence Index",
+        "metric": "intelligence_index_xhigh",
+        "value": 62,
+        "url": "https://artificialanalysis.ai/leaderboards/models",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "overall_xhigh",
+        "value": 78.5,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "precision_pct_xhigh",
+        "value": 88.8,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "recall_pct_xhigh",
+        "value": 70.4,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "ARC-AGI-2",
+        "metric": "accuracy_pct",
+        "value": 93.8,
+        "url": "https://arcprize.org/leaderboard",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "ARC-AGI-3",
+        "metric": "standard_score_pct",
+        "value": 81.2,
+        "url": "https://arcprize.org/leaderboard",
+        "checked": "2026-12-10"
+      }
+    ],
+    "gaps": [
+      "ARC-AGI-2 and ARC-AGI-3: page does not state the effort level",
+      "ARC-AGI-3 Provider adapter column lists 97.7% for claude-fable-5-2; catalogue records Standard column 81.2%",
+      "DesignArena Full-Stack (1474) and Mobile Dev (1319) removed: designarena.ai redirected to intelligence.ai with no Elo on the main leaderboard, and the mobile board lists 1325 without an effort split",
+      "Terminal-Bench 4.1 publishes max effort only (65.8% +/- 2.8% under Claude Code), not xhigh separately",
+      "AA-Omniscience exact per-effort non-hallucination percentage for xhigh not directly verified on public text",
+      "CodeReviewBench does not list claude-fable-5-2",
+      "Vectara Hallucination Leaderboard does not list claude-fable-5-2",
+      "METR Time Horizon v1.1 was discontinued before late-2026 models and does not cover claude-fable-5-2"
+    ],
+    "status": "current"
+  },
+  {
+    "family": "anthropic",
+    "vendor": "Anthropic",
+    "model": "claude-fable-5-2",
+    "effort": "high",
+    "positioning": "Lower-depth Claude Fable 5.2 tier backed by AA Intelligence Index (62); review and implementation fit is extrapolated from xhigh",
+    "best_for": [
+      "review",
+      "diagnose",
+      "implement"
+    ],
+    "avoid_for": [
+      "bounded_fix",
+      "replay"
+    ],
+    "evidence": [
+      {
+        "benchmark": "Artificial Analysis Intelligence Index",
+        "metric": "intelligence_index_high",
+        "value": 62,
+        "url": "https://artificialanalysis.ai/leaderboards/models",
+        "checked": "2026-12-10"
+      }
+    ],
+    "gaps": [
+      "Artificial Analysis Coding Agent Index (58) exists only inside script-rendered charts and combines high/xhigh; removed from evidence",
+      "DesignArena Full-Stack Elo (1474) removed: designarena.ai redirected to intelligence.ai without Elo on the main leaderboard and without an effort split",
+      "MacroscopeBench publishes xhigh effort only for claude-fable-5-2, not high",
+      "Terminal-Bench 4.1 publishes max effort only for claude-fable-5-2, not high",
+      "CodeReviewBench and Vectara Hallucination Leaderboard do not list claude-fable-5-2",
+      "METR Time Horizon v1.1 does not cover claude-fable-5-2",
+      "Routing high effort to review, diagnose, and implement is an extrapolation from AA Intelligence Index (62) and xhigh benchmarks"
+    ],
+    "status": "current"
+  },
+  {
+    "family": "anthropic",
+    "vendor": "Anthropic",
+    "model": "claude-opus-5-5",
+    "effort": "xhigh",
+    "positioning": "Secondary code-review and reasoning tier backed by AA (58), CodeReviewBench harness (F2 35.1), and Vectara (9.9%); rescue fit is extrapolated from max effort",
+    "best_for": [
+      "review",
+      "block_impl",
+      "diagnose"
+    ],
+    "avoid_for": [
+      "bounded_fix",
+      "replay"
+    ],
+    "evidence": [
+      {
+        "benchmark": "Artificial Analysis Intelligence Index",
+        "metric": "intelligence_index_xhigh",
+        "value": 58,
+        "url": "https://artificialanalysis.ai/models/claude-opus-5-5",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "CodeReviewBench (Benchmark Harness)",
+        "metric": "f2",
+        "value": 35.1,
+        "url": "https://codereviewbench.com/leaderboard",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "CodeReviewBench (Benchmark Harness)",
+        "metric": "precision_pct",
+        "value": 75.3,
+        "url": "https://codereviewbench.com/leaderboard",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "Vectara Hallucination Leaderboard",
+        "metric": "hallucination_rate_pct",
+        "value": 9.9,
+        "url": "https://github.com/vectara/hallucination-leaderboard",
+        "checked": "2026-12-10"
+      }
+    ],
+    "gaps": [
+      "CodeReviewBench live applied rate (57.1%) is not rendered on /leaderboard HTML (loaded via /api/live.json without an effort split); removed from evidence",
+      "DesignArena Data Visualization (1380) and Full-Stack (1445) removed: designarena.ai redirected to intelligence.ai, the home board shows no Elo, and the data-viz path redirects to a Website HTML board without a data-viz ranking",
+      "Vectara Hallucination Leaderboard lists a single anthropic/claude-opus-5-5 variant (9.9%) without stating thinking effort",
+      "CodeReviewBench harness row runs vendor-default reasoning without specifying xhigh",
+      "MacroscopeBench publishes max effort only for claude-opus-5-5 (83.9 overall, 83.8% recall, 84.0% precision), not xhigh separately",
+      "Terminal-Bench 4.1 publishes max effort only for claude-opus-5-5 (65.8% +/- 3.1% under Claude Code), not xhigh separately",
+      "ARC-AGI-3 verified row for claude-opus-5-5 not published on official leaderboard",
+      "METR Time Horizon v1.1 does not cover claude-opus-5-5",
+      "Using xhigh for block_impl and diagnose is an extrapolation from AA Intelligence Index (58) and max-effort benchmarks"
+    ],
+    "status": "current"
+  },
+  {
+    "family": "anthropic",
+    "vendor": "Anthropic",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "positioning": "Lower-effort Claude Opus 5.5 fallback backed only by AA Intelligence Index (52); review and implementation fit is an extrapolation",
+    "best_for": [
+      "review",
+      "review_std",
+      "implement"
+    ],
+    "avoid_for": [
+      "bounded_fix",
+      "replay"
+    ],
+    "evidence": [
+      {
+        "benchmark": "Artificial Analysis Intelligence Index",
+        "metric": "intelligence_index_high",
+        "value": 52,
+        "url": "https://artificialanalysis.ai/models/claude-opus-5-5",
+        "checked": "2026-12-10"
+      }
+    ],
+    "gaps": [
+      "DesignArena Agentic Overall Elo (1454) removed: designarena.ai redirected to intelligence.ai without Elo on the main leaderboard",
+      "Vectara Hallucination Leaderboard lists a single anthropic/claude-opus-5-5 variant (9.9%, kept on the xhigh entry) without splitting by thinking effort",
+      "MacroscopeBench and Terminal-Bench 4.1 publish max effort only for claude-opus-5-5, not high",
+      "CodeReviewBench does not split claude-opus-5-5 results by thinking effort",
+      "METR Time Horizon v1.1 does not cover claude-opus-5-5",
+      "Routing high effort to review, review_std, and implement is an extrapolation from AA Intelligence Index (52) and higher-effort benchmarks"
+    ],
+    "status": "current"
+  },
+  {
+    "family": "openai",
+    "vendor": "OpenAI",
+    "model": "gpt-6.2-astra",
+    "effort": "xhigh",
+    "positioning": "Hard logical verification and high-reasoning audit tier backed by AA (62) and ARC-AGI-2/3; code-review precision is extrapolated from high effort",
+    "best_for": [
+      "review",
+      "diagnose",
+      "block_impl"
+    ],
+    "avoid_for": [
+      "bounded_fix",
+      "replay"
+    ],
+    "evidence": [
+      {
+        "benchmark": "Artificial Analysis Intelligence Index",
+        "metric": "intelligence_index_xhigh",
+        "value": 62,
+        "url": "https://artificialanalysis.ai/models/gpt-6-2-astra",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "ARC-AGI-2",
+        "metric": "accuracy_pct",
+        "value": 95.8,
+        "url": "https://arcprize.org/leaderboard",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "ARC-AGI-3",
+        "metric": "standard_score_pct",
+        "value": 70.3,
+        "url": "https://arcprize.org/leaderboard",
+        "checked": "2026-12-10"
+      }
+    ],
+    "gaps": [
+      "ARC-AGI-2 and ARC-AGI-3: page does not state the effort level",
+      "ARC-AGI-3 Provider adapter column lists 100.0% for gpt-6.2-astra; catalogue records Standard column 70.3%",
+      "DesignArena Full-Stack (1429) and Mobile Dev (1303) removed: designarena.ai redirected to intelligence.ai without Elo on the main leaderboard or xhigh rows on the mobile board",
+      "MacroscopeBench publishes high effort for gpt-6.2-astra (83.2 overall, 90.0% precision), not xhigh separately",
+      "Terminal-Bench 4.1 publishes max effort only for gpt-6.2-astra (62.1% +/- 2.3% under Codex), not xhigh separately",
+      "CodeReviewBench and Vectara Hallucination Leaderboard do not list gpt-6.2-astra",
+      "AA-Omniscience exact per-effort non-hallucination percentage for xhigh not directly verified on public text",
+      "Using xhigh for review and block_impl is an extrapolation from high-effort MacroscopeBench and max-effort Terminal-Bench"
+    ],
+    "status": "current"
+  },
+  {
+    "family": "openai",
+    "vendor": "OpenAI",
+    "model": "gpt-6.2-astra",
+    "effort": "high",
+    "positioning": "Low-noise code-review gate and adversarial design verification",
+    "best_for": [
+      "review",
+      "review_std",
+      "diagnose"
+    ],
+    "avoid_for": [
+      "bounded_fix",
+      "replay"
+    ],
+    "evidence": [
+      {
+        "benchmark": "Artificial Analysis Intelligence Index",
+        "metric": "intelligence_index_high",
+        "value": 60,
+        "url": "https://artificialanalysis.ai/models/gpt-6-2-astra",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "overall_high",
+        "value": 83.2,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "precision_pct_high",
+        "value": 90.0,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "recall_pct_high",
+        "value": 77.4,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      }
+    ],
+    "gaps": [
+      "Terminal-Bench 4.1 publishes max effort only for gpt-6.2-astra, not high",
+      "CodeReviewBench and Vectara Hallucination Leaderboard do not list gpt-6.2-astra",
+      "METR Time Horizon v1.1 does not cover gpt-6.2-astra"
+    ],
+    "status": "current"
+  },
+  {
+    "family": "openai",
+    "vendor": "OpenAI",
+    "model": "gpt-6.2-sol",
+    "effort": "high",
+    "positioning": "Primary low-false-positive PR review gate with strong precision-to-cost balance",
+    "best_for": [
+      "review",
+      "review_std",
+      "diagnose"
+    ],
+    "avoid_for": [
+      "block_impl",
+      "replay"
+    ],
+    "evidence": [
+      {
+        "benchmark": "Artificial Analysis Intelligence Index",
+        "metric": "intelligence_index_high",
+        "value": 55,
+        "url": "https://artificialanalysis.ai/models/gpt-6-2-sol",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "overall_high",
+        "value": 81.7,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "precision_pct_high",
+        "value": 91.6,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "recall_pct_high",
+        "value": 73.8,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "signal_to_noise_high",
+        "value": 3.2,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      }
+    ],
+    "gaps": [
+      "Terminal-Bench 4.1 publishes max effort only for gpt-6.2-sol (61.5% +/- 2.8% under Codex), not high",
+      "CodeReviewBench does not yet list gpt-6.2-sol (latest listed OpenAI Sol is gpt-6.1-sol)",
+      "Vectara Hallucination Leaderboard and METR Time Horizon v1.1 do not list gpt-6.2-sol",
+      "AA-Omniscience exact per-effort non-hallucination percentage for high not directly verified on public text"
+    ],
+    "status": "current"
+  },
+  {
+    "family": "openai",
+    "vendor": "OpenAI",
+    "model": "gpt-6.2-sol",
+    "effort": "medium",
+    "positioning": "Lower-effort routine review tier backed by AA Intelligence Index (52); review precision is extrapolated from high effort",
+    "best_for": [
+      "review_std",
+      "review",
+      "diagnose"
+    ],
+    "avoid_for": [
+      "block_impl",
+      "implement"
+    ],
+    "evidence": [
+      {
+        "benchmark": "Artificial Analysis Intelligence Index",
+        "metric": "intelligence_index_medium",
+        "value": 52,
+        "url": "https://artificialanalysis.ai/models/gpt-6-2-sol",
+        "checked": "2026-12-10"
+      }
+    ],
+    "gaps": [
+      "MacroscopeBench headline table publishes high effort only for gpt-6.2-sol, not medium separately",
+      "Terminal-Bench 4.1 publishes max effort only for gpt-6.2-sol",
+      "CodeReviewBench and Vectara Hallucination Leaderboard do not list gpt-6.2-sol",
+      "AA-Omniscience exact non-hallucination percentage for medium not directly verified on public text",
+      "Routing medium effort to review_std, review, and diagnose is an extrapolation from AA Intelligence Index (52) and high-effort MacroscopeBench"
+    ],
+    "status": "current"
+  },
+  {
+    "family": "openai",
+    "vendor": "OpenAI",
+    "model": "gpt-6.1-sol",
+    "effort": "high",
+    "positioning": "Previous-generation low-false-positive code-review model superseded by gpt-6.2-sol",
+    "best_for": [
+      "review",
+      "review_std"
+    ],
+    "avoid_for": [
+      "block_impl",
+      "implement"
+    ],
+    "evidence": [
+      {
+        "benchmark": "CodeReviewBench (Benchmark Harness)",
+        "metric": "f2",
+        "value": 37.5,
+        "url": "https://codereviewbench.com/leaderboard",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "CodeReviewBench (Benchmark Harness)",
+        "metric": "precision_pct",
+        "value": 92.8,
+        "url": "https://codereviewbench.com/leaderboard",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "CodeReviewBench (Benchmark Harness)",
+        "metric": "recall_pct",
+        "value": 32.6,
+        "url": "https://codereviewbench.com/leaderboard",
+        "checked": "2026-12-10"
+      }
+    ],
+    "gaps": [
+      "CodeReviewBench live applied rate (55.5%) is not rendered on /leaderboard HTML (loaded via /api/live.json without an effort split); removed from evidence",
+      "CodeReviewBench harness row runs vendor-default reasoning without specifying high effort",
+      "Artificial Analysis active leaderboard marks gpt-6.1-sol deprecated (max effort previously 55); high effort not separately listed",
+      "Terminal-Bench 4.1 publishes max effort only (60.9% +/- 3.0% under Codex)",
+      "MacroscopeBench and Vectara Hallucination Leaderboard do not list gpt-6.1-sol"
+    ],
+    "status": "deprecated"
+  },
+  {
+    "family": "google",
+    "vendor": "Google",
+    "model": "gemini-4-neon",
+    "effort": "xhigh",
+    "positioning": "Primary block implementation and terminal engineering tier backed by AA (62) and Terminal-Bench 4.1 (61.2%); web-delivery fit is extrapolated",
+    "best_for": [
+      "block_impl",
+      "implement",
+      "bounded_fix"
+    ],
+    "avoid_for": [
+      "host_accept",
+      "merge"
+    ],
+    "evidence": [
+      {
+        "benchmark": "Artificial Analysis Intelligence Index",
+        "metric": "intelligence_index_xhigh",
+        "value": 62,
+        "url": "https://artificialanalysis.ai/leaderboards/models",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "Terminal-Bench 4.1",
+        "metric": "resolution_rate_pct_xhigh",
+        "value": 61.2,
+        "url": "https://www.tbench.ai/",
+        "checked": "2026-12-10"
+      }
+    ],
+    "gaps": [
+      "Artificial Analysis Coding Agent Index (59) and AA-Omniscience Index (55) exist only inside script-rendered charts; removed from evidence",
+      "DesignArena Full-Stack Elo (1387) removed: designarena.ai redirected to intelligence.ai without Elo on the main leaderboard",
+      "MacroscopeBench publishes high effort for gemini-4-neon (80.2 overall, 86.0% precision), not xhigh",
+      "ARC-AGI-3 verified row for gemini-4-neon not published on official leaderboard",
+      "CodeReviewBench and Vectara Hallucination Leaderboard do not list gemini-4-neon",
+      "METR Time Horizon v1.1 does not cover gemini-4-neon",
+      "Frontend/web delivery suitability is an extrapolation without retained DesignArena evidence"
+    ],
+    "status": "current"
+  },
+  {
+    "family": "google",
+    "vendor": "Google",
+    "model": "gemini-4-neon",
+    "effort": "high",
+    "positioning": "Default everyday block implementation, bounded edits, and secondary cross-family code review",
+    "best_for": [
+      "implement",
+      "block_impl",
+      "review_std"
+    ],
+    "avoid_for": [
+      "host_accept",
+      "merge"
+    ],
+    "evidence": [
+      {
+        "benchmark": "Artificial Analysis Intelligence Index",
+        "metric": "intelligence_index_high",
+        "value": 60,
+        "url": "https://artificialanalysis.ai/models/gemini-4-neon",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "overall_high",
+        "value": 80.2,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "precision_pct_high",
+        "value": 86.0,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "recall_pct_high",
+        "value": 75.2,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      }
+    ],
+    "gaps": [
+      "Terminal-Bench 4.1 publishes xhigh effort for gemini-4-neon, not high",
+      "CodeReviewBench and Vectara Hallucination Leaderboard do not list gemini-4-neon",
+      "METR Time Horizon v1.1 does not cover gemini-4-neon"
+    ],
+    "status": "current"
+  },
+  {
+    "family": "google",
+    "vendor": "Google",
+    "model": "gemini-4-carbon",
+    "effort": "high",
+    "positioning": "Long-horizon terminal engineering and multi-file block implementation backed by Terminal-Bench 4.1 (64.5%), AA (60), and ARC-AGI-2/3",
+    "best_for": [
+      "block_impl",
+      "implement",
+      "diagnose"
+    ],
+    "avoid_for": [
+      "host_accept",
+      "merge"
+    ],
+    "evidence": [
+      {
+        "benchmark": "Artificial Analysis Intelligence Index",
+        "metric": "intelligence_index_high",
+        "value": 60,
+        "url": "https://artificialanalysis.ai/leaderboards/models",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "Terminal-Bench 4.1",
+        "metric": "resolution_rate_pct_high",
+        "value": 64.5,
+        "url": "https://www.tbench.ai/",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "ARC-AGI-2",
+        "metric": "accuracy_pct",
+        "value": 94.2,
+        "url": "https://arcprize.org/leaderboard",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "ARC-AGI-3",
+        "metric": "standard_score_pct",
+        "value": 65.1,
+        "url": "https://arcprize.org/leaderboard",
+        "checked": "2026-12-10"
+      }
+    ],
+    "gaps": [
+      "ARC-AGI-2 and ARC-AGI-3: page does not state the effort level",
+      "ARC-AGI-3 Provider adapter column lists 99.1% for gemini-4-carbon; catalogue records Standard column 65.1%",
+      "Artificial Analysis Coding Agent Index (55) and AA-Omniscience Index (54) exist only inside script-rendered charts; removed from evidence",
+      "DesignArena Data Visualization (1359) and Mobile Dev (1286) removed: designarena.ai redirected to intelligence.ai, the data-viz path lands on a Website HTML board, and the mobile board lists 1279 without an effort split",
+      "MacroscopeBench does not list gemini-4-carbon",
+      "CodeReviewBench does not list gemini-4-carbon",
+      "Vectara Hallucination Leaderboard does not list gemini-4-carbon (only lists gemini-4-argon at 12.1%)",
+      "METR Time Horizon v1.1 does not cover gemini-4-carbon"
+    ],
+    "status": "current"
+  },
+  {
+    "family": "google",
+    "vendor": "Google",
+    "model": "gemini-4-carbon",
+    "effort": "medium",
+    "positioning": "Mid-effort Gemini 4 Carbon tier backed by AA Intelligence Index (58); bounded-fix and diagnosis fit is extrapolated from high effort",
+    "best_for": [
+      "bounded_fix",
+      "diagnose",
+      "implement"
+    ],
+    "avoid_for": [
+      "host_accept",
+      "merge"
+    ],
+    "evidence": [
+      {
+        "benchmark": "Artificial Analysis Intelligence Index",
+        "metric": "intelligence_index_medium",
+        "value": 58,
+        "url": "https://artificialanalysis.ai/models/gemini-4-carbon",
+        "checked": "2026-12-10"
+      }
+    ],
+    "gaps": [
+      "Terminal-Bench 4.1, MacroscopeBench, CodeReviewBench, and DesignArena do not publish separate medium-effort rows for gemini-4-carbon",
+      "Vectara Hallucination Leaderboard and METR Time Horizon v1.1 do not list gemini-4-carbon",
+      "Routing medium effort to bounded_fix, diagnose, and implement is an extrapolation from AA Intelligence Index (58) and high-effort Terminal-Bench"
+    ],
+    "status": "current"
+  },
+  {
+    "family": "xai",
+    "vendor": "xAI",
+    "model": "grok-4.7",
+    "effort": "xhigh",
+    "positioning": "Lower-ranked cross-family fallback (AA 35, ARC-AGI-2 61.4%, ARC-AGI-3 Standard 1.8%); light diagnosis and bounded-fix role is an extrapolation",
+    "best_for": [
+      "diagnose",
+      "bounded_fix"
+    ],
+    "avoid_for": [
+      "block_impl",
+      "host_accept"
+    ],
+    "evidence": [
+      {
+        "benchmark": "Artificial Analysis Intelligence Index",
+        "metric": "intelligence_index_xhigh",
+        "value": 35,
+        "url": "https://artificialanalysis.ai/leaderboards/models",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "ARC-AGI-2",
+        "metric": "accuracy_pct",
+        "value": 61.4,
+        "url": "https://arcprize.org/leaderboard",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "ARC-AGI-3",
+        "metric": "standard_score_pct",
+        "value": 1.8,
+        "url": "https://arcprize.org/leaderboard",
+        "checked": "2026-12-10"
+      }
+    ],
+    "gaps": [
+      "ARC-AGI-2 and ARC-AGI-3: page does not state the effort level",
+      "ARC-AGI-3 Provider adapter column lists 10.0% for grok-4.7; catalogue records Standard column 1.8%",
+      "Artificial Analysis Coding Agent Index (56), SWE-Atlas-QnA (63%), Terminal-Bench sub-item (33%), and AA-Omniscience hallucination rate (29%) exist only inside script-rendered charts; removed from evidence",
+      "DesignArena Full-Stack Elo (1326) removed: designarena.ai redirected to intelligence.ai without Elo on the main leaderboard",
+      "MacroscopeBench does not list grok-4.7 (latest listed xAI model is grok-4.6 at 75.9)",
+      "CodeReviewBench does not list grok-4.7",
+      "Vectara Hallucination Leaderboard does not list grok-4.7",
+      "METR Time Horizon v1.1 does not cover grok-4.7",
+      "Remaining public evidence trails frontier models; diagnose and bounded_fix fallback routing is an extrapolation"
+    ],
+    "status": "current"
+  },
+  {
+    "family": "xai",
+    "vendor": "xAI",
+    "model": "grok-4.7",
+    "effort": "high",
+    "positioning": "Degraded fallback tier with no retained benchmark evidence; light diagnosis and bounded-edit routing is an extrapolation",
+    "best_for": [
+      "diagnose",
+      "bounded_fix"
+    ],
+    "avoid_for": [
+      "block_impl",
+      "host_accept"
+    ],
+    "evidence": [],
+    "gaps": [
+      "Artificial Analysis main leaderboard publishes xhigh effort (35) only; no coding-agent, review, or terminal benchmark evidence is retained for high effort",
+      "Terminal-Bench 4.1, MacroscopeBench, CodeReviewBench, Vectara, and METR do not publish high-effort rows for grok-4.7",
+      "Routing high effort to diagnose and bounded_fix is an extrapolation without retained benchmark evidence"
+    ],
+    "status": "current"
+  },
+  {
+    "family": "xai",
+    "vendor": "xAI",
+    "model": "grok-4.6",
+    "effort": "xhigh",
+    "positioning": "Previous-generation xAI model superseded by grok-4.7; retained only as latest MacroscopeBench xAI reference",
+    "best_for": [
+      "diagnose",
+      "bounded_fix"
+    ],
+    "avoid_for": [
+      "block_impl",
+      "review"
+    ],
+    "evidence": [
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "overall_xhigh",
+        "value": 75.9,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "precision_pct_xhigh",
+        "value": 83.3,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      },
+      {
+        "benchmark": "MacroscopeBench",
+        "metric": "recall_pct_xhigh",
+        "value": 69.7,
+        "url": "https://macroscope.com/benchmark",
+        "checked": "2026-12-10"
+      }
+    ],
+    "gaps": [
+      "Superseded by grok-4.7 on active coding-agent evaluations",
+      "Not listed on Terminal-Bench 4.1, CodeReviewBench, or Vectara Hallucination Leaderboard"
+    ],
+    "status": "deprecated"
+  },
+  {
+    "family": "cursor",
+    "vendor": "Cursor",
+    "model": "composer-2.5",
+    "effort": "high",
+    "positioning": "Unlisted fallback for narrow mechanical edits with no retained public benchmark evidence; suitability is an operational extrapolation",
+    "best_for": [
+      "bounded_fix",
+      "implement"
+    ],
+    "avoid_for": [
+      "review",
+      "diagnose"
+    ],
+    "evidence": [],
+    "gaps": [
+      "Artificial Analysis Coding Agent Index v2 (62) and Terminal-Bench v2 (69.3%) exist only inside script-rendered charts; removed from evidence",
+      "Not listed on Artificial Analysis Intelligence Index v5.0.2 or AA-Omniscience",
+      "Not listed on Terminal-Bench 4.1",
+      "Not listed on MacroscopeBench or CodeReviewBench (no third-party code-review evidence)",
+      "Not listed on ARC-AGI-2/3, DesignArena, Vectara Hallucination Leaderboard, or METR Time Horizon v1.1",
+      "Routing composer-2.5 high to bounded_fix and implement is an operational extrapolation without retained public benchmark evidence"
+    ],
+    "status": "unlisted"
+  }
+]

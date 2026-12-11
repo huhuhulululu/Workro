@@ -1,0 +1,10 @@
+{
+  "source": "https://instabox.sh/llms.txt",
+  "checked": "2026-11-13",
+  "tiers": {
+    "free":    {"cap": 1,   "specs": {"vcpu": 4, "mem_gb": 8}, "auto_suspend_settable": false, "max_run_settable": false},
+    "pro":     {"cap": 100, "auto_suspend_settable": true, "auto_suspend_minutes": {"min": 5, "max": 30}, "max_run_settable": true},
+    "builder": {"cap": 200, "auto_suspend_settable": true, "auto_suspend_minutes": {"min": 5, "max": 30}, "max_run_settable": true},
+    "team":    {"cap": 500, "auto_suspend_settable": true, "auto_suspend_minutes": {"min": 5, "max": 30}, "max_run_settable": true}
+  }
+}

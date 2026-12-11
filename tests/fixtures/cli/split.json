@@ -1,0 +1,4 @@
+[
+  {"id": "split-a", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}},
+  {"id": "split-b", "type": "diagnose", "hard_deps": ["split-a"], "owned_files": [], "data": {}}
+]

@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    # Public repo: GitHub-hosted runners only.
+    name: test (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Show Python version
+        run: python --version
+
+      - name: Run unittest suite (fail on skip)
+        shell: bash
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          PYTHONPATH=src python -m unittest discover -s tests -v 2>&1 | tee "$log"
+          python -c '
+          import re, sys
+          text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+          ran = re.findall(r"^Ran (\d+) tests? in ", text, re.MULTILINE)
+          if not ran or int(ran[-1]) == 0:
+              sys.exit("CI FAIL: no tests were executed")
+          non_empty = [line.strip() for line in text.splitlines() if line.strip()]
+          summary = non_empty[-1] if non_empty else ""
+          if not summary.startswith("OK"):
+              sys.exit(f"CI FAIL: unexpected unittest summary: {summary!r}")
+          if re.search(r"\bskipped=\d+", summary):
+              sys.exit(f"CI FAIL: skipped tests are forbidden ({summary})")
+          ' "$log"
+
+      - name: Scan tracked files for leak shapes
+        run: python scripts/leak_scan.py

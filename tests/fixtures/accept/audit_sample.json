@@ -1,0 +1,20 @@
+{
+  "session": "sess-rev-1",
+  "node": "n-rev-1",
+  "repo": "example-org/sample-repo",
+  "base": "1111111111111111111111111111111111111111",
+  "tip": "2222222222222222222222222222222222222222",
+  "diff_sha256": "placeholder",
+  "commands": [
+    {
+      "command": "git diff 1111111111111111111111111111111111111111..2222222222222222222222222222222222222222",
+      "exit_code": 0,
+      "stdout": "+def compute_answer():\n+    return 42\n"
+    }
+  ],
+  "model_identity": {
+    "requested": "gpt-5.4",
+    "served": "gpt-5.4",
+    "swapped": false
+  }
+}

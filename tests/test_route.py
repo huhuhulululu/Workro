@@ -1,0 +1,2946 @@
+import json
+from pathlib import Path
+import unittest
+from tests import config_test_dir
+
+from workro.policy import merge_repo_policies, policy_digest
+from workro.route import ALLOWED_RATING_SOURCES, is_allowed_rating_source, load_config, route
+
+
+VALID_FAMILIES = {"openai", "anthropic", "google", "xai", "cursor"}
+ROUTE_ITEM_REQUIRED_KEYS = {
+    "placement",
+    "agent",
+    "family",
+    "model",
+    "effort",
+    "account",
+    "lane_id",
+    "entry",
+    "submit_point",
+    "reject_codes",
+    "decided_by",
+}
+
+
+def verified_writer(family):
+    return {
+        "actual_family": family,
+        "verified": True,
+        "verified_by": "ledger",
+        "status": "verified",
+    }
+
+
+class RouteTest(unittest.TestCase):
+    def test_no_model_read_rejected(self):
+        result = route({"data": {"no_model_read": ["secret"]}}, {}, {}, "2026-12-09T00:00:00Z")
+        self.assertEqual(result["reason"], "file_isolation_unavailable")
+
+    def test_non_normal_data_level_refused_without_crash(self):
+        node = {
+            "id": "node-1",
+            "type": "diagnose",
+            "risk": "normal",
+            "repo": "example/repo",
+            "data_level": 99,
+            "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+        }
+        result = route(node, {}, {"taken_at": "2026-12-09T00:00:00Z"}, "2026-12-09T00:00:00Z")
+        self.assertEqual(result["reason"], "invalid_routing_config")
+
+    def test_phi_data_level_blocks_cloud_only_lanes(self):
+        node = {
+            "id": "item-1",
+            "type": "review",
+            "risk": "normal",
+            "repo": "example/repo",
+            "data_level": "phi",
+            "stages": [{"name": "review"}],
+            "writer": verified_writer("google"),
+            "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+        }
+        config = {
+            "routing": {
+                "ratings": [{
+                    "id": "review-agy",
+                    "source": "owner line",
+                    "task_type": "review",
+                    "agent": "agy",
+                    "family": "google",
+                    "group": "google",
+                    "model": "gemini-2.5-pro",
+                    "effort": "high",
+                    "priority": 0,
+                }],
+                "groups": {"google": ["google"]},
+                "group_members": {"google": ["acct-c1"]},
+            },
+            "lanes": {
+                "stages": [{"name": "review", "placement_constraint": "any"}],
+                "lanes": [{
+                    "id": "agy-cloud",
+                    "agent": "agy",
+                    "account_lane": "agy",
+                    "placement": "agy_cloud",
+                    "priority": 0,
+                    "key": "direct",
+                    "status": "live",
+                    "entry": "entry",
+                    "submit_point": "submit",
+                    "reject_codes": [17],
+                    "probe": "probe",
+                }],
+            },
+            "repo_policy": {
+                "version": 1,
+                "sha256": "a" * 64,
+                "repos": {"example/repo": {"local_only": False}},
+            },
+            "limits": {
+                "freshness_s": {"value": 600},
+                "local_workers": {"value": [2, 3]},
+                "external_procs": {"value": 12},
+            },
+        }
+        snapshot = {
+            "taken_at": "2026-12-09T00:00:00Z",
+            "accounts": [{
+                "lane": "agy",
+                "account": "acct-c1",
+                "family": "google",
+                "group": "google",
+                "paid": False,
+                "state": "enough",
+                "windows": {"5h": 80, "7d": 400},
+            }],
+            "key_allow": [],
+            "local": {"state": "enough"},
+        }
+        result = route(node, config, snapshot, "2026-12-09T00:00:00Z")
+        self.assertEqual(result["reason"], "data_level_local_only")
+
+    def test_local_only_data_level_rejects_invalid_lanes_config_shape(self):
+        node = {
+            "id": "item-1",
+            "type": "review",
+            "risk": "normal",
+            "repo": "example/repo",
+            "data_level": "local_only",
+            "stages": [{"name": "review"}],
+            "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+        }
+        for bad_lanes in (None, [], "bad"):
+            with self.subTest(bad_lanes=bad_lanes):
+                result = route(node, {"lanes": bad_lanes}, {"taken_at": "2026-12-09T00:00:00Z"}, "2026-12-09T00:00:00Z")
+                self.assertEqual(result["reason"], "invalid_routing_config")
+
+    def test_invalid_node_data_and_config_types_refused_without_crash(self):
+        review = {
+            "id": "n1",
+            "type": "review",
+            "risk": "normal",
+            "repo": "example/repo",
+            "data_level": "local_only",
+            "data": "bad",
+            "stages": [{"name": "review"}],
+        }
+        result = route(review, None, {"taken_at": "2026-12-09T00:00:00Z"}, "2026-12-09T00:00:00Z")
+        self.assertEqual(result["reason"], "invalid_node")
+
+
+class RouteBoundaryTest(unittest.TestCase):
+    def setUp(self):
+        from tests.test_replay import fixture
+        self.x = fixture("R1")
+
+    def run_route(self):
+        return route(self.x["node"], self.x["config"], self.x["snapshot"], self.x["now"])
+
+
+    def test_route_items_carry_required_metadata(self):
+        result = self.run_route()
+        self.assertEqual(result["task_id"], "n-replay-r1")
+        for item in [result]:
+            self.assertTrue(ROUTE_ITEM_REQUIRED_KEYS.issubset(item.keys()), f"missing keys in {item}")
+            self.assertIn(item["family"], VALID_FAMILIES)
+            self.assertTrue(item["lane_id"])
+            self.assertTrue(item["entry"])
+            self.assertTrue(item["submit_point"])
+            self.assertTrue(isinstance(item["reject_codes"], list) and item["reject_codes"])
+
+    def test_writer_actual_family_requires_trusted_verified_marker(self):
+        # P1-2 negatives: bare actual_family without marker, untrusted source, or conflicting verification status.
+        for bad_writer in (
+            {"actual_family": "google"},
+            {"actual_family": "google", "verified": True},
+            {"actual_family": "google", "verified": True, "verified_by": "self_report"},
+            {"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "unverified"},
+            {"actual_family": "google", "verified": True, "actual_verified": False, "verified_by": "ledger"},
+            {"actual_family": "google", "verified": False, "verified_by": "ledger", "status": "verified"},
+            {"actual_family": "unknown", "verified": True, "verified_by": "ledger", "status": "verified"},
+            {"actual_family": "UNKNOWN", "verified": True, "verified_by": "ledger"},
+            {"actual_family": "unverified", "verified": True, "verified_by": "ledger"},
+            {"actual_family": "", "verified": True, "verified_by": "ledger"},
+            {"actual_family": "bogus", "verified": True, "verified_by": "ledger"},
+            {"actual_family": 123, "verified": True, "verified_by": "ledger"},
+        ):
+            self.x["node"]["writer"] = bad_writer
+            self.assertEqual(
+                self.run_route()["reason"],
+                "writer_group_unknown",
+                f"expected writer_group_unknown for {bad_writer!r}",
+            )
+
+        # Bare actual_family without verified marker falls into unverified branch: excludes group + requested_family.
+        self.x["node"]["writer"] = {
+            "actual_family": "google",
+            "requested_family": "xai",
+            "group": "openai",
+        }
+        result = self.run_route()
+        self.assertEqual(result["agent"], "agy")
+        self.assertNotIn("openai", {i["family"] for i in [result]})
+        self.assertNotIn("xai", {i["family"] for i in [result]})
+
+        # Conflicting marker with valid group also falls into unverified branch.
+        self.x["node"]["writer"] = {
+            "actual_family": "google",
+            "verified": True,
+            "verified_by": "ledger",
+            "status": "unverified",
+            "requested_family": "xai",
+            "group": "openai",
+        }
+        result_conflict = self.run_route()
+        self.assertEqual(result_conflict["agent"], "agy")
+        self.assertNotIn("openai", {i["family"] for i in [result_conflict]})
+        self.assertNotIn("xai", {i["family"] for i in [result_conflict]})
+
+    def test_high_risk_shared_account_across_families_never_overlaps(self):
+        from tests.test_replay import fixture
+        s1 = fixture("S1")
+        for acct in s1["snapshot"]["accounts"]:
+            if acct["family"] == "google":
+                acct["account"] = "acct-b1"
+        for ka in s1["snapshot"]["key_allow"]:
+            if ka["model"] == "gemini-2.5-pro":
+                ka["account"] = "acct-b1"
+        result = route(s1["node"], s1["config"], s1["snapshot"], s1["now"])
+        second = result["second_reviewer"]
+        primary_chain = [result]
+        second_chain = [second]
+        self.assertTrue({i["family"] for i in primary_chain}.isdisjoint({i["family"] for i in second_chain}))
+        self.assertTrue({i["account"] for i in primary_chain}.isdisjoint({i["account"] for i in second_chain}))
+
+    def test_high_risk_disjoint_fallback_chains(self):
+        from tests.test_replay import fixture
+        s1 = fixture("S1")
+        result = route(s1["node"], s1["config"], s1["snapshot"], s1["now"])
+        second = result["second_reviewer"]
+        primary_chain = [result]
+        second_chain = [second]
+
+        primary_families = {item["family"] for item in primary_chain}
+        second_families = {item["family"] for item in second_chain}
+        primary_accounts = {item["account"] for item in primary_chain}
+        second_accounts = {item["account"] for item in second_chain}
+
+        self.assertTrue(primary_families.isdisjoint(second_families))
+        self.assertTrue(primary_accounts.isdisjoint(second_accounts))
+        self.assertNotIn("openai", primary_families | second_families)
+        self.assertFalse(result["single_legal_candidate"])
+        self.assertFalse(second["single_legal_candidate"])
+        for item in primary_chain + second_chain:
+            self.assertTrue(ROUTE_ITEM_REQUIRED_KEYS.issubset(item.keys()))
+
+    def test_high_risk_s1_per_chain_single_legal_candidate(self):
+        # P2: count legal candidates per chain independently.
+        from tests.test_replay import fixture
+        s1 = fixture("S1")
+        # Leave ONLY the two preferred reviewers (acct-b1 xai + acct-c1 google).
+        for acct in s1["snapshot"]["accounts"]:
+            if acct["account"] not in ("acct-b1", "acct-c1"):
+                acct["state"] = "exhausted"
+        result = route(s1["node"], s1["config"], s1["snapshot"], s1["now"])
+        second = result["second_reviewer"]
+        self.assertTrue(result["single_legal_candidate"])
+        self.assertTrue(second["single_legal_candidate"])
+
+        # Add one more xai candidate -> primary has 2 (False), second still has 1 (True).
+        for acct in s1["snapshot"]["accounts"]:
+            if acct["account"] == "acct-b2":
+                acct["state"] = "enough"
+        result2 = route(s1["node"], s1["config"], s1["snapshot"], s1["now"])
+        self.assertFalse(result2["single_legal_candidate"])
+        self.assertTrue(result2["second_reviewer"]["single_legal_candidate"])
+
+    def test_high_risk_reviewers_cannot_share_an_account(self):
+        from tests.test_replay import fixture
+        s1 = fixture("S1")
+        # Make the otherwise distinct reviewer candidates share one exact account.
+        shared = next(item for item in s1["snapshot"]["accounts"] if item["account"] == "acct-c1")
+        for item in s1["snapshot"]["accounts"]:
+            if item["account"] == "acct-b1":
+                item["account"] = shared["account"]
+        result = route(s1["node"], s1["config"], s1["snapshot"], s1["now"])
+        self.assertTrue(any(item["reason"] == "invalid_account" for item in result["excluded"]))
+
+    def test_high_risk_agy_two_buckets_same_account_cannot_overlap(self):
+        from tests.test_replay import fixture
+        from workro.route import parse_accounts
+
+        s1 = fixture("S1")
+        agy_lane = next(dict(item) for item in s1["config"]["lanes"]["lanes"] if item["id"] == "agy-local")
+        agy_claude = dict(agy_lane, id="agy-claude", agent="claude", account_lane="agy", priority=1)
+        s1["config"]["lanes"]["lanes"] = [agy_lane, agy_claude]
+        s1["config"]["routing"]["groups"].update({
+            "Gemini Models": ["google"], "Claude and GPT models": ["anthropic"],
+        })
+        s1["config"]["routing"]["group_members"] = {
+            "Gemini Models": ["acct-agy-shared"], "Claude and GPT models": ["acct-agy-shared"],
+        }
+        s1["config"]["routing"]["ratings"] = [
+            {"id": "review-agy-gemini", "source": "owner line", "task_type": "review", "agent": "agy",
+             "family": "google", "group": "Gemini Models", "model": "gemini-2.5-pro", "effort": "high", "priority": 1},
+            {"id": "review-agy-claude", "source": "owner line", "task_type": "review", "agent": "claude",
+             "family": "anthropic", "group": "Claude and GPT models", "model": "claude-sonnet-4-6", "effort": "high", "priority": 2},
+        ]
+        s1["snapshot"]["accounts"] = [
+            {"lane": "agy", "account": "acct-agy-shared", "family": "google", "group": "Gemini Models",
+             "paid": False, "state": "enough", "windows": {"5h": 80, "7d": 80}, "cooldown_until": None, "reset_at": None},
+            {"lane": "agy", "account": "acct-agy-shared", "family": "anthropic", "group": "Claude and GPT models",
+             "paid": False, "state": "enough", "windows": {"5h": 80, "7d": 80}, "cooldown_until": None, "reset_at": None},
+        ]
+        s1["snapshot"]["key_allow"] = [
+            {"key": "key-a", "account": "acct-agy-shared", "model": "gemini-2.5-pro", "allowed": True},
+            {"key": "key-a", "account": "acct-agy-shared", "model": "claude-sonnet-4-6", "allowed": True},
+        ]
+        self.assertIsNotNone(parse_accounts(s1["snapshot"]["accounts"], s1["config"]["routing"], s1["config"]["lanes"]))
+        result = route(s1["node"], s1["config"], s1["snapshot"], s1["now"])
+        self.assertEqual(result.get("reason"), "two_reviewer_families_unavailable", result)
+        self.assertEqual(result["excluded"], [])
+
+        s1["config"]["lanes"]["lanes"].append(dict(agy_claude, id="claude-local", account_lane="claude", priority=2))
+        s1["config"]["routing"]["group_members"]["Claude and GPT models"].append("acct-claude-2")
+        s1["snapshot"]["accounts"].append({
+            "lane": "claude", "account": "acct-claude-2", "family": "anthropic", "group": "Claude and GPT models",
+            "paid": False, "state": "enough", "windows": {"5h": 40, "7d": 40}, "cooldown_until": None, "reset_at": None,
+        })
+        s1["snapshot"]["key_allow"].append(
+            {"key": "key-a", "account": "acct-claude-2", "model": "claude-sonnet-4-6", "allowed": True}
+        )
+        self.assertIsNotNone(parse_accounts(s1["snapshot"]["accounts"], s1["config"]["routing"], s1["config"]["lanes"]))
+        paired = route(s1["node"], s1["config"], s1["snapshot"], s1["now"])
+        self.assertEqual((paired.get("account"), paired.get("family")), ("acct-agy-shared", "google"), paired)
+        self.assertEqual((paired["second_reviewer"]["account"], paired["second_reviewer"]["family"]),
+                         ("acct-claude-2", "anthropic"), paired)
+        self.assertTrue(paired["single_legal_candidate"])
+        self.assertTrue(paired["second_reviewer"]["single_legal_candidate"])
+
+    def test_account_rows_share_account_across_gemini_and_anthropic_lanes(self):
+        from tests.test_replay import fixture
+        x = fixture("R1")
+        x["snapshot"]["accounts"].append({
+            "lane": "anthropic", "account": "acct-a5", "family": "anthropic",
+            "group": "anthropic", "paid": False, "state": "enough",
+            "windows": {"5h": 80, "7d": 80},
+        })
+        result = route(x["node"], x["config"], x["snapshot"], x["now"])
+        self.assertTrue(any(item["reason"] == "invalid_account" for item in result["excluded"]))
+
+    def test_account_rows_reject_paid_mismatch_between_agy_buckets(self):
+        from tests.test_replay import fixture
+        from workro.route import parse_accounts
+        x = fixture("R1")
+        first = dict(x["snapshot"]["accounts"][7], lane="agy", account="acct-agy-mismatch",
+                     family="google", group="Gemini Models", paid=True)
+        second = dict(first, group="Claude and GPT models", paid=False,
+                      windows={"5h": 80, "7d": 80})
+        rows = [first, second]
+        x["config"]["routing"]["groups"].update({
+            "Gemini Models": ["google"], "Claude and GPT models": ["google"],
+        })
+        self.assertIsNone(parse_accounts(rows, x["config"]["routing"], x["config"]["lanes"]))
+
+    def test_agy_bucket_paid_mismatch_bool_and_integer_is_invalid(self):
+        from tests.test_replay import fixture
+        from workro.route import parse_accounts
+        x = fixture("R1")
+        first = dict(x["snapshot"]["accounts"][7], lane="agy", account="acct-agy-mismatch",
+                     family="google", group="Gemini Models", paid=True)
+        for paid in (False, 0):
+            second = dict(first, group="Claude and GPT models", paid=paid)
+            rows = [first, second]
+            x["config"]["routing"]["groups"].update({"Gemini Models": ["google"], "Claude and GPT models": ["google"]})
+            self.assertIsNone(parse_accounts(rows, x["config"]["routing"], x["config"]["lanes"]))
+
+    def test_agy_duplicate_group_is_invalid(self):
+        from tests.test_replay import fixture
+        from workro.route import parse_accounts
+        from workro.schema import ACCOUNT, validate
+
+        x = fixture("R1")
+        enough_row = dict(x["snapshot"]["accounts"][7], lane="agy", account="acct-agy-duplicate",
+                          family="google", group="Gemini Models", paid=False,
+                          state="enough", windows={"5h": 80, "7d": 80})
+        rows = [enough_row, dict(enough_row, state="exhausted", windows={"5h": 0, "7d": 0})]
+        x["config"]["routing"]["groups"]["Gemini Models"] = ["google"]
+        self.assertTrue(validate(rows, {"type": "list", "item": ACCOUNT, "unique": True, "min": 1}))
+        self.assertIsNone(parse_accounts(rows, x["config"]["routing"], x["config"]["lanes"]))
+
+    def test_non_agy_multi_row_account_is_invalid(self):
+        from tests.test_replay import fixture
+        from workro.route import parse_accounts
+        from workro.schema import ACCOUNT, validate
+
+        x = fixture("R1")
+        x["config"]["routing"]["groups"].update({
+            "Gemini Models": ["openai"], "Claude and GPT models": ["openai"],
+        })
+        first = dict(x["snapshot"]["accounts"][0], lane="codex", account="acct-codex-duplicate",
+                     family="openai", group="Gemini Models", paid=False,
+                     state="enough", windows={"5h": 80, "7d": 80})
+        second = dict(first, group="Claude and GPT models", state="exhausted", windows={"5h": 0, "7d": 0})
+        for rows in ([first, second], [dict(first, lane="agy"), second]):
+            self.assertTrue(validate(rows, {"type": "list", "item": ACCOUNT, "unique": True, "min": 1}))
+            self.assertIsNone(parse_accounts(rows, x["config"]["routing"], x["config"]["lanes"]))
+
+        x["config"]["routing"]["ratings"] = [dict(x["config"]["routing"]["ratings"][0], group="Gemini Models")]
+        x["snapshot"]["accounts"] = [first, second]
+        x["snapshot"]["key_allow"] = [
+            {"key": "key-a", "account": "acct-codex-duplicate", "model": "gpt-5.4", "allowed": True}
+        ]
+        result = route(x["node"], x["config"], x["snapshot"], x["now"])
+        self.assertEqual(result.get("reason"), "no_legal_candidate", result)
+        self.assertIn("invalid_account", [item["reason"] for item in result["excluded"]])
+
+    def test_invalid_multi_row_account_rejected_by_may_choose_paid(self):
+        from tests.test_replay import fixture
+        from workro.route import (
+            AccountReading, may_choose_paid, parse_accounts, parse_paid_register, parse_windows_spec,
+        )
+
+        x = fixture("R1")
+        for row in x["snapshot"]["accounts"]:
+            if row["group"] == "openai" and row["paid"] is False:
+                row.update(state="exhausted", windows={"5h": 0, "7d": 0})
+        routing = x["config"]["routing"]
+        parsed = parse_accounts(x["snapshot"]["accounts"], routing, x["config"]["lanes"])
+        account = next(item for item in parsed if item.account == "acct-paid")
+        members = tuple(routing["group_members"]["openai"])
+        paid_register = parse_paid_register(routing)
+        windows_spec = parse_windows_spec(routing)
+        self.assertTrue(may_choose_paid(account, parsed, members, paid_register, windows_spec, routing["groups"]))
+
+        extra_paid = AccountReading(account.lane, account.account, account.family, account.group,
+                                    account.paid, "exhausted", (("5h", 0), ("7d", 0)))
+        self.assertFalse(
+            may_choose_paid(account, parsed + (extra_paid,), members, paid_register, windows_spec, routing["groups"])
+        )
+        unknown_acct = AccountReading("grok", "unknown", "xai", "xai", False, "exhausted", (("5h", 0), ("7d", 0)))
+        self.assertFalse(
+            may_choose_paid(account, parsed + (unknown_acct,), members, paid_register, windows_spec, routing["groups"])
+        )
+
+    def test_snapshot_non_dict_group_paid_values_block_without_exception(self):
+        for field, value in (("group", []), ("group", {}), ("paid", []), ("paid", {})):
+            with self.subTest(field=field, value=value):
+                from tests.test_replay import fixture
+                x = fixture("R1")
+                x["snapshot"]["accounts"][0][field] = value
+                result = route(x["node"], x["config"], x["snapshot"], x["now"])
+                self.assertEqual(result["reason"], "readings_invalid")
+
+    def test_snapshot_non_dict_row_and_account_length_cap(self):
+        from tests.test_replay import fixture
+        x = fixture("R1")
+        x["snapshot"]["accounts"].append(None)
+        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["reason"], "readings_invalid")
+        x = fixture("R1")
+        x["snapshot"]["accounts"][0]["account"] = "a" * 65
+        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["reason"], "readings_invalid")
+
+    def test_account_rows_reject_non_strict_lane_and_account_tokens(self):
+        for field, value in (("lane", None), ("lane", 1), ("lane", ""),
+                             ("lane", " AGY"), ("lane", "AGY"), ("lane", "agy-é"),
+                             ("account", None), ("account", 1), ("account", ""),
+                             ("account", " acct-c1"), ("account", "ACCT-C1"),
+                             ("account", "acct-é")):
+            with self.subTest(field=field, value=value):
+                from tests.test_replay import fixture
+                x = fixture("R1")
+                x["snapshot"]["accounts"][0][field] = value
+                result = route(x["node"], x["config"], x["snapshot"], x["now"])
+                self.assertEqual(result["reason"], "readings_invalid")
+
+
+    def test_single_candidate_and_fallback(self):
+        for account in self.x["snapshot"]["accounts"]:
+            if account["account"] != "acct-a5":
+                account["state"] = "exhausted"
+        result = self.run_route()
+        self.assertTrue(result["single_legal_candidate"])
+
+
+    def test_unknown_writer_group_blocks(self):
+        self.x["node"]["writer"] = {"requested_family": "google"}
+        self.assertEqual(self.run_route()["reason"], "writer_group_unknown")
+
+
+    def test_writer_group_must_be_nonempty_valid_families(self):
+        for bad_groups in (
+            {"openai": []},
+            {"openai": "openai"},
+            {"openai": ["unknown"]},
+            {"openai": ["openai", ""]},
+            {"openai": ["openai", 123]},
+            {"openai": ["openai", "bogus"]},
+        ):
+            self.x["node"]["writer"] = {"actual_family": "unknown", "group": "openai"}
+            self.x["config"]["routing"]["groups"] = bad_groups
+            self.assertEqual(
+                self.run_route()["reason"],
+                "writer_group_unknown",
+                f"expected writer_group_unknown for groups={bad_groups!r}",
+            )
+
+    def test_rating_requires_valid_family_and_account_family_must_match(self):
+        self.x["config"]["routing"]["ratings"][0]["family"] = ""
+        self.assertEqual(self.run_route()["agent"], "grok")
+        del self.x["config"]["routing"]["ratings"][0]["family"]
+        self.assertEqual(self.run_route()["agent"], "grok")
+
+        self.x["config"]["routing"]["ratings"][0]["family"] = "openai"
+        for acct in self.x["snapshot"]["accounts"]:
+            if acct["account"] == "acct-a5":
+                acct["family"] = "google"
+            elif acct["account"] == "acct-a4":
+                acct["family"] = "xai"
+        result = self.run_route()
+        self.assertEqual(result["account"], "acct-a3")
+        reasons = {(e["cand"], e["reason"]) for e in result["excluded"]}
+        self.assertIn(("codex-local/gpt-5.4/acct-a5", "writer_family"), reasons)
+        self.assertIn(("codex-local/gpt-5.4/acct-a4", "account_family_mismatch"), reasons)
+
+
+
+    def test_invalid_risk_fails_closed(self):
+        for bad_risk in ("HIGH", "Normal", "", None, 123):
+            self.x["node"]["risk"] = bad_risk
+            self.assertEqual(self.run_route()["reason"], "invalid_risk")
+
+
+
+
+    def test_unknown_subscription_and_non_bool_paid_blocks_paid(self):
+        for account in self.x["snapshot"]["accounts"]:
+            if account["group"] == "openai" and account["paid"] is False:
+                account["state"] = "exhausted"
+        # One subscription unknown -> blocks paid.
+        self.x["snapshot"]["accounts"][0]["state"] = "unknown"
+        self.assertNotEqual(self.run_route()["account"], "acct-paid")
+        # Any account in group with non-bool paid -> blocks paid.
+        self.x["snapshot"]["accounts"][0]["state"] = "exhausted"
+        for bad_paid in (None, 0, 1, "false", "true"):
+            self.x["snapshot"]["accounts"][0]["paid"] = bad_paid
+            self.assertNotEqual(
+                self.run_route()["account"],
+                "acct-paid",
+                f"paid must be blocked when another group account has paid={bad_paid!r}",
+            )
+        # Paid account with integer 1 instead of bool True is rejected as payment_unknown.
+        self.x["snapshot"]["accounts"][0]["paid"] = False
+        self.x["snapshot"]["accounts"][5]["paid"] = 1
+        self.assertNotEqual(self.run_route()["account"], "acct-paid")
+        # All authoritative non-paid members fresh and exhausted, paid is exact True -> allowed.
+        self.x["snapshot"]["accounts"][5]["paid"] = True
+        self.assertEqual(self.run_route()["account"], "acct-paid")
+
+    def test_optional_rating_bundle_fields_do_not_break_paid_gate(self):
+        for account in self.x["snapshot"]["accounts"]:
+            if account["group"] == "openai" and account["paid"] is False:
+                account["state"] = "exhausted"
+        codex_rating = next(
+            rating for rating in self.x["config"]["routing"]["ratings"] if rating.get("agent") == "codex"
+        )
+        codex_rating.update({
+            "roles": ["writer", "reviewer"],
+            "tiers": ["bounded_fix", "review_std"],
+            "lane_vendor": "codex",
+            "metered": False,
+        })
+        self.assertEqual(self.run_route()["account"], "acct-paid")
+
+    def test_paid_gate_authoritative_group_membership_and_unassigned_readings(self):
+        # P1-1 negative: R1-derived, one subscription unknown with group field removed => must not pick acct-paid.
+        for account in self.x["snapshot"]["accounts"]:
+            if account["group"] == "openai" and account["paid"] is False:
+                account["state"] = "exhausted"
+        self.x["snapshot"]["accounts"][0]["state"] = "unknown"
+        del self.x["snapshot"]["accounts"][0]["group"]
+        self.assertNotEqual(self.run_route()["account"], "acct-paid")
+
+        # Even if that reading says exhausted, missing group cannot prove group membership -> paid blocked.
+        self.x["snapshot"]["accounts"][0]["state"] = "exhausted"
+        self.assertNotEqual(self.run_route()["account"], "acct-paid")
+
+        # Missing authoritative member completely dropped from snapshot -> paid blocked.
+        self.x["snapshot"]["accounts"] = [
+            a for a in self.x["snapshot"]["accounts"] if a["account"] != "acct-a1"
+        ]
+        self.assertNotEqual(self.run_route()["account"], "acct-paid")
+
+        # Restore acct-a1 properly -> all 5 authoritative members exhausted -> paid allowed.
+        self.x["snapshot"]["accounts"].insert(
+            0,
+            {
+                "lane": "codex",
+                "account": "acct-a1",
+                "family": "openai",
+                "group": "openai",
+                "paid": False,
+                "state": "exhausted",
+                "windows": {"5h": 0, "7d": 0},
+                "cooldown_until": None,
+                "reset_at": None,
+            },
+        )
+        self.assertEqual(self.run_route()["account"], "acct-paid")
+
+        # Extra unassigned reading (missing group) in snapshot still blocks paid.
+        self.x["snapshot"]["accounts"].append(
+            {
+                "lane": "codex",
+                "account": "acct-stray",
+                "family": "openai",
+                "paid": False,
+                "state": "unknown",
+                "windows": {"5h": None, "7d": None},
+                "cooldown_until": None,
+                "reset_at": None,
+            }
+        )
+        self.assertNotEqual(self.run_route()["account"], "acct-paid")
+        self.x["snapshot"]["accounts"].pop()
+
+        # Missing authoritative group_members list in routing config -> paid blocked,
+        # EVEN IF snapshot injects a shortened group_members list!
+        del self.x["config"]["routing"]["group_members"]["openai"]
+        self.x["snapshot"]["group_members"] = {"openai": ["acct-a2", "acct-a3", "acct-a4", "acct-a5"]}
+        self.assertNotEqual(self.run_route()["account"], "acct-paid")
+
+        # P1 table: snapshot shortened members + missing configured subscription => NO acct-paid.
+        from tests.test_replay import fixture
+        base = fixture("R1")
+        for a in base["snapshot"]["accounts"]:
+            if a["group"] == "openai" and a["paid"] is False:
+                a["state"] = "exhausted"
+        cases = [
+            ("all 5 trusted config members fresh & exhausted", True, lambda d: None),
+            (
+                "snapshot shortened members + acct-a1 missing from snapshot",
+                False,
+                lambda d: (
+                    d["snapshot"].__setitem__("group_members", {"openai": ["acct-a2", "acct-a3", "acct-a4", "acct-a5"]}),
+                    d["snapshot"].__setitem__(
+                        "accounts", [a for a in d["snapshot"]["accounts"] if a["account"] != "acct-a1"]
+                    ),
+                ),
+            ),
+            (
+                "routing omits group_members while snapshot provides shortened list",
+                False,
+                lambda d: (
+                    d["config"]["routing"].pop("group_members", None),
+                    d["snapshot"].__setitem__("group_members", {"openai": ["acct-a2", "acct-a3", "acct-a4", "acct-a5"]}),
+                    d["snapshot"].__setitem__(
+                        "accounts", [a for a in d["snapshot"]["accounts"] if a["account"] != "acct-a1"]
+                    ),
+                ),
+            ),
+            (
+                "configured member absent from snapshot",
+                False,
+                lambda d: d["snapshot"].__setitem__(
+                    "accounts", [a for a in d["snapshot"]["accounts"] if a["account"] != "acct-a3"]
+                ),
+            ),
+            (
+                "configured member duplicated in another group",
+                False,
+                lambda d: d["snapshot"]["accounts"].append(
+                    {
+                        "lane": "codex",
+                        "account": "acct-a1",
+                        "family": "openai",
+                        "group": "other-group",
+                        "paid": False,
+                        "state": "enough",
+                        "windows": {"5h": 50, "7d": 50},
+                        "cooldown_until": None,
+                        "reset_at": None,
+                    }
+                ),
+            ),
+            (
+                "one subscription unknown with group field removed",
+                False,
+                lambda d: (
+                    d["snapshot"]["accounts"][0].__setitem__("state", "unknown"),
+                    d["snapshot"]["accounts"][0].pop("group", None),
+                ),
+            ),
+        ]
+        for label, expect_paid, mutate in cases:
+            sample = fixture("R1")
+            for a in sample["snapshot"]["accounts"]:
+                if a["group"] == "openai" and a["paid"] is False:
+                    a["state"] = "exhausted"
+            mutate(sample)
+            chosen = route(sample["node"], sample["config"], sample["snapshot"], sample["now"])
+            if expect_paid:
+                self.assertEqual(chosen["account"], "acct-paid", f"case failed: {label}")
+            else:
+                self.assertNotEqual(chosen["account"], "acct-paid", f"case failed: {label}")
+
+    def test_key_allows_only_exhausted_boundaries(self):
+        from tests.test_replay import fixture
+        # Review nodes exclude non-local vm_pro as review_placement_not_deliverable before key checks; test key_allows_only_exhausted on implement.
+        def _r2_implement():
+            data = fixture("R2")
+            data["node"]["type"] = "implement"
+            data["node"].pop("writer", None)
+            for rating in data["config"]["routing"]["ratings"]:
+                rating["task_type"] = "implement"
+            return data
+
+        stale = _r2_implement()
+        stale["snapshot"]["taken_at"] = "2000-01-01T00:00:00+00:00"
+        res_stale = route(stale["node"], stale["config"], stale["snapshot"], stale["now"])
+        self.assertNotIn("key_allows_only_exhausted", [e["reason"] for e in res_stale["excluded"]])
+
+        other_lane = _r2_implement()
+        other_lane["snapshot"]["accounts"][0]["lane"] = "openai"
+        res_other = route(other_lane["node"], other_lane["config"], other_lane["snapshot"], other_lane["now"])
+        self.assertNotIn("key_allows_only_exhausted", [e["reason"] for e in res_other["excluded"]])
+
+        dup = _r2_implement()
+        dup["snapshot"]["key_allow"].append(
+            {"key": "key-vm", "account": "acct-a1", "model": "gpt-5.4", "allowed": False}
+        )
+        res_dup = route(dup["node"], dup["config"], dup["snapshot"], dup["now"])
+        self.assertNotIn("key_allows_only_exhausted", [e["reason"] for e in res_dup["excluded"]])
+
+        per_pair = _r2_implement()
+        per_pair["config"]["routing"]["ratings"].insert(
+            0,
+            {
+                "id": "implement-codex-alt",
+                "source": "owner line",
+                "task_type": "implement",
+                "agent": "codex",
+                "family": "openai",
+                "group": "openai",
+                "model": "gpt-5.4-alt",
+                "effort": "high",
+                "priority": 0,
+            },
+        )
+        per_pair["snapshot"]["key_allow"].append(
+            {"key": "key-vm", "account": "acct-a5", "model": "gpt-5.4-alt", "allowed": True}
+        )
+        res_pair = route(per_pair["node"], per_pair["config"], per_pair["snapshot"], per_pair["now"])
+        self.assertEqual(res_pair["model"], "gpt-5.4-alt")
+        self.assertIn(
+            {"cand": "codex-vm/gpt-5.4", "reason": "key_allows_only_exhausted"},
+            res_pair["excluded"],
+        )
+
+    def test_placement_constraint_allowlist_and_multistage(self):
+        self.x["node"]["stages"] = [{"name": "review"}, {"name": "verify"}]
+        self.x["config"]["lanes"]["stages"].append({"name": "verify", "placement_constraint": "local_only"})
+        self.assertEqual(self.run_route()["reason"], "ambiguous_stage")
+        self.x["node"]["stage"] = "review"
+        self.assertEqual(self.run_route()["agent"], "codex")
+        for value in ("any", "local_only", None, [], {}):
+            self.x["node"]["stage"] = {"name": "review", "placement_constraint": value}
+            self.assertEqual(self.run_route()["reason"], "invalid_placement_constraint")
+
+    def test_p0_3_stage_register_allowlist_table(self):
+        # P0-3 table: when lane register has any stage entries, placement constraint comes ONLY from the register,
+        # never from the node; node without stages/stage, unregistered stage, or caller-supplied placement_constraint => blocked.
+        from tests.test_replay import fixture
+
+        # Review nodes reject non-local remote-a (review_placement_not_deliverable) and return backpressure when local review lanes hit local_capacity.
+        cases = [
+            # (label, mutate_node, expected_placement, expected_reason, expected_remote_excl)
+            ("valid registered review stage (no caller constraint)", lambda n: None, None, "backpressure", "review_placement_not_deliverable"),
+            (
+                "S2 with stages removed (and no stage) => blocked from egress",
+                lambda n: (n.pop("stages", None), n.pop("stage", None)),
+                None,
+                "stage_required",
+                None,
+            ),
+            (
+                "unregistered stage with caller placement_constraint=any => blocked",
+                lambda n: (
+                    n.pop("stages", None),
+                    n.__setitem__("stage", {"name": "unregistered", "placement_constraint": "any"}),
+                ),
+                None,
+                "invalid_placement_constraint",
+                None,
+            ),
+            (
+                "unregistered stage name in stages without caller constraint => blocked",
+                lambda n: n.__setitem__("stages", [{"name": "unregistered"}]),
+                None,
+                "unregistered_stage",
+                None,
+            ),
+            (
+                "unregistered stage string => blocked",
+                lambda n: (n.pop("stages", None), n.__setitem__("stage", "unregistered")),
+                None,
+                "unregistered_stage",
+                None,
+            ),
+            (
+                "registered stage verify/local_only via stage={name: verify} => stays local & backpressure",
+                lambda n: (
+                    n.__setitem__("stages", [{"name": "verify"}]),
+                    n.__setitem__("stage", {"name": "verify"}),
+                ),
+                None,
+                "backpressure",
+                "local_only",
+            ),
+            (
+                "registered stage verify with caller placement_constraint=any => blocked",
+                lambda n: (
+                    n.__setitem__("stages", [{"name": "verify"}]),
+                    n.__setitem__("stage", {"name": "verify", "placement_constraint": "any"}),
+                ),
+                None,
+                "invalid_placement_constraint",
+                None,
+            ),
+            (
+                "registered stage review with caller placement_constraint=any on stages entry => blocked",
+                lambda n: n.__setitem__("stages", [{"name": "review", "placement_constraint": "any"}]),
+                None,
+                "invalid_placement_constraint",
+                None,
+            ),
+            (
+                "registered stage review with caller placement_constraint=any on stage dict => blocked",
+                lambda n: (
+                    n.__setitem__("stages", [{"name": "review"}]),
+                    n.__setitem__("stage", {"name": "review", "placement_constraint": "any"}),
+                ),
+                None,
+                "invalid_placement_constraint",
+                None,
+            ),
+            (
+                "multi-stage node without explicit stage => ambiguous_stage",
+                lambda n: (
+                    n.pop("stage", None),
+                    n.__setitem__("stages", [{"name": "review"}, {"name": "verify"}]),
+                ),
+                None,
+                "ambiguous_stage",
+                None,
+            ),
+            (
+                "multi-stage node selecting registered review by name => review_placement_not_deliverable & backpressure",
+                lambda n: (
+                    n.__setitem__("stages", [{"name": "review"}, {"name": "verify"}]),
+                    n.__setitem__("stage", "review"),
+                ),
+                None,
+                "backpressure",
+                "review_placement_not_deliverable",
+            ),
+        ]
+        for label, mutate_node, expected_placement, expected_reason, expected_remote_excl in cases:
+            s2 = fixture("S2")
+            node = s2["nodes"]["non_phi_review"]
+            mutate_node(node)
+            res = route(node, s2["config"], s2["snapshot"], s2["now"])
+            self.assertEqual(res["placement"], expected_placement, f"case failed: {label} (got {res})")
+            if expected_reason is not None:
+                self.assertEqual(res["reason"], expected_reason, f"wrong reason for {label}")
+            if expected_remote_excl is not None:
+                self.assertIn(
+                    {"cand": "codex-remote/gpt-5.4", "reason": expected_remote_excl},
+                    res["excluded"],
+                    f"wrong remote exclusion for {label}",
+                )
+
+        # Without lane stage register, node-level stages register still blocks verify/local_only on stage={name: verify}.
+        s2_no_lane_stages = fixture("S2")
+        del s2_no_lane_stages["config"]["lanes"]["stages"]
+        node = s2_no_lane_stages["nodes"]["non_phi_review"]
+        node["stages"] = [{"name": "verify", "placement_constraint": "local_only"}]
+        node["stage"] = {"name": "verify"}
+        res = route(node, s2_no_lane_stages["config"], s2_no_lane_stages["snapshot"], s2_no_lane_stages["now"])
+        self.assertIsNone(res["placement"])
+        self.assertEqual(res["reason"], "stage_required")
+
+    def test_p0_3_pure_route_receives_merged_legacy_restriction(self):
+        from tests.test_replay import fixture
+        s2 = fixture("S2")
+        node = s2["nodes"]["non_phi_review"]
+        # Review nodes reject non-local remote-a (review_placement_not_deliverable) and return backpressure under local exhaustion; merged legacy restriction switches remote exclusion to local_only.
+        before = route(node, s2["config"], s2["snapshot"], s2["now"])
+        self.assertIsNone(before["placement"])
+        self.assertEqual(before["reason"], "backpressure")
+        self.assertIn({"cand": "codex-remote/gpt-5.4", "reason": "review_placement_not_deliverable"}, before["excluded"])
+        self.assertNotIn("local_only", {e["reason"] for e in before["excluded"]})
+        # Merge synthetic legacy policy that restricts example/repo to local_only => pure route blocks remote-a as local_only.
+        legacy = {"repos": {"example/repo": {"local_only": True}}}
+        s2["config"]["repo_policy"] = merge_repo_policies(s2["config"]["repo_policy"], legacy)
+        res = route(node, s2["config"], s2["snapshot"], s2["now"])
+        self.assertIsNone(res["placement"])
+        self.assertEqual(res["reason"], "backpressure")
+        self.assertIn("local_only", {e["reason"] for e in res["excluded"]})
+
+    def test_section_63_agent_placement_bans(self):
+        for remote_host in ("remote-a", "remote-custom"):
+            for agent, family, model, acct in (
+                ("claude", "anthropic", "claude-sonnet-4-6", "acct-d1"),
+                ("agy", "google", "gemini-2.5-pro", "acct-c1"),
+                ("cursor", "cursor", "composer-2.5", "acct-e1"),
+            ):
+                cfg = {
+                    "routing": {
+                        "ratings": [
+                            {
+                                "id": f"impl-{agent}",
+                                "source": "owner line",
+                                "task_type": "implement",
+                                "agent": agent,
+                                "family": family,
+                                "group": family,
+                                "model": model,
+                                "effort": "high",
+                                "priority": 0,
+                            }
+                        ],
+                        "groups": {family: [family]},
+                    },
+                    "lanes": {
+                        "stages": [{"name": "review", "placement_constraint": "any"}],
+                        "lanes": [
+                            {
+                                "id": f"{agent}-{remote_host}",
+                                "agent": agent,
+                                "account_lane": agent,
+                                "placement": remote_host,
+                                "priority": 0,
+                                "key": "key-a",
+                                "status": "live",
+                                "entry": "fixture entry",
+                                "submit_point": "fixture submit",
+                                "reject_codes": [17],
+                                "probe": "fixture probe",
+                            }
+                        ]
+                    },
+                    "repo_policy": self.x["config"]["repo_policy"],
+                    "limits": self.x["config"]["limits"],
+                }
+                snap = {
+                    "taken_at": self.x["now"],
+                    "accounts": [
+                        {
+                            "lane": agent,
+                            "account": acct,
+                            "family": family,
+                            "group": family,
+                            "paid": False,
+                            "state": "enough",
+                            "windows": {"5h": 80, "7d": 80},
+                            "cooldown_until": None,
+                            "reset_at": None,
+                        }
+                    ],
+                    "key_allow": [{"key": "key-a", "account": acct, "model": model, "allowed": True}],
+                    "local": {"state": "enough"},
+                }
+                node = {
+                    "id": "n-ban-check",
+                    "type": "implement",
+                    "risk": "normal",
+                    "repo": "example/repo",
+                    "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+                }
+                cfg["lanes"]["stages"] = self.x["config"]["lanes"]["stages"]
+                node["stages"] = [{"name": "review"}]
+                res = route(node, cfg, snap, self.x["now"])
+                self.assertEqual(res["reason"], "no_legal_candidate", f"{agent} must not route to {remote_host}")
+                self.assertIn("agent_placement_banned", [e["reason"] for e in res["excluded"]])
+
+    def test_agy_claude_5h_threshold_rule(self):
+        node = {
+            "id": "n-agy-claude",
+            "type": "review",
+            "risk": "normal",
+            "repo": "example/repo",
+            "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+            "writer": verified_writer("openai"),
+        }
+        cfg = {
+            "routing": {
+                "ratings": [
+                    {
+                        "id": "review-claude",
+                        "source": "owner line",
+                        "task_type": "review",
+                        "agent": "claude",
+                        "family": "anthropic",
+                        "group": "anthropic",
+                        "model": "claude-sonnet-4-6",
+                        "effort": "high",
+                        "priority": 0,
+                    }
+                ],
+                "groups": {"anthropic": ["anthropic"]},
+            },
+            "lanes": {
+                "lanes": [
+                    {
+                        "id": "claude-cloud",
+                        "agent": "claude",
+                        "account_lane": "claude",
+                        "placement": "claude_cloud",
+                        "priority": 0,
+                        "key": "key-a",
+                        "status": "stopped",
+                        "entry": "claude --cloud",
+                        "submit_point": "dispatch accepted",
+                        "reject_codes": [17],
+                        "probe": "probe",
+                    },
+                    {
+                        "id": "agy-claude",
+                        "agent": "claude",
+                        "account_lane": "agy",
+                        "placement": "local",
+                        "priority": 1,
+                        "key": "key-a",
+                        "status": "live",
+                        "entry": "orca orchestration worker-start",
+                        "submit_point": "dispatch accepted",
+                        "reject_codes": [17],
+                        "probe": "probe",
+                    },
+                    {
+                        "id": "claude-local",
+                        "agent": "claude",
+                        "account_lane": "claude",
+                        "placement": "local",
+                        "priority": 3,
+                        "key": "key-a",
+                        "status": "live",
+                        "entry": "orca orchestration worker-start",
+                        "submit_point": "dispatch accepted",
+                        "reject_codes": [17],
+                        "probe": "probe",
+                    },
+                ]
+            },
+            "repo_policy": self.x["config"]["repo_policy"],
+            "readings_map": self.x["config"]["readings_map"],
+            "limits": {
+                "freshness_s": {"value": 600, "source": "default-unsourced"},
+                "local_workers": {"value": [2, 3], "source": "default-unsourced"},
+                "external_procs": {"value": 12, "source": "default-unsourced"},
+                "agy_claude_5h_percent": {"value": 30, "source": "R:1128"},
+            },
+        }
+        snap = {
+            "taken_at": self.x["now"],
+            "accounts": [
+                {
+                    "lane": "agy",
+                    "account": "acct-agy-c1",
+                    "family": "anthropic",
+                    "group": "anthropic",
+                    "paid": False,
+                    "state": "enough",
+                    "windows": {"5h": 31, "7d": 70},
+                    "cooldown_until": None,
+                    "reset_at": None,
+                },
+                {
+                    "lane": "claude",
+                    "account": "acct-claude-1",
+                    "family": "anthropic",
+                    "group": "anthropic",
+                    "paid": False,
+                    "state": "enough",
+                    "windows": {"5h": 90, "7d": 90},
+                    "cooldown_until": None,
+                    "reset_at": None,
+                },
+            ],
+            "key_allow": [
+                {"key": "key-a", "account": "acct-agy-c1", "model": "claude-sonnet-4-6", "allowed": True},
+                {"key": "key-a", "account": "acct-claude-1", "model": "claude-sonnet-4-6", "allowed": True},
+            ],
+            "local": {"state": "enough"},
+        }
+        cfg["lanes"]["stages"] = self.x["config"]["lanes"]["stages"]
+        node["stages"] = [{"name": "review"}]
+        res_above = route(node, cfg, snap, self.x["now"])
+        self.assertEqual(res_above["lane_id"], "agy-claude")
+        self.assertEqual(res_above["account"], "acct-agy-c1")
+
+        snap["accounts"][0]["windows"]["5h"] = 30
+        res_equal = route(node, cfg, snap, self.x["now"])
+        self.assertEqual(res_equal["lane_id"], "claude-local")
+        self.assertIn("agy_claude_5h_threshold", [e["reason"] for e in res_equal["excluded"]])
+
+        snap["accounts"][0]["windows"]["5h"] = None
+        res_none = route(node, cfg, snap, self.x["now"])
+        self.assertEqual(res_none["lane_id"], "claude-local")
+
+        snap["accounts"][0]["windows"]["5h"] = 80
+        cfg["limits"]["agy_claude_5h_percent"] = None
+        res_nolimit = route(node, cfg, snap, self.x["now"])
+        self.assertEqual(res_nolimit["lane_id"], "claude-local")
+
+    def test_p2_model_effort_normalization_and_bans(self):
+        for bad_model in ("auto", "AUTO", "Auto", "fast", "FAST", "gpt-5-Fast", "default", "DEFAULT", "inherit", "INHERIT", "", "   ", None, 123):
+            self.x["config"]["routing"]["ratings"][0]["model"] = bad_model
+            self.assertEqual(self.run_route()["agent"], "grok", f"model={bad_model!r} must be banned")
+
+        self.x["config"]["routing"]["ratings"][0]["model"] = "  gpt-5.4  "
+        for bad_effort in ("auto", "AUTO", "fast", "FAST", "default", "DEFAULT", "inherit", "INHERIT", "", "   ", None, 123):
+            self.x["config"]["routing"]["ratings"][0]["effort"] = bad_effort
+            self.assertEqual(self.run_route()["agent"], "grok", f"effort={bad_effort!r} must be banned")
+
+        self.x["config"]["routing"]["ratings"][0]["effort"] = "  high  "
+        res = self.run_route()
+        self.assertEqual(res["agent"], "grok")
+
+    def test_required_and_optional_windows_per_account_type(self):
+        # P1-4 negative: R1-derived preferred subscription account 5h=None, 7d=99 must NOT be chosen.
+        for bad_windows in (
+            {"5h": None, "7d": 99},
+            {"7d": 99},
+            {"5h": 99, "7d": None},
+            {"5h": "99", "7d": 99},
+            {"5h": True, "7d": 99},
+            {"5h": 99, "7d": 99, "30d": "bad"},
+            {},
+            {"5h": None, "7d": None},
+            {"5h": True},
+            None,
+        ):
+            self.x["snapshot"]["accounts"][4]["windows"] = bad_windows
+            res = self.run_route()
+            self.assertEqual(res["account"], "acct-a4", f"windows={bad_windows!r} must be unknown/excluded")
+            self.assertIn(
+                {"cand": "codex-local/gpt-5.4/acct-a5", "reason": "capacity_unknown"},
+                res["excluded"],
+            )
+
+        # Optional window explicitly null on subscription (with required 5h & 7d valid) is allowed.
+        self.x["snapshot"]["accounts"][4]["windows"] = {"5h": 43, "7d": 43, "30d": None}
+        self.assertEqual(self.run_route()["account"], "acct-a5")
+
+        # Paid selection requires integer values for every supplied window.
+        for account in self.x["snapshot"]["accounts"]:
+            if account["group"] == "openai" and account["paid"] is False:
+                account["state"] = "exhausted"
+        self.x["snapshot"]["accounts"][5]["windows"] = {"5h": None, "7d": 100}
+        self.assertNotEqual(self.run_route()["account"], "acct-paid")
+
+        # Paid account with all optional windows null -> unknown (not chosen).
+        self.x["snapshot"]["accounts"][5]["windows"] = {"5h": None, "7d": None}
+        self.assertNotEqual(self.run_route()["account"], "acct-paid")
+
+    def test_p2_none_freshness_local_round_fail_closed(self):
+        for bad_limits in (None, {}, {"freshness_s": None}, {"freshness_s": {"value": None}}, {"freshness_s": {"value": True}}):
+            self.x["config"]["limits"] = bad_limits
+            self.assertEqual(self.run_route()["reason"], "no_legal_candidate")
+
+        self.x["config"]["limits"] = {
+            "freshness_s": {"value": 600},
+            "local_workers": {"value": [2, 3]},
+            "external_procs": {"value": 12},
+        }
+        # Review nodes blocked solely by local_capacity (including snapshot["local"]=None) now return backpressure.
+        self.x["snapshot"]["local"] = None
+        self.assertEqual(self.run_route()["reason"], "backpressure")
+
+        self.x["snapshot"]["local"] = {"state": "enough"}
+        for bad_round in (None, True, False, -1, "1"):
+            self.x["node"]["round"] = bad_round
+            self.assertEqual(self.run_route()["reason"], "invalid_round")
+
+    def test_p2_filter_by_task_type_before_recording_exclusions(self):
+        self.x["config"]["routing"]["ratings"].append(
+            {
+                "id": "implement-cursor",
+                "source": "owner line",
+                "task_type": "implement",
+                "agent": "cursor",
+                "family": "cursor",
+                "group": "cursor",
+                "model": "auto",
+                "effort": "high",
+                "priority": 0,
+            }
+        )
+        self.x["config"]["lanes"]["lanes"].append(
+            {
+                "id": "cursor-local",
+                "agent": "cursor",
+                "account_lane": "cursor",
+                "placement": "local",
+                "priority": 1,
+                "key": "key-a",
+                "status": "live",
+                "paused": True,
+                "entry": "fixture entry",
+                "submit_point": "fixture submit",
+                "reject_codes": [17],
+                "probe": "fixture probe",
+            }
+        )
+        res = self.run_route()
+        self.assertFalse(any("cursor-local" in e["cand"] for e in res["excluded"]))
+
+    def test_stale_snapshot_blocks(self):
+        self.x["snapshot"]["taken_at"] = "2000-01-01T00:00:00+00:00"
+        self.assertEqual(self.run_route()["reason"], "no_legal_candidate")
+
+    def test_non_live_and_paused_lanes_excluded(self):
+        for lane in self.x["config"]["lanes"]["lanes"]:
+            lane["status"] = "entry_present_unprobed"
+        self.assertEqual(self.run_route()["reason"], "no_legal_candidate")
+        lane = self.x["config"]["lanes"]["lanes"][0]
+        lane["status"] = "live"
+        lane["paused"] = True
+        self.assertEqual(self.run_route()["reason"], "no_legal_candidate")
+        lane["paused"] = False
+        self.assertEqual(self.run_route()["agent"], "codex")
+
+    def test_round_limit(self):
+        self.x["node"]["round"] = 4
+        self.assertEqual(self.run_route()["reason"], "round_limit")
+        self.x["node"]["round"] = 3
+        self.assertEqual(self.run_route()["agent"], "codex")
+
+    def test_key_and_cooldown_per_account(self):
+        self.x["snapshot"]["key_allow"][4]["allowed"] = None
+        self.assertEqual(self.run_route()["account"], "acct-a4")
+        self.x["snapshot"]["key_allow"][4]["allowed"] = True
+        self.x["snapshot"]["accounts"][4]["cooldown_until"] = "2999-01-01T00:00:00+00:00"
+        self.assertEqual(self.run_route()["account"], "acct-a4")
+
+    def test_missing_snapshot_clock_fails_closed(self):
+        self.x["now"] = None
+        self.assertEqual(self.run_route()["reason"], "no_legal_candidate")
+
+    def test_incomplete_lane_is_ineligible(self):
+        lane = self.x["config"]["lanes"]["lanes"][0]
+        del lane["probe"]
+        self.assertNotEqual(self.run_route()["agent"], "codex")
+        lane["probe"] = "fixture probe"
+        lane["reject_codes"] = []
+        self.assertNotEqual(self.run_route()["agent"], "codex")
+
+    def test_missing_rating_source_is_ineligible(self):
+        del self.x["config"]["routing"]["ratings"][0]["source"]
+        self.assertNotEqual(self.run_route()["agent"], "codex")
+
+    def test_measured_rating_source_refused_through_route(self):
+        self.assertNotIn("measured", ALLOWED_RATING_SOURCES)
+        self.assertEqual(ALLOWED_RATING_SOURCES, frozenset({"owner line", "benchmark"}))
+
+        # Priority-0 rating with source="measured" must be excluded with named reason and not selected.
+        self.x["config"]["routing"]["ratings"][0]["source"] = "measured"
+        res_fallback = self.run_route()
+        self.assertEqual(res_fallback["agent"], "grok")
+        self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "capability_unrated"}, res_fallback["excluded"])
+
+        # When all matching ratings carry source="measured", route() refuses the node.
+        for rating in self.x["config"]["routing"]["ratings"]:
+            rating["source"] = "measured"
+        res_blocked = self.run_route()
+        self.assertIsNone(res_blocked["placement"])
+        self.assertEqual(res_blocked["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "capability_unrated"}, res_blocked["excluded"])
+
+        # Positive control: "benchmark" and "owner line" remain legal.
+        for source in ("benchmark", "owner line"):
+            with self.subTest(source=source):
+                self.x["config"]["routing"]["ratings"][0]["source"] = source
+                self.assertEqual(self.run_route()["agent"], "codex")
+
+    def test_catalog_entry_rating_source_accepted_and_mismatch_refused(self):
+        rating = self.x["config"]["routing"]["ratings"][0]
+        model = rating["model"]
+        effort = rating["effort"]
+
+        # Positive control: exact catalog entry citation matches model/effort and routes cleanly.
+        rating["source"] = f"catalog/model-info.json#{model}/{effort}"
+        self.assertTrue(is_allowed_rating_source(rating["source"], model, effort))
+        res_ok = self.run_route()
+        self.assertEqual(res_ok["agent"], "codex")
+        self.assertEqual(res_ok["decided_by"]["source"], f"catalog/model-info.json#{model}/{effort}")
+
+        # Negative cases: mismatched model/effort, empty fragment, bare path, or self-assigned score.
+        for bad_source in (
+            f"catalog/model-info.json#other-model/{effort}",
+            f"catalog/model-info.json#{model}/low",
+            "catalog/model-info.json#",
+            "catalog/model-info.json",
+            "measured",
+            "self-score:99",
+        ):
+            with self.subTest(bad_source=bad_source):
+                self.assertFalse(is_allowed_rating_source(bad_source, model, effort))
+                rating["source"] = bad_source
+                res_bad = self.run_route()
+                self.assertNotEqual(res_bad["agent"], "codex")
+                self.assertIn(
+                    {"cand": f"codex-local/{model}", "reason": "capability_unrated"},
+                    res_bad["excluded"],
+                )
+
+    def test_disabled_model_and_unrated_task(self):
+        self.x["config"]["routing"]["disabled_models"] = ["gpt-5.4"]
+        self.assertEqual(self.run_route()["agent"], "grok")
+        self.x["config"]["routing"]["disabled_models"] = []
+        self.x["node"]["type"] = "unrated"
+        self.assertEqual(self.run_route()["reason"], "no_legal_candidate")
+
+    def test_requested_and_group_family_excluded_when_actual_unknown(self):
+        self.x["node"]["writer"] = {"requested_family": "xai", "group": "openai"}
+        self.assertEqual(self.run_route()["agent"], "agy")
+
+    def test_stage_and_task_local_only(self):
+        # Review nodes reject non-local remote-a with review_placement_not_deliverable even under host:remote-a; verify implement still honors host:remote-a.
+        self.x["config"]["lanes"]["lanes"][0]["placement"] = "remote-a"
+        self.x["node"]["data"]["task_local_only"] = True
+        self.assertEqual(self.run_route()["agent"], "grok")
+        self.x["node"]["data"]["task_local_only"] = False
+        self.x["config"]["lanes"]["stages"][0]["placement_constraint"] = "host:remote-a"
+        res_rev_remote = self.run_route()
+        self.assertIsNone(res_rev_remote["placement"])
+        self.assertEqual(res_rev_remote["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "review_placement_not_deliverable"}, res_rev_remote["excluded"])
+        impl_node = dict(self.x["node"], type="implement")
+        impl_node.pop("writer", None)
+        impl_cfg = {**self.x["config"], "routing": {**self.x["config"]["routing"], "ratings": [dict(r, task_type="implement") for r in self.x["config"]["routing"]["ratings"]]}}
+        self.assertEqual(route(impl_node, impl_cfg, self.x["snapshot"], self.x["now"])["agent"], "codex")
+        self.x["config"]["lanes"]["stages"][0]["placement_constraint"] = "local_only"
+        self.assertEqual(self.run_route()["agent"], "grok")
+
+
+    def test_config_metadata_complete(self):
+        routing = json.loads(Path("config/routing.json").read_text())
+        catalog = json.loads(Path("catalog/model-info.json").read_text())
+        catalog_pairs = {(entry["model"], entry["effort"]) for entry in catalog}
+        for rating in routing["ratings"]:
+            self.assertTrue(rating.get("id"))
+            self.assertTrue(
+                is_allowed_rating_source(rating.get("source"), rating.get("model"), rating.get("effort")),
+                rating,
+            )
+            self.assertEqual(
+                rating.get("source"),
+                f"catalog/model-info.json#{rating['model']}/{rating['effort']}",
+            )
+            self.assertIn((rating["model"], rating["effort"]), catalog_pairs)
+            self.assertIn(rating.get("family"), VALID_FAMILIES)
+        for item in routing["disabled_models"]:
+            self.assertIsInstance(item, dict)
+            self.assertTrue(isinstance(item.get("model"), str) and item["model"].strip())
+            self.assertTrue(isinstance(item.get("source"), str) and item["source"].strip())
+        for ban in routing["agent_placement_bans"]:
+            self.assertIsInstance(ban, dict)
+            self.assertTrue(isinstance(ban.get("agent"), str) and ban["agent"].strip())
+            self.assertTrue(isinstance(ban.get("placement"), str) and ban["placement"].strip())
+            self.assertTrue(isinstance(ban.get("source"), str) and ban["source"].strip())
+        for group_name, families in routing["groups"].items():
+            self.assertIsInstance(families, list)
+            self.assertTrue(families)
+            self.assertTrue(all(f in VALID_FAMILIES for f in families))
+            self.assertTrue(isinstance(routing.get("group_sources", {}).get(group_name), str))
+            self.assertTrue(routing["group_sources"][group_name].strip())
+        for acct_type in ("subscription", "paid"):
+            spec = routing["account_windows"][acct_type]
+            self.assertIsInstance(spec["required"], list)
+            self.assertIsInstance(spec["optional"], list)
+            self.assertTrue(isinstance(spec.get("source"), str) and spec["source"].strip())
+
+        lanes = json.loads(Path("config/lanes.json").read_text())["lanes"]
+        by_id = {lane["id"]: lane for lane in lanes}
+        self.assertIn("agy-claude", by_id)
+        self.assertEqual(by_id["agy-claude"]["agent"], "claude")
+        self.assertEqual(by_id["agy-claude"]["account_lane"], "agy")
+        self.assertEqual(by_id["agy-claude"]["status"], "entry_present_unprobed")
+        self.assertIn("claude-cloud", by_id)
+        self.assertEqual(by_id["claude-cloud"]["status"], "stopped")
+        self.assertIn("gemini-app", by_id)
+        self.assertEqual(by_id["gemini-app"]["status"], "forbidden")
+
+        allowed_example_placements = {"local", "remote-a", "agy_cloud", "cursor_cloud", "claude_cloud", "vm_pro"}
+        for lane in lanes:
+            self.assertNotEqual(lane.get("status"), "live", "unprobed config lanes must not start live")
+            self.assertTrue(isinstance(lane.get("source"), str) and lane["source"].strip(), f"missing source on {lane}")
+            self.assertIn(lane["placement"], allowed_example_placements)
+            if lane["agent"] in ("claude", "agy", "cursor"):
+                self.assertNotEqual(lane["placement"], "remote-a")
+            if lane["status"] != "forbidden":
+                for field in ("status", "entry", "submit_point", "probe"):
+                    self.assertTrue(isinstance(lane.get(field), str) and lane[field].strip())
+                self.assertIsInstance(lane.get("reject_codes"), list)
+                self.assertTrue(lane["reject_codes"])
+
+        limits = json.loads(Path("config/limits.json").read_text())
+        for key, item in limits.items():
+            self.assertIn("value", item, f"missing value in limits.{key}")
+            self.assertTrue(isinstance(item.get("source"), str) and item["source"].strip(), f"missing source in limits.{key}")
+
+    def test_load_config_workro_config_dir_and_fail_closed_without_local(self):
+        with config_test_dir() as empty_dir:
+            cfg = load_config(example_dir=Path(__file__).resolve().parents[1] / "config",
+                              env={"WORKRO_CONFIG_DIR": empty_dir})
+            self.assertIsInstance(cfg["routing"], dict)
+            self.assertIsInstance(cfg["lanes"], dict)
+            self.assertIsInstance(cfg["limits"], dict)
+            cfg["lanes"] = {
+                "lanes": [
+                    {
+                        "id": "codex-remote",
+                        "agent": "codex",
+                        "account_lane": "codex",
+                        "placement": "remote-a",
+                        "priority": 0,
+                        "key": "key-a",
+                        "status": "live",
+                        "entry": "fixture entry",
+                        "submit_point": "fixture submit",
+                        "reject_codes": [17],
+                        "probe": "fixture probe",
+                    }
+                ]
+            }
+            node = {
+                "id": "n-local-check",
+                "type": "review",
+                "risk": "normal",
+                "repo": "example/repo",
+                "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+                "writer": verified_writer("google"),
+            }
+            cfg["lanes"]["stages"] = self.x["config"]["lanes"]["stages"]
+            node["stages"] = [{"name": "review"}]
+            res = route(node, cfg, self.x["snapshot"], self.x["now"])
+            self.assertEqual(res["reason"], "no_legal_candidate")
+            self.assertIn({"cand": "codex-remote/gpt-6.2-astra", "reason": "local_only"}, res["excluded"])
+
+        with config_test_dir() as local_dir:
+            for name in ("routing", "limits"):
+                (Path(local_dir) / f"{name}.json").write_text(json.dumps(self.x["config"][name]))
+            # Local policy WITHOUT legacy policy and WITHOUT trusted migration waiver => stays local-only.
+            local_policy_no_legacy = {
+                "version": 1,
+                "sha256": "",
+                "repos": {"example/repo": {"local_only": False, "source": "local"}},
+            }
+            local_policy_no_legacy["sha256"] = policy_digest(local_policy_no_legacy)
+            (Path(local_dir) / "repo-policy.json").write_text(json.dumps(local_policy_no_legacy))
+            (Path(local_dir) / "lanes.json").write_text(
+                json.dumps(
+                    {
+                        "stages": [{"name": "review", "placement_constraint": "any"}],
+                        "lanes": [
+                            {
+                                "id": "codex-remote",
+                                "agent": "codex",
+                                "account_lane": "codex",
+                                "placement": "remote-b",
+                                "priority": 0,
+                                "key": "key-a",
+                                "status": "live",
+                                "entry": "local entry",
+                                "submit_point": "local submit",
+                                "reject_codes": [17],
+                                "probe": "local probe",
+                                "source": "local",
+                            }
+                        ]
+                    }
+                )
+            )
+            node = {
+                "id": "n-remote-ok",
+                "type": "review",
+                "risk": "normal",
+                "repo": "example/repo",
+                "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+                "writer": verified_writer("google"),
+            }
+            node["stages"] = [{"name": "review"}]
+            cfg_no_legacy = load_config(env={"WORKRO_CONFIG_DIR": local_dir})
+            res_no_legacy = route(node, cfg_no_legacy, self.x["snapshot"], self.x["now"])
+            self.assertEqual(res_no_legacy["reason"], "no_legal_candidate")
+            self.assertIn({"cand": "codex-remote/gpt-5.4", "reason": "local_only"}, res_no_legacy["excluded"])
+
+            # Add synthetic legacy policy restricting example/repo to local => load_config merges => route blocks remote-b.
+            legacy_file = Path(local_dir) / "legacy-policy.json"
+            legacy_file.write_text(json.dumps({"repos": {"example/repo": {"local_only": True}}}))
+            local_policy_with_legacy = {
+                "version": 1,
+                "sha256": "",
+                "legacy_policy_path": "legacy-policy.json",
+                "repos": {"example/repo": {"local_only": False, "source": "local"}},
+            }
+            local_policy_with_legacy["sha256"] = policy_digest(local_policy_with_legacy)
+            (Path(local_dir) / "repo-policy.json").write_text(json.dumps(local_policy_with_legacy))
+            cfg_merged = load_config(env={"WORKRO_CONFIG_DIR": local_dir})
+            res_merged = route(node, cfg_merged, self.x["snapshot"], self.x["now"])
+            self.assertEqual(res_merged["reason"], "no_legal_candidate")
+            self.assertIn({"cand": "codex-remote/gpt-5.4", "reason": "local_only"}, res_merged["excluded"])
+
+            (Path(local_dir) / "lanes.json").write_text("{corrupt")
+            cfg_corrupt = load_config(env={"WORKRO_CONFIG_DIR": local_dir})
+            self.assertEqual(cfg_corrupt["reason"], "config file invalid JSON: lanes.json")
+
+class RouteDirectLaneTest(unittest.TestCase):
+    def _fixture(self, key="direct", status="live"):
+        from tests.test_replay import fixture
+        x = fixture("R1")
+        x["node"]["type"] = "review"
+        x["node"]["writer"] = verified_writer("openai")
+        routing = x["config"]["routing"]
+        routing["ratings"] = [{
+            "id": "review-agy-synthetic", "source": "owner line", "task_type": "review",
+            "agent": "agy", "family": "google", "group": "google",
+            "model": "gemini-4-carbon", "effort": "high", "priority": 0,
+        }]
+        lane = x["config"]["lanes"]["lanes"][2]
+        lane.update({"id": "agy-local-synthetic", "agent": "agy", "account_lane": "agy",
+                     "key": key, "status": status, "placement": "local"})
+        x["snapshot"]["accounts"] = [{
+            "lane": "agy", "account": "acct-synthetic-agy", "family": "google", "group": "google",
+            "paid": False, "state": "enough", "windows": {"5h": 80, "7d": 80},
+            "cooldown_until": None, "reset_at": None,
+        }]
+        x["snapshot"]["key_allow"] = []
+        x["snapshot"]["local"] = {"state": "enough"}
+        return x
+
+    def test_direct_lane_routes_without_key_allow(self):
+        x = self._fixture()
+        result = route(x["node"], x["config"], x["snapshot"], x["now"])
+        self.assertEqual(result["account"], "acct-synthetic-agy")
+        self.assertEqual(result["lane_id"], "agy-local-synthetic")
+
+    def test_direct_lane_unknown_capacity_is_blocked(self):
+        x = self._fixture()
+        x["snapshot"]["accounts"][0]["state"] = "unknown"
+        result = route(x["node"], x["config"], x["snapshot"], x["now"])
+        self.assertEqual(result["reason"], "no_legal_candidate")
+        self.assertIn("capacity_unknown", [item["reason"] for item in result["excluded"]])
+
+    def test_direct_lane_not_live_is_excluded(self):
+        x = self._fixture(status="stopped")
+        result = route(x["node"], x["config"], x["snapshot"], x["now"])
+        self.assertEqual(result["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "agy-local-synthetic/gemini-4-carbon", "reason": "lane_not_live"}, result["excluded"])
+
+    def test_gateway_lane_without_key_allow_still_blocked(self):
+        x = self._fixture(key="key-synthetic")
+        result = route(x["node"], x["config"], x["snapshot"], x["now"])
+        self.assertEqual(result["reason"], "no_legal_candidate")
+        self.assertIn("key_not_allowed", [item["reason"] for item in result["excluded"]])
+
+    def test_untrusted_direct_marker_has_no_effect(self):
+        x = self._fixture(key="key-synthetic")
+        x["node"]["key"] = "direct"
+        x["snapshot"]["key"] = "direct"
+        x["snapshot"]["key_allow"] = [{"key": "direct", "account": "acct-synthetic-agy", "model": "gemini-4-carbon", "allowed": True}]
+        result = route(x["node"], x["config"], x["snapshot"], x["now"])
+        self.assertEqual(result["reason"], "no_legal_candidate")
+        self.assertIn("key_not_allowed", [item["reason"] for item in result["excluded"]])
+
+    def test_rating_matched_lane_without_account_reading_is_excluded(self):
+        x = self._fixture()
+        x["snapshot"]["accounts"] = []
+        result = route(x["node"], x["config"], x["snapshot"], x["now"])
+        self.assertEqual(result["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "agy-local-synthetic/gemini-4-carbon", "reason": "account_reading_missing"}, result["excluded"])
+
+    def _assert_excluded(self, x, reason):
+        result = route(x["node"], x["config"], x["snapshot"], x["now"])
+        self.assertIsNone(result["placement"], result)
+        reasons = [entry["reason"] for entry in result["excluded"]]
+        self.assertIn(reason, reasons)
+        return reasons
+
+    def _summary(self, details):
+        from datetime import datetime, timezone
+        from workro.readings import parse_capacity_summary
+
+        x = self._fixture()
+        stamp = "2026-12-09T17:47:29Z"
+        x["now"] = x["snapshot"]["taken_at"] = stamp
+        text = (f"实时余量（阈值 10%，生成于 {stamp}）\n"
+                "通道  账户  关键窗口剩余  状态  重置/恢复  来源\n"
+                + "\n".join(details))
+        x["snapshot"]["accounts"] = parse_capacity_summary(
+            text,
+            now=datetime(2026, 12, 9, 17, 47, 29, tzinfo=timezone.utc),
+            readings_map=x["config"]["readings_map"],
+        )
+        x["config"]["routing"]["ratings"][0]["group"] = "Gemini Models"
+        return x
+
+    def test_agy_summary_failed_row_invalidates_enough_row(self):
+        x = self._summary([
+            "agy  acct-synthetic-agy  Gemini Models/5h 80% · Gemini Models/weekly 80% · 够用的组：Gemini Models  可用  -  实测",
+            "agy  acct-synthetic-agy  拉取失败  未知  -  实测",
+        ])
+        self.assertEqual([(a["group"], a["state"]) for a in x["snapshot"]["accounts"]
+                          if a["account"] == "acct-synthetic-agy"],
+                         [("Gemini Models", "enough"), ("unknown", "unknown")])
+        self._assert_excluded(x, "invalid_account")
+
+    def test_agy_summary_case_variant_bucket_is_invalid(self):
+        x = self._summary([
+            "agy  acct-synthetic-agy  Gemini Models/5h 80% · Gemini Models/weekly 80% · "
+            "gemini models/5h 0% · gemini models/weekly 0% · 够用的组：Gemini Models  部分受限  -  实测",
+        ])
+        self.assertEqual([(a["group"], a["state"]) for a in x["snapshot"]["accounts"]
+                          if a["account"] == "acct-synthetic-agy"],
+                         [("Gemini Models", "enough"), ("gemini models", "exhausted")])
+        self._assert_excluded(x, "invalid_account")
+
+    def test_agy_account_multiple_quota_groups_matches_rating_group(self):
+        x = self._fixture()
+        base = dict(x["snapshot"]["accounts"][0], group="Gemini Models")
+        other = dict(base, group="Claude and GPT models", family="anthropic",
+                     state="exhausted", windows={"5h": 0, "7d": 0})
+        x["config"]["routing"]["ratings"][0]["group"] = "Gemini Models"
+        x["snapshot"]["accounts"] = [base, other]
+        result = route(x["node"], x["config"], x["snapshot"], x["now"])
+        self.assertEqual(result["account"], "acct-synthetic-agy")
+
+    def test_agy_multi_bucket_accounts_keep_paid_selection_valid(self):
+        from workro.route import parse_accounts
+        from tests.test_replay import fixture
+
+        x = fixture("R1")
+        rows = x["snapshot"]["accounts"]
+        for row in rows:
+            if row["group"] == "openai" and not row["paid"]:
+                row.update(state="exhausted", windows={"5h": 0, "7d": 0})
+            if row["lane"] == "agy":
+                row["group"] = "Gemini Models"
+        rows.append({"lane": "agy", "account": "acct-c1", "family": "anthropic",
+                     "group": "Claude and GPT models", "paid": False, "state": "exhausted",
+                     "windows": {"5h": 0, "7d": 0}})
+        routing = x["config"]["routing"]
+        routing["groups"].update({"Gemini Models": ["google"], "Claude and GPT models": ["anthropic"]})
+        self.assertIsNotNone(parse_accounts(rows, routing, x["config"]["lanes"]))
+        result = route(x["node"], x["config"], x["snapshot"], x["now"])
+        self.assertEqual(result["account"], "acct-paid", result)
+
+    def test_agy_two_bucket_paid_readings_keyed_by_group(self):
+        from tests.test_replay import fixture
+        from workro.route import parse_accounts
+
+        ratings = {
+            "Gemini Models": {"id": "review-agy-gemini", "source": "owner line", "task_type": "review",
+                              "agent": "agy", "family": "google", "group": "Gemini Models",
+                              "model": "gemini-2.5-pro", "effort": "high", "priority": 0},
+            "Claude and GPT models": {"id": "review-agy-claude", "source": "owner line", "task_type": "review",
+                                      "agent": "claude", "family": "anthropic", "group": "Claude and GPT models",
+                                      "model": "claude-sonnet-4-6", "effort": "high", "priority": 0},
+        }
+
+        def build(rating_group, paid_accounts, claude_sub_state, paid_first_gemini):
+            x = fixture("R1")
+            x["node"]["writer"] = verified_writer("openai")
+            agy_lane = dict(x["config"]["lanes"]["lanes"][2], id="agy-local", agent="agy",
+                            account_lane="agy", key="direct", status="live", placement="local")
+            x["config"]["lanes"]["lanes"] = [agy_lane, dict(agy_lane, id="agy-claude", agent="claude")]
+            routing = x["config"]["routing"]
+            routing["groups"] = {"openai": ["openai"], "Gemini Models": ["google"],
+                                 "Claude and GPT models": ["anthropic"]}
+            routing["group_members"] = {"Gemini Models": ["acct-agy-sub"],
+                                        "Claude and GPT models": ["acct-agy-sub"]}
+            routing["paid_accounts"] = paid_accounts
+            routing["ratings"] = [ratings[rating_group]]
+            paid_gemini = {"lane": "agy", "account": "acct-agy-paid", "family": "google", "group": "Gemini Models",
+                           "paid": True, "state": "enough", "windows": {"5h": 80, "7d": 80},
+                           "cooldown_until": None, "reset_at": None}
+            paid_claude = dict(paid_gemini, family="anthropic", group="Claude and GPT models")
+            sub_gemini = dict(paid_gemini, account="acct-agy-sub", paid=False,
+                              state="exhausted", windows={"5h": 0, "7d": 0})
+            sub_claude = dict(sub_gemini, family="anthropic", group="Claude and GPT models",
+                              state=claude_sub_state,
+                              windows={"5h": 0, "7d": 0} if claude_sub_state == "exhausted" else {"5h": 50, "7d": 50})
+            paid_pair = [paid_gemini, paid_claude] if paid_first_gemini else [paid_claude, paid_gemini]
+            x["snapshot"]["accounts"] = paid_pair + [sub_gemini, sub_claude]
+            x["snapshot"]["key_allow"] = []
+            self.assertIsNotNone(parse_accounts(x["snapshot"]["accounts"], routing, x["config"]["lanes"]))
+            return x
+
+        cases = (
+            ("unregistered_bucket", {"Gemini Models": ["acct-agy-paid"]}, "exhausted"),
+            ("subscription_not_exhausted",
+             {"Gemini Models": ["acct-agy-paid"], "Claude and GPT models": ["acct-agy-paid"]}, "unknown"),
+        )
+        for case, paid_reg, claude_sub_state in cases:
+            for paid_first_gemini in (True, False):
+                with self.subTest(case=case, paid_first_gemini=paid_first_gemini):
+                    valid_x = build("Gemini Models", paid_reg, claude_sub_state, paid_first_gemini)
+                    valid_res = route(valid_x["node"], valid_x["config"], valid_x["snapshot"], valid_x["now"])
+                    self.assertEqual(valid_res.get("account"), "acct-agy-paid", valid_res)
+                    self.assertEqual(valid_res.get("lane_id"), "agy-local", valid_res)
+
+                    blocked_x = build("Claude and GPT models", paid_reg, claude_sub_state, paid_first_gemini)
+                    blocked_res = route(blocked_x["node"], blocked_x["config"], blocked_x["snapshot"], blocked_x["now"])
+                    self.assertEqual(blocked_res.get("reason"), "no_legal_candidate", blocked_res)
+                    self.assertIn(
+                        {"cand": "agy-claude/claude-sonnet-4-6/acct-agy-paid", "reason": "subscription_not_exhausted"},
+                        blocked_res["excluded"],
+                    )
+
+    def test_codex_contradictory_group_or_provider_alias_is_invalid(self):
+        from tests.test_replay import fixture
+
+        for lane, group in (("codex", "unknown"), ("openai", "openai")):
+            with self.subTest(lane=lane, group=group):
+                x = fixture("R1")
+                x["snapshot"]["accounts"].append({
+                    "lane": lane, "account": "acct-a5", "family": "openai", "group": group,
+                    "paid": False, "state": "exhausted", "windows": {"5h": 0, "7d": 0},
+                })
+                result = route(x["node"], x["config"], x["snapshot"], x["now"])
+                self.assertNotEqual(result["account"], "acct-a5")
+                self.assertTrue(any(e["cand"].endswith("/acct-a5") and e["reason"] == "invalid_account"
+                                    for e in result["excluded"]), result)
+
+    def test_agy_contradictory_group_and_identity_variants_are_invalid(self):
+        variants = [dict(group=group) for group in (None, "", "unknown", " google ", "Google", "Gemini Models")]
+        variants += [dict(lane=" agy "), dict(lane="gemini"), dict(account=" acct-synthetic-agy "),
+                     dict(account="ACCT-SYNTHETIC-AGY")]
+        for variant in variants:
+            with self.subTest(variant=variant):
+                x = self._fixture()
+                row = dict(x["snapshot"]["accounts"][0], state="exhausted")
+                row.update(variant)
+                if variant == {"group": None}:
+                    row.pop("group")
+                x["snapshot"]["accounts"].append(row)
+                result = route(x["node"], x["config"], x["snapshot"], x["now"]); self.assertTrue(result["reason"] in ("readings_invalid", "no_legal_candidate")); self.assertTrue(any(e["reason"] == "invalid_account" for e in result.get("excluded", [])) or result["reason"] == "readings_invalid")
+
+    def test_direct_lane_rejects_unknown_account_from_summary(self):
+        x = self._summary([
+            "agy  -  Gemini Models/5h 80% · Gemini Models/weekly 80% · 够用的组：Gemini Models  可用  -  实测",
+        ])
+        self.assertFalse(any(a["account"] == "unknown" for a in x["snapshot"]["accounts"]))
+        self.assertEqual(
+            [a for a in x["snapshot"]["accounts"] if a["group"] == "Gemini Models"],
+            [],
+        )
+        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["reason"], "no_legal_candidate")
+
+    def test_direct_lane_rejects_non_strict_account_tokens(self):
+        for account in ("UNKNOWN", "acct bad", " acct-synthetic-agy ", "-", None):
+            with self.subTest(account=account):
+                x = self._fixture()
+                x["snapshot"]["accounts"][0]["account"] = account
+                self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["reason"], "readings_invalid")
+
+    def test_direct_lane_exhausted_diagnostic(self):
+        x = self._fixture()
+        x["snapshot"]["accounts"][0]["state"] = "exhausted"
+        self.assertNotIn("key_allows_only_exhausted", self._assert_excluded(x, "capacity_exhausted"))
+
+    def test_direct_lane_rating_source_gate(self):
+        x = self._fixture()
+        x["config"]["routing"]["ratings"][0]["source"] = "untrusted"
+        self._assert_excluded(x, "capability_unrated")
+
+    def test_direct_lane_writer_family_gate(self):
+        x = self._fixture()
+        x["node"]["writer"] = verified_writer("google")
+        self._assert_excluded(x, "writer_family")
+
+    def test_direct_lane_placement_gates(self):
+        for placement, constraint, expected in (
+            ("remote-test", "any", "agent_placement_banned"),
+            ("agy_cloud", "local_only", "local_only"),
+            ("local", "host:agy_cloud", "placement_constraint"),
+        ):
+            with self.subTest(expected=expected):
+                x = self._fixture()
+                x["config"]["lanes"]["lanes"][2]["placement"] = placement
+                x["config"]["lanes"]["stages"][0]["placement_constraint"] = constraint
+                if constraint == "local_only":
+                    x["node"]["data"]["task_local_only"] = True
+                self._assert_excluded(x, expected)
+
+    def test_direct_lane_forbidden_status_gate(self):
+        self._assert_excluded(self._fixture(status="forbidden"), "lane_forbidden")
+
+    def test_agy_account_duplicate_same_lane_account_group_invalid(self):
+        x = self._fixture()
+        x["config"]["routing"]["ratings"][0]["group"] = "Gemini Models"
+        x["config"]["routing"]["groups"]["Gemini Models"] = ["google"]
+        first = dict(x["snapshot"]["accounts"][0], group="Gemini Models", state="enough", windows={"5h": 80, "7d": 80})
+        second = dict(first, state="exhausted", windows={"5h": 0, "7d": 0})
+        x["snapshot"]["accounts"] = [first, second]
+        result = route(x["node"], x["config"], x["snapshot"], x["now"])
+        self.assertEqual(result.get("reason"), "no_legal_candidate", result)
+        self.assertIn("invalid_account", [item["reason"] for item in result["excluded"]])
+
+
+class LaneModelFamiliesRouteTest(unittest.TestCase):
+    NOW = "2026-12-09T00:00:00Z"
+
+    def _build_env(
+        self,
+        *,
+        ratings,
+        accounts,
+        model_families=None,
+        include_grok_lane=True,
+        include_codex_lane=False,
+        risk="normal",
+        node_type="review",
+        writer_family="openai",
+        bundle_assign=False,
+    ):
+        lanes = [{
+            "id": "cursor-local",
+            "agent": "cursor",
+            "account_lane": "cursor",
+            "placement": "local",
+            "priority": 0,
+            "key": "direct",
+            "status": "live",
+            "entry": "cursor-agent",
+            "submit_point": "submit",
+            "reject_codes": [17],
+            "probe": "probe",
+        }]
+        rmap_lanes = {
+            "cursor": {"group": "cursor", "required_windows": ["cursor_models"]},
+        }
+        if model_families is not None:
+            rmap_lanes["cursor"]["model_families"] = model_families
+        groups = {"cursor": ["cursor", "xai"]}
+        group_members = {
+            "cursor": [a["account"] for a in accounts if a.get("group") == "cursor"] or ["acct-cur-1"],
+        }
+        if include_grok_lane:
+            lanes.append({
+                "id": "grok-local",
+                "agent": "grok",
+                "account_lane": "grok",
+                "placement": "local",
+                "priority": 1,
+                "key": "direct",
+                "status": "live",
+                "entry": "grok",
+                "submit_point": "submit",
+                "reject_codes": [17],
+                "probe": "probe",
+            })
+            rmap_lanes["grok"] = {"group": "xai", "required_windows": ["7d"]}
+            groups["xai"] = ["xai"]
+            group_members["xai"] = [a["account"] for a in accounts if a.get("group") == "xai"] or ["acct-grok-1"]
+        if include_codex_lane:
+            lanes.append({
+                "id": "codex-local",
+                "agent": "codex",
+                "account_lane": "codex",
+                "placement": "local",
+                "priority": 0,
+                "key": "direct",
+                "status": "live",
+                "entry": "codex",
+                "submit_point": "submit",
+                "reject_codes": [17],
+                "probe": "probe",
+            })
+            rmap_lanes["codex"] = {"group": "openai", "required_windows": ["5h", "7d"]}
+            groups["openai"] = ["openai"]
+            group_members["openai"] = [a["account"] for a in accounts if a.get("group") == "openai"] or ["acct-oai-1"]
+
+        routing = {
+            "ratings": ratings,
+            "groups": groups,
+            "group_members": group_members,
+        }
+        if bundle_assign:
+            routing["tier_table"] = [{"task_type": node_type, "tier": "high"}]
+            routing["model_family"] = [
+                {"prefix": "grok", "family": "xai"},
+                {"prefix": "composer", "family": "cursor"},
+                {"prefix": "gpt-", "family": "openai"},
+            ]
+        node = {
+            "id": "n-mf-1",
+            "type": node_type,
+            "risk": risk,
+            "repo": "example/repo",
+            "stages": [{"name": node_type}],
+            "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+        }
+        if bundle_assign:
+            node["bundle_assign"] = True
+        elif node_type == "review":
+            node["writer"] = verified_writer(writer_family)
+
+        config = {
+            "routing": routing,
+            "lanes": {
+                "stages": [{"name": node_type, "placement_constraint": "any"}],
+                "lanes": lanes,
+            },
+            "repo_policy": {
+                "version": 1,
+                "sha256": "a" * 64,
+                "repos": {"example/repo": {"local_only": False}},
+            },
+            "limits": {
+                "freshness_s": {"value": 600},
+                "local_workers": {"value": [2, 3]},
+                "external_procs": {"value": 12},
+            },
+            "readings_map": {"lanes": rmap_lanes, "providers": {}, "valid": True},
+        }
+        snapshot = {
+            "taken_at": self.NOW,
+            "accounts": accounts,
+            "key_allow": [],
+            "local": {"state": "enough"},
+        }
+        return node, config, snapshot
+
+    @staticmethod
+    def _cursor_account(name, *, state="enough", pct=80):
+        return {
+            "lane": "cursor",
+            "account": name,
+            "family": "cursor",
+            "group": "cursor",
+            "paid": False,
+            "state": state,
+            "windows": {"cursor_models": pct},
+        }
+
+    @staticmethod
+    def _grok_account(name, *, state="enough", pct=80):
+        return {
+            "lane": "grok",
+            "account": name,
+            "family": "xai",
+            "group": "xai",
+            "paid": False,
+            "state": state,
+            "windows": {"7d": pct},
+        }
+
+    @staticmethod
+    def _codex_account(name, *, state="enough", pct=80):
+        return {
+            "lane": "codex",
+            "account": name,
+            "family": "openai",
+            "group": "openai",
+            "paid": False,
+            "state": state,
+            "windows": {"5h": pct, "7d": pct},
+        }
+
+    @staticmethod
+    def _rating(rid, agent, family, group, model, *, priority=0, task_type="review", roles=None, tiers=None):
+        entry = {
+            "id": rid,
+            "source": "owner line",
+            "task_type": task_type,
+            "agent": agent,
+            "family": family,
+            "group": group,
+            "model": model,
+            "effort": "high",
+            "priority": priority,
+        }
+        if roles is not None:
+            entry["roles"] = roles
+        if tiers is not None:
+            entry["tiers"] = tiers
+        return entry
+
+    def test_model_families_absent_keeps_routing_unchanged(self):
+        """Acceptance (1): with no model_families map, existing routing behavior is unchanged."""
+        from tests.test_replay import fixture
+
+        r1 = fixture("R1")
+        self.assertNotIn("model_families", r1["config"]["readings_map"]["lanes"].get("cursor", {}))
+        r1_res = route(r1["node"], r1["config"], r1["snapshot"], r1["now"])
+        self.assertEqual(r1_res["task_id"], "n-replay-r1")
+        self.assertEqual(r1_res["agent"], "codex")
+        self.assertEqual(r1_res["account"], "acct-a5")
+        self.assertEqual(r1_res["model"], "gpt-5.4")
+        self.assertEqual(r1_res["family"], "openai")
+
+        # Without model_families on cursor, grok-4.7 (xai) stays excluded as account_family_mismatch.
+        ratings = [
+            self._rating("cur-grok", "cursor", "xai", "cursor", "grok-4.7", priority=0),
+            self._rating("cur-comp", "cursor", "cursor", "cursor", "composer", priority=1),
+        ]
+        node, config, snapshot = self._build_env(
+            ratings=ratings,
+            accounts=[self._cursor_account("acct-cur-1")],
+            model_families=None,
+            include_grok_lane=False,
+        )
+        res = route(node, config, snapshot, self.NOW)
+        self.assertEqual(res["model"], "composer")
+        self.assertEqual(res["family"], "cursor")
+        self.assertIn(
+            {"cand": "cursor-local/grok-4.7/acct-cur-1", "reason": "account_family_mismatch"},
+            res["excluded"],
+        )
+
+    def test_model_families_absent_model_falls_back_to_lane_family(self):
+        """Acceptance (2): a model absent from model_families falls back to the lane family."""
+        ratings = [
+            self._rating("cur-comp", "cursor", "cursor", "cursor", "composer", priority=0),
+            self._rating("cur-comp-bad", "cursor", "xai", "cursor", "composer", priority=1),
+        ]
+        node, config, snapshot = self._build_env(
+            ratings=ratings,
+            accounts=[self._cursor_account("acct-cur-1")],
+            model_families={"grok-4.7": "xai"},
+            include_grok_lane=False,
+        )
+        res = route(node, config, snapshot, self.NOW)
+        self.assertEqual(res["agent"], "cursor")
+        self.assertEqual(res["model"], "composer")
+        self.assertEqual(res["family"], "cursor")
+        self.assertIn(
+            {"cand": "cursor-local/composer/acct-cur-1", "reason": "account_family_mismatch"},
+            res["excluded"],
+        )
+
+    def test_model_families_mismatch_with_rating_family_excluded(self):
+        """Acceptance (3): mapped family must equal rating's declared family or stay excluded with account_family_mismatch."""
+        # Rating declares cursor for grok-4.7, which is mapped to xai -> must be refused (account_family_mismatch).
+        node_bad, cfg_bad, snap_bad = self._build_env(
+            ratings=[
+                self._rating("cur-grok-wrong-cur", "cursor", "cursor", "cursor", "grok-4.7", priority=0),
+                self._rating("cur-grok-wrong-oai", "cursor", "openai", "cursor", "grok-4.7", priority=1),
+            ],
+            accounts=[self._cursor_account("acct-cur-1")],
+            model_families={"grok-4.7": "xai"},
+            include_grok_lane=False,
+            writer_family="anthropic",
+        )
+        res_bad = route(node_bad, cfg_bad, snap_bad, self.NOW)
+        self.assertEqual(res_bad["reason"], "no_legal_candidate")
+        self.assertIn(
+            {"cand": "cursor-local/grok-4.7/acct-cur-1", "reason": "account_family_mismatch"},
+            res_bad["excluded"],
+        )
+
+        # Positive counterpart: matching rating family xai routes cleanly.
+        node_ok, cfg_ok, snap_ok = self._build_env(
+            ratings=[self._rating("cur-grok-ok", "cursor", "xai", "cursor", "grok-4.7", priority=0)],
+            accounts=[self._cursor_account("acct-cur-1")],
+            model_families={"grok-4.7": "xai"},
+            include_grok_lane=False,
+            writer_family="anthropic",
+        )
+        res_ok = route(node_ok, cfg_ok, snap_ok, self.NOW)
+        self.assertEqual(res_ok["agent"], "cursor")
+        self.assertEqual(res_ok["model"], "grok-4.7")
+        self.assertEqual(res_ok["family"], "xai")
+        self.assertEqual(res_ok["account"], "acct-cur-1")
+
+    def test_model_families_cursor_high_risk_review_pair_and_same_family_dedupe(self):
+        """Acceptance (4): grok-4.7 + composer via cursor count as two families; grok via cursor + grok via grok count as one."""
+        mf = {"grok-4.7": "xai"}
+
+        # (a) High-risk review: grok-4.7 (xai) + composer (cursor) through cursor lane -> 2 independent families.
+        node_two, cfg_two, snap_two = self._build_env(
+            ratings=[
+                self._rating("cur-grok", "cursor", "xai", "cursor", "grok-4.7", priority=0),
+                self._rating("cur-comp", "cursor", "cursor", "cursor", "composer", priority=1),
+            ],
+            accounts=[
+                self._cursor_account("acct-cur-1", pct=90),
+                self._cursor_account("acct-cur-2", pct=80),
+            ],
+            model_families=mf,
+            include_grok_lane=False,
+            risk="high",
+            writer_family="openai",
+        )
+        res_two = route(node_two, cfg_two, snap_two, self.NOW)
+        self.assertIn("second_reviewer", res_two, res_two)
+        second = res_two["second_reviewer"]
+        self.assertEqual({res_two["family"], second["family"]}, {"xai", "cursor"})
+        self.assertEqual({res_two["model"], second["model"]}, {"grok-4.7", "composer"})
+        self.assertEqual({res_two["account"], second["account"]}, {"acct-cur-1", "acct-cur-2"})
+
+        # (b) High-risk review: grok-4.7 via cursor (xai) + grok-4.7 via grok lane (xai) -> only 1 family -> refused.
+        node_one, cfg_one, snap_one = self._build_env(
+            ratings=[
+                self._rating("cur-grok", "cursor", "xai", "cursor", "grok-4.7", priority=0),
+                self._rating("grk-grok", "grok", "xai", "xai", "grok-4.7", priority=1),
+            ],
+            accounts=[
+                self._cursor_account("acct-cur-1", pct=90),
+                self._grok_account("acct-grok-1", pct=85),
+            ],
+            model_families=mf,
+            include_grok_lane=True,
+            risk="high",
+            writer_family="openai",
+        )
+        res_one = route(node_one, cfg_one, snap_one, self.NOW)
+        self.assertEqual(res_one["reason"], "two_reviewer_families_unavailable", res_one)
+        self.assertNotIn(
+            {"cand": "cursor-local/grok-4.7/acct-cur-1", "reason": "account_family_mismatch"},
+            res_one["excluded"],
+        )
+
+        # (c) Bundle high-tier review pair: same two-family vs one-family distinction.
+        writer_rating = self._rating(
+            "oai-w", "codex", "openai", "openai", "gpt-5.4",
+            priority=0, task_type="implement", roles=["writer"], tiers=["high"],
+        )
+        cur_grok_r = self._rating(
+            "cur-grok-r", "cursor", "xai", "cursor", "grok-4.7",
+            priority=0, task_type="implement", roles=["reviewer"], tiers=["high"],
+        )
+        cur_comp_r = self._rating(
+            "cur-comp-r", "cursor", "cursor", "cursor", "composer",
+            priority=1, task_type="implement", roles=["reviewer"], tiers=["high"],
+        )
+        grk_grok_r = self._rating(
+            "grk-grok-r", "grok", "xai", "xai", "grok-4.7",
+            priority=1, task_type="implement", roles=["reviewer"], tiers=["high"],
+        )
+
+        b_node_two, b_cfg_two, b_snap_two = self._build_env(
+            ratings=[writer_rating, cur_grok_r, cur_comp_r],
+            accounts=[
+                self._codex_account("acct-oai-1"),
+                self._cursor_account("acct-cur-1", pct=90),
+                self._cursor_account("acct-cur-2", pct=80),
+            ],
+            model_families=mf,
+            include_grok_lane=False,
+            include_codex_lane=True,
+            risk="high",
+            node_type="implement",
+            bundle_assign=True,
+        )
+        b_res_two = route(b_node_two, b_cfg_two, b_snap_two, self.NOW)
+        self.assertEqual(b_res_two["writer"]["family"], "openai", b_res_two)
+        self.assertEqual({r["family"] for r in b_res_two["reviewers"]}, {"xai", "cursor"})
+        self.assertEqual({r["model"] for r in b_res_two["reviewers"]}, {"grok-4.7", "composer"})
+
+        b_node_one, b_cfg_one, b_snap_one = self._build_env(
+            ratings=[writer_rating, cur_grok_r, grk_grok_r],
+            accounts=[
+                self._codex_account("acct-oai-1"),
+                self._cursor_account("acct-cur-1", pct=90),
+                self._grok_account("acct-grok-1", pct=85),
+            ],
+            model_families=mf,
+            include_grok_lane=True,
+            include_codex_lane=True,
+            risk="high",
+            node_type="implement",
+            bundle_assign=True,
+        )
+        b_res_one = route(b_node_one, b_cfg_one, b_snap_one, self.NOW)
+        self.assertEqual(b_res_one["reason"], "insufficient_reviewers", b_res_one)
+        self.assertNotIn(
+            {"cand": "cursor-local/grok-4.7/acct-cur-1", "reason": "account_family_mismatch"},
+            b_res_one["excluded"],
+        )
+
+    def test_model_families_writer_family_exclusion(self):
+        """Acceptance (5): writer and reviewer on the same mapped family are still refused (writer_family)."""
+        mf = {"grok-4.7": "xai"}
+
+        # (a) Writer is xai; grok-4.7 via cursor (mapped xai) is refused with writer_family.
+        node_xai, cfg_xai, snap_xai = self._build_env(
+            ratings=[self._rating("cur-grok", "cursor", "xai", "cursor", "grok-4.7", priority=0)],
+            accounts=[self._cursor_account("acct-cur-1")],
+            model_families=mf,
+            include_grok_lane=False,
+            writer_family="xai",
+        )
+        res_xai = route(node_xai, cfg_xai, snap_xai, self.NOW)
+        self.assertEqual(res_xai["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "cursor-local/grok-4.7", "reason": "writer_family"}, res_xai["excluded"])
+
+        # (b) Even if a rating misdeclares family='cursor' for grok-4.7, mapped acct_family='xai' hits writer_family.
+        node_mislabeled, cfg_mislabeled, snap_mislabeled = self._build_env(
+            ratings=[self._rating("cur-grok-mis", "cursor", "cursor", "cursor", "grok-4.7", priority=0)],
+            accounts=[self._cursor_account("acct-cur-1")],
+            model_families=mf,
+            include_grok_lane=False,
+            writer_family="xai",
+        )
+        res_mislabeled = route(node_mislabeled, cfg_mislabeled, snap_mislabeled, self.NOW)
+        self.assertEqual(res_mislabeled["reason"], "no_legal_candidate")
+        self.assertIn(
+            {"cand": "cursor-local/grok-4.7/acct-cur-1", "reason": "writer_family"},
+            res_mislabeled["excluded"],
+        )
+
+        # (c) Writer is cursor; grok-4.7 via cursor (mapped xai) is allowed while composer (cursor) is refused.
+        node_cur, cfg_cur, snap_cur = self._build_env(
+            ratings=[
+                self._rating("cur-comp", "cursor", "cursor", "cursor", "composer", priority=0),
+                self._rating("cur-grok", "cursor", "xai", "cursor", "grok-4.7", priority=1),
+            ],
+            accounts=[self._cursor_account("acct-cur-1")],
+            model_families=mf,
+            include_grok_lane=False,
+            writer_family="cursor",
+        )
+        res_cur = route(node_cur, cfg_cur, snap_cur, self.NOW)
+        self.assertEqual(res_cur["model"], "grok-4.7")
+        self.assertEqual(res_cur["family"], "xai")
+        self.assertIn({"cand": "cursor-local/composer", "reason": "writer_family"}, res_cur["excluded"])
+
+    def test_model_families_malformed_in_memory_fails_closed(self):
+        """Defense in depth: unvalidated non-dict model_families in memory fails closed."""
+        node, cfg, snap = self._build_env(
+            ratings=[self._rating("cur-comp", "cursor", "cursor", "cursor", "composer", priority=0)],
+            accounts=[self._cursor_account("acct-cur-1")],
+            model_families=["xai"],
+            include_grok_lane=False,
+            writer_family="openai",
+        )
+        res = route(node, cfg, snap, self.NOW)
+        self.assertEqual(res["reason"], "no_legal_candidate")
+        self.assertIn(
+            {"cand": "cursor-local/composer/acct-cur-1", "reason": "account_family_mismatch"},
+            res["excluded"],
+        )
+
+
+class ReviewPlacementDeliveryTest(unittest.TestCase):
+    NOW = "2026-12-09T17:49:36+00:00"
+
+    def _build_env(
+        self,
+        *,
+        node_type="review",
+        risk="normal",
+        writer_family="openai",
+        local_state="exhausted",
+        include_local_review_lanes=True,
+        extra_non_local_lanes=None,
+        include_second_local_family=False,
+    ):
+        ratings = [
+            {
+                "id": "review-agy",
+                "source": "owner line",
+                "task_type": "review",
+                "agent": "agy",
+                "family": "google",
+                "group": "google",
+                "model": "gemini-2.5-pro",
+                "effort": "high",
+                "priority": 0,
+            },
+            {
+                "id": "review-codex",
+                "source": "owner line",
+                "task_type": "review",
+                "agent": "codex",
+                "family": "openai",
+                "group": "openai",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "priority": 1,
+            },
+            {
+                "id": "review-grok",
+                "source": "owner line",
+                "task_type": "review",
+                "agent": "grok",
+                "family": "xai",
+                "group": "xai",
+                "model": "grok-4",
+                "effort": "high",
+                "priority": 2,
+            },
+            {
+                "id": "implement-agy",
+                "source": "owner line",
+                "task_type": "implement",
+                "agent": "agy",
+                "family": "google",
+                "group": "google",
+                "model": "gemini-2.5-pro",
+                "effort": "high",
+                "priority": 0,
+            },
+        ]
+        lanes = [
+            {
+                "id": "agy-cloud",
+                "agent": "agy",
+                "account_lane": "agy",
+                "placement": "agy_cloud",
+                "priority": 0,
+                "key": "direct",
+                "status": "live",
+                "entry": "scripts/cloud/agy-dispatch.sh",
+                "submit_point": "remote_dispatch_invoked",
+                "reject_codes": [17],
+                "probe": "fixture probe",
+            },
+        ]
+        if extra_non_local_lanes:
+            lanes.extend(extra_non_local_lanes)
+        if include_local_review_lanes:
+            lanes.extend([
+                {
+                    "id": "codex-local",
+                    "agent": "codex",
+                    "account_lane": "codex",
+                    "placement": "local",
+                    "priority": 3,
+                    "key": "direct",
+                    "status": "live",
+                    "entry": "orca orchestration worker-start",
+                    "submit_point": "dispatch accepted",
+                    "reject_codes": [17],
+                    "probe": "fixture probe",
+                },
+                {
+                    "id": "grok-local",
+                    "agent": "grok",
+                    "account_lane": "grok",
+                    "placement": "local",
+                    "priority": 3,
+                    "key": "direct",
+                    "status": "live",
+                    "entry": "orca orchestration worker-start",
+                    "submit_point": "dispatch accepted",
+                    "reject_codes": [17],
+                    "probe": "fixture probe",
+                },
+            ])
+        groups = {"google": ["google"], "openai": ["openai"], "xai": ["xai"]}
+        group_members = {"google": ["acct-c1"], "openai": ["acct-a1"], "xai": ["acct-b1"]}
+        accounts = [
+            {
+                "lane": "agy",
+                "account": "acct-c1",
+                "family": "google",
+                "group": "google",
+                "paid": False,
+                "state": "enough",
+                "windows": {"5h": 80, "7d": 80},
+                "cooldown_until": None,
+                "reset_at": None,
+            },
+            {
+                "lane": "codex",
+                "account": "acct-a1",
+                "family": "openai",
+                "group": "openai",
+                "paid": False,
+                "state": "enough",
+                "windows": {"5h": 80, "7d": 80},
+                "cooldown_until": None,
+                "reset_at": None,
+            },
+            {
+                "lane": "grok",
+                "account": "acct-b1",
+                "family": "xai",
+                "group": "xai",
+                "paid": False,
+                "state": "enough",
+                "windows": {"5h": 80, "7d": 80},
+                "cooldown_until": None,
+                "reset_at": None,
+            },
+        ]
+        if include_second_local_family:
+            ratings.append({
+                "id": "review-claude",
+                "source": "owner line",
+                "task_type": "review",
+                "agent": "claude",
+                "family": "anthropic",
+                "group": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "effort": "high",
+                "priority": 3,
+            })
+            lanes.append({
+                "id": "claude-local",
+                "agent": "claude",
+                "account_lane": "claude",
+                "placement": "local",
+                "priority": 3,
+                "key": "direct",
+                "status": "live",
+                "entry": "orca orchestration worker-start",
+                "submit_point": "dispatch accepted",
+                "reject_codes": [17],
+                "probe": "fixture probe",
+            })
+            groups["anthropic"] = ["anthropic"]
+            group_members["anthropic"] = ["acct-d1"]
+            accounts.append({
+                "lane": "claude",
+                "account": "acct-d1",
+                "family": "anthropic",
+                "group": "anthropic",
+                "paid": False,
+                "state": "enough",
+                "windows": {"5h": 80, "7d": 80},
+                "cooldown_until": None,
+                "reset_at": None,
+            })
+
+        legacy = {"repos": {"example/repo": {"local_only": False}}}
+        repo_policy = {
+            "version": 1,
+            "sha256": "",
+            "repos": {"example/repo": {"local_only": False}},
+            "legacy_policy": legacy,
+        }
+        repo_policy["sha256"] = policy_digest(repo_policy)
+        stage_name = "review" if node_type == "review" else "build"
+        node = {
+            "id": f"n-c27-{node_type}",
+            "type": node_type,
+            "risk": risk,
+            "repo": "example/repo",
+            "stages": [{"name": stage_name}],
+            "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+        }
+        if node_type == "review":
+            node["writer"] = verified_writer(writer_family)
+
+        config = {
+            "routing": {
+                "ratings": ratings,
+                "groups": groups,
+                "group_members": group_members,
+            },
+            "lanes": {
+                "stages": [
+                    {"name": "build", "placement_constraint": "any"},
+                    {"name": "review", "placement_constraint": "any"},
+                ],
+                "lanes": lanes,
+            },
+            "repo_policy": repo_policy,
+            "limits": {
+                "freshness_s": {"value": 600},
+                "local_workers": {"value": [2, 3]},
+                "external_procs": {"value": 12},
+                "agy_claude_5h_percent": {"value": 30},
+            },
+            "readings_map": {
+                "lanes": {
+                    "agy": {"group": "google", "required_windows": ["5h", "7d"]},
+                    "codex": {"group": "openai", "required_windows": ["5h", "7d"]},
+                    "grok": {"group": "xai", "required_windows": ["7d"]},
+                    "claude": {"group": "anthropic", "required_windows": ["5h", "7d"]},
+                },
+                "providers": {},
+                "valid": True,
+            },
+        }
+        snapshot = {
+            "taken_at": self.NOW,
+            "accounts": accounts,
+            "key_allow": [],
+            "local": {
+                "active_workers": 3 if local_state == "exhausted" else 1,
+                "external_procs": 2,
+                "state": local_state,
+            },
+        }
+        return node, config, snapshot
+
+    def test_deliverable_review_placements_constant_is_local_only(self):
+        from workro.route import DELIVERABLE_REVIEW_PLACEMENTS
+
+        self.assertIsInstance(DELIVERABLE_REVIEW_PLACEMENTS, frozenset)
+        self.assertEqual(DELIVERABLE_REVIEW_PLACEMENTS, frozenset({"local"}))
+
+    def test_a_local_review_at_capacity_with_cloud_rating_returns_backpressure(self):
+        extra = [
+            {
+                "id": "grok-remote",
+                "agent": "grok",
+                "account_lane": "grok",
+                "placement": "remote-a",
+                "priority": 1,
+                "key": "direct",
+                "status": "live",
+                "entry": "orca orchestration worker-start",
+                "submit_point": "dispatch accepted",
+                "reject_codes": [17],
+                "probe": "fixture probe",
+            },
+        ]
+        node, config, snapshot = self._build_env(
+            local_state="exhausted",
+            extra_non_local_lanes=extra,
+        )
+        res = route(node, config, snapshot, self.NOW)
+        self.assertIsNone(res["placement"], res)
+        self.assertEqual(res["reason"], "backpressure", res)
+        self.assertIn(
+            {"cand": "agy-cloud/gemini-2.5-pro", "reason": "review_placement_not_deliverable"},
+            res["excluded"],
+        )
+        self.assertIn(
+            {"cand": "grok-remote/grok-4", "reason": "review_placement_not_deliverable"},
+            res["excluded"],
+        )
+        self.assertIn(
+            {"cand": "grok-local/grok-4/acct-b1", "reason": "local_capacity"},
+            res["excluded"],
+        )
+
+    def test_b_local_slot_free_picks_local_cross_family_review_lane(self):
+        node, config, snapshot = self._build_env(local_state="enough")
+        res = route(node, config, snapshot, self.NOW)
+        self.assertEqual(res["placement"], "local", res)
+        self.assertEqual(res["lane_id"], "grok-local", res)
+        self.assertEqual(res["family"], "xai", res)
+        self.assertEqual(res["agent"], "grok", res)
+        self.assertIn(
+            {"cand": "agy-cloud/gemini-2.5-pro", "reason": "review_placement_not_deliverable"},
+            res["excluded"],
+        )
+
+    def test_c_review_with_only_cloud_ratings_and_no_local_lane_returns_no_legal_candidate(self):
+        for local_state in ("enough", "exhausted"):
+            with self.subTest(local_state=local_state):
+                node, config, snapshot = self._build_env(
+                    local_state=local_state,
+                    include_local_review_lanes=False,
+                )
+                config["routing"]["ratings"] = [
+                    r for r in config["routing"]["ratings"] if r["id"] == "review-agy"
+                ]
+                res = route(node, config, snapshot, self.NOW)
+                self.assertIsNone(res["placement"], res)
+                self.assertEqual(res["reason"], "no_legal_candidate", res)
+                self.assertEqual(
+                    res["excluded"],
+                    [{"cand": "agy-cloud/gemini-2.5-pro", "reason": "review_placement_not_deliverable"}],
+                )
+
+    def test_d_implement_nodes_still_route_to_cloud_placements_unchanged(self):
+        node, config, snapshot = self._build_env(
+            node_type="implement",
+            local_state="exhausted",
+        )
+        res = route(node, config, snapshot, self.NOW)
+        self.assertEqual(res["placement"], "agy_cloud", res)
+        self.assertEqual(res["lane_id"], "agy-cloud", res)
+        self.assertEqual(res["agent"], "agy", res)
+        self.assertFalse(
+            any(e["reason"] == "review_placement_not_deliverable" for e in res["excluded"]),
+            res["excluded"],
+        )
+
+    def test_local_review_non_capacity_blocker_still_returns_no_legal_candidate(self):
+        # Local grok quota exhausted while local capacity is also exhausted -> no_legal_candidate (not backpressure).
+        node, config, snapshot = self._build_env(local_state="exhausted")
+        for acct in snapshot["accounts"]:
+            if acct["lane"] == "grok":
+                acct["state"] = "exhausted"
+                acct["windows"] = {"5h": 0, "7d": 0}
+        res = route(node, config, snapshot, self.NOW)
+        self.assertIsNone(res["placement"], res)
+        self.assertEqual(res["reason"], "no_legal_candidate", res)
+        self.assertIn(
+            {"cand": "agy-cloud/gemini-2.5-pro", "reason": "review_placement_not_deliverable"},
+            res["excluded"],
+        )
+        self.assertIn(
+            {"cand": "grok-local/grok-4/acct-b1", "reason": "capacity_exhausted"},
+            res["excluded"],
+        )
+
+        # agy-claude below 5h threshold while local capacity is also exhausted -> agy_claude_5h_threshold, not backpressure.
+        node2, config2, snapshot2 = self._build_env(
+            local_state="exhausted",
+            include_local_review_lanes=False,
+            include_second_local_family=True,
+        )
+        config2["lanes"]["lanes"][-1].update({"id": "agy-claude", "account_lane": "agy"})
+        snapshot2["accounts"] = [
+            {
+                "lane": "agy",
+                "account": "acct-agy-c1",
+                "family": "anthropic",
+                "group": "anthropic",
+                "paid": False,
+                "state": "enough",
+                "windows": {"5h": 20, "7d": 80},
+                "cooldown_until": None,
+                "reset_at": None,
+            },
+        ]
+        res2 = route(node2, config2, snapshot2, self.NOW)
+        self.assertIsNone(res2["placement"], res2)
+        self.assertEqual(res2["reason"], "no_legal_candidate", res2)
+        self.assertIn(
+            {"cand": "agy-claude/claude-sonnet-4-6/acct-agy-c1", "reason": "agy_claude_5h_threshold"},
+            res2["excluded"],
+        )
+
+    def test_high_risk_review_backpressure_requires_two_distinct_local_families(self):
+        # One cross-family local lane at capacity cannot satisfy high-risk review even after local slot frees.
+        node_one, config_one, snapshot_one = self._build_env(
+            risk="high",
+            local_state="exhausted",
+            include_second_local_family=False,
+        )
+        res_one = route(node_one, config_one, snapshot_one, self.NOW)
+        self.assertIsNone(res_one["placement"], res_one)
+        self.assertEqual(res_one["reason"], "no_legal_candidate", res_one)
+
+        # Two distinct cross-family local lanes at capacity -> backpressure.
+        node_two, config_two, snapshot_two = self._build_env(
+            risk="high",
+            local_state="exhausted",
+            include_second_local_family=True,
+        )
+        res_two = route(node_two, config_two, snapshot_two, self.NOW)
+        self.assertIsNone(res_two["placement"], res_two)
+        self.assertEqual(res_two["reason"], "backpressure", res_two)
+        self.assertIn(
+            {"cand": "agy-cloud/gemini-2.5-pro", "reason": "review_placement_not_deliverable"},
+            res_two["excluded"],
+        )
+        self.assertIn(
+            {"cand": "grok-local/grok-4/acct-b1", "reason": "local_capacity"},
+            res_two["excluded"],
+        )
+        self.assertIn(
+            {"cand": "claude-local/claude-sonnet-4-6/acct-d1", "reason": "local_capacity"},
+            res_two["excluded"],
+        )
+
+    def test_implement_agy_claude_5h_keeps_local_capacity_precedence(self):
+        # Finding 1: for implement (writer) nodes, local_capacity stays ahead of agy_claude_5h_threshold as on main.
+        node, config, snapshot = self._build_env(
+            node_type="implement",
+            local_state="exhausted",
+            include_local_review_lanes=False,
+            include_second_local_family=True,
+        )
+        config["routing"]["ratings"] = [{
+            "id": "implement-claude",
+            "source": "owner line",
+            "task_type": "implement",
+            "agent": "claude",
+            "family": "anthropic",
+            "group": "anthropic",
+            "model": "claude-sonnet-4-6",
+            "effort": "high",
+            "priority": 0,
+        }]
+        config["lanes"]["lanes"] = [{
+            "id": "agy-claude",
+            "agent": "claude",
+            "account_lane": "agy",
+            "placement": "local",
+            "priority": 0,
+            "key": "direct",
+            "status": "live",
+            "entry": "orca orchestration worker-start",
+            "submit_point": "dispatch accepted",
+            "reject_codes": [17],
+            "probe": "fixture probe",
+        }]
+        snapshot["accounts"] = [{
+            "lane": "agy",
+            "account": "acct-agy-c1",
+            "family": "anthropic",
+            "group": "anthropic",
+            "paid": False,
+            "state": "enough",
+            "windows": {"5h": 20, "7d": 80},
+            "cooldown_until": None,
+            "reset_at": None,
+        }]
+        res_full = route(node, config, snapshot, self.NOW)
+        self.assertIsNone(res_full["placement"], res_full)
+        self.assertEqual(res_full["reason"], "no_legal_candidate", res_full)
+        self.assertEqual(
+            res_full["excluded"],
+            [{"cand": "agy-claude/claude-sonnet-4-6/acct-agy-c1", "reason": "local_capacity"}],
+        )
+
+        # Positive control: with local capacity free, implement still enforces agy_claude_5h_threshold.
+        snapshot["local"] = {"active_workers": 1, "external_procs": 2, "state": "enough"}
+        res_free = route(node, config, snapshot, self.NOW)
+        self.assertIsNone(res_free["placement"], res_free)
+        self.assertEqual(res_free["reason"], "no_legal_candidate", res_free)
+        self.assertEqual(
+            res_free["excluded"],
+            [{"cand": "agy-claude/claude-sonnet-4-6/acct-agy-c1", "reason": "agy_claude_5h_threshold"}],
+        )
+
+    def test_bundle_assign_review_at_local_capacity_returns_backpressure(self):
+        # Finding 2: bundle_assign=True on a review node still returns backpressure when local review lanes hit local_capacity.
+        node, config, snapshot = self._build_env(local_state="exhausted")
+        node["bundle_assign"] = True
+        res = route(node, config, snapshot, self.NOW)
+        self.assertIsNone(res["placement"], res)
+        self.assertEqual(res["reason"], "backpressure", res)
+        self.assertIn(
+            {"cand": "agy-cloud/gemini-2.5-pro", "reason": "review_placement_not_deliverable"},
+            res["excluded"],
+        )
+        self.assertIn(
+            {"cand": "grok-local/grok-4/acct-b1", "reason": "local_capacity"},
+            res["excluded"],
+        )
+
+
+class FloatBalanceGateTest(unittest.TestCase):
+    def _paid_balance_setup(self, balance):
+        from tests.test_replay import fixture
+
+        x = fixture("R1")
+        routing = x["config"]["routing"]
+        routing["account_windows"] = {
+            "subscription": {"required": ["5h", "7d"], "optional": []},
+            "paid": {"required": ["balance"], "optional": []},
+        }
+        for row in x["snapshot"]["accounts"]:
+            if row["group"] == "openai" and row["paid"] is False:
+                row.update(state="exhausted", windows={"5h": 0, "7d": 0})
+            elif row["account"] == "acct-paid":
+                row.update(state="enough", windows={"balance": balance})
+        return x["snapshot"]["accounts"], routing, x["config"]["lanes"]
+
+    def test_parse_accounts_accepts_nonneg_finite_balances_and_rejects_invalid(self):
+        from workro.route import parse_accounts
+
+        for valid_bal in (0, 25, 0.0, 0.01, 25.5):
+            with self.subTest(valid_bal=valid_bal):
+                accounts, routing, lanes = self._paid_balance_setup(valid_bal)
+                parsed = parse_accounts(accounts, routing, lanes)
+                self.assertIsNotNone(parsed)
+                paid = next(item for item in parsed if item.account == "acct-paid")
+                self.assertEqual(paid.windows, (("balance", valid_bal),))
+
+        for bad_bal in (
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -1,
+            -0.5,
+            "25.5",
+            "25",
+            "bad",
+            None,
+        ):
+            with self.subTest(bad_bal=bad_bal):
+                accounts, routing, lanes = self._paid_balance_setup(bad_bal)
+                self.assertIsNone(parse_accounts(accounts, routing, lanes))
+
+    def test_may_choose_paid_float_balance_acceptance_and_rejections(self):
+        from workro.route import (
+            AccountReading,
+            may_choose_paid,
+            parse_accounts,
+            parse_paid_register,
+            parse_windows_spec,
+        )
+
+        for positive_bal in (25, 25.5, 0.01):
+            with self.subTest(positive_bal=positive_bal):
+                accounts, routing, lanes = self._paid_balance_setup(positive_bal)
+                parsed = parse_accounts(accounts, routing, lanes)
+                paid = next(item for item in parsed if item.account == "acct-paid")
+                self.assertTrue(
+                    may_choose_paid(
+                        paid,
+                        parsed,
+                        tuple(routing["group_members"]["openai"]),
+                        parse_paid_register(routing),
+                        parse_windows_spec(routing),
+                        routing["groups"],
+                    )
+                )
+
+        # Paid selection rules stay strict for positive float balance (unexhausted sub or unregistered paid).
+        accounts, routing, lanes = self._paid_balance_setup(25.5)
+        accounts[0]["state"] = "unknown"
+        parsed_sub = parse_accounts(accounts, routing, lanes)
+        paid_sub = next(item for item in parsed_sub if item.account == "acct-paid")
+        self.assertFalse(
+            may_choose_paid(
+                paid_sub,
+                parsed_sub,
+                tuple(routing["group_members"]["openai"]),
+                parse_paid_register(routing),
+                parse_windows_spec(routing),
+                routing["groups"],
+            )
+        )
+
+        accounts, routing, lanes = self._paid_balance_setup(1)
+        parsed = parse_accounts(accounts, routing, lanes)
+        paid_one = next(item for item in parsed if item.account == "acct-paid")
+        members = tuple(routing["group_members"]["openai"])
+        paid_register = parse_paid_register(routing)
+        windows_spec = parse_windows_spec(routing)
+        groups = routing["groups"]
+
+        # Forged bool True balance must not pass via Python True == 1 equality against accounts.
+        forged_bool = AccountReading(
+            paid_one.lane, paid_one.account, paid_one.family, paid_one.group,
+            paid_one.paid, paid_one.state, (("balance", True),),
+        )
+        self.assertFalse(may_choose_paid(forged_bool, parsed, members, paid_register, windows_spec, groups))
+
+        for bad_bal in (
+            0,
+            0.0,
+            -1,
+            -0.5,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            "25.5",
+            None,
+        ):
+            with self.subTest(bad_bal=bad_bal):
+                bad_paid = AccountReading(
+                    paid_one.lane, paid_one.account, paid_one.family, paid_one.group,
+                    paid_one.paid, paid_one.state, (("balance", bad_bal),),
+                )
+                altered = tuple(bad_paid if item.account == "acct-paid" else item for item in parsed)
+                self.assertFalse(may_choose_paid(bad_paid, altered, members, paid_register, windows_spec, groups))
+
+    def test_example_routing_config_routes_review_to_agy_gemini_models_group(self):
+        from datetime import datetime, timezone
+        from workro import readings
+
+        repo_root = Path(__file__).resolve().parents[1]
+        routing_cfg = json.loads((repo_root / "config" / "routing.json").read_text(encoding="utf-8"))
+        lanes_cfg = json.loads((repo_root / "config" / "lanes.json").read_text(encoding="utf-8"))
+        limits_cfg = json.loads((repo_root / "config" / "limits.json").read_text(encoding="utf-8"))
+        repo_policy = json.loads((repo_root / "config" / "repo-policy.json").read_text(encoding="utf-8"))
+
+        for rating_id in ("implement-agy", "review-agy"):
+            rating = next(r for r in routing_cfg["ratings"] if r["id"] == rating_id)
+            self.assertEqual(rating["group"], "Gemini Models")
+        self.assertEqual(routing_cfg["groups"].get("Gemini Models"), ["google"])
+
+        for lane in lanes_cfg["lanes"]:
+            if lane["id"] == "agy-local":
+                lane["status"] = "live"
+                lane["key"] = "direct"
+
+        now_iso = "2026-12-09T12:00:00Z"
+        now_dt = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
+        readings_map = {
+            "lanes": {"agy": {"required_windows": ["5h", "7d"]}},
+            "providers": {},
+            "valid": True,
+        }
+        summary = (
+            "实时余量（阈值 10%，生成于 2026-12-09T11:59:30Z）\n"
+            "通道       账户       关键窗口剩余                                                                                  状态  重置/恢复  来源\n"
+            "agy        acct-agy1  Gemini Models/weekly 80% · Gemini Models/5h 90% · 够用的组：Gemini Models（Gemini Models 确认够用）  可用  -          实测/agy\n"
+        )
+        accounts = readings.parse_capacity_summary(
+            summary, now=now_dt, freshness_s=600, readings_map=readings_map
+        )
+        self.assertTrue(any(a["lane"] == "agy" and a["group"] == "Gemini Models" and a["state"] == "enough" for a in accounts))
+
+        config = {
+            "routing": routing_cfg,
+            "lanes": lanes_cfg,
+            "limits": limits_cfg,
+            "repo_policy": repo_policy,
+            "readings_map": readings_map,
+        }
+        snapshot = {
+            "taken_at": "2026-12-09T11:59:30Z",
+            "accounts": accounts,
+            "key_allow": [],
+            "local": {"state": "enough"},
+        }
+        review_node = {
+            "id": "n-review-agy-example",
+            "type": "review",
+            "risk": "normal",
+            "repo": "example/repo",
+            "stages": [{"name": "review"}],
+            "writer": verified_writer("openai"),
+            "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+        }
+        res = route(review_node, config, snapshot, now_iso)
+        self.assertEqual(res.get("agent"), "agy", res)
+        self.assertEqual(res.get("lane_id"), "agy-local", res)
+        self.assertEqual(res.get("account"), "acct-agy1", res)
+        self.assertEqual(res.get("family"), "google", res)
+        self.assertFalse(
+            any(
+                e.get("cand", "").startswith("agy-local/") and e.get("reason") == "account_reading_missing"
+                for e in res.get("excluded", [])
+            ),
+            res,
+        )
+
+        impl_node = {
+            "id": "n-impl-agy-example",
+            "type": "implement",
+            "risk": "normal",
+            "repo": "example/repo",
+            "stages": [{"name": "build"}],
+            "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+        }
+        impl_res = route(impl_node, config, snapshot, now_iso)
+        self.assertEqual(impl_res.get("agent"), "agy", impl_res)
+        self.assertEqual(impl_res.get("lane_id"), "agy-local", impl_res)
+        self.assertEqual(impl_res.get("account"), "acct-agy1", impl_res)
+
+

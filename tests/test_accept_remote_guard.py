@@ -1,0 +1,527 @@
+"""Accept guard for non-local (remote) writer lanes, run on the #111 scratch snapshot (offline)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from typing import Any, Dict, List
+from unittest import mock
+
+from workro import accept, exec_local
+from workro.accept import accept_worker_result
+from workro.ledger import Ledger, validate_event
+from tests.test_accept import (
+    BASE_SHA,
+    FIXTURES_DIR,
+    REPO_NAME,
+    FakeRunner,
+    _capture_and_accept_review,
+    _create_stub_worktree,
+)
+from tests.test_review_cloud_branch import _CloudReviewHarness, _run_git
+
+LOCAL_GOLDEN = Path(__file__).resolve().parent / "fixtures" / "accept_local_decisions.json"
+MARKER = "WORKRO_ACCEPT_GUARD_MARKER"
+PY = sys.executable
+# Fallback without rerun reuse: every rerun re-verifies, then refuses a second accept or PR.
+REUSE_REASON = "already_accepted"
+PR_RERUN_REASON = "pr_already_opened"
+
+
+def _remote_repo(root: Path, *, extra_tip_files: Dict[str, str] = None, rebased: bool = False, rename_to: str = None) -> Dict[str, Any]:
+    """Bare remote with main at base and a writer branch; rebased=True puts the branch on a side root."""
+    home = root / "git-home"
+    home.mkdir(parents=True, exist_ok=True)
+    seed = root / "seed"
+    seed.mkdir()
+    _run_git(seed, home, "init", "-q")
+    (seed / "app.txt").write_text("base\n", encoding="utf-8")
+    _run_git(seed, home, "add", "app.txt")
+    _run_git(seed, home, "commit", "-q", "-m", "base")
+    base = _run_git(seed, home, "rev-parse", "HEAD")
+    bare = root / "remote.git"
+    bare.mkdir()
+    _run_git(bare, home, "init", "--bare", "-q")
+    _run_git(seed, home, "push", "-q", str(bare), "HEAD:refs/heads/main")
+    branch = "workro/impl-cloud-1"
+    if rebased:
+        (seed / "app.txt").write_text("upstream moved\n", encoding="utf-8")
+        _run_git(seed, home, "commit", "-q", "-am", "upstream")
+        _run_git(seed, home, "checkout", "-q", "--orphan", branch)
+        _run_git(seed, home, "rm", "-q", "-rf", "--cached", ".")
+    else:
+        _run_git(seed, home, "checkout", "-q", "-b", branch, base)
+    if rename_to:  # pure rename, 100% similar: rename detection would hide the deleted path
+        _run_git(seed, home, "mv", "app.txt", rename_to)
+    else:
+        (seed / "app.txt").write_text("cloud tip\n", encoding="utf-8")
+    for rel, content in (extra_tip_files or {}).items():
+        (seed / rel).parent.mkdir(parents=True, exist_ok=True)
+        (seed / rel).write_text(content, encoding="utf-8")
+    _run_git(seed, home, "add", "-A")
+    _run_git(seed, home, "commit", "-q", "-m", "tip")
+    tip = _run_git(seed, home, "rev-parse", "HEAD")
+    _run_git(seed, home, "push", "-q", str(bare), f"HEAD:refs/heads/{branch}")
+    reg = root / "registered-repo"
+    reg.mkdir()
+    _run_git(reg, home, "init", "-q")
+    _run_git(reg, home, "fetch", "-q", "--no-tags", str(bare), "refs/heads/main:refs/heads/main")
+    _run_git(reg, home, "checkout", "-q", "main")
+    diff_sha = None if rebased else accept.compute_diff_sha256(seed, base, tip)[0]
+    return {"bare_url": f"file://{bare}", "reg_repo": reg, "base": base, "tip": tip, "branch": branch, "diff_sha": diff_sha}
+
+
+def _py(code: str) -> List[str]:
+    return [PY, "-c", code]
+
+
+class RemoteAcceptGuardTests(unittest.TestCase):
+    def _setup(self, *, extra_tip_files=None, rebased=False, rename_to=None, submit_ids=True):
+        root = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-rguard-")))
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        info = _remote_repo(root, extra_tip_files=extra_tip_files, rebased=rebased, rename_to=rename_to)
+        h = _CloudReviewHarness(root / "env", push_url=info["bare_url"], reg_repo=info["reg_repo"])
+        ledger = Ledger(str(h.env.state_dir))
+        ledger.append({"type": "submit", "node": "run-impl", "node_type": "implement", **({"attempt": 1, "fence": 1} if submit_ids else {}),
+                       "status": "submitted", "state": "submitted", "sha": info["base"], "branch": info["branch"],
+                       "repo": "owner/demo-repo", "placement": "agy_cloud", "timestamp": 1.0})
+        return root, info, h, ledger
+
+    def _call(self, root, info, h, ledger, *, allowed=("app.txt",), verify=None, timeout_s=30.0, override_expected_base=None,
+              override_tip=None, decision_path="default", runner=None):
+        return exec_local.accept_remote_writer(
+            state_dir=str(h.env.state_dir), config_dir=str(h.env.config_dir), repo_key="owner/demo-repo",
+            branch=info["branch"], expected_base=override_expected_base or info["base"], tip_sha=override_tip or info["tip"],
+            allowed_files=list(allowed) if isinstance(allowed, tuple) else allowed,
+            verify_commands=verify if verify is not None else [_py("print('ok')")], timeout_s=timeout_s,
+            ledger=ledger, node="run-impl", runner=runner,
+            decision_path=root / "decision.json" if decision_path == "default" else decision_path)
+
+    def _run_guard(self, *, extra_tip_files=None, rebased=False, rename_to=None, **kw):
+        root, info, h, ledger = self._setup(extra_tip_files=extra_tip_files, rebased=rebased, rename_to=rename_to)
+        res = self._call(root, info, h, ledger, **kw)
+        self.assertEqual(json.loads((root / "decision.json").read_text(encoding="utf-8")), res.decision)
+        scratch_loc = exec_local._review_scratch_parent(str(h.env.state_dir))
+        leftovers = [] if scratch_loc is None or not os.path.isdir(scratch_loc[1]) else os.listdir(scratch_loc[1])
+        return res, info, ledger, leftovers
+
+    def _assert_refused(self, res, ledger, code: str) -> None:
+        self.assertFalse(res.accepted)
+        self.assertEqual(res.reason, code)
+        self.assertIn(code, accept.REMOTE_ACCEPT_REASONS)
+        self.assertEqual(res.decision["reason"], code)
+        rejects = [e for e in ledger.read_events() if e["type"] == "reject"]
+        self.assertEqual(len(rejects), 1)
+        self.assertEqual(rejects[0]["reason"], f"remote_accept_{code}")
+        self.assertEqual(rejects[0]["status"], "rejected")
+        self.assertEqual((rejects[0]["node"], rejects[0]["attempt"], rejects[0]["fence"]), ("run-impl", 1, 1))
+        if res.decision["base_sha"] is not None:
+            self.assertEqual(rejects[0]["commit"], res.decision["base_sha"])
+        validate_event(rejects[0])
+        self.assertFalse(any(e["type"] == "accept" for e in ledger.read_events()))
+
+    def test_happy_path_accepts_and_records_local_diff_sha(self) -> None:
+        res, info, ledger, left = self._run_guard()
+        self.assertTrue(res.accepted, res.decision)
+        self.assertEqual(res.reason, "ok")
+        self.assertEqual(res.decision["diff_sha256"], info["diff_sha"])
+        self.assertFalse(res.decision["diff_sha256_compared"])
+        self.assertEqual(res.decision["changed_files"], 1)
+        self.assertEqual(res.decision["base_sha"], info["base"])
+        self.assertEqual(left, [])
+        events = ledger.read_events()
+        self.assertFalse(any(e["type"] == "reject" for e in events))
+        accepts = [e for e in events if e["type"] == "accept"]
+        self.assertEqual(len(accepts), 1)
+        ev = accepts[0]
+        validate_event(ev)
+        self.assertEqual(set(ev), {"type", "timestamp", "node", "node_type", "repo", "reason", "status", "state",
+                                   "attempt", "fence", "commit", "sha", "diff_sha256"})
+        self.assertEqual((ev["node"], ev["node_type"], ev["repo"], ev["status"], ev["reason"], ev["state"]),
+                         ("run-impl", "implement", "owner/demo-repo", "accepted", "remote_accept_ok", "scope_files=1"))
+        self.assertEqual((ev["commit"], ev["sha"], ev["diff_sha256"]), (info["base"], info["tip"], info["diff_sha"]))
+        self.assertEqual((ev["attempt"], ev["fence"]), (1, 1))
+
+    def test_out_of_scope_file_refused(self) -> None:
+        res, _, ledger, left = self._run_guard(extra_tip_files={"secret/evil name.txt": "x\n"})
+        self._assert_refused(res, ledger, "out_of_scope_file")
+        self.assertEqual(res.decision["out_of_scope_files"], 1)
+        # No branch-controlled text (file names) reaches the decision or ledger.
+        blob = json.dumps(res.decision) + json.dumps(ledger.read_events())
+        self.assertNotIn("evil", blob)
+        self.assertEqual(left, [])
+
+    def test_base_not_ancestor_rebased_refused(self) -> None:
+        res, _, ledger, left = self._run_guard(rebased=True)
+        self._assert_refused(res, ledger, "base_not_ancestor")
+        self.assertEqual(left, [])
+
+    def test_expected_base_must_match_submit_record(self) -> None:
+        res, _, ledger, _ = self._run_guard(override_expected_base="0" * 40)
+        self._assert_refused(res, ledger, "base_mismatch")
+
+    def test_verify_fails_refused_without_fallback_to_exit0(self) -> None:
+        res, _, ledger, left = self._run_guard(verify=[_py("import sys; print('{\"verdict\":\"GO\"}'); sys.exit(3)")])
+        self._assert_refused(res, ledger, "verify_failed")
+        self.assertEqual(res.decision["verify_exit_code"], 3)
+        self.assertNotIn("verdict", json.dumps(res.decision))
+        self.assertEqual(left, [])
+
+    def test_verify_timeout_kills_process_group(self) -> None:
+        root = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-rguard-pg-")))
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        pidfile = root / "child.pid"
+        code = ("import subprocess, sys, time; "
+                f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                f"open({str(pidfile)!r}, 'w').write(str(p.pid)); time.sleep(60)")
+        t0 = time.monotonic()
+        res, _, ledger, left = self._run_guard(verify=[_py(code)], timeout_s=6.0)
+        self.assertLess(time.monotonic() - t0, 40.0)
+        self._assert_refused(res, ledger, "verify_timeout")
+        self.assertEqual(left, [])
+        child = int(pidfile.read_text())
+        deadline = time.monotonic() + 5.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            except PermissionError:
+                break
+            time.sleep(0.05)
+        self.assertFalse(alive, "grandchild survived process-group kill")
+
+    def test_marker_env_absent_in_verify_process(self) -> None:
+        probe = _py(f"import os, sys; sys.exit(7 if {MARKER!r} in os.environ or 'GH_TOKEN' in os.environ else 0)")
+        with mock.patch.dict(os.environ, {MARKER: "driver-only", "GH_TOKEN": "ghp_" + "a" * 36}):
+            res, _, _, _ = self._run_guard(verify=[probe])
+        self.assertTrue(res.accepted, res.decision)
+        # Negative control: the same probe does see a variable that is genuinely in its env.
+        rc = subprocess.run(probe, env={**os.environ, MARKER: "1"}).returncode
+        self.assertEqual(rc, 7)
+
+    def test_verify_runs_in_scratch_cwd_with_scratch_home(self) -> None:
+        code = ("import os, sys; cwd = os.path.realpath(os.getcwd()); home = os.path.realpath(os.environ['HOME']); "
+                "sys.exit(0 if os.path.isfile('app.txt') and os.path.dirname(cwd) == os.path.dirname(home) else 5)")
+        res, _, _, _ = self._run_guard(verify=[_py(code)])
+        self.assertTrue(res.accepted, res.decision)
+
+    def test_verify_output_is_byte_capped(self) -> None:
+        res, _, _, _ = self._run_guard(verify=[_py("import sys; sys.stdout.write('x' * 3000000)")])
+        self.assertTrue(res.accepted, res.decision)
+        self.assertLessEqual(len(res.verify_output), accept.REMOTE_VERIFY_OUTPUT_CAP_BYTES)
+        self.assertEqual(res.decision["verify_output_bytes"], len(res.verify_output))
+
+    def test_verify_command_env_override_cannot_set_credential_or_git_keys(self) -> None:
+        res, _, ledger, _ = self._run_guard(verify=[f"GIT_DIR=/tmp {PY} -c print(1)"])
+        self._assert_refused(res, ledger, "verify_command_invalid")
+
+    def test_missing_verify_commands_refused(self) -> None:
+        res, _, ledger, _ = self._run_guard(verify=[])
+        self._assert_refused(res, ledger, "missing_verify_commands")
+
+    def test_scratch_tip_mismatch_refused(self) -> None:
+        res, _, ledger, left = self._run_guard(override_tip="f" * 40)
+        self._assert_refused(res, ledger, "tip_mismatch")
+        self.assertEqual(left, [])
+
+
+    def test_rename_counts_old_path_out_of_scope(self) -> None:
+        # Fails without --no-renames: rename detection would list only moved.txt and accept.
+        res, _, ledger, _ = self._run_guard(rename_to="moved.txt", allowed=("moved.txt",))
+        self._assert_refused(res, ledger, "out_of_scope_file")
+        self.assertEqual((res.decision["changed_files"], res.decision["out_of_scope_files"]), (2, 1))
+
+    def test_pythonpath_and_lang_prefix_overrides_allowed_like_local_path(self) -> None:
+        code = "__import__('sys').exit(0 if __import__('os').environ.get('PYTHONPATH') == 'src' and __import__('os').environ.get('LANG') == 'C' else 4)"
+        with mock.patch.dict(os.environ, {"LANG": "en_US.UTF-8"}):
+            res, _, _, _ = self._run_guard(verify=[f'PYTHONPATH=src LANG=C {PY} -c "{code}"'])
+        self.assertTrue(res.accepted, res.decision)
+        for bad in ("HOME=/tmp", "LD_PRELOAD=x", "DYLD_INSERT_LIBRARIES=x", "GH_TOKEN=x", "PYTHONSTARTUP=x"):
+            r, _, ledger, _ = self._run_guard(verify=[[bad, PY, "-c", "print(1)"]])
+            self._assert_refused(r, ledger, "verify_command_invalid")
+
+    def test_ledger_append_failure_is_not_accepted(self) -> None:
+        root, info, h, ledger = self._setup()
+        real_append = Ledger.append
+
+        def flaky(self_, ev):
+            if ev.get("type") == "accept":
+                raise OSError("simulated disk full at /secret/host/path")
+            return real_append(self_, ev)
+
+        with mock.patch.object(Ledger, "append", flaky):
+            res = self._call(root, info, h, ledger)
+        self.assertEqual((res.accepted, res.reason), (False, "ledger_write_failed"))
+        self.assertFalse(any(e["type"] == "accept" for e in ledger.read_events()))
+        self.assertEqual([e["reason"] for e in ledger.read_events() if e["type"] == "reject"], ["remote_accept_ledger_write_failed"])
+        blob = json.dumps(res.decision) + json.dumps(ledger.read_events()) + (root / "decision.json").read_text(encoding="utf-8")
+        for leaked in ("simulated", "disk full", "/secret/host/path", "OSError"):
+            self.assertNotIn(leaked, blob)
+
+    def test_accept_event_requires_fixed_key_set(self) -> None:
+        root, info, h, ledger = self._setup(submit_ids=False)
+        res = self._call(root, info, h, ledger)
+        self.assertEqual((res.accepted, res.reason), (False, "ledger_write_failed"))
+        self.assertFalse(any(e["type"] == "accept" for e in ledger.read_events()))
+        bogus = accept.RemoteAcceptResult(accepted=True, reason="verify_failed", decision={"changed_files": 1})
+        self.assertIsNone(accept.record_remote_accept_decision(ledger, node="run-impl", repo="owner/demo-repo", attempt=1, fence=1, result=bogus, timestamp=2.0))
+
+    def test_unwritable_decision_path_gives_fixed_reason_and_voids_accept(self) -> None:
+        root, info, h, ledger = self._setup()
+        ro = root / "ro"
+        ro.mkdir()
+        ro.chmod(0o500)
+        self.addCleanup(lambda: ro.chmod(0o700))
+        res = self._call(root, info, h, ledger, decision_path=ro / "guard.json")
+        self.assertEqual((res.accepted, res.reason), (False, "decision_write_failed"))
+        self.assertNotIn(str(root), json.dumps(res.decision) + json.dumps(ledger.read_events()))
+        decisions = [e for e in ledger.read_events() if e["type"] in ("accept", "reject")]
+        self.assertEqual(decisions[-1]["type"], "reject")
+        self.assertIsNone(accept.find_remote_accept(ledger.read_events(), node="run-impl", repo="owner/demo-repo", base_sha=info["base"], tip_sha=info["tip"]))
+
+    def test_rerun_with_bound_accept_reverifies_and_never_appends_second(self) -> None:
+        root, info, h, ledger = self._setup()
+        first = self._call(root, info, h, ledger)
+        self.assertTrue(first.accepted)
+        real = exec_local._materialize_review_scratch
+        with mock.patch.object(exec_local, "_materialize_review_scratch", side_effect=real) as mat:
+            again = self._call(root, info, h, ledger)
+        self.assertEqual(mat.call_count, 1)  # every rerun re-verifies from scratch
+        self.assertEqual(again.reason, REUSE_REASON)
+        self.assertEqual(sum(e["type"] == "accept" for e in ledger.read_events()), 1)
+
+    def test_tightened_allowed_files_on_resume_refuses(self) -> None:
+        root, info, h, ledger = self._setup(extra_tip_files={"extra.txt": "x\n"})
+        self.assertTrue(self._call(root, info, h, ledger, allowed=("app.txt", "extra.txt")).accepted)
+        again = self._call(root, info, h, ledger, allowed=("app.txt",))
+        self.assertEqual((again.accepted, again.reason), (False, "out_of_scope_file"))
+        self.assertEqual(ledger.read_events()[-1]["reason"], "remote_accept_out_of_scope_file")
+        self.assertIsNone(accept.find_remote_accept(ledger.read_events(), node="run-impl", repo="owner/demo-repo", base_sha=info["base"], tip_sha=info["tip"]))
+        for bad in ({"allowed": "app.txt"}, {"verify": "true"}):
+            r = self._call(root, info, h, ledger, **bad)
+            self.assertFalse(r.accepted)
+
+    def test_invalid_inputs_refused_before_any_prior_accept(self) -> None:
+        root, info, h, ledger = self._setup()
+        self.assertTrue(self._call(root, info, h, ledger).accepted)
+        with mock.patch.object(exec_local, "_materialize_review_scratch", side_effect=AssertionError("must not fetch")):
+            for kw, code in (({"timeout_s": -5.0}, "invalid_timeout"), ({"allowed": "app.txt"}, "missing_allowed_files"),
+                             ({"verify": "true"}, "verify_command_invalid")):
+                r = self._call(root, info, h, ledger, **kw)
+                self.assertEqual((r.accepted, r.reason), (False, code))
+            r = exec_local.accept_remote_writer(state_dir=str(h.env.state_dir), config_dir=str(h.env.config_dir), repo_key="not a repo",
+                                                branch=info["branch"], expected_base=info["base"], tip_sha=info["tip"], allowed_files=["app.txt"],
+                                                verify_commands=[_py("print(1)")], timeout_s=30.0, ledger=ledger, node="run-impl")
+            self.assertEqual((r.accepted, r.reason), (False, "invalid_repo"))
+
+    def test_wrong_repo_or_key_set_is_not_a_bound_accept(self) -> None:
+        root, info, h, ledger = self._setup()
+        self.assertTrue(self._call(root, info, h, ledger).accepted)
+        evs = ledger.read_events()
+        kw = dict(node="run-impl", base_sha=info["base"], tip_sha=info["tip"])
+        self.assertIsNotNone(accept.find_remote_accept(evs, repo="owner/demo-repo", **kw))
+        self.assertIsNone(accept.find_remote_accept(evs, repo="owner/other-repo", **kw))
+        acc = dict(evs[-1])
+        self.assertEqual(acc["type"], "accept")
+        for mutated in ({**acc, "family": "anthropic"}, {k: v for k, v in acc.items() if k != "fence"}):
+            self.assertIsNone(accept.find_remote_accept([*evs[:-1], mutated], repo="owner/demo-repo", **kw))
+
+    def test_injected_runner_reaches_guard_git_and_one_deadline(self) -> None:
+        root, info, h, ledger = self._setup()
+        seen: List[str] = []
+
+        def runner(argv, *, cwd=None, env=None, timeout=None):
+            seen.append(" ".join(argv))
+            return exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+
+        budgets: List[float] = []
+        real_guard = accept.guard_remote_snapshot
+
+        def spy(*a, **kw):
+            budgets.append(kw["timeout_s"])
+            return real_guard(*a, **kw)
+
+        with mock.patch.object(accept, "guard_remote_snapshot", spy):
+            res = self._call(root, info, h, ledger, runner=runner, timeout_s=20.0)
+        self.assertTrue(res.accepted, res.decision)
+        self.assertTrue(any("merge-base --is-ancestor" in c for c in seen))
+        self.assertTrue(any("--name-only" in c for c in seen))
+        self.assertLess(budgets[0], 20.0)
+        r2 = self._call(*self._setup(), timeout_s=float("nan"))
+        self.assertEqual(r2.reason, "invalid_timeout")
+
+    def test_verify_home_separate_from_fetch_home_and_no_fetch_head(self) -> None:
+        code = ("import os, sys; home = os.environ['HOME']; "
+                "fetch_home = os.path.join(os.path.dirname(home), 'home'); "
+                "ok = os.path.basename(home) == 'verify-home' and os.path.isdir(fetch_home) and not os.path.exists('.git/FETCH_HEAD'); "
+                "sys.exit(0 if ok else 6)")
+        res, _, _, _ = self._run_guard(verify=[_py(code)])
+        self.assertTrue(res.accepted, res.decision)
+
+    def test_setsid_descendant_holding_stdout_cannot_outlive_timeout(self) -> None:
+        code = "import os, sys, time\nif os.fork() == 0:\n    os.setsid(); time.sleep(30); os._exit(0)\nsys.exit(0)"
+        t0 = time.monotonic()
+        rc, timed_out, _ = accept.run_isolated_capped(_py(code), cwd=".", env={"PATH": os.environ.get("PATH", "")}, timeout_s=2.0)
+        self.assertLess(time.monotonic() - t0, 6.0)
+        self.assertEqual((rc, timed_out), (None, True))
+
+
+class OpenRemotePRTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-rpr-")))
+        self.addCleanup(lambda: shutil.rmtree(self.root, ignore_errors=True))
+        self.info = _remote_repo(self.root)
+        self.ledger = Ledger(str(self.root / "state"))
+        self.ledger.append({"type": "submit", "node": "n-impl", "node_type": "implement", "attempt": 1, "fence": 1, "status": "submitted",
+                            "state": "submitted", "sha": self.info["base"], "timestamp": 1.0})
+        res = accept._remote_decision("ok", base_sha=self.info["base"], tip_sha=self.info["tip"], diff_sha256=self.info["diff_sha"], changed_files=1)
+        self.assertIsNotNone(accept.record_remote_accept_decision(self.ledger, node="n-impl", repo="owner/demo-repo", attempt=1, fence=1, result=res, timestamp=2.0))
+        self.body = self.root / "body.md"
+        self.body.write_text("body\n", encoding="utf-8")
+        self.gh: List[List[str]] = []
+
+    def _runner(self, head_oid: str):
+        def run(argv, *, cwd=None, env=None, timeout=None):
+            if argv[0] == "gh":
+                self.gh.append(list(argv))
+                if argv[:3] == ["gh", "pr", "create"]:
+                    return accept.CommandResult(0, "https://github.com/owner/demo-repo/pull/7\n", "")
+                return accept.CommandResult(0, json.dumps(dict(number=7, url="https://github.com/owner/demo-repo/pull/7", state="OPEN",
+                    headRefName=self.info["branch"], headRefOid=head_oid, baseRefName="main", isCrossRepository=False,
+                    headRepository=dict(name="demo-repo"), headRepositoryOwner=dict(login="owner"))), "")
+            return accept.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+        return run
+
+    def _open(self, head_oid=None):
+        return accept.open_remote_pr(ledger=self.ledger, node="n-impl", repo="owner/demo-repo", branch=self.info["branch"], base_branch="main",
+                                     base_sha=self.info["base"], tip_sha=self.info["tip"], title="t", body_file=self.body,
+                                     push_url=self.info["bare_url"], runner=self._runner(head_oid or self.info["tip"]))
+
+    def test_opens_once_and_rerun_does_not_create_again(self) -> None:
+        r1 = self._open()
+        self.assertTrue(r1.ok, r1)
+        self.assertEqual(r1.pr_url, "https://github.com/owner/demo-repo/pull/7")
+        r2 = self._open()
+        self.assertEqual(r2.reason if not r2.ok else "ok", PR_RERUN_REASON)
+        self.assertEqual(sum(c[:3] == ["gh", "pr", "create"] for c in self.gh), 1)
+        self.assertEqual([e["type"] for e in self.ledger.read_events()].count("pr_opened"), 1)
+
+    def test_branch_moved_after_accept_is_refused_before_create(self) -> None:
+        seed, home = self.root / "seed", self.root / "git-home"
+        (seed / "app.txt").write_text("pushed later\n", encoding="utf-8")
+        _run_git(seed, home, "commit", "-q", "-am", "late push")
+        _run_git(seed, home, "push", "-q", str(self.root / "remote.git"), f"HEAD:refs/heads/{self.info['branch']}")
+        r = self._open()
+        self.assertEqual((r.ok, r.reason), (False, "remote_branch_sha_mismatch"))
+        self.assertEqual(self.gh, [])
+        self.assertEqual(self.ledger.read_events()[-1]["type"], "reject")
+
+    def test_pr_head_oid_must_equal_accepted_tip(self) -> None:
+        r = self._open(head_oid="f" * 40)
+        self.assertEqual((r.ok, r.reason), (False, "pr_head_sha_mismatch"))
+        evs = self.ledger.read_events()
+        self.assertFalse(any(e["type"] == "pr_opened" for e in evs))
+        # The head mismatch voids the accept: the latest decision is a reject and no bound accept remains.
+        self.assertEqual((evs[-1]["type"], evs[-1]["reason"]), ("reject", "pr_head_sha_mismatch"))
+        self.assertIsNone(accept.find_remote_accept(evs, node="n-impl", repo="owner/demo-repo", base_sha=self.info["base"], tip_sha=self.info["tip"]))
+
+    def test_pr_opened_for_other_repo_is_not_reused(self) -> None:
+        self.assertTrue(self._open().ok)
+        evs = self.ledger.read_events()
+        idx = max(i for i, e in enumerate(evs) if e["type"] == "accept")
+        kw = dict(after=idx, node="n-impl", tip_sha=self.info["tip"])
+        self.assertIsNotNone(accept.find_remote_pr_opened(evs, repo="owner/demo-repo", **kw))
+        self.assertIsNone(accept.find_remote_pr_opened(evs, repo="owner/other-repo", **kw))
+        bad = [*evs[:-1], {**evs[-1], "pr_number": 0}]
+        self.assertIsNone(accept.find_remote_pr_opened(bad, repo="owner/demo-repo", **kw))
+
+    def test_requires_bound_remote_accept(self) -> None:
+        self.ledger.append({"type": "reject", "node": "n-impl", "node_type": "implement", "reason": "review_rework", "timestamp": 3.0})
+        r = self._open()
+        self.assertEqual((r.ok, r.reason), (False, "missing_accept_record"))
+        self.assertEqual(self.gh, [])
+
+
+class GuardSnapshotUnitTests(unittest.TestCase):
+    """Direct accept.guard_remote_snapshot checks on a plain local repo standing in for the scratch."""
+
+    def setUp(self) -> None:
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-rguard-u-")))
+        self.addCleanup(lambda: shutil.rmtree(self.root, ignore_errors=True))
+        self.info = _remote_repo(self.root)
+        self.repo = self.root / "seed"
+        self.env = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.root / "git-home"), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+    def _guard(self, **kw):
+        args = dict(base_sha=self.info["base"], tip_sha=self.info["tip"], allowed_files=["app.txt"],
+                    verify_commands=[_py("print(1)")], env=self.env, timeout_s=30.0)
+        args.update(kw)
+        return accept.guard_remote_snapshot(str(self.repo), **args)
+
+    def test_driver_recorded_diff_sha_compared(self) -> None:
+        ok = self._guard(recorded_diff_sha256=self.info["diff_sha"], recorded_by_driver=True)
+        self.assertTrue(ok.accepted)
+        self.assertTrue(ok.decision["diff_sha256_compared"])
+        bad = self._guard(recorded_diff_sha256="0" * 64, recorded_by_driver=True)
+        self.assertEqual((bad.accepted, bad.reason), (False, "diff_sha_mismatch"))
+
+    def test_non_driver_diff_sha_only_recorded(self) -> None:
+        res = self._guard(recorded_diff_sha256="0" * 64, recorded_by_driver=False)
+        self.assertTrue(res.accepted)
+        self.assertFalse(res.decision["diff_sha256_compared"])
+        self.assertEqual(res.decision["diff_sha256"], self.info["diff_sha"])
+
+    def test_invalid_sha_refused(self) -> None:
+        self.assertEqual(self._guard(base_sha="main").reason, "invalid_sha")
+
+    def test_every_reason_in_closed_set(self) -> None:
+        for res in (self._guard(), self._guard(allowed_files=[]), self._guard(verify_commands=["a;b"])):
+            self.assertIn(res.reason, accept.REMOTE_ACCEPT_REASONS)
+            self.assertEqual(set(res.decision), set(accept.REMOTE_ACCEPT_DECISION_KEYS))
+
+
+def _local_decisions(tmp: Path) -> List[Dict[str, Any]]:
+    """Run today's local accept path on fixed fixtures and return comparable decision JSON."""
+    state = tmp / "state"
+    ledger = Ledger(str(state))
+    worker, main = _create_stub_worktree(tmp, "worker"), _create_stub_worktree(tmp, "main")
+    (worker / "src" / "workro").mkdir(parents=True, exist_ok=True)
+    (worker / "src" / "workro" / "accept.py").write_text("def compute_answer():\n    return 42\n", encoding="utf-8")
+    pol = json.loads((FIXTURES_DIR / "policy_sample.json").read_text(encoding="utf-8"))
+    wa = {"family": "anthropic", "served_model": "claude-opus-5-5"}
+    vsha = _capture_and_accept_review(ledger, tmp, review_node="n-rev-1")
+    out = []
+    for name, rows, node in (("pass", None, "n-g1-1"), ("scope", [("100644", "100644", "M", "README.md")], "n-g1-2")):
+        kw = {} if rows is None else {"diff_raw_rows": rows}
+        res = accept_worker_result(ledger=ledger, worker_path=worker, main_repo_path=main, repo=REPO_NAME, base_sha=BASE_SHA,
+                                   owned_files=["src/workro/accept.py"], node=node, graph="g-1", feature="feat-accept",
+                                   repo_policy=pol, review_nodes=["n-rev-1"], expected_verdict_digests={"n-rev-1": vsha},
+                                   writer_actual=wa, runner=FakeRunner(worker_dir=worker, main_dir=main, **kw), now=1000.0)
+        ev = dict(res.ledger_event or {})
+        out.append({"case": name, "ok": res.ok, "event_type": res.event_type, "reason": res.reason, "ledger_event": ev})
+    return out
+
+
+class LocalAcceptPathUnchangedTests(unittest.TestCase):
+    def test_local_accept_decisions_byte_identical_to_golden(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="workro-local-golden-"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        got = json.dumps(_local_decisions(tmp), sort_keys=True, indent=1) + "\n"
+        if os.environ.get("WORKRO_REGEN_LOCAL_GOLDEN") == "1":
+            LOCAL_GOLDEN.write_text(got, encoding="utf-8")
+        self.assertEqual(got, LOCAL_GOLDEN.read_text(encoding="utf-8"))
+        self.assertNotIn(str(tmp), got)
+
+
+if __name__ == "__main__":
+    unittest.main()

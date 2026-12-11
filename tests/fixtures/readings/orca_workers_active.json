@@ -1,0 +1,56 @@
+{
+  "ok": true,
+  "result": {
+    "workers": [
+      {
+        "dispatchId": "ctx_000000000001",
+        "taskId": "task_000000000001",
+        "state": "ready",
+        "outcome": "in_progress",
+        "liveness": "live",
+        "agent": "agent-a/model-a",
+        "terminal": "structworker_0001",
+        "terminalState": "active",
+        "workspace": "repo-a::wt-1",
+        "host": "local"
+      },
+      {
+        "dispatchId": "ctx_000000000002",
+        "taskId": "task_000000000002",
+        "state": "ready",
+        "outcome": "in_progress",
+        "liveness": "unverifiable",
+        "agent": "agent-b/model-b",
+        "terminal": "term_0002",
+        "terminalState": "active",
+        "workspace": "repo-a::wt-2",
+        "host": "local"
+      },
+      {
+        "dispatchId": "ctx_000000000003",
+        "taskId": "task_000000000003",
+        "state": "ready",
+        "outcome": "in_progress",
+        "liveness": "live",
+        "agent": "agent-a/model-a",
+        "terminal": "structworker_0003",
+        "terminalState": "active",
+        "workspace": "repo-a::wt-3",
+        "host": "remote-a"
+      },
+      {
+        "dispatchId": "ctx_000000000004",
+        "taskId": "task_000000000004",
+        "state": "succeeded",
+        "liveness": "exited",
+        "terminal": "structworker_0004",
+        "terminalState": "released",
+        "workspace": "repo-a::wt-4",
+        "host": "local"
+      }
+    ],
+    "scope": {
+      "source": "all"
+    }
+  }
+}

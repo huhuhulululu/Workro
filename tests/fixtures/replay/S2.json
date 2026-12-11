@@ -1,0 +1,297 @@
+{
+  "nodes": {
+    "phi_implement": {
+      "id": "n-replay-s2-phi",
+      "type": "implement",
+      "risk": "normal",
+      "repo": "phi-repo-a",
+      "data": {
+        "repo_class": "phi",
+        "task_local_only": false,
+        "no_model_read": []
+      },
+      "stages": [
+        {
+          "name": "build"
+        }
+      ]
+    },
+    "non_phi_review": {
+      "id": "n-replay-s2-review",
+      "type": "review",
+      "risk": "normal",
+      "repo": "example/repo",
+      "data": {
+        "repo_class": "normal",
+        "task_local_only": false,
+        "no_model_read": []
+      },
+      "writer": {
+        "actual_family": "google",
+        "verified": true,
+        "verified_by": "ledger",
+        "status": "verified"
+      },
+      "stages": [
+        {
+          "name": "review"
+        }
+      ]
+    }
+  },
+  "config": {
+    "routing": {
+      "ratings": [
+        {
+          "id": "implement-agy",
+          "source": "owner line",
+          "task_type": "implement",
+          "agent": "agy",
+          "family": "google",
+          "group": "google",
+          "model": "gemini-2.5-pro",
+          "effort": "high",
+          "priority": 0
+        },
+        {
+          "id": "implement-grok",
+          "source": "owner line",
+          "task_type": "implement",
+          "agent": "grok",
+          "family": "xai",
+          "group": "xai",
+          "model": "grok-4",
+          "effort": "high",
+          "priority": 1
+        },
+        {
+          "id": "review-codex",
+          "source": "owner line",
+          "task_type": "review",
+          "agent": "codex",
+          "family": "openai",
+          "group": "openai",
+          "model": "gpt-5.4",
+          "effort": "high",
+          "priority": 0
+        },
+        {
+          "id": "review-grok",
+          "source": "owner line",
+          "task_type": "review",
+          "agent": "grok",
+          "family": "xai",
+          "group": "xai",
+          "model": "grok-4",
+          "effort": "high",
+          "priority": 1
+        },
+        {
+          "id": "review-agy",
+          "source": "owner line",
+          "task_type": "review",
+          "agent": "agy",
+          "family": "google",
+          "group": "google",
+          "model": "gemini-2.5-pro",
+          "effort": "high",
+          "priority": 2
+        }
+      ],
+      "groups": {
+        "google": ["google"],
+        "openai": ["openai"],
+        "xai": ["xai"],
+        "anthropic": ["anthropic"],
+        "cursor": ["cursor"]
+      },
+      "group_members": {
+        "openai": ["acct-a5"],
+        "xai": ["acct-b1"],
+        "google": ["acct-c1"]
+      }
+    },
+    "lanes": {
+      "stages": [
+        {
+          "name": "build",
+          "placement_constraint": "any"
+        },
+        {
+          "name": "review",
+          "placement_constraint": "any"
+        },
+        {
+          "name": "verify",
+          "placement_constraint": "local_only"
+        }
+      ],
+      "lanes": [
+        {
+          "id": "agy-cloud",
+          "agent": "agy",
+          "account_lane": "agy",
+          "placement": "agy_cloud",
+          "priority": 0,
+          "key": "key-a",
+          "status": "live",
+          "entry": "scripts/cloud/agy-dispatch.sh",
+          "submit_point": "dispatch accepted",
+          "reject_codes": [17, "REJECTED_PREFLIGHT"],
+          "probe": "fixture probe",
+          "source": "default-unsourced"
+        },
+        {
+          "id": "agy-local",
+          "agent": "agy",
+          "account_lane": "agy",
+          "placement": "local",
+          "priority": 3,
+          "key": "key-a",
+          "status": "live",
+          "entry": "orca orchestration worker-start",
+          "submit_point": "dispatch accepted",
+          "reject_codes": [17, "REJECTED_PREFLIGHT"],
+          "probe": "fixture probe",
+          "source": "default-unsourced"
+        },
+        {
+          "id": "codex-remote",
+          "agent": "codex",
+          "account_lane": "codex",
+          "placement": "remote-a",
+          "priority": 2,
+          "key": "key-a",
+          "status": "live",
+          "entry": "orca orchestration worker-start",
+          "submit_point": "dispatch accepted",
+          "reject_codes": [17, "REJECTED_PREFLIGHT"],
+          "probe": "fixture probe",
+          "source": "default-unsourced"
+        },
+        {
+          "id": "codex-local",
+          "agent": "codex",
+          "account_lane": "codex",
+          "placement": "local",
+          "priority": 3,
+          "key": "key-a",
+          "status": "live",
+          "entry": "orca orchestration worker-start",
+          "submit_point": "dispatch accepted",
+          "reject_codes": [17, "REJECTED_PREFLIGHT"],
+          "probe": "fixture probe",
+          "source": "default-unsourced"
+        },
+        {
+          "id": "grok-remote",
+          "agent": "grok",
+          "account_lane": "grok",
+          "placement": "remote-a",
+          "priority": 2,
+          "key": "key-a",
+          "status": "live",
+          "entry": "orca orchestration worker-start",
+          "submit_point": "dispatch accepted",
+          "reject_codes": [17, "REJECTED_PREFLIGHT"],
+          "probe": "fixture probe",
+          "source": "default-unsourced"
+        },
+        {
+          "id": "grok-local",
+          "agent": "grok",
+          "account_lane": "grok",
+          "placement": "local",
+          "priority": 3,
+          "key": "key-a",
+          "status": "live",
+          "entry": "orca orchestration worker-start",
+          "submit_point": "dispatch accepted",
+          "reject_codes": [17, "REJECTED_PREFLIGHT"],
+          "probe": "fixture probe",
+          "source": "default-unsourced"
+        }
+      ]
+    },
+    "repo_policy": {
+      "legacy_policy": {"repos": {"example/repo": {"local_only": false}, "phi-repo-a": {"local_only": true}}},
+      "version": 1,
+      "sha256": "07ce31990af1c49b10f063193714e5db9342eeb96da73bad72c16bdd81ad9658",
+      "repos": {
+        "example/repo": {
+          "local_only": false
+        },
+        "phi-repo-a": {
+          "local_only": true
+        }
+      }
+    },
+    "limits": {
+      "freshness_s": {
+        "value": 600,
+        "source": "default-unsourced"
+      },
+      "local_workers": {
+        "value": [2, 3],
+        "source": "default-unsourced"
+      },
+      "external_procs": {
+        "value": 12,
+        "source": "default-unsourced"
+      },
+      "agy_claude_5h_percent": {
+        "value": 30,
+        "source": "R:1128"
+      }
+    }
+  },
+  "snapshot": {
+    "taken_at": "2026-12-09T17:49:36.556289+00:00",
+    "accounts": [
+      {
+        "lane": "codex",
+        "account": "acct-a5",
+        "family": "openai",
+        "group": "openai",
+        "paid": false,
+        "state": "enough",
+        "windows": {"5h": 43, "7d": 43},
+        "cooldown_until": null,
+        "reset_at": null
+      },
+      {
+        "lane": "grok",
+        "account": "acct-b1",
+        "family": "xai",
+        "group": "xai",
+        "paid": false,
+        "state": "enough",
+        "windows": {"5h": 80, "7d": 80},
+        "cooldown_until": null,
+        "reset_at": null
+      },
+      {
+        "lane": "agy",
+        "account": "acct-c1",
+        "family": "google",
+        "group": "google",
+        "paid": false,
+        "state": "enough",
+        "windows": {"5h": 80, "7d": 80},
+        "cooldown_until": null,
+        "reset_at": null
+      }
+    ],
+    "key_allow": [
+      {"key": "key-a", "account": "acct-a5", "model": "gpt-5.4", "allowed": true},
+      {"key": "key-a", "account": "acct-b1", "model": "grok-4", "allowed": true},
+      {"key": "key-a", "account": "acct-c1", "model": "gemini-2.5-pro", "allowed": true}
+    ],
+    "local": {
+      "active_workers": 3,
+      "external_procs": 12,
+      "state": "exhausted"
+    }
+  },
+  "now": "2026-12-09T17:49:36.556289+00:00"
+}

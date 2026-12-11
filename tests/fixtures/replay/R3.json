@@ -1,0 +1,20 @@
+{
+  "case_id": "R3",
+  "description": "Infrastructure red: package index 404 during dependency install (Plan §14.2 R3)",
+  "job_summary": {
+    "step": "playwright install",
+    "exit_reason": "apt package index 404"
+  },
+  "feature": "feat-replay-r3",
+  "node_id": "n-replay-r3",
+  "expected_sequence": [
+    {"module": "redclass", "classification": "infra_red"},
+    {"module": "scheduler", "action": "record_failure", "returns_shelved": false, "repeats": 5},
+    {"module": "scheduler", "action": "ready_includes", "node_id": "n-replay-r3"}
+  ],
+  "negative_control": {
+    "disabled_rules": ["apt_package_404"],
+    "classification": "test_red",
+    "record_failure_shelves_after_rounds": 3
+  }
+}

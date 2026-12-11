@@ -1,0 +1,5 @@
+实时余量（阈值 10%，生成于 2026-12-09T17:30:00Z）
+通道       账户      关键窗口剩余                                   状态     重置/恢复             来源
+codex    acct-st1  5 hours 100% · 7 days 90%                可用     12-09T22:47Z      实测/remote
+grok     acct-st2  7 days 80%                               可用     12-11T04:27Z      实测/remote
+agy      acct-st3  Gemini Models/weekly 70% · Gemini Models/5h 90% · 够用的组：Gemini Models（Gemini Models 确认够用） 可用     -                 实测/agy

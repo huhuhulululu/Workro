@@ -1,0 +1,67 @@
+{
+  "item_ref": "synth-item-3",
+  "repo": "org-x/repo-y",
+  "acceptance": [
+    "synthetic high-risk acceptance criteria pass",
+    "two independent cross-family reviews verify the change"
+  ],
+  "data_level": "normal",
+  "risk_tier": "high",
+  "handed_at": "2026-12-09T12:20:00Z",
+  "kind": "implement",
+  "source": {
+    "plan_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+    "approval": "synth-approval-3"
+  },
+  "base_sha": "4444444444444444444444444444444444444444",
+  "owned_files": ["src/critical/**"],
+  "required_checks": ["unit", "security"],
+  "stages": [{"name": "build"}],
+  "draft_split": [
+    {
+      "id": "impl-high-1",
+      "type": "implement",
+      "risk": "high",
+      "hard_deps": [],
+      "owned_files": ["src/critical/**"],
+      "source": {
+        "plan_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+        "approval": "synth-approval-3"
+      },
+      "data": {
+        "repo_class": "normal",
+        "task_local_only": false,
+        "no_model_read": []
+      },
+      "size": {"estimate_lines": 120, "reuses": ["src/critical patterns"]}
+    },
+    {
+      "id": "rev-high-1",
+      "type": "review",
+      "risk": "high",
+      "graph": "g-synth-3",
+      "hard_deps": ["impl-high-1"],
+      "review_of": "impl-high-1",
+      "owned_files": [],
+      "data": {
+        "repo_class": "normal",
+        "task_local_only": false,
+        "no_model_read": []
+      }
+    },
+    {
+      "id": "rev-high-2",
+      "type": "review",
+      "risk": "high",
+      "graph": "g-synth-3",
+      "hard_deps": ["impl-high-1"],
+      "review_of": "impl-high-1",
+      "owned_files": [],
+      "data": {
+        "repo_class": "normal",
+        "task_local_only": false,
+        "no_model_read": []
+      }
+    }
+  ]
+}

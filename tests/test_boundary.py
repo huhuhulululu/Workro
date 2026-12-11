@@ -1,0 +1,1641 @@
+"""Repository boundary tests for Workro (Node W1-4 / Plan A5).
+
+Stdlib-only checks that pass on an empty src/workro package and continue
+enforcing repository hygiene and constraints as modules land:
+- No secret shapes (sk-, ghp_, AKIA, PEM private keys, key=value credentials)
+- No email addresses
+- No private tailnet hostnames
+- No absolute macOS home paths outside docs/
+- Optional local denylist from WORKRO_CONFIG_DIR/denylist.txt (never committed)
+- Stdlib-only imports in src/workro (sys.stdlib_module_names on 3.10+, fixed list on 3.9)
+- Every test module discovered by unittest discover -s tests
+- No forbidden directories (hooks, plugins, orca-plugins, preview, .claude*)
+- Metadata-only pyproject.toml (no deps), .gitignore coverage, and GitHub-hosted/apt-free/fail-on-skip CI
+"""
+
+from __future__ import annotations
+
+import ast
+import inspect
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+
+try:
+    from tests.synthetic_shapes import tailnet_host
+except ModuleNotFoundError:
+    from synthetic_shapes import tailnet_host  # type: ignore[no-redef]
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Complete cross-platform Python 3.9 standard library top-level module names.
+# Used when sys.stdlib_module_names is unavailable (Python 3.9).
+PYTHON_39_STDLIB_MODULES: frozenset = frozenset(
+    {
+        "__future__",
+        "_abc",
+        "_aix_support",
+        "_ast",
+        "_asyncio",
+        "_bisect",
+        "_blake2",
+        "_bootlocale",
+        "_bootsubprocess",
+        "_bz2",
+        "_codecs",
+        "_codecs_cn",
+        "_codecs_hk",
+        "_codecs_iso2022",
+        "_codecs_jp",
+        "_codecs_kr",
+        "_codecs_tw",
+        "_collections",
+        "_collections_abc",
+        "_compat_pickle",
+        "_compression",
+        "_contextvars",
+        "_crypt",
+        "_csv",
+        "_ctypes",
+        "_curses",
+        "_curses_panel",
+        "_datetime",
+        "_dbm",
+        "_decimal",
+        "_elementtree",
+        "_functools",
+        "_gdbm",
+        "_hashlib",
+        "_heapq",
+        "_imp",
+        "_io",
+        "_json",
+        "_locale",
+        "_lsprof",
+        "_lzma",
+        "_markupbase",
+        "_md5",
+        "_msi",
+        "_multibytecodec",
+        "_multiprocessing",
+        "_opcode",
+        "_operator",
+        "_osx_support",
+        "_overlapped",
+        "_peg_parser",
+        "_pickle",
+        "_posixshmem",
+        "_posixsubprocess",
+        "_py_abc",
+        "_pydecimal",
+        "_pyio",
+        "_queue",
+        "_random",
+        "_scproxy",
+        "_sha1",
+        "_sha256",
+        "_sha3",
+        "_sha512",
+        "_signal",
+        "_sitebuiltins",
+        "_socket",
+        "_sqlite3",
+        "_sre",
+        "_ssl",
+        "_stat",
+        "_statistics",
+        "_string",
+        "_strptime",
+        "_struct",
+        "_symtable",
+        "_thread",
+        "_threading_local",
+        "_tkinter",
+        "_tracemalloc",
+        "_uuid",
+        "_warnings",
+        "_weakref",
+        "_weakrefset",
+        "_winapi",
+        "_zoneinfo",
+        "abc",
+        "aifc",
+        "antigravity",
+        "argparse",
+        "array",
+        "ast",
+        "asynchat",
+        "asyncio",
+        "asyncore",
+        "atexit",
+        "audioop",
+        "base64",
+        "bdb",
+        "binascii",
+        "binhex",
+        "bisect",
+        "builtins",
+        "bz2",
+        "cProfile",
+        "calendar",
+        "cgi",
+        "cgitb",
+        "chunk",
+        "cmath",
+        "cmd",
+        "code",
+        "codecs",
+        "codeop",
+        "collections",
+        "colorsys",
+        "compileall",
+        "concurrent",
+        "configparser",
+        "contextlib",
+        "contextvars",
+        "copy",
+        "copyreg",
+        "crypt",
+        "csv",
+        "ctypes",
+        "curses",
+        "dataclasses",
+        "datetime",
+        "dbm",
+        "decimal",
+        "difflib",
+        "dis",
+        "distutils",
+        "doctest",
+        "email",
+        "encodings",
+        "ensurepip",
+        "enum",
+        "errno",
+        "faulthandler",
+        "fcntl",
+        "filecmp",
+        "fileinput",
+        "fnmatch",
+        "formatter",
+        "fractions",
+        "ftplib",
+        "functools",
+        "gc",
+        "genericpath",
+        "getopt",
+        "getpass",
+        "gettext",
+        "glob",
+        "graphlib",
+        "grp",
+        "gzip",
+        "hashlib",
+        "heapq",
+        "hmac",
+        "html",
+        "http",
+        "idlelib",
+        "imaplib",
+        "imghdr",
+        "imp",
+        "importlib",
+        "inspect",
+        "io",
+        "ipaddress",
+        "itertools",
+        "json",
+        "keyword",
+        "lib2to3",
+        "linecache",
+        "locale",
+        "logging",
+        "lzma",
+        "mailbox",
+        "mailcap",
+        "marshal",
+        "math",
+        "mimetypes",
+        "mmap",
+        "modulefinder",
+        "msilib",
+        "msvcrt",
+        "multiprocessing",
+        "netrc",
+        "nis",
+        "nntplib",
+        "nt",
+        "ntpath",
+        "nturl2path",
+        "numbers",
+        "opcode",
+        "operator",
+        "optparse",
+        "os",
+        "ossaudiodev",
+        "parser",
+        "pathlib",
+        "pdb",
+        "pickle",
+        "pickletools",
+        "pipes",
+        "pkgutil",
+        "platform",
+        "plistlib",
+        "poplib",
+        "posix",
+        "posixpath",
+        "pprint",
+        "profile",
+        "pstats",
+        "pty",
+        "pwd",
+        "py_compile",
+        "pyclbr",
+        "pydoc",
+        "pydoc_data",
+        "pyexpat",
+        "queue",
+        "quopri",
+        "random",
+        "re",
+        "readline",
+        "reprlib",
+        "resource",
+        "rlcompleter",
+        "runpy",
+        "sched",
+        "secrets",
+        "select",
+        "selectors",
+        "shelve",
+        "shlex",
+        "shutil",
+        "signal",
+        "site",
+        "smtpd",
+        "smtplib",
+        "sndhdr",
+        "socket",
+        "socketserver",
+        "spwd",
+        "sqlite3",
+        "sre_compile",
+        "sre_constants",
+        "sre_parse",
+        "ssl",
+        "stat",
+        "statistics",
+        "string",
+        "stringprep",
+        "struct",
+        "subprocess",
+        "sunau",
+        "symbol",
+        "symtable",
+        "sys",
+        "sysconfig",
+        "syslog",
+        "tabnanny",
+        "tarfile",
+        "telnetlib",
+        "tempfile",
+        "termios",
+        "textwrap",
+        "this",
+        "threading",
+        "time",
+        "timeit",
+        "tkinter",
+        "token",
+        "tokenize",
+        "trace",
+        "traceback",
+        "tracemalloc",
+        "tty",
+        "turtle",
+        "turtledemo",
+        "types",
+        "typing",
+        "unicodedata",
+        "unittest",
+        "urllib",
+        "uu",
+        "uuid",
+        "venv",
+        "warnings",
+        "wave",
+        "weakref",
+        "webbrowser",
+        "winreg",
+        "winsound",
+        "wsgiref",
+        "xdrlib",
+        "xml",
+        "xmlrpc",
+        "zipapp",
+        "zipfile",
+        "zipimport",
+        "zlib",
+        "zoneinfo",
+    }
+)
+
+INTERNAL_PACKAGES: frozenset = frozenset({"workro"})
+
+FORBIDDEN_DIR_NAMES: frozenset = frozenset(
+    {
+        "hooks",
+        "plugins",
+        "orca-plugins",
+        "preview",
+        ".claude",
+        ".claude-plugin",
+        ".claude-state",
+    }
+)
+
+WALK_SKIP_DIRS: frozenset = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+    }
+)
+
+# Patterns are assembled from fragments so this test module itself never
+# embeds literal forbidden tokens or paths.
+_SK_PREFIX = "sk" + "-"
+_GH_PREFIXES = "|".join(["gh" + "p", "gh" + "o", "gh" + "u", "gh" + "s", "gh" + "r"])
+_GHPAT_PREFIX = "github_" + "pat_"
+_AKIA_PREFIX = "AK" + "IA"
+_PRIVATE_KEY_WORDS = "PRIVATE" + " KEY"
+_TS_NET_SUFFIX = "ts" + r"\." + "net"
+_USERS_PATH_PREFIX = "/Us" + "ers/"
+
+SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
+    (
+        "secret_sk",
+        re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(_SK_PREFIX) + r"[A-Za-z0-9_-]{16,}"),
+    ),
+    (
+        "secret_github_token",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:" + _GH_PREFIXES + r")_[A-Za-z0-9]{20,}"
+            r"|(?<![A-Za-z0-9_])" + re.escape(_GHPAT_PREFIX) + r"[A-Za-z0-9_]{20,}"
+        ),
+    ),
+    (
+        "secret_akia",
+        re.compile(r"(?<![A-Za-z0-9])" + _AKIA_PREFIX + r"[0-9A-Z]{16}(?![A-Za-z0-9])"),
+    ),
+    (
+        "secret_private_key",
+        re.compile(r"-----BEGIN [A-Z0-9 ]*" + _PRIVATE_KEY_WORDS + r"[A-Z0-9 ]*-----"),
+    ),
+)
+
+_CRED_KEY_RE = (
+    r"(?:[A-Za-z0-9_]*_)?"
+    r"(?:api[_-]?key|api[_-]?secret|api[_-]?token|secret[_-]?key|"
+    r"client[_-]?secret|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|bearer[_-]?token|private[_-]?key|"
+    r"aws[_-]?secret[_-]?access[_-]?key|aws[_-]?access[_-]?key[_-]?id|"
+    r"github[_-]?token|gh[_-]?token|password|passwd)"
+)
+
+CRED_KV_QUOTED_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_])["']?(?P<key>""" + _CRED_KEY_RE + r""")["']?"""
+    r"""\s*(?:(?<![=!<>])=(?!=)|:)\s*(?P<q>["'])(?P<val>[^"'\r\n]{6,})(?P=q)"""
+)
+
+CRED_KV_UNQUOTED_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_])(?P<key>""" + _CRED_KEY_RE + r""")"""
+    r"""\s*(?<![=!<>])=(?!=)\s*(?P<val>[^\s"'#`$<(\[{][^\s"'#`<>(\[{]{5,})"""
+)
+
+_PLACEHOLDER_VALUES: frozenset = frozenset(
+    {
+        "redacted",
+        "placeholder",
+        "example",
+        "changeme",
+        "dummy",
+        "none",
+        "null",
+        "true",
+        "false",
+        "empty",
+        "todo",
+        "unknown",
+        "string",
+        "secret",
+    }
+)
+
+EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])"
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"
+    r"(?![A-Za-z0-9._%+-])"
+)
+
+SCP_GIT_REMOTE_RE = re.compile(
+    r"^git@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+)
+
+SSH_GIT_URL_RE = re.compile(
+    r"^ssh://git@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?::\d+)?/[A-Za-z0-9_.-]+"
+)
+
+TAILNET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\."
+    + _TS_NET_SUFFIX
+    + r"(?![A-Za-z0-9_-])"
+)
+
+USERS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(_USERS_PATH_PREFIX))
+
+APT_INSTALL_RE = re.compile(r"(?i)(?:^|[\s;&|])apt(?:-get)?\s+(?:update|install|upgrade)\b")
+
+
+def get_stdlib_module_names(*, force_py39_list: bool = False) -> frozenset:
+    """Return stdlib module names via sys.stdlib_module_names (3.10+) or fixed 3.9 list."""
+    if not force_py39_list and hasattr(sys, "stdlib_module_names"):
+        return frozenset(sys.stdlib_module_names)
+    return PYTHON_39_STDLIB_MODULES
+
+
+def iter_repo_files(repo_root: Path) -> List[Path]:
+    """Return repo-relative paths for tracked and non-ignored files."""
+    if (repo_root / ".git").exists():
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            files: List[Path] = []
+            for raw in proc.stdout.split(b"\x00"):
+                if not raw:
+                    continue
+                rel = Path(raw.decode("utf-8", errors="surrogateescape"))
+                full = repo_root / rel
+                if not full.is_dir():
+                    files.append(rel)
+            return sorted(set(files))
+
+    result: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in WALK_SKIP_DIRS)
+        base = Path(dirpath)
+        for name in sorted(filenames):
+            if name == ".git":
+                continue
+            full = base / name
+            result.append(full.relative_to(repo_root))
+    return sorted(result)
+
+
+def iter_tracked_files(repo_root: Path) -> List[Path]:
+    """Return repo-relative paths for git-tracked files (fallback to walk outside git)."""
+    if (repo_root / ".git").exists():
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-files", "-z"],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        files: List[Path] = []
+        for raw in proc.stdout.split(b"\x00"):
+            if not raw:
+                continue
+            rel = Path(raw.decode("utf-8", errors="surrogateescape"))
+            full = repo_root / rel
+            if not full.is_dir():
+                files.append(rel)
+        return sorted(set(files))
+    return iter_repo_files(repo_root)
+
+
+def require_non_empty_read_count(files_read: int, *, label: str) -> List[str]:
+    """Fail closed if a repository boundary scan actually read zero files."""
+    if files_read <= 0:
+        return [f"{label}: zero files actually read (fail-closed)"]
+    return []
+
+
+def _read_listed_file(repo_root: Path, rel: Path) -> Tuple[Optional[bytes], Optional[str]]:
+    """Read a listed repo file; return (bytes, None) on success or (None, error) on failure."""
+    full = repo_root / rel
+    try:
+        st = os.lstat(full)
+    except OSError:
+        return None, f"{rel.as_posix()}: listed file is missing or unreadable"
+    if stat.S_ISLNK(st.st_mode):
+        return None, f"{rel.as_posix()}: listed file is a symlink and cannot be scanned safely"
+    if not stat.S_ISREG(st.st_mode):
+        return None, f"{rel.as_posix()}: listed file is not a regular file"
+    try:
+        return full.read_bytes(), None
+    except OSError:
+        return None, f"{rel.as_posix()}: listed file cannot be read"
+
+
+def load_scannable_files(
+    repo_root: Path,
+    rel_files: Sequence[Path],
+    *,
+    label: str,
+    skip_docs: bool = False,
+) -> Tuple[List[Tuple[Path, str]], List[str]]:
+    """Read every listed repo file; fail on any unreadable/missing file or zero files actually read."""
+    violations: List[str] = []
+    loaded: List[Tuple[Path, str]] = []
+    files_read = 0
+
+    for rel in rel_files:
+        if skip_docs and rel.parts and rel.parts[0] == "docs":
+            continue
+        data, err = _read_listed_file(repo_root, rel)
+        if err is not None:
+            violations.append(err)
+            continue
+        assert data is not None
+        files_read += 1
+        if b"\x00" in data:
+            continue
+        loaded.append((rel, data.decode("utf-8", errors="replace")))
+
+    violations.extend(require_non_empty_read_count(files_read, label=label))
+    return loaded, violations
+
+
+class DenylistError(ValueError):
+    """Raised when an existing local denylist path is non-regular, unreadable, or malformed."""
+
+
+def get_workro_config_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Resolve local external Workro config directory (WORKRO_CONFIG_DIR or ~/.config/workro)."""
+    environ = os.environ if env is None else env
+    raw = environ.get("WORKRO_CONFIG_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".config" / "workro"
+
+
+def _compile_denylist_entry(entry: str, *, entry_no: int) -> re.Pattern:
+    if entry.startswith("re:"):
+        try:
+            return re.compile(entry[3:])
+        except re.error as exc:
+            raise DenylistError(f"local denylist entry #{entry_no} has invalid regex") from exc
+    escaped = re.escape(entry)
+    prefix = r"(?<![A-Za-z0-9])" if entry[0].isalnum() else ""
+    suffix = r"(?![A-Za-z0-9])" if entry[-1].isalnum() else ""
+    is_short_upper = len(entry) <= 3 and any(ch.isupper() for ch in entry)
+    flags = 0 if is_short_upper else re.IGNORECASE
+    return re.compile(prefix + escaped + suffix, flags)
+
+
+def load_denylist_patterns(denylist_path: Path) -> List[re.Pattern]:
+    """Load entries from optional local denylist; fail closed if path exists but is non-regular/unreadable."""
+    try:
+        os.lstat(denylist_path)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise DenylistError("local denylist path cannot be accessed") from exc
+
+    try:
+        st = os.stat(denylist_path)
+    except FileNotFoundError as exc:
+        raise DenylistError("local denylist path exists as a broken symlink") from exc
+    except OSError as exc:
+        raise DenylistError("local denylist path cannot be stat'd") from exc
+
+    if not stat.S_ISREG(st.st_mode):
+        raise DenylistError("local denylist path exists but is not a regular file")
+
+    try:
+        raw_text = denylist_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise DenylistError("local denylist path is not valid UTF-8") from exc
+    except OSError as exc:
+        raise DenylistError("local denylist path is not readable") from exc
+
+    patterns: List[re.Pattern] = []
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        patterns.append(_compile_denylist_entry(line, entry_no=len(patterns) + 1))
+    return patterns
+
+
+def check_local_denylist(
+    repo_root: Path,
+    *,
+    config_dir: Optional[Path] = None,
+    files: Optional[Sequence[Path]] = None,
+) -> List[str]:
+    """Fail if zero tracked files are actually read, any tracked file is unreadable, denylist.txt is tracked or invalid, or any entry matches."""
+    rel_files = list(files) if files is not None else iter_tracked_files(repo_root)
+    loaded, violations = load_scannable_files(repo_root, rel_files, label="local_denylist")
+
+    for rel in rel_files:
+        if rel.name == "denylist.txt":
+            violations.append(f"{rel.as_posix()}: denylist.txt must never be committed")
+
+    cfg_dir = config_dir if config_dir is not None else get_workro_config_dir()
+    try:
+        patterns = load_denylist_patterns(cfg_dir / "denylist.txt")
+    except DenylistError as exc:
+        violations.append(str(exc))
+        return violations
+
+    if not patterns:
+        return violations
+
+    for rel, text in loaded:
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for idx, pattern in enumerate(patterns, start=1):
+                if pattern.search(line):
+                    violations.append(
+                        f"{rel.as_posix()}:{lineno}: matched local denylist entry #{idx}"
+                    )
+    return violations
+
+
+def read_text_file(path: Path) -> Optional[str]:
+    """Read UTF-8 text from a regular non-binary file; return None for binary/symlinks."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    data = path.read_bytes()
+    if b"\x00" in data:
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
+def _is_placeholder_secret(val: str) -> bool:
+    stripped = val.strip()
+    lower = stripped.lower()
+    if lower in _PLACEHOLDER_VALUES:
+        return True
+    if stripped.startswith("<") and stripped.endswith(">"):
+        return True
+    if "${" in stripped or "$(" in stripped or stripped.startswith("$"):
+        return True
+    if len(set(lower)) == 1 and lower[0] in {"x", "*", ".", "-", "_"}:
+        return True
+    return False
+
+
+# Redaction-regex literal in vendored agy-dispatch.sh (not a credential).
+_AGY_DISPATCH_SECRET_SCRUB_LINE = (
+    '(re.compile(r"x-' + 'access-' + 'token:[^\\s@\\"\'<>]+@", re.I), '
+    '"x-' + 'access-' + 'token:" + SECRET_REDACTED + "@"),'
+)
+
+
+def _is_allowed_secret_shape_line(rel: Path, line: str) -> bool:
+    return (
+        rel.as_posix() == "vendor/legacy/scripts/cloud/agy-dispatch.sh"
+        and line.strip() == _AGY_DISPATCH_SECRET_SCRUB_LINE
+    )
+
+
+def check_secret_shapes(
+    repo_root: Path,
+    *,
+    files: Optional[Sequence[Path]] = None,
+    enabled_rules: Optional[Set[str]] = None,
+) -> List[str]:
+    """Scan repo files for forbidden secret token shapes and key=value credentials."""
+    rel_files = list(files) if files is not None else iter_repo_files(repo_root)
+    loaded, violations = load_scannable_files(repo_root, rel_files, label="secret_shapes")
+    for rel, text in loaded:
+        is_python = rel.suffix == ".py"
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for rule_name, pattern in SECRET_PATTERNS:
+                if enabled_rules is not None and rule_name not in enabled_rules:
+                    continue
+                if pattern.search(line):
+                    violations.append(f"{rel.as_posix()}:{lineno}: matched {rule_name}")
+
+            if (
+                (enabled_rules is None or "secret_kv_credential" in enabled_rules)
+                and not _is_allowed_secret_shape_line(rel, line)
+            ):
+                for m in CRED_KV_QUOTED_RE.finditer(line):
+                    if not _is_placeholder_secret(m.group("val")):
+                        violations.append(
+                            f"{rel.as_posix()}:{lineno}: matched secret_kv_credential ({m.group('key')})"
+                        )
+                if not is_python:
+                    for m in CRED_KV_UNQUOTED_RE.finditer(line):
+                        if not _is_placeholder_secret(m.group("val")):
+                            violations.append(
+                                f"{rel.as_posix()}:{lineno}: matched secret_kv_credential ({m.group('key')})"
+                            )
+    return violations
+
+
+def check_email_addresses(repo_root: Path, *, files: Optional[Sequence[Path]] = None) -> List[str]:
+    """Scan repo files for email addresses (allowing SCP-style git@host:org/repo remotes)."""
+    rel_files = list(files) if files is not None else iter_repo_files(repo_root)
+    loaded, violations = load_scannable_files(repo_root, rel_files, label="email_addresses")
+    for rel, text in loaded:
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for m in EMAIL_RE.finditer(line):
+                if SCP_GIT_REMOTE_RE.match(line[m.start() :]):
+                    continue
+                if m.start() >= 6 and SSH_GIT_URL_RE.match(line[m.start() - 6 :]):
+                    continue
+                violations.append(f"{rel.as_posix()}:{lineno}: email address detected")
+    return violations
+
+
+def check_tailnet_hostnames(repo_root: Path, *, files: Optional[Sequence[Path]] = None) -> List[str]:
+    """Scan repo files for private tailnet hostnames."""
+    rel_files = list(files) if files is not None else iter_repo_files(repo_root)
+    loaded, violations = load_scannable_files(repo_root, rel_files, label="tailnet_hostnames")
+    for rel, text in loaded:
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if TAILNET_RE.search(line):
+                violations.append(f"{rel.as_posix()}:{lineno}: tailnet hostname detected")
+    return violations
+
+
+def check_users_paths(repo_root: Path, *, files: Optional[Sequence[Path]] = None) -> List[str]:
+    """Scan repo files outside docs/ for absolute macOS home paths."""
+    rel_files = list(files) if files is not None else iter_repo_files(repo_root)
+    loaded, violations = load_scannable_files(
+        repo_root, rel_files, label="users_paths", skip_docs=True
+    )
+    for rel, text in loaded:
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if USERS_PATH_RE.search(line):
+                violations.append(f"{rel.as_posix()}:{lineno}: absolute user home path outside docs/")
+    return violations
+
+
+def check_forbidden_dirs(repo_root: Path, *, files: Optional[Sequence[Path]] = None) -> List[str]:
+    """Ensure no files exist under forbidden directories (hooks, plugins, preview, .claude*)."""
+    rel_files = list(files) if files is not None else iter_repo_files(repo_root)
+    _, violations = load_scannable_files(repo_root, rel_files, label="forbidden_dirs")
+    for rel in rel_files:
+        bad_parts = [part for part in rel.parts[:-1] if part in FORBIDDEN_DIR_NAMES]
+        if bad_parts:
+            violations.append(f"{rel.as_posix()}: forbidden directory {bad_parts[0]!r}")
+    return violations
+
+
+def _extract_dynamic_import_target(node: ast.Call) -> Optional[str]:
+    func = node.func
+    is_dunder_import = isinstance(func, ast.Name) and func.id == "__import__"
+    is_import_module = (
+        (isinstance(func, ast.Attribute) and func.attr == "import_module")
+        or (isinstance(func, ast.Name) and func.id == "import_module")
+    )
+    if not (is_dunder_import or is_import_module):
+        return None
+    if not node.args:
+        return None
+    first = node.args[0]
+    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+        return first.value
+    return None
+
+
+def check_stdlib_only_imports(
+    repo_root: Path,
+    *,
+    stdlib_modules: Optional[frozenset] = None,
+) -> List[str]:
+    """Verify every Python file under src/workro imports only stdlib or internal workro modules."""
+    pkg_dir = repo_root / "src" / "workro"
+    if not pkg_dir.exists():
+        return []
+
+    allowed = (stdlib_modules if stdlib_modules is not None else get_stdlib_module_names()) | INTERNAL_PACKAGES
+    violations: List[str] = []
+
+    for py_file in sorted(pkg_dir.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        rel = py_file.relative_to(repo_root).as_posix()
+        rel_inside_pkg = py_file.relative_to(pkg_dir)
+        max_relative_level = len(rel_inside_pkg.parts)
+        source = read_text_file(py_file)
+        if source is None:
+            violations.append(f"{rel}: python file is unreadable, binary, or non-regular")
+            continue
+        try:
+            tree = ast.parse(source, filename=rel)
+        except SyntaxError as exc:
+            violations.append(f"{rel}:{exc.lineno}: SyntaxError: {exc.msg}")
+            continue
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    if top not in allowed:
+                        violations.append(f"{rel}:{node.lineno}: non-stdlib import {top!r}")
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    if node.level > max_relative_level:
+                        violations.append(
+                            f"{rel}:{node.lineno}: relative import escapes workro package (level={node.level})"
+                        )
+                    continue
+                if node.module:
+                    top = node.module.split(".", 1)[0]
+                    if top not in allowed:
+                        violations.append(f"{rel}:{node.lineno}: non-stdlib import {top!r}")
+            elif isinstance(node, ast.Call):
+                target = _extract_dynamic_import_target(node)
+                if target and not target.startswith("."):
+                    top = target.split(".", 1)[0]
+                    if top not in allowed:
+                        violations.append(f"{rel}:{node.lineno}: non-stdlib dynamic import {top!r}")
+    return violations
+
+
+def _file_defines_unittest_cases(path: Path, *, include_test_functions: bool) -> bool:
+    source = read_text_file(path)
+    if source is None:
+        return False
+    try:
+        tree = ast.parse(source, filename=str(path))
+    except SyntaxError:
+        return True
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            is_testcase = any(
+                (isinstance(base, ast.Name) and base.id == "TestCase")
+                or (isinstance(base, ast.Attribute) and base.attr == "TestCase")
+                for base in node.bases
+            )
+            if is_testcase:
+                has_test_method = any(
+                    isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and item.name.startswith("test_")
+                    for item in node.body
+                )
+                if has_test_method:
+                    return True
+        if include_test_functions and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_"):
+                return True
+    return False
+
+
+def _is_candidate_test_file(repo_root: Path, rel: Path) -> bool:
+    if rel.suffix != ".py" or rel.name == "__init__.py":
+        return False
+    stem_lower = rel.stem.lower()
+    in_tests_dir = bool(rel.parts) and rel.parts[0] == "tests"
+    if in_tests_dir:
+        if "test" in stem_lower:
+            return True
+        return _file_defines_unittest_cases(repo_root / rel, include_test_functions=True)
+    if stem_lower == "test" or stem_lower == "tests" or stem_lower.startswith("test_") or stem_lower.endswith("_test"):
+        return True
+    return _file_defines_unittest_cases(repo_root / rel, include_test_functions=False)
+
+
+def _iter_suite_tests(suite: unittest.TestSuite) -> Iterable[unittest.TestCase]:
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from _iter_suite_tests(item)
+        else:
+            yield item
+
+
+def check_test_discovery(repo_root: Path, *, files: Optional[Sequence[Path]] = None) -> List[str]:
+    """Verify every test file in the repo is discovered by unittest discover -s tests."""
+    rel_files = list(files) if files is not None else iter_repo_files(repo_root)
+    candidate_files: Set[Path] = {
+        (repo_root / rel).resolve()
+        for rel in rel_files
+        if _is_candidate_test_file(repo_root, rel)
+    }
+
+    tests_dir = repo_root / "tests"
+    if not tests_dir.is_dir():
+        return ["tests/ directory does not exist"]
+
+    violations: List[str] = []
+    discovered_files: Set[Path] = set()
+
+    is_temp_repo = repo_root.resolve() != REPO_ROOT.resolve()
+    old_sys_path = list(sys.path)
+    old_modules = set(sys.modules.keys())
+    src_dir = str((repo_root / "src").resolve())
+    try:
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+        loader = unittest.TestLoader()
+        suite = loader.discover(start_dir=str(tests_dir.resolve()), pattern="test*.py")
+        for case in _iter_suite_tests(suite):
+            cls = type(case)
+            if cls.__name__ == "_FailedTest":
+                violations.append(f"unittest discovery failed to load: {case.id()}")
+                continue
+            src_file = inspect.getsourcefile(cls)
+            if src_file:
+                discovered_files.add(Path(src_file).resolve())
+    finally:
+        sys.path[:] = old_sys_path
+        if is_temp_repo:
+            for mod_name in list(sys.modules.keys()):
+                if mod_name not in old_modules:
+                    del sys.modules[mod_name]
+
+    if not discovered_files:
+        violations.append("no test modules discovered under tests/")
+
+    for missing in sorted(candidate_files - discovered_files):
+        try:
+            rel_str = missing.relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            rel_str = str(missing)
+        violations.append(f"{rel_str}: test file not discovered by unittest discover -s tests")
+
+    return violations
+
+
+def check_pyproject_no_deps(repo_root: Path) -> List[str]:
+    """Verify pyproject.toml exists, has basic Workro metadata, and declares zero dependencies."""
+    path = repo_root / "pyproject.toml"
+    if not path.is_file():
+        return ["pyproject.toml is missing"]
+    text = path.read_text(encoding="utf-8")
+    violations: List[str] = []
+
+    if sys.version_info >= (3, 11):
+        import tomllib
+
+        try:
+            data = tomllib.loads(text)
+        except Exception as exc:
+            return [f"pyproject.toml invalid TOML: {exc}"]
+        project = data.get("project")
+        if not isinstance(project, dict):
+            return ["pyproject.toml missing [project] table"]
+        if project.get("name") != "workro":
+            violations.append(f"pyproject.toml project.name must be 'workro', got {project.get('name')!r}")
+        if ">=3.9" not in str(project.get("requires-python", "")):
+            violations.append("pyproject.toml project.requires-python must require >=3.9")
+        deps = project.get("dependencies", [])
+        if deps:
+            violations.append(f"pyproject.toml must declare no dependencies, got {deps!r}")
+        if project.get("optional-dependencies"):
+            violations.append("pyproject.toml must not declare optional-dependencies")
+        build_sys = data.get("build-system")
+        if isinstance(build_sys, dict) and build_sys.get("requires"):
+            violations.append("pyproject.toml must be metadata-only with no build-system requires")
+        return violations
+
+    # Python 3.9/3.10 stdlib-only lightweight TOML verification
+    if not re.search(r"(?m)^\s*\[project\]\s*$", text):
+        violations.append("pyproject.toml missing [project] table")
+    if not re.search(r'(?m)^\s*name\s*=\s*"workro"\s*$', text):
+        violations.append("pyproject.toml project.name must be 'workro'")
+    if not re.search(r'(?m)^\s*requires-python\s*=\s*">=3\.9[^"]*"\s*$', text):
+        violations.append("pyproject.toml project.requires-python must require >=3.9")
+    if re.search(r"(?m)^\s*\[project\.optional-dependencies\]", text):
+        violations.append("pyproject.toml must not declare optional-dependencies")
+    if re.search(r"(?m)^\s*\[build-system\]", text):
+        violations.append("pyproject.toml must be metadata-only without [build-system]")
+    deps_match = re.search(r"(?ms)^\s*dependencies\s*=\s*\[(.*?)\]", text)
+    if deps_match and deps_match.group(1).strip():
+        violations.append("pyproject.toml dependencies must be empty")
+    return violations
+
+
+def check_gitignore_rules(repo_root: Path) -> List[str]:
+    """Verify .gitignore covers preview/, state directories, and __pycache__/."""
+    path = repo_root / ".gitignore"
+    if not path.is_file():
+        return [".gitignore is missing"]
+    lines = {
+        line.strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    violations: List[str] = []
+    if not ({"preview/", "preview"} & lines):
+        violations.append(".gitignore must ignore preview/")
+    if not ({"__pycache__/", "__pycache__"} & lines):
+        violations.append(".gitignore must ignore __pycache__/")
+    state_entries = {"state/", ".state/", ".workro-state/", ".claude-state/", ".workro/"}
+    if not (state_entries & lines):
+        violations.append(".gitignore must ignore state directories")
+    if "denylist.txt" not in lines:
+        violations.append(".gitignore must ignore denylist.txt")
+    return violations
+
+
+def validate_unittest_output_no_skips(output: str) -> List[str]:
+    """Fail if unittest ran 0 tests, did not end with OK, or skipped any test."""
+    violations: List[str] = []
+    ran = re.findall(r"^Ran (\d+) tests? in ", output, re.MULTILINE)
+    if not ran or int(ran[-1]) == 0:
+        violations.append("no tests were executed")
+    non_empty = [line.strip() for line in output.splitlines() if line.strip()]
+    summary = non_empty[-1] if non_empty else ""
+    if not summary.startswith("OK"):
+        violations.append(f"unexpected unittest summary: {summary!r}")
+    if re.search(r"\bskipped=\d+", summary):
+        violations.append(f"skipped tests are forbidden: {summary}")
+    return violations
+
+
+def check_ci_workflow(repo_root: Path) -> List[str]:
+    """Verify .github/workflows/ci.yml uses GitHub-hosted runners (no self-hosted), no apt, and fail-on-skip."""
+    path = repo_root / ".github" / "workflows" / "ci.yml"
+    if not path.is_file():
+        return [".github/workflows/ci.yml is missing"]
+    text = path.read_text(encoding="utf-8")
+    violations: List[str] = []
+
+    for required_token in (
+        "ubuntu-latest",
+        "macos-latest",
+        "3.9",
+        "3.12",
+        "PYTHONPATH=src python -m unittest discover -s tests -v",
+    ):
+        if required_token not in text:
+            violations.append(f"ci.yml missing required setting: {required_token}")
+
+    non_comment_text = "\n".join(
+        line.split("#", 1)[0] for line in text.splitlines()
+    )
+
+    if re.search(r"(?i)\bself-hosted\b", non_comment_text):
+        violations.append("ci.yml must not use self-hosted runners on a public repo")
+
+    allowed_runners = {"ubuntu-latest", "macos-latest", "${{ matrix.os }}"}
+    for m in re.finditer(r"(?m)^\s*(?:runs-on|-\s*os|os):\s*([^\r\n]+)", non_comment_text):
+        runner = m.group(1).strip().strip("'\"")
+        if runner not in allowed_runners:
+            violations.append(f"ci.yml runner must be GitHub-hosted (ubuntu-latest/macos-latest), got {runner!r}")
+
+    if (
+        re.search(r"(?ms)os:\s*macos-latest\s*\n\s*python-version:\s*[\"']?3\.9[\"']?", non_comment_text)
+        or re.search(r"(?ms)python-version:\s*[\"']?3\.9[\"']?\s*\n\s*os:\s*macos-latest", non_comment_text)
+    ):
+        violations.append("ci.yml macos-latest must run Python 3.12 only (not 3.9)")
+
+    if APT_INSTALL_RE.search(non_comment_text):
+        violations.append("ci.yml must not run apt/apt-get (lesson R3)")
+
+    if "skipped=" not in text:
+        violations.append("ci.yml must fail when any test is skipped")
+
+    return violations
+
+
+class TestRepoBoundaries(unittest.TestCase):
+    """Positive checks that must pass on the actual Workro repository."""
+
+    def test_no_secret_shapes_in_repo(self) -> None:
+        self.assertEqual([], check_secret_shapes(REPO_ROOT))
+
+    def test_no_email_addresses_in_repo(self) -> None:
+        self.assertEqual([], check_email_addresses(REPO_ROOT))
+
+    def test_no_tailnet_hostnames_in_repo(self) -> None:
+        self.assertEqual([], check_tailnet_hostnames(REPO_ROOT))
+
+    def test_no_absolute_users_paths_outside_docs(self) -> None:
+        self.assertEqual([], check_users_paths(REPO_ROOT))
+
+    def test_local_denylist_absent_from_tracked_files(self) -> None:
+        tracked = iter_tracked_files(REPO_ROOT)
+        self.assertGreater(len(tracked), 0)
+        self.assertIn(Path("README.md"), tracked)
+        self.assertIn(Path("src/workro/__init__.py"), tracked)
+        self.assertEqual([], check_local_denylist(REPO_ROOT, files=tracked))
+
+    def test_no_forbidden_directories_in_repo(self) -> None:
+        self.assertEqual([], check_forbidden_dirs(REPO_ROOT))
+
+    def test_src_workro_stdlib_only(self) -> None:
+        self.assertEqual([], check_stdlib_only_imports(REPO_ROOT))
+
+    def test_all_test_modules_discovered(self) -> None:
+        self.assertEqual([], check_test_discovery(REPO_ROOT))
+
+    def test_pyproject_metadata_only_no_deps(self) -> None:
+        self.assertEqual([], check_pyproject_no_deps(REPO_ROOT))
+
+    def test_gitignore_covers_required_paths(self) -> None:
+        self.assertEqual([], check_gitignore_rules(REPO_ROOT))
+
+    def test_ci_workflow_invariants(self) -> None:
+        self.assertEqual([], check_ci_workflow(REPO_ROOT))
+
+
+class TestBoundaryRulesNegative(unittest.TestCase):
+    """Negative tests: each boundary rule must turn red on violating input."""
+
+    def _write(self, root: Path, rel: str, content: str) -> Path:
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return target
+
+    def test_negative_secret_sk_token(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(root, "src/workro/leak.py", f'KEY = "{_SK_PREFIX}{"a" * 24}"\n')
+            hits = check_secret_shapes(root)
+            self.assertTrue(any("secret_sk" in h for h in hits), hits)
+
+            # Benign task id must not false-positive
+            self._write(root, "src/workro/leak.py", 'TASK = "task-0123456789abcdef0123"\n')
+            self.assertEqual([], check_secret_shapes(root))
+
+    def test_negative_secret_ghp_token(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tok = "gh" + "p_" + ("B" * 36)
+            self._write(root, "config/sample.json", f'{{"val": "{tok}"}}\n')
+            hits = check_secret_shapes(root)
+            self.assertTrue(any("secret_github_token" in h for h in hits), hits)
+
+    def test_negative_secret_akia_key(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            akia = _AKIA_PREFIX + "IOSFODNN7EXAMPLE"
+            self._write(root, "config/aws.txt", f"id={akia}\n")
+            hits = check_secret_shapes(root)
+            self.assertTrue(any("secret_akia" in h for h in hits), hits)
+
+    def test_negative_secret_private_key(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = f"-----BEGIN RSA {_PRIVATE_KEY_WORDS}-----\nMIIE...\n"
+            self._write(root, "config/id.pem", pem)
+            hits = check_secret_shapes(root)
+            self.assertTrue(any("secret_private_key" in h for h in hits), hits)
+
+    def test_negative_agy_dispatch_secret_scrub_line_not_false_positive(self) -> None:
+        rel = "vendor/legacy/scripts/cloud/agy-dispatch.sh"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(root, rel, _AGY_DISPATCH_SECRET_SCRUB_LINE + "\n")
+            self.assertEqual([], check_secret_shapes(root))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(
+                root,
+                rel,
+                'access_' + 'token="tok_live_987654321secret"\n',
+            )
+            hits = check_secret_shapes(root)
+            self.assertTrue(any("secret_kv_credential" in h for h in hits), hits)
+
+    def test_negative_secret_key_value_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(root, "config/prod.env", "API_" + "KEY=live9876543210secret\n")
+            self._write(root, "src/workro/cfg.py", "pass" + 'word = "MyRealPassword99"\n')
+            self._write(root, "config/cred.json", '{"access_' + 'token": "tok_live_987654321"}\n')
+            hits = check_secret_shapes(root)
+            self.assertEqual(3, len(hits), hits)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Benign handle keys, env lookups, placeholders, and comparisons must pass
+            self._write(
+                root,
+                "src/workro/ok.py",
+                (
+                    'import os\n'
+                    'api_key = os.environ.get("API_KEY")\n'
+                    'password = None\n'
+                    'item = {"key": "gw-key-a1", "account": "acct-a1"}\n'
+                    'if api_key == "expected_check":\n'
+                    '    pass\n'
+                ),
+            )
+            self._write(root, "config/ok.env", "API_KEY=$OPENAI_API_KEY\nPASSWORD=<redacted>\n")
+            self.assertEqual([], check_secret_shapes(root))
+
+    def test_negative_email_address(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            addr = "alice" + "@" + "example.com"
+            self._write(root, "tests/fixtures/sample.json", f'{{"owner": "{addr}"}}\n')
+            hits = check_email_addresses(root)
+            self.assertEqual(1, len(hits), hits)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(
+                root,
+                "tests/ok.py",
+                (
+                    "@unittest.skipIf(False, 'ok')\n"
+                    "REMOTE_SCP = 'git@github.com:example-owner/Workro.git'\n"
+                    "REMOTE_SSH = 'ssh://git@github.com/example-owner/Workro.git'\n"
+                    "ACTION = 'actions/checkout@v4.2.0'\n"
+                ),
+            )
+            self.assertEqual([], check_email_addresses(root))
+
+    def test_negative_tailnet_hostname(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            host = tailnet_host("mac-mini", "tail1234")
+            self._write(root, "config/lanes.json", f'{{"host": "{host}"}}\n')
+            hits = check_tailnet_hostnames(root)
+            self.assertEqual(1, len(hits), hits)
+
+    def test_negative_absolute_users_path_outside_docs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(root, "src/workro/readings.py", f'OLD = "{_USERS_PATH_PREFIX}alice/projects/sample-repo"\n')
+            self._write(root, "docs/archive/legacy.md", f"Legacy ref: {_USERS_PATH_PREFIX}alice/code/Workro\n")
+            self._write(root, "src/workro/api.py", 'ROUTE = "/users/profile"\n')
+            hits = check_users_paths(root)
+            self.assertEqual(1, len(hits), hits)
+            self.assertIn("src/workro/readings.py", hits[0])
+
+    def test_negative_forbidden_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(root, "hooks/pre-commit.sh", "#!/bin/sh\n")
+            self._write(root, "plugins/ext.py", "x = 1\n")
+            self._write(root, "orca-plugins/panel.js", "export {};\n")
+            self._write(root, "preview/index.html", "<html></html>\n")
+            self._write(root, ".claude/settings.json", "{}\n")
+            hits = check_forbidden_dirs(root)
+            self.assertEqual(5, len(hits), hits)
+
+    def test_negative_third_party_imports_in_src_workro(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Empty package passes
+            self._write(root, "src/workro/__init__.py", "")
+            self.assertEqual([], check_stdlib_only_imports(root))
+
+            # Stdlib + relative + internal imports pass (both active Python and fixed 3.9 list)
+            self._write(
+                root,
+                "src/workro/good.py",
+                (
+                    "from __future__ import annotations\n"
+                    "import json\n"
+                    "import pathlib\n"
+                    "import zoneinfo\n"
+                    "import graphlib\n"
+                    "import fcntl\n"
+                    "from . import __init__\n"
+                    "import workro\n"
+                ),
+            )
+            self.assertEqual([], check_stdlib_only_imports(root))
+            self.assertEqual([], check_stdlib_only_imports(root, stdlib_modules=PYTHON_39_STDLIB_MODULES))
+
+            # Third-party direct, from, lazy, and dynamic imports fail
+            self._write(
+                root,
+                "src/workro/bad.py",
+                (
+                    "import requests\n"
+                    "from yaml import safe_load\n"
+                    "import importlib\n"
+                    "def fn():\n"
+                    "    import pydantic\n"
+                    '    return importlib.import_module("httpx")\n'
+                ),
+            )
+            hits = check_stdlib_only_imports(root)
+            self.assertEqual(4, len(hits), hits)
+            joined = "\n".join(hits)
+            for pkg in ("requests", "yaml", "pydantic", "httpx"):
+                self.assertIn(pkg, joined)
+
+            # Python 3.9 fixed list must reject 3.11+ only stdlib modules such as tomllib
+            self._write(root, "src/workro/bad.py", "import tomllib\n")
+            py39_hits = check_stdlib_only_imports(root, stdlib_modules=PYTHON_39_STDLIB_MODULES)
+            self.assertEqual(1, len(py39_hits), py39_hits)
+            self.assertIn("tomllib", py39_hits[0])
+
+    def test_negative_undiscovered_test_files(self) -> None:
+        valid_test = (
+            "import unittest\n"
+            "class SampleTest(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertTrue(True)\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(root, "tests/__init__.py", "")
+            self._write(root, "tests/test_valid_case_w14.py", valid_test)
+            self._write(
+                root,
+                "tests/helpers_w14.py",
+                "import unittest\nclass BaseHelperCase(unittest.TestCase):\n    def helper(self):\n        return 1\n",
+            )
+            self._write(root, "src/workro/probe_w14.py", "def test_lane():\n    return True\n")
+            self.assertEqual([], check_test_discovery(root))
+
+            # Undiscovered files: wrong suffix, subdir missing __init__.py, root test, TestCase outside pattern
+            self._write(root, "tests/orphan_test.py", valid_test)
+            self._write(root, "tests/sub/test_nested_w14.py", valid_test)
+            self._write(root, "test_at_root_w14.py", valid_test)
+            self._write(root, "tests/check_hidden_w14.py", valid_test)
+
+            hits = check_test_discovery(root)
+            joined = "\n".join(hits)
+            self.assertEqual(4, len(hits), hits)
+            for expected in (
+                "tests/orphan_test.py",
+                "tests/sub/test_nested_w14.py",
+                "test_at_root_w14.py",
+                "tests/check_hidden_w14.py",
+            ):
+                self.assertIn(expected, joined)
+
+    def test_negative_pyproject_with_deps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(
+                root,
+                "pyproject.toml",
+                '[project]\nname = "workro"\nrequires-python = ">=3.9"\ndependencies = ["requests>=2"]\n',
+            )
+            hits = check_pyproject_no_deps(root)
+            self.assertTrue(any("dependencies" in h for h in hits), hits)
+
+    def test_negative_gitignore_missing_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(root, ".gitignore", "*.log\n")
+            hits = check_gitignore_rules(root)
+            self.assertEqual(4, len(hits), hits)
+
+    def test_negative_local_denylist_matches_and_committed_file(self) -> None:
+        self.assertEqual(
+            Path.home() / ".config" / "workro",
+            get_workro_config_dir({}),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "repo"
+            cfg = base / "cfg"
+            repo.mkdir()
+            cfg.mkdir()
+            self.assertEqual(cfg, get_workro_config_dir({"WORKRO_CONFIG_DIR": str(cfg)}))
+
+            # Clean repo with missing denylist.txt passes without skipping
+            self._write(repo, "docs/sample.md", "Using placeholder phi-repo-a and host-placeholder.\n")
+            self.assertEqual([], check_local_denylist(repo, config_dir=cfg))
+
+            # Denylist with comments, blank lines, case-insensitive term, short uppercase token, and regex
+            self._write(
+                cfg,
+                "denylist.txt",
+                "# local private entries (never committed)\n\n"
+                "private-host-xyz\n"
+                "QX\n"
+                "re:secret-proj-[0-9]+\n",
+            )
+            # Clean repo still passes (and unrelated lowercase 'qx' substring like 'aqx' does not match)
+            self._write(repo, "src/workro/clean.py", 'LABEL = "aqx-placeholder"\n')
+            self.assertEqual([], check_local_denylist(repo, config_dir=cfg))
+
+            # Violating files trigger matches without echoing the raw private term
+            self._write(repo, "config/lanes.json", '{"host": "Private-Host-XYZ"}\n')
+            self._write(repo, "docs/note.md", "Target repo QX and secret-proj-42\n")
+            hits = check_local_denylist(repo, config_dir=cfg)
+            self.assertEqual(3, len(hits), hits)
+            joined = "\n".join(hits)
+            self.assertIn("config/lanes.json:1", joined)
+            self.assertIn("docs/note.md:1", joined)
+            self.assertIn("entry #1", joined)
+            self.assertIn("entry #2", joined)
+            self.assertIn("entry #3", joined)
+            self.assertNotIn("private-host-xyz", joined.lower())
+            self.assertNotIn("qx", joined.lower())
+            self.assertNotIn("secret-proj", joined.lower())
+
+            # Committing denylist.txt inside the repo itself must fail
+            self._write(repo, "denylist.txt", "private-host-xyz\n")
+            committed_hits = check_local_denylist(repo, config_dir=base / "no-cfg")
+            self.assertTrue(any("denylist.txt" in h for h in committed_hits), committed_hits)
+
+    def test_negative_empty_tracked_file_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            empty_dir = base / "empty"
+            cfg = base / "cfg"
+            empty_dir.mkdir()
+            cfg.mkdir()
+
+            # Explicit empty tracked list must fail closed
+            explicit_hits = check_local_denylist(empty_dir, config_dir=cfg, files=[])
+            self.assertTrue(any("zero files actually read" in h for h in explicit_hits), explicit_hits)
+
+            # Empty non-git directory must fail closed across file scanners
+            for fn in (
+                lambda r: check_local_denylist(r, config_dir=cfg),
+                check_secret_shapes,
+                check_email_addresses,
+                check_tailnet_hostnames,
+                check_users_paths,
+                check_forbidden_dirs,
+            ):
+                hits = fn(empty_dir)
+                self.assertTrue(any("zero files actually read" in h for h in hits), hits)
+
+            # Real git repo with zero tracked files must also fail closed
+            empty_git = base / "empty_git"
+            empty_git.mkdir()
+            init_proc = subprocess.run(
+                ["git", "init", "-q", str(empty_git)],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(0, init_proc.returncode, init_proc.stderr)
+            git_hits = check_local_denylist(empty_git, config_dir=cfg)
+            self.assertTrue(any("zero files actually read" in h for h in git_hits), git_hits)
+
+    def test_negative_unreadable_or_missing_listed_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "repo"
+            cfg = base / "cfg"
+            repo.mkdir()
+            cfg.mkdir()
+            self._write(repo, "README.md", "# Workro\n")
+
+            # Non-empty files=[Path("missing")] must fail across every scanner (both zero-read and missing error)
+            for fn in (
+                lambda r, fl: check_local_denylist(r, config_dir=cfg, files=fl),
+                lambda r, fl: check_secret_shapes(r, files=fl),
+                lambda r, fl: check_email_addresses(r, files=fl),
+                lambda r, fl: check_tailnet_hostnames(r, files=fl),
+                lambda r, fl: check_users_paths(r, files=fl),
+                lambda r, fl: check_forbidden_dirs(r, files=fl),
+            ):
+                hits = fn(repo, [Path("missing")])
+                self.assertTrue(any("missing" in h for h in hits), hits)
+                self.assertTrue(any("zero files actually read" in h for h in hits), hits)
+
+            # Mixed list [real file, missing file] must still fail (missing listed file is never skipped)
+            mixed_hits = check_local_denylist(
+                repo, config_dir=cfg, files=[Path("README.md"), Path("missing")]
+            )
+            self.assertTrue(any("missing" in h for h in mixed_hits), mixed_hits)
+
+            # Unreadable listed regular file (chmod 000) must fail when running non-root
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                unreadable = self._write(repo, "secret.txt", "clean\n")
+                os.chmod(unreadable, 0)
+                try:
+                    perm_hits = check_local_denylist(
+                        repo, config_dir=cfg, files=[Path("README.md"), Path("secret.txt")]
+                    )
+                    self.assertTrue(any("secret.txt" in h and "cannot be read" in h for h in perm_hits), perm_hits)
+                finally:
+                    os.chmod(unreadable, 0o600)
+
+    def test_negative_denylist_non_regular_or_unreadable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "repo"
+            repo.mkdir()
+            self._write(repo, "README.md", "# Workro\n")
+
+            # Directory at denylist.txt must fail (not be treated as absent)
+            cfg_dir = base / "cfg_dir"
+            (cfg_dir / "denylist.txt").mkdir(parents=True)
+            dir_hits = check_local_denylist(repo, config_dir=cfg_dir)
+            self.assertTrue(any("not a regular file" in h for h in dir_hits), dir_hits)
+
+            # Symlink to a readable regular denylist file is allowed and enforced
+            cfg_good_sym = base / "cfg_good_sym"
+            cfg_good_sym.mkdir()
+            target_file = base / "real_denylist.txt"
+            target_file.write_text("private-host-xyz\n", encoding="utf-8")
+            (cfg_good_sym / "denylist.txt").symlink_to(target_file)
+            self.assertEqual([], check_local_denylist(repo, config_dir=cfg_good_sym))
+            self._write(repo, "leak.txt", "host=private-host-xyz\n")
+            sym_match_hits = check_local_denylist(repo, config_dir=cfg_good_sym)
+            self.assertTrue(any("entry #1" in h for h in sym_match_hits), sym_match_hits)
+            self.assertFalse(any("private-host-xyz" in h.lower() for h in sym_match_hits), sym_match_hits)
+
+            # Broken symlink at denylist.txt must fail
+            cfg_sym = base / "cfg_sym"
+            cfg_sym.mkdir()
+            (cfg_sym / "denylist.txt").symlink_to(cfg_sym / "missing-target.txt")
+            sym_hits = check_local_denylist(repo, config_dir=cfg_sym)
+            self.assertTrue(any("broken symlink" in h for h in sym_hits), sym_hits)
+
+            # Non-regular FIFO at denylist.txt must fail
+            if hasattr(os, "mkfifo"):
+                cfg_fifo = base / "cfg_fifo"
+                cfg_fifo.mkdir()
+                os.mkfifo(cfg_fifo / "denylist.txt")
+                fifo_hits = check_local_denylist(repo, config_dir=cfg_fifo)
+                self.assertTrue(any("not a regular file" in h for h in fifo_hits), fifo_hits)
+
+            # Invalid UTF-8 bytes at denylist.txt must fail
+            cfg_bin = base / "cfg_bin"
+            cfg_bin.mkdir()
+            (cfg_bin / "denylist.txt").write_bytes(b"\xff\xfe\x00")
+            bin_hits = check_local_denylist(repo, config_dir=cfg_bin)
+            self.assertTrue(any("not valid UTF-8" in h for h in bin_hits), bin_hits)
+
+            # Unreadable regular file (chmod 000) must fail when running non-root
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                cfg_perm = base / "cfg_perm"
+                cfg_perm.mkdir()
+                unreadable = cfg_perm / "denylist.txt"
+                unreadable.write_text("private-host-xyz\n", encoding="utf-8")
+                os.chmod(unreadable, 0)
+                try:
+                    perm_hits = check_local_denylist(repo, config_dir=cfg_perm)
+                    self.assertTrue(any("not readable" in h for h in perm_hits), perm_hits)
+                finally:
+                    os.chmod(unreadable, 0o600)
+
+    def test_negative_ci_apt_and_skip_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(
+                root,
+                ".github/workflows/ci.yml",
+                (
+                    "runs-on: self-hosted\n"
+                    "- os: custom-runner\n"
+                    "- os: macos-latest\n"
+                    "  python-version: '3.9'\n"
+                    "run: sudo apt-get install -y jq\n"
+                ),
+            )
+            hits = check_ci_workflow(root)
+            self.assertTrue(any("self-hosted" in h for h in hits), hits)
+            self.assertTrue(any("GitHub-hosted" in h for h in hits), hits)
+            self.assertTrue(any("3.12 only" in h for h in hits), hits)
+            self.assertTrue(any("apt" in h for h in hits), hits)
+            self.assertTrue(any("skipped" in h for h in hits), hits)
+
+        # Skip output validator must fail on skipped tests and 0 tests, and pass on clean OK
+        self.assertEqual(
+            [],
+            validate_unittest_output_no_skips("test_a (test_x.T) ... ok\n\n------\nRan 1 test in 0.001s\n\nOK\n"),
+        )
+        skipped_hits = validate_unittest_output_no_skips(
+            "test_a (test_x.T) ... skipped 'reason'\n\n------\nRan 1 test in 0.001s\n\nOK (skipped=1)\n"
+        )
+        self.assertTrue(any("skipped" in h for h in skipped_hits), skipped_hits)
+        zero_hits = validate_unittest_output_no_skips("\n------\nRan 0 tests in 0.000s\n\nNO TESTS RAN\n")
+        self.assertTrue(any("no tests" in h for h in zero_hits), zero_hits)
+
+        # End-to-end check against real unittest discover output with a skipped test
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(
+                root,
+                "tests/test_skip_probe.py",
+                (
+                    "import unittest\n"
+                    "class SkipProbe(unittest.TestCase):\n"
+                    '    @unittest.skip("intentional negative probe")\n'
+                    "    def test_skipped(self):\n"
+                    "        pass\n"
+                ),
+            )
+            proc = subprocess.run(
+                [sys.executable, "-m", "unittest", "discover", "-s", str(root / "tests"), "-v"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, proc.returncode)
+            combined = proc.stdout + proc.stderr
+            real_hits = validate_unittest_output_no_skips(combined)
+            self.assertTrue(any("skipped" in h for h in real_hits), real_hits)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,264 @@
+"""Read-only task-intake scope check against git-tracked repository files."""
+
+from __future__ import annotations
+
+import argparse, ast, json, os, posixpath, re, subprocess, sys
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+
+EXIT_OK = 0
+EXIT_OUTSIDE = 3
+_MAX_COMPANION_TEST_BYTES = 1024 * 1024
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_INLINE_CODE_RE = re.compile(r"(?<!`)`([^`\r\n]+)`(?!`)")
+_FENCE_OPEN_RE = re.compile(r"^(`{3,})")
+_FENCE_CLOSE_RE = re.compile(r"^(`{3,})[ \t]*$")
+_GIT_ENV_STRIP = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_SUPER_PREFIX",
+})
+
+
+def _strip_fenced_blocks(text: str) -> str:
+    out: List[str] = []
+    fence = 0
+    for line in text.splitlines():
+        stripped = line.lstrip(" \t")
+        if fence == 0:
+            match = _FENCE_OPEN_RE.match(stripped)
+            if match:
+                fence = len(match.group(1))
+                continue
+            out.append(line)
+        else:
+            match = _FENCE_CLOSE_RE.match(stripped)
+            if match and len(match.group(1)) >= fence:
+                fence = 0
+    return "\n".join(out)
+
+
+def _normalize_path(raw: str, real_repo: Optional[str] = None) -> Optional[str]:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if os.path.isabs(cleaned):
+        if real_repo is None:
+            return posixpath.normpath(cleaned.replace("\\", "/"))
+        try:
+            rel = os.path.relpath(os.path.realpath(cleaned), real_repo)
+        except ValueError:
+            return None
+        return None if rel in (".", "..") or rel.startswith(".." + os.sep) else rel.replace(os.sep, "/")
+    norm = posixpath.normpath(cleaned.replace("\\", "/"))
+    return None if norm in (".", "..") or norm.startswith("../") else norm
+
+
+def _allowed_set(allowed_files: Iterable[str], real_repo: Optional[str] = None) -> Set[str]:
+    return {norm for raw in allowed_files for norm in (_normalize_path(str(raw), real_repo),) if norm}
+
+
+def extract_identifiers(
+    task_text: str, allowed_files: Iterable[str] = (), *, repo_root: Optional[Union[str, os.PathLike]] = None
+) -> List[str]:
+    """Return unique backtick-marked identifiers, skipping allowed file paths."""
+    real_repo = os.path.realpath(os.fspath(repo_root)) if repo_root is not None else None
+    allowed = _allowed_set(allowed_files, real_repo)
+    seen: Set[str] = set()
+    identifiers: List[str] = []
+    for match in _INLINE_CODE_RE.finditer(_strip_fenced_blocks(task_text)):
+        token = match.group(1).strip()
+        if not token:
+            continue
+        norm = _normalize_path(token, real_repo)
+        if (norm is not None and norm in allowed) or not _IDENT_RE.fullmatch(token):
+            continue
+        if token not in seen:
+            seen.add(token)
+            identifiers.append(token)
+    return identifiers
+
+
+def _git_tracked_files(real_repo: str, git_cmd: str = "git") -> List[str]:
+    if not os.path.isdir(real_repo):
+        raise ValueError(f"repo path is not a directory: {real_repo}")
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        top = subprocess.run([git_cmd, "-C", real_repo, "rev-parse", "--show-toplevel"], env=env, capture_output=True, check=False)
+    except OSError as exc:
+        raise ValueError(f"git rev-parse failed for {real_repo}: {exc}") from exc
+    if top.returncode != 0 or os.path.realpath(os.fsdecode(top.stdout).strip()) != real_repo:
+        raise ValueError(f"repo path must be git repository root: {real_repo}")
+    try:
+        listed = subprocess.run([git_cmd, "-C", real_repo, "ls-files", "-z"], env=env, capture_output=True, check=False)
+    except OSError as exc:
+        raise ValueError(f"git ls-files failed for {real_repo}: {exc}") from exc
+    if listed.returncode != 0:
+        raise ValueError(f"git ls-files failed for: {real_repo}")
+    return sorted(posixpath.normpath(p) for p in os.fsdecode(listed.stdout).split("\0") if p)
+
+
+def _allowed_workro_modules(allowed: Set[str]) -> List[str]:
+    """Return sorted dotted workro module names for allowed Python files under src/workro/."""
+    modules: Set[str] = set()
+    for rel in allowed:
+        if not (rel.startswith("src/workro/") and rel.endswith(".py")):
+            continue
+        sub = rel[len("src/workro/"):-3]
+        parts = sub.split("/")
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        if any(not _IDENT_RE.fullmatch(part) for part in parts):
+            continue
+        modules.add("workro" if not parts else "workro." + ".".join(parts))
+    return sorted(modules)
+
+
+def _add_module_prefixes(target: Set[str], dotted: str) -> None:
+    parts = dotted.split(".")
+    for idx in range(1, len(parts) + 1):
+        target.add(".".join(parts[:idx]))
+
+
+def _extract_workro_imports(text: str) -> Set[str]:
+    """Parse source with ast and return imported workro modules without executing code."""
+    imported: Set[str] = set()
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod = alias.name
+                if mod == "workro" or mod.startswith("workro."):
+                    _add_module_prefixes(imported, mod)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                continue
+            mod = node.module
+            if mod is None:
+                continue
+            if mod == "workro" or mod.startswith("workro."):
+                _add_module_prefixes(imported, mod)
+                for alias in node.names:
+                    if alias.name != "*":
+                        imported.add(f"{mod}.{alias.name}")
+    return imported
+
+
+def check_scope(
+    task_text: str,
+    allowed_files: Iterable[str],
+    repo_root: Union[str, os.PathLike],
+    *,
+    git_cmd: str = "git",
+) -> Dict[str, Any]:
+    """Search tracked files outside allowed_files for task backtick identifiers and companion tests."""
+    real_repo = os.path.realpath(os.fspath(repo_root))
+    allowed = _allowed_set(allowed_files, real_repo)
+    tracked = _git_tracked_files(real_repo, git_cmd=git_cmd)
+    identifiers = extract_identifiers(task_text, allowed, repo_root=real_repo)
+    modules = _allowed_workro_modules(allowed)
+    if not identifiers and not modules:
+        return {"ok": True, "outside": {}}
+    prefix = real_repo if real_repo.endswith(os.sep) else real_repo + os.sep
+    outside: Dict[str, List[str]] = {}
+    companion_tests: Dict[str, List[str]] = {}
+    not_parseable_tests: List[str] = []
+    for rel in tracked:
+        if rel in allowed:
+            continue
+        check_test = bool(modules) and rel.startswith("tests/")
+        if not identifiers and not check_test:
+            continue
+        full = os.path.join(real_repo, rel)
+        if os.path.islink(full) or not os.path.isfile(full):
+            continue
+        real_full = os.path.realpath(full)
+        if not real_full.startswith(prefix):
+            continue
+        try:
+            with open(real_full, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        if b"\x00" in data:
+            if check_test and len(data) <= _MAX_COMPANION_TEST_BYTES:
+                not_parseable_tests.append(rel)
+            continue
+        text = data.decode("utf-8", errors="replace")
+        for ident in identifiers:
+            if ident in text:
+                outside.setdefault(ident, []).append(rel)
+        if not check_test:
+            continue
+        if len(data) > _MAX_COMPANION_TEST_BYTES:
+            continue
+        try:
+            test_text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            not_parseable_tests.append(rel)
+            continue
+        try:
+            imported = _extract_workro_imports(test_text)
+        except (SyntaxError, ValueError, RecursionError):
+            not_parseable_tests.append(rel)
+            continue
+        for mod in modules:
+            if mod in imported:
+                companion_tests.setdefault(mod, []).append(rel)
+    result: Dict[str, Any] = {
+        "ok": not outside and not companion_tests,
+        "outside": {k: outside[k] for k in sorted(outside)},
+    }
+    if companion_tests:
+        result["companion_tests"] = {k: companion_tests[k] for k in sorted(companion_tests)}
+    if not_parseable_tests:
+        result["not_parseable_tests"] = sorted(not_parseable_tests)
+    return result
+
+
+def check_intake_scope(
+    task_text: str,
+    allowed_files: Iterable[str],
+    repo_root: Union[str, os.PathLike],
+    *,
+    git_cmd: str = "git",
+) -> Optional[Tuple[str, int]]:
+    """Return (message, exit_code) when intake should refuse a task, or None if in scope."""
+    try:
+        result = check_scope(task_text, allowed_files, repo_root, git_cmd=git_cmd)
+    except ValueError as exc:
+        return f"scope check failed: {exc}", 1
+    not_parseable = [
+        f"  not-parseable-test: {path}"
+        for path in sorted(result.get("not_parseable_tests", []))
+    ]
+    if result["ok"]:
+        if not_parseable:
+            print("scope check note; not-parseable tests:\n" + "\n".join(not_parseable), file=sys.stderr)
+        return None
+    lines = [f"  ref {ident}: {', '.join(files)}" for ident, files in sorted(result["outside"].items())]
+    lines.extend(
+        f"  companion-test {mod}: {', '.join(files)}"
+        for mod, files in sorted(result.get("companion_tests", {}).items())
+    )
+    lines.extend(not_parseable)
+    return "scope check refused task; outside references:\n" + "\n".join(lines), EXIT_OUTSIDE
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="workro.scopecheck")
+    parser.add_argument("--task-file", required=True)
+    parser.add_argument("--allowed-file", action="extend", nargs="+", default=[], dest="allowed_files")
+    parser.add_argument("--repo", required=True)
+    args = parser.parse_args(argv)
+    try:
+        with open(args.task_file, "r", encoding="utf-8") as fh:
+            result = check_scope(fh.read(), args.allowed_files, args.repo)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        print(f"scopecheck: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return EXIT_OK if result["ok"] else EXIT_OUTSIDE
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

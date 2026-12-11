@@ -1,0 +1,8 @@
+实时余量（阈值 10%，生成于 2026-12-09T17:47:29Z）
+通道       账户      关键窗口剩余                                   状态     重置/恢复             来源
+codex    acct-m1
+codex    acct-m2   5 hours 100% · 7 days 80%                奇怪状态   12-09T22:47Z      实测/remote
+grok     acct-m3   7 days 90%
+claude   acct-m4   5 hours 50% · weekly 60%                 可用     12-10T01:00Z      实测/claude
+garbage line without valid lane or columns
+*        -       -                                        未知     -                 remote：超时（60 秒）

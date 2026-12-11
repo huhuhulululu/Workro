@@ -1,0 +1,192 @@
+{
+  "taken_at": "2026-12-09T17:49:36.556289+00:00",
+  "accounts": [
+    {
+      "lane": "codex",
+      "account": "acct-a1",
+      "family": "openai",
+      "group": "openai",
+      "paid": false,
+      "state": "exhausted",
+      "windows": {
+        "5h": 0,
+        "7d": 0
+      },
+      "cooldown_until": null,
+      "reset_at": null
+    },
+    {
+      "lane": "codex",
+      "account": "acct-a2",
+      "family": "openai",
+      "group": "openai",
+      "paid": false,
+      "state": "exhausted",
+      "windows": {
+        "5h": 0,
+        "7d": 0
+      },
+      "cooldown_until": null,
+      "reset_at": null
+    },
+    {
+      "lane": "codex",
+      "account": "acct-a3",
+      "family": "openai",
+      "group": "openai",
+      "paid": false,
+      "state": "enough",
+      "windows": {
+        "5h": 23,
+        "7d": 23
+      },
+      "cooldown_until": null,
+      "reset_at": null
+    },
+    {
+      "lane": "codex",
+      "account": "acct-a4",
+      "family": "openai",
+      "group": "openai",
+      "paid": false,
+      "state": "enough",
+      "windows": {
+        "5h": 37,
+        "7d": 37
+      },
+      "cooldown_until": null,
+      "reset_at": null
+    },
+    {
+      "lane": "codex",
+      "account": "acct-a5",
+      "family": "openai",
+      "group": "openai",
+      "paid": false,
+      "state": "enough",
+      "windows": {
+        "5h": 43,
+        "7d": 43
+      },
+      "cooldown_until": null,
+      "reset_at": null
+    },
+    {
+      "lane": "codex",
+      "account": "acct-paid",
+      "family": "openai",
+      "group": "openai",
+      "paid": true,
+      "state": "enough",
+      "windows": {
+        "5h": 100,
+        "7d": 100
+      },
+      "cooldown_until": null,
+      "reset_at": null
+    },
+    {
+      "lane": "grok",
+      "account": "acct-b1",
+      "family": "xai",
+      "group": "xai",
+      "paid": false,
+      "state": "enough",
+      "windows": {
+        "5h": 80,
+        "7d": 80
+      },
+      "cooldown_until": null,
+      "reset_at": null
+    },
+    {
+      "lane": "agy",
+      "account": "acct-c1",
+      "family": "google",
+      "group": "google",
+      "paid": false,
+      "state": "enough",
+      "windows": {
+        "5h": 80,
+        "7d": 80
+      },
+      "cooldown_until": null,
+      "reset_at": null
+    },
+    {
+      "lane": "claude",
+      "account": "acct-d1",
+      "family": "anthropic",
+      "group": "anthropic",
+      "paid": false,
+      "state": "enough",
+      "windows": {
+        "5h": 90,
+        "7d": 90
+      },
+      "cooldown_until": null,
+      "reset_at": null
+    }
+  ],
+  "key_allow": [
+    {
+      "key": "key-a",
+      "account": "acct-a1",
+      "model": "gpt-5.4",
+      "allowed": true
+    },
+    {
+      "key": "key-a",
+      "account": "acct-a2",
+      "model": "gpt-5.4",
+      "allowed": true
+    },
+    {
+      "key": "key-a",
+      "account": "acct-a3",
+      "model": "gpt-5.4",
+      "allowed": true
+    },
+    {
+      "key": "key-a",
+      "account": "acct-a4",
+      "model": "gpt-5.4",
+      "allowed": true
+    },
+    {
+      "key": "key-a",
+      "account": "acct-a5",
+      "model": "gpt-5.4",
+      "allowed": true
+    },
+    {
+      "key": "key-a",
+      "account": "acct-paid",
+      "model": "gpt-5.4",
+      "allowed": true
+    },
+    {
+      "key": "key-a",
+      "account": "acct-b1",
+      "model": "grok-4",
+      "allowed": true
+    },
+    {
+      "key": "key-a",
+      "account": "acct-c1",
+      "model": "gemini-2.5-pro",
+      "allowed": true
+    },
+    {
+      "key": "key-a",
+      "account": "acct-d1",
+      "model": "claude-sonnet-4-6",
+      "allowed": true
+    }
+  ],
+  "local": {
+    "active_workers": 0,
+    "external_procs": 2,
+    "state": "enough"
+  }
+}

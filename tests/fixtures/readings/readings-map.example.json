@@ -1,0 +1,20 @@
+{
+  "lanes": {
+    "codex": {"group": "group-a", "required_windows": ["5h", "7d"]},
+    "grok": {"group": "group-b", "required_windows": ["7d"]},
+    "cursor": {"group": "group-c", "required_windows": ["cursor_models"]},
+    "claude": {"group": "group-d", "required_windows": ["5h", "7d"]},
+    "agy": {"group": "group-a", "required_windows": ["5h", "7d"]},
+    "anthropic": {"group": "group-d"},
+    "openai": {"group": "group-a"},
+    "gemini": {"group": "group-e"}
+  },
+  "providers": {
+    "provider-a": {
+      "lane": "provider-a",
+      "family": "openai",
+      "group": "group-a",
+      "paid": true
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "repo": "example-org/sample-repo",
+  "verify_commands": [
+    "PYTHONPATH=src python3 -m unittest discover -s tests -v"
+  ]
+}

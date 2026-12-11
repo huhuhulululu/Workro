@@ -1,0 +1,940 @@
+"""Dispatch and worker-report wiring (Package 2) over workro.exec_local."""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from pathlib import Path
+import json
+import os
+import stat
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from . import accept, cursor_cloud, exec_local, policy, readings, remote_dispatch, route, vm_adapter
+from .ledger import Ledger
+from .scheduler import classify_bound_receipt
+
+DEFAULT_MAX_INFLIGHT_DISPATCHES = 3
+PLACEMENT_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_placement"
+LANE_INFLIGHT_CAP_KEY = route.LANE_INFLIGHT_CAP_KEY
+_NON_REPO_NODE_TYPES = frozenset({"diagnose", "host_accept", "replay"})
+_LOCAL_NODE_TYPES = frozenset({"implement", "review"}) | _NON_REPO_NODE_TYPES
+_WORKER_DONE_REQUIRED_KEYS = frozenset({"taskId", "dispatchId", "outcome"})
+_WORKER_DONE_KEYS = _WORKER_DONE_REQUIRED_KEYS | frozenset({"reportPath"})
+_WORKER_DONE_OUTCOMES: Mapping[str, int] = {"succeeded": 0, "failed": 1}
+REQUIRED_ROUTE_FIELDS: Tuple[str, ...] = ("lane", "placement", "agent", "model", "effort", "account", "family")
+_CLAIM_SUBMIT_KEYS: Tuple[str, ...] = (
+    "node", "graph", "feature", "node_type", "placement", "agent", "model", "launch_model",
+    "effort", "account", "family", "attempt", "fence", "repo", "sha", "branch",
+)
+
+
+def read_regular_text(path: str) -> str:
+    """Read a regular non-symlink UTF-8 file without blocking on FIFOs."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError("file unreadable or symlink rejected") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            text = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if "\x00" in text:
+        raise ValueError("null byte in file")
+    return text
+
+
+def adapt_command_runner(runner: Optional[Callable[..., Any]]) -> Optional[Callable[..., Any]]:
+    if runner is None:
+        return None
+
+    def _wrapped(argv, *, cwd=None, env=None, timeout=None):
+        raw = runner(argv, cwd=cwd, env=env, timeout=timeout)
+        return (raw.returncode, raw.stdout, raw.stderr) if isinstance(raw, (exec_local.CommandResult, accept.CommandResult)) else raw
+
+    return _wrapped
+
+
+def node_task_id(node: Mapping[str, Any]) -> str:
+    return str(node.get("graph") or node.get("feature") or node["id"])
+
+
+def default_branch_for_node(node_id: str) -> str:
+    return f"workro/{exec_local._safe_segment(node_id).strip('._-') or 'change'}"
+
+
+def placement_of(rt_ev: dict, sub_ev: dict) -> str:
+    pl = rt_ev.get("placement")
+    if isinstance(pl, str) and pl.strip():
+        return pl.strip()
+    sp = sub_ev.get("placement")
+    return "local" if (not isinstance(sp, str) or not sp.strip() or sp == "local" or sp in exec_local.LOCAL_LANES or not sub_ev.get("lane")) else sp.strip()
+
+
+def worktree_path_for(state_dir: str, task_id: str, node_id: str, attempt_id: int) -> str:
+    path = os.path.join(state_dir, "worktrees", exec_local._safe_segment(task_id), exec_local._safe_segment(node_id), f"attempt-{attempt_id}")
+    if not exec_local._is_within_dir(path, state_dir):
+        raise ValueError("worktree path escapes state_dir")
+    return path
+
+
+def is_before_submit_receipt(ev: Mapping[str, Any]) -> bool:
+    return ev.get("type") == "receipt" and (
+        ev.get("state") == "before_submit_point" or ev.get("status") in ("before_submit_point", "backpressure")
+    )
+
+
+def latest_scheduler_claim_index(events: Sequence[Mapping[str, Any]], node_id: str, fence: Optional[int] = None) -> int:
+    for idx in range(len(events) - 1, -1, -1):
+        ev = events[idx]
+        if (
+            ev.get("type") == "claim"
+            and ev.get("node") == node_id
+            and ev.get("status") not in ("heartbeat", "write_ahead")
+            and ev.get("state") != "write_ahead"
+            and (fence is None or ev.get("fence") == fence)
+        ):
+            return idx
+    return -1
+
+
+def latest_route_event(events: Sequence[Mapping[str, Any]], node_id: str) -> Tuple[int, Optional[Mapping[str, Any]]]:
+    for idx in range(len(events) - 1, -1, -1):
+        ev = events[idx]
+        if ev.get("type") == "route" and ev.get("node") == node_id:
+            return idx, ev
+    return -1, None
+
+
+def submit_binding(ev: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        "node": ev.get("node"), "attempt": ev.get("attempt"), "lane": ev.get("placement"),
+        "dispatch_id": ev.get("sample_ref"), "node_type": ev.get("node_type"),
+        "fence": ev.get("fence"), "repo": ev.get("repo"), "sha": ev.get("sha"),
+    }
+
+
+def load_node_state(
+    ledger: Ledger,
+    node_id: str,
+    find_node_context: Callable[[Sequence[Mapping[str, Any]], Ledger, str], Tuple[Any, Any, Any]],
+    *,
+    require_active: bool = False,
+    reject_done: bool = False,
+    require_claim_reason: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Read ledger events + replayed node state under an already-held lock."""
+    events = ledger.read_events()
+    handover, node, scheduler = find_node_context(events, ledger, node_id)
+    if node is None:
+        return None, "unknown_node"
+    state = scheduler._replay_locked()["states"][node_id]
+    if state["unknown_submitted"]:
+        return None, "unknown_submitted"
+    if reject_done and state["done"]:
+        return None, "node_already_done"
+    claim_idx = -1
+    if require_claim_reason is not None:
+        if (require_active and not state["active"]) or state["fence"] < 1 or state["attempt"] < 1:
+            return None, require_claim_reason
+        claim_idx = latest_scheduler_claim_index(events, node_id, state["fence"])
+        if claim_idx < 0:
+            return None, require_claim_reason
+    return {
+        "events": events, "handover": handover, "node": node, "scheduler": scheduler,
+        "state": state, "claim_idx": claim_idx, "task_id": node_task_id(node),
+    }, None
+
+
+def find_bound_submit_and_receipt(
+    events: Sequence[Mapping[str, Any]],
+    node_id: str,
+    task_id: str,
+    attempt: int,
+    fence: int,
+    claim_idx: int,
+    *,
+    require_write_ahead: bool = False,
+) -> Tuple[Optional[Mapping[str, Any]], Optional[Mapping[str, Any]], Optional[str]]:
+    """Find latest matching submit (and optional write-ahead claim + latest bound terminal receipt)."""
+    search_start, wa_ev = claim_idx + 1, None
+    if require_write_ahead:
+        for idx in range(claim_idx + 1, len(events)):
+            ev = events[idx]
+            if ev.get("node") == node_id and ev.get("attempt") == attempt and ev.get("fence") == fence and exec_local._is_write_ahead_claim(ev):
+                search_start, wa_ev = idx + 1, ev
+        if wa_ev is None:
+            return None, None, "missing_write_ahead_claim"
+
+    sub_idx, sub_ev = -1, None
+    for idx in range(search_start, len(events)):
+        ev = events[idx]
+        if (
+            ev.get("type") == "submit" and ev.get("node") == node_id
+            and ev.get("state") == "submitted" and ev.get("status") == "submitted"
+            and exec_local._is_canonical_str(ev.get("placement"))
+            and exec_local._is_strict_int(ev.get("attempt")) and ev.get("attempt") == attempt
+            and ev.get("fence") == fence
+        ):
+            sub_idx, sub_ev = idx, ev
+    if sub_ev is None:
+        return None, None, "missing_submit"
+    if wa_ev is not None and any(sub_ev.get(k) != wa_ev.get(k) for k in _CLAIM_SUBMIT_KEYS):
+        return None, None, "submit_claim_mismatch"
+    if sub_ev.get("graph") != task_id:
+        return None, None, "missing_submit"
+    if (require_write_ahead or sub_ev.get("node_type") == "implement" or sub_ev["placement"] == exec_local.LANE_IMPLEMENT) and not exec_local._is_valid_dispatch_id(sub_ev.get("sample_ref")):
+        return None, None, "missing_submit"
+
+    pending, latest_rec = submit_binding(sub_ev), None
+    for ev in events[sub_idx + 1:]:
+        if ev.get("node") != node_id:
+            continue
+        if ev.get("type") == "unknown_submitted" and ev.get("fence") == fence:
+            return sub_ev, None, "unknown_submitted"
+        if exec_local._is_bound_terminal_receipt(ev, pending, task_id):
+            latest_rec = ev
+    return sub_ev, latest_rec, None
+
+
+def _consume_route(
+    events: Sequence[Mapping[str, Any]], node_id: str, fence: int, claim_idx: int, overrides: Mapping[str, Optional[str]]
+) -> Tuple[int, Optional[Mapping[str, Any]], Optional[Dict[str, Any]], Optional[str]]:
+    ridx, rev = latest_route_event(events, node_id)
+    if rev is None:
+        return -1, None, None, "missing_route"
+    if rev.get("fence") != fence or ridx <= claim_idx:
+        return -1, None, None, "stale_route_fence"
+    for field in REQUIRED_ROUTE_FIELDS:
+        if not exec_local._is_canonical_str(rev.get(field)):
+            return -1, None, None, f"missing_route_{field}"
+    consumed: Dict[str, Any] = {f: rev[f] for f in REQUIRED_ROUTE_FIELDS}
+    if "launch_model" in rev:
+        if not exec_local.valid_launch_model(rev["launch_model"], rev["model"]):
+            return -1, None, None, "invalid_launch_model"
+        consumed["launch_model"] = rev["launch_model"]
+    consumed["fence"] = fence
+    if "review_plan" in rev:
+        raw_plan = rev.get("review_plan")
+        plan, err = accept._loads_json_strict(raw_plan) if isinstance(raw_plan, str) else (None, "invalid")
+        if err is not None or not plan:
+            return -1, None, None, "invalid_review_plan"
+        consumed["review_plan"] = plan
+    for key, val in overrides.items():
+        if val is not None and val != consumed[key]:
+            return -1, None, None, f"route_{key}_mismatch"
+    return ridx, rev, consumed, None
+
+
+def _load_allowed_models_by_agent(consumed=None, node_type=None) -> Tuple[Optional[Dict[str, Tuple[str, ...]]], Optional[str]]:
+    try:
+        routing = policy.read_config_object(policy.resolve_config_dir() / "routing.json")
+    except policy.ConfigFileError as exc:
+        return None, str(exc)
+    disabled = route._disabled_model_set(routing)
+    ratings = routing.get("ratings") if isinstance(routing, Mapping) else None
+    if disabled is None or not isinstance(ratings, list):
+        return None, "invalid_model_config"
+    if route._invalid_launch_models(routing):
+        return None, "invalid_launch_model"
+    if consumed is not None:
+        matches = [rating for rating in ratings if isinstance(rating, Mapping)
+                   and rating.get("task_type") == node_type
+                   and all(rating.get(key) == consumed[key] for key in ("agent", "model", "effort", "family"))]
+        if (not matches and "launch_model" in consumed) or any(("launch_model" in rating) != ("launch_model" in consumed)
+                              or rating.get("launch_model") != consumed.get("launch_model") for rating in matches):
+            return None, "route_launch_model_mismatch"
+    by_agent: Dict[str, set] = {}
+    for rating in ratings:
+        if not isinstance(rating, Mapping):
+            continue
+        agent = rating.get("agent")
+        model = route._normalize_model(rating.get("model"), disabled)
+        if (
+            exec_local._is_canonical_str(agent)
+            and agent in exec_local.VALID_AGENTS
+            and model is not None
+            and not any(ch.isspace() for ch in model)
+        ):
+            by_agent.setdefault(agent, set()).add(model)
+    if not by_agent:
+        return None, "invalid_model_config"
+    return {agent: tuple(sorted(models)) for agent, models in by_agent.items()}, None
+
+
+def _parse_placement_inflight_caps(limits_doc: Mapping[str, Any]) -> Tuple[Optional[Dict[str, int]], bool]:
+    return route._parse_inflight_cap_map(limits_doc, PLACEMENT_INFLIGHT_CAP_KEY, min_val=1)
+
+def _parse_lane_inflight_caps(limits_doc: Mapping[str, Any]) -> Tuple[Optional[Dict[str, int]], bool]:
+    return route._parse_inflight_cap_map(limits_doc, LANE_INFLIGHT_CAP_KEY, min_val=0)
+
+
+def _load_all_inflight_caps() -> Tuple[Optional[int], Optional[Dict[str, int]], Optional[Dict[str, int]], Optional[str]]:
+    try:
+        limits_doc = policy.read_config_object(policy.resolve_config_dir() / "limits.json")
+    except policy.ConfigFileError as exc:
+        return None, None, None, str(exc)
+    total_cap, total_ok = readings._extract_limit_number(
+        limits_doc, ("max_inflight_dispatches",), DEFAULT_MAX_INFLIGHT_DISPATCHES
+    )
+    placement_caps, map_ok = _parse_placement_inflight_caps(limits_doc)
+    lane_caps, lane_ok = _parse_lane_inflight_caps(limits_doc)
+    if not total_ok or not map_ok or not lane_ok or placement_caps is None or lane_caps is None:
+        return None, None, None, "invalid threshold in limits.json"
+    return total_cap, placement_caps, lane_caps, None
+
+
+def _load_inflight_caps() -> Tuple[Optional[int], Optional[Dict[str, int]], Optional[str]]:
+    total_cap, placement_caps, _, err = _load_all_inflight_caps()
+    return total_cap, placement_caps, err
+
+
+def _load_max_inflight_dispatches() -> Tuple[Optional[int], Optional[str]]:
+    total_cap, _, err = _load_inflight_caps()
+    return total_cap, err
+
+
+def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Single-pass ledger node replay shared by status and writer-receipt lookup."""
+    nodes: Dict[str, Dict[str, Any]] = {}
+    for ev in events:
+        node_id = ev.get("node")
+        if not isinstance(node_id, str) or not node_id:
+            continue
+        st = nodes.setdefault(node_id, {
+            "state": "idle", "lease_holder": None, "lease_until": None, "fence": 0,
+            "unknown_submitted": False, "attempt": None, "routed_family": None,
+            "active_submit": None, "completed_family": None,
+            "completed_attempt": None, "completed_fence": None,
+        })
+        etype = ev.get("type")
+        if etype == "unknown_submitted":
+            st.update({
+                "state": "unknown_submitted", "unknown_submitted": True,
+                "routed_family": None, "active_submit": None,
+                "completed_family": None, "completed_attempt": None, "completed_fence": None,
+            })
+            continue
+        if st["unknown_submitted"]:
+            continue
+        if etype == "claim":
+            if ev.get("status") == "write_ahead" or ev.get("state") == "write_ahead":
+                st.update({"state": "claimed", "lease_holder": ev.get("agent", st["lease_holder"] or node_id), "fence": ev.get("fence", st["fence"])})
+            else:
+                st.update({"state": "claimed", "lease_holder": ev.get("agent", node_id), "lease_until": ev.get("lease_until"), "fence": ev.get("fence", st["fence"])})
+                if exec_local._is_strict_int(ev.get("attempt")):
+                    st["attempt"] = ev["attempt"]
+                if ev.get("status") != "heartbeat":
+                    st["routed_family"] = None
+                    st["active_submit"] = None
+        elif etype == "route":
+            if (
+                st["active_submit"] is None
+                and (not st["fence"] or ev.get("fence") is None or ev.get("fence") == st["fence"])
+                and (st["attempt"] is None or ev.get("attempt") is None or ev.get("attempt") == st["attempt"])
+                and route._valid_family(ev.get("family"))
+            ):
+                st["routed_family"] = ev["family"]
+        elif etype == "submit":
+            if (
+                ev.get("status") == "submitted"
+                and ev.get("state") in (None, "submitted")
+                and (not st["fence"] or ev.get("fence") == st["fence"])
+                and (st["attempt"] is None or ev.get("attempt") == st["attempt"])
+            ):
+                sub_family = ev.get("family") if route._valid_family(ev.get("family")) else None
+                routed_family = st["routed_family"]
+                dispatch_family = (
+                    None if (sub_family is None or (routed_family is not None and routed_family != sub_family))
+                    else sub_family
+                )
+                st["active_submit"] = {
+                    "attempt": ev.get("attempt"), "fence": ev.get("fence"),
+                    "sample_ref": ev.get("sample_ref"), "placement": ev.get("placement"),
+                    "family": dispatch_family,
+                }
+        elif etype == "release":
+            if ev.get("fence") is None or not st["fence"] or ev.get("fence") == st["fence"]:
+                st.update({"state": "idle", "lease_holder": None, "lease_until": None, "routed_family": None})
+            sub = st["active_submit"]
+            if sub is not None and (sub.get("fence") is None or ev.get("fence") == sub.get("fence")):
+                st["active_submit"] = None
+        elif etype == "receipt":
+            if st["fence"] and ev.get("fence") != st["fence"]:
+                continue
+            sub = st["active_submit"]
+            if sub is not None and sub.get("fence") is not None and ev.get("fence") != sub.get("fence"):
+                continue
+            verdict = classify_bound_receipt(ev, sub)
+            if verdict is not None:
+                dispatch_family = sub.get("family") if sub is not None else None
+                sub_attempt = sub.get("attempt") if sub is not None else None
+                sub_fence = sub.get("fence") if sub is not None else None
+                st.update({"state": verdict, "lease_holder": None, "lease_until": None, "active_submit": None})
+                if verdict == "done" and route._valid_family(dispatch_family):
+                    st["completed_family"] = dispatch_family
+                    st["completed_attempt"] = sub_attempt
+                    st["completed_fence"] = sub_fence
+        elif etype == "reject":
+            if ev.get("fence") is not None and st["fence"] and ev.get("fence") != st["fence"]:
+                continue
+            st.update({
+                "state": "rejected", "lease_holder": None, "lease_until": None,
+                "routed_family": None, "active_submit": None,
+                "completed_family": None, "completed_attempt": None, "completed_fence": None,
+            })
+    return nodes
+
+
+def _normalize_event_placement(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val:
+        return None
+    return "local" if (val == "local" or val in exec_local.LOCAL_LANES) else val
+
+
+def _resolve_inflight_entries(
+    events: Sequence[Mapping[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Tuple[Optional[str], Optional[str]]]]:
+    inflight: List[Dict[str, Any]] = []
+    unknown_nodes: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+    routes_by_fence: Dict[Tuple[str, Any], Tuple[Optional[str], Optional[str]]] = {}
+    latest_route_by_node: Dict[str, Tuple[Any, Optional[str], Optional[str]]] = {}
+
+    def _ev_lane(raw: Any) -> Optional[str]:
+        return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+    def _route_info(node: str, fence: Any) -> Tuple[Optional[str], Optional[str]]:
+        if fence is not None and (node, fence) in routes_by_fence:
+            return routes_by_fence[(node, fence)]
+        latest = latest_route_by_node.get(node)
+        return (latest[1], latest[2]) if latest is not None and (fence is None or latest[0] is None or latest[0] == fence) else (None, None)
+
+    for ev in events:
+        node = ev.get("node")
+        if not isinstance(node, str) or not node:
+            continue
+        etype = ev.get("type")
+        if etype == "route":
+            rpl, rlane = _normalize_event_placement(ev.get("placement")), _ev_lane(ev.get("lane"))
+            if rpl is not None or rlane is not None:
+                rfence = ev.get("fence")
+                if rfence is not None:
+                    routes_by_fence[(node, rfence)] = (rpl, rlane)
+                latest_route_by_node[node] = (rfence, rpl, rlane)
+            continue
+        if etype == "unknown_submitted":
+            ufence = ev.get("fence")
+            kept: List[Dict[str, Any]] = []
+            matched_pl, matched_lane = None, None
+            for sub in inflight:
+                if sub["node"] == node and (ufence is None or sub["fence"] is None or sub["fence"] == ufence):
+                    matched_pl = matched_pl or sub["resolved_placement"]
+                    matched_lane = matched_lane or sub["resolved_lane"]
+                else:
+                    kept.append(sub)
+            inflight = kept
+            rpl, rlane = _route_info(node, ufence)
+            upl = matched_pl or rpl or _normalize_event_placement(ev.get("placement"))
+            ulane = matched_lane or rlane or _ev_lane(ev.get("lane")) or _ev_lane(ev.get("placement"))
+            prev_pl, prev_lane = unknown_nodes.get(node, (None, None))
+            unknown_nodes[node] = (upl or prev_pl, ulane or prev_lane)
+            continue
+        if etype == "submit":
+            if ev.get("status") == "submitted" and ev.get("state") in (None, "submitted"):
+                sfence = ev.get("fence")
+                rpl, rlane = _route_info(node, sfence)
+                inflight.append({
+                    "node": node,
+                    "attempt": ev.get("attempt"),
+                    "fence": sfence,
+                    "sample_ref": ev.get("sample_ref"),
+                    "placement": ev.get("placement"),
+                    "resolved_placement": rpl or _normalize_event_placement(ev.get("placement")),
+                    "resolved_lane": rlane or _ev_lane(ev.get("lane")) or _ev_lane(ev.get("placement")),
+                })
+        elif etype == "receipt":
+            for idx, sub in enumerate(inflight):
+                if sub["node"] != node:
+                    continue
+                if sub["fence"] is not None and ev.get("fence") != sub["fence"]:
+                    continue
+                if classify_bound_receipt(ev, sub) is not None:
+                    inflight.pop(idx)
+                    break
+        # TODO(PR #31): once `worker_release` lands in ledger.py, pop the matching inflight
+        # dispatch (by node + sample_ref/dispatch_id) when `etype == "worker_release"`.
+    return inflight, unknown_nodes
+
+
+def _inflight_totals(events: Sequence[Mapping[str, Any]]) -> Tuple[int, Dict[str, int], Dict[str, int]]:
+    inflight, unknown_nodes = _resolve_inflight_entries(events)
+    counts: Dict[str, int] = {}
+    lanes: Dict[str, int] = {}
+    for pl, ln in [(sub["resolved_placement"], sub["resolved_lane"]) for sub in inflight] + list(unknown_nodes.values()):
+        if pl is not None:
+            counts[pl] = counts.get(pl, 0) + 1
+        if ln is not None:
+            lanes[ln] = lanes.get(ln, 0) + 1
+    return len(inflight) + len(unknown_nodes), counts, lanes
+
+
+def count_inflight_dispatches_by_placement(events: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    """Count inflight dispatches grouped by resolved placement."""
+    return _inflight_totals(events)[1]
+
+
+def count_inflight_dispatches_by_lane(events: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    """Count inflight dispatches grouped by resolved lane id."""
+    return _inflight_totals(events)[2]
+
+
+def count_inflight_dispatches(
+    events: Sequence[Mapping[str, Any]],
+    placement: Optional[str] = None,
+) -> int:
+    """Count submitted dispatches not yet freed by a terminal receipt or worker_release.
+
+    A scheduler `claim` or lease `release` never clears an occupied worker slot;
+    `unknown_submitted` keeps its slot occupied.
+    TODO(PR #31): also release the matching dispatch slot when Package B adds the
+    distinct `worker_release` event type to ledger.EVENT_TYPES.
+    """
+    total, counts, _ = _inflight_totals(events)
+    if placement is None:
+        return total
+    target = _normalize_event_placement(placement)
+    return 0 if target is None else counts.get(target, 0)
+
+
+def _inflight_cap_exceeded(
+    events: Sequence[Mapping[str, Any]],
+    placement: str,
+    total_cap: int,
+    placement_caps: Mapping[str, int],
+    lane: Optional[str] = None,
+    lane_caps: Optional[Mapping[str, int]] = None,
+) -> bool:
+    total, counts, lane_counts = _inflight_totals(events)
+    if total >= total_cap:
+        return True
+    pl_cap = placement_caps.get(placement)
+    if pl_cap is not None:
+        target = _normalize_event_placement(placement)
+        if target is not None and counts.get(target, 0) >= pl_cap:
+            return True
+    if lane is not None and lane_caps is not None:
+        ln_cap = lane_caps.get(lane)
+        if ln_cap is not None and lane_counts.get(lane, 0) >= ln_cap:
+            return True
+    return False
+
+
+def _compose_spec(raw: str, *, node_id: str, task_id: str, attempt_id: int, branch: str) -> str:
+    return (f"{raw.strip()}\n\n---\nnode_id: {node_id}\ntask_id: {task_id}\n"
+            f"attempt_id: {attempt_id}\nbranch: {branch}")
+
+
+def worker_done_from_inbox(doc: Mapping[str, Any], dispatch_id: str, limit: int) -> Dict[str, Any]:
+    result = doc.get("result")
+    if doc.get("ok") is False or not isinstance(result, dict) or not isinstance(result.get("messages"), list):
+        raise ValueError(f"invalid inbox response for {dispatch_id}")
+    messages = result["messages"]
+    for message in messages:
+        if not isinstance(message, dict) or message.get("type") != "worker_done":
+            continue
+        payload = message.get("payload")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                continue
+        if isinstance(payload, dict) and payload.get("dispatchId") == dispatch_id:
+            return {k: payload[k] for k in _WORKER_DONE_KEYS if payload.get(k) is not None}
+    truncated = result.get("truncated") or len(messages) >= limit
+    suffix = " (inbox may be truncated)" if truncated else ""
+    raise ValueError(f"worker_done for {dispatch_id} not found{suffix}")
+
+
+def _refuse_dispatch(reason: str) -> Tuple[int, Dict[str, Any]]:
+    return 1, {"dispatched": False, "dispatch_outcome": "refused", "reason": reason}
+
+
+def dispatch_node(
+    *,
+    ledger: Ledger,
+    node_id: str,
+    spec_file: str,
+    find_node_context: Callable[[Sequence[Mapping[str, Any]], Ledger, str], Tuple[Any, Any, Any]],
+    handover_record_loader: Callable[[Mapping[str, Any], str], Dict[str, Any]],
+    base_sha: Optional[str] = None,
+    tip_sha: Optional[str] = None,
+    diff_sha256: Optional[str] = None,
+    branch: Optional[str] = None,
+    lane_override: Optional[str] = None,
+    agent_override: Optional[str] = None,
+    account_override: Optional[str] = None,
+    model_override: Optional[str] = None,
+    timeout_s: Optional[float] = None,
+    runner: Optional[Callable[..., Any]] = None,
+    now: Optional[float] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """Validate preconditions, consume latest fenced route, and invoke exec_local once."""
+    if timeout_s is not None and not vm_adapter._valid_timeout(timeout_s):
+        return _refuse_dispatch("invalid_timeout")
+    with ledger.exclusive_lock():
+        ctx, err = load_node_state(
+            ledger, node_id, find_node_context,
+            require_active=True, reject_done=True, require_claim_reason="node_not_claimed",
+        )
+        if err or ctx is None:
+            return _refuse_dispatch(err or "unknown_node")
+        handover, node, state, task_id = ctx["handover"], ctx["node"], ctx["state"], ctx["task_id"]
+        route_idx, route_ev, consumed, route_err = _consume_route(
+            ctx["events"], node_id, state["fence"], ctx["claim_idx"],
+            {"lane": lane_override, "agent": agent_override, "account": account_override, "model": model_override},
+        )
+        if route_err or consumed is None or route_ev is None:
+            return _refuse_dispatch(route_err or "missing_route")
+        node_type = node.get("type")
+        if node_type not in _LOCAL_NODE_TYPES:
+            return _refuse_dispatch("unsupported_local_node_type")
+        exec_lane = consumed["lane"]
+        target_placement = consumed["placement"]
+        initial_fence, initial_attempt = state["fence"], state["attempt"]
+        initial_events = ctx["events"]
+
+    try:
+        raw_spec = read_regular_text(spec_file).strip()
+    except (OSError, ValueError):
+        return _refuse_dispatch("invalid_spec_file")
+    if not raw_spec:
+        return _refuse_dispatch("empty_spec_file")
+
+    inflight_cap, placement_caps, lane_caps, cap_err = _load_all_inflight_caps()
+    if cap_err is not None or inflight_cap is None or placement_caps is None or lane_caps is None:
+        return _refuse_dispatch(cap_err or "invalid_config")
+    if _inflight_cap_exceeded(initial_events, target_placement, inflight_cap, placement_caps, exec_lane, lane_caps):
+        return _refuse_dispatch("workro_inflight_cap")
+
+    allowed_models, models_err = _load_allowed_models_by_agent(consumed, node_type)
+    if models_err is not None or allowed_models is None:
+        return _refuse_dispatch(models_err or "invalid_model_config")
+
+    resolved_branch = branch if branch is not None else default_branch_for_node(node_id)
+    cmd_runner = adapt_command_runner(runner)
+    is_non_repo = node_type in _NON_REPO_NODE_TYPES
+    target_repo_key = None if is_non_repo else (node.get("repo") or handover.get("repo"))
+    cfg: Optional[exec_local.LocalExecConfig] = None
+    if is_non_repo:
+        resolved_base = base_sha
+    else:
+        resolved_base = base_sha or node.get("base_sha") or handover_record_loader(handover, ledger.state_dir).get("base_sha")
+        if resolved_base is None and target_repo_key:
+            try:
+                cfg = exec_local.load_local_exec_config()
+            except exec_local.ExecLocalError as exc:
+                return _refuse_dispatch(exc.code)
+            repo_path = cfg.repos.get(target_repo_key)
+            if repo_path and os.path.isdir(repo_path):
+                resolved_base, _ = accept._read_head_commit(repo_path, cmd_runner, git_cmd=cfg.git_cmd)
+        if not resolved_base:
+            return _refuse_dispatch("missing_base_sha")
+
+    try:
+        validated = exec_local.validate_dispatch(
+            exec_local.DispatchRecord(
+                node_id=node_id, task_id=task_id, attempt_id=initial_attempt, lane=exec_lane,
+                agent=consumed["agent"], model=consumed["model"], effort=consumed["effort"],
+                launch_model=consumed.get("launch_model"),
+                account_handle=consumed["account"], target_repo_key=target_repo_key,
+                base_sha=resolved_base, owned_files=tuple(node.get("owned_files") or ()),
+                spec_text=_compose_spec(raw_spec, node_id=node_id, task_id=task_id, attempt_id=initial_attempt, branch=resolved_branch),
+                node_type=node_type, family=consumed["family"], fence=initial_fence,
+                risk=node.get("risk") or handover.get("risk"), tip_sha=tip_sha, diff_sha256=diff_sha256, branch=resolved_branch,
+            ),
+            allowed_models_by_agent=allowed_models,
+        )
+    except exec_local.ExecLocalError as exc:
+        return _refuse_dispatch(exc.code)
+    def _recheck_under_lock() -> Optional[str]:
+        _, config_err = _load_allowed_models_by_agent(consumed, node_type)
+        if config_err:
+            return config_err
+        cur, cur_err = load_node_state(ledger, node_id, find_node_context, reject_done=True)
+        if cur_err or cur is None:
+            return cur_err or "unknown_node"
+        st = cur["state"]
+        if not st["active"] or st["fence"] != initial_fence or st["attempt"] != initial_attempt:
+            return "stale_fence_at_submit"
+        cur_ridx, cur_rev = latest_route_event(cur["events"], node_id)
+        if cur_ridx != route_idx or cur_rev != route_ev:
+            return "route_changed_at_submit"
+        if _inflight_cap_exceeded(cur["events"], target_placement, inflight_cap, placement_caps, exec_lane, lane_caps):
+            return "workro_inflight_cap"
+        return None
+
+    if consumed["placement"] != "local":
+        if consumed["placement"] == cursor_cloud.PLACEMENT and node_type == "review":
+            return _refuse_dispatch("cloud_review_not_routed")
+        # A rework checkout must take precedence over the configured remote default base.
+        if node_type == "implement" and last_rework(ctx["events"], node_id):
+            node = dict(node, base=resolved_base)
+        exec_fn = cursor_cloud.execute_cursor_cloud if consumed["placement"] == cursor_cloud.PLACEMENT else remote_dispatch.execute_remote
+        result = exec_fn(validated, placement=consumed["placement"], ledger=ledger, handover=handover, node=node, runner=cmd_runner, now=now, timeout_s=timeout_s, pre_submit_check=_recheck_under_lock)
+    else:
+        lane_cfg, cfg, _, _, env_err = exec_local.resolve_dispatch_environment(validated, exec_config=cfg, require_limits=True)
+        if env_err is not None or lane_cfg is None or cfg is None:
+            return _refuse_dispatch(env_err or "invalid_config")
+        exec_kwargs: Dict[str, Any] = {"ledger": ledger, "runner": cmd_runner, "exec_config": cfg, "lanes_config": {lane_cfg.lane_id: lane_cfg}, "allowed_models_by_agent": allowed_models, "now": now, "pre_submit_check": _recheck_under_lock}
+        if timeout_s is not None:
+            exec_kwargs["timeout_s"] = float(timeout_s)
+        result = exec_local.execute_local(validated, **exec_kwargs)
+    accepted = result.submitted is True and result.status in ("submitted", "completed")
+    outcome = (
+        "dispatched" if accepted else
+        "timed_out" if "timeout" in (result.reason or "") else
+        "dispatch_failed" if result.status in ("unknown_submitted", "before_submit_point", "backpressure") else
+        "refused"
+    )
+    return (0 if accepted else 1), {"dispatched": accepted, "dispatch_outcome": outcome, "route": consumed, **asdict(result)}
+
+
+def _validate_report_doc(
+    report_doc: Mapping[str, Any],
+    *,
+    node_id: str,
+    task_id: str,
+    attempt: int,
+    expected_did: str,
+    routed_family: str,
+) -> Optional[str]:
+    """Total pre-write report validation so malformed/mismatched reports write nothing."""
+    for flag in ("timeout", "lost_reply"):
+        if flag in report_doc and not isinstance(report_doc[flag], bool):
+            return "invalid_report_file"
+
+    rep_did = report_doc.get("dispatch_id")
+    if not exec_local._is_valid_dispatch_id(rep_did) or rep_did != expected_did:
+        return "worker_report_dispatch_id_mismatch"
+    if (
+        ("node_id" in report_doc and report_doc["node_id"] != node_id)
+        or ("task_id" in report_doc and report_doc["task_id"] != task_id)
+        or ("attempt_id" in report_doc and (not exec_local._is_strict_int(report_doc["attempt_id"]) or report_doc["attempt_id"] != attempt))
+        or ("attempt" in report_doc and (not exec_local._is_strict_int(report_doc["attempt"]) or report_doc["attempt"] != attempt))
+    ):
+        return "worker_report_identity_mismatch"
+
+    if "family" in report_doc:
+        rfam = report_doc["family"]
+        if not exec_local._is_canonical_str(rfam) or rfam not in exec_local.VALID_FAMILIES:
+            return "worker_report_invalid_family"
+        if rfam != routed_family:
+            return "worker_report_family_mismatch"
+    if "served_model" in report_doc:
+        rmod = report_doc["served_model"]
+        if (
+            not exec_local._is_canonical_str(rmod)
+            or rmod.lower() in exec_local.FORBIDDEN_MODELS
+            or exec_local._contains_sensitive_ledger_value(rmod)
+        ):
+            return "worker_report_invalid_model"
+    if "account_handle" in report_doc:
+        racct = report_doc["account_handle"]
+        if (
+            not exec_local._is_canonical_str(racct)
+            or racct.lower() == "unknown"
+            or not exec_local._HANDLE_RE.match(racct)
+            or exec_local._contains_sensitive_ledger_value(racct)
+        ):
+            return "worker_report_invalid_account"
+
+    is_lost = report_doc.get("timeout") is True or report_doc.get("lost_reply") is True
+    if not is_lost:
+        if not exec_local._is_strict_int(report_doc.get("exit_code")):
+            return "worker_report_missing_exit_code"
+    elif "exit_code" in report_doc and report_doc["exit_code"] is not None and not exec_local._is_strict_int(report_doc["exit_code"]):
+        return "worker_report_missing_exit_code"
+    return None
+
+
+def _normalize_worker_done_payload(
+    report_doc: Mapping[str, Any],
+    *,
+    expected_did: str,
+    require_report_path: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, str]], Optional[str]]:
+    """Validate and map an Orca worker_done JSON payload, or return (None, None, None) for legacy reports."""
+    if not any(key in report_doc for key in _WORKER_DONE_KEYS):
+        return None, None, None
+    keys = set(report_doc.keys())
+    if not _WORKER_DONE_REQUIRED_KEYS.issubset(keys) or not keys.issubset(_WORKER_DONE_KEYS):
+        return None, None, "invalid_report_file"
+    task_id = report_doc["taskId"]
+    dispatch_id = report_doc["dispatchId"]
+    outcome = report_doc["outcome"]
+    report_path = report_doc.get("reportPath")
+    if not exec_local._is_canonical_str(task_id):
+        return None, None, "invalid_report_file"
+    if not isinstance(dispatch_id, str):
+        return None, None, "invalid_report_file"
+    if not exec_local._is_valid_dispatch_id(dispatch_id) or dispatch_id != expected_did:
+        return None, None, "worker_report_dispatch_id_mismatch"
+    if not isinstance(outcome, str) or outcome not in _WORKER_DONE_OUTCOMES:
+        return None, None, "invalid_report_file"
+    if report_path is None:
+        if require_report_path:
+            return None, None, "invalid_report_file"
+        meta: Dict[str, str] = {"taskId": task_id}
+    else:
+        if not exec_local._is_canonical_str(report_path) or not os.path.isabs(report_path):
+            return None, None, "invalid_report_file"
+        meta = {"taskId": task_id, "reportPath": report_path}
+    return (
+        {"dispatch_id": dispatch_id, "exit_code": _WORKER_DONE_OUTCOMES[outcome]},
+        meta,
+        None,
+    )
+
+
+def report_node(
+    *,
+    ledger: Ledger,
+    node_id: str,
+    report_file: str,
+    find_node_context: Callable[[Sequence[Mapping[str, Any]], Ledger, str], Tuple[Any, Any, Any]],
+    now: Optional[float] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """Bind a terminal worker report to its write-ahead claim and submit event."""
+    with ledger.exclusive_lock():
+        ctx, err = load_node_state(
+            ledger, node_id, find_node_context,
+            require_active=True, reject_done=True, require_claim_reason="node_not_claimed",
+        )
+        if err or ctx is None:
+            return 1, {"reported": False, "reason": err or "unknown_node"}
+        state, task_id = ctx["state"], ctx["task_id"]
+        sub_ev, existing_rec, sub_err = find_bound_submit_and_receipt(
+            ctx["events"], node_id, task_id, state["attempt"], state["fence"], ctx["claim_idx"], require_write_ahead=True
+        )
+        if sub_err or sub_ev is None:
+            return 1, {"reported": False, "reason": sub_err or "missing_submit"}
+        if existing_rec is not None:
+            return 1, {"reported": False, "reason": "already_reported"}
+        try:
+            report_doc, json_err = accept._loads_json_strict(read_regular_text(report_file))
+        except (OSError, ValueError):
+            report_doc, json_err = None, "invalid_report_file"
+        if json_err is not None or report_doc is None:
+            return 1, {"reported": False, "reason": "invalid_report_file"}
+
+        submitted_family = sub_ev.get("family")
+        if not exec_local._is_canonical_str(submitted_family) or submitted_family not in exec_local.VALID_FAMILIES:
+            return 1, {"reported": False, "reason": "missing_submit_family"}
+        expected_did = sub_ev["sample_ref"]
+        normalized_doc, worker_done_meta, wd_err = _normalize_worker_done_payload(
+            report_doc,
+            expected_did=expected_did,
+            require_report_path=(sub_ev.get("node_type") == "review"),
+        )
+        if wd_err is not None:
+            return 1, {"reported": False, "reason": wd_err}
+        eff_report_doc: Mapping[str, Any] = normalized_doc if normalized_doc is not None else report_doc
+        if normalized_doc is None:
+            val_err = _validate_report_doc(
+                report_doc,
+                node_id=node_id,
+                task_id=task_id,
+                attempt=sub_ev["attempt"],
+                expected_did=expected_did,
+                routed_family=submitted_family,
+            )
+            if val_err is not None:
+                return 1, {"reported": False, "reason": val_err}
+
+        raw_wt = sub_ev.get("worktree_path")
+        wt = raw_wt if exec_local._is_canonical_str(raw_wt) else None
+        execution = exec_local.ExecutionResult(
+            status="submitted", submitted=True, retryable=False, slot_kept=True,
+            lane=sub_ev["placement"], node_id=sub_ev["node"], task_id=task_id,
+            attempt_id=sub_ev["attempt"], dispatch_id=expected_did, worktree_path=wt,
+            base_sha=sub_ev.get("sha"), target_repo_key=sub_ev.get("repo"),
+            node_type=sub_ev["node_type"], agent=sub_ev["agent"], model=sub_ev["model"],
+            launch_model=sub_ev.get("launch_model"),
+            effort=sub_ev["effort"], account_handle=sub_ev["account"],
+            family=sub_ev["family"], fence=sub_ev.get("fence"), branch=sub_ev.get("branch"),
+        )
+        wd_report_path = worker_done_meta.get("reportPath") if worker_done_meta is not None else None
+        result = exec_local.record_worker_report(
+            execution, eff_report_doc, ledger=ledger, report_path=wd_report_path, now=now
+        )
+    ok = result.status == "completed"
+    payload: Dict[str, Any] = {"reported": ok, **asdict(result)}
+    if worker_done_meta is not None:
+        payload.update(worker_done_meta)
+    return (0 if ok else 1), payload
+
+
+def driver_review(state_dir, review_id, receipt, bad, repo, base, tip):
+    """Read the completed review artifact bound to this writer's exact revision."""
+    path = receipt.get("report_path")
+    rc = receipt.get("exit_code")
+    if (bad or receipt.get("status") != "completed" or
+            (rc is not None and (type(rc) is not int or rc != 0)) or
+            not isinstance(path, str) or not path or os.path.isabs(path) or path.startswith("~")):
+        raise ValueError(f"review {review_id} did not complete cleanly in ledger")
+    path, _, err, detail = accept._validate_verdict_path(os.path.join(state_dir, path), state_dir=state_dir)
+    if not err:
+        doc, _, err, detail = accept._load_and_validate_verdict_file(Path(path))
+    if err or (doc["repo"], doc["base"], doc["tip"]) != (repo, base, tip):
+        raise ValueError(f"review {review_id} invalid/mismatched verdict: {detail or err or 'binding_mismatch'}")
+    if receipt.get("reason") == "review_no_go" and doc["verdict"].lower() in accept.PASSING_VERDICTS:
+        raise ValueError(f"review {review_id} conflicts with ledger")
+    return doc, path
+
+
+def review_feedback(state_dir, review_id, decision):
+    segment = exec_local._safe_segment(review_id)
+    path = Path(state_dir, "review_findings", segment, segment, "findings.json")
+    if not os.path.lexists(path):
+        return decision
+    raw, err = accept._read_regular_bytes_nofollow(path, anchor_dir=Path(state_dir), max_bytes=1048576)
+    if err:
+        raise ValueError(f"unreadable review findings: {path} ({err})")
+    return raw.decode("utf-8")
+
+
+def last_rework(events, writer):
+    return next((e for e in reversed(events) if e.get("node") == writer and
+                 e["type"] == "reject" and e.get("reason") == "review_rework"), None)
+
+
+def resume_rework(state_dir, rejection):
+    path = Path(state_dir, rejection["report_path"])
+    doc, _, err, detail = accept._load_and_validate_verdict_file(path)
+    if err or doc["tip"] != rejection["commit"] or doc["verdict"].lower() in accept.PASSING_VERDICTS:
+        raise ValueError(f"invalid saved rejection {path}: {detail or err or 'binding_mismatch'}")
+    findings = review_feedback(state_dir, rejection["sample_ref"], doc["verdict"])
+    return rejection["commit"], f"\nReview findings:\n{findings}"
+
+
+def reject_for_rework(history, writer, submit, tip, path, review):
+    with history.exclusive_lock():
+        events = history.read_events()
+        state = replay_ledger_nodes(events)[writer]
+        if state["completed_fence"] != submit["fence"]:
+            raise ValueError(f"{writer} changed during review")
+        history.append({"type": "reject", "node": writer, "attempt": submit["attempt"],
+                        "fence": submit["fence"], "reason": "review_rework", "commit": tip,
+                        "report_path": os.path.relpath(path, history.state_dir), "sample_ref": review})
+
+
+def remote_writer_ok(rec: dict, bad: bool) -> bool:
+    return not bad and rec.get("status") == "completed" and type(rec.get("exit_code")) is int and rec["exit_code"] == 0

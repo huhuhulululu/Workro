@@ -1,0 +1,30 @@
+# Local denylist and private config (never commit)
+denylist.txt
+
+# Runtime previews and local state (never commit)
+preview/
+state/
+.state/
+.workro/
+.workro-state/
+.claude-state/
+.claude/
+.grok-run/
+
+# Python bytecode, caches, and build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# OS noise
+.DS_Store

@@ -1,0 +1,7 @@
+{
+  "repo": "example-org/sample-repo",
+  "base": "1111111111111111111111111111111111111111",
+  "tip": "2222222222222222222222222222222222222222",
+  "diff_sha256": "placeholder",
+  "verdict": "approve"
+}

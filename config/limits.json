@@ -1,0 +1,53 @@
+{
+  "freshness_s": {
+    "value": 600,
+    "source": "default-unsourced"
+  },
+  "local_workers": {
+    "value": [
+      2,
+      3
+    ],
+    "source": "default-unsourced"
+  },
+  "external_procs": {
+    "value": 12,
+    "source": "OPS-18"
+  },
+  "vm_running": {
+    "value": [
+      2,
+      3
+    ],
+    "source": "R:1083–1084"
+  },
+  "vm_stagger_s": {
+    "value": [
+      30,
+      60
+    ],
+    "source": "R:1083–1084"
+  },
+  "vm_cooldown_s": {
+    "value": 600,
+    "source": "R:1083–1084"
+  },
+  "vm_breaker_s": {
+    "value": 3600,
+    "source": "R:1083–1084"
+  },
+  "pending_reviews": {
+    "value": 3,
+    "source": "R:1100",
+    "trial_until": "2026-12-19"
+  },
+  "stack_depth": {
+    "value": 1,
+    "source": "R:1100",
+    "trial_until": "2026-12-19"
+  },
+  "agy_claude_5h_percent": {
+    "value": 30,
+    "source": "R:1128"
+  }
+}

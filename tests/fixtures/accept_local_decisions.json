@@ -1,0 +1,45 @@
+[
+ {
+  "case": "pass",
+  "event_type": "accept",
+  "ledger_event": {
+   "commit": "1111111111111111111111111111111111111111",
+   "diff_sha256": "9aa85ed322d9dd9e753f006c8e569408276e713df454a728305f6c93f817a4ed",
+   "exit_code": 0,
+   "family": "anthropic",
+   "feature": "feat-accept",
+   "graph": "g-1",
+   "model": "claude-opus-5-5",
+   "node": "n-g1-1",
+   "node_type": "implement",
+   "repo": "example-org/sample-repo",
+   "risk": "normal",
+   "sha": "2222222222222222222222222222222222222222",
+   "status": "accepted",
+   "timestamp": 1000.0,
+   "type": "accept"
+  },
+  "ok": true,
+  "reason": null
+ },
+ {
+  "case": "scope",
+  "event_type": "reject",
+  "ledger_event": {
+   "commit": "1111111111111111111111111111111111111111",
+   "feature": "feat-accept",
+   "graph": "g-1",
+   "node": "n-g1-2",
+   "node_type": "implement",
+   "reason": "out_of_scope_change",
+   "repo": "example-org/sample-repo",
+   "risk": "normal",
+   "sha": "2222222222222222222222222222222222222222",
+   "status": "rejected",
+   "timestamp": 1000.0,
+   "type": "reject"
+  },
+  "ok": false,
+  "reason": "out_of_scope_change"
+ }
+]

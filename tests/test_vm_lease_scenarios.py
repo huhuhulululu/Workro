@@ -1,0 +1,326 @@
+"""Scenario-table tests for workro.vm_adapter (task wk-vm-cases).
+
+Rows exercised here: lease acquire/release, concurrency cap signaling, unknown
+occupancy (rc=5 / ambiguous), cooldown after 401/403/429, and refusal after an
+ambiguous create path that must not be mapped to denied/cooling_down (slot release
+semantics stay with the external entry). Shell lease-script internals (flock,
+reconcile, free-breaker, effective_cap math) are out of scope for this thin adapter.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import threading
+import unittest
+
+from tests import config_test_dir
+from tests.test_vm_adapter import _read_calls, _write_fake_entry
+from workro.vm_adapter import LeaseResult, VMLeaseAdapter
+
+
+class CapSimulatingEntry:
+    """Minimal external entry stub that enforces a synthetic live cap."""
+
+    @staticmethod
+    def install(root: Path, *, cap: int, name: str = "cap-entry") -> Path:
+        state = root / f"{name}-state"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "cap").write_text(f"{cap}\n", encoding="utf-8")
+        entry = root / name
+        (state / "slots").mkdir(parents=True, exist_ok=True)
+        entry.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            f'ST="{state}"\n'
+            'cmd="${1:-}"\n'
+            'shift || true\n'
+            'printf \'%s\\n\' "$cmd $*" >> "$ST/calls.log"\n'
+            'cap=$(cat "$ST/cap")\n'
+            'case "$cmd" in\n'
+            "  acquire)\n"
+            '    i=1\n'
+            '      found=""\n'
+            '    while [ "$i" -le "$cap" ]; do\n'
+            '      if mkdir "$ST/slots/$i" 2>/dev/null; then\n'
+            '        found="$i"\n'
+            "        break\n"
+            "      fi\n"
+            '      i=$((i + 1))\n'
+            "    done\n"
+            '    if [ -z "$found" ]; then\n'
+            '      printf \'%s\\n\' \'{"status":"cooling_down","reason":"pool_saturated"}\'\n'
+            "      exit 3\n"
+            "    fi\n"
+            '    h="lease-slot-$found"\n'
+            '    printf \'%s\\n\' "$h" > "$ST/slots/$found.handle"\n'
+            '    printf \'%s\\n\' "{\\"status\\":\\"leased\\",\\"handle\\":\\"$h\\",\\"http_status\\":202}"\n'
+            "    exit 0\n"
+            "    ;;\n"
+            "  release)\n"
+            '    h="${1:-}"\n'
+            '    i=1\n'
+            '    while [ "$i" -le "$cap" ]; do\n'
+            '      if [ -f "$ST/slots/$i.handle" ] && [ "$(cat "$ST/slots/$i.handle")" = "$h" ]; then\n'
+            '        rm -rf "$ST/slots/$i"\n'
+            "        break\n"
+            "      fi\n"
+            '      i=$((i + 1))\n'
+            "    done\n"
+            '    printf \'%s\\n\' \'{\\"status\\":\\"released\\",\\"http_status\\":204}\'\n'
+            "    exit 0\n"
+            "    ;;\n"
+            "  *) exit 2 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        entry.chmod(0o755)
+        cfg = root / f"{name}-cfg"
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / "config.json").write_text(
+            json.dumps({"vm_lease_entry": str(entry)}), encoding="utf-8"
+        )
+        return cfg
+
+
+class VmLeaseScenarioTableTests(unittest.TestCase):
+    def test_scenario_acquire_leased_202_then_release_released(self) -> None:
+        with config_test_dir() as tmp:
+            cfg_dir, _, state_dir = _write_fake_entry(
+                Path(tmp),
+                [
+                    (0, json.dumps({"status": "leased", "handle": "lease-s01", "http_status": 202})),
+                    (0, json.dumps({"status": "released", "http_status": 204})),
+                ],
+            )
+            adapter = VMLeaseAdapter(config_dir=cfg_dir)
+            got = adapter.acquire(args=["--task", "synth-long"])
+            self.assertEqual(got, LeaseResult("leased", handle="lease-s01", http_status=202))
+            rel = adapter.release(got)
+            self.assertEqual(rel.status, "released")
+            self.assertEqual(rel.handle, "lease-s01")
+            # Knock-out: treating 202 acquire as unknown would skip release and leave one acquire call.
+            self.assertEqual(_read_calls(state_dir), [
+                "[acquire][--task][synth-long]",
+                "[release][lease-s01]",
+            ])
+
+    def test_scenario_entry_cap_rc3_maps_cooling_down_not_leased(self) -> None:
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg_dir = CapSimulatingEntry.install(root, cap=2)
+            adapter = VMLeaseAdapter(config_dir=cfg_dir)
+            self.assertEqual(adapter.acquire().status, "leased")
+            self.assertEqual(adapter.acquire().status, "leased")
+            saturated = adapter.acquire()
+            # Knock-out: mapping pool saturation to leased would let a third handle slip through.
+            self.assertEqual(saturated.status, "cooling_down")
+            self.assertIsNone(saturated.handle)
+
+    def test_scenario_concurrent_acquires_never_exceed_entry_cap(self) -> None:
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg_dir = CapSimulatingEntry.install(root, cap=2)
+            adapters = [VMLeaseAdapter(config_dir=cfg_dir) for _ in range(5)]
+            barrier = threading.Barrier(5)
+            outcomes: list[str] = []
+            lock = threading.Lock()
+
+            def worker(ad: VMLeaseAdapter) -> None:
+                barrier.wait()
+                res = ad.acquire()
+                with lock:
+                    outcomes.append(res.status)
+
+            threads = [threading.Thread(target=worker, args=(a,)) for a in adapters]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+
+            leased = outcomes.count("leased")
+            cooling = outcomes.count("cooling_down")
+            self.assertEqual(leased, 2)
+            self.assertEqual(cooling, 3)
+            # Knock-out: adapter-side caching of a free slot would show >2 leased.
+            self.assertEqual(sorted(outcomes), ["cooling_down"] * 3 + ["leased"] * 2)
+
+    def test_scenario_unknown_rc5_not_denied_or_cooling(self) -> None:
+        with config_test_dir() as tmp:
+            cfg_dir, _, _ = _write_fake_entry(
+                Path(tmp),
+                [(5, json.dumps({"status": "unknown", "reason": "sent_unknown"}))],
+            )
+            adapter = VMLeaseAdapter(config_dir=cfg_dir)
+            res = adapter.acquire()
+            self.assertEqual(res.status, "unknown")
+            # Knock-out: mis-labeling unknown occupancy as denied/cooling_down hides retained slots.
+            self.assertNotIn(res.status, ("denied", "cooling_down"))
+
+    def test_scenario_repeat_acquire_after_unknown_delegates_to_entry(self) -> None:
+        with config_test_dir() as tmp:
+            cfg_dir, _, state_dir = _write_fake_entry(
+                Path(tmp),
+                [
+                    (5, json.dumps({"reason": "post_sent_unknown"})),
+                    (0, json.dumps({"status": "leased", "handle": "lease-after-unknown"})),
+                ],
+            )
+            adapter = VMLeaseAdapter(config_dir=cfg_dir)
+            self.assertEqual(adapter.acquire().status, "unknown")
+            self.assertEqual(
+                adapter.acquire(),
+                LeaseResult("leased", handle="lease-after-unknown"),
+            )
+            # Knock-out: adapter remembering a synthetic free slot would not call acquire twice.
+            self.assertEqual(_read_calls(state_dir), ["[acquire]", "[acquire]"])
+
+    def test_scenario_http_408_and_409_acquire_unknown_not_denied(self) -> None:
+        cases = (
+            ("408", (5, json.dumps({"http_status": 408}))),
+            ("409", (5, json.dumps({"http_status": 409}))),
+        )
+        for label, resp in cases:
+            with self.subTest(http=label), config_test_dir() as tmp:
+                cfg_dir, _, _ = _write_fake_entry(Path(tmp), [resp])
+                res = VMLeaseAdapter(config_dir=cfg_dir).acquire()
+                self.assertEqual(res.status, "unknown")
+                # Knock-out: classifying 408/409 as denied would imply the slot was released.
+                self.assertNotEqual(res.status, "denied")
+
+    def test_scenario_clean_first_429_acquire_cooling_down_without_handle(self) -> None:
+        with config_test_dir() as tmp:
+            cfg_dir, _, state_dir = _write_fake_entry(
+                Path(tmp),
+                [(3, json.dumps({"http_status": 429, "status": "cooling_down", "reason": "rate_limit"}))],
+            )
+            adapter = VMLeaseAdapter(config_dir=cfg_dir)
+            res = adapter.acquire()
+            self.assertEqual(res.status, "cooling_down")
+            self.assertIsNone(res.handle)
+            self.assertEqual(res.http_status, 429)
+            self.assertEqual(_read_calls(state_dir), ["[acquire]"])
+
+    def test_scenario_cooldown_window_acquire_stays_cooling_until_entry_recovers(self) -> None:
+        with config_test_dir() as tmp:
+            cfg_dir, _, state_dir = _write_fake_entry(
+                Path(tmp),
+                [
+                    (3, json.dumps({"http_status": 429, "status": "cooling_down"})),
+                    (3, json.dumps({"status": "cooling_down", "reason": "still_cooling"})),
+                    (0, json.dumps({"status": "leased", "handle": "lease-post-cool"})),
+                ],
+            )
+            adapter = VMLeaseAdapter(config_dir=cfg_dir)
+            self.assertEqual(adapter.acquire().status, "cooling_down")
+            self.assertEqual(adapter.acquire().status, "cooling_down")
+            self.assertEqual(adapter.acquire().status, "leased")
+            # Knock-out: adapter-local cooldown would block the third call without touching entry.
+            self.assertEqual(len(_read_calls(state_dir)), 3)
+
+    def test_scenario_clean_401_403_acquire_cooling_down(self) -> None:
+        for code in (401, 403):
+            with self.subTest(http=code), config_test_dir() as tmp:
+                cfg_dir, _, _ = _write_fake_entry(
+                    Path(tmp),
+                    [(4, json.dumps({"http_status": code, "status": "cooling_down"}))],
+                )
+                res = VMLeaseAdapter(config_dir=cfg_dir).acquire()
+                self.assertEqual(res.status, "cooling_down")
+                self.assertEqual(res.http_status, code)
+
+    def test_scenario_ambiguous_refusal_401_429_not_cooling_or_denied(self) -> None:
+        cases = (
+            ("401", (4, json.dumps({"ambiguous": True, "http_status": 401}))),
+            ("429", (3, json.dumps({"ambiguous": True, "http_status": 429}))),
+        )
+        for label, resp in cases:
+            with self.subTest(http=label), config_test_dir() as tmp:
+                res = VMLeaseAdapter(
+                    config_dir=_write_fake_entry(Path(tmp), [resp])[0],
+                ).acquire()
+                self.assertEqual(res.status, "unknown")
+                # Knock-out: mapping ambiguous refusal to cooling_down/denied implies lease released.
+                self.assertNotIn(res.status, ("cooling_down", "denied"))
+
+    def test_scenario_clean_vs_ambiguous_401_contrast(self) -> None:
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            clean_cfg, _, _ = _write_fake_entry(
+                root,
+                [(4, json.dumps({"http_status": 401, "status": "cooling_down"}))],
+                name="clean-401",
+            )
+            ambig_cfg, _, _ = _write_fake_entry(
+                root,
+                [(4, json.dumps({"ambiguous": True, "http_status": 401}))],
+                name="ambig-401",
+            )
+            clean = VMLeaseAdapter(config_dir=clean_cfg).acquire()
+            ambig = VMLeaseAdapter(config_dir=ambig_cfg).acquire()
+            self.assertEqual(clean.status, "cooling_down")
+            self.assertEqual(ambig.status, "unknown")
+
+    def test_scenario_after_unknown_post_refusal_sequence_stays_unknown(self) -> None:
+        """503×3 then auth refusal with ambiguous must not look like a clean release."""
+        with config_test_dir() as tmp:
+            cfg_dir, _, state_dir = _write_fake_entry(
+                Path(tmp),
+                [
+                    (5, json.dumps({"http_status": 503})),
+                    (5, json.dumps({"http_status": 503})),
+                    (5, json.dumps({"http_status": 503})),
+                    (4, json.dumps({"ambiguous": True, "http_status": 401})),
+                ],
+            )
+            adapter = VMLeaseAdapter(config_dir=cfg_dir)
+            for _ in range(3):
+                self.assertEqual(adapter.acquire().status, "unknown")
+            late = adapter.acquire()
+            self.assertEqual(late.status, "unknown")
+            self.assertNotEqual(late.status, "cooling_down")
+            self.assertEqual(len(_read_calls(state_dir)), 4)
+
+    def test_scenario_unknown_acquire_release_guard_skips_entry(self) -> None:
+        with config_test_dir() as tmp:
+            cfg_dir, _, state_dir = _write_fake_entry(
+                Path(tmp),
+                [(5, json.dumps({"http_status": 503, "reason": "slot_retained"}))],
+            )
+            adapter = VMLeaseAdapter(config_dir=cfg_dir)
+            unknown = adapter.acquire()
+            self.assertEqual(unknown.status, "unknown")
+            self.assertEqual(adapter.release(unknown).status, "unknown")
+            # Knock-out: attempting release on unknown must not tell entry to drop the slot.
+            self.assertEqual(_read_calls(state_dir), ["[acquire]"])
+
+    def test_scenario_release_after_leased_ambiguous_refusal_stays_unknown(self) -> None:
+        with config_test_dir() as tmp:
+            cfg_dir, _, state_dir = _write_fake_entry(
+                Path(tmp),
+                [
+                    (0, json.dumps({"status": "leased", "handle": "lease-hold"})),
+                    (4, json.dumps({"ambiguous": True, "http_status": 401})),
+                ],
+            )
+            adapter = VMLeaseAdapter(config_dir=cfg_dir)
+            lease = adapter.acquire()
+            self.assertEqual(lease.status, "leased")
+            rel = adapter.release(lease)
+            self.assertEqual(rel.status, "unknown")
+            self.assertNotEqual(rel.status, "cooling_down")
+            self.assertEqual(_read_calls(state_dir), ["[acquire]", "[release][lease-hold]"])
+
+    def test_scenario_queue_timeout_rc3_denied_status_maps_unknown_not_leased(self) -> None:
+        with config_test_dir() as tmp:
+            cfg_dir, _, _ = _write_fake_entry(
+                Path(tmp),
+                [(3, json.dumps({"status": "denied", "reason": "wait_timeout"}))],
+            )
+            res = VMLeaseAdapter(config_dir=cfg_dir).acquire()
+            self.assertEqual(res.status, "unknown")
+            self.assertIsNone(res.handle)
+
+
+if __name__ == "__main__":
+    unittest.main()

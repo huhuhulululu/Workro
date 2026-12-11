@@ -1,0 +1,111 @@
+#!/usr/bin/expect -f
+# agy-key-driver.exp — Agy 代理终端驱动（界面就绪检测与回车提交多行任务书；不读取、不发送任何部署密钥）
+#
+# 用法：
+#   expect -f scripts/cloud/agy-key-driver.exp -- <task_dir> <run_script> "" <ready_marker_unused> [max_enters] [enter_wait]
+#   默认 max_enters=6、enter_wait=45：每次等 45 秒无反应才补一个回车（此前真机跑通的节奏）
+#   补回车只是兜底：先等界面就绪的明确迹象（真机底栏「? for shortcuts」或「esc to cancel」），
+#   见到运行中底栏说明任务书已自动提交，不补回车；只有空闲底栏或等满 enter_wait 仍无迹象时才开始补。
+#
+# 安全约定：
+#   - 云端模式改用 Antigravity GitHub 插件凭据，驱动不再读取、编码或向 PTY 发送任何部署密钥；
+#   - 第 3 个位置参数（历史 key_file 槽位）必须为空串，非空直接以 64 拒绝且绝不访问文件系统；
+#   - 若出现「Do you trust the contents of this project?」弹窗，绝不自动确认，原样暴露给上层 wait 判定「弹了授权」。
+
+exp_internal 0
+log_user 1
+
+if {[llength $argv] < 4} {
+    send_error "用法: agy-key-driver.exp -- <task_dir> <run_script> \"\" <ready_marker_unused> \[max_enters\] \[enter_wait\]\n"
+    exit 64
+}
+
+set task_dir     [lindex $argv 0]
+set run_script   [lindex $argv 1]
+set key_file     [lindex $argv 2]
+set ready_marker [lindex $argv 3]
+set max_enters   [expr {[llength $argv] >= 5 ? [lindex $argv 4] : 6}]
+set enter_wait   [expr {[llength $argv] >= 6 ? [lindex $argv 5] : 45}]
+
+if {$task_dir eq "" || $run_script eq ""} {
+    send_error "ERROR: task_dir / run_script 不可为空\n"
+    exit 64
+}
+
+if {$key_file ne ""} {
+    send_error "ERROR: 终端驱动已停用部署密钥送达，key_file 必须为空\n"
+    exit 64
+}
+
+trap {
+    catch {close}
+    catch {wait}
+    exit 0
+} {SIGINT SIGTERM SIGHUP}
+
+spawn /bin/bash $run_script
+# 给派发器确认 expect 已启动子进程，回执不带任务输出。
+set ready_fh [open [file join $task_dir driver.ready] w]
+close $ready_fh
+set trust_seen 0
+
+# 界面就绪的明确迹象取自真机底栏（2026-11-24 画面）：空闲底栏「? for shortcuts …」、运行中底栏「esc to cancel …」。
+# 词间允许空白或终端控制序列（底栏是带样式重绘的）。启动横幅、shell 输出、任务书回显都不算就绪。
+set sep {(?:\s|\x1b\[[0-9;?]*[A-Za-z])+}
+set idle_re "for${sep}shortcuts"
+set busy_re "esc${sep}to${sep}cancel"
+
+# 第一阶段：等界面就绪（最多 enter_wait 秒），不见就绪迹象之前不补回车。
+#   运行中底栏 = 任务书已经提交（真机上 -i 传入后会自动提交），不补回车；
+#   空闲底栏 = 界面已就绪但任务书还在输入框里，进入补回车兜底；
+#   一直等不到迹象（超时）时同样进入兜底，保持此前每 enter_wait 秒补一次、最多 max_enters 次的节奏。
+set timeout $enter_wait
+set ui_state "none"
+expect {
+    -ex "Do you trust the contents of this project?" {
+        set trust_seen 1
+    }
+    -re $busy_re {
+        set ui_state "busy"
+    }
+    -re $idle_re {
+        set ui_state "idle"
+    }
+    eof {
+        exit 0
+    }
+    timeout {
+        set ui_state "none"
+    }
+}
+
+if {!$trust_seen && $ui_state ne "busy"} {
+    for {set attempt 1} {$attempt <= $max_enters} {incr attempt} {
+        send -- "\r"
+        set timeout $enter_wait
+        expect {
+            -ex "Do you trust the contents of this project?" {
+                set trust_seen 1
+                break
+            }
+            -re $busy_re {
+                # 已开始运行：任务书已提交，不再补回车
+                break
+            }
+            eof {
+                exit 0
+            }
+            timeout {
+                # 无反应则继续补回车，受 max_enters 上限约束
+            }
+        }
+    }
+}
+
+# 第二阶段：保持挂载中继输出，等待代理退出或 wait 发 SIGTERM
+set timeout -1
+expect {
+    eof {
+        exit 0
+    }
+}

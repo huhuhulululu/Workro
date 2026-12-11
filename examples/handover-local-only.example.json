@@ -1,0 +1,29 @@
+{
+  "item_ref": "synth-item-5",
+  "repo": "org-x/repo-y",
+  "acceptance": [
+    "synthetic local-only diagnostic stays on local placement",
+    "diagnostic node leaves repository files unmodified"
+  ],
+  "data_level": "local_only",
+  "risk_tier": "small",
+  "handed_at": "2026-12-09T12:40:00Z",
+  "kind": "diagnose",
+  "base_sha": "6666666666666666666666666666666666666666",
+  "stages": [{"name": "diagnose"}],
+  "draft_split": [
+    {
+      "id": "diag-local-1",
+      "type": "diagnose",
+      "risk": "small",
+      "hard_deps": [],
+      "owned_files": [],
+      "stages": [{"name": "diagnose"}],
+      "data": {
+        "repo_class": "local_only",
+        "task_local_only": true,
+        "no_model_read": []
+      }
+    }
+  ]
+}

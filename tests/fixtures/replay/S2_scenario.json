@@ -1,0 +1,42 @@
+{
+  "case_id": "S2",
+  "base_fixture": "S2",
+  "expected_sequence": [
+    {
+      "module": "route",
+      "node": "phi_implement",
+      "match": {"reason": "no_legal_candidate"},
+      "forbid_placement": ["agy_cloud", "remote-a", "vm_pro"]
+    },
+    {
+      "module": "route",
+      "node": "non_phi_review",
+      "match": {"agent": "codex", "placement": "remote-a", "lane_id": "codex-remote"},
+      "forbid_placement": ["local"]
+    }
+  ],
+  "negative_control": {
+    "mutate": "restore_local_capacity",
+    "node": "phi_implement",
+    "expect_route": {"agent": "agy", "placement": "local", "lane_id": "agy-local"}
+  },
+  "scheduler_queue": {
+    "feature_phi": "feat-s2-phi",
+    "feature_review": "feat-s2-review",
+    "initial_ready_order": ["n-replay-s2-review", "n-replay-s2-phi"],
+    "pass_1_local_full": {
+      "dispatched_node": "n-replay-s2-review",
+      "dispatched_route": {"agent": "codex", "placement": "remote-a", "lane_id": "codex-remote", "account": "acct-a5"},
+      "queued_node": "n-replay-s2-phi",
+      "queued_route_reason": "no_legal_candidate",
+      "queued_forbid_placement": ["agy_cloud", "remote-a", "vm_pro"],
+      "queued_excluded_reasons": ["local_only", "local_capacity"],
+      "remaining_ready_ids": ["n-replay-s2-phi"]
+    },
+    "pass_2_local_restored": {
+      "dispatched_node": "n-replay-s2-phi",
+      "dispatched_route": {"agent": "agy", "placement": "local", "lane_id": "agy-local", "account": "acct-c1"},
+      "remaining_ready_ids": []
+    }
+  }
+}

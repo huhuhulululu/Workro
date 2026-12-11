@@ -1,0 +1,53 @@
+{
+  "item_ref": "synth-item-2",
+  "repo": "org-x/repo-y",
+  "acceptance": [
+    "synthetic normal-risk acceptance criteria pass",
+    "machine-checkable commands listed in required_checks pass"
+  ],
+  "data_level": "normal",
+  "risk_tier": "normal",
+  "handed_at": "2026-12-09T12:10:00Z",
+  "kind": "implement",
+  "source": {
+    "plan_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "approval": "synth-approval-2"
+  },
+  "base_sha": "2222222222222222222222222222222222222222",
+  "owned_files": ["src/mod_a/**"],
+  "required_checks": ["unit"],
+  "stages": [{"name": "build"}],
+  "draft_split": [
+    {
+      "id": "impl-norm-1",
+      "type": "implement",
+      "risk": "normal",
+      "hard_deps": [],
+      "owned_files": ["src/mod_a/**"],
+      "source": {
+        "plan_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "approval": "synth-approval-2"
+      },
+      "data": {
+        "repo_class": "normal",
+        "task_local_only": false,
+        "no_model_read": []
+      },
+      "size": {"estimate_lines": 60, "reuses": ["src/mod_a patterns"]}
+    },
+    {
+      "id": "rev-norm-1",
+      "type": "review",
+      "risk": "normal",
+      "graph": "g-synth-2",
+      "hard_deps": ["impl-norm-1"],
+      "review_of": "impl-norm-1",
+      "owned_files": [],
+      "data": {
+        "repo_class": "normal",
+        "task_local_only": false,
+        "no_model_read": []
+      }
+    }
+  ]
+}

@@ -1,0 +1,2002 @@
+import json
+import os
+import subprocess
+import sys
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from tests import config_test_dir
+from tests.cli_harness import CliFlowMixin
+
+from workro import accept as workro_accept
+from workro import cli
+from workro import exec_local
+from workro.ledger import Ledger, validate_event
+from workro.ledger import LedgerError
+from workro.scheduler import GraphError, Scheduler
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = config_test_dir()
+        env = patch.dict(os.environ, {"WORKRO_CONFIG_DIR": self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.state = os.path.join(self.tmp.name, "state")
+        self.handover = os.path.join(self.tmp.name, "handover.json")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def invoke(self, *args, runner=None, gateway_runner=None):
+        from io import StringIO
+        out, err = StringIO(), StringIO()
+        with patch("sys.stdout", out), patch("sys.stderr", err):
+            code = cli.main(["--state-dir", self.state, *args], runner=runner, gateway_runner=gateway_runner)
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        return code, rows, err.getvalue()
+
+    def write_handover(self, **changes):
+        obj = {"item_ref": "item-1", "repo": "example/repo", "acceptance": ["checks pass"], "data_level": "normal", "risk_tier": "small", "handed_at": "2026-12-09T10:00:00Z", "kind": "review", "writer_node": {"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "google", "mainline": "writer-main"}, "writer": {"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"}}
+        obj.update(changes)
+        if obj.get("writer") is None:
+            obj.pop("writer")
+        if obj.get("writer_node") is None:
+            obj.pop("writer_node")
+        with open(self.handover, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh)
+
+    def seed_writer_receipt(self, writer_id="writer-1", family="google"):
+        did = f"ctx_{writer_id}_1"
+        Ledger(self.state).append_many([
+            {"type": "submit", "node": writer_id, "attempt": 1, "fence": 1, "timestamp": 1, "placement": "local_orca_worker", "family": family, "state": "submitted", "status": "submitted", "sample_ref": did},
+            {"type": "receipt", "node": writer_id, "attempt": 1, "fence": 1, "timestamp": 2, "placement": "local_orca_worker", "state": "completed", "status": "completed", "exit_code": 0, "sample_ref": did, "family": family},
+        ])
+
+    def _claim_fence(self, node_id="item-1"):
+        for event in reversed(Ledger(self.state).read_events()):
+            if event.get("type") == "claim" and event.get("node") == node_id:
+                return event.get("fence", 1)
+        return 1
+
+    def test_intake_preserves_record_time(self):
+        self.write_handover()
+        code, rows, _ = self.invoke("intake-handover", self.handover)
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[0]["handover_id"], "item-1")
+        self.assertEqual(Ledger(self.state).read_events()[0]["timestamp"], "2026-12-09T10:00:00Z")
+
+    def test_invalid_handover_is_not_written(self):
+        self.write_handover(unknown="reject")
+        code, _, _ = self.invoke("intake-handover", self.handover)
+        self.assertEqual(code, 2)
+        self.assertEqual(Ledger(self.state).read_events(), [])
+
+    def test_plan_rejects_implement_without_provenance(self):
+        self.write_handover(kind="implement")
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        code, _, _ = self.invoke("plan", "item-1")
+        self.assertEqual(code, 2)
+        events = Ledger(self.state).read_events()
+        self.assertEqual(events[-1]["type"], "graph_rejected")
+        self.assertEqual(events[-1]["reason"], "missing_plan_provenance")
+
+    def test_plan_requires_existing_handover(self):
+        code, _, _ = self.invoke("plan", "missing")
+        self.assertEqual(code, 2)
+
+    def test_two_node_split_persists_and_plans_both_nodes(self):
+        split = [
+            {"id": "node-a", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}},
+            {"id": "node-b", "type": "diagnose", "hard_deps": ["node-a"], "owned_files": [], "data": {}},
+        ]
+        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=split)
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        code, rows, _ = self.invoke("plan", "item-1")
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[0]["nodes"], ["node-a", "node-b"])
+        self.assertEqual(Ledger(self.state).read_events()[-1]["type"], "graph_accepted")
+
+    def test_invalid_split_is_graph_rejected(self):
+        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=[{"id": "node-a", "type": "bogus", "hard_deps": [], "owned_files": [], "data": {}}])
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        code, _, _ = self.invoke("plan", "item-1")
+        self.assertEqual(code, 2)
+        events = Ledger(self.state).read_events()
+        self.assertEqual(events[-1]["type"], "graph_rejected")
+        self.assertTrue(events[-1]["reason"])
+
+    def test_split_digest_mismatch_is_rejected_by_plan(self):
+        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=[{"id": "node-a", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}])
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        split_path = cli._split_path("item-1", self.state)
+        with open(split_path, "wb") as fh:
+            fh.write(b"[] ")
+        code, _, _ = self.invoke("plan", "item-1")
+        self.assertEqual(code, 2)
+        events = Ledger(self.state).read_events()
+        self.assertEqual(events[-1]["type"], "graph_rejected")
+        self.assertEqual(events[-1]["reason"], "draft split digest mismatch")
+
+    def test_next_without_handover_is_rejected(self):
+        code, _, _ = self.invoke("next")
+        self.assertEqual(code, 2)
+
+    def test_route_without_fresh_snapshot_does_not_append(self):
+        self.seed_writer_receipt()
+        self.write_handover()
+        self.invoke("intake-handover", self.handover)
+        self.invoke("plan", "item-1")
+        self.invoke("next")
+        with patch("workro.cli.load_config", return_value={"lanes": {}, "routing": {}}), patch("workro.cli.keyallow.make_key_allow_provider"), patch("workro.cli.readings.snapshot", return_value={"taken_at": ""}) as collect:
+            code, rows, _ = self.invoke("route", "item-1")
+        collect.assert_called_once()
+        self.assertEqual(rows, [{"error": "fresh snapshot required"}])
+        self.assertEqual(code, 2)
+        self.assertFalse(any(e.get("type") == "route" for e in Ledger(self.state).read_events()))
+
+    def test_route_requires_all_operator_configs_before_collecting(self):
+        self._prepare_route()
+        config = Path(self.tmp.name) / "operator"
+        config.mkdir()
+        names = ("routing.json", "lanes.json", "limits.json")
+        for name in names:
+            (config / name).write_text("{}", encoding="utf-8")
+        with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(config)}), \
+                patch("workro.cli.readings.snapshot", return_value={}) as collect:
+            for name in names:
+                with self.subTest(name=name):
+                    path = config / name
+                    path.unlink()
+                    code, rows, _ = self.invoke("route", "item-1")
+                    self.assertEqual(code, 1)
+                    self.assertEqual(rows, [{"routed": False, "reason": f"config file missing: {name}", "excluded": []}])
+                    path.write_text("{}", encoding="utf-8")
+            target = config / "lanes.json"
+            target.unlink()
+            target.symlink_to(config / "routing.json")
+            code, rows, _ = self.invoke("route", "item-1")
+            self.assertEqual(code, 1)
+            self.assertEqual(rows, [{"routed": False, "reason": "config file symlink rejected: lanes.json", "excluded": []}])
+            collect.assert_not_called()
+        self.assertFalse(any(e.get("type") == "route" for e in Ledger(self.state).read_events()))
+
+    def test_backpressure_prevents_implement_claim(self):
+        ledger = Ledger(self.state)
+        nodes = [{"id": "impl", "type": "implement", "risk": "small", "stack_depth": 0, "hard_deps": [], "owned_files": [], "data": {}, "mainline": "main", "source": {"plan_sha256": "a" * 64, "approval": {"approval_id": "approval-1", "plan_sha256": "a" * 64}}}]
+        sched = Scheduler(nodes, ledger, review_drafts=4)
+        self.assertEqual(sched.ready(now=0), [])
+        with self.assertRaises(Exception):
+            sched.claim("impl", now=0)
+
+    def test_cli_next_respects_review_draft_backpressure(self):
+        split = [{"id": "impl", "type": "implement", "risk": "small", "hard_deps": [], "owned_files": [], "data": {}, "mainline": "main", "source": {"plan_sha256": "a" * 64, "approval": "approval-1"}}]
+        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=split)
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        Ledger(self.state).append({"type": "review", "node": "drafts", "draft_count": 4, "draft_state": "open"})
+        code, rows, _ = self.invoke("next")
+        self.assertEqual(code, 0)
+        self.assertFalse(rows[0]["claimable"])
+        self.assertFalse(any(event.get("type") == "claim" for event in Ledger(self.state).read_events()))
+
+    def test_cli_next_uses_latest_review_draft_state(self):
+        self.seed_writer_receipt(family="anthropic")
+        self.write_handover(writer={"actual_family": "anthropic", "verified": True, "verified_by": "ledger", "status": "verified"}, writer_node={"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "anthropic", "mainline": "writer-main"})
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        ledger = Ledger(self.state)
+        ledger.append({"type": "review", "node": "drafts", "draft_count": 4, "draft_state": "open"})
+        ledger.append({"type": "review", "node": "drafts", "draft_count": 4, "draft_state": "closed"})
+        code, rows, _ = self.invoke("next")
+        self.assertEqual(code, 0)
+        self.assertTrue(rows[0]["claimable"])
+        self.assertTrue(any(event.get("type") == "claim" for event in ledger.read_events()))
+
+    def test_review_handover_plan_claim_route_end_to_end(self):
+        fixture_dir = os.path.join(os.path.dirname(__file__), "fixtures", "cli")
+        with open(os.path.join(fixture_dir, "config.json"), encoding="utf-8") as fh:
+            config = json.load(fh)
+        with open(os.path.join(fixture_dir, "snapshot.json"), encoding="utf-8") as fh:
+            snapshot = json.load(fh)
+        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        with open(os.path.join(fixture_dir, "handover.json"), encoding="utf-8") as fh:
+            handover = json.load(fh)
+        handover.pop("draft_split")
+        handover["writer"] = {"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"}
+        handover["writer_node"] = {"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "google", "mainline": "writer-main"}
+        handover["item_ref"] = "item-1"
+        with open(self.handover, "w", encoding="utf-8") as fh:
+            json.dump(handover, fh)
+        self.seed_writer_receipt()
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        code, _, _ = self.invoke("next")
+        self.assertEqual(code, 0)
+        with patch("workro.cli.load_config", return_value=config), patch("workro.cli.readings.snapshot", return_value=snapshot):
+            code, rows, _ = self.invoke("route", "item-1")
+        self.assertEqual(code, 0, rows)
+        google_writer_exclusions = [entry for entry in rows[0]["decision"]["excluded"] if entry.get("reason") == "writer_family" and "agy-local" in entry.get("cand", "")]
+        openai_writer_exclusions = [entry for entry in rows[0]["decision"]["excluded"] if entry.get("reason") == "writer_family" and "codex-local" in entry.get("cand", "")]
+        self.assertTrue(google_writer_exclusions)
+        self.assertFalse(openai_writer_exclusions)
+        events = Ledger(self.state).read_events()
+        types = [e["type"] for e in events]
+        self.assertEqual(types[-4:], ["handover", "graph_accepted", "claim", "route"])
+        route_event = events[-1]
+        self.assertEqual(route_event["node"], "item-1")
+        self.assertIsInstance(route_event["single_legal_candidate"], bool)
+        for event in events:
+            self.assertEqual(validate_event(event), event)
+        self.assertTrue({"placement", "agent", "model", "effort", "account", "family", "single_legal_candidate"} <= set(route_event))
+
+    def _prepare_route(self):
+        self.seed_writer_receipt(family="anthropic")
+        self.write_handover(writer={"actual_family": "anthropic", "verified": True, "verified_by": "ledger", "status": "verified"}, writer_node={"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "anthropic", "mainline": "writer-main"})
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        next_code, next_rows, _ = self.invoke("next")
+        self.assertEqual(next_code, 0)
+        self.assertEqual(next_rows[0].get("node"), "item-1")
+
+    def test_direct_route_rejects_bad_gateway_files_before_collecting(self):
+        self._prepare_route()
+        fixtures = Path(__file__).parent / "fixtures" / "cli"
+        config = json.loads((fixtures / "config.json").read_text())
+        snapshot = json.loads((fixtures / "snapshot.json").read_text())
+        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        snapshot["key_allow"] = []
+        for lane in config["lanes"]["lanes"]:
+            lane["key"] = "direct"
+        root = Path(self.tmp.name)
+        from tests.replay_helpers import REPLAY_READINGS_MAP
+
+        readings_map = {
+            key: value for key, value in REPLAY_READINGS_MAP.items() if key != "valid"
+        }
+        for name, doc in (
+            ("routing", config.get("routing", {})),
+            ("lanes", config.get("lanes", {})),
+            ("limits", config.get("limits", {})),
+            ("readings-map", readings_map),
+        ):
+            (root / f"{name}.json").write_text(json.dumps(doc))
+        with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(root)}), \
+                patch("workro.cli.readings.snapshot", return_value=snapshot) as collect:
+            for filename in ("config.json", "keyallow-map.json"):
+                path = root / filename
+                for problem in ("fifo", "directory", "invalid JSON"):
+                    with self.subTest(filename=filename, problem=problem):
+                        if problem == "fifo":
+                            os.mkfifo(path)
+                        elif problem == "directory":
+                            path.mkdir()
+                        else:
+                            path.write_text("{invalid")
+                        code, rows, _ = self.invoke("route", "item-1")
+                        if problem == "directory":
+                            path.rmdir()
+                        else:
+                            path.unlink()
+                        self.assertEqual(code, 1, rows)
+                        self.assertFalse(rows[0]["routed"])
+                        self.assertIn(filename, rows[0]["reason"])
+            collect.assert_not_called()
+            self.assertEqual(self.invoke("route", "item-1")[0], 0)
+
+    def test_route_gateway_allow_provider_routes_allowed_account(self):
+        self._prepare_route()
+        fixture_dir = os.path.join(os.path.dirname(__file__), "fixtures", "cli")
+        with open(os.path.join(fixture_dir, "config.json"), encoding="utf-8") as fh:
+            config = json.load(fh)
+        with open(os.path.join(fixture_dir, "snapshot.json"), encoding="utf-8") as fh:
+            snapshot = json.load(fh)
+        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        gateway_calls = []
+        def gateway_runner(argv, timeout=None, env=None):
+            gateway_calls.append(argv)
+            return (0, "  Synthetic Group          group/synth   order                  gw/google/gemini-2.5-pro\n")
+        def snapshot_wrapper(*args, **kwargs):
+            snapshot["key_allow"] = kwargs["key_allow_provider"](snapshot["accounts"])
+            return snapshot
+        with patch("workro.cli.load_config", return_value=config), patch("workro.cli.keyallow._load_gateway_config", return_value=({"gateway_cmd": "/example/bin/gw", "gateway_prefix": "gw"}, {"agy": "google"})), patch("workro.cli.readings.snapshot", side_effect=snapshot_wrapper):
+            code, rows, _ = self.invoke("route", "item-1", gateway_runner=gateway_runner)
+        self.assertEqual(code, 0, rows)
+        self.assertTrue(gateway_calls)
+        self.assertEqual(rows[0]["decision"]["account"], "acct-c1")
+        self.assertTrue(any(e.get("type") == "route" for e in Ledger(self.state).read_events()))
+
+    def test_route_gateway_failure_blocks_without_event(self):
+        self._prepare_route()
+        fixture_dir = os.path.join(os.path.dirname(__file__), "fixtures", "cli")
+        with open(os.path.join(fixture_dir, "config.json"), encoding="utf-8") as fh:
+            config = json.load(fh)
+        with open(os.path.join(fixture_dir, "snapshot.json"), encoding="utf-8") as fh:
+            snapshot = json.load(fh)
+        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        for gateway_result in ((1, ""), (0, "garbage")):
+            with self.subTest(gateway_result=gateway_result):
+                def gateway_runner(argv, timeout=None, env=None, result=gateway_result):
+                    return result
+                def snapshot_wrapper(*args, **kwargs):
+                    snapshot["key_allow"] = kwargs["key_allow_provider"](snapshot["accounts"])
+                    return snapshot
+                with patch("workro.cli.load_config", return_value=config), patch("workro.cli.keyallow._load_gateway_config", return_value=({"gateway_cmd": "/example/bin/gw", "gateway_prefix": "gw"}, {"agy": "google"})), patch("workro.cli.readings.snapshot", side_effect=snapshot_wrapper):
+                    code, rows, _ = self.invoke("route", "item-1", gateway_runner=gateway_runner)
+                self.assertEqual(code, 1, rows)
+                self.assertFalse(any(e.get("type") == "route" for e in Ledger(self.state).read_events()))
+                self.assertTrue(all(entry.get("allowed") is None for entry in snapshot["key_allow"]))
+
+    def test_route_provider_does_not_receive_rated_models(self):
+        self._prepare_route()
+        provider = lambda accounts: []
+        snapshot = {"taken_at": datetime.now(timezone.utc).isoformat(), "accounts": [], "key_allow": [], "local": {}}
+        with patch("workro.cli.load_config", return_value={"routing": {}, "lanes": {}}), patch("workro.cli.keyallow.make_key_allow_provider", return_value=provider) as factory, patch("workro.cli.readings.snapshot", return_value=snapshot):
+            self.invoke("route", "item-1")
+        self.assertNotIn("rated_models", factory.call_args.kwargs)
+
+    def test_review_handover_is_single_claimable_node(self):
+        self.seed_writer_receipt()
+        self.write_handover()
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        code, rows, _ = self.invoke("next")
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[0]["node"], "item-1")
+        types = [e["type"] for e in Ledger(self.state).read_events()]
+        self.assertEqual(types[-3:], ["handover", "graph_accepted", "claim"])
+
+    def test_implement_split_plans_without_external_done_event(self):
+        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=[{"id": "impl", "type": "implement", "hard_deps": [], "owned_files": [], "source": {"plan_sha256": "a" * 64, "approval": "approval-1"}, "data": {}}, {"id": "rev", "type": "review", "graph": "g-1", "hard_deps": ["impl"], "owned_files": [], "data": {}}])
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        code, rows, err = self.invoke("plan", "item-1")
+        self.assertEqual(code, 0, (rows, err))
+        events = Ledger(self.state).read_events()
+        self.assertFalse(any(event.get("type") == "external_done" for event in events))
+        self.assertEqual(self.invoke("next")[1][0]["node"], "impl")
+
+    def test_rejected_plan_has_no_synthetic_writer_completion(self):
+        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=[{"id": "bad", "type": "bogus", "hard_deps": [], "owned_files": [], "data": {}}])
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 2)
+        self.assertFalse(any(event.get("type") == "external_done" for event in Ledger(self.state).read_events()))
+
+    def test_review_handover_plan_requires_ledger_writer_receipt(self):
+        self.write_handover()
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        code, _, _ = self.invoke("plan", "item-1")
+        self.assertEqual(code, 2)
+        self.assertEqual(Ledger(self.state).read_events()[-1]["reason"], "writer_not_in_ledger")
+
+    def test_review_handover_plan_binds_family_from_ledger_receipt(self):
+        self.seed_writer_receipt(family="openai")
+        self.write_handover(writer={"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"})
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        accepted = next(event for event in Ledger(self.state).read_events() if event["type"] == "graph_accepted")
+        self.assertEqual(accepted["family"], "openai")
+
+    def test_g7_review_plan_rejects_impossible_receipt_accepted_and_unbound_receipts(self):
+        bad_seeds = (
+            (
+                "impossible_receipt_accepted",
+                [{"type": "receipt", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 1, "status": "accepted", "family": "google"}],
+            ),
+            (
+                "completed_without_submit",
+                [{"type": "receipt", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 1, "state": "completed", "status": "completed", "exit_code": 0, "sample_ref": "ctx_w1", "family": "google"}],
+            ),
+            (
+                "mismatched_dispatch_id",
+                [
+                    {"type": "submit", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 1, "placement": "local_orca_worker", "state": "submitted", "status": "submitted", "sample_ref": "ctx_w1"},
+                    {"type": "receipt", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 2, "placement": "local_orca_worker", "state": "completed", "status": "completed", "exit_code": 0, "sample_ref": "ctx_other", "family": "google"},
+                ],
+            ),
+            (
+                "failed_bound_receipt",
+                [
+                    {"type": "route", "node": "writer-1", "attempt": 1, "fence": 1, "family": "google", "reason": "routed"},
+                    {"type": "submit", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 1, "placement": "local_orca_worker", "family": "google", "state": "submitted", "status": "submitted", "sample_ref": "ctx_w1"},
+                    {"type": "receipt", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 2, "placement": "local_orca_worker", "state": "failed", "status": "failed", "exit_code": 1, "sample_ref": "ctx_w1", "family": "google"},
+                ],
+            ),
+            (
+                "receipt_only_family_without_route_or_submit_family",
+                [
+                    {"type": "submit", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 1, "placement": "local_orca_worker", "state": "submitted", "status": "submitted", "sample_ref": "ctx_w1"},
+                    {"type": "receipt", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 2, "placement": "local_orca_worker", "state": "completed", "status": "completed", "exit_code": 0, "sample_ref": "ctx_w1", "family": "google"},
+                ],
+            ),
+            (
+                "contradictory_route_and_submit_family",
+                [
+                    {"type": "route", "node": "writer-1", "attempt": 1, "fence": 1, "family": "openai", "reason": "routed"},
+                    {"type": "submit", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 1, "placement": "local_orca_worker", "family": "google", "state": "submitted", "status": "submitted", "sample_ref": "ctx_w1"},
+                    {"type": "receipt", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 2, "placement": "local_orca_worker", "state": "completed", "status": "completed", "exit_code": 0, "sample_ref": "ctx_w1", "family": "google"},
+                ],
+            ),
+        )
+        for label, seed_events in bad_seeds:
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                Ledger(self.state).append_many(seed_events)
+                self.write_handover()
+                self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+                code, _, _ = self.invoke("plan", "item-1")
+                self.assertEqual(code, 2)
+                self.assertEqual(Ledger(self.state).read_events()[-1]["reason"], "writer_not_in_ledger")
+
+    def test_g7_review_plan_uses_routed_dispatch_family_never_worker_reported_receipt_family(self):
+        # Writer was routed & dispatched as openai, but receipt carries a self-reported "google" family.
+        # Review binding must take "openai" from the route/dispatch record, never "google" from the receipt.
+        Ledger(self.state).append_many([
+            {"type": "route", "node": "writer-1", "attempt": 1, "fence": 1, "placement": "local", "lane": "local_orca_worker", "family": "openai", "single_legal_candidate": True, "reason": "routed"},
+            {"type": "submit", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 1, "placement": "local_orca_worker", "family": "openai", "state": "submitted", "status": "submitted", "sample_ref": "ctx_w1"},
+            {"type": "receipt", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 2, "placement": "local_orca_worker", "state": "completed", "status": "completed", "exit_code": 0, "sample_ref": "ctx_w1", "family": "google"},
+        ])
+        self.write_handover(writer={"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"})
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        accepted = next(event for event in Ledger(self.state).read_events() if event["type"] == "graph_accepted")
+        self.assertEqual(accepted["family"], "openai")
+
+    def test_review_handover_plan_rejects_missing_writer_node(self):
+        ledger = Ledger(self.state)
+        ledger.append({
+            "type": "handover",
+            "node": "legacy-1",
+            "repo": "example/repo",
+            "node_type": "review",
+            "risk": "small",
+            "timestamp": "2026-12-09T10:00:00Z",
+            "graph": json.dumps({"item_ref": "legacy-1", "kind": "review", "acceptance": ["checks pass"], "data_level": "normal", "writer": {"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"}}, ensure_ascii=True, separators=(",", ":")),
+            "acceptance": ["checks pass"],
+            "data_level": "normal",
+        })
+        code, rows, _ = self.invoke("plan", "legacy-1")
+        self.assertEqual(code, 2)
+        self.assertEqual(Ledger(self.state).read_events()[-1]["reason"], "missing_writer_node")
+
+    def test_rejected_handover_is_not_schedulable(self):
+        self.write_handover(writer=None)
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 2)
+        self.assertEqual(Ledger(self.state).read_events()[-1]["reason"], "writer_not_in_ledger")
+        with self.assertRaises(Exception):
+            cli._scheduler_for(Ledger(self.state).read_events(), Ledger(self.state))
+
+    def test_plan_rejects_review_handover_with_split_sha256(self):
+        ledger = Ledger(self.state)
+        split = [{"id": "s1", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}]
+        split_raw = json.dumps(split, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        split_digest = __import__("hashlib").sha256(split_raw).hexdigest()
+        split_dir = os.path.join(self.state, "handover-splits")
+        os.makedirs(split_dir, exist_ok=True)
+        with open(cli._split_path("rev-split-legacy", self.state), "wb") as fh:
+            fh.write(split_raw)
+        ledger.append({
+            "type": "handover",
+            "node": "rev-split-legacy",
+            "repo": "example/repo",
+            "node_type": "review",
+            "risk": "small",
+            "timestamp": "2026-12-09T10:00:00Z",
+            "graph": json.dumps({"item_ref": "rev-split-legacy", "kind": "review", "acceptance": ["checks pass"], "data_level": "normal", "writer_node": {"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "google", "mainline": "writer-main"}}, ensure_ascii=True, separators=(",", ":")),
+            "acceptance": ["checks pass"],
+            "data_level": "normal",
+            "split_sha256": split_digest,
+        })
+        self.seed_writer_receipt()
+        code, _, _ = self.invoke("plan", "rev-split-legacy")
+        self.assertEqual(code, 2)
+        self.assertEqual(ledger.read_events()[-1]["reason"], "invalid_review_handover")
+
+    def test_node_id_collision_with_accepted_graph_uses_string_ids(self):
+        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=[{"id": "same", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}])
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        self.write_handover(item_ref="item-2", kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=[{"id": "same", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}])
+        self.invoke("intake-handover", self.handover)
+        Ledger(self.state).append({"type": "claim", "node": "same", "attempt": 1, "fence": 1, "timestamp": 1, "lease_until": 2, "status": "claimed"})
+        self.assertEqual(self.invoke("plan", "item-2")[0], 2)
+        self.assertEqual(Ledger(self.state).read_events()[-1]["reason"], "node_id_collision")
+
+    def test_intake_rejects_duplicate_item_ref(self):
+        self.write_handover(kind="diagnose")
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 2)
+        self.assertEqual(Ledger(self.state).read_events()[-1]["type"], "handover")
+
+    def test_route_writer_binding_never_uses_later_writer_family_event(self):
+        self.seed_writer_receipt(family="google")
+        self.write_handover()
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        self.invoke("next")
+        Ledger(self.state).append({"type": "receipt", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 1, "status": "accepted", "family": "anthropic"})
+        before = len(Ledger(self.state).read_events())
+        code, rows, _ = self.invoke("route", "item-1")
+        self.assertEqual(code, 1)
+        self.assertEqual(rows[0]["reason"], "writer_family_mismatch")
+        self.assertEqual(rows[0]["excluded"], [])
+        self.assertEqual(len(Ledger(self.state).read_events()), before)
+
+    def test_route_writer_binding_flags_any_prior_mismatch_even_if_later_event_matches(self):
+        self.seed_writer_receipt(family="google")
+        self.write_handover()
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        self.invoke("next")
+        ledger = Ledger(self.state)
+        ledger.append({"type": "receipt", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 2, "status": "accepted", "family": "anthropic"})
+        ledger.append({"type": "accept", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 3, "status": "accepted", "family": "google"})
+        before = len(ledger.read_events())
+        code, rows, _ = self.invoke("route", "item-1")
+        self.assertEqual(code, 1)
+        self.assertEqual(rows[0]["reason"], "writer_family_mismatch")
+        self.assertEqual(rows[0]["excluded"], [])
+        self.assertEqual(len(ledger.read_events()), before)
+
+    def test_next_and_route_cover_all_accepted_graphs(self):
+        self.write_handover(kind="diagnose")
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        self.write_handover(item_ref="item-2", kind="diagnose")
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-2")[0], 0)
+        code, rows, _ = self.invoke("next")
+        self.assertEqual(code, 0)
+        self.assertIn(rows[0]["node"], {"item-1", "item-2"})
+
+    def test_plan_rejects_already_accepted_or_rejected_handover(self):
+        self.write_handover(kind="diagnose")
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 2)
+        self.assertEqual(Ledger(self.state).read_events()[-1]["type"], "graph_accepted")
+
+    def test_review_split_and_empty_split_rejected_at_intake(self):
+        self.write_handover(draft_split=[])
+        code, rows, _ = self.invoke("intake-handover", self.handover)
+        self.assertEqual(code, 2)
+        self.assertEqual(rows[0]["error"], "invalid handover")
+        self.write_handover(draft_split=[{"id": "review-split", "type": "review"}])
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 2)
+
+    def test_review_handover_rejects_split_sha256_at_intake(self):
+        self.write_handover()
+        with open(self.handover, encoding="utf-8") as fh:
+            payload = json.load(fh)
+        payload["split_sha256"] = "a" * 64
+        with open(self.handover, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 2)
+        self.assertEqual(Ledger(self.state).read_events(), [])
+
+    def test_review_handover_missing_writer_node_rejected_at_intake(self):
+        self.write_handover(writer_node=None)
+        code, rows, _ = self.invoke("intake-handover", self.handover)
+        self.assertEqual(code, 2)
+        self.assertIn("writer_node", rows[0]["error"])
+        self.assertEqual(Ledger(self.state).read_events(), [])
+
+    def test_implement_empty_draft_split_rejected_at_intake(self):
+        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=[])
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 2)
+        self.assertEqual(Ledger(self.state).read_events(), [])
+
+    def test_node_id_collision_includes_writer_node_id(self):
+        self.seed_writer_receipt()
+        self.write_handover(writer={"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"}, writer_node={"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "google", "mainline": "writer-main"})
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        split = [{"id": "writer-1", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}]
+        self.write_handover(item_ref="item-2", kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=split)
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-2")[0], 2)
+        self.assertEqual(Ledger(self.state).read_events()[-1]["reason"], "node_id_collision")
+
+    def test_node_id_collision_includes_accepted_split_node_ids(self):
+        split = [{"id": "split-node", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}]
+        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=split)
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        clash = [{"id": "split-node", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}]
+        self.write_handover(item_ref="item-2", kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=clash)
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-2")[0], 2)
+        self.assertEqual(Ledger(self.state).read_events()[-1]["reason"], "node_id_collision")
+
+    def test_intake_item_ref_collides_with_accepted_writer_node_id(self):
+        self.seed_writer_receipt()
+        self.write_handover(writer={"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"}, writer_node={"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "google", "mainline": "writer-main"})
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        before = len(Ledger(self.state).read_events())
+        self.write_handover(item_ref="writer-1", kind="diagnose")
+        code, rows, _ = self.invoke("intake-handover", self.handover)
+        self.assertEqual(code, 2)
+        self.assertIn("item_ref already exists", rows[0]["error"])
+        self.assertEqual(len(Ledger(self.state).read_events()), before)
+
+    def test_route_checks_claim_before_review_exclusion(self):
+        self.seed_writer_receipt()
+        self.write_handover(writer={"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"}, writer_node={"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "google", "mainline": "writer-main"})
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        with patch("workro.cli.Scheduler.review_exclusion", return_value={"blocked": True, "reason": "synthetic_block", "excluded": {"google"}, "eligible": set()}):
+            code, rows, _ = self.invoke("route", "item-1")
+        self.assertEqual(code, 1)
+        self.assertEqual(rows[0]["reason"], "node_not_claimed")
+        self.assertEqual(rows[0]["excluded"], [])
+
+    def test_route_refuses_unplanned_graph(self):
+        self.write_handover(kind="diagnose")
+        self.invoke("intake-handover", self.handover)
+        code, rows, _ = self.invoke("route", "item-1")
+        self.assertEqual(code, 1)
+        self.assertEqual(rows[0]["reason"], "graph_not_accepted")
+
+    def test_review_handover_plans_single_node_without_implement_writer(self):
+        self.seed_writer_receipt()
+        self.write_handover()
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        code, rows, _ = self.invoke("plan", "item-1")
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[0]["nodes"], ["item-1"])
+
+    def test_writer_family_binding_comes_from_graph_accepted_not_handover_writer(self):
+        self.seed_writer_receipt(family="openai")
+        self.write_handover(writer={"actual_family": "anthropic", "verified": True, "verified_by": "ledger", "status": "verified"}, writer_node={"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "anthropic", "mainline": "writer-main"})
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        accepted = next(event for event in Ledger(self.state).read_events() if event["type"] == "graph_accepted")
+        self.assertEqual(accepted["family"], "openai")
+        scheduler = cli._scheduler_for(Ledger(self.state).read_events(), Ledger(self.state), "item-1")
+        self.assertEqual(scheduler.nodes["item-1"]["writer"]["actual_family"], "openai")
+
+    def test_plan_rejects_already_rejected_handover(self):
+        self.write_handover(kind="diagnose")
+        self.invoke("intake-handover", self.handover)
+        ledger = Ledger(self.state)
+        ledger.append({"type": "graph_rejected", "node": "item-1", "reason": "test"})
+        code, rows, _ = self.invoke("plan", "item-1")
+        self.assertEqual(code, 2)
+        self.assertIn("handover already planned", rows[0]["error"])
+
+    def test_next_does_not_claim_unplanned_graph(self):
+        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=[{"id": "split-a", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}])
+        self.invoke("intake-handover", self.handover)
+        code, rows, _ = self.invoke("next")
+        self.assertEqual(code, 0)
+        self.assertFalse(rows[0]["claimable"])
+        self.assertFalse(any(event.get("type") == "claim" for event in Ledger(self.state).read_events()))
+
+    def test_local_only_handover_routes_only_local_or_blocks(self):
+        self.seed_writer_receipt()
+        self.write_handover(data_level="local_only")
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        self.invoke("next")
+        config = json.loads((Path(__file__).parent / "fixtures" / "cli" / "config.json").read_text())
+        snapshot = json.loads((Path(__file__).parent / "fixtures" / "cli" / "snapshot.json").read_text())
+        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        with patch("workro.cli.load_config", return_value=config), patch("workro.cli.readings.snapshot", return_value=snapshot):
+            code, rows, _ = self.invoke("route", "item-1")
+        if code == 0:
+            self.assertEqual(rows[0]["decision"]["placement"], "local")
+        else:
+            self.assertEqual(rows[0]["reason"], "data_level_local_only")
+            self.assertFalse(any(event.get("type") == "route" for event in Ledger(self.state).read_events()))
+
+    def test_phi_handover_data_level_blocks_cloud_only_routing(self):
+        self.seed_writer_receipt()
+        self.write_handover(data_level="phi")
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        self.invoke("next")
+        config = json.loads((Path(__file__).parent / "fixtures" / "cli" / "config.json").read_text())
+        config["lanes"]["lanes"] = [{
+            "id": "agy-cloud",
+            "agent": "agy",
+            "account_lane": "agy",
+            "placement": "agy_cloud",
+            "priority": 0,
+            "key": "direct",
+            "status": "live",
+            "entry": "fixture entry",
+            "submit_point": "fixture submit",
+            "reject_codes": [17],
+            "probe": "fixture probe",
+            "source": "default-unsourced",
+        }]
+        config["repo_policy"] = {
+            "version": 1,
+            "sha256": "a" * 64,
+            "repos": {"example/repo": {"local_only": False}},
+        }
+        snapshot = json.loads((Path(__file__).parent / "fixtures" / "cli" / "snapshot.json").read_text())
+        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        with patch("workro.cli.load_config", return_value=config), patch("workro.cli.readings.snapshot", return_value=snapshot):
+            code, rows, _ = self.invoke("route", "item-1")
+        self.assertEqual(code, 1)
+        self.assertEqual(rows[0]["reason"], "data_level_local_only")
+        self.assertFalse(any(event.get("type") == "route" for event in Ledger(self.state).read_events()))
+
+    def test_route_refuses_unclaimed_node_with_json_reason(self):
+        self._prepare_route()
+        ledger = Ledger(self.state)
+        ledger.append({"type": "release", "node": "item-1", "fence": self._claim_fence(), "reason": "test"})
+        before = len(ledger.read_events())
+        code, rows, _ = self.invoke("route", "item-1")
+        self.assertEqual(code, 1)
+        self.assertEqual(rows[0]["reason"], "node_not_claimed")
+        self.assertEqual(len(ledger.read_events()), before)
+
+    def test_route_refuses_unknown_node(self):
+        self._prepare_route()
+        code, rows, _ = self.invoke("route", "missing")
+        self.assertEqual(code, 1)
+        self.assertEqual(rows[0]["reason"], "unknown_node")
+
+    def test_route_refuses_done_node(self):
+        self._prepare_route()
+        fence = self._claim_fence()
+        Ledger(self.state).append_many([
+            {"type": "submit", "node": "item-1", "attempt": 1, "fence": fence, "timestamp": 1, "state": "submitted", "status": "submitted", "sample_ref": "ctx_done_0001"},
+            {"type": "receipt", "node": "item-1", "attempt": 1, "fence": fence, "timestamp": 2, "state": "completed", "status": "completed", "exit_code": 0, "sample_ref": "ctx_done_0001", "family": "anthropic"},
+        ])
+        code, rows, _ = self.invoke("route", "item-1")
+        self.assertEqual(code, 1)
+        self.assertEqual(rows[0]["reason"], "node_not_claimed")
+
+    def test_route_refuses_unknown_submitted_node(self):
+        self._prepare_route()
+        Ledger(self.state).append({"type": "unknown_submitted", "node": "item-1", "attempt": 1, "fence": self._claim_fence(), "timestamp": 1, "reason": "timeout"})
+        code, rows, _ = self.invoke("route", "item-1")
+        self.assertEqual(code, 1)
+        self.assertEqual(rows[0]["reason"], "node_not_claimed")
+
+    def test_route_refuses_blocked_review_and_returns_exclusions(self):
+        self.seed_writer_receipt()
+        self.write_handover(writer={"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"}, writer_node={"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "google", "mainline": "writer-main"})
+        self.invoke("intake-handover", self.handover)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        Ledger(self.state).append({"type": "claim", "node": "item-1", "attempt": 1, "fence": self._claim_fence(), "timestamp": 0, "lease_until": 100, "status": "claimed"})
+        with patch("workro.cli.Scheduler.review_exclusion", return_value={"blocked": True, "reason": "synthetic_block", "excluded": {"google"}, "eligible": set()}):
+            code, rows, _ = self.invoke("route", "item-1")
+        self.assertEqual(code, 1)
+        self.assertEqual(rows[0]["reason"], "synthetic_block")
+        self.assertIn("excluded", rows[0])
+
+    def test_g1_route_refusal_includes_excluded_list(self):
+        self._prepare_route()
+        fixture_dir = Path(__file__).parent / "fixtures" / "cli"
+        config = json.loads((fixture_dir / "config.json").read_text(encoding="utf-8"))
+        snapshot = json.loads((fixture_dir / "snapshot.json").read_text(encoding="utf-8"))
+        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        snapshot["local"] = {"active_workers": 9, "external_procs": 2, "state": "exhausted"}
+        for lane in config["lanes"]["lanes"]:
+            if lane.get("placement") != "local":
+                lane["status"] = "stopped"
+        with patch("workro.cli.load_config", return_value=config), patch("workro.cli.readings.snapshot", return_value=snapshot):
+            code, rows, _ = self.invoke("route", "item-1")
+        self.assertEqual(code, 1, rows)
+        self.assertFalse(rows[0]["routed"])
+        # Review nodes blocked solely by local_capacity now return backpressure instead of no_legal_candidate.
+        self.assertEqual(rows[0]["reason"], "backpressure")
+        self.assertIsInstance(rows[0].get("excluded"), list)
+        self.assertTrue(
+            any(entry.get("reason") == "local_capacity" for entry in rows[0]["excluded"]),
+            rows[0],
+        )
+        self.assertFalse(any(e.get("type") == "route" for e in Ledger(self.state).read_events()))
+
+    def test_route_refuses_writer_family_mismatch(self):
+        self.seed_writer_receipt(family="anthropic")
+        self.write_handover(writer={"actual_family": "anthropic", "verified": True, "verified_by": "ledger", "status": "verified"}, writer_node={"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "anthropic", "mainline": "writer-main"})
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        self.invoke("next")
+        Ledger(self.state).append({"type": "receipt", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 1, "status": "accepted", "family": "google"})
+        code, rows, _ = self.invoke("route", "item-1")
+        self.assertEqual(code, 1)
+        self.assertEqual(rows[0]["reason"], "writer_family_mismatch")
+        self.assertEqual(rows[0]["excluded"], [])
+
+    def test_ruling3_writer_binding_ignores_earlier_failed_attempt_family(self):
+        # Writer-1 failed attempt 1 on google, then succeeded attempt 2 on openai.
+        # Review binding must use attempt 2 ("openai") and ignore attempt 1's failed "google" events.
+        Ledger(self.state).append_many([
+            {"type": "claim", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 1, "lease_until": 600, "status": "claimed"},
+            {"type": "route", "node": "writer-1", "attempt": 1, "fence": 1, "placement": "local", "lane": "agy-local", "family": "google", "single_legal_candidate": True, "reason": "routed"},
+            {"type": "submit", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 2, "placement": "local_orca_worker", "family": "google", "state": "submitted", "status": "submitted", "sample_ref": "ctx_w_fail_1"},
+            {"type": "receipt", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 3, "placement": "local_orca_worker", "state": "failed", "status": "failed", "exit_code": 1, "sample_ref": "ctx_w_fail_1", "family": "google"},
+            {"type": "claim", "node": "writer-1", "attempt": 2, "fence": 2, "timestamp": 4, "lease_until": 600, "status": "claimed"},
+            {"type": "route", "node": "writer-1", "attempt": 2, "fence": 2, "placement": "local", "lane": "codex-local", "family": "openai", "single_legal_candidate": True, "reason": "routed"},
+            {"type": "submit", "node": "writer-1", "attempt": 2, "fence": 2, "timestamp": 5, "placement": "local_orca_worker", "family": "openai", "state": "submitted", "status": "submitted", "sample_ref": "ctx_w_ok_2"},
+            {"type": "receipt", "node": "writer-1", "attempt": 2, "fence": 2, "timestamp": 6, "placement": "local_orca_worker", "state": "completed", "status": "completed", "exit_code": 0, "sample_ref": "ctx_w_ok_2", "family": "openai"},
+        ])
+        self.write_handover(writer={"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"})
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        accepted = next(e for e in Ledger(self.state).read_events() if e["type"] == "graph_accepted")
+        self.assertEqual(accepted["family"], "openai")
+        self.assertEqual(self.invoke("next")[0], 0)
+
+        fixture_dir = Path(__file__).parent / "fixtures" / "cli"
+        config = json.loads((fixture_dir / "config.json").read_text(encoding="utf-8"))
+        snapshot = json.loads((fixture_dir / "snapshot.json").read_text(encoding="utf-8"))
+        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        with patch("workro.cli.load_config", return_value=config), patch("workro.cli.readings.snapshot", return_value=snapshot):
+            code, rows, _ = self.invoke("route", "item-1")
+        self.assertEqual(code, 0, rows)
+        self.assertNotEqual(rows[0]["decision"]["family"], "openai")
+        self.assertTrue(
+            any(e.get("reason") == "writer_family" and "codex-local" in e.get("cand", "") for e in rows[0]["decision"]["excluded"]),
+            rows[0]["decision"]["excluded"],
+        )
+
+    def test_ruling5_every_route_refusal_includes_excluded_array(self):
+        # 1. graph_not_accepted
+        c1, r1, _ = self.invoke("route", "item-1")
+        self.assertEqual((c1, r1[0]["routed"], r1[0]["reason"], r1[0]["excluded"]), (1, False, "graph_not_accepted", []))
+        # 2. unknown_node & node_not_claimed
+        self.seed_writer_receipt(family="google")
+        self.write_handover()
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        c2, r2, _ = self.invoke("route", "missing-node")
+        self.assertEqual((c2, r2[0]["routed"], r2[0]["reason"], r2[0]["excluded"]), (1, False, "unknown_node", []))
+        c3, r3, _ = self.invoke("route", "item-1")
+        self.assertEqual((c3, r3[0]["routed"], r3[0]["reason"], r3[0]["excluded"]), (1, False, "node_not_claimed", []))
+        # 3. already_submitted
+        self.assertEqual(self.invoke("next")[0], 0)
+        fence = self._claim_fence("item-1")
+        Ledger(self.state).append({
+            "type": "submit", "node": "item-1", "attempt": 1, "fence": fence, "timestamp": 10,
+            "placement": "local_orca_worker", "family": "openai",
+            "state": "submitted", "status": "submitted", "sample_ref": "ctx_sub_1",
+        })
+        c4, r4, _ = self.invoke("route", "item-1")
+        self.assertEqual((c4, r4[0]["routed"], r4[0]["reason"], r4[0]["excluded"]), (1, False, "already_submitted", []))
+
+    def test_superseded_pre_submit_route_ignored_on_review_route(self):
+        # Within one attempt/fence: route google -> route openai -> submit openai -> complete.
+        # Review must bind openai (from the submit record) and ignore the superseded google route.
+        Ledger(self.state).append_many([
+            {"type": "claim", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 1, "lease_until": 600, "status": "claimed"},
+            {"type": "route", "node": "writer-1", "attempt": 1, "fence": 1, "placement": "local", "lane": "agy-local", "family": "google", "single_legal_candidate": True, "reason": "routed"},
+            {"type": "route", "node": "writer-1", "attempt": 1, "fence": 1, "placement": "local", "lane": "codex-local", "family": "openai", "single_legal_candidate": True, "reason": "routed"},
+            {"type": "submit", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 2, "placement": "local_orca_worker", "family": "openai", "state": "submitted", "status": "submitted", "sample_ref": "ctx_superseded_1"},
+            {"type": "receipt", "node": "writer-1", "attempt": 1, "fence": 1, "timestamp": 3, "placement": "local_orca_worker", "state": "completed", "status": "completed", "exit_code": 0, "sample_ref": "ctx_superseded_1", "family": "openai"},
+        ])
+        self.write_handover(writer={"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"})
+        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+        self.assertEqual(self.invoke("next")[0], 0)
+
+        fixture_dir = Path(__file__).parent / "fixtures" / "cli"
+        base_config = json.loads((fixture_dir / "config.json").read_text(encoding="utf-8"))
+        snapshot = json.loads((fixture_dir / "snapshot.json").read_text(encoding="utf-8"))
+        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+
+        # 1. With only openai reviewer live -> refused with writer_family exclusion.
+        openai_only_cfg = json.loads(json.dumps(base_config))
+        openai_only_cfg["lanes"]["lanes"] = [
+            lane for lane in openai_only_cfg["lanes"]["lanes"] if lane.get("id") == "codex-local"
+        ]
+        with patch("workro.cli.load_config", return_value=openai_only_cfg), patch("workro.cli.readings.snapshot", return_value=snapshot):
+            rc_ref, rows_ref, _ = self.invoke("route", "item-1")
+        self.assertEqual(rc_ref, 1, rows_ref)
+        self.assertFalse(rows_ref[0]["routed"])
+        self.assertEqual(rows_ref[0]["reason"], "no_legal_candidate")
+        self.assertTrue(
+            any(e.get("reason") == "writer_family" and "codex-local" in e.get("cand", "") for e in rows_ref[0]["excluded"]),
+            rows_ref[0],
+        )
+
+        # 2. With google reviewer live -> succeeds and routes to google (excluding openai).
+        google_and_openai_cfg = json.loads(json.dumps(base_config))
+        google_and_openai_cfg["lanes"]["lanes"] = [
+            lane for lane in google_and_openai_cfg["lanes"]["lanes"] if lane.get("id") in ("codex-local", "agy-local")
+        ]
+        with patch("workro.cli.load_config", return_value=google_and_openai_cfg), patch("workro.cli.readings.snapshot", return_value=snapshot):
+            rc_ok, rows_ok, _ = self.invoke("route", "item-1")
+        self.assertEqual(rc_ok, 0, rows_ok)
+        self.assertTrue(rows_ok[0]["routed"])
+        self.assertEqual(rows_ok[0]["decision"]["family"], "google")
+        self.assertTrue(
+            any(e.get("reason") == "writer_family" and "codex-local" in e.get("cand", "") for e in rows_ok[0]["decision"]["excluded"]),
+            rows_ok[0]["decision"]["excluded"],
+        )
+
+    def test_status_and_w3_stubs(self):
+        self.assertEqual(self.invoke("status")[0], 0)
+        self.assertEqual(self.invoke("reconcile")[0], 1)
+        self.assertEqual(self.invoke("export")[0], 0)
+
+    def test_export_end_to_end_stdout_and_output_file(self):
+        Ledger(self.state).append_many([
+            {"type": "handover", "node": "h-1", "repo": "example/repo", "timestamp": "2026-12-09T10:00:00Z"},
+            {"type": "claim", "node": "h-1", "attempt": 1, "fence": 1},
+            {"type": "receipt", "node": "h-1", "attempt": 1, "fence": 1, "status": "failed", "exit_code": 1},
+            {"type": "claim", "node": "h-1", "attempt": 2, "fence": 2},
+            {"type": "pr_opened", "node": "h-1", "repo": "example/repo", "pr_number": 7, "timestamp": "2026-12-09T10:05:00Z"},
+            {"type": "merge", "node": "h-1", "repo": "example/repo", "pr_number": 7, "status": "merged", "exit_code": 0, "timestamp": "2026-12-09T10:20:00Z"},
+        ])
+        lock_path = os.path.join(self.state, "ledger.jsonl.lock")
+        os.unlink(lock_path)
+        code, rows, err = self.invoke("export")
+        self.assertEqual((code, err), (0, ""))
+        self.assertFalse(os.path.exists(lock_path))
+        self.assertEqual(rows, [{
+            "handovers": [{
+                "elapsed_handover_to_merge_s": 1200.0,
+                "handover_id": "h-1",
+                "handover_time": "2026-12-09T10:00:00Z",
+                "merge_time": "2026-12-09T10:20:00Z",
+                "pr_open_time": "2026-12-09T10:05:00Z",
+                "rework_rounds": 1,
+                "status": "merged",
+            }],
+            "summary": {"merged": 1, "total": 1, "unverified": 0},
+        }])
+        out_file = os.path.join(self.tmp.name, "export.json")
+        from io import StringIO
+        out, err_buf = StringIO(), StringIO()
+        with patch("sys.stdout", out), patch("sys.stderr", err_buf):
+            code = cli.main(["export", "--state-dir", self.state, "--output", out_file])
+        self.assertEqual((code, out.getvalue(), err_buf.getvalue()), (0, "", ""))
+        self.assertEqual(json.loads(Path(out_file).read_text(encoding="utf-8")), rows[0])
+
+    def test_export_invalid_state_dir_fails_nonzero(self):
+        bad_state = os.path.join(self.tmp.name, "not-a-dir")
+        Path(bad_state).write_text("x", encoding="utf-8")
+        out_file = os.path.join(self.tmp.name, "never.json")
+        with patch.object(self, "state", bad_state):
+            code, rows, err = self.invoke("export", "-o", out_file)
+        self.assertEqual(code, 2)
+        self.assertIn("directory", err)
+        self.assertIn("directory", rows[0]["error"])
+        self.assertFalse(os.path.exists(out_file))
+
+    def test_status_replays_node_state_lease_fence_and_unknown(self):
+        ledger = Ledger(self.state)
+        ledger.append_many([
+            {"type": "claim", "node": "node-1", "node_type": "diagnose", "attempt": 1, "fence": 9, "timestamp": 10, "lease_until": 30, "status": "claimed", "agent": "fixture-agent"},
+            {"type": "unknown_submitted", "node": "node-2", "fence": 10, "timestamp": 11, "reason": "uncertain submission"},
+        ])
+        code, rows, _ = self.invoke("status")
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[0]["nodes"]["node-1"], {"state": "claimed", "lease_holder": "fixture-agent", "lease_until": 30, "fence": 9, "unknown_submitted": False})
+        self.assertTrue(rows[0]["nodes"]["node-2"]["unknown_submitted"])
+
+    def test_status_keeps_unknown_submitted_after_attempted_claim(self):
+        ledger = Ledger(self.state)
+        ledger.append_many([
+            {"type": "claim", "node": "node-1", "node_type": "diagnose", "attempt": 1, "fence": 9, "timestamp": 10, "lease_until": 30, "status": "claimed"},
+            {"type": "unknown_submitted", "node": "node-1", "fence": 9, "timestamp": 11, "reason": "uncertain submission"},
+        ])
+        code, rows, _ = self.invoke("status")
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[0]["nodes"]["node-1"]["state"], "unknown_submitted")
+        self.assertTrue(rows[0]["nodes"]["node-1"]["unknown_submitted"])
+
+
+
+class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
+    REPO = "example/repo"
+
+    def test_happy_path_route_dispatch_report_accept_open_pr(self):
+        self.intake_plan_claim()
+        code, rows, _ = self.route_node("impl-1")
+        self.assertEqual(code, 0, rows)
+        self.assertTrue(rows[0]["routed"])
+
+        runner, calls = self.make_runner(pr_number=77)
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(code, 0, rows)
+        self.assertTrue(rows[0]["dispatched"] and rows[0]["status"] == "submitted")
+        worktree_path = Path(rows[0]["worktree_path"])
+        self.assertTrue(worktree_path.is_dir())
+
+        (worktree_path / "src" / "app.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
+        self.git(worktree_path, "add", "src/app.py")
+        self.git(worktree_path, "commit", "-m", "update answer to 42")
+        tip_sha = self.git(worktree_path, "rev-parse", "HEAD")
+
+        self.report_file.write_text(
+            json.dumps({"dispatch_id": self.DISPATCH_ID, "node_id": "impl-1", "task_id": "impl-1", "attempt_id": 1, "exit_code": 0}),
+            encoding="utf-8",
+        )
+        code, rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
+        self.assertEqual(code, 0, rows)
+        self.assertTrue(rows[0]["reported"] and rows[0]["status"] == "completed")
+
+        self.seed_trusted_review(worktree_path, tip_sha, review_node="rev-1")
+
+        code, rows, _ = self.invoke("accept", "impl-1", "--review-node", "rev-1", runner=runner)
+        self.assertEqual(code, 0, rows)
+        self.assertTrue(rows[0]["accepted"] and rows[0]["event_type"] == "accept")
+
+        code, rows, _ = self.invoke("open-pr", "impl-1", "--branch", "feat/demo", "--title", "demo PR", "--body", "demo body", runner=runner)
+        self.assertEqual(code, 0, rows)
+        self.assertTrue(rows[0]["opened"])
+        self.assertEqual(rows[0]["pr_url"], f"https://github.com/{self.REPO}/pull/77")
+
+        events = Ledger(self.state).read_events()
+        self.assertEqual(
+            [ev["type"] for ev in events],
+            ["handover", "graph_accepted", "claim", "route", "claim", "submit", "receipt", "worker_release", "accept", "accept", "pr_opened"],
+        )
+        self.assertEqual(events[3]["fence"], 1)
+        self.assertEqual((events[8]["node_type"], events[9]["node_type"], events[10]["pr_number"]), ("review", "implement", 77))
+        for ev in events:
+            self.assertEqual(validate_event(ev), ev)
+        self.assertTrue(any(c[:3] == ["orca", "orchestration", "worker-start"] for c, _ in calls))
+        self.assertTrue(any(c[:3] == ["gh", "pr", "create"] for c, _ in calls))
+        self.assertTrue(any(c[:3] == ["gh", "pr", "view"] for c, _ in calls))
+
+        _, status_rows, _ = self.invoke("status")
+        self.assertEqual(status_rows[0]["nodes"]["impl-1"]["state"], "done")
+        self.assertEqual(status_rows[0]["unknown_submitted"], 0)
+
+    def test_cli_accept_readonly_review_node_then_writer_accept(self):
+        split = [
+            {
+                "id": "impl-1", "type": "implement", "risk": "small", "hard_deps": [],
+                "owned_files": ["src/app.py"],
+                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
+            },
+            {
+                "id": "rev-1", "type": "review", "risk": "small", "hard_deps": ["impl-1"],
+                "review_of": "impl-1", "owned_files": [], "data": {},
+            },
+        ]
+        self.intake_plan_claim(item_ref="item-split", draft_split=split)
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        runner, _ = self.make_runner(pr_number=88)
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(code, 0, rows)
+        wt = Path(rows[0]["worktree_path"])
+        (wt / "src" / "app.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
+        self.git(wt, "add", "src/app.py")
+        self.git(wt, "commit", "-m", "update answer")
+        tip_sha = self.git(wt, "rev-parse", "HEAD")
+
+        self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
+        self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
+
+        # Claim rev-1 and record its audit + bound submit + completed receipt, then accept rev-1 via CLI.
+        next_code, next_rows, _ = self.invoke("next")
+        self.assertEqual((next_code, next_rows[0]["node"]), (0, "rev-1"))
+        rev_fence = next_rows[0]["fence"]
+        review_wt = self.root / "review-wt"
+        subprocess.run(
+            ["git", "clone", "--no-local", "--no-hardlinks", str(wt), str(review_wt)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+        )
+        self.git(review_wt, "checkout", "--detach", tip_sha)
+        diff_sha, diff_text, diff_err = workro_accept.compute_diff_sha256(review_wt, self.base_sha, tip_sha)
+        self.assertIsNone(diff_err)
+        (review_wt / "verdict.json").write_text(
+            json.dumps({"repo": self.REPO, "base": self.base_sha, "tip": tip_sha, "diff_sha256": diff_sha, "verdict": "approve"}),
+            encoding="utf-8",
+        )
+        ledger = Ledger(self.state)
+        cap = workro_accept.capture_review_audit(
+            ledger=ledger, node="rev-1", session="sess-rev-1", repo=self.REPO,
+            base_sha=self.base_sha, tip_sha=tip_sha, diff_sha256=diff_sha,
+            audit_argv=["/opt/workro-example/bin/audit-entry.sh", "--dump"],
+            runner=lambda argv, cwd=None, env=None, timeout=None: workro_accept.CommandResult(
+                0,
+                json.dumps({
+                    "session": "sess-rev-1", "node": "rev-1", "repo": self.REPO,
+                    "base": self.base_sha, "tip": tip_sha, "diff_sha256": diff_sha,
+                    "commands": [{"command": f"git diff {self.base_sha}..{tip_sha}", "exit_code": 0, "stdout": diff_text}],
+                    "model_identity": {"requested": "claude-sonnet-4-6", "served": "claude-sonnet-4-6", "swapped": False},
+                }),
+                "",
+            ),
+        )
+        self.assertTrue(cap.ok, cap)
+        rev_common = {
+            "node": "rev-1", "graph": "rev-1", "feature": "rev-1", "node_type": "review",
+            "placement": "local_audit", "agent": "claude", "model": "claude-sonnet-4-6",
+            "effort": "high", "account": "acct-d1", "family": "anthropic",
+            "attempt": 1, "fence": rev_fence, "repo": self.REPO, "sha": self.base_sha, "timestamp": 10,
+        }
+        ledger.append_many([
+            {"type": "submit", **rev_common, "state": "submitted", "status": "submitted"},
+            {"type": "receipt", **rev_common, "state": "completed", "status": "completed", "exit_code": 0},
+        ])
+        # E2: --review-node is not applicable to a review node -> refused before write, ledger byte-identical.
+        rev_before_bytes = self.ledger_bytes()
+        bad_rev_code, bad_rev_rows, _ = self.invoke(
+            "accept", "rev-1", "--worktree", str(review_wt), "--verdict-file", "verdict.json",
+            "--expected-tip", tip_sha, "--review-node", "rev-other", runner=runner,
+        )
+        self.assertEqual((bad_rev_code, bad_rev_rows[0]["accepted"], bad_rev_rows[0]["reason"]), (1, False, "invalid_review_node"))
+        self.assertEqual(self.ledger_bytes(), rev_before_bytes)
+
+        code, rows, _ = self.invoke(
+            "accept", "rev-1", "--worktree", str(review_wt), "--verdict-file", "verdict.json",
+            "--expected-tip", tip_sha, runner=runner,
+        )
+        self.assertEqual(code, 0, rows)
+        self.assertTrue(rows[0]["accepted"])
+
+        # Auto-discover rev-1 from the graph when accepting impl-1 without --review-node.
+        code, rows, _ = self.invoke("accept", "impl-1", runner=runner)
+        self.assertEqual(code, 0, rows)
+        self.assertTrue(rows[0]["accepted"])
+
+    def test_c1_failed_receipt_never_marks_done_or_unlocks_dependent(self):
+        split = [
+            {
+                "id": "impl-1", "type": "implement", "risk": "small", "hard_deps": [],
+                "owned_files": ["src/app.py"],
+                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
+            },
+            {
+                "id": "impl-2", "type": "implement", "risk": "small", "hard_deps": ["impl-1"],
+                "owned_files": ["src/part2.py"],
+                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
+            },
+        ]
+        self.intake_plan_claim(item_ref="item-c1", draft_split=split)
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        runner, _ = self.make_runner()
+        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+
+        self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 1}), encoding="utf-8")
+        rep_code, rep_rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
+        self.assertEqual(rep_code, 1)
+        self.assertEqual((rep_rows[0]["status"], rep_rows[0]["exit_code"]), ("failed", 1))
+
+        _, status_rows, _ = self.invoke("status")
+        self.assertEqual(status_rows[0]["nodes"]["impl-1"]["state"], "failed")
+        self.assertNotEqual(status_rows[0]["nodes"]["impl-1"]["state"], "done")
+
+        ledger = Ledger(self.state)
+        sched = cli._scheduler_for(ledger.read_events(), ledger)
+        snap = sched._replay_locked()
+        self.assertFalse(snap["states"]["impl-1"]["done"])
+        self.assertEqual(snap["states"]["impl-1"]["status"], "failed")
+        self.assertNotIn("impl-2", [n["id"] for n in sched.ready(now=0)])
+        with self.assertRaises(GraphError):
+            sched.claim("impl-2", now=0)
+
+        # `workro next` must NOT claim impl-2; it re-claims impl-1 for attempt 2.
+        next_code, next_rows, _ = self.invoke("next")
+        self.assertEqual(next_code, 0)
+        self.assertEqual(next_rows[0]["node"], "impl-1")
+        self.assertEqual((next_rows[0]["attempt"], next_rows[0]["fence"]), (2, 2))
+
+    def test_d1_scheduler_receipt_requires_submit_attempt_dispatch_exit_and_explicit_success(self):
+        split = [
+            {
+                "id": "impl-1", "type": "implement", "risk": "small", "hard_deps": [],
+                "owned_files": ["src/app.py"],
+                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
+            },
+            {
+                "id": "impl-2", "type": "implement", "risk": "small", "hard_deps": ["impl-1"],
+                "owned_files": ["src/part2.py"],
+                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
+            },
+        ]
+        submit_ev = {
+            "type": "submit", "node": "impl-1", "attempt": 1, "fence": 1, "timestamp": 5,
+            "placement": "local_orca_worker", "state": "submitted", "status": "submitted",
+            "sample_ref": self.DISPATCH_ID,
+        }
+        good_rec = {
+            "type": "receipt", "node": "impl-1", "attempt": 1, "fence": 1, "timestamp": 6,
+            "state": "completed", "status": "completed", "exit_code": 0,
+            "sample_ref": self.DISPATCH_ID, "family": "openai",
+        }
+        defective_cases = (
+            ("missing_submit", False, dict(good_rec)),
+            ("wrong_attempt", True, {**good_rec, "attempt": 2}),
+            ("missing_attempt", True, {k: v for k, v in good_rec.items() if k != "attempt"}),
+            ("wrong_dispatch_id", True, {**good_rec, "sample_ref": "ctx_wrong_9999"}),
+            ("missing_dispatch_id", True, {k: v for k, v in good_rec.items() if k != "sample_ref"}),
+            ("missing_exit_code", True, {k: v for k, v in good_rec.items() if k != "exit_code"}),
+            ("nonzero_exit_code", True, {**good_rec, "exit_code": 1}),
+            ("non_explicit_status", True, {**good_rec, "status": "accepted", "state": "accepted"}),
+            ("non_completed_state", True, {**good_rec, "state": "submitted"}),
+        )
+        for label, include_submit, rec_ev in defective_cases:
+            with self.subTest(label=label):
+                self.tearDown()
+                self.setUp()
+                self.intake_plan_claim(item_ref="item-d1", draft_split=split)
+                ledger = Ledger(self.state)
+                if include_submit:
+                    ledger.append(submit_ev)
+                ledger.append(rec_ev)
+                sched = cli._scheduler_for(ledger.read_events(), ledger)
+                self.assertFalse(sched._replay_locked()["states"]["impl-1"]["done"])
+                self.assertNotIn("impl-2", [n["id"] for n in sched.ready(now=0)])
+                _, status_rows, _ = self.invoke("status")
+                self.assertNotEqual(status_rows[0]["nodes"]["impl-1"]["state"], "done")
+
+        # Only a complete bound success receipt marks done and unlocks impl-2.
+        self.tearDown()
+        self.setUp()
+        self.intake_plan_claim(item_ref="item-d1", draft_split=split)
+        ledger = Ledger(self.state)
+        ledger.append_many([submit_ev, good_rec])
+        sched = cli._scheduler_for(ledger.read_events(), ledger)
+        self.assertTrue(sched._replay_locked()["states"]["impl-1"]["done"])
+        self.assertIn("impl-2", [n["id"] for n in sched.ready(now=0)])
+        _, status_rows, _ = self.invoke("status")
+        self.assertEqual(status_rows[0]["nodes"]["impl-1"]["state"], "done")
+
+    def test_d2_total_prewrite_report_validation_and_later_valid_report_succeeds(self):
+        self.intake_plan_claim()
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        runner, _ = self.make_runner()
+        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+        before_bytes = self.ledger_bytes()
+
+        bad_reports = (
+            ("unknown_family", {"dispatch_id": self.DISPATCH_ID, "exit_code": 0, "family": "bogus"}, "worker_report_invalid_family"),
+            ("family_mismatch", {"dispatch_id": self.DISPATCH_ID, "exit_code": 0, "family": "anthropic"}, "worker_report_family_mismatch"),
+            ("timeout_missing_dispatch_id", {"timeout": True}, "worker_report_dispatch_id_mismatch"),
+            ("timeout_wrong_dispatch_id", {"timeout": True, "dispatch_id": "ctx_wrong_9999"}, "worker_report_dispatch_id_mismatch"),
+            ("timeout_wrong_node_id", {"timeout": True, "dispatch_id": self.DISPATCH_ID, "node_id": "other-node"}, "worker_report_identity_mismatch"),
+            ("timeout_wrong_attempt", {"timeout": True, "dispatch_id": self.DISPATCH_ID, "attempt": 2}, "worker_report_identity_mismatch"),
+            ("timeout_wrong_attempt_id", {"timeout": True, "dispatch_id": self.DISPATCH_ID, "attempt_id": 2}, "worker_report_identity_mismatch"),
+            ("timeout_wrong_family", {"timeout": True, "dispatch_id": self.DISPATCH_ID, "family": "anthropic"}, "worker_report_family_mismatch"),
+            ("invalid_served_model", {"dispatch_id": self.DISPATCH_ID, "exit_code": 0, "served_model": ""}, "worker_report_invalid_model"),
+            ("invalid_account_handle", {"dispatch_id": self.DISPATCH_ID, "exit_code": 0, "account_handle": "unknown"}, "worker_report_invalid_account"),
+            ("missing_exit_code", {"dispatch_id": self.DISPATCH_ID}, "worker_report_missing_exit_code"),
+            ("wrong_dispatch_id", {"dispatch_id": "ctx_wrong_9999", "exit_code": 0}, "worker_report_dispatch_id_mismatch"),
+        )
+        for label, doc, expected_reason in bad_reports:
+            with self.subTest(label=label):
+                self.report_file.write_text(json.dumps(doc), encoding="utf-8")
+                code, rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
+                self.assertEqual((code, rows[0]["reported"], rows[0]["reason"]), (1, False, expected_reason))
+                self.assertEqual(self.ledger_bytes(), before_bytes)
+
+        # Later legitimate report still succeeds on the same attempt.
+        self.report_file.write_text(
+            json.dumps({
+                "dispatch_id": self.DISPATCH_ID, "node_id": "impl-1", "task_id": "impl-1",
+                "attempt_id": 1, "family": "openai", "exit_code": 0,
+            }),
+            encoding="utf-8",
+        )
+        ok_code, ok_rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
+        self.assertEqual((ok_code, ok_rows[0]["reported"], ok_rows[0]["status"]), (0, True, "completed"))
+
+    def test_d3_accept_invalid_args_byte_identical_and_out_of_scope_appends_one_line(self):
+        self.intake_plan_claim()
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        runner, _ = self.make_runner(pr_number=91)
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(code, 0, rows)
+        wt1 = Path(rows[0]["worktree_path"])
+        (wt1 / "src" / "app.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
+        (wt1 / "src" / "other.py").write_text("VALUE = 999\n", encoding="utf-8")
+        self.git(wt1, "add", "src/app.py", "src/other.py")
+        self.git(wt1, "commit", "-m", "out of scope edit")
+        tip1 = self.git(wt1, "rev-parse", "HEAD")
+        self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
+        self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
+        self.seed_trusted_review(wt1, tip1, review_node="rev-1")
+
+        # Byte baseline captured BEFORE invoking accept.
+        before_bytes = self.ledger_bytes()
+        for label, extra_args, expected_reason in (
+            ("invalid_base_sha", ("--base-sha", "not-a-valid-sha"), "invalid_base_sha"),
+            ("invalid_expected_tip", ("--expected-tip", "not-a-valid-tip"), "invalid_expected_tip"),
+            ("invalid_worktree", ("--worktree", str(self.root / "does-not-exist")), "invalid_worktree"),
+            ("invalid_review_node", ("--review-node", ""), "invalid_review_node"),
+            ("verdict_file_on_implement_node", ("--verdict-file", "verdict.json"), "invalid_verdict_file"),
+        ):
+            with self.subTest(label=label):
+                bad_code, bad_rows, _ = self.invoke("accept", "impl-1", *extra_args, runner=runner)
+                self.assertEqual((bad_code, bad_rows[0]["accepted"], bad_rows[0]["reason"]), (1, False, expected_reason))
+                self.assertEqual(self.ledger_bytes(), before_bytes)
+
+        # Out-of-scope verdict appends EXACTLY ONE reject line and does not block attempt 2.
+        rej_code, rej_rows, _ = self.invoke("accept", "impl-1", "--review-node", "rev-1", runner=runner)
+        self.assertEqual((rej_code, rej_rows[0]["accepted"], rej_rows[0]["reason"], rej_rows[0]["event_type"]), (1, False, "out_of_scope_change", "reject"))
+        after_bytes = self.ledger_bytes()
+        self.assertTrue(after_bytes.startswith(before_bytes))
+        appended_lines = after_bytes[len(before_bytes):].splitlines()
+        self.assertEqual(len(appended_lines), 1)
+        appended_ev = json.loads(appended_lines[0].decode("utf-8"))
+        self.assertEqual((appended_ev["type"], appended_ev["reason"]), ("reject", "out_of_scope_change"))
+
+        # Attempt 2 succeeds cleanly.
+        self.assertEqual(self.invoke("next")[1][0]["attempt"], 2)
+        runner2, _ = self.make_runner(dispatch_id="ctx_synth_0002", pr_number=92)
+        self.run_to_accept(node_id="impl-1", dispatch_id="ctx_synth_0002", review_node="rev-2", runner=runner2, intake=False)
+        self.assertEqual(self.invoke("open-pr", "impl-1", runner=runner2)[0], 0)
+
+    def test_dispatch_refuses_without_route_and_stale_route_fence(self):
+        self.intake_plan_claim()
+        runner, calls = self.make_runner()
+        before_bytes = self.ledger_bytes()
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual((code, rows[0]["dispatched"], rows[0]["reason"]), (1, False, "missing_route"))
+        self.assertEqual((self.ledger_bytes(), calls), (before_bytes, []))
+
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        Ledger(self.state).append({"type": "release", "node": "impl-1", "fence": 1, "reason": "requeue"})
+        self.assertEqual(self.invoke("next")[1][0]["fence"], 2)
+        before_bytes = self.ledger_bytes()
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual((code, rows[0]["dispatched"], rows[0]["reason"]), (1, False, "stale_route_fence"))
+        self.assertEqual((self.ledger_bytes(), calls), (before_bytes, []))
+
+    def test_dispatch_refuses_unknown_node_and_wrong_states(self):
+        self.intake_plan_claim()
+        ledger = Ledger(self.state)
+        runner, calls = self.make_runner()
+
+        with self.subTest("unknown_node"):
+            before_bytes = self.ledger_bytes()
+            code, rows, _ = self.invoke("dispatch", "missing", "--spec-file", str(self.spec_file), runner=runner)
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes()), (1, "unknown_node", before_bytes))
+
+        with self.subTest("non_local_placement_missing_remote_config"):
+            ledger.append({
+                "type": "route", "node": "impl-1", "fence": 1, "lane": "claude-cloud",
+                "placement": "claude_cloud", "agent": "claude", "model": "claude-sonnet-4-6",
+                "effort": "high", "account": "acct-d1", "family": "anthropic",
+                "single_legal_candidate": True, "reason": "routed",
+            })
+            before_bytes = self.ledger_bytes()
+            code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes()), (1, "missing_remote_dispatch_script", before_bytes))
+
+        with self.subTest("node_not_claimed"):
+            ledger.append({
+                "type": "route", "node": "impl-1", "fence": 1, "lane": "local_orca_worker",
+                "placement": "local", "agent": "codex", "model": "gpt-5.4", "effort": "high",
+                "account": "acct-a1", "family": "openai", "single_legal_candidate": True, "reason": "routed",
+            })
+            ledger.append({"type": "release", "node": "impl-1", "fence": 1, "reason": "test"})
+            before_bytes = self.ledger_bytes()
+            code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes()), (1, "node_not_claimed", before_bytes))
+
+        self.assertEqual(self.invoke("next")[0], 0)
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+
+        with self.subTest("invalid_and_empty_spec_file"):
+            before_bytes = self.ledger_bytes()
+            code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.root / "no-such-spec.txt"), runner=runner)
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes()), (1, "invalid_spec_file", before_bytes))
+
+            empty_spec = self.root / "empty.txt"
+            empty_spec.write_text("   \n", encoding="utf-8")
+            code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(empty_spec), runner=runner)
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes()), (1, "empty_spec_file", before_bytes))
+
+        with self.subTest("duplicate_pending_submit"):
+            self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+            before_bytes, calls_before = self.ledger_bytes(), len(calls)
+            code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes(), len(calls)), (1, "prior_attempt_pending_submit", before_bytes, calls_before))
+
+        with self.subTest("unknown_submitted"):
+            ledger.append({"type": "unknown_submitted", "node": "impl-1", "attempt": 2, "fence": 2, "timestamp": 5, "reason": "lost"})
+            before_bytes = self.ledger_bytes()
+            code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes()), (1, "unknown_submitted", before_bytes))
+
+    def test_dispatch_refuses_done_node(self):
+        self.intake_plan_claim()
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        Ledger(self.state).append_many([
+            {"type": "submit", "node": "impl-1", "attempt": 1, "fence": 1, "timestamp": 1, "state": "submitted", "status": "submitted", "sample_ref": self.DISPATCH_ID},
+            {"type": "receipt", "node": "impl-1", "attempt": 1, "fence": 1, "timestamp": 2, "state": "completed", "status": "completed", "exit_code": 0, "sample_ref": self.DISPATCH_ID, "family": "openai"},
+        ])
+        before_bytes = self.ledger_bytes()
+        runner, calls = self.make_runner()
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual((code, rows[0]["reason"], self.ledger_bytes(), calls), (1, "node_already_done", before_bytes, []))
+
+    def test_dispatch_runner_timeout_and_failure_leave_node_not_done(self):
+        cases = (
+            ("timeout", subprocess.TimeoutExpired(cmd=["orca", "orchestration", "worker-start"], timeout=5), None, "unknown_submitted", "worker_start_timeout", "unknown_submitted"),
+            ("post_submit_nonzero", None, exec_local.CommandResult(1, "", "failed"), "unknown_submitted", "worker_start_nonzero_after_submit", "unknown_submitted"),
+            ("preflight_reject_17", None, exec_local.CommandResult(17, json.dumps({"code": "REJECTED_PREFLIGHT"}), ""), "before_submit_point", "worker_start_preflight_rejected", "claimed"),
+        )
+        for label, exc, res_obj, expected_status, expected_reason, expected_cli_state in cases:
+            with self.subTest(label=label):
+                self.tearDown()
+                self.setUp()
+                self.intake_plan_claim()
+                self.assertEqual(self.route_node("impl-1")[0], 0)
+                runner, calls = self.make_runner(worker_start_exc=exc, worker_start_result=res_obj)
+                code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+                self.assertEqual((code, rows[0]["dispatched"], rows[0]["status"], rows[0]["reason"]), (1, False, expected_status, expected_reason))
+                self.assertEqual(len([c for c, _ in calls if c[:3] == ["orca", "orchestration", "worker-start"]]), 1)
+                ledger = Ledger(self.state)
+                st = cli._scheduler_for(ledger.read_events(), ledger)._replay_locked()["states"]["impl-1"]
+                self.assertFalse(st["done"])
+                _, status_rows, _ = self.invoke("status")
+                self.assertEqual(status_rows[0]["nodes"]["impl-1"]["state"], expected_cli_state)
+
+    def test_report_refuses_missing_preconditions_and_wrong_state(self):
+        self.intake_plan_claim()
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
+        ledger = Ledger(self.state)
+
+        with self.subTest("unknown_node"):
+            before_bytes = self.ledger_bytes()
+            code, rows, _ = self.invoke("report", "missing", "--file", str(self.report_file))
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes()), (1, "unknown_node", before_bytes))
+
+        base_ev = {
+            "node": "impl-1", "graph": "impl-1", "feature": "impl-1", "node_type": "implement",
+            "placement": "local_orca_worker", "agent": "codex", "model": "gpt-5.4", "effort": "high",
+            "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1,
+            "repo": self.REPO, "sha": self.base_sha,
+        }
+        with self.subTest("missing_write_ahead_claim_even_with_submit"):
+            ledger.append({"type": "submit", **base_ev, "state": "submitted", "status": "submitted", "sample_ref": self.DISPATCH_ID, "exit_code": 0, "timestamp": 1})
+            before_bytes = self.ledger_bytes()
+            code, rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes()), (1, "missing_write_ahead_claim", before_bytes))
+
+        with self.subTest("missing_submit_after_write_ahead"):
+            ledger.append({"type": "claim", **base_ev, "state": "write_ahead", "status": "write_ahead", "reason": "write_ahead_entry:0123456789abcdef", "timestamp": 2})
+            before_bytes = self.ledger_bytes()
+            code, rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes()), (1, "missing_submit", before_bytes))
+
+        with self.subTest("submit_claim_mismatch"):
+            ledger.append({
+                "type": "submit", **{**base_ev, "agent": "grok", "model": "grok-4", "account": "acct-b1", "family": "xai"},
+                "state": "submitted", "status": "submitted", "sample_ref": self.DISPATCH_ID, "exit_code": 0, "timestamp": 3,
+            })
+            before_bytes = self.ledger_bytes()
+            code, rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes()), (1, "submit_claim_mismatch", before_bytes))
+
+        with self.subTest("node_not_claimed"):
+            ledger.append({"type": "release", "node": "impl-1", "fence": 1, "reason": "test"})
+            before_bytes = self.ledger_bytes()
+            code, rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes()), (1, "node_not_claimed", before_bytes))
+
+    def test_report_refuses_unknown_submitted_and_already_done(self):
+        self.intake_plan_claim()
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        runner, _ = self.make_runner()
+        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+        self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
+        self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
+        before_bytes = self.ledger_bytes()
+        code, rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
+        self.assertEqual((code, rows[0]["reason"], self.ledger_bytes()), (1, "node_already_done", before_bytes))
+
+        self.tearDown()
+        self.setUp()
+        self.intake_plan_claim()
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        to_runner, _ = self.make_runner(worker_start_exc=subprocess.TimeoutExpired(cmd=["orca", "orchestration", "worker-start"], timeout=5))
+        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=to_runner)[0], 1)
+        self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
+        before_bytes = self.ledger_bytes()
+        code, rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
+        self.assertEqual((code, rows[0]["reason"], self.ledger_bytes()), (1, "unknown_submitted", before_bytes))
+
+    def test_c6_precondition_refusals_write_nothing_and_never_lock_legitimate_attempt(self):
+        # 1. Missing lanes.json / local-exec.json refuse with byte-identical ledger.
+        self.intake_plan_claim()
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        runner, calls = self.make_runner()
+        lanes_path = self.config_dir / "lanes.json"
+        lanes_backup = lanes_path.read_text(encoding="utf-8")
+        lanes_path.unlink()
+        before_bytes = self.ledger_bytes()
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual((code, rows[0]["reason"], self.ledger_bytes(), calls), (1, "missing_lanes_config", before_bytes, []))
+        lanes_path.write_text(lanes_backup, encoding="utf-8")
+
+        exec_path = self.config_dir / "local-exec.json"
+        exec_backup = exec_path.read_text(encoding="utf-8")
+        exec_path.unlink()
+        before_bytes = self.ledger_bytes()
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual((code, rows[0]["reason"], self.ledger_bytes(), calls), (1, "missing_exec_config", before_bytes, []))
+        exec_path.write_text(exec_backup, encoding="utf-8")
+
+        # 2. Wrong dispatch_id report refuses with byte-identical ledger and does NOT lock legitimate report.
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(code, 0, rows)
+        wt1 = Path(rows[0]["worktree_path"])
+        before_bytes = self.ledger_bytes()
+        self.report_file.write_text(json.dumps({"dispatch_id": "ctx_wrong_9999", "exit_code": 0}), encoding="utf-8")
+        bad_code, bad_rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
+        self.assertEqual((bad_code, bad_rows[0]["reported"], bad_rows[0]["reason"], self.ledger_bytes()), (1, False, "worker_report_dispatch_id_mismatch", before_bytes))
+
+        # Now commit an out-of-scope edit and send the legitimate report -> succeeds!
+        (wt1 / "src" / "app.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
+        (wt1 / "src" / "other.py").write_text("VALUE = 999\n", encoding="utf-8")
+        self.git(wt1, "add", "src/app.py", "src/other.py")
+        self.git(wt1, "commit", "-m", "out of scope edit")
+        tip1 = self.git(wt1, "rev-parse", "HEAD")
+        self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
+        ok_code, ok_rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
+        self.assertEqual((ok_code, ok_rows[0]["reported"], ok_rows[0]["status"]), (0, True, "completed"))
+
+        # 3. Substantive accept reject (out_of_scope_change) appends 1 reject event, blocks open-pr,
+        #    and does NOT lock a legitimate Attempt 2 (claim -> route -> dispatch -> report -> accept -> open-pr).
+        self.seed_trusted_review(wt1, tip1, review_node="rev-1")
+        acc1_code, acc1_rows, _ = self.invoke("accept", "impl-1", "--review-node", "rev-1", runner=runner)
+        self.assertEqual((acc1_code, acc1_rows[0]["accepted"], acc1_rows[0]["reason"], acc1_rows[0]["event_type"]), (1, False, "out_of_scope_change", "reject"))
+        bytes_after_reject = self.ledger_bytes()
+        pr1_code, pr1_rows, _ = self.invoke("open-pr", "impl-1", runner=runner)
+        self.assertEqual((pr1_code, pr1_rows[0]["reason"], self.ledger_bytes()), (1, "missing_accept", bytes_after_reject))
+        _, status_rows, _ = self.invoke("status")
+        self.assertEqual(status_rows[0]["nodes"]["impl-1"]["state"], "rejected")
+
+        # Attempt 2 succeeds end-to-end!
+        next2_code, next2_rows, _ = self.invoke("next")
+        self.assertEqual((next2_code, next2_rows[0]["node"], next2_rows[0]["attempt"], next2_rows[0]["fence"]), (0, "impl-1", 2, 2))
+        runner2, _ = self.make_runner(dispatch_id="ctx_synth_0002", pr_number=99)
+        self.run_to_accept(node_id="impl-1", dispatch_id="ctx_synth_0002", review_node="rev-2", runner=runner2, intake=False)
+        pr2_code, pr2_rows, _ = self.invoke("open-pr", "impl-1", runner=runner2)
+        self.assertEqual(pr2_code, 0, pr2_rows)
+        self.assertEqual(pr2_rows[0]["pr_url"], f"https://github.com/{self.REPO}/pull/99")
+
+    def test_c7_argparse_errors_return_nonzero_json(self):
+        self.intake_plan_claim()
+        for bad_argv in (
+            ("dispatch", "impl-1"),
+            ("report", "impl-1"),
+            ("accept", "impl-1", "--repo-policy", "x.json"),
+            ("open-pr", "impl-1", "--repo-policy", "x.json"),
+        ):
+            with self.subTest(bad_argv=bad_argv):
+                before_bytes = self.ledger_bytes()
+                code, rows, _ = self.invoke(*bad_argv)
+                self.assertEqual(code, 2)
+                self.assertEqual(len(rows), 1)
+                self.assertIn("error", rows[0])
+                self.assertEqual(rows[0]["reason"], "invalid_arguments")
+                self.assertEqual(self.ledger_bytes(), before_bytes)
+
+        # Real subprocess invocation also emits nonzero + JSON on stdout.
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+        proc = subprocess.run(
+            [sys.executable, "-m", "workro", "--state-dir", self.state, "dispatch", "impl-1"],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.assertEqual(proc.returncode, 2)
+        payload = json.loads(proc.stdout.decode("utf-8").strip())
+        self.assertIn("error", payload)
+        self.assertEqual(payload["reason"], "invalid_arguments")
+
+    def test_accept_refuses_without_receipt_and_wrong_states(self):
+        self.intake_plan_claim()
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        runner, calls = self.make_runner()
+        d_code, d_rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(d_code, 0, d_rows)
+
+        for label, argv, expected_reason in (
+            ("unknown_node", ("accept", "missing"), "unknown_node"),
+            ("missing_receipt", ("accept", "impl-1"), "missing_receipt"),
+        ):
+            with self.subTest(label=label):
+                before_bytes, calls_before = self.ledger_bytes(), len(calls)
+                code, rows, _ = self.invoke(*argv, runner=runner)
+                self.assertEqual((code, rows[0]["reason"], self.ledger_bytes(), len(calls)), (1, expected_reason, before_bytes, calls_before))
+
+        with self.subTest("receipt_failed"):
+            wt_path = Path(d_rows[0]["worktree_path"])
+            self.assertNotEqual(wt_path, Path(cli._worktree_path_for(self.state, "impl-1", "impl-1", 1)))
+            (wt_path / "src" / "app.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
+            self.git(wt_path, "add", "src/app.py")
+            self.git(wt_path, "commit", "-m", "valid edit")
+            self.seed_trusted_review(wt_path, self.git(wt_path, "rev-parse", "HEAD"), review_node="rev-1")
+            self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 1}), encoding="utf-8")
+            self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 1)
+            before_bytes, calls_before = self.ledger_bytes(), len(calls)
+            code, rows, _ = self.invoke("accept", "impl-1", "--review-node", "rev-1", runner=runner)
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes(), len(calls)), (1, "receipt_failed", before_bytes, calls_before))
+
+        with self.subTest("unknown_submitted"):
+            self.tearDown()
+            self.setUp()
+            self.intake_plan_claim()
+            self.assertEqual(self.route_node("impl-1")[0], 0)
+            to_runner, to_calls = self.make_runner(worker_start_exc=subprocess.TimeoutExpired(cmd=["orca", "orchestration", "worker-start"], timeout=5))
+            self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=to_runner)[0], 1)
+            before_bytes, calls_before = self.ledger_bytes(), len(to_calls)
+            code, rows, _ = self.invoke("accept", "impl-1", runner=to_runner)
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes(), len(to_calls)), (1, "unknown_submitted", before_bytes, calls_before))
+
+    def test_open_pr_refuses_without_accept_and_wrong_states(self):
+        self.intake_plan_claim()
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        runner, calls = self.make_runner(pr_number=66)
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(code, 0, rows)
+        wt = Path(rows[0]["worktree_path"])
+        (wt / "src" / "app.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
+        self.git(wt, "add", "src/app.py")
+        self.git(wt, "commit", "-m", "update answer")
+        tip_sha = self.git(wt, "rev-parse", "HEAD")
+        self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
+        self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
+
+        for label, node_arg, expected_reason in (("unknown_node", "missing", "unknown_node"), ("missing_accept", "impl-1", "missing_accept")):
+            with self.subTest(label=label):
+                before_bytes, calls_before = self.ledger_bytes(), len(calls)
+                code, rows, _ = self.invoke("open-pr", node_arg, runner=runner)
+                self.assertEqual((code, rows[0]["reason"], self.ledger_bytes(), len(calls)), (1, expected_reason, before_bytes, calls_before))
+
+        self.seed_trusted_review(wt, tip_sha, review_node="rev-1")
+        self.assertEqual(self.invoke("accept", "impl-1", "--review-node", "rev-1", runner=runner)[0], 0)
+        with self.subTest("reject_after_accept_blocks_open_pr"):
+            Ledger(self.state).append({"type": "reject", "node": "impl-1", "node_type": "implement", "repo": self.REPO, "sha": tip_sha, "reason": "manual_reject", "timestamp": 99})
+            before_bytes, calls_before = self.ledger_bytes(), len(calls)
+            code, rows, _ = self.invoke("open-pr", "impl-1", runner=runner)
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes(), len(calls)), (1, "missing_accept", before_bytes, calls_before))
+
+        self.assertEqual(self.invoke("accept", "impl-1", "--review-node", "rev-1", runner=runner)[0], 0)
+        self.assertEqual(self.invoke("open-pr", "impl-1", runner=runner)[0], 0)
+        with self.subTest("pr_already_opened"):
+            before_bytes, calls_before = self.ledger_bytes(), len(calls)
+            code, rows, _ = self.invoke("open-pr", "impl-1", runner=runner)
+            self.assertEqual((code, rows[0]["reason"], self.ledger_bytes(), len(calls)), (1, "pr_already_opened", before_bytes, calls_before))
+
+    def test_open_pr_refuses_review_node_and_unknown_submitted(self):
+        Ledger(self.state).append_many([
+            {
+                "type": "route", "node": "writer-1", "attempt": 1, "fence": 1,
+                "placement": "local", "lane": "local_orca_worker", "family": "openai",
+                "single_legal_candidate": True, "reason": "routed",
+            },
+            {
+                "type": "submit", "node": "writer-1", "attempt": 1, "fence": 1,
+                "timestamp": 1, "placement": "local_orca_worker", "family": "openai",
+                "state": "submitted", "status": "submitted", "sample_ref": "ctx_writer_1",
+            },
+            {
+                "type": "receipt", "node": "writer-1", "attempt": 1, "fence": 1,
+                "timestamp": 2, "placement": "local_orca_worker", "state": "completed",
+                "status": "completed", "exit_code": 0, "sample_ref": "ctx_writer_1",
+                "family": "openai",
+            },
+        ])
+        review_handover = {
+            "item_ref": "rev-only", "repo": self.REPO, "acceptance": ["review passes"],
+            "data_level": "normal", "risk_tier": "small", "handed_at": "2026-12-09T10:00:00Z",
+            "kind": "review",
+            "writer_node": {"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "openai", "mainline": "writer-main"},
+        }
+        self.handover_file.write_text(json.dumps(review_handover), encoding="utf-8")
+        self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+        self.assertEqual(self.invoke("plan", "rev-only")[0], 0)
+        self.assertEqual(self.invoke("next")[0], 0)
+        before_bytes = self.ledger_bytes()
+        runner, calls = self.make_runner()
+        code, rows, _ = self.invoke("open-pr", "rev-only", runner=runner)
+        self.assertEqual((code, rows[0]["reason"], self.ledger_bytes(), calls), (1, "review_node_cannot_open_pr", before_bytes, []))
+
+        self.tearDown()
+        self.setUp()
+        self.intake_plan_claim()
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        to_runner, to_calls = self.make_runner(worker_start_exc=subprocess.TimeoutExpired(cmd=["orca", "orchestration", "worker-start"], timeout=5))
+        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=to_runner)[0], 1)
+        before_bytes, calls_before = self.ledger_bytes(), len(to_calls)
+        code, rows, _ = self.invoke("open-pr", "impl-1", runner=to_runner)
+        self.assertEqual((code, rows[0]["reason"], self.ledger_bytes(), len(to_calls)), (1, "unknown_submitted", before_bytes, calls_before))
+
+    def test_g14_draft_split_review_strips_draft_writer_and_binds_from_receipt(self):
+        # Add an openai review rating at higher priority (0) than claude (1) so that
+        # only true writer_family exclusion from impl-1's openai receipt routes to claude.
+        routing = json.loads((self.config_dir / "routing.json").read_text(encoding="utf-8"))
+        routing["ratings"].append({
+            "id": "rev-codex", "source": "owner line", "task_type": "review",
+            "agent": "codex", "family": "openai", "group": "openai",
+            "model": "gpt-5.4", "effort": "high", "priority": 0,
+        })
+        for r in routing["ratings"]:
+            if r["id"] == "rev-claude":
+                r["priority"] = 1
+        (self.config_dir / "routing.json").write_text(json.dumps(routing), encoding="utf-8")
+
+        # 1. Ruling 1: plan rejects any draft_split review node that does not hard-depend
+        #    on an implement node of the same graph (or whose review_of is not such a hard dep).
+        bad_splits = (
+            (
+                "review_without_hard_deps",
+                [
+                    {
+                        "id": "impl-1", "type": "implement", "risk": "small", "hard_deps": [],
+                        "owned_files": ["src/app.py"],
+                        "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
+                    },
+                    {
+                        "id": "rev-1", "type": "review", "risk": "small", "hard_deps": [],
+                        "owned_files": [], "data": {},
+                        "writer": {"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"},
+                    },
+                ],
+            ),
+            (
+                "review_depending_only_on_diagnose",
+                [
+                    {"id": "diag-1", "type": "diagnose", "risk": "small", "hard_deps": [], "owned_files": [], "data": {}},
+                    {"id": "rev-1", "type": "review", "risk": "small", "hard_deps": ["diag-1"], "owned_files": [], "data": {}},
+                ],
+            ),
+            (
+                "review_of_not_in_hard_deps",
+                [
+                    {
+                        "id": "impl-1", "type": "implement", "risk": "small", "hard_deps": [],
+                        "owned_files": ["src/app.py"],
+                        "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
+                    },
+                    {
+                        "id": "impl-2", "type": "implement", "risk": "small", "hard_deps": [],
+                        "owned_files": ["src/part2.py"],
+                        "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
+                    },
+                    {
+                        "id": "rev-1", "type": "review", "risk": "small", "hard_deps": ["impl-1"],
+                        "review_of": "impl-2", "owned_files": [], "data": {},
+                    },
+                ],
+            ),
+        )
+        for label, bad_split in bad_splits:
+            with self.subTest(bad_split=label):
+                self.tearDown()
+                self.setUp()
+                handover = {
+                    "item_ref": f"item-{label}", "repo": self.REPO, "acceptance": ["checks pass"],
+                    "data_level": "normal", "risk_tier": "small", "handed_at": "2026-12-09T10:00:00Z",
+                    "kind": "implement", "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"},
+                    "base_sha": self.base_sha, "draft_split": bad_split,
+                }
+                self.handover_file.write_text(json.dumps(handover), encoding="utf-8")
+                self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+                pcode, prows, _ = self.invoke("plan", f"item-{label}")
+                self.assertEqual(pcode, 2, prows)
+                events = Ledger(self.state).read_events()
+                self.assertEqual(events[-1]["type"], "graph_rejected")
+                self.assertEqual(events[-1]["reason"], "review_missing_writer_dep")
+
+        # 2. Normal draft_split review node with spoofed draft writer ("google") waits for impl-1's
+        #    bound completed receipt ("openai"), then routes excluding openai (picking claude/anthropic).
+        self.tearDown()
+        self.setUp()
+        (self.config_dir / "routing.json").write_text(json.dumps(routing), encoding="utf-8")
+        split = [
+            {
+                "id": "impl-1", "type": "implement", "risk": "small", "hard_deps": [],
+                "owned_files": ["src/app.py"],
+                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
+            },
+            {
+                "id": "rev-1", "type": "review", "risk": "small", "hard_deps": ["impl-1"],
+                "review_of": "impl-1", "owned_files": [], "data": {},
+                "writer": {"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"},
+            },
+        ]
+        self.intake_plan_claim(item_ref="item-g14", draft_split=split)
+        # Before impl-1 has a bound completed receipt, rev-1 is neither claimable nor routable.
+        self.assertEqual(self.invoke("next")[1][0]["claimable"], False)
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        runner, _ = self.make_runner()
+        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+        self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
+        self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
+
+        # After impl-1 has its bound completed receipt (family="openai"), rev-1 claims and routes
+        # with openai excluded via writer_family (never trusting spoofed draft "google").
+        next_code, next_rows, _ = self.invoke("next")
+        self.assertEqual((next_code, next_rows[0]["node"]), (0, "rev-1"))
+        rev_route_code, rev_route_rows, _ = self.route_node("rev-1")
+        self.assertEqual(rev_route_code, 0, rev_route_rows)
+        decision = rev_route_rows[0]["decision"]
+        self.assertEqual(decision["family"], "anthropic")
+        self.assertEqual(decision["agent"], "claude")
+        self.assertTrue(
+            any(e.get("reason") == "writer_family" and "local_orca_worker" in e.get("cand", "") for e in decision["excluded"]),
+            decision["excluded"],
+        )
+
+        # 3. Draft-split review binding uses route/dispatch family ("openai"), never a self-reported
+        #    receipt family ("google") — even if the receipt itself carries a different family or omits family.
+        for label, receipt_family in (("self_reported_google_on_receipt", "google"), ("omitted_family_on_receipt", None)):
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                (self.config_dir / "routing.json").write_text(json.dumps(routing), encoding="utf-8")
+                self.intake_plan_claim(item_ref="item-g14-route-fam", draft_split=split)
+                self.assertEqual(self.route_node("impl-1")[0], 0)
+                rec_ev = {
+                    "type": "receipt", "node": "impl-1", "attempt": 1, "fence": 1, "timestamp": 2,
+                    "placement": "local_orca_worker", "state": "completed", "status": "completed",
+                    "exit_code": 0, "sample_ref": self.DISPATCH_ID,
+                }
+                if receipt_family is not None:
+                    rec_ev["family"] = receipt_family
+                Ledger(self.state).append_many([
+                    {
+                        "type": "submit", "node": "impl-1", "attempt": 1, "fence": 1, "timestamp": 1,
+                        "placement": "local_orca_worker", "family": "openai",
+                        "state": "submitted", "status": "submitted", "sample_ref": self.DISPATCH_ID,
+                    },
+                    rec_ev,
+                ])
+                ncode, nrows, _ = self.invoke("next")
+                self.assertEqual((ncode, nrows[0]["node"]), (0, "rev-1"))
+                rcode, rrows, _ = self.route_node("rev-1")
+                self.assertEqual(rcode, 0, rrows)
+                self.assertEqual(rrows[0]["decision"]["family"], "anthropic")
+                self.assertTrue(
+                    any(e.get("reason") == "writer_family" and "local_orca_worker" in e.get("cand", "") for e in rrows[0]["decision"]["excluded"]),
+                    rrows[0]["decision"]["excluded"],
+                )
+
+    def test_g7_standalone_review_handover_plans_and_routes_after_real_writer_report(self):
+        # End-to-end: impl-1 dispatched + reported (real completed receipt, no accept yet)
+        # unlocks a standalone review handover bound to impl-1's receipt family.
+        self.intake_plan_claim(item_ref="impl-1", owned_files=["src/app.py"])
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        runner, _ = self.make_runner()
+        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+        self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
+        self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
+
+        rev_handover = {
+            "item_ref": "rev-standalone-1",
+            "repo": self.REPO,
+            "acceptance": ["review passes"],
+            "data_level": "normal",
+            "risk_tier": "small",
+            "handed_at": "2026-12-09T10:05:00Z",
+            "kind": "review",
+            "writer_node": {
+                "id": "impl-1",
+                "type": "implement",
+                "risk": "small",
+                "actual_family": "google",
+                "mainline": "impl-1",
+            },
+        }
+        self.handover_file.write_text(json.dumps(rev_handover), encoding="utf-8")
+        self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+        pcode, prows, _ = self.invoke("plan", "rev-standalone-1")
+        self.assertEqual(pcode, 0, prows)
+        accepted = next(
+            e for e in Ledger(self.state).read_events()
+            if e["type"] == "graph_accepted" and e["node"] == "rev-standalone-1"
+        )
+        self.assertEqual(accepted["family"], "openai")
+        self.assertEqual(self.invoke("next")[1][0]["node"], "rev-standalone-1")
+        rcode, rrows, _ = self.route_node("rev-standalone-1")
+        self.assertEqual(rcode, 0, rrows)
+        self.assertEqual(rrows[0]["decision"]["family"], "anthropic")
+
+    def test_ruling2_route_refuses_reroute_after_submit_for_current_attempt(self):
+        self.intake_plan_claim(item_ref="impl-1", owned_files=["src/app.py"])
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        runner, _ = self.make_runner()
+        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+        before_bytes = self.ledger_bytes()
+        code, rows, _ = self.route_node("impl-1")
+        self.assertEqual((code, rows[0]["routed"], rows[0]["reason"], rows[0]["excluded"]), (1, False, "already_submitted", []))
+        self.assertEqual(self.ledger_bytes(), before_bytes)
+
+    def test_collect_cli_args_unknown_and_local_refusal_without_remote_config(self):
+        # Missing node argument returns exit 2 structured JSON error.
+        bad_code, bad_rows, _ = self.invoke("collect")
+        self.assertEqual((bad_code, bad_rows[0]["reason"]), (2, "invalid_arguments"))
+
+        # Unknown node returns exit 1 with status/branch/commit keys.
+        u_code, u_rows, _ = self.invoke("collect", "missing-node")
+        self.assertEqual(
+            (u_code, u_rows[0]["status"], u_rows[0]["branch"], u_rows[0]["commit"], u_rows[0]["reason"]),
+            (1, "failed", None, None, "unknown_node"),
+        )
+
+        # Locally dispatched node refuses as local_placement even when no remote_dispatch config exists.
+        self.intake_plan_claim(item_ref="impl-1", owned_files=["src/app.py"])
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        runner, _ = self.make_runner()
+        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+        before_bytes = self.ledger_bytes()
+        l_code, l_rows, _ = self.invoke("collect", "impl-1")
+        self.assertEqual(
+            (l_code, l_rows[0]["status"], l_rows[0]["branch"], l_rows[0]["commit"], l_rows[0]["reason"]),
+            (1, "failed", None, None, "local_placement"),
+        )
+        self.assertEqual(self.ledger_bytes(), before_bytes)
+
+
+class PlanRerunErrorMappingTests(CliFlowMixin, unittest.TestCase):
+    ITEM = "item-rerun"
+
+    def setUp(self) -> None:
+        super().setUp()
+        handover = {
+            "item_ref": self.ITEM, "repo": self.REPO, "acceptance": ["checks pass"],
+            "data_level": "normal", "risk_tier": "small", "handed_at": "2026-12-09T10:00:00Z",
+            "kind": "implement", "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"},
+            "base_sha": self.base_sha,
+            "draft_split": [{
+                "id": "impl-rerun", "type": "implement", "risk": "small", "hard_deps": [],
+                "owned_files": ["src/app.py"], "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"},
+                "data": {},
+            }],
+        }
+        self.handover_file.write_text(json.dumps(handover), encoding="utf-8")
+        self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+        code, rows, _ = self.invoke("plan", self.ITEM)
+        self.assertEqual(code, 0, rows)
+
+    def test_identical_rerun_short_circuits_before_graph_rejected_scan(self):
+        Ledger(self.state).append({"type": "graph_rejected", "node": self.ITEM, "reason": "synthetic"})
+        before = self.ledger_bytes()
+        code, rows, err = self.invoke("plan", self.ITEM)
+        self.assertEqual((code, rows), (0, [{"accepted": True, "nodes": ["impl-rerun"]}]), err)
+        self.assertEqual(self.ledger_bytes(), before)
+
+    def test_graph_rejected_without_accepted_plan_still_refuses(self):
+        handover = json.loads(self.handover_file.read_text(encoding="utf-8"))
+        handover["item_ref"] = "item-rejected"
+        handover["draft_split"][0]["id"] = "impl-rejected"
+        self.handover_file.write_text(json.dumps(handover), encoding="utf-8")
+        self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+        Ledger(self.state).append({"type": "graph_rejected", "node": "item-rejected", "reason": "synthetic"})
+        before = self.ledger_bytes()
+        code, rows, _ = self.invoke("plan", "item-rejected")
+        self.assertEqual(code, 2)
+        self.assertIn("handover_already_planned", rows[0]["error"])
+        self.assertEqual(self.ledger_bytes(), before)
+
+    def test_non_missing_os_error_is_not_mapped_to_already_planned(self):
+        split_path = Path(cli._split_path(self.ITEM, self.state))
+        split_path.unlink()
+        split_path.mkdir()
+        before = self.ledger_bytes()
+        code, rows, _ = self.invoke("plan", self.ITEM)
+        self.assertEqual(code, 2)
+        self.assertNotIn("handover_already_planned", rows[0]["error"])
+        self.assertEqual(self.ledger_bytes(), before)
+
+    def test_type_error_is_not_mapped_to_already_planned(self):
+        before = self.ledger_bytes()
+        with patch("workro.cli._plan_content_digest", side_effect=TypeError("synthetic programming error")):
+            code, rows, _ = self.invoke("plan", self.ITEM)
+        self.assertEqual(code, 2)
+        self.assertNotIn("handover_already_planned", rows[0]["error"])
+        self.assertIn("synthetic programming error", rows[0]["error"])
+        self.assertEqual(self.ledger_bytes(), before)
+
+    def test_missing_split_file_still_maps_to_already_planned(self):
+        Path(cli._split_path(self.ITEM, self.state)).unlink()
+        code, rows, _ = self.invoke("plan", self.ITEM)
+        self.assertEqual(code, 2)
+        self.assertIn("handover_already_planned", rows[0]["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

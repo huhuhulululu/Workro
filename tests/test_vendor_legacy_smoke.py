@@ -1,0 +1,1366 @@
+"""Smoke tests for vendored legacy shell tools under vendor/legacy/."""
+
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+VENDOR_ROOT = REPO_ROOT / "vendor" / "legacy"
+MANIFEST_PATH = VENDOR_ROOT / "MANIFEST.md"
+AGY_DISPATCH = VENDOR_ROOT / "scripts" / "cloud" / "agy-dispatch.sh"
+CURSOR_DISPATCH = VENDOR_ROOT / "scripts" / "cloud" / "cursor-dispatch.sh"
+VM_LEASE = VENDOR_ROOT / "scripts" / "vm" / "lease.sh"
+
+SAFE_TOOLS = (
+    "awk",
+    "basename",
+    "bash",
+    "cat",
+    "cp",
+    "date",
+    "dirname",
+    "env",
+    "grep",
+    "head",
+    "hostname",
+    "jq",
+    "mkdir",
+    "mkfifo",
+    "mktemp",
+    "mv",
+    "od",
+    "paste",
+    "printf",
+    "pwd",
+    "python3",
+    "rm",
+    "sed",
+    "sh",
+    "sort",
+    "tail",
+    "tee",
+    "tr",
+    "uname",
+    "wc",
+)
+BLOCKED_TOOLS = ("orca", "ssh", "gh", "curl")
+TRAP_EXIT_CODE = 97
+
+
+def _parse_manifest_vendored_files(manifest_text):
+    """Extract ordered vendored file paths from the '已收录文件' section."""
+    in_vendored = False
+    listed = []
+    for line in manifest_text.splitlines():
+        if line.startswith("## "):
+            in_vendored = line.strip() == "## 已收录文件"
+            continue
+        if not in_vendored:
+            continue
+        match = re.match(r"^###\s+\d+\.\s+`(vendor/legacy/[^`]+)`\s*$", line.strip())
+        if match:
+            listed.append(match.group(1))
+    return listed
+
+
+TAIL_FILE = VENDOR_ROOT / "scripts" / "cloud" / "prompt-tail.md"
+GENERIC_MARK = "通用要求："
+DEFAULT_DONE_MARKER = "AGY-SHIP-OK"
+EXPECTED_DELIVERY_PLATFORM = "验收在 macOS（自带 bash 3.2、BSD 工具、python 3.9）上运行，代码在 Linux 上也要能运行"
+_OLD_DELIVERY_PLATFORM_PHRASES = (
+    "你的环境是 Linux，Linux 上通过不算合格",
+    "云端自测通过不代表合格",
+    "交付在 macOS（自带 bash 3.2、BSD 工具、python 3.9）与 Linux 上都要能运行",
+    "交付机器是 macOS",
+)
+_SAMPLE_TASK_BODY = (
+    "真实样本：无（测试夹具，不含真实数据）\n"
+    "允许写入的文件：`src/foo.py`\n"
+    "任务内容"
+)
+
+
+def _extract_delivery_platform_line(text):
+    matches = [
+        line.strip()
+        for line in text.splitlines()
+        if "macOS（自带 bash 3.2、BSD 工具、python 3.9）" in line
+    ]
+    if len(matches) != 1:
+        raise AssertionError(f"expected exactly 1 delivery platform line, got {len(matches)}: {matches!r}")
+    return matches[0]
+
+
+def _extract_delivery_platform_clause(text):
+    line = _extract_delivery_platform_line(text)
+    if line.startswith("- "):
+        line = line[2:]
+    clause, sep, _ = line.partition("：")
+    if not sep:
+        raise AssertionError(f"delivery platform line missing colon separator: {line!r}")
+    return clause
+
+
+def _agy_preamble(where, task="t1", repo="owner/name", base="main"):
+    agy_text = AGY_DISPATCH.read_text(encoding="utf-8")
+    block = "PREAMBLE_LOCAL" if where == "local" else "PREAMBLE"
+    m = re.search(rf"read -r -d '' {block} <<'EOT'\n(.*?)EOT", agy_text, re.S)
+    if not m:
+        raise AssertionError(f"missing {block} in agy-dispatch.sh")
+    pre = m.group(1)
+    done_hyphens = re.sub(r"[^-]", "", DEFAULT_DONE_MARKER)
+    done_count = len(done_hyphens) + 1
+    count_map = {2: "两", 3: "三", 4: "四", 5: "五", 6: "六", 7: "七", 8: "八", 9: "九"}
+    done_count_cn = count_map.get(done_count, f"{done_count} ")
+    done_words = DEFAULT_DONE_MARKER.replace("-", "、")
+    return (
+        pre.replace("@TASK@", task)
+        .replace("@REPO@", repo)
+        .replace("@BASE@", base)
+        .replace("@DONE_WORDS@", done_words)
+        .replace("@DONE_COUNT@", done_count_cn)
+        .rstrip("\n")
+    )
+
+
+def _tail_for_where(where):
+    tail_full = TAIL_FILE.read_text(encoding="utf-8")
+    if where == "cloud":
+        return tail_full
+    idx = tail_full.find(GENERIC_MARK)
+    if idx < 0:
+        raise AssertionError("vendor tail missing anchor")
+    return tail_full[idx:]
+
+
+def _expected_full_prompt(where, task_body=_SAMPLE_TASK_BODY, task="t1", repo="owner/name", base="main"):
+    body = task_body.rstrip("\n") + "\n\n" + _tail_for_where(where)
+    return _agy_preamble(where, task, repo, base) + "\n\n---\n\n" + body
+
+
+class VendorLegacySmokeTests(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="workro-vendor-smoke-")
+        self.tmp_root = Path(self._td.name)
+        self.fake_home = self.tmp_root / "home"
+        self.fake_tmpdir = self.tmp_root / "tmp"
+        self.fake_bin = self.tmp_root / "bin"
+        self.trap_log = self.tmp_root / "blocked-calls.log"
+        self.fake_home.mkdir()
+        self.fake_tmpdir.mkdir()
+        self.fake_bin.mkdir()
+
+        for tool in SAFE_TOOLS:
+            resolved = shutil.which(tool)
+            if resolved:
+                os.symlink(resolved, self.fake_bin / tool)
+
+        for blocked in BLOCKED_TOOLS:
+            stub = self.fake_bin / blocked
+            stub.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' '{blocked}' >> '{self.trap_log}'\n"
+                f"exit {TRAP_EXIT_CODE}\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+
+        self.bash_bin = str(self.fake_bin / "bash")
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _isolated_env(self, extra=None):
+        env = {
+            "HOME": str(self.fake_home),
+            "TMPDIR": str(self.fake_tmpdir),
+            "PATH": str(self.fake_bin),
+            "LC_ALL": "C",
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def _run(self, args, extra_env=None):
+        return subprocess.run(
+            args,
+            cwd=str(self.tmp_root),
+            env=self._isolated_env(extra_env),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def _assert_no_blocked_calls(self, proc):
+        self.assertNotEqual(
+            proc.returncode,
+            TRAP_EXIT_CODE,
+            f"blocked network/external tool was invoked; stderr={proc.stderr!r}",
+        )
+        invoked = self.trap_log.read_text(encoding="utf-8") if self.trap_log.exists() else ""
+        self.assertEqual(invoked, "", f"blocked tools should not run, saw: {invoked!r}")
+
+    def test_a_bash_n_passes_for_every_vendored_sh(self):
+        sh_files = sorted(VENDOR_ROOT.rglob("*.sh"))
+        self.assertGreaterEqual(len(sh_files), 2, "expected vendored .sh files")
+        for script in sh_files:
+            proc = self._run([self.bash_bin, "-n", str(script)])
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"bash -n failed for {script.relative_to(REPO_ROOT)}: {proc.stderr}",
+            )
+
+    def test_b_agy_dispatch_usage_and_no_args_isolated(self):
+        # --help exits with documented usage code 64 and prints usage to stderr.
+        proc_help = self._run([self.bash_bin, str(AGY_DISPATCH), "--help"])
+        self._assert_no_blocked_calls(proc_help)
+        self.assertEqual(proc_help.returncode, 64, proc_help.stderr)
+        self.assertIn("agy-dispatch.sh", proc_help.stderr)
+        self.assertIn("用法", proc_help.stderr)
+
+        # No arguments exits with documented usage code 64 and prints missing-arg guidance.
+        proc_empty = self._run([self.bash_bin, str(AGY_DISPATCH)])
+        self._assert_no_blocked_calls(proc_empty)
+        self.assertEqual(proc_empty.returncode, 64, proc_empty.stderr)
+        self.assertIn("--repo", proc_empty.stderr)
+
+        # Sub-actions with --help exit 64 and print usage.
+        for sub in ("wait", "quota"):
+            proc_sub = self._run([self.bash_bin, str(AGY_DISPATCH), sub, "--help"])
+            self._assert_no_blocked_calls(proc_sub)
+            self.assertEqual(proc_sub.returncode, 64, f"{sub} --help: {proc_sub.stderr}")
+            self.assertIn("用法", proc_sub.stderr)
+
+    def test_b_vm_lease_usage_and_no_args_isolated(self):
+        # No arguments exits with documented usage code 2 and prints usage to stderr.
+        proc_empty = self._run([self.bash_bin, str(VM_LEASE)])
+        self._assert_no_blocked_calls(proc_empty)
+        self.assertEqual(proc_empty.returncode, 2, proc_empty.stderr)
+        self.assertIn("用法: lease.sh", proc_empty.stderr)
+
+        # --help exits with documented usage code 2 and prints usage.
+        proc_help = self._run([self.bash_bin, str(VM_LEASE), "--help"])
+        self._assert_no_blocked_calls(proc_help)
+        self.assertEqual(proc_help.returncode, 2, proc_help.stderr)
+        self.assertIn("用法: lease.sh", proc_help.stderr)
+
+    def test_c_remote_host_usage_fails_closed_when_host_var_unset(self):
+        # 1. quota --host with WORKRO_REMOTE_HOST unset (no host arg) fails closed.
+        proc_missing = self._run([self.bash_bin, str(AGY_DISPATCH), "quota", "--host"])
+        self._assert_no_blocked_calls(proc_missing)
+        self.assertNotEqual(proc_missing.returncode, 0)
+        self.assertIn("WORKRO_REMOTE_HOST", proc_missing.stderr)
+
+        # 2. quota --host "" with WORKRO_REMOTE_HOST unset fails closed.
+        proc_empty = self._run([self.bash_bin, str(AGY_DISPATCH), "quota", "--host", ""])
+        self._assert_no_blocked_calls(proc_empty)
+        self.assertNotEqual(proc_empty.returncode, 0)
+        self.assertIn("WORKRO_REMOTE_HOST", proc_empty.stderr)
+
+        # 3. wait --host with WORKRO_REMOTE_HOST unset fails closed.
+        proc_wait = self._run(
+            [self.bash_bin, str(AGY_DISPATCH), "wait", "--terminal", "term-1", "--task", "t1", "--host"]
+        )
+        self._assert_no_blocked_calls(proc_wait)
+        self.assertNotEqual(proc_wait.returncode, 0)
+        self.assertIn("WORKRO_REMOTE_HOST", proc_wait.stderr)
+
+        # 4. dispatch --host with WORKRO_REMOTE_HOST unset fails closed.
+        proc_dispatch = self._run(
+            [self.bash_bin, str(AGY_DISPATCH), "--host", "--repo", "owner/name", "--task", "t1"]
+        )
+        self._assert_no_blocked_calls(proc_dispatch)
+        self.assertNotEqual(proc_dispatch.returncode, 0)
+        self.assertIn("WORKRO_REMOTE_HOST", proc_dispatch.stderr)
+
+        # 5. Remote host given but WORKRO_VENDOR_ROOT unset fails closed before ssh.
+        proc_no_root = self._run([self.bash_bin, str(AGY_DISPATCH), "quota", "--host", "host-x"])
+        self._assert_no_blocked_calls(proc_no_root)
+        self.assertNotEqual(proc_no_root.returncode, 0)
+        self.assertIn("remote_vendor_root", proc_no_root.stderr)
+
+    def test_c_egress_policy_unset_fails_closed_on_dry_run(self):
+        prompt_file = self.tmp_root / "task.md"
+        prompt_file.write_text("真实样本：无\n测试任务书\n", encoding="utf-8")
+        proc = self._run(
+            [
+                self.bash_bin,
+                str(AGY_DISPATCH),
+                "--repo",
+                "owner/name",
+                "--task",
+                "t1",
+                "--prompt-file",
+                str(prompt_file),
+                "--model",
+                "m1",
+                "--dry-run",
+            ],
+            extra_env={
+                "WORKRO_CLOUD_PAUSE_FILE": str(self.tmp_root / "no-pause"),
+                "WORKRO_CLOUD_STATE_DIR": str(self.tmp_root / "agy-state"),
+            },
+        )
+        self._assert_no_blocked_calls(proc)
+        self.assertEqual(proc.returncode, 66, proc.stderr)
+        self.assertIn("policy_unavailable", proc.stderr)
+
+    def test_c_owner_path_env_vars_fail_closed_when_unset(self):
+        # 1. agy-dispatch.sh: unset WORKRO_CLOUD_PAUSE_FILE fails closed (rc 66).
+        prompt_file, full_env = self._agy_dry_run_setup()
+        no_pause = dict(full_env)
+        no_pause.pop("WORKRO_CLOUD_PAUSE_FILE")
+        proc_pause = self._run(
+            [
+                self.bash_bin,
+                str(AGY_DISPATCH),
+                "--repo",
+                "owner/name",
+                "--task",
+                "t1",
+                "--prompt-file",
+                str(prompt_file),
+                "--model",
+                "m1",
+                "--dry-run",
+                "--where",
+                "cloud",
+            ],
+            extra_env=no_pause,
+        )
+        self._assert_no_blocked_calls(proc_pause)
+        self.assertEqual(proc_pause.returncode, 66, proc_pause.stderr)
+        self.assertIn("WORKRO_CLOUD_PAUSE_FILE", proc_pause.stderr)
+
+        # 2. agy-dispatch.sh: unset WORKRO_CLOUD_STATE_DIR fails closed (rc 2).
+        no_state = dict(full_env)
+        no_state.pop("WORKRO_CLOUD_STATE_DIR")
+        proc_state = self._run(
+            [
+                self.bash_bin,
+                str(AGY_DISPATCH),
+                "--repo",
+                "owner/name",
+                "--task",
+                "t1",
+                "--prompt-file",
+                str(prompt_file),
+                "--model",
+                "m1",
+                "--dry-run",
+                "--where",
+                "cloud",
+            ],
+            extra_env=no_state,
+        )
+        self._assert_no_blocked_calls(proc_state)
+        self.assertEqual(proc_state.returncode, 2, proc_state.stderr)
+        self.assertIn("WORKRO_CLOUD_STATE_DIR", proc_state.stderr)
+
+        # 3. agy-dispatch.sh: unset WORKRO_AGY_SETTINGS_FILE fails closed (rc 10).
+        no_settings = dict(full_env)
+        no_settings.pop("WORKRO_AGY_SETTINGS_FILE")
+        proc_settings = self._run(
+            [
+                self.bash_bin,
+                str(AGY_DISPATCH),
+                "--repo",
+                "owner/name",
+                "--task",
+                "t1",
+                "--prompt-file",
+                str(prompt_file),
+                "--model",
+                "m1",
+                "--dry-run",
+                "--where",
+                "cloud",
+            ],
+            extra_env=no_settings,
+        )
+        self._assert_no_blocked_calls(proc_settings)
+        self.assertEqual(proc_settings.returncode, 10, proc_settings.stderr)
+        self.assertIn("WORKRO_AGY_SETTINGS_FILE", proc_settings.stderr)
+
+        # 4. instabox-api.sh: unset WORKRO_VM_STATE_BASE, WORKRO_INSTABOX_KEY_DIR, and
+        #    WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX fail closed (rc 2).
+        instabox_api = VENDOR_ROOT / "scripts" / "vm" / "instabox-api.sh"
+        proc_vm_base = self._run([self.bash_bin, str(instabox_api), "install-id"])
+        self._assert_no_blocked_calls(proc_vm_base)
+        self.assertEqual(proc_vm_base.returncode, 2, proc_vm_base.stderr)
+        self.assertIn("WORKRO_VM_STATE_BASE", proc_vm_base.stderr)
+
+        state_base = self.tmp_root / "vm-state-base"
+        console_dir = state_base / "console"
+        console_dir.mkdir(parents=True, exist_ok=True)
+        (console_dir / "shared.json").write_text(
+            json.dumps(
+                {
+                    "instabox": {
+                        "accounts": [
+                            {"id": "acct_file", "key_source": "file"},
+                            {"id": "acct_kc", "key_source": "keychain"},
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc_key_dir = self._run(
+            [self.bash_bin, str(instabox_api), "key-check", "acct_file"],
+            extra_env={"WORKRO_VM_STATE_BASE": str(state_base)},
+        )
+        self._assert_no_blocked_calls(proc_key_dir)
+        self.assertEqual(proc_key_dir.returncode, 2, proc_key_dir.stderr)
+        self.assertIn("WORKRO_INSTABOX_KEY_DIR", proc_key_dir.stderr)
+
+        proc_kc = self._run(
+            [self.bash_bin, str(instabox_api), "key-check", "acct_kc"],
+            extra_env={"WORKRO_VM_STATE_BASE": str(state_base)},
+        )
+        self._assert_no_blocked_calls(proc_kc)
+        self.assertEqual(proc_kc.returncode, 2, proc_kc.stderr)
+        self.assertIn("WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX", proc_kc.stderr)
+
+    def _make_strict_trap_bin(self, name, trapped_tools):
+        trap_dir = self.tmp_root / f"strict-bin-{name}"
+        trap_log = self.tmp_root / f"strict-trap-{name}.log"
+        trap_dir.mkdir(exist_ok=True)
+        for allowed in ("bash", "dirname"):
+            resolved = shutil.which(allowed)
+            if resolved:
+                link = trap_dir / allowed
+                if not link.exists():
+                    os.symlink(resolved, link)
+        for tool in trapped_tools:
+            stub = trap_dir / tool
+            stub.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' '{tool}' >> '{trap_log}'\n"
+                f"exit {TRAP_EXIT_CODE}\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+        return trap_dir, trap_log
+
+    def test_f1_lease_sh_rejects_invalid_state_base_without_external_calls(self):
+        trapped = (
+            "jq", "curl", "orca", "ssh", "gh", "python3", "mktemp",
+            "mkdir", "rm", "mv", "find", "cat", "sed", "stat", "date", "od",
+        )
+        trap_dir, trap_log = self._make_strict_trap_bin("lease", trapped)
+        # Plant a decoys lease under relative/state to verify relative paths are never walked either.
+        rel_lease = self.tmp_root / "relative" / "state" / "vm" / "leases" / "acct1" / "1.d"
+        rel_lease.mkdir(parents=True, exist_ok=True)
+        (rel_lease / "account").write_text("acct1\n", encoding="utf-8")
+        bad_values = (None, "", "relative/state", "/tmp/../escape", "/")
+
+        for bad in bad_values:
+            for subcmd in (["list"], ["cap", "acct1"], ["delete", "m_123", "acct1"]):
+                if trap_log.exists():
+                    trap_log.unlink()
+                env = {
+                    "HOME": str(self.fake_home),
+                    "TMPDIR": str(self.fake_tmpdir),
+                    "PATH": str(trap_dir),
+                    "LC_ALL": "C",
+                }
+                if bad is not None:
+                    env["WORKRO_VM_STATE_BASE"] = bad
+                proc = subprocess.run(
+                    [str(trap_dir / "bash"), str(VM_LEASE), *subcmd],
+                    cwd=str(self.tmp_root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 2, f"bad={bad!r} subcmd={subcmd} stderr={proc.stderr!r}")
+                self.assertEqual(proc.stdout, "", f"bad={bad!r} subcmd={subcmd} stdout={proc.stdout!r}")
+                self.assertIn("WORKRO_VM_STATE_BASE", proc.stderr)
+                invoked = trap_log.read_text(encoding="utf-8") if trap_log.exists() else ""
+                self.assertEqual(invoked, "", f"external command ran for bad={bad!r} subcmd={subcmd}: {invoked!r}")
+
+        # Direct sourced function calls must also check rc and non-empty before joining paths.
+        for bad in (None, "", "relative/state"):
+            for fn_call in (
+                "lease_root",
+                "lease_list_json",
+                "lease_cooling acct1",
+                "lease_open_adhoc acct1 testcmd",
+                "lease_delete_machine m_123 acct1",
+            ):
+                if trap_log.exists():
+                    trap_log.unlink()
+                env = {
+                    "HOME": str(self.fake_home),
+                    "TMPDIR": str(self.fake_tmpdir),
+                    "PATH": str(trap_dir),
+                    "LC_ALL": "C",
+                }
+                if bad is not None:
+                    env["WORKRO_VM_STATE_BASE"] = bad
+                proc = subprocess.run(
+                    [str(trap_dir / "bash"), "-c", f'. "{VM_LEASE}" && {fn_call}'],
+                    cwd=str(self.tmp_root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 2, f"bad={bad!r} fn={fn_call} stderr={proc.stderr!r}")
+                self.assertEqual(proc.stdout, "", f"bad={bad!r} fn={fn_call} stdout={proc.stdout!r}")
+                self.assertNotIn("/leases", proc.stdout)
+                invoked = trap_log.read_text(encoding="utf-8") if trap_log.exists() else ""
+                self.assertEqual(invoked, "", f"external command ran for bad={bad!r} fn={fn_call}: {invoked!r}")
+
+    def test_f2_agy_dispatch_validates_state_dir_in_every_mode_before_external_calls(self):
+        trapped = (
+            "python3", "jq", "git", "agy", "orca", "ssh", "expect", "mktemp", "mkdir",
+            "tr", "sed", "grep", "awk", "cat", "cp", "rm", "ls", "wc", "date", "head", "tail",
+        )
+        trap_dir, trap_log = self._make_strict_trap_bin("agy", trapped)
+        prompt_file, full_env = self._agy_dry_run_setup()
+        explicit_cwd = self.tmp_root / "explicit-cwd"
+        explicit_cwd.mkdir(exist_ok=True)
+        local_key = self.tmp_root / "synth-deploy-key"
+        local_key.write_text("synthetic-key-not-real\n", encoding="utf-8")
+        local_key.chmod(0o600)
+
+        mode_arg_sets = (
+            ("--where", "cloud", "--cwd", str(explicit_cwd), "--dry-run"),
+            ("--where", "cloud", "--cwd", str(explicit_cwd)),
+            ("--where", "cloud", "--dry-run"),
+            ("--where", "local", "--key-file", str(local_key), "--dry-run"),
+            ("--where", "local", "--key-file", str(local_key)),
+        )
+        bad_values = (None, "", "relative/state", "/tmp/../escape", "/")
+
+        for bidx, bad in enumerate(bad_values):
+            for idx, mode_args in enumerate(mode_arg_sets):
+                if trap_log.exists():
+                    trap_log.unlink()
+                case_tmp = self.tmp_root / f"agy-notmp-{bidx}-{idx}"
+                case_tmp.mkdir(parents=True, exist_ok=True)
+                env = {
+                    "HOME": str(self.fake_home),
+                    "TMPDIR": str(case_tmp),
+                    "PATH": str(trap_dir),
+                    "LC_ALL": "C",
+                    "WORKRO_REPO_POLICY": full_env["WORKRO_REPO_POLICY"],
+                    "WORKRO_CLOUD_LANE_FILE": full_env["WORKRO_CLOUD_LANE_FILE"],
+                    "WORKRO_AGY_SETTINGS_FILE": full_env["WORKRO_AGY_SETTINGS_FILE"],
+                    "WORKRO_CLOUD_PAUSE_FILE": full_env["WORKRO_CLOUD_PAUSE_FILE"],
+                }
+                if bad is not None:
+                    env["WORKRO_CLOUD_STATE_DIR"] = bad
+                proc = subprocess.run(
+                    [
+                        str(trap_dir / "bash"),
+                        str(AGY_DISPATCH),
+                        "--repo",
+                        "owner/name",
+                        "--task",
+                        "t1",
+                        "--prompt-file",
+                        str(prompt_file),
+                        "--model",
+                        "m1",
+                        *mode_args,
+                    ],
+                    cwd=str(self.tmp_root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 2, f"bad={bad!r} mode={mode_args} stderr={proc.stderr!r}")
+                self.assertIn("WORKRO_CLOUD_STATE_DIR", proc.stderr)
+                self.assertEqual(list(case_tmp.iterdir()), [], f"temp dir created for bad={bad!r} mode={mode_args}")
+                invoked = trap_log.read_text(encoding="utf-8") if trap_log.exists() else ""
+                self.assertEqual(invoked, "", f"external command ran for bad={bad!r} mode={mode_args}: {invoked!r}")
+
+        # wait without --task-dir must also fail closed before running python3/orca.
+        if trap_log.exists():
+            trap_log.unlink()
+        proc_wait = subprocess.run(
+            [
+                str(trap_dir / "bash"),
+                str(AGY_DISPATCH),
+                "wait",
+                "--terminal",
+                "term-1",
+                "--task",
+                "t1",
+            ],
+            cwd=str(self.tmp_root),
+            env={
+                "HOME": str(self.fake_home),
+                "TMPDIR": str(self.fake_tmpdir),
+                "PATH": str(trap_dir),
+                "LC_ALL": "C",
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc_wait.returncode, 2, proc_wait.stderr)
+        self.assertIn("WORKRO_CLOUD_STATE_DIR", proc_wait.stderr)
+        invoked = trap_log.read_text(encoding="utf-8") if trap_log.exists() else ""
+        self.assertEqual(invoked, "", f"external command ran in wait without state dir: {invoked!r}")
+
+    def test_c_remote_host_negative_when_vars_set_reaches_ssh_stub(self):
+        # Falsifiability control: when both WORKRO_REMOTE_HOST and WORKRO_VENDOR_ROOT
+        # are explicitly configured, --host proceeds to invoke ssh (our 97 trap).
+        proc = self._run(
+            [self.bash_bin, str(AGY_DISPATCH), "quota", "--host"],
+            extra_env={
+                "WORKRO_REMOTE_HOST": "host-x",
+                "WORKRO_VENDOR_ROOT": "/opt/workro/vendor/legacy",
+            },
+        )
+        self.assertEqual(proc.returncode, TRAP_EXIT_CODE, proc.stderr)
+        self.assertTrue(self.trap_log.exists())
+        self.assertEqual(self.trap_log.read_text(encoding="utf-8").splitlines(), ["ssh"])
+
+    def _agy_dry_run_setup(self):
+        policy_file = self.tmp_root / "policy.json"
+        lane_file = self.tmp_root / "lane.md"
+        prompt_file = self.tmp_root / "task.md"
+        policy_file.write_text('{"owner/name": {"local_only": false}}\n', encoding="utf-8")
+        lane_file.write_text("|owner/name|\n", encoding="utf-8")
+        prompt_file.write_text(_SAMPLE_TASK_BODY + "\n", encoding="utf-8")
+        state_dir = self.tmp_root / "agy-state"
+        launch_dir = state_dir / "agy-launch"
+        launch_dir.mkdir(parents=True, exist_ok=True)
+        settings_path = self.tmp_root / "agy-settings.json"
+        settings_path.write_text(
+            json.dumps({"trustedWorkspaces": [str(launch_dir.resolve())]}),
+            encoding="utf-8",
+        )
+        return prompt_file, {
+            "WORKRO_REPO_POLICY": str(policy_file),
+            "WORKRO_CLOUD_LANE_FILE": str(lane_file),
+            "WORKRO_CLOUD_STATE_DIR": str(state_dir),
+            "WORKRO_AGY_SETTINGS_FILE": str(settings_path),
+            "WORKRO_CLOUD_PAUSE_FILE": str(self.tmp_root / "agy-pause"),
+        }
+
+    def _agy_dry_run(self, where, dispatch_script=AGY_DISPATCH, extra_env=None):
+        prompt_file, common_env = self._agy_dry_run_setup()
+        if extra_env:
+            common_env.update(extra_env)
+        args = [
+            self.bash_bin,
+            str(dispatch_script),
+            "--repo",
+            "owner/name",
+            "--task",
+            "t1",
+            "--prompt-file",
+            str(prompt_file),
+            "--model",
+            "m1",
+            "--dry-run",
+            "--where",
+            where,
+        ]
+        return self._run(args, extra_env=common_env)
+
+    def _copy_vendor_scripts_tree(self):
+        scripts_root = self.tmp_root / "scripts"
+        shutil.copytree(VENDOR_ROOT / "scripts", scripts_root)
+        return scripts_root / "cloud" / "agy-dispatch.sh", scripts_root / "cloud" / "prompt-tail.md"
+
+    def test_d_composed_prompt_tail_by_where(self):
+        proc_cloud = self._agy_dry_run("cloud")
+        self._assert_no_blocked_calls(proc_cloud)
+        self.assertEqual(proc_cloud.returncode, 0, proc_cloud.stderr)
+        self.assertEqual(
+            json.loads(proc_cloud.stdout)["prompt"]["text"],
+            _expected_full_prompt("cloud"),
+        )
+
+        proc_local = self._agy_dry_run("local")
+        self._assert_no_blocked_calls(proc_local)
+        self.assertEqual(proc_local.returncode, 0, proc_local.stderr)
+        self.assertEqual(
+            json.loads(proc_local.stdout)["prompt"]["text"],
+            _expected_full_prompt("local"),
+        )
+
+    def test_d_delivery_platform_wording_consistent_across_preambles_and_tail(self):
+        proc_cloud = self._agy_dry_run("cloud")
+        self._assert_no_blocked_calls(proc_cloud)
+        self.assertEqual(proc_cloud.returncode, 0, proc_cloud.stderr)
+        cloud_prompt = json.loads(proc_cloud.stdout)["prompt"]["text"]
+
+        proc_local = self._agy_dry_run("local")
+        self._assert_no_blocked_calls(proc_local)
+        self.assertEqual(proc_local.returncode, 0, proc_local.stderr)
+        local_prompt = json.loads(proc_local.stdout)["prompt"]["text"]
+
+        cloud_pre, cloud_body = cloud_prompt.split("\n\n---\n\n", 1)
+        local_pre, local_body = local_prompt.split("\n\n---\n\n", 1)
+        tail_full = TAIL_FILE.read_text(encoding="utf-8")
+
+        # Both preambles carry the exact same delivery-platform bullet line.
+        cloud_bullet = _extract_delivery_platform_line(cloud_pre)
+        local_bullet = _extract_delivery_platform_line(local_pre)
+        self.assertEqual(cloud_bullet, local_bullet)
+
+        # Cloud preamble, local preamble, and shared prompt tail all state the platform identically.
+        clauses = {
+            "cloud_preamble": _extract_delivery_platform_clause(cloud_pre),
+            "local_preamble": _extract_delivery_platform_clause(local_pre),
+            "prompt_tail": _extract_delivery_platform_clause(tail_full),
+            "cloud_tail": _extract_delivery_platform_clause(cloud_body),
+            "local_tail": _extract_delivery_platform_clause(local_body),
+        }
+        for label, clause in clauses.items():
+            self.assertEqual(clause, EXPECTED_DELIVERY_PLATFORM, f"{label} mismatch: {clause!r}")
+
+        # None of the old contradictory or single-platform phrasings remain.
+        for label, blob in (
+            ("cloud_prompt", cloud_prompt),
+            ("local_prompt", local_prompt),
+            ("prompt_tail", tail_full),
+        ):
+            for stale in _OLD_DELIVERY_PLATFORM_PHRASES:
+                self.assertNotIn(stale, blob, f"stale wording in {label}: {stale!r}")
+
+    def test_d_delivery_platform_wording_negative_detects_drift(self):
+        # Verify each of the three wording sites is caught if reverted to its pre-fix text.
+        cases = (
+            ("cloud", "preamble", "交付在 macOS（自带 bash 3.2、BSD 工具、python 3.9）上运行，你的环境是 Linux，Linux 上通过不算合格"),
+            ("local", "preamble", "交付在 macOS（自带 bash 3.2、BSD 工具、python 3.9）与 Linux 上都要能运行"),
+            ("cloud", "tail", "交付机器是 macOS（自带 bash 3.2、BSD 工具、python 3.9），云端自测通过不代表合格"),
+        )
+        real_tmp = Path(os.path.realpath(self._td.name))
+        for idx, (where, site, reverted_clause) in enumerate(cases):
+            scripts_root = real_tmp / f"drift-{idx}" / "scripts"
+            shutil.copytree(VENDOR_ROOT / "scripts", scripts_root)
+            dispatch_copy = scripts_root / "cloud" / "agy-dispatch.sh"
+            tail_copy = scripts_root / "cloud" / "prompt-tail.md"
+            if site == "tail":
+                text = tail_copy.read_text(encoding="utf-8")
+                self.assertIn(EXPECTED_DELIVERY_PLATFORM, text)
+                tail_copy.write_text(
+                    text.replace(EXPECTED_DELIVERY_PLATFORM, reverted_clause, 1),
+                    encoding="utf-8",
+                )
+            else:
+                text = dispatch_copy.read_text(encoding="utf-8")
+                marker = "PREAMBLE_LOCAL" if where == "local" else "PREAMBLE <<"
+                pos = text.index(marker)
+                target_pos = text.index(EXPECTED_DELIVERY_PLATFORM, pos)
+                reverted = (
+                    text[:target_pos]
+                    + reverted_clause
+                    + text[target_pos + len(EXPECTED_DELIVERY_PLATFORM) :]
+                )
+                dispatch_copy.write_text(reverted, encoding="utf-8")
+
+            proc = self._agy_dry_run(where, dispatch_script=dispatch_copy)
+            self._assert_no_blocked_calls(proc)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            pre, body = json.loads(proc.stdout)["prompt"]["text"].split("\n\n---\n\n", 1)
+            extracted = _extract_delivery_platform_clause(body if site == "tail" else pre)
+            self.assertNotEqual(extracted, EXPECTED_DELIVERY_PLATFORM)
+            self.assertEqual(extracted, reverted_clause)
+
+    def test_d_local_mode_tail_anchor_and_validation(self):
+        dispatch_copy, tail_copy = self._copy_vendor_scripts_tree()
+        vendor_tail = TAIL_FILE.read_text(encoding="utf-8")
+        push_only = vendor_tail[: vendor_tail.find(GENERIC_MARK)].strip()
+
+        tail_copy.write_text(push_only + "\n", encoding="utf-8")
+        proc_missing = self._agy_dry_run("local", dispatch_script=dispatch_copy)
+        self._assert_no_blocked_calls(proc_missing)
+        self.assertEqual(proc_missing.returncode, 64, proc_missing.stderr)
+        self.assertIn(GENERIC_MARK, proc_missing.stderr)
+        self.assertIn("本机模式无法截取", proc_missing.stderr)
+        self.assertEqual(proc_missing.stdout.strip(), "")
+
+        tail_copy.write_text(GENERIC_MARK + "\n", encoding="utf-8")
+        proc_empty = self._agy_dry_run("local", dispatch_script=dispatch_copy)
+        self._assert_no_blocked_calls(proc_empty)
+        self.assertEqual(proc_empty.returncode, 64, proc_empty.stderr)
+        self.assertIn("之后没有内容", proc_empty.stderr)
+        self.assertEqual(proc_empty.stdout.strip(), "")
+
+        bad_tail = "推送段\u0001\n" + vendor_tail
+        tail_copy.write_text(bad_tail, encoding="utf-8")
+        proc_ctrl = self._agy_dry_run("local", dispatch_script=dispatch_copy)
+        self._assert_no_blocked_calls(proc_ctrl)
+        self.assertEqual(proc_ctrl.returncode, 64, proc_ctrl.stderr)
+        self.assertIn("控制字符", proc_ctrl.stderr)
+
+    def test_d_manifest_matches_vendored_files_bijection(self):
+        self.assertTrue(MANIFEST_PATH.is_file(), "vendor/legacy/MANIFEST.md must exist")
+        manifest_text = MANIFEST_PATH.read_text(encoding="utf-8")
+        listed = _parse_manifest_vendored_files(manifest_text)
+        self.assertGreaterEqual(len(listed), 2, "MANIFEST must list vendored files")
+        self.assertEqual(len(listed), len(set(listed)), f"duplicate entries in MANIFEST: {listed}")
+
+        # Every file listed in MANIFEST exists as a regular file.
+        for rel in listed:
+            path = REPO_ROOT / rel
+            self.assertTrue(path.is_file(), f"MANIFEST entry missing on disk: {rel}")
+            self.assertFalse(path.is_symlink(), f"MANIFEST entry must not be a symlink: {rel}")
+            self.assertTrue(stat.S_ISREG(path.stat().st_mode))
+
+        # Every vendored file (other than MANIFEST.md) is listed in MANIFEST.
+        actual = sorted(
+            str(p.relative_to(REPO_ROOT).as_posix())
+            for p in VENDOR_ROOT.rglob("*")
+            if p.is_file() and p != MANIFEST_PATH
+        )
+        self.assertEqual(sorted(listed), actual)
+
+        # MANIFEST documents source commit SHA and required operator env vars.
+        self.assertRegex(manifest_text, r"`[0-9a-f]{40}`")
+        for var_name in (
+            "WORKRO_REMOTE_HOST",
+            "WORKRO_VENDOR_ROOT",
+            "WORKRO_REPO_POLICY",
+            "WORKRO_CLOUD_LANE_FILE",
+            "WORKRO_ATTACHED_REPOS",
+            "WORKRO_LOCAL_GIT_EMAIL",
+            "WORKRO_CURSOR_API_KEY_FILE",
+        ):
+            self.assertIn(var_name, manifest_text)
+
+    def test_b_cursor_dispatch_usage_and_no_args_isolated(self):
+        proc_help = self._run([self.bash_bin, str(CURSOR_DISPATCH), "--help"])
+        self._assert_no_blocked_calls(proc_help)
+        self.assertEqual(proc_help.returncode, 64, proc_help.stderr)
+        self.assertIn("cursor-dispatch.sh", proc_help.stderr)
+        self.assertIn("用法", proc_help.stderr)
+
+        proc_empty = self._run([self.bash_bin, str(CURSOR_DISPATCH)])
+        self._assert_no_blocked_calls(proc_empty)
+        self.assertEqual(proc_empty.returncode, 64, proc_empty.stderr)
+        self.assertIn("--repo", proc_empty.stderr)
+
+    def _cursor_setup(self, task_body=_SAMPLE_TASK_BODY):
+        policy_file = self.tmp_root / "cursor-policy.json"
+        lane_file = self.tmp_root / "cursor-lane.md"
+        prompt_file = self.tmp_root / "cursor-task.md"
+        policy_file.write_text('{"owner/name": {"local_only": false}}\n', encoding="utf-8")
+        lane_file.write_text("|owner/name|\n", encoding="utf-8")
+        prompt_file.write_text(task_body + "\n", encoding="utf-8")
+        return prompt_file, {
+            "WORKRO_REPO_POLICY": str(policy_file),
+            "WORKRO_CLOUD_LANE_FILE": str(lane_file),
+        }
+
+    def test_e_cursor_dispatch_egress_policy_unset_fails_closed(self):
+        prompt_file = self.tmp_root / "cursor-egress-task.md"
+        prompt_file.write_text(_SAMPLE_TASK_BODY + "\n", encoding="utf-8")
+        proc = self._run(
+            [
+                self.bash_bin,
+                str(CURSOR_DISPATCH),
+                "--repo",
+                "owner/name",
+                "--task",
+                "t1",
+                "--prompt-file",
+                str(prompt_file),
+                "--model",
+                "composer-1",
+                "--dry-run",
+            ]
+        )
+        self._assert_no_blocked_calls(proc)
+        self.assertEqual(proc.returncode, 66, proc.stderr)
+        self.assertIn("policy_unavailable", proc.stderr)
+
+    def test_e_cursor_dispatch_key_file_unset_fails_closed(self):
+        prompt_file, base_env = self._cursor_setup()
+        for extra_args in ([], ["--dry-run"]):
+            proc = self._run(
+                [
+                    self.bash_bin,
+                    str(CURSOR_DISPATCH),
+                    "--repo",
+                    "owner/name",
+                    "--task",
+                    "t1",
+                    "--prompt-file",
+                    str(prompt_file),
+                    "--model",
+                    "composer-1",
+                    *extra_args,
+                ],
+                extra_env=base_env,
+            )
+            self._assert_no_blocked_calls(proc)
+            self.assertEqual(proc.returncode, 2, f"args={extra_args} stderr={proc.stderr!r}")
+            self.assertIn("WORKRO_CURSOR_API_KEY_FILE", proc.stderr)
+
+    def test_e_cursor_dispatch_dry_run_synthetic_key_and_leak_guard(self):
+        synthetic_key = "synth-cursor-key-0001-not-real"
+        synthetic_b64 = base64.b64encode((synthetic_key + ":").encode("utf-8")).decode("ascii")
+        key_file = self.tmp_root / "fake-cursor-key"
+        key_file.write_text(synthetic_key + "\n", encoding="utf-8")
+        key_file.chmod(0o600)
+
+        prompt_file, base_env = self._cursor_setup()
+        env_with_key = dict(base_env, WORKRO_CURSOR_API_KEY_FILE=str(key_file))
+        proc = self._run(
+            [
+                self.bash_bin,
+                str(CURSOR_DISPATCH),
+                "--repo",
+                "owner/name",
+                "--task",
+                "t1",
+                "--prompt-file",
+                str(prompt_file),
+                "--model",
+                "composer-1",
+                "--dry-run",
+            ],
+            extra_env=env_with_key,
+        )
+        self._assert_no_blocked_calls(proc)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn(synthetic_key, proc.stdout)
+        self.assertNotIn(synthetic_key, proc.stderr)
+        self.assertNotIn(synthetic_b64, proc.stdout)
+        self.assertNotIn(synthetic_b64, proc.stderr)
+        body = json.loads(proc.stdout)
+        self.assertEqual(body["model"], "composer-1")
+        self.assertEqual(body["source"]["repository"], "https://github.com/owner/name")
+        self.assertEqual(body["target"]["branchName"], "cursor/t1")
+        self.assertIn(TAIL_FILE.read_text(encoding="utf-8"), body["prompt"]["text"])
+
+        # Negative control: synthetic key embedded in prompt must be rejected (rc 65) without leaking.
+        leaked_prompt = self.tmp_root / "cursor-leaked-task.md"
+        leaked_prompt.write_text(_SAMPLE_TASK_BODY + "\n" + synthetic_key + "\n", encoding="utf-8")
+        proc_leak = self._run(
+            [
+                self.bash_bin,
+                str(CURSOR_DISPATCH),
+                "--repo",
+                "owner/name",
+                "--task",
+                "t1",
+                "--prompt-file",
+                str(leaked_prompt),
+                "--model",
+                "composer-1",
+                "--dry-run",
+            ],
+            extra_env=env_with_key,
+        )
+        self._assert_no_blocked_calls(proc_leak)
+        self.assertEqual(proc_leak.returncode, 65, proc_leak.stderr)
+        self.assertNotIn(synthetic_key, proc_leak.stdout)
+        self.assertNotIn(synthetic_key, proc_leak.stderr)
+        self.assertNotIn(synthetic_b64, proc_leak.stdout)
+        self.assertNotIn(synthetic_b64, proc_leak.stderr)
+
+        # Negative control: symlink key file must fail closed (rc 2) on non-dry-run.
+        key_link = self.tmp_root / "fake-cursor-key-link"
+        key_link.symlink_to(key_file)
+        proc_link = self._run(
+            [
+                self.bash_bin,
+                str(CURSOR_DISPATCH),
+                "--repo",
+                "owner/name",
+                "--task",
+                "t1",
+                "--prompt-file",
+                str(prompt_file),
+                "--model",
+                "composer-1",
+            ],
+            extra_env=dict(base_env, WORKRO_CURSOR_API_KEY_FILE=str(key_link)),
+        )
+        self._assert_no_blocked_calls(proc_link)
+        self.assertEqual(proc_link.returncode, 2, proc_link.stderr)
+        self.assertNotIn(synthetic_key, proc_link.stdout)
+        self.assertNotIn(synthetic_key, proc_link.stderr)
+
+    def test_f4_cursor_dispatch_key_file_requires_user_owned_0600_regular_file(self):
+        synthetic_key = "synth-cursor-key-0600-not-real"
+        prompt_file, base_env = self._cursor_setup()
+
+        # Non-0600 regular files (0644, 0640, 0700) must fail closed in both live and dry-run modes.
+        for bad_mode in (0o644, 0o640, 0o700):
+            bad_key = self.tmp_root / f"fake-cursor-key-{oct(bad_mode)}"
+            bad_key.write_text(synthetic_key + "\n", encoding="utf-8")
+            bad_key.chmod(bad_mode)
+            for extra_args in ([], ["--dry-run"]):
+                proc = self._run(
+                    [
+                        self.bash_bin,
+                        str(CURSOR_DISPATCH),
+                        "--repo",
+                        "owner/name",
+                        "--task",
+                        "t1",
+                        "--prompt-file",
+                        str(prompt_file),
+                        "--model",
+                        "composer-1",
+                        *extra_args,
+                    ],
+                    extra_env=dict(base_env, WORKRO_CURSOR_API_KEY_FILE=str(bad_key)),
+                )
+                self._assert_no_blocked_calls(proc)
+                self.assertEqual(proc.returncode, 2, f"mode={oct(bad_mode)} args={extra_args} stderr={proc.stderr!r}")
+                self.assertIn("0600", proc.stderr)
+                self.assertNotIn(synthetic_key, proc.stdout)
+                self.assertNotIn(synthetic_key, proc.stderr)
+                self.assertNotIn(str(bad_key), proc.stderr)
+
+        # Directory (non-regular file) must fail closed in both live and dry-run modes.
+        dir_key = self.tmp_root / "fake-cursor-key-dir"
+        dir_key.mkdir(mode=0o700)
+        for extra_args in ([], ["--dry-run"]):
+            proc_dir = self._run(
+                [
+                    self.bash_bin,
+                    str(CURSOR_DISPATCH),
+                    "--repo",
+                    "owner/name",
+                    "--task",
+                    "t1",
+                    "--prompt-file",
+                    str(prompt_file),
+                    "--model",
+                    "composer-1",
+                    *extra_args,
+                ],
+                extra_env=dict(base_env, WORKRO_CURSOR_API_KEY_FILE=str(dir_key)),
+            )
+            self._assert_no_blocked_calls(proc_dir)
+            self.assertEqual(proc_dir.returncode, 2, f"dir args={extra_args} stderr={proc_dir.stderr!r}")
+            self.assertIn("0600", proc_dir.stderr)
+
+        # Symlink pointing to a valid 0600 key must also fail closed on dry-run.
+        good_key = self.tmp_root / "fake-cursor-key-0600"
+        good_key.write_text(synthetic_key + "\n", encoding="utf-8")
+        good_key.chmod(0o600)
+        sym_key = self.tmp_root / "fake-cursor-key-sym"
+        sym_key.symlink_to(good_key)
+        proc_sym_dry = self._run(
+            [
+                self.bash_bin,
+                str(CURSOR_DISPATCH),
+                "--repo",
+                "owner/name",
+                "--task",
+                "t1",
+                "--prompt-file",
+                str(prompt_file),
+                "--model",
+                "composer-1",
+                "--dry-run",
+            ],
+            extra_env=dict(base_env, WORKRO_CURSOR_API_KEY_FILE=str(sym_key)),
+        )
+        self._assert_no_blocked_calls(proc_sym_dry)
+        self.assertEqual(proc_sym_dry.returncode, 2, proc_sym_dry.stderr)
+        self.assertNotIn(synthetic_key, proc_sym_dry.stdout)
+        self.assertNotIn(synthetic_key, proc_sym_dry.stderr)
+
+        # Positive control: user-owned 0600 regular file succeeds on dry-run.
+        proc_ok = self._run(
+            [
+                self.bash_bin,
+                str(CURSOR_DISPATCH),
+                "--repo",
+                "owner/name",
+                "--task",
+                "t1",
+                "--prompt-file",
+                str(prompt_file),
+                "--model",
+                "composer-1",
+                "--dry-run",
+            ],
+            extra_env=dict(base_env, WORKRO_CURSOR_API_KEY_FILE=str(good_key)),
+        )
+        self._assert_no_blocked_calls(proc_ok)
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+        self.assertNotIn(synthetic_key, proc_ok.stdout)
+        self.assertNotIn(synthetic_key, proc_ok.stderr)
+
+        # Audit-hook proof: a 0644 key file is refused BEFORE open/os.open (never read),
+        # while the valid 0600 key file IS opened (falsifiable positive control for the hook).
+        key_0644 = self.tmp_root / "fake-cursor-key-0644-noread"
+        key_0644.write_text(synthetic_key + "\n", encoding="utf-8")
+        key_0644.chmod(0o644)
+        audit_bin = self.tmp_root / "audit-bin"
+        audit_bin.mkdir(exist_ok=True)
+        for entry in self.fake_bin.iterdir():
+            if entry.name == "python3":
+                continue
+            dst = audit_bin / entry.name
+            if not dst.exists():
+                os.symlink(entry, dst)
+        audit_log = self.tmp_root / "key-open-audit.log"
+        watched = {os.path.realpath(str(key_0644)), os.path.realpath(str(good_key))}
+        wrapper = audit_bin / "python3"
+        wrapper.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            f"WATCH = {sorted(watched)!r}\n"
+            f"LOG = {str(audit_log)!r}\n"
+            "args = list(sys.argv[1:])\n"
+            "if '-c' in args:\n"
+            "    idx = args.index('-c')\n"
+            "    preamble = (\n"
+            "        'import os as _ao, sys as _as\\n'\n"
+            "        f'_AW = set({WATCH!r})\\n'\n"
+            "        f'_AL = {LOG!r}\\n'\n"
+            "        'def _ah(ev, a):\\n'\n"
+            "        '    if ev == \"open\" and a and isinstance(a[0], (str, bytes)):\\n'\n"
+            "        '        p = _ao.fsdecode(a[0])\\n'\n"
+            "        '        rp = _ao.path.realpath(p)\\n'\n"
+            "        '        if rp in _AW:\\n'\n"
+            "        '            with open(_AL, \"a\", encoding=\"utf-8\") as _f: _f.write(rp + chr(10))\\n'\n"
+            "        '_as.addaudithook(_ah)\\n'\n"
+            "    )\n"
+            "    args[idx + 1] = preamble + args[idx + 1]\n"
+            f"os.execv({sys.executable!r}, [{sys.executable!r}, *args])\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+
+        def _run_audited(key_path, extra_args):
+            if audit_log.exists():
+                audit_log.unlink()
+            env = {
+                "HOME": str(self.fake_home),
+                "TMPDIR": str(self.fake_tmpdir),
+                "PATH": str(audit_bin),
+                "LC_ALL": "C",
+                **base_env,
+                "WORKRO_CURSOR_API_KEY_FILE": str(key_path),
+            }
+            return subprocess.run(
+                [
+                    str(audit_bin / "bash"),
+                    str(CURSOR_DISPATCH),
+                    "--repo",
+                    "owner/name",
+                    "--task",
+                    "t1",
+                    "--prompt-file",
+                    str(prompt_file),
+                    "--model",
+                    "composer-1",
+                    *extra_args,
+                ],
+                cwd=str(self.tmp_root),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        for extra_args in ([], ["--dry-run"]):
+            proc_noread = _run_audited(key_0644, extra_args)
+            self._assert_no_blocked_calls(proc_noread)
+            self.assertEqual(proc_noread.returncode, 2, f"args={extra_args} stderr={proc_noread.stderr!r}")
+            self.assertIn("0600", proc_noread.stderr)
+            self.assertNotIn(synthetic_key, proc_noread.stdout)
+            self.assertNotIn(synthetic_key, proc_noread.stderr)
+            opened = audit_log.read_text(encoding="utf-8") if audit_log.exists() else ""
+            self.assertEqual(opened, "", f"0644 key file must not be opened/read (args={extra_args}), saw: {opened!r}")
+
+        proc_read_ok = _run_audited(good_key, ["--dry-run"])
+        self._assert_no_blocked_calls(proc_read_ok)
+        self.assertEqual(proc_read_ok.returncode, 0, proc_read_ok.stderr)
+        opened_good = audit_log.read_text(encoding="utf-8") if audit_log.exists() else ""
+        self.assertIn(os.path.realpath(str(good_key)), opened_good, "audit hook must observe read of valid 0600 key")
+
+
+class HostForwardEnvTests(unittest.TestCase):
+    REMOTE_ENV_NAMES = (
+        "REPO_POLICY",
+        "CLOUD_LANE_FILE",
+        "LOCAL_GIT_EMAIL",
+        "POLICY_REQUIRED",
+        "ATTACHED_REPOS",
+        "SSH_REMOTE_PREFIX",
+    )
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="workro-host-fwd-")
+        self.tmp_root = Path(self._td.name)
+        self.fake_home = self.tmp_root / "home"
+        self.fake_tmpdir = self.tmp_root / "tmp"
+        self.fake_bin = self.tmp_root / "bin"
+        self.trap_log = self.tmp_root / "blocked-calls.log"
+        self.ssh_calls_log = self.tmp_root / "ssh-calls.log"
+        self.ssh_cmd_file = self.tmp_root / "ssh-last-arg.txt"
+        self.fake_home.mkdir()
+        self.fake_tmpdir.mkdir()
+        self.fake_bin.mkdir()
+
+        for tool in SAFE_TOOLS:
+            resolved = shutil.which(tool)
+            if resolved:
+                os.symlink(resolved, self.fake_bin / tool)
+
+        for blocked in BLOCKED_TOOLS:
+            if blocked == "ssh":
+                continue
+            stub = self.fake_bin / blocked
+            stub.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' '{blocked}' >> '{self.trap_log}'\n"
+                f"exit {TRAP_EXIT_CODE}\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+
+        fake_ssh = self.fake_bin / "ssh"
+        fake_ssh.write_text(
+            "#!/bin/sh\n"
+            f"printf 'ssh\\n' >> '{self.ssh_calls_log}'\n"
+            'last=""\n'
+            'for arg in "$@"; do\n'
+            '  last="$arg"\n'
+            "done\n"
+            f"printf '%s' \"$last\" > '{self.ssh_cmd_file}'\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(0o755)
+
+        self.bash_bin = str(self.fake_bin / "bash")
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _run_host_quota(self, extra_env=None):
+        env = {
+            "HOME": str(self.fake_home),
+            "TMPDIR": str(self.fake_tmpdir),
+            "PATH": str(self.fake_bin),
+            "LC_ALL": "C",
+            "WORKRO_VENDOR_ROOT": "/opt/workro/vendor/legacy",
+        }
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [self.bash_bin, str(AGY_DISPATCH), "quota", "--host", "host-x"],
+            cwd=str(self.tmp_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def _assert_only_fake_ssh_ran(self, proc):
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
+        invoked = self.trap_log.read_text(encoding="utf-8") if self.trap_log.exists() else ""
+        self.assertEqual(invoked, "", f"blocked tools should not run, saw: {invoked!r}")
+        self.assertTrue(self.ssh_calls_log.exists(), "fake ssh was not invoked")
+        self.assertEqual(self.ssh_calls_log.read_text(encoding="utf-8").splitlines(), ["ssh"])
+        self.assertTrue(self.ssh_cmd_file.exists(), "fake ssh did not record remote command")
+        return self.ssh_cmd_file.read_text(encoding="utf-8")
+
+    @staticmethod
+    def _sq(value):
+        return "'" + value.replace("'", "'\\''") + "'"
+
+    def test_a_forwards_six_remote_workro_vars_with_quoting(self):
+        synthetic = {
+            "REPO_POLICY": "/opt/workro/it's policy.json",
+            "CLOUD_LANE_FILE": "/opt/workro/cloud's lane.txt",
+            "LOCAL_GIT_EMAIL": "bot 'synth' mail",
+            "POLICY_REQUIRED": "org-a/repo's one",
+            "ATTACHED_REPOS": "org-a/r1 'org-b/r2'",
+            "SSH_REMOTE_PREFIX": "ssh://git-host.example/it's path/",
+        }
+        extra_env = {f"WORKRO_REMOTE_{name}": val for name, val in synthetic.items()}
+        proc = self._run_host_quota(extra_env=extra_env)
+        rcmd = self._assert_only_fake_ssh_ran(proc)
+
+        for name, val in synthetic.items():
+            expected_assign = f"WORKRO_{name}={self._sq(val)} "
+            self.assertIn(expected_assign, rcmd)
+
+        # Also verify the final env-prefix line round-trips through bash to exact values.
+        last_line = rcmd.splitlines()[-1]
+        marker = 'exec bash "$S"'
+        self.assertIn(marker, last_line)
+        env_prefix = last_line.split(marker, 1)[0]
+        probe = subprocess.run(
+            [
+                self.bash_bin,
+                "-c",
+                f'{env_prefix}"$1" -I -B -c \'import json, os; '
+                'print(json.dumps({k: v for k, v in os.environ.items() if k.startswith("WORKRO_")}))\'',
+                "probe",
+                sys.executable,
+            ],
+            cwd=str(self.tmp_root),
+            env={
+                "HOME": str(self.fake_home),
+                "TMPDIR": str(self.fake_tmpdir),
+                "PATH": str(self.fake_bin),
+                "LC_ALL": "C",
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        received = json.loads(probe.stdout)
+        self.assertEqual(
+            received,
+            {f"WORKRO_{name}": val for name, val in synthetic.items()},
+        )
+
+    def test_a_forwards_explicit_empty_remote_var(self):
+        proc = self._run_host_quota(extra_env={"WORKRO_REMOTE_ATTACHED_REPOS": ""})
+        rcmd = self._assert_only_fake_ssh_ran(proc)
+        self.assertIn("WORKRO_ATTACHED_REPOS='' ", rcmd)
+        for name in self.REMOTE_ENV_NAMES:
+            if name != "ATTACHED_REPOS":
+                self.assertNotIn(f"WORKRO_{name}=", rcmd)
+
+    def test_b_unset_remote_vars_emit_no_workro_assignment(self):
+        proc = self._run_host_quota()
+        rcmd = self._assert_only_fake_ssh_ran(proc)
+        self.assertNotIn("WORKRO_", rcmd)
+
+    def test_c_unrelated_env_vars_are_never_forwarded(self):
+        proc = self._run_host_quota(
+            extra_env={
+                "WORKRO_SECRET_X": "zzz",
+                "GH_TOKEN": "zzz",
+                "WORKRO_REPO_POLICY": "/opt/workro/local-only.json",
+            }
+        )
+        rcmd = self._assert_only_fake_ssh_ran(proc)
+        self.assertNotIn("WORKRO_SECRET_X", rcmd)
+        self.assertNotIn("GH_TOKEN", rcmd)
+        self.assertNotIn("zzz", rcmd)
+        self.assertNotIn("local-only.json", rcmd)
+        self.assertNotIn("WORKRO_", rcmd)
+
+
+if __name__ == "__main__":
+    unittest.main()

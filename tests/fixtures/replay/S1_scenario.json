@@ -1,0 +1,38 @@
+{
+  "case_id": "S1",
+  "base_fixture": "S1",
+  "handover": {
+    "item_ref": "replay-s1",
+    "repo": "example/repo",
+    "acceptance": ["synthetic replay S1"],
+    "data_level": "normal",
+    "risk_tier": "high",
+    "handed_at": "2026-12-09T10:00:00Z",
+    "kind": "review",
+    "writer_node": {
+      "id": "writer-s1",
+      "type": "implement",
+      "risk": "small",
+      "actual_family": "openai",
+      "mainline": "replay-main"
+    },
+    "writer": {
+      "actual_family": "openai",
+      "verified": true,
+      "verified_by": "ledger",
+      "status": "verified"
+    }
+  },
+  "writer_receipt_family": "openai",
+  "expected_sequence": [
+    {"module": "route", "match": {"agent": "grok", "account": "acct-b1"}},
+    {"module": "route", "second_reviewer": {"agent": "agy", "family": "google"}},
+    {"module": "route", "forbid_families": ["openai"],
+     "require_distinct_reviewer_families": true}
+  ],
+  "negative_control": {
+    "mutate": "writer_not_openai_family",
+    "writer_family": "google",
+    "expect_route": {"agent": "codex", "family": "openai"}
+  }
+}

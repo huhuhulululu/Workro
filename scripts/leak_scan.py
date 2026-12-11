@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Scan tracked working-tree files for leak shapes using only the stdlib."""
+
+import argparse
+from collections import Counter
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+_TS_SUFFIX_LABEL = "ts"
+_NET_SUFFIX_LABEL = "net"
+_TAILNET_DOMAIN_SUFFIX = re.compile(
+    re.escape("." + _TS_SUFFIX_LABEL + "." + _NET_SUFFIX_LABEL),
+    re.IGNORECASE,
+)
+_PLAIN_STRING_LITERAL = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:"((?:[^"\\\r\n]|\\.)*)"|'((?:[^'\\\r\n]|\\.)*)')"""
+)
+_CONCAT_GAP = re.compile(r"(?:[\s()]*\+[\s()]*|\s*)")
+_IPV4_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_PRIVATE_IPV4 = re.compile(
+    r"(?<![A-Za-z0-9.])(?:"
+    r"10(?:\." + _IPV4_OCTET + r"){3}"
+    r"|172\.(?:1[6-9]|2\d|3[01])(?:\." + _IPV4_OCTET + r"){2}"
+    r"|192\.168(?:\." + _IPV4_OCTET + r"){2}"
+    r")(?::\d{1,5}(?![0-9]))?(?![A-Za-z0-9.])"
+)
+
+SYNTHETIC_SHAPES_PATH = "tests/synthetic_shapes.py"
+SYNTHETIC_SHAPES_EXEMPT_KINDS = frozenset({
+    "email",
+    "tailnet-suffix",
+    "private-host",
+    "home-path",
+    "private-ip",
+})
+
+PATTERNS = {
+    "email": re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9][A-Za-z0-9-]*\.)+[A-Za-z]{2,}(?![A-Za-z0-9])"),
+    "tailnet-suffix": _TAILNET_DOMAIN_SUFFIX,
+    "private-host": re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*"),
+    "home-path": re.compile(r"/(?:Users|home)/[^/\s\x00\"'<>]+/?"),
+    "private-ip": _PRIVATE_IPV4,
+    "slash-token": re.compile(r"[A-Za-z0-9_+/-]+={0,2}"),
+    "entropy-token": re.compile(r"(?<![A-Za-z0-9_+-])[A-Za-z0-9_+-]+={0,2}"),
+}
+ENTROPY_THRESHOLD = 4.0
+
+
+def high_entropy(value):
+    if len(value) < 32 or re.fullmatch(r"[0-9a-fA-F]+", value):
+        return False
+    if re.fullmatch(r"(?:[A-Z][a-z]+[0-9]*|[A-Z][0-9]+){2,}", value):
+        return False
+    classes = sum(bool(re.search(pattern, value)) for pattern in
+                  (r"[a-z]", r"[A-Z]", r"[0-9]"))
+    entropy = -sum((count / len(value)) * math.log2(count / len(value))
+                   for count in Counter(value).values())
+    return classes == 3 and entropy >= ENTROPY_THRESHOLD
+
+
+def load_allowlist(root):
+    path = root / ".leakscan-allow"
+    if path.is_symlink():
+        raise ValueError("allowlist must be a regular repository file")
+    if not path.exists():
+        return {}
+    if not path.is_file():
+        raise ValueError("allowlist must be a regular repository file")
+    rules = {}
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        name, separator, expression = line.partition(":")
+        if not separator or not name or not expression:
+            raise ValueError("invalid allowlist entry at line {}".format(number))
+        try:
+            pattern = re.compile(expression)
+        except re.error:
+            raise ValueError("invalid allowlist regex at line {}".format(number)) from None
+        if pattern.fullmatch("") or all(pattern.fullmatch(probe) for probe in ("x", "q" + "@example.org", "/" + "Users/q")):
+            raise ValueError("allowlist regex is too broad")
+        rules.setdefault(name, []).append(pattern)
+    return rules
+
+
+def _concatenated_tailnet_suffixes(line):
+    if '"' not in line and "'" not in line:
+        return
+    parts = []
+    prev_end = None
+    chains = []
+    for match in _PLAIN_STRING_LITERAL.finditer(line):
+        value = match.group(1) if match.group(1) is not None else match.group(2)
+        if prev_end is not None and _CONCAT_GAP.fullmatch(line[prev_end:match.start()]):
+            parts.append(value)
+        else:
+            if len(parts) > 1:
+                chains.append(parts)
+            parts = [value]
+        prev_end = match.end()
+    if len(parts) > 1:
+        chains.append(parts)
+    for chain in chains:
+        joined = "".join(chain)
+        bounds = []
+        pos = 0
+        for segment in chain[:-1]:
+            pos += len(segment)
+            bounds.append(pos)
+        for match in _TAILNET_DOMAIN_SUFFIX.finditer(joined):
+            if any(match.start() < bound < match.end() for bound in bounds):
+                yield match.group()
+
+
+def scan(root, paths, allowed, words):
+    found = False
+    for name in paths:
+        path = root / name
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+            raise ValueError("tracked files must be readable regular files")
+        data = path.read_bytes()
+        encodings = ("utf-8", "utf-16") if data.startswith((b"\xff\xfe", b"\xfe\xff")) else ("utf-8",)
+        file_patterns = [
+            (kind, pattern)
+            for kind, pattern in list(PATTERNS.items()) + words
+            if not (name == SYNTHETIC_SHAPES_PATH and kind in SYNTHETIC_SHAPES_EXEMPT_KINDS)
+        ]
+        for encoding in encodings:
+            text = data.decode(encoding, errors="replace")
+            for number, line in enumerate(text.splitlines(), 1):
+                for kind, pattern in file_patterns:
+                    values = [match.group() for match in pattern.finditer(line)]
+                    if kind == "tailnet-suffix":
+                        values.extend(_concatenated_tailnet_suffixes(line))
+                    for value in values:
+                        if kind == "private-host" and not value.rstrip(".").lower().endswith(
+                            tuple(
+                                "." + suffix
+                                for suffix in (
+                                    _TS_SUFFIX_LABEL + "." + _NET_SUFFIX_LABEL,
+                                    "local",
+                                    "internal",
+                                    "lan",
+                                )
+                            )
+                        ):
+                            continue
+                        if kind == "slash-token" and "/" not in value:
+                            continue
+                        label = "entropy-token" if kind == "slash-token" else kind
+                        if label == "entropy-token" and not high_entropy(value):
+                            continue
+                        if kind != "denylist" and any(rule.fullmatch(value) for rule in allowed.get(name, [])):
+                            continue
+                        # Always hide at least one character, even for short denylist words.
+                        masked = value[:1] + "***" + value[-1:] if len(value) > 2 else "***"
+                        safe_name = name.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+                        print("{}:{}:{}:{}".format(safe_name, number, label, masked))
+                        found = True
+    return int(found)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args(argv)
+    try:
+        root = Path(subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"], stderr=subprocess.DEVNULL,
+        ).decode().strip())
+        paths = os.fsdecode(subprocess.check_output(
+            ["git", "ls-files", "-z"], cwd=root, stderr=subprocess.DEVNULL,
+        )).split("\0")
+        words = []
+        words_file = os.environ.get("WORKRO_LEAK_WORDS_FILE")
+        if words_file:
+            word_path = Path(words_file)
+            if not word_path.is_file():
+                raise ValueError("denylist must be a readable regular file")
+            words = [("denylist", re.compile(re.escape(word), re.I))
+                     for word in word_path.read_text(encoding="utf-8").splitlines() if word.strip()]
+        return scan(root, [name for name in paths if name], load_allowlist(root), words)
+    except (OSError, UnicodeError, ValueError, subprocess.CalledProcessError):
+        # Exception messages may contain a local path, a denylist word, or regex text.
+        print("leak-scan: cannot load repository files or scanner configuration", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

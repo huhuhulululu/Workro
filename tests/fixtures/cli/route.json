@@ -1,0 +1,25 @@
+{
+  "node": {
+    "stages": [
+      {
+        "name": "review"
+      }
+    ],
+    "id": "n-replay-r1",
+    "type": "review",
+    "risk": "normal",
+    "repo": "example/repo",
+    "data": {
+      "repo_class": "normal",
+      "task_local_only": false,
+      "no_model_read": []
+    },
+    "writer": {
+      "actual_family": "google",
+      "verified": true,
+      "verified_by": "ledger",
+      "status": "verified"
+    }
+  },
+  "now": "2026-12-09T17:49:36.556289+00:00"
+}

@@ -1,0 +1,21 @@
+{
+  "repos": {
+    "owner/demo-repo": "/opt/workro-example/repos/demo-repo"
+  },
+  "repo_push_urls": {
+    "owner/demo-repo": "https://git.example.com/owner/demo-repo.git"
+  },
+  "push_credential": {
+    "host": "git.example.com",
+    "helper": "/opt/workro-example/bin/git-credential-example",
+    "env_passthrough": [
+      "GH_CONFIG_DIR"
+    ]
+  },
+  "entries": {
+    "local_audit": "/opt/workro-example/bin/audit-entry.sh",
+    "local_non_repo": "/opt/workro-example/bin/non-repo-entry.sh",
+    "orca_cmd": "orca",
+    "git_cmd": "git"
+  }
+}

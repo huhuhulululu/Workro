@@ -1,0 +1,35 @@
+{
+  "case_id": "R2",
+  "base_fixture": "R2",
+  "handover": {
+    "item_ref": "replay-r2",
+    "repo": "example/repo",
+    "acceptance": ["synthetic replay R2"],
+    "data_level": "normal",
+    "risk_tier": "small",
+    "handed_at": "2026-12-09T10:00:00Z",
+    "kind": "review",
+    "writer_node": {
+      "id": "writer-r2",
+      "type": "implement",
+      "risk": "small",
+      "actual_family": "google",
+      "mainline": "replay-main"
+    },
+    "writer": {
+      "actual_family": "google",
+      "verified": true,
+      "verified_by": "ledger",
+      "status": "verified"
+    }
+  },
+  "writer_receipt_family": "google",
+  "expected_sequence": [
+    {"module": "route", "match": {"agent": "grok", "lane_id": "grok-local", "placement": "local", "account": "acct-b1"}},
+    {"module": "route", "excluded_contains": {"cand": "codex-vm/gpt-5.4", "reason": "key_allows_only_exhausted"}}
+  ],
+  "negative_control": {
+    "mutate": "key_vm_allows_only_enough_account",
+    "expect_route": {"agent": "codex", "lane_id": "codex-vm", "placement": "vm_pro", "account": "acct-a5"}
+  }
+}

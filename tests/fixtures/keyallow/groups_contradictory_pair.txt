@@ -1,0 +1,2 @@
+  Group Alpha   group/alpha   order · stays turn   gw/codex/model-x
+  Group Beta    auto/beta     smart                gw/codex/model-x (not served: Gw is off)
