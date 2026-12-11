@@ -23,10 +23,11 @@ if [ "${1:-}" = --docs-only ]; then
   if [ "$EVENT" = pull_request ]; then
     diff_status=0
     pr_diff --quiet --ignore-submodules=none 'HEAD^1' HEAD || diff_status=$?
-    # Treat both sides of a rename as changes. Git evaluates the pathspecs directly.
+    # Reject any diff outside the allowlist, including either side of a rename.
     if [ "$diff_status" -eq 1 ] &&
       pr_diff --quiet --ignore-submodules=none 'HEAD^1' HEAD -- \
-        ':(exclude,top,glob)docs/**' ':(exclude,glob)**/*.md' ':(exclude,top,glob)skills/**'; then
+        ':(exclude,top,glob)docs/**' ':(exclude,top,glob)*.md' \
+        ':(exclude,top,glob)skills/**/*.md'; then
       docs_only=true
     fi
   fi
