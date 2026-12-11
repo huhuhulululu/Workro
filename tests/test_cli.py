@@ -2903,6 +2903,39 @@ class PlanCheckAliasTests(unittest.TestCase):
             self.assertEqual(alias, direct)
             self.assertEqual(alias, 0)
 
+    def test_check_parallel_accepts_several_spec_files(self):
+        import tempfile
+        first = [
+            {"id": "t1", "allowed_files": ["src/a.py"], "verify": ["python3 -m unittest"], "data_level": "normal"},
+        ]
+        second = [
+            {"id": "t2", "allowed_files": ["src/b.py"], "verify": ["python3 -m unittest"], "data_level": "normal"},
+        ]
+        overlap = [
+            {"id": "t3", "allowed_files": ["src/a.py"], "verify": ["python3 -m unittest"], "data_level": "normal"},
+        ]
+        with tempfile.TemporaryDirectory(prefix="workro-plan-alias-") as root:
+            path_a = self._write(root, "a.json", first)
+            path_b = self._write(root, "b.json", second)
+            path_c = self._write(root, "c.json", overlap)
+            alias, direct = self._codes(["plan", "--check-parallel", path_a, path_b], [path_a, path_b])
+            self.assertEqual(alias, direct)
+            self.assertEqual(alias, 0)
+            alias, direct = self._codes(["plan", "--check-parallel", path_a, path_c], [path_a, path_c])
+            self.assertEqual(alias, direct)
+            self.assertEqual(alias, 1)
+
+    def test_check_parallel_rejects_option_shaped_paths(self):
+        for flag in ("--help", "-h", "--h", "--he", "--hel"):
+            with self.subTest(flag=flag):
+                code, rows, err = self._reject(["plan", "--check-parallel=" + flag])
+                self.assertEqual(code, 2)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["reason"], "invalid_arguments")
+                self.assertIn(flag, rows[0]["error"])
+                self.assertIn(flag, err)
+                self.assertNotIn("ok", rows[0])
+
     def _reject(self, argv):
         from io import StringIO
         out, err = StringIO(), StringIO()

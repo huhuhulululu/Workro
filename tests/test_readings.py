@@ -2170,6 +2170,32 @@ class TestCapacitySourceConfig(ReadingsFixtureTest):
         self.assertNotEqual(result.get("account"), untimed)
         self.assertIn("capacity_unknown", [item["reason"] for item in result.get("excluded") or []])
 
+    def test_gateway_snapshot_does_not_invent_unmetered_accounts(self):
+        now = datetime(2026, 12, 9, 17, 48, tzinfo=timezone.utc)
+        cfg = self.limits_path.parent
+        gateway = cfg / "gw-bin"
+        gateway.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (cfg / "config.json").write_text(json.dumps({"gateway_cmd": str(gateway)}), encoding="utf-8")
+        quota = json.dumps([
+            {"provider": "grok", "user": "acct-g", "readAt": "2026-12-09T17:47:29Z", "kind": "subscription",
+             "windows": [{"name": "7 days", "remaining": 80, "resetsAt": "2026-12-16T17:47:00Z"}]},
+        ])
+
+        def gw_runner(argv, timeout_s, max_output_bytes, env):
+            return (0, quota, None) if "quota" in argv else (1, "", "unused")
+
+        local = _fake_runner(ps_comm_out=_fixture_text("ps_comm.txt"), ps_args_out=_fixture_text("ps_args.txt"))
+        cleaned = dict(os.environ)
+        cleaned.pop("WORKRO_CAPACITY_SCRIPT", None)
+        with patch.dict(os.environ, cleaned, clear=True):
+            snap = readings.snapshot(limits_path=self.limits_path, now=now, run_cmd=local, gateway_runner=gw_runner)
+        self.assertNotIn("reason", snap)
+        lanes = [row["lane"] for row in snap["accounts"]]
+        self.assertEqual(lanes, ["grok"])
+        self.assertEqual(snap["accounts"][0]["state"], "enough")
+        self.assertNotIn("agy", lanes)
+        self.assertNotIn("cursor", lanes)
+
     def test_no_src_file_references_old_default_capacity_path(self):
         old_rel = "/".join(("workflow", "scripts", "fleet", "capacity.sh"))
         old_full = "/".join(("code", "workflow", "scripts", "fleet", "capacity.sh"))
