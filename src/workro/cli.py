@@ -23,66 +23,32 @@ from .model_lineage import infer_family_from_model
 from .scheduler import HIGH_RISK_REVIEW_ROLES, GraphError, Scheduler, replay_lineage
 from .schema import BOOLEAN, INTEGER, NODE, NODE_DATA, NODE_STAGE, TASK_SIZE, TEXT, validate
 
-STAGE_REF = NODE_STAGE
-WRITER_SCHEMA = {
-    "type": "dict",
-    "keys": {},
-    "optional": {
-        "actual_family": TEXT,
-        "verified": BOOLEAN,
-        "verified_by": TEXT,
-        "status": TEXT,
-    },
-}
+_TEXT_LIST = {"type": "list", "item": TEXT}
+_STAGE_LIST = {"type": "list", "item": NODE_STAGE, "min": 1}
+_SOURCE_SCHEMA = {"type": "dict", "keys": {"plan_sha256": TEXT, "approval": TEXT}}
+WRITER_SCHEMA = {"type": "dict", "keys": {}, "optional": {"actual_family": TEXT, "verified": BOOLEAN, "verified_by": TEXT, "status": TEXT}}
 RISK_SCHEMA = {"type": "str", "enum": {"small", "normal", "high"}}
 REVIEW_ROLE_SCHEMA = {"type": "str", "enum": set(HIGH_RISK_REVIEW_ROLES)}
+_SPLIT_ITEM_OPTIONAL = {
+    "hard_deps": _TEXT_LIST, "owned_files": _TEXT_LIST, "required_checks": _TEXT_LIST,
+    "risk": RISK_SCHEMA, "review_role": REVIEW_ROLE_SCHEMA, "mainline": TEXT, "graph": TEXT,
+    "feature": TEXT, "review_of": TEXT, "base_sha": TEXT, "stages": _STAGE_LIST, "stage": TEXT,
+    "writer": WRITER_SCHEMA, "source": _SOURCE_SCHEMA,
+    "size": {"type": "dict", "keys": {}, "optional": {"estimate_lines": INTEGER, "budget_lines": INTEGER, "reuses": _TEXT_LIST}},
+    "data": {"type": "dict", "keys": {}, "optional": {"no_model_read": _TEXT_LIST, "repo_class": TEXT, "task_local_only": BOOLEAN}},
+}
 HANDOVER = {
     "type": "dict",
     "keys": {
-        "item_ref": TEXT,
-        "repo": TEXT,
-        "acceptance": NODE["optional"]["acceptance"],
-        "handed_at": TEXT,
+        "item_ref": TEXT, "repo": TEXT, "acceptance": NODE["optional"]["acceptance"], "handed_at": TEXT,
         "kind": {"type": "str", "enum": {"review", "implement", "diagnose"}},
         "data_level": NODE["optional"]["data_level"],
     },
     "optional": {
-        "risk_tier": RISK_SCHEMA,
-        "review_role": REVIEW_ROLE_SCHEMA,
-        "source": {"type": "dict", "keys": {"plan_sha256": TEXT, "approval": TEXT}},
-        "writer": WRITER_SCHEMA,
-        "writer_node": {"type": "dict", "keys": {"id": TEXT, "type": {"type": "str", "enum": {"implement"}}, "risk": {"type": "str", "enum": {"small", "normal", "high"}}, "actual_family": TEXT, "mainline": TEXT}},
-        "owned_files": {"type": "list", "item": TEXT},
-        "required_checks": {"type": "list", "item": TEXT},
-        "stages": {"type": "list", "item": STAGE_REF, "min": 1},
-        "stage": TEXT,
-        "base_sha": TEXT,
-        "draft_split": {
-            "type": "list",
-            "min": 1,
-            "item": {
-                "type": "dict",
-                "keys": {"id": TEXT, "type": TEXT},
-                "optional": {
-                    "hard_deps": {"type": "list", "item": TEXT},
-                    "owned_files": {"type": "list", "item": TEXT},
-                    "required_checks": {"type": "list", "item": TEXT},
-                    "risk": RISK_SCHEMA,
-                    "review_role": REVIEW_ROLE_SCHEMA,
-                    "mainline": TEXT,
-                    "graph": TEXT,
-                    "feature": TEXT,
-                    "review_of": TEXT,
-                    "base_sha": TEXT,
-                    "stages": {"type": "list", "item": STAGE_REF, "min": 1},
-                    "stage": TEXT,
-                    "writer": WRITER_SCHEMA,
-                    "source": {"type": "dict", "keys": {"plan_sha256": TEXT, "approval": TEXT}},
-                    "size": {"type": "dict", "keys": {}, "optional": {"estimate_lines": INTEGER, "budget_lines": INTEGER, "reuses": {"type": "list", "item": TEXT}}},
-                    "data": {"type": "dict", "keys": {}, "optional": {"no_model_read": {"type": "list", "item": TEXT}, "repo_class": TEXT, "task_local_only": BOOLEAN}},
-                },
-            },
-        },
+        "risk_tier": RISK_SCHEMA, "review_role": REVIEW_ROLE_SCHEMA, "source": _SOURCE_SCHEMA, "writer": WRITER_SCHEMA,
+        "writer_node": {"type": "dict", "keys": {"id": TEXT, "type": {"type": "str", "enum": {"implement"}}, "risk": RISK_SCHEMA, "actual_family": TEXT, "mainline": TEXT}},
+        "owned_files": _TEXT_LIST, "required_checks": _TEXT_LIST, "stages": _STAGE_LIST, "stage": TEXT, "base_sha": TEXT,
+        "draft_split": {"type": "list", "min": 1, "item": {"type": "dict", "keys": {"id": TEXT, "type": TEXT}, "optional": _SPLIT_ITEM_OPTIONAL}},
     },
 }
 
@@ -140,7 +106,7 @@ def _handover_record(event, state_dir=None):
         raise GraphError("malformed handover record")
     split = None
     if event.get("split_sha256"):
-        path = _split_path(event["node"], state_dir or os.environ.get("WORKRO_STATE_DIR") or os.path.join(os.path.expanduser("~/.config/workro"), "state"))
+        path = _split_path(event["node"], state_dir or _state_dir())
         with open(path, "rb") as fh:
             raw = fh.read()
         if hashlib.sha256(raw).hexdigest() != event["split_sha256"]:
@@ -240,16 +206,12 @@ def _writer_data_level_for_review(events, state_dir, writer_node_id, review_repo
             record = _handover_record(event, state_dir)
         except (OSError, ValueError, KeyError, TypeError, GraphError):
             return "local_only"
-        matched = False
         matched_node = None
         if "draft_split" in record:
-            for raw_node in record["draft_split"]:
-                if isinstance(raw_node, dict) and raw_node.get("id") == writer_node_id:
-                    matched = True
-                    matched_node = raw_node
-                    break
-        elif event.get("node") == writer_node_id:
-            matched = True
+            matched_node = next((raw for raw in record["draft_split"] if isinstance(raw, dict) and raw.get("id") == writer_node_id), None)
+            matched = matched_node is not None
+        else:
+            matched = event.get("node") == writer_node_id
         if not matched:
             continue
         if review_repo is not None and event.get("repo") != review_repo:
@@ -364,18 +326,17 @@ def _project_node_for_route(node, handover_record, handover_event, config, *, in
     )
     projected["data_level"] = data_level
     projected["acceptance"] = handover_record.get("acceptance", [])
-    if "size" in projected and isinstance(projected["size"], dict):
-        size = projected["size"]
-        if validate(size, _SPLIT_SIZE_SCHEMA) and set(TASK_SIZE["keys"]) <= set(size):
-            projected["size"] = {key: size[key] for key in size if key in _TASK_SIZE_ALLOWED_KEYS}
+    size = projected.get("size")
+    if isinstance(size, dict) and validate(size, _SPLIT_SIZE_SCHEMA) and set(TASK_SIZE["keys"]) <= set(size):
+        projected["size"] = {key: size[key] for key in size if key in _TASK_SIZE_ALLOWED_KEYS}
     derived = _derive_node_data(projected.get("repo"), data_level, config)
-    if "data" in projected:
-        merged_data = _merge_stricter_node_data(derived, projected["data"])
-        if merged_data is None:
-            return None
-        projected["data"] = merged_data
-    else:
+    if "data" not in projected:
         projected["data"] = derived
+        return projected
+    merged_data = _merge_stricter_node_data(derived, projected["data"])
+    if merged_data is None:
+        return None
+    projected["data"] = merged_data
     return projected
 
 
@@ -412,15 +373,11 @@ def _nodes_from_handover(event, state_dir=None, record=None):
     if record["kind"] == "implement" and (not isinstance(record.get("source"), dict) or not record["source"].get("plan_sha256") or not record["source"].get("approval")):
         raise GraphError("missing plan provenance", code="missing_plan_provenance")
     data_level = _effective_handover_data_level(record, event)
-    node_data = _restricted_node_data(data_level) if data_level in ("phi", "local_only") else {}
     node = {
-        "id": record["item_ref"],
-        "type": record["kind"],
-        "hard_deps": [],
+        "id": record["item_ref"], "type": record["kind"], "hard_deps": [],
         "owned_files": list(record.get("owned_files") or []),
-        "data": node_data,
-        "mainline": record["item_ref"],
-        "repo": _handover_repo_from_event(event),
+        "data": _restricted_node_data(data_level) if data_level in ("phi", "local_only") else {},
+        "mainline": record["item_ref"], "repo": _handover_repo_from_event(event),
     }
     if "risk" in event:
         node["risk"] = event["risk"]
@@ -601,10 +558,7 @@ def _scheduler_for(events, ledger, handover_id=None):
         families = []
         for wid in writer_ids:
             evidence = lineage.get(wid, {})
-            if has_high_writer:
-                family = evidence.get("family") if evidence.get("receipt") else None
-            else:
-                family = scheduler.nodes[wid].get("actual", {}).get("family")
+            family = (evidence.get("family") if evidence.get("receipt") else None) if has_high_writer else scheduler.nodes[wid].get("actual", {}).get("family")
             if not _valid_family(family):
                 if has_high_writer:
                     scheduler.nodes[nid].pop("writer", None)
@@ -614,40 +568,36 @@ def _scheduler_for(events, ledger, handover_id=None):
             if not families:
                 continue
             actual_families = sorted(set(families))
-            writer = {**scheduler.nodes[nid].get("writer", {}), "actual_families": actual_families,
-                      "verified": True, "verified_by": "ledger", "status": "verified"}
+            writer = {**scheduler.nodes[nid].get("writer", {}), "actual_families": actual_families, "verified": True, "verified_by": "ledger", "status": "verified"}
             if len(actual_families) == 1:
                 writer["actual_family"] = actual_families[0]
             scheduler.nodes[nid]["writer"] = writer
     return scheduler
 
 
-def _find_node_context(events, ledger, node_id):
+def _find_scoped_node(events, ledger, node_id, build):
     for handover in reversed(_accepted_handovers(events)):
         nodes = _nodes_from_handover(handover, ledger.state_dir)
         if any(node.get("id") == node_id for node in nodes):
-            scheduler = _scheduler_for(events, ledger, handover.get("node"))
+            scheduler = build(nodes, handover)
             return handover, scheduler.nodes[node_id], scheduler
     return None, None, None
+
+
+def _find_node_context(events, ledger, node_id):
+    return _find_scoped_node(events, ledger, node_id, lambda nodes, handover: _scheduler_for(events, ledger, handover.get("node")))
 
 
 def _find_release_node_context(events, ledger, node_id):
-    for handover in reversed(_accepted_handovers(events)):
-        nodes = _nodes_from_handover(handover, ledger.state_dir)
-        if any(node.get("id") == node_id for node in nodes):
-            scheduler = Scheduler(nodes, ledger, check_overlaps=False)
-            return handover, scheduler.nodes[node_id], scheduler
-    return None, None, None
+    return _find_scoped_node(events, ledger, node_id, lambda nodes, handover: Scheduler(nodes, ledger, check_overlaps=False))
 
 
 def _review_plan_from_route_result(result):
     second = result.get("second_reviewer")
     if not isinstance(second, dict):
         return None
-    plan = {}
-    for key in ("lane_id", "placement", "agent", "family", "model", "launch_model", "effort", "account", "single_legal_candidate"):
-        if key in second and second[key] is not None:
-            plan["lane" if key == "lane_id" else key] = second[key]
+    keys = ("lane_id", "placement", "agent", "family", "model", "launch_model", "effort", "account", "single_legal_candidate")
+    plan = {("lane" if key == "lane_id" else key): second[key] for key in keys if key in second and second[key] is not None}
     if not plan:
         return None
     return json.dumps({"second_reviewer": plan}, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
@@ -667,73 +617,71 @@ def _worktree_path_for(state_dir, task_id, node_id, attempt_id):
     return workro_dispatch.worktree_path_for(state_dir, task_id, node_id, attempt_id)
 
 
-def main(argv=None, runner=None, gateway_runner=None):
+def _add_args(command, specs=()):
+    for spec in specs:
+        if isinstance(spec, tuple):
+            command.add_argument(*spec[0], **spec[1])
+        elif spec.startswith("-"):
+            command.add_argument(spec, default=None)
+        else:
+            command.add_argument(spec)
+    return command
+
+
+def _build_parser():
     parser = _JsonArgumentParser(prog="workro")
     parser.add_argument("--state-dir", default=None)
     sub = parser.add_subparsers(dest="command", required=True)
-    command = sub.add_parser("intake-handover")
-    command.add_argument("file")
-    command = sub.add_parser("plan")
-    command.add_argument("--check-parallel", action="append", nargs="+", metavar="PLAN_FILE",
-                         help="Check one or more PLAN_FILE paths with workro.plan_check and return its exit code.")
-    command.add_argument("handover_id", nargs="?")
+    node = argparse.ArgumentParser(add_help=False)
+    node.add_argument("node_id")
+    state_again = argparse.ArgumentParser(add_help=False)
+    state_again.add_argument("--state-dir", default=argparse.SUPPRESS)
+    check_parallel = (("--check-parallel",), {
+        "action": "append", "nargs": "+", "metavar": "PLAN_FILE",
+        "help": "Check one or more PLAN_FILE paths with workro.plan_check and return its exit code.",
+    })
+    _add_args(sub.add_parser("intake-handover"), ("file",))
+    _add_args(sub.add_parser("plan"), (check_parallel, (("handover_id",), {"nargs": "?"})))
     sub.add_parser("next")
-    command = sub.add_parser("release")
-    command.add_argument("node_id")
-    command.add_argument("--reason", required=True)
-    command = sub.add_parser("route")
-    command.add_argument("node_id")
-    command.add_argument("--placement", default=None)
-    command = sub.add_parser("dispatch")
-    command.add_argument("node_id")
-    command.add_argument("--spec-file", required=True)
-    command.add_argument("--base-sha", default=None)
-    command.add_argument("--tip-sha", default=None)
-    command.add_argument("--diff-sha256", default=None)
-    command.add_argument("--branch", default=None)
-    command.add_argument("--lane", default=None)
-    command.add_argument("--agent", default=None)
-    command.add_argument("--account", default=None)
-    command.add_argument("--model", default=None)
-    command.add_argument("--placement", default=None)
-    command.add_argument("--timeout-s", type=_parse_timeout_s, default=None)
-    command = sub.add_parser("report")
-    command.add_argument("node_id")
-    command.add_argument("--file", required=True)
-    command = sub.add_parser("collect", epilog=(
-        "wait 返回 24 时，处理提示后可再次运行 collect，继续收集同一终端。"
+    _add_args(sub.add_parser("release", parents=[node]), ((("--reason",), {"required": True}),))
+    _add_args(sub.add_parser("route", parents=[node]), ("--placement",))
+    _add_args(sub.add_parser("dispatch", parents=[node]), (
+        (("--spec-file",), {"required": True}),
+        "--base-sha", "--tip-sha", "--diff-sha256", "--branch", "--lane", "--agent", "--account", "--model", "--placement",
+        (("--timeout-s",), {"type": _parse_timeout_s, "default": None}),
     ))
-    command.add_argument("node_id")
-    command = sub.add_parser("accept")
-    command.add_argument("node_id")
-    command.add_argument("--worktree", default=None)
-    command.add_argument("--main-repo", default=None)
-    command.add_argument("--base-sha", default=None)
-    command.add_argument("--expected-tip", default=None)
-    command.add_argument("--review-node", action="append", dest="review_nodes", default=None)
-    command.add_argument("--verdict-file", default=None)
-    command = sub.add_parser("open-pr")
-    command.add_argument("node_id")
-    command.add_argument("--worktree", default=None)
-    command.add_argument("--branch", default=None)
-    command.add_argument("--base", dest="base_branch", default="main")
-    command.add_argument("--title", default=None)
-    command.add_argument("--body", default=None)
-    command.add_argument("--body-file", default=None)
-    command.add_argument("--remote", default="origin")
-    command.add_argument("--require-check", action="append", dest="required_checks", default=None)
+    _add_args(sub.add_parser("report", parents=[node]), ((("--file",), {"required": True}),))
+    sub.add_parser("collect", parents=[node], epilog="wait 返回 24 时，处理提示后可再次运行 collect，继续收集同一终端。")
+    _add_args(sub.add_parser("accept", parents=[node]), (
+        "--worktree", "--main-repo", "--base-sha", "--expected-tip",
+        (("--review-node",), {"action": "append", "dest": "review_nodes", "default": None}),
+        "--verdict-file",
+    ))
+    _add_args(sub.add_parser("open-pr", parents=[node]), (
+        "--worktree", "--branch", (("--base",), {"dest": "base_branch", "default": "main"}),
+        "--title", "--body", "--body-file", (("--remote",), {"default": "origin"}),
+        (("--require-check",), {"action": "append", "dest": "required_checks", "default": None}),
+    ))
     sub.add_parser("status")
     sub.add_parser("reconcile")
-    command = sub.add_parser("init")
-    command.add_argument("--config-dir", default=None)
-    command = sub.add_parser("doctor")
-    command.add_argument("--gateway", action="store_true", default=False)
-    command = sub.add_parser("export")
-    command.add_argument("--state-dir", default=argparse.SUPPRESS)
-    command.add_argument("-o", "--output", default=None)
-    command = sub.add_parser("bench-report")
-    command.add_argument("--state-dir", default=argparse.SUPPRESS)
-    command.add_argument("--json", action="store_true")
+    _add_args(sub.add_parser("init"), ("--config-dir",))
+    _add_args(sub.add_parser("doctor"), ((("--gateway",), {"action": "store_true", "default": False}),))
+    _add_args(sub.add_parser("export", parents=[state_again]), ((("-o", "--output"), {"default": None}),))
+    _add_args(sub.add_parser("bench-report", parents=[state_again]), ((("--json",), {"action": "store_true"}),))
+    return parser
+
+
+def _emit_report(report):
+    _emit(report)
+    return 0 if report["ok"] else 1
+
+
+def _call_json(fn, ledger, **kwargs):
+    return _emit_result(*fn(ledger=ledger, find_node_context=_find_node_context, **kwargs))
+
+
+def main(argv=None, runner=None, gateway_runner=None):
+    parser = _build_parser()
     try:
         args = parser.parse_args(argv)
         if args.command == "plan" and args.check_parallel is not None:
@@ -759,17 +707,12 @@ def main(argv=None, runner=None, gateway_runner=None):
                 print(str(exc), file=sys.stderr)
                 _emit({"ok": False, "reason": exc.kind, "error": str(exc)})
                 return 2
-            report = workro_doctor.run_doctor(config_dir=dest)
-            _emit(report)
-            return 0 if report["ok"] else 1
+            return _emit_report(workro_doctor.run_doctor(config_dir=dest))
         if args.command == "doctor":
-            gateway_exec = gateway_runner if gateway_runner is not None else runner
-            report = workro_doctor.run_doctor(
+            return _emit_report(workro_doctor.run_doctor(
                 check_gateway=args.gateway,
-                gateway_runner=gateway_exec,
-            )
-            _emit(report)
-            return 0 if report["ok"] else 1
+                gateway_runner=gateway_runner if gateway_runner is not None else runner,
+            ))
         if args.command == "export":
             payload = workro_export.export_json(args.state_dir or _state_dir())
             if args.output is not None:
@@ -816,9 +759,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                 source_schema = HANDOVER["optional"]["source"]
                 if not validate(record["source"], source_schema):
                     raise ValueError("invalid implement provenance")
-            persisted = {"item_ref": record["item_ref"], "kind": record["kind"]}
-            persisted["acceptance"] = record["acceptance"]
-            persisted["data_level"] = record["data_level"]
+            persisted = {"item_ref": record["item_ref"], "kind": record["kind"], "acceptance": record["acceptance"], "data_level": record["data_level"]}
             if record["kind"] == "implement":
                 persisted["source"] = record.get("source", {})
             for key in ("writer", "writer_node", "owned_files", "required_checks", "stages", "stage", "base_sha", "review_role"):
@@ -870,14 +811,7 @@ def main(argv=None, runner=None, gateway_runner=None):
             handover = _find_handover(events, args.handover_id)
             if handover is None:
                 raise ValueError("handover not found")
-            accepted_plan = next(
-                (
-                    event
-                    for event in events
-                    if event.get("type") == "graph_accepted" and event.get("node") == args.handover_id
-                ),
-                None,
-            )
+            accepted_plan = next((event for event in events if event.get("type") == "graph_accepted" and event.get("node") == args.handover_id), None)
             if accepted_plan is not None:
                 recorded_digest = _accepted_plan_digest(accepted_plan)
                 if handover.get("split_sha256") and isinstance(recorded_digest, str) and recorded_digest:
@@ -892,10 +826,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                         _emit({"accepted": True, "nodes": node_ids})
                         return 0
                 raise GraphError("handover already planned", code="handover_already_planned")
-            if any(
-                event.get("type") == "graph_rejected" and event.get("node") == args.handover_id
-                for event in events
-            ):
+            if any(event.get("type") == "graph_rejected" and event.get("node") == args.handover_id for event in events):
                 raise GraphError("handover already planned", code="handover_already_planned")
             bound_writer_family = None
             bound_review_data_level = None
@@ -906,9 +837,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                     if "draft_split" in record or handover.get("split_sha256"):
                         raise GraphError("review handover requires writer_node and cannot include draft_split", code="invalid_review_handover")
                     writer_node = record.get("writer_node")
-                    if not isinstance(writer_node, dict):
-                        raise GraphError("writer node required", code="missing_writer_node")
-                    writer_id = writer_node.get("id")
+                    writer_id = writer_node.get("id") if isinstance(writer_node, dict) else None
                     if not isinstance(writer_id, str) or not writer_id.strip():
                         raise GraphError("writer node required", code="missing_writer_node")
                     writer_state = workro_dispatch.replay_ledger_nodes(events).get(writer_id)
@@ -1090,25 +1019,18 @@ def main(argv=None, runner=None, gateway_runner=None):
                     if family is None or family != result.get("family"):
                         return _route_excluded("no_legal_candidate")
                 event = {
-                    "type": "route",
-                    "node": args.node_id,
-                    "placement": result["placement"],
-                    "agent": result["agent"],
-                    "model": result["model"],
-                    "effort": result["effort"],
-                    "account": result["account"],
-                    "family": result["family"],
-                    "single_legal_candidate": result["single_legal_candidate"],
+                    "type": "route", "node": args.node_id,
+                    **{key: result[key] for key in ("placement", "agent", "model", "effort", "account", "family", "single_legal_candidate")},
                     "reason": "routed",
                 }
                 if "launch_model" in result:
                     event["launch_model"] = result["launch_model"]
-                if isinstance(result.get("lane_id"), str) and result["lane_id"].strip():
-                    event["lane"] = result["lane_id"].strip()
-                if state["fence"] >= 1:
-                    event["fence"] = state["fence"]
-                if state["attempt"] >= 1:
-                    event["attempt"] = state["attempt"]
+                lane_id = result.get("lane_id")
+                if isinstance(lane_id, str) and lane_id.strip():
+                    event["lane"] = lane_id.strip()
+                for key in ("fence", "attempt"):
+                    if state[key] >= 1:
+                        event[key] = state[key]
                 review_plan = _review_plan_from_route_result(result)
                 if review_plan is not None:
                     event["review_plan"] = review_plan
@@ -1118,106 +1040,58 @@ def main(argv=None, runner=None, gateway_runner=None):
                 _emit({"routed": True, "decision": result})
                 return 0
         if args.command == "dispatch":
-            dispatch_extra = {"placement_constraint": args.placement} if args.placement is not None else {}
-            return _emit_result(
-                *workro_dispatch.dispatch_node(
-                    ledger=ledger,
-                    node_id=args.node_id,
-                    spec_file=args.spec_file,
-                    find_node_context=_find_node_context,
-                    handover_record_loader=_handover_record,
-                    base_sha=args.base_sha,
-                    tip_sha=args.tip_sha,
-                    diff_sha256=args.diff_sha256,
-                    branch=args.branch,
-                    lane_override=args.lane,
-                    agent_override=args.agent,
-                    account_override=args.account,
-                    model_override=args.model,
-                    timeout_s=args.timeout_s,
-                    runner=runner,
-                    **dispatch_extra,
-                )
+            extra = {"placement_constraint": args.placement} if args.placement is not None else {}
+            return _call_json(
+                workro_dispatch.dispatch_node, ledger, node_id=args.node_id, spec_file=args.spec_file,
+                handover_record_loader=_handover_record, base_sha=args.base_sha, tip_sha=args.tip_sha,
+                diff_sha256=args.diff_sha256, branch=args.branch, lane_override=args.lane, agent_override=args.agent,
+                account_override=args.account, model_override=args.model, timeout_s=args.timeout_s, runner=runner, **extra,
             )
         if args.command == "report":
-            return _emit_result(
-                *workro_dispatch.report_node(
-                    ledger=ledger,
-                    node_id=args.node_id,
-                    report_file=args.file,
-                    find_node_context=_find_node_context,
-                )
-            )
+            return _call_json(workro_dispatch.report_node, ledger, node_id=args.node_id, report_file=args.file)
         if args.command == "collect":
             execution, placement, err = remote_dispatch.load_submitted_remote_execution(events, args.node_id)
             if err or execution is None:
                 return _emit_result(1, {
-                    "collected": False, "status": "failed", "outcome": "refused",
-                    "node_id": args.node_id, "task_id": None, "terminal": None,
-                    "branch": None, "commit": None, "exit_code": None, "reason": err or "not_submitted",
+                    "collected": False, "status": "failed", "outcome": "refused", "node_id": args.node_id,
+                    "task_id": None, "terminal": None, "branch": None, "commit": None, "exit_code": None,
+                    "reason": err or "not_submitted",
                 })
             cmd_runner = workro_dispatch.adapt_command_runner(runner)
-            cres = cursor_cloud.collect_cursor_cloud(execution, ledger=ledger, placement=placement, git_runner=cmd_runner, owned_files=((_find_node_context(events, ledger, args.node_id)[1] or {}).get("owned_files"))) if placement == cursor_cloud.PLACEMENT else remote_dispatch.collect_remote(execution, ledger=ledger, placement=placement, runner=cmd_runner, git_runner=cmd_runner)
-            status = (
-                "completed" if cres.outcome == "pushed" and cres.commit
-                else ("needs_human" if cres.outcome == "needs_human" else "failed")
-            )
+            if placement == cursor_cloud.PLACEMENT:
+                owned = (_find_node_context(events, ledger, args.node_id)[1] or {}).get("owned_files")
+                cres = cursor_cloud.collect_cursor_cloud(execution, ledger=ledger, placement=placement, git_runner=cmd_runner, owned_files=owned)
+            else:
+                cres = remote_dispatch.collect_remote(execution, ledger=ledger, placement=placement, runner=cmd_runner, git_runner=cmd_runner)
+            status = "completed" if cres.outcome == "pushed" and cres.commit else ("needs_human" if cres.outcome == "needs_human" else "failed")
             post_events = ledger.read_events()
-            has_unknown = any(
-                ev.get("type") == "unknown_submitted" and ev.get("node") == args.node_id
-                for ev in post_events
-            )
+            has_unknown = any(ev.get("type") == "unknown_submitted" and ev.get("node") == args.node_id for ev in post_events)
             is_orca = remote_dispatch._uses_orca_remote(execution.agent, placement)
-            orca_release_pending = is_orca and remote_dispatch.has_pending_orca_release(post_events, args.node_id)
+            pending = is_orca and remote_dispatch.has_pending_orca_release(post_events, args.node_id)
             retryable = (not has_unknown) and (
-                cres.exit_code == 24
-                or (is_orca and (cres.reason in ("waiting_on_human", "collect_ls_remote_failed") or orca_release_pending))
+                cres.exit_code == 24 or (is_orca and (cres.reason in ("waiting_on_human", "collect_ls_remote_failed") or pending))
                 or (placement == cursor_cloud.PLACEMENT and cres.outcome == "timeout")
             )
             return _emit_result(0 if status == "completed" else 1, {
                 "retryable": retryable, "collected": status == "completed", "status": status, "outcome": cres.outcome,
-                "node_id": args.node_id, "task_id": cres.task_id, "terminal": cres.terminal,
-                "branch": cres.branch, "commit": cres.commit, "exit_code": cres.exit_code, "reason": cres.reason,
+                "node_id": args.node_id, "task_id": cres.task_id, "terminal": cres.terminal, "branch": cres.branch,
+                "commit": cres.commit, "exit_code": cres.exit_code, "reason": cres.reason,
             })
         if args.command == "accept":
-            return _emit_result(
-                *delivery.accept_node(
-                    ledger=ledger,
-                    node_id=args.node_id,
-                    find_node_context=_find_node_context,
-                    worktree=args.worktree,
-                    main_repo=args.main_repo,
-                    base_sha=args.base_sha,
-                    expected_tip=args.expected_tip,
-                    review_nodes=args.review_nodes,
-                    verdict_file=args.verdict_file,
-                    runner=runner,
-                )
+            return _call_json(
+                delivery.accept_node, ledger, runner=runner, node_id=args.node_id, worktree=args.worktree,
+                main_repo=args.main_repo, base_sha=args.base_sha, expected_tip=args.expected_tip,
+                review_nodes=args.review_nodes, verdict_file=args.verdict_file,
             )
         if args.command == "open-pr":
-            return _emit_result(
-                *delivery.open_pr_for_node(
-                    ledger=ledger,
-                    node_id=args.node_id,
-                    find_node_context=_find_node_context,
-                    worktree=args.worktree,
-                    branch=args.branch,
-                    base_branch=args.base_branch,
-                    title=args.title,
-                    body=args.body,
-                    body_file=args.body_file,
-                    remote=args.remote,
-                    required_checks=args.required_checks,
-                    runner=runner,
-                )
+            return _call_json(
+                delivery.open_pr_for_node, ledger, runner=runner, node_id=args.node_id, worktree=args.worktree,
+                branch=args.branch, base_branch=args.base_branch, title=args.title, body=args.body,
+                body_file=args.body_file, remote=args.remote, required_checks=args.required_checks,
             )
         if args.command == "status":
-            nodes = {
-                nid: {k: st[k] for k in ("state", "lease_holder", "lease_until", "fence", "unknown_submitted")}
-                for nid, st in workro_dispatch.replay_ledger_nodes(events).items()
-            }
-            output = {"events": len(events), "unknown_submitted": sum(state["unknown_submitted"] for state in nodes.values()), "nodes": nodes}
-            _emit(output)
+            nodes = {nid: {k: st[k] for k in ("state", "lease_holder", "lease_until", "fence", "unknown_submitted")} for nid, st in workro_dispatch.replay_ledger_nodes(events).items()}
+            _emit({"events": len(events), "unknown_submitted": sum(state["unknown_submitted"] for state in nodes.values()), "nodes": nodes})
             return 0
     except (OSError, ValueError, KeyError, TypeError, LedgerError, GraphError, json.JSONDecodeError) as exc:
         safe_msg = delivery.accept._redact_error_text(str(exc))
