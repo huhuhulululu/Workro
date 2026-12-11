@@ -7,9 +7,12 @@ import math
 import os
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .exec_local import LOCAL_LANES
+from .exec_local import _KNOWN_REMOTE_PLACEMENTS
 from .export import _ReadOnlyLedger, _open_regular_readonly, _parse_timestamp
+from .route import BASE_AGENT_ALLOWED_PLACEMENTS
 from .scheduler import is_needs_human_receipt
+
+_PLACEMENTS = _KNOWN_REMOTE_PLACEMENTS | {"local", "vm"} | set().union(*BASE_AGENT_ALLOWED_PLACEMENTS.values())
 
 _SUFFIXES = ("-accept-guard.json", "-handover.json", "-report.json", "-spec.md")
 
@@ -59,23 +62,15 @@ def _route(events: Sequence[Mapping[str, Any]], node: str, attempt: Any, fence: 
             found = event
     return found
 
+def _text(event: Optional[Mapping[str, Any]], key: str) -> Optional[str]:
+    raw = event.get(key) if event else None
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
 def _slot(submit: Mapping[str, Any], route: Optional[Mapping[str, Any]]) -> Tuple[str, str]:
-    lane = place = None
-    for event in (submit, route or {}):
-        raw = event.get("lane")
-        if lane is None and isinstance(raw, str) and raw.strip():
-            lane = raw.strip()
-        raw = event.get("placement")
-        if place is None and isinstance(raw, str) and raw.strip():
-            token = raw.strip()
-            place = "local" if token == "local" or token in LOCAL_LANES else token
-    if lane is None:
-        for event in (submit, route or {}):
-            raw = event.get("placement")
-            if isinstance(raw, str) and raw.strip() in LOCAL_LANES:
-                lane = raw.strip()
-                break
-    return lane or "unknown", place or "unknown"
+    if route:
+        return _text(route, "lane") or "unknown", _text(route, "placement") or "unknown"
+    place = _text(submit, "placement")
+    return _text(submit, "lane") or "unknown", place if place in _PLACEMENTS else "unknown"
 
 def _wall_clock(events: Sequence[Mapping[str, Any]]) -> Optional[float]:
     starts, ends = [], []

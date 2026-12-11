@@ -122,9 +122,9 @@ class BenchReportTests(unittest.TestCase):
                 "run_id: alpha",
                 "wall_clock_s: 104",
                 "writers: lane=lane-w placement=local count=2",
-                "writers: lane=local_orca_worker placement=local count=1",
+                "writers: lane=unknown placement=unknown count=1",
                 "reviewers: lane=lane-r placement=local count=1",
-                "local_writers: 3",
+                "local_writers: 2",
                 "local_reviewers: 1",
                 "rework_rounds: 1",
                 "human_interrupts: 1",
@@ -182,10 +182,10 @@ class BenchReportTests(unittest.TestCase):
             "gamma": "\n".join([
                 "run_id: gamma",
                 "wall_clock_s: 20",
-                "writers: lane=local_orca_worker placement=local count=1",
-                "reviewers: lane=local_audit placement=local count=1",
-                "local_writers: 1",
-                "local_reviewers: 1",
+                "writers: lane=unknown placement=unknown count=1",
+                "reviewers: lane=unknown placement=unknown count=1",
+                "local_writers: 0",
+                "local_reviewers: 0",
                 "rework_rounds: 0",
                 "human_interrupts: 0",
                 "prs_opened: 0",
@@ -211,8 +211,8 @@ class BenchReportTests(unittest.TestCase):
         self.assertEqual(by_id["beta"]["paid_spend"], 2)
         self.assertIsNone(by_id["quiet"]["wall_clock_s"])
         self.assertEqual(payload["skipped_lines"], 0)
-        self.assertEqual(sum(row["local_writers"] for row in payload["runs"]), 6)
-        self.assertEqual(sum(row["local_reviewers"] for row in payload["runs"]), 2)
+        self.assertEqual(sum(row["local_writers"] for row in payload["runs"]), 4)
+        self.assertEqual(sum(row["local_reviewers"] for row in payload["runs"]), 1)
         self.assertNotIn("stray", text)
 
     def _mkdir(self, run_id):
@@ -286,6 +286,19 @@ class BenchReportTests(unittest.TestCase):
         payload = json.loads(render_bench_report(self.state, as_json=True))
         self.assertEqual(payload["runs"][0]["human_interrupts"], 3)
         self.assertEqual(payload["skipped_lines"], 0)
+
+    def test_submit_lane_id_does_not_override_route_local_review(self):
+        self._mkdir("agy")
+        Ledger(self.state).append_many([
+            _event("route", "agy-rev", 1, attempt=1, fence=4, node_type="review", placement="local", lane="agy-local", reason="routed"),
+            _event("claim", "agy-rev", 2, attempt=1, fence=4, node_type="review", placement="agy-local", status="claimed"),
+            _event("submit", "agy-rev", 3, attempt=1, fence=4, node_type="review", placement="agy-local", status="submitted"),
+            _event("receipt", "agy-rev", 4, attempt=1, fence=4, node_type="review", placement="agy-local", status="completed", exit_code=0),
+        ])
+        row = json.loads(render_bench_report(self.state, as_json=True))["runs"][0]
+        self.assertEqual(row["reviewers"], [{"lane": "agy-local", "placement": "local", "count": 1}])
+        self.assertEqual(row["local_reviewers"], 1)
+        self.assertEqual(row["local_writers"], 0)
 
 
 if __name__ == "__main__":
