@@ -485,33 +485,67 @@ class ScopeCheckUnitTests(unittest.TestCase):
         self.assertIn("workro.route", comp_lines[0])
         self.assertIn("tests/test_route.py", comp_lines[0])
 
-    def test_intake_refuses_source_reference_without_counting_non_python_data(self) -> None:
+    def test_intake_refuses_outside_references_in_source_and_data(self) -> None:
         repo = os.path.join(self.base, "fixtures_repo")
+        outside_files = {
+            "bin/fixtures/runner": "#!/bin/sh\necho example_setting\n",
+            "fixtures/example.txt": "example_setting: 1\n",
+            "scripts/fixtures/deploy.sh": "#!/bin/sh\necho example_setting\n",
+            "src/workro/fixtures/schema.json": '{"example_setting": true}\n',
+            "src/workro/other.py": "from workro.example import example_setting\n",
+            "tests/fixtures/cli/handover.json": '{"example_setting": true}\n',
+            "tests/fixtures/remote_dispatch/fake_agy_dispatch.sh": "#!/bin/sh\necho example_setting\n",
+            "tests/fixtures/replay/" "R1_scenario.json": '{"example_setting": true}\n',
+            "tests/support.txt": "example_setting: 1\n",
+            "tests/test_upper.PY": "from workro.example import example_setting\n",
+            "tests/test_window.pyw": "example_setting: int = 1\n",
+            "tests/test_stub.pyi": "example_setting: int\n",
+            "tests/test_runner": "#!/usr/bin/env python3\nfrom workro.example import example_setting\n",
+        }
+        allowed = ["src/workro/example.py", "tests/test_example.py"]
         _init_git_repo(
             repo,
             self.home,
             {
                 "src/workro/example.py": "example_setting = 1\n",
-                "src/workro/other.py": "from workro.example import example_setting\n",
                 "tests/test_example.py": "from workro.example import example_setting\n",
-                "tests/support.txt": "record: example_setting = 1\n",
-                "fixtures/example.txt": "record: example_setting = 1\n",
-                "scripts/fixtures/example.sh": "printf '%s\\n' example_setting\n",
+                **outside_files,
             },
         )
 
-        self.assertEqual(
-            check_intake_scope(
-                "Update `example_setting`.",
-                ["src/workro/example.py", "tests/test_example.py"],
-                repo,
-            ),
-            (
-                "scope check refused task; outside references:\n"
-                "  ref example_setting: src/workro/other.py",
-                EXIT_OUTSIDE,
-            ),
+        for path in outside_files:
+            with self.subTest(path=path):
+                isolated = [*allowed, *(other for other in outside_files if other != path)]
+                message, code = check_intake_scope("Update `example_setting`.", isolated, repo) or ("", EXIT_OK)
+                self.assertEqual(code, EXIT_OUTSIDE)
+                self.assertIn(f"  ref example_setting: {path}", message.splitlines())
+                self.assertNotIn("not-parseable-test:", message)
+
+    def test_companion_test_recognizes_uppercase_extension_and_python_shebang(self) -> None:
+        python_files = {
+            "tests/test_upper.PY": "",
+            "tests/test_runner": "#!/usr/bin/python3.9\n",
+            "tests/test_window.pyw": "#!/usr/bin/env python3\n",
+            "tests/test_stub.pyi": "#!/usr/bin/env -S python3 -I\n",
+        }
+        repo = os.path.join(self.base, "python_tests_repo")
+        _init_git_repo(
+            repo,
+            self.home,
+            {
+                "src/workro/example.py": "example_setting = 1\n",
+                **{path: shebang + "import workro.example\n" for path, shebang in python_files.items()},
+                "tests/non_python.sh": "#!/bin/sh\nimport workro.example\n",
+                "tests/non_python_env.sh": "#!/usr/bin/env sh python3\nimport workro.example\n",
+            },
         )
+        result = check_scope("Update the implementation.", ["src/workro/example.py"], repo)
+        companions = result.get("companion_tests", {}).get("workro.example", [])
+        for path in python_files:
+            with self.subTest(path=path):
+                self.assertIn(path, companions)
+        self.assertEqual(companions, sorted(python_files))
+        self.assertNotIn("not_parseable_tests", result)
 
     def test_companion_test_nested_package_and_init_dotted_paths(self) -> None:
         repo = os.path.join(self.base, "pkg_repo")

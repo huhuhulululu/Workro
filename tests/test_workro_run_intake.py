@@ -443,8 +443,8 @@ class WorkroRunIntakeScopeAndFallbackStubTests(unittest.TestCase):
                 "src/workro/example.py": "example_setting = 1\n",
                 "tests/test_example.py": "from workro.example import example_setting\n",
                 "tests/test_example_extra.py": "import workro.example\n",
-                "tests/fixtures/example/settings.txt": "record: example_setting = 1\n",
-                "tests/fixtures/example/driver.sh": "printf '%s\\n' example_setting\n",
+                "tests/fixtures/example/settings.txt": "sample value: 1\n",
+                "tests/fixtures/example/driver.sh": "printf '%s\\n' sample\n",
             },
         )
         task_file = self.tmp / "task-discover.md"
