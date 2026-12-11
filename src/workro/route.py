@@ -8,6 +8,7 @@ from itertools import combinations
 import math
 from pathlib import Path
 import re
+from .model_lineage import infer_family_from_model
 from .policy import (ConfigFileError, load_json_config, load_repo_policy, merge_repo_policies,
                      read_config_object, read_optional_config_object, resolve_config_dir,
                      validate_routing_catalog, _entry_explicitly_allows_egress)
@@ -1404,6 +1405,13 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
         rating_source = rating.get("source")
         rating_family = rating.get("family")
         rating_group = _norm_str(rating.get("group"))
+        lineage_reason = None
+        if node_type == "review" and not bundle_assign and norm_model is not None:
+            derived_family = infer_family_from_model(norm_model)
+            if derived_family is None:
+                lineage_reason = "unknown_model"
+            elif derived_family != rating_family:
+                lineage_reason = "family_mismatch"
 
         for lane in lane_list:
             if not isinstance(lane, dict) or _norm_str(lane.get("agent")) != rating_agent:
@@ -1499,6 +1507,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
                     acct_reason = "writer_family"
                 elif not _valid_family(acct_family) or acct_family != rating_family:
                     acct_reason = "account_family_mismatch"
+                elif lineage_reason is not None:
+                    acct_reason = lineage_reason
                 elif not _is_exact_bool(paid_val):
                     acct_reason = "payment_unknown"
                 elif state != "enough":
@@ -1528,7 +1538,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None):
                 pair_survived = True
                 candidates.append((rating, lane, account, remaining, norm_model, norm_effort))
 
-            if not direct and fresh and not pair_survived:
+            if not direct and fresh and not pair_survived and lineage_reason is None:
                 permitted = [
                     a
                     for a in lane_accounts

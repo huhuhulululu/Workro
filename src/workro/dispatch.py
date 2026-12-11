@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import accept, cursor_cloud, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, scheduler as _scheduler, vm_adapter
 from .ledger import Ledger
-from .scheduler import classify_bound_receipt
+from .scheduler import _resolve_claimed_and_model, classify_bound_receipt
 
 DEFAULT_MAX_INFLIGHT_DISPATCHES = 3
 PLACEMENT_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_placement"
@@ -321,6 +321,8 @@ def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[s
             "state": "idle", "lease_holder": None, "lease_until": None, "fence": 0,
             "unknown_submitted": False, "attempt": None, "routed_family": None,
             "active_submit": None, "completed_family": None,
+            "completed_model": None, "has_completed_model": False,
+            "completed_raw_family": None, "completed_family_error": None,
             "completed_attempt": None, "completed_fence": None,
         })
         etype = ev.get("type")
@@ -328,7 +330,9 @@ def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[s
             st.update({
                 "state": "unknown_submitted", "unknown_submitted": True,
                 "routed_family": None, "active_submit": None,
-                "completed_family": None, "completed_attempt": None, "completed_fence": None,
+                "completed_family": None, "completed_model": None, "has_completed_model": False,
+                "completed_raw_family": None, "completed_family_error": None,
+                "completed_attempt": None, "completed_fence": None,
             })
             continue
         if st["unknown_submitted"]:
@@ -358,17 +362,28 @@ def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[s
                 and (not st["fence"] or ev.get("fence") == st["fence"])
                 and (st["attempt"] is None or ev.get("attempt") == st["attempt"])
             ):
-                sub_family = ev.get("family") if route._valid_family(ev.get("family")) else None
+                has_model = "model" in ev
+                sub_model = ev.get("model")
+                raw_family = ev.get("family")
+                family_err = None
+                if has_model:
+                    resolved_family, family_err = _resolve_claimed_and_model(raw_family, sub_model)
+                    sub_family = resolved_family if (family_err is None and route._valid_family(resolved_family)) else None
+                else:
+                    sub_family = raw_family if route._valid_family(raw_family) else None
                 routed_family = st["routed_family"]
                 dispatch_family = (
                     None if (sub_family is None or (routed_family is not None and routed_family != sub_family))
                     else sub_family
                 )
-                st["active_submit"] = {
+                active_submit = {
                     "attempt": ev.get("attempt"), "fence": ev.get("fence"),
                     "sample_ref": ev.get("sample_ref"), "placement": ev.get("placement"),
-                    "family": dispatch_family,
+                    "family": dispatch_family, "raw_family": raw_family, "family_error": family_err,
                 }
+                if has_model:
+                    active_submit["model"] = sub_model
+                st["active_submit"] = active_submit
         elif etype == "release":
             if ev.get("fence") is None or not st["fence"] or ev.get("fence") == st["fence"]:
                 st.update({"state": "idle", "lease_holder": None, "lease_until": None, "routed_family": None})
@@ -387,17 +402,29 @@ def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[s
                 sub_attempt = sub.get("attempt") if sub is not None else None
                 sub_fence = sub.get("fence") if sub is not None else None
                 st.update({"state": verdict, "lease_holder": None, "lease_until": None, "active_submit": None})
-                if verdict == "done" and route._valid_family(dispatch_family):
-                    st["completed_family"] = dispatch_family
-                    st["completed_attempt"] = sub_attempt
-                    st["completed_fence"] = sub_fence
+                if verdict == "done":
+                    has_model = sub is not None and "model" in sub
+                    st["has_completed_model"] = has_model
+                    st["completed_model"] = sub["model"] if has_model else None
+                    st["completed_raw_family"] = sub.get("raw_family") if sub is not None else None
+                    st["completed_family_error"] = sub.get("family_error") if sub is not None else None
+                    if route._valid_family(dispatch_family):
+                        st["completed_family"] = dispatch_family
+                        st["completed_attempt"] = sub_attempt
+                        st["completed_fence"] = sub_fence
+                    else:
+                        st["completed_family"] = None
+                        st["completed_attempt"] = sub_attempt if st["completed_family_error"] is not None else None
+                        st["completed_fence"] = sub_fence if st["completed_family_error"] is not None else None
         elif etype == "reject":
             if ev.get("fence") is not None and st["fence"] and ev.get("fence") != st["fence"]:
                 continue
             st.update({
                 "state": "rejected", "lease_holder": None, "lease_until": None,
                 "routed_family": None, "active_submit": None,
-                "completed_family": None, "completed_attempt": None, "completed_fence": None,
+                "completed_family": None, "completed_model": None, "has_completed_model": False,
+                "completed_raw_family": None, "completed_family_error": None,
+                "completed_attempt": None, "completed_fence": None,
             })
     return nodes
 

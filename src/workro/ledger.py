@@ -110,7 +110,6 @@ _SENSITIVE_PATTERNS = (
 _CONTROL_CHAR_RE = re.compile(r"[\x00\r\n]")
 ASK_MAX_LINES = 60
 ASK_MAX_LINE_BYTES = 400
-_REMOTE_ID_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _HANDLE_VAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _USAGE_SCHEMA = {"input_tokens": ("nonneg_int", None), "output_tokens": ("nonneg_int", None),
                  "cost_usd": ("nonneg_num", None), "duration_s": ("nonneg_num", None), "source": ("str", None)}
@@ -181,9 +180,6 @@ _FIELD_SCHEMAS = {
     "review_verdict_file": ("verdict_file", None),
     "review_verdict": ("enum", REVIEW_VERDICTS),
     "review_findings": ("review_findings", None),
-    "http_status": ("http_status", None),
-    "remote_id": ("remote_id", None),
-    "target_branch": ("branch_name", None),
 }
 
 ALLOWED_KEYS = frozenset(_FIELD_SCHEMAS.keys())
@@ -289,21 +285,6 @@ def _validate_scalar(key, value, kind, param):
             or not _VERDICT_FILE_RE.fullmatch(value)
         ):
             raise LedgerError(f"field {key!r} must be a single safe relative filename")
-        _scan_raw_string(key, value)
-        return
-    if kind == "http_status":
-        if not _is_strict_int(value) or not 100 <= value <= 599:
-            raise LedgerError(f"field {key!r} must be an int HTTP status in 100..599")
-        return
-    if kind == "remote_id":
-        if not isinstance(value, str) or not _REMOTE_ID_RE.fullmatch(value):
-            raise LedgerError(f"field {key!r} must be 64 lower-case hex characters")
-        return
-    if kind == "branch_name":
-        from .accept import _is_valid_branch_name  # lazy: accept imports ledger
-
-        if not isinstance(value, str) or len(value) > 255 or not _is_valid_branch_name(value):
-            raise LedgerError(f"field {key!r} must be a valid branch name")
         _scan_raw_string(key, value)
         return
     if kind == "pos_int":
