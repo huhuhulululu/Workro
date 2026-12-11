@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+import graphlib
 import json
 from pathlib import Path
 import sys
@@ -15,7 +16,17 @@ EXIT_ERROR = 2
 
 _GLOB_CHARS = frozenset({"*", "?", "["})
 _ID_KEYS = ("id", "task_id", "title", "task_file")
-_DEP_KEYS = ("depends_on", "hard_deps", "deps")
+_DEP_KEYS = ("depends_on", "hard_deps")
+_VALID_DATA_LEVELS = frozenset({"normal", "local_only", "phi"})
+
+
+class _CliArgError(ValueError):
+    """Structured CLI argument error emitted as JSON."""
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise _CliArgError(message)
 
 
 def _has_glob(segment: str) -> bool:
@@ -51,55 +62,94 @@ def literal_prefix(path: str) -> Tuple[str, ...]:
     return tuple(segments)
 
 
-def paths_conflict(path_a: str, path_b: str) -> bool:
-    """Return True if two allowed_files patterns may overlap in parallel execution.
-
-    Rule: case-insensitive, segment-wise literal prefix before the first glob char;
-    any glob versus a literal path under its prefix conflicts; an empty literal
-    prefix conflicts with everything.
-    """
-    pref_a = literal_prefix(path_a)
-    pref_b = literal_prefix(path_b)
+def _prefixes_conflict(pref_a: Tuple[str, ...], pref_b: Tuple[str, ...]) -> bool:
     if not pref_a or not pref_b:
         return True
     shorter, longer = (pref_a, pref_b) if len(pref_a) <= len(pref_b) else (pref_b, pref_a)
     return longer[: len(shorter)] == shorter
 
 
+def paths_conflict(path_a: str, path_b: str) -> bool:
+    """Return True if two allowed_files patterns may overlap in parallel execution.
+
+    Rule: case-insensitive, segment-wise literal prefix before the first glob char
+    ('*', '?', '['); any glob versus a literal path under its prefix conflicts;
+    an empty literal prefix conflicts with everything.
+    """
+    return _prefixes_conflict(literal_prefix(path_a), literal_prefix(path_b))
+
+
+def _validate_nonempty_str(val: Any, label: str, field: str) -> str:
+    if type(val) is not str or not val.strip():
+        raise ValueError(f"{label}: {field} must be a non-empty string")
+    return val.strip()
+
+
+def _validate_str_list(val: Any, label: str, field: str, *, allow_empty: bool) -> List[str]:
+    if not isinstance(val, (list, tuple)):
+        raise ValueError(f"{label}: {field} must be a list of non-empty strings")
+    if not allow_empty and len(val) == 0:
+        raise ValueError(f"{label}: {field} must be a non-empty list of strings")
+    out: List[str] = []
+    for item in val:
+        if type(item) is not str or not item.strip():
+            raise ValueError(f"{label}: {field} entries must be non-empty strings")
+        out.append(item)
+    return out
+
+
 def _spec_id(spec: Mapping[str, Any], index: int) -> str:
+    fallback = f"spec-{index}"
+    resolved: Optional[str] = None
     for key in _ID_KEYS:
-        val = spec.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    return f"spec-{index}"
+        if key not in spec:
+            continue
+        cleaned = _validate_nonempty_str(spec[key], resolved or fallback, key)
+        if resolved is None:
+            resolved = cleaned
+    return resolved if resolved is not None else fallback
+
+
+def _validate_optional_fields(spec: Mapping[str, Any], label: str) -> None:
+    if "verify" in spec:
+        _validate_str_list(spec["verify"], label, "verify", allow_empty=True)
+    if "data_level" in spec:
+        val = spec["data_level"]
+        if type(val) is not str or val not in _VALID_DATA_LEVELS:
+            expected = ", ".join(sorted(_VALID_DATA_LEVELS))
+            raise ValueError(f"{label}: invalid data_level {val!r} (expected {expected})")
 
 
 def _spec_allowed_files(spec: Mapping[str, Any], label: str) -> List[str]:
-    if "allowed_files" in spec:
-        raw = spec["allowed_files"]
-    elif "owned_files" in spec:
-        raw = spec["owned_files"]
-    else:
-        return []
-    if raw is None:
-        return []
-    if not isinstance(raw, (list, tuple)) or not all(isinstance(item, str) for item in raw):
-        raise ValueError(f"{label}: allowed_files must be a list of strings")
-    return list(raw)
+    has_allowed = "allowed_files" in spec
+    has_owned = "owned_files" in spec
+    if not has_allowed and not has_owned:
+        raise ValueError(f"{label}: missing required field 'allowed_files'")
+    allowed = (
+        _validate_str_list(spec["allowed_files"], label, "allowed_files", allow_empty=False)
+        if has_allowed
+        else None
+    )
+    owned = (
+        _validate_str_list(spec["owned_files"], label, "owned_files", allow_empty=False)
+        if has_owned
+        else None
+    )
+    if allowed is not None and owned is not None and allowed != owned:
+        raise ValueError(f"{label}: conflicting allowed_files and owned_files")
+    return allowed if allowed is not None else owned  # type: ignore[return-value]
 
 
 def _spec_deps(spec: Mapping[str, Any], label: str) -> List[str]:
     deps: List[str] = []
     seen: Set[str] = set()
     for key in _DEP_KEYS:
-        if key not in spec or spec[key] is None:
+        if key not in spec:
             continue
-        raw = spec[key]
-        if not isinstance(raw, (list, tuple)) or not all(isinstance(item, str) for item in raw):
-            raise ValueError(f"{label}: {key} must be a list of strings")
-        for item in raw:
+        entries = _validate_str_list(spec[key], label, key, allow_empty=True)
+        for item in entries:
             dep = item.strip()
-            if dep and dep not in seen:
+            if dep not in seen:
                 seen.add(dep)
                 deps.append(dep)
     return deps
@@ -113,14 +163,19 @@ def _normalize_specs(
     ids: List[str] = []
     files_by_idx: List[List[str]] = []
     raw_deps: List[List[str]] = []
-    indices_by_id: Dict[str, List[int]] = {}
+    index_by_id: Dict[str, int] = {}
 
     for idx, spec in enumerate(specs):
         if not isinstance(spec, Mapping):
             raise ValueError(f"spec at index {idx} must be a mapping")
+        if not spec:
+            raise ValueError(f"spec at index {idx} must not be empty")
         label = _spec_id(spec, idx)
+        if label in index_by_id:
+            raise ValueError(f"duplicate task id: {label!r}")
+        index_by_id[label] = idx
         ids.append(label)
-        indices_by_id.setdefault(label, []).append(idx)
+        _validate_optional_fields(spec, label)
         files_by_idx.append(_spec_allowed_files(spec, label))
         raw_deps.append(_spec_deps(spec, label))
 
@@ -129,10 +184,10 @@ def _normalize_specs(
         targets: List[int] = []
         seen: Set[int] = set()
         for dep in dep_names:
-            for target_idx in indices_by_id.get(dep, ()):
-                if target_idx not in seen:
-                    seen.add(target_idx)
-                    targets.append(target_idx)
+            target_idx = index_by_id.get(dep)
+            if target_idx is not None and target_idx not in seen:
+                seen.add(target_idx)
+                targets.append(target_idx)
         adj[idx] = targets
 
     return ids, files_by_idx, adj
@@ -147,86 +202,140 @@ def _canonical_cycle(nodes: Sequence[str]) -> List[str]:
     return rotated
 
 
-def _find_cycles_indexed(ids: Sequence[str], adj: Mapping[int, Sequence[int]]) -> List[List[str]]:
-    state: Dict[int, int] = {}  # 0=unvisited, 1=visiting, 2=done
-    stack: List[int] = []
-    stack_pos: Dict[int, int] = {}
+def _toposort_waves_and_cycles(
+    ids: Sequence[str], adj: Mapping[int, Sequence[int]]
+) -> Tuple[List[List[int]], List[int], List[List[str]]]:
+    """Use stdlib graphlib.TopologicalSorter (iterative) for wave grouping and cycle detection."""
+    sorter: Any = graphlib.TopologicalSorter()
+    for idx in range(len(ids)):
+        sorter.add(idx, *adj.get(idx, ()))
+
     cycles: List[List[str]] = []
     seen_cycles: Set[Tuple[str, ...]] = set()
+    first_cycle: Optional[List[int]] = None
+    try:
+        sorter.prepare()
+    except graphlib.CycleError as exc:
+        first_cycle = list(exc.args[1])
 
-    def dfs(node: int) -> None:
-        state[node] = 1
-        stack_pos[node] = len(stack)
-        stack.append(node)
-        for nxt in adj.get(node, ()):
-            nxt_state = state.get(nxt, 0)
-            if nxt_state == 1:
-                ring = [ids[i] for i in stack[stack_pos[nxt] :]]
-                canon = _canonical_cycle(ring)
-                key = tuple(canon)
-                if key not in seen_cycles:
-                    seen_cycles.add(key)
-                    cycles.append(canon)
-            elif nxt_state == 0:
-                dfs(nxt)
-        stack.pop()
-        stack_pos.pop(node, None)
-        state[node] = 2
+    waves_idx: List[List[int]] = []
+    scheduled: Set[int] = set()
+    while sorter.is_active():
+        ready = sorted(sorter.get_ready())
+        waves_idx.append(ready)
+        scheduled.update(ready)
+        sorter.done(*ready)
 
-    for idx in range(len(ids)):
-        if state.get(idx, 0) == 0:
-            dfs(idx)
-    return cycles
+    blocked = [idx for idx in range(len(ids)) if idx not in scheduled]
+
+    def _record_cycle(raw_nodes: Sequence[int]) -> Set[int]:
+        # TopologicalSorter.CycleError reports execution order [pred, ..., succ, pred];
+        # reverse to dependency order [node -> dep -> ... -> node] before canonicalizing.
+        ring_idx = list(reversed(raw_nodes[:-1]))
+        canon = _canonical_cycle([ids[i] for i in ring_idx])
+        key = tuple(canon)
+        if key not in seen_cycles:
+            seen_cycles.add(key)
+            cycles.append(canon)
+        return set(ring_idx)
+
+    if first_cycle is not None:
+        remaining = set(blocked) - _record_cycle(first_cycle)
+        while remaining:
+            sub: Any = graphlib.TopologicalSorter()
+            for idx in sorted(remaining):
+                preds = [p for p in adj.get(idx, ()) if p in remaining]
+                sub.add(idx, *preds)
+            try:
+                sub.prepare()
+                break
+            except graphlib.CycleError as exc:
+                remaining -= _record_cycle(exc.args[1])
+
+    return waves_idx, blocked, cycles
 
 
-def _compute_reachability(count: int, adj: Mapping[int, Sequence[int]]) -> Dict[int, Set[int]]:
-    reach: Dict[int, Set[int]] = {}
-    for start in range(count):
-        visited: Set[int] = set()
-        frontier = list(adj.get(start, ()))
-        while frontier:
-            cur = frontier.pop()
-            if cur in visited:
-                continue
-            visited.add(cur)
-            frontier.extend(adj.get(cur, ()))
-        reach[start] = visited
-    return reach
+def _check_group_overlaps(
+    group: Sequence[int],
+    ids: Sequence[str],
+    files_by_idx: Sequence[Sequence[str]],
+    prefixes_by_idx: Sequence[Sequence[Tuple[str, ...]]],
+    *,
+    wave: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    conflicts: List[Dict[str, Any]] = []
+    for pos_a in range(len(group)):
+        i = group[pos_a]
+        files_i = files_by_idx[i]
+        prefs_i = prefixes_by_idx[i]
+        for pos_b in range(pos_a + 1, len(group)):
+            j = group[pos_b]
+            files_j = files_by_idx[j]
+            prefs_j = prefixes_by_idx[j]
+            for pa, pref_a in zip(files_i, prefs_i):
+                for pb, pref_b in zip(files_j, prefs_j):
+                    if _prefixes_conflict(pref_a, pref_b):
+                        entry: Dict[str, Any] = {
+                            "kind": "file_overlap",
+                            "tasks": [ids[i], ids[j]],
+                            "paths": [pa, pb],
+                        }
+                        if wave is not None:
+                            entry["wave"] = wave
+                        conflicts.append(entry)
+    return conflicts
 
 
 def find_cycles(specs: Sequence[Mapping[str, Any]]) -> List[List[str]]:
     """Return canonical dependency cycles detected across task specs."""
     ids, _, adj = _normalize_specs(specs)
-    return _find_cycles_indexed(ids, adj)
+    _, _, cycles = _toposort_waves_and_cycles(ids, adj)
+    return cycles
 
 
-def check_parallel(specs: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+def group_waves(specs: Sequence[Mapping[str, Any]]) -> List[List[str]]:
+    """Group acyclic task specs into sequential execution waves by dependency."""
+    ids, _, adj = _normalize_specs(specs)
+    waves_idx, blocked, _ = _toposort_waves_and_cycles(ids, adj)
+    if blocked:
+        raise ValueError("cannot group waves: dependency cycle detected")
+    return [[ids[i] for i in group] for group in waves_idx]
+
+
+def check_parallel(
+    specs: Sequence[Mapping[str, Any]],
+    *,
+    plan: bool = False,
+) -> List[Dict[str, Any]]:
     """Return a list of parallel-safety conflicts (file overlaps and dependency cycles).
 
-    Two specs conflict when they are not strictly ordered by acyclic dependencies
-    and any pair of their allowed_files patterns overlaps under paths_conflict.
-    Dependency cycles are also reported as conflicts.
+    Default (plan=False): unconditional single-wave check. Every pair of specs
+    in the given set is checked for allowed_files overlap; depends_on does NOT
+    excuse overlap because a single bin/workro-run batch launches all specs
+    concurrently.
+
+    Whole-plan mode (plan=True): groups specs into sequential dependency waves
+    via graphlib.TopologicalSorter and checks allowed_files overlap only inside
+    each wave (plus among any cycle-blocked specs). Dependency cycles are
+    reported in both modes.
     """
     ids, files_by_idx, adj = _normalize_specs(specs)
-    cycles = _find_cycles_indexed(ids, adj)
-    reach = _compute_reachability(len(ids), adj)
+    waves_idx, blocked, cycles = _toposort_waves_and_cycles(ids, adj)
+    prefixes_by_idx = [[literal_prefix(p) for p in paths] for paths in files_by_idx]
 
     conflicts: List[Dict[str, Any]] = []
-    for i in range(len(ids)):
-        for j in range(i + 1, len(ids)):
-            # Strictly ordered by an acyclic dependency chain -> serialized across waves.
-            if (j in reach[i]) != (i in reach[j]):
-                continue
-            for path_a in files_by_idx[i]:
-                for path_b in files_by_idx[j]:
-                    if paths_conflict(path_a, path_b):
-                        conflicts.append(
-                            {
-                                "kind": "file_overlap",
-                                "tasks": [ids[i], ids[j]],
-                                "paths": [path_a, path_b],
-                            }
-                        )
+    if plan:
+        for wave_num, group in enumerate(waves_idx):
+            conflicts.extend(
+                _check_group_overlaps(group, ids, files_by_idx, prefixes_by_idx, wave=wave_num)
+            )
+        if blocked:
+            conflicts.extend(
+                _check_group_overlaps(blocked, ids, files_by_idx, prefixes_by_idx)
+            )
+    else:
+        all_indices = list(range(len(ids)))
+        conflicts.extend(_check_group_overlaps(all_indices, ids, files_by_idx, prefixes_by_idx))
 
     for cycle in cycles:
         conflicts.append({"kind": "dependency_cycle", "cycle": cycle})
@@ -234,26 +343,41 @@ def check_parallel(specs: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     return conflicts
 
 
+def _no_dup_object_pairs(pairs: Sequence[Tuple[str, Any]]) -> Dict[str, Any]:
+    obj: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
 def _load_spec_files(paths: Sequence[str]) -> List[Dict[str, Any]]:
     specs: List[Dict[str, Any]] = []
     for raw_path in paths:
         path = Path(raw_path)
         try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_dup_object_pairs)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise ValueError(f"{raw_path}: {exc}") from exc
         if isinstance(doc, dict):
+            if not doc:
+                raise ValueError(f"{raw_path}: spec object must not be empty")
             item = dict(doc)
-            if not any(isinstance(item.get(k), str) and item[k].strip() for k in _ID_KEYS):
-                item["id"] = path.stem
+            if not any(key in item for key in _ID_KEYS):
+                item["id"] = raw_path
             specs.append(item)
         elif isinstance(doc, list):
+            if not doc:
+                raise ValueError(f"{raw_path}: spec array must not be empty")
             for idx, entry in enumerate(doc):
                 if not isinstance(entry, dict):
                     raise ValueError(f"{raw_path}[{idx}]: expected JSON object")
+                if not entry:
+                    raise ValueError(f"{raw_path}[{idx}]: spec object must not be empty")
                 item = dict(entry)
-                if not any(isinstance(item.get(k), str) and item[k].strip() for k in _ID_KEYS):
-                    item["id"] = f"{path.stem}-{idx}"
+                if not any(key in item for key in _ID_KEYS):
+                    item["id"] = f"{raw_path}[{idx}]"
                 specs.append(item)
         else:
             raise ValueError(f"{raw_path}: expected JSON object or array of objects")
@@ -261,27 +385,37 @@ def _load_spec_files(paths: Sequence[str]) -> List[Dict[str, Any]]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = _JsonArgumentParser(
         prog="workro.plan_check",
         description="Check Workro task-spec JSON files for parallel allowed_files overlaps and dependency cycles.",
     )
+    parser.add_argument(
+        "--plan",
+        action="store_true",
+        help="Group specs into sequential dependency waves and check overlap only inside each wave.",
+    )
     parser.add_argument("spec_files", nargs="+", metavar="SPEC_JSON", help="Task-spec JSON files to check")
-    args = parser.parse_args(argv)
 
     try:
+        args = parser.parse_args(argv)
         specs = _load_spec_files(args.spec_files)
-        issues = check_parallel(specs)
+        ids, _, adj = _normalize_specs(specs)
+        issues = check_parallel(specs, plan=args.plan)
     except ValueError as exc:
         print(f"plan_check: {exc}", file=sys.stderr)
+        print(json.dumps({"error": str(exc), "ok": False}, sort_keys=True))
         return EXIT_ERROR
 
     file_conflicts = [item for item in issues if item["kind"] == "file_overlap"]
     cycles = [item["cycle"] for item in issues if item["kind"] == "dependency_cycle"]
-    result = {
+    result: Dict[str, Any] = {
         "ok": not file_conflicts and not cycles,
         "conflicts": file_conflicts,
         "cycles": cycles,
     }
+    if args.plan:
+        waves_idx, _, _ = _toposort_waves_and_cycles(ids, adj)
+        result["waves"] = [[ids[i] for i in group] for group in waves_idx]
     print(json.dumps(result, sort_keys=True))
     return EXIT_OK if result["ok"] else EXIT_CONFLICT
 

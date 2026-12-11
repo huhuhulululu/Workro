@@ -18,6 +18,7 @@ from workro.plan_check import (
     EXIT_OK,
     check_parallel,
     find_cycles,
+    group_waves,
     literal_prefix,
     main,
     paths_conflict,
@@ -138,20 +139,55 @@ class CheckParallelTests(unittest.TestCase):
         self.assertEqual(conflicts[0]["kind"], "file_overlap")
         self.assertEqual(conflicts[0]["paths"], ["*.py", "docs/readme.md"])
 
-    def test_serialized_dependency_allows_shared_file(self) -> None:
-        specs = [
-            _spec("w1", ["src/workro/cli.py"]),
-            _spec("w2", ["src/workro/cli.py"], depends_on=["w1"]),
-        ]
-        self.assertEqual(check_parallel(specs), [])
+    def test_default_single_wave_rejects_overlap_despite_depends_on(self) -> None:
+        for dep_kwargs in ({"depends_on": ["w1"]}, {"hard_deps": ["w1"]}):
+            with self.subTest(dep_kwargs=dep_kwargs):
+                specs = [
+                    _spec("w1", ["src/workro/cli.py"]),
+                    _spec("w2", ["src/workro/cli.py"], **dep_kwargs),
+                ]
+                conflicts = check_parallel(specs)
+                self.assertEqual(
+                    conflicts,
+                    [
+                        {
+                            "kind": "file_overlap",
+                            "tasks": ["w1", "w2"],
+                            "paths": ["src/workro/cli.py", "src/workro/cli.py"],
+                        }
+                    ],
+                )
 
-    def test_transitive_dependency_allows_shared_file(self) -> None:
-        specs = [
-            _spec("w1", ["src/workro/cli.py"]),
-            _spec("w2", ["src/workro/other.py"], depends_on=["w1"]),
-            _spec("w3", ["src/workro/cli.py"], hard_deps=["w2"]),
+    def test_plan_mode_groups_waves_allows_cross_wave_and_rejects_intra_wave(self) -> None:
+        clean_plan = [
+            _spec("w1-a", ["src/workro/cli.py"]),
+            _spec("w1-b", ["docs/note.md"]),
+            _spec("w2-cli", ["src/workro/cli.py"], depends_on=["w1-a"]),
+            _spec("w3-final", ["src/workro/cli.py"], hard_deps=["w2-cli"]),
         ]
-        self.assertEqual(check_parallel(specs), [])
+        self.assertEqual(group_waves(clean_plan), [["w1-a", "w1-b"], ["w2-cli"], ["w3-final"]])
+        self.assertEqual(check_parallel(clean_plan, plan=True), [])
+        # Same specs in default single-wave mode must report the shared-file overlaps.
+        self.assertGreaterEqual(len(check_parallel(clean_plan)), 3)
+
+        intra_wave_conflict = [
+            _spec("w1", ["src/base.py"]),
+            _spec("w2-a", ["src/workro/cli.py"], depends_on=["w1"]),
+            _spec("w2-b", ["src/workro/cli.py"], depends_on=["w1"]),
+        ]
+        self.assertEqual(group_waves(intra_wave_conflict), [["w1"], ["w2-a", "w2-b"]])
+        conflicts = check_parallel(intra_wave_conflict, plan=True)
+        self.assertEqual(
+            conflicts,
+            [
+                {
+                    "kind": "file_overlap",
+                    "tasks": ["w2-a", "w2-b"],
+                    "paths": ["src/workro/cli.py", "src/workro/cli.py"],
+                    "wave": 1,
+                }
+            ],
+        )
 
     def test_cycle_detection_two_and_three_nodes_and_self_loop(self) -> None:
         two_cycle = [
@@ -159,8 +195,13 @@ class CheckParallelTests(unittest.TestCase):
             _spec("b", ["src/b.py"], depends_on=["a"]),
         ]
         self.assertEqual(find_cycles(two_cycle), [["a", "b", "a"]])
-        conflicts = check_parallel(two_cycle)
-        self.assertEqual(conflicts, [{"kind": "dependency_cycle", "cycle": ["a", "b", "a"]}])
+        self.assertEqual(check_parallel(two_cycle), [{"kind": "dependency_cycle", "cycle": ["a", "b", "a"]}])
+        self.assertEqual(
+            check_parallel(two_cycle, plan=True),
+            [{"kind": "dependency_cycle", "cycle": ["a", "b", "a"]}],
+        )
+        with self.assertRaises(ValueError):
+            group_waves(two_cycle)
 
         three_cycle = [
             _spec("n1", ["src/1.py"], hard_deps=["n2"]),
@@ -172,6 +213,14 @@ class CheckParallelTests(unittest.TestCase):
         self_loop = [_spec("solo", ["src/s.py"], depends_on=["solo"])]
         self.assertEqual(find_cycles(self_loop), [["solo", "solo"]])
 
+        disjoint_cycles = [
+            _spec("a", ["src/a.py"], depends_on=["b"]),
+            _spec("b", ["src/b.py"], depends_on=["a"]),
+            _spec("c", ["src/c.py"], depends_on=["d"]),
+            _spec("d", ["src/d.py"], depends_on=["c"]),
+        ]
+        self.assertEqual(find_cycles(disjoint_cycles), [["a", "b", "a"], ["c", "d", "c"]])
+
     def test_acyclic_diamond_and_external_dep_have_no_cycle(self) -> None:
         diamond = [
             _spec("a", ["src/a.py"], depends_on=["external-w0"]),
@@ -180,25 +229,118 @@ class CheckParallelTests(unittest.TestCase):
             _spec("d", ["src/d.py"], depends_on=["b", "c"]),
         ]
         self.assertEqual(find_cycles(diamond), [])
+        self.assertEqual(group_waves(diamond), [["a"], ["b", "c"], ["d"]])
         self.assertEqual(check_parallel(diamond), [])
+        self.assertEqual(check_parallel(diamond, plan=True), [])
 
     def test_cycle_with_overlapping_files_reports_both(self) -> None:
         specs = [
             _spec("a", ["src/shared.py"], depends_on=["b"]),
             _spec("b", ["src/shared.py"], depends_on=["a"]),
         ]
-        conflicts = check_parallel(specs)
-        kinds = [c["kind"] for c in conflicts]
-        self.assertIn("file_overlap", kinds)
-        self.assertIn("dependency_cycle", kinds)
+        for plan_flag in (False, True):
+            with self.subTest(plan=plan_flag):
+                conflicts = check_parallel(specs, plan=plan_flag)
+                kinds = [c["kind"] for c in conflicts]
+                self.assertIn("file_overlap", kinds)
+                self.assertIn("dependency_cycle", kinds)
 
-    def test_invalid_inputs_raise_value_error(self) -> None:
-        with self.assertRaises(ValueError):
-            check_parallel(["not-a-dict"])  # type: ignore[list-item]
-        with self.assertRaises(ValueError):
-            check_parallel([{"id": "bad", "allowed_files": "src/a.py"}])
-        with self.assertRaises(ValueError):
-            check_parallel([{"id": "bad", "allowed_files": ["src/a.py"], "depends_on": "other"}])
+    def test_strict_validation_rejects_empty_null_and_wrong_types(self) -> None:
+        bad_cases = [
+            ("non_dict_spec", ["not-a-dict"]),
+            ("empty_object", [{}]),
+            ("missing_allowed_files", [{"id": "t1", "title": "no files"}]),
+            ("allowed_files_null", [{"id": "t1", "allowed_files": None}]),
+            ("allowed_files_empty_list", [{"id": "t1", "allowed_files": []}]),
+            ("allowed_files_blank_entry", [{"id": "t1", "allowed_files": ["  "]}]),
+            ("allowed_files_string", [{"id": "t1", "allowed_files": "src/a.py"}]),
+            ("allowed_files_int_item", [{"id": "t1", "allowed_files": [123]}]),
+            ("depends_on_null", [{"id": "t1", "allowed_files": ["src/a.py"], "depends_on": None}]),
+            ("depends_on_string", [{"id": "t1", "allowed_files": ["src/a.py"], "depends_on": "other"}]),
+            ("depends_on_blank_item", [{"id": "t1", "allowed_files": ["src/a.py"], "depends_on": [""]}]),
+            ("hard_deps_int", [{"id": "t1", "allowed_files": ["src/a.py"], "hard_deps": 1}]),
+            ("verify_null", [{"id": "t1", "allowed_files": ["src/a.py"], "verify": None}]),
+            ("verify_string", [{"id": "t1", "allowed_files": ["src/a.py"], "verify": "pytest"}]),
+            ("verify_blank_item", [{"id": "t1", "allowed_files": ["src/a.py"], "verify": [""]}]),
+            ("data_level_null", [{"id": "t1", "allowed_files": ["src/a.py"], "data_level": None}]),
+            ("data_level_invalid", [{"id": "t1", "allowed_files": ["src/a.py"], "data_level": "cloud"}]),
+            ("data_level_upper", [{"id": "t1", "allowed_files": ["src/a.py"], "data_level": "NORMAL"}]),
+            ("id_int", [{"id": 123, "allowed_files": ["src/a.py"]}]),
+            ("id_empty", [{"id": "", "allowed_files": ["src/a.py"]}]),
+            ("title_null", [{"id": "t1", "title": None, "allowed_files": ["src/a.py"]}]),
+            ("task_file_list", [{"id": "t1", "task_file": ["a.md"], "allowed_files": ["src/a.py"]}]),
+            (
+                "conflicting_allowed_and_owned",
+                [{"id": "t1", "allowed_files": ["src/a.py"], "owned_files": ["src/b.py"]}],
+            ),
+        ]
+        for label, bad_specs in bad_cases:
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    check_parallel(bad_specs)  # type: ignore[arg-type]
+
+    def test_duplicate_task_ids_rejected(self) -> None:
+        dup_explicit = [
+            _spec("dup", ["src/shared.py"]),
+            _spec("dup", ["src/other.py"]),
+            _spec("downstream", ["src/shared.py"], depends_on=["dup"]),
+        ]
+        with self.assertRaisesRegex(ValueError, "duplicate task id"):
+            check_parallel(dup_explicit)
+        with self.assertRaisesRegex(ValueError, "duplicate task id"):
+            check_parallel(dup_explicit, plan=True)
+
+        dup_fallback_title = [
+            {"title": "same title", "allowed_files": ["src/a.py"]},
+            {"title": "same title", "allowed_files": ["src/b.py"]},
+        ]
+        with self.assertRaisesRegex(ValueError, "duplicate task id"):
+            check_parallel(dup_fallback_title)
+
+        dup_id_vs_title = [
+            {"id": "shared-name", "allowed_files": ["src/a.py"]},
+            {"title": "shared-name", "allowed_files": ["src/b.py"]},
+        ]
+        with self.assertRaisesRegex(ValueError, "duplicate task id"):
+            check_parallel(dup_id_vs_title)
+
+    def test_deep_1100_node_acyclic_chain_and_cycle_no_recursion_error(self) -> None:
+        depth = 1100
+        chain = [
+            _spec(
+                f"n{i:04d}",
+                [f"src/mod_{i:04d}.py"],
+                depends_on=[f"n{i - 1:04d}"] if i > 0 else [],
+            )
+            for i in range(depth)
+        ]
+        self.assertEqual(find_cycles(chain), [])
+        waves = group_waves(chain)
+        self.assertEqual(len(waves), depth)
+        self.assertEqual(waves[0], ["n0000"])
+        self.assertEqual(waves[-1], [f"n{depth - 1:04d}"])
+        self.assertEqual(check_parallel(chain, plan=True), [])
+        self.assertEqual(check_parallel(chain), [])
+
+        # Close the 1100-node chain into a cycle and verify iterative detection catches it.
+        cyclic = list(chain)
+        cyclic[0] = _spec("n0000", ["src/mod_0000.py"], depends_on=[f"n{depth - 1:04d}"])
+        cycles = find_cycles(cyclic)
+        self.assertEqual(len(cycles), 1)
+        self.assertEqual(len(cycles[0]), depth + 1)
+        self.assertEqual(cycles[0][0], "n0000")
+        self.assertEqual(cycles[0][-1], "n0000")
+
+    def test_deps_alias_not_interpreted_as_dependency(self) -> None:
+        # 'deps' is not a supported alias: it neither creates a cycle nor splits waves.
+        specs = [
+            {"id": "a", "allowed_files": ["src/shared.py"], "deps": ["b"]},
+            {"id": "b", "allowed_files": ["src/shared.py"], "deps": ["a"]},
+        ]
+        self.assertEqual(find_cycles(specs), [])
+        self.assertEqual(group_waves(specs), [["a", "b"]])
+        conflicts = check_parallel(specs, plan=True)
+        self.assertEqual([c["kind"] for c in conflicts], ["file_overlap"])
 
 
 class PlanCheckCliTests(unittest.TestCase):
@@ -212,12 +354,12 @@ class PlanCheckCliTests(unittest.TestCase):
         path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         return path
 
-    def _run_cli(self, *paths: Path) -> subprocess.CompletedProcess[str]:
+    def _run_cli(self, *args: object) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ)
         existing = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{SRC_DIR}{os.pathsep}{existing}" if existing else str(SRC_DIR)
         return subprocess.run(
-            [sys.executable, "-m", "workro.plan_check", *(str(p) for p in paths)],
+            [sys.executable, "-m", "workro.plan_check", *(str(a) for a in args)],
             env=env,
             text=True,
             capture_output=True,
@@ -253,6 +395,37 @@ class PlanCheckCliTests(unittest.TestCase):
         self.assertEqual(doc["conflicts"], [])
         self.assertEqual(doc["cycles"], [["a", "b", "a"]])
 
+    def test_cli_default_single_wave_exits_1_despite_depends_on(self) -> None:
+        s1 = self._write_json("w1.json", _spec("w1", ["src/workro/cli.py"]))
+        s2 = self._write_json("w2.json", _spec("w2", ["src/workro/cli.py"], depends_on=["w1"]))
+        proc = self._run_cli(s1, s2)
+        self.assertEqual(proc.returncode, EXIT_CONFLICT, proc.stderr)
+        doc = json.loads(proc.stdout)
+        self.assertFalse(doc["ok"])
+        self.assertEqual(len(doc["conflicts"]), 1)
+        self.assertEqual(doc["conflicts"][0]["tasks"], ["w1", "w2"])
+
+    def test_cli_plan_mode_exits_0_cross_wave_and_1_intra_wave(self) -> None:
+        s1 = self._write_json("w1.json", _spec("w1", ["src/workro/cli.py"]))
+        s2 = self._write_json("w2.json", _spec("w2", ["src/workro/cli.py"], depends_on=["w1"]))
+        proc_ok = self._run_cli("--plan", s1, s2)
+        self.assertEqual(proc_ok.returncode, EXIT_OK, proc_ok.stderr)
+        doc_ok = json.loads(proc_ok.stdout)
+        self.assertEqual(
+            doc_ok,
+            {"conflicts": [], "cycles": [], "ok": True, "waves": [["w1"], ["w2"]]},
+        )
+
+        s3 = self._write_json("w2b.json", _spec("w2b", ["src/workro/cli.py"], depends_on=["w1"]))
+        proc_bad = self._run_cli("--plan", s1, s2, s3)
+        self.assertEqual(proc_bad.returncode, EXIT_CONFLICT, proc_bad.stderr)
+        doc_bad = json.loads(proc_bad.stdout)
+        self.assertFalse(doc_bad["ok"])
+        self.assertEqual(doc_bad["waves"], [["w1"], ["w2", "w2b"]])
+        self.assertEqual(len(doc_bad["conflicts"]), 1)
+        self.assertEqual(doc_bad["conflicts"][0]["tasks"], ["w2", "w2b"])
+        self.assertEqual(doc_bad["conflicts"][0]["wave"], 1)
+
     def test_cli_accepts_json_array_file(self) -> None:
         bundle = self._write_json(
             "wave.json",
@@ -262,17 +435,95 @@ class PlanCheckCliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, EXIT_OK, proc.stderr)
         self.assertTrue(json.loads(proc.stdout)["ok"])
 
-    def test_cli_exits_2_on_missing_or_invalid_json(self) -> None:
+    def test_cli_strict_validation_exits_2_with_json_diagnostic(self) -> None:
+        invalid_payloads = [
+            ("empty_obj.json", {}),
+            ("null_allowed.json", {"id": "t1", "allowed_files": None}),
+            ("empty_allowed.json", {"id": "t1", "allowed_files": []}),
+            ("str_allowed.json", {"id": "t1", "allowed_files": "src/a.py"}),
+            ("bad_verify.json", {"id": "t1", "allowed_files": ["src/a.py"], "verify": "pytest"}),
+            ("bad_data_level.json", {"id": "t1", "allowed_files": ["src/a.py"], "data_level": "cloud"}),
+            ("null_depends.json", {"id": "t1", "allowed_files": ["src/a.py"], "depends_on": None}),
+            ("empty_array.json", []),
+        ]
+        for filename, payload in invalid_payloads:
+            with self.subTest(file=filename):
+                path = self._write_json(filename, payload)
+                proc = self._run_cli(path)
+                self.assertEqual(proc.returncode, EXIT_ERROR, f"stdout={proc.stdout} stderr={proc.stderr}")
+                diag = json.loads(proc.stdout)
+                self.assertFalse(diag["ok"])
+                self.assertIsInstance(diag.get("error"), str)
+                self.assertTrue(diag["error"].strip())
+
+        dup_key = self.root / "dup_key.json"
+        dup_key.write_text('{"id": "t1", "allowed_files": ["a.py"], "allowed_files": ["b.py"]}\n', encoding="utf-8")
+        proc_dup = self._run_cli(dup_key)
+        self.assertEqual(proc_dup.returncode, EXIT_ERROR)
+        diag_dup = json.loads(proc_dup.stdout)
+        self.assertFalse(diag_dup["ok"])
+        self.assertIn("duplicate JSON key", diag_dup["error"])
+
+    def test_cli_duplicate_task_ids_exits_2_with_json_diagnostic(self) -> None:
+        s1 = self._write_json("d1.json", _spec("dup", ["src/a.py"]))
+        s2 = self._write_json("d2.json", _spec("dup", ["src/b.py"]))
+        for extra in ((), ("--plan",)):
+            with self.subTest(extra=extra):
+                proc = self._run_cli(*extra, s1, s2)
+                self.assertEqual(proc.returncode, EXIT_ERROR, f"stdout={proc.stdout} stderr={proc.stderr}")
+                diag = json.loads(proc.stdout)
+                self.assertFalse(diag["ok"])
+                self.assertIn("duplicate task id", diag["error"])
+
+    def test_cli_deep_1100_node_chain_plan_and_cycle(self) -> None:
+        depth = 1100
+        chain = [
+            _spec(
+                f"n{i:04d}",
+                ["src/shared.py"],
+                depends_on=[f"n{i - 1:04d}"] if i > 0 else [],
+            )
+            for i in range(depth)
+        ]
+        chain_file = self._write_json("chain1100.json", chain)
+        proc = self._run_cli("--plan", chain_file)
+        self.assertEqual(proc.returncode, EXIT_OK, proc.stderr)
+        doc = json.loads(proc.stdout)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(len(doc["waves"]), depth)
+
+        chain[0] = _spec("n0000", ["src/shared.py"], depends_on=[f"n{depth - 1:04d}"])
+        cyc_file = self._write_json("cycle1100.json", chain)
+        proc_cyc = self._run_cli("--plan", cyc_file)
+        self.assertEqual(proc_cyc.returncode, EXIT_CONFLICT, proc_cyc.stderr)
+        doc_cyc = json.loads(proc_cyc.stdout)
+        self.assertFalse(doc_cyc["ok"])
+        self.assertEqual(len(doc_cyc["cycles"]), 1)
+
+    def test_cli_exits_2_on_missing_or_invalid_json_with_json_diagnostic(self) -> None:
         missing = self.root / "does-not-exist.json"
-        err_buf = io.StringIO()
-        with contextlib.redirect_stderr(err_buf):
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
             self.assertEqual(main([str(missing)]), EXIT_ERROR)
+        diag_missing = json.loads(out_buf.getvalue())
+        self.assertFalse(diag_missing["ok"])
+        self.assertTrue(diag_missing["error"])
         self.assertIn("plan_check:", err_buf.getvalue())
+
         bad = self.root / "bad.json"
         bad.write_text("{not-json", encoding="utf-8")
         proc = self._run_cli(bad)
         self.assertEqual(proc.returncode, EXIT_ERROR)
+        diag_bad = json.loads(proc.stdout)
+        self.assertFalse(diag_bad["ok"])
+        self.assertTrue(diag_bad["error"])
         self.assertIn("plan_check:", proc.stderr)
+
+        proc_flag = self._run_cli("--unknown-flag", bad)
+        self.assertEqual(proc_flag.returncode, EXIT_ERROR)
+        diag_flag = json.loads(proc_flag.stdout)
+        self.assertFalse(diag_flag["ok"])
+        self.assertIn("unrecognized", diag_flag["error"])
 
 
 if __name__ == "__main__":

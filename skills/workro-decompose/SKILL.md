@@ -13,7 +13,7 @@ Use this workflow when splitting a single engineering goal into one or more Work
 2. **Explicit `allowed_files`**: List exact repo-relative files (or tightly scoped subtrees) the worker may modify, including companion test files (`workro.scopecheck` flags referenced identifiers and companion tests outside `allowed_files`). Never use repo-wide patterns (`*`, `**`, `*.py`, `.`)—an empty literal prefix conflicts with every other task.
 3. **Auto-checkable `verify` command**: Provide non-empty, deterministic commands that exit `0` on pass and non-zero on failure so Workro can re-run them in a clean checkout during `accept` (e.g., `python3 -m unittest ...` and `python3 scripts/leak_scan.py`). Avoid manual-only checks.
 4. **`data_level`**: Set `"normal"`, `"local_only"`, or `"phi"` per spec when tasks in a batch differ (or omit to inherit `--data-level` from `bin/workro-run`). Any non-`"normal"` value locks both implement and review execution to local lanes.
-5. **Dependency edges**: Declare ordering with `depends_on` (or `hard_deps` in graph splits) referencing upstream task `id` values whenever a task depends on another task's API, schema, or files. Dependencies must form an acyclic DAG.
+5. **Dependency edges & batch boundaries**: Declare ordering with `depends_on` (or `hard_deps` in graph splits) referencing unique upstream task `id` values whenever a task depends on another task's API, schema, or files. Dependencies must form an acyclic DAG. **One `bin/workro-run` batch is one wave**: `bin/workro-run --task-spec ...` launches every given spec concurrently and does not order by `depends_on`, so dependent tasks must go in later `bin/workro-run` batches after upstream tasks merge.
 6. **Zero owned-file overlap within one wave**: Tasks running in the same parallel wave (no dependency edge between them) must have pairwise disjoint `allowed_files`. Overlap is checked case-insensitively on the segment-wise literal prefix before the first glob metacharacter (`*`, `?`, `[`): `src/a` and `src/ab` are disjoint, while `src/a` and `src/a/x.py` or `src/*.py` and `src/x.py` conflict.
 7. **When to serialize instead**: Put tasks in sequential waves (connected by `depends_on`) rather than running them in parallel when:
    - Two tasks must edit the same file (shared CLI entrypoint, router, schema, lockfile, or migration sequence).
@@ -85,17 +85,21 @@ Goal: add a standalone config linter module, an offline audit note that stays lo
 
 ## Pre-Dispatch Parallel-Safety Check
 
-Before dispatching a wave, validate specs for file overlaps and dependency cycles:
+One `bin/workro-run` invocation runs all passed `--task-spec` files concurrently in a single wave. Always run the default single-wave check on each batch before launching it—any `allowed_files` overlap inside that batch fails with exit `1`, even if `depends_on` is set:
 
 ```sh
-PYTHONPATH=src python3 -m workro.plan_check specs/wave1-linter.json specs/wave1-audit-note.json specs/wave2-cli.json
+# 1. Whole-plan check: groups specs into dependency waves and checks overlap inside each wave
+PYTHONPATH=src python3 -m workro.plan_check --plan specs/wave1-linter.json specs/wave1-audit-note.json specs/wave2-cli.json
+
+# 2. Single-wave batch check (default): unconditional overlap check for one workro-run batch
+PYTHONPATH=src python3 -m workro.plan_check specs/wave1-linter.json specs/wave1-audit-note.json
 ```
 
-Exit code `0` confirms no parallel overlap or cycle (`{"conflicts": [], "cycles": [], "ok": true}`); exit code `1` reports every conflict or cycle in JSON so you can split paths or add `depends_on` edges before launching.
+Exit codes: `0` = safe (`{"conflicts": [], "cycles": [], "ok": true}` plus `"waves"` in `--plan` mode); `1` = file overlap or dependency cycle; `2` = malformed spec or duplicate task ID (JSON diagnostic with `"error"`).
 
-> Note: CLI wiring into `workro plan --check-parallel` is a later task. Until that lands, invoke `python3 -m workro.plan_check <spec.json>...` directly before running `bin/workro-run`.
+> Note: CLI wiring into `workro plan --check-parallel` is a later task. Until that lands, invoke `python3 -m workro.plan_check` directly before running `bin/workro-run`.
 
-Dispatch Wave 1 once the check passes, then dispatch Wave 2 after `w1-linter` merges:
+Dispatch Wave 1 in one `bin/workro-run` batch; only after `w1-linter` merges, dispatch Wave 2 in a separate batch:
 
 ```sh
 WORKRO_CONFIG_DIR=/path/to/workro-config \
