@@ -54,6 +54,40 @@ class ClaudeCloudExtractTests(unittest.TestCase):
         self.assertNotIn("dummy", proc.stderr)
         self.assertNotIn("dummy", proc.stdout)
 
+    def test_guard_xtrace_hides_both_secret_values(self):
+        key = "synth-api-key-value"
+        token = "synth-auth-token-value"
+        env = dict(_MIN_ENV)
+        env["ANTHROPIC_API_KEY"] = key
+        env["ANTHROPIC_AUTH_TOKEN"] = token
+        proc = subprocess.run(
+            ["/bin/bash", "-x", "-c", '. "$1"; guard_claude_subscription', "guard", str(GUARD)],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        combined = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn(key, combined)
+        self.assertNotIn(token, combined)
+        self.assertIn("LEGION-GUARD-REJECT:claude-subscription", proc.stderr)
+        self.assertIn("ANTHROPIC_API_KEY", proc.stderr)
+        self.assertIn("ANTHROPIC_AUTH_TOKEN", proc.stderr)
+
+    def test_guard_allows_empty_metered_vars(self):
+        env = dict(_MIN_ENV)
+        env["ANTHROPIC_API_KEY"] = ""
+        env["ANTHROPIC_AUTH_TOKEN"] = ""
+        proc = subprocess.run(
+            ["/bin/bash", "-c", '. "$1"; guard_claude_subscription', "guard", str(GUARD)],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(proc.stderr, "")
+
     def test_guard_allows_without_metered_vars(self):
         proc = subprocess.run(
             ["/bin/bash", "-c", '. "$1"; guard_claude_subscription', "guard", str(GUARD)],

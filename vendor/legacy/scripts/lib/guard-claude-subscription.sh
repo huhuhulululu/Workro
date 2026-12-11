@@ -12,10 +12,11 @@ GUARD_CLAUDE_SUB_MARKER="LEGION-GUARD-REJECT:claude-subscription"
 guard_claude_subscription() {
   [ "${LEGION_ALLOW_ANTHROPIC_METERED:-}" = "1" ] && return 0
   local miss=""
-  if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+  # ${var:+x} 只判断非空；set -x 的跟踪里是 x，不是变量值。
+  if [ -n "${ANTHROPIC_API_KEY:+x}" ]; then
     miss="ANTHROPIC_API_KEY"
   fi
-  if [ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]; then
+  if [ -n "${ANTHROPIC_AUTH_TOKEN:+x}" ]; then
     if [ -n "$miss" ]; then miss="${miss}、"; fi
     miss="${miss}ANTHROPIC_AUTH_TOKEN"
   fi
