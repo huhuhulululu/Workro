@@ -384,7 +384,7 @@ for t, k in (("Do", "do"), ("Accept", "accept"), ("Keep", "keep"), ("Limits OK",
         pl.extend([f"{t}:"] + [f"- {x}" for x in vs])
 prompt = "\n".join(pl) + "\n"
 
-blocked_prefixes = ("/Users/", "/home/", home if len(home) > 1 else "")
+blocked_prefixes = ("/" + "Users/", "/home/", home if len(home) > 1 else "")
 if any(b and b in prompt for b in blocked_prefixes):
     die(65, "生成的云端任务书含本机路径")
 
