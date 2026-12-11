@@ -2988,3 +2988,226 @@ class FloatBalanceGateTest(unittest.TestCase):
         self.assertEqual(impl_res.get("account"), "acct-agy1", impl_res)
 
 
+class TestKeyAllowWhyRouting(unittest.TestCase):
+    """Distinguish model_not_in_catalog from key_not_allowed without loosening allow checks."""
+
+    def _base_fixture(self):
+        from tests.test_replay import fixture
+
+        x = fixture("R1")
+        codex_lane = next(
+            dict(lane) for lane in x["config"]["lanes"]["lanes"] if lane["id"] == "codex-local"
+        )
+        codex_lane.update({"key": "gateway", "status": "live", "placement": "local"})
+        x["config"]["lanes"]["stages"] = [{"name": "build", "placement_constraint": "any"}]
+        x["config"]["lanes"]["lanes"] = [codex_lane]
+        x["config"]["routing"]["ratings"] = [
+            {
+                "id": "impl-codex-astra",
+                "source": "owner line",
+                "task_type": "implement",
+                "agent": "codex",
+                "family": "openai",
+                "group": "openai",
+                "model": "gpt-6.2-astra",
+                "effort": "high",
+                "priority": 1,
+            },
+            {
+                "id": "impl-codex-fallback",
+                "source": "owner line",
+                "task_type": "implement",
+                "agent": "codex",
+                "family": "openai",
+                "group": "openai",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "priority": 2,
+            },
+        ]
+        x["config"]["routing"]["group_members"] = {"openai": ["acct-a1"]}
+        x["snapshot"]["accounts"] = [
+            {
+                "lane": "codex",
+                "account": "acct-a1",
+                "family": "openai",
+                "group": "openai",
+                "paid": False,
+                "state": "enough",
+                "windows": {"5h": 80, "7d": 70},
+                "cooldown_until": None,
+                "reset_at": None,
+            }
+        ]
+        x["snapshot"]["local"] = {"state": "enough"}
+        x["node"] = {
+            "id": "n-why-test",
+            "type": "implement",
+            "risk": "normal",
+            "repo": "example/repo",
+            "stages": [{"name": "build"}],
+            "data": {"repo_class": "normal", "task_local_only": True, "no_model_read": []},
+        }
+        return x
+
+    def test_not_in_catalog_excludes_model_and_selects_second_served_rated_model(self):
+        from workro import keyallow
+
+        x = self._base_fixture()
+        catalog = keyallow.parse_groups_output(
+            "  Group Paid    group/paid    order · stays turn   gw/openai/gpt-6.2-astra:high\n"
+            "  Group Codex   group/codex   order · stays turn   gw/codex/gpt-5.4:high\n"
+        )
+        entries = keyallow.evaluate_key_allow(
+            x["snapshot"]["accounts"],
+            catalog=catalog,
+            lane_to_provider={"codex": "codex", "openai": "openai"},
+            lane_keys=keyallow.extract_lane_keys(x["config"]["lanes"]),
+            rated_models={"codex": ["gpt-6.2-astra", "gpt-5.4"]},
+            gateway_prefix="gw",
+        )
+        by_model = {e["model"]: (e["allowed"], e["why"]) for e in entries}
+        self.assertEqual(
+            by_model,
+            {
+                "gpt-6.2-astra": (False, "not_in_catalog"),
+                "gpt-5.4": (True, "served"),
+            },
+        )
+
+        x["snapshot"]["key_allow"] = entries
+        res = route(x["node"], x["config"], x["snapshot"], x["now"])
+        self.assertEqual(res["agent"], "codex")
+        self.assertEqual(res["model"], "gpt-5.4")
+        self.assertEqual(res["account"], "acct-a1")
+        self.assertIn(
+            {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "model_not_in_catalog"},
+            res["excluded"],
+        )
+
+    def test_not_served_unknown_old_format_and_ambiguous_entries_stay_key_not_allowed(self):
+        from workro import keyallow
+
+        # 1. Explicit not_served member from keyallow => why='not_served' and route reason key_not_allowed.
+        x_ns = self._base_fixture()
+        ns_catalog = keyallow.parse_groups_output(
+            "  Group Codex   group/codex   order · stays turn   "
+            "gw/codex/gpt-6.2-astra (not served: Codex is off) → gw/codex/gpt-5.4:high\n"
+        )
+        ns_entries = keyallow.evaluate_key_allow(
+            x_ns["snapshot"]["accounts"],
+            catalog=ns_catalog,
+            lane_to_provider={"codex": "codex"},
+            lane_keys=keyallow.extract_lane_keys(x_ns["config"]["lanes"]),
+            rated_models={"codex": ["gpt-6.2-astra", "gpt-5.4"]},
+            gateway_prefix="gw",
+        )
+        self.assertEqual(
+            {e["model"]: (e["allowed"], e["why"]) for e in ns_entries},
+            {"gpt-6.2-astra": (False, "not_served"), "gpt-5.4": (True, "served")},
+        )
+        x_ns["snapshot"]["key_allow"] = ns_entries
+        res_ns = route(x_ns["node"], x_ns["config"], x_ns["snapshot"], x_ns["now"])
+        self.assertEqual(res_ns["model"], "gpt-5.4")
+        self.assertIn(
+            {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "key_not_allowed"},
+            res_ns["excluded"],
+        )
+
+        # 2. Old-format snapshot entries without 'why' behave identically to today (key_not_allowed).
+        for old_allowed in (False, None):
+            x_old = self._base_fixture()
+            x_old["snapshot"]["key_allow"] = [
+                {"key": "gateway", "account": "acct-a1", "model": "gpt-6.2-astra", "allowed": old_allowed},
+                {"key": "gateway", "account": "acct-a1", "model": "gpt-5.4", "allowed": True},
+            ]
+            res_old = route(x_old["node"], x_old["config"], x_old["snapshot"], x_old["now"])
+            self.assertEqual(res_old["model"], "gpt-5.4")
+            self.assertIn(
+                {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "key_not_allowed"},
+                res_old["excluded"],
+            )
+
+        # 3. Unknown catalog (catalog=None) yields allowed=None, why='unknown', stays key_not_allowed and blocks all.
+        x_unk = self._base_fixture()
+        unk_entries = keyallow.evaluate_key_allow(
+            x_unk["snapshot"]["accounts"],
+            catalog=None,
+            lane_to_provider={"codex": "codex"},
+            lane_keys=keyallow.extract_lane_keys(x_unk["config"]["lanes"]),
+            rated_models={"codex": ["gpt-6.2-astra", "gpt-5.4"]},
+            gateway_prefix="gw",
+        )
+        self.assertEqual(
+            {e["model"]: (e["allowed"], e["why"]) for e in unk_entries},
+            {"gpt-6.2-astra": (None, "unknown"), "gpt-5.4": (None, "unknown")},
+        )
+        x_unk["snapshot"]["key_allow"] = unk_entries
+        res_unk = route(x_unk["node"], x_unk["config"], x_unk["snapshot"], x_unk["now"])
+        self.assertEqual(res_unk["reason"], "no_legal_candidate")
+        self.assertEqual(
+            res_unk["excluded"],
+            [
+                {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "key_not_allowed"},
+                {"cand": "codex-local/gpt-5.4/acct-a1", "reason": "key_not_allowed"},
+            ],
+        )
+
+        # 4. Duplicate matching entries with why='not_in_catalog' (non-single match) stay key_not_allowed.
+        x_dup = self._base_fixture()
+        x_dup["snapshot"]["key_allow"] = [
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-5.4", "allowed": True, "why": "served"},
+        ]
+        res_dup = route(x_dup["node"], x_dup["config"], x_dup["snapshot"], x_dup["now"])
+        self.assertEqual(res_dup["model"], "gpt-5.4")
+        self.assertIn(
+            {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "key_not_allowed"},
+            res_dup["excluded"],
+        )
+
+        # 5. Malformed allowed=None with why='not_in_catalog' stays key_not_allowed (never model_not_in_catalog).
+        x_mal = self._base_fixture()
+        x_mal["snapshot"]["key_allow"] = [
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-6.2-astra", "allowed": None, "why": "not_in_catalog"},
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-5.4", "allowed": True, "why": "served"},
+        ]
+        res_mal = route(x_mal["node"], x_mal["config"], x_mal["snapshot"], x_mal["now"])
+        self.assertEqual(res_mal["model"], "gpt-5.4")
+        self.assertIn(
+            {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "key_not_allowed"},
+            res_mal["excluded"],
+        )
+
+        # 6. Order of checks preserved: exhausted capacity still beats model_not_in_catalog; model_not_in_catalog beats cooldown.
+        x_ord = self._base_fixture()
+        x_ord["snapshot"]["accounts"][0]["state"] = "exhausted"
+        x_ord["snapshot"]["accounts"][0]["windows"] = {"5h": 0, "7d": 70}
+        x_ord["snapshot"]["key_allow"] = [
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+        ]
+        res_exh = route(x_ord["node"], x_ord["config"], x_ord["snapshot"], x_ord["now"])
+        self.assertIn(
+            {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "capacity_exhausted"},
+            res_exh["excluded"],
+        )
+
+        x_cd = self._base_fixture()
+        x_cd["snapshot"]["accounts"][0]["cooldown_until"] = "2099-01-01T00:00:00Z"
+        x_cd["snapshot"]["key_allow"] = [
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-6.2-astra", "allowed": False, "why": "not_in_catalog"},
+            {"key": "gateway", "account": "acct-a1", "model": "gpt-5.4", "allowed": True, "why": "served"},
+        ]
+        res_cd = route(x_cd["node"], x_cd["config"], x_cd["snapshot"], x_cd["now"])
+        self.assertIn(
+            {"cand": "codex-local/gpt-6.2-astra/acct-a1", "reason": "model_not_in_catalog"},
+            res_cd["excluded"],
+        )
+        self.assertIn(
+            {"cand": "codex-local/gpt-5.4/acct-a1", "reason": "cooldown"},
+            res_cd["excluded"],
+        )
+
+
+

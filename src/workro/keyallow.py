@@ -3,7 +3,7 @@
 Parses `<gw> groups` stdout strictly and produces `key_allow` entries compatible
 with `workro.readings.snapshot(key_allow_provider=...)` and `workro.route.route(...)`:
 
-    {"key": <trusted lane key>, "account": <handle>, "model": <model>, "allowed": True|False|None}
+    {"key": <trusted lane key>, "account": <handle>, "model": <model>, "allowed": True|False|None, "why": "served"|"not_served"|"not_in_catalog"|"unknown"}
 
 Rules (all fail closed):
   - Gateway command path (`"gateway_cmd"`) and trusted prefix (`"gateway_prefix"`) are
@@ -748,15 +748,24 @@ def evaluate_key_allow(
         and valid_prefix is not None
     )
 
-    entries: Dict[Tuple[str, str, str], Optional[bool]] = {}
+    entries: Dict[Tuple[str, str, str], Tuple[Optional[bool], str]] = {}
 
-    def _record(key_val: str, acct_val: str, model_val: str, allowed_val: Optional[bool]) -> None:
+    def _record(
+        key_val: str,
+        acct_val: str,
+        model_val: str,
+        allowed_val: Optional[bool],
+        why_val: str,
+    ) -> None:
         triple = (key_val, acct_val, model_val)
         if triple in entries:
-            if entries[triple] != allowed_val:
-                entries[triple] = None
+            prev_allowed, prev_why = entries[triple]
+            if prev_allowed != allowed_val:
+                entries[triple] = (None, "unknown")
+            elif prev_why != why_val:
+                entries[triple] = (allowed_val, "unknown")
         else:
-            entries[triple] = allowed_val
+            entries[triple] = (allowed_val, why_val)
 
     for acct in accounts:
         if type(acct) is not dict:
@@ -786,19 +795,19 @@ def evaluate_key_allow(
             raw_model = acct["model"]
             if type(raw_model) is not str or not raw_model or raw_model != raw_model.strip() or _has_control_chars(raw_model):
                 for key_val in keys:
-                    _record(key_val, acct_out, "*", None)
+                    _record(key_val, acct_out, "*", None, "unknown")
                 continue
             if raw_model == "*" or (lane_valid and raw_model == ("%s/*" % raw_lane)):
                 if lane_rated:
                     target_models: Tuple[str, ...] = lane_rated
                 else:
                     for key_val in keys:
-                        _record(key_val, acct_out, raw_model, None)
+                        _record(key_val, acct_out, raw_model, None, "unknown")
                     continue
             else:
                 if not _RATED_MODEL_RE.fullmatch(raw_model):
                     for key_val in keys:
-                        _record(key_val, acct_out, "*", None)
+                        _record(key_val, acct_out, "*", None, "unknown")
                     continue
                 target_models = (raw_model,)
         else:
@@ -807,34 +816,44 @@ def evaluate_key_allow(
             else:
                 fallback_pattern = ("%s/*" % raw_lane) if lane_valid else "*"
                 for key_val in keys:
-                    _record(key_val, acct_out, fallback_pattern, None)
+                    _record(key_val, acct_out, fallback_pattern, None, "unknown")
                 continue
 
         for key_val in keys:
             for model_val in target_models:
                 if not (global_ok and lane_valid and acct_valid and has_trusted_key):
                     allowed_val: Optional[bool] = None
+                    why_val = "unknown"
                 elif raw_lane not in valid_map:
                     allowed_val = None
+                    why_val = "unknown"
                 elif model_val not in lane_rated:
                     allowed_val = False
+                    why_val = "unknown"
                 else:
                     parsed_rated = _parse_rated_model_id(model_val)
                     if parsed_rated is None:
                         allowed_val = None
+                        why_val = "unknown"
                     else:
                         base_model, req_ctx = parsed_rated
                         provider = valid_map[raw_lane]
                         lookup_key: RouteKey = (valid_prefix, provider, base_model, req_ctx)
                         if lookup_key in status_map:
-                            allowed_val = True if status_map[lookup_key] is True else False
+                            if status_map[lookup_key] is True:
+                                allowed_val = True
+                                why_val = "served"
+                            else:
+                                allowed_val = False
+                                why_val = "not_served"
                         else:
                             allowed_val = False
-                _record(key_val, acct_out, model_val, allowed_val)
+                            why_val = "not_in_catalog"
+                _record(key_val, acct_out, model_val, allowed_val, why_val)
 
     return [
-        {"key": k, "account": a, "model": m, "allowed": v}
-        for (k, a, m), v in entries.items()
+        {"key": k, "account": a, "model": m, "allowed": v, "why": w}
+        for (k, a, m), (v, w) in entries.items()
     ]
 
 
