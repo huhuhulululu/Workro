@@ -257,8 +257,34 @@ def _prepare_collect(execution: exec_local.ExecutionResult, *, ledger: _ledger.L
         if require_submit and sub_ev is None: return None, "missing_submit"
         eff_pl, submit_ts = (placement or (sub_ev.get("placement") if sub_ev else None) or PLACEMENT), (sub_ev.get("timestamp") if sub_ev else None)
     return (sub_ev, cfg, lcfg, state_dir, url, repo_roots, ts, eff_pl, submit_ts, aid, tid, br), None
-def _verify_remote_rules_digest(git_cmd: str, url: str, base_ref: Optional[str], base_sha: Optional[str], state_dir: Optional[str], repo_roots: Sequence[str], git_runner, timeout: float, *, expected_digest: Optional[str] = None, push_credential=None, scratch_dir_name: str = "cursor_scratch") -> Tuple[Optional[str], Optional[str], Optional[str]]:
+def _verify_remote_rules_digest(
+    git_cmd: str,
+    url: str,
+    base_ref: Optional[str],
+    base_sha: Optional[str],
+    state_dir: Optional[str],
+    repo_roots: Sequence[str],
+    git_runner,
+    timeout: float,
+    *,
+    expected_digest: Optional[str] = None,
+    push_credential=None,
+    scratch_dir_name: str = "cursor_scratch",
+    deadline: Optional[float] = None,
+    monotonic: Optional[Callable[[], float]] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     if not state_dir or not url: return None, None, rule_bundle.RULES_UNREADABLE_REASON
+    mono = monotonic or time.monotonic
+    eff_deadline = (mono() + float(timeout)) if deadline is None else deadline
+    expired = [False]
+
+    def _rem() -> Optional[float]:
+        rem = eff_deadline - mono()
+        if rem <= 0:
+            expired[0] = True
+            return None
+        return min(float(timeout), rem)
+
     start_sha = _valid_sha(base_ref) if isinstance(base_ref, str) else None
     fetch_ref: Optional[str] = start_sha
     if start_sha is None:
@@ -266,9 +292,13 @@ def _verify_remote_rules_digest(git_cmd: str, url: str, base_ref: Optional[str],
             start_sha = _valid_sha(base_sha)
             fetch_ref = start_sha
         else:
-            resolved_sha, ls_err = _poll_ls_remote(git_cmd, url, base_ref, git_runner, timeout, repo_roots, strict=True, push_credential=push_credential)
+            ls_t = _rem()
+            if ls_t is None:
+                return None, None, "deadline_exceeded"
+            resolved_sha, ls_err = _poll_ls_remote(git_cmd, url, base_ref, git_runner, ls_t, repo_roots, strict=True, push_credential=push_credential)
             if ls_err in _CRED_REFUSE_ERRORS: return None, None, ls_err
-            if ls_err or not resolved_sha: return None, None, rule_bundle.RULES_UNREADABLE_REASON
+            if ls_err or not resolved_sha:
+                return None, None, ("deadline_exceeded" if (expired[0] or eff_deadline - mono() <= 0) else rule_bundle.RULES_UNREADABLE_REASON)
             start_sha, fetch_ref = resolved_sha, f"refs/heads/{base_ref}"
     if not start_sha or not fetch_ref: return None, None, rule_bundle.RULES_UNREADABLE_REASON
     fn, parent = _wrap_git_runner(git_runner), os.path.join(state_dir, scratch_dir_name)
@@ -280,16 +310,47 @@ def _verify_remote_rules_digest(git_cmd: str, url: str, base_ref: Optional[str],
         if _in_repo(scratch, repo_roots) or home == os.path.realpath(os.getcwd()): return None, None, "tmpdir_inside_repo"
         cred_args, fetch_env, cred_err = _remote_git_opts(url, push_credential, home, scratch, (*repo_roots, scratch))
         if cred_err: return None, None, (cred_err if cred_err in _CRED_REFUSE_ERRORS else rule_bundle.RULES_UNREADABLE_REASON)
-        run = lambda *a: accept._invoke_runner(fn, [git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], cwd=home, env=_git_env(home, scratch), timeout=timeout)
+
+        def _invoke_git(argv, *, env):
+            t = _rem()
+            if t is None:
+                return None, "timeout"
+            return accept._invoke_runner(fn, argv, cwd=home, env=env, timeout=t)
+
+        run = lambda *a: _invoke_git([git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], env=_git_env(home, scratch))
         ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
-        if not ok(run("init", "--bare", "-q", bare)) or not ok(accept._invoke_runner(fn, [git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true", *cred_args, "fetch", "--depth=1", "--no-tags", f"--filter=blob:limit={rule_bundle.MAX_RULE_BYTES + 1}", "--", url, fetch_ref], cwd=home, env=fetch_env, timeout=timeout)):
-            return None, None, rule_bundle.RULES_UNREADABLE_REASON
-        if not ok(rev := run("-C", bare, "rev-parse", "--verify", "FETCH_HEAD^{commit}")) or _valid_sha(rev[0].stdout.strip()) != start_sha:
+        if not ok(run("init", "--bare", "-q", bare)):
+            return None, None, ("deadline_exceeded" if expired[0] else rule_bundle.RULES_UNREADABLE_REASON)
+        if not ok(_invoke_git([git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true", *cred_args, "fetch", "--depth=1", "--no-tags", f"--filter=blob:limit={rule_bundle.MAX_RULE_BYTES + 1}", "--", url, fetch_ref], env=fetch_env)):
+            return None, None, ("deadline_exceeded" if expired[0] else rule_bundle.RULES_UNREADABLE_REASON)
+        if not ok(rev := run("-C", bare, "rev-parse", "--verify", "FETCH_HEAD^{commit}")):
+            return None, None, ("deadline_exceeded" if expired[0] else rule_bundle.RULES_MISMATCH_REASON)
+        if _valid_sha(rev[0].stdout.strip()) != start_sha:
             return None, None, rule_bundle.RULES_MISMATCH_REASON
+
+        def _rules_runner(argv, **kw):
+            t = _rem()
+            if t is None:
+                raise subprocess.TimeoutExpired(argv, 0)
+            clamped = min(float(kw.get("timeout", t)), t)
+            if fn is not None:
+                return fn(argv, **{**kw, "timeout": clamped})
+            proc = subprocess.run(
+                list(argv), cwd=kw.get("cwd"), env=kw.get("env"),
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=clamped, check=False,
+            )
+            return proc.returncode, proc.stdout, proc.stderr
+
+        t_rules = _rem()
+        if t_rules is None:
+            return None, None, "deadline_exceeded"
         digest, rerr = rule_bundle.verify_git_commit_rules(
             bare, start_sha, expected_digest,
-            runner=fn, git_cmd=git_cmd, cwd=home, env=_git_env(home, scratch), timeout=timeout,
+            runner=_rules_runner, git_cmd=git_cmd, cwd=home, env=_git_env(home, scratch), timeout=t_rules,
         )
+        if expired[0]:
+            return None, None, "deadline_exceeded"
         if rerr or not digest: return None, None, (rerr or rule_bundle.RULES_UNREADABLE_REASON)
         return start_sha, digest, None
 def _record_collect_receipt(ledger: _ledger.Ledger, execution: exec_local.ExecutionResult, eff_pl: str, submit_ts: Any, rec_ts: float, start_m: float, mono: Callable[[], float], ev_kw: Dict[str, Any], *, sub_ev: Optional[Mapping[str, Any]] = None) -> Optional[str]:

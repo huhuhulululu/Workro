@@ -444,6 +444,15 @@ class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
             orca_remote.parse_environment_binding("orca_env:remote-a-env"),
             ("remote-a-env", False),
         )
+        # Rework Medium (b): legacy `:attempt_task` suffix format accepted for reading only.
+        self.assertEqual(
+            orca_remote.parse_environment_binding("orca_env:remote-a-env:attempt_task"),
+            ("remote-a-env", True),
+        )
+        self.assertEqual(
+            orca_remote.parse_environment_binding("orca_env:remote-a-env:attempt_task", expected_env="remote-a-env"),
+            ("remote-a-env", True),
+        )
         # Issue #40 M2: valid env names ending in :attempt_task must round-trip without suffix collision.
         for env_name in ("prod:attempt_task", "a:b:attempt_task:attempt_task"):
             with self.subTest(env_name=env_name):
@@ -451,7 +460,10 @@ class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
                 tag2 = orca_remote.format_environment_binding(env_name, attempt_id=2)
                 self.assertEqual(orca_remote.parse_environment_binding(tag1), (env_name, False))
                 self.assertEqual(orca_remote.parse_environment_binding(tag2), (env_name, True))
-                self.assertEqual(orca_remote.parse_environment_binding(f"orca_env:{env_name}"), (env_name, False))
+                self.assertEqual(
+                    orca_remote.parse_environment_binding(f"orca_env:{env_name}", expected_env=env_name),
+                    (env_name, False),
+                )
         with self.assertRaises(ValueError):
             orca_remote.format_environment_binding("local")
         with self.assertRaises(ValueError):

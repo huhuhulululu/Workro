@@ -1364,8 +1364,8 @@ def _is_bound_failed_receipt_for_release(ev: Mapping[str, Any], pending_submit: 
 
 
 def _is_bound_worker_release(ev: Mapping[str, Any], pending_submit: Mapping[str, Any]) -> bool:
-    """True when ev is a confirmed worker_release settling a failed submitted attempt."""
-    if ev.get("type") != "worker_release" or ev.get("status") not in ("released", "stopped_and_released"):
+    """True when ev is a confirmed worker_release (or operator override) settling a failed submitted attempt."""
+    if ev.get("type") != "worker_release" or ev.get("status") not in ("released", "stopped_and_released", "operator_override"):
         return False
     if not pending_submit.get("failed_receipt_seen"):
         return False

@@ -232,8 +232,10 @@ def run_task(a, raw_argv, batch=False):
         evs = ledger.Ledger(sd).read_events()
         if any(e.get("node") == nid and e.get("type") == "release" and e.get("status") == "released" for e in evs): fail(f"{nid} was released", fmt_cmd(st_cmd, cfg_dir))
         for bad_t in ("unknown_submitted", "dispatch_unknown", "graph_rejected"):
-            if any(e.get("node") == nid and e.get("type") == bad_t for e in evs):
-                fail(f"{nid} is {bad_t} in ledger", fmt_cmd(st_cmd, cfg_dir))
+            if any(e.get("node") == nid and e.get("type") == bad_t for e in evs): fail(f"{nid} is {bad_t} in ledger", fmt_cmd(st_cmd, cfg_dir))
+        if remote_dispatch.has_pending_orca_release(evs, nid):
+            rel_p = sh([*base, "collect", nid], env); evs = ledger.Ledger(sd).read_events()
+            if remote_dispatch.has_pending_orca_release(evs, nid): fail(f"collect {nid} release still pending (rc={rel_p.returncode}): {parse_json(rel_p.stdout).get('reason') or rel_p.stderr.strip() or rel_p.stdout.strip()}", fmt_cmd(resume_cmd, cfg_dir), rel_p.returncode or 1)
         has_ho, has_plan = any(e.get("node") == nid and e.get("type") == "handover" for e in evs), any(e.get("node") == nid and e.get("type") == "graph_accepted" for e in evs)
         ci = next((i for i in range(len(evs) - 1, -1, -1) if evs[i].get("node") == nid and evs[i].get("type") == "claim" and evs[i].get("status") not in ("heartbeat", "write_ahead") and evs[i].get("state") != "write_ahead"), -1)
         tail = evs[ci + 1:] if ci >= 0 else evs
@@ -241,8 +243,7 @@ def run_task(a, raw_argv, batch=False):
         si = next((i for i in range(len(tail) - 1, -1, -1) if tail[i].get("node") == nid and tail[i].get("type") == "submit" and tail[i].get("status") == "submitted"), -1)
         sub_ev, post_claim, post_sub = (tail[si] if si >= 0 else {}), [e for e in tail if e.get("node") == nid], ([e for e in tail[si + 1:] if e.get("node") == nid] if si >= 0 else [])
         rec_ev = next((e for e in reversed(post_sub) if e.get("type") == "receipt" and (not dispatch.is_before_submit_receipt(e) or scheduler.is_needs_human_receipt(e))), {})
-        if rec_ev and scheduler.is_unconfirmed_writer_receipt(rec_ev, sub_ev):
-            fail(f"{nid} writer not confirmed stopped: {rec_ev.get('reason')}", fmt_cmd(st_cmd, cfg_dir))
+        if rec_ev and scheduler.is_unconfirmed_writer_receipt(rec_ev, sub_ev, following_events=post_sub): fail(f"{nid} writer not confirmed stopped: {rec_ev.get('reason')}", fmt_cmd(st_cmd, cfg_dir))
         if sub_ev and dispatch.remote_writer_ok(rec_ev, any(e.get("type") == "reject" for e in post_sub)):
             return dispatch.placement_of(rt_ev, sub_ev)
         if rec_ev and not a.retry_failed and not dispatch.remote_writer_ok(rec_ev, False):

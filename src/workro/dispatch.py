@@ -561,7 +561,7 @@ def _resolve_inflight_entries(
                     sub["failed_receipt_seen"] = True
                     break
         elif etype == "worker_release":
-            if ev.get("status") in ("released", "stopped_and_released"):
+            if ev.get("status") in ("released", "stopped_and_released", "operator_override"):
                 for idx, sub in enumerate(inflight):
                     if sub["node"] != node or not sub.get("failed_receipt_seen"):
                         continue

@@ -1123,12 +1123,11 @@ def main(argv=None, runner=None, gateway_runner=None):
                 ev.get("type") == "unknown_submitted" and ev.get("node") == args.node_id
                 for ev in post_events
             )
+            is_orca = remote_dispatch._uses_orca_remote(execution.agent, placement)
+            orca_release_pending = is_orca and remote_dispatch.has_pending_orca_release(post_events, args.node_id)
             retryable = (not has_unknown) and (
                 cres.exit_code == 24
-                or (
-                    remote_dispatch._uses_orca_remote(execution.agent, placement)
-                    and cres.reason in ("waiting_on_human", "collect_ls_remote_failed")
-                )
+                or (is_orca and (cres.reason in ("waiting_on_human", "collect_ls_remote_failed") or orca_release_pending))
                 or (placement == cursor_cloud.PLACEMENT and cres.outcome == "timeout")
             )
             return _emit_result(0 if status == "completed" else 1, {

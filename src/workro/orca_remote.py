@@ -392,8 +392,12 @@ def format_environment_binding(environment: str, *, attempt_id: int = 1) -> str:
     return f"{ENV_RECORD_PREFIX}{env_val};attempt_task={flag}"
 
 
-def parse_environment_binding(raw: Any) -> Tuple[Optional[str], bool]:
-    """Parse ``orca_env:<environment>;attempt_task=<0|1>`` (or unflagged ``orca_env:<environment>``)."""
+def parse_environment_binding(
+    raw: Any,
+    *,
+    expected_env: Optional[str] = None,
+) -> Tuple[Optional[str], bool]:
+    """Parse ``orca_env:<environment>;attempt_task=<0|1>`` and accept legacy ``:attempt_task`` suffix for reading only."""
     if not isinstance(raw, str) or not raw:
         return None, False
     if not raw.startswith(ENV_RECORD_PREFIX):
@@ -408,8 +412,18 @@ def parse_environment_binding(raw: Any) -> Tuple[Optional[str], bool]:
         else:
             return None, False
     else:
-        env_raw = body
-        is_attempt_task = False
+        # Legacy read-only compatibility: older ledgers wrote `orca_env:<env>` (attempt 1)
+        # or `orca_env:<env>:attempt_task` (attempt >= 2). When expected_env matches body
+        # verbatim (e.g. legacy attempt 1 with env ending in `:attempt_task`), preserve it.
+        if expected_env is not None and body == expected_env:
+            env_raw = body
+            is_attempt_task = False
+        elif body.endswith(":attempt_task"):
+            env_raw = body[:-len(":attempt_task")]
+            is_attempt_task = True
+        else:
+            env_raw = body
+            is_attempt_task = False
     env_val, err = validate_environment(env_raw)
     if err or env_val is None:
         return None, False
