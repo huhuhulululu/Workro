@@ -66,6 +66,7 @@ NON_TERMINAL_UNKNOWN_REASONS: FrozenSet[str] = frozenset({
     "server_record",
     "waiting_on_human_unknown",
     "invalid_waiting_on_human",
+    "succeeded_waiting_on_human",
 })
 _SAFE_ERR_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -402,7 +403,13 @@ def parse_environment_binding(
     *,
     expected_env: Optional[str] = None,
 ) -> Tuple[Optional[str], bool]:
-    """Parse ``orca_env:<environment>;attempt_task=<0|1>`` and accept legacy ``:attempt_task`` suffix for reading only."""
+    """Parse ``orca_env:<environment>;attempt_task=<0|1>``.
+
+    An unflagged body is the full environment name with the attempt flag false.
+    ``expected_env`` is accepted for existing callers and is not used to strip a
+    trailing ``:attempt_task`` suffix: that alias read ``prod:attempt_task`` as ``prod``.
+    """
+    del expected_env
     if not isinstance(raw, str) or not raw:
         return None, False
     if not raw.startswith(ENV_RECORD_PREFIX):
@@ -417,18 +424,8 @@ def parse_environment_binding(
         else:
             return None, False
     else:
-        # Legacy read-only compatibility: older ledgers wrote `orca_env:<env>` (attempt 1)
-        # or `orca_env:<env>:attempt_task` (attempt >= 2). When expected_env matches body
-        # verbatim (e.g. legacy attempt 1 with env ending in `:attempt_task`), preserve it.
-        if expected_env is not None and body == expected_env:
-            env_raw = body
-            is_attempt_task = False
-        elif body.endswith(":attempt_task"):
-            env_raw = body[:-len(":attempt_task")]
-            is_attempt_task = True
-        else:
-            env_raw = body
-            is_attempt_task = False
+        env_raw = body
+        is_attempt_task = False
     env_val, err = validate_environment(env_raw)
     if err or env_val is None:
         return None, False
@@ -794,6 +791,17 @@ def parse_worker_show_response(
     if norm_state is None:
         return WorkerPollResult(status="unknown", dispatch_id=valid_did, reason="missing_worker_state")
 
+    # Success contradicted by waitingOnHuman is not a terminal needs_human exit.
+    # The collector re-polls non-terminal unknown until the flag clears or the deadline hits.
+    if waiting and norm_state == "succeeded":
+        return WorkerPollResult(
+            status="unknown",
+            raw_state=norm_state,
+            waiting_on_human=True,
+            dispatch_id=valid_did,
+            task_title=title,
+            reason="succeeded_waiting_on_human",
+        )
     if waiting:
         return WorkerPollResult(
             status="needs_human",
