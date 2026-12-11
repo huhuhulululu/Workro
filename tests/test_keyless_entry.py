@@ -605,6 +605,10 @@ class KeylessEntryTests(unittest.TestCase):
             sym_state = root / "sym-db-state"
             sess = sym_state / "vm-sessions"
             sess.mkdir(parents=True, mode=0o700)
+            # parents=True creates VM_STATE with the process umask (often 0775). The shim
+            # refuses a group-writable state directory before it can see the symlink db.
+            os.chmod(sym_state, 0o700)
+            os.chmod(sess, 0o700)
             decoy_db = root / "outside.sqlite3"
             decoy_db.write_bytes(b"")
             (sess / "state.sqlite3").symlink_to(decoy_db)
@@ -1213,6 +1217,145 @@ class KeylessEntryTests(unittest.TestCase):
                         self.assertIsNone(staged, "staging must validate the copied private file, not pre-copy source")
                 finally:
                     ke._BoundedReader = orig_reader
+            finally:
+                os.close(sess_fd)
+
+    def test_f3_group_writable_vm_state_does_not_mint_fresh_sessions(self):
+        # A group/other writer of VM_STATE can rename vm-sessions between calls.
+        # The next acquire must refuse instead of creating a fresh database that
+        # hides the previous slot. Owner-writable 0755 stays usable.
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            rc, acq, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc, 0, acq)
+            handle = acq["handle"]
+            saved_slot = _db_query(vm_state, "SELECT handle, state FROM slot")
+            self.assertEqual(saved_slot, [{"handle": handle, "state": "leased"}])
+            calls_after_acquire = len(_read_provider_calls(p_state))
+
+            os.chmod(vm_state, 0o755)
+            rc_ro, doc_ro, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc_ro, 2)
+            self.assertEqual(doc_ro, {"status": "denied", "reason": "slot_busy"})
+            self.assertEqual(_db_query(vm_state, "SELECT handle, state FROM slot"), saved_slot)
+            self.assertEqual(len(_read_provider_calls(p_state)), calls_after_acquire)
+
+            sessions = vm_state / "vm-sessions"
+            hidden = vm_state / "vm-sessions.saved"
+            os.chmod(vm_state, 0o770)
+            os.rename(sessions, hidden)
+            rc_bad, doc_bad, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc_bad, 2)
+            self.assertEqual(doc_bad, {"status": "denied", "reason": "invalid_vm_state"})
+            self.assertFalse(sessions.exists())
+            hidden_db = sqlite3.connect(str(hidden / "state.sqlite3"))
+            hidden_db.row_factory = sqlite3.Row
+            try:
+                hidden_slot = [dict(r) for r in hidden_db.execute("SELECT handle, state FROM slot")]
+            finally:
+                hidden_db.close()
+            self.assertEqual(hidden_slot, saved_slot)
+            self.assertEqual(len(_read_provider_calls(p_state)), calls_after_acquire)
+
+            os.chmod(vm_state, 0o700)
+            os.rename(hidden, sessions)
+            rc_back, doc_back, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc_back, 2)
+            self.assertEqual(doc_back, {"status": "denied", "reason": "slot_busy"})
+            self.assertEqual(_db_query(vm_state, "SELECT handle, state FROM slot"), saved_slot)
+
+    def test_f3_group_or_other_writable_vm_state_rejected_without_creating_sessions(self):
+        ke = self._load_shim_module()
+        for mode in (0o770, 0o707):
+            with self.subTest(mode=oct(mode)):
+                with config_test_dir() as tmp:
+                    vm_state = Path(tmp) / "state"
+                    vm_state.mkdir(mode=0o700)
+                    os.chmod(vm_state, mode)
+                    with self.assertRaises(OSError):
+                        sess_fd, _ = ke._open_sessions_dir(str(vm_state))
+                        os.close(sess_fd)
+                    self.assertFalse((vm_state / "vm-sessions").exists())
+
+    def test_f3_transient_db_swap_rejected_by_open_fd_identity(self):
+        # PRAGMA database_list is the pathname passed to sqlite, so restoring the
+        # directory entry after connect hides a swapped inode. The open must fail
+        # closed and leave the pre-open database readable.
+        ke = self._load_shim_module()
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            vm_state = root / "state"
+            sess_fd, sess_path = ke._open_sessions_dir(str(vm_state))
+            try:
+                conn = ke._open_state_db(sess_fd, sess_path, time.monotonic() + 10.0)
+                conn.execute("CREATE TABLE f3_marker (id INTEGER PRIMARY KEY, note TEXT)")
+                conn.execute("INSERT INTO f3_marker (id, note) VALUES (1, 'real-slot')")
+                conn.close()
+                real_ino = os.stat(sess_path / "state.sqlite3").st_ino
+
+                orig_connect = ke.sqlite3.connect
+
+                def swapping_connect(path, *args, **kwargs):
+                    pairs = []
+                    for suf in ("", "-wal", "-shm"):
+                        src = sess_path / f"state.sqlite3{suf}"
+                        dst = sess_path / f"state.held{suf}"
+                        if src.exists():
+                            os.rename(src, dst)
+                            pairs.append((dst, src))
+                    try:
+                        decoy = orig_connect(str(sess_path / "state.sqlite3"))
+                        try:
+                            decoy.execute("CREATE TABLE f3_marker (id INTEGER PRIMARY KEY, note TEXT)")
+                            decoy.execute("INSERT INTO f3_marker (id, note) VALUES (1, 'decoy-slot')")
+                        finally:
+                            decoy.close()
+                        opened = orig_connect(path, *args, **kwargs)
+                    except BaseException:
+                        for suf in ("", "-wal", "-shm"):
+                            partial = sess_path / f"state.sqlite3{suf}"
+                            if partial.exists():
+                                os.rename(partial, sess_path / f"state.partial{suf}")
+                        for dst, src in pairs:
+                            if dst.exists() and not src.exists():
+                                os.rename(dst, src)
+                        raise
+                    for suf in ("", "-wal", "-shm"):
+                        partial = sess_path / f"state.sqlite3{suf}"
+                        if partial.exists():
+                            os.rename(partial, sess_path / f"state.decoy{suf}")
+                    for dst, src in pairs:
+                        os.rename(dst, src)
+                    return opened
+
+                ke.sqlite3.connect = swapping_connect
+                try:
+                    with self.assertRaises(OSError):
+                        ke._open_state_db(sess_fd, sess_path, time.monotonic() + 10.0)
+                finally:
+                    ke.sqlite3.connect = orig_connect
+
+                live = sess_path / "state.sqlite3"
+                self.assertEqual(os.stat(live).st_ino, real_ino)
+                check = sqlite3.connect(str(live))
+                try:
+                    self.assertEqual(check.execute("SELECT note FROM f3_marker").fetchone()[0], "real-slot")
+                finally:
+                    check.close()
+                again = ke._open_state_db(sess_fd, sess_path, time.monotonic() + 10.0)
+                try:
+                    self.assertEqual(again.execute("SELECT note FROM f3_marker").fetchone()[0], "real-slot")
+                finally:
+                    again.close()
             finally:
                 os.close(sess_fd)
 

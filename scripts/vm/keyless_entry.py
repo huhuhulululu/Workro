@@ -287,6 +287,9 @@ def _open_dir_chain(raw_path: str, *, create_missing: bool, check_owner: bool) -
         st = os.fstat(cur_fd)
         if not stat.S_ISDIR(st.st_mode) or (check_owner and st.st_uid != os.geteuid()):
             raise OSError("directory type/owner invalid")
+        # Group or other write lets a peer rename children (vm-sessions) between CLI calls.
+        if check_owner and (stat.S_IMODE(st.st_mode) & (stat.S_IWGRP | stat.S_IWOTH)):
+            raise OSError("directory writable by group or others")
         return cur_fd, Path(norm)
     except BaseException:
         os.close(cur_fd)
@@ -417,8 +420,58 @@ def _validate_db_files(sess_fd: int, *, chmod_0600: bool = False) -> None:
             os.close(fd)
 
 
-def _verify_db_inode(conn: sqlite3.Connection, sess_fd: int, sess_path: Path, expected_stat: os.stat_result) -> None:
-    """Verify the SQLite-opened main DB file still matches expected_stat under sess_fd."""
+def _process_fd_snapshot() -> set:
+    """Return fd numbers that are open now. Skip entries that die with the listing fd."""
+    for base in ("/proc/self/fd", "/dev/fd"):
+        try:
+            names = os.listdir(base)
+        except OSError:
+            continue
+        open_fds = set()
+        for name in names:
+            if not name.isdigit():
+                continue
+            fd = int(name)
+            try:
+                os.fstat(fd)
+            except OSError:
+                continue
+            open_fds.add(fd)
+        return open_fds
+    raise OSError("cannot enumerate process file descriptors")
+
+
+def _new_fd_matches_stat(before: set, expected_stat: os.stat_result) -> bool:
+    """True when a file descriptor opened after ``before`` still names ``expected_stat``."""
+    for base in ("/proc/self/fd", "/dev/fd"):
+        try:
+            names = os.listdir(base)
+        except OSError:
+            continue
+        for name in names:
+            if not name.isdigit():
+                continue
+            fd = int(name)
+            if fd in before:
+                continue
+            try:
+                st = os.fstat(fd)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and os.path.samestat(st, expected_stat):
+                return True
+        return False
+    raise OSError("cannot enumerate process file descriptors")
+
+
+def _verify_db_inode(
+    conn: sqlite3.Connection, sess_fd: int, sess_path: Path, expected_stat: os.stat_result, before_fds: set,
+) -> None:
+    """Verify the file SQLite holds open is the pre-open inode, not the path's current inode.
+
+    ``PRAGMA database_list`` is only the pathname passed to ``sqlite3_open``. A swap can
+    restore that path before ``lstat``, so the open fd is the identity that counts.
+    """
     row = conn.execute("PRAGMA database_list").fetchone()
     if row is None or not row[2]:
         raise OSError("sqlite database_list empty")
@@ -426,7 +479,8 @@ def _verify_db_inode(conn: sqlite3.Connection, sess_fd: int, sess_path: Path, ex
     st_at = os.stat("state.sqlite3", dir_fd=sess_fd, follow_symlinks=False)
     if (not os.path.samestat(st_at, expected_stat)
             or not os.path.samestat(os.lstat(opened_path), expected_stat)
-            or not os.path.samestat(os.fstat(sess_fd), os.lstat(sess_path))):
+            or not os.path.samestat(os.fstat(sess_fd), os.lstat(sess_path))
+            or not _new_fd_matches_stat(before_fds, expected_stat)):
         raise OSError("state db inode mismatch")
 
 
@@ -455,10 +509,11 @@ def _open_state_db(sess_fd: int, sess_path: Path, deadline: float) -> sqlite3.Co
             raise sqlite3.OperationalError("operation deadline exceeded")
         rem_ms = min(MAX_DB_BUSY_MS, max(1, int(rem_s * 1000)))
         pinned_db = _pinned_dir_path(sess_fd, sess_path) / "state.sqlite3"
+        before_fds = _process_fd_snapshot()
         conn = sqlite3.connect(str(pinned_db), timeout=rem_ms / 1000.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
-            _verify_db_inode(conn, sess_fd, sess_path, expected_stat)
+            _verify_db_inode(conn, sess_fd, sess_path, expected_stat, before_fds)
             while True:
                 _set_db_busy_timeout(conn, deadline)
                 try:
