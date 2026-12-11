@@ -66,6 +66,7 @@ HANDOVER = {
                     "graph": TEXT,
                     "feature": TEXT,
                     "review_of": TEXT,
+                    "review_role": NODE["optional"]["review_role"],
                     "base_sha": TEXT,
                     "stages": {"type": "list", "item": STAGE_REF, "min": 1},
                     "stage": TEXT,
@@ -916,11 +917,13 @@ def main(argv=None, runner=None, gateway_runner=None):
                     return _route_excluded(writer_st["completed_family_error"])
                 if _writer_binding_mismatched(events, writer_node_id, binding.get("family")):
                     return _route_excluded("writer_family_mismatch")
+            review_excluded_families = frozenset()
             if node.get("type") == "review":
                 detail = scheduler.review_exclusion(args.node_id, now=0)
                 if detail["blocked"]:
                     blocked = detail["reason"]
                     return _route_excluded(blocked, [{"cand": family, "reason": blocked} for family in sorted(detail["excluded"])])
+                review_excluded_families = detail["excluded"]
             handover_record = _handover_record(target_handover, ledger.state_dir)
             inherited_data_level = _review_inherited_data_level(
                 node,
@@ -969,6 +972,7 @@ def main(argv=None, runner=None, gateway_runner=None):
             result = workro_dispatch.route_after_dispatch_failures(
                 route_node, route_input, config, snapshot, now, events=events,
                 fence=state["fence"], attempt=state["attempt"], node_id=args.node_id,
+                review_excluded_families=review_excluded_families,
             )
             if not result.get("placement"):
                 excluded = result.get("excluded") if isinstance(result.get("excluded"), list) else None
