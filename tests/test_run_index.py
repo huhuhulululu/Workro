@@ -1009,6 +1009,46 @@ class TestRunIndex(unittest.TestCase):
         self.assertEqual(len(skips_after), 4)
         self.assertNotIn("truncated_line", {s["reason"] for s in skips_after})
 
+    def test_symlinked_parent_and_colliding_basenames_canonicalized(self) -> None:
+        # Simulate macOS symlinked temp parent (e.g. /var -> /private/var) and two
+        # distinct state_dirs sharing the same basename ("state") per Round 2 MEDIUM 1.
+        real_base = os.path.join(self.tmp_root, "real_parent")
+        sym_base = os.path.join(self.tmp_root, "sym_parent")
+        os.makedirs(real_base, exist_ok=True)
+        os.symlink(real_base, sym_base)
+
+        dir_one = os.path.join(real_base, "batch-1", "state")
+        dir_two = os.path.join(real_base, "batch-2", "state")
+        sym_dir_one = os.path.join(sym_base, "batch-1", "state")
+        sym_index = os.path.join(sym_base, "idx", "cross.sqlite3")
+        real_index = os.path.join(real_base, "idx", "cross.sqlite3")
+
+        _write_jsonl(
+            os.path.join(dir_one, "ledger.jsonl"),
+            [_event_line({"type": "submit", "node": "n-one", "timestamp": 1700070001.0})],
+        )
+        _write_jsonl(
+            os.path.join(dir_two, "ledger.jsonl"),
+            [_event_line({"type": "submit", "node": "n-two", "timestamp": 1700070002.0})],
+        )
+
+        # Same physical dir through symlink vs real path yields identical run_id.
+        self.assertEqual(run_index.derive_run_id(dir_one), run_index.derive_run_id(sym_dir_one))
+        # Distinct dirs sharing basename "state" yield distinct run_ids.
+        self.assertNotEqual(run_index.derive_run_id(dir_one), run_index.derive_run_id(dir_two))
+
+        run_index.update_index(sym_index, [sym_dir_one, dir_two])
+        summaries = run_index.query_run_summaries(real_index)
+        self.assertEqual(len(summaries), 2)
+        self.assertEqual(
+            sorted(ev["node"] for ev in run_index.query_events(real_index)),
+            ["n-one", "n-two"],
+        )
+        # Updating again via real path deduplicates cleanly with zero duplicate rows.
+        noop = run_index.update_index(real_index, [dir_one, dir_two])
+        self.assertEqual(noop["events_inserted"], 0)
+        self.assertEqual(len(run_index.query_events(real_index)), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
