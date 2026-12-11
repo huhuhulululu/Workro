@@ -502,6 +502,8 @@ class RefillReadySetAndOfflineContractTests(unittest.TestCase):
     def test_scheduler_modules_forbid_network_and_subprocess_imports(self):
         for rel in (
             Path("src/workro/scheduler.py"),
+            Path("src/workro/scheduler_graph.py"),
+            Path("src/workro/scheduler_runtime.py"),
             Path("src/workro/ledger.py"),
             Path("src/workro/redclass.py"),
         ):
