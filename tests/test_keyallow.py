@@ -1473,8 +1473,11 @@ class TestKeyAllowReadingsAndRouteIntegration(unittest.TestCase):
             },
         }
 
-        with config_test_dir() as tmp:
-            cfg_dir = Path(tmp)
+        with config_test_dir() as raw_tmp:
+            cfg_dir = Path(os.path.realpath(raw_tmp))
+            cap_script = cfg_dir / "capacity.sh"
+            cap_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            cap_script.chmod(0o755)
             _write_config_dir(
                 cfg_dir,
                 config_doc=_fixture_text("config.example.json"),
@@ -1500,6 +1503,7 @@ class TestKeyAllowReadingsAndRouteIntegration(unittest.TestCase):
             snap_default = readings.snapshot(
                 limits_path=limits_path,
                 now=now,
+                capacity_script=str(cap_script),
                 run_cmd=unified_runner,
                 readings_map_path=readings_map_path,
             )
@@ -1516,6 +1520,7 @@ class TestKeyAllowReadingsAndRouteIntegration(unittest.TestCase):
             snap_with_keyallow = readings.snapshot(
                 limits_path=limits_path,
                 now=now,
+                capacity_script=str(cap_script),
                 run_cmd=unified_runner,
                 readings_map_path=readings_map_path,
                 key_allow_provider=provider,
@@ -1534,6 +1539,7 @@ class TestKeyAllowReadingsAndRouteIntegration(unittest.TestCase):
             snap_stale = readings.snapshot(
                 limits_path=limits_path,
                 now=stale_now,
+                capacity_script=str(cap_script),
                 run_cmd=unified_runner,
                 readings_map_path=readings_map_path,
                 key_allow_provider=provider,
@@ -1662,6 +1668,9 @@ class TestKeyAllowReadingsAndRouteIntegration(unittest.TestCase):
 
         with config_test_dir() as raw_tmp:
             cfg_dir = Path(os.path.realpath(raw_tmp))
+            cap_script = cfg_dir / "capacity.sh"
+            cap_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            cap_script.chmod(0o755)
             _write_config_dir(
                 cfg_dir,
                 config_doc=_fixture_text("config.example.json"),
@@ -1690,6 +1699,7 @@ class TestKeyAllowReadingsAndRouteIntegration(unittest.TestCase):
             snap = readings.snapshot(
                 limits_path=limits_path,
                 now=now,
+                capacity_script=str(cap_script),
                 run_cmd=unified_runner,
                 readings_map_path=readings_map_path,
                 key_allow_provider=provider,

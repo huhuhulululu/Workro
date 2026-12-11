@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -294,9 +295,14 @@ class LiveLaneAvailabilityScenarios(unittest.TestCase):
         from tests.test_readings import EXAMPLE_MAP_PATH, _fake_runner
         runner = _fake_runner(capacity_out=summary, capacity_rc=capacity_rc)
         with config_test_dir() as cfg_dir:
-            map_path = Path(cfg_dir) / "readings-map.json"
+            cfg_root = Path(os.path.realpath(cfg_dir))
+            cap_script = cfg_root / "capacity.sh"
+            cap_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            cap_script.chmod(0o755)
+            map_path = cfg_root / "readings-map.json"
             map_path.write_bytes(EXAMPLE_MAP_PATH.read_bytes())
-            snapshot = readings.snapshot(now=now, run_cmd=runner, readings_map_path=map_path,
+            snapshot = readings.snapshot(now=now, capacity_script=str(cap_script), run_cmd=runner,
+                                         readings_map_path=map_path,
                                          parsed_limits=readings.parse_limits(config["limits"]))
         if unbound:
             with self.assertLogs("workro.readings", level="DEBUG") as logs:
@@ -1428,7 +1434,10 @@ class InFlightCapAndTerminalReceiptScenarios(unittest.TestCase):
         node = _make_node()
 
         with config_test_dir() as tmp:
-            root = Path(tmp)
+            root = Path(os.path.realpath(tmp))
+            cap_script = root / "capacity.sh"
+            cap_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            cap_script.chmod(0o755)
             limits_path = root / "limits.json"
             map_path = root / "readings-map.json"
             limits_path.write_text(json.dumps(limits_doc), encoding="utf-8")
@@ -1437,6 +1446,7 @@ class InFlightCapAndTerminalReceiptScenarios(unittest.TestCase):
             snap_full = readings.snapshot(
                 now=NOW_DT,
                 limits_path=limits_path,
+                capacity_script=str(cap_script),
                 readings_map_path=map_path,
                 run_cmd=make_runner(at_cap_workers),
             )
@@ -1453,6 +1463,7 @@ class InFlightCapAndTerminalReceiptScenarios(unittest.TestCase):
             snap_after = readings.snapshot(
                 now=NOW_DT,
                 limits_path=limits_path,
+                capacity_script=str(cap_script),
                 readings_map_path=map_path,
                 run_cmd=make_runner(after_terminal_workers),
             )

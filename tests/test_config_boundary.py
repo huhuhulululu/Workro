@@ -106,9 +106,13 @@ class LocalConfigBoundaryTest(unittest.TestCase):
             loaded = readings.load_limits(Path("~/limits.json"))
             self.assertTrue(loaded["valid"])
             self.assertEqual(loaded["freshness_s"], 12)
+            cap_script = Path(os.path.realpath(tmp)) / "capacity.sh"
+            cap_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            cap_script.chmod(0o755)
             with patch("workro.policy.open", wraps=builtins.open, create=True) as opens:
                 runner = Mock(return_value=(0, ""))
                 exec_local.check_local_saturation(runner, limits_path="~/limits.json",
+                                                capacity_script=str(cap_script),
                                                 readings_map_path="~/readings-map.json")
             self.assertGreater(runner.call_count, 0)
             self.assertEqual([call.args[0].name for call in opens.call_args_list],
