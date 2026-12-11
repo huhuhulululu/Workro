@@ -335,11 +335,11 @@ def _run_proc_capped(
         )
     except OSError:
         return None, None, b"", "spawn_failed"
-    if on_spawn is not None:
-        on_spawn(proc)
     out_chunks, err_chunks = [], []
     out_total, err_total = 0, 0
     try:
+        if on_spawn is not None:
+            on_spawn(proc)
         with selectors.DefaultSelector() as sel:
             sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
             active_fds = 1
@@ -387,7 +387,10 @@ def _run_proc_capped(
         _kill_process_group(proc, graceful_s=graceful_kill_s, escalate_sig=eff_escalate)
         return None, None, b"".join(err_chunks), "exec_failed"
     except BaseException:
-        _kill_process_group(proc, graceful_s=0.0)
+        try:
+            _kill_process_group(proc, graceful_s=graceful_kill_s, escalate_sig=eff_escalate)
+        except BaseException:
+            _reap_process_group(proc)
         raise
     finally:
         if on_spawn is not None:

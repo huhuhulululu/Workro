@@ -91,7 +91,8 @@ _SCHEMA_STMTS = (
         quiet_stop INTEGER NOT NULL DEFAULT 0 CHECK (quiet_stop IN (0, 1)),
         quiet_stop_http_status INTEGER,
         claim_pid INTEGER,
-        claim_token TEXT
+        claim_token TEXT,
+        provider_pgid INTEGER
     )""",
     """CREATE TABLE IF NOT EXISTS cooldown (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -214,6 +215,22 @@ def _is_pid_dead(pid: int) -> bool:
         return False
     try:
         os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OSError as exc:
+        return exc.errno == errno.ESRCH
+
+
+def _is_pgid_dead(pgid: int) -> bool:
+    if type(pgid) is not int or pgid <= 0:
+        return False
+    if os.name != "posix":
+        return _is_pid_dead(pgid)
+    try:
+        os.killpg(pgid, 0)
         return False
     except ProcessLookupError:
         return True
@@ -452,6 +469,9 @@ def _open_state_db(sess_fd: int, sess_path: Path, deadline: float) -> sqlite3.Co
                     try:
                         for stmt in _SCHEMA_STMTS:
                             conn.execute(stmt)
+                        slot_cols = {r[1] for r in conn.execute("PRAGMA table_info(slot)").fetchall()}
+                        if "provider_pgid" not in slot_cols:
+                            conn.execute("ALTER TABLE slot ADD COLUMN provider_pgid INTEGER")
                         conn.execute("COMMIT")
                     except BaseException:
                         try:
@@ -579,7 +599,7 @@ def _handle_term_signal(signum: int, _frame: Any) -> None:
 def _run_provider(
     argv: Sequence[str], *, deadline: float, cap_s: Optional[float] = None,
     max_stdout_bytes: int = CONTROL_MAX_STDOUT_BYTES, extra_env: Optional[Dict[str, str]] = None,
-    cwd: Optional[str] = None,
+    cwd: Optional[str] = None, on_provider_spawn: Optional[Any] = None,
 ) -> Tuple[Optional[int], bytes, Optional[str]]:
     rem = deadline - time.monotonic()
     if rem <= 0:
@@ -587,9 +607,15 @@ def _run_provider(
     child_env, env_err = _build_provider_env(extra=extra_env)
     if child_env is None:
         return None, b"", env_err
+
+    def _on_spawn(proc: Optional[subprocess.Popen]) -> None:
+        _set_active_provider(proc)
+        if on_provider_spawn is not None:
+            on_provider_spawn(proc)
+
     rc, out, _, fail = _run_proc_capped(
         argv, min(rem, cap_s) if cap_s is not None else rem, child_env, max_stdout_bytes,
-        capture_stderr=False, on_spawn=_set_active_provider, graceful_kill_s=0.0,
+        capture_stderr=False, on_spawn=_on_spawn, graceful_kill_s=0.0,
         cwd=cwd,
     )
     return rc, (out or b""), ("provider_timeout" if fail == "outer_timeout" else fail)
@@ -1103,17 +1129,30 @@ def _cmd_release(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
         if ids is None:
             return _emit({"ambiguous": True, "handle": args.handle, "reason": "corrupt_session"}, 5)
         pid, account, vm_id = ids
-        conn.execute("UPDATE slot SET state = 'releasing', claim_pid = ?, claim_token = ? WHERE id = 1 AND handle = ? AND state = 'leased'", (os.getpid(), claim_token, args.handle))
+        conn.execute("UPDATE slot SET state = 'releasing', claim_pid = ?, claim_token = ?, provider_pgid = NULL WHERE id = 1 AND handle = ? AND state = 'leased'", (os.getpid(), claim_token, args.handle))
+
+    def _record_release_pgid(proc: Optional[subprocess.Popen]) -> None:
+        if proc is None:
+            return
+        with _tx(conn, deadline):
+            conn.execute(
+                "UPDATE slot SET provider_pgid = ? WHERE id = 1 AND handle = ? AND claim_token = ?",
+                (proc.pid, args.handle, claim_token),
+            )
 
     # Start delete in its own process group/session so timeout/cancel kills & reaps all delete helpers (Finding 5).
-    d_rc, d_out, d_fail = _run_provider([provider_cmd, pid, "delete", vm_id, account], deadline=deadline)
+    d_rc, d_out, d_fail = _run_provider(
+        [provider_cmd, pid, "delete", vm_id, account],
+        deadline=deadline,
+        on_provider_spawn=_record_release_pgid,
+    )
     code, ra = _http_and_retry(_decode_json_object(d_out))
 
     with _tx(conn, deadline):
         if d_rc == 0 and code not in QUIET_HTTP_CODES:
             conn.execute("DELETE FROM slot WHERE id = 1 AND handle = ? AND claim_token = ?", (args.handle, claim_token))
             return _emit({"status": "released", "handle": args.handle}, 0)
-        conn.execute("UPDATE slot SET state = 'retained', claim_pid = NULL, claim_token = NULL WHERE id = 1 AND handle = ? AND claim_token = ?", (args.handle, claim_token))
+        conn.execute("UPDATE slot SET state = 'retained', claim_pid = NULL, claim_token = NULL, provider_pgid = NULL WHERE id = 1 AND handle = ? AND claim_token = ?", (args.handle, claim_token))
         if code in QUIET_HTTP_CODES:
             _persist_cooldown_in_tx(conn, provider=pid, account=account, http_status=code, handle=args.handle, post_create=True, reason="delete_cooldown", retry_after_s=ra)
             return _emit({"ambiguous": True, "http_status": code, "handle": args.handle, "reason": "delete_cooldown"}, 4)
@@ -1145,6 +1184,8 @@ def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float)
             return _emit({"status": "denied", "reason": "slot_live"}, 2)
         if st == "creating" and not _is_pid_dead(row["owner_pid"]):
             return _emit({"status": "denied", "reason": "create_in_flight"}, 2)
+        if row["provider_pgid"] is not None and not _is_pgid_dead(row["provider_pgid"]):
+            return _emit({"status": "denied", "reason": "teardown_in_flight"}, 2)
         if st in ("releasing", "reconciling") and row["claim_pid"] is not None and not _is_pid_dead(row["claim_pid"]):
             return _emit({"status": "denied", "reason": "teardown_in_flight"}, 2)
         if row["correlation_key_supported"] != 1:
@@ -1156,10 +1197,19 @@ def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float)
                 or type(account) is not str or not _ACCOUNT_RE.fullmatch(account)
                 or type(corr_id) is not str or not _CORRELATION_ID_RE.fullmatch(corr_id)):
             return _emit({"ambiguous": True, "reason": "reservation_invalid"}, 5)
-        conn.execute("UPDATE slot SET state = 'reconciling', claim_pid = ?, claim_token = ? WHERE id = 1 AND owner_token = ?", (os.getpid(), claim_token, owner_token))
+        conn.execute("UPDATE slot SET state = 'reconciling', claim_pid = ?, claim_token = ?, provider_pgid = NULL WHERE id = 1 AND owner_token = ?", (os.getpid(), claim_token, owner_token))
 
     def _revert_retained() -> None:
-        conn.execute("UPDATE slot SET state = 'retained', claim_pid = NULL, claim_token = NULL WHERE id = 1 AND owner_token = ? AND claim_token = ?", (owner_token, claim_token))
+        conn.execute("UPDATE slot SET state = 'retained', claim_pid = NULL, claim_token = NULL, provider_pgid = NULL WHERE id = 1 AND owner_token = ? AND claim_token = ?", (owner_token, claim_token))
+
+    def _record_reconcile_pgid(proc: Optional[subprocess.Popen]) -> None:
+        if proc is None:
+            return
+        with _tx(conn, deadline):
+            conn.execute(
+                "UPDATE slot SET provider_pgid = ? WHERE id = 1 AND owner_token = ? AND claim_token = ?",
+                (proc.pid, owner_token, claim_token),
+            )
 
     l_rc, l_out, l_fail = _run_provider([provider_cmd, pid, "list", account, corr_id], deadline=deadline)
     code, ra = _http_and_retry(_decode_json_object(l_out))
@@ -1192,7 +1242,11 @@ def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float)
             if cd_state == "active":
                 _revert_retained()
                 return _emit({"ambiguous": True, "http_status": cd_code, "reason": "reconcile_cooldown"}, 4)
-        d_rc, d_out, d_fail = _run_provider([provider_cmd, pid, "delete", vid, account], deadline=deadline)
+        d_rc, d_out, d_fail = _run_provider(
+            [provider_cmd, pid, "delete", vid, account],
+            deadline=deadline,
+            on_provider_spawn=_record_reconcile_pgid,
+        )
         code, ra = _http_and_retry(_decode_json_object(d_out))
         if d_rc != 0 or code in QUIET_HTTP_CODES:
             with _tx(conn, deadline):

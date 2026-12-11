@@ -1088,6 +1088,86 @@ class AdapterRunAndLegacyKeyGuardTests(unittest.TestCase):
                     except OSError:
                         pass
 
+        # 3. KeyboardInterrupt during release when the shim ignores SIGTERM and runs its delete
+        #    helper in a separate session (forwarding SIGUSR1 to kill & reap that session): cancel
+        #    must signal with bounded grace + SIGUSR1 escalation (not immediate SIGKILL) so the
+        #    nested delete helper session does not survive.
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            helper_py = root / "nested_delete_helper.py"
+            helper_py.write_text(helper_code, encoding="utf-8")
+            lock_path = root / "nested_cancel.lock"
+            pid_path = root / "nested_cancel.pid"
+            entry = root / "fake-sigterm-ignoring-release"
+            entry.write_text(
+                f"#!{sys.executable}\n"
+                "import os, signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                "child = subprocess.Popen(\n"
+                f"    [{sys.executable!r}, {str(helper_py)!r}, {str(lock_path)!r}, {str(pid_path)!r}],\n"
+                "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+                "    start_new_session=True,\n"
+                ")\n"
+                "def _on_usr1(signum, _frame):\n"
+                "    try:\n"
+                "        os.killpg(child.pid, signal.SIGKILL)\n"
+                "    except OSError:\n"
+                "        pass\n"
+                "    try:\n"
+                "        child.wait(timeout=1.0)\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "    os._exit(128 + signum)\n"
+                "signal.signal(signal.SIGUSR1, _on_usr1)\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            entry.chmod(0o755)
+            cfg_dir = root / "cfg"
+            cfg_dir.mkdir()
+            (cfg_dir / "config.json").write_text(json.dumps({"vm_lease_entry": str(entry)}), encoding="utf-8")
+
+            real_selector_cls = vm_adapter.selectors.DefaultSelector
+
+            class _CancelNestedOnReadySelector:
+                def __init__(self):
+                    self._inner = real_selector_cls()
+
+                def __enter__(self):
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *exc):
+                    return self._inner.__exit__(*exc)
+
+                def register(self, fileobj, events, data=None):
+                    return self._inner.register(fileobj, events, data)
+
+                def select(self, timeout=None):
+                    deadline = time.monotonic() + 5.0
+                    while not pid_path.is_file() or not pid_path.read_text(encoding="utf-8").strip():
+                        if time.monotonic() >= deadline:
+                            raise AssertionError("nested delete helper did not start")
+                        time.sleep(0.01)
+                    raise KeyboardInterrupt("simulated cancel during release")
+
+            gc_pid = None
+            try:
+                adapter = VMLeaseAdapter(config_dir=cfg_dir, timeout=30.0)
+                with patch.object(vm_adapter.selectors, "DefaultSelector", _CancelNestedOnReadySelector):
+                    with self.assertRaises(KeyboardInterrupt):
+                        adapter.release(LeaseResult("leased", handle="lease-cancel-nested"))
+                gc_pid = int(pid_path.read_text(encoding="utf-8").strip())
+                self.assertTrue(_lock_is_free(lock_path), "nested delete helper lock must be released on cancel")
+                self.assertFalse(_pid_alive(gc_pid), "nested delete helper in separate session must die on cancel")
+            finally:
+                if gc_pid is not None:
+                    try:
+                        os.kill(gc_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
 
 if __name__ == "__main__":
     unittest.main()

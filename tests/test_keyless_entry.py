@@ -1562,6 +1562,160 @@ class KeylessEntryTests(unittest.TestCase):
                         except OSError:
                             pass
 
+    def test_f5_release_keyboard_interrupt_kills_provider_group_and_reconcile_guards_live_helper(self):
+        # Grok review HIGH regression:
+        # 1. KeyboardInterrupt during VMLeaseAdapter.release() must give release shim bounded
+        #    grace + SIGUSR1 escalation so the shim kills and reaps the provider's own session
+        #    group (including its grandchild delete helper) before SIGKILLing the shim.
+        import workro.vm_adapter as vm_adapter_mod
+        from unittest.mock import patch
+
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            cfg["delete"] = {"rc": 0, "spawn_grandchild_and_hang": True}
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            cfg_dir = _write_adapter_config(root, provider_cmd=provider)
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "WORKRO_CONFIG_DIR": str(cfg_dir),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            acq_adapter = VMLeaseAdapter(env=env, timeout=30.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
+            lease = acq_adapter.acquire()
+            self.assertEqual(lease.status, "leased")
+
+            dpids_path = p_state / "delete_pids.json"
+            real_selector_cls = vm_adapter_mod.selectors.DefaultSelector
+
+            class _InterruptWhenDeleteLiveSelector:
+                def __init__(self):
+                    self._inner = real_selector_cls()
+
+                def __enter__(self):
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *exc):
+                    return self._inner.__exit__(*exc)
+
+                def register(self, fileobj, events, data=None):
+                    return self._inner.register(fileobj, events, data)
+
+                def select(self, timeout=None):
+                    deadline = time.monotonic() + 5.0
+                    while not dpids_path.is_file() or not dpids_path.read_text(encoding="utf-8").strip():
+                        if time.monotonic() >= deadline:
+                            raise AssertionError("delete provider + grandchild did not start")
+                        time.sleep(0.01)
+                    raise KeyboardInterrupt("simulated cancel during release")
+
+            dpids = None
+            try:
+                rel_adapter = VMLeaseAdapter(env=env, timeout=30.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
+                with patch.object(vm_adapter_mod.selectors, "DefaultSelector", _InterruptWhenDeleteLiveSelector):
+                    with self.assertRaises(KeyboardInterrupt):
+                        rel_adapter.release(lease)
+                dpids = json.loads(dpids_path.read_text(encoding="utf-8"))
+                self.assertFalse(
+                    _pid_alive(dpids["provider_pid"]),
+                    "provider delete leader must be dead and reaped after KeyboardInterrupt cancel",
+                )
+                self.assertFalse(
+                    _pid_alive(dpids["grandchild_pid"]),
+                    "grandchild delete helper must be dead and reaped after KeyboardInterrupt cancel",
+                )
+                # Once provider + grandchild are dead, reconcile can clean up the retained slot.
+                rc_rec, doc_rec, _ = _run_shim_cli(["reconcile"], env=env)
+                self.assertEqual(rc_rec, 0)
+                self.assertEqual(doc_rec, {"deleted": 0, "status": "reconciled"})
+            finally:
+                if dpids:
+                    for key in ("grandchild_pid", "provider_pid"):
+                        try:
+                            os.kill(dpids[key], signal.SIGKILL)
+                        except OSError:
+                            pass
+
+        # 2. Even if the release shim dies via hard SIGKILL leaving a delete helper alive in the
+        #    provider's session group, reconcile MUST NOT report clean while that helper lives.
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg = _default_provider_cfg()
+            cfg["delete"] = {"rc": 0, "spawn_grandchild_and_hang": True}
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                "PROVIDER_REPO": "example/repo",
+                "VM_STATE": str(vm_state),
+            }
+            rc_acq, acq, _ = _run_shim_cli(["acquire"], env=env)
+            self.assertEqual(rc_acq, 0)
+            handle = acq["handle"]
+
+            dpids_path = p_state / "delete_pids.json"
+            rel_proc = subprocess.Popen(
+                [str(SHIM_PATH), "release", handle],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            dpids = None
+            try:
+                _wait_for_file(dpids_path)
+                dpids = json.loads(dpids_path.read_text(encoding="utf-8"))
+                # Wait briefly for provider_pgid commit, then hard-kill ONLY the shim process group.
+                wait_dl = time.monotonic() + 2.0
+                while time.monotonic() < wait_dl:
+                    rows = _db_query(vm_state, "SELECT * FROM slot")
+                    if rows and rows[0].get("provider_pgid") == dpids["provider_pid"]:
+                        break
+                    time.sleep(0.01)
+                os.killpg(rel_proc.pid, signal.SIGKILL)
+                rel_proc.wait(timeout=5)
+                self.assertTrue(_pid_alive(dpids["grandchild_pid"]), "test setup: delete helper must still be alive")
+
+                rc_rec_busy, doc_rec_busy, _ = _run_shim_cli(["reconcile"], env=env)
+                self.assertEqual(
+                    rc_rec_busy,
+                    2,
+                    f"reconcile must refuse while delete helper is still alive, got rc={rc_rec_busy} doc={doc_rec_busy}",
+                )
+                self.assertEqual(doc_rec_busy, {"status": "denied", "reason": "teardown_in_flight"})
+                self.assertEqual(len(_db_query(vm_state, "SELECT * FROM slot")), 1)
+
+                # Once the delete helper's process group is killed and reaped, reconcile succeeds cleanly.
+                os.killpg(dpids["provider_pid"], signal.SIGKILL)
+                dead_dl = time.monotonic() + 2.0
+                while (_pid_alive(dpids["provider_pid"]) or _pid_alive(dpids["grandchild_pid"])) and time.monotonic() < dead_dl:
+                    time.sleep(0.01)
+                rc_rec_ok, doc_rec_ok, _ = _run_shim_cli(["reconcile"], env=env)
+                self.assertEqual(rc_rec_ok, 0)
+                self.assertEqual(doc_rec_ok, {"deleted": 0, "status": "reconciled"})
+            finally:
+                if rel_proc.poll() is None:
+                    try:
+                        os.killpg(rel_proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    rel_proc.wait()
+                for stream in (rel_proc.stdout, rel_proc.stderr):
+                    if stream is not None:
+                        stream.close()
+                if dpids:
+                    for key in ("grandchild_pid", "provider_pid"):
+                        try:
+                            os.kill(dpids[key], signal.SIGKILL)
+                        except OSError:
+                            pass
+
 
 if __name__ == "__main__":
     unittest.main()
