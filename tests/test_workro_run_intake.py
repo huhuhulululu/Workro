@@ -547,7 +547,7 @@ class WorkroRunIntakeScopeAndFallbackStubTests(unittest.TestCase):
         spec_bad = self.tmp / "spec-bad.json"
         spec_bad.write_text(json.dumps({
             "task_file": "bad.md",
-            "allowed_files": ["src/export.py"],
+            "allowed_files": ["src/unrelated.py"],
             "verify": ["true"],
             "title": "bad scope task",
         }), encoding="utf-8")

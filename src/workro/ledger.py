@@ -20,6 +20,8 @@ EVENT_TYPES = frozenset(
         "claim",
         "route",
         "submit",
+        "dispatch_failed",
+        "dispatch_unknown",
         "receipt",
         "unknown_submitted",
         "review",
@@ -406,6 +408,13 @@ def validate_event(event):
         raise LedgerError("event must be a dict")
     if "type" not in event:
         raise LedgerError("event missing required 'type'")
+    if event["type"] in ("dispatch_failed", "dispatch_unknown"):
+        required = {"node", "lane", "reason", "attempt", "fence", "status"}
+        if required - event.keys():
+            raise LedgerError("dispatch event requires node, lane, reason, attempt, fence and status")
+        expected_status = "pre_submit_failure" if event["type"] == "dispatch_failed" else "submission_unknown"
+        if event["status"] != expected_status:
+            raise LedgerError("invalid dispatch event status")
     if event.get("type") == "submit" and event.get("node_type") == "review" and "worktree_path" in event:
         raise LedgerError("review submit must not carry absolute worktree_path")
     if "launch_model" in event and not valid_launch_model(event["launch_model"], event.get("model")):

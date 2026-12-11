@@ -120,6 +120,35 @@ class PlacementCapUnitTests(unittest.TestCase):
                 )
                 self.assertEqual(workro_dispatch._load_inflight_caps(), (3, {}, None))
 
+                # plane_caps merges into placement caps (strictest cap wins, default total follows sum).
+                limits_path.write_text(
+                    json.dumps({**base, "plane_caps": {"local": 1, "remote": 2}}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(workro_dispatch._load_inflight_caps(), (3, {"local": 1, "remote": 2}, None))
+
+                limits_path.write_text(
+                    json.dumps({
+                        **base,
+                        "plane_caps": {"value": {"local": 1, "remote": 0}, "source": "ops"},
+                        workro_dispatch.PLACEMENT_INFLIGHT_CAP_KEY: {"local": 3, "agy_cloud": 2},
+                    }),
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    workro_dispatch._load_inflight_caps(),
+                    (1, {"local": 1, "agy_cloud": 2, "remote": 0}, None),
+                )
+
+                limits_path.write_text(
+                    json.dumps({**base, "plane_caps": {"local": -1}}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    workro_dispatch._load_inflight_caps(),
+                    (None, None, "invalid threshold in limits.json"),
+                )
+
     def test_load_inflight_caps_fails_closed_on_malformed_map(self) -> None:
         bad_maps = (
             ("null", None),

@@ -108,7 +108,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         }
         local_exec: Dict[str, Any] = {
             "repos": {self.REPO: str(self.repo_dir)},
-            "repo_push_urls": {self.REPO: push_url or f"https://github.com/{self.REPO}.git"},
+            "repo_push_urls": {self.REPO: push_url or (self.root / "missing-remote.git").as_uri()},
             "repo_selectors": {self.REPO: f"id:{self.REPO_PROJECT_ID}"},
             "entries": {"orca_cmd": "orca", "git_cmd": "git"},
         }
@@ -731,8 +731,9 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(code, 1, rows)
                 self.assertFalse(rows[0]["dispatched"])
                 self.assertEqual(rows[0]["status"], "unknown_submitted")
-                self.assertEqual(rows[0]["reason"], expected_reason)
+                self.assertTrue(rows[0]["reason"].startswith(expected_reason), rows[0]["reason"])
                 self.assertEqual(rows[0]["dispatch_outcome"], expected_outcome)
+                self.assertEqual(rows[0]["terminal_reason"], "submission_unknown")
 
                 events = Ledger(self.state).read_events()
                 for ev in events:
@@ -1566,10 +1567,13 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             (8, "remote_dispatch_orca_terminal", "selector_ambiguous for worktree"),
             (9, "remote_dispatch_model_check", "model gemini-3-pro-preview unavailable"),
             (10, "remote_dispatch_untrusted_workspace", "workspace not in trustedWorkspaces"),
+            (12, "remote_dispatch_ssh_lost", "ssh connection lost"),
             (64, "remote_dispatch_usage", "invalid --where argument"),
             (65, "remote_dispatch_secret_shape", "prompt matched secret shape"),
             (66, "remote_dispatch_egress_gate", "出机门：策略文件 <未给> 读不到或不是 JSON 对象"),
+            (69, "remote_dispatch_remote_version", "remote script missing nokey feature"),
             (42, "remote_dispatch_nonzero_after_submit", "unexpected failure"),
+            (255, "remote_dispatch_ssh_lost", "ssh exited 255"),
             (66, "remote_dispatch_egress_gate", ""),
         )
         for rc, expected_prefix, err_line in cases:
@@ -1584,11 +1588,14 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 with patch.dict(os.environ, env_patch, clear=False):
                     code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
                 expected_reason = f"{expected_prefix}: {err_line}" if err_line else expected_prefix
+                if rc in remote_dispatch._PROVEN_PRE_LAUNCH_EXIT_CODES:
+                    expected_reason = f"{expected_reason}:ls_remote_failed"
                 self.assertEqual(code, 1, rows)
                 self.assertFalse(rows[0]["dispatched"])
                 self.assertEqual(rows[0]["status"], "unknown_submitted")
                 self.assertEqual(rows[0]["exit_code"], rc)
                 self.assertEqual(rows[0]["reason"], expected_reason)
+                self.assertEqual(rows[0]["terminal_reason"], "submission_unknown")
 
                 events = Ledger(self.state).read_events()
                 for ev in events:
@@ -2039,7 +2046,181 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(self.route_node("impl-fail")[0], 0)
         fcode, frows, _ = self.invoke("dispatch", "impl-fail", "--spec-file", str(self.spec_file))
         self.assertEqual((fcode, frows[0]["status"], frows[0]["exit_code"]), (1, "unknown_submitted", 66))
-        self.assertEqual(frows[0]["reason"], "remote_dispatch_egress_gate: cloud egress failed")
+        self.assertEqual(frows[0]["reason"], "remote_dispatch_egress_gate: cloud egress failed:ls_remote_failed")
+        self.assertEqual(frows[0]["terminal_reason"], "submission_unknown")
+
+    def test_nonzero_dispatch_reroute_only_when_reference_is_absent(self):
+        ref = "refs/heads/" + "agy" + "/impl-1"
+        for outcome, launch_reply, ref_reply, detail in (
+            ("pre_submit_failure", (9, "", ""), (0, "", ""), ""),
+            ("submission_unknown", (9, "", ""), (1, "", "read failed"), "ls_remote_failed"),
+            ("submission_unknown", (9, "", ""), (0, f"{_SYNTH_COMMIT}\t{ref}\n", ""), "remote_ref_exists"),
+            ("submission_unknown", (9, "", ""), (0, "malformed", ""), "ls_remote_malformed"),
+            ("submission_unknown", (9, "session_id=fixture-run", ""), None, "submission_evidence_present"),
+            ("submission_unknown", (9, "", "run_id=fixture-run-2"), None, "submission_evidence_present"),
+            ("submission_unknown", subprocess.TimeoutExpired(cmd=["fake"], timeout=1), None, "remote_dispatch_timeout"),
+        ):
+            with self.subTest(detail=detail or outcome):
+                self.tearDown()
+                self.setUp()
+                self._prepare_remote_routed_node()
+                calls = []
+
+                def runner(argv, **kwargs):
+                    calls.append(argv)
+                    if "ls-remote" in argv:
+                        return ref_reply
+                    if isinstance(launch_reply, Exception):
+                        raise launch_reply
+                    return launch_reply
+
+                code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+                self.assertEqual((code, rows[0]["failure_class"]), (1, outcome))
+                self.assertEqual(len(calls), 1 if ref_reply is None else 2)
+                if ref_reply is not None:
+                    self.assertEqual(calls[-1][-1], ref)
+                events = Ledger(self.state).read_events()
+                for ev in events:
+                    self.assertEqual(validate_event(ev), ev)
+                if outcome == "pre_submit_failure":
+                    self.assertFalse(any(event["type"] == "submit" for event in events))
+                    self.assertEqual(
+                        (events[-1]["type"], events[-1]["status"], events[-1]["lane"], events[-1]["attempt"], events[-1]["fence"]),
+                        ("dispatch_failed", "pre_submit_failure", "codex-vm", 1, 1),
+                    )
+                    code, rows, _ = self.route_node("impl-1")
+                    self.assertEqual(code, 0, rows)
+                    self.assertNotEqual(rows[0]["decision"]["lane_id"], "codex-vm")
+                    self.assertIn({"cand": "codex-vm", "reason": "lane_excluded:codex-vm:dispatch_failed"}, rows[0]["decision"]["excluded"])
+                    self.assertFalse(any(e.get("reason") == "lane_paused" and str(e.get("cand", "")).startswith("codex-vm/") for e in rows[0]["decision"]["excluded"]))
+                else:
+                    self.assertEqual(rows[0]["terminal_reason"], "submission_unknown")
+                    self.assertEqual((events[-1]["type"], events[-1]["status"]), ("dispatch_unknown", "submission_unknown"))
+                    self.assertIn(detail, events[-1]["reason"])
+                    self.assertTrue(any(event["type"] == "unknown_submitted" for event in events))
+
+    def test_nonzero_dispatch_with_existing_submit_for_attempt_is_submission_unknown(self):
+        self._prepare_remote_routed_node()
+        ledger = Ledger(self.state)
+
+        def runner(argv, **kwargs):
+            if "ls-remote" in argv:
+                return 0, "", ""
+            # Side-effecting launcher recorded a submit event for this attempt before exiting non-zero.
+            ev = {"type": "submit", "node": "impl-1", "attempt": 1, "fence": 1, "state": "submitted", "status": "submitted", "placement": "agy_cloud", "lane": "codex-vm", "sample_ref": "term-side"}
+            self.assertEqual(validate_event(ev), ev)
+            with open(ledger.path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(ev) + "\n")
+            return 9, "", ""
+
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual((code, rows[0]["failure_class"], rows[0]["terminal_reason"]), (1, "submission_unknown", "submission_unknown"))
+        events = ledger.read_events()
+        self.assertEqual((events[-1]["type"], events[-1]["status"]), ("dispatch_unknown", "submission_unknown"))
+        self.assertIn("submission_evidence_present", events[-1]["reason"])
+
+    def test_ssh_lost_receipt_and_post_launch_exits_classify_as_dispatch_unknown(self):
+        # SSH disconnect (agy-dispatch.sh maps SSH 255 -> 12) and any exit code that can occur
+        # at/after terminal launch must classify as dispatch_unknown even when ls-remote is empty,
+        # never rerouting to a local writer.
+        post_launch_cases = (
+            (12, "服务器 synth-remote-host 不可达或 ssh 连接中断（ssh 退出 255，连接超时 10 秒）", "remote_dispatch_ssh_lost"),
+            (255, "ssh: connect lost", "remote_dispatch_ssh_lost"),
+            (2, "内部错误（已隐藏细节）", "remote_dispatch_env"),
+            (5, "Orca 已创建终端，但驱动未确认启动", "remote_dispatch_orca_terminal"),
+            (6, "orca terminal create 返回不是合法 JSON", "remote_dispatch_orca_terminal"),
+            (7, "orca terminal create 返回缺终端 handle 或字符集不合格", "remote_dispatch_orca_terminal"),
+            (8, "orca terminal create 选不出 Orca 工作区", "remote_dispatch_orca_terminal"),
+            (42, "unexpected remote exit", "remote_dispatch_nonzero_after_submit"),
+        )
+        for rc, stderr_text, expected_prefix in post_launch_cases:
+            with self.subTest(kind="post_launch", rc=rc):
+                self.tearDown()
+                self.setUp()
+                self._prepare_remote_routed_node()
+                calls = []
+
+                def runner(argv, **kwargs):
+                    calls.append(argv)
+                    if "ls-remote" in argv:
+                        return 0, "", ""
+                    return rc, "", stderr_text
+
+                code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+                self.assertEqual(code, 1, rows)
+                self.assertFalse(rows[0]["dispatched"])
+                self.assertEqual(rows[0]["status"], "unknown_submitted")
+                self.assertTrue(rows[0]["slot_kept"])
+                self.assertEqual(rows[0]["failure_class"], "submission_unknown")
+                self.assertEqual(rows[0]["terminal_reason"], "submission_unknown")
+                self.assertTrue(rows[0]["reason"].startswith(expected_prefix), rows[0]["reason"])
+                self.assertEqual(len(calls), 1)
+
+                events = Ledger(self.state).read_events()
+                for ev in events:
+                    self.assertEqual(validate_event(ev), ev)
+                self.assertFalse(any(ev["type"] == "dispatch_failed" for ev in events))
+                self.assertTrue(any(ev["type"] == "unknown_submitted" for ev in events))
+                self.assertEqual((events[-1]["type"], events[-1]["status"]), ("dispatch_unknown", "submission_unknown"))
+
+                # Subsequent route and dispatch must refuse rather than rerouting to a local writer.
+                rcode, rrows, _ = self.route_node("impl-1")
+                self.assertEqual((rcode, rrows[0]["routed"], rrows[0]["reason"]), (1, False, "node_not_claimed"))
+                _, st_rows, _ = self.invoke("status")
+                self.assertTrue(st_rows[0]["nodes"]["impl-1"]["unknown_submitted"])
+                before = self.ledger_bytes()
+                code2, rows2, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+                self.assertEqual((code2, rows2[0]["reason"]), (1, "unknown_submitted"))
+                self.assertEqual(self.ledger_bytes(), before)
+
+        # Proven pre-launch exit codes still classify as pre_submit_failure and reroute when ls-remote is empty.
+        for rc in (3, 9, 10, 64, 65, 66, 69):
+            with self.subTest(kind="pre_launch", rc=rc):
+                self.tearDown()
+                self.setUp()
+                self._prepare_remote_routed_node()
+                calls = []
+
+                def pre_runner(argv, **kwargs):
+                    calls.append(argv)
+                    if "ls-remote" in argv:
+                        return 0, "", ""
+                    return rc, "", "proven pre-launch rejection"
+
+                code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=pre_runner)
+                self.assertEqual((code, rows[0]["status"], rows[0]["failure_class"]), (1, "before_submit_point", "pre_submit_failure"))
+                self.assertEqual(len(calls), 2)
+                events = Ledger(self.state).read_events()
+                self.assertEqual((events[-1]["type"], events[-1]["status"]), ("dispatch_failed", "pre_submit_failure"))
+                rcode, rrows, _ = self.route_node("impl-1")
+                self.assertEqual((rcode, rrows[0]["decision"]["lane_id"]), (0, "local_orca_worker"))
+
+    def test_cli_route_hook_scopes_by_node_fence_attempt_and_ends_all_lanes_failed(self):
+        self._prepare_remote_routed_node()
+        ledger = Ledger(self.state)
+        # Non-matching node, fence, attempt, or dispatch_unknown must NOT exclude codex-vm.
+        ledger.append_many([
+            {"type": "dispatch_failed", "status": "pre_submit_failure", "node": "other-node", "lane": "codex-vm", "attempt": 1, "fence": 1, "reason": "other"},
+            {"type": "dispatch_failed", "status": "pre_submit_failure", "node": "impl-1", "lane": "codex-vm", "attempt": 2, "fence": 1, "reason": "other_attempt"},
+            {"type": "dispatch_failed", "status": "pre_submit_failure", "node": "impl-1", "lane": "codex-vm", "attempt": 1, "fence": 2, "reason": "other_fence"},
+            {"type": "dispatch_unknown", "status": "submission_unknown", "node": "impl-1", "lane": "codex-vm", "attempt": 1, "fence": 1, "reason": "unknown"},
+        ])
+        code0, rows0, _ = self.route_node("impl-1")
+        self.assertEqual((code0, rows0[0]["decision"]["lane_id"]), (0, "codex-vm"))
+
+        # Matching (node, fence, attempt) pre_submit_failure excludes codex-vm and routes to local_orca_worker.
+        ledger.append({"type": "dispatch_failed", "status": "pre_submit_failure", "node": "impl-1", "lane": "codex-vm", "attempt": 1, "fence": 1, "reason": "rc7"})
+        code1, rows1, _ = self.route_node("impl-1")
+        self.assertEqual(code1, 0, rows1)
+        self.assertEqual(rows1[0]["decision"]["lane_id"], "local_orca_worker")
+        self.assertIn({"cand": "codex-vm", "reason": "lane_excluded:codex-vm:dispatch_failed"}, rows1[0]["decision"]["excluded"])
+
+        # Excluding the last eligible lane too yields terminal reason all_lanes_failed.
+        ledger.append({"type": "dispatch_failed", "status": "pre_submit_failure", "node": "impl-1", "lane": "local_orca_worker", "attempt": 1, "fence": 1, "reason": "rc17"})
+        code2, rows2, _ = self.route_node("impl-1")
+        self.assertEqual((code2, rows2[0]["routed"], rows2[0]["reason"]), (1, False, "all_lanes_failed"))
+        self.assertIn({"cand": "codex-vm", "reason": "lane_excluded:codex-vm:dispatch_failed"}, rows2[0]["excluded"])
+        self.assertIn({"cand": "local_orca_worker", "reason": "lane_excluded:local_orca_worker:dispatch_failed"}, rows2[0]["excluded"])
 
     def test_collect_refuses_host_to_no_host_and_no_host_to_host_binding_mismatch(self) -> None:
         # Direction A: host-bound submission collected under no-host config is refused as remote_host_changed.

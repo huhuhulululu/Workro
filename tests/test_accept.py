@@ -27,6 +27,7 @@ from workro.accept import (
     extract_diff_changed_lines,
     inspect_worktree,
     open_pr,
+    owned_patterns_overlap,
     path_within_owned_files,
     resolve_worktree_git_source,
     run_verify_commands,
@@ -791,6 +792,34 @@ class TestInspectWorktree(unittest.TestCase):
         self.assertFalse(path_within_owned_files("src/workro", ["src/workro/accept.py"]))
         self.assertFalse(path_within_owned_files("src/workro/*", ["src/workro/accept.py"]))
         self.assertFalse(path_within_owned_files("tests/fixtures/accept", ["tests/fixtures/accept/**"]))
+
+    def test_owned_patterns_overlap_case_insensitive_apfs_fail_closed_segment_prefixes(self) -> None:
+        for left, right in (
+            ("src/[a]", "src/**/b"),
+            ("SRC/[a]", "src/**/b"),
+            ("src/[!A][[].py", "src/a[.py"),
+            ("src/a]b.py", "src/c.py"),
+            ("Src/A.py", "./src//a.py"),
+            ("src/a", "src/a/b.py"),
+            ("src/a", "src/a/b/*.py"),
+            ("src/**", "src/foo.py"),
+            ("*.py", "docs/a.md"),
+            ("*.py", "other/deep/file.txt"),
+        ):
+            with self.subTest(overlap=True, left=left, right=right):
+                self.assertTrue(owned_patterns_overlap(left, right))
+
+        for left, right in (
+            ("src/a", "src/ab"),
+            ("src/a/*", "src/ab/x"),
+            ("src/[a]", "docs/**/b"),
+            ("pkg_a/[!A][[].py", "pkg_b/a[.py"),
+            ("src/a]b.py", "docs/c.py"),
+            ("src/mod/*.py", "src/mod-extra/a.py"),
+            ("src/a.py", "src/b.py"),
+        ):
+            with self.subTest(overlap=False, left=left, right=right):
+                self.assertFalse(owned_patterns_overlap(left, right))
 
     def test_negative_forbidden_git_config_files_rejected(self) -> None:
         for cfg in (".gitmodules", ".gitattributes", ".lfsconfig", "src/.gitattributes"):

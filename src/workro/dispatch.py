@@ -9,12 +9,13 @@ import os
 import stat
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from . import accept, cursor_cloud, exec_local, policy, readings, remote_dispatch, route, vm_adapter
+from . import accept, cursor_cloud, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, scheduler as _scheduler, vm_adapter
 from .ledger import Ledger
 from .scheduler import classify_bound_receipt
 
 DEFAULT_MAX_INFLIGHT_DISPATCHES = 3
 PLACEMENT_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_placement"
+PLANE_INFLIGHT_CAP_KEY = "plane_caps"
 LANE_INFLIGHT_CAP_KEY = route.LANE_INFLIGHT_CAP_KEY
 _NON_REPO_NODE_TYPES = frozenset({"diagnose", "host_accept", "replay"})
 _LOCAL_NODE_TYPES = frozenset({"implement", "review"}) | _NON_REPO_NODE_TYPES
@@ -270,6 +271,11 @@ def _load_allowed_models_by_agent(consumed=None, node_type=None) -> Tuple[Option
 def _parse_placement_inflight_caps(limits_doc: Mapping[str, Any]) -> Tuple[Optional[Dict[str, int]], bool]:
     return route._parse_inflight_cap_map(limits_doc, PLACEMENT_INFLIGHT_CAP_KEY, min_val=1)
 
+
+def _parse_plane_inflight_caps(limits_doc: Mapping[str, Any]) -> Tuple[Optional[Dict[str, int]], bool]:
+    return route._parse_inflight_cap_map(limits_doc, PLANE_INFLIGHT_CAP_KEY, min_val=0)
+
+
 def _parse_lane_inflight_caps(limits_doc: Mapping[str, Any]) -> Tuple[Optional[Dict[str, int]], bool]:
     return route._parse_inflight_cap_map(limits_doc, LANE_INFLIGHT_CAP_KEY, min_val=0)
 
@@ -279,14 +285,19 @@ def _load_all_inflight_caps() -> Tuple[Optional[int], Optional[Dict[str, int]], 
         limits_doc = policy.read_config_object(policy.resolve_config_dir() / "limits.json")
     except policy.ConfigFileError as exc:
         return None, None, None, str(exc)
-    total_cap, total_ok = readings._extract_limit_number(
-        limits_doc, ("max_inflight_dispatches",), DEFAULT_MAX_INFLIGHT_DISPATCHES
-    )
     placement_caps, map_ok = _parse_placement_inflight_caps(limits_doc)
+    plane_caps, plane_ok = _parse_plane_inflight_caps(limits_doc)
     lane_caps, lane_ok = _parse_lane_inflight_caps(limits_doc)
-    if not total_ok or not map_ok or not lane_ok or placement_caps is None or lane_caps is None:
+    default_total = sum(plane_caps.values()) if (plane_ok and plane_caps) else DEFAULT_MAX_INFLIGHT_DISPATCHES
+    total_cap, total_ok = readings._extract_limit_number(
+        limits_doc, ("max_inflight_dispatches",), default_total
+    )
+    if not total_ok or not map_ok or not plane_ok or not lane_ok or placement_caps is None or plane_caps is None or lane_caps is None:
         return None, None, None, "invalid threshold in limits.json"
-    return total_cap, placement_caps, lane_caps, None
+    merged_placement_caps = dict(placement_caps)
+    for key, cap in plane_caps.items():
+        merged_placement_caps[key] = min(merged_placement_caps[key], cap) if key in merged_placement_caps else cap
+    return total_cap, merged_placement_caps, lane_caps, None
 
 
 def _load_inflight_caps() -> Tuple[Optional[int], Optional[Dict[str, int]], Optional[str]]:
@@ -525,11 +536,17 @@ def _inflight_cap_exceeded(
     total, counts, lane_counts = _inflight_totals(events)
     if total >= total_cap:
         return True
-    pl_cap = placement_caps.get(placement)
-    if pl_cap is not None:
-        target = _normalize_event_placement(placement)
-        if target is not None and counts.get(target, 0) >= pl_cap:
+    target = _normalize_event_placement(placement)
+    if target is not None:
+        pl_cap = placement_caps.get(placement)
+        if pl_cap is None and target != placement:
+            pl_cap = placement_caps.get(target)
+        if pl_cap is not None and counts.get(target, 0) >= pl_cap:
             return True
+        if target != "local":
+            remote_cap = placement_caps.get("remote")
+            if remote_cap is not None and sum(cnt for pl, cnt in counts.items() if pl != "local") >= remote_cap:
+                return True
     if lane is not None and lane_caps is not None:
         ln_cap = lane_caps.get(lane)
         if ln_cap is not None and lane_counts.get(lane, 0) >= ln_cap:
@@ -565,6 +582,224 @@ def worker_done_from_inbox(doc: Mapping[str, Any], dispatch_id: str, limit: int)
 
 def _refuse_dispatch(reason: str) -> Tuple[int, Dict[str, Any]]:
     return 1, {"dispatched": False, "dispatch_outcome": "refused", "reason": reason}
+
+
+def failed_lanes(
+    events: Sequence[Mapping[str, Any]],
+    node_id: str,
+    fence: int,
+    attempt: int,
+) -> set[str]:
+    return {
+        ev["lane"]
+        for ev in events
+        if ev.get("type") == "dispatch_failed"
+        and ev.get("status") == "pre_submit_failure"
+        and ev.get("node") == node_id
+        and ev.get("fence") == fence
+        and ev.get("attempt") == attempt
+        and isinstance(ev.get("lane"), str)
+        and ev["lane"].strip()
+    }
+
+
+def route_after_dispatch_failures(
+    router: Callable[..., Dict[str, Any]],
+    node: Mapping[str, Any],
+    config: Mapping[str, Any],
+    snapshot: Mapping[str, Any],
+    now: str,
+    *,
+    events: Sequence[Mapping[str, Any]],
+    fence: int,
+    attempt: int,
+    node_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    target_id = node_id if isinstance(node_id, str) and node_id else node.get("id")
+    excluded = failed_lanes(events, target_id, fence, attempt) if isinstance(target_id, str) and target_id else set()
+    synthetically_paused: set[str] = set()
+    lanes = config.get("lanes")
+    if excluded and isinstance(lanes, Mapping) and isinstance(lanes.get("lanes"), list):
+        updated_lanes = []
+        for lane in lanes["lanes"]:
+            if isinstance(lane, Mapping) and lane.get("id") in excluded:
+                if not lane.get("paused"):
+                    synthetically_paused.add(lane["id"])
+                updated_lanes.append({**lane, "paused": True})
+            else:
+                updated_lanes.append(lane)
+        config = {**config, "lanes": {**lanes, "lanes": updated_lanes}}
+    result = router(node, config, snapshot, now, inflight_by_lane=count_inflight_dispatches_by_lane(events))
+    if excluded:
+        prior = [
+            item for item in (result.get("excluded") or ())
+            if not (
+                isinstance(item, Mapping)
+                and item.get("reason") == "lane_paused"
+                and isinstance(item.get("cand"), str)
+                and item["cand"].split("/", 1)[0] in synthetically_paused
+            )
+        ]
+        result = dict(result)
+        result["excluded"] = [
+            *prior,
+            *({"cand": lane, "reason": f"lane_excluded:{lane}:dispatch_failed"} for lane in sorted(excluded)),
+        ]
+        if not result.get("placement") and result.get("reason") in (
+            "no_legal_candidate",
+            "data_level_local_only",
+            "two_reviewer_families_unavailable",
+        ):
+            result["reason"] = "all_lanes_failed"
+    return result
+
+
+def batch_worker_cap(config_dir: Optional[str], *, example_dir: Optional[Path] = None) -> int:
+    """Return batch pool max_workers cap from limits.json (plane_caps sum, else local_workers upper bound)."""
+    try:
+        limits = policy.load_json_config(
+            "limits.json",
+            config_dir=os.path.realpath(str(policy.resolve_config_dir(config_dir))),
+            example_dir=example_dir,
+            fallback_to_example=example_dir is not None,
+            required=True,
+        )
+    except policy.ConfigFileError as exc:
+        raise ValueError(f"batch: {exc}") from exc
+    if PLANE_INFLIGHT_CAP_KEY in limits:
+        caps, valid = _parse_plane_inflight_caps(limits)
+        if not valid or caps is None:
+            raise ValueError("batch: invalid plane_caps in limits.json")
+        total = sum(caps.values())
+        if total < 1:
+            raise ValueError("batch: no worker capacity in plane_caps")
+        return total
+    _, hard, valid = readings._parse_local_workers(limits)
+    if not valid or hard is None:
+        raise ValueError("batch: invalid local_workers in limits.json")
+    return hard
+
+
+def _find_cycle_nodes(nodes: Sequence[Mapping[str, Any]]) -> List[str]:
+    deps_by_id = {n["id"]: list(n.get("hard_deps") or ()) for n in nodes}
+    state: Dict[str, int] = {}
+    stack: List[str] = []
+
+    def dfs(nid: str) -> Optional[List[str]]:
+        state[nid] = 1
+        stack.append(nid)
+        for dep in deps_by_id.get(nid, ()):
+            if dep not in deps_by_id:
+                continue
+            if state.get(dep, 0) == 1:
+                return [*stack[stack.index(dep):], dep]
+            if state.get(dep, 0) == 0:
+                found = dfs(dep)
+                if found is not None:
+                    return found
+        stack.pop()
+        state[nid] = 2
+        return None
+
+    for nid in deps_by_id:
+        if state.get(nid, 0) == 0:
+            found = dfs(nid)
+            if found is not None:
+                return found
+    return []
+
+
+def validate_batch_specs(specs: Sequence[Tuple[int, str, Mapping[str, Any]]], repo: str) -> None:
+    """Reject overlapping allowed_files, shared resources, and hard_deps cycles across batch specs."""
+    unnamed_bases = [Path(fn).name for _, fn, sp in specs if "id" not in sp]
+    dup_bases = {b for b in unnamed_bases if unnamed_bases.count(b) > 1}
+    id_to_file: Dict[str, str] = {}
+    nodes: List[Dict[str, Any]] = []
+    for _, filename, spec in specs:
+        nid = spec["id"] if "id" in spec else (filename if Path(filename).name in dup_bases else Path(filename).name)
+        if nid in id_to_file:
+            raise ValueError(f"batch conflict: duplicate spec id {nid!r} ({id_to_file[nid]}, {filename})")
+        id_to_file[nid] = filename
+        nodes.append({
+            "id": nid,
+            "type": "implement",
+            "repo": repo,
+            "owned_files": list(spec["allowed_files"]),
+            "shared_resources": spec.get("shared_resources"),
+            "source": {"plan_sha256": "0" * 64, "approval": "batch-validation"},
+            "hard_deps": spec.get("hard_deps"),
+        })
+    try:
+        _scheduler.validate_graph(nodes)
+        _scheduler.validate_graph([{**node, "hard_deps": []} for node in nodes])
+        for i, node_a in enumerate(nodes):
+            aid = node_a["id"]
+            for node_b in nodes[i + 1 :]:
+                bid = node_b["id"]
+                for pa in node_a["owned_files"]:
+                    for pb in node_b["owned_files"]:
+                        if accept.owned_patterns_overlap(pa, pb):
+                            raise _scheduler.GraphError(
+                                f"nodes {aid!r} and {bid!r} have overlapping owned_files ({pa!r}, {pb!r}) without hard_deps ordering",
+                                code="overlapping_owned_files",
+                            )
+    except _scheduler.GraphError as exc:
+        if exc.code == "cyclic_dependencies":
+            cycle = _find_cycle_nodes(nodes)
+            if cycle:
+                chain = " -> ".join(
+                    f"{nid} ({id_to_file[nid]})" if id_to_file.get(nid) != nid else nid
+                    for nid in cycle
+                )
+                raise ValueError(f"batch conflict: hard_deps cycle ({chain}): {exc}") from exc
+        involved = [
+            f"{nid}={fn}" for nid, fn in id_to_file.items()
+            if f"{nid!r}" in str(exc) and fn != nid
+        ]
+        prefix = f"batch conflict ({', '.join(involved)})" if involved else "batch conflict"
+        raise ValueError(f"{prefix}: {exc}") from exc
+
+
+def prepare_batch(
+    task_specs: Sequence[str],
+    repo: str,
+    levels: Sequence[str],
+    config_dir: Optional[str],
+    *,
+    example_dir: Optional[Path] = None,
+) -> Tuple[List[Tuple[int, str, Dict[str, Any]]], int]:
+    """Load, schema-check, conflict-check, and compute worker cap for a --task-spec batch."""
+    specs: List[Tuple[int, str, Dict[str, Any]]] = []
+    for index, filename in enumerate(task_specs, 1):
+        try:
+            spec: object = json.loads(Path(filename).read_text(encoding="utf-8"))
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"{filename}: {exc}") from exc
+        if not isinstance(spec, dict):
+            raise ValueError(f"{filename}: expected a task spec object")
+        if "data_level" in spec and (type(spec["data_level"]) is not str or spec["data_level"] not in levels):
+            raise ValueError(f"{filename}: invalid data_level {spec['data_level']!r} (expected {', '.join(levels)})")
+        allowed, verify = spec.get("allowed_files"), spec.get("verify", [])
+        if not allowed or not all(
+            isinstance(values, list) and all(isinstance(value, str) and value.strip() for value in values)
+            for values in (allowed, verify)
+        ):
+            raise ValueError(f"{filename}: expected allowed_files and verify as lists of non-empty strings")
+        if any(not isinstance(value, str) or not value.strip() for value in (spec.get("task_file"), spec.get("title"), spec.get("id", Path(filename).name))):
+            raise ValueError(f"{filename}: expected non-empty task_file, title and spec id")
+        specs.append((index, filename, spec))
+    validate_batch_specs(specs, repo)
+    return specs, batch_worker_cap(config_dir, example_dir=example_dir)
+
+
+def _safe_optional_ledger_str(key: str, val: Any) -> Optional[str]:
+    if not isinstance(val, str) or not val.strip():
+        return None
+    try:
+        _ledger._validate_scalar(key, val, *_ledger._FIELD_SCHEMAS[key])
+    except _ledger.LedgerError:
+        return None
+    return val
 
 
 def dispatch_node(
@@ -610,6 +845,8 @@ def dispatch_node(
         target_placement = consumed["placement"]
         initial_fence, initial_attempt = state["fence"], state["attempt"]
         initial_events = ctx["events"]
+        if exec_lane in failed_lanes(initial_events, node_id, initial_fence, initial_attempt):
+            return 1, {"dispatched": False, "dispatch_outcome": "refused", "reason": "lane_already_failed", "failure_class": "pre_submit_failure"}
 
     try:
         raw_spec = read_regular_text(spec_file).strip()
@@ -681,22 +918,60 @@ def dispatch_node(
             return "workro_inflight_cap"
         return None
 
-    if consumed["placement"] != "local":
-        if consumed["placement"] == cursor_cloud.PLACEMENT and node_type == "review":
+    if target_placement != "local":
+        if target_placement == cursor_cloud.PLACEMENT and node_type == "review":
             return _refuse_dispatch("cloud_review_not_routed")
         # A rework checkout must take precedence over the configured remote default base.
-        if node_type == "implement" and last_rework(ctx["events"], node_id):
-            node = dict(node, base=resolved_base)
-        exec_fn = cursor_cloud.execute_cursor_cloud if consumed["placement"] == cursor_cloud.PLACEMENT else remote_dispatch.execute_remote
-        result = exec_fn(validated, placement=consumed["placement"], ledger=ledger, handover=handover, node=node, runner=cmd_runner, now=now, timeout_s=timeout_s, pre_submit_check=_recheck_under_lock)
+        remote_node = dict(node, base=resolved_base) if node_type == "implement" and last_rework(initial_events, node_id) else node
+        exec_fn = cursor_cloud.execute_cursor_cloud if target_placement == cursor_cloud.PLACEMENT else remote_dispatch.execute_remote
     else:
-        lane_cfg, cfg, _, _, env_err = exec_local.resolve_dispatch_environment(validated, exec_config=cfg, require_limits=True)
-        if env_err is not None or lane_cfg is None or cfg is None:
+        lane_cfg, local_cfg, _, _, env_err = exec_local.resolve_dispatch_environment(validated, exec_config=cfg, require_limits=True)
+        if env_err is not None or lane_cfg is None or local_cfg is None:
             return _refuse_dispatch(env_err or "invalid_config")
-        exec_kwargs: Dict[str, Any] = {"ledger": ledger, "runner": cmd_runner, "exec_config": cfg, "lanes_config": {lane_cfg.lane_id: lane_cfg}, "allowed_models_by_agent": allowed_models, "now": now, "pre_submit_check": _recheck_under_lock}
+        exec_kwargs: Dict[str, Any] = {
+            "ledger": ledger, "runner": cmd_runner, "exec_config": local_cfg,
+            "lanes_config": {lane_cfg.lane_id: lane_cfg}, "allowed_models_by_agent": allowed_models,
+            "now": now, "pre_submit_check": _recheck_under_lock,
+        }
         if timeout_s is not None:
             exec_kwargs["timeout_s"] = float(timeout_s)
-        result = exec_local.execute_local(validated, **exec_kwargs)
+
+    with ledger.exclusive_lock():
+        if check_err := _recheck_under_lock():
+            return _refuse_dispatch(check_err)
+        if exec_lane in failed_lanes(ledger.read_events(), node_id, initial_fence, initial_attempt):
+            return 1, {"dispatched": False, "dispatch_outcome": "refused", "reason": "lane_already_failed", "failure_class": "pre_submit_failure"}
+        result = (
+            exec_fn(validated, placement=target_placement, ledger=ledger, handover=handover, node=remote_node, runner=cmd_runner, now=now, timeout_s=timeout_s, pre_submit_check=_recheck_under_lock)
+            if target_placement != "local"
+            else exec_local.execute_local(validated, **exec_kwargs)
+        )
+        extra: Dict[str, Any] = {}
+        if result.status in ("before_submit_point", "unknown_submitted"):
+            diagnostic: Dict[str, Any] = {
+                "node": node_id,
+                "lane": exec_lane,
+                "attempt": initial_attempt,
+                "fence": initial_fence,
+                "reason": _safe_optional_ledger_str("reason", result.reason) or result.status,
+            }
+            if result.exit_code is not None:
+                diagnostic["exit_code"] = result.exit_code
+            has_submit = any(
+                ev.get("type") == "submit" and ev.get("node") == node_id and ev.get("attempt") == initial_attempt
+                for ev in ledger.read_events()
+            )
+            if result.status == "before_submit_point" and result.submitted is False and not result.dispatch_id and not has_submit:
+                ledger.append({**diagnostic, "type": "dispatch_failed", "status": "pre_submit_failure"})
+                extra["failure_class"] = "pre_submit_failure"
+            else:
+                if safe_ref := _safe_optional_ledger_str("sample_ref", result.dispatch_id):
+                    diagnostic["sample_ref"] = safe_ref
+                if safe_br := _safe_optional_ledger_str("branch", result.branch):
+                    diagnostic["branch"] = safe_br
+                ledger.append({**diagnostic, "type": "dispatch_unknown", "status": "submission_unknown"})
+                extra["failure_class"] = "submission_unknown"
+                extra["terminal_reason"] = "submission_unknown"
     accepted = result.submitted is True and result.status in ("submitted", "completed")
     outcome = (
         "dispatched" if accepted else
@@ -704,7 +979,7 @@ def dispatch_node(
         "dispatch_failed" if result.status in ("unknown_submitted", "before_submit_point", "backpressure") else
         "refused"
     )
-    return (0 if accepted else 1), {"dispatched": accepted, "dispatch_outcome": outcome, "route": consumed, **asdict(result)}
+    return (0 if accepted else 1), {"dispatched": accepted, "dispatch_outcome": outcome, "route": consumed, **asdict(result), **extra}
 
 
 def _validate_report_doc(

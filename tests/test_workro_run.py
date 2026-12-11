@@ -1368,6 +1368,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             limits_path = self.cfg_dir / "limits.json"
             limits = json.loads(limits_path.read_text())
             limits["local_workers"]["value"] = [1, 1]
+            limits["plane_caps"] = {"value": {"local": 1, "remote": 1}}
             limits_path.write_text(json.dumps(limits))
         specs = []
         for index in range(2):
@@ -1407,11 +1408,11 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         for dup in ("Allowed files:", "Verify commands:", "Deadline:"):
             self.assertNotIn(dup, remote_prompt)
 
-    def test_batch_bad_spec_does_not_block_sibling(self):
+    def test_batch_bad_spec_blocks_before_dispatch(self):
         proc = self._run_batch(invalid=True)
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("batch task 1", self.gh_log.read_text())
-        self.assertIn("[batch-1] Next command:", proc.stderr)
+        self.assertFalse(self.gh_log.exists())
+        self.assertIn("expected allowed_files", proc.stderr)
 
     def _parse_dispatch_calls(self) -> list[list[str]]:
         if not self.fake_dispatch_log.exists():
