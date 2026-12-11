@@ -165,7 +165,10 @@ def check_scope(
     for rel in tracked:
         if rel in allowed:
             continue
-        check_test = bool(modules) and rel.startswith("tests/")
+        under_tests = rel.startswith("tests/")
+        if not rel.endswith(".py") and (under_tests or "fixtures" in rel.split("/")[:-1]):
+            continue
+        check_test = bool(modules) and under_tests
         if not identifiers and not check_test:
             continue
         full = os.path.join(real_repo, rel)

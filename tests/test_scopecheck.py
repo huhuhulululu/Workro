@@ -485,6 +485,34 @@ class ScopeCheckUnitTests(unittest.TestCase):
         self.assertIn("workro.route", comp_lines[0])
         self.assertIn("tests/test_route.py", comp_lines[0])
 
+    def test_intake_refuses_source_reference_without_counting_non_python_data(self) -> None:
+        repo = os.path.join(self.base, "fixtures_repo")
+        _init_git_repo(
+            repo,
+            self.home,
+            {
+                "src/workro/example.py": "example_setting = 1\n",
+                "src/workro/other.py": "from workro.example import example_setting\n",
+                "tests/test_example.py": "from workro.example import example_setting\n",
+                "tests/support.txt": "record: example_setting = 1\n",
+                "fixtures/example.txt": "record: example_setting = 1\n",
+                "scripts/fixtures/example.sh": "printf '%s\\n' example_setting\n",
+            },
+        )
+
+        self.assertEqual(
+            check_intake_scope(
+                "Update `example_setting`.",
+                ["src/workro/example.py", "tests/test_example.py"],
+                repo,
+            ),
+            (
+                "scope check refused task; outside references:\n"
+                "  ref example_setting: src/workro/other.py",
+                EXIT_OUTSIDE,
+            ),
+        )
+
     def test_companion_test_nested_package_and_init_dotted_paths(self) -> None:
         repo = os.path.join(self.base, "pkg_repo")
         _init_git_repo(
