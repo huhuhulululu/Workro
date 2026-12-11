@@ -12,6 +12,7 @@ CollectResult = collections.namedtuple("CollectResult", "outcome terminal task_i
 _valid_tok = lambda v: exec_local._is_canonical_str(v) and ".." not in v and not v.startswith("-") and not any(c.isspace() for c in v) and not exec_local._contains_secret_shape(v)
 _valid_wait_timeout = lambda v: type(v) in (int, float) and 0 < v <= 86400.0
 HOST_BINDING_NONE = "remote_host_none"
+_IMMUTABLE_BASE_PLACEMENTS = frozenset({"agy_cloud", "remote-a"})
 def _validate_remote_field(fn: Callable[[Any], Any], raw: Any) -> Any:
     try:
         val = fn(raw)
@@ -1820,6 +1821,16 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rules_err or rule_bundle.RULES_UNREADABLE_REASON))
             expected_digest = rework_digest
             eff_base = rework_sha
+        elif placement in _IMMUTABLE_BASE_PLACEMENTS:
+            pinned_base = accept._normalize_git_sha(dispatch.base_sha)
+            if not (rule_bundle.is_hex40_sha(pinned_base) and pinned_base.strip("0")):
+                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="missing_base_sha")
+            norm_eff = accept._normalize_git_sha(eff_base)
+            if norm_eff is not None and norm_eff != pinned_base:
+                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="base_mismatch")
+            eff_base = pinned_base
+            if dispatch.base_sha != pinned_base:
+                dispatch = dataclasses.replace(dispatch, base_sha=pinned_base)
         # On rework, _verify_remote_rework_rules_digest is the authoritative rules check against origin;
         # _check_remote_worktree performs only structural checks (cd -P, git toplevel, host, timeout).
         remote_digest, preflight_err = _check_remote_worktree(

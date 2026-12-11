@@ -1311,6 +1311,52 @@ class VendorLegacySmokeTests(unittest.TestCase):
         self.assertEqual(proc_bad.returncode, 2, proc_bad.stderr)
         self.assertFalse(orca_log.exists(), "orca terminal create must not run when SHA base is missing")
 
+    def test_agy_cloud_and_local_preamble_sha40_base_uses_commit_checkout(self):
+        prompt_file, common_env = self._agy_dry_run_setup()
+        sha_upper = "9CDAC760123456789ABCDEF0123456789ABCDEF0"
+        sha_lower = sha_upper.lower()
+
+        def dry_run_with_base(where, base_arg):
+            return self._run(
+                [
+                    self.bash_bin,
+                    str(AGY_DISPATCH),
+                    "--repo", "owner/name",
+                    "--task", "t-sha-base",
+                    "--prompt-file", str(prompt_file),
+                    "--model", "m1",
+                    "--base", base_arg,
+                    "--dry-run",
+                    "--where", where,
+                ],
+                extra_env=common_env,
+            )
+
+        proc_cloud = dry_run_with_base("cloud", sha_upper)
+        self._assert_no_blocked_calls(proc_cloud)
+        self.assertEqual(proc_cloud.returncode, 0, proc_cloud.stderr)
+        cloud_prompt = json.loads(proc_cloud.stdout)["prompt"]["text"]
+        self.assertIn(f"从基线提交 {sha_lower} 建分支 workro/t-sha-base", cloud_prompt)
+        self.assertIn(f"git fetch --no-tags --depth=1 origin {sha_lower}", cloud_prompt)
+        self.assertIn(f"git checkout -b workro/t-sha-base {sha_lower}", cloud_prompt)
+        self.assertIn("严禁从 origin/main 或其他更新提交开工", cloud_prompt)
+        self.assertNotIn(f"origin/{sha_lower}", cloud_prompt)
+        self.assertNotIn(f"origin/{sha_upper}", cloud_prompt)
+
+        proc_local = dry_run_with_base("local", sha_lower)
+        self._assert_no_blocked_calls(proc_local)
+        self.assertEqual(proc_local.returncode, 0, proc_local.stderr)
+        local_prompt = json.loads(proc_local.stdout)["prompt"]["text"]
+        self.assertIn(f"从基线提交 {sha_lower} 建", local_prompt)
+        self.assertNotIn(f"origin/{sha_lower}", local_prompt)
+
+        # Branch-name base keeps origin/<branch> wording unchanged.
+        proc_branch = dry_run_with_base("cloud", "release/v1")
+        self._assert_no_blocked_calls(proc_branch)
+        self.assertEqual(proc_branch.returncode, 0, proc_branch.stderr)
+        branch_prompt = json.loads(proc_branch.stdout)["prompt"]["text"]
+        self.assertIn("从 origin/release/v1 建分支 workro/t-sha-base", branch_prompt)
+
     def test_d_composed_prompt_tail_by_where(self):
         proc_cloud = self._agy_dry_run("cloud")
         self._assert_no_blocked_calls(proc_cloud)
