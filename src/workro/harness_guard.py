@@ -6,6 +6,7 @@ in-flight latch blocks a second start; state is temp file + os.replace
 at mode 0600. Invalid positive integers fall back to 6 MiB and 6 hops
 (only ASCII digits, 1..2^53-1). An over-long digit string is invalid.
 A finite timestamp that cannot be converted is invalid.
+Observation times must be non-negative finite numbers, and digests must be strings.
 One observation never stops a worker.
 """
 
@@ -265,27 +266,44 @@ def _drop_latch(path: str) -> None:
         pass
 
 
+def _reject_bad_observation(timestamp, output_digest, files_digest, commit_sha, command, failed) -> None:
+    if not isinstance(failed, bool):
+        raise ValueError("failed must be a bool")
+    if command is not None and not isinstance(command, str):
+        raise ValueError("command must be a string")
+    if (
+        isinstance(timestamp, bool)
+        or not isinstance(timestamp, (int, float))
+        or not math.isfinite(timestamp)
+        or timestamp < 0
+    ):
+        raise ValueError("timestamp must be a finite number")
+    for label, value in (
+        ("output_digest", output_digest),
+        ("files_digest", files_digest),
+        ("commit_sha", commit_sha),
+    ):
+        if not isinstance(value, str):
+            raise ValueError("%s must be a string" % label)
+
+
 def _observation(item) -> Observation:
     if isinstance(item, Observation):
+        _reject_bad_observation(
+            item.timestamp, item.output_digest, item.files_digest,
+            item.commit_sha, item.command, item.failed,
+        )
         return item
     if not isinstance(item, Mapping):
         raise TypeError("observation must be a mapping")
     failed = item.get("failed", False)
     command = item.get("command")
     timestamp = item.get("timestamp")
-    if not isinstance(failed, bool):
-        raise ValueError("failed must be a bool")
-    if command is not None and not isinstance(command, str):
-        raise ValueError("command must be a string")
-    if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)) or not math.isfinite(timestamp):
-        raise ValueError("timestamp must be a finite number")
-    digests = []
-    for label in ("output_digest", "files_digest", "commit_sha"):
-        value = item.get(label)
-        if not isinstance(value, str):
-            raise ValueError("%s must be a string" % label)
-        digests.append(value)
-    return Observation(float(timestamp), digests[0], digests[1], digests[2], command, failed)
+    output_digest = item.get("output_digest")
+    files_digest = item.get("files_digest")
+    commit_sha = item.get("commit_sha")
+    _reject_bad_observation(timestamp, output_digest, files_digest, commit_sha, command, failed)
+    return Observation(float(timestamp), output_digest, files_digest, commit_sha, command, failed)
 
 
 def _command_spin(seq, count: int) -> bool:

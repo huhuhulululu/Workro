@@ -15,6 +15,7 @@ from workro.harness_guard import (
     DEFAULT_MAX_HOPS,
     DEFAULT_SIZE_THRESHOLD,
     MAX_SAFE_INT,
+    Observation,
     atomic_write_0600,
     claim_handoff,
     decide_handoff,
@@ -521,6 +522,39 @@ class ParsingGuardTests(unittest.TestCase):
         )
         self.assertTrue(inside.in_window)
         self.assertEqual(inside.wrap_up[0].action, "checkpoint_and_park")
+
+    def test_observation_inputs_are_validated(self):
+        # Mappings and Observation values share one rejection path.
+        def rejected(item):
+            with self.assertRaises(ValueError):
+                decide_stop([item])
+
+        rejected(_obs(-1, "out", "files", "sha"))
+        rejected(_obs("100", "out", "files", "sha"))
+        rejected(_obs(float("nan"), "out", "files", "sha"))
+        rejected({
+            "timestamp": 1,
+            "output_digest": 1,
+            "files_digest": "files",
+            "commit_sha": "sha",
+        })
+        rejected(Observation(-1, "out", "files", "sha"))
+        rejected(Observation("100", "out", "files", "sha"))
+        rejected(Observation(True, "out", "files", "sha"))
+        rejected(Observation(1, 5, "files", "sha"))
+        rejected(Observation(1, "out", None, "sha"))
+        rejected(Observation(1, "out", "files", b"sha"))
+
+        with self.assertRaises(ValueError) as negative:
+            decide_stop([_obs(-1, "out", "files", "sha")])
+        with self.assertRaises(ValueError) as textual:
+            decide_stop([_obs("100", "out", "files", "sha")])
+        self.assertEqual(str(negative.exception), "timestamp must be a finite number")
+        self.assertEqual(str(textual.exception), str(negative.exception))
+
+        kept = decide_stop([Observation(0, "out", "files", "sha")])
+        self.assertFalse(kept.stop)
+        self.assertEqual(kept.reason, "continue")
 
 
 if __name__ == "__main__":
