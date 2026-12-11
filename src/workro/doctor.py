@@ -12,7 +12,7 @@ from . import keyallow
 from . import orca_remote
 from . import readings
 from . import route
-from .policy import ConfigFileError, default_example_dir, load_json_config, resolve_config_dir
+from .policy import ConfigFileError, default_example_dir, load_json_config, read_config_object, resolve_config_dir
 
 _SEVERITY_ORDER = {"error": 0, "warn": 1}
 
@@ -184,6 +184,121 @@ def _check_capacity_source(
     return [_finding(reason, "warn", detail)]
 
 
+_PROVIDER_SUFFIX = "/vendor/legacy/scripts/vm/provider.sh"
+
+
+def _grok_vm_lanes(lanes_cfg: Mapping[str, Any]) -> List[Mapping[str, Any]]:
+    return [
+        entry
+        for entry in lanes_cfg.get("lanes", ())
+        if isinstance(entry, Mapping) and entry.get("id") == "grok-vm"
+    ]
+
+
+def _nonempty_str(env: Mapping[str, str], key: str) -> Optional[str]:
+    raw = env.get(key)
+    return raw if type(raw) is str and raw != "" else None
+
+
+def _regular_nonempty(raw: Any) -> bool:
+    if type(raw) is not str or raw != raw.strip() or not os.path.isabs(raw) or ".." in Path(raw).parts:
+        return False
+    try:
+        st = os.lstat(raw)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size > 0
+
+
+def _ready_provider(raw: Any) -> Optional[str]:
+    """Reuse vm_adapter._validate_entry: absolute regular executable, never a symlink."""
+    from .vm_adapter import _validate_entry
+
+    try:
+        path = _validate_entry(raw)
+    except (TypeError, ValueError, OSError):
+        return None
+    norm = os.path.normpath(path)
+    return norm if norm.endswith(_PROVIDER_SUFFIX) else None
+
+
+def _provider_cmd_ready(config_dir: Optional[Union[str, Path]], env: Mapping[str, str]) -> bool:
+    """config.json vm_provider_cmd is what the adapter publishes as PROVIDER_CMD."""
+    local = resolve_config_dir(config_dir=config_dir, env=env)
+    try:
+        cfg = read_config_object(local / "config.json")
+    except ConfigFileError:
+        cfg = None
+    if not isinstance(cfg, Mapping) or "vm_provider_cmd" not in cfg:
+        return False
+    chosen = _ready_provider(cfg.get("vm_provider_cmd"))
+    if chosen is None:
+        return False
+    ambient = _nonempty_str(env, "PROVIDER_CMD")
+    return ambient is None or _ready_provider(ambient) == chosen
+
+
+def _cloud_list_ready(env: Mapping[str, str]) -> bool:
+    """policy.sh repo_slug_listed: LEGION_CLOUD_LANE_FILE, else WORKRO_CLOUD_LANE_FILE."""
+    legion = env.get("LEGION_CLOUD_LANE_FILE")
+    raw = legion if type(legion) is str and legion != "" else _nonempty_str(env, "WORKRO_CLOUD_LANE_FILE")
+    return _regular_nonempty(raw)
+
+
+def _acct_file_name(name: str) -> bool:
+    return 1 <= len(name) <= 32 and all(ch.isascii() and (ch.isalnum() or ch in "-_") for ch in name)
+
+
+def _instabox_key_ready(env: Mapping[str, str]) -> bool:
+    """Match instabox-api.sh path rules. Stat only; never open the key file."""
+    raw = _nonempty_str(env, "WORKRO_INSTABOX_KEY_DIR")
+    if raw is None or raw != raw.strip() or not os.path.isabs(raw) or ".." in Path(raw).parts:
+        return False
+    try:
+        st = os.lstat(raw)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700 or st.st_uid != os.geteuid():
+        return False
+    try:
+        names = os.listdir(raw)
+    except OSError:
+        return False
+    for name in names:
+        if not _acct_file_name(name):
+            continue
+        try:
+            child = os.lstat(os.path.join(raw, name))
+        except OSError:
+            continue
+        if stat.S_ISREG(child.st_mode) and stat.S_IMODE(child.st_mode) == 0o600 and child.st_uid == os.geteuid():
+            return True
+    return False
+
+
+def _check_grok_vm_prerequisites(
+    lanes_cfg: Mapping[str, Any],
+    *,
+    config_dir: Optional[Union[str, Path]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> List[Dict[str, str]]:
+    lanes = _grok_vm_lanes(lanes_cfg)
+    if not lanes:
+        return []
+    probe: Mapping[str, str] = os.environ if env is None else env
+    missing: List[str] = []
+    if not _provider_cmd_ready(config_dir, probe):
+        missing.append("PROVIDER_CMD")
+    if not _cloud_list_ready(probe):
+        missing.append("cloud_lane_list")
+    if not _instabox_key_ready(probe):
+        missing.append("instabox_key")
+    if not missing:
+        return []
+    severity = "error" if any(entry.get("status") == "live" for entry in lanes) else "warn"
+    return [_finding("grok_vm_prerequisites", severity, "grok-vm missing " + ", ".join(missing))]
+
+
 def _check_gateway_catalog(
     routing: Mapping[str, Any],
     lanes_cfg: Mapping[str, Any],
@@ -302,6 +417,7 @@ def run_doctor(
     findings.extend(_check_plane_caps(limits))
     findings.extend(_check_live_lanes_banned(routing, lanes_cfg, orca_config=orca_config))
     findings.extend(_check_capacity_source(env=env, config_dir=local_dir))
+    findings.extend(_check_grok_vm_prerequisites(lanes_cfg, config_dir=config_dir, env=env))
     if check_gateway:
         findings.extend(
             _check_gateway_catalog(
