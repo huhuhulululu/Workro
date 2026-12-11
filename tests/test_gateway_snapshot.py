@@ -9,26 +9,28 @@ import os
 from pathlib import Path
 import stat
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests import config_test_dir
 from tests.synthetic_shapes import mail_address
 from workro import gateway_snapshot as gs
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "gateway_snapshot"
+LEGACY_CAPACITY_ENV = "WORKRO_LEGACY_CAPACITY_PY"
 
 
 def _load_legacy_capacity():
-    """Optionally import legacy capacity.py read-only when present on this host."""
-    legacy_path = (
-        Path.home() / "code" / "workflow" / "scripts" / "fleet" / "capacity.py"
-    )
-    if not legacy_path.is_file():
+    """Optionally import legacy capacity.py read-only from WORKRO_LEGACY_CAPACITY_PY."""
+    raw = (os.environ.get(LEGACY_CAPACITY_ENV) or "").strip()
+    if not raw:
         return None
+    legacy_path = Path(raw)
+    if not legacy_path.is_file():
+        raise FileNotFoundError(f"{LEGACY_CAPACITY_ENV} does not exist: {legacy_path}")
     spec = importlib.util.spec_from_file_location("_legacy_capacity_ro", legacy_path)
     if spec is None or spec.loader is None:
-        return None
+        raise RuntimeError(f"unable to load module from {legacy_path}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -52,33 +54,24 @@ class ParityTests(unittest.TestCase):
         cls.expected = json.loads(
             (FIXTURES_DIR / "expected_outputs.json").read_text(encoding="utf-8")
         )
-        cls.legacy = _load_legacy_capacity()
 
-    def test_parse_time_matches_recorded_and_legacy(self) -> None:
+    def test_parse_time_matches_recorded(self) -> None:
         for case in self.expected["parse_time"]:
             raw = case["input"]
             got = gs.parse_time(raw)
             self.assertEqual(gs.iso(got), case["expected_iso"], f"input={raw!r}")
-            if self.legacy is not None:
-                self.assertEqual(got, self.legacy.parse_time(raw), f"input={raw!r}")
 
-    def test_parse_balance_matches_recorded_and_legacy(self) -> None:
+    def test_parse_balance_matches_recorded(self) -> None:
         for case in self.expected["parse_balance"]:
             raw = case["input"]
             got = gs.parse_balance(raw)
             self.assertEqual(got, case["expected"], f"input={raw!r}")
-            if self.legacy is not None:
-                self.assertEqual(got, self.legacy.parse_balance(raw), f"input={raw!r}")
         for special in (float("nan"), float("inf"), float("-inf")):
             self.assertIsNone(gs.parse_balance(special))
-            if self.legacy is not None:
-                self.assertIsNone(self.legacy.parse_balance(special))
 
-    def test_norm_quota_matches_recorded_and_legacy(self) -> None:
+    def test_norm_quota_matches_recorded(self) -> None:
         got = gs.norm_quota(self.quota_in, "remote")
         self.assertEqual(got, self.expected["norm_quota_remote"])
-        if self.legacy is not None:
-            self.assertEqual(got, self.legacy.norm_quota(self.quota_in, "remote"))
 
         got_mapped = gs.norm_quota(
             self.quota_in, "remote", channel_of={"sub-alpha": "chan-alpha"}
@@ -86,61 +79,37 @@ class ParityTests(unittest.TestCase):
         self.assertEqual(
             got_mapped, self.expected["norm_quota_mapped_sub_alpha_to_chan_alpha"]
         )
-        if self.legacy is not None:
-            with patch.object(self.legacy, "CHANNEL_OF", {"sub-alpha": "chan-alpha"}):
-                self.assertEqual(
-                    got_mapped, self.legacy.norm_quota(self.quota_in, "remote")
-                )
 
     def test_norm_quota_error_cases(self) -> None:
         for bad in ({}, "not-a-list", 42, None):
             with self.assertRaises(RuntimeError):
                 gs.norm_quota(bad, "remote")
-            if self.legacy is not None:
-                with self.assertRaises(RuntimeError):
-                    self.legacy.norm_quota(bad, "remote")
 
-    def test_parse_models_matches_recorded_and_legacy(self) -> None:
+    def test_parse_models_matches_recorded(self) -> None:
         got_gw = gs.parse_models(self.models_in, gateways={"gw-alpha", "gw-beta"})
         self.assertEqual(got_gw, self.expected["parse_models_with_gateways"])
-        if self.legacy is not None:
-            with patch.object(self.legacy, "GATEWAYS", {"gw-alpha", "gw-beta"}):
-                self.assertEqual(got_gw, self.legacy.parse_models(self.models_in))
 
         got_bare = gs.parse_models(self.models_in)
         self.assertEqual(got_bare, self.expected["parse_models_bare"])
-        if self.legacy is not None:
-            with patch.object(self.legacy, "GATEWAYS", set()):
-                self.assertEqual(got_bare, self.legacy.parse_models(self.models_in))
 
     def test_parse_models_empty_raises_runtime_error(self) -> None:
         for bad in ("", "header only\n", "  group/only-alias\n  auto/only-auto\n"):
             with self.assertRaises(RuntimeError):
                 gs.parse_models(bad)
-            if self.legacy is not None:
-                with self.assertRaises(RuntimeError):
-                    self.legacy.parse_models(bad)
 
-    def test_parse_usage_and_stats_match_recorded_and_legacy(self) -> None:
+    def test_parse_usage_and_stats_match_recorded(self) -> None:
         got = gs.parse_usage(self.usage_in)
         self.assertEqual(got, self.expected["parse_usage"])
-        if self.legacy is not None:
-            self.assertEqual(got, self.legacy.parse_usage(self.usage_in))
 
         stats = gs.usage_stats(got)
         self.assertEqual(stats, self.expected["usage_stats"])
-        if self.legacy is not None:
-            self.assertEqual(stats, self.legacy.usage_stats(got))
 
     def test_parse_usage_error_cases(self) -> None:
         for bad in ("", "foo,bar\n1,2\n", "time,model\n2026-11-23T00:00:00Z,m1\n"):
             with self.assertRaises(RuntimeError):
                 gs.parse_usage(bad)
-            if self.legacy is not None:
-                with self.assertRaises(RuntimeError):
-                    self.legacy.parse_usage(bad)
 
-    def test_helpers_parity_and_email_scrubbing(self) -> None:
+    def test_helpers_and_email_scrubbing(self) -> None:
         addr = mail_address("operator-one", "example.invalid")
         payload = {"note": f"contact {addr}", "items": [addr, 7, None]}
         scrubbed = gs.scrub(payload)
@@ -148,20 +117,71 @@ class ParityTests(unittest.TestCase):
             scrubbed,
             {"note": "contact [redacted]", "items": ["[redacted]", 7, None]},
         )
-        if self.legacy is not None:
-            self.assertEqual(scrubbed, self.legacy.scrub(payload))
+        with self.assertRaises(RuntimeError):
+            gs.load_json("{bad")
+
+    def test_live_parity_with_legacy_module(self) -> None:
+        legacy = _load_legacy_capacity()
+        if legacy is None:
+            self.skipTest(f"{LEGACY_CAPACITY_ENV} not set")
+
+        for case in self.expected["parse_time"]:
+            raw = case["input"]
+            self.assertEqual(gs.parse_time(raw), legacy.parse_time(raw), f"input={raw!r}")
+
+        for case in self.expected["parse_balance"]:
+            raw = case["input"]
+            self.assertEqual(gs.parse_balance(raw), legacy.parse_balance(raw), f"input={raw!r}")
+        for special in (float("nan"), float("inf"), float("-inf")):
+            self.assertIsNone(legacy.parse_balance(special))
+
+        self.assertEqual(
+            gs.norm_quota(self.quota_in, "remote"),
+            legacy.norm_quota(self.quota_in, "remote"),
+        )
+        with patch.object(legacy, "CHANNEL_OF", {"sub-alpha": "chan-alpha"}):
             self.assertEqual(
-                gs.code("sub-alpha", "acct-1"),
-                self.legacy.code("sub-alpha", "acct-1"),
+                gs.norm_quota(self.quota_in, "remote", channel_of={"sub-alpha": "chan-alpha"}),
+                legacy.norm_quota(self.quota_in, "remote"),
             )
+        for bad in ({}, "not-a-list", 42, None):
+            with self.assertRaises(RuntimeError):
+                legacy.norm_quota(bad, "remote")
+
+        with patch.object(legacy, "GATEWAYS", {"gw-alpha", "gw-beta"}):
             self.assertEqual(
-                gs.row("c", "a", "w", 0.5, None, False, "2026-11-23T00:00:00Z", "gw", kind="subscription"),
-                self.legacy.row("c", "a", "w", 0.5, None, False, "2026-11-23T00:00:00Z", "gw", kind="subscription"),
+                gs.parse_models(self.models_in, gateways={"gw-alpha", "gw-beta"}),
+                legacy.parse_models(self.models_in),
             )
+        with patch.object(legacy, "GATEWAYS", set()):
+            self.assertEqual(
+                gs.parse_models(self.models_in),
+                legacy.parse_models(self.models_in),
+            )
+        for bad in ("", "header only\n", "  group/only-alias\n  auto/only-auto\n"):
             with self.assertRaises(RuntimeError):
-                gs.load_json("{bad")
+                legacy.parse_models(bad)
+
+        got_usage = gs.parse_usage(self.usage_in)
+        self.assertEqual(got_usage, legacy.parse_usage(self.usage_in))
+        self.assertEqual(gs.usage_stats(got_usage), legacy.usage_stats(got_usage))
+        for bad in ("", "foo,bar\n1,2\n", "time,model\n2026-11-23T00:00:00Z,m1\n"):
             with self.assertRaises(RuntimeError):
-                self.legacy.load_json("{bad")
+                legacy.parse_usage(bad)
+
+        addr = mail_address("operator-one", "example.invalid")
+        payload = {"note": f"contact {addr}", "items": [addr, 7, None]}
+        self.assertEqual(gs.scrub(payload), legacy.scrub(payload))
+        self.assertEqual(
+            gs.code("sub-alpha", "acct-1"),
+            legacy.code("sub-alpha", "acct-1"),
+        )
+        self.assertEqual(
+            gs.row("c", "a", "w", 0.5, None, False, "2026-11-23T00:00:00Z", "gw", kind="subscription"),
+            legacy.row("c", "a", "w", 0.5, None, False, "2026-11-23T00:00:00Z", "gw", kind="subscription"),
+        )
+        with self.assertRaises(RuntimeError):
+            legacy.load_json("{bad")
 
 
 class FetchLayerTests(unittest.TestCase):
@@ -222,7 +242,7 @@ class FetchLayerTests(unittest.TestCase):
         self.assertEqual(len(snap["usage"]), 7)
 
     def test_fetch_snapshot_loads_config_json(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with config_test_dir() as tmp:
             cfg_path = Path(tmp) / "config.json"
             cfg_path.write_text(
                 json.dumps(
@@ -270,14 +290,51 @@ class FetchLayerTests(unittest.TestCase):
             called.append(args)
             return 0, "", None
 
-        # Missing config.json
-        with tempfile.TemporaryDirectory() as tmp:
+        # Missing config.json (canonical and non-canonical symlinked parent)
+        with config_test_dir() as tmp:
             snap = gs.fetch_snapshot(config_dir=tmp, runner=must_not_run, now=self.now)
             self.assertEqual(snap["status"], "unknown")
             self.assertEqual(snap["sources"]["quota"]["error"], "missing_gateway_config")
             self.assertIsNone(snap["models"])
             self.assertIsNone(snap["usage"])
             self.assertEqual(snap["quota"][0]["source"], "unknown")
+
+            # Missing config.json behind a symlinked parent dir still reports missing_gateway_config
+            real_sub = Path(tmp) / "real-sub"
+            real_sub.mkdir()
+            sym_sub = Path(tmp) / "sym-sub"
+            sym_sub.symlink_to(real_sub)
+            snap_sym_missing = gs.fetch_snapshot(
+                config_dir=sym_sub, runner=must_not_run, now=self.now
+            )
+            self.assertEqual(snap_sym_missing["status"], "unknown")
+            self.assertEqual(
+                snap_sym_missing["sources"]["quota"]["error"], "missing_gateway_config"
+            )
+
+            # Existing config.json behind a symlinked parent dir is rejected as invalid_gateway_config
+            (real_sub / "config.json").write_text(
+                json.dumps({"gateway_cmd": "/opt/bin/gw"}), encoding="utf-8"
+            )
+            snap_sym_present = gs.fetch_snapshot(
+                config_dir=sym_sub, runner=must_not_run, now=self.now
+            )
+            self.assertEqual(snap_sym_present["status"], "unknown")
+            self.assertEqual(
+                snap_sym_present["sources"]["quota"]["error"], "invalid_gateway_config"
+            )
+
+            # Dangling symlink config.json is rejected as invalid_gateway_config (not missing)
+            dangling_dir = Path(tmp) / "dangling-sub"
+            dangling_dir.mkdir()
+            (dangling_dir / "config.json").symlink_to(Path(tmp) / "does-not-exist.json")
+            snap_dangling = gs.fetch_snapshot(
+                config_dir=dangling_dir, runner=must_not_run, now=self.now
+            )
+            self.assertEqual(snap_dangling["status"], "unknown")
+            self.assertEqual(
+                snap_dangling["sources"]["quota"]["error"], "invalid_gateway_config"
+            )
 
             # Symlinked config.json rejected
             real = Path(tmp) / "real.json"
@@ -380,7 +437,7 @@ class FetchLayerTests(unittest.TestCase):
         self.assertIn("[redacted]", snap["sources"]["usage"]["error"])
 
     def test_real_subprocess_happy_timeout_oversized_and_failure(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with config_test_dir() as tmp:
             tmp_path = Path(tmp)
 
             # 1. Real happy subprocess

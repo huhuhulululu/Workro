@@ -468,6 +468,13 @@ def load_gateway_snapshot_config(
     except ConfigFileError as exc:
         if exc.kind == "missing":
             return None, "missing_gateway_config"
+        if exc.kind == "config_dir_invalid":
+            try:
+                os.lstat(cfg_path)
+            except FileNotFoundError:
+                return None, "missing_gateway_config"
+            except OSError:
+                pass
         return None, "invalid_gateway_config"
 
     if "gateway_argv" in doc:
