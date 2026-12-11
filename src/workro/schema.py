@@ -127,7 +127,7 @@ MODEL_FAMILY_ENTRY = {"type": "dict", "keys": {"prefix": TEXT, "family": TEXT}}
 ROUTING = {"type": "dict", "keys": {"ratings": {"type": "list", "item": RATING, "unique": True}, "groups": GROUPS, "group_members": MEMBERS}, "optional": {"paid_accounts": PAID_REGISTER, "account_windows": WINDOWS, "group_sources": {"type": "map", "key": TEXT, "value": TEXT}, "disabled_models": {"type": "list", "item": {"type": "dict", "keys": {"model": TEXT, "source": TEXT}}, "unique": True}, "agent_placement_bans": {"type": "list", "item": {"type": "dict", "keys": {"agent": TEXT, "placement": TEXT, "source": TEXT}}, "unique": True}, "tier_table": {"type": "list", "item": TIER_TABLE_ENTRY}, "paid_allow": {"type": "list", "item": PAID_ALLOW_ENTRY}, "model_family": {"type": "list", "item": MODEL_FAMILY_ENTRY}}}
 
 NODE_STAGE = {"type": "dict", "keys": {"name": TEXT}}
-WRITER = {"type": "dict", "keys": {}, "optional": {"actual_family": TEXT, "verified": BOOLEAN, "actual_verified": BOOLEAN, "verified_by": TEXT, "status": TEXT, "model": TEXT, "served_model": TEXT}}
+WRITER = {"type": "dict", "keys": {}, "optional": {"actual_family": TEXT, "actual_families": FAMILY_LIST, "verified": BOOLEAN, "actual_verified": BOOLEAN, "verified_by": TEXT, "status": TEXT, "model": TEXT, "served_model": TEXT}}
 NODE_DATA = {"type": "dict", "keys": {"repo_class": TEXT, "task_local_only": BOOLEAN, "no_model_read": {"type": "list", "item": TEXT, "unique": True}}}
 TASK_SIZE = {"type": "dict", "keys": {"estimate_lines": INTEGER}}
 REVIEW_ROLE = {"type": "str", "enum": {"blind_accept", "blind_cross_family", "blind_primary", "blind_secondary", "security"}}

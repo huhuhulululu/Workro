@@ -427,6 +427,12 @@ def _resolve_forbidden_families(writer, routing):
         return "writer_group_unknown", None
 
     actual = writer.get("actual_family")
+    families = writer.get("actual_families", ())
+    if "actual_families" in writer and (
+        not isinstance(families, (list, tuple, set, frozenset)) or not families
+        or not all(_valid_family(family) for family in families)
+    ):
+        return "writer_group_unknown", None
     inferred = None
     if "served_model" in writer or "model" in writer:
         model = writer.get("served_model", writer.get("model"))
@@ -434,8 +440,15 @@ def _resolve_forbidden_families(writer, routing):
         if error is not None:
             return error, None
         actual = inferred
-    if _writer_actual_verified(writer) and _valid_family(actual):
-        return None, frozenset({actual})
+    if actual is not None and not _valid_family(actual):
+        return "writer_group_unknown", None
+    if actual is not None and families and actual not in families:
+        return "contradictory_writer_family", None
+    if _writer_actual_verified(writer):
+        if families:
+            return None, frozenset(families)
+        if actual is not None:
+            return None, frozenset({actual})
 
     group = writer.get("group")
     groups = routing.get("groups")
@@ -1257,7 +1270,7 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None):
     return None
 
 
-def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded_families=()):
+def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded_families=(), required_reviewer_families=None):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -1342,12 +1355,16 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
     if invalid_work_kind_ratings:
         return blocked("invalid_work_kinds", invalid_work_kind_ratings, taken, task_id=task_id)
 
+    if not isinstance(review_excluded_families, (list, tuple, set, frozenset)) or not all(
+        _valid_family(family) for family in review_excluded_families
+    ):
+        return blocked("invalid_review_excluded_families", readings_at=taken, task_id=task_id)
+    if required_reviewer_families is not None and (
+        type(required_reviewer_families) is not int or required_reviewer_families not in (1, 2)
+    ):
+        return blocked("invalid_required_reviewer_families", readings_at=taken, task_id=task_id)
     forbidden = frozenset()
     if node_type == "review":
-        if not isinstance(review_excluded_families, (list, tuple, set, frozenset)) or not all(
-            _valid_family(family) for family in review_excluded_families
-        ):
-            return blocked("invalid_review_excluded_families", readings_at=taken, task_id=task_id)
         # For graph reviews the scheduler can supply all writer families without a single writer record.
         if "writer" in node or not review_excluded_families:
             writer_err, forbidden = _resolve_forbidden_families(node.get("writer"), routing)
@@ -1355,6 +1372,9 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
                 return blocked(writer_err, readings_at=taken, task_id=task_id)
         forbidden = forbidden.union(review_excluded_families)
 
+    needs_two = node_type == "review" and (
+        required_reviewer_families == 2 if required_reviewer_families is not None else node.get("risk") == "high"
+    )
     readings_map = config.get("readings_map") if isinstance(config.get("readings_map"), dict) else None
     if isinstance(readings_map, dict) and not readings_map.get("valid"):
         return blocked("readings_invalid", readings_at=taken, task_id=task_id)
@@ -1423,6 +1443,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
         rating_family = rating.get("family")
         rating_group = _norm_str(rating.get("group"))
         lineage_reason = None
+        derived_family = None
         if node_type == "review" and not bundle_assign and norm_model is not None:
             derived_family = infer_family_from_model(norm_model)
             if derived_family is None:
@@ -1520,7 +1541,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
                         or not _strict_reading_token(account.get("account"))
                         or acct_name == "unknown"):
                     acct_reason = "invalid_account"
-                elif acct_family in forbidden:
+                elif acct_family in forbidden or derived_family in forbidden:
                     acct_reason = "writer_family"
                 elif not _valid_family(acct_family) or acct_family != rating_family:
                     acct_reason = "account_family_mismatch"
@@ -1581,15 +1602,9 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
         )
     )
 
-    # Each scheduled blind review is already one slot in the high-risk topology.
-    scheduled_blind_review = bool(review_excluded_families) and node.get("review_role") in (
-        "blind_primary", "blind_secondary",
-    )
-    needs_reviewer_pair = node_type == "review" and node.get("risk") == "high" and not scheduled_blind_review
-
     if not candidates:
         if node_type == "review" and local_capacity_blocked:
-            if not needs_reviewer_pair or _partition_high_risk(local_capacity_blocked, task_id=task_id) is not None:
+            if not needs_two or _partition_high_risk(local_capacity_blocked, task_id=task_id) is not None:
                 return blocked("backpressure", excluded, taken, task_id=task_id)
         return blocked("no_legal_candidate", excluded, taken, task_id=task_id)
 
@@ -1622,7 +1637,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, review_excluded
         )
         return writer_item
 
-    if needs_reviewer_pair:
+    if needs_two:
         chosen = _partition_high_risk(
             candidates,
             task_id=task_id,
