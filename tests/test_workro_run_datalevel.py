@@ -623,7 +623,7 @@ class WorkroRunMixedDataLevelEndToEndTests(unittest.TestCase):
         return calls
 
     def test_batch_mixes_local_only_and_cloud_tasks_end_to_end(self) -> None:
-        branch = "agy/mix-cloud-impl"
+        branch = "workro/mix-2-impl"
         tip_sha, _ = self._setup_stack(branch)
 
         spec_local = self.tmp / "spec-local.json"

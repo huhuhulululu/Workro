@@ -197,6 +197,15 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(self.ledger_bytes(), before)
         self.assertFalse(self.fake_log.exists())
 
+    def test_dispatch_refuses_legacy_branch_before_wait(self) -> None:
+        self._prepare_remote_routed_node()
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_BRANCH": "agy/impl-1"}):
+            code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+            self.assertEqual((code, rows[0]["status"], rows[0]["reason"]), (1, "unknown_submitted", "invalid_remote_branch"))
+            self.assertEqual(rows[0]["branch"], "workro/impl-1")
+            self.assertEqual(self.invoke("collect", "impl-1")[0], 1)
+        self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
+
     def test_collect_push_failure_records_code_without_stderr(self) -> None:
         self._prepare_remote_routed_node()
         code, _, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
@@ -214,7 +223,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             "FAKE_ENV_LOG": str(self.fake_env_log),
             "FAKE_DISPATCH_MODE": "ok",
             "FAKE_TERMINAL": "term-remote-42",
-            "FAKE_BRANCH": "agy/impl-1-r1",
+            "FAKE_BRANCH": "workro/impl-1",
             "OPENAI_API_KEY": _SYNTH_SECRET,
             "GH_TOKEN": "gh" + "p_synth1234567890abcdef",
         }
@@ -226,7 +235,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(row["dispatch_outcome"], "dispatched")
         self.assertEqual(row["status"], "submitted")
         self.assertEqual(row["dispatch_id"], "term-remote-42")
-        self.assertEqual(row["branch"], "agy/impl-1-r1")
+        self.assertEqual(row["branch"], "workro/impl-1")
         self.assertEqual(row["task_id"], "impl-1")
 
         calls = _parse_fake_log(self.fake_log)
@@ -266,7 +275,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         submits = [ev for ev in events if ev["type"] == "submit"]
         self.assertEqual(len(submits), 1)
         self.assertEqual(submits[0]["sample_ref"], "term-remote-42")
-        self.assertEqual(submits[0]["branch"], "agy/impl-1-r1")
+        self.assertEqual(submits[0]["branch"], "workro/impl-1")
         self.assertEqual(submits[0]["graph"], "impl-1")
         self.assertEqual(submits[0]["placement"], "vm_pro")
         self.assertEqual(submits[0]["lane"], "codex-vm")
@@ -299,7 +308,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok"}, clear=False):
             code, rows, _ = self.invoke("dispatch", "impl-multi", "--spec-file", str(self.spec_file))
         self.assertEqual(code, 0, rows)
-        self.assertEqual(rows[0]["branch"], "agy/impl-multi")
+        self.assertEqual(rows[0]["branch"], "workro/impl-multi")
         calls = _parse_fake_log(self.fake_log)
         self.assertEqual(len(calls), 1)
         argv = calls[0]["argv"]
@@ -630,7 +639,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             "FAKE_LOG": str(self.fake_log),
             "FAKE_DISPATCH_MODE": "ok",
             "FAKE_TERMINAL": "term-clk-1",
-            "FAKE_BRANCH": "agy/impl-clk",
+            "FAKE_BRANCH": "workro/impl-clk",
         }
         with patch.dict(os.environ, env_patch, clear=False):
             res = remote_dispatch.execute_remote(rec, placement="vm_pro", ledger=ledger, clock=_fake_clock)
@@ -752,7 +761,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
 
     def test_collect_wait_maps_exit_0_20_other_and_timeout_to_ledger(self) -> None:
         cases = (
-            ("exit_0_pushed", {"FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": _SYNTH_COMMIT, "FAKE_BRANCH": "agy/impl-wait"}, 5.0, "pushed", "pushed", 0, _SYNTH_COMMIT, "done", False),
+            ("exit_0_pushed", {"FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": _SYNTH_COMMIT, "FAKE_BRANCH": "workro/impl-1"}, 5.0, "pushed", "pushed", 0, _SYNTH_COMMIT, "done", False),
             ("exit_20_needs_human", {"FAKE_WAIT_RC": "20"}, 5.0, "needs_human", "needs_human", 20, None, "claimed", False),
             ("exit_1_failed", {"FAKE_WAIT_RC": "1"}, 5.0, "failed", "failed", 1, None, "claimed", False),
             ("exit_24", {"FAKE_WAIT_RC": "24"}, 5.0, "failed", "ref_scope_or_snapshot", 24, None, "claimed", False),
@@ -766,7 +775,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.tearDown()
                 self.setUp()
                 self._prepare_remote_routed_node()
-                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-w-1", "FAKE_BRANCH": "agy/impl-wait"}, clear=False):
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-w-1", "FAKE_BRANCH": "workro/impl-1"}, clear=False):
                     dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
                 self.assertEqual(dcode, 0, drows)
                 execution = self._execution_from_dispatch_row(drows[0])
@@ -778,7 +787,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(cres.exit_code, exp_rc)
                 self.assertEqual(cres.commit, exp_commit)
                 self.assertEqual(cres.terminal, "term-w-1")
-                self.assertEqual(cres.branch, "agy/impl-wait")
+                self.assertEqual(cres.branch, "workro/impl-1")
                 self.assertEqual(cres.task_id, "impl-1")
 
                 calls = _parse_fake_log(self.fake_log)
@@ -787,7 +796,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 exp_timeout_arg = str(max(1, int(timeout_s if timeout_s >= 1 else 1)))
                 self.assertEqual(
                     calls[1]["argv"],
-                    ["wait", "--host", "synth-remote-host", "--terminal", "term-w-1", "--task", "impl-1", "--timeout", exp_timeout_arg],
+                    ["wait", "--host", "synth-remote-host", "--terminal", "term-w-1", "--task", "impl-1", "--branch", "workro/impl-1", "--timeout", exp_timeout_arg],
                 )
 
                 events = ledger.read_events()
@@ -798,7 +807,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                     self.assertEqual(len(receipts), 1)
                     self.assertEqual(receipts[0]["exit_code"], exp_rc)
                     self.assertEqual(receipts[0]["reason"], exp_reason)
-                    self.assertEqual(receipts[0]["branch"], "agy/impl-wait")
+                    self.assertEqual(receipts[0]["branch"], "workro/impl-1")
                     self.assertEqual(receipts[0]["sample_ref"], "term-w-1")
                     self.assertEqual(receipts[0].get("commit"), exp_commit)
                     if exp_rc not in (0, 24):
@@ -812,7 +821,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
 
                 if exp_rc == 24:
                     self.assertEqual(receipts[0]["state"], "retryable_failed")
-                    with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0", "FAKE_BRANCH": "agy/impl-wait"}):
+                    with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0", "FAKE_BRANCH": "workro/impl-1"}):
                         code, rows, _ = self.invoke("collect", "impl-1")
                     self.assertEqual((code, rows[0]["status"]), (0, "completed"), rows)
                     self.assertEqual(_parse_fake_log(self.fake_log)[-1]["argv"][:4], calls[1]["argv"][:4])
@@ -867,12 +876,12 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         subprocess.run(["git", "-C", str(scratch), "add", "src/app.py"], check=True, env=git_env)
         subprocess.run(["git", "-C", str(scratch), "commit", "-m", "remote change"], check=True, env=git_env, capture_output=True)
         pushed_sha = subprocess.check_output(["git", "-C", str(scratch), "rev-parse", "HEAD"], text=True).strip()
-        subprocess.run(["git", "-C", str(scratch), "push", str(bare), "HEAD:refs/heads/agy/impl-lsr"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(scratch), "push", str(bare), "HEAD:refs/heads/workro/impl-1"], check=True, capture_output=True)
 
         # 1. Wait prints no full 40-hex commit -> falls back to git ls-remote <push_url> refs/heads/<branch> without registered-repo git.
         self._configure_remote_env(push_url=bare.as_uri())
         self._prepare_remote_routed_node()
-        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-lsr-1", "FAKE_BRANCH": "agy/impl-lsr"}, clear=False):
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-lsr-1", "FAKE_BRANCH": "workro/impl-1"}, clear=False):
             dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
         self.assertEqual(dcode, 0, drows)
         execution = self._execution_from_dispatch_row(drows[0])
@@ -883,30 +892,31 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             return proc.returncode, proc.stdout, proc.stderr
         with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0", "FAKE_WAIT_STDOUT": f"status=done commit={pushed_sha[:7]}"}, clear=False):
             cres = remote_dispatch.collect_remote(execution, ledger=Ledger(self.state), timeout_s=5.0, git_runner=_spy_git)
-        self.assertEqual((cres.outcome, cres.exit_code, cres.branch, cres.commit), ("pushed", 0, "agy/impl-lsr", pushed_sha))
+        self.assertEqual((cres.outcome, cres.exit_code, cres.branch, cres.commit), ("pushed", 0, "workro/impl-1", pushed_sha))
         self.assertEqual(len(git_calls), 1)
         self.assertIn("ls-remote", git_calls[0]["argv"])
+        self.assertEqual(git_calls[0]["argv"][-1], "refs/heads/workro/impl-1")
         self.assertNotIn(str(self.repo_dir), " ".join(git_calls[0]["argv"]))
         self.assertNotEqual(os.path.realpath(git_calls[0]["cwd"]), os.path.realpath(str(self.repo_dir)))
         self.assertEqual(git_calls[0]["env"].get("GIT_CONFIG_NOSYSTEM"), "1")
         receipts = [e for e in Ledger(self.state).read_events() if e["type"] == "receipt"]
         self.assertEqual(len(receipts), 1)
-        self.assertEqual((receipts[0]["commit"], receipts[0]["branch"], receipts[0]["exit_code"]), (pushed_sha, "agy/impl-lsr", 0))
+        self.assertEqual((receipts[0]["commit"], receipts[0]["branch"], receipts[0]["exit_code"]), (pushed_sha, "workro/impl-1", 0))
         _, st_rows, _ = self.invoke("status")
         self.assertEqual(st_rows[0]["nodes"]["impl-1"]["state"], "done")
 
-        # 2. Missing branch on remote bare repo fails closed -> unknown_submitted (never falsely done).
+        # 2. A full commit from the legacy branch cannot satisfy a missing task branch.
         self.tearDown()
         self.setUp()
         bare2 = self.root / "remote_empty.git"
         subprocess.run(["git", "init", "--bare", str(bare2)], check=True, capture_output=True)
         self._configure_remote_env(push_url=bare2.as_uri())
         self._prepare_remote_routed_node()
-        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-lsr-2", "FAKE_BRANCH": "agy/missing-br"}, clear=False):
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-lsr-2", "FAKE_BRANCH": "workro/impl-1"}, clear=False):
             dcode2, drows2, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
         self.assertEqual(dcode2, 0, drows2)
         exec2 = self._execution_from_dispatch_row(drows2[0])
-        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0", "FAKE_WAIT_STDOUT": f"status=done terminal=term-lsr-2 branch=agy/missing-br commit={_SYNTH_COMMIT[:7]}"}, clear=False):
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0", "FAKE_WAIT_STDOUT": f"status=done terminal=term-lsr-2 branch=agy/impl-1 commit={_SYNTH_COMMIT}"}, clear=False):
             cres2 = remote_dispatch.collect_remote(exec2, ledger=Ledger(self.state), timeout_s=5.0)
         self.assertEqual((cres2.outcome, cres2.reason, cres2.commit), ("failed", "collect_remote_commit_not_found", None))
         _, st_rows2, _ = self.invoke("status")
@@ -914,7 +924,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
 
     def test_collect_prints_cloud_ask_on_failure_and_ignores_symlink(self) -> None:
         self._prepare_remote_routed_node()
-        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-ask-1", "FAKE_BRANCH": "agy/impl-ask"}, clear=False):
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-ask-1", "FAKE_BRANCH": "workro/impl-1"}, clear=False):
             dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
         self.assertEqual(dcode, 0, drows)
         wt_dir = self.root / "worker_ask_dir"
@@ -949,18 +959,18 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.setUp()
                 self._configure_remote_env(wait_timeout_s=cfg_timeout)
                 self._prepare_remote_routed_node()
-                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-t-1", "FAKE_BRANCH": "agy/impl-t1"}, clear=False):
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-t-1", "FAKE_BRANCH": "workro/impl-1"}, clear=False):
                     dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
                 self.assertEqual(dcode, 0, drows)
                 execution = self._execution_from_dispatch_row(drows[0])
-                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": _SYNTH_COMMIT, "FAKE_BRANCH": "agy/impl-t1"}, clear=False):
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": _SYNTH_COMMIT, "FAKE_BRANCH": "workro/impl-1"}, clear=False):
                     cres = remote_dispatch.collect_remote(execution, ledger=Ledger(self.state))
                 self.assertEqual((cres.outcome, cres.exit_code, cres.commit), ("pushed", 0, _SYNTH_COMMIT))
                 calls = _parse_fake_log(self.fake_log)
                 self.assertEqual(len(calls), 2)
                 self.assertEqual(
                     calls[1]["argv"],
-                    ["wait", "--host", "synth-remote-host", "--terminal", "term-t-1", "--task", "impl-1", "--timeout", expected_arg],
+                    ["wait", "--host", "synth-remote-host", "--terminal", "term-t-1", "--task", "impl-1", "--branch", "workro/impl-1", "--timeout", expected_arg],
                 )
 
     def test_missing_or_invalid_operator_config_refused_with_zero_writes(self) -> None:
@@ -1060,7 +1070,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         submitted_ex = exec_local.ExecutionResult(
             status="submitted", submitted=True, retryable=False, slot_kept=True,
             lane="codex-vm", node_id="impl-1", task_id="impl-1", attempt_id=1,
-            dispatch_id="term-cfg-1", branch="agy/impl-1", node_type="implement",
+            dispatch_id="term-cfg-1", branch="workro/impl-1", node_type="implement",
             agent="codex", model="gpt-5.4", effort="high", account_handle="acct-a1",
             family="openai", fence=1, target_repo_key=self.REPO, base_sha=self.base_sha,
         )
@@ -1159,24 +1169,24 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             "agy-dispatch --host：转发到 synth-remote-host 执行（用对方的 orca、agy 与额度）\n"
             f'dispatch-record {{"tail_appended":true,"tail_sha256":"{tail_sha}","sample":"{_EXPECTED_SAMPLE_LINE}"}}\n'
             "clone=/var/tmp/agy-work/synth-clone-1\n"
-            f"terminal={uuid_term} branch=agy/impl-1\n"
+            f"terminal={uuid_term} branch=workro/impl-1\n"
         )
         reordered_with_json_decoy = (
             "WARN: 看板回写失败（branch=main）\n"
-            f"terminal={uuid_term} branch=agy/impl-1\n"
+            f"terminal={uuid_term} branch=workro/impl-1\n"
             f'dispatch-record {{"tail_appended":true,"tail_sha256":"{tail_sha}","sample":"terminal=term_fake branch=main"}}\n'
             "clone=/var/tmp/agy-work/dir with spaces\n"
         )
         valid_cases = (
-            ("real_full_dispatch_stdout", real_dispatch_stdout, (uuid_term, "agy/impl-1", None)),
-            ("reordered_with_json_decoy", reordered_with_json_decoy, (uuid_term, "agy/impl-1", None)),
-            ("real_one_line", f"terminal={uuid_term} branch=agy/impl-1\n", (uuid_term, "agy/impl-1", None)),
-            ("preamble_and_trailing_blanks", f"info: base branch=main\nterminal={uuid_term} branch=agy/impl-1\n\n  \n", (uuid_term, "agy/impl-1", None)),
-            ("reversed_order_tabs_crlf", f"  branch=agy/impl-1\t  terminal={uuid_term}  \r\n", (uuid_term, "agy/impl-1", None)),
-            ("extra_kv_token", f"status=ok terminal={uuid_term} branch=agy/impl-1\n", (uuid_term, "agy/impl-1", None)),
-            ("separate_lines", f"terminal={uuid_term}\nbranch=agy/impl-1\n", (uuid_term, "agy/impl-1", None)),
-            ("separate_lines_reversed", f"branch=agy/impl-1\nterminal={uuid_term}\n", (uuid_term, "agy/impl-1", None)),
-            ("separate_lines_with_preamble", f"info: base branch=main\nterminal={uuid_term}\nbranch=agy/impl-1\n", (uuid_term, "agy/impl-1", None)),
+            ("real_full_dispatch_stdout", real_dispatch_stdout, (uuid_term, "workro/impl-1", None)),
+            ("reordered_with_json_decoy", reordered_with_json_decoy, (uuid_term, "workro/impl-1", None)),
+            ("real_one_line", f"terminal={uuid_term} branch=workro/impl-1\n", (uuid_term, "workro/impl-1", None)),
+            ("preamble_and_trailing_blanks", f"info: base branch=main\nterminal={uuid_term} branch=workro/impl-1\n\n  \n", (uuid_term, "workro/impl-1", None)),
+            ("reversed_order_tabs_crlf", f"  branch=workro/impl-1\t  terminal={uuid_term}  \r\n", (uuid_term, "workro/impl-1", None)),
+            ("extra_kv_token", f"status=ok terminal={uuid_term} branch=workro/impl-1\n", (uuid_term, "workro/impl-1", None)),
+            ("separate_lines", f"terminal={uuid_term}\nbranch=workro/impl-1\n", (uuid_term, "workro/impl-1", None)),
+            ("separate_lines_reversed", f"branch=workro/impl-1\nterminal={uuid_term}\n", (uuid_term, "workro/impl-1", None)),
+            ("separate_lines_with_preamble", f"info: base branch=main\nterminal={uuid_term}\nbranch=workro/impl-1\n", (uuid_term, "workro/impl-1", None)),
         )
         for label, stdout, expected in valid_cases:
             with self.subTest(valid=label):
@@ -1185,20 +1195,20 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         invalid_cases = (
             ("empty", "", (None, None, "missing_remote_terminal")),
             ("blank_only", "   \n\n", (None, None, "missing_remote_terminal")),
-            ("json_dispatch_record_only", 'dispatch-record {"sample":"terminal=term_fake branch=agy/fake"}\n', (None, None, "missing_remote_terminal")),
-            ("conflict_terminal_oneline", "terminal=term-1 terminal=term-2 branch=agy/impl-1\n", (None, None, "invalid_remote_terminal")),
-            ("conflict_terminal_two_full_lines", "terminal=term-1 branch=agy/impl-1\nterminal=term-2 branch=agy/impl-1\n", (None, None, "invalid_remote_terminal")),
-            ("conflict_branch_oneline", "terminal=term-1 branch=agy/a branch=agy/b\n", (None, None, "invalid_remote_branch")),
-            ("conflict_terminal_multiline", "terminal=term-1\nterminal=term-2\nbranch=agy/impl-1\n", (None, None, "invalid_remote_terminal")),
-            ("empty_terminal_oneline", "terminal= branch=agy/impl-1\n", (None, None, "invalid_remote_terminal")),
+            ("json_dispatch_record_only", 'dispatch-record {"sample":"terminal=term_fake branch=workro/fake"}\n', (None, None, "missing_remote_terminal")),
+            ("conflict_terminal_oneline", "terminal=term-1 terminal=term-2 branch=workro/impl-1\n", (None, None, "invalid_remote_terminal")),
+            ("conflict_terminal_two_full_lines", "terminal=term-1 branch=workro/impl-1\nterminal=term-2 branch=workro/impl-1\n", (None, None, "invalid_remote_terminal")),
+            ("conflict_branch_oneline", "terminal=term-1 branch=workro/a branch=workro/b\n", (None, None, "invalid_remote_branch")),
+            ("conflict_terminal_multiline", "terminal=term-1\nterminal=term-2\nbranch=workro/impl-1\n", (None, None, "invalid_remote_terminal")),
+            ("empty_terminal_oneline", "terminal= branch=workro/impl-1\n", (None, None, "invalid_remote_terminal")),
             ("empty_branch_oneline", "terminal=term-1 branch=\n", (None, None, "invalid_remote_branch")),
-            ("space_in_branch_oneline", "terminal=term-1 branch=agy/bad branch\n", (None, None, "invalid_remote_terminal")),
-            ("space_in_terminal_oneline", "terminal=term 1 branch=agy/impl-1\n", (None, None, "invalid_remote_terminal")),
-            ("space_in_branch_multiline", "terminal=term-1\nbranch=agy/bad branch\n", ("term-1", None, "invalid_remote_branch")),
+            ("space_in_branch_oneline", "terminal=term-1 branch=workro/bad branch\n", (None, None, "invalid_remote_terminal")),
+            ("space_in_terminal_oneline", "terminal=term 1 branch=workro/impl-1\n", (None, None, "invalid_remote_terminal")),
+            ("space_in_branch_multiline", "terminal=term-1\nbranch=workro/bad branch\n", ("term-1", None, "invalid_remote_branch")),
             ("bad_branch_oneline", "terminal=term-1 branch=-bad-branch\n", ("term-1", None, "invalid_remote_branch")),
-            ("dotdot_terminal", "terminal=term..1 branch=agy/impl-1\n", (None, None, "invalid_remote_terminal")),
-            ("secret_terminal", f"terminal={_SYNTH_SECRET} branch=agy/impl-1\n", (None, None, "invalid_remote_terminal")),
-            ("secret_branch", f"terminal=term-1 branch=agy/{_SYNTH_SECRET}\n", ("term-1", None, "invalid_remote_branch")),
+            ("dotdot_terminal", "terminal=term..1 branch=workro/impl-1\n", (None, None, "invalid_remote_terminal")),
+            ("secret_terminal", f"terminal={_SYNTH_SECRET} branch=workro/impl-1\n", (None, None, "invalid_remote_terminal")),
+            ("secret_branch", f"terminal=term-1 branch=workro/{_SYNTH_SECRET}\n", ("term-1", None, "invalid_remote_branch")),
         )
         for label, stdout, expected in invalid_cases:
             with self.subTest(invalid=label):
@@ -1209,24 +1219,24 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         real_wait_stdout = (
             "agy-dispatch --host：转发到 synth-remote-host 执行（用对方的 orca、agy 与额度）\n"
             f"远端候选提交 {_SYNTH_COMMIT[:7]}（等待代理停下或收尾标记）\n"
-            f"ls-remote: {_SYNTH_COMMIT}\trefs/heads/agy/impl-1\n"
-            f"status=done terminal={uuid_term} branch=agy/impl-1 commit={_SYNTH_COMMIT[:7]}\n"
+            f"ls-remote: {_SYNTH_COMMIT}\trefs/heads/workro/impl-1\n"
+            f"status=done terminal={uuid_term} branch=workro/impl-1 commit={_SYNTH_COMMIT[:7]}\n"
         )
-        self.assertEqual(remote_dispatch._parse_wait_commit(real_wait_stdout, "agy/impl-1"), (_SYNTH_COMMIT, False))
+        self.assertEqual(remote_dispatch._parse_wait_commit(real_wait_stdout, "workro/impl-1"), (_SYNTH_COMMIT, False))
         self.assertEqual(
             remote_dispatch._parse_wait_commit(
                 f'dispatch-record {{"note":"commit={other_sha}"}}\n{real_wait_stdout}',
-                "agy/impl-1",
+                "workro/impl-1",
             ),
             (_SYNTH_COMMIT, False),
         )
         short_only_wait = (
             "agy-dispatch --host：转发到 synth-remote-host 执行（用对方的 orca、agy 与额度）\n"
             f"远端候选提交 {_SYNTH_COMMIT[:7]}（等待代理停下或收尾标记）\n"
-            f"status=done terminal={uuid_term} branch=agy/impl-1 commit={_SYNTH_COMMIT[:7]}\n"
+            f"status=done terminal={uuid_term} branch=workro/impl-1 commit={_SYNTH_COMMIT[:7]}\n"
         )
-        self.assertEqual(remote_dispatch._parse_wait_commit(short_only_wait, "agy/impl-1"), (None, False))
-        self.assertEqual(remote_dispatch._parse_wait_commit(real_wait_stdout, "agy/other-task"), (None, False))
+        self.assertEqual(remote_dispatch._parse_wait_commit(short_only_wait, "workro/impl-1"), (None, False))
+        self.assertEqual(remote_dispatch._parse_wait_commit(real_wait_stdout, "workro/other-task"), (None, False))
 
         # Fake script output contract check for both dispatch and wait phases.
         sample_prompt = self.root / "contract_prompt.txt"
@@ -1241,7 +1251,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(d_lines[0], "agy-dispatch --host：转发到 synth-remote-host 执行（用对方的 orca、agy 与额度）")
         self.assertTrue(d_lines[1].startswith("dispatch-record {") and d_lines[1].endswith("}"), d_lines[1])
         self.assertTrue(d_lines[2].startswith("clone=/"), d_lines[2])
-        self.assertRegex(d_lines[3], r"^terminal=term_[0-9a-f-]+ branch=agy/impl-1$")
+        self.assertRegex(d_lines[3], r"^terminal=term_[0-9a-f-]+ branch=workro/impl-1$")
 
         w_proc = subprocess.run(
             [str(FAKE_SCRIPT), "wait", "--terminal", uuid_term, "--task", "impl-1", "--timeout", "60"],
@@ -1252,8 +1262,8 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(len(w_lines), 4, w_lines)
         self.assertEqual(w_lines[0], "agy-dispatch --host：转发到 synth-remote-host 执行（用对方的 orca、agy 与额度）")
         self.assertEqual(w_lines[1], f"远端候选提交 {_SYNTH_COMMIT[:7]}（等待代理停下或收尾标记）")
-        self.assertEqual(w_lines[2], f"ls-remote: {_SYNTH_COMMIT}\trefs/heads/agy/impl-1")
-        self.assertEqual(w_lines[3], f"status=done terminal={uuid_term} branch=agy/impl-1 commit={_SYNTH_COMMIT[:7]}")
+        self.assertEqual(w_lines[2], f"ls-remote: {_SYNTH_COMMIT}\trefs/heads/workro/impl-1")
+        self.assertEqual(w_lines[3], f"status=done terminal={uuid_term} branch=workro/impl-1 commit={_SYNTH_COMMIT[:7]}")
 
         # End-to-end dispatch + collect round-trip with real shapes (incl. WARN, reordered, multiline).
         for mode, extra_env in (
@@ -1270,19 +1280,19 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                     code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
                 self.assertEqual(code, 0, rows)
                 self.assertRegex(rows[0]["dispatch_id"], r"^term_[0-9a-f-]+$")
-                self.assertEqual(rows[0]["branch"], "agy/impl-1")
-                self.assertNotEqual(rows[0]["branch"], "workro/impl-1")
+                self.assertEqual(rows[0]["branch"], "workro/impl-1")
+                self.assertNotIn(rows[0]["branch"], ("agy/impl-1", "cursor/impl-1"))
                 execution = self._execution_from_dispatch_row(rows[0])
                 with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0"}, clear=False):
                     cres = remote_dispatch.collect_remote(execution, ledger=Ledger(self.state), timeout_s=5.0)
-                self.assertEqual((cres.outcome, cres.exit_code, cres.branch, cres.commit), ("pushed", 0, "agy/impl-1", _SYNTH_COMMIT))
+                self.assertEqual((cres.outcome, cres.exit_code, cres.branch, cres.commit), ("pushed", 0, "workro/impl-1", _SYNTH_COMMIT))
                 events = Ledger(self.state).read_events()
                 submits = [ev for ev in events if ev["type"] == "submit"]
                 receipts = [ev for ev in events if ev["type"] == "receipt"]
                 self.assertEqual(len(submits), 1)
-                self.assertEqual((submits[0]["sample_ref"], submits[0]["branch"]), (rows[0]["dispatch_id"], "agy/impl-1"))
+                self.assertEqual((submits[0]["sample_ref"], submits[0]["branch"]), (rows[0]["dispatch_id"], "workro/impl-1"))
                 self.assertEqual(len(receipts), 1)
-                self.assertEqual((receipts[0]["branch"], receipts[0]["commit"]), ("agy/impl-1", _SYNTH_COMMIT))
+                self.assertEqual((receipts[0]["branch"], receipts[0]["commit"]), ("workro/impl-1", _SYNTH_COMMIT))
 
     def test_cli_dispatch_then_collect_completed_uses_config_timeout_and_unlocks_review(self) -> None:
         for label, cfg_timeout, expected_timeout_arg in (
@@ -1313,20 +1323,20 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                     "FAKE_LOG": str(self.fake_log),
                     "FAKE_DISPATCH_MODE": "ok",
                     "FAKE_TERMINAL": "term_cloud_01",
-                    "FAKE_BRANCH": "agy/impl-cloud",
+                    "FAKE_BRANCH": "workro/impl-1",
                     "FAKE_WAIT_RC": "0",
                     "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
                 }
                 with patch.dict(os.environ, env_patch, clear=False):
                     dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
-                self.assertEqual((dcode, drows[0]["status"], drows[0]["branch"]), (0, "submitted", "agy/impl-cloud"))
+                self.assertEqual((dcode, drows[0]["status"], drows[0]["branch"]), (0, "submitted", "workro/impl-1"))
 
                 with patch.dict(os.environ, env_patch, clear=False):
                     ccode, crows, _ = self.invoke("collect", "impl-1")
                 self.assertEqual(ccode, 0, crows)
                 self.assertEqual(crows[0]["status"], "completed")
                 self.assertTrue(crows[0]["collected"])
-                self.assertEqual(crows[0]["branch"], "agy/impl-cloud")
+                self.assertEqual(crows[0]["branch"], "workro/impl-1")
                 self.assertEqual(crows[0]["commit"], _SYNTH_COMMIT)
                 self.assertEqual(crows[0]["exit_code"], 0)
                 self.assertEqual(crows[0]["terminal"], "term_cloud_01")
@@ -1335,7 +1345,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(len(calls), 2)
                 self.assertEqual(
                     calls[1]["argv"],
-                    ["wait", "--host", "synth-remote-host", "--terminal", "term_cloud_01", "--task", "impl-1", "--timeout", expected_timeout_arg],
+                    ["wait", "--host", "synth-remote-host", "--terminal", "term_cloud_01", "--task", "impl-1", "--branch", "workro/impl-1", "--timeout", expected_timeout_arg],
                 )
 
                 events = Ledger(self.state).read_events()
@@ -1370,7 +1380,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
     def test_cli_collect_wait_exit_20_exit_1_timeout_and_retry(self) -> None:
         # 1. Wait exit 20 -> terminal needs_human; do not collect the same terminal again.
         self._prepare_remote_routed_node()
-        base_env = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-20", "FAKE_BRANCH": "agy/impl-20"}
+        base_env = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-20", "FAKE_BRANCH": "workro/impl-1"}
         with patch.dict(os.environ, base_env, clear=False):
             self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
         with patch.dict(os.environ, {**base_env, "FAKE_WAIT_RC": "20"}, clear=False):
@@ -1378,7 +1388,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(ccode, 1, crows)
         self.assertEqual(crows[0]["status"], "needs_human")
         self.assertFalse(crows[0]["collected"])
-        self.assertEqual(crows[0]["branch"], "agy/impl-20")
+        self.assertEqual(crows[0]["branch"], "workro/impl-1")
         self.assertIsNone(crows[0]["commit"])
         self.assertEqual(crows[0]["exit_code"], 20)
         self.assertEqual(crows[0]["reason"], "needs_human")
@@ -1392,12 +1402,12 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.tearDown()
         self.setUp()
         self._prepare_remote_routed_node()
-        env_a1 = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-a1", "FAKE_BRANCH": "agy/impl-a1"}
+        env_a1 = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-a1", "FAKE_BRANCH": "workro/impl-1"}
         with patch.dict(os.environ, env_a1, clear=False):
             self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
         with patch.dict(os.environ, {**env_a1, "FAKE_WAIT_RC": "1"}, clear=False):
             fc, frows, _ = self.invoke("collect", "impl-1")
-        self.assertEqual((fc, frows[0]["status"], frows[0]["branch"], frows[0]["commit"], frows[0]["exit_code"]), (1, "failed", "agy/impl-a1", None, 1))
+        self.assertEqual((fc, frows[0]["status"], frows[0]["branch"], frows[0]["commit"], frows[0]["exit_code"]), (1, "failed", "workro/impl-1", None, 1))
         nc, nrows, _ = self.invoke("next")
         self.assertEqual((nc, nrows[0]["claimable"]), (0, False))
 
@@ -1406,12 +1416,12 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.setUp()
         self._configure_remote_env(wait_timeout_s=0.2)
         self._prepare_remote_routed_node()
-        env_to = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-to", "FAKE_BRANCH": "agy/impl-to"}
+        env_to = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-to", "FAKE_BRANCH": "workro/impl-1"}
         with patch.dict(os.environ, env_to, clear=False):
             self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
         with patch.dict(os.environ, {**env_to, "FAKE_WAIT_RC": "0", "FAKE_SLEEP": "5"}, clear=False):
             tc, trows, _ = self.invoke("collect", "impl-1")
-        self.assertEqual((tc, trows[0]["status"], trows[0]["branch"], trows[0]["commit"], trows[0]["reason"]), (1, "needs_human", "agy/impl-to", None, "collect_timeout"))
+        self.assertEqual((tc, trows[0]["status"], trows[0]["branch"], trows[0]["commit"], trows[0]["reason"]), (1, "needs_human", "workro/impl-1", None, "collect_timeout"))
 
     def test_cli_collect_refuses_local_nodes_and_unsubmitted_nodes(self) -> None:
         # Unknown node refuses cleanly.
@@ -1472,16 +1482,16 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         subprocess.run(["git", "-C", str(scratch), "add", "src/app.py"], check=True, env=git_env)
         subprocess.run(["git", "-C", str(scratch), "commit", "-m", "cli remote change"], check=True, env=git_env, capture_output=True)
         pushed_sha = subprocess.check_output(["git", "-C", str(scratch), "rev-parse", "HEAD"], text=True).strip()
-        subprocess.run(["git", "-C", str(scratch), "push", str(bare), "HEAD:refs/heads/agy/impl-cli-lsr"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(scratch), "push", str(bare), "HEAD:refs/heads/workro/impl-1"], check=True, capture_output=True)
 
         self._configure_remote_env(push_url=bare.as_uri())
         self._prepare_remote_routed_node()
-        env_d = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-cli-lsr", "FAKE_BRANCH": "agy/impl-cli-lsr"}
+        env_d = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-cli-lsr", "FAKE_BRANCH": "workro/impl-1"}
         with patch.dict(os.environ, env_d, clear=False):
             self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
         with patch.dict(os.environ, {**env_d, "FAKE_WAIT_RC": "0", "FAKE_WAIT_STDOUT": f"status=done commit={pushed_sha[:7]}"}, clear=False):
             ccode, crows, _ = self.invoke("collect", "impl-1")
-        self.assertEqual((ccode, crows[0]["status"], crows[0]["branch"], crows[0]["commit"]), (0, "completed", "agy/impl-cli-lsr", pushed_sha))
+        self.assertEqual((ccode, crows[0]["status"], crows[0]["branch"], crows[0]["commit"]), (0, "completed", "workro/impl-1", pushed_sha))
 
     def test_collect_remote_receipt_usage_unavailable_and_present(self) -> None:
         # 1. Real agy-dispatch.sh wait output (no tokens) -> usage.source="unavailable" with duration_s.
@@ -1493,7 +1503,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
             spec_text="Bounded spec", node_type="implement", family="openai", fence=1, branch="workro/impl-u-unavail",
         )
-        env_base = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-u1", "FAKE_BRANCH": "agy/impl-u-unavail"}
+        env_base = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-u1", "FAKE_BRANCH": "workro/impl-u-unavail"}
         with patch.dict(os.environ, env_base, clear=False):
             ex_u = remote_dispatch.execute_remote(rec_u, placement="vm_pro", ledger=ledger, now=1700000000.0)
         self.assertEqual(ex_u.status, "submitted")
@@ -1514,13 +1524,13 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
             spec_text="Bounded spec", node_type="implement", family="openai", fence=1, branch="workro/impl-u-json",
         )
-        env_j = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-u2", "FAKE_BRANCH": "agy/impl-u-json"}
+        env_j = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-u2", "FAKE_BRANCH": "workro/impl-u-json"}
         with patch.dict(os.environ, env_j, clear=False):
             ex_j = remote_dispatch.execute_remote(rec_j, placement="vm_pro", ledger=ledger2, now=1700001000.0)
         wait_stdout = (
-            f"ls-remote: {_SYNTH_COMMIT}\trefs/heads/agy/impl-u-json\n"
+            f"ls-remote: {_SYNTH_COMMIT}\trefs/heads/workro/impl-u-json\n"
             'usage={"input_tokens":4000,"output_tokens":900,"cost_usd":0.05}\n'
-            f"status=done terminal=term-u2 branch=agy/impl-u-json commit={_SYNTH_COMMIT[:7]}\n"
+            f"status=done terminal=term-u2 branch=workro/impl-u-json commit={_SYNTH_COMMIT[:7]}\n"
         )
         with patch.dict(os.environ, {**env_j, "FAKE_WAIT_RC": "0", "FAKE_WAIT_STDOUT": wait_stdout}, clear=False):
             cres_j = remote_dispatch.collect_remote(ex_j, ledger=ledger2, timeout_s=5.0, now=1700001090.0)
@@ -1900,13 +1910,13 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             "FAKE_LOG": str(self.fake_log),
             "FAKE_DISPATCH_MODE": "ok",
             "FAKE_TERMINAL": "term-cloud-nohost-1",
-            "FAKE_BRANCH": "agy/impl-cloud-1",
+            "FAKE_BRANCH": "workro/impl-cloud",
             "FAKE_WAIT_RC": "0",
             "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
         }
         with patch.dict(os.environ, env_cloud, clear=False):
             dcode, drows, _ = self.invoke("dispatch", "impl-cloud", "--spec-file", str(self.spec_file))
-        self.assertEqual((dcode, drows[0]["status"], drows[0]["branch"]), (0, "submitted", "agy/impl-cloud-1"))
+        self.assertEqual((dcode, drows[0]["status"], drows[0]["branch"]), (0, "submitted", "workro/impl-cloud"))
 
         calls = _parse_fake_log(self.fake_log)
         self.assertEqual(len(calls), 1)
@@ -1943,7 +1953,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertNotIn("--host", calls[1]["argv"])
         self.assertEqual(
             calls[1]["argv"],
-            ["wait", "--terminal", "term-cloud-nohost-1", "--task", "impl-cloud", "--timeout", "1800"],
+            ["wait", "--terminal", "term-cloud-nohost-1", "--task", "impl-cloud", "--branch", "workro/impl-cloud", "--timeout", "1800"],
         )
 
         # 2. Lane WITHOUT override (codex-vm) stays completely unchanged (keeps default host, where, and wait_timeout_s).
@@ -1959,7 +1969,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             "FAKE_LOG": str(self.fake_log),
             "FAKE_DISPATCH_MODE": "ok",
             "FAKE_TERMINAL": "term-vm-1",
-            "FAKE_BRANCH": "agy/impl-vm-1",
+            "FAKE_BRANCH": "workro/impl-vm",
             "FAKE_WAIT_RC": "0",
             "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
         }
@@ -1973,7 +1983,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(v_calls[0]["argv"][:6], ["--host", "synth-remote-host", "--where", "local", "--worktree", "synth-wt/slot-1"])
         self.assertEqual(
             v_calls[1]["argv"],
-            ["wait", "--host", "synth-remote-host", "--terminal", "term-vm-1", "--task", "impl-vm", "--timeout", "5400"],
+            ["wait", "--host", "synth-remote-host", "--terminal", "term-vm-1", "--task", "impl-vm", "--branch", "workro/impl-vm", "--timeout", "5400"],
         )
         sub_vm = next(e for e in Ledger(self.state).read_events() if e["type"] == "submit" and e["node"] == "impl-vm")
         self.assertEqual(sub_vm["reason"], remote_dispatch._host_binding("synth-remote-host"))
@@ -2016,7 +2026,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             "FAKE_LOG": str(self.fake_log),
             "FAKE_DISPATCH_MODE": "ok",
             "FAKE_TERMINAL": "term-alt-1",
-            "FAKE_BRANCH": "agy/impl-alt",
+            "FAKE_BRANCH": "workro/impl-alt",
             "FAKE_WAIT_RC": "0",
             "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
         }
@@ -2044,7 +2054,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(frows[0]["terminal_reason"], "submission_unknown")
 
     def test_nonzero_dispatch_reroute_only_when_reference_is_absent(self):
-        ref = "refs/heads/" + "agy" + "/impl-1"
+        ref = "refs/heads/workro/impl-1"
         for outcome, launch_reply, ref_reply, detail in (
             ("pre_submit_failure", (9, "", ""), (0, "", ""), ""),
             ("submission_unknown", (9, "", ""), (1, "", "read failed"), "ls_remote_failed"),
@@ -2223,7 +2233,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             "FAKE_LOG": str(self.fake_log),
             "FAKE_DISPATCH_MODE": "ok",
             "FAKE_TERMINAL": "term-h2n-1",
-            "FAKE_BRANCH": "agy/impl-h2n",
+            "FAKE_BRANCH": "workro/impl-h2n",
             "FAKE_WAIT_RC": "0",
             "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
         }
@@ -2258,7 +2268,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             "FAKE_LOG": str(self.fake_log),
             "FAKE_DISPATCH_MODE": "ok",
             "FAKE_TERMINAL": "term-n2h-1",
-            "FAKE_BRANCH": "agy/impl-n2h",
+            "FAKE_BRANCH": "workro/impl-n2h",
             "FAKE_WAIT_RC": "0",
             "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
         }
@@ -2320,7 +2330,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             "FAKE_LOG": str(self.fake_log),
             "FAKE_DISPATCH_MODE": "ok",
             "FAKE_TERMINAL": "term-a2-cloud",
-            "FAKE_BRANCH": "agy/impl-a2",
+            "FAKE_BRANCH": "workro/impl-a2-attempt-2",
             "FAKE_WAIT_RC": "0",
             "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
         }
@@ -2341,7 +2351,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             cres_ok = remote_dispatch.collect_remote(ex_a2, ledger=ledger, timeout_s=5.0)
         self.assertEqual((cres_ok.outcome, cres_ok.commit), ("pushed", _SYNTH_COMMIT))
         a2_calls = _parse_fake_log(self.fake_log)
-        self.assertEqual(a2_calls[1]["argv"], ["wait", "--terminal", "term-a2-cloud", "--task", "impl-a2-attempt-2", "--timeout", "5"])
+        self.assertEqual(a2_calls[1]["argv"], ["wait", "--terminal", "term-a2-cloud", "--task", "impl-a2-attempt-2", "--branch", "workro/impl-a2-attempt-2", "--timeout", "5"])
 
     def test_malformed_and_secret_shaped_remote_dispatch_by_lane_refused_without_fallback(self) -> None:
         root_real = Path(os.path.realpath(str(self.root)))

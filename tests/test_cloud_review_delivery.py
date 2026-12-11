@@ -66,9 +66,9 @@ class CloudReviewPureTests(unittest.TestCase):
         self.assertEqual(len(set(branches)), len(colliding_ids))
         for nid, br in zip(colliding_ids, branches):
             self.assertEqual(br, cursor_cloud.review_branch_name(nid, nonce))
-            self.assertTrue(br.startswith("cursor/rv-"), br)
+            self.assertTrue(br.startswith("workro/rv-"), br)
             self.assertTrue(br.endswith(f"-{nonce}"), br)
-            self.assertRegex(br, r"^cursor/rv-[a-z0-9-]+-[0-9a-f]{32,}-[0-9a-f]{24,}$")
+            self.assertRegex(br, r"^workro/rv-[a-z0-9-]+-[0-9a-f]{32,}-[0-9a-f]{24,}$")
             digest_part = br[: -(len(nonce) + 1)].rsplit("-", 1)[1]
             expected_digest = hashlib.sha256(nid.encode("utf-8")).hexdigest()[: len(digest_part)]
             self.assertGreaterEqual(len(digest_part), 32)
@@ -106,7 +106,7 @@ class CloudReviewPureTests(unittest.TestCase):
         self.assertNotEqual(br_long_a, br_long_b)
         for nid, br in ((long_a, br_long_a), (long_b, br_long_b)):
             expected_digest = hashlib.sha256(nid.encode("utf-8")).hexdigest()[:cursor_cloud.REVIEW_BRANCH_HASH_HEX]
-            slug_part = br[len("cursor/rv-"):-(len(expected_digest) + len(max_nonce) + 2)]
+            slug_part = br[len("workro/rv-"):-(len(expected_digest) + len(max_nonce) + 2)]
             self.assertEqual(len(slug_part), cursor_cloud.REVIEW_BRANCH_SLUG_MAX)
             self.assertEqual(slug_part, "a" * cursor_cloud.REVIEW_BRANCH_SLUG_MAX)
             self.assertLessEqual(len(br), cursor_cloud.REVIEW_BRANCH_MAX_LEN)
@@ -123,11 +123,11 @@ class CloudReviewPureTests(unittest.TestCase):
         n1, n2 = "a1b2c3d4e5f6a1b2c3d4e5f6", "f6e5d4c3b2a1f6e5d4c3b2a1"
         sha1, sha2 = "1" * 40, "2" * 40
         p1 = cursor_cloud.compose_cloud_review_prompt(
-            repo="owner-a/repo-alpha", base="main", branch_to_review="cursor/impl-alpha",
+            repo="owner-a/repo-alpha", base="main", branch_to_review="workro/impl-alpha",
             receipt_sha=sha1, nonce=n1, verdict_file="VERDICT_A.txt",
         )
         p2 = cursor_cloud.compose_cloud_review_prompt(
-            repo="owner-b/repo-beta", base="release/v2", branch_to_review="cursor/impl-beta",
+            repo="owner-b/repo-beta", base="release/v2", branch_to_review="workro/impl-beta",
             receipt_sha=sha2, nonce=n2, verdict_file="VERDICT_B.txt",
         )
         for required in (
@@ -146,15 +146,15 @@ class CloudReviewPureTests(unittest.TestCase):
             return text
 
         self.assertEqual(
-            _mask(p1, "owner-a/repo-alpha", "main", "cursor/impl-alpha", sha1, n1, "VERDICT_A.txt"),
-            _mask(p2, "owner-b/repo-beta", "release/v2", "cursor/impl-beta", sha2, n2, "VERDICT_B.txt"),
+            _mask(p1, "owner-a/repo-alpha", "main", "workro/impl-alpha", sha1, n1, "VERDICT_A.txt"),
+            _mask(p2, "owner-b/repo-beta", "release/v2", "workro/impl-beta", sha2, n2, "VERDICT_B.txt"),
         )
         with self.assertRaises(TypeError):
             cursor_cloud.compose_cloud_review_prompt(
-                repo="owner-a/repo-alpha", base="main", branch_to_review="cursor/impl-alpha",
+                repo="owner-a/repo-alpha", base="main", branch_to_review="workro/impl-alpha",
                 receipt_sha=sha1, nonce=n1, verdict_file="VERDICT_A.txt", free_text="forbidden",  # type: ignore[call-arg]
             )
-        base_kw = dict(repo="owner-a/repo-alpha", base="main", branch_to_review="cursor/impl-alpha", receipt_sha=sha1, nonce=n1, verdict_file="VERDICT_A.txt")
+        base_kw = dict(repo="owner-a/repo-alpha", base="main", branch_to_review="workro/impl-alpha", receipt_sha=sha1, nonce=n1, verdict_file="VERDICT_A.txt")
         bad_cases = [
             {"repo": "no-slash"},
             {"base": "main\ninjected"},
@@ -175,7 +175,7 @@ class CloudReviewPureTests(unittest.TestCase):
         ):
             bad_cases.extend(
                 [
-                    {"branch_to_review": f"cursor/impl{ch}x"},
+                    {"branch_to_review": f"workro/impl{ch}x"},
                     {"base": f"main{ch}x"},
                     {"verdict_file": f"V{ch}.txt"},
                     {"repo": f"owner/repo{ch}x"},
@@ -434,7 +434,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         self.git(self.root, "init", "--bare", "-q", str(self.bare_remote))
         self.git(self.bare_remote, "symbolic-ref", "HEAD", "refs/heads/main")
         self.git(self.repo_dir, "push", "-q", str(self.bare_remote), "HEAD:refs/heads/main")
-        self.writer_branch = "cursor/impl-1"
+        self.writer_branch = "workro/impl-1"
         self.receipt_sha = self._push_commit(
             self.writer_branch, parent_ref="refs/heads/main", files={"src/app.py": "def run():\n    return 42\n"}, tag="writer"
         )
@@ -462,7 +462,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
             '  else shift; fi\n'
             "done\n"
             'if [ -n "$PROMPT_FILE" ] && [ -f "$PROMPT_FILE" ]; then cp "$PROMPT_FILE" "$FAKE_PCOPY"; fi\n'
-            'printf "agent=bc_rev_001 branch=cursor/%s url=https://cursor.example/agents/bc_rev_001\\n" "$TASK"\n'
+            'printf "agent=bc_rev_001 branch=workro/%s url=https://cursor.example/agents/bc_rev_001\\n" "$TASK"\n'
         )
         script.write_text(body, encoding="utf-8")
         script.chmod(0o700)
@@ -564,7 +564,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         ledger = Ledger(self.state)
         res = self._dispatch_review(ledger)
         expected_branch = cursor_cloud.review_branch_name("rev-1", res.nonce)
-        self.assertRegex(expected_branch, rf"^cursor/rv-rev-1-[0-9a-f]{{32}}-{res.nonce}$")
+        self.assertRegex(expected_branch, rf"^workro/rv-rev-1-[0-9a-f]{{32}}-{res.nonce}$")
         self.assertEqual((res.review_branch, res.receipt_sha, res.dispatched_agent_id, res.expires_at), (expected_branch, self.receipt_sha, "bc_rev_001", 1700000030.0))
         sub = [ev for ev in ledger.read_events() if ev.get("type") == "submit"][0]
         self.assertEqual((sub["branch"], sub["review_nonce"], sub["receipt_sha"], sub["dispatched_agent_id"], sub["sample_ref"], sub["review_verdict_file"], sub["expires_at"]), (expected_branch, res.nonce, self.receipt_sha, "bc_rev_001", "bc_rev_001", res.verdict_file, 1700000030.0))

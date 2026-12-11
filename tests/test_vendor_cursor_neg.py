@@ -306,7 +306,7 @@ class CursorDispatchNegTests(unittest.TestCase):
         )
         proc = self._run(script)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("agent=bc-okagent1 branch=cursor/t1 url=https://cursor.com/agents?id=bc-okagent1", proc.stdout)
+        self.assertIn("agent=bc-okagent1 branch=workro/t1 url=https://cursor.com/agents?id=bc-okagent1", proc.stdout)
         self._assert_secret_absent(proc.stdout, "stdout")
         self._assert_secret_absent(proc.stderr, "stderr")
         argv = self.reg_log.read_text(encoding="utf-8")

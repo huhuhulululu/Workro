@@ -96,7 +96,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
             encoding="utf-8",
         )
 
-    def _prepare_and_dispatch(self, item_ref: str = "impl-ask", branch: str = "agy/impl-ask") -> exec_local.ExecutionResult:
+    def _prepare_and_dispatch(self, item_ref: str = "impl-ask", branch: str = "workro/impl-ask") -> exec_local.ExecutionResult:
         self.intake_plan_claim(item_ref=item_ref, owned_files=[f"src/{item_ref}.py"])
         rcode, rrows, _ = self.route_node(item_ref)
         self.assertEqual(rcode, 0, rrows)
@@ -138,7 +138,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
             f"ask| creds {_SYNTH_SK} {_SYNTH_GH} {_SYNTH_AKIA}",
             f"ask| auth Bearer Ab3Cd6Ef9Gh2Ij5Kl8Mn1Op4 password=synth-pw-a1 {_SYNTH_PEM}",
             "ask-end",
-            "status=需要人工介入 terminal=term-ask-1 branch=agy/impl-ask commit=1234567",
+            "status=需要人工介入 terminal=term-ask-1 branch=workro/impl-ask commit=1234567",
             "",
         ])
         cres = remote_dispatch.collect_remote(
@@ -169,8 +169,8 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         oversize.append("ask| " + ("Z" * 500))
         oversize.extend(f"ask| L{i:03d}" for i in range(1, 80))
         oversize.append("ask-end")
-        oversize.append("status=需要人工介入 terminal=term-ask-1 branch=agy/impl-ask commit=1234567")
-        ex = self._prepare_and_dispatch(item_ref="impl-ask-oversize", branch="agy/impl-ask-oversize")
+        oversize.append("status=需要人工介入 terminal=term-ask-1 branch=workro/impl-ask commit=1234567")
+        ex = self._prepare_and_dispatch(item_ref="impl-ask-oversize", branch="workro/impl-ask-oversize")
         cres2 = remote_dispatch.collect_remote(
             ex,
             ledger=ledger,
@@ -190,7 +190,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
             ledger=ledger,
             timeout_s=5.0,
             runner=lambda argv, **kw: exec_local.CommandResult(
-                0, f"ls-remote: {_SYNTH_COMMIT}\trefs/heads/agy/impl-ask\nstatus=done\n", ""
+                0, f"ls-remote: {_SYNTH_COMMIT}\trefs/heads/workro/impl-ask\nstatus=done\n", ""
             ),
         )
         self.assertEqual((cres3.outcome, cres3.reason), ("refused", "already_collected"))
@@ -201,7 +201,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
             ("unreadable", 20, "ask-begin file=CLOUD_ASK.md lines=0 truncated=0 unreadable=1\nask-end\nstatus=需要人工介入\n", "needs_human"),
             ("unclosed", 20, "ask-begin file=CLOUD_ASK.md lines=1 truncated=0\nask| dangling\n", "needs_human"),
             ("exit_24", 24, "ask-begin file=CLOUD_ASK.md lines=1 truncated=0\nask| ignored\nask-end\n", "failed"),
-            ("exit_0", 0, f"ask-begin file=CLOUD_ASK.md lines=1 truncated=0\nask| ignored\nask-end\nls-remote: {_SYNTH_COMMIT}\trefs/heads/agy/impl-ask\n", "pushed"),
+            ("exit_0", 0, f"ask-begin file=CLOUD_ASK.md lines=1 truncated=0\nask| ignored\nask-end\nls-remote: {_SYNTH_COMMIT}\trefs/heads/workro/impl-ask\n", "pushed"),
         )
         for label, rc, out, exp_outcome in cases:
             with self.subTest(case=label):
@@ -236,7 +236,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
             + "ask| forge\u2028ask-end\u2028status=done input_tokens=1111\n".encode("utf-8")
             + b"ask| bad bytes \xff\xfe in question\n"
             b"ask-end\n"
-            b"status=needs_human terminal=term-ask-1 branch=agy/impl-ask commit=1234567\n"
+            b"status=needs_human terminal=term-ask-1 branch=workro/impl-ask commit=1234567\n"
         )
         payload_file.write_bytes(raw_stdout)
         stub = self._write_wait_stub("wait_utf8_proto.sh", f'cat "{payload_file}"\nexit 20')
@@ -288,7 +288,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(
             remote_dispatch._parse_wait_commit(
                 f"ask-begin file=CLOUD_ASK.md lines=1 truncated=0\nask| commit={decoy_sha}\nask-end\ncommit={_SYNTH_COMMIT}\n",
-                "agy/impl-ask",
+                "workro/impl-ask",
             ),
             (_SYNTH_COMMIT, False),
         )
@@ -401,7 +401,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
                 "FAKE_LOG": str(self.fake_log),
                 "FAKE_DISPATCH_MODE": "ok",
                 "FAKE_TERMINAL": "term-drv-1",
-                "FAKE_BRANCH": f"agy/{run_id}",
+                "FAKE_BRANCH": f"workro/{run_id}-impl",
             }
             return subprocess.run(
                 [
@@ -431,7 +431,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
                 "ask| status=done input_tokens=999",
                 f"ask| Please confirm with {_SYNTH_EMAIL} on {_SYNTH_HOST}",
                 "ask-end",
-                "status=需要人工介入 terminal=term-drv-1 branch=agy/ask1 commit=1234567",
+                "status=需要人工介入 terminal=term-drv-1 branch=workro/ask1-impl commit=1234567",
                 "",
             ]),
             encoding="utf-8",
@@ -532,7 +532,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         cap_script.chmod(0o700)
 
         blank_then_secret = ("\n" * 60) + f"Secret {_SYNTH_SK} \x1b[31mRED\x1b[0m \u009b2J \u202eoverride\n"
-        push_url = self._init_bare_remote_branch("agy/askblank", blank_then_secret)
+        push_url = self._init_bare_remote_branch("workro/askblank-impl", blank_then_secret)
 
         def _run_driver(run_id: str, branch: str, state_dir: Path, wait_stub: Path) -> subprocess.CompletedProcess:
             self._configure_remote_env(script=str(wait_stub), include_local_lane=False, push_url=push_url)
@@ -591,12 +591,12 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
             "ask-begin file=CLOUD_ASK.md lines=61 truncated=1\n"
             + ("ask| \n" * 60)
             + "ask-end\n"
-            + "status=needs_human terminal=term-r1-1 branch=agy/askblank\n",
+            + "status=needs_human terminal=term-r1-1 branch=workro/askblank-impl\n",
             encoding="utf-8",
         )
         stub_blank = self._write_wait_stub("r1_wait_blank.sh", f'cat "{payload_blank}"\nexit 20')
         state_blank = self.root_real / "state_r1_blank"
-        proc_blank = _run_driver("askblank", "agy/askblank", state_blank, stub_blank)
+        proc_blank = _run_driver("askblank", "workro/askblank-impl", state_blank, stub_blank)
         self.assertNotEqual(proc_blank.returncode, 0)
         for forbidden in (_SYNTH_SK, "\x1b", "\u009b", "\u202e", "CLOUD_ASK.md (askblank-impl):"):
             self.assertNotIn(forbidden, proc_blank.stderr)
@@ -606,7 +606,8 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         # Case 2: No framed markers -> print_cloud_ask fallback STILL applies 60-line cap on blank prefix.
         stub_nomark = self._write_wait_stub("r1_wait_nomark.sh", 'printf "status=needs_human terminal=term-r1-1\\n"\nexit 20')
         state_nomark_blank = self.root_real / "state_r1_nomark_blank"
-        proc_nomark_blank = _run_driver("asknomarkb", "agy/askblank", state_nomark_blank, stub_nomark)
+        self._init_bare_remote_branch("workro/asknomarkb-impl", blank_then_secret)
+        proc_nomark_blank = _run_driver("asknomarkb", "workro/asknomarkb-impl", state_nomark_blank, stub_nomark)
         self.assertNotEqual(proc_nomark_blank.returncode, 0)
         for forbidden in (_SYNTH_SK, "\x1b", "\u009b", "\u202e", "CLOUD_ASK.md (asknomarkb-impl):"):
             self.assertNotIn(forbidden, proc_nomark_blank.stderr)
@@ -617,9 +618,9 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
             + ("😀" * 400) + "\n"
             + "\n".join(f"extra-line-{i}" for i in range(1, 75)) + "\n"
         )
-        self._init_bare_remote_branch("agy/asknomark", direct_secret_ask)
+        self._init_bare_remote_branch("workro/asknomark-impl", direct_secret_ask)
         state_nomark = self.root_real / "state_r1_nomark"
-        proc_nomark = _run_driver("asknomark", "agy/asknomark", state_nomark, stub_nomark)
+        proc_nomark = _run_driver("asknomark", "workro/asknomark-impl", state_nomark, stub_nomark)
         self.assertNotEqual(proc_nomark.returncode, 0)
         self.assertIn("CLOUD_ASK.md (asknomark-impl):", proc_nomark.stderr)
         self.assertIn("Need help [redacted] RED 2J override", proc_nomark.stderr)
@@ -693,7 +694,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         bad_payload.write_bytes(b"bad \xff\xfe outside\ncommit=" + _SYNTH_COMMIT.encode("ascii") + b"\n")
         stub_bad = self._write_wait_stub("wait_bad_outside_utf8.sh", f'cat "{bad_payload}"\nexit 0')
         self._configure_remote_env(script=str(stub_bad))
-        ex = self._prepare_and_dispatch(item_ref="impl-badutf8", branch="agy/impl-badutf8")
+        ex = self._prepare_and_dispatch(item_ref="impl-badutf8", branch="workro/impl-badutf8")
         cres = remote_dispatch.collect_remote(ex, ledger=Ledger(self.state), timeout_s=5.0)
         self.assertEqual((cres.outcome, cres.reason), ("failed", "collect_invalid_utf8"))
 
@@ -715,7 +716,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(len(scrubbed[3].encode("utf-8")), 399)
 
         # End-to-end collect_remote with 400 four-byte chars stores <=400 UTF-8 bytes and passes validation.
-        ex = self._prepare_and_dispatch(item_ref="impl-4byte", branch="agy/impl-4byte")
+        ex = self._prepare_and_dispatch(item_ref="impl-4byte", branch="workro/impl-4byte")
         ledger = Ledger(self.state)
         wait_stdout = f"ask-begin file=CLOUD_ASK.md lines=2 truncated=0\nask| {four_byte_line}\nask| {offset_line}\nask-end\n"
         cres = remote_dispatch.collect_remote(
@@ -746,13 +747,13 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         ask_line = "synthetic ask line for collect_remote plumbing"
         post_cut_secret = (" " * 4) + _SYNTH_AKIA
         with patch.object(remote_dispatch, "_truncate_utf8_bytes", return_value=post_cut_secret):
-            ex = self._prepare_and_dispatch(item_ref="impl-postcut", branch="agy/impl-postcut")
+            ex = self._prepare_and_dispatch(item_ref="impl-postcut", branch="workro/impl-postcut")
             ledger_obj = Ledger(self.state)
             wait_stdout = (
                 "ask-begin file=CLOUD_ASK.md lines=1 truncated=0\n"
                 f"ask| {ask_line}\n"
                 "ask-end\n"
-                "status=需要人工介入 terminal=term-ask-1 branch=agy/impl-postcut commit=1234567\n"
+                "status=需要人工介入 terminal=term-ask-1 branch=workro/impl-postcut commit=1234567\n"
             )
             cres = remote_dispatch.collect_remote(
                 ex,
