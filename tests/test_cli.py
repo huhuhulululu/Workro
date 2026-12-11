@@ -773,6 +773,124 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rows[0]["reason"], "synthetic_block")
         self.assertIn("excluded", rows[0])
 
+    def _plan_review_split(self, writers, reviews, risk):
+        split = [
+            {"id": writer, "type": "implement", "owned_files": [f"src/{writer}.py"], "hard_deps": [],
+             "source": {"plan_sha256": "a" * 64, "approval": "approval-1"}}
+            for writer in writers
+        ] + reviews
+        self.write_handover(kind="implement", risk_tier=risk, draft_split=split)
+        code, rows, _ = self.invoke("intake-handover", self.handover)
+        self.assertEqual(code, 0, rows)
+        code, rows, _ = self.invoke("plan", "item-1")
+        self.assertEqual(code, 0, rows)
+
+    def _claim_split_node(self, node):
+        with patch.dict(os.environ, {"WORKRO_NEXT_NODE": node}):
+            code, rows, _ = self.invoke("next")
+        self.assertEqual(code, 0, rows)
+        self.assertEqual(rows[0].get("node"), node, rows)
+
+    def _complete_split_node(self, node, family, model):
+        self._claim_split_node(node)
+        fence = self._claim_fence(node)
+        sample_ref = f"ctx_{node}_1"
+        Ledger(self.state).append_many([
+            {"type": "submit", "node": node, "attempt": 1, "fence": fence, "timestamp": 1,
+             "family": family, "model": model, "state": "submitted", "status": "submitted", "sample_ref": sample_ref},
+            {"type": "receipt", "node": node, "attempt": 1, "fence": fence, "timestamp": 2,
+             "family": family, "state": "completed", "status": "completed", "exit_code": 0, "sample_ref": sample_ref},
+        ])
+
+    def _split_review_readings(self, families):
+        fixtures = Path(__file__).parent / "fixtures" / "cli"
+        config = json.loads((fixtures / "config.json").read_text(encoding="utf-8"))
+        routing = config["routing"]
+        routing["ratings"] = [r for r in routing["ratings"] if r["family"] in families]
+        snapshot = json.loads((fixtures / "snapshot.json").read_text(encoding="utf-8"))
+        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        return config, snapshot
+
+    def _route_split_review(self, node, *, families, check_backpressure=False):
+        self._claim_split_node(node)
+        config, snapshot = self._split_review_readings(families)
+        with patch("workro.cli.load_config", return_value=config), \
+                patch("workro.cli.readings.snapshot", return_value=snapshot):
+            if check_backpressure:
+                available = snapshot["local"]
+                snapshot["local"] = {"active_workers": 9, "external_procs": 2, "state": "exhausted"}
+                ledger = Ledger(self.state)
+                before = ledger.read_events()
+                code, rows, _ = self.invoke("route", node)
+                self.assertEqual(code, 1, rows)
+                self.assertEqual(rows[0]["reason"], "backpressure", rows)
+                self.assertEqual(ledger.read_events(), before)
+                snapshot["local"] = available
+            code, rows, _ = self.invoke("route", node)
+        self.assertEqual(code, 0, rows)
+        event = Ledger(self.state).read_events()[-1]
+        self.assertEqual((event["type"], event["node"]), ("route", node))
+        return rows[0]["decision"]
+
+    def _prepare_secondary_blind_review(self):
+        self._plan_review_split(["writer"], [
+            {"id": "primary", "type": "review", "hard_deps": ["writer"], "review_role": "blind_primary"},
+            {"id": "secondary", "type": "review", "hard_deps": ["writer"], "review_role": "blind_secondary"},
+            {"id": "security", "type": "review", "hard_deps": ["writer"], "review_role": "security"},
+        ], "high")
+        self._complete_split_node("writer", "anthropic", "claude-sonnet-4-6")
+        self._complete_split_node("primary", "openai", "gpt-5.4")
+
+    def test_route_applies_blind_sibling_family_exclusion(self):
+        self._prepare_secondary_blind_review()
+
+        decision = self._route_split_review(
+            "secondary", families={"openai", "anthropic", "xai"}, check_backpressure=True,
+        )
+
+        self.assertEqual(decision["family"], "xai", decision)
+        self.assertTrue(decision["single_legal_candidate"], decision)
+        self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "writer_family"}, decision["excluded"])
+        self.assertIn({"cand": "claude-local/claude-sonnet-4-6", "reason": "writer_family"}, decision["excluded"])
+
+    def test_reroute_after_lane_failure_preserves_blind_sibling_and_writer_exclusions(self):
+        self._prepare_secondary_blind_review()
+        self._claim_split_node("secondary")
+        config, snapshot = self._split_review_readings({"openai", "anthropic", "xai", "google"})
+        ledger = Ledger(self.state)
+        with patch("workro.cli.load_config", return_value=config), \
+                patch("workro.cli.readings.snapshot", return_value=snapshot):
+            code, rows, _ = self.invoke("route", "secondary")
+            self.assertEqual(code, 0, rows)
+            self.assertEqual(rows[0]["decision"]["lane_id"], "grok-local")
+            ledger.append({
+                "type": "dispatch_failed", "status": "pre_submit_failure", "node": "secondary",
+                "lane": "grok-local", "attempt": 1, "fence": self._claim_fence("secondary"),
+                "reason": "fixture_failure",
+            })
+
+            code, rows, _ = self.invoke("route", "secondary")
+
+        self.assertEqual(code, 0, rows)
+        decision = rows[0]["decision"]
+        self.assertEqual((decision["lane_id"], decision["family"]), ("agy-local", "google"), decision)
+        self.assertIn({"cand": "grok-local", "reason": "lane_excluded:grok-local:dispatch_failed"}, decision["excluded"])
+        self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "writer_family"}, decision["excluded"])
+        self.assertIn({"cand": "claude-local/claude-sonnet-4-6", "reason": "writer_family"}, decision["excluded"])
+
+    def test_route_applies_all_draft_split_writer_families(self):
+        self._plan_review_split(["writer-a", "writer-b"], [
+            {"id": "review", "type": "review", "hard_deps": ["writer-a", "writer-b"]},
+        ], "normal")
+        self._complete_split_node("writer-a", "openai", "gpt-5.4")
+        self._complete_split_node("writer-b", "anthropic", "claude-sonnet-4-6")
+
+        decision = self._route_split_review("review", families={"openai", "anthropic", "xai"})
+
+        self.assertEqual(decision["family"], "xai", decision)
+        self.assertIn({"cand": "codex-local/gpt-5.4", "reason": "writer_family"}, decision["excluded"])
+        self.assertIn({"cand": "claude-local/claude-sonnet-4-6", "reason": "writer_family"}, decision["excluded"])
+
     def test_g1_route_refusal_includes_excluded_list(self):
         self._prepare_route()
         fixture_dir = Path(__file__).parent / "fixtures" / "cli"
