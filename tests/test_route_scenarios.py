@@ -331,7 +331,7 @@ class CommittedRoutingScenarios(unittest.TestCase):
 
     def _assert_codex_remote_excluded(self, result):
         reasons = [entry["reason"] for entry in result["excluded"] if entry["cand"].startswith("codex-remote/")]
-        self.assertIn("remote_a_requires_agy", reasons)
+        self.assertIn("remote_a_orca_unconfigured", reasons)
 
     def test_codex_writer_effort_tracks_risk(self):
         config, snapshot = self._inputs({"codex-remote", "codex-local"})

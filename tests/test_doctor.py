@@ -240,7 +240,73 @@ class DoctorTest(unittest.TestCase):
         detail = matches[0]["detail"]
         self.assertIn("remote-a", detail)
         self.assertIn("agy: agent_placement_banned", detail)
-        self.assertIn("codex: remote_dispatch_exclusion:remote_a_requires_agy", detail)
+        self.assertIn("codex: remote_dispatch_exclusion:remote_a_orca_unconfigured", detail)
+
+    def test_valid_orca_config_makes_codex_and_grok_legal_on_remote_a(self) -> None:
+        routing = _clean_routing()
+        routing["agent_placement_bans"] = [{"agent": "agy", "placement": "remote-a"}]
+        lanes = {
+            "lanes": [
+                _lane("codex-local", "codex", "local", status="live"),
+                _lane("codex-remote", "codex", "remote-a", status="live"),
+                _lane("grok-remote", "grok", "remote-a", status="live"),
+                _lane("agy-remote", "agy", "remote-a", status="entry_present_unprobed"),
+            ]
+        }
+        self._write_json("routing.json", routing)
+        self._write_json("lanes.json", lanes)
+        self._write_json("limits.json", _clean_limits())
+        self._write_json(
+            "local-exec.json",
+            {
+                "orca": {
+                    "enabled": False,
+                    "command": "orca",
+                    "environment": "remote-a-env",
+                    "repo_selectors": {"org-x/repo-y": "id:proj-remote-1"},
+                    "agents": ["codex", "grok"],
+                    "worker_identity": {"name": "Workro", "email": "workro@localhost"},
+                    "poll_interval_s": 10,
+                    "timeouts": {"submit_s": 60, "poll_s": 15, "collect_s": 1800, "release_s": 15},
+                }
+            },
+        )
+        code_dis, stdout_dis, _ = self._invoke()
+        self.assertEqual(code_dis, 1)
+        payload_dis = json.loads(stdout_dis)
+        self.assertFalse(payload_dis["ok"])
+        self.assertTrue(any("remote_a_orca_unconfigured" in f["detail"] for f in payload_dis["findings"]))
+
+        self._write_json(
+            "local-exec.json",
+            {
+                "orca": {
+                    "enabled": True,
+                    "command": "orca",
+                    "environment": "remote-a-env",
+                    "repo_selectors": {"org-x/repo-y": "id:proj-remote-1"},
+                    "agents": ["codex", "grok"],
+                    "worker_identity": {"name": "Workro", "email": "workro@localhost"},
+                    "poll_interval_s": 10,
+                    "timeouts": {"submit_s": 60, "poll_s": 15, "collect_s": 1800, "release_s": 15},
+                }
+            },
+        )
+        before_files = {
+            p.name: p.read_bytes() for p in sorted(self.cfg_dir.iterdir()) if p.is_file()
+        }
+
+        code, stdout, stderr = self._invoke()
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["findings"], [])
+        after_files = {
+            p.name: p.read_bytes() for p in sorted(self.cfg_dir.iterdir()) if p.is_file()
+        }
+        self.assertEqual(before_files, after_files)
+        self.assertFalse(self.unused_state_dir.exists())
 
     def test_plane_caps_invalid_local_mismatch_exit_1(self) -> None:
         self._write_clean_base()
@@ -298,7 +364,7 @@ class DoctorTest(unittest.TestCase):
             self.assertEqual(finding["check"], "live_lane_banned")
             self.assertEqual(finding["severity"], "warn")
         details = [f["detail"] for f in payload["findings"]]
-        self.assertTrue(any("codex-remote" in d and "remote_a_requires_agy" in d for d in details))
+        self.assertTrue(any("codex-remote" in d and "remote_a_orca_unconfigured" in d for d in details))
         self.assertTrue(any("codex-local" in d and "agent_placement_banned" in d for d in details))
         self.assertFalse(any("grok-remote" in d for d in details))
 

@@ -1119,7 +1119,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                 else ("needs_human" if cres.outcome == "needs_human" else "failed")
             )
             return _emit_result(0 if status == "completed" else 1, {
-                "retryable": cres.exit_code == 24 or (placement == cursor_cloud.PLACEMENT and cres.outcome == "timeout"), "collected": status == "completed", "status": status, "outcome": cres.outcome,
+                "retryable": cres.exit_code == 24 or cres.reason in ("waiting_on_human", "collect_ls_remote_failed") or (placement == cursor_cloud.PLACEMENT and cres.outcome == "timeout"), "collected": status == "completed", "status": status, "outcome": cres.outcome,
                 "node_id": args.node_id, "task_id": cres.task_id, "terminal": cres.terminal,
                 "branch": cres.branch, "commit": cres.commit, "exit_code": cres.exit_code, "reason": cres.reason,
             })

@@ -561,13 +561,37 @@ def load_config(config_dir=None, example_dir=None, env=None):
     if not readings_map.get("valid"):
         return {"reason": readings_map.get("reason", "invalid readings-map.json")}
     config["readings_map"] = readings_map
+    from . import orca_remote
+
+    orca_cfg, _ = orca_remote.load_orca_remote_config(config_dir=local_dir, check_exec=False)
+    config["orca_remote"] = orca_cfg
     return config
 
 
-def remote_dispatch_exclusion(agent, placement):
-    if placement == "remote-a" and agent != "agy":
-        return "remote_a_requires_agy"
-    return None
+def _resolve_orca_remote_config(config):
+    if not isinstance(config, Mapping):
+        return None
+    from . import orca_remote
+
+    raw = config.get("orca_remote")
+    if raw is None and isinstance(config.get("local_exec"), Mapping):
+        raw = config["local_exec"].get("orca")
+    return orca_remote.coerce_valid_config(raw)
+
+
+def remote_dispatch_exclusion(agent, placement, orca_config=None):
+    if placement != "remote-a":
+        return None
+    if agent == "agy":
+        return None
+    from . import orca_remote
+
+    if agent in orca_remote.SUPPORTED_AGENTS:
+        cfg = orca_remote.coerce_valid_config(orca_config)
+        if cfg is not None and agent in cfg.agents:
+            return None
+        return "remote_a_orca_unconfigured"
+    return "remote_a_requires_agy"
 
 
 def _placement_banned(agent, placement, routing):
@@ -1505,6 +1529,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     excluded = []
     candidates = []
     local_capacity_blocked = []
+    orca_remote_cfg = _resolve_orca_remote_config(config)
 
     for idx, rating in enumerate(ratings):
         if not isinstance(rating, dict) or rating.get("task_type") != node_type:
@@ -1568,7 +1593,9 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             elif lane_id_str in lane_caps and lane_inflight.get(lane_id_str, 0) >= lane_caps[lane_id_str]:
                 reason = "lane_inflight_cap"
             else:
-                reason = remote_dispatch_exclusion(rating_agent, lane.get("placement"))
+                reason = remote_dispatch_exclusion(
+                    rating_agent, lane.get("placement"), orca_config=orca_remote_cfg
+                )
 
             if reason:
                 excluded.append({"cand": label, "reason": reason})

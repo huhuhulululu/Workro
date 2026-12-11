@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from . import keyallow
+from . import orca_remote
 from . import readings
 from . import route
 from .policy import ConfigFileError, load_json_config, resolve_config_dir
@@ -33,12 +34,14 @@ def _lane_exclusion_rules(
     agent: str,
     placement: str,
     routing: Mapping[str, Any],
+    *,
+    orca_config: Optional[Any] = None,
 ) -> Tuple[str, ...]:
     """Return exclusion rules that block `(agent, placement)` via existing route rules."""
     rules: List[str] = []
     if route._placement_banned(agent, placement, routing):
         rules.append("agent_placement_banned")
-    remote_reason = route.remote_dispatch_exclusion(agent, placement)
+    remote_reason = route.remote_dispatch_exclusion(agent, placement, orca_config=orca_config)
     if remote_reason:
         rules.append(f"remote_dispatch_exclusion:{remote_reason}")
     return tuple(rules)
@@ -68,6 +71,8 @@ def load_doctor_config(
 def _check_placements_without_legal_agent(
     routing: Mapping[str, Any],
     lanes_cfg: Mapping[str, Any],
+    *,
+    orca_config: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
     by_placement: Dict[str, List[Dict[str, Any]]] = {}
     for entry in lanes_cfg.get("lanes", ()):
@@ -83,7 +88,7 @@ def _check_placements_without_legal_agent(
         has_legal = False
         for lane in by_placement[placement]:
             agent = lane["agent"]
-            rules = _lane_exclusion_rules(agent, placement, routing)
+            rules = _lane_exclusion_rules(agent, placement, routing, orca_config=orca_config)
             if not rules:
                 has_legal = True
                 break
@@ -130,6 +135,8 @@ def _check_plane_caps(limits: Mapping[str, Any]) -> List[Dict[str, str]]:
 def _check_live_lanes_banned(
     routing: Mapping[str, Any],
     lanes_cfg: Mapping[str, Any],
+    *,
+    orca_config: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
     findings: List[Dict[str, str]] = []
     for idx, entry in enumerate(lanes_cfg.get("lanes", ())):
@@ -139,7 +146,7 @@ def _check_live_lanes_banned(
         placement = route._norm_str(entry.get("placement"))
         if agent is None or placement is None:
             continue
-        rules = _lane_exclusion_rules(agent, placement, routing)
+        rules = _lane_exclusion_rules(agent, placement, routing, orca_config=orca_config)
         if not rules:
             continue
         lane_id = route._norm_str(entry.get("id")) or f"lanes[{idx}]"
@@ -263,11 +270,13 @@ def run_doctor(
     routing = config["routing"]
     lanes_cfg = config["lanes"]
     limits = config["limits"]
+    local_dir = resolve_config_dir(config_dir=config_dir, env=env)
+    orca_config, _ = orca_remote.load_orca_remote_config(config_dir=local_dir, check_exec=False)
 
     findings: List[Dict[str, str]] = []
-    findings.extend(_check_placements_without_legal_agent(routing, lanes_cfg))
+    findings.extend(_check_placements_without_legal_agent(routing, lanes_cfg, orca_config=orca_config))
     findings.extend(_check_plane_caps(limits))
-    findings.extend(_check_live_lanes_banned(routing, lanes_cfg))
+    findings.extend(_check_live_lanes_banned(routing, lanes_cfg, orca_config=orca_config))
     if check_gateway:
         findings.extend(
             _check_gateway_catalog(

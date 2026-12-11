@@ -17,5 +17,28 @@
     "local_non_repo": "/opt/workro-example/bin/non-repo-entry.sh",
     "orca_cmd": "orca",
     "git_cmd": "git"
+  },
+  "orca": {
+    "enabled": false,
+    "command": "orca",
+    "environment": "remote-a-env",
+    "repo_selectors": {
+      "owner/demo-repo": "id:proj-remote-demo"
+    },
+    "agents": [
+      "codex",
+      "grok"
+    ],
+    "worker_identity": {
+      "name": "Workro",
+      "email": "workro@localhost"
+    },
+    "poll_interval_s": 15,
+    "timeouts": {
+      "submit_s": 120,
+      "poll_s": 30,
+      "collect_s": 5400,
+      "release_s": 30
+    }
   }
 }

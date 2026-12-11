@@ -1177,6 +1177,12 @@ def report_node(
         )
         if sub_err or sub_ev is None:
             return 1, {"reported": False, "reason": sub_err or "missing_submit"}
+        if remote_dispatch._uses_orca_remote(sub_ev.get("agent"), sub_ev.get("placement")) or (
+            isinstance(sub_ev.get("reason"), str) and sub_ev["reason"].startswith(remote_dispatch.orca_remote.ENV_RECORD_PREFIX)
+        ):
+            orca_cfg, orca_err = remote_dispatch.orca_remote.load_orca_remote_config(check_exec=False)
+            if orca_err or orca_cfg is None or not orca_cfg.enabled:
+                return 1, {"reported": False, "reason": "remote_a_orca_unconfigured"}
         if existing_rec is not None:
             return 1, {"reported": False, "reason": "already_reported"}
         try:
