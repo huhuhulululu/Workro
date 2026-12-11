@@ -1,6 +1,6 @@
 """Thin non-local dispatch and wait adapter over operator-configured agy-dispatch.sh."""
 from __future__ import annotations
-import collections, dataclasses, datetime, hashlib, math, os, pathlib, re, selectors, subprocess, sys, tempfile, time
+import collections, dataclasses, datetime, hashlib, math, os, pathlib, re, selectors, shlex, subprocess, sys, tempfile, time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from . import accept, exec_local, ledger as _ledger, policy, remote_adapter, vm_adapter
 DEFAULT_COLLECT_TIMEOUT_S, SUBMIT_POINT, VALID_WHERES, NO_REAL_SAMPLES_LINE, ALLOWED_FILES_PREFIX = 5400.0, "remote_dispatch_invoked", ("cloud", "local"), "真实样本：无（仅合成夹具与桩，不含任何真实数据与凭据）", "允许写入的文件："
@@ -395,6 +395,8 @@ def _run_wait(argv, timeout, runner):
 
 
 def _wait_failure_reason(rc: int, stderr: str) -> str:
+    if rc == 23:
+        return "remote_push_or_verify_failed"
     reason = {20: "needs_human", 24: "ref_scope_or_snapshot", 124: "timeout"}.get(rc, "failed")
     # Copy only fixed diagnostic phrases. Paths, identifiers and arbitrary tokens
     # may occur anywhere in legacy stderr, including in seemingly ordinary text.
@@ -405,6 +407,29 @@ def _wait_failure_reason(rc: int, stderr: str) -> str:
             if phrase in line:
                 return f"{reason}: {phrase}"
     return reason + (": [redacted]" if stderr.strip() else "")
+
+
+def _check_remote_worktree(cfg: Mapping[str, Any], timeout: float, runner) -> Optional[str]:
+    selector, host = cfg["worktree"], cfg["host"]
+    path = selector.removeprefix("path:")
+    if selector.startswith("id:") and "::" in selector:
+        path = selector.split("::", 1)[1]
+    if not path.startswith("/"):
+        return None
+    command = (
+        f"cd -P {shlex.quote(path)} 2>/dev/null || exit 41; "
+        "top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 41; "
+        '[ "$PWD" = "$top" ] || exit 41'
+    )
+    argv = ["sh", "-c", command]
+    if host is not None:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", host):
+            return "invalid_remote_host"
+        argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, command]
+    rc, _, _, err = _run_wait(argv, min(10.0, timeout), runner)
+    if err == "timeout":
+        return "remote_worktree_preflight_timeout"
+    return {0: None, 41: "remote_worktree_not_git"}.get(rc, "remote_worktree_preflight_failed")
 
 
 def _is_restricted(handover: Optional[Mapping[str, Any]], node: Optional[Mapping[str, Any]], events: Sequence[Mapping[str, Any]], node_id: Optional[str] = None) -> bool:
@@ -487,6 +512,8 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
                else "missing_repo_or_base" if (not dispatch.target_repo_key or not eff_base) else "invalid_remote_base" if not _valid_tok(eff_base) else "missing_owned_files" if (dispatch.node_type == "implement" and not dispatch.owned_files) else "invalid_owned_files" if any(not _valid_tok(f) or f.startswith("/") for f in dispatch.owned_files) else "invalid_purpose" if (not exec_local._is_canonical_str(eff_purpose) or exec_local._contains_secret_shape(eff_purpose)) else block or (pre_submit_check() if pre_submit_check else None) or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, dispatch.launch_model or dispatch.model, eff_base, eff_purpose, cfg["where"], cfg["worktree"]) + ((cfg["host"],) if cfg["host"] is not None else ())) else None))
         if err:
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=(err == block and block != "ledger_unreadable"), reason=err)
+        if err := _check_remote_worktree(cfg, float(eff_timeout), runner):
+            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=err)
         try:
             ts = _resolve_clock_ts(now, clock)
             prompt = _compose_remote_prompt(dispatch, handover, node, events, cfg["wait_timeout_s"], now=ts)

@@ -379,6 +379,8 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 
 ### 8.4 宿主机 `worktree` 必须为专用 Orca worktree（严禁指向已注册仓库）
 
+- 对绝对路径、`path:<绝对路径>` 和 `id:<project-id>::<绝对路径>`，派发前在实际运行脚本的宿主机检查目录是否为 Git 工作树根目录；有 `host` 时经非交互 SSH，无 `host` 时在本机检查。`remote_worktree_not_git` 表示该路径不是工作树根目录；`remote_worktree_preflight_failed` / `remote_worktree_preflight_timeout` 表示未能完成检查。检查失败不会启动任务或记为已提交。其他 Orca 选择器仍由 Orca 解析。
+- `remote_push_or_verify_failed`（退出码 23）表示 `where: local` 的任务克隆推送失败，或推送后远端分支未通过核验。该原因码不包含原始输出；在宿主机用保留的克隆检查已有分支状态和已配置的非交互写权限，不要盲目重派。
 - 原生 Agy 云端派发时，宿主机 `remote_dispatch_by_lane.<lane>.worktree`（或继承自 `remote_dispatch.worktree`）所指的 Orca 工作区选择器（如 `id:<project-id>::<path>`）**必须是一个专用于云端派发终端的独立 Orca worktree**，**绝不能**指向 `local-exec.json` 中 `repos["owner/name"]` 已注册的主仓库检出目录。
 - 原因：`agy-dispatch.sh` 会在 `--worktree` 指定的 Orca 工作区中创建终端并运行 `agy --remote-agent`。复用已注册主仓会与本机写者/审查者的工作树隔离与 `preflight` 路径校验冲突，也容易引入脏工作树或终端竞争；使用专用 Orca worktree 可确保云端派发终端与本地仓库检出完全隔离。
 

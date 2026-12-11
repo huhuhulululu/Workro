@@ -157,6 +157,56 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         fields = {k: row[k] for k in exec_local.ExecutionResult.__dataclass_fields__ if k in row}
         return exec_local.ExecutionResult(**fields)
 
+    def test_remote_path_preflight_checks_git_root_before_submit(self) -> None:
+        ssh = self.root / "ssh"
+        ssh.write_text(
+            '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n',
+            encoding="utf-8",
+        )
+        ssh.chmod(0o700)
+        nested, non_repo = self.repo_dir / "nested", self.root / "non-repo"
+        for directory in (nested, non_repo):
+            directory.mkdir()
+        self._prepare_remote_routed_node()
+        before = self.ledger_bytes()
+        with patch.dict(os.environ, {"PATH": f"{self.root}:{os.environ['PATH']}", "FAKE_LOG": str(self.fake_log)}):
+            for path in (nested, non_repo, self.root / "does-not-exist"):
+                with self.subTest(path=path.name):
+                    self._configure_remote_env(worktree=f"id:project::{path}")
+                    code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+                    self.assertEqual((code, rows[0].get("reason")), (1, "remote_worktree_not_git"))
+                    self.assertIs(rows[0]["submitted"], False)
+                    self.assertEqual(self.ledger_bytes(), before)
+                    self.assertFalse(self.fake_log.exists())
+            self._configure_remote_env(worktree=f"path:{self.repo_dir}")
+            code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+            self.assertEqual((code, rows[0]["status"]), (0, "submitted"))
+            self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
+
+    def test_remote_path_preflight_connection_error_is_safe_and_does_not_submit(self) -> None:
+        ssh = self.root / "ssh"
+        ssh.write_text(f"#!/bin/sh\nprintf '%s\\n' '{_SYNTH_SECRET}' >&2\nexit 255\n", encoding="utf-8")
+        ssh.chmod(0o700)
+        self._configure_remote_env(worktree=str(self.repo_dir))
+        self._prepare_remote_routed_node()
+        before = self.ledger_bytes()
+        with patch.dict(os.environ, {"PATH": f"{self.root}:{os.environ['PATH']}", "FAKE_LOG": str(self.fake_log)}):
+            code, rows, stderr = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+        self.assertEqual((code, rows[0]["reason"]), (1, "remote_worktree_preflight_failed"))
+        self.assertNotIn(_SYNTH_SECRET, json.dumps(rows) + stderr)
+        self.assertEqual(self.ledger_bytes(), before)
+        self.assertFalse(self.fake_log.exists())
+
+    def test_collect_push_failure_records_code_without_stderr(self) -> None:
+        self._prepare_remote_routed_node()
+        code, _, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+        self.assertEqual(code, 0)
+        with patch.dict(os.environ, {"FAKE_WAIT_RC": "23", "FAKE_WAIT_STDERR": f"push failed: {_SYNTH_SECRET}"}):
+            code, rows, _ = self.invoke("collect", "impl-1")
+        self.assertEqual((code, rows[0]["exit_code"], rows[0]["reason"]), (1, 23, "remote_push_or_verify_failed"))
+        self.assertEqual(Ledger(self.state).read_events()[-1]["reason"], "remote_push_or_verify_failed")
+        self.assertNotIn(_SYNTH_SECRET, self.ledger_bytes().decode())
+
     def test_dispatch_parse_ok_records_ledger_closes_stdin_scrubs_env_and_blocks_dup(self) -> None:
         self._prepare_remote_routed_node()
         env_patch = {
