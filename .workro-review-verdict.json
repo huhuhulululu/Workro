@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "7fd5c731ece95ffb3ea88da2f7fd5c4c0b5eca33",
+  "tip": "d345bb2b1d1b5b756d83fcea70b60fa9bda28373",
+  "diff_sha256": "cab696345c3556b5a6ba3961f78ec8442179b77fcca72c622a5616a28e2b91a0",
+  "verdict": "Reject. docs/quota-relay-faq.md line 13 omits configured rating and lane priorities between plane load ratio and remaining quota in the single-lane sort (src/workro/route.py:1678). With equal plane load and the same weekly headroom class, a better lane priority can select a lane at 35% over one at 75%. List both priorities before remaining quota. Line 4 also says both lanes are selected in the 20% versus 19% example. State that both lanes are eligible and the single-lane route selects the 20% lane under the stated comparison."
+}
