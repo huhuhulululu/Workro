@@ -34,6 +34,8 @@ _ROUTE_BLANK: Dict[str, Any] = {"routed_family": None, "active_submit": None, **
 _LANE_EXCLUSION_REASONS = (
     "no_legal_candidate", "data_level_local_only", "two_reviewer_families_unavailable",
 )
+# Review workers that died without a verdict. Other orca_worker_* reasons stay terminal.
+_REVIEW_DEAD_REASONS = frozenset({"orca_worker_dead", "orca_worker_errored", "orca_worker_stopped"})
 _FAILURE_EXCLUSION_REASONS = (
     "no_legal_candidate", "data_level_local_only", "unknown_placement_constraint",
     "ambiguous_placement_constraint", "invalid_placement_constraint",

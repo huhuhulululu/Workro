@@ -271,6 +271,91 @@ class BatchGuardrailTests(unittest.TestCase):
         self.assertEqual([c[3] for c in cmds if len(c) > 3 and c[1] == "--state-dir" and c[3] in ("route", "dispatch")],
                          ["route", "dispatch"])
 
+    def test_dead_reviewer_reroutes_to_a_second_verdict_and_other_orca_failures_stop(self):
+        task_file = self.root / "task.md"
+        task_file.write_text("Implement fixture change.\n", encoding="utf-8")
+        repo_dir = self.root / "repo"
+        repo_dir.mkdir()
+        base_sha, tip_sha = "a" * 40, "b" * 40
+        (self.root / "cfg").mkdir(exist_ok=True)
+        dead = ("orca_worker_errored", "orca_worker_dead", "orca_worker_stopped")
+        stuck = ("orca_worker_failed", "orca_worker_cancelled", "orca_worker_abandoned", "orca_worker_release_failed")
+
+        def run(reason):
+            state_dir = self.root / f"state-{reason}"
+            args = [
+                "--task-file", str(task_file), "--repo", "example/synth-repo",
+                "--allowed-file", "src/a.py", "--verify", "true", "--data-level", "normal",
+                "--title", "fixture", "--config-dir", str(self.root / "cfg"),
+                "--state-dir", str(state_dir), "--run-id", "r1",
+                "--base-sha", base_sha, "--poll-interval", "0.01", "--timeout", "5",
+                "--scope-check-off", "--no-rework",
+            ]
+            review_dispatches, review_collects = [], []
+
+            def fake_sh(cmd, env, cwd=None, timeout=None):
+                sub = cmd[3] if len(cmd) > 3 and cmd[1] == "--state-dir" else ""
+                nid = cmd[4] if len(cmd) > 4 and cmd[1] == "--state-dir" else ""
+                if sub in ("intake-handover", "plan", "accept"):
+                    return subprocess.CompletedProcess(cmd, 0, '{"ok":true}', "")
+                if sub == "open-pr":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"pr_url": "https://example.invalid/pr/1", "branch": "workro/r1-impl"}), "")
+                if sub == "next":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"claimable": True, "node": env.get("WORKRO_NEXT_NODE"), "attempt": 1}), "")
+                if sub == "route":
+                    placement = "local" if nid == "r1-impl" else "agy_cloud"
+                    lane = "writer" if nid == "r1-impl" else f"review-{len(review_dispatches) + 1}"
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"routed": True, "decision": {"placement": placement, "lane_id": lane}}), "")
+                if sub == "dispatch" and nid == "r1-impl":
+                    ledger.Ledger(str(state_dir)).append_many([
+                        {"type": "submit", "node": "r1-impl", "attempt": 1, "fence": 1, "status": "submitted", "state": "submitted", "placement": "local", "family": "openai", "sha": base_sha, "worktree_path": str(repo_dir), "sample_ref": "ctx_ok"},
+                        {"type": "receipt", "node": "r1-impl", "attempt": 1, "fence": 1, "status": "completed", "state": "completed", "exit_code": 0, "commit": tip_sha, "family": "openai", "sha": base_sha, "sample_ref": "ctx_ok"},
+                    ])
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"dispatched": True, "status": "completed", "dispatch_id": "ctx_writer"}), "")
+                if sub == "dispatch" and nid == "r1-rev":
+                    review_dispatches.append(nid)
+                    did = f"ctx_rev_{len(review_dispatches)}"
+                    ledger.Ledger(str(state_dir)).append({
+                        "type": "submit", "node": nid, "attempt": 1, "fence": 1, "status": "submitted", "state": "submitted",
+                        "placement": "agy_cloud", "lane": f"review-{len(review_dispatches)}", "sample_ref": did, "node_type": "review", "family": "google",
+                    })
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"dispatched": True, "status": "submitted", "dispatch_id": did}), "")
+                if sub == "collect" and nid == "r1-rev":
+                    review_collects.append(reason)
+                    if len(review_collects) == 1:
+                        ledger.Ledger(str(state_dir)).append({
+                            "type": "receipt", "node": nid, "attempt": 1, "fence": 1, "status": "failed", "state": "failed",
+                            "exit_code": 1, "reason": reason, "lane": "review-1", "sample_ref": "ctx_rev_1", "node_type": "review", "placement": "agy_cloud",
+                        })
+                        return subprocess.CompletedProcess(cmd, 1, json.dumps({"status": "failed", "reason": reason, "outcome": "failed"}), "")
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"status": "completed", "reason": "pushed", "verdict": "GO"}), "")
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+            preflight = Mock(return_value=("orca", "git", str(repo_dir), "https://example.invalid/r.git", ["true"], None, None))
+            err = io.StringIO()
+            with patch.dict(self.driver, {"sh": fake_sh, "preflight": preflight, "collect_local": Mock()}):
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    try:
+                        self.driver["main"](args)
+                        code = 0
+                    except SystemExit as exc:
+                        code = exc.code
+            return code, err.getvalue(), review_dispatches, review_collects
+
+        for reason in dead:
+            with self.subTest(reason=reason):
+                code, err, dispatches, collects = run(reason)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(len(dispatches), 2, err)
+                self.assertEqual(collects, [reason, reason])
+        for reason in stuck:
+            with self.subTest(reason=reason):
+                code, err, dispatches, collects = run(reason)
+                self.assertEqual(code, 1, err)
+                self.assertEqual(dispatches, ["r1-rev"], err)
+                self.assertEqual(collects, [reason])
+                self.assertIn(reason, err)
+
     def test_dispatch_events_require_binding_and_class(self):
         for kind, status in (("dispatch_failed", "pre_submit_failure"), ("dispatch_unknown", "submission_unknown")):
             event = dict(type=kind, status=status, node="node", lane="lane", attempt=1, fence=1, reason="fixture")
