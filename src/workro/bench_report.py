@@ -9,8 +9,11 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .exec_local import _KNOWN_REMOTE_PLACEMENTS
 from .export import _ReadOnlyLedger, _open_regular_readonly, _parse_timestamp
+from .gateway_snapshot import fetch_snapshot, load_gateway_snapshot_config, parse_time, summarize_usage
 from .route import BASE_AGENT_ALLOWED_PLACEMENTS
 from .scheduler import is_needs_human_receipt
+
+_MISSING = object()
 
 _PLACEMENTS = _KNOWN_REMOTE_PLACEMENTS | {"local", "vm"} | set().union(*BASE_AGENT_ALLOWED_PLACEMENTS.values())
 
@@ -105,7 +108,74 @@ def _spend(events: Sequence[Mapping[str, Any]]) -> Any:
         total = float(cost) if total is None else total + float(cost)
     return "unknown" if total is None else round(total, 6)
 
-def _summarize(run_id: str, events: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+def _configured_usage_snapshot() -> Optional[Mapping[str, Any]]:
+    """Gateway snapshot already used for quota readings. None when that source is absent."""
+    try:
+        loaded, err = load_gateway_snapshot_config()
+        if err or not loaded:
+            return None
+        snap = fetch_snapshot()
+    except Exception:
+        return None
+    if not isinstance(snap, dict):
+        return None
+    body = dict(snap)
+    providers = loaded.get("subscription_providers") or ()
+    body["subscription_providers"] = list(providers) if isinstance(providers, (list, tuple)) else []
+    return body
+
+def _usage_rows(snapshot: Any) -> Any:
+    """Return (rows, providers), 'unknown' when the usage reading is invalid, or None when absent."""
+    if snapshot is None:
+        return None
+    if not isinstance(snapshot, Mapping):
+        return "unknown"
+    sources = snapshot.get("sources")
+    state = sources.get("usage") if isinstance(sources, Mapping) else None
+    if not isinstance(state, Mapping) or state.get("status") != "ok":
+        return "unknown"
+    rows = snapshot.get("usage")
+    if not isinstance(rows, list):
+        return "unknown"
+    providers = snapshot.get("subscription_providers") or ()
+    if isinstance(providers, str) or not isinstance(providers, (list, tuple)):
+        return "unknown"
+    if summarize_usage(rows, subscription_providers=providers).get("status") != "ok":
+        return "unknown"
+    return rows, tuple(providers)
+
+def _bounds(events: Sequence[Mapping[str, Any]]) -> Optional[Tuple[Any, Any]]:
+    stamps = [stamp for event in events if (stamp := _parse_timestamp(event.get("timestamp"))) is not None]
+    if not stamps:
+        return None
+    return min(stamps), max(stamps)
+
+def _paid_window_cost(rows: Sequence[Mapping[str, Any]], providers: Sequence[str], events: Sequence[Mapping[str, Any]]) -> Any:
+    bounds = _bounds(events)
+    chosen: List[Mapping[str, Any]] = []
+    if bounds is not None:
+        start, end = bounds
+        for row in rows:
+            stamp = parse_time(row.get("t")) if isinstance(row, Mapping) else None
+            if stamp is not None and start <= stamp <= end:
+                chosen.append(row)
+    summary = summarize_usage(chosen, subscription_providers=providers)
+    paid = summary.get("paid") if summary.get("status") == "ok" and isinstance(summary.get("paid"), Mapping) else None
+    cost = None if paid is None else paid.get("cost")
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost < 0:
+        return "unknown"
+    return round(float(cost), 6)
+
+def _paid_spend(events: Sequence[Mapping[str, Any]], snapshot: Any) -> Any:
+    parsed = _usage_rows(snapshot)
+    if parsed is None:
+        return _spend(events)
+    if parsed == "unknown":
+        return "unknown"
+    rows, providers = parsed
+    return _paid_window_cost(rows, providers, events)
+
+def _summarize(run_id: str, events: Sequence[Mapping[str, Any]], snapshot: Any) -> Dict[str, Any]:
     writers: Dict[Tuple[str, str], int] = {}
     reviewers: Dict[Tuple[str, str], int] = {}
     local_writers = local_reviewers = 0
@@ -135,7 +205,7 @@ def _summarize(run_id: str, events: Sequence[Mapping[str, Any]]) -> Dict[str, An
         "rework_rounds": sum(1 for event in events if event.get("type") == "reject" and event.get("reason") == "review_rework"),
         "human_interrupts": sum(1 for event in events if _interrupt(event)),
         "prs_opened": sum(1 for event in events if event.get("type") == "pr_opened"),
-        "paid_spend": _spend(events),
+        "paid_spend": _paid_spend(events, snapshot),
     }
 
 def _load(path: str):
@@ -158,7 +228,8 @@ def _load(path: str):
                 skipped += 1
     return events, skipped
 
-def build_bench_report(state_dir: Any) -> Dict[str, Any]:
+def build_bench_report(state_dir: Any, *, snapshot: Any = _MISSING) -> Dict[str, Any]:
+    usage_snapshot = _configured_usage_snapshot() if snapshot is _MISSING else snapshot
     raw = os.fspath(state_dir) if isinstance(state_dir, os.PathLike) else state_dir
     ledger = _ReadOnlyLedger(raw)
     root = ledger.state_dir
@@ -173,13 +244,13 @@ def build_bench_report(state_dir: Any) -> Dict[str, Any]:
         run_id = bound[node] if node in bound else (max(owned, key=len) if owned else None)
         if run_id is not None:
             grouped[run_id].append(event)
-    return {"runs": [_summarize(run_id, grouped[run_id]) for run_id in run_ids], "skipped_lines": skipped}
+    return {"runs": [_summarize(run_id, grouped[run_id], usage_snapshot) for run_id in run_ids], "skipped_lines": skipped}
 
 def _num(value: float) -> str:
     return f"{value:.6f}".rstrip("0").rstrip(".") or "0"
 
-def render_bench_report(state_dir: Any, *, as_json: bool = False) -> str:
-    report = build_bench_report(state_dir)
+def render_bench_report(state_dir: Any, *, as_json: bool = False, snapshot: Any = _MISSING) -> str:
+    report = build_bench_report(state_dir, snapshot=snapshot)
     if as_json:
         return json.dumps(report, sort_keys=True, ensure_ascii=True, separators=(",", ":")) + "\n"
     trailer = f"skipped_lines: {report['skipped_lines']}\n"

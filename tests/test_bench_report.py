@@ -300,6 +300,60 @@ class BenchReportTests(unittest.TestCase):
         self.assertEqual(row["local_reviewers"], 1)
         self.assertEqual(row["local_writers"], 0)
 
+    def _paid_run(self):
+        self._mkdir("paid")
+        Ledger(self.state).append_many([
+            _event(
+                "submit", "paid-impl", "2026-12-09T10:00:00Z", node_type="implement",
+                placement="cursor_cloud", lane="paid-lane", status="submitted",
+            ),
+            _event(
+                "receipt", "paid-impl", "2026-12-09T10:05:00Z", node_type="implement",
+                status="completed", exit_code=0, usage={"cost_usd": 9},
+            ),
+        ])
+
+    def _usage_snapshot(self, rows, *, status="ok", providers=("sub-provider",)):
+        return {
+            "sources": {"usage": {"status": status}},
+            "subscription_providers": list(providers),
+            "usage": rows,
+        }
+
+    def test_paid_spend_uses_gateway_usage_rows(self):
+        self._paid_run()
+        snapshot = self._usage_snapshot([
+            {"p": "sub-provider", "c": 4.0, "ok": True, "t": "2026-12-09T10:01:00Z"},
+            {"p": "api-provider", "c": 1.5, "ok": True, "t": "2026-12-09T10:02:00Z"},
+            {"p": "api-provider", "c": 0.25, "ok": False, "t": "2026-12-09T10:03:00Z"},
+            {"p": "api-provider", "c": 8, "ok": True, "t": "2026-12-09T11:00:00Z"},
+        ])
+        text = render_bench_report(self.state, snapshot=snapshot)
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], 1.75)
+        self.assertIn("paid_spend: 1.75\n", text)
+        self.assertNotIn("paid_spend: 9", text)
+        self.assertNotIn("paid_spend: unknown", text)
+
+    def test_paid_spend_zero_when_usage_is_subscription_only(self):
+        self._paid_run()
+        snapshot = self._usage_snapshot([
+            {"p": "sub-provider", "c": 4.0, "ok": True, "t": "2026-12-09T10:01:00Z"},
+        ])
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], 0)
+        self.assertIn("paid_spend: 0\n", render_bench_report(self.state, snapshot=snapshot))
+
+    def test_paid_spend_unknown_when_usage_reading_invalid_or_absent_rows(self):
+        self._paid_run()
+        invalid = self._usage_snapshot(None, status="unknown")
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=invalid))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+        malformed = self._usage_snapshot([{"p": "", "c": 1.0, "ok": True}])
+        bad = json.loads(render_bench_report(self.state, as_json=True, snapshot=malformed))["runs"][0]
+        self.assertEqual(bad["paid_spend"], "unknown")
+        self.assertIn("paid_spend: unknown\n", render_bench_report(self.state, snapshot=invalid))
+
 
 if __name__ == "__main__":
     unittest.main()
