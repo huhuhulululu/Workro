@@ -712,7 +712,11 @@ def main(argv=None, runner=None, gateway_runner=None):
                 print(payload)
             return 0
         if args.command == "bench-report":
-            sys.stdout.write(render_bench_report(args.state_dir or _state_dir(), as_json=args.json))
+            raw_cfg = os.environ.get("WORKRO_CONFIG_DIR")
+            explicit_cfg = raw_cfg.strip() if isinstance(raw_cfg, str) and raw_cfg.strip() else None
+            sys.stdout.write(render_bench_report(
+                args.state_dir or _state_dir(), as_json=args.json, config_dir=explicit_cfg,
+            ))
             return 0
         ledger = Ledger(args.state_dir or _state_dir())
         if args.command != "collect":
@@ -955,7 +959,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                     ledger.state_dir,
                     scheduler.nodes,
                 )
-                config = load_config()
+                config = load_config(enforce_launch_qualification=False)
                 if not isinstance(config, dict):
                     return _route_excluded("invalid_routing_config")
                 if "reason" in config:

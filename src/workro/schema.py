@@ -103,6 +103,7 @@ _LANE_BASE_OPTIONAL = {
     "account_lane": TEXT, "account_ref": TEXT, "priority": INTEGER, "key": TEXT, "source": TEXT,
     "paused": BOOLEAN, "timeout_s": {"type": "number", "gt": 0},
     "orca_agent": {"type": "str", "enum": VALID_ORCA_AGENTS},
+    "launch_model": TEXT,
 }
 LANE = {"any_of": [
     {"type": "dict",

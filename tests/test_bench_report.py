@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from workro.bench_report import render_bench_report
 from workro.cli import main as cli_main
@@ -43,8 +44,18 @@ def _snapshot(root):
 
 class BenchReportTests(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        # macOS temp dirs live under the /var symlink. Config reads reject that
+        # component, so an explicit config dir would be skipped and paid_spend
+        # would fall back to the ledger total.
+        self._tmp = tempfile.TemporaryDirectory(dir=str(Path(tempfile.gettempdir()).resolve()))
         self.state = self._tmp.name
+        home = os.path.join(self.state, "home")
+        config = os.path.join(self.state, "config")
+        os.makedirs(home)
+        os.makedirs(config)
+        self._env = patch.dict(os.environ, {"HOME": home, "WORKRO_CONFIG_DIR": config})
+        self._env.start()
+        self.addCleanup(self._env.stop)
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -299,6 +310,277 @@ class BenchReportTests(unittest.TestCase):
         self.assertEqual(row["reviewers"], [{"lane": "agy-local", "placement": "local", "count": 1}])
         self.assertEqual(row["local_reviewers"], 1)
         self.assertEqual(row["local_writers"], 0)
+
+    def _paid_run(self):
+        self._mkdir("paid")
+        Ledger(self.state).append_many([
+            _event(
+                "submit", "paid-impl", "2026-12-09T10:00:00Z", node_type="implement",
+                placement="cursor_cloud", lane="paid-lane", status="submitted",
+            ),
+            _event(
+                "receipt", "paid-impl", "2026-12-09T10:05:00Z", node_type="implement",
+                status="completed", exit_code=0, usage={"cost_usd": 9},
+            ),
+        ])
+
+    def _usage_snapshot(self, rows, *, status="ok", providers=("sub-provider",)):
+        return {
+            "read_at": "2026-12-09T12:00:00Z",
+            "window": "7d",
+            "sources": {"usage": {"status": status}},
+            "subscription_providers": list(providers),
+            "usage": rows,
+        }
+
+    def test_paid_spend_uses_gateway_usage_rows(self):
+        self._paid_run()
+        snapshot = self._usage_snapshot([
+            {"p": "sub-provider", "c": 4.0, "ok": True, "t": "2026-12-09T10:01:00Z"},
+            {"p": "api-provider", "c": 1.5, "ok": True, "t": "2026-12-09T10:02:00Z"},
+            {"p": "api-provider", "c": 0.25, "ok": False, "t": "2026-12-09T10:03:00Z"},
+            {"p": "api-provider", "c": 8, "ok": True, "t": "2026-12-09T11:00:00Z"},
+        ])
+        text = render_bench_report(self.state, snapshot=snapshot)
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], 1.75)
+        self.assertIn("paid_spend: 1.75\n", text)
+        self.assertNotIn("paid_spend: 9", text)
+        self.assertNotIn("paid_spend: unknown", text)
+
+    def test_paid_spend_zero_when_usage_is_subscription_only(self):
+        self._paid_run()
+        snapshot = self._usage_snapshot([
+            {"p": "sub-provider", "c": 4.0, "ok": True, "t": "2026-12-09T10:01:00Z"},
+        ])
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], 0)
+        self.assertIn("paid_spend: 0\n", render_bench_report(self.state, snapshot=snapshot))
+
+    def test_paid_spend_unknown_when_usage_reading_invalid_or_absent_rows(self):
+        self._paid_run()
+        invalid = self._usage_snapshot(None, status="unknown")
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=invalid))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+        malformed = self._usage_snapshot([{"p": "", "c": 1.0, "ok": True}])
+        bad = json.loads(render_bench_report(self.state, as_json=True, snapshot=malformed))["runs"][0]
+        self.assertEqual(bad["paid_spend"], "unknown")
+        self.assertIn("paid_spend: unknown\n", render_bench_report(self.state, snapshot=invalid))
+
+    def test_paid_spend_unknown_when_usage_row_unparseable(self):
+        from datetime import datetime, timezone
+
+        from workro.gateway_snapshot import _usage_record
+
+        self._paid_run()
+        snapshot = self._usage_snapshot([
+            {"p": "api-provider", "c": 1.5, "ok": True, "t": "2026-12-09T10:02:00Z"},
+            {"p": "api-provider", "c": 4.0, "ok": True, "t": "not-a-timestamp"},
+        ])
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+        missing = self._usage_snapshot([
+            {"p": "api-provider", "ok": True, "t": "2026-12-09T10:01:00Z"},
+        ])
+        missing_row = json.loads(render_bench_report(self.state, as_json=True, snapshot=missing))["runs"][0]
+        self.assertEqual(missing_row["paid_spend"], "unknown")
+        stamp = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+        for raw in (None, "", "abc"):
+            recorded = _usage_record(
+                {"request_id": "r", "time": "2026-12-09T10:00:00Z", "provider": "api", "model": "m",
+                 "cost_usd": raw, "status": "200", "error": "false"},
+                stamp,
+            )
+            self.assertEqual(recorded["c"], 0.0)
+            self.assertIs(getattr(recorded, "cost_known", True), False)
+            parsed = self._usage_snapshot([recorded])
+            parsed_row = json.loads(render_bench_report(self.state, as_json=True, snapshot=parsed))["runs"][0]
+            self.assertEqual(parsed_row["paid_spend"], "unknown")
+
+    def test_paid_spend_unknown_when_snapshot_window_misses_run(self):
+        self._mkdir("old")
+        Ledger(self.state).append_many([
+            _event(
+                "submit", "old-impl", "2026-12-01T10:00:00Z", node_type="implement",
+                placement="cursor_cloud", lane="paid-lane", status="submitted",
+            ),
+            _event(
+                "receipt", "old-impl", "2026-12-01T10:05:00Z", node_type="implement",
+                status="completed", exit_code=0, usage={"cost_usd": 9},
+            ),
+        ])
+        snapshot = self._usage_snapshot(
+            [{"p": "api-provider", "c": 3.0, "ok": True, "t": "2026-12-09T11:00:00Z"}],
+            providers=(),
+        )
+        snapshot["window"] = "1d"
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+
+    def test_snapshot_file_in_window_row_makes_paid_spend_unknown(self):
+        self._paid_run()
+        path = os.path.join(self.state, "usage-snapshot.json")
+        payload = self._usage_snapshot([
+            {"p": "api-provider", "c": 0.0, "ok": True, "t": "2026-12-09T10:02:00Z"},
+        ])
+        Path(path).write_text(json.dumps(payload), encoding="utf-8")
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot_path=path))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+
+    def test_paid_spend_unknown_when_provider_class_missing(self):
+        self._paid_run()
+        snapshot = self._usage_snapshot([
+            {"p": "sub-provider", "c": 4.0, "ok": True, "t": "2026-12-09T10:01:00Z"},
+        ])
+        del snapshot["subscription_providers"]
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+        explicit_empty = self._usage_snapshot([
+            {"p": "api-provider", "c": 4.0, "ok": True, "t": "2026-12-09T10:01:00Z"},
+        ], providers=())
+        paid = json.loads(render_bench_report(self.state, as_json=True, snapshot=explicit_empty))["runs"][0]
+        self.assertEqual(paid["paid_spend"], 4)
+
+    def test_blank_config_dir_does_not_fall_back_to_home(self):
+        self._mkdir("solo")
+        Ledger(self.state).append_many([
+            _event("submit", "solo-impl", 1, node_type="implement", placement="local", lane="lane-w", status="submitted"),
+            _event("receipt", "solo-impl", 2, node_type="implement", status="completed", exit_code=0),
+        ])
+        home = Path(os.environ["HOME"])
+        script = home / "gw-marker"
+        script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        script.chmod(0o755)
+        home_cfg = home / ".config" / "workro"
+        home_cfg.mkdir(parents=True)
+        (home_cfg / "config.json").write_text(json.dumps({"gateway_argv": [str(script)]}), encoding="utf-8")
+        os.environ["WORKRO_CONFIG_DIR"] = "  "
+        with patch("workro.bench_report.fetch_snapshot") as fetch, patch(
+            "workro.gateway_snapshot.subprocess.Popen",
+        ) as popen:
+            text = render_bench_report(self.state, config_dir="")
+            code, stdout, stderr = self._invoke(["bench-report", "--state-dir", self.state, "--json"])
+        self.assertEqual(fetch.call_count, 0)
+        self.assertEqual(popen.call_count, 0)
+        self.assertIn("paid_spend: unknown", text)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(stdout)["runs"][0]["paid_spend"], "unknown")
+
+    def test_no_gateway_command_when_snapshot_source_unconfigured(self):
+        self._mkdir("solo")
+        Ledger(self.state).append_many([
+            _event("submit", "solo-impl", 1, node_type="implement", placement="local", lane="lane-w", status="submitted"),
+            _event("receipt", "solo-impl", 2, node_type="implement", status="completed", exit_code=0),
+        ])
+        home = Path(os.environ["HOME"])
+        script = home / "gw-marker"
+        script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        script.chmod(0o755)
+        planted = json.dumps({"gateway_argv": [str(script)]})
+        home_cfg = home / ".config" / "workro"
+        home_cfg.mkdir(parents=True)
+        (home_cfg / "config.json").write_text(planted, encoding="utf-8")
+
+        with patch("workro.bench_report.fetch_snapshot") as fetch, patch(
+            "workro.gateway_snapshot.subprocess.Popen",
+        ) as popen:
+            text = render_bench_report(self.state)
+            code, stdout, stderr = self._invoke(["bench-report", "--state-dir", self.state, "--json"])
+        self.assertIn("paid_spend: unknown", text)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(stdout)["runs"][0]["paid_spend"], "unknown")
+        self.assertEqual(fetch.call_count, 0)
+        self.assertEqual(popen.call_count, 0)
+
+        (Path(os.environ["WORKRO_CONFIG_DIR"]) / "config.json").write_text(planted, encoding="utf-8")
+        with patch("workro.bench_report.fetch_snapshot") as fetch, patch(
+            "workro.gateway_snapshot.subprocess.Popen",
+        ) as popen:
+            again = render_bench_report(self.state)
+        self.assertIn("paid_spend: unknown", again)
+        self.assertEqual(fetch.call_count, 0)
+        self.assertEqual(popen.call_count, 0)
+
+    def test_live_csv_bad_timestamp_makes_paid_spend_unknown(self):
+        from datetime import datetime, timezone
+
+        from workro.gateway_snapshot import fetch_snapshot
+
+        self._paid_run()
+        csv_text = "\n".join([
+            "request_id,time,provider,model,requested_model,status,error,cost_usd,swapped,handed_on",
+            "req-bad,not-a-time,api-provider,m1,api-provider/m1,200,false,1.5,false,false",
+            "",
+        ])
+
+        def runner(argv, timeout_s, max_output_bytes, env):
+            if argv[-4:] == ["usage", "--csv", "--last", "7d"]:
+                return 0, csv_text, None
+            return 1, "", "unused"
+
+        snap = fetch_snapshot(
+            ["/opt/workro-example/bin/gw"],
+            runner=runner,
+            now=datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc),
+            window="7d",
+        )
+        snap["subscription_providers"] = ["sub-provider"]
+        self.assertNotEqual(snap["sources"]["usage"]["status"], "ok")
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snap))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+
+    def test_missing_gateway_subscription_providers_is_unknown(self):
+        self._paid_run()
+        cfg = Path(os.environ["WORKRO_CONFIG_DIR"])
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / "config.json").write_text(
+            json.dumps({"gateway_argv": ["/opt/workro-example/bin/gw"]}),
+            encoding="utf-8",
+        )
+        snap = {
+            "read_at": "2026-12-09T12:00:00Z",
+            "window": "7d",
+            "sources": {"usage": {"status": "ok"}},
+            "usage": [{"p": "api-provider", "c": 4.0, "ok": True, "t": "2026-12-09T10:01:00Z"}],
+        }
+        with patch("workro.bench_report.fetch_snapshot", return_value=snap):
+            missing = json.loads(render_bench_report(
+                self.state, as_json=True, config_dir=str(cfg),
+            ))["runs"][0]
+        self.assertEqual(missing["paid_spend"], "unknown")
+        self.assertNotIn("subscription_providers", snap)
+        (cfg / "config.json").write_text(
+            json.dumps({
+                "gateway_argv": ["/opt/workro-example/bin/gw"],
+                "gateway_subscription_providers": [],
+            }),
+            encoding="utf-8",
+        )
+        with patch("workro.bench_report.fetch_snapshot", return_value=dict(snap)):
+            explicit = json.loads(render_bench_report(
+                self.state, as_json=True, config_dir=str(cfg),
+            ))["runs"][0]
+        self.assertEqual(explicit["paid_spend"], 4)
+
+    def test_zero_cost_plus_unpriced_usage_is_unknown_without_gateway(self):
+        self._mkdir("mix")
+        Ledger(self.state).append_many([
+            _event("submit", "mix-sub", 1, node_type="implement", placement="local", lane="lane-w", status="submitted"),
+            _event("receipt", "mix-sub", 2, node_type="implement", status="completed", exit_code=0, usage={"cost_usd": 0}),
+            _event("submit", "mix-meter", 3, node_type="implement", placement="cursor_cloud", lane="paid-lane", status="submitted"),
+            _event("receipt", "mix-meter", 4, node_type="implement", status="completed", exit_code=0, usage={"source": "meter"}),
+        ])
+        row = json.loads(render_bench_report(self.state, as_json=True))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+
+    def test_huge_usage_window_is_unknown(self):
+        self._paid_run()
+        snapshot = self._usage_snapshot([
+            {"p": "api-provider", "c": 1.5, "ok": True, "t": "2026-12-09T10:02:00Z"},
+        ])
+        snapshot["window"] = "1000000000d"
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
 
 
 if __name__ == "__main__":

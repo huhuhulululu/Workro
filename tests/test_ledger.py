@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 try:
     from tests.synthetic_shapes import mail_address, tailnet_host
@@ -562,11 +563,7 @@ class LedgerStateDirAndConcurrencyTests(unittest.TestCase):
 
     def test_empty_env_var_falls_back_to_isolated_home_default(self):
         with tempfile.TemporaryDirectory() as fake_home:
-            old_env = os.environ.get("WORKRO_STATE_DIR")
-            old_home = os.environ.get("HOME")
-            try:
-                os.environ["HOME"] = fake_home
-                os.environ["WORKRO_STATE_DIR"] = ""
+            with patch.dict(os.environ, {"HOME": fake_home, "WORKRO_STATE_DIR": ""}):
                 ledger = Ledger()
                 expected = os.path.realpath(
                     os.path.join(fake_home, ".local", "state", "workro")
@@ -582,15 +579,6 @@ class LedgerStateDirAndConcurrencyTests(unittest.TestCase):
                 os.environ.pop("WORKRO_STATE_DIR", None)
                 ledger3 = Ledger()
                 self.assertEqual(os.path.realpath(ledger3.state_dir), expected)
-            finally:
-                if old_env is None:
-                    os.environ.pop("WORKRO_STATE_DIR", None)
-                else:
-                    os.environ["WORKRO_STATE_DIR"] = old_env
-                if old_home is None:
-                    os.environ.pop("HOME", None)
-                else:
-                    os.environ["HOME"] = old_home
 
     def test_two_processes_append_without_interleaving(self):
         with tempfile.TemporaryDirectory() as d:

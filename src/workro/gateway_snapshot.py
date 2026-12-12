@@ -82,7 +82,13 @@ def scrub(v: Any) -> Any:
     if isinstance(v, str):
         return _redact(v)
     if isinstance(v, dict):
-        return {k: scrub(x) for k, x in v.items()}
+        out = {k: scrub(x) for k, x in v.items()}
+        known = getattr(v, "cost_known", None)
+        if known is not None:
+            marked = _UsageRow(out)
+            marked.cost_known = known
+            return marked
+        return out
     if isinstance(v, list):
         return [scrub(x) for x in v]
     return v
@@ -299,12 +305,25 @@ def parse_models(
     if not out:
         raise RuntimeError("model catalog is empty or unrecognized")
     return out
-def _usage_record(rec: Mapping[str, Any], stamp: datetime) -> Dict[str, Any]:
+class _UsageRow(dict):
+    """Legacy usage dict plus cost_known. Equality ignores the attribute."""
+
+def _usage_cost(raw: Any) -> Optional[float]:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)) or raw == "":
+        return None
     try:
-        cost = float(rec.get("cost_usd") or 0)
-    except ValueError:
+        num = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+def _usage_record(rec: Mapping[str, Any], stamp: datetime) -> Dict[str, Any]:
+    raw = rec.get("cost_usd")
+    known = _usage_cost(raw) is not None
+    try:
+        cost = float(raw or 0)
+    except (TypeError, ValueError):
         cost = 0.0
-    return {
+    body = {
         "id": code(rec.get("request_id") or "", rec.get("time"), rec.get("model")),
         "t": iso(stamp), "p": rec.get("provider") or "?", "m": rec.get("model") or "?",
         "rp": (rec.get("requested_model") or "").split("/", 1)[0],
@@ -312,6 +331,11 @@ def _usage_record(rec: Mapping[str, Any], stamp: datetime) -> Dict[str, Any]:
         "c": round(cost, 6),
         "auto": rec.get("swapped") == "true" or rec.get("handed_on") == "true",
     }
+    if known:
+        return body
+    marked = _UsageRow(body)
+    marked.cost_known = False
+    return marked
 def parse_usage(text: str) -> List[Dict[str, Any]]:
     if not isinstance(text, str) or "\x00" in text:
         raise RuntimeError("malformed usage CSV")
@@ -323,8 +347,9 @@ def parse_usage(text: str) -> List[Dict[str, Any]]:
         out = []
         for rec in reader:
             stamp = parse_time(rec.get("time"))
-            if stamp:
-                out.append(_usage_record(rec, stamp))
+            if not stamp:
+                raise RuntimeError("unparseable usage timestamp")
+            out.append(_usage_record(rec, stamp))
     except csv.Error as exc:
         raise RuntimeError("malformed usage CSV") from exc
     return out
@@ -333,7 +358,9 @@ def usage_stats(usage_rows: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, 
     for rec in usage_rows:
         bucket = st.setdefault(rec["p"], {"calls": 0, "cost": 0.0, "fail": 0, "last_ok": None})
         bucket["calls"] += 1
-        bucket["cost"] += rec["c"]
+        cost = _finite(rec.get("c"))
+        if cost is not None:
+            bucket["cost"] += cost
         if rec["ok"]:
             bucket["last_ok"] = max(bucket["last_ok"] or "", rec["t"])
         else:
@@ -421,7 +448,7 @@ def _optional_settings(doc: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]]
     specs = (
         ("gateway_not_providers", "not_providers", tuple(sorted(DEFAULT_NOT_PROVIDERS)), _validate_str_list, "invalid_gateway_not_providers"),
         ("gateway_channel_of", "channel_of", {}, _validate_str_mapping, "invalid_gateway_channel_of"),
-        ("gateway_subscription_providers", "subscription_providers", (), _validate_str_list, "invalid_gateway_subscription_providers"),
+        ("gateway_subscription_providers", "subscription_providers", None, _validate_str_list, "invalid_gateway_subscription_providers"),
         ("gateway_usage_window", "window", DEFAULT_USAGE_WINDOW, _when(_is_valid_window), "invalid_usage_window"),
         ("gateway_origin", "origin", DEFAULT_ORIGIN, _when(_is_valid_label), "invalid_gateway_origin"),
         ("gateway_timeout_s", "timeout_s", DEFAULT_TIMEOUT_S, _when(_is_valid_timeout, float), "invalid_timeout"),
