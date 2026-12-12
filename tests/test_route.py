@@ -3,6 +3,18 @@ from pathlib import Path
 import unittest
 from tests import config_test_dir
 
+from tests._helpers_route import (
+    account as account_row,
+    digested_policy,
+    fixed_sha_policy,
+    lane as route_lane,
+    limits,
+    node_data,
+    orca_remote,
+    rating as route_rating,
+    review_delivery_env,
+    verified_writer,
+)
 from workro.policy import merge_repo_policies, policy_digest
 from workro.route import (
     ALLOWED_RATING_SOURCES,
@@ -29,15 +41,6 @@ ROUTE_ITEM_REQUIRED_KEYS = {
 }
 
 
-def verified_writer(family):
-    return {
-        "actual_family": family,
-        "verified": True,
-        "verified_by": "ledger",
-        "status": "verified",
-    }
-
-
 class RouteTest(unittest.TestCase):
     def test_no_model_read_rejected(self):
         result = route({"data": {"no_model_read": ["secret"]}}, {}, {}, "2026-12-09T00:00:00Z")
@@ -57,70 +60,31 @@ class RouteTest(unittest.TestCase):
 
     def test_phi_data_level_blocks_cloud_only_lanes(self):
         node = {
-            "id": "item-1",
-            "type": "review",
-            "risk": "normal",
-            "repo": "example/repo",
-            "data_level": "phi",
-            "stages": [{"name": "review"}],
-            "writer": verified_writer("google"),
-            "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+            "id": "item-1", "type": "review", "risk": "normal", "repo": "example/repo",
+            "data_level": "phi", "stages": [{"name": "review"}],
+            "writer": verified_writer("google"), "data": node_data(),
         }
         config = {
             "routing": {
-                "ratings": [{
-                    "id": "review-agy",
-                    "source": "owner line",
-                    "task_type": "review",
-                    "agent": "agy",
-                    "family": "google",
-                    "group": "google",
-                    "model": "gemini-2.5-pro",
-                    "effort": "high",
-                    "priority": 0,
-                }],
+                "ratings": [route_rating(
+                    "review-agy", task_type="review", agent="agy", family="google",
+                    group="google", model="gemini-2.5-pro",
+                )],
                 "groups": {"google": ["google"]},
                 "group_members": {"google": ["acct-c1"]},
             },
             "lanes": {
                 "stages": [{"name": "review", "placement_constraint": "any"}],
-                "lanes": [{
-                    "id": "agy-cloud",
-                    "agent": "agy",
-                    "account_lane": "agy",
-                    "placement": "agy_cloud",
-                    "priority": 0,
-                    "key": "direct",
-                    "status": "live",
-                    "entry": "entry",
-                    "submit_point": "submit",
-                    "reject_codes": [17],
-                    "probe": "probe",
-                }],
+                "lanes": [route_lane("agy-cloud", agent="agy", account_lane="agy", placement="agy_cloud")],
             },
-            "repo_policy": {
-                "version": 1,
-                "sha256": "a" * 64,
-                "repos": {"example/repo": {"local_only": False}},
-            },
-            "limits": {
-                "freshness_s": {"value": 600},
-                "local_workers": {"value": [2, 3]},
-                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
-                "external_procs": {"value": 12},
-            },
+            "repo_policy": fixed_sha_policy({"example/repo": {"local_only": False}}),
+            "limits": limits(),
         }
         snapshot = {
             "taken_at": "2026-12-09T00:00:00Z",
-            "accounts": [{
-                "lane": "agy",
-                "account": "acct-c1",
-                "family": "google",
-                "group": "google",
-                "paid": False,
-                "state": "enough",
-                "windows": {"5h": 80, "7d": 400},
-            }],
+            "accounts": [account_row(
+                "acct-c1", lane="agy", family="google", group="google", windows={"5h": 80, "7d": 400},
+            )],
             "key_allow": [],
             "local": {"state": "enough"},
         }
@@ -1046,66 +1010,35 @@ class RouteBoundaryTest(unittest.TestCase):
                     continue
                 cfg = {
                     "routing": {
-                        "ratings": [
-                            {
-                                "id": f"impl-{agent}",
-                                "source": "owner line",
-                                "task_type": "implement",
-                                "agent": agent,
-                                "family": family,
-                                "group": family,
-                                "model": model,
-                                "effort": "high",
-                                "priority": 0,
-                            }
-                        ],
+                        "ratings": [route_rating(
+                            f"impl-{agent}", task_type="implement", agent=agent, family=family,
+                            group=family, model=model,
+                        )],
                         "groups": {family: [family]},
                     },
                     "lanes": {
                         "stages": [{"name": "review", "placement_constraint": "any"}],
-                        "lanes": [
-                            {
-                                "id": f"{agent}-{remote_host}",
-                                "agent": agent,
-                                "account_lane": agent,
-                                "placement": remote_host,
-                                "priority": 0,
-                                "key": "key-a",
-                                "status": "live",
-                                "entry": "fixture entry",
-                                "submit_point": "fixture submit",
-                                "reject_codes": [17],
-                                "probe": "fixture probe",
-                            }
-                        ]
+                        "lanes": [route_lane(
+                            f"{agent}-{remote_host}", agent=agent, account_lane=agent,
+                            placement=remote_host, key="key-a", entry="fixture entry",
+                            submit_point="fixture submit", probe="fixture probe",
+                        )],
                     },
                     "repo_policy": self.x["config"]["repo_policy"],
                     "limits": self.x["config"]["limits"],
                 }
                 snap = {
                     "taken_at": self.x["now"],
-                    "accounts": [
-                        {
-                            "lane": agent,
-                            "account": acct,
-                            "family": family,
-                            "group": family,
-                            "paid": False,
-                            "state": "enough",
-                            "windows": {"5h": 80, "7d": 80},
-                            "cooldown_until": None,
-                            "reset_at": None,
-                        }
-                    ],
+                    "accounts": [account_row(
+                        acct, lane=agent, family=family, group=family,
+                        windows={"5h": 80, "7d": 80}, cooldown_until=None, reset_at=None,
+                    )],
                     "key_allow": [{"key": "key-a", "account": acct, "model": model, "allowed": True}],
                     "local": {"state": "enough"},
                 }
                 node = {
-                    "id": "n-ban-check",
-                    "type": "implement",
-                    "risk": "normal",
-                    "repo": "example/repo",
-                    "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+                    "id": "n-ban-check", "type": "implement", "risk": "normal",
+                    "repo": "example/repo", "data": node_data(),
                 }
                 cfg["lanes"]["stages"] = self.x["config"]["lanes"]["stages"]
                 node["stages"] = [{"name": "review"}]
@@ -1115,73 +1048,22 @@ class RouteBoundaryTest(unittest.TestCase):
 
     def test_agy_claude_5h_threshold_rule(self):
         node = {
-            "id": "n-agy-claude",
-            "type": "review",
-            "risk": "normal",
-            "repo": "example/repo",
-            "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
-            "writer": verified_writer("openai"),
+            "id": "n-agy-claude", "type": "review", "risk": "normal", "repo": "example/repo",
+            "data": node_data(), "writer": verified_writer("openai"),
         }
         cfg = {
             "routing": {
-                "ratings": [
-                    {
-                        "id": "review-claude",
-                        "source": "owner line",
-                        "task_type": "review",
-                        "agent": "claude",
-                        "family": "anthropic",
-                        "group": "anthropic",
-                        "model": "claude-sonnet-4-6",
-                        "effort": "high",
-                        "priority": 0,
-                    }
-                ],
+                "ratings": [route_rating(
+                    "review-claude", task_type="review", agent="claude", family="anthropic",
+                    group="anthropic", model="claude-sonnet-4-6",
+                )],
                 "groups": {"anthropic": ["anthropic"]},
             },
-            "lanes": {
-                "lanes": [
-                    {
-                        "id": "claude-cloud",
-                        "agent": "claude",
-                        "account_lane": "claude",
-                        "placement": "claude_cloud",
-                        "priority": 0,
-                        "key": "key-a",
-                        "status": "stopped",
-                        "entry": "claude --cloud",
-                        "submit_point": "dispatch accepted",
-                        "reject_codes": [17],
-                        "probe": "probe",
-                    },
-                    {
-                        "id": "agy-claude",
-                        "agent": "claude",
-                        "account_lane": "agy",
-                        "placement": "local",
-                        "priority": 1,
-                        "key": "key-a",
-                        "status": "live",
-                        "entry": "orca orchestration worker-start",
-                        "submit_point": "dispatch accepted",
-                        "reject_codes": [17],
-                        "probe": "probe",
-                    },
-                    {
-                        "id": "claude-local",
-                        "agent": "claude",
-                        "account_lane": "claude",
-                        "placement": "local",
-                        "priority": 3,
-                        "key": "key-a",
-                        "status": "live",
-                        "entry": "orca orchestration worker-start",
-                        "submit_point": "dispatch accepted",
-                        "reject_codes": [17],
-                        "probe": "probe",
-                    },
-                ]
-            },
+            "lanes": {"lanes": [
+                route_lane("claude-cloud", agent="claude", account_lane="claude", placement="claude_cloud", priority=0, key="key-a", status="stopped", entry="claude --cloud", submit_point="dispatch accepted", probe="probe"),
+                route_lane("agy-claude", agent="claude", account_lane="agy", placement="local", priority=1, key="key-a", entry="orca orchestration worker-start", submit_point="dispatch accepted", probe="probe"),
+                route_lane("claude-local", agent="claude", account_lane="claude", placement="local", priority=3, key="key-a", entry="orca orchestration worker-start", submit_point="dispatch accepted", probe="probe"),
+            ]},
             "repo_policy": self.x["config"]["repo_policy"],
             "readings_map": self.x["config"]["readings_map"],
             "limits": {
@@ -1195,28 +1077,8 @@ class RouteBoundaryTest(unittest.TestCase):
         snap = {
             "taken_at": self.x["now"],
             "accounts": [
-                {
-                    "lane": "agy",
-                    "account": "acct-agy-c1",
-                    "family": "anthropic",
-                    "group": "anthropic",
-                    "paid": False,
-                    "state": "enough",
-                    "windows": {"5h": 31, "7d": 70},
-                    "cooldown_until": None,
-                    "reset_at": None,
-                },
-                {
-                    "lane": "claude",
-                    "account": "acct-claude-1",
-                    "family": "anthropic",
-                    "group": "anthropic",
-                    "paid": False,
-                    "state": "enough",
-                    "windows": {"5h": 90, "7d": 90},
-                    "cooldown_until": None,
-                    "reset_at": None,
-                },
+                account_row("acct-agy-c1", lane="agy", family="anthropic", group="anthropic", windows={"5h": 31, "7d": 70}, cooldown_until=None, reset_at=None),
+                account_row("acct-claude-1", lane="claude", family="anthropic", group="anthropic", windows={"5h": 90, "7d": 90}, cooldown_until=None, reset_at=None),
             ],
             "key_allow": [
                 {"key": "key-a", "account": "acct-agy-c1", "model": "claude-sonnet-4-6", "allowed": True},
@@ -1296,12 +1158,7 @@ class RouteBoundaryTest(unittest.TestCase):
         self.assertNotEqual(self.run_route()["account"], "acct-paid")
 
     def test_p2_none_freshness_local_round_fail_closed(self):
-        valid_limits = {
-            "freshness_s": {"value": 600},
-            "local_workers": {"value": [2, 3]},
-            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
-            "external_procs": {"value": 12},
-        }
+        valid_limits = limits()
         for bad_limits in (None, {}):
             self.x["config"]["limits"] = bad_limits
             self.assertIn("plane_caps.value", self.run_route()["reason"])
@@ -2072,20 +1929,27 @@ class RouteDirectLaneTest(unittest.TestCase):
                 x["snapshot"]["accounts"][0]["account"] = account
                 self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["reason"], "readings_invalid")
 
-    def test_direct_lane_exhausted_diagnostic(self):
-        x = self._fixture()
-        x["snapshot"]["accounts"][0]["state"] = "exhausted"
-        self.assertNotIn("key_allows_only_exhausted", self._assert_excluded(x, "capacity_exhausted"))
-
-    def test_direct_lane_rating_source_gate(self):
-        x = self._fixture()
-        x["config"]["routing"]["ratings"][0]["source"] = "untrusted"
-        self._assert_excluded(x, "capability_unrated")
-
-    def test_direct_lane_writer_family_gate(self):
-        x = self._fixture()
-        x["node"]["writer"] = verified_writer("google")
-        self._assert_excluded(x, "writer_family")
+    def test_direct_lane_single_reason_gates(self):
+        cases = (
+            ("exhausted", "capacity_exhausted"),
+            ("untrusted_source", "capability_unrated"),
+            ("writer_family", "writer_family"),
+            ("forbidden", "lane_forbidden"),
+        )
+        for name, reason in cases:
+            with self.subTest(name=name):
+                x = self._fixture(status="forbidden") if name == "forbidden" else self._fixture()
+                if name == "exhausted":
+                    x["snapshot"]["accounts"][0]["state"] = "exhausted"
+                    self.assertNotIn("key_allows_only_exhausted", self._assert_excluded(x, reason))
+                elif name == "untrusted_source":
+                    x["config"]["routing"]["ratings"][0]["source"] = "untrusted"
+                    self._assert_excluded(x, reason)
+                elif name == "writer_family":
+                    x["node"]["writer"] = verified_writer("google")
+                    self._assert_excluded(x, reason)
+                else:
+                    self._assert_excluded(x, reason)
 
     def test_direct_lane_placement_gates(self):
         for placement, constraint, expected in (
@@ -2100,9 +1964,6 @@ class RouteDirectLaneTest(unittest.TestCase):
                 if constraint == "local_only":
                     x["node"]["data"]["task_local_only"] = True
                 self._assert_excluded(x, expected)
-
-    def test_direct_lane_forbidden_status_gate(self):
-        self._assert_excluded(self._fixture(status="forbidden"), "lane_forbidden")
 
     def test_agy_account_duplicate_same_lane_account_group_invalid(self):
         x = self._fixture()
@@ -2132,19 +1993,7 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
         writer_family="openai",
         bundle_assign=False,
     ):
-        lanes = [{
-            "id": "cursor-local",
-            "agent": "cursor",
-            "account_lane": "cursor",
-            "placement": "local",
-            "priority": 0,
-            "key": "direct",
-            "status": "live",
-            "entry": "cursor-agent",
-            "submit_point": "submit",
-            "reject_codes": [17],
-            "probe": "probe",
-        }]
+        lanes = [route_lane("cursor-local", agent="cursor", account_lane="cursor", entry="cursor-agent")]
         rmap_lanes = {
             "cursor": {"group": "cursor", "required_windows": ["cursor_models"]},
         }
@@ -2155,36 +2004,12 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
             "cursor": [a["account"] for a in accounts if a.get("group") == "cursor"] or ["acct-cur-1"],
         }
         if include_grok_lane:
-            lanes.append({
-                "id": "grok-local",
-                "agent": "grok",
-                "account_lane": "grok",
-                "placement": "local",
-                "priority": 1,
-                "key": "direct",
-                "status": "live",
-                "entry": "grok",
-                "submit_point": "submit",
-                "reject_codes": [17],
-                "probe": "probe",
-            })
+            lanes.append(route_lane("grok-local", agent="grok", account_lane="grok", priority=1, entry="grok"))
             rmap_lanes["grok"] = {"group": "xai", "required_windows": ["7d"]}
             groups["xai"] = ["xai"]
             group_members["xai"] = [a["account"] for a in accounts if a.get("group") == "xai"] or ["acct-grok-1"]
         if include_codex_lane:
-            lanes.append({
-                "id": "codex-local",
-                "agent": "codex",
-                "account_lane": "codex",
-                "placement": "local",
-                "priority": 0,
-                "key": "direct",
-                "status": "live",
-                "entry": "codex",
-                "submit_point": "submit",
-                "reject_codes": [17],
-                "probe": "probe",
-            })
+            lanes.append(route_lane("codex-local", agent="codex", account_lane="codex", entry="codex"))
             rmap_lanes["codex"] = {"group": "openai", "required_windows": ["5h", "7d"]}
             groups["openai"] = ["openai"]
             group_members["openai"] = [a["account"] for a in accounts if a.get("group") == "openai"] or ["acct-oai-1"]
@@ -2207,7 +2032,7 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
             "risk": risk,
             "repo": "example/repo",
             "stages": [{"name": node_type}],
-            "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+            "data": node_data(),
         }
         if bundle_assign:
             node["bundle_assign"] = True
@@ -2220,17 +2045,8 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
                 "stages": [{"name": node_type, "placement_constraint": "any"}],
                 "lanes": lanes,
             },
-            "repo_policy": {
-                "version": 1,
-                "sha256": "a" * 64,
-                "repos": {"example/repo": {"local_only": False}},
-            },
-            "limits": {
-                "freshness_s": {"value": 600},
-                "local_workers": {"value": [2, 3]},
-                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
-                "external_procs": {"value": 12},
-            },
+            "repo_policy": fixed_sha_policy({"example/repo": {"local_only": False}}),
+            "limits": limits(),
             "readings_map": {"lanes": rmap_lanes, "providers": {}, "valid": True},
         }
         snapshot = {
@@ -2243,58 +2059,24 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
 
     @staticmethod
     def _cursor_account(name, *, state="enough", pct=80):
-        return {
-            "lane": "cursor",
-            "account": name,
-            "family": "cursor",
-            "group": "cursor",
-            "paid": False,
-            "state": state,
-            "windows": {"cursor_models": pct},
-        }
+        return account_row(name, lane="cursor", family="cursor", group="cursor", state=state, windows={"cursor_models": pct})
 
     @staticmethod
     def _grok_account(name, *, state="enough", pct=80):
-        return {
-            "lane": "grok",
-            "account": name,
-            "family": "xai",
-            "group": "xai",
-            "paid": False,
-            "state": state,
-            "windows": {"7d": pct},
-        }
+        return account_row(name, lane="grok", family="xai", group="xai", state=state, windows={"7d": pct})
 
     @staticmethod
     def _codex_account(name, *, state="enough", pct=80):
-        return {
-            "lane": "codex",
-            "account": name,
-            "family": "openai",
-            "group": "openai",
-            "paid": False,
-            "state": state,
-            "windows": {"5h": pct, "7d": pct},
-        }
+        return account_row(name, lane="codex", family="openai", group="openai", state=state, windows={"5h": pct, "7d": pct})
 
     @staticmethod
     def _rating(rid, agent, family, group, model, *, priority=0, task_type="review", roles=None, tiers=None):
-        entry = {
-            "id": rid,
-            "source": "owner line",
-            "task_type": task_type,
-            "agent": agent,
-            "family": family,
-            "group": group,
-            "model": model,
-            "effort": "high",
-            "priority": priority,
-        }
+        extra = {}
         if roles is not None:
-            entry["roles"] = roles
+            extra["roles"] = roles
         if tiers is not None:
-            entry["tiers"] = tiers
-        return entry
+            extra["tiers"] = tiers
+        return route_rating(rid, task_type=task_type, agent=agent, family=family, group=group, model=model, priority=priority, **extra)
 
     def test_model_families_absent_keeps_routing_unchanged(self):
         """Acceptance (1): with no model_families map, existing routing behavior is unchanged."""
@@ -2574,248 +2356,8 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
 class ReviewPlacementDeliveryTest(unittest.TestCase):
     NOW = "2026-12-09T17:49:36+00:00"
 
-    def _build_env(
-        self,
-        *,
-        node_type="review",
-        risk="normal",
-        writer_family="openai",
-        local_state="exhausted",
-        include_local_review_lanes=True,
-        extra_non_local_lanes=None,
-        include_second_local_family=False,
-    ):
-        ratings = [
-            {
-                "id": "review-agy",
-                "source": "owner line",
-                "task_type": "review",
-                "agent": "agy",
-                "family": "google",
-                "group": "google",
-                "model": "gemini-2.5-pro",
-                "effort": "high",
-                "priority": 0,
-            },
-            {
-                "id": "review-codex",
-                "source": "owner line",
-                "task_type": "review",
-                "agent": "codex",
-                "family": "openai",
-                "group": "openai",
-                "model": "gpt-5.4",
-                "effort": "high",
-                "priority": 1,
-            },
-            {
-                "id": "review-grok",
-                "source": "owner line",
-                "task_type": "review",
-                "agent": "grok",
-                "family": "xai",
-                "group": "xai",
-                "model": "grok-4",
-                "effort": "high",
-                "priority": 2,
-            },
-            {
-                "id": "implement-agy",
-                "source": "owner line",
-                "task_type": "implement",
-                "agent": "agy",
-                "family": "google",
-                "group": "google",
-                "model": "gemini-2.5-pro",
-                "effort": "high",
-                "priority": 0,
-            },
-        ]
-        lanes = [
-            {
-                "id": "agy-cloud",
-                "agent": "agy",
-                "account_lane": "agy",
-                "placement": "agy_cloud",
-                "priority": 0,
-                "key": "direct",
-                "status": "live",
-                "entry": "scripts/cloud/agy-dispatch.sh",
-                "submit_point": "remote_dispatch_invoked",
-                "reject_codes": [17],
-                "probe": "fixture probe",
-            },
-        ]
-        if extra_non_local_lanes:
-            lanes.extend(extra_non_local_lanes)
-        if include_local_review_lanes:
-            lanes.extend([
-                {
-                    "id": "codex-local",
-                    "agent": "codex",
-                    "account_lane": "codex",
-                    "placement": "local",
-                    "priority": 3,
-                    "key": "direct",
-                    "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "dispatch accepted",
-                    "reject_codes": [17],
-                    "probe": "fixture probe",
-                },
-                {
-                    "id": "grok-local",
-                    "agent": "grok",
-                    "account_lane": "grok",
-                    "placement": "local",
-                    "priority": 3,
-                    "key": "direct",
-                    "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "dispatch accepted",
-                    "reject_codes": [17],
-                    "probe": "fixture probe",
-                },
-            ])
-        groups = {"google": ["google"], "openai": ["openai"], "xai": ["xai"]}
-        group_members = {"google": ["acct-c1"], "openai": ["acct-a1"], "xai": ["acct-b1"]}
-        accounts = [
-            {
-                "lane": "agy",
-                "account": "acct-c1",
-                "family": "google",
-                "group": "google",
-                "paid": False,
-                "state": "enough",
-                "windows": {"5h": 80, "7d": 80},
-                "cooldown_until": None,
-                "reset_at": None,
-            },
-            {
-                "lane": "codex",
-                "account": "acct-a1",
-                "family": "openai",
-                "group": "openai",
-                "paid": False,
-                "state": "enough",
-                "windows": {"5h": 80, "7d": 80},
-                "cooldown_until": None,
-                "reset_at": None,
-            },
-            {
-                "lane": "grok",
-                "account": "acct-b1",
-                "family": "xai",
-                "group": "xai",
-                "paid": False,
-                "state": "enough",
-                "windows": {"5h": 80, "7d": 80},
-                "cooldown_until": None,
-                "reset_at": None,
-            },
-        ]
-        if include_second_local_family:
-            ratings.append({
-                "id": "review-claude",
-                "source": "owner line",
-                "task_type": "review",
-                "agent": "claude",
-                "family": "anthropic",
-                "group": "anthropic",
-                "model": "claude-sonnet-4-6",
-                "effort": "high",
-                "priority": 3,
-            })
-            lanes.append({
-                "id": "claude-local",
-                "agent": "claude",
-                "account_lane": "claude",
-                "placement": "local",
-                "priority": 3,
-                "key": "direct",
-                "status": "live",
-                "entry": "orca orchestration worker-start",
-                "submit_point": "dispatch accepted",
-                "reject_codes": [17],
-                "probe": "fixture probe",
-            })
-            groups["anthropic"] = ["anthropic"]
-            group_members["anthropic"] = ["acct-d1"]
-            accounts.append({
-                "lane": "claude",
-                "account": "acct-d1",
-                "family": "anthropic",
-                "group": "anthropic",
-                "paid": False,
-                "state": "enough",
-                "windows": {"5h": 80, "7d": 80},
-                "cooldown_until": None,
-                "reset_at": None,
-            })
-
-        legacy = {"repos": {"example/repo": {"local_only": False}}}
-        repo_policy = {
-            "version": 1,
-            "sha256": "",
-            "repos": {"example/repo": {"local_only": False}},
-            "legacy_policy": legacy,
-        }
-        repo_policy["sha256"] = policy_digest(repo_policy)
-        stage_name = "review" if node_type == "review" else "build"
-        node = {
-            "id": f"n-c27-{node_type}",
-            "type": node_type,
-            "risk": risk,
-            "repo": "example/repo",
-            "stages": [{"name": stage_name}],
-            "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
-        }
-        if node_type == "review":
-            node["writer"] = verified_writer(writer_family)
-
-        config = {
-            "routing": {
-                "ratings": ratings,
-                "groups": groups,
-                "group_members": group_members,
-            },
-            "lanes": {
-                "stages": [
-                    {"name": "build", "placement_constraint": "any"},
-                    {"name": "review", "placement_constraint": "any"},
-                ],
-                "lanes": lanes,
-            },
-            "repo_policy": repo_policy,
-            "limits": {
-                "freshness_s": {"value": 600},
-                "local_workers": {"value": [2, 3]},
-                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
-                "external_procs": {"value": 12},
-                "agy_claude_5h_percent": {"value": 30},
-            },
-            "readings_map": {
-                "lanes": {
-                    "agy": {"group": "google", "required_windows": ["5h", "7d"]},
-                    "codex": {"group": "openai", "required_windows": ["5h", "7d"]},
-                    "grok": {"group": "xai", "required_windows": ["7d"]},
-                    "claude": {"group": "anthropic", "required_windows": ["5h", "7d"]},
-                },
-                "providers": {},
-                "valid": True,
-            },
-        }
-        snapshot = {
-            "taken_at": self.NOW,
-            "accounts": accounts,
-            "key_allow": [],
-            "local": {
-                "active_workers": 3 if local_state == "exhausted" else 1,
-                "external_procs": 2,
-                "state": local_state,
-            },
-        }
-        return node, config, snapshot
+    def _build_env(self, **kwargs):
+        return review_delivery_env(now=self.NOW, **kwargs)
 
     def test_deliverable_review_placements_constant(self):
         from workro.route import DELIVERABLE_REVIEW_PLACEMENTS
@@ -3528,12 +3070,9 @@ class RunPlacementConstraintTests(unittest.TestCase):
         from tests.replay_helpers import REPLAY_READINGS_MAP
 
         legacy = {"repos": {"example/repo": {"local_only": False, "repo_class": "normal"}}}
-        repo_policy = {
-            "version": 1,
-            "repos": {"example/repo": {"local_only": False, "repo_class": "normal"}},
-            "legacy_policy": legacy,
-        }
-        repo_policy["sha256"] = policy_digest(repo_policy)
+        repo_policy = digested_policy(
+            {"example/repo": {"local_only": False, "repo_class": "normal"}}, legacy=legacy,
+        )
         return {
             "now": "2026-12-10T00:05:00Z",
             "node": {
@@ -3543,26 +3082,14 @@ class RunPlacementConstraintTests(unittest.TestCase):
                 "repo": "example/repo",
                 "data_level": "normal",
                 "stages": [{"name": "build"}],
-                "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+                "data": node_data(),
             },
             "config": {
                 "repo_policy": repo_policy,
                 "legacy_repo_policy": legacy,
                 "readings_map": REPLAY_READINGS_MAP,
-                "limits": {
-                    "freshness_s": {"value": 600},
-                    "local_workers": {"value": [2, 3]},
-                    "plane_caps": {"value": {"cloud": 3, "local": 3, "remote": 3, "vm": 3}},
-                    "external_procs": {"value": 99},
-                },
-                "orca_remote": {
-                    "enabled": True,
-                    "command": "orca",
-                    "environment": "remote-a-env",
-                    "agents": ["codex", "grok"],
-                    "repo_selectors": {"example/repo": "id:proj-r1"},
-                    "worker_identity": {"name": "Workro", "email": "workro@localhost"},
-                },
+                "limits": limits(external_procs=99, plane_caps={"cloud": 3, "local": 3, "remote": 3, "vm": 3}),
+                "orca_remote": orca_remote(agents=["codex", "grok"]),
                 "routing": {
                     "ratings": [
                         {"id": "impl-codex", "source": "owner line", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-5.4", "effort": "high", "priority": 0},
@@ -3714,8 +3241,7 @@ class RunPlacementConstraintTests(unittest.TestCase):
         # 7. repo-policy local_only refuses remote constraint (never falls back to local).
         fx_pol = self._fixture()
         legacy_lo = {"repos": {"example/repo": {"local_only": True, "repo_class": "normal"}}}
-        rp_lo = {"version": 1, "repos": {"example/repo": {"local_only": True, "repo_class": "normal"}}, "legacy_policy": legacy_lo}
-        rp_lo["sha256"] = policy_digest(rp_lo)
+        rp_lo = digested_policy({"example/repo": {"local_only": True, "repo_class": "normal"}}, legacy=legacy_lo)
         fx_pol["config"]["repo_policy"] = rp_lo
         fx_pol["config"]["legacy_repo_policy"] = legacy_lo
         res_pol = route(fx_pol["node"], fx_pol["config"], fx_pol["snapshot"], fx_pol["now"], placement_constraint="grok-remote")
@@ -3769,12 +3295,9 @@ class UnconstrainedRemoteACandidateTests(unittest.TestCase):
 
     def _fixture(self, *, grok_key="gateway", orca_agents=("codex", "grok"), key_allow=True):
         legacy = {"repos": {"example/repo": {"local_only": False, "repo_class": "normal"}}}
-        repo_policy = {
-            "version": 1,
-            "repos": {"example/repo": {"local_only": False, "repo_class": "normal"}},
-            "legacy_policy": legacy,
-        }
-        repo_policy["sha256"] = policy_digest(repo_policy)
+        repo_policy = digested_policy(
+            {"example/repo": {"local_only": False, "repo_class": "normal"}}, legacy=legacy,
+        )
         effort = {"small": "medium", "normal": "high", "high": "xhigh"}
         allow = []
         if key_allow:
@@ -3794,7 +3317,7 @@ class UnconstrainedRemoteACandidateTests(unittest.TestCase):
                 "repo": "example/repo",
                 "data_level": "normal",
                 "stages": [{"name": "build"}],
-                "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+                "data": node_data(),
             },
             "config": {
                 "repo_policy": repo_policy,
@@ -3809,20 +3332,8 @@ class UnconstrainedRemoteACandidateTests(unittest.TestCase):
                     "providers": {},
                     "valid": True,
                 },
-                "limits": {
-                    "freshness_s": {"value": 600},
-                    "local_workers": {"value": [2, 3]},
-                    "plane_caps": {"value": {"cloud": 3, "local": 3, "remote": 3, "vm": 3}},
-                    "external_procs": {"value": 99},
-                },
-                "orca_remote": {
-                    "enabled": True,
-                    "command": "orca",
-                    "environment": "remote-a-env",
-                    "agents": list(orca_agents),
-                    "repo_selectors": {"example/repo": "id:proj-r1"},
-                    "worker_identity": {"name": "Workro", "email": "workro@localhost"},
-                },
+                "limits": limits(external_procs=99, plane_caps={"cloud": 3, "local": 3, "remote": 3, "vm": 3}),
+                "orca_remote": orca_remote(agents=orca_agents),
                 "routing": {
                     "ratings": [
                         {"id": "implement-agy", "source": "owner line", "task_type": "implement", "agent": "agy", "family": "google", "group": "google", "model": "gemini-4-neon", "effort": "high", "priority": 0},
@@ -3907,23 +3418,19 @@ def _spread_lane(lane_id, agent, placement, priority, status="live"):
 
 def _spread_account(agent, weekly, account):
     family = _SPREAD_FAMILY[agent]
-    return {
-        "lane": agent, "account": account, "family": family, "group": family,
-        "paid": False, "state": "enough", "windows": {"5h": 80, "7d": weekly},
-        "cooldown_until": None, "reset_at": None,
-    }
+    return account_row(
+        account, lane=agent, family=family, group=family,
+        windows={"5h": 80, "7d": weekly}, cooldown_until=None, reset_at=None,
+    )
 
 
 def _spread_env(lanes, accounts, lane_caps=None):
     from tests.replay_helpers import REPLAY_READINGS_MAP
 
     legacy = {"repos": {"example/repo": {"local_only": False, "repo_class": "normal"}}}
-    repo_policy = {
-        "version": 1,
-        "repos": {"example/repo": {"local_only": False, "repo_class": "normal"}},
-        "legacy_policy": legacy,
-    }
-    repo_policy["sha256"] = policy_digest(repo_policy)
+    repo_policy = digested_policy(
+        {"example/repo": {"local_only": False, "repo_class": "normal"}}, legacy=legacy,
+    )
     agents = []
     for lane in lanes:
         if lane.get("status") == "live" and lane["agent"] not in agents:
@@ -3952,7 +3459,7 @@ def _spread_env(lanes, accounts, lane_caps=None):
         limits["max_inflight_dispatches_by_lane"] = lane_caps
     node = {
         "id": "impl-1", "type": "implement", "risk": "small", "repo": "example/repo", "stage": "build",
-        "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+        "data": node_data(),
     }
     config = {
         "repo_policy": repo_policy, "legacy_repo_policy": legacy, "readings_map": REPLAY_READINGS_MAP,
