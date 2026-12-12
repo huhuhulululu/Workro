@@ -63,7 +63,7 @@ def _graph_fail(message, code):
     raise GraphError(message, code=code)
 def _require(ok, message, code):
     if not ok:
-        _graph_fail(message, code)
+        _graph_fail(message() if callable(message) else message, code)
 def _collection(value, nid, label, code, kind):
     if value is None:
         value = kind()
@@ -162,11 +162,11 @@ def validate_owned_entry(raw_entry, *, strict_canonical=False):
     return raw_entry if strict_canonical else norm
 
 def is_needs_human_receipt(event):
-    reason = (event.get("reason") or "").split(":", 1)[0]
     return event.get("type") == "receipt" and (
         event.get("status") == "needs_human"
         or (event.get("status") == "backpressure" and event.get("state") == "retryable_failed"
-            and event.get("exit_code") == 20 and reason == "needs_human")
+            and event.get("exit_code") == 20
+            and (event.get("reason") or "").split(":", 1)[0] == "needs_human")
     )
 def _event_matches(ev, kind, statuses, **bound):
     if ev.get("type") != kind or ev.get("status") not in statuses:
@@ -439,14 +439,14 @@ def _validate_implement_size_reuses(node, size):
     if node.get("type") != "implement" or not isinstance(size, dict) or not size:
         return
     if "reuses" in size:
-        _require(isinstance(size["reuses"], list), f"implement node {node['id']!r} size.reuses must be a list", "missing_reuses_declaration")
+        _require(isinstance(size["reuses"], list), lambda: f"implement node {node['id']!r} size.reuses must be a list", "missing_reuses_declaration")
         return
     _graph_fail(f"implement node {node['id']!r} missing mandatory size.reuses", "missing_reuses_declaration")
 def _validate_repo_for_owned_files(node, owned_files):
     if not owned_files:
         return
     repo = node.get("repo")
-    _require(isinstance(repo, str) and bool(repo.strip()), f"node {node['id']!r} with owned_files requires non-empty repo", "missing_repo")
+    _require(isinstance(repo, str) and bool(repo.strip()), lambda: f"node {node['id']!r} with owned_files requires non-empty repo", "missing_repo")
 def _node_feature_key(node):
     return _stripped(node.get("feature")) or _stripped(node.get("graph")) or node["id"]
 def _normalize_sha256(val):
@@ -470,15 +470,15 @@ def _validate_approval_record(record, plan_sha, node, *, now=None):
         _graph_fail("approval expired", "approval_expired")
 def _validate_implement_provenance(node, *, approved_plans=None, now=None):
     source = node.get("source")
-    _require(isinstance(source, dict), f"implement node {node['id']!r} missing source provenance", "missing_plan_provenance")
+    _require(isinstance(source, dict), lambda: f"implement node {node['id']!r} missing source provenance", "missing_plan_provenance")
     plan_sha = _normalize_sha256(source.get("plan_sha256"))
-    _require(plan_sha is not None, f"implement node {node['id']!r} missing valid 64-hex plan_sha256", "invalid_plan_sha256")
+    _require(plan_sha is not None, lambda: f"implement node {node['id']!r} missing valid 64-hex plan_sha256", "invalid_plan_sha256")
     approval = source.get("approval")
     if approval is None:
         _graph_fail(f"implement node {node['id']!r} missing approval reference", "missing_approval")
     if isinstance(approval, str):
         approval_id = approval.strip()
-        _require(approval_id, f"implement node {node['id']!r} has empty approval reference", "missing_approval")
+        _require(approval_id, lambda: f"implement node {node['id']!r} has empty approval reference", "missing_approval")
         if approved_plans is not None:
             record = approved_plans.get(approval_id)
             _require(isinstance(record, dict), f"approval {approval_id!r} not found in approved_plans", "approval_not_found")
