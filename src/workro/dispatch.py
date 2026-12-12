@@ -829,10 +829,11 @@ def dispatch_node(
         return None
 
     if target_placement != "local":
-        if target_placement == cursor_cloud.PLACEMENT and node_type == "review": return _refuse_dispatch("cloud_review_not_routed")
+        cloud_placement = target_placement in cursor_cloud._CLOUD_ROWS
+        if cloud_placement and node_type == "review": return _refuse_dispatch("cloud_review_not_routed")
         # A rework checkout must take precedence over the configured remote default base.
         remote_node = dict(node, base=resolved_base) if is_rework else node
-        exec_fn = cursor_cloud.execute_cursor_cloud if target_placement == cursor_cloud.PLACEMENT else remote_dispatch.execute_remote
+        exec_fn = cursor_cloud.execute_cursor_cloud if cloud_placement else remote_dispatch.execute_remote
     else:
         lane_cfg, local_cfg, _, _, env_err = exec_local.resolve_dispatch_environment(validated, exec_config=cfg, require_limits=True)
         if env_err is not None or lane_cfg is None or local_cfg is None: return _refuse_dispatch(env_err or "invalid_config")

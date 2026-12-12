@@ -50,6 +50,7 @@ _KNOWN_REMOTE_PLACEMENTS: FrozenSet[str] = frozenset({
     "vm_pro",
     "agy_cloud",
     "cursor_cloud",
+    "claude_cloud",
 })
 
 

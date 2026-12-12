@@ -1045,7 +1045,8 @@ def main(argv=None, runner=None, gateway_runner=None):
                     "reason": err or "not_submitted",
                 })
             cmd_runner = workro_dispatch.adapt_command_runner(runner)
-            if placement == cursor_cloud.PLACEMENT:
+            cloud_placement = placement in cursor_cloud._CLOUD_ROWS
+            if cloud_placement:
                 owned = (_find_node_context(events, ledger, args.node_id)[1] or {}).get("owned_files")
                 cres = cursor_cloud.collect_cursor_cloud(execution, ledger=ledger, placement=placement, git_runner=cmd_runner, owned_files=owned)
             else:
@@ -1057,7 +1058,7 @@ def main(argv=None, runner=None, gateway_runner=None):
             pending = is_orca and remote_dispatch.has_pending_orca_release(post_events, args.node_id)
             retryable = (not has_unknown) and (
                 cres.exit_code == 24 or (is_orca and (cres.reason in ("waiting_on_human", "collect_ls_remote_failed") or pending))
-                or (placement == cursor_cloud.PLACEMENT and cres.outcome == "timeout")
+                or (cloud_placement and cres.outcome == "timeout")
             )
             return _emit_result(0 if status == "completed" else 1, {
                 "retryable": retryable, "collected": status == "completed", "status": status, "outcome": cres.outcome,

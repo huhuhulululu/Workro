@@ -1,6 +1,6 @@
-"""Thin cursor_cloud placement adapter over operator-configured dispatch script and git ls-remote."""
+"""Shared cloud placement adapter (cursor_cloud and claude_cloud) over a dispatch script and git ls-remote."""
 from __future__ import annotations
-import contextlib, dataclasses, hashlib, hmac, math, os, pathlib, re, secrets, stat, subprocess, tempfile, time
+import contextlib, dataclasses, hashlib, hmac, json, math, os, pathlib, re, secrets, stat, subprocess, tempfile, time
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 from . import accept, exec_local, ledger as _ledger, load_telemetry, policy, remote_adapter, remote_dispatch, rule_bundle, vm_adapter
 PLACEMENT, SUBMIT_POINT, DEFAULT_POLL_S, DEFAULT_WAIT_TIMEOUT_S = "cursor_cloud", "cursor_cloud_dispatch_invoked", 15.0, remote_dispatch.DEFAULT_COLLECT_TIMEOUT_S
@@ -20,8 +20,33 @@ _ENV_ALLOW = frozenset({"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", 
 _valid_poll_s, _valid_sha = (lambda v: type(v) in (int, float) and math.isfinite(v) and 0 < v <= 3600.0), (lambda raw: s if (s := accept._normalize_git_sha(raw)) and s.strip("0") else None)
 _valid_agent_id = lambda v: type(v) is str and ".." not in v and bool(_AGENT_ID_RE.fullmatch(v)) and not exec_local._contains_sensitive_ledger_value(v)
 _valid_cursor_model = lambda m: exec_local._is_canonical_str(m) and m.lower().startswith(("composer", "grok")) and "fast" not in m.lower()
+_CLOUD_ROWS = {"cursor_cloud": ("cursor", "cursor_cloud", "cursor_cloud_dispatch_invoked", ""), "claude_cloud": ("claude", "claude_cloud", "claude_cloud_dispatch_invoked", "claude-cloud")}
+_CLAUDE_ALIAS = frozenset({"sonnet", "opus", "haiku", "opusplan", "sonnet[1m]", "opus[1m]", "haiku[1m]", "opusplan[1m]"})
+def _claude_catalog():
+    models = policy.load_catalog_models()
+    return frozenset(m for m in models if isinstance(m, str) and m.startswith("claude-")) if models else frozenset()
+def _claude_disabled(config_dir=None):
+    banned = set(exec_local.FORBIDDEN_MODELS)
+    doc = policy.load_json_config("routing.json", config_dir=config_dir)
+    if not isinstance(doc, dict) or (raw := doc.get("disabled_models")) is None: return banned
+    if not isinstance(raw, list): return None
+    for item in raw:
+        name = item.get("model") if isinstance(item, dict) else item
+        if not isinstance(name, str) or not name.strip(): return None
+        banned.add(name.strip().lower())
+    return banned
+def _valid_claude_model(m, config_dir=None) -> bool:
+    """Accept catalog claude-* ids and claude CLI aliases; reject unknown, fast, and disabled ids."""
+    if not exec_local._is_canonical_str(m) or any(ch.isspace() for ch in m): return False
+    low, banned = m.lower(), _claude_disabled(config_dir)
+    if banned is None or low != m or low in banned or "fast" in low: return False
+    return low in _CLAUDE_ALIAS or m in _claude_catalog()
 _has_sample_line = lambda text: any(ln.startswith(SAMPLE_PREFIX) and (r := ln[len(SAMPLE_PREFIX):].strip()) and not _BARE_UNINVOLVED_RE.fullmatch(r) for ln in text.splitlines()[:20])
 _clean_env = lambda base=None: {k: v for k, v in (os.environ if base is None else base).items() if k in _ENV_ALLOW and type(v) is str and "\x00" not in v}
+def _child_env(base=None, *, scrub_anthropic: bool = False):
+    """Allowlisted child env. claude_cloud also drops every ANTHROPIC_* name so only the subscription is used."""
+    src = os.environ if base is None else base
+    return {k: v for k, v in src.items() if k in _ENV_ALLOW and type(v) is str and "\x00" not in v and not (scrub_anthropic and k.startswith("ANTHROPIC_"))}
 _git_env = lambda home, ceiling: {**_clean_env(), **accept._GIT_ISOLATION_ENV, "GIT_NO_LAZY_FETCH": "1", "HOME": home, "TMPDIR": home, "GIT_CEILING_DIRECTORIES": ceiling}
 _wrap_git_runner = lambda fn: None if fn is None else (lambda argv, **kw: (r.returncode, r.stdout, r.stderr) if isinstance((r := fn(argv, **kw)), exec_local.CommandResult) else r)
 _CRED_REFUSE_ERRORS = frozenset({"tmpdir_inside_repo", "invalid_push_credential", "push_credential_host_mismatch"})
@@ -36,15 +61,16 @@ def _path_owned(path: str, owned_files: Sequence[str]) -> bool:
     if err or not lit or not accept.path_within_owned_files(lit, owned_files): return False
     segs = tuple(lit.split("/"))
     return any((np := accept._validate_owned_pattern(pat)[0]) is not None and accept._literal_path_matches_pattern(segs, tuple(np.split("/"))) for pat in owned_files)
-def _valid_script(raw: Any, check_exec: bool) -> Tuple[Optional[str], Optional[str]]:
+def _valid_script(raw: Any, check_exec: bool, *, tag: str = "cursor") -> Tuple[Optional[str], Optional[str]]:
+    bad, not_exec = f"invalid_{tag}_dispatch_script", f"{tag}_dispatch_script_not_executable"
     try: script = remote_adapter.validate_entry_path(raw)
-    except ValueError: return None, "invalid_cursor_dispatch_script"
+    except ValueError: return None, bad
     syms = accept._symlink_ancestors(script) if (os.path.isabs(script) and not exec_local._contains_secret_shape(script)) else None
-    if syms is None or any(s not in _SYS_SYMLINKS or os.path.realpath(s) != f"/private{s}" for s in syms): return None, "invalid_cursor_dispatch_script"
+    if syms is None or any(s not in _SYS_SYMLINKS or os.path.realpath(s) != f"/private{s}" for s in syms): return None, bad
     try: st = os.lstat(script)
-    except OSError: return (None, "cursor_dispatch_script_not_executable") if check_exec else (script, None)
-    if not stat.S_ISREG(st.st_mode): return None, "invalid_cursor_dispatch_script"
-    return (None, "cursor_dispatch_script_not_executable") if (check_exec and (not (st.st_mode & 0o111) or not os.access(script, os.X_OK))) else (script, None)
+    except OSError: return (None, not_exec) if check_exec else (script, None)
+    if not stat.S_ISREG(st.st_mode): return None, bad
+    return (None, not_exec) if (check_exec and (not (st.st_mode & 0o111) or not os.access(script, os.X_OK))) else (script, None)
 def _in_repo(path: str, roots: Sequence[str] = ()) -> bool:
     p = os.path.realpath(os.path.abspath(path))
     return _ledger._is_inside_git_work_tree(p) or any(p == (rr := os.path.realpath(os.path.abspath(r))) or p.startswith(rr + os.sep) for r in roots if r) or any(os.path.isfile(d / "HEAD") and os.path.isdir(d / "objects") for d in (pathlib.Path(p), *pathlib.Path(p).parents))
@@ -54,7 +80,7 @@ def _unlink_quiet(*paths: Optional[str]) -> None:
         with contextlib.suppress(FileNotFoundError): p and os.unlink(p)
 def is_rate_limit_receipt(event: Mapping[str, Any]) -> bool:
     return (
-        event.get("type") == "receipt" and event.get("placement") == PLACEMENT
+        event.get("type") == "receipt" and event.get("placement") in _CLOUD_ROWS
         and event.get("state") == "before_submit_point" and event.get("status") == "backpressure"
         and event.get("exit_code") in _RETRYABLE_CODES
     )
@@ -79,18 +105,19 @@ def _meta_path(state_dir: str, task_id: str, node_id: str, attempt_id: int) -> s
     p = os.path.join(state_dir, "cursor_meta", exec_local._safe_segment(task_id), exec_local._safe_segment(node_id), f"attempt-{attempt_id}.json")
     if not exec_local._is_within_dir(p, state_dir): raise exec_local.ExecLocalError("cursor meta escapes state_dir", code="path_escapes_state_dir")
     return p
-def load_cursor_cloud_config(config_dir=None, *, require_script: bool = True, check_exec: bool = False) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Load cursor_cloud settings strictly from WORKRO_CONFIG_DIR/local-exec.json."""
+def load_cursor_cloud_config(config_dir=None, *, require_script: bool = True, check_exec: bool = False, config_key: str = "cursor_cloud") -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Load cursor_cloud or claude_cloud settings strictly from WORKRO_CONFIG_DIR/local-exec.json."""
+    tag = "claude" if config_key == "claude_cloud" else "cursor"
     try: doc = exec_local._read_regular_json(policy.resolve_config_dir(config_dir) / "local-exec.json", missing_code="missing_exec_config", invalid_code="invalid_exec_config")
     except exec_local.ExecLocalError as exc: return None, exc.code
-    cc, cfg = doc.get("cursor_cloud"), {"dispatch_script": None, "base": None, "wait_timeout_s": DEFAULT_WAIT_TIMEOUT_S, "poll_s": DEFAULT_POLL_S}
-    if cc is None: return (None, "missing_cursor_cloud_config") if require_script else (cfg, None)
+    cc, cfg = doc.get(config_key), {"dispatch_script": None, "base": None, "wait_timeout_s": DEFAULT_WAIT_TIMEOUT_S, "poll_s": DEFAULT_POLL_S}
+    if cc is None: return (None, f"missing_{tag}_cloud_config") if require_script else (cfg, None)
     if type(cc) is not dict: return None, "invalid_exec_config"
     if (raw_s := cc.get("dispatch_script")) not in (None, ""):
-        cfg["dispatch_script"], serr = _valid_script(raw_s, check_exec)
+        cfg["dispatch_script"], serr = _valid_script(raw_s, check_exec, tag=tag)
         if serr: return None, serr
-    elif require_script: return None, "missing_cursor_dispatch_script"
-    for key, fn, ec in (("base", lambda v: v if remote_dispatch._valid_tok(v) else None, "invalid_cursor_base"), ("wait_timeout_s", lambda v: float(v) if remote_dispatch._valid_wait_timeout(v) else None, "invalid_wait_timeout_s"), ("poll_s", lambda v: float(v) if _valid_poll_s(v) else None, "invalid_poll_s")):
+    elif require_script: return None, f"missing_{tag}_dispatch_script"
+    for key, fn, ec in (("base", lambda v: v if remote_dispatch._valid_tok(v) else None, f"invalid_{tag}_base"), ("wait_timeout_s", lambda v: float(v) if remote_dispatch._valid_wait_timeout(v) else None, "invalid_wait_timeout_s"), ("poll_s", lambda v: float(v) if _valid_poll_s(v) else None, "invalid_poll_s")):
         if (raw := cc.get(key)) is not None:
             if (val := fn(raw)) is None: return None, ec
             cfg[key] = val
@@ -108,16 +135,30 @@ def _parse_dispatch_stdout(stdout: str, expected_branch: str) -> Tuple[Optional[
     if not aid or not _valid_agent_id(aid): return None, None, ("missing_cursor_agent" if not aid else "invalid_cursor_agent")
     if not br or br != expected_branch or not accept._is_valid_branch_name(br) or exec_local._contains_sensitive_ledger_value(br): return aid, None, ("missing_cursor_branch" if not br else "invalid_cursor_branch")
     return (aid, None, ("missing_cursor_url" if not url else "invalid_cursor_url")) if (not url or not url.startswith(("https://", "http://")) or any(ord(c) < 33 for c in url)) else (aid, br, None)
-def _failure_reason(rc: int, stderr: str, *, redact_literals: Sequence[str] = ()) -> str:
+def _claude_spec_document(dispatch: exec_local.DispatchRecord, start_sha: str, branch: str, prompt: str) -> str:
+    sample = DEFAULT_SAMPLE_LINE.split("：", 1)[-1]
+    return json.dumps({"repo": dispatch.target_repo_key, "model": dispatch.model, "sample": sample, "base": start_sha, "branch_out": branch, "goal": prompt, "write": list(dispatch.owned_files), "agent": "claude"}, ensure_ascii=False, separators=(",", ":"))
+def _parse_claude_stdout(stdout: str, expected_branch: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Read dispatch.sh JSON. The write result is the pushed branch, not stdout prose."""
+    if not (lines := [ln.strip() for ln in stdout.splitlines() if ln.strip()]): return None, None, "missing_claude_output"
+    try: obj = json.loads(lines[-1])
+    except json.JSONDecodeError: return None, None, "invalid_claude_output"
+    if type(obj) is not dict: return None, None, "invalid_claude_output"
+    aid, br = obj.get("dispatch_id"), obj.get("branch")
+    if not isinstance(aid, str) or not aid or not _valid_agent_id(aid): return None, None, ("missing_claude_agent" if not aid else "invalid_claude_agent")
+    if not isinstance(br, str) or not br or br != expected_branch or not accept._is_valid_branch_name(br) or exec_local._contains_sensitive_ledger_value(br): return aid, None, ("missing_claude_branch" if not isinstance(br, str) or not br else "invalid_claude_branch")
+    return aid, br, None
+def _failure_reason(rc: int, stderr: str, *, redact_literals: Sequence[str] = (), prefix: str = "cursor_cloud") -> str:
     b = _EXIT_REASONS.get(rc, "cursor_cloud_nonzero_after_submit")
+    if prefix != "cursor_cloud" and b.startswith("cursor_cloud"): b = prefix + b[len("cursor_cloud"):]
     if rc == 9:
         return b
     if (pat := _HTTP_ERR_RES.get(rc)) is not None and (lines := [ln.rstrip("\r") for ln in stderr.split("\n") if ln.strip()]) and (m := pat.fullmatch(lines[-1])):
         code = m.group(2) if (_HTTP_CODE_RE.fullmatch(m.group(2)) and not any(p.search(m.group(2)) for _, p in _ledger._SENSITIVE_PATTERNS)) else "unknown"
         return f"{b}: HTTP {m.group(1)} {code}"
     return f"{b}: {t}" if (t := remote_dispatch._scrub_stderr_tail(stderr, redact_literals)) else b
-def _run_script(argv: Sequence[str], timeout: float, runner, script_id: Optional[Tuple[int, int]] = None) -> Tuple[Optional[int], str, str, Optional[str]]:
-    env, trim = _clean_env(), (lambda raw: raw if len(raw) <= 4096 else ((s := raw[-4096:]).split("\n", 1)[1] if "\n" in s else (s.split(None, 1)[1] if any(c.isspace() for c in s) else "[redacted]")))
+def _run_script(argv: Sequence[str], timeout: float, runner, script_id: Optional[Tuple[int, int]] = None, env: Optional[Mapping[str, str]] = None) -> Tuple[Optional[int], str, str, Optional[str]]:
+    env, trim = (_clean_env() if env is None else dict(env)), (lambda raw: raw if len(raw) <= 4096 else ((s := raw[-4096:]).split("\n", 1)[1] if "\n" in s else (s.split(None, 1)[1] if any(c.isspace() for c in s) else "[redacted]")))
     try:
         if runner is not None:
             res = exec_local._invoke_runner(runner, argv, cwd=None, env=env, timeout=timeout); return res.returncode, res.stdout or "", trim(res.stderr or ""), None
@@ -240,7 +281,7 @@ def _poll_until_stable(git_cmd: str, url: str, br: str, git_runner, timeout_s: f
         prev_sha = sha; slp(min(poll_s, rem))
 def _prepare_collect(execution: exec_local.ExecutionResult, *, ledger: _ledger.Ledger, timeout_s: Optional[float], poll_s: Optional[float], placement: Optional[str], config_dir, now, branch_override: Optional[str] = None, aid_override: Optional[str] = None, status_ok: Optional[bool] = None, require_submit: bool = False):
     aid, tid, br = (execution.dispatch_id if aid_override is None else aid_override), execution.task_id, (execution.branch if branch_override is None else branch_override)
-    cfg, cfg_err = load_cursor_cloud_config(config_dir=config_dir, require_script=False)
+    cfg, cfg_err = load_cursor_cloud_config(config_dir=config_dir, require_script=False, config_key=("claude_cloud" if placement == "claude_cloud" else "cursor_cloud"))
     try: lcfg, lcfg_err = exec_local.load_local_exec_config(config_dir=config_dir), None
     except exec_local.ExecLocalError as exc: lcfg, lcfg_err = None, exc.code
     try: ts, ids_ok = exec_local._resolve_now(now), bool(aid and tid and br and _valid_agent_id(aid) and exec_local._validate_identifier(tid, "task_id") and br.startswith("workro/") and accept._is_valid_branch_name(br) and not exec_local._contains_sensitive_ledger_value(br))
@@ -303,8 +344,12 @@ def _record_collect_receipt(ledger: _ledger.Ledger, execution: exec_local.Execut
     return None
 def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, eff_p: str, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, review_spec: Optional[Dict[str, Any]] = None) -> Tuple[exec_local.ExecutionResult, Dict[str, Any]]:
     eff_t, out_info = (exec_local.DEFAULT_EXEC_TIMEOUT_S if timeout_s is None else timeout_s), {}
+    claude = placement == "claude_cloud"
+    submit_point = "claude_cloud_dispatch_invoked" if claude else SUBMIT_POINT
+    reason_prefix = "claude_cloud" if claude else "cursor_cloud"
+    parse_out = _parse_claude_stdout if claude and review_spec is None else _parse_dispatch_stdout
     with ledger.exclusive_lock():
-        cfg, cfg_err = load_cursor_cloud_config(config_dir=config_dir, require_script=True, check_exec=(runner is None))
+        cfg, cfg_err = load_cursor_cloud_config(config_dir=config_dir, require_script=True, check_exec=(runner is None), config_key=("claude_cloud" if claude else "cursor_cloud"))
         try: lcfg, lcfg_err = exec_local.load_local_exec_config(config_dir=config_dir), None
         except exec_local.ExecLocalError as exc: lcfg, lcfg_err = None, exc.code
         block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
@@ -317,7 +362,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             eff_wait_t = (cfg["wait_timeout_s"] if cfg else DEFAULT_WAIT_TIMEOUT_S) if review_spec["wait_timeout_s"] is None else review_spec["wait_timeout_s"]
             extra_sec = (review_spec["branch_to_review"], review_spec["verdict_file"])
             rv_err = ("invalid_wait_timeout_s" if not remote_dispatch._valid_wait_timeout(eff_wait_t) else "invalid_review_node_type" if dispatch.node_type != "review" else "missing_repo" if not _valid_review_repo(dispatch.target_repo_key) else "invalid_receipt_sha" if not _valid_canonical_sha(review_spec["receipt_sha"]) else "invalid_branch_to_review" if not _valid_review_branch_arg(review_spec["branch_to_review"]) else "invalid_verdict_file" if not _valid_verdict_filename(review_spec["verdict_file"]) else "invalid_cursor_base" if not _valid_review_base(eff_b) else None)
-        err = ("invalid_timeout" if not vm_adapter._valid_timeout(eff_t) else "invalid_cursor_placement" if placement != PLACEMENT else "invalid_cursor_agent" if dispatch.agent != "cursor" else "invalid_cursor_model" if not _valid_cursor_model(dispatch.model) else "ledger_unreadable" if block == "ledger_unreadable" else "data_level_local_only" if remote_dispatch._is_restricted(handover, node, events, dispatch.node_id) else (cfg_err or lcfg_err or "invalid_exec_config") if (cfg_err or lcfg_err or not cfg or not lcfg) else rv_err if rv_err else "missing_repo" if not dispatch.target_repo_key else "missing_base_sha" if not _valid_sha(dispatch.base_sha) else "missing_push_url" if not accept._is_valid_push_url(url) else "invalid_cursor_base" if (eff_b is not None and not remote_dispatch._valid_tok(eff_b)) else "invalid_purpose" if (not exec_local._is_canonical_str(eff_p) or "\n" in eff_p or "\r" in eff_p or exec_local._contains_secret_shape(eff_p)) else "cursor_cloud_retry_cap" if prior_n >= MAX_RETRIES_PER_NODE else block or claim_err or (pre_submit_check() if pre_submit_check else None) or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["dispatch_script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, eff_b or "", eff_p, *extra_sec)) else None))
+        err = ("invalid_timeout" if not vm_adapter._valid_timeout(eff_t) else "invalid_cursor_placement" if placement not in _CLOUD_ROWS else "invalid_cursor_agent" if (placement == PLACEMENT and dispatch.agent != "cursor") else "invalid_claude_agent" if (claude and dispatch.agent != "claude") else "invalid_cursor_model" if (placement == PLACEMENT and not _valid_cursor_model(dispatch.model)) else "invalid_claude_model" if (claude and not _valid_claude_model(dispatch.model, config_dir)) else "ledger_unreadable" if block == "ledger_unreadable" else "data_level_local_only" if remote_dispatch._is_restricted(handover, node, events, dispatch.node_id) else (cfg_err or lcfg_err or "invalid_exec_config") if (cfg_err or lcfg_err or not cfg or not lcfg) else rv_err if rv_err else "missing_repo" if not dispatch.target_repo_key else "missing_base_sha" if not _valid_sha(dispatch.base_sha) else "missing_push_url" if not accept._is_valid_push_url(url) else "invalid_cursor_base" if (not claude and eff_b is not None and not remote_dispatch._valid_tok(eff_b)) else "invalid_claude_base" if (claude and eff_b is not None and not remote_dispatch._valid_tok(eff_b)) else "invalid_purpose" if (not exec_local._is_canonical_str(eff_p) or "\n" in eff_p or "\r" in eff_p or exec_local._contains_secret_shape(eff_p)) else f"{reason_prefix}_retry_cap" if prior_n >= MAX_RETRIES_PER_NODE else block or claim_err or (pre_submit_check() if pre_submit_check else None) or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["dispatch_script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, eff_b or "", eff_p, *extra_sec)) else None))
         if err: return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=(err in (block, "prior_attempt_pending_claim") and err != "ledger_unreadable"), reason=err), out_info
         start_sha: Optional[str] = None
         verified_digest: Optional[str] = None
@@ -359,6 +404,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
         try:
             script_id, ts = (None if runner is not None else ((st := os.lstat(cfg["dispatch_script"])).st_dev, st.st_ino)), remote_dispatch._resolve_clock_ts(now, clock)
             prompt_text = (compose_cloud_review_prompt(repo=dispatch.target_repo_key, base=eff_b, branch_to_review=review_spec["branch_to_review"], receipt_sha=review_spec["receipt_sha"], nonce=out_info["nonce"], verdict_file=review_spec["verdict_file"]) if review_spec is not None else _compose_prompt(dispatch, handover, node, events))
+            if claude and review_spec is None: prompt_text = _claude_spec_document(dispatch, start_sha or "", expected_br, prompt_text)
             spec_file = exec_local._write_spec_file(state_dir, dataclasses.replace(dispatch, spec_text=prompt_text), readonly_review=(dispatch.node_type == "review" and review_spec is None))
             os.makedirs(os.path.dirname(claim_file), mode=0o700, exist_ok=True)
             if not remote_adapter._write_json(pathlib.Path(claim_file), {"state": "write_ahead", "node": dispatch.node_id, "task": dispatch.task_id, "attempt": dispatch.attempt_id, "entry": exec_local._entry_binding_tag(cfg["dispatch_script"])}, exclusive=True): raise FileExistsError(claim_file)
@@ -367,28 +413,28 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=is_cl, reason=(exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else ("prior_attempt_pending_claim" if is_cl else "spec_setup_failed")))), out_info
         ev_disp = dataclasses.replace(dispatch, branch=expected_br) if review_spec is not None else dispatch
         claim_ev, redacts = remote_dispatch._event(ev_disp, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg["dispatch_script"])), (cfg["dispatch_script"], spec_file)
-        argv = [cfg["dispatch_script"], "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.model, "--base", start_sha, "--purpose", eff_p]
+        argv = ([cfg["dispatch_script"], "--spec-file", spec_file, "--lane", "claude-cloud"] if claude and review_spec is None else [cfg["dispatch_script"], "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.model, "--base", start_sha, "--purpose", eff_p])
         before_load = load_telemetry.sample_local_load()
-        rc, stdout, stderr, run_err = _run_script(argv, float(eff_t), runner, script_id)
-        if run_err == "entry_exec_failed" or (run_err is None and rc in _RETRYABLE_CODES and not _parse_dispatch_stdout(stdout, expected_br)[0]):
-            st_n, rsn, ex_kw, can_retry = ("before_submit_point", "cursor_cloud_exec_failed", {}, True) if run_err == "entry_exec_failed" else ("backpressure", _failure_reason(rc, stderr, redact_literals=redacts), {"exit_code": rc}, (prior_n + 1 < MAX_RETRIES_PER_NODE))
+        rc, stdout, stderr, run_err = _run_script(argv, float(eff_t), runner, script_id, _child_env(scrub_anthropic=True) if claude else None)
+        if run_err == "entry_exec_failed" or (run_err is None and rc in _RETRYABLE_CODES and not parse_out(stdout, expected_br)[0]):
+            st_n, rsn, ex_kw, can_retry = ("before_submit_point", f"{reason_prefix}_exec_failed", {}, True) if run_err == "entry_exec_failed" else ("backpressure", _failure_reason(rc, stderr, redact_literals=redacts, prefix=reason_prefix), {"exit_code": rc}, (prior_n + 1 < MAX_RETRIES_PER_NODE))
             ledger.append(remote_dispatch._event(dispatch, placement, ts, "receipt", include_fence=False, state="before_submit_point", status=st_n, reason=f"before_submit_point:{rsn}", **ex_kw)); _unlink_quiet(claim_file, spec_file)
-            return exec_local._result_from_dispatch(dispatch, status=st_n, submitted=False, retryable=can_retry, slot_kept=False, submit_point=SUBMIT_POINT, reason=rsn, **ex_kw), out_info
-        aid, br, perr = _parse_dispatch_stdout(stdout, expected_br) if (run_err is None and rc == 0) else (None, None, None)
-        unk = f"cursor_cloud_{run_err or 'error'}" if (run_err is not None or rc is None) else (_failure_reason(rc, stderr, redact_literals=redacts) if rc != 0 else (perr or (None if (aid and br) else "invalid_cursor_output")))
+            return exec_local._result_from_dispatch(dispatch, status=st_n, submitted=False, retryable=can_retry, slot_kept=False, submit_point=submit_point, reason=rsn, **ex_kw), out_info
+        aid, br, perr = parse_out(stdout, expected_br) if (run_err is None and rc == 0) else (None, None, None)
+        unk = f"{reason_prefix}_{run_err or 'error'}" if (run_err is not None or rc is None) else (_failure_reason(rc, stderr, redact_literals=redacts, prefix=reason_prefix) if rc != 0 else (perr or (None if (aid and br) else ("invalid_claude_output" if claude and review_spec is None else "invalid_cursor_output"))))
         closed_extra: Dict[str, Any] = {}
         if review_spec is not None:
             out_info["expires_at"] = ts + float(eff_wait_t)
             closed_extra = {"branch": expected_br, "review_nonce": out_info["nonce"], "receipt_sha": review_spec["receipt_sha"], "review_verdict_file": review_spec["verdict_file"], "expires_at": out_info["expires_at"], **({"dispatched_agent_id": aid} if (aid and _valid_agent_id(aid)) else {})}
         if unk or not aid or not br:
             ledger.append_many([claim_ev, remote_dispatch._event(ev_disp, placement, ts, "submit", state="submitted", status="submitted", sample_ref=aid, **closed_extra), remote_dispatch._event(ev_disp, placement, ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=unk, sample_ref=aid, exit_code=rc, **closed_extra)]); _unlink_quiet(claim_file)
-            return exec_local._result_from_dispatch(ev_disp, status="unknown_submitted", submitted=None, retryable=False, slot_kept=True, dispatch_id=aid, submit_point=SUBMIT_POINT, reason=unk, exit_code=rc), out_info
+            return exec_local._result_from_dispatch(ev_disp, status="unknown_submitted", submitted=None, retryable=False, slot_kept=True, dispatch_id=aid, submit_point=submit_point, reason=unk, exit_code=rc), out_info
         os.makedirs(os.path.dirname(mf := _meta_path(state_dir, dispatch.task_id, dispatch.node_id, dispatch.attempt_id)), mode=0o700, exist_ok=True)
         meta_doc = ({"base_sha": _valid_sha(dispatch.base_sha), "receipt_sha": review_spec["receipt_sha"], "review_nonce": out_info["nonce"], "review_verdict_file": review_spec["verdict_file"], "branch_to_review": review_spec["branch_to_review"], "dispatched_agent_id": aid, "expires_at": out_info["expires_at"], "pre_head": None} if review_spec is not None else {"owned_files": list(dispatch.owned_files), "base_sha": _valid_sha(dispatch.base_sha), "pre_head": pre_sha})
         remote_adapter._write_json(pathlib.Path(mf), meta_doc)
         sub = dataclasses.replace(dispatch, branch=br)
         ledger.append_many([claim_ev, remote_dispatch._event(sub, placement, ts, "submit", state="submitted", status="submitted", sample_ref=aid, branch=br, exit_code=0, reason=(f"pre_head:{pre_sha}" if pre_sha else "pre_head:absent"), local_load_before=before_load, **{k: v for k, v in closed_extra.items() if k != "branch"})]); _unlink_quiet(claim_file)
-        return exec_local._result_from_dispatch(sub, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=aid, submit_point=SUBMIT_POINT, exit_code=0), out_info
+        return exec_local._result_from_dispatch(sub, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=aid, submit_point=submit_point, exit_code=0), out_info
 def execute_cursor_cloud(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None) -> exec_local.ExecutionResult:
     """Invoke operator-configured cursor_cloud dispatch script and record in ledger."""
     eff_p = purpose if purpose is not None else ((node.get("purpose") if isinstance(node, Mapping) and node.get("purpose") is not None else None) or f"{dispatch.node_type}:{dispatch.node_id}")
@@ -418,7 +464,7 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
     rec_ts = ts if now is not None else time.time()
     if fail_reason: outcome, ev_kw, out_sha = "failed", dict(state="writer_unconfirmed", status="failed", reason=fail_reason, exit_code=1), None
     elif commit_sha: outcome, ev_kw, out_sha = "pushed", dict(state="completed", status="completed", reason="pushed", exit_code=0, branch=br, commit=commit_sha), commit_sha
-    else: outcome, ev_kw, out_sha = "timeout", dict(state="retryable_failed", status="backpressure", reason="cursor_cloud_collect_timeout", exit_code=124), None
+    else: outcome, ev_kw, out_sha = "timeout", dict(state="retryable_failed", status="backpressure", reason=("claude_cloud_collect_timeout" if eff_pl == "claude_cloud" else "cursor_cloud_collect_timeout"), exit_code=124), None
     if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev)): return refuse(re_err)
     return remote_dispatch.CollectResult(outcome, aid, tid, br, ev_kw["exit_code"], ev_kw["reason"], out_sha)
 
