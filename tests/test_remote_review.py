@@ -553,3 +553,34 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
         self.assertNotIn("collect_timeout", rows[0].get("reason", "") + err)
         _, status_rows, _ = self.invoke("status")
         self.assertTrue(status_rows[0]["nodes"]["rev-1"]["unknown_submitted"])
+
+    def test_review_pre_submit_exhaustion_stays_non_terminal(self):
+        self.intake_plan_claim(item_ref="writer-1", owned_files=["src/app.py"])
+        history = Ledger(self.state)
+        claim = next(ev for ev in reversed(history.read_events()) if ev.get("type") == "claim" and ev.get("node") == "writer-1")
+        common = {"node": "writer-1", "attempt": claim["attempt"], "fence": claim["fence"], "timestamp": 10, "placement": "local", "family": "openai", "model": "gpt-5.4", "sample_ref": "ctx_writer1", "node_type": "implement"}
+        history.append_many([
+            {"type": "submit", "status": "submitted", "state": "submitted", **common},
+            {"type": "receipt", "status": "completed", "state": "completed", "exit_code": 0, "commit": self.base_sha, **common},
+        ])
+        review = {
+            "item_ref": "rev-1", "repo": self.REPO, "acceptance": ["review passes"], "data_level": "normal",
+            "risk_tier": "small", "handed_at": "2026-12-10T01:00:00Z", "kind": "review", "base_sha": self.base_sha,
+            "writer_node": {"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "openai", "mainline": "writer-1"},
+        }
+        self.handover_file.write_text(json.dumps(review), encoding="utf-8")
+        self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+        self.assertEqual(self.invoke("plan", "rev-1")[0], 0)
+        nxt = self.invoke("next")[1][0]
+        self.assertEqual((nxt.get("claimable"), nxt.get("node")), (True, "rev-1"), nxt)
+        history.append({
+            "type": "dispatch_failed", "status": "pre_submit_failure", "node": "rev-1", "lane": "local_audit",
+            "attempt": nxt["attempt"], "fence": nxt["fence"], "reason": "rc17",
+        })
+        code, rows, err = self.route_node("rev-1")
+        self.assertEqual(code, 1, rows)
+        self.assertEqual((rows[0].get("routed"), rows[0].get("status"), rows[0].get("reason")), (False, None, "all_lanes_failed"), rows)
+        self.assertNotIn("needs_human", rows[0].get("reason", "") + err)
+        self.assertFalse(any(ev.get("type") == "unknown_submitted" for ev in history.read_events()))
+        _, status_rows, _ = self.invoke("status")
+        self.assertFalse(status_rows[0]["nodes"]["rev-1"]["unknown_submitted"])

@@ -1000,7 +1000,8 @@ def main(argv=None, runner=None, gateway_runner=None):
                 )
                 if not result.get("placement"):
                     excluded = result.get("excluded") if isinstance(result.get("excluded"), list) else None
-                    if node.get("type") == "review" and result.get("reason") == "all_lanes_failed":
+                    burned = workro_dispatch.failed_lanes(events, args.node_id, state["attempt"], fence=state["fence"]) if node.get("type") == "review" and result.get("reason") == "all_lanes_failed" else ()
+                    if any(ev.get("type") == "receipt" and ev.get("node") == args.node_id and ev.get("node_type") == "review" and ev.get("status") == "failed" and ev.get("state") == "failed" and ev.get("lane") in burned for ev in events):
                         reason = "needs_human: no_eligible_review_lane"
                         ev = {"type": "unknown_submitted", "node": args.node_id, "node_type": "review", "state": "unknown_submitted", "status": "needs_you", "reason": reason, "attempt": state["attempt"], "fence": state["fence"], "timestamp": datetime.now(timezone.utc).timestamp()}
                         if node.get("graph"):
