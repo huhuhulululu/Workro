@@ -16,19 +16,27 @@ def _run_checked(runner, argv, *, cwd=None, env=None, timeout=None):
 def _stderr_detail(err, res, fallback):
     return err or (res.stderr.strip() if res else fallback)
 
+def _run_detail(runner, argv, *, env=None, cwd=None, timeout=None, fallback="", use_stderr=True):
+    """Return (ok_result, raw_result, detail). detail is set only when the command did not succeed."""
+    ok, res, err = _run_checked(runner, argv, cwd=cwd, env=env, timeout=timeout)
+    if ok is not None:
+        return ok, res, None
+    if err:
+        detail = err
+    elif use_stderr and res is not None:
+        detail = res.stderr.strip()
+    else:
+        detail = fallback
+    return None, res, detail
+
+def _not_str_sequence(value: Any) -> bool:
+    return isinstance(value, (str, bytes)) or not isinstance(value, Sequence)
+
 def _inspect_worktree_impl(
-    worker_path: Union[str, Path],
-    base_sha: str,
-    owned_files: Sequence[str],
-    *,
-    main_repo_path: Optional[Union[str, Path]] = None,
-    expected_worktree_path: Optional[Union[str, Path]] = None,
-    readonly: bool = False,
-    verdict_file: Optional[str] = None,
-    expected_tip: Optional[str] = None,
-    state_dir: Optional[Union[str, Path]] = None,
-    runner: Optional[RunnerFn] = None,
-    snapshot_roots: List[str],
+    worker_path: Union[str, Path], base_sha: str, owned_files: Sequence[str], *,
+    main_repo_path: Optional[Union[str, Path]] = None, expected_worktree_path: Optional[Union[str, Path]] = None,
+    readonly: bool = False, verdict_file: Optional[str] = None, expected_tip: Optional[str] = None,
+    state_dir: Optional[Union[str, Path]] = None, runner: Optional[RunnerFn] = None, snapshot_roots: List[str],
 ) -> Tuple[IntakeResult, Optional[ValidatedWorktreeGit], Optional[Path], Optional[str], Optional[str]]:
     """Zero-trust inspection using pure-Python worktree validation + engine-owned clean repo (zero git in untrusted dirs)."""
     if not isinstance(worker_path, (str, Path)) or not str(worker_path).strip():
@@ -40,15 +48,12 @@ def _inspect_worktree_impl(
 
     wt_git: Optional[ValidatedWorktreeGit] = None
 
-    def _fail(reason: str, detail: str, **kw: Any):
-        return (
-            IntakeResult(
-                ok=False, reason=reason, detail=detail, base_sha=norm_base, readonly=readonly,
-                tip_sha=kw.get("tip"), changed_files=kw.get("changed", ()),
-                verdict_file=kw.get("vf"), violations=kw.get("violations", ()),
-            ),
-            wt_git, None, None, None,
+    def _fail(reason: str, detail: str, *, tip=None, changed=(), vf=None, violations=()):
+        result = IntakeResult(
+            ok=False, reason=reason, detail=detail, base_sha=norm_base, readonly=readonly,
+            tip_sha=tip, changed_files=changed, verdict_file=vf, violations=violations,
         )
+        return result, wt_git, None, None, None
 
     norm_expected_tip: Optional[str] = None
     if expected_tip is not None:
@@ -56,7 +61,7 @@ def _inspect_worktree_impl(
         if norm_expected_tip is None:
             return _fail("invalid_tip", "expected_tip must be a valid commit SHA")
 
-    if isinstance(owned_files, (str, bytes)) or not isinstance(owned_files, Sequence):
+    if _not_str_sequence(owned_files):
         return _fail("invalid_owned_files", "owned_files must be a sequence of path patterns")
 
     if readonly and len(owned_files) > 0:
@@ -135,28 +140,28 @@ def _inspect_worktree_impl(
 
     git_env = _clean_git_env(clean_home)
 
-    anc_ok, _, anc_err = _run_checked(
-        runner, ["git", "-C", str(clean_repo_dir), "merge-base", "--is-ancestor", norm_base, tip_sha], env=git_env,
+    repo_args = ["git", "-C", str(clean_repo_dir)]
+    anc_ok, _, anc_detail = _run_detail(
+        runner, [*repo_args, "merge-base", "--is-ancestor", norm_base, tip_sha], env=git_env,
+        fallback=f"base {norm_base} is not an ancestor of tip {tip_sha}", use_stderr=False,
     )
     if anc_ok is None:
-        return _fail("base_not_ancestor", anc_err or f"base {norm_base} is not an ancestor of tip {tip_sha}", tip=tip_sha)
-
-    diff_ok, diff_raw_res, diff_raw_err = _run_checked(
-        runner,
-        ["git", "-C", str(clean_repo_dir), "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", norm_base, tip_sha],
-        env=git_env,
+        return _fail("base_not_ancestor", anc_detail, tip=tip_sha)
+    diff_ok, _, diff_detail = _run_detail(
+        runner, [*repo_args, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", norm_base, tip_sha],
+        env=git_env, fallback="git diff --raw failed",
     )
     if diff_ok is None:
-        return _fail("git_error", _stderr_detail(diff_raw_err, diff_raw_res, "git diff --raw failed"), tip=tip_sha)
+        return _fail("git_error", diff_detail, tip=tip_sha)
     committed_rows, diff_parse_err = _parse_git_diff_raw_z(diff_ok.stdout)
     if diff_parse_err is not None:
         return _fail("git_error", diff_parse_err, tip=tip_sha)
-
-    ls_ok, ls_tree_res, ls_tree_err = _run_checked(
-        runner, ["git", "-C", str(clean_repo_dir), "-c", "core.quotepath=off", "ls-tree", "-r", "-z", tip_sha], env=git_env,
+    ls_ok, _, ls_detail = _run_detail(
+        runner, [*repo_args, "-c", "core.quotepath=off", "ls-tree", "-r", "-z", tip_sha],
+        env=git_env, fallback="git ls-tree failed",
     )
     if ls_ok is None:
-        return _fail("git_error", _stderr_detail(ls_tree_err, ls_tree_res, "git ls-tree failed"), tip=tip_sha)
+        return _fail("git_error", ls_detail, tip=tip_sha)
     tip_tree, tree_parse_err = _parse_git_ls_tree_z(ls_ok.stdout)
     if tree_parse_err is not None:
         return _fail("git_error", tree_parse_err, tip=tip_sha)
@@ -184,10 +189,7 @@ def _inspect_worktree_impl(
         if snap_tmp_root is not None:
             snapshot_roots.append(snap_tmp_root)
         if snap_err is not None or snap_tmp_root is None or snap_dir is None or snap_home is None:
-            return _fail(
-                (snap_err.reason if snap_err is not None else None) or "checkout_failed",
-                (snap_err.detail if snap_err is not None else None) or "failed to create fresh snapshot from engine clean repo",
-            )
+            return _fail((snap_err.reason if snap_err is not None else None) or "checkout_failed", (snap_err.detail if snap_err is not None else None) or "failed to create fresh snapshot from engine clean repo")
         fs_scan_dir = Path(snap_dir)
     else:
         idx_reason, idx_detail = _check_git_index_flags(wt_git.git_dir / "index", anchor_dir=wt_git.git_dir)
@@ -259,17 +261,10 @@ def _inspect_worktree_impl(
     )
 
 def inspect_worktree(
-    worker_path: Union[str, Path],
-    base_sha: str,
-    owned_files: Sequence[str],
-    *,
-    main_repo_path: Optional[Union[str, Path]] = None,
-    expected_worktree_path: Optional[Union[str, Path]] = None,
-    readonly: bool = False,
-    verdict_file: Optional[str] = None,
-    expected_tip: Optional[str] = None,
-    state_dir: Optional[Union[str, Path]] = None,
-    runner: Optional[RunnerFn] = None,
+    worker_path: Union[str, Path], base_sha: str, owned_files: Sequence[str], *,
+    main_repo_path: Optional[Union[str, Path]] = None, expected_worktree_path: Optional[Union[str, Path]] = None,
+    readonly: bool = False, verdict_file: Optional[str] = None, expected_tip: Optional[str] = None,
+    state_dir: Optional[Union[str, Path]] = None, runner: Optional[RunnerFn] = None,
 ) -> IntakeResult:
     """Zero-trust inspection of a worker's isolated worktree (Plan §8.4)."""
     snapshot_roots: List[str] = []
@@ -295,21 +290,14 @@ def inspect_worktree(
 def extract_diff_changed_lines(diff_text: str) -> List[str]:
     if not isinstance(diff_text, str) or not diff_text:
         return []
-    in_hunk = False
-    changed: List[str] = []
+    in_hunk, changed = False, []
     for raw_line in diff_text.splitlines():
         if raw_line.startswith("diff --git "):
             in_hunk = False
-            continue
-        if raw_line.startswith("@@ "):
+        elif raw_line.startswith("@@ "):
             in_hunk = True
-            continue
-        if not in_hunk or raw_line.startswith(("+++ ", "--- ", "\\ No newline")):
-            continue
-        if raw_line.startswith(("+", "-")):
-            content = raw_line[1:]
-            if content.strip():
-                changed.append(content)
+        elif in_hunk and not raw_line.startswith(("+++ ", "--- ", "\\ No newline")) and raw_line[:1] in "+-" and raw_line[1:].strip():
+            changed.append(raw_line[1:])
     return changed
 
 def _command_is_allowed_read(command: str) -> bool:
@@ -384,129 +372,85 @@ def _find_read_evidence_match(
                     return cand
     return None
 
+def _review_result(ok: bool, **fields: Any) -> ReviewEvidenceResult:
+    return ReviewEvidenceResult(ok=ok, **fields)
+
 def verify_review_evidence(
-    verdict: Mapping[str, Any],
-    *,
-    audit_record: Mapping[str, Any],
-    repo_path: Union[str, Path],
-    expected_repo: str,
-    expected_base: str,
-    expected_tip: Optional[str] = None,
-    writer_family: Optional[str] = None,
-    excluded_families: Optional[Sequence[str]] = None,
-    require_writer_family: bool = True,
-    runner: Optional[RunnerFn] = None,
-    _use_pinned_tip: bool = False,
+    verdict: Mapping[str, Any], *, audit_record: Mapping[str, Any], repo_path: Union[str, Path],
+    expected_repo: str, expected_base: str, expected_tip: Optional[str] = None, writer_family: Optional[str] = None,
+    excluded_families: Optional[Sequence[str]] = None, require_writer_family: bool = True,
+    runner: Optional[RunnerFn] = None, _use_pinned_tip: bool = False,
 ) -> ReviewEvidenceResult:
     """Verify strict 5-key verdict paired with Workro's strict trusted audit_record."""
     if not isinstance(repo_path, (str, Path)) or not str(repo_path).strip():
-        return ReviewEvidenceResult(ok=False, reason="invalid_worker_path", detail="repo_path must be a non-empty path")
+        return _review_result(False, reason="invalid_worker_path", detail="repo_path must be a non-empty path")
     if not _is_valid_repo_name(expected_repo):
-        return ReviewEvidenceResult(ok=False, reason="invalid_repo", detail="expected_repo must be canonical owner/name")
-    norm_expected_repo = expected_repo.strip()
-    norm_expected_base = _normalize_git_sha(expected_base)
+        return _review_result(False, reason="invalid_repo", detail="expected_repo must be canonical owner/name")
+    norm_expected_repo, norm_expected_base = expected_repo.strip(), _normalize_git_sha(expected_base)
     if norm_expected_base is None:
-        return ReviewEvidenceResult(ok=False, reason="invalid_base_sha", detail="expected_base must be a valid commit SHA")
+        return _review_result(False, reason="invalid_base_sha", detail="expected_base must be a valid commit SHA")
 
-    def _fail(reason: str, detail: str, **kw: Any) -> ReviewEvidenceResult:
-        repo_val, base_val = kw.get("repo_val"), kw.get("base_val")
-        return ReviewEvidenceResult(
-            ok=False, reason=reason, detail=detail, stale=kw.get("stale", False),
-            repo=norm_expected_repo if repo_val is None else (repo_val or None),
-            base_sha=norm_expected_base if base_val is None else (base_val or None),
-            tip_sha=kw.get("tip_val"), diff_sha256=kw.get("diff_val"),
-            review_node=kw.get("rev_node"), session=kw.get("sess"),
-            served_family=kw.get("fam"), served_model=kw.get("model"),
-        )
+    def _fail(reason: str, detail: str, *, stale: bool = False, tip=None, diff=None, node=None, sess=None, fam=None, model=None) -> ReviewEvidenceResult:
+        return _review_result(False, reason=reason, detail=detail, stale=stale, repo=norm_expected_repo, base_sha=norm_expected_base, tip_sha=tip, diff_sha256=diff, review_node=node, session=sess, served_family=fam, served_model=model)
 
-    # 1. Strict verdict schema (exact 5 keys, zero aliases, zero self-declared trust fields).
     clean_v, v_reason, v_detail = _validate_strict_verdict(verdict)
     if v_reason is not None or clean_v is None:
         return _fail(v_reason or "invalid_verdict_schema", v_detail or "invalid verdict schema")
-
-    # 2. Strict trusted audit_record schema (exact 8 keys, exact command keys, strict int exit_code).
     clean_audit, a_reason, a_detail = _validate_strict_audit_record(audit_record)
     if a_reason is not None or clean_audit is None:
         return _fail(a_reason or "invalid_audit_record", a_detail or "invalid audit_record")
-
-    rev_node = clean_audit["node"]
-    sess = clean_audit["session"]
-
-    # 3. Check verdict & audit_record binding against expected repo/base/tip.
+    rev_node, sess = clean_audit["node"], clean_audit["session"]
     if clean_v["repo"] != norm_expected_repo or clean_audit["repo"] != norm_expected_repo:
-        return _fail("repo_mismatch", "verdict or audit_record repo does not match expected_repo", rev_node=rev_node, sess=sess)
+        return _fail("repo_mismatch", "verdict or audit_record repo does not match expected_repo", node=rev_node, sess=sess)
     if clean_v["base"] != norm_expected_base or clean_audit["base"] != norm_expected_base:
-        return _fail("base_mismatch", "verdict or audit_record base does not match expected_base", rev_node=rev_node, sess=sess)
-
+        return _fail("base_mismatch", "verdict or audit_record base does not match expected_base", node=rev_node, sess=sess)
     if clean_v["verdict"].lower() not in PASSING_VERDICTS:
-        return _fail("review_verdict_rejected", f"review verdict is not passing: {clean_v['verdict']!r}", tip_val=clean_v["tip"], rev_node=rev_node, sess=sess)
-
+        return _fail("review_verdict_rejected", f"review verdict is not passing: {clean_v['verdict']!r}", tip=clean_v["tip"], node=rev_node, sess=sess)
     if _use_pinned_tip and expected_tip is not None:
         actual_tip = _normalize_git_sha(expected_tip)
         if actual_tip is None:
-            return _fail("stale_tip", "invalid expected_tip", stale=True, rev_node=rev_node, sess=sess)
+            return _fail("stale_tip", "invalid expected_tip", stale=True, node=rev_node, sess=sess)
     else:
         actual_tip, tip_err = _read_head_commit(repo_path, runner)
         if tip_err is not None or actual_tip is None:
-            return _fail("invalid_tip", tip_err or "failed to resolve current repo tip", rev_node=rev_node, sess=sess)
-        if expected_tip is not None:
-            norm_expected_tip = _normalize_git_sha(expected_tip)
-            if norm_expected_tip is None or norm_expected_tip != actual_tip:
-                return _fail("stale_tip", "repo HEAD moved away from expected_tip", stale=True, tip_val=actual_tip, rev_node=rev_node, sess=sess)
+            return _fail("invalid_tip", tip_err or "failed to resolve current repo tip", node=rev_node, sess=sess)
+        norm_expected_tip = _normalize_git_sha(expected_tip) if expected_tip is not None else actual_tip
+        if norm_expected_tip is None or norm_expected_tip != actual_tip:
+            return _fail("stale_tip", "repo HEAD moved away from expected_tip", stale=True, tip=actual_tip, node=rev_node, sess=sess)
     if clean_v["tip"] != actual_tip or clean_audit["tip"] != actual_tip:
-        return _fail("stale_tip", "verdict or audit_record tip is stale relative to current HEAD", stale=True, tip_val=actual_tip, rev_node=rev_node, sess=sess)
-
-    # 4. Recompute diff_sha256 from git diff base..tip; mismatch => stale.
+        return _fail("stale_tip", "verdict or audit_record tip is stale relative to current HEAD", stale=True, tip=actual_tip, node=rev_node, sess=sess)
     actual_diff_sha, diff_text, diff_err = compute_diff_sha256(repo_path, norm_expected_base, actual_tip, runner=runner)
     if diff_err is not None or actual_diff_sha is None or diff_text is None:
-        return _fail(diff_err or "diff_compute_failed", "unable to recompute diff_sha256", tip_val=actual_tip, rev_node=rev_node, sess=sess)
+        return _fail(diff_err or "diff_compute_failed", "unable to recompute diff_sha256", tip=actual_tip, node=rev_node, sess=sess)
+
+    def _bound(reason: str, detail: str, *, stale: bool = False, fam=None, model=None) -> ReviewEvidenceResult:
+        return _fail(reason, detail, stale=stale, tip=actual_tip, diff=actual_diff_sha, node=rev_node, sess=sess, fam=fam, model=model)
+
     if clean_v["diff_sha256"] != actual_diff_sha or clean_audit["diff_sha256"] != actual_diff_sha:
-        return _fail("diff_hash_mismatch", "verdict or audit_record diff_sha256 mismatches recomputed diff", stale=True, tip_val=actual_tip, diff_val=actual_diff_sha, rev_node=rev_node, sess=sess)
-
-    # 5. Whole-line read evidence from allowlisted successful read commands in trusted audit_record.
-    changed_lines = extract_diff_changed_lines(diff_text)
-    matched_line = _find_read_evidence_match(changed_lines, clean_audit["commands"])
+        return _bound("diff_hash_mismatch", "verdict or audit_record diff_sha256 mismatches recomputed diff", stale=True)
+    matched_line = _find_read_evidence_match(extract_diff_changed_lines(diff_text), clean_audit["commands"])
     if matched_line is None:
-        return _fail("missing_read_evidence", "no whole changed diff line matched in trusted audit read command output", tip_val=actual_tip, diff_val=actual_diff_sha, rev_node=rev_node, sess=sess)
-
-    # 6. Model identity from trusted audit_record.
+        return _bound("missing_read_evidence", "no whole changed diff line matched in trusted audit read command output")
     served_family, served_clean, id_reason, id_detail = _validate_strict_model_identity(clean_audit["model_identity"])
     if id_reason is not None or served_family is None or served_clean is None:
-        return _fail(id_reason or "invalid_model_identity", id_detail or "invalid model_identity", tip_val=actual_tip, diff_val=actual_diff_sha, rev_node=rev_node, sess=sess, fam=served_family, model=served_clean)
-
-    # 7. Cross-family enforcement vs writer family.
+        return _bound(id_reason or "invalid_model_identity", id_detail or "invalid model_identity", fam=served_family, model=served_clean)
+    disallowed: Set[str] = set()
     if require_writer_family or writer_family is not None:
         norm_writer_fam = normalize_family(writer_family)
         if norm_writer_fam is None:
-            return _fail("unknown_writer_family", "writer family must be known and valid before accepting review", tip_val=actual_tip, diff_val=actual_diff_sha, rev_node=rev_node, sess=sess, fam=served_family, model=served_clean)
-        disallowed: Set[str] = {norm_writer_fam}
-    else:
-        disallowed = set()
-
+            return _bound("unknown_writer_family", "writer family must be known and valid before accepting review", fam=served_family, model=served_clean)
+        disallowed.add(norm_writer_fam)
     if excluded_families is not None:
-        if isinstance(excluded_families, (str, bytes)) or not isinstance(excluded_families, Sequence):
-            return _fail("invalid_excluded_families", "excluded_families must be a sequence of family names", tip_val=actual_tip, diff_val=actual_diff_sha, rev_node=rev_node, sess=sess)
+        if _not_str_sequence(excluded_families):
+            return _bound("invalid_excluded_families", "excluded_families must be a sequence of family names")
         for fam in excluded_families:
             nf = normalize_family(fam)
             if nf is None:
-                return _fail("invalid_excluded_families", f"invalid family in excluded_families: {fam!r}", tip_val=actual_tip, diff_val=actual_diff_sha, rev_node=rev_node, sess=sess)
+                return _bound("invalid_excluded_families", f"invalid family in excluded_families: {fam!r}")
             disallowed.add(nf)
-
     if served_family in disallowed:
-        return _fail("same_family_reviewer", f"reviewer family {served_family!r} is disallowed", tip_val=actual_tip, diff_val=actual_diff_sha, rev_node=rev_node, sess=sess, fam=served_family, model=served_clean)
-
-    return ReviewEvidenceResult(
-        ok=True,
-        repo=norm_expected_repo,
-        base_sha=norm_expected_base,
-        tip_sha=actual_tip,
-        diff_sha256=actual_diff_sha,
-        review_node=rev_node,
-        session=sess,
-        served_family=served_family,
-        served_model=served_clean,
-        matched_line=matched_line,
-    )
+        return _bound("same_family_reviewer", f"reviewer family {served_family!r} is disallowed", fam=served_family, model=served_clean)
+    return _review_result(True, repo=norm_expected_repo, base_sha=norm_expected_base, tip_sha=actual_tip, diff_sha256=actual_diff_sha, review_node=rev_node, session=sess, served_family=served_family, served_model=served_clean, matched_line=matched_line)
 
 def _parse_policy_command(cmd: Any) -> Tuple[Optional[List[str]], Dict[str, str], Optional[str]]:
     if isinstance(cmd, str):
@@ -597,16 +541,8 @@ def _create_pinned_snapshot(
         return None, None, None, VerifyResult(ok=False, reason=reason, detail=detail, red_class="infra_red", failed_command=cmd, exit_code=rc)
 
     def _git_step(argv, label, fallback, reason="checkout_failed", use_stderr=True):
-        ok, res, err = _run_checked(runner, argv, env=git_env, timeout=timeout_s)
-        if ok is not None:
-            return ok, None
-        if err:
-            detail = err
-        elif use_stderr and res is not None:
-            detail = res.stderr.strip()
-        else:
-            detail = fallback
-        return None, _snap_fail(reason, detail, label, res.returncode if res is not None else -1)
+        ok, res, detail = _run_detail(runner, argv, env=git_env, timeout=timeout_s, fallback=fallback, use_stderr=use_stderr)
+        return (ok, None) if ok is not None else (None, _snap_fail(reason, detail, label, res.returncode if res is not None else -1))
 
     _clone, failed = _git_step(
         ["git", "-c", "protocol.ext.allow=never", "clone", "--no-hardlinks", "--no-checkout", "--template=", "--", str(clean_repo_path), checkout_dir],
