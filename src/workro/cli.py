@@ -579,7 +579,7 @@ def _build_parser():
     _add_args(sub.add_parser("init"), ("--config-dir",))
     _add_args(sub.add_parser("doctor"), ((("--gateway",), {"action": "store_true", "default": False}),))
     _add_args(sub.add_parser("export", parents=[state_again]), ((("-o", "--output"), {"default": None}),))
-    _add_args(sub.add_parser("bench-report", parents=[state_again]), ((("--json",), {"action": "store_true"}),))
+    _add_args(sub.add_parser("bench-report", parents=[state_again]), ((("--json",), {"action": "store_true"}), "--config-dir"))
     return parser
 
 
@@ -632,7 +632,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                 print(payload)
             return 0
         if args.command == "bench-report":
-            raw_cfg = os.environ.get("WORKRO_CONFIG_DIR")
+            raw_cfg = args.config_dir or os.environ.get("WORKRO_CONFIG_DIR")
             explicit_cfg = raw_cfg.strip() if isinstance(raw_cfg, str) and raw_cfg.strip() else None
             sys.stdout.write(render_bench_report(
                 args.state_dir or _state_dir(), as_json=args.json, config_dir=explicit_cfg,
