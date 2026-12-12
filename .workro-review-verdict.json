@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "7fd5c731ece95ffb3ea88da2f7fd5c4c0b5eca33",
+  "tip": "bd9188546f09f577af2ceeab2c27d5620a7b8a27",
+  "diff_sha256": "035cf1c50d90e35c984799fd03440e856c096cbadf4d676a961b904f2a4d387d",
+  "verdict": "Reject. docs/quota-relay.md:23 describes all_lanes_failed as every candidate lane having failed. route_after_dispatch_failures can emit it when one lane failed and unfailed lanes are blocked by other eligibility rules, such as writer-family exclusion. Describe it as a terminal routing outcome and tell operators to inspect the exclusion reasons. docs/quota-relay.md:29 says local lanes are reserved for local-only or pinned work. Eligible work that can leave the machine can also fall back to local, including within the same attempt after a remote pre-submit failure. Describe off-machine placement as a preference within the same payment tier."
+}
