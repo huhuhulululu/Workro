@@ -35,559 +35,41 @@ from workro.accept import (
 )
 from workro.ledger import ALLOWED_KEYS, Ledger, validate_event
 from workro.scheduler import Scheduler
-
-FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "accept"
-
-BASE_SHA = "1" * 40
-TIP_SHA = "2" * 40
-MOVED_TIP_SHA = "3" * 40
-OTHER_SHA = "4" * 40
-REPO_NAME = "example-org/sample-repo"
-REPO_OWNER, REPO_SHORT = REPO_NAME.split("/", 1)
-PUSH_URL = f"https://github.com/{REPO_NAME}.git"
-
-SAMPLE_DIFF = (
-    "diff --git a/src/workro/accept.py b/src/workro/accept.py\n"
-    "index 1111111..2222222 100644\n"
-    "--- a/src/workro/accept.py\n"
-    "+++ b/src/workro/accept.py\n"
-    "@@ -1,2 +1,3 @@\n"
-    " def compute_answer():\n"
-    "-    return 41\n"
-    "+    return 42\n"
+from tests._helpers_accept_exec import (
+    ACCEPT_FIXTURES_DIR as FIXTURES_DIR,
+    BASE_SHA,
+    FakeRunner,
+    MOVED_TIP_SHA,
+    OTHER_SHA,
+    PUSH_URL,
+    REPO_NAME,
+    REPO_OWNER,
+    REPO_SHORT,
+    SAMPLE_DIFF,
+    SAMPLE_DIFF_SHA256,
+    TIP_SHA,
+    _capture_and_accept_review,
+    _create_stub_worktree,
+    _make_audit_record,
+    _make_gh_pr_view_payload,
+    _make_verdict,
+    _seed_writer_accept,
+    _store_path_for,
+    AcceptTmpCase,
+    awr,
+    vre,
 )
-SAMPLE_DIFF_SHA256 = hashlib.sha256(SAMPLE_DIFF.encode("utf-8")).hexdigest()
 
 
-def _make_diff_raw_z(rows: Sequence[Tuple[str, str, str, str]]) -> str:
-    return "".join(
-        f":{old_mode} {new_mode} {'a' * 40} {'b' * 40} {status}\x00{path}\x00"
-        for old_mode, new_mode, status, path in rows
-    )
 
-
-def _make_status_v2_z(
-    *,
-    tracked_dirty: Sequence[str] = (),
-    untracked: Sequence[str] = (),
-    ignored: Sequence[str] = (),
-) -> str:
-    parts: List[str] = []
-    for p in tracked_dirty:
-        parts.append(f"1 .M N... 100644 100644 100644 {'a' * 40} {'b' * 40} {p}\x00")
-    for p in untracked:
-        parts.append(f"? {p}\x00")
-    for p in ignored:
-        parts.append(f"! {p}\x00")
-    return "".join(parts)
-
-
-def _make_ls_files_v_z(entries: Sequence[Tuple[str, str]]) -> str:
-    return "".join(f"{tag} {path}\x00" for tag, path in entries)
-
-
-def _git_blob_sha1(data: bytes) -> str:
-    return hashlib.sha1(f"blob {len(data)}\x00".encode("ascii") + data).hexdigest()
-
-
-def _make_ls_tree_z(entries: Sequence[Tuple[str, str, str, str]]) -> str:
-    return "".join(f"{mode} {obj_type} {sha}\t{path}\x00" for mode, obj_type, sha, path in entries)
-
-
-def _make_verdict(
-    *,
-    repo: str = REPO_NAME,
-    base: str = BASE_SHA,
-    tip: str = TIP_SHA,
-    diff_sha256: str = SAMPLE_DIFF_SHA256,
-    verdict: str = "approve",
-) -> Dict[str, Any]:
-    """Build strict 5-key verdict record (exact keys, zero aliases, zero self-declared trust fields)."""
-    return {
-        "repo": repo,
-        "base": base,
-        "tip": tip,
-        "diff_sha256": diff_sha256,
-        "verdict": verdict,
-    }
-
-
-def _make_audit_record(
-    *,
-    session: str = "sess-rev-1",
-    node: str = "n-rev-1",
-    repo: str = REPO_NAME,
-    base: str = BASE_SHA,
-    tip: str = TIP_SHA,
-    diff_sha256: str = SAMPLE_DIFF_SHA256,
-    commands: Optional[Any] = None,
-    requested: str = "gpt-5.4",
-    served: str = "gpt-5.4",
-    swapped: Any = False,
-) -> Dict[str, Any]:
-    """Build strict 8-key Workro-captured audit record."""
-    if commands is None:
-        commands = [
-            {
-                "command": f"git diff {base}..{tip}",
-                "exit_code": 0,
-                "stdout": "+    return 42\n",
-            }
-        ]
-    return {
-        "session": session,
-        "node": node,
-        "repo": repo,
-        "base": base,
-        "tip": tip,
-        "diff_sha256": diff_sha256,
-        "commands": commands,
-        "model_identity": {
-            "requested": requested,
-            "served": served,
-            "swapped": swapped,
-        },
-    }
-
-
-def _make_gh_pr_view_payload(
-    *,
-    number: int = 99,
-    repo: str = REPO_NAME,
-    url: Optional[str] = None,
-    state: str = "OPEN",
-    head_ref: str = "feat/w2-3-accept",
-    head_oid: str = TIP_SHA,
-    base_ref: str = "main",
-    is_cross_repo: Any = False,
-    head_repo: Optional[Any] = None,
-    head_owner: Optional[Any] = None,
-) -> Dict[str, Any]:
-    owner, short_name = repo.split("/", 1)
-    if url is None:
-        url = f"https://github.com/{repo}/pull/{number}"
-    if head_repo is None:
-        head_repo = {"id": "R_sample1", "name": short_name, "nameWithOwner": repo}
-    if head_owner is None:
-        head_owner = {"id": "U_sample1", "login": owner, "name": "Example Org"}
-    return {
-        "number": number,
-        "url": url,
-        "state": state,
-        "headRefName": head_ref,
-        "headRefOid": head_oid,
-        "baseRefName": base_ref,
-        "isCrossRepository": is_cross_repo,
-        "headRepository": head_repo,
-        "headRepositoryOwner": head_owner,
-    }
-
-
-def _write_stub_index(git_dir: Path, entries: Sequence[Tuple[str, str]]) -> None:
-    """Write a minimal real Git v3 index file encoding assume-unchanged (h) or skip-worktree (S) flags."""
-    buf = bytearray(b"DIRC")
-    buf.extend(struct.pack(">II", 3, len(entries)))
-    for tag, rel_path in entries:
-        entry = bytearray(60)
-        flags = len(rel_path.encode("utf-8")) & 0x0FFF
-        if tag == "h":
-            flags |= 0x8000
-        if tag == "S":
-            flags |= 0x4000
-        entry.extend(struct.pack(">H", flags))
-        if tag == "S":
-            entry.extend(struct.pack(">H", 0x4000))
-        entry.extend(rel_path.encode("utf-8") + b"\x00")
-        pad = (8 - (len(entry) % 8)) % 8
-        entry.extend(b"\x00" * pad)
-        buf.extend(entry)
-    (git_dir / "index").write_bytes(bytes(buf))
-
-
-def _create_stub_worktree(parent: Path, name: str = "worker", *, tip_sha: str = TIP_SHA) -> Path:
-    wt = parent / name
-    (wt / ".git").mkdir(parents=True, exist_ok=True)
-    (wt / ".git" / "HEAD").write_text(f"{tip_sha}\n", encoding="utf-8")
-    return wt
-
-
-def _seed_writer_accept(
-    ledger: Ledger,
-    *,
-    node: str = "n-1",
-    repo: str = REPO_NAME,
-    base_sha: str = BASE_SHA,
-    tip_sha: str = TIP_SHA,
-    diff_sha256: str = SAMPLE_DIFF_SHA256,
-    family: str = "anthropic",
-    ts: float = 490.0,
-) -> None:
-    ledger.append(
-        {
-            "type": "accept",
-            "node": node,
-            "node_type": "implement",
-            "repo": repo,
-            "commit": base_sha,
-            "sha": tip_sha,
-            "diff_sha256": diff_sha256,
-            "family": family,
-            "status": "accepted",
-            "exit_code": 0,
-            "timestamp": ts,
-        }
-    )
-
-
-def _store_path_for(ledger: Ledger, subdir: str, node: str) -> Path:
-    key = hashlib.sha256(node.encode("utf-8")).hexdigest()
-    return Path(ledger.state_dir) / "evidence" / subdir / f"{key}.json"
-
-
-class FakeRunner:
-    """Deterministic fake command runner; records every call without touching network or Orca."""
-
-    def __init__(
-        self,
-        *,
-        worker_dir: Optional[Path] = None,
-        main_dir: Optional[Path] = None,
-        git_dir: str = ".git",
-        git_common_dir: str = ".git",
-        main_common_dir: Optional[str] = None,
-        toplevel: Optional[str] = None,
-        tip_sha: str = TIP_SHA,
-        head_sequence: Optional[Sequence[str]] = None,
-        is_ancestor: bool = True,
-        diff_raw_rows: Optional[Sequence[Tuple[str, str, str, str]]] = None,
-        tracked_dirty: Sequence[str] = (),
-        untracked: Sequence[str] = (),
-        ignored: Sequence[str] = (),
-        ls_files_entries: Optional[Sequence[Tuple[str, str]]] = None,
-        ls_tree_entries: Optional[Sequence[Tuple[str, str, str, str]]] = None,
-        diff_text: str = SAMPLE_DIFF,
-        audit_rc: int = 0,
-        audit_stdout: Optional[str] = None,
-        clone_rc: int = 0,
-        checkout_rc: int = 0,
-        checkout_head_sha: Optional[str] = None,
-        verify_rc: int = 0,
-        verify_stdout: str = "OK\n",
-        verify_stderr: str = "",
-        push_rc: int = 0,
-        gh_create_rc: int = 0,
-        gh_create_stdout: str = "https://github.com/example-org/sample-repo/pull/99\n",
-        ls_remote_rc: int = 0,
-        ls_remote_stdout: Optional[str] = None,
-        gh_view_rc: int = 0,
-        gh_view_stdout: Optional[str] = None,
-    ) -> None:
-        self.worker_dir = worker_dir
-        self.main_dir = main_dir
-        self.git_dir = git_dir
-        self.git_common_dir = git_common_dir
-        self.main_common_dir = main_common_dir
-        self.toplevel = toplevel
-        self.tip_sha = tip_sha
-        self._head_seq = list(head_sequence) if head_sequence is not None else None
-        self._head_idx = 0
-        self.is_ancestor = is_ancestor
-        self.diff_raw_rows = (
-            list(diff_raw_rows)
-            if diff_raw_rows is not None
-            else [("100644", "100644", "M", "src/workro/accept.py")]
-        )
-        self.tracked_dirty = list(tracked_dirty)
-        self.untracked = list(untracked)
-        self.ignored = list(ignored)
-        self.ls_files_entries = list(ls_files_entries) if ls_files_entries is not None else None
-        self.ls_tree_entries = list(ls_tree_entries) if ls_tree_entries is not None else None
-        self.diff_text = diff_text
-        self.audit_rc = audit_rc
-        self.audit_stdout = audit_stdout
-        self.clone_rc = clone_rc
-        self.checkout_rc = checkout_rc
-        self.checkout_head_sha = checkout_head_sha
-        self.verify_rc = verify_rc
-        self.verify_stdout = verify_stdout
-        self.verify_stderr = verify_stderr
-        self.push_rc = push_rc
-        self.gh_create_rc = gh_create_rc
-        self.gh_create_stdout = gh_create_stdout
-        self.ls_remote_rc = ls_remote_rc
-        self.ls_remote_stdout = ls_remote_stdout
-        self.gh_view_rc = gh_view_rc
-        self.gh_view_stdout = gh_view_stdout
-        self.calls: List[Tuple[List[str], Optional[str], Optional[Dict[str, str]]]] = []
-        if self.worker_dir is not None:
-            dot_git = self.worker_dir / ".git"
-            if dot_git.is_dir() and not dot_git.is_symlink():
-                init_head = self._head_seq[0] if self._head_seq else self.tip_sha
-                (dot_git / "HEAD").write_text(f"{init_head}\n", encoding="utf-8")
-                idx_p = dot_git / "index"
-                if self.ls_files_entries is not None:
-                    _write_stub_index(dot_git, self.ls_files_entries)
-                elif idx_p.exists():
-                    idx_p.unlink()
-
-    def _scan_tracked_disk_files(self) -> List[Tuple[str, bytes]]:
-        if self.worker_dir is None or not self.worker_dir.is_dir():
-            return []
-        excluded = set(self.untracked) | {p.rstrip("/") for p in self.ignored}
-        out: List[Tuple[str, bytes]] = []
-        for root, dirs, files in os.walk(self.worker_dir):
-            dirs[:] = sorted(d for d in dirs if d != ".git")
-            for fname in sorted(files):
-                full = Path(root) / fname
-                if full.is_symlink() or not full.is_file():
-                    continue
-                rel = full.relative_to(self.worker_dir).as_posix()
-                if rel in excluded or any(rel.startswith(ex + "/") for ex in excluded):
-                    continue
-                out.append((rel, full.read_bytes()))
-        return out
-
-    def __call__(
-        self,
-        argv: Sequence[str],
-        *,
-        cwd: Optional[str] = None,
-        env: Optional[Mapping[str, str]] = None,
-        timeout: Optional[float] = None,
-    ) -> CommandResult:
-        del timeout
-        cmd = list(argv)
-        self.calls.append((cmd, cwd, dict(env) if env is not None else None))
-        if cmd[0] == "git":
-            return self._handle_git(cmd)
-        if cmd[0] == "gh":
-            return self._handle_gh(cmd)
-        if cmd[0] == "workro-local-audit":
-            out = self.audit_stdout if self.audit_stdout is not None else json.dumps(_make_audit_record())
-            return CommandResult(self.audit_rc, out, "" if self.audit_rc == 0 else "audit error")
-        if self._head_seq and len(self._head_seq) > 1 and self.worker_dir is not None:
-            dot_git = self.worker_dir / ".git"
-            if dot_git.is_dir() and not dot_git.is_symlink():
-                (dot_git / "HEAD").write_text(f"{self._head_seq[-1]}\n", encoding="utf-8")
-        return CommandResult(self.verify_rc, self.verify_stdout, self.verify_stderr)
-
-    def _extract_git_subcmd(self, cmd: List[str]) -> Tuple[Optional[str], str, List[str]]:
-        repo_arg: Optional[str] = None
-        i = 1
-        while i < len(cmd):
-            tok = cmd[i]
-            if tok == "-C" and i + 1 < len(cmd):
-                repo_arg = cmd[i + 1]
-                i += 2
-            elif tok == "-c" and i + 1 < len(cmd):
-                i += 2
-            else:
-                return repo_arg, tok, cmd[i + 1 :]
-        return repo_arg, "", []
-
-    def _next_worker_head(self) -> str:
-        if self._head_seq is None:
-            return self.tip_sha
-        val = self._head_seq[min(self._head_idx, len(self._head_seq) - 1)]
-        self._head_idx += 1
-        return val
-
-    def _handle_git(self, cmd: List[str]) -> CommandResult:
-        repo_arg, sub, args = self._extract_git_subcmd(cmd)
-
-        if sub == "init":
-            if args:
-                target = Path(args[-1])
-                target.mkdir(parents=True, exist_ok=True)
-                (target / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
-            return CommandResult(0, "", "")
-
-        if sub == "fetch":
-            return CommandResult(0, "", "")
-
-        if sub == "for-each-ref":
-            return CommandResult(0, f"{self.tip_sha} commit\trefs/heads/src/HEAD\n", "")
-
-        if sub == "rev-parse":
-            if "--show-toplevel" in args and "--git-dir" in args and "--git-common-dir" in args:
-                top = self.toplevel if self.toplevel is not None else (str(self.worker_dir) if self.worker_dir else ".")
-                return CommandResult(0, f"{top}\n{self.git_dir}\n{self.git_common_dir}\n", "")
-            if args == ["--git-common-dir"]:
-                if self.main_common_dir is not None:
-                    return CommandResult(0, f"{self.main_common_dir}\n", "")
-                if self.main_dir is not None:
-                    return CommandResult(0, f"{self.main_dir / '.git'}\n", "")
-                return CommandResult(0, ".git\n", "")
-            if "--verify" in args and ("HEAD^{commit}" in args or "refs/heads/src/HEAD^{commit}" in args):
-                if repo_arg and "workro-verify-" in repo_arg:
-                    sha = self.checkout_head_sha if self.checkout_head_sha is not None else self.tip_sha
-                    return CommandResult(0, f"{sha}\n", "")
-                return CommandResult(0, f"{self._next_worker_head()}\n", "")
-            if "--verify" in args and args[-1].endswith("^{commit}"):
-                return CommandResult(0, f"{args[-1][:-len('^{commit}')]}\n", "")
-            return CommandResult(1, "", f"unhandled rev-parse: {args}")
-
-        if sub == "merge-base":
-            return CommandResult(0 if self.is_ancestor else 1, "", "")
-
-        if sub == "ls-files":
-            if self.ls_files_entries is not None:
-                return CommandResult(0, _make_ls_files_v_z(self.ls_files_entries), "")
-            entries = [("H", rel) for rel, _data in self._scan_tracked_disk_files()]
-            return CommandResult(0, _make_ls_files_v_z(entries), "")
-
-        if sub == "ls-tree":
-            if self.ls_tree_entries is not None:
-                return CommandResult(0, _make_ls_tree_z(self.ls_tree_entries), "")
-            dirty_set = set(self.tracked_dirty)
-            rows = [
-                ("100644", "blob", _git_blob_sha1(data + b"\x00dirty" if rel in dirty_set else data), rel)
-                for rel, data in self._scan_tracked_disk_files()
-            ]
-            return CommandResult(0, _make_ls_tree_z(rows), "")
-
-        if sub == "diff":
-            if "--raw" in args:
-                return CommandResult(0, _make_diff_raw_z(self.diff_raw_rows), "")
-            return CommandResult(0, self.diff_text, "")
-
-        if sub == "status":
-            return CommandResult(
-                0,
-                _make_status_v2_z(
-                    tracked_dirty=self.tracked_dirty,
-                    untracked=self.untracked,
-                    ignored=self.ignored,
-                ),
-                "",
-            )
-
-        if sub == "clone":
-            if self.clone_rc == 0:
-                target = Path(args[-1])
-                (target / ".git").mkdir(parents=True, exist_ok=True)
-            return CommandResult(self.clone_rc, "", "" if self.clone_rc == 0 else "clone failed")
-
-        if sub == "checkout":
-            return CommandResult(self.checkout_rc, "", "" if self.checkout_rc == 0 else "checkout failed")
-
-        if sub == "push":
-            return CommandResult(self.push_rc, "", "" if self.push_rc == 0 else "push rejected")
-
-        if sub == "ls-remote":
-            if self.ls_remote_stdout is not None:
-                return CommandResult(self.ls_remote_rc, self.ls_remote_stdout, "")
-            ref = args[-1] if args else "refs/heads/feat"
-            return CommandResult(self.ls_remote_rc, f"{self.tip_sha}\t{ref}\n", "")
-
-        return CommandResult(1, "", f"unhandled git subcommand: {sub}")
-
-    def _handle_gh(self, cmd: List[str]) -> CommandResult:
-        if cmd[:3] == ["gh", "pr", "create"]:
-            return CommandResult(
-                self.gh_create_rc,
-                self.gh_create_stdout if self.gh_create_rc == 0 else "",
-                "" if self.gh_create_rc == 0 else "gh pr create error",
-            )
-        if cmd[:3] == ["gh", "pr", "view"]:
-            if self.gh_view_stdout is not None:
-                return CommandResult(self.gh_view_rc, self.gh_view_stdout, "")
-            branch = cmd[3]
-            payload = _make_gh_pr_view_payload(head_ref=branch, head_oid=self.tip_sha)
-            return CommandResult(self.gh_view_rc, json.dumps(payload), "")
-        return CommandResult(1, "", f"unhandled gh command: {cmd}")
-
-
-def _capture_and_accept_review(
-    ledger: Ledger,
-    tmp_root: Path,
-    *,
-    review_node: str = "n-rev-1",
-    session: str = "sess-rev-1",
-    repo: str = REPO_NAME,
-    base_sha: str = BASE_SHA,
-    tip_sha: str = TIP_SHA,
-    diff_text: str = SAMPLE_DIFF,
-    diff_sha256: str = SAMPLE_DIFF_SHA256,
-    requested: str = "gpt-5.4",
-    served: str = "gpt-5.4",
-    swapped: bool = False,
-    commands: Optional[List[Dict[str, Any]]] = None,
-    verdict_value: str = "approve",
-    ts: float = 90.0,
-) -> str:
-    """Run Workro's real trusted audit capture + read-only review intake, returning verdict_sha256."""
-    rev_wt = _create_stub_worktree(tmp_root, f"rev_{review_node}_{int(ts)}")
-    (rev_wt / "src" / "workro").mkdir(parents=True, exist_ok=True)
-    (rev_wt / "src" / "workro" / "accept.py").write_text("def compute_answer():\n    return 42\n", encoding="utf-8")
-    vdoc = _make_verdict(repo=repo, base=base_sha, tip=tip_sha, diff_sha256=diff_sha256, verdict=verdict_value)
-    (rev_wt / "verdict.json").write_text(json.dumps(vdoc), encoding="utf-8")
-
-    audit_doc = _make_audit_record(
-        session=session,
-        node=review_node,
-        repo=repo,
-        base=base_sha,
-        tip=tip_sha,
-        diff_sha256=diff_sha256,
-        commands=commands,
-        requested=requested,
-        served=served,
-        swapped=swapped,
-    )
-    runner = FakeRunner(
-        worker_dir=rev_wt,
-        tip_sha=tip_sha,
-        diff_raw_rows=[],
-        untracked=["verdict.json"],
-        diff_text=diff_text,
-        audit_stdout=json.dumps(audit_doc),
-    )
-    cap = capture_review_audit(
-        ledger=ledger,
-        node=review_node,
-        session=session,
-        repo=repo,
-        base_sha=base_sha,
-        tip_sha=tip_sha,
-        diff_sha256=diff_sha256,
-        audit_argv=["workro-local-audit", "--session", session],
-        runner=runner,
-    )
-    assert cap.ok, f"capture_review_audit failed: {cap}"
-    acc = accept_worker_result(
-        ledger=ledger,
-        worker_path=rev_wt,
-        repo=repo,
-        base_sha=base_sha,
-        expected_tip=tip_sha,
-        owned_files=[],
-        node=review_node,
-        readonly=True,
-        verdict_file="verdict.json",
-        runner=runner,
-        now=ts,
-    )
-    assert acc.ok and acc.ledger_event is not None, f"review accept failed: {acc}"
-    ref = acc.ledger_event["sample_ref"]
-    assert ref.startswith("verdict:")
-    return ref.split(":", 1)[1]
-
-
-class TestInspectWorktree(unittest.TestCase):
+class TestInspectWorktree(AcceptTmpCase):
     """Tests for zero-trust worktree intake (Plan §8.4, P0-1, P0-2, P0-3)."""
+    __test__ = True
+    tmp_prefix = "workro-accept-test-"
+    make_main = True
+    make_source_file = True
 
-    def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="workro-accept-test-"))
-        self.worker = _create_stub_worktree(self.tmp, "worker")
-        self.main = _create_stub_worktree(self.tmp, "main")
-        (self.worker / "src" / "workro").mkdir(parents=True, exist_ok=True)
-        (self.worker / "src" / "workro" / "accept.py").write_text(
-            "def compute_answer():\n    return 42\n", encoding="utf-8"
-        )
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_valid_isolated_write_worktree_passes(self) -> None:
         (self.worker / "tests" / "fixtures" / "accept" / "nested").mkdir(parents=True, exist_ok=True)
@@ -769,13 +251,14 @@ class TestInspectWorktree(unittest.TestCase):
         shutil.rmtree(self.worker / "src" / ".git")
 
         for bad_path in ("src/.git/hooks/pre-commit", ".git/config", "sub/.GIT/HEAD"):
-            runner_diff = FakeRunner(
-                worker_dir=self.worker,
-                diff_raw_rows=[("000000", "100644", "A", bad_path)],
-            )
-            res_bad = inspect_worktree(self.worker, BASE_SHA, ["**"], runner=runner_diff)
-            self.assertFalse(res_bad.ok, f"should reject {bad_path}")
-            self.assertEqual(res_bad.reason, "forbidden_git_path")
+            with self.subTest(bad_path=bad_path):
+                runner_diff = FakeRunner(
+                    worker_dir=self.worker,
+                    diff_raw_rows=[("000000", "100644", "A", bad_path)],
+                )
+                res_bad = inspect_worktree(self.worker, BASE_SHA, ["**"], runner=runner_diff)
+                self.assertFalse(res_bad.ok, f"should reject {bad_path}")
+                self.assertEqual(res_bad.reason, "forbidden_git_path")
 
     def test_negative_out_of_scope_file_and_prefix_spoofing_rejected(self) -> None:
         runner = FakeRunner(
@@ -823,13 +306,14 @@ class TestInspectWorktree(unittest.TestCase):
 
     def test_negative_forbidden_git_config_files_rejected(self) -> None:
         for cfg in (".gitmodules", ".gitattributes", ".lfsconfig", "src/.gitattributes"):
-            runner = FakeRunner(
-                worker_dir=self.worker,
-                diff_raw_rows=[("000000", "100644", "A", cfg)],
-            )
-            res = inspect_worktree(self.worker, BASE_SHA, ["**"], runner=runner)
-            self.assertFalse(res.ok, f"should reject {cfg}")
-            self.assertEqual(res.reason, "forbidden_git_config_change")
+            with self.subTest(cfg=cfg):
+                runner = FakeRunner(
+                    worker_dir=self.worker,
+                    diff_raw_rows=[("000000", "100644", "A", cfg)],
+                )
+                res = inspect_worktree(self.worker, BASE_SHA, ["**"], runner=runner)
+                self.assertFalse(res.ok, f"should reject {cfg}")
+                self.assertEqual(res.reason, "forbidden_git_config_change")
 
     def test_negative_shared_git_dir_rejected(self) -> None:
         linked = self.tmp / "linked_worker"
@@ -1090,17 +574,13 @@ class TestInspectWorktree(unittest.TestCase):
         self.assertEqual(res_impl_stale.reason, "stale_tip")
 
 
-class TestReviewEvidenceAndStrictSchemas(unittest.TestCase):
+class TestReviewEvidenceAndStrictSchemas(AcceptTmpCase):
     """Tests for strict schemas, trusted audit capture, read evidence, and model identity."""
+    __test__ = True
+    tmp_prefix = "workro-review-test-"
+    make_ledger = True
 
-    def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="workro-review-test-"))
-        self.state_dir = self.tmp / "state"
-        self.ledger = Ledger(str(self.state_dir))
-        self.worker = _create_stub_worktree(self.tmp, "worker")
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_valid_strict_verdict_and_audit_fixtures_pass(self) -> None:
         v_fixture = json.loads((FIXTURES_DIR / "verdict_sample.json").read_text(encoding="utf-8"))
@@ -1108,15 +588,13 @@ class TestReviewEvidenceAndStrictSchemas(unittest.TestCase):
         v_fixture["diff_sha256"] = SAMPLE_DIFF_SHA256
         a_fixture["diff_sha256"] = SAMPLE_DIFF_SHA256
         runner = FakeRunner(worker_dir=self.worker)
-        res = verify_review_evidence(
+        res = vre(
             v_fixture,
+            runner,
+            self.worker,
             audit_record=a_fixture,
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
             expected_tip=TIP_SHA,
             writer_family="anthropic",
-            runner=runner,
         )
         self.assertTrue(res.ok, res.detail)
         self.assertFalse(res.stale)
@@ -1138,14 +616,12 @@ class TestReviewEvidenceAndStrictSchemas(unittest.TestCase):
                 "output": "+    return 42\n",
             }
         ]
-        res_self = verify_review_evidence(
+        res_self = vre(
             self_declared_verdict,
+            runner,
+            self.worker,
             audit_record=_make_audit_record(),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
             writer_family="anthropic",
-            runner=runner,
         )
         self.assertFalse(res_self.ok)
         self.assertEqual(res_self.reason, "invalid_verdict_schema")
@@ -1159,16 +635,14 @@ class TestReviewEvidenceAndStrictSchemas(unittest.TestCase):
             "git log --format='+    return 42' -n 1",
             "git diff 1111..2222; echo '+    return 42'",
         ):
-            res_echo = verify_review_evidence(
+            res_echo = vre(
                 _make_verdict(),
+                runner,
+                self.worker,
                 audit_record=_make_audit_record(
                     commands=[{"command": bad_cmd, "exit_code": 0, "stdout": "+    return 42\n"}]
                 ),
-                repo_path=self.worker,
-                expected_repo=REPO_NAME,
-                expected_base=BASE_SHA,
                 writer_family="anthropic",
-                runner=runner,
             )
             self.assertFalse(res_echo.ok, f"should reject non-read command {bad_cmd!r}")
             self.assertEqual(res_echo.reason, "missing_read_evidence")
@@ -1176,17 +650,15 @@ class TestReviewEvidenceAndStrictSchemas(unittest.TestCase):
         # 3. Readonly review intake WITHOUT Workro-captured audit record in store -> rejected!
         (self.worker / "verdict.json").write_text(json.dumps(_make_verdict()), encoding="utf-8")
         r_ro = FakeRunner(worker_dir=self.worker, tip_sha=TIP_SHA, diff_raw_rows=[], untracked=["verdict.json"])
-        res_no_audit = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res_no_audit = awr(
+            self.ledger,
+            self.worker,
+            r_ro,
             expected_tip=TIP_SHA,
             owned_files=[],
             node="n-rev-no-audit",
             readonly=True,
             verdict_file="verdict.json",
-            runner=r_ro,
             now=50.0,
         )
         self.assertFalse(res_no_audit.ok)
@@ -1204,14 +676,12 @@ class TestReviewEvidenceAndStrictSchemas(unittest.TestCase):
             "returncode": 1,
             "stdout": "+    return 42\n",
         }
-        res_rc = verify_review_evidence(
+        res_rc = vre(
             _make_verdict(),
+            runner,
+            self.worker,
             audit_record=_make_audit_record(commands=[cmd_dual_rc]),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
             writer_family="anthropic",
-            runner=runner,
         )
         self.assertFalse(res_rc.ok)
         self.assertEqual(res_rc.reason, "invalid_audit_record")
@@ -1235,15 +705,7 @@ class TestReviewEvidenceAndStrictSchemas(unittest.TestCase):
         # 2. Exact input: verdict="approve" alongside decision="reject" -> rejected!
         v_dual = _make_verdict(verdict="approve")
         v_dual["decision"] = "reject"
-        res_vdual = verify_review_evidence(
-            v_dual,
-            audit_record=_make_audit_record(),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
-            writer_family="anthropic",
-            runner=runner,
-        )
+        res_vdual = vre(v_dual, runner, self.worker, audit_record=_make_audit_record(), writer_family="anthropic")
         self.assertFalse(res_vdual.ok)
         self.assertEqual(res_vdual.reason, "invalid_verdict_schema")
 
@@ -1251,15 +713,7 @@ class TestReviewEvidenceAndStrictSchemas(unittest.TestCase):
         v_alias_only = _make_verdict()
         del v_alias_only["verdict"]
         v_alias_only["decision"] = "approve"
-        res_valias = verify_review_evidence(
-            v_alias_only,
-            audit_record=_make_audit_record(),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
-            writer_family="anthropic",
-            runner=runner,
-        )
+        res_valias = vre(v_alias_only, runner, self.worker, audit_record=_make_audit_record(), writer_family="anthropic")
         self.assertFalse(res_valias.ok)
         self.assertEqual(res_valias.reason, "invalid_verdict_schema")
 
@@ -1269,14 +723,12 @@ class TestReviewEvidenceAndStrictSchemas(unittest.TestCase):
             "exit_code": 0.0,
             "stdout": "+    return 42\n",
         }
-        res_float = verify_review_evidence(
+        res_float = vre(
             _make_verdict(),
+            runner,
+            self.worker,
             audit_record=_make_audit_record(commands=[cmd_float_rc]),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
             writer_family="anthropic",
-            runner=runner,
         )
         self.assertFalse(res_float.ok)
         self.assertEqual(res_float.reason, "invalid_audit_record")
@@ -1287,14 +739,12 @@ class TestReviewEvidenceAndStrictSchemas(unittest.TestCase):
             "exit_code": False,
             "stdout": "+    return 42\n",
         }
-        res_bool = verify_review_evidence(
+        res_bool = vre(
             _make_verdict(),
+            runner,
+            self.worker,
             audit_record=_make_audit_record(commands=[cmd_bool_rc]),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
             writer_family="anthropic",
-            runner=runner,
         )
         self.assertFalse(res_bool.ok)
         self.assertEqual(res_bool.reason, "invalid_audit_record")
@@ -1304,29 +754,19 @@ class TestReviewEvidenceAndStrictSchemas(unittest.TestCase):
             {"command": "git diff", "exit_code": 0, "output": "+    return 42\n"},
             {"source": "local_audit", "command": "git diff", "exit_code": 0, "stdout": "+    return 42\n"},
         ):
-            res_extra = verify_review_evidence(
+            res_extra = vre(
                 _make_verdict(),
+                runner,
+                self.worker,
                 audit_record=_make_audit_record(commands=[bad_cmd]),
-                repo_path=self.worker,
-                expected_repo=REPO_NAME,
-                expected_base=BASE_SHA,
                 writer_family="anthropic",
-                runner=runner,
             )
             self.assertFalse(res_extra.ok)
             self.assertEqual(res_extra.reason, "invalid_audit_record")
 
         audit_extra_id = _make_audit_record()
         audit_extra_id["model_identity"]["served_family"] = "openai"
-        res_id_extra = verify_review_evidence(
-            _make_verdict(),
-            audit_record=audit_extra_id,
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
-            writer_family="anthropic",
-            runner=runner,
-        )
+        res_id_extra = vre(_make_verdict(), runner, self.worker, audit_record=audit_extra_id, writer_family="anthropic")
         self.assertFalse(res_id_extra.ok)
         self.assertEqual(res_id_extra.reason, "invalid_audit_record")
 
@@ -1359,111 +799,92 @@ class TestReviewEvidenceAndStrictSchemas(unittest.TestCase):
             [{"command": "cat -n src/workro/accept.py", "exit_code": 0, "stdout": "    2\t    return 4200\n"}],
             [{"command": "cat src/workro/accept.py", "exit_code": 0, "stdout": "#    return 42\n"}],
         ):
-            res = verify_review_evidence(
+            res = vre(
                 _make_verdict(),
+                runner,
+                self.worker,
                 audit_record=_make_audit_record(commands=bad_cmds),
-                repo_path=self.worker,
-                expected_repo=REPO_NAME,
-                expected_base=BASE_SHA,
                 writer_family="anthropic",
-                runner=runner,
             )
             self.assertFalse(res.ok, f"should reject {bad_cmds!r}")
             self.assertEqual(res.reason, "missing_read_evidence")
 
         # Valid whole-line match with line-number prefix from allowlisted read command passes
-        res_nl = verify_review_evidence(
+        res_nl = vre(
             _make_verdict(),
+            runner,
+            self.worker,
             audit_record=_make_audit_record(
                 commands=[{"command": "nl -ba src/workro/accept.py", "exit_code": 0, "stdout": "     2\t    return 42\n"}]
             ),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
             writer_family="anthropic",
-            runner=runner,
         )
         self.assertTrue(res_nl.ok, res_nl.detail)
 
-    def test_negative_missing_verdict_binding_fields_rejected(self) -> None:
+
+    def test_negative_review_evidence_binding_identity_and_verdict_rejected(self) -> None:
+        """Collapsed binding, mismatch, swap, family, and non-passing verdict cases."""
         runner = FakeRunner(worker_dir=self.worker)
         for field in ("repo", "base", "tip", "diff_sha256", "verdict"):
-            verdict = _make_verdict()
-            del verdict[field]
-            res = verify_review_evidence(
-                verdict,
-                audit_record=_make_audit_record(),
-                repo_path=self.worker,
-                expected_repo=REPO_NAME,
-                expected_base=BASE_SHA,
-                writer_family="anthropic",
-                runner=runner,
-            )
-            self.assertFalse(res.ok, f"missing {field} must fail")
-            self.assertEqual(res.reason, "invalid_verdict_schema")
+            with self.subTest(missing_field=field):
+                verdict = _make_verdict()
+                del verdict[field]
+                res = vre(
+                    verdict, runner, self.worker, audit_record=_make_audit_record(), writer_family="anthropic"
+                )
+                self.assertFalse(res.ok, f"missing {field} must fail")
+                self.assertEqual(res.reason, "invalid_verdict_schema")
 
-    def test_negative_repo_or_base_mismatch_and_unknown_reviewer_family_rejected(self) -> None:
-        runner = FakeRunner(worker_dir=self.worker)
-        res_repo = verify_review_evidence(
-            _make_verdict(repo="other-org/other-repo"),
-            audit_record=_make_audit_record(repo="other-org/other-repo"),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
-            writer_family="anthropic",
-            runner=runner,
+        cases = (
+            ("repo_mismatch", _make_verdict(repo="other-org/other-repo"), _make_audit_record(repo="other-org/other-repo"), "anthropic"),
+            ("base_mismatch", _make_verdict(base=OTHER_SHA), _make_audit_record(base=OTHER_SHA), "anthropic"),
+            ("unknown_reviewer_family", _make_verdict(), _make_audit_record(requested="mystery-model-1", served="mystery-model-1", swapped=False), "anthropic"),
+            ("model_swapped", _make_verdict(), _make_audit_record(requested="gpt-5.4", served="gpt-5.4", swapped=True), "anthropic"),
+            ("model_swapped", _make_verdict(), _make_audit_record(requested="gpt-5.4", served="grok-4", swapped=False), "anthropic"),
+            ("same_family_reviewer", _make_verdict(), _make_audit_record(requested="claude-opus-5-5", served="claude-opus-5-5", swapped=False), "anthropic"),
+            ("unknown_writer_family", _make_verdict(), _make_audit_record(requested="gpt-5.4", served="gpt-5.4", swapped=False), None),
         )
-        self.assertFalse(res_repo.ok)
-        self.assertEqual(res_repo.reason, "repo_mismatch")
+        for reason, verdict, audit, writer_family in cases:
+            with self.subTest(reason=reason, writer_family=writer_family, served=audit["model_identity"]["served"], swapped=audit["model_identity"]["swapped"]):
+                res = vre(verdict, runner, self.worker, audit_record=audit, writer_family=writer_family)
+                self.assertFalse(res.ok)
+                self.assertEqual(res.reason, reason)
 
-        res_base = verify_review_evidence(
-            _make_verdict(base=OTHER_SHA),
-            audit_record=_make_audit_record(base=OTHER_SHA),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
-            writer_family="anthropic",
-            runner=runner,
-        )
-        self.assertFalse(res_base.ok)
-        self.assertEqual(res_base.reason, "base_mismatch")
+        for bad_dec in ("reject", "changes_requested", "fail"):
+            with self.subTest(verdict=bad_dec):
+                res = vre(
+                    _make_verdict(verdict=bad_dec),
+                    runner,
+                    self.worker,
+                    audit_record=_make_audit_record(),
+                    writer_family="anthropic",
+                )
+                self.assertFalse(res.ok)
+                self.assertEqual(res.reason, "review_verdict_rejected")
 
-        res_unknown_rev = verify_review_evidence(
-            _make_verdict(),
-            audit_record=_make_audit_record(requested="mystery-model-1", served="mystery-model-1", swapped=False),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
-            writer_family="anthropic",
-            runner=runner,
-        )
-        self.assertFalse(res_unknown_rev.ok)
-        self.assertEqual(res_unknown_rev.reason, "unknown_reviewer_family")
+
+
 
     def test_negative_stale_tip_and_diff_hash_mismatch_rejected(self) -> None:
         runner_moved = FakeRunner(worker_dir=self.worker, tip_sha=MOVED_TIP_SHA)
-        res_stale = verify_review_evidence(
+        res_stale = vre(
             _make_verdict(tip=TIP_SHA),
+            runner_moved,
+            self.worker,
             audit_record=_make_audit_record(tip=TIP_SHA),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
             writer_family="anthropic",
-            runner=runner_moved,
         )
         self.assertFalse(res_stale.ok)
         self.assertTrue(res_stale.stale)
         self.assertEqual(res_stale.reason, "stale_tip")
 
         runner_ok = FakeRunner(worker_dir=self.worker)
-        res_diff = verify_review_evidence(
+        res_diff = vre(
             _make_verdict(diff_sha256="f" * 64),
+            runner_ok,
+            self.worker,
             audit_record=_make_audit_record(diff_sha256="f" * 64),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
             writer_family="anthropic",
-            runner=runner_ok,
         )
         self.assertFalse(res_diff.ok)
         self.assertTrue(res_diff.stale)
@@ -1473,28 +894,24 @@ class TestReviewEvidenceAndStrictSchemas(unittest.TestCase):
         runner_ok = FakeRunner(worker_dir=self.worker, tip_sha=TIP_SHA)
 
         # F4 (~:2018): clean_v diff_sha256 mismatches while clean_audit diff_sha256 matches actual diff.
-        res_vdiff = verify_review_evidence(
+        res_vdiff = vre(
             _make_verdict(diff_sha256="f" * 64),
+            runner_ok,
+            self.worker,
             audit_record=_make_audit_record(diff_sha256=SAMPLE_DIFF_SHA256),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
             writer_family="anthropic",
-            runner=runner_ok,
         )
         self.assertFalse(res_vdiff.ok)
         self.assertTrue(res_vdiff.stale)
         self.assertEqual(res_vdiff.reason, "diff_hash_mismatch")
 
         # F4 (~:2011): clean_v tip mismatches while clean_audit tip matches current HEAD.
-        res_vtip = verify_review_evidence(
+        res_vtip = vre(
             _make_verdict(tip=MOVED_TIP_SHA),
+            runner_ok,
+            self.worker,
             audit_record=_make_audit_record(tip=TIP_SHA),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
             writer_family="anthropic",
-            runner=runner_ok,
         )
         self.assertFalse(res_vtip.ok)
         self.assertTrue(res_vtip.stale)
@@ -1503,15 +920,13 @@ class TestReviewEvidenceAndStrictSchemas(unittest.TestCase):
         # F4 (~:2009): expected_tip mismatches (or invalid) while both verdict & audit match HEAD.
         for bad_exp_tip in (MOVED_TIP_SHA, "not-a-sha"):
             with self.subTest(expected_tip=bad_exp_tip):
-                res_exp = verify_review_evidence(
+                res_exp = vre(
                     _make_verdict(tip=TIP_SHA),
+                    runner_ok,
+                    self.worker,
                     audit_record=_make_audit_record(tip=TIP_SHA),
-                    repo_path=self.worker,
-                    expected_repo=REPO_NAME,
-                    expected_base=BASE_SHA,
                     expected_tip=bad_exp_tip,
                     writer_family="anthropic",
-                    runner=runner_ok,
                 )
                 self.assertFalse(res_exp.ok)
                 self.assertTrue(res_exp.stale)
@@ -1524,94 +939,28 @@ class TestReviewEvidenceAndStrictSchemas(unittest.TestCase):
             ([{"command": "ls", "exit_code": 0, "stdout": "README.md\nsrc/\n"}], "missing_read_evidence"),
             ([{"command": "git diff", "exit_code": 1, "stdout": "+    return 42\n"}], "missing_read_evidence"),
         ):
-            res = verify_review_evidence(
+            res = vre(
                 _make_verdict(),
+                runner,
+                self.worker,
                 audit_record=_make_audit_record(commands=bad_cmds),
-                repo_path=self.worker,
-                expected_repo=REPO_NAME,
-                expected_base=BASE_SHA,
                 writer_family="anthropic",
-                runner=runner,
             )
             self.assertFalse(res.ok, f"should reject commands={bad_cmds!r}")
             self.assertEqual(res.reason, exp_reason)
 
-    def test_negative_swapped_model_and_same_family_rejected(self) -> None:
-        runner = FakeRunner(worker_dir=self.worker)
-        res_swap = verify_review_evidence(
-            _make_verdict(),
-            audit_record=_make_audit_record(requested="gpt-5.4", served="gpt-5.4", swapped=True),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
-            writer_family="anthropic",
-            runner=runner,
-        )
-        self.assertFalse(res_swap.ok)
-        self.assertEqual(res_swap.reason, "model_swapped")
-
-        res_stealth = verify_review_evidence(
-            _make_verdict(),
-            audit_record=_make_audit_record(requested="gpt-5.4", served="grok-4", swapped=False),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
-            writer_family="anthropic",
-            runner=runner,
-        )
-        self.assertFalse(res_stealth.ok)
-        self.assertEqual(res_stealth.reason, "model_swapped")
-
-        res_same = verify_review_evidence(
-            _make_verdict(),
-            audit_record=_make_audit_record(requested="claude-opus-5-5", served="claude-opus-5-5", swapped=False),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
-            writer_family="anthropic",
-            runner=runner,
-        )
-        self.assertFalse(res_same.ok)
-        self.assertEqual(res_same.reason, "same_family_reviewer")
-
-        res_unknown_writer = verify_review_evidence(
-            _make_verdict(),
-            audit_record=_make_audit_record(requested="gpt-5.4", served="gpt-5.4", swapped=False),
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
-            writer_family=None,
-            runner=runner,
-        )
-        self.assertFalse(res_unknown_writer.ok)
-        self.assertEqual(res_unknown_writer.reason, "unknown_writer_family")
-
-    def test_negative_non_passing_verdict_rejected(self) -> None:
-        runner = FakeRunner(worker_dir=self.worker)
-        for bad_dec in ("reject", "changes_requested", "fail"):
-            res = verify_review_evidence(
-                _make_verdict(verdict=bad_dec),
-                audit_record=_make_audit_record(),
-                repo_path=self.worker,
-                expected_repo=REPO_NAME,
-                expected_base=BASE_SHA,
-                writer_family="anthropic",
-                runner=runner,
-            )
-            self.assertFalse(res.ok)
-            self.assertEqual(res.reason, "review_verdict_rejected")
 
 
-class TestMachineRerunAndRedClassification(unittest.TestCase):
+
+
+
+class TestMachineRerunAndRedClassification(AcceptTmpCase):
     """Tests for trusted verify_commands rerun in a pinned detached checkout + redclass."""
+    __test__ = True
+    tmp_prefix = "workro-verify-test-"
+    load_policy = True
 
-    def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="workro-verify-test-"))
-        self.worker = _create_stub_worktree(self.tmp, "worker")
-        self.policy = json.loads((FIXTURES_DIR / "policy_sample.json").read_text(encoding="utf-8"))
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_valid_verify_commands_run_in_clean_checkout_with_sanitized_env(self) -> None:
         runner = FakeRunner(worker_dir=self.worker, verify_rc=0)
@@ -1695,24 +1044,17 @@ class TestMachineRerunAndRedClassification(unittest.TestCase):
         self.assertEqual(res_to.red_class, "infra_red")
 
 
-class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
+class TestAcceptWorkerResultAndTrustedStore(AcceptTmpCase):
     """End-to-end zero-trust acceptance backed by Workro's own evidence store + ledger."""
+    __test__ = True
+    tmp_prefix = "workro-e2e-test-"
+    make_main = True
+    make_ledger = True
+    make_source_file = True
+    load_policy = True
+    with_writer_actual = True
 
-    def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="workro-e2e-test-"))
-        self.state_dir = self.tmp / "state"
-        self.ledger = Ledger(str(self.state_dir))
-        self.worker = _create_stub_worktree(self.tmp, "worker")
-        self.main = _create_stub_worktree(self.tmp, "main")
-        (self.worker / "src" / "workro").mkdir(parents=True, exist_ok=True)
-        (self.worker / "src" / "workro" / "accept.py").write_text(
-            "def compute_answer():\n    return 42\n", encoding="utf-8"
-        )
-        self.policy = json.loads((FIXTURES_DIR / "policy_sample.json").read_text(encoding="utf-8"))
-        self.writer_actual = {"family": "anthropic", "served_model": "claude-opus-5-5"}
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_accept_write_node_passes_using_workro_store_review_nodes(self) -> None:
         vsha = _capture_and_accept_review(self.ledger, self.tmp, review_node="n-rev-1")
@@ -1726,12 +1068,11 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
             "family": "anthropic",
             "unwhitelisted_debug": "must_be_dropped",
         }
-        res = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
+        res = awr(
+            self.ledger,
+            self.worker,
+            runner,
             main_repo_path=self.main,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
             owned_files=["src/workro/accept.py"],
             node="n-g1-1",
             graph="g-1",
@@ -1741,7 +1082,6 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
             expected_verdict_digests={"n-rev-1": vsha},
             writer_actual=self.writer_actual,
             routing=plain_routing,
-            runner=runner,
             now=1000.0,
         )
         self.assertTrue(res.ok, res.detail)
@@ -1766,38 +1106,34 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
 
         # 1. Passing inline verdict (different OR identical) at implement accept -> rejected immediately!
         different_inline = _make_verdict(verdict="ok")
-        res_inline = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
+        res_inline = awr(
+            self.ledger,
+            self.worker,
+            runner,
             main_repo_path=self.main,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
             owned_files=["src/workro/accept.py"],
             node="n-inline-1",
             repo_policy=self.policy,
             review_nodes=["n-rev-1"],
             verdict=different_inline,
             writer_actual=self.writer_actual,
-            runner=runner,
             now=1010.0,
         )
         self.assertFalse(res_inline.ok)
         self.assertEqual(res_inline.reason, "inline_verdict_forbidden")
 
         # 2. Expected verdict digest mismatch -> rejected!
-        res_bad_exp = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
+        res_bad_exp = awr(
+            self.ledger,
+            self.worker,
+            runner,
             main_repo_path=self.main,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
             owned_files=["src/workro/accept.py"],
             node="n-digest-1",
             repo_policy=self.policy,
             review_nodes=["n-rev-1"],
             expected_verdict_digests={"n-rev-1": "a" * 64},
             writer_actual=self.writer_actual,
-            runner=runner,
             now=1011.0,
         )
         self.assertFalse(res_bad_exp.ok)
@@ -1814,36 +1150,32 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
         self.assertNotEqual(tampered["verdict_sha256"], vsha)
         acc_path.write_text(json.dumps(tampered), encoding="utf-8")
 
-        res_tampered = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
+        res_tampered = awr(
+            self.ledger,
+            self.worker,
+            runner,
             main_repo_path=self.main,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
             owned_files=["src/workro/accept.py"],
             node="n-tamper-1",
             repo_policy=self.policy,
             review_nodes=["n-rev-1"],
             writer_actual=self.writer_actual,
-            runner=runner,
             now=1012.0,
         )
         self.assertFalse(res_tampered.ok)
         self.assertEqual(res_tampered.reason, "verdict_digest_mismatch")
 
         # 4. Also test missing store record for unproven review node
-        res_missing = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
+        res_missing = awr(
+            self.ledger,
+            self.worker,
+            runner,
             main_repo_path=self.main,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
             owned_files=["src/workro/accept.py"],
             node="n-unproven-1",
             repo_policy=self.policy,
             review_nodes=["n-rev-does-not-exist"],
             writer_actual=self.writer_actual,
-            runner=runner,
             now=1013.0,
         )
         self.assertFalse(res_missing.ok)
@@ -1856,18 +1188,16 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
         audit_tampered["commands"][0]["stdout"] = "+    return 42\n# edited\n"
         audit_path.write_text(json.dumps(audit_tampered), encoding="utf-8")
 
-        res_aud_tamper = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
+        res_aud_tamper = awr(
+            self.ledger,
+            self.worker,
+            runner,
             main_repo_path=self.main,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
             owned_files=["src/workro/accept.py"],
             node="n-aud-tamper",
             repo_policy=self.policy,
             review_nodes=["n-rev-audit-tamper"],
             writer_actual=self.writer_actual,
-            runner=runner,
             now=1014.0,
         )
         self.assertFalse(res_aud_tamper.ok)
@@ -1892,18 +1222,16 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
                 "timestamp": 950.0,
             }
         )
-        res_conflict = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
+        res_conflict = awr(
+            self.ledger,
+            self.worker,
+            runner,
             main_repo_path=self.main,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
             owned_files=["src/workro/accept.py"],
             node="n-conflict-1",
             repo_policy=self.policy,
             review_nodes=["n-rev-1"],
             writer_actual=None,
-            runner=runner,
             now=1020.0,
         )
         self.assertFalse(res_conflict.ok)
@@ -1920,18 +1248,16 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
                 "timestamp": 951.0,
             }
         )
-        res_agent = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
+        res_agent = awr(
+            self.ledger,
+            self.worker,
+            runner,
             main_repo_path=self.main,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
             owned_files=["src/workro/accept.py"],
             node="n-conflict-agent",
             repo_policy=self.policy,
             review_nodes=["n-rev-1"],
             writer_actual=None,
-            runner=runner,
             now=1021.0,
         )
         self.assertFalse(res_agent.ok)
@@ -1948,18 +1274,16 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
                 "timestamp": 952.0,
             }
         )
-        res_ok = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
+        res_ok = awr(
+            self.ledger,
+            self.worker,
+            runner,
             main_repo_path=self.main,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
             owned_files=["src/workro/accept.py"],
             node="n-consistent-1",
             repo_policy=self.policy,
             review_nodes=["n-rev-1"],
             writer_actual=None,
-            runner=runner,
             now=1022.0,
         )
         self.assertTrue(res_ok.ok, res_ok.detail)
@@ -1971,18 +1295,16 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
             {"family": "anthropic", "model": "claude-opus-5-5"},
             {"family": "anthropic"},
         ):
-            res_wa = accept_worker_result(
-                ledger=self.ledger,
-                worker_path=self.worker,
+            res_wa = awr(
+                self.ledger,
+                self.worker,
+                runner,
                 main_repo_path=self.main,
-                repo=REPO_NAME,
-                base_sha=BASE_SHA,
                 owned_files=["src/workro/accept.py"],
                 node="n-bad-wa",
                 repo_policy=self.policy,
                 review_nodes=["n-rev-1"],
                 writer_actual=bad_wa,
-                runner=runner,
                 now=1023.0,
             )
             self.assertFalse(res_wa.ok)
@@ -2026,18 +1348,16 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
             tip_sha=TIP_SHA,
             head_sequence=[TIP_SHA, TIP_SHA, MOVED_TIP_SHA],
         )
-        res = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
+        res = awr(
+            self.ledger,
+            self.worker,
+            runner,
             main_repo_path=self.main,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
             owned_files=["src/workro/accept.py"],
             node="n-racy",
             repo_policy=self.policy,
             review_nodes=["n-rev-1"],
             writer_actual=self.writer_actual,
-            runner=runner,
             now=1030.0,
         )
         self.assertFalse(res.ok)
@@ -2048,37 +1368,33 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
         _capture_and_accept_review(self.ledger, self.tmp, review_node="n-rev-1")
         runner = FakeRunner(worker_dir=self.worker, main_dir=self.main)
 
-        res_nt = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res_nt = awr(
+            self.ledger,
+            self.worker,
+            runner,
             owned_files=["src/workro/accept.py"],
             node="n-bad-nt",
             node_type="invalid_type",
             repo_policy=self.policy,
             review_nodes=["n-rev-1"],
             writer_actual=self.writer_actual,
-            runner=runner,
             now=1035.0,
         )
         self.assertFalse(res_nt.ok)
         self.assertEqual(res_nt.reason, "invalid_node_type")
 
         # Sensitive email in routing must NOT crash with LedgerError; returns structured reject event!
-        res_sens = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
+        res_sens = awr(
+            self.ledger,
+            self.worker,
+            runner,
             main_repo_path=self.main,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
             owned_files=["src/workro/accept.py"],
             node="n-sens-routing",
             repo_policy=self.policy,
             review_nodes=["n-rev-1"],
             writer_actual=self.writer_actual,
             routing={"account": "bad" + "@" + "example.invalid"},
-            runner=runner,
             now=1036.0,
         )
         self.assertFalse(res_sens.ok)
@@ -2088,11 +1404,10 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
     def test_worker_self_reported_verify_commands_ignored_when_policy_fails(self) -> None:
         _capture_and_accept_review(self.ledger, self.tmp, review_node="n-rev-1")
         runner = FakeRunner(worker_dir=self.worker, verify_rc=1, verify_stderr="FAIL: test_accept_rule")
-        res = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res = awr(
+            self.ledger,
+            self.worker,
+            runner,
             owned_files=["src/workro/accept.py"],
             node="n-g1-1",
             graph="g-1",
@@ -2101,7 +1416,6 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
             review_nodes=["n-rev-1"],
             writer_actual=self.writer_actual,
             worker_report={"verify_commands": ["true"], "tests_passed": True},
-            runner=runner,
             now=1001.0,
         )
         self.assertFalse(res.ok)
@@ -2127,52 +1441,46 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
         )
 
         r_scope = FakeRunner(worker_dir=self.worker, diff_raw_rows=[("100644", "100644", "M", "README.md")])
-        res1 = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res1 = awr(
+            self.ledger,
+            self.worker,
+            r_scope,
             owned_files=["src/workro/accept.py"],
             node="n-1",
             repo_policy=self.policy,
             review_nodes=["n-rev-1"],
             writer_actual=self.writer_actual,
-            runner=r_scope,
             now=100.0,
         )
         self.assertFalse(res1.ok)
         self.assertEqual(res1.reason, "out_of_scope_change")
 
         r_ok = FakeRunner(worker_dir=self.worker)
-        res2 = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res2 = awr(
+            self.ledger,
+            self.worker,
+            r_ok,
             owned_files=["src/workro/accept.py"],
             node="n-2",
             repo_policy=self.policy,
             review_nodes=["n-rev-claude"],
             writer_actual=self.writer_actual,
-            runner=r_ok,
             now=101.0,
         )
         self.assertFalse(res2.ok)
         self.assertEqual(res2.reason, "same_family_reviewer")
 
         r_infra = FakeRunner(worker_dir=self.worker, verify_rc=1, verify_stderr="runner offline during dependency install")
-        res3 = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res3 = awr(
+            self.ledger,
+            self.worker,
+            r_infra,
             owned_files=["src/workro/accept.py"],
             node="n-3",
             feature="feat-x",
             repo_policy=self.policy,
             review_nodes=["n-rev-1"],
             writer_actual=self.writer_actual,
-            runner=r_infra,
             now=102.0,
         )
         self.assertFalse(res3.ok)
@@ -2189,52 +1497,46 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
         _capture_and_accept_review(self.ledger, self.tmp, review_node="n-rev-3", session="s3", requested="grok-4", served="grok-4", ts=82.0)
         runner = FakeRunner(worker_dir=self.worker)
 
-        res_one = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res_one = awr(
+            self.ledger,
+            self.worker,
+            runner,
             owned_files=["src/workro/accept.py"],
             node="n-hi-1",
             risk="high",
             repo_policy=self.policy,
             review_nodes=["n-rev-1"],
             writer_actual=self.writer_actual,
-            runner=runner,
             now=200.0,
         )
         self.assertFalse(res_one.ok)
         self.assertEqual(res_one.reason, "insufficient_high_risk_reviews")
 
-        res_dup = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res_dup = awr(
+            self.ledger,
+            self.worker,
+            runner,
             owned_files=["src/workro/accept.py"],
             node="n-hi-2",
             risk="high",
             repo_policy=self.policy,
             review_nodes=["n-rev-1", "n-rev-2"],
             writer_actual=self.writer_actual,
-            runner=runner,
             now=201.0,
         )
         self.assertFalse(res_dup.ok)
         self.assertEqual(res_dup.reason, "duplicate_reviewer_family")
 
-        res_pass = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res_pass = awr(
+            self.ledger,
+            self.worker,
+            runner,
             owned_files=["src/workro/accept.py"],
             node="n-hi-3",
             risk="high",
             repo_policy=self.policy,
             review_nodes=["n-rev-1", "n-rev-3"],
             writer_actual=self.writer_actual,
-            runner=runner,
             now=202.0,
         )
         self.assertTrue(res_pass.ok, res_pass.detail)
@@ -2264,17 +1566,15 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
         )
         self.assertTrue(cap.ok, cap.detail)
 
-        res_ok = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res_ok = awr(
+            self.ledger,
+            self.worker,
+            runner_ok,
             expected_tip=TIP_SHA,
             owned_files=[],
             node="n-rev-1",
             readonly=True,
             verdict_file="verdict.json",
-            runner=runner_ok,
             now=300.0,
         )
         self.assertTrue(res_ok.ok, res_ok.detail)
@@ -2284,17 +1584,15 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
         self.assertTrue(res_ok.ledger_event["sample_ref"].startswith("verdict:"))
         self.assertTrue(_store_path_for(self.ledger, "accepted_reviews", "n-rev-1").is_file())
 
-        res_no_vf = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res_no_vf = awr(
+            self.ledger,
+            self.worker,
+            runner_ok,
             expected_tip=TIP_SHA,
             owned_files=[],
             node="n-rev-missing-vf",
             readonly=True,
             verdict_file=None,
-            runner=runner_ok,
             now=301.0,
         )
         self.assertFalse(res_no_vf.ok)
@@ -2307,17 +1605,15 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
             tracked_dirty=["src/workro/accept.py"],
             untracked=["verdict.json"],
         )
-        res_bad = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res_bad = awr(
+            self.ledger,
+            self.worker,
+            runner_dirty,
             expected_tip=TIP_SHA,
             owned_files=[],
             node="n-rev-2",
             readonly=True,
             verdict_file="verdict.json",
-            runner=runner_dirty,
             now=302.0,
         )
         self.assertFalse(res_bad.ok)
@@ -2337,11 +1633,10 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
         )
         # Without pre-calling capture_review_audit, review accept with audit_capture writes the audit record itself.
         self.assertFalse(_store_path_for(self.ledger, "audits", "n-rev-auto").exists())
-        res_rev = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res_rev = awr(
+            self.ledger,
+            self.worker,
+            runner_clean,
             expected_tip=TIP_SHA,
             owned_files=[],
             node="n-rev-auto",
@@ -2352,7 +1647,6 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
                 "requested_model": "gpt-5.4",
                 "served_model": "gpt-5.4",
             },
-            runner=runner_clean,
             now=310.0,
         )
         self.assertTrue(res_rev.ok, res_rev.detail)
@@ -2360,28 +1654,25 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
         self.assertTrue(_store_path_for(self.ledger, "accepted_reviews", "n-rev-auto").is_file())
 
         # Implement accept then succeeds using that review node's captured audit + accepted review.
-        res_impl = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
+        res_impl = awr(
+            self.ledger,
+            self.worker,
+            FakeRunner(worker_dir=self.worker, main_dir=self.main),
             main_repo_path=self.main,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
             owned_files=["src/workro/accept.py"],
             node="n-impl-auto",
             repo_policy=self.policy,
             review_nodes=["n-rev-auto"],
             writer_actual=self.writer_actual,
-            runner=FakeRunner(worker_dir=self.worker, main_dir=self.main),
             now=311.0,
         )
         self.assertTrue(res_impl.ok, res_impl.detail)
 
         # Negative: model swap detected by wired audit capture -> rejected as model_swapped.
-        res_swap = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res_swap = awr(
+            self.ledger,
+            self.worker,
+            runner_clean,
             expected_tip=TIP_SHA,
             owned_files=[],
             node="n-rev-swap",
@@ -2392,7 +1683,6 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
                 "requested_model": "gpt-5.4",
                 "served_model": "grok-4",
             },
-            runner=runner_clean,
             now=312.0,
         )
         self.assertFalse(res_swap.ok)
@@ -2424,15 +1714,13 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
         #    but ONLY audit_record diff_sha256 mismatches.
         v_good = _make_verdict()
         audit_bad_hash = _make_audit_record(node="n-rev-diff-bad", diff_sha256=wrong_diff_sha)
-        res_bad_hash = verify_review_evidence(
+        res_bad_hash = vre(
             v_good,
+            runner,
+            self.worker,
             audit_record=audit_bad_hash,
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
             expected_tip=TIP_SHA,
             writer_family="anthropic",
-            runner=runner,
         )
         self.assertFalse(res_bad_hash.ok)
         self.assertEqual(res_bad_hash.reason, "diff_hash_mismatch")
@@ -2442,15 +1730,13 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
             node="n-rev-diff-summary",
             commands=[{"command": f"git diff {BASE_SHA}..{TIP_SHA}", "exit_code": 0, "stdout": "+    return 999999\n"}],
         )
-        res_bad_summary = verify_review_evidence(
+        res_bad_summary = vre(
             v_good,
+            runner,
+            self.worker,
             audit_record=audit_bad_summary,
-            repo_path=self.worker,
-            expected_repo=REPO_NAME,
-            expected_base=BASE_SHA,
             expected_tip=TIP_SHA,
             writer_family="anthropic",
-            runner=runner,
         )
         self.assertFalse(res_bad_summary.ok)
         self.assertEqual(res_bad_summary.reason, "missing_read_evidence")
@@ -2475,18 +1761,16 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
         verdict_v1.parent.mkdir(parents=True, exist_ok=True)
         verdict_v1.write_text(json.dumps(_make_verdict()), encoding="utf-8")
         runner_v1 = FakeRunner(worker_dir=self.worker, tip_sha=TIP_SHA, diff_raw_rows=[], untracked=[], diff_text=SAMPLE_DIFF)
-        res_v1 = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res_v1 = awr(
+            self.ledger,
+            self.worker,
+            runner_v1,
             expected_tip=TIP_SHA,
             owned_files=[],
             node="n-rev-swap-commit",
             readonly=True,
             verdict_file=str(verdict_v1),
             audit_capture={"session": "sess-swap-1", "requested_model": "gpt-5.4", "served_model": "gpt-5.4"},
-            runner=runner_v1,
             now=400.0,
         )
         self.assertTrue(res_v1.ok, res_v1.detail)
@@ -2499,18 +1783,16 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
             encoding="utf-8",
         )
         runner_v2 = FakeRunner(worker_dir=self.worker, tip_sha=tip_v2, diff_raw_rows=[], untracked=[], diff_text=diff_v2)
-        res_same_sess = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res_same_sess = awr(
+            self.ledger,
+            self.worker,
+            runner_v2,
             expected_tip=tip_v2,
             owned_files=[],
             node="n-rev-swap-commit",
             readonly=True,
             verdict_file=str(verdict_v2),
             audit_capture={"session": "sess-swap-1", "requested_model": "gpt-5.4", "served_model": "gpt-5.4"},
-            runner=runner_v2,
             now=401.0,
         )
         self.assertFalse(res_same_sess.ok)
@@ -2518,36 +1800,32 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
 
         # 2. Writer accept at tip_v2 referencing review accepted at TIP_SHA -> rejected as stale_tip!
         runner_impl_v2 = FakeRunner(worker_dir=self.worker, main_dir=self.main, tip_sha=tip_v2, diff_text=diff_v2)
-        res_writer_swap = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
+        res_writer_swap = awr(
+            self.ledger,
+            self.worker,
+            runner_impl_v2,
             main_repo_path=self.main,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
             owned_files=["src/workro/accept.py"],
             node="n-impl-swap-commit",
             repo_policy=self.policy,
             review_nodes=["n-rev-swap-commit"],
             writer_actual=self.writer_actual,
-            runner=runner_impl_v2,
             now=402.0,
         )
         self.assertFalse(res_writer_swap.ok)
         self.assertEqual(res_writer_swap.reason, "stale_tip")
 
         # 3. With a brand new review session (sess-swap-2), review re-captures audit for tip_v2 and succeeds.
-        res_new_sess = accept_worker_result(
-            ledger=self.ledger,
-            worker_path=self.worker,
-            repo=REPO_NAME,
-            base_sha=BASE_SHA,
+        res_new_sess = awr(
+            self.ledger,
+            self.worker,
+            runner_v2,
             expected_tip=tip_v2,
             owned_files=[],
             node="n-rev-swap-commit",
             readonly=True,
             verdict_file=str(verdict_v2),
             audit_capture={"session": "sess-swap-2", "requested_model": "gpt-5.4", "served_model": "gpt-5.4"},
-            runner=runner_v2,
             now=403.0,
         )
         self.assertTrue(res_new_sess.ok, res_new_sess.detail)
@@ -2575,11 +1853,10 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
 
         r_infra = FakeRunner(worker_dir=self.worker, verify_rc=1, verify_stderr="package index 404 via apt-get")
         for i in range(2):
-            accept_worker_result(
-                ledger=self.ledger,
-                worker_path=self.worker,
-                repo=REPO_NAME,
-                base_sha=BASE_SHA,
+            awr(
+                self.ledger,
+                self.worker,
+                r_infra,
                 owned_files=["src/workro/accept.py"],
                 node="n-1",
                 graph="g-1",
@@ -2587,18 +1864,16 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
                 repo_policy=self.policy,
                 review_nodes=["n-rev-1"],
                 writer_actual=self.writer_actual,
-                runner=r_infra,
                 now=400.0 + i,
             )
         self.assertNotIn("feat-red", sched.shelved_features)
 
         r_test = FakeRunner(worker_dir=self.worker, verify_rc=1, verify_stderr="AssertionError: broken logic")
         for i in range(3):
-            accept_worker_result(
-                ledger=self.ledger,
-                worker_path=self.worker,
-                repo=REPO_NAME,
-                base_sha=BASE_SHA,
+            awr(
+                self.ledger,
+                self.worker,
+                r_test,
                 owned_files=["src/workro/accept.py"],
                 node="n-1",
                 graph="g-1",
@@ -2606,23 +1881,18 @@ class TestAcceptWorkerResultAndTrustedStore(unittest.TestCase):
                 repo_policy=self.policy,
                 review_nodes=["n-rev-1"],
                 writer_actual=self.writer_actual,
-                runner=r_test,
                 now=410.0 + i,
             )
         self.assertIn("feat-red", sched.shelved_features)
 
 
-class TestOpenPR(unittest.TestCase):
+class TestOpenPR(AcceptTmpCase):
     """Tests for open_pr ledger binding (P1-5) and strict server readings (P1-4, R2-P1)."""
+    __test__ = True
+    tmp_prefix = "workro-pr-test-"
+    make_ledger = True
 
-    def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="workro-pr-test-"))
-        self.state_dir = self.tmp / "state"
-        self.ledger = Ledger(str(self.state_dir))
-        self.worker = _create_stub_worktree(self.tmp, "worker")
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_open_pr_succeeds_only_after_accept_and_strict_server_readings_match(self) -> None:
         _seed_writer_accept(self.ledger, node="n-1")
@@ -3072,16 +2342,15 @@ class TestOpenPR(unittest.TestCase):
         self.assertEqual(runner._extract_git_subcmd(r_push.calls[-1][0])[1], "push")
 
 
-class TestLocalGitIntegrationNoNetwork(unittest.TestCase):
+class TestLocalGitIntegrationNoNetwork(AcceptTmpCase):
     """Real local-git positive & negative tests covering P0-1, P0-2, P0-3, P1-3, R2 store lifecycle (zero network)."""
+    __test__ = True
+    tmp_prefix = "workro-localgit-test-"
+    make_worker = False
+    make_ledger = True
+    resolve_tmp = True
 
-    def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="workro-localgit-test-")).resolve()
-        self.state_dir = self.tmp / "state"
-        self.ledger = Ledger(str(self.state_dir))
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _local_only_runner(
         self,
