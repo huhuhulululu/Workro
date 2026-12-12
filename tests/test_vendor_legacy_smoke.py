@@ -1,6 +1,7 @@
 """Smoke tests for vendored legacy shell tools under vendor/legacy/."""
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -243,6 +244,31 @@ def _assert_vendor_manifest_valid(repo_root):
         raise AssertionError(f"vendor manifest validation failed:\n{detail}")
 
 
+def _vendor_legacy_digests(repo_root):
+    """SHA-256 of every regular file under vendor/legacy. Symlinks fail closed."""
+    vendor_root = repo_root / "vendor" / "legacy"
+    if vendor_root.is_symlink() or not vendor_root.is_dir():
+        raise AssertionError("vendor/legacy must be a real directory")
+    found = {}
+    for dirpath, dirnames, filenames in os.walk(vendor_root, followlinks=False):
+        current = Path(dirpath)
+        kept = []
+        for dname in dirnames:
+            dpath = current / dname
+            if dpath.is_symlink():
+                rel = dpath.relative_to(repo_root).as_posix()
+                raise AssertionError(f"symlink forbidden under vendor/legacy: {rel}")
+            kept.append(dname)
+        dirnames[:] = kept
+        for fname in filenames:
+            fpath = current / fname
+            rel = fpath.relative_to(repo_root).as_posix()
+            if fpath.is_symlink() or not stat.S_ISREG(fpath.lstat().st_mode):
+                raise AssertionError(f"vendored path is not a regular file: {rel}")
+            found[rel] = hashlib.sha256(fpath.read_bytes()).hexdigest()
+    return found
+
+
 TAIL_FILE = VENDOR_ROOT / "scripts" / "cloud" / "prompt-tail.md"
 GENERIC_MARK = "通用要求："
 DEFAULT_DONE_MARKER = "AGY-SHIP-OK"
@@ -383,6 +409,39 @@ class VendorLegacySmokeTests(unittest.TestCase):
         )
         invoked = self.trap_log.read_text(encoding="utf-8") if self.trap_log.exists() else ""
         self.assertEqual(invoked, "", f"blocked tools should not run, saw: {invoked!r}")
+
+    def _agy_dispatch_cmd(self, prompt_file, *, where=None, extra_args=()):
+        cmd = [
+            self.bash_bin,
+            str(AGY_DISPATCH),
+            "--repo",
+            "owner/name",
+            "--task",
+            "t1",
+            "--prompt-file",
+            str(prompt_file),
+            "--model",
+            "m1",
+            *extra_args,
+        ]
+        if where is not None:
+            cmd.extend(("--where", where))
+        return cmd
+
+    def _cursor_dispatch_cmd(self, prompt_file, extra_args=(), bash_bin=None):
+        return [
+            bash_bin or self.bash_bin,
+            str(CURSOR_DISPATCH),
+            "--repo",
+            "owner/name",
+            "--task",
+            "t1",
+            "--prompt-file",
+            str(prompt_file),
+            "--model",
+            "composer-1",
+            *extra_args,
+        ]
 
     def test_a_bash_n_passes_for_every_vendored_sh(self):
         sh_files = sorted(VENDOR_ROOT.rglob("*.sh"))
@@ -537,19 +596,7 @@ class VendorLegacySmokeTests(unittest.TestCase):
         prompt_file = self.tmp_root / "task.md"
         prompt_file.write_text("真实样本：无\n测试任务书\n", encoding="utf-8")
         proc = self._run(
-            [
-                self.bash_bin,
-                str(AGY_DISPATCH),
-                "--repo",
-                "owner/name",
-                "--task",
-                "t1",
-                "--prompt-file",
-                str(prompt_file),
-                "--model",
-                "m1",
-                "--dry-run",
-            ],
+            self._agy_dispatch_cmd(prompt_file, extra_args=("--dry-run",)),
             extra_env={
                 "WORKRO_CLOUD_PAUSE_FILE": str(self.tmp_root / "no-pause"),
                 "WORKRO_CLOUD_STATE_DIR": str(self.tmp_root / "agy-state"),
@@ -569,21 +616,7 @@ class VendorLegacySmokeTests(unittest.TestCase):
             no_pause = dict(full_env, HOME=bad_home, XDG_STATE_HOME=str(xdg_dir))
             no_pause.pop("WORKRO_CLOUD_PAUSE_FILE")
             proc_pause = self._run(
-                [
-                    self.bash_bin,
-                    str(AGY_DISPATCH),
-                    "--repo",
-                    "owner/name",
-                    "--task",
-                    "t1",
-                    "--prompt-file",
-                    str(prompt_file),
-                    "--model",
-                    "m1",
-                    "--dry-run",
-                    "--where",
-                    "cloud",
-                ],
+                self._agy_dispatch_cmd(prompt_file, where="cloud", extra_args=("--dry-run",)),
                 extra_env=no_pause,
             )
             self._assert_no_blocked_calls(proc_pause)
@@ -594,21 +627,7 @@ class VendorLegacySmokeTests(unittest.TestCase):
             no_state = dict(full_env, HOME=bad_home, XDG_STATE_HOME=str(xdg_dir))
             no_state.pop("WORKRO_CLOUD_STATE_DIR")
             proc_state = self._run(
-                [
-                    self.bash_bin,
-                    str(AGY_DISPATCH),
-                    "--repo",
-                    "owner/name",
-                    "--task",
-                    "t1",
-                    "--prompt-file",
-                    str(prompt_file),
-                    "--model",
-                    "m1",
-                    "--dry-run",
-                    "--where",
-                    "cloud",
-                ],
+                self._agy_dispatch_cmd(prompt_file, where="cloud", extra_args=("--dry-run",)),
                 extra_env=no_state,
             )
             self._assert_no_blocked_calls(proc_state)
@@ -620,21 +639,7 @@ class VendorLegacySmokeTests(unittest.TestCase):
         no_settings = dict(full_env)
         no_settings.pop("WORKRO_AGY_SETTINGS_FILE")
         proc_settings = self._run(
-            [
-                self.bash_bin,
-                str(AGY_DISPATCH),
-                "--repo",
-                "owner/name",
-                "--task",
-                "t1",
-                "--prompt-file",
-                str(prompt_file),
-                "--model",
-                "m1",
-                "--dry-run",
-                "--where",
-                "cloud",
-            ],
+            self._agy_dispatch_cmd(prompt_file, where="cloud", extra_args=("--dry-run",)),
             extra_env=no_settings,
         )
         self._assert_no_blocked_calls(proc_settings)
@@ -914,21 +919,9 @@ class VendorLegacySmokeTests(unittest.TestCase):
         )
 
         # 1. All three variables unset -> resolves to defaults under fake HOME.
-        cloud_args = [
-            self.bash_bin,
-            str(AGY_DISPATCH),
-            "--repo",
-            "owner/name",
-            "--task",
-            "t1",
-            "--prompt-file",
-            str(prompt_file),
-            "--model",
-            "m1",
-            "--dry-run",
-            "--where",
-            "cloud",
-        ]
+        cloud_args = self._agy_dispatch_cmd(
+            prompt_file, where="cloud", extra_args=("--dry-run",)
+        )
         proc_cloud = self._run(cloud_args, extra_env=policy_only_env)
         self._assert_no_blocked_calls(proc_cloud)
         self.assertEqual(proc_cloud.returncode, 0, proc_cloud.stderr)
@@ -1015,21 +1008,9 @@ class VendorLegacySmokeTests(unittest.TestCase):
             "WORKRO_CLOUD_LANE_FILE": full_env["WORKRO_CLOUD_LANE_FILE"],
             "XDG_STATE_HOME": str(xdg_state),
         }
-        cloud_args = [
-            self.bash_bin,
-            str(AGY_DISPATCH),
-            "--repo",
-            "owner/name",
-            "--task",
-            "t1",
-            "--prompt-file",
-            str(prompt_file),
-            "--model",
-            "m1",
-            "--dry-run",
-            "--where",
-            "cloud",
-        ]
+        cloud_args = self._agy_dispatch_cmd(
+            prompt_file, where="cloud", extra_args=("--dry-run",)
+        )
         proc = self._run(cloud_args, extra_env=xdg_env)
         self._assert_no_blocked_calls(proc)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1068,21 +1049,9 @@ class VendorLegacySmokeTests(unittest.TestCase):
         explicit_launch_real = os.path.realpath(
             str(Path(full_env["WORKRO_CLOUD_STATE_DIR"]) / "agy-launch")
         )
-        cloud_args = [
-            self.bash_bin,
-            str(AGY_DISPATCH),
-            "--repo",
-            "owner/name",
-            "--task",
-            "t1",
-            "--prompt-file",
-            str(prompt_file),
-            "--model",
-            "m1",
-            "--dry-run",
-            "--where",
-            "cloud",
-        ]
+        cloud_args = self._agy_dispatch_cmd(
+            prompt_file, where="cloud", extra_args=("--dry-run",)
+        )
         # Falsifiable controls: removing each explicit override falls back to the defaulted path.
         no_explicit_pause = dict(explicit_env)
         no_explicit_pause.pop("WORKRO_CLOUD_PAUSE_FILE")
@@ -1135,21 +1104,9 @@ class VendorLegacySmokeTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        cloud_args = [
-            self.bash_bin,
-            str(AGY_DISPATCH),
-            "--repo",
-            "owner/name",
-            "--task",
-            "t1",
-            "--prompt-file",
-            str(prompt_file),
-            "--model",
-            "m1",
-            "--dry-run",
-            "--where",
-            "cloud",
-        ]
+        cloud_args = self._agy_dispatch_cmd(
+            prompt_file, where="cloud", extra_args=("--dry-run",)
+        )
         # Positive control: with policy and lane provided and the three defaulted vars unset,
         # dry-run succeeds via the defaults (fails if any default is reverted).
         proc_ok = self._run(
@@ -1698,19 +1655,7 @@ class VendorLegacySmokeTests(unittest.TestCase):
         prompt_file = self.tmp_root / "cursor-egress-task.md"
         prompt_file.write_text(_SAMPLE_TASK_BODY + "\n", encoding="utf-8")
         proc = self._run(
-            [
-                self.bash_bin,
-                str(CURSOR_DISPATCH),
-                "--repo",
-                "owner/name",
-                "--task",
-                "t1",
-                "--prompt-file",
-                str(prompt_file),
-                "--model",
-                "composer-1",
-                "--dry-run",
-            ]
+            self._cursor_dispatch_cmd(prompt_file, extra_args=("--dry-run",))
         )
         self._assert_no_blocked_calls(proc)
         self.assertEqual(proc.returncode, 66, proc.stderr)
@@ -1720,19 +1665,7 @@ class VendorLegacySmokeTests(unittest.TestCase):
         prompt_file, base_env = self._cursor_setup()
         for extra_args in ([], ["--dry-run"]):
             proc = self._run(
-                [
-                    self.bash_bin,
-                    str(CURSOR_DISPATCH),
-                    "--repo",
-                    "owner/name",
-                    "--task",
-                    "t1",
-                    "--prompt-file",
-                    str(prompt_file),
-                    "--model",
-                    "composer-1",
-                    *extra_args,
-                ],
+                self._cursor_dispatch_cmd(prompt_file, extra_args=extra_args),
                 extra_env=base_env,
             )
             self._assert_no_blocked_calls(proc)
@@ -1749,19 +1682,7 @@ class VendorLegacySmokeTests(unittest.TestCase):
         prompt_file, base_env = self._cursor_setup()
         env_with_key = dict(base_env, WORKRO_CURSOR_API_KEY_FILE=str(key_file))
         proc = self._run(
-            [
-                self.bash_bin,
-                str(CURSOR_DISPATCH),
-                "--repo",
-                "owner/name",
-                "--task",
-                "t1",
-                "--prompt-file",
-                str(prompt_file),
-                "--model",
-                "composer-1",
-                "--dry-run",
-            ],
+            self._cursor_dispatch_cmd(prompt_file, extra_args=("--dry-run",)),
             extra_env=env_with_key,
         )
         self._assert_no_blocked_calls(proc)
@@ -1782,19 +1703,7 @@ class VendorLegacySmokeTests(unittest.TestCase):
         leaked_prompt = self.tmp_root / "cursor-leaked-task.md"
         leaked_prompt.write_text(_SAMPLE_TASK_BODY + "\n" + synthetic_key + "\n", encoding="utf-8")
         proc_leak = self._run(
-            [
-                self.bash_bin,
-                str(CURSOR_DISPATCH),
-                "--repo",
-                "owner/name",
-                "--task",
-                "t1",
-                "--prompt-file",
-                str(leaked_prompt),
-                "--model",
-                "composer-1",
-                "--dry-run",
-            ],
+            self._cursor_dispatch_cmd(leaked_prompt, extra_args=("--dry-run",)),
             extra_env=env_with_key,
         )
         self._assert_no_blocked_calls(proc_leak)
@@ -1808,18 +1717,7 @@ class VendorLegacySmokeTests(unittest.TestCase):
         key_link = self.tmp_root / "fake-cursor-key-link"
         key_link.symlink_to(key_file)
         proc_link = self._run(
-            [
-                self.bash_bin,
-                str(CURSOR_DISPATCH),
-                "--repo",
-                "owner/name",
-                "--task",
-                "t1",
-                "--prompt-file",
-                str(prompt_file),
-                "--model",
-                "composer-1",
-            ],
+            self._cursor_dispatch_cmd(prompt_file),
             extra_env=dict(base_env, WORKRO_CURSOR_API_KEY_FILE=str(key_link)),
         )
         self._assert_no_blocked_calls(proc_link)
@@ -1838,19 +1736,7 @@ class VendorLegacySmokeTests(unittest.TestCase):
             bad_key.chmod(bad_mode)
             for extra_args in ([], ["--dry-run"]):
                 proc = self._run(
-                    [
-                        self.bash_bin,
-                        str(CURSOR_DISPATCH),
-                        "--repo",
-                        "owner/name",
-                        "--task",
-                        "t1",
-                        "--prompt-file",
-                        str(prompt_file),
-                        "--model",
-                        "composer-1",
-                        *extra_args,
-                    ],
+                    self._cursor_dispatch_cmd(prompt_file, extra_args=extra_args),
                     extra_env=dict(base_env, WORKRO_CURSOR_API_KEY_FILE=str(bad_key)),
                 )
                 self._assert_no_blocked_calls(proc)
@@ -1865,19 +1751,7 @@ class VendorLegacySmokeTests(unittest.TestCase):
         dir_key.mkdir(mode=0o700)
         for extra_args in ([], ["--dry-run"]):
             proc_dir = self._run(
-                [
-                    self.bash_bin,
-                    str(CURSOR_DISPATCH),
-                    "--repo",
-                    "owner/name",
-                    "--task",
-                    "t1",
-                    "--prompt-file",
-                    str(prompt_file),
-                    "--model",
-                    "composer-1",
-                    *extra_args,
-                ],
+                self._cursor_dispatch_cmd(prompt_file, extra_args=extra_args),
                 extra_env=dict(base_env, WORKRO_CURSOR_API_KEY_FILE=str(dir_key)),
             )
             self._assert_no_blocked_calls(proc_dir)
@@ -1891,19 +1765,7 @@ class VendorLegacySmokeTests(unittest.TestCase):
         sym_key = self.tmp_root / "fake-cursor-key-sym"
         sym_key.symlink_to(good_key)
         proc_sym_dry = self._run(
-            [
-                self.bash_bin,
-                str(CURSOR_DISPATCH),
-                "--repo",
-                "owner/name",
-                "--task",
-                "t1",
-                "--prompt-file",
-                str(prompt_file),
-                "--model",
-                "composer-1",
-                "--dry-run",
-            ],
+            self._cursor_dispatch_cmd(prompt_file, extra_args=("--dry-run",)),
             extra_env=dict(base_env, WORKRO_CURSOR_API_KEY_FILE=str(sym_key)),
         )
         self._assert_no_blocked_calls(proc_sym_dry)
@@ -1913,19 +1775,7 @@ class VendorLegacySmokeTests(unittest.TestCase):
 
         # Positive control: user-owned 0600 regular file succeeds on dry-run.
         proc_ok = self._run(
-            [
-                self.bash_bin,
-                str(CURSOR_DISPATCH),
-                "--repo",
-                "owner/name",
-                "--task",
-                "t1",
-                "--prompt-file",
-                str(prompt_file),
-                "--model",
-                "composer-1",
-                "--dry-run",
-            ],
+            self._cursor_dispatch_cmd(prompt_file, extra_args=("--dry-run",)),
             extra_env=dict(base_env, WORKRO_CURSOR_API_KEY_FILE=str(good_key)),
         )
         self._assert_no_blocked_calls(proc_ok)
@@ -1987,19 +1837,9 @@ class VendorLegacySmokeTests(unittest.TestCase):
                 "WORKRO_CURSOR_API_KEY_FILE": str(key_path),
             }
             return subprocess.run(
-                [
-                    str(audit_bin / "bash"),
-                    str(CURSOR_DISPATCH),
-                    "--repo",
-                    "owner/name",
-                    "--task",
-                    "t1",
-                    "--prompt-file",
-                    str(prompt_file),
-                    "--model",
-                    "composer-1",
-                    *extra_args,
-                ],
+                self._cursor_dispatch_cmd(
+                    prompt_file, extra_args=extra_args, bash_bin=str(audit_bin / "bash")
+                ),
                 cwd=str(self.tmp_root),
                 env=env,
                 capture_output=True,
@@ -2330,6 +2170,18 @@ class VendoredVmAndGrokAssetsSmokeTests(unittest.TestCase):
                 env=env, capture_output=True, text=True, timeout=10,
             )
             self.assertNotEqual(jq_bad.returncode, 0)
+
+
+class VendoredLegacyDigestTests(unittest.TestCase):
+    def test_vendored_legacy_files_match_content_digests(self):
+        table_path = Path(__file__).with_name("vendor_digests.json")
+        table = json.loads(table_path.read_text(encoding="utf-8"))
+        self.assertEqual(table.get("algorithm"), "sha256")
+        actual = _vendor_legacy_digests(REPO_ROOT)
+        expected = table["files"]
+        self.assertEqual(sorted(actual), sorted(expected))
+        mismatched = [rel for rel in sorted(actual) if actual[rel] != expected[rel]]
+        self.assertEqual(mismatched, [], "vendored bytes changed: " + ", ".join(mismatched))
 
 
 if __name__ == "__main__":
