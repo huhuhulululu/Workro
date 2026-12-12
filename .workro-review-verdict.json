@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "853874f64773318cd5b5b90b3815795d9912ab55",
+  "tip": "1ece35bd3f825509c4f02a8aea1e16661faf0c1f",
+  "diff_sha256": "617353299aae6b286023cdb1a0323a0377d0c98622451e1dc9c64d4ab66d52d5",
+  "verdict": "Reject. docs/review-failover-faq.md:12 says that an errored, dead, or stopped reviewer always causes immediate collection failure. src/workro/remote_dispatch.py:1347 first checks the remote verdict branch. A valid pushed verdict can still complete collection, and an inconclusive branch lookup can lead to continued polling. Qualify the fast-failure description to cover a confirmed missing verdict branch."
+}
