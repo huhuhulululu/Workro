@@ -30,37 +30,40 @@ from tests.synthetic_shapes import (
     tilde_home_path,
     windows_home_path,
 )
+from tests._helpers_remote_dispatch import (
+    AGY_DISPATCH_ENTRY,
+    EXPECTED_CADENCE_LINE as _EXPECTED_CADENCE_LINE,
+    EXPECTED_SAMPLE_LINE as _EXPECTED_SAMPLE_LINE,
+    FAKE_SCRIPT,
+    FAKE_SSH,
+    IMPL_CODEX_SOL_RATING,
+    ORCA_WORKER_ENTRY,
+    ORCA_WORKER_SUBMIT,
+    REMOTE_DISPATCH_SUBMIT,
+    SYNTH_COMMIT as _SYNTH_COMMIT,
+    SYNTH_SECRET as _SYNTH_SECRET,
+    advance_origin_main,
+    codex_remote_lanes,
+    git_author_env,
+    git_stdio_result,
+    git_stdio_tuple,
+    init_bare_with_git_env,
+    make_lane,
+    lanes_document,
+    make_run_git,
+    make_ssh_sh_runner,
+    parse_fake_log as _parse_fake_log,
+    push_cloned_branch,
+    remote_submit_event,
+    set_placement_inflight_cap,
+    set_routing_ratings,
+    signed_policy as _signed_policy,
+    submit_ok,
+    write_executable,
+    write_repo_policy,
+)
 from workro import exec_local, orca_probe, remote_dispatch
 from workro.ledger import Ledger, validate_event
-from workro.policy import policy_digest
-
-FAKE_SCRIPT = Path(__file__).resolve().parent / "fixtures" / "remote_dispatch" / "fake_agy_dispatch.sh"
-_SYNTH_SECRET = "sk" + "-synthsecret1234567890"
-_EXPECTED_SAMPLE_LINE = "真实样本：无（仅合成夹具与桩，不含任何真实数据与凭据）"
-_EXPECTED_CADENCE_LINE = "推送节奏与时间盒：每完成一组改动即推送进展，截止时间前完成最终推送并列出未完成项而非继续推进；不做无边界扫查，仅运行指定的定向测试"
-_SYNTH_COMMIT = "1234567890abcdef1234567890abcdef12345678"
-
-
-def _signed_policy(repos: dict, legacy: dict) -> dict:
-    doc = {"version": 1, "repos": repos, "legacy_policy": legacy}
-    doc["sha256"] = policy_digest(doc)
-    return doc
-
-
-def _parse_fake_log(path: Path) -> List[Dict[str, Any]]:
-    if not path.exists():
-        return []
-    calls: List[Dict[str, Any]] = []
-    cur: Optional[Dict[str, Any]] = None
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line == "CALL":
-            cur = {"argv": [], "stdin_bytes": None}
-            calls.append(cur)
-        elif cur is not None and line.startswith("ARG="):
-            cur["argv"].append(line[4:])
-        elif cur is not None and line.startswith("STDIN_BYTES="):
-            cur["stdin_bytes"] = int(line.split("=", 1)[1])
-    return calls
 
 
 _DEFAULT_WORKTREE = object()
@@ -73,12 +76,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.fake_env_log = self.root / "fake_env.log"
         self.ssh_bin = self.root / "fake_ssh_bin"
         self.ssh_bin.mkdir(exist_ok=True)
-        fake_ssh = self.ssh_bin / "ssh"
-        fake_ssh.write_text(
-            '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n',
-            encoding="utf-8",
-        )
-        fake_ssh.chmod(0o700)
+        write_executable(self.ssh_bin / "ssh", FAKE_SSH)
         path_patch = patch.dict(os.environ, {"PATH": f"{self.ssh_bin}{os.pathsep}{os.environ.get('PATH', '')}"})
         path_patch.start()
         self.addCleanup(path_patch.stop)
@@ -104,32 +102,18 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
     ) -> None:
         if worktree is _DEFAULT_WORKTREE:
             worktree = self.default_worktree
-        lanes = [
-            {
-                "id": "codex-vm", "agent": "codex", "account_lane": "codex",
-                "placement": "vm_pro", "priority": 0, "key": "direct", "status": "live",
-                "entry": "scripts/cloud/agy-dispatch.sh",
-                "submit_point": "remote_dispatch_invoked",
-                "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                "probe": "fixture probe", "source": "plan §7",
-            }
-        ]
+        lanes = [make_lane(
+            lane_id="codex-vm", agent="codex", account_lane="codex",
+            placement="vm_pro", priority=0,
+            entry=AGY_DISPATCH_ENTRY, submit_point=REMOTE_DISPATCH_SUBMIT,
+        )]
         if include_local_lane:
-            lanes.append({
-                "id": "local_orca_worker", "agent": "codex", "account_lane": "codex",
-                "placement": "local", "priority": 2, "key": "direct", "status": "live",
-                "entry": "orca orchestration worker-start",
-                "submit_point": "orca_worker_start_invoked",
-                "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                "probe": "fixture probe", "source": "plan §7",
-            })
-        lanes_doc = {
-            "stages": [
-                {"name": "build", "placement_constraint": "any"},
-                {"name": "review", "placement_constraint": "any"},
-            ],
-            "lanes": lanes,
-        }
+            lanes.append(make_lane(
+                lane_id="local_orca_worker", agent="codex", account_lane="codex",
+                placement="local", priority=2,
+                entry=ORCA_WORKER_ENTRY, submit_point=ORCA_WORKER_SUBMIT,
+            ))
+        lanes_doc = lanes_document(lanes)
         local_exec: Dict[str, Any] = {
             "repos": {self.REPO: str(self.repo_dir)},
             "repo_push_urls": {self.REPO: push_url or (self.root / "missing-remote.git").as_uri()},
@@ -158,15 +142,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         if rd:
             local_exec["remote_dispatch"] = rd
         self.write_operator_configs(lanes=lanes_doc, local_exec=local_exec)
-        legacy = {"repos": {self.REPO: {"local_only": False, "repo_class": "normal"}}}
-        (self.config_dir / "legacy-policy.json").write_text(json.dumps(legacy), encoding="utf-8")
-        (self.config_dir / "config.json").write_text(
-            json.dumps({"legacy_repo_policy_path": "legacy-policy.json"}), encoding="utf-8"
-        )
-        (self.config_dir / "repo-policy.json").write_text(
-            json.dumps(_signed_policy({self.REPO: {"local_only": False, "repo_class": "normal"}}, legacy)),
-            encoding="utf-8",
-        )
+        write_repo_policy(self.config_dir, self.REPO)
 
     def _prepare_remote_routed_node(
         self, item_ref: str = "impl-1", owned_files: Optional[List[str]] = None
@@ -209,12 +185,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                     self.assertFalse(self.fake_log.exists())
 
     def test_remote_path_preflight_checks_git_root_before_submit(self) -> None:
-        ssh = self.root / "ssh"
-        ssh.write_text(
-            '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n',
-            encoding="utf-8",
-        )
-        ssh.chmod(0o700)
+        write_executable(self.root / "ssh", FAKE_SSH)
         nested, non_repo = self.repo_dir / "nested", self.root / "non-repo"
         for directory in (nested, non_repo):
             directory.mkdir()
@@ -1359,14 +1330,11 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 self._configure_remote_env(wait_timeout_s=cfg_timeout)
                 lanes_doc = json.loads((self.config_dir / "lanes.json").read_text(encoding="utf-8"))
                 lanes_doc["lanes"][0]["placement"] = "agy_cloud"
-                lanes_doc["lanes"].append({
-                    "id": "local_audit", "agent": "claude", "account_lane": "claude",
-                    "placement": "local", "priority": 2, "key": "direct", "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "orca_worker_start_invoked",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "fixture probe", "source": "plan §7",
-                })
+                lanes_doc["lanes"].append(make_lane(
+                    lane_id="local_audit", agent="claude", account_lane="claude",
+                    placement="local", priority=2,
+                    entry=ORCA_WORKER_ENTRY, submit_point=ORCA_WORKER_SUBMIT,
+                ))
                 (self.config_dir / "lanes.json").write_text(json.dumps(lanes_doc), encoding="utf-8")
 
                 self.intake_plan_claim(item_ref="impl-1", owned_files=["src/app.py"])
@@ -1924,14 +1892,11 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             if lane["id"] == "codex-vm":
                 lane["priority"] = vm_priority
         if not any(lane["id"] == "agy-cloud" for lane in lanes_doc["lanes"]):
-            lanes_doc["lanes"].append({
-                "id": "agy-cloud", "agent": "codex", "account_lane": "codex",
-                "placement": "agy_cloud", "priority": cloud_priority, "key": "direct", "status": "live",
-                "entry": "scripts/cloud/agy-dispatch.sh",
-                "submit_point": "remote_dispatch_invoked",
-                "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                "probe": "fixture probe", "source": "plan §7",
-            })
+            lanes_doc["lanes"].append(make_lane(
+                lane_id="agy-cloud", agent="codex", account_lane="codex",
+                placement="agy_cloud", priority=cloud_priority,
+                entry=AGY_DISPATCH_ENTRY, submit_point=REMOTE_DISPATCH_SUBMIT,
+            ))
         else:
             for lane in lanes_doc["lanes"]:
                 if lane["id"] == "agy-cloud":
@@ -2116,21 +2081,9 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         # recorded baseline and accept_remote_writer evaluates only the writer's own changes.
         git_home = self.root / "git-home-drift"
         git_home.mkdir()
-        git_env = {
-            **os.environ,
-            "HOME": str(git_home),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_AUTHOR_NAME": "fixture",
-            "GIT_AUTHOR_EMAIL": "fixture.invalid",
-            "GIT_COMMITTER_NAME": "fixture",
-            "GIT_COMMITTER_EMAIL": "fixture.invalid",
-        }
+        git_env = git_author_env(git_home, inherit=os.environ, include_global_devnull=True)
 
-        def run_git(cwd: Path, *args: str) -> str:
-            p = subprocess.run(["git", "-C", str(cwd), *args], env=git_env, capture_output=True, text=True, check=False)
-            self.assertEqual(p.returncode, 0, f"git {args} failed: {p.stderr}")
-            return p.stdout.strip()
+        run_git = make_run_git(git_env, self)
 
         bare = self.root / "origin-drift.git"
         bare.mkdir()
@@ -2142,14 +2095,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         # Advance origin/main with two unrelated PR commits (#48, #17) touching out-of-scope files.
         upstream = self.root / "upstream-advance"
         subprocess.run(["git", "clone", "-q", str(bare), str(upstream)], env=git_env, check=True)
-        (upstream / "pr48_unrelated.py").write_text("pr48 = 1\n", encoding="utf-8")
-        run_git(upstream, "add", "pr48_unrelated.py")
-        run_git(upstream, "commit", "-q", "-m", "merge #48")
-        (upstream / "pr17_unrelated.py").write_text("pr17 = 1\n", encoding="utf-8")
-        run_git(upstream, "add", "pr17_unrelated.py")
-        run_git(upstream, "commit", "-q", "-m", "merge #17")
-        moved_main_sha = run_git(upstream, "rev-parse", "HEAD")
-        run_git(upstream, "push", "-q", "origin", "HEAD:refs/heads/main")
+        moved_main_sha = advance_origin_main(upstream, run_git)
         self.assertNotEqual(moved_main_sha, recorded_base)
 
         # Configure push URL to bare remote and agy-cloud lane with mutable base="main".
@@ -2728,9 +2674,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         from workro import rule_bundle
 
         # 1. Divergent remote worktree vs coordinator local repo: SSH preflight hashes remote AGENTS.md and refuses.
-        ssh = self.root / "ssh"
-        ssh.write_text('#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n', encoding="utf-8")
-        ssh.chmod(0o700)
+        ssh = write_executable(self.root / "ssh", FAKE_SSH)
         remote_wt = self.root / "remote-wt"
         subprocess.run(["git", "clone", "-q", str(self.repo_dir), str(remote_wt)], check=True)
         local_digest = rule_bundle.rules_digest(self.repo_dir)
@@ -2847,13 +2791,10 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
 
         # Legacy remote submit without rules_digest / local_load_before still collects cleanly.
         legacy_ledger = Ledger(str(self.root / "legacy_state"))
-        legacy_ledger.append({
-            "type": "submit", "node": "n-rem-old", "graph": "t-rem-old", "feature": "t-rem-old",
-            "node_type": "implement", "placement": "vm_pro", "lane": "codex-vm", "agent": "codex",
-            "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
-            "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha, "branch": "workro/t-rem-old",
-            "sample_ref": "term_old_rem", "state": "submitted", "status": "submitted", "timestamp": 1700000950.0,
-        })
+        legacy_ledger.append(remote_submit_event(
+            node="n-rem-old", graph="t-rem-old", feature="t-rem-old", repo=self.REPO,
+            sha=self.base_sha, branch="workro/t-rem-old", sample_ref="term_old_rem", timestamp=1700000950.0,
+        ))
         ex_old, pl_old, err_old = remote_dispatch.load_submitted_remote_execution(legacy_ledger.read_events(), "n-rem-old")
         self.assertIsNone(err_old)
         self.assertEqual(pl_old, "vm_pro")
@@ -2869,38 +2810,12 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         from workro import accept, dispatch as workro_dispatch, rule_bundle
 
         local_digest = rule_bundle.rules_digest(self.repo_dir)
-        bare = self.root / "rework_remote.git"
-        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
-        git_env = {
-            "PATH": os.environ.get("PATH", ""),
-            "HOME": str(self.root),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_AUTHOR_NAME": "workro-test",
-            "GIT_AUTHOR_EMAIL": "workro-test.invalid",
-            "GIT_COMMITTER_NAME": "workro-test",
-            "GIT_COMMITTER_EMAIL": "workro-test.invalid",
-        }
-
-        def _push_remote_commit(branch: str, *, agents_text: Optional[str], change_text: str) -> str:
-            work = self.root / f"rw-work-{branch.replace('/', '_')}"
-            subprocess.run(["git", "clone", "-q", str(self.repo_dir), str(work)], env=git_env, check=True)
-            subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", branch], env=git_env, check=True)
-            (work / "src").mkdir(exist_ok=True)
-            (work / "src" / "app.py").write_text(change_text, encoding="utf-8")
-            if agents_text is None:
-                (work / "AGENTS.md").unlink()
-            else:
-                (work / "AGENTS.md").write_text(agents_text, encoding="utf-8")
-            subprocess.run(["git", "-C", str(work), "add", "-A"], env=git_env, check=True)
-            subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", f"commit {branch}"], env=git_env, check=True)
-            sha = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], env=git_env, text=True).strip()
-            subprocess.run(["git", "-C", str(work), "push", "-q", bare.as_uri(), f"HEAD:refs/heads/{branch}"], env=git_env, check=True)
-            return sha
+        bare, git_env = init_bare_with_git_env(self.root, "rework_remote.git")
 
         orig_agents = (self.repo_dir / "AGENTS.md").read_text(encoding="utf-8")
-        tip_divergent = _push_remote_commit("workro/rw-div", agents_text="# Divergent remote rework rules\n", change_text="v = 1\n")
-        tip_missing = _push_remote_commit("workro/rw-miss", agents_text=None, change_text="v = 2\n")
-        tip_matching = _push_remote_commit("workro/rw-ok", agents_text=orig_agents, change_text="v = 3\n")
+        tip_divergent = push_cloned_branch(self.root, self.repo_dir, bare.as_uri(), "workro/rw-div", git_env, app_text="v = 1\n", agents="# Divergent remote rework rules\n", work_prefix="rw-work", mkdir_src=True)
+        tip_missing = push_cloned_branch(self.root, self.repo_dir, bare.as_uri(), "workro/rw-miss", git_env, app_text="v = 2\n", agents=None, work_prefix="rw-work", mkdir_src=True)
+        tip_matching = push_cloned_branch(self.root, self.repo_dir, bare.as_uri(), "workro/rw-ok", git_env, app_text="v = 3\n", agents=orig_agents, work_prefix="rw-work", mkdir_src=True)
 
         # Confirm none of the remote rework commits exist in the local registered repo_dir.
         for sha in (tip_divergent, tip_missing, tip_matching):
@@ -2915,13 +2830,10 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         # 1. Direct execute_remote with divergent rework base AGENTS.md refuses with zero launches,
         #    even when remote worktree still has the original matching AGENTS.md.
         div_ledger = Ledger(str(self.root / "state_rw_div_direct"))
-        div_ledger.append({
-            "type": "submit", "node": "rw-div", "graph": "rw-div", "feature": "rw-div",
-            "node_type": "implement", "placement": "vm_pro", "lane": "codex-vm", "agent": "codex",
-            "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
-            "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha, "branch": "workro/rw-div",
-            "sample_ref": "term_rw_1", "state": "submitted", "status": "submitted", "timestamp": 1700001000.0,
-        })
+        div_ledger.append(remote_submit_event(
+            node="rw-div", graph="rw-div", feature="rw-div", repo=self.REPO,
+            sha=self.base_sha, branch="workro/rw-div", sample_ref="term_rw_1", timestamp=1700001000.0,
+        ))
         div_ledger.append({
             "type": "receipt", "node": "rw-div", "graph": "rw-div", "feature": "rw-div",
             "node_type": "implement", "placement": "vm_pro", "lane": "codex-vm", "agent": "codex",
@@ -3141,27 +3053,9 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
 
         calls: List[List[str]] = []
 
-        def shell_runner(argv, cwd=None, env=None, timeout=None):
-            calls.append(list(argv))
-            if argv[0] == "ssh":
-                cmd = argv[-1]
-            elif argv[:2] == ["sh", "-c"]:
-                cmd = argv[2]
-            else:
-                # Fake dispatch script invocation for execute_remote end-to-end check.
-                return exec_local.CommandResult(0, "terminal=term_pref_1 branch=workro/t-pref\n", "")
-            proc = subprocess.run(
-                ["/bin/sh", "-c", cmd],
-                cwd=cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-            return exec_local.CommandResult(proc.returncode, proc.stdout, proc.stderr)
+        shell_runner = make_ssh_sh_runner(
+            calls, lambda argv: exec_local.CommandResult(0, "terminal=term_pref_1 branch=workro/t-pref\n", "")
+        )
 
         cfg_wt = {"worktree": f"id:wt-1::{wt}", "host": "synth-remote-host"}
         cfg_stale = {"worktree": f"id:wt-1::{stale_wt}", "host": "synth-remote-host"}
@@ -3299,61 +3193,20 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         from workro import rule_bundle
 
         local_digest = rule_bundle.rules_digest(self.repo_dir)
-        bare = self.root / "rework_origin_rules.git"
-        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
-        git_env = {
-            "PATH": os.environ.get("PATH", ""),
-            "HOME": str(self.root),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_AUTHOR_NAME": "workro-test",
-            "GIT_AUTHOR_EMAIL": "workro-test.invalid",
-            "GIT_COMMITTER_NAME": "workro-test",
-            "GIT_COMMITTER_EMAIL": "workro-test.invalid",
-        }
-
-        def _push_rework(branch: str, *, agents_bytes: Optional[bytes], change: str) -> str:
-            work = self.root / f"rw-orig-{branch.replace('/', '_')}"
-            subprocess.run(["git", "clone", "-q", str(self.repo_dir), str(work)], env=git_env, check=True)
-            subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", branch], env=git_env, check=True)
-            (work / "src" / "app.py").write_text(change, encoding="utf-8")
-            if agents_bytes is None:
-                (work / "AGENTS.md").unlink()
-            else:
-                (work / "AGENTS.md").write_bytes(agents_bytes)
-            subprocess.run(["git", "-C", str(work), "add", "-A"], env=git_env, check=True)
-            subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", f"commit {branch}"], env=git_env, check=True)
-            sha = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], env=git_env, text=True).strip()
-            subprocess.run(["git", "-C", str(work), "push", "-q", bare.as_uri(), f"HEAD:refs/heads/{branch}"], env=git_env, check=True)
-            return sha
+        bare, git_env = init_bare_with_git_env(self.root, "rework_origin_rules.git")
 
         orig_agents = (self.repo_dir / "AGENTS.md").read_bytes()
-        sha_ok = _push_rework("workro/rw-ok", agents_bytes=orig_agents, change="v = 10\n")
-        sha_div = _push_rework("workro/rw-div", agents_bytes=b"# Divergent rework rules\n", change="v = 11\n")
-        sha_miss = _push_rework("workro/rw-miss", agents_bytes=None, change="v = 12\n")
+        sha_ok = push_cloned_branch(self.root, self.repo_dir, bare.as_uri(), "workro/rw-ok", git_env, app_text="v = 10\n", agents=orig_agents, work_prefix="rw-orig")
+        sha_div = push_cloned_branch(self.root, self.repo_dir, bare.as_uri(), "workro/rw-div", git_env, app_text="v = 11\n", agents=b"# Divergent rework rules\n", work_prefix="rw-orig")
+        sha_miss = push_cloned_branch(self.root, self.repo_dir, bare.as_uri(), "workro/rw-miss", git_env, app_text="v = 12\n", agents=None, work_prefix="rw-orig")
 
         calls: List[List[str]] = []
 
-        def shell_runner(argv, cwd=None, env=None, timeout=None):
-            calls.append(list(argv))
-            if argv[0] == "ssh":
-                cmd = argv[-1]
-            elif argv[:2] == ["sh", "-c"]:
-                cmd = argv[2]
-            else:
-                task_arg = argv[argv.index("--task") + 1]
-                return exec_local.CommandResult(0, f"terminal=term_rw_ok branch=workro/{task_arg}\n", "")
-            proc = subprocess.run(
-                ["/bin/sh", "-c", cmd],
-                cwd=cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-            return exec_local.CommandResult(proc.returncode, proc.stdout, proc.stderr)
+        def _on_script(argv):
+            task_arg = argv[argv.index("--task") + 1]
+            return exec_local.CommandResult(0, f"terminal=term_rw_ok branch=workro/{task_arg}\n", "")
+
+        shell_runner = make_ssh_sh_runner(calls, _on_script)
 
         # 1. On rework with valid origin rework sha, _check_remote_worktree runs ONLY structural checks
         #    (no AGENTS.md hashing) — even when remote worktree's on-disk AGENTS.md is missing/divergent
@@ -3490,14 +3343,10 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             encoding="utf-8",
         )
         lanes_doc = json.loads((self.config_dir / "lanes.json").read_text(encoding="utf-8"))
-        lanes_doc["lanes"].append({
-            "id": "untyped-vm",
-            "placement": "vm_pro", "priority": 1, "key": "direct", "status": "live",
-            "entry": "scripts/cloud/agy-dispatch.sh",
-            "submit_point": "remote_dispatch_invoked",
-            "reject_codes": [17, "REJECTED_PREFLIGHT"],
-            "probe": "fixture probe", "source": "plan §7",
-        })
+        lanes_doc["lanes"].append(make_lane(
+            lane_id="untyped-vm", placement="vm_pro", priority=1,
+            entry=AGY_DISPATCH_ENTRY, submit_point=REMOTE_DISPATCH_SUBMIT,
+        ))
         (self.config_dir / "lanes.json").write_text(json.dumps(lanes_doc), encoding="utf-8")
 
         from workro import rule_bundle
@@ -3564,16 +3413,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         self._write_orca_local_exec()
 
     def _set_repo_policy(self, *, local_only: bool = False, repo_class: str = "normal") -> None:
-        entry = {"local_only": local_only, "repo_class": repo_class}
-        legacy = {"repos": {self.REPO: dict(entry)}}
-        (self.config_dir / "legacy-policy.json").write_text(json.dumps(legacy), encoding="utf-8")
-        (self.config_dir / "config.json").write_text(
-            json.dumps({"legacy_repo_policy_path": "legacy-policy.json"}), encoding="utf-8"
-        )
-        (self.config_dir / "repo-policy.json").write_text(
-            json.dumps(_signed_policy({self.REPO: dict(entry)}, legacy)),
-            encoding="utf-8",
-        )
+        write_repo_policy(self.config_dir, self.REPO, local_only=local_only, repo_class=repo_class)
 
     def _write_orca_local_exec(
         self,
@@ -3794,14 +3634,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         real_sha = self._push_branch_commit("workro/t-col")
         bogus_sha = "f" * 40
 
-        sub = remote_dispatch.execute_remote(
-            rec,
-            placement="remote-a",
-            ledger=ledger,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_col001"}}), ""),
-            now=1700000000.0,
-        )
+        sub = submit_ok(rec, ledger, self.config_dir, "ctx_col001")
         self.assertEqual(sub.status, "submitted")
 
         calls: List[List[str]] = []
@@ -3844,37 +3677,37 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(events[-2]["commit"], real_sha)
         self.assertEqual(events[-1]["status"], "released")
 
-    def test_collect_fails_when_ls_remote_missing_even_if_last_report_has_sha(self) -> None:
-        ledger = Ledger(str(self.root / "state-collect-nobase"))
-        rec = self._make_record(node_id="n-miss", task_id="t-miss")
-        sub = remote_dispatch.execute_remote(
-            rec,
-            placement="remote-a",
-            ledger=ledger,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_miss01"}}), ""),
-            now=1700000000.0,
+    def test_collect_missing_sha_and_mismatched_dispatch_id_fail_closed(self) -> None:
+        cases = (
+            ("ls_remote_missing", "state-collect-nobase", "n-miss", "t-miss", "ctx_miss01", None, 1700000050.0,
+             "collect_remote_commit_not_found",
+             {"dispatchId": "ctx_miss01", "state": "succeeded", "lastReport": "pushed_sha: " + ("b" * 40)}, True),
+            ("dispatch_id_mismatch", "state-f6-mismatch", "n-mis", "t-mis", "ctx_mine01", "workro/t-mis", 1700000010.0,
+             "collect_dispatch_id_mismatch",
+             {"dispatchId": "ctx_other99", "state": "succeeded", "waitingOnHuman": False}, False),
         )
-        calls: List[List[str]] = []
+        for label, state, node, task, did, branch, now, reason, show_result, allow_release in cases:
+            with self.subTest(case=label):
+                ledger = Ledger(str(self.root / state))
+                rec = self._make_record(node_id=node, task_id=task)
+                if branch is not None:
+                    self._push_branch_commit(branch)
+                sub = submit_ok(rec, ledger, self.config_dir, did)
+                calls: List[List[str]] = []
 
-        def collect_runner(argv, **kwargs):
-            calls.append(list(argv))
-            if "worker-show" in argv:
-                return exec_local.CommandResult(
-                    0,
-                    json.dumps({"ok": True, "result": {"dispatchId": "ctx_miss01", "state": "succeeded", "lastReport": "pushed_sha: " + ("b" * 40)}}),
-                    "",
+                def collect_runner(argv, show_result=show_result, allow_release=allow_release, **kwargs):
+                    calls.append(list(argv))
+                    if "worker-show" in argv:
+                        return exec_local.CommandResult(0, json.dumps({"ok": True, "result": show_result}), "")
+                    if allow_release and "worker-release" in argv:
+                        return exec_local.CommandResult(0, "", "")
+                    raise AssertionError(f"unexpected argv: {argv}")
+
+                cres = remote_dispatch.collect_remote(
+                    sub, ledger=ledger, placement="remote-a", config_dir=self.config_dir, runner=collect_runner, now=now,
                 )
-            if "worker-release" in argv:
-                return exec_local.CommandResult(0, "", "")
-            raise AssertionError(f"unexpected argv: {argv}")
-
-        cres = remote_dispatch.collect_remote(
-            sub, ledger=ledger, placement="remote-a", config_dir=self.config_dir, runner=collect_runner, now=1700000050.0
-        )
-        self.assertEqual((cres.outcome, cres.commit, cres.reason), ("failed", None, "collect_remote_commit_not_found"))
-        # Finding 7: unsuccessful SHA collection MUST NOT release the worker.
-        self.assertEqual([c[2] for c in calls], ["worker-show"])
+                self.assertEqual((cres.outcome, cres.commit, cres.reason), ("failed", None, reason))
+                self.assertEqual([c[2] for c in calls], ["worker-show"])
 
     def test_collect_poll_states_failed_waiting_unknown_and_deadline(self) -> None:
         cases = [
@@ -3888,14 +3721,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
             with self.subTest(case=label):
                 ledger = Ledger(str(self.root / f"state-poll-{label}"))
                 rec = self._make_record(node_id=f"n-{label}", task_id=f"t-{label}")
-                sub = remote_dispatch.execute_remote(
-                    rec,
-                    placement="remote-a",
-                    ledger=ledger,
-                    config_dir=self.config_dir,
-                    runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_poll01"}}), ""),
-                    now=1700000000.0,
-                )
+                sub = submit_ok(rec, ledger, self.config_dir, "ctx_poll01")
                 calls: List[List[str]] = []
 
                 def poll_runner(argv, **kwargs):
@@ -3917,14 +3743,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         # Deadline timeout stops bounded polling loop and does not release running worker.
         ledger = Ledger(str(self.root / "state-poll-deadline"))
         rec = self._make_record(node_id="n-dl", task_id="t-dl")
-        sub = remote_dispatch.execute_remote(
-            rec,
-            placement="remote-a",
-            ledger=ledger,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_dl01"}}), ""),
-            now=1700000000.0,
-        )
+        sub = submit_ok(rec, ledger, self.config_dir, "ctx_dl01")
         now_m = [0.0]
         dl_calls: List[List[str]] = []
 
@@ -3951,14 +3770,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         ledger = Ledger(str(self.root / "state-rel-fail"))
         rec = self._make_record(node_id="n-rf", task_id="t-rf")
         real_sha = self._push_branch_commit("workro/t-rf")
-        sub = remote_dispatch.execute_remote(
-            rec,
-            placement="remote-a",
-            ledger=ledger,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_rf01"}}), ""),
-            now=1700000000.0,
-        )
+        sub = submit_ok(rec, ledger, self.config_dir, "ctx_rf01")
         rel_count = [0]
 
         def runner(argv, **kwargs):
@@ -4069,30 +3881,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
     def test_unknown_submit_cli_reconcile_stub_and_later_attempt_resume(self) -> None:
         from workro import cli as workro_cli, dispatch as workro_dispatch
 
-        lanes_doc = {
-            "stages": [
-                {"name": "build", "placement_constraint": "any"},
-                {"name": "review", "placement_constraint": "any"},
-            ],
-            "lanes": [
-                {
-                    "id": "codex-remote", "agent": "codex", "account_lane": "codex",
-                    "placement": "remote-a", "priority": 0, "key": "direct", "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "orca_remote_worker_start_invoked",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "fixture probe", "source": "plan §7",
-                },
-                {
-                    "id": "codex-remote-2", "agent": "codex", "account_lane": "codex",
-                    "placement": "remote-a", "priority": 1, "key": "direct", "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "orca_remote_worker_start_invoked",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "fixture probe", "source": "plan §7",
-                },
-            ],
-        }
+        lanes_doc = codex_remote_lanes(failover=True)
         self._write_orca_local_exec(lanes=lanes_doc)
         self.intake_plan_claim(item_ref="impl-unk-1", owned_files=["src/app.py"])
         rcode, rrows, _ = self.route_node("impl-unk-1")
@@ -4102,8 +3891,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         # 1. Dispatch times out -> terminal failure orca_submit_unknown, NOT unknown_submitted lock.
         def timeout_dispatch_runner(argv, **kwargs):
             if argv and argv[0] == "git":
-                p = subprocess.run(argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"), capture_output=True, text=True)
-                return p.returncode, p.stdout, p.stderr
+                return git_stdio_tuple(argv, **kwargs)
             raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 1))
 
         dcode, drows, _ = self.invoke(
@@ -4138,8 +3926,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         def ok_dispatch_runner(argv, **kwargs):
             if argv and argv[0] == "git":
-                p = subprocess.run(argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"), capture_output=True, text=True)
-                return p.returncode, p.stdout, p.stderr
+                return git_stdio_tuple(argv, **kwargs)
             if "worker-start" in argv:
                 return 0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_att2ok"}}), ""
             raise AssertionError(f"unexpected argv: {argv}")
@@ -4151,8 +3938,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         def collect_runner(argv, **kwargs):
             if argv and argv[0] == "git":
-                p = subprocess.run(argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"), capture_output=True, text=True)
-                return p.returncode, p.stdout, p.stderr
+                return git_stdio_tuple(argv, **kwargs)
             if "worker-show" in argv:
                 return 0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_att2ok", "state": "succeeded", "waitingOnHuman": False}}), ""
             if "worker-release" in argv:
@@ -4171,14 +3957,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         ledger = Ledger(str(self.root / "state-f5-wait"))
         rec = self._make_record(node_id="n-wait", task_id="t-wait")
         real_sha = self._push_branch_commit("workro/t-wait")
-        sub = remote_dispatch.execute_remote(
-            rec,
-            placement="remote-a",
-            ledger=ledger,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_wait01"}}), ""),
-            now=1700000000.0,
-        )
+        sub = submit_ok(rec, ledger, self.config_dir, "ctx_wait01")
         calls1: List[List[str]] = []
 
         def wait_runner(argv, **kwargs):
@@ -4224,48 +4003,11 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((cres2.outcome, cres2.commit), ("pushed", real_sha))
         self.assertEqual([c[2] for c in calls2], ["worker-show", "worker-release"])
 
-    def test_finding6_mismatched_dispatch_id_never_marks_pushed(self) -> None:
-        ledger = Ledger(str(self.root / "state-f6-mismatch"))
-        rec = self._make_record(node_id="n-mis", task_id="t-mis")
-        self._push_branch_commit("workro/t-mis")
-        sub = remote_dispatch.execute_remote(
-            rec,
-            placement="remote-a",
-            ledger=ledger,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_mine01"}}), ""),
-            now=1700000000.0,
-        )
-        calls: List[List[str]] = []
-
-        def wrong_id_runner(argv, **kwargs):
-            calls.append(list(argv))
-            if "worker-show" in argv:
-                return exec_local.CommandResult(
-                    0,
-                    json.dumps({"ok": True, "result": {"dispatchId": "ctx_other99", "state": "succeeded", "waitingOnHuman": False}}),
-                    "",
-                )
-            raise AssertionError(f"unexpected argv: {argv}")
-
-        cres = remote_dispatch.collect_remote(
-            sub, ledger=ledger, placement="remote-a", config_dir=self.config_dir, runner=wrong_id_runner, now=1700000010.0
-        )
-        self.assertEqual((cres.outcome, cres.commit, cres.reason), ("failed", None, "collect_dispatch_id_mismatch"))
-        self.assertEqual([c[2] for c in calls], ["worker-show"])
-
     def test_finding7_transient_ls_remote_never_releases_and_passes_push_credential(self) -> None:
         ledger = Ledger(str(self.root / "state-f7-lsr"))
         rec = self._make_record(node_id="n-lsr", task_id="t-lsr")
         real_sha = self._push_branch_commit("workro/t-lsr")
-        sub = remote_dispatch.execute_remote(
-            rec,
-            placement="remote-a",
-            ledger=ledger,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_lsr01"}}), ""),
-            now=1700000000.0,
-        )
+        sub = submit_ok(rec, ledger, self.config_dir, "ctx_lsr01")
         calls: List[List[str]] = []
 
         def show_ok_runner(argv, **kwargs):
@@ -4336,14 +4078,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         # Case A: already expired before first poll -> 0 polls issued!
         ledger_a = Ledger(str(self.root / "state-f8-a"))
         rec_a = self._make_record(node_id="n-f8a", task_id="t-f8a")
-        sub_a = remote_dispatch.execute_remote(
-            rec_a,
-            placement="remote-a",
-            ledger=ledger_a,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_f8a01"}}), ""),
-            now=1700000000.0,
-        )
+        sub_a = submit_ok(rec_a, ledger_a, self.config_dir, "ctx_f8a01")
         ticks_a = iter([100.0, 120.0])  # deadline = 100 + 5 = 105; first check sees 120 > 105!
         calls_a: List[Any] = []
         cres_a = remote_dispatch.collect_remote(
@@ -4363,14 +4098,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         ledger_b = Ledger(str(self.root / "state-f8-b"))
         rec_b = self._make_record(node_id="n-f8b", task_id="t-f8b")
         self._push_branch_commit("workro/t-f8b")
-        sub_b = remote_dispatch.execute_remote(
-            rec_b,
-            placement="remote-a",
-            ledger=ledger_b,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_f8b01"}}), ""),
-            now=1700000000.0,
-        )
+        sub_b = submit_ok(rec_b, ledger_b, self.config_dir, "ctx_f8b01")
         # deadline = 100 + 3 = 103; pre-poll sees 100 (rem=3.0); post-poll sees 104 (> 103) -> MUST refuse!
         ticks_b = iter([100.0, 100.0, 104.0])
         seen_timeouts: List[Any] = []
@@ -4403,13 +4131,10 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         # 1a. Timed-out Agy attempt on remote-a (submit + unknown_submitted) MUST refuse even when
         #     caller tries to collect via Orca (placement="remote-a", agent="codex").
         ledger_to = Ledger(str(self.root / "state-r2-1a"))
-        ledger_to.append({
-            "type": "submit", "node": "n-agy-to", "graph": "t-cross", "feature": "t-cross",
-            "node_type": "implement", "placement": "remote-a", "lane": "agy-remote", "agent": "agy",
-            "model": "gemini-2.5-pro", "effort": "high", "account": "acct-a1", "family": "google",
-            "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha, "branch": "workro/t-cross",
-            "sample_ref": "term_agy_to1", "state": "submitted", "status": "submitted", "timestamp": 1700000000.0,
-        })
+        ledger_to.append(remote_submit_event(
+            node="n-agy-to", graph="t-cross", feature="t-cross", placement="remote-a",
+            lane="agy-remote", agent="agy", model="gemini-2.5-pro", family="google", repo=self.REPO, sha=self.base_sha, branch="workro/t-cross", sample_ref="term_agy_to1", timestamp=1700000000.0,
+        ))
         ledger_to.append({
             "type": "unknown_submitted", "node": "n-agy-to", "graph": "t-cross", "feature": "t-cross",
             "node_type": "implement", "placement": "remote-a", "lane": "agy-remote", "agent": "agy",
@@ -4437,13 +4162,10 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         # 1b. Legacy Agy submit on vm_pro (no host binding in reason) MUST refuse when caller passes placement="remote-a".
         ledger_vm = Ledger(str(self.root / "state-r2-1b"))
-        ledger_vm.append({
-            "type": "submit", "node": "n-vm-leg", "graph": "t-cross", "feature": "t-cross",
-            "node_type": "implement", "placement": "vm_pro", "lane": "codex-vm", "agent": "codex",
-            "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
-            "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha, "branch": "workro/t-cross",
-            "sample_ref": "ctx_vmleg01", "state": "submitted", "status": "submitted", "timestamp": 1700000000.0,
-        })
+        ledger_vm.append(remote_submit_event(
+            node="n-vm-leg", graph="t-cross", feature="t-cross", repo=self.REPO,
+            sha=self.base_sha, branch="workro/t-cross", sample_ref="ctx_vmleg01", timestamp=1700000000.0,
+        ))
         vm_ex = exec_local.ExecutionResult(
             status="submitted", submitted=True, retryable=False, slot_kept=True,
             lane="codex-vm", node_id="n-vm-leg", task_id="t-cross", attempt_id=1,
@@ -4459,13 +4181,10 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         # 1c. Agy submit on remote-a MUST refuse when caller swaps execution.agent to "codex".
         ledger_agy = Ledger(str(self.root / "state-r2-1c"))
-        ledger_agy.append({
-            "type": "submit", "node": "n-agy-ra", "graph": "t-cross", "feature": "t-cross",
-            "node_type": "implement", "placement": "remote-a", "lane": "agy-remote", "agent": "agy",
-            "model": "gemini-2.5-pro", "effort": "high", "account": "acct-a1", "family": "google",
-            "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha, "branch": "workro/t-cross",
-            "sample_ref": "ctx_agyra01", "state": "submitted", "status": "submitted", "timestamp": 1700000000.0,
-        })
+        ledger_agy.append(remote_submit_event(
+            node="n-agy-ra", graph="t-cross", feature="t-cross", placement="remote-a",
+            lane="agy-remote", agent="agy", model="gemini-2.5-pro", family="google", repo=self.REPO, sha=self.base_sha, branch="workro/t-cross", sample_ref="ctx_agyra01", timestamp=1700000000.0,
+        ))
         swapped_ex = dataclasses.replace(vm_ex, node_id="n-agy-ra", dispatch_id="ctx_agyra01", agent="codex")
         cres_agy = remote_dispatch.collect_remote(
             swapped_ex, ledger=ledger_agy, placement="remote-a", config_dir=self.config_dir, runner=forbid_runner, now=1700000020.0
@@ -4475,14 +4194,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         # 1d. Orca submit on remote-a MUST refuse when caller tries Agy placement="vm_pro" or agent="agy".
         ledger_orca = Ledger(str(self.root / "state-r2-1d"))
-        sub_orca = remote_dispatch.execute_remote(
-            self._make_record(node_id="n-orca-ok", task_id="t-cross"),
-            placement="remote-a",
-            ledger=ledger_orca,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_orcaok1"}}), ""),
-            now=1700000000.0,
-        )
+        sub_orca = submit_ok(self._make_record(node_id="n-orca-ok", task_id="t-cross"), ledger_orca, self.config_dir, "ctx_orcaok1")
         cres_pl = remote_dispatch.collect_remote(
             sub_orca, ledger=ledger_orca, placement="vm_pro", config_dir=self.config_dir, runner=forbid_runner, now=1700000020.0
         )
@@ -4498,14 +4210,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         ledger = Ledger(str(self.root / "state-r2-2"))
         rec = self._make_record(node_id="n-env", task_id="t-env")
         real_sha = self._push_branch_commit("workro/t-env")
-        sub = remote_dispatch.execute_remote(
-            rec,
-            placement="remote-a",
-            ledger=ledger,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_env001"}}), ""),
-            now=1700000000.0,
-        )
+        sub = submit_ok(rec, ledger, self.config_dir, "ctx_env001")
         sub_ev = next(e for e in ledger.read_events() if e["type"] == "submit")
         self.assertEqual(sub_ev["reason"], "orca_env:remote-a-env;attempt_task=0")
 
@@ -4587,13 +4292,10 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         # Agy collect fallback ls-remote also succeeds on the file:// origin with the unrelated HTTPS push_credential.
         ledger_agy = Ledger(str(self.root / "state-r2-3-agy"))
-        ledger_agy.append({
-            "type": "submit", "node": "n-mix-agy", "graph": "t-mix", "feature": "t-mix",
-            "node_type": "implement", "placement": "remote-a", "lane": "agy-remote", "agent": "agy",
-            "model": "gemini-2.5-pro", "effort": "high", "account": "acct-a1", "family": "google",
-            "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha, "branch": "workro/t-mix",
-            "sample_ref": "term_mix_01", "state": "submitted", "status": "submitted", "timestamp": 1700000000.0,
-        })
+        ledger_agy.append(remote_submit_event(
+            node="n-mix-agy", graph="t-mix", feature="t-mix", placement="remote-a",
+            lane="agy-remote", agent="agy", model="gemini-2.5-pro", family="google", repo=self.REPO, sha=self.base_sha, branch="workro/t-mix", sample_ref="term_mix_01", timestamp=1700000000.0,
+        ))
         agy_ex = exec_local.ExecutionResult(
             status="submitted", submitted=True, retryable=False, slot_kept=True,
             lane="agy-remote", node_id="n-mix-agy", task_id="t-mix", attempt_id=1,
@@ -4636,14 +4338,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         #     poll takes 7.5s -> ls-remote gets timeout=2.5 (clamped, NOT 120.0);
         #     ls-remote finishes at t=109.0 -> worker-release gets timeout=1.0 (clamped, NOT release_s=15.0).
         ledger_a = Ledger(str(self.root / "state-r2-4a"))
-        sub_a = remote_dispatch.execute_remote(
-            self._make_record(node_id="n-shdl-a", task_id="t-shdl"),
-            placement="remote-a",
-            ledger=ledger_a,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_shdl01"}}), ""),
-            now=1700000000.0,
-        )
+        sub_a = submit_ok(self._make_record(node_id="n-shdl-a", task_id="t-shdl"), ledger_a, self.config_dir, "ctx_shdl01")
         now_a = [100.0]
         timeouts_a: List[Tuple[str, Any]] = []
 
@@ -4671,14 +4366,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         # 4b. Deadline expires during ls-remote -> refuses post-deadline SHA with collect_timeout and skips release.
         ledger_b = Ledger(str(self.root / "state-r2-4b"))
-        sub_b = remote_dispatch.execute_remote(
-            self._make_record(node_id="n-shdl-b", task_id="t-shdl"),
-            placement="remote-a",
-            ledger=ledger_b,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_shdl02"}}), ""),
-            now=1700000000.0,
-        )
+        sub_b = submit_ok(self._make_record(node_id="n-shdl-b", task_id="t-shdl"), ledger_b, self.config_dir, "ctx_shdl02")
         now_b = [100.0]
         rel_b: List[List[str]] = []
 
@@ -4702,14 +4390,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         # 4c. Deadline expires before release (after ls-remote succeeded) -> release NOT spawned, records deadline_exceeded, keeps commit.
         ledger_c = Ledger(str(self.root / "state-r2-4c"))
-        sub_c = remote_dispatch.execute_remote(
-            self._make_record(node_id="n-shdl-c", task_id="t-shdl"),
-            placement="remote-a",
-            ledger=ledger_c,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_shdl03"}}), ""),
-            now=1700000000.0,
-        )
+        sub_c = submit_ok(self._make_record(node_id="n-shdl-c", task_id="t-shdl"), ledger_c, self.config_dir, "ctx_shdl03")
         # ticks: init=100 (dl=110), pre-show=100, post-show=105, pre-ls=105, post-ls=109.5, pre-release=110.5 (>110)
         ticks_c = iter([100.0, 100.0, 105.0, 105.0, 109.5, 110.5])
         rel_c: List[List[str]] = []
@@ -4744,13 +4425,10 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         ):
             with self.subTest(case=label):
                 ledger_late = Ledger(str(self.root / f"state-agy-late-{label}"))
-                ledger_late.append({
-                    "type": "submit", "node": f"n-late-{label}", "graph": "t-agy-late", "feature": "t-agy-late",
-                    "node_type": "implement", "placement": placement, "lane": lane, "agent": agent,
-                    "model": model, "effort": "high", "account": "acct-a1", "family": family,
-                    "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha, "branch": "workro/t-agy-late",
-                    "sample_ref": f"term_late_{label}", "state": "submitted", "status": "submitted", "timestamp": 1700000000.0,
-                })
+                ledger_late.append(remote_submit_event(
+                    node=f"n-late-{label}", graph="t-agy-late", feature="t-agy-late", placement=placement,
+                    lane=lane, agent=agent, model=model, family=family, repo=self.REPO, sha=self.base_sha, branch="workro/t-agy-late", sample_ref=f"term_late_{label}", timestamp=1700000000.0,
+                ))
                 agy_ex = exec_local.ExecutionResult(
                     status="submitted", submitted=True, retryable=False, slot_kept=True,
                     lane=lane, node_id=f"n-late-{label}", task_id="t-agy-late", attempt_id=1,
@@ -4795,22 +4473,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         """Stop-loss item 2: absent orca block, omitted enabled, or enabled=false blocks route/submit/collect/report/release."""
         from workro import orca_remote, route as workro_route
 
-        lanes_doc = {
-            "stages": [
-                {"name": "build", "placement_constraint": "any"},
-                {"name": "review", "placement_constraint": "any"},
-            ],
-            "lanes": [
-                {
-                    "id": "codex-remote", "agent": "codex", "account_lane": "codex",
-                    "placement": "remote-a", "priority": 0, "key": "direct", "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "orca_remote_worker_start_invoked",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "fixture probe", "source": "plan §7",
-                }
-            ],
-        }
+        lanes_doc = codex_remote_lanes()
         report_file = self.root / "gate_report.json"
         report_file.write_text(
             json.dumps({"taskId": "impl-gate", "dispatchId": "ctx_gate01", "outcome": "succeeded"}),
@@ -4825,8 +4488,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         def submit_once_runner(argv, **kwargs):
             if argv and argv[0] == "git":
-                p = subprocess.run(argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"), capture_output=True, text=True)
-                return p.returncode, p.stdout, p.stderr
+                return git_stdio_tuple(argv, **kwargs)
             return 0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_gate01"}}), ""
 
         dcode_ok, drows_ok, _ = self.invoke("dispatch", "impl-gate", "--spec-file", str(self.spec_file), runner=submit_once_runner)
@@ -5013,30 +4675,14 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
     def test_issue40_h2_report_refuses_remote_orca_even_when_enabled_until_ls_remote_collect(self) -> None:
         """Issue #40 H2: workro report & record_worker_report refuse remote-a Orca even when enabled; only ls-remote collect records receipt & releases."""
-        lanes_doc = {
-            "stages": [
-                {"name": "build", "placement_constraint": "any"},
-                {"name": "review", "placement_constraint": "any"},
-            ],
-            "lanes": [
-                {
-                    "id": "codex-remote", "agent": "codex", "account_lane": "codex",
-                    "placement": "remote-a", "priority": 0, "key": "direct", "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "orca_remote_worker_start_invoked",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "fixture probe", "source": "plan §7",
-                }
-            ],
-        }
+        lanes_doc = codex_remote_lanes()
         self._write_orca_local_exec(lanes=lanes_doc)
         self.intake_plan_claim(item_ref="impl-h2", owned_files=["src/app.py"])
         self.assertEqual(self.route_node("impl-h2")[0], 0)
 
         def submit_runner(argv, **kwargs):
             if argv and argv[0] == "git":
-                p = subprocess.run(argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"), capture_output=True, text=True)
-                return p.returncode, p.stdout, p.stderr
+                return git_stdio_tuple(argv, **kwargs)
             return 0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_h201"}}), ""
 
         dcode, drows, _ = self.invoke("dispatch", "impl-h2", "--spec-file", str(self.spec_file), runner=submit_runner)
@@ -5083,8 +4729,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         def collect_runner(argv, **kwargs):
             col_calls.append(list(argv))
             if argv and argv[0] == "git":
-                p = subprocess.run(argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"), capture_output=True, text=True)
-                return p.returncode, p.stdout, p.stderr
+                return git_stdio_tuple(argv, **kwargs)
             if "worker-show" in argv:
                 return 0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_h201", "state": "succeeded", "waitingOnHuman": False}}), ""
             if "worker-release" in argv:
@@ -5100,34 +4745,9 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         """Issue #40 H3: verified failed Orca worker releases slot & claim so caps and attempt-2 retry/collect work."""
         from workro import dispatch as workro_dispatch
 
-        lanes_doc = {
-            "stages": [
-                {"name": "build", "placement_constraint": "any"},
-                {"name": "review", "placement_constraint": "any"},
-            ],
-            "lanes": [
-                {
-                    "id": "codex-remote", "agent": "codex", "account_lane": "codex",
-                    "placement": "remote-a", "priority": 0, "key": "direct", "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "orca_remote_worker_start_invoked",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "fixture probe", "source": "plan §7",
-                },
-                {
-                    "id": "codex-remote-2", "agent": "codex", "account_lane": "codex",
-                    "placement": "remote-a", "priority": 1, "key": "direct", "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "orca_remote_worker_start_invoked",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "fixture probe", "source": "plan §7",
-                },
-            ],
-        }
+        lanes_doc = codex_remote_lanes(failover=True)
         self._write_orca_local_exec(lanes=lanes_doc)
-        limits_doc = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
-        limits_doc["max_inflight_dispatches_by_placement"] = {"remote-a": 1}
-        (self.config_dir / "limits.json").write_text(json.dumps(limits_doc), encoding="utf-8")
+        set_placement_inflight_cap(self.config_dir, {"remote-a": 1})
 
         self.intake_plan_claim(item_ref="impl-h3", owned_files=["src/app.py"])
         rcode1, rrows1, _ = self.route_node("impl-h3")
@@ -5136,8 +4756,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         def dispatch_runner(did: str):
             def _run(argv, **kwargs):
                 if argv and argv[0] == "git":
-                    p = subprocess.run(argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"), capture_output=True, text=True)
-                    return p.returncode, p.stdout, p.stderr
+                    return git_stdio_tuple(argv, **kwargs)
                 if "worker-start" in argv:
                     return 0, json.dumps({"ok": True, "result": {"dispatchId": did}}), ""
                 raise AssertionError(f"unexpected argv: {argv}")
@@ -5177,8 +4796,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         def ok_collect_runner(argv, **kwargs):
             if argv and argv[0] == "git":
-                p = subprocess.run(argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"), capture_output=True, text=True)
-                return p.returncode, p.stdout, p.stderr
+                return git_stdio_tuple(argv, **kwargs)
             if "worker-show" in argv:
                 return 0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_h3a2", "state": "succeeded", "waitingOnHuman": False}}), ""
             if "worker-release" in argv:
@@ -5190,14 +4808,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         # Subcase: if worker-release FAILS on a failed worker, slot and claim stay held fail-closed.
         ledger_rf = Ledger(str(self.root / "state-h3-relfail"))
-        sub_rf = remote_dispatch.execute_remote(
-            self._make_record(node_id="n-h3-rf", task_id="t-h3-rf"),
-            placement="remote-a",
-            ledger=ledger_rf,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_h3rf"}}), ""),
-            now=1700000000.0,
-        )
+        sub_rf = submit_ok(self._make_record(node_id="n-h3-rf", task_id="t-h3-rf"), ledger_rf, self.config_dir, "ctx_h3rf")
 
         def fail_rel_runner(argv, **kwargs):
             if "worker-show" in argv:
@@ -5220,14 +4831,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         # 1a. Prep exhausts remaining deadline -> 0 git ls-remote calls, collect_timeout, no worker-release.
         ledger_a = Ledger(str(self.root / "state-m1-a"))
-        sub_a = remote_dispatch.execute_remote(
-            self._make_record(node_id="n-m1a", task_id="t-m1"),
-            placement="remote-a",
-            ledger=ledger_a,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_m1a"}}), ""),
-            now=1700000000.0,
-        )
+        sub_a = submit_ok(self._make_record(node_id="n-m1a", task_id="t-m1"), ledger_a, self.config_dir, "ctx_m1a")
         now_a = [100.0]  # deadline = 110.0
         git_calls_a: List[Any] = []
         rel_calls_a: List[Any] = []
@@ -5262,14 +4866,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         # 1b. Prep consumes 1.5s of 3.0s remaining -> git ls-remote receives clamped timeout=1.5 (NOT 3.0 or 120.0).
         ledger_b = Ledger(str(self.root / "state-m1-b"))
-        sub_b = remote_dispatch.execute_remote(
-            self._make_record(node_id="n-m1b", task_id="t-m1"),
-            placement="remote-a",
-            ledger=ledger_b,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_m1b"}}), ""),
-            now=1700000000.0,
-        )
+        sub_b = submit_ok(self._make_record(node_id="n-m1b", task_id="t-m1"), ledger_b, self.config_dir, "ctx_m1b")
         now_b = [100.0]  # deadline = 110.0
         seen_git_to: List[Any] = []
 
@@ -5342,14 +4939,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
                 real_sha = self._push_branch_commit(branch)
                 ledger = Ledger(str(self.root / f"state-m2-a{att}"))
                 rec = self._make_record(node_id=f"n-m2-{att}", task_id="t-envcol", attempt_id=att)
-                sub = remote_dispatch.execute_remote(
-                    rec,
-                    placement="remote-a",
-                    ledger=ledger,
-                    config_dir=self.config_dir,
-                    runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": did}}), ""),
-                    now=1700000000.0,
-                )
+                sub = submit_ok(rec, ledger, self.config_dir, did)
                 self.assertEqual((sub.status, sub.branch), ("submitted", branch))
 
                 def col_runner(argv, **kwargs):
@@ -5371,14 +4961,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         real_sha = self._push_branch_commit("workro/t-m3")
         # 1. Contradictory snapshot keeps polling within deadline and completes once resolved (does NOT exit after 1 poll!).
         ledger = Ledger(str(self.root / "state-m3"))
-        sub = remote_dispatch.execute_remote(
-            self._make_record(node_id="n-m3", task_id="t-m3"),
-            placement="remote-a",
-            ledger=ledger,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_m301"}}), ""),
-            now=1700000000.0,
-        )
+        sub = submit_ok(self._make_record(node_id="n-m3", task_id="t-m3"), ledger, self.config_dir, "ctx_m301")
         calls: List[List[str]] = []
         poll_seq = [
             json.dumps({"ok": True, "result": {"dispatchId": "ctx_m301", "state": "failed", "waitingOnHuman": True}}),
@@ -5411,14 +4994,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         # 2. Persistent contradictory snapshot keeps polling until deadline passes -> collect_timeout, 0 release, slot & claim kept.
         ledger_to = Ledger(str(self.root / "state-m3-to"))
-        sub_to = remote_dispatch.execute_remote(
-            self._make_record(node_id="n-m3-to", task_id="t-m3"),
-            placement="remote-a",
-            ledger=ledger_to,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_m302"}}), ""),
-            now=1700000000.0,
-        )
+        sub_to = submit_ok(self._make_record(node_id="n-m3-to", task_id="t-m3"), ledger_to, self.config_dir, "ctx_m302")
         calls_to: List[List[str]] = []
         now_to = [200.0]
 
@@ -5457,14 +5033,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         real_sha = self._push_branch_commit("workro/t-sr")
         # 1. Cached server_record + waitingOnHuman="unknown" re-polls until live remote record reports succeeded.
         ledger = Ledger(str(self.root / "state-sr-ok"))
-        sub = remote_dispatch.execute_remote(
-            self._make_record(node_id="n-sr-ok", task_id="t-sr"),
-            placement="remote-a",
-            ledger=ledger,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_sr001"}}), ""),
-            now=1700000000.0,
-        )
+        sub = submit_ok(self._make_record(node_id="n-sr-ok", task_id="t-sr"), ledger, self.config_dir, "ctx_sr001")
         calls: List[List[str]] = []
         poll_seq = [
             json.dumps({
@@ -5556,14 +5125,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         ):
             with self.subTest(case=label):
                 ledger_to = Ledger(str(self.root / f"state-sr-to-{label}"))
-                sub_to = remote_dispatch.execute_remote(
-                    self._make_record(node_id=f"n-sr-to-{label}", task_id="t-sr"),
-                    placement="remote-a",
-                    ledger=ledger_to,
-                    config_dir=self.config_dir,
-                    runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_sr002"}}), ""),
-                    now=1700000000.0,
-                )
+                sub_to = submit_ok(self._make_record(node_id=f"n-sr-to-{label}", task_id="t-sr"), ledger_to, self.config_dir, "ctx_sr002")
                 calls_to: List[List[str]] = []
                 now_to = [200.0]
 
@@ -5633,30 +5195,14 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
     def test_issue40_n3_direct_record_worker_report_refuses_remote_when_orca_disabled(self) -> None:
         """Issue #40 N3: direct exec_local.record_worker_report refuses previously-enabled remote-a Orca execution once disabled."""
-        lanes_doc = {
-            "stages": [
-                {"name": "build", "placement_constraint": "any"},
-                {"name": "review", "placement_constraint": "any"},
-            ],
-            "lanes": [
-                {
-                    "id": "codex-remote", "agent": "codex", "account_lane": "codex",
-                    "placement": "remote-a", "priority": 0, "key": "direct", "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "orca_remote_worker_start_invoked",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "fixture probe", "source": "plan §7",
-                }
-            ],
-        }
+        lanes_doc = codex_remote_lanes()
         self._write_orca_local_exec(lanes=lanes_doc)
         self.intake_plan_claim(item_ref="impl-n3", owned_files=["src/app.py"])
         self.assertEqual(self.route_node("impl-n3")[0], 0)
 
         def submit_runner(argv, **kwargs):
             if argv and argv[0] == "git":
-                p = subprocess.run(argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"), capture_output=True, text=True)
-                return p.returncode, p.stdout, p.stderr
+                return git_stdio_tuple(argv, **kwargs)
             return 0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_n301"}}), ""
 
         self.assertEqual(self.invoke("dispatch", "impl-n3", "--spec-file", str(self.spec_file), runner=submit_runner)[0], 0)
@@ -5882,40 +5428,9 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
             encoding="utf-8",
         )
         fake_orca.chmod(0o755)
-        lanes_doc = {
-            "stages": [
-                {"name": "build", "placement_constraint": "any"},
-                {"name": "review", "placement_constraint": "any"},
-            ],
-            "lanes": [
-                {
-                    "id": "codex-remote", "agent": "codex", "account_lane": "codex",
-                    "placement": "remote-a", "priority": 0, "key": "direct", "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "orca_remote_worker_start_invoked",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "fixture probe", "source": "plan §7",
-                },
-                {
-                    "id": "codex-remote-2", "agent": "codex", "account_lane": "codex",
-                    "placement": "remote-a", "priority": 1, "key": "direct", "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "orca_remote_worker_start_invoked",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "fixture probe", "source": "plan §7",
-                },
-            ],
-        }
+        lanes_doc = codex_remote_lanes(failover=True)
         self._write_orca_local_exec(orca_overrides={"command": str(fake_orca), "poll_interval_s": 0.1}, lanes=lanes_doc)
-        routing_doc = json.loads((self.config_dir / "routing.json").read_text(encoding="utf-8"))
-        routing_doc["ratings"] = [
-            {
-                "id": "impl-codex", "source": "catalog/model-info.json#gpt-6.2-sol/high",
-                "task_type": "implement", "agent": "codex", "family": "openai",
-                "group": "openai", "model": "gpt-6.2-sol", "effort": "high", "priority": 0,
-            },
-        ]
-        (self.config_dir / "routing.json").write_text(json.dumps(routing_doc), encoding="utf-8")
+        set_routing_ratings(self.config_dir, [IMPL_CODEX_SOL_RATING])
         env, verify_cmd = self._hermetic_driver_env(
             state_dir=Path(self.state), repo_root=repo_root, fake_orca=fake_orca, name="rw1h2"
         )
@@ -5993,34 +5508,9 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         """PR #42 Rework Medium (a): transient worker-release failure records release_pending, retries on next collect/resume, and honors operator_override."""
         from workro import dispatch as workro_dispatch, scheduler as workro_scheduler
 
-        lanes_doc = {
-            "stages": [
-                {"name": "build", "placement_constraint": "any"},
-                {"name": "review", "placement_constraint": "any"},
-            ],
-            "lanes": [
-                {
-                    "id": "codex-remote", "agent": "codex", "account_lane": "codex",
-                    "placement": "remote-a", "priority": 0, "key": "direct", "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "orca_remote_worker_start_invoked",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "fixture probe", "source": "plan §7",
-                },
-                {
-                    "id": "codex-remote-2", "agent": "codex", "account_lane": "codex",
-                    "placement": "remote-a", "priority": 1, "key": "direct", "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "orca_remote_worker_start_invoked",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "fixture probe", "source": "plan §7",
-                },
-            ],
-        }
+        lanes_doc = codex_remote_lanes(failover=True)
         self._write_orca_local_exec(lanes=lanes_doc)
-        limits_doc = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
-        limits_doc["max_inflight_dispatches_by_placement"] = {"remote-a": 1}
-        (self.config_dir / "limits.json").write_text(json.dumps(limits_doc), encoding="utf-8")
+        set_placement_inflight_cap(self.config_dir, {"remote-a": 1})
 
         self.intake_plan_claim(item_ref="impl-ma", owned_files=["src/app.py"])
         self.assertEqual(self.route_node("impl-ma")[0], 0)
@@ -6028,8 +5518,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         def disp_runner(did: str):
             def _run(argv, **kwargs):
                 if argv and argv[0] == "git":
-                    p = subprocess.run(argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"), capture_output=True, text=True)
-                    return p.returncode, p.stdout, p.stderr
+                    return git_stdio_tuple(argv, **kwargs)
                 return 0, json.dumps({"ok": True, "result": {"dispatchId": did}}), ""
             return _run
 
@@ -6077,14 +5566,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         # Operator override frees slot & allows retry when worker-release is permanently unreachable.
         ledger_ov = Ledger(str(self.root / "state-ma-ov"))
-        sub_ov = remote_dispatch.execute_remote(
-            self._make_record(node_id="n-ma-ov", task_id="t-ma-ov"),
-            placement="remote-a",
-            ledger=ledger_ov,
-            config_dir=self.config_dir,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_maov1"}}), ""),
-            now=1700000000.0,
-        )
+        sub_ov = submit_ok(self._make_record(node_id="n-ma-ov", task_id="t-ma-ov"), ledger_ov, self.config_dir, "ctx_maov1")
         remote_dispatch.collect_remote(
             sub_ov,
             ledger=ledger_ov,
@@ -6238,40 +5720,14 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         """PR #42 Rework Round 2 Item 2: kill right after durable worker_release=released recovers idempotently on load, collect, next, and --retry-failed."""
         from workro import dispatch as workro_dispatch
 
-        lanes_doc = {
-            "stages": [
-                {"name": "build", "placement_constraint": "any"},
-                {"name": "review", "placement_constraint": "any"},
-            ],
-            "lanes": [
-                {
-                    "id": "codex-remote", "agent": "codex", "account_lane": "codex",
-                    "placement": "remote-a", "priority": 0, "key": "direct", "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "orca_remote_worker_start_invoked",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "fixture probe", "source": "plan §7",
-                },
-                {
-                    "id": "codex-remote-2", "agent": "codex", "account_lane": "codex",
-                    "placement": "remote-a", "priority": 1, "key": "direct", "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "orca_remote_worker_start_invoked",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "fixture probe", "source": "plan §7",
-                },
-            ],
-        }
+        lanes_doc = codex_remote_lanes(failover=True)
         self._write_orca_local_exec(lanes=lanes_doc)
-        limits_doc = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
-        limits_doc["max_inflight_dispatches_by_placement"] = {"remote-a": 1}
-        (self.config_dir / "limits.json").write_text(json.dumps(limits_doc), encoding="utf-8")
+        set_placement_inflight_cap(self.config_dir, {"remote-a": 1})
 
         def disp_runner(did: str):
             def _run(argv, **kwargs):
                 if argv and argv[0] == "git":
-                    p = subprocess.run(argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"), capture_output=True, text=True)
-                    return p.returncode, p.stdout, p.stderr
+                    return git_stdio_tuple(argv, **kwargs)
                 return 0, json.dumps({"ok": True, "result": {"dispatchId": did}}), ""
             return _run
 
@@ -6363,15 +5819,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         )
         fake_orca.chmod(0o755)
         self._write_orca_local_exec(orca_overrides={"command": str(fake_orca), "poll_interval_s": 0.1}, lanes=lanes_doc)
-        routing_doc = json.loads((self.config_dir / "routing.json").read_text(encoding="utf-8"))
-        routing_doc["ratings"] = [
-            {
-                "id": "impl-codex", "source": "catalog/model-info.json#gpt-6.2-sol/high",
-                "task_type": "implement", "agent": "codex", "family": "openai",
-                "group": "openai", "model": "gpt-6.2-sol", "effort": "high", "priority": 0,
-            },
-        ]
-        (self.config_dir / "routing.json").write_text(json.dumps(routing_doc), encoding="utf-8")
+        set_routing_ratings(self.config_dir, [IMPL_CODEX_SOL_RATING])
         env, verify_cmd = self._hermetic_driver_env(
             state_dir=state_c, repo_root=repo_root, fake_orca=fake_orca, name="rw2i2c"
         )
@@ -6449,14 +5897,10 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         rework_sha = self._push_branch_commit("workro/t-rw2-agy")
         ledger = Ledger(str(self.root / "state-rw2-i3"))
         ledger.append_many([
-            {
-                "type": "submit", "node": "n-rw2-agy", "graph": "t-rw2-agy", "feature": "t-rw2-agy",
-                "node_type": "implement", "placement": "remote-a", "lane": "agy-remote",
-                "agent": "agy", "model": "gemini-2.5-pro", "effort": "high", "account": "acct-g1",
-                "family": "google", "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha,
-                "branch": "workro/t-rw2-agy", "sample_ref": "term_agy_1", "state": "submitted", "status": "submitted",
-                "timestamp": 1700000000.0,
-            },
+            remote_submit_event(
+                node="n-rw2-agy", graph="t-rw2-agy", feature="t-rw2-agy", placement="remote-a",
+                lane="agy-remote", agent="agy", model="gemini-2.5-pro", account="acct-g1", family="google", repo=self.REPO, sha=self.base_sha, branch="workro/t-rw2-agy", sample_ref="term_agy_1", timestamp=1700000000.0,
+            ),
             {
                 "type": "receipt", "node": "n-rw2-agy", "graph": "t-rw2-agy", "feature": "t-rw2-agy",
                 "node_type": "implement", "placement": "remote-a", "lane": "agy-remote",
@@ -6521,22 +5965,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         self.assertNotEqual(res.reason, "deadline_exceeded")
 
     def test_issue41_orca_remote_validates_qualified_launch_model_with_lane(self) -> None:
-        lanes_doc = {
-            "stages": [
-                {"name": "build", "placement_constraint": "any"},
-                {"name": "review", "placement_constraint": "any"},
-            ],
-            "lanes": [
-                {
-                    "id": "codex-remote", "agent": "codex", "account_lane": "codex",
-                    "placement": "remote-a", "priority": 0, "key": "direct", "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "orca_remote_worker_start_invoked",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "fixture probe", "source": "plan §7",
-                }
-            ],
-        }
+        lanes_doc = codex_remote_lanes()
         self._write_orca_local_exec(lanes=lanes_doc)
         cfg_doc = json.loads((self.config_dir / "config.json").read_text(encoding="utf-8"))
         cfg_doc["gateway_prefix"] = "acme-gw"
@@ -6554,8 +5983,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         def fake_orca_runner(argv, **kwargs):
             if argv and argv[0] == "git":
-                p = subprocess.run(argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"), capture_output=True, text=True)
-                return exec_local.CommandResult(p.returncode, p.stdout, p.stderr)
+                return git_stdio_result(argv, **kwargs)
             orca_calls.append(list(argv))
             return exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_i41orca"}}), "")
 
@@ -6585,21 +6013,9 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         # and origin/main has already advanced with out-of-scope commits.
         git_home = self.root / "git-home-orca-drift"
         git_home.mkdir()
-        git_env = {
-            **os.environ,
-            "HOME": str(git_home),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_AUTHOR_NAME": "fixture",
-            "GIT_AUTHOR_EMAIL": "fixture.invalid",
-            "GIT_COMMITTER_NAME": "fixture",
-            "GIT_COMMITTER_EMAIL": "fixture.invalid",
-        }
+        git_env = git_author_env(git_home, inherit=os.environ, include_global_devnull=True)
 
-        def run_git(cwd: Path, *args: str) -> str:
-            p = subprocess.run(["git", "-C", str(cwd), *args], env=git_env, capture_output=True, text=True, check=False)
-            self.assertEqual(p.returncode, 0, f"git {args} failed: {p.stderr}")
-            return p.stdout.strip()
+        run_git = make_run_git(git_env, self)
 
         recorded_base = self.base_sha
         run_git(self.bare_remote, "config", "uploadpack.allowReachableSHA1InWant", "true")
@@ -6609,14 +6025,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         upstream = self.root / "orca-upstream-advance"
         subprocess.run(["git", "clone", "-q", str(self.bare_remote), str(upstream)], env=git_env, check=True)
-        (upstream / "pr48_unrelated.py").write_text("pr48 = 1\n", encoding="utf-8")
-        run_git(upstream, "add", "pr48_unrelated.py")
-        run_git(upstream, "commit", "-q", "-m", "merge #48")
-        (upstream / "pr17_unrelated.py").write_text("pr17 = 1\n", encoding="utf-8")
-        run_git(upstream, "add", "pr17_unrelated.py")
-        run_git(upstream, "commit", "-q", "-m", "merge #17")
-        moved_main_sha = run_git(upstream, "rev-parse", "HEAD")
-        run_git(upstream, "push", "-q", "origin", "HEAD:refs/heads/main")
+        moved_main_sha = advance_origin_main(upstream, run_git)
         self.assertNotEqual(moved_main_sha, recorded_base)
 
         # Configure orca.base = "main" (mutable branch) and dispatch with base_sha = recorded_base.
