@@ -188,7 +188,15 @@ def _usage_rows(snapshot: Any) -> Any:
     return rows, tuple(providers)
 
 def _bounds(events: Sequence[Mapping[str, Any]]) -> Optional[Tuple[Any, Any]]:
-    stamps = [stamp for event in events if (stamp := _parse_timestamp(event.get("timestamp"))) is not None]
+    """Positive ledger times only. Claim rows use timestamp 0 and must not open the window."""
+    stamps = []
+    for event in events:
+        raw = event.get("timestamp")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw <= 0:
+            continue
+        stamp = _parse_timestamp(raw)
+        if stamp is not None and stamp.timestamp() > 0:
+            stamps.append(stamp)
     if not stamps:
         return None
     return min(stamps), max(stamps)
@@ -220,6 +228,7 @@ def _paid_window_cost(rows: Sequence[Mapping[str, Any]], providers: Sequence[str
     if not _snapshot_covers(snapshot, bounds):
         return "unknown"
     start, end = bounds
+    sub = {str(item) for item in providers}
     chosen: List[Mapping[str, Any]] = []
     for row in rows:
         stamp = parse_time(row.get("t")) if isinstance(row, Mapping) else None
@@ -227,9 +236,12 @@ def _paid_window_cost(rows: Sequence[Mapping[str, Any]], providers: Sequence[str
             return "unknown"
         if stamp < start or stamp > end:
             continue
-        if _usage_row_malformed(row):
+        provider = row.get("p")
+        # Subscription rows contribute nothing to paid, including unknown cost.
+        if not (type(provider) is str and provider) or (provider not in sub and _usage_row_malformed(row)):
             return "unknown"
-        chosen.append(row)
+        if provider not in sub:
+            chosen.append(row)
     summary = summarize_usage(chosen, subscription_providers=providers)
     paid = summary.get("paid") if summary.get("status") == "ok" and isinstance(summary.get("paid"), Mapping) else None
     cost = None if paid is None else paid.get("cost")

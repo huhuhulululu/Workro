@@ -357,6 +357,114 @@ class BenchReportTests(unittest.TestCase):
         self.assertEqual(row["paid_spend"], 0)
         self.assertIn("paid_spend: 0\n", render_bench_report(self.state, snapshot=snapshot))
 
+    def test_zero_claim_timestamp_does_not_expand_paid_window(self):
+        self._mkdir("tc")
+        Ledger(self.state).append_many([
+            _event("claim", "tc-impl", 0.0, node_type="implement", status="claimed", lease_until=1),
+            _event("claim", "tc-impl", 0, attempt=2, node_type="implement", status="claimed"),
+            _event(
+                "submit", "tc-impl", "2026-12-09T10:00:00Z", node_type="implement",
+                placement="cursor_cloud", lane="paid-lane", status="submitted",
+            ),
+            _event(
+                "receipt", "tc-impl", "2026-12-09T10:05:00Z", node_type="implement",
+                status="completed", exit_code=0, usage={"cost_usd": 9},
+            ),
+        ])
+        snapshot = self._usage_snapshot(
+            [{"p": "codex", "c": 4.0, "ok": True, "t": "2026-12-09T10:01:00Z"}],
+            providers=("codex",),
+        )
+        snapshot["window"] = "24h"
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], 0.0)
+        self.assertEqual(row["wall_clock_s"], 300)
+
+    def test_nonpositive_timestamps_alone_leave_paid_window_unknown(self):
+        self._mkdir("epoch")
+        Ledger(self.state).append_many([
+            _event("claim", "epoch-impl", 0.0, node_type="implement", status="claimed"),
+            _event("claim", "epoch-impl", 0, attempt=2, node_type="implement", status="claimed"),
+        ])
+        snapshot = self._usage_snapshot(
+            [{"p": "codex", "c": 1.0, "ok": True, "t": "2026-12-09T10:01:00Z"}],
+            providers=("codex",),
+        )
+        snapshot["window"] = "30000d"
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+        self.assertEqual(row["wall_clock_s"], None)
+
+    def _unknown_cost_row(self, provider, minute):
+        from datetime import datetime, timezone
+
+        from workro.gateway_snapshot import _usage_record
+
+        stamp = datetime(2026, 12, 9, 10, minute, tzinfo=timezone.utc)
+        row = _usage_record(
+            {"request_id": "r", "time": "2026-12-09T10:%02d:00Z" % minute, "provider": provider,
+             "model": "m", "cost_usd": None, "status": "500", "error": "true"},
+            stamp,
+        )
+        self.assertIs(getattr(row, "cost_known", True), False)
+        self.assertEqual((row["p"], row["c"], row["ok"]), (provider, 0.0, False))
+        return row
+
+    def test_subscription_unknown_cost_stays_out_of_paid_spend(self):
+        self._paid_run()
+        sub_unknown = self._unknown_cost_row("codex", 1)
+        known_sub = {"p": "codex", "c": 4.0, "ok": True, "t": "2026-12-09T10:02:00Z"}
+        only_sub = self._usage_snapshot([sub_unknown, known_sub], providers=("codex",))
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=only_sub))["runs"][0]
+        self.assertEqual(row["paid_spend"], 0.0)
+        self.assertIn('"paid_spend":0.0', render_bench_report(self.state, as_json=True, snapshot=only_sub))
+        with_paid = self._usage_snapshot(
+            [sub_unknown, known_sub, {"p": "api", "c": 0.5, "ok": True, "t": "2026-12-09T10:03:00Z"}],
+            providers=("codex",),
+        )
+        paid = json.loads(render_bench_report(self.state, as_json=True, snapshot=with_paid))["runs"][0]
+        self.assertEqual(paid["paid_spend"], 0.5)
+        mixed = self._usage_snapshot(
+            [sub_unknown, known_sub, self._unknown_cost_row("api", 3)],
+            providers=("codex",),
+        )
+        unknown = json.loads(render_bench_report(self.state, as_json=True, snapshot=mixed))["runs"][0]
+        self.assertEqual(unknown["paid_spend"], "unknown")
+        empty_list = self._usage_snapshot([sub_unknown], providers=())
+        every_row_paid = json.loads(render_bench_report(self.state, as_json=True, snapshot=empty_list))["runs"][0]
+        self.assertEqual(every_row_paid["paid_spend"], "unknown")
+
+    def test_cli_config_dir_passes_through_to_gateway_usage(self):
+        self._paid_run()
+        cfg = Path(self.state) / "gateway-config"
+        cfg.mkdir()
+        (cfg / "config.json").write_text(json.dumps({
+            "gateway_argv": ["/opt/workro-example/bin/gw"],
+            "gateway_subscription_providers": ["codex"],
+        }), encoding="utf-8")
+        snap = {
+            "read_at": "2026-12-09T12:00:00Z",
+            "window": "7d",
+            "sources": {"usage": {"status": "ok"}},
+            "usage": [
+                self._unknown_cost_row("codex", 1),
+                {"p": "codex", "c": 4.0, "ok": True, "t": "2026-12-09T10:02:00Z"},
+            ],
+        }
+        with patch("workro.bench_report.fetch_snapshot", return_value=snap) as fetch:
+            code, stdout, stderr = self._invoke([
+                "bench-report", "--state-dir", self.state, "--config-dir", str(cfg), "--json",
+            ])
+            self.assertEqual(fetch.call_count, 1)
+            plain_code, plain_out, plain_err = self._invoke([
+                "bench-report", "--state-dir", self.state, "--json",
+            ])
+            self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(stdout)["runs"][0]["paid_spend"], 0.0)
+        self.assertEqual(plain_code, 0, plain_err)
+        self.assertEqual(json.loads(plain_out)["runs"][0]["paid_spend"], 9)
+
     def test_paid_spend_unknown_when_usage_reading_invalid_or_absent_rows(self):
         self._paid_run()
         invalid = self._usage_snapshot(None, status="unknown")
