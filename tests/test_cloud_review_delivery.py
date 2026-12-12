@@ -132,13 +132,14 @@ class CloudReviewPureTests(unittest.TestCase):
         )
         for required in (
             cursor_cloud.DEFAULT_SAMPLE_LINE,
-            cursor_cloud.REVIEW_PUSH_CADENCE_LINE,
             "VERDICT: APPROVE",
             "VERDICT: REJECT",
             f"NONCE: {n1}",
             f"SHA: {sha1}",
         ):
             self.assertIn(required, p1)
+        self.assertNotIn("推送节奏与时间盒：", p1)
+        self.assertNotIn("Review the diff between", p1)
 
         def _mask(text: str, repo: str, base: str, br: str, sha: str, nonce: str, vf: str) -> str:
             for src, dst in ((repo, "<R>"), (base, "<B>"), (br, "<BR>"), (sha, "<S>"), (nonce, "<N>"), (vf, "<VF>")):

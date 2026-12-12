@@ -32,7 +32,6 @@ from tests.synthetic_shapes import (
 )
 from tests._helpers_remote_dispatch import (
     AGY_DISPATCH_ENTRY,
-    EXPECTED_CADENCE_LINE as _EXPECTED_CADENCE_LINE,
     EXPECTED_SAMPLE_LINE as _EXPECTED_SAMPLE_LINE,
     FAKE_SCRIPT,
     FAKE_SSH,
@@ -358,11 +357,10 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             lines[3],
             rf"^{remote_dispatch.DEADLINE_UTC_PREFIX}\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}:\d{{2}}:\d{{2}}Z$",
         )
-        self.assertEqual(lines[4], _EXPECTED_CADENCE_LINE)
-        self.assertEqual(lines.count(_EXPECTED_CADENCE_LINE), 1)
-        self.assertEqual(lines[5], remote_dispatch.ACCEPTANCE_ENV_LINE)
+        self.assertNotIn("推送节奏与时间盒：", "\n".join(lines))
+        self.assertEqual(lines[4], remote_dispatch.ACCEPTANCE_ENV_LINE)
         self.assertEqual(lines.count(remote_dispatch.ACCEPTANCE_ENV_LINE), 1)
-        self.assertEqual(lines[6], "验收命令：checks pass")
+        self.assertEqual(lines[5], "验收命令：checks pass")
         self.assertEqual(sum(ln.startswith("验收命令：") for ln in lines[:8]), 1)
         generated_hdr = "\n".join(lines[: lines.index("")])
         for word in ("IMPORTANT", "MUST", "NEVER"):
@@ -382,13 +380,12 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             clock=lambda: 1700000000.0,
         )
         self.assertEqual(
-            styled.splitlines()[:8],
+            styled.splitlines()[:7],
             [
                 _EXPECTED_SAMPLE_LINE,
                 "允许写入的文件：src/app.py",
                 "时间预算：1800s",
                 "截止时间（UTC）：2023-11-14T22:43:20Z",
-                _EXPECTED_CADENCE_LINE,
                 remote_dispatch.ACCEPTANCE_ENV_LINE,
                 "验收命令：python3 -m unittest",
                 "截止时间：2026-12-10T04:30:00Z",
@@ -454,7 +451,6 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 "允许写入的文件：src/app.py, tests/test_app.py",
                 "时间预算：1800s",
                 "截止时间（UTC）：2026-12-10T12:30:00Z",
-                _EXPECTED_CADENCE_LINE,
                 remote_dispatch.ACCEPTANCE_ENV_LINE,
                 "验收命令：python3 -m unittest; python3 scripts/leak_scan.py",
             ],
@@ -549,10 +545,8 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 header = lines[: lines.index("")]
                 dl_idx = [i for i, ln in enumerate(header) if ln.startswith(remote_dispatch.DEADLINE_UTC_PREFIX)]
                 self.assertEqual(dl_idx, [3])
-                self.assertEqual(header[dl_idx[0] + 1], _EXPECTED_CADENCE_LINE)
-                self.assertEqual(lines.count(_EXPECTED_CADENCE_LINE), 1)
-                self.assertEqual(composed.count(_EXPECTED_CADENCE_LINE), 1)
-                self.assertEqual(composed.count("推送节奏与时间盒："), 1)
+                self.assertEqual(header[dl_idx[0] + 1], remote_dispatch.ACCEPTANCE_ENV_LINE)
+                self.assertEqual(composed.count("推送节奏与时间盒："), 0)
                 self.assertNotIn("unique-marker-alpha-999", header[dl_idx[0] + 1])
                 for word in ("IMPORTANT", "MUST", "NEVER"):
                     self.assertNotIn(word, header[dl_idx[0] + 1])
@@ -566,9 +560,8 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         prompt_text = Path(argv[argv.index("--prompt-file") + 1]).read_text(encoding="utf-8")
         prompt_lines = prompt_text.splitlines()
         dl_idx = next(i for i, ln in enumerate(prompt_lines) if ln.startswith(remote_dispatch.DEADLINE_UTC_PREFIX))
-        self.assertEqual(prompt_lines[dl_idx + 1], _EXPECTED_CADENCE_LINE)
-        self.assertEqual(prompt_lines.count(_EXPECTED_CADENCE_LINE), 1)
-        self.assertEqual(prompt_text.count(_EXPECTED_CADENCE_LINE), 1)
+        self.assertEqual(prompt_lines[dl_idx + 1], remote_dispatch.ACCEPTANCE_ENV_LINE)
+        self.assertEqual(prompt_text.count("推送节奏与时间盒："), 0)
 
     def test_remote_prompt_states_deterministic_utc_deadline_next_to_budget(self) -> None:
         rec = exec_local.DispatchRecord(
@@ -606,7 +599,6 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                         "允许写入的文件：src/app.py",
                         exp_budget,
                         f"{remote_dispatch.DEADLINE_UTC_PREFIX}{exp_dl_iso}",
-                        _EXPECTED_CADENCE_LINE,
                         remote_dispatch.ACCEPTANCE_ENV_LINE,
                     ],
                 )
@@ -674,13 +666,12 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         prompt_path = Path(os.path.realpath(calls[0]["argv"][calls[0]["argv"].index("--prompt-file") + 1]))
         lines = prompt_path.read_text(encoding="utf-8").splitlines()
         self.assertEqual(
-            lines[:6],
+            lines[:5],
             [
                 _EXPECTED_SAMPLE_LINE,
                 "允许写入的文件：src/app.py",
                 "时间预算：7200s",
                 "截止时间（UTC）：2026-12-10T14:00:00Z",
-                _EXPECTED_CADENCE_LINE,
                 remote_dispatch.ACCEPTANCE_ENV_LINE,
             ],
         )
@@ -701,11 +692,10 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         cli_calls = _parse_fake_log(self.fake_log)
         cli_prompt = Path(os.path.realpath(cli_calls[0]["argv"][cli_calls[0]["argv"].index("--prompt-file") + 1]))
         self.assertEqual(
-            cli_prompt.read_text(encoding="utf-8").splitlines()[2:6],
+            cli_prompt.read_text(encoding="utf-8").splitlines()[2:5],
             [
                 "时间预算：5400s",
                 "截止时间（UTC）：2026-12-10T13:30:00Z",
-                _EXPECTED_CADENCE_LINE,
                 remote_dispatch.ACCEPTANCE_ENV_LINE,
             ],
         )

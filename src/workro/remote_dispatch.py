@@ -628,10 +628,9 @@ def _compose_remote_prompt(
             f"{ALLOWED_FILES_PREFIX}{', '.join(dispatch.owned_files)}",
             f"时间预算：{int(math.ceil(wait_timeout_s))}s",
             f"{DEADLINE_UTC_PREFIX}{deadline_utc}",
-            "推送节奏与时间盒：每完成一组改动即推送进展，截止时间前完成最终推送并列出未完成项而非继续推进；不做无边界扫查，仅运行指定的定向测试",
             ACCEPTANCE_ENV_LINE,
         ]
-        + ([f"验收命令：{'; '.join(verify)}"] if verify else [])
+        + ([f"验收命令：{'; '.join(verify)}"] if verify and dispatch.node_type != "review" else [])
         + ([f"截止时间：{dl.strip()}"] if isinstance(dl, str) and dl.strip() else [])
     ) + f"\n\n{dispatch.spec_text}"
 def _print_cloud_ask(wt: Optional[str]) -> None:

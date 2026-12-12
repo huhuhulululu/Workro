@@ -470,7 +470,6 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
 
 REVIEW_NONCE_BYTES, DEFAULT_REVIEW_VERDICT_FILE, REVIEW_VERDICT_MAX_BYTES = 12, "REVIEW_VERDICT.txt", 65536
 REVIEW_BRANCH_HASH_HEX, REVIEW_BRANCH_SLUG_MAX, REVIEW_BRANCH_MAX_LEN = 32, 64, 239
-REVIEW_PUSH_CADENCE_LINE = "推送节奏与时间盒：每完成一组改动即推送进展，截止时间前完成最终推送并列出未完成项而非继续推进；不做无边界扫查，仅运行指定的定向测试"
 _REVIEW_NODE_SLUG_RE, _REVIEW_FIRST_LINE_RE = re.compile(r"[^a-z0-9-]+"), re.compile(r"^VERDICT: (APPROVE|REJECT)$")
 _IPV4_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 _FINDING_PRIVATE_IPV4_RE = re.compile(
@@ -535,12 +534,11 @@ def compose_cloud_review_prompt(*, repo: str, base: str, branch_to_review: str, 
     if not _valid_review_nonce(nonce): raise ValueError("invalid_review_nonce")
     if not _valid_verdict_filename(verdict_file): raise ValueError("invalid_verdict_file")
     return "\n".join((
-        DEFAULT_SAMPLE_LINE, REVIEW_PUSH_CADENCE_LINE, "",
+        DEFAULT_SAMPLE_LINE, "",
         "Cloud code review delivery instructions (fixed template):",
         f"REPO: {repo}", f"BASE: {base}", f"REVIEW_BRANCH: {branch_to_review}",
         f"RECEIPT_SHA: {receipt_sha}", f"NONCE: {nonce}", f"VERDICT_FILE: {verdict_file}", "",
         "Requirements:",
-        f"1. Review the diff between {base} and {receipt_sha} on branch {branch_to_review}.",
         f"2. Base your review branch directly on commit {receipt_sha} and create exactly ONE commit whose sole parent is {receipt_sha}.",
         f"3. That commit must add exactly ONE file named {verdict_file} and modify or delete nothing else.",
         "4. The verdict file must be UTF-8 plain text with no control characters (tabs allowed) and these exact first three lines:",

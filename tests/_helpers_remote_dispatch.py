@@ -17,7 +17,6 @@ from workro.policy import policy_digest
 FAKE_SCRIPT = Path(__file__).resolve().parent / "fixtures" / "remote_dispatch" / "fake_agy_dispatch.sh"
 SYNTH_SECRET = "sk" + "-synthsecret1234567890"
 EXPECTED_SAMPLE_LINE = "真实样本：无（仅合成夹具与桩，不含任何真实数据与凭据）"
-EXPECTED_CADENCE_LINE = "推送节奏与时间盒：每完成一组改动即推送进展，截止时间前完成最终推送并列出未完成项而非继续推进；不做无边界扫查，仅运行指定的定向测试"
 SYNTH_COMMIT = "1234567890abcdef1234567890abcdef12345678"
 
 FAKE_SSH = '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n'
