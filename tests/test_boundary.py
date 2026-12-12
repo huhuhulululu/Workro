@@ -28,6 +28,8 @@ import unittest
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from textwrap import dedent
 
+from tests._helpers_readings_boundary import assert_rule_hit, git_ls_files, temp_repo, write_rel
+
 try:
     from tests.synthetic_shapes import tailnet_host
 except ModuleNotFoundError:
@@ -476,22 +478,9 @@ def get_stdlib_module_names(*, force_py39_list: bool = False) -> frozenset:
 
 def iter_repo_files(repo_root: Path) -> List[Path]:
     """Return repo-relative paths for tracked and non-ignored files."""
-    if (repo_root / ".git").exists():
-        proc = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-            capture_output=True,
-            check=False,
-        )
-        if proc.returncode == 0:
-            files: List[Path] = []
-            for raw in proc.stdout.split(b"\x00"):
-                if not raw:
-                    continue
-                rel = Path(raw.decode("utf-8", errors="surrogateescape"))
-                full = repo_root / rel
-                if not full.is_dir():
-                    files.append(rel)
-            return sorted(set(files))
+    listed = git_ls_files(repo_root, ("--cached", "--others", "--exclude-standard"))
+    if listed is not None:
+        return listed
 
     result: List[Path] = []
     for dirpath, dirnames, filenames in os.walk(repo_root):
@@ -508,22 +497,8 @@ def iter_repo_files(repo_root: Path) -> List[Path]:
 def iter_tracked_files(repo_root: Path) -> List[Path]:
     """Return repo-relative paths for git-tracked files (fallback to walk outside git)."""
     if (repo_root / ".git").exists():
-        proc = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files", "-z"],
-            capture_output=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return []
-        files: List[Path] = []
-        for raw in proc.stdout.split(b"\x00"):
-            if not raw:
-                continue
-            rel = Path(raw.decode("utf-8", errors="surrogateescape"))
-            full = repo_root / rel
-            if not full.is_dir():
-                files.append(rel)
-        return sorted(set(files))
+        listed = git_ls_files(repo_root, ())
+        return [] if listed is None else listed
     return iter_repo_files(repo_root)
 
 
@@ -1552,87 +1527,54 @@ def check_ci_workflow(repo_root: Path) -> List[str]:
 class TestRepoBoundaries(unittest.TestCase):
     """Positive checks that must pass on the actual Workro repository."""
 
-    def test_no_secret_shapes_in_repo(self) -> None:
-        self.assertEqual([], check_secret_shapes(REPO_ROOT))
-
-    def test_no_email_addresses_in_repo(self) -> None:
-        self.assertEqual([], check_email_addresses(REPO_ROOT))
-
-    def test_no_tailnet_hostnames_in_repo(self) -> None:
-        self.assertEqual([], check_tailnet_hostnames(REPO_ROOT))
-
-    def test_no_absolute_users_paths_outside_docs(self) -> None:
-        self.assertEqual([], check_users_paths(REPO_ROOT))
-
-    def test_local_denylist_absent_from_tracked_files(self) -> None:
-        tracked = iter_tracked_files(REPO_ROOT)
-        self.assertGreater(len(tracked), 0)
-        self.assertIn(Path("README.md"), tracked)
-        self.assertIn(Path("src/workro/__init__.py"), tracked)
-        self.assertEqual([], check_local_denylist(REPO_ROOT, files=tracked))
-
-    def test_no_forbidden_directories_in_repo(self) -> None:
-        self.assertEqual([], check_forbidden_dirs(REPO_ROOT))
-
-    def test_src_workro_stdlib_only(self) -> None:
-        self.assertEqual([], check_stdlib_only_imports(REPO_ROOT))
-
-    def test_all_test_modules_discovered(self) -> None:
-        self.assertEqual([], check_test_discovery(REPO_ROOT))
-
-    def test_pyproject_metadata_only_no_deps(self) -> None:
-        self.assertEqual([], check_pyproject_no_deps(REPO_ROOT))
-
-    def test_gitignore_covers_required_paths(self) -> None:
-        self.assertEqual([], check_gitignore_rules(REPO_ROOT))
-
-    def test_ci_workflow_invariants(self) -> None:
-        self.assertEqual([], check_ci_workflow(REPO_ROOT))
+    def test_repo_boundary_checks_pass(self) -> None:
+        checks = (
+            ("secrets", check_secret_shapes),
+            ("emails", check_email_addresses),
+            ("tailnet", check_tailnet_hostnames),
+            ("users_paths", check_users_paths),
+            ("forbidden_dirs", check_forbidden_dirs),
+            ("stdlib_only", check_stdlib_only_imports),
+            ("test_discovery", check_test_discovery),
+            ("pyproject", check_pyproject_no_deps),
+            ("gitignore", check_gitignore_rules),
+            ("ci", check_ci_workflow),
+        )
+        for name, fn in checks:
+            with self.subTest(check=name):
+                self.assertEqual([], fn(REPO_ROOT))
+        with self.subTest(check="denylist"):
+            tracked = iter_tracked_files(REPO_ROOT)
+            self.assertGreater(len(tracked), 0)
+            self.assertIn(Path("README.md"), tracked)
+            self.assertIn(Path("src/workro/__init__.py"), tracked)
+            self.assertEqual([], check_local_denylist(REPO_ROOT, files=tracked))
 
 
 class TestBoundaryRulesNegative(unittest.TestCase):
     """Negative tests: each boundary rule must turn red on violating input."""
 
     def _write(self, root: Path, rel: str, content: str) -> Path:
-        target = root / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        return target
+        return write_rel(root, rel, content)
 
-    def test_negative_secret_sk_token(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            self._write(root, "src/workro/leak.py", f'KEY = "{_SK_PREFIX}{"a" * 24}"\n')
-            hits = check_secret_shapes(root)
-            self.assertTrue(any("secret_sk" in h for h in hits), hits)
-
-            # Benign task id must not false-positive
-            self._write(root, "src/workro/leak.py", 'TASK = "task-0123456789abcdef0123"\n')
-            self.assertEqual([], check_secret_shapes(root))
-
-    def test_negative_secret_ghp_token(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            tok = "gh" + "p_" + ("B" * 36)
-            self._write(root, "config/sample.json", f'{{"val": "{tok}"}}\n')
-            hits = check_secret_shapes(root)
-            self.assertTrue(any("secret_github_token" in h for h in hits), hits)
-
-    def test_negative_secret_akia_key(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            akia = _AKIA_PREFIX + "IOSFODNN7EXAMPLE"
-            self._write(root, "config/aws.txt", f"id={akia}\n")
-            hits = check_secret_shapes(root)
-            self.assertTrue(any("secret_akia" in h for h in hits), hits)
-
-    def test_negative_secret_private_key(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            pem = f"-----BEGIN RSA {_PRIVATE_KEY_WORDS}-----\nMIIE...\n"
-            self._write(root, "config/id.pem", pem)
-            hits = check_secret_shapes(root)
-            self.assertTrue(any("secret_private_key" in h for h in hits), hits)
+    def test_negative_secret_token_shapes(self) -> None:
+        ghp = "gh" + "p_" + ("B" * 36)
+        akia = _AKIA_PREFIX + "IOSFODNN7EXAMPLE"
+        cases = (
+            ("sk", "src/workro/leak.py", f'KEY = "{_SK_PREFIX}{"a" * 24}"\n', "secret_sk"),
+            ("ghp", "config/sample.json", f'{{"val": "{ghp}"}}\n', "secret_github_token"),
+            ("akia", "config/aws.txt", f"id={akia}\n", "secret_akia"),
+            ("private_key", "config/id.pem", f"-----BEGIN RSA {_PRIVATE_KEY_WORDS}-----\nMIIE...\n", "secret_private_key"),
+        )
+        for label, rel, content, rule in cases:
+            with self.subTest(shape=label):
+                with temp_repo() as root:
+                    self._write(root, rel, content)
+                    hits = check_secret_shapes(root)
+                    assert_rule_hit(self, hits, rule)
+                    if label == "sk":
+                        self._write(root, "src/workro/leak.py", 'TASK = "task-0123456789abcdef0123"\n')
+                        self.assertEqual([], check_secret_shapes(root))
 
     def test_negative_agy_dispatch_secret_scrub_line_not_false_positive(self) -> None:
         rel = "vendor/legacy/scripts/cloud/agy-dispatch.sh"
@@ -2083,186 +2025,121 @@ class TestBoundaryRulesNegative(unittest.TestCase):
         self.assertEqual(1, count, "failed to substitute matrix block in synthetic workflow")
         return replaced
 
-    def test_negative_ci_matrix_include_macos_with_label_and_py39(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(os.path.realpath(td))
-            self._write(
-                root,
-                ".github/workflows/ci.yml",
-                self._synthetic_ci_workflow(
-                    "      matrix:\n"
-                    "        os: [macos-latest]\n"
-                    "        label: [macos-latest]\n"
-                    '        python-version: ["3.12"]\n'
-                    "        include:\n"
-                    "          - os: macos-latest\n"
-                    "            label: macos-latest\n"
-                    '            python-version: "3.9"\n'
-                    "          - os: ubuntu-latest\n"
-                    "            label: ubuntu-latest\n"
-                    '            python-version: "3.12"\n'
-                ),
-            )
-            hits = check_ci_workflow(root)
-            self.assertIn("ci.yml macos-latest must run Python 3.12 only (not 3.9)", hits)
-
-            # Any macOS runner variant (e.g. macos-14) with an intervening label and Python 3.9 must also be flagged
-            self._write(
-                root,
-                ".github/workflows/ci.yml",
-                self._synthetic_ci_workflow(
-                    "      matrix:\n"
-                    "        os: [ubuntu-latest]\n"
-                    "        label: [ubuntu-latest]\n"
-                    '        python-version: ["3.12"]\n'
-                    "        include:\n"
-                    "          - os: macos-14\n"
-                    "            label: macos-14\n"
-                    '            python-version: "3.9"\n'
-                ),
-            )
-            variant_hits = check_ci_workflow(root)
-            self.assertIn("ci.yml macos-latest must run Python 3.12 only (not 3.9)", variant_hits)
-
-    def test_negative_ci_matrix_include_macos_py39_reordered_keys(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(os.path.realpath(td))
-            self._write(
-                root,
-                ".github/workflows/ci.yml",
-                self._synthetic_ci_workflow(
-                    "      matrix:\n"
-                    "        os: [macos-latest]\n"
-                    "        label: [macos-latest]\n"
-                    '        python-version: ["3.12"]\n'
-                    "        include:\n"
-                    '          - python-version: "3.9"\n'
-                    "            label: macos-latest\n"
-                    "            os: macos-latest\n"
-                    "          - os: ubuntu-latest\n"
-                    "            label: ubuntu-latest\n"
-                    '            python-version: "3.12"\n'
-                ),
-            )
-            hits = check_ci_workflow(root)
-            self.assertIn("ci.yml macos-latest must run Python 3.12 only (not 3.9)", hits)
-
-            # Flow-mapping include entry with reordered keys must also be flagged
-            self._write(
-                root,
-                ".github/workflows/ci.yml",
-                self._synthetic_ci_workflow(
-                    "      matrix:\n"
-                    "        os: [macos-latest]\n"
-                    "        label: [macos-latest]\n"
-                    '        python-version: ["3.12"]\n'
-                    "        include:\n"
-                    '          - {python-version: "3.9", label: macos-latest, os: macos-latest}\n'
-                    "          - os: ubuntu-latest\n"
-                    "            label: ubuntu-latest\n"
-                    '            python-version: "3.12"\n'
-                ),
-            )
-            flow_hits = check_ci_workflow(root)
-            self.assertIn("ci.yml macos-latest must run Python 3.12 only (not 3.9)", flow_hits)
-
-    def test_negative_ci_matrix_base_macos_with_py39(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(os.path.realpath(td))
-            # Inline base matrix lists with intervening label key
-            self._write(
-                root,
-                ".github/workflows/ci.yml",
-                self._synthetic_ci_workflow(
-                    "      matrix:\n"
-                    "        os: [ubuntu-latest, macos-latest]\n"
-                    "        label: [ci]\n"
-                    '        python-version: ["3.9", "3.12"]\n'
-                ),
-            )
-            inline_hits = check_ci_workflow(root)
-            self.assertIn("ci.yml macos-latest must run Python 3.12 only (not 3.9)", inline_hits)
-
-            # Block-style base matrix lists with python-version before os
-            self._write(
-                root,
-                ".github/workflows/ci.yml",
-                self._synthetic_ci_workflow(
-                    "      matrix:\n"
-                    "        python-version:\n"
-                    '          - "3.9"\n'
-                    '          - "3.12"\n'
-                    "        label:\n"
-                    "          - ci\n"
-                    "        os:\n"
-                    "          - ubuntu-latest\n"
-                    "          - macos-latest\n"
-                ),
-            )
-            block_hits = check_ci_workflow(root)
-            self.assertIn("ci.yml macos-latest must run Python 3.12 only (not 3.9)", block_hits)
-
-    def test_ci_matrix_ubuntu_with_py39_not_flagged(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(os.path.realpath(td))
-            # Base macos-latest on 3.12 plus ubuntu include on 3.9 must pass cleanly
-            self._write(
-                root,
-                ".github/workflows/ci.yml",
-                self._synthetic_ci_workflow(
-                    "      matrix:\n"
-                    "        os: [macos-latest]\n"
-                    "        label: [macos-latest]\n"
-                    '        python-version: ["3.12"]\n'
-                    "        include:\n"
-                    "          - os: ubuntu-24.04\n"
-                    "            label: ubuntu-latest\n"
-                    '            python-version: "3.9"\n'
-                    "          - os: ubuntu-latest\n"
-                    "            label: ubuntu-latest\n"
-                    '            python-version: "3.12"\n'
-                ),
-            )
-            self.assertEqual([], check_ci_workflow(root))
-
-            # Base ubuntu matrix with 3.9 and ubuntu include with misleading label must not trigger macOS 3.9 guard
-            self._write(
-                root,
-                ".github/workflows/ci.yml",
-                self._synthetic_ci_workflow(
-                    "      matrix:\n"
-                    "        os: [ubuntu-latest, ubuntu-24.04]\n"
-                    "        label: [ubuntu-latest]\n"
-                    '        python-version: ["3.9", "3.12"]\n'
-                    "        include:\n"
-                    "          - os: ubuntu-latest\n"
-                    "            label: macos-latest\n"
-                    '            python-version: "3.9"\n'
-                ),
-            )
-            ubuntu_hits = check_ci_workflow(root)
-            self.assertFalse(any("3.12 only" in h for h in ubuntu_hits), ubuntu_hits)
-
-            # Exclude entry mentioning macos-latest and 3.9 on a 3.12-only base matrix must not be treated as include
-            self._write(
-                root,
-                ".github/workflows/ci.yml",
-                self._synthetic_ci_workflow(
-                    "      matrix:\n"
-                    "        os: [macos-latest]\n"
-                    "        label: [macos-latest]\n"
-                    '        python-version: ["3.12"]\n'
-                    "        exclude:\n"
-                    "          - os: macos-latest\n"
-                    '            python-version: "3.9"\n'
-                    "        include:\n"
-                    "          - os: ubuntu-24.04\n"
-                    "            label: ubuntu-latest\n"
-                    '            python-version: "3.9"\n'
-                ),
-            )
-            exclude_hits = check_ci_workflow(root)
-            self.assertEqual([], exclude_hits)
+    def test_ci_matrix_macos_py39_guard(self) -> None:
+        flag = "ci.yml macos-latest must run Python 3.12 only (not 3.9)"
+        cases = (
+            ("include_label_py39", (
+                "      matrix:\n"
+                "        os: [macos-latest]\n"
+                "        label: [macos-latest]\n"
+                '        python-version: ["3.12"]\n'
+                "        include:\n"
+                "          - os: macos-latest\n"
+                "            label: macos-latest\n"
+                '            python-version: "3.9"\n'
+                "          - os: ubuntu-latest\n"
+                "            label: ubuntu-latest\n"
+                '            python-version: "3.12"\n'
+            ), "flagged"),
+            ("macos_14_variant", (
+                "      matrix:\n"
+                "        os: [ubuntu-latest]\n"
+                "        label: [ubuntu-latest]\n"
+                '        python-version: ["3.12"]\n'
+                "        include:\n"
+                "          - os: macos-14\n"
+                "            label: macos-14\n"
+                '            python-version: "3.9"\n'
+            ), "flagged"),
+            ("reordered_keys", (
+                "      matrix:\n"
+                "        os: [macos-latest]\n"
+                "        label: [macos-latest]\n"
+                '        python-version: ["3.12"]\n'
+                "        include:\n"
+                '          - python-version: "3.9"\n'
+                "            label: macos-latest\n"
+                "            os: macos-latest\n"
+                "          - os: ubuntu-latest\n"
+                "            label: ubuntu-latest\n"
+                '            python-version: "3.12"\n'
+            ), "flagged"),
+            ("flow_mapping", (
+                "      matrix:\n"
+                "        os: [macos-latest]\n"
+                "        label: [macos-latest]\n"
+                '        python-version: ["3.12"]\n'
+                "        include:\n"
+                '          - {python-version: "3.9", label: macos-latest, os: macos-latest}\n'
+                "          - os: ubuntu-latest\n"
+                "            label: ubuntu-latest\n"
+                '            python-version: "3.12"\n'
+            ), "flagged"),
+            ("inline_base", (
+                "      matrix:\n"
+                "        os: [ubuntu-latest, macos-latest]\n"
+                "        label: [ci]\n"
+                '        python-version: ["3.9", "3.12"]\n'
+            ), "flagged"),
+            ("block_base", (
+                "      matrix:\n"
+                "        python-version:\n"
+                '          - "3.9"\n'
+                '          - "3.12"\n'
+                "        label:\n"
+                "          - ci\n"
+                "        os:\n"
+                "          - ubuntu-latest\n"
+                "          - macos-latest\n"
+            ), "flagged"),
+            ("ubuntu_include_clean", (
+                "      matrix:\n"
+                "        os: [macos-latest]\n"
+                "        label: [macos-latest]\n"
+                '        python-version: ["3.12"]\n'
+                "        include:\n"
+                "          - os: ubuntu-24.04\n"
+                "            label: ubuntu-latest\n"
+                '            python-version: "3.9"\n'
+                "          - os: ubuntu-latest\n"
+                "            label: ubuntu-latest\n"
+                '            python-version: "3.12"\n'
+            ), "empty"),
+            ("ubuntu_misleading_label", (
+                "      matrix:\n"
+                "        os: [ubuntu-latest, ubuntu-24.04]\n"
+                "        label: [ubuntu-latest]\n"
+                '        python-version: ["3.9", "3.12"]\n'
+                "        include:\n"
+                "          - os: ubuntu-latest\n"
+                "            label: macos-latest\n"
+                '            python-version: "3.9"\n'
+            ), "not_macos"),
+            ("exclude_not_include", (
+                "      matrix:\n"
+                "        os: [macos-latest]\n"
+                "        label: [macos-latest]\n"
+                '        python-version: ["3.12"]\n'
+                "        exclude:\n"
+                "          - os: macos-latest\n"
+                '            python-version: "3.9"\n'
+                "        include:\n"
+                "          - os: ubuntu-24.04\n"
+                "            label: ubuntu-latest\n"
+                '            python-version: "3.9"\n'
+            ), "empty"),
+        )
+        for label, matrix, expect in cases:
+            with self.subTest(matrix=label):
+                with temp_repo(realpath=True) as root:
+                    self._write(root, ".github/workflows/ci.yml", self._synthetic_ci_workflow(matrix))
+                    hits = check_ci_workflow(root)
+                    if expect == "flagged":
+                        self.assertIn(flag, hits)
+                    elif expect == "empty":
+                        self.assertEqual([], hits)
+                    else:
+                        self.assertFalse(any("3.12 only" in h for h in hits), hits)
 
 
 if __name__ == "__main__":
