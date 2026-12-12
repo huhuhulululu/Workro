@@ -3,7 +3,6 @@
 import json
 import os
 import re
-import stat
 import subprocess
 import unittest
 from datetime import datetime, timezone
@@ -11,14 +10,32 @@ from pathlib import Path
 
 from unittest.mock import patch
 from tests import config_test_dir
-from tests.replay_helpers import REPLAY_READINGS_MAP
+from tests._helpers_readings_boundary import (
+    EXAMPLE_MAP_PATH,
+    FIXTURES_DIR,
+    LIMITS_PATH,
+    forbid_bash,
+    REPO_ROOT,
+    _fake_runner,
+    _fixture_text,
+    _parse_cap,
+    assert_account_row,
+    codex_local_lane,
+    cursor_models_map,
+    cursor_routing,
+    flat_limits,
+    ps_runner,
+    readings_map,
+    review_node,
+    review_rating,
+    run_gateway_snapshot,
+    run_probe_local,
+    wrapped_limits,
+    workro_config_env,
+)
 
 from workro import gateway_snapshot
 from workro import readings
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures" / "readings"
-PROBE_SCRIPT = REPO_ROOT / "scripts" / "probe-local.sh"
 
 ALLOWED_LANES = frozenset({
     "codex",
@@ -31,70 +48,10 @@ ALLOWED_LANES = frozenset({
     "anthropic",
     "provider-a",
 })
-LIMITS_PATH = FIXTURES_DIR / "limits.example.json"
-EXAMPLE_MAP_PATH = FIXTURES_DIR / "readings-map.example.json"
 ALLOWED_FAMILIES = frozenset({"openai", "anthropic", "google", "xai", "cursor"})
 ALLOWED_STATES = frozenset({"enough", "exhausted", "unknown"})
 ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-
-
-def _fixture_text(name):
-    return (FIXTURES_DIR / name).read_text(encoding="utf-8")
-
-
-def _parse_cap(text, now, freshness_s=600, readings_map=REPLAY_READINGS_MAP):
-    """Parse capacity text with the standard lane window map unless a test opts out."""
-    return readings.parse_capacity_summary(
-        text, now=now, freshness_s=freshness_s, readings_map=readings_map,
-    )
-
-
-def _fake_runner(
-    capacity_rc=0,
-    capacity_out="",
-    capacity_exc=None,
-    orca_pages=None,
-    orca_rc=0,
-    orca_exc=None,
-    ps_comm_out="",
-    ps_args_out="",
-    ps_rc=0,
-    ps_exc=None,
-):
-    """Build a deterministic command runner stub for readings.snapshot()."""
-    orca_calls = []
-    capacity_envs = []
-
-    def runner(argv, timeout=None, env=None):
-        cmd_str = " ".join(argv)
-        if "capacity.sh" in cmd_str:
-            capacity_envs.append(dict(env or {}))
-            if capacity_exc is not None:
-                raise capacity_exc
-            return capacity_rc, capacity_out
-        if "worker-list" in argv:
-            orca_calls.append(list(argv))
-            if orca_exc is not None:
-                raise orca_exc
-            if orca_pages is not None:
-                cursor = None
-                if "--cursor" in argv:
-                    cursor = argv[argv.index("--cursor") + 1]
-                return orca_rc, orca_pages[cursor]
-            return orca_rc, _fixture_text("orca_workers_active.json")
-        if argv and argv[0] == "ps":
-            if ps_exc is not None:
-                raise ps_exc
-            if "pid=,stat=,comm=" in cmd_str:
-                return ps_rc, ps_comm_out
-            if "pid=,args=" in cmd_str:
-                return ps_rc, ps_args_out
-        raise AssertionError("Unexpected command invocation: %r" % (argv,))
-
-    runner.orca_calls = orca_calls
-    runner.capacity_envs = capacity_envs
-    return runner
 
 
 class ReadingsFixtureTest(unittest.TestCase):
@@ -190,10 +147,8 @@ class TestReadingsSchemaAndParsing(ReadingsFixtureTest):
 
     def test_normal_snapshot_parses_all_lanes_states_windows_and_paid(self):
         now = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)
-        runner = _fake_runner(
+        runner = ps_runner(
             capacity_out=_fixture_text("capacity_summary_normal.txt"),
-            ps_comm_out=_fixture_text("ps_comm.txt"),
-            ps_args_out=_fixture_text("ps_args.txt"),
         )
         # Load synthetic example map via WORKRO_CONFIG_DIR/readings-map.json.
         with config_test_dir() as cfg_tmp:
@@ -201,15 +156,8 @@ class TestReadingsSchemaAndParsing(ReadingsFixtureTest):
                 EXAMPLE_MAP_PATH.read_text(encoding="utf-8"),
                 encoding="utf-8",
             )
-            old_cfg_dir = os.environ.get("WORKRO_CONFIG_DIR")
-            os.environ["WORKRO_CONFIG_DIR"] = cfg_tmp
-            try:
+            with workro_config_env(cfg_tmp):
                 snap = readings.snapshot(limits_path=self.limits_path, now=now, run_cmd=runner)
-            finally:
-                if old_cfg_dir is None:
-                    os.environ.pop("WORKRO_CONFIG_DIR", None)
-                else:
-                    os.environ["WORKRO_CONFIG_DIR"] = old_cfg_dir
 
         self._assert_valid_snapshot_schema(snap)
         self.assertEqual(snap["taken_at"], "2026-12-09T17:47:29Z")
@@ -220,81 +168,43 @@ class TestReadingsSchemaAndParsing(ReadingsFixtureTest):
         # Unsupported lane 'other-prov' must not pollute enum-validated lanes.
         self.assertFalse(any(a["account"] == "acct-o" for a in snap["accounts"]))
 
-        # Codex subscriptions: 3 enough, 2 exhausted, with 5h/7d windows and mapped group-a.
-        cdx1 = by_key[("codex", "acct-c", "group-a")]
-        self.assertEqual(cdx1["state"], "enough")
-        self.assertEqual(cdx1["family"], "openai")
-        self.assertFalse(cdx1["paid"])
-        self.assertEqual(cdx1["windows"], {"5h": 100, "7d": 23})
-        self.assertEqual(cdx1["reset_at"], "2026-12-09T22:47:00Z")
-
-        cdx2 = by_key[("codex", "acct-d", "group-a")]
-        self.assertEqual(cdx2["state"], "exhausted")
-        self.assertEqual(cdx2["windows"], {"5h": 100, "7d": 0})
-        self.assertEqual(cdx2["reset_at"], "2026-12-10T07:43:00Z")
-
-        cdx4 = by_key[("codex", "acct-f", "group-a")]
-        self.assertEqual(cdx4["state"], "enough")
-        self.assertEqual(cdx4["windows"], {"5h": 100, "7d": 43})
-
-        # Grok exhausted.
-        grk1 = by_key[("grok", "acct-b", "group-b")]
-        self.assertEqual(grk1["state"], "exhausted")
-        self.assertEqual(grk1["family"], "xai")
-        self.assertFalse(grk1["paid"])
-        self.assertEqual(grk1["windows"], {"5h": None, "7d": 0})
-
-        # Cursor enough even when text[:60] truncated "Total 100%" to "Total 1".
-        cur1 = by_key[("cursor", "acct-a", "group-c")]
-        self.assertEqual(cur1["state"], "enough")
-        self.assertEqual(cur1["family"], "cursor")
-        self.assertFalse(cur1["paid"])
-        self.assertEqual(cur1["reset_at"], "2026-12-13T05:11:00Z")
-
-        # Paid balance lanes (including single-space 'anthropic acct-h' and mapped 'provider-a').
-        ant1 = by_key[("anthropic", "acct-h", "group-d")]
-        self.assertEqual(ant1["state"], "enough")
-        self.assertEqual(ant1["family"], "anthropic")
-        self.assertTrue(ant1["paid"])
-        self.assertIsNone(ant1["reset_at"])
-
-        oai1 = by_key[("openai", "acct-i", "group-a")]
-        self.assertEqual(oai1["state"], "exhausted")
-        self.assertTrue(oai1["paid"])
-
-        oai2 = by_key[("openai", "acct-j", "group-a")]
-        self.assertEqual(oai2["state"], "enough")
-        self.assertTrue(oai2["paid"])
-
-        prov_a = by_key[("provider-a", "acct-n", "group-a")]
-        self.assertEqual(prov_a["state"], "enough")
-        self.assertEqual(prov_a["family"], "openai")
-        self.assertTrue(prov_a["paid"])
-
-        gem1 = by_key[("gemini", "acct-k", "group-e")]
-        self.assertEqual(gem1["state"], "enough")
-        self.assertEqual(gem1["family"], "google")
-        self.assertTrue(gem1["paid"])
-
-        # Claude unknown (missing 5 hours window).
-        cld1 = by_key[("claude", "acct-q", "group-d")]
-        self.assertEqual(cld1["state"], "unknown")
-        self.assertEqual(cld1["windows"], {"5h": None, "7d": 42})
-        self.assertFalse(cld1["paid"])
-
-        # Agy 部分受限: split per group; ONLY Gemini Models is enough, Claude and GPT models is NOT enough.
-        agy_gem = by_key[("agy", "acct-p", "Gemini Models")]
-        self.assertEqual(agy_gem["state"], "enough")
-        self.assertEqual(agy_gem["family"], "google")
-        self.assertFalse(agy_gem["paid"])
-        self.assertEqual(agy_gem["windows"], {"5h": 74, "7d": 53})
-
-        agy_cld = by_key[("agy", "acct-p", "Claude and GPT models")]
-        self.assertNotEqual(agy_cld["state"], "enough")
-        self.assertEqual(agy_cld["state"], "exhausted")
-        self.assertEqual(agy_cld["family"], "anthropic")
-        self.assertEqual(agy_cld["windows"], {"5h": 88, "7d": 0})
-        self.assertEqual(agy_cld["reset_at"], "2026-12-13T13:54:00Z")
+        # state, family, paid, windows, reset_at. None family/paid/windows means that field was not asserted.
+        rows = (
+            (("codex", "acct-c", "group-a"), "enough", "openai", False, {"5h": 100, "7d": 23}, "2026-12-09T22:47:00Z", False),
+            (("codex", "acct-d", "group-a"), "exhausted", None, None, {"5h": 100, "7d": 0}, "2026-12-10T07:43:00Z", False),
+            (("codex", "acct-f", "group-a"), "enough", None, None, {"5h": 100, "7d": 43}, None, False),
+            (("grok", "acct-b", "group-b"), "exhausted", "xai", False, {"5h": None, "7d": 0}, None, False),
+            (("cursor", "acct-a", "group-c"), "enough", "cursor", False, None, "2026-12-13T05:11:00Z", False),
+            (("anthropic", "acct-h", "group-d"), "enough", "anthropic", True, None, None, False),
+            (("openai", "acct-i", "group-a"), "exhausted", None, True, None, None, False),
+            (("openai", "acct-j", "group-a"), "enough", None, True, None, None, False),
+            (("provider-a", "acct-n", "group-a"), "enough", "openai", True, None, None, False),
+            (("gemini", "acct-k", "group-e"), "enough", "google", True, None, None, False),
+            (("claude", "acct-q", "group-d"), "unknown", None, False, {"5h": None, "7d": 42}, None, False),
+            (("agy", "acct-p", "Gemini Models"), "enough", "google", False, {"5h": 74, "7d": 53}, None, False),
+            (("agy", "acct-p", "Claude and GPT models"), "exhausted", "anthropic", None, {"5h": 88, "7d": 0}, "2026-12-13T13:54:00Z", True),
+        )
+        for key, state, family, paid, windows, reset_at, not_enough in rows:
+            with self.subTest(account=key):
+                kwargs = {"state": state, "not_enough": not_enough}
+                if family is not None:
+                    kwargs["family"] = family
+                if paid is not None:
+                    kwargs["paid"] = paid
+                if windows is not None:
+                    kwargs["windows"] = windows
+                # reset_at is asserted only when the original case named it.
+                # A sentinel distinguishes "not checked" from assertIsNone.
+                if key == ("anthropic", "acct-h", "group-d"):
+                    kwargs["reset_at"] = None
+                elif key in {
+                    ("codex", "acct-c", "group-a"),
+                    ("codex", "acct-d", "group-a"),
+                    ("cursor", "acct-a", "group-c"),
+                    ("agy", "acct-p", "Claude and GPT models"),
+                }:
+                    kwargs["reset_at"] = reset_at
+                assert_account_row(self, by_key[key], **kwargs)
 
         # Key allow: no read-only key->account reader in old repo => allowed=None for every account.
         self.assertTrue(len(snap["key_allow"]) > 0)
@@ -372,10 +282,8 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
 
         # 601s old => stale => ALL accounts MUST become unknown!
         at_601s = datetime(2026, 12, 9, 17, 40, 1, tzinfo=timezone.utc)
-        stale_runner = _fake_runner(
+        stale_runner = ps_runner(
             capacity_out=text,
-            ps_comm_out=_fixture_text("ps_comm.txt"),
-            ps_args_out=_fixture_text("ps_args.txt"),
         )
 
         def fake_key_allow(accounts_list):
@@ -401,21 +309,15 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
         text = _fixture_text("capacity_summary_stale.txt")  # 17:30:00Z
         at_301s = datetime(2026, 12, 9, 17, 35, 1, tzinfo=timezone.utc)
 
-        for payload in (
-            {"freshness_s": 300, "local_workers": [2, 3], "external_procs": 12},
-            {
-                "freshness_s": {"value": 300, "source": "default-unsourced"},
-                "local_workers": {"value": [2, 3], "source": "default-unsourced"},
-                "external_procs": {"value": 12, "source": "default-unsourced"},
-            },
+        for label, payload in (
+            ("flat", flat_limits(300, (2, 3), 12)),
+            ("sourced", wrapped_limits(300, (2, 3), 12, source="default-unsourced")),
         ):
-            with config_test_dir() as tmp:
+            with self.subTest(schema=label), config_test_dir() as tmp:
                 limits_file = Path(tmp) / "limits.json"
                 limits_file.write_text(json.dumps(payload), encoding="utf-8")
-                runner = _fake_runner(
+                runner = ps_runner(
                     capacity_out=text,
-                    ps_comm_out=_fixture_text("ps_comm.txt"),
-                    ps_args_out=_fixture_text("ps_args.txt"),
                 )
                 snap = readings.snapshot(now=at_301s, limits_path=limits_file, run_cmd=runner)
                 self.assertEqual(runner.capacity_envs[0].get("WF_CAPACITY_MAX_AGE_SEC"), "300")
@@ -467,11 +369,9 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
         )
 
         # Case 1: Non-zero exit even with partial '可用' stdout.
-        runner_nz = _fake_runner(
+        runner_nz = ps_runner(
             capacity_rc=1,
             capacity_out=partial_ok,
-            ps_comm_out=_fixture_text("ps_comm.txt"),
-            ps_args_out=_fixture_text("ps_args.txt"),
         )
         snap_nz = readings.snapshot(limits_path=self.limits_path, now=now, run_cmd=runner_nz)
         self.assertTrue(snap_nz["accounts"])
@@ -479,20 +379,16 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
             self.assertEqual(acct["state"], "unknown")
 
         # Case 2: TimeoutExpired.
-        runner_to = _fake_runner(
+        runner_to = ps_runner(
             capacity_exc=subprocess.TimeoutExpired(cmd=["bash"], timeout=10),
-            ps_comm_out=_fixture_text("ps_comm.txt"),
-            ps_args_out=_fixture_text("ps_args.txt"),
         )
         snap_to = readings.snapshot(limits_path=self.limits_path, now=now, run_cmd=runner_to)
         self.assertEqual(snap_to["accounts"], [])
         self.assertFalse(any(a["account"] == "unknown" for a in snap_to["accounts"]))
 
         # Case 3: Missing script / FileNotFoundError.
-        runner_missing = _fake_runner(
+        runner_missing = ps_runner(
             capacity_exc=FileNotFoundError("no such file"),
-            ps_comm_out=_fixture_text("ps_comm.txt"),
-            ps_args_out=_fixture_text("ps_args.txt"),
         )
         snap_missing = readings.snapshot(limits_path=self.limits_path, now=now, run_cmd=runner_missing)
         self.assertEqual(snap_missing["accounts"], [])
@@ -530,10 +426,8 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
             snap = readings.snapshot(
                 now=now,
                 limits_path=bad_limits,
-                run_cmd=_fake_runner(
+                run_cmd=ps_runner(
                     capacity_out=cap_out,
-                    ps_comm_out=_fixture_text("ps_comm.txt"),
-                    ps_args_out=_fixture_text("ps_args.txt"),
                 ),
             )
             self.assertEqual(snap["accounts"], [])
@@ -655,9 +549,7 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
                 }),
                 encoding="utf-8",
             )
-            old_cfg_dir = os.environ.get("WORKRO_CONFIG_DIR")
-            os.environ["WORKRO_CONFIG_DIR"] = cfg_tmp
-            try:
+            with workro_config_env(cfg_tmp):
                 loaded = readings.load_readings_map()
                 self.assertTrue(loaded["valid"])
                 self.assertEqual(
@@ -669,10 +561,8 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
                 snap_missing = readings.snapshot(
                     limits_path=self.limits_path,
                     now=now,
-                    run_cmd=_fake_runner(
+                    run_cmd=ps_runner(
                         capacity_out=row_gemini_only,
-                        ps_comm_out=_fixture_text("ps_comm.txt"),
-                        ps_args_out=_fixture_text("ps_args.txt"),
                     ),
                 )
                 self.assertEqual(len(snap_missing["accounts"]), 1)
@@ -683,10 +573,8 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
                 snap_unparsable = readings.snapshot(
                     limits_path=self.limits_path,
                     now=now,
-                    run_cmd=_fake_runner(
+                    run_cmd=ps_runner(
                         capacity_out=row_unparsable_req,
-                        ps_comm_out=_fixture_text("ps_comm.txt"),
-                        ps_args_out=_fixture_text("ps_args.txt"),
                     ),
                 )
                 self.assertTrue(snap_unparsable["accounts"])
@@ -696,10 +584,8 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
                 snap_zero = readings.snapshot(
                     limits_path=self.limits_path,
                     now=now,
-                    run_cmd=_fake_runner(
+                    run_cmd=ps_runner(
                         capacity_out=row_gemini_zero,
-                        ps_comm_out=_fixture_text("ps_comm.txt"),
-                        ps_args_out=_fixture_text("ps_args.txt"),
                     ),
                 )
                 self.assertEqual(snap_zero["accounts"][0]["state"], "exhausted")
@@ -708,20 +594,13 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
                 snap_ok = readings.snapshot(
                     limits_path=self.limits_path,
                     now=now,
-                    run_cmd=_fake_runner(
+                    run_cmd=ps_runner(
                         capacity_out=row_all_present,
-                        ps_comm_out=_fixture_text("ps_comm.txt"),
-                        ps_args_out=_fixture_text("ps_args.txt"),
                     ),
                 )
                 by_group = {a["group"]: a for a in snap_ok["accounts"]}
                 self.assertEqual(by_group["Gemini Models"]["state"], "enough")
                 self.assertEqual(by_group["Claude and GPT models"]["state"], "exhausted")
-            finally:
-                if old_cfg_dir is None:
-                    os.environ.pop("WORKRO_CONFIG_DIR", None)
-                else:
-                    os.environ["WORKRO_CONFIG_DIR"] = old_cfg_dir
 
     def test_negative_zero_percent_key_window_always_exhausted(self):
         """P1(2): explicit 0% in any key window => exhausted in standard & AGY paths regardless of status."""
@@ -801,21 +680,12 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
     def test_negative_no_local_readings_map_sets_group_unknown_and_corrupt_fails_closed(self):
         """Item(1): with no local readings-map.json, group is 'unknown'; corrupt map fails closed."""
         now = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)
-        runner = _fake_runner(
+        runner = ps_runner(
             capacity_out=_fixture_text("capacity_summary_normal.txt"),
-            ps_comm_out=_fixture_text("ps_comm.txt"),
-            ps_args_out=_fixture_text("ps_args.txt"),
         )
         with config_test_dir() as empty_cfg:
-            old_cfg_dir = os.environ.get("WORKRO_CONFIG_DIR")
-            os.environ["WORKRO_CONFIG_DIR"] = empty_cfg
-            try:
+            with workro_config_env(empty_cfg):
                 snap = readings.snapshot(limits_path=self.limits_path, now=now, run_cmd=runner)
-            finally:
-                if old_cfg_dir is None:
-                    os.environ.pop("WORKRO_CONFIG_DIR", None)
-                else:
-                    os.environ["WORKRO_CONFIG_DIR"] = old_cfg_dir
 
         # Without local map: non-AGY accounts have group='unknown', unmapped provider-a omitted.
         non_agy = [a for a in snap["accounts"] if a["lane"] != "agy"]
@@ -827,18 +697,11 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
         # A corrupt map stops collection before any readings are taken.
         with config_test_dir() as bad_cfg:
             (Path(bad_cfg) / "readings-map.json").write_text("{corrupt-json", encoding="utf-8")
-            old_cfg_dir = os.environ.get("WORKRO_CONFIG_DIR")
-            os.environ["WORKRO_CONFIG_DIR"] = bad_cfg
-            try:
+            with workro_config_env(bad_cfg):
                 bad_snap = readings.snapshot(
                     limits_path=self.limits_path, now=now,
                     run_cmd=lambda *args: self.fail("unexpected collector invocation"),
                 )
-            finally:
-                if old_cfg_dir is None:
-                    os.environ.pop("WORKRO_CONFIG_DIR", None)
-                else:
-                    os.environ["WORKRO_CONFIG_DIR"] = old_cfg_dir
         self.assertEqual(bad_snap["accounts"], [])
         self.assertEqual(bad_snap["reason"], "config file invalid JSON: readings-map.json")
 
@@ -1182,10 +1045,8 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
     def test_negative_key_allow_defaults_unknown_never_true(self):
         """Rule: without a verified read-only key->account source, key_allow emits allowed=None."""
         now = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)
-        runner = _fake_runner(
+        runner = ps_runner(
             capacity_out=_fixture_text("capacity_summary_normal.txt"),
-            ps_comm_out=_fixture_text("ps_comm.txt"),
-            ps_args_out=_fixture_text("ps_args.txt"),
         )
         snap = readings.snapshot(limits_path=self.limits_path, now=now, run_cmd=runner)
         self.assertTrue(snap["key_allow"])
@@ -1210,10 +1071,8 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
         snap_ok = readings.snapshot(
             limits_path=self.limits_path,
             now=fresh_now,
-            run_cmd=_fake_runner(
+            run_cmd=ps_runner(
                 capacity_out=cap_fresh,
-                ps_comm_out=_fixture_text("ps_comm.txt"),
-                ps_args_out=_fixture_text("ps_args.txt"),
             ),
             key_allow_provider=valid_provider,
         )
@@ -1247,10 +1106,8 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
         snap_bad = readings.snapshot(
             limits_path=self.limits_path,
             now=fresh_now,
-            run_cmd=_fake_runner(
+            run_cmd=ps_runner(
                 capacity_out=cap_fresh,
-                ps_comm_out=_fixture_text("ps_comm.txt"),
-                ps_args_out=_fixture_text("ps_args.txt"),
             ),
             key_allow_provider=bad_why_provider,
         )
@@ -1278,10 +1135,8 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
         snap_stale = readings.snapshot(
             limits_path=self.limits_path,
             now=stale_now,
-            run_cmd=_fake_runner(
+            run_cmd=ps_runner(
                 capacity_out=_fixture_text("capacity_summary_stale.txt"),
-                ps_comm_out=_fixture_text("ps_comm.txt"),
-                ps_args_out=_fixture_text("ps_args.txt"),
             ),
             key_allow_provider=valid_provider,
         )
@@ -1321,49 +1176,12 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
                 return 0, gw_out
             raise AssertionError("Unexpected command: %r" % (argv,))
 
-        lanes_cfg = {
-            "stages": [{"name": "review", "placement_constraint": "any"}],
-            "lanes": [
-                {
-                    "id": "codex-local",
-                    "agent": "codex",
-                    "account_lane": "codex",
-                    "placement": "local",
-                    "priority": 1,
-                    "key": "gateway",
-                    "status": "live",
-                    "entry": "orca orchestration worker-start",
-                    "submit_point": "dispatch accepted",
-                    "reject_codes": [17, "REJECTED_PREFLIGHT"],
-                    "probe": "entry connectivity",
-                },
-            ],
-        }
+        lanes_cfg = codex_local_lane()
         routing_cfg = json.loads((REPO_ROOT / "config" / "routing.json").read_text(encoding="utf-8"))
         routing_cfg["group_members"] = {"openai": ["acct-c1"]}
         routing_cfg["ratings"] = [
-            {
-                "id": "review-codex-missing",
-                "source": "owner line",
-                "task_type": "review",
-                "agent": "codex",
-                "family": "openai",
-                "group": "openai",
-                "model": "gpt-6.2-astra",
-                "effort": "high",
-                "priority": 0,
-            },
-            {
-                "id": "review-codex-served",
-                "source": "owner line",
-                "task_type": "review",
-                "agent": "codex",
-                "family": "openai",
-                "group": "openai",
-                "model": "gpt-5.4",
-                "effort": "high",
-                "priority": 1,
-            },
+            review_rating("gpt-6.2-astra", rating_id="review-codex-missing", priority=0),
+            review_rating("gpt-5.4", rating_id="review-codex-served", priority=1),
         ]
         legacy = {"repos": {"example/repo": {"local_only": True}}}
         repo_policy = {
@@ -1373,11 +1191,7 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
         }
         repo_policy["sha256"] = policy_digest(repo_policy)
         limits_cfg = json.loads((REPO_ROOT / "config" / "limits.json").read_text(encoding="utf-8"))
-        rmap = {
-            "lanes": {"codex": {"group": "openai", "required_windows": ["5h", "7d"]}},
-            "providers": {},
-            "valid": True,
-        }
+        rmap = readings_map({"codex": {"group": "openai", "required_windows": ["5h", "7d"]}})
         cfg = {
             "lanes": lanes_cfg,
             "routing": routing_cfg,
@@ -1385,20 +1199,7 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
             "limits": limits_cfg,
             "readings_map": rmap,
         }
-        node = {
-            "id": "n-e2e-not-in-catalog",
-            "type": "review",
-            "risk": "normal",
-            "repo": "example/repo",
-            "stages": [{"name": "review"}],
-            "data": {"repo_class": "normal", "task_local_only": True, "no_model_read": []},
-            "writer": {
-                "actual_family": "google",
-                "verified": True,
-                "verified_by": "ledger",
-                "status": "verified",
-            },
-        }
+        node = review_node(node_id="n-e2e-not-in-catalog", repo="example/repo")
 
         with config_test_dir() as raw_tmp:
             cfg_dir = Path(os.path.realpath(raw_tmp))
@@ -1413,14 +1214,7 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
             rmap_path = cfg_dir / "readings-map.json"
             rmap_path.write_text(json.dumps({"lanes": rmap["lanes"], "providers": {}}), encoding="utf-8")
             limits_path = cfg_dir / "limits.json"
-            limits_path.write_text(
-                json.dumps({
-                    "freshness_s": {"value": 600},
-                    "local_workers": {"value": [2, 3]},
-                    "external_procs": {"value": 12},
-                }),
-                encoding="utf-8",
-            )
+            limits_path.write_text(json.dumps(wrapped_limits()), encoding="utf-8")
             provider = keyallow.make_key_allow_provider(
                 lanes_cfg=lanes_cfg,
                 routing_cfg=routing_cfg,
@@ -1452,12 +1246,10 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
         snap_orca_rc = readings.snapshot(
             limits_path=self.limits_path,
             now=now,
-            run_cmd=_fake_runner(
+            run_cmd=ps_runner(
                 capacity_out=cap_out,
                 orca_rc=1,
                 orca_pages={None: "error"},
-                ps_comm_out=_fixture_text("ps_comm.txt"),
-                ps_args_out=_fixture_text("ps_args.txt"),
             ),
         )
         self.assertIsNone(snap_orca_rc["local"]["active_workers"])
@@ -1468,11 +1260,9 @@ class TestReadingsNegativeRules(ReadingsFixtureTest):
         snap_orca_not_ok = readings.snapshot(
             limits_path=self.limits_path,
             now=now,
-            run_cmd=_fake_runner(
+            run_cmd=ps_runner(
                 capacity_out=cap_out,
                 orca_pages={None: json.dumps({"ok": False, "error": "runtime_unavailable"})},
-                ps_comm_out=_fixture_text("ps_comm.txt"),
-                ps_args_out=_fixture_text("ps_args.txt"),
             ),
         )
         self.assertIsNone(snap_orca_not_ok["local"]["active_workers"])
@@ -1599,11 +1389,9 @@ class TestReadingsG2G12G13Fixes(ReadingsFixtureTest):
         snap = readings.snapshot(
             limits_path=self.limits_path,
             now=now,
-            run_cmd=_fake_runner(
+            run_cmd=ps_runner(
                 capacity_out=_fixture_text("capacity_summary_normal.txt"),
                 orca_pages={None: orca_doc},
-                ps_comm_out=_fixture_text("ps_comm.txt"),
-                ps_args_out=_fixture_text("ps_args.txt"),
             ),
         )
         self.assertEqual(snap["local"]["active_workers"], 2)
@@ -1616,11 +1404,9 @@ class TestReadingsG2G12G13Fixes(ReadingsFixtureTest):
         snap = readings.snapshot(
             limits_path=self.limits_path,
             now=now,
-            run_cmd=_fake_runner(
+            run_cmd=ps_runner(
                 capacity_out="",
                 orca_pages={None: json.dumps({"ok": True, "result": {"workers": []}})},
-                ps_comm_out=_fixture_text("ps_comm.txt"),
-                ps_args_out=_fixture_text("ps_args.txt"),
             ),
         )
         self.assertEqual(snap["accounts"], [])
@@ -1638,19 +1424,8 @@ class TestReadingsG2G12G13Fixes(ReadingsFixtureTest):
             "通道       账户      关键窗口剩余                状态     重置/恢复      来源\n"
             "cursor   acct-c1   Cursor Models 85%           可用     12-13T05:11Z 实测/remote\n"
         )
-        rmap = {
-            "lanes": {"cursor": {"group": "group-c", "required_windows": ["cursor_models"]}},
-            "providers": {},
-            "valid": True,
-        }
-        routing = {
-            "groups": ["group-c"],
-            "group_members": {},
-            "account_windows": {
-                "subscription": {"required": ["5h", "7d"], "optional": ["30d"]},
-                "paid": {"required": [], "optional": ["5h", "7d", "30d"]},
-            },
-        }
+        rmap = cursor_models_map()
+        routing = cursor_routing()
         accounts = readings.parse_capacity_summary(cap, now=now, freshness_s=600, readings_map=rmap)
         self.assertEqual(len(accounts), 1)
         acct = accounts[0]
@@ -1673,11 +1448,7 @@ class TestReadingsG2G12G13Fixes(ReadingsFixtureTest):
             "通道       账户      关键窗口剩余                状态     重置/恢复      来源\n"
             "cursor   acct-cd   Cursor Models 85% · Cursor Models 0%  可用  12-13T05:11Z 实测/remote\n"
         )
-        rmap = {
-            "lanes": {"cursor": {"group": "group-c", "required_windows": ["cursor_models"]}},
-            "providers": {},
-            "valid": True,
-        }
+        rmap = cursor_models_map()
         zero = readings.parse_capacity_summary(cap_zero, now=now, freshness_s=600, readings_map=rmap)[0]
         self.assertEqual(zero["state"], "exhausted")
         dup = readings.parse_capacity_summary(cap_dup, now=now, freshness_s=600, readings_map=rmap)[0]
@@ -1687,7 +1458,7 @@ class TestReadingsG2G12G13Fixes(ReadingsFixtureTest):
     def test_g13_undefined_subscription_lane_stays_fail_closed_for_route(self):
         from workro import route
 
-        rmap = {"lanes": {}, "providers": {}, "valid": True}
+        rmap = readings_map({})
         acct = {
             "lane": "other-prov",
             "account": "acct-x",
@@ -1710,14 +1481,10 @@ class TestReadingsG2G12G13Fixes(ReadingsFixtureTest):
             "codex    acct-ok1  5 hours 80% · 7 days 50%   可用     12-09T22:47Z 实测/remote\n"
             "claude   UNKNOWN   weekly 60%                 未知     -            实测/claude\n"
         )
-        rmap = {
-            "lanes": {
-                "codex": {"group": "group-a", "required_windows": ["5h", "7d"]},
-                "claude": {"group": "group-d", "required_windows": ["5h", "7d"]},
-            },
-            "providers": {},
-            "valid": True,
-        }
+        rmap = readings_map({
+            "codex": {"group": "group-a", "required_windows": ["5h", "7d"]},
+            "claude": {"group": "group-d", "required_windows": ["5h", "7d"]},
+        })
         accounts = readings.parse_capacity_summary(text, now=now, freshness_s=600, readings_map=rmap)
         self.assertEqual([a["account"] for a in accounts], ["acct-ok1"])
         x = load_replay_fixture("R1")
@@ -1727,13 +1494,14 @@ class TestReadingsG2G12G13Fixes(ReadingsFixtureTest):
         result = route(x["node"], x["config"], x["snapshot"], stamp)
         self.assertNotEqual(result.get("reason"), "readings_invalid")
 
-    def test_guard_removal_rmap_valid_check_caught(self):
-        rmap = {
-            "lanes": {"codex": {"required_windows": ["5h", "7d"]}},
-            "providers": {},
-            "valid": False,
-        }
-        self.assertIsNone(readings.subscription_required_windows("codex", rmap))
+    def test_guard_removal_subscription_windows_fail_closed(self):
+        cases = (
+            ("invalid_map", readings_map({"codex": {"required_windows": ["5h", "7d"]}}, valid=False), "codex"),
+            ("missing_lane", readings_map({}), "missing-lane"),
+        )
+        for label, rmap, lane in cases:
+            with self.subTest(case=label):
+                self.assertIsNone(readings.subscription_required_windows(lane, rmap))
 
     def test_guard_removal_local_workers_validation_caught(self):
         self.assertFalse(readings.parse_limits({"freshness_s": 600, "external_procs": 12})["valid"])
@@ -1751,11 +1519,6 @@ class TestReadingsG2G12G13Fixes(ReadingsFixtureTest):
             (root / "readings-map.json").write_text("{corrupt-json", encoding="utf-8")
             cfg = load_config(config_dir=cfg_dir)
         self.assertEqual(cfg, {"reason": "config file invalid JSON: readings-map.json"})
-
-    def test_guard_removal_lanes_cfg_lookup_caught(self):
-        rmap = {"lanes": {}, "providers": {}, "valid": True}
-        self.assertIsNone(readings.subscription_required_windows("missing-lane", rmap))
-
 
 class TestLivenessCountingFinalRules(ReadingsFixtureTest):
     """Falsifiable tests for coordinator final liveness / occupancy counting rules."""
@@ -1790,7 +1553,7 @@ class TestLivenessCountingFinalRules(ReadingsFixtureTest):
         snap = readings.snapshot(
             limits_path=self.limits_path,
             now=now,
-            run_cmd=_fake_runner(
+            run_cmd=ps_runner(
                 capacity_out=_fixture_text("capacity_summary_normal.txt"),
                 orca_pages={
                     None: json.dumps({
@@ -1803,8 +1566,6 @@ class TestLivenessCountingFinalRules(ReadingsFixtureTest):
                         },
                     }),
                 },
-                ps_comm_out=_fixture_text("ps_comm.txt"),
-                ps_args_out=_fixture_text("ps_args.txt"),
             ),
         )
         self.assertEqual(snap["local"]["active_workers"], 0)
@@ -1816,11 +1577,9 @@ class TestLivenessCountingFinalRules(ReadingsFixtureTest):
         snap = readings.snapshot(
             limits_path=self.limits_path,
             now=now,
-            run_cmd=_fake_runner(
+            run_cmd=ps_runner(
                 capacity_out=_fixture_text("capacity_summary_normal.txt"),
                 orca_rc=1,
-                ps_comm_out=_fixture_text("ps_comm.txt"),
-                ps_args_out=_fixture_text("ps_args.txt"),
             ),
         )
         self.assertIsNone(snap["local"]["active_workers"])
@@ -1835,93 +1594,31 @@ class TestLivenessCountingFinalRules(ReadingsFixtureTest):
 
 
 class TestProbeLocalScript(unittest.TestCase):
-    def _make_fake_orca(self, tmpdir, wait_rc=0, status_ok=True):
-        log_file = Path(tmpdir) / "orca.log"
-        script = Path(tmpdir) / "fake-orca"
-        status_json = (
-            '{"ok":true,"result":{"app":{"running":true},"graph":{"state":"ready"}}}'
-            if status_ok
-            else '{"ok":false,"error":"runtime_unavailable"}'
+    def test_probe_local_report_and_terminal_cleanup(self):
+        cases = (
+            ("pass", 0, "PASS"),
+            ("fail", 1, "FAIL"),
         )
-        script.write_text(
-            "#!/bin/sh\n"
-            'echo "$*" >> "%s"\n'
-            'case "$*" in\n'
-            '  *"status"*)\n'
-            "    printf '%s\\n'\n"
-            '    [ "%s" = "True" ] && exit 0 || exit 1\n'
-            "    ;;\n"
-            '  *"worker-list"*)\n'
-            '    printf \'{"ok":true,"result":{"workers":[]}}\\n\'\n'
-            "    exit 0\n"
-            "    ;;\n"
-            '  *"terminal create"*)\n'
-            '    printf \'{"ok":true,"result":{"terminal":{"handle":"term_probe_fake_1"}}}\\n\'\n'
-            "    exit 0\n"
-            "    ;;\n"
-            '  *"terminal wait"*)\n'
-            '    printf \'{"ok":true,"result":{"wait":{"satisfied":true,"status":"exited","exitCode":%d}}}\\n\'\n'
-            "    exit %d\n"
-            "    ;;\n"
-            '  *"terminal close"*)\n'
-            '    printf \'{"ok":true,"result":{"close":{"ptyKilled":true}}}\\n\'\n'
-            "    exit 0\n"
-            "    ;;\n"
-            "  *)\n"
-            '    echo "unexpected: $*" >&2\n'
-            "    exit 2\n"
-            "    ;;\n"
-            "esac\n" % (log_file, status_json, str(status_ok), wait_rc, wait_rc),
-            encoding="utf-8",
-        )
-        script.chmod(script.stat().st_mode | stat.S_IXUSR)
-        return script, log_file
-
-    def test_probe_local_pass_writes_report_and_closes_terminal(self):
-        with config_test_dir() as tmp:
-            fake_orca, log_file = self._make_fake_orca(tmp, wait_rc=0, status_ok=True)
-            out_md = Path(tmp) / "local-2026-12-09.md"
-            env = dict(os.environ, ORCA_CLI_COMMAND=str(fake_orca))
-            proc = subprocess.run(
-                ["bash", str(PROBE_SCRIPT), "--date", "2026-12-09", "--output", str(out_md)],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=15,
-            )
-            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-            self.assertTrue(out_md.exists())
-            content = out_md.read_text(encoding="utf-8")
-            self.assertIn("PASS", content)
-            self.assertIn("ms", content)
-            self.assertIsNone(EMAIL_RE.search(content))
-            self.assertNotIn("term_probe_fake_1", content)
-            calls = log_file.read_text(encoding="utf-8")
-            self.assertIn("terminal create", calls)
-            self.assertIn("terminal wait", calls)
-            self.assertIn("terminal close", calls)
-            self.assertNotIn("worker-start", calls)
-
-    def test_negative_probe_local_fail_reports_fail_and_still_cleans_up_terminal(self):
-        with config_test_dir() as tmp:
-            fake_orca, log_file = self._make_fake_orca(tmp, wait_rc=1, status_ok=True)
-            out_md = Path(tmp) / "local-2026-12-09.md"
-            env = dict(os.environ, ORCA_CLI_COMMAND=str(fake_orca))
-            proc = subprocess.run(
-                ["bash", str(PROBE_SCRIPT), "--date", "2026-12-09", "--output", str(out_md)],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=15,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertTrue(out_md.exists())
-            content = out_md.read_text(encoding="utf-8")
-            self.assertIn("FAIL", content)
-            calls = log_file.read_text(encoding="utf-8")
-            self.assertIn("terminal close", calls)
+        for label, wait_rc, marker in cases:
+            with self.subTest(outcome=label):
+                with config_test_dir() as tmp:
+                    proc, out_md, content, calls = run_probe_local(tmp, wait_rc=wait_rc, status_ok=True)
+                    self.assertTrue(out_md.exists())
+                    if label == "pass":
+                        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                        self.assertIn("PASS", content)
+                        self.assertIn("ms", content)
+                        self.assertIsNone(EMAIL_RE.search(content))
+                        self.assertNotIn("term_probe_fake_1", content)
+                        self.assertIn("terminal create", calls)
+                        self.assertIn("terminal wait", calls)
+                        self.assertIn("terminal close", calls)
+                        self.assertNotIn("worker-start", calls)
+                    else:
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertIn("FAIL", content)
+                        self.assertIn("terminal close", calls)
+                    self.assertIn(marker, content)
 
 
 class TestCapacitySourceConfig(ReadingsFixtureTest):
@@ -1974,30 +1671,16 @@ class TestCapacitySourceConfig(ReadingsFixtureTest):
                 script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 script.chmod(0o755)
 
-            seen_argvs = []
-
-            def runner(argv, timeout=None, env=None):
-                seen_argvs.append(list(argv))
-                if argv and argv[0] == "bash":
-                    return 0, cap_out
-                if "worker-list" in argv:
-                    return 0, _fixture_text("orca_workers_active.json")
-                if argv and argv[0] == "ps":
-                    cmd_str = " ".join(argv)
-                    if "pid=,stat=,comm=" in cmd_str:
-                        return 0, _fixture_text("ps_comm.txt")
-                    if "pid=,args=" in cmd_str:
-                        return 0, _fixture_text("ps_args.txt")
-                raise AssertionError("Unexpected command invocation: %r" % (argv,))
+            runner = ps_runner(capacity_out=cap_out, bash_is_capacity=True, record_argvs=True)
 
             with patch.dict(os.environ, {"WORKRO_CAPACITY_SCRIPT": str(env_script)}):
                 snap_env = readings.snapshot(limits_path=self.limits_path, now=now, run_cmd=runner)
                 self.assertNotIn("reason", snap_env)
                 self.assertTrue(snap_env["capacity_fresh"])
                 self.assertTrue(snap_env["accounts"])
-                self.assertEqual(seen_argvs[0], ["bash", str(env_script), "summary"])
+                self.assertEqual(runner.argvs[0], ["bash", str(env_script), "summary"])
 
-                seen_argvs.clear()
+                runner.argvs.clear()
                 snap_explicit = readings.snapshot(
                     limits_path=self.limits_path,
                     now=now,
@@ -2006,7 +1689,7 @@ class TestCapacitySourceConfig(ReadingsFixtureTest):
                 )
                 self.assertNotIn("reason", snap_explicit)
                 self.assertTrue(snap_explicit["accounts"])
-                self.assertEqual(seen_argvs[0], ["bash", str(explicit_script), "summary"])
+                self.assertEqual(runner.argvs[0], ["bash", str(explicit_script), "summary"])
 
             # Real subprocess execution via WORKRO_CAPACITY_SCRIPT with a synthetic stub script.
             real_script = tmp / "real-cap-probe.sh"
@@ -2073,31 +1756,10 @@ class TestCapacitySourceConfig(ReadingsFixtureTest):
     def test_unset_script_uses_gateway_snapshot_and_explicit_script_wins(self):
         now = datetime(2026, 12, 9, 17, 48, tzinfo=timezone.utc)
         cfg = self.limits_path.parent
-        gateway = cfg / "gw-bin"
-        gateway.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        (cfg / "config.json").write_text(json.dumps({"gateway_cmd": str(gateway)}), encoding="utf-8")
         quota = json.dumps([{"provider": "codex", "user": "acct-env1", "readAt": "2026-12-09T17:47:29Z", "kind": "subscription", "windows": [{"name": "5 hours", "remaining": 90, "resetsAt": "2026-12-09T22:47:00Z"}, {"name": "7 days", "remaining": 70, "resetsAt": "2026-12-16T17:47:00Z"}]}])
-        calls = []
-
-        def gw_runner(argv, timeout_s, max_output_bytes, env):
-            calls.append(list(argv))
-            return (0, quota, None) if "quota" in argv else (1, "", "unused")
-
-        local = _fake_runner(
-            ps_comm_out=_fixture_text("ps_comm.txt"), ps_args_out=_fixture_text("ps_args.txt"),
-        )
-
-        def no_script(argv, timeout=None, env=None):
-            if argv and argv[0] == "bash":
-                raise AssertionError("capacity script must not run")
-            return local(argv, timeout=timeout, env=env)
-
-        cleaned = dict(os.environ)
-        cleaned.pop("WORKRO_CAPACITY_SCRIPT", None)
-        with patch.dict(os.environ, cleaned, clear=True):
-            snap = readings.snapshot(
-                limits_path=self.limits_path, now=now, run_cmd=no_script, gateway_runner=gw_runner,
-            )
+        local = ps_runner()
+        no_script = forbid_bash(local, "capacity script must not run")
+        snap, calls = run_gateway_snapshot(self.limits_path, quota, now, no_script)
         account = snap["accounts"][0]
         self.assertNotIn("reason", snap)
         self.assertTrue(snap["capacity_fresh"])
@@ -2130,10 +1792,6 @@ class TestCapacitySourceConfig(ReadingsFixtureTest):
 
     def test_untimed_account_does_not_inherit_timed_zero_quota(self):
         now = datetime(2026, 12, 9, 17, 48, tzinfo=timezone.utc)
-        cfg = self.limits_path.parent
-        gateway = cfg / "gw-bin"
-        gateway.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        (cfg / "config.json").write_text(json.dumps({"gateway_cmd": str(gateway)}), encoding="utf-8")
         quota = json.dumps([
             {"provider": "agy", "user": "timed-zero", "readAt": "2026-12-09T17:47:29Z", "kind": "subscription",
              "windows": [{"name": "5 hours", "remaining": 0, "resetsAt": "2026-12-09T22:47:00Z"},
@@ -2142,15 +1800,7 @@ class TestCapacitySourceConfig(ReadingsFixtureTest):
              "windows": [{"name": "5 hours", "remaining": 90, "resetsAt": "2026-12-09T22:47:00Z"},
                          {"name": "7 days", "remaining": 70, "resetsAt": "2026-12-16T17:47:00Z"}]},
         ])
-
-        def gw_runner(argv, timeout_s, max_output_bytes, env):
-            return (0, quota, None) if "quota" in argv else (1, "", "unused")
-
-        local = _fake_runner(ps_comm_out=_fixture_text("ps_comm.txt"), ps_args_out=_fixture_text("ps_args.txt"))
-        cleaned = dict(os.environ)
-        cleaned.pop("WORKRO_CAPACITY_SCRIPT", None)
-        with patch.dict(os.environ, cleaned, clear=True):
-            snap = readings.snapshot(limits_path=self.limits_path, now=now, run_cmd=local, gateway_runner=gw_runner)
+        snap, _calls = run_gateway_snapshot(self.limits_path, quota, now, ps_runner())
         timed = gateway_snapshot.code("agy", "timed-zero")
         untimed = gateway_snapshot.code("agy", "untimed-open")
         by_account = {row["account"]: row for row in snap["accounts"]}
@@ -2172,23 +1822,11 @@ class TestCapacitySourceConfig(ReadingsFixtureTest):
 
     def test_gateway_snapshot_does_not_invent_unmetered_accounts(self):
         now = datetime(2026, 12, 9, 17, 48, tzinfo=timezone.utc)
-        cfg = self.limits_path.parent
-        gateway = cfg / "gw-bin"
-        gateway.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        (cfg / "config.json").write_text(json.dumps({"gateway_cmd": str(gateway)}), encoding="utf-8")
         quota = json.dumps([
             {"provider": "grok", "user": "acct-g", "readAt": "2026-12-09T17:47:29Z", "kind": "subscription",
              "windows": [{"name": "7 days", "remaining": 80, "resetsAt": "2026-12-16T17:47:00Z"}]},
         ])
-
-        def gw_runner(argv, timeout_s, max_output_bytes, env):
-            return (0, quota, None) if "quota" in argv else (1, "", "unused")
-
-        local = _fake_runner(ps_comm_out=_fixture_text("ps_comm.txt"), ps_args_out=_fixture_text("ps_args.txt"))
-        cleaned = dict(os.environ)
-        cleaned.pop("WORKRO_CAPACITY_SCRIPT", None)
-        with patch.dict(os.environ, cleaned, clear=True):
-            snap = readings.snapshot(limits_path=self.limits_path, now=now, run_cmd=local, gateway_runner=gw_runner)
+        snap, _calls = run_gateway_snapshot(self.limits_path, quota, now, ps_runner())
         self.assertNotIn("reason", snap)
         lanes = [row["lane"] for row in snap["accounts"]]
         self.assertEqual(lanes, ["grok"])
@@ -2238,20 +1876,11 @@ class TestCapacitySourceConfig(ReadingsFixtureTest):
                 cleaned_env.pop("WORKRO_CAPACITY_SCRIPT", None)
                 cleaned_env.update(env_patch)
                 calls = []
-
-                def runner(argv, timeout=None, env=None):
-                    calls.append(list(argv))
-                    if argv and argv[0] == "bash":
-                        raise AssertionError("capacity script must not be called when include_accounts=False")
-                    if "worker-list" in argv:
-                        return 0, _fixture_text("orca_workers_active.json")
-                    if argv and argv[0] == "ps":
-                        cmd_str = " ".join(argv)
-                        if "pid=,stat=,comm=" in cmd_str:
-                            return 0, _fixture_text("ps_comm.txt")
-                        if "pid=,args=" in cmd_str:
-                            return 0, _fixture_text("ps_args.txt")
-                    raise AssertionError("Unexpected command invocation: %r" % (argv,))
+                runner = forbid_bash(
+                    ps_runner(),
+                    "capacity script must not be called when include_accounts=False",
+                    calls,
+                )
 
                 with patch.dict(os.environ, cleaned_env, clear=True):
                     snap = readings.snapshot(
