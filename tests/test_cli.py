@@ -2091,8 +2091,8 @@ class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
 
         with self.subTest("non_local_placement_missing_remote_config"):
             ledger.append({
-                "type": "route", "node": "impl-1", "fence": 1, "lane": "claude-cloud",
-                "placement": "claude_cloud", "agent": "claude", "model": "claude-sonnet-4-6",
+                "type": "route", "node": "impl-1", "fence": 1, "lane": "agy-cloud",
+                "placement": "agy_cloud", "agent": "claude", "model": "claude-sonnet-4-6",
                 "effort": "high", "account": "acct-d1", "family": "anthropic",
                 "single_legal_candidate": True, "reason": "routed",
             })
