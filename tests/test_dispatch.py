@@ -493,5 +493,49 @@ class DispatchRuleBindingAndLoadDeltaTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(arows[0]["ledger_event"]["rules_digest"], expected_digest)
 
 
+class FailoverCapWaitTests(unittest.TestCase):
+    """A failed review lane must not hide a backup that is only at an in-flight cap."""
+
+    _CAP_REASONS = ("plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap")
+
+    def _events(self):
+        binding = {"node": "run-tc4i-2-rev", "attempt": 1, "fence": 1, "sample_ref": "term-1"}
+        return [
+            dict(binding, type="route", lane="codex-remote"),
+            dict(binding, type="submit", status="submitted"),
+            dict(binding, type="receipt", status="failed", exit_code=1, reason="orca_worker_stopped"),
+        ]
+
+    def _route(self, excluded):
+        router = unittest.mock.Mock(return_value={"reason": "no_legal_candidate", "excluded": excluded})
+        result = workro_dispatch.route_after_dispatch_failures(
+            router, {"id": "run-tc4i-2-rev", "type": "review"}, {}, {}, "now",
+            events=self._events(), fence=2, attempt=2, node_id="run-tc4i-2-rev",
+        )
+        self.assertEqual(router.call_args.kwargs["excluded_lanes"], {"codex-remote"})
+        return result
+
+    def test_cap_blocked_backup_stays_no_legal_candidate(self):
+        failed = {"cand": "codex-remote/gpt-6.2-sol", "reason": "previous_attempt_failed"}
+        burned = {"cand": "codex-remote", "reason": "lane_excluded:codex-remote:dispatch_failed"}
+        for reason in self._CAP_REASONS:
+            with self.subTest(reason=reason):
+                backup = {"cand": "codex-remote-b/gpt-6.2-sol", "reason": reason}
+                result = self._route([failed, backup])
+                self.assertEqual(result.get("reason"), "no_legal_candidate")
+                self.assertEqual(result.get("excluded"), [backup, burned])
+
+    def test_failed_lanes_only_become_all_lanes_failed(self):
+        burned = {"cand": "codex-remote", "reason": "lane_excluded:codex-remote:dispatch_failed"}
+        failed = {"cand": "codex-remote/gpt-6.2-sol", "reason": "previous_attempt_failed"}
+        only_failed = self._route([failed])
+        self.assertEqual(only_failed.get("reason"), "all_lanes_failed")
+        self.assertEqual(only_failed.get("excluded"), [burned])
+        other = {"cand": "codex-remote-b/gpt-6.2-sol", "reason": "writer_family"}
+        with_other = self._route([failed, other])
+        self.assertEqual(with_other.get("reason"), "all_lanes_failed")
+        self.assertEqual(with_other.get("excluded"), [other, burned])
+
+
 if __name__ == "__main__":
     unittest.main()
