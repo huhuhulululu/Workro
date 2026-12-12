@@ -82,7 +82,13 @@ def scrub(v: Any) -> Any:
     if isinstance(v, str):
         return _redact(v)
     if isinstance(v, dict):
-        return {k: scrub(x) for k, x in v.items()}
+        out = {k: scrub(x) for k, x in v.items()}
+        known = getattr(v, "cost_known", None)
+        if known is not None:
+            marked = _UsageRow(out)
+            marked.cost_known = known
+            return marked
+        return out
     if isinstance(v, list):
         return [scrub(x) for x in v]
     return v
@@ -299,24 +305,37 @@ def parse_models(
     if not out:
         raise RuntimeError("model catalog is empty or unrecognized")
     return out
+class _UsageRow(dict):
+    """Legacy usage dict plus cost_known. Equality ignores the attribute."""
+
 def _usage_cost(raw: Any) -> Optional[float]:
     if isinstance(raw, bool) or not isinstance(raw, (int, float, str)) or raw == "":
         return None
     try:
         num = float(raw)
-    except ValueError:
+    except (TypeError, ValueError):
         return None
     return num if math.isfinite(num) else None
 def _usage_record(rec: Mapping[str, Any], stamp: datetime) -> Dict[str, Any]:
-    cost = _usage_cost(rec.get("cost_usd"))
-    return {
+    raw = rec.get("cost_usd")
+    known = _usage_cost(raw) is not None
+    try:
+        cost = float(raw or 0)
+    except (TypeError, ValueError):
+        cost = 0.0
+    body = {
         "id": code(rec.get("request_id") or "", rec.get("time"), rec.get("model")),
         "t": iso(stamp), "p": rec.get("provider") or "?", "m": rec.get("model") or "?",
         "rp": (rec.get("requested_model") or "").split("/", 1)[0],
         "ok": rec.get("status") == "200" and rec.get("error") == "false",
-        "c": None if cost is None else round(cost, 6),
+        "c": round(cost, 6),
         "auto": rec.get("swapped") == "true" or rec.get("handed_on") == "true",
     }
+    if known:
+        return body
+    marked = _UsageRow(body)
+    marked.cost_known = False
+    return marked
 def parse_usage(text: str) -> List[Dict[str, Any]]:
     if not isinstance(text, str) or "\x00" in text:
         raise RuntimeError("malformed usage CSV")

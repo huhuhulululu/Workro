@@ -391,7 +391,11 @@ class BenchReportTests(unittest.TestCase):
                  "cost_usd": raw, "status": "200", "error": "false"},
                 stamp,
             )
-            self.assertIsNone(recorded["c"])
+            self.assertEqual(recorded["c"], 0.0)
+            self.assertIs(getattr(recorded, "cost_known", True), False)
+            parsed = self._usage_snapshot([recorded])
+            parsed_row = json.loads(render_bench_report(self.state, as_json=True, snapshot=parsed))["runs"][0]
+            self.assertEqual(parsed_row["paid_spend"], "unknown")
 
     def test_paid_spend_unknown_when_snapshot_window_misses_run(self):
         self._mkdir("old")

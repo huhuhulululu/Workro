@@ -208,6 +208,8 @@ def _snapshot_covers(snapshot: Any, bounds: Optional[Tuple[Any, Any]]) -> bool:
     return read_at - span <= start and end <= read_at
 
 def _usage_row_malformed(row: Mapping[str, Any]) -> bool:
+    if getattr(row, "cost_known", True) is False:
+        return True
     provider, cost = row.get("p"), row.get("c")
     if type(provider) is not str or not provider:
         return True
