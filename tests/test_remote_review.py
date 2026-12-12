@@ -37,6 +37,19 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
                 config["orca_remote"] = test_orca_remote._valid_orca_dict(enabled=enabled, agents=agents)
                 decision = route.route(dict(node, data_level=level), config, snapshot, fixture.NOW)
                 self.assertEqual((decision["placement"], decision["family"]), (placement, family), decision)
+        # The cases above all expect agy_cloud or local, so they stay green if remote-a
+        # review delivery is broken. With agy-cloud paused, grok remote-a is the winner.
+        with self.subTest(enabled=True, agents=["grok"], level="normal", placement="remote-a"):
+            for lane in config["lanes"]["lanes"]:
+                if lane["id"] == "agy-cloud":
+                    lane["paused"] = True
+            config["orca_remote"] = test_orca_remote._valid_orca_dict(enabled=True, agents=["grok"])
+            decision = route.route(dict(node, data_level="normal"), config, snapshot, fixture.NOW)
+            self.assertEqual(
+                (decision.get("placement"), decision.get("lane_id"), decision.get("family")),
+                ("remote-a", "grok-remote", "xai"),
+                decision,
+            )
 
     def test_collect_git_verdict_and_recheck_writer_diff(self):
         self.bare_remote = self.root / "origin.git"

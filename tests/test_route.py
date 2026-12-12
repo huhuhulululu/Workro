@@ -612,13 +612,33 @@ class RouteBoundaryTest(unittest.TestCase):
 
 
 
+    def _exhaust_non_openai_free_accounts(self, sample):
+        """Leave acct-paid as the only account another open paid gate could choose."""
+        for account in sample["snapshot"]["accounts"]:
+            if account.get("paid") is False and account.get("group") != "openai":
+                account["state"] = "exhausted"
+                account["windows"] = {"5h": 0, "7d": 0}
+
+    def _assert_paid_account_refused(self, sample, detail):
+        chosen = route(sample["node"], sample["config"], sample["snapshot"], sample["now"])
+        self.assertNotEqual(chosen.get("account"), "acct-paid", detail)
+        self.assertIsNone(chosen.get("placement"), detail)
+        self.assertEqual(chosen.get("reason"), "no_legal_candidate", detail)
+        self.assertIn(
+            {"cand": "codex-local/gpt-5.4/acct-paid", "reason": "subscription_not_exhausted"},
+            chosen["excluded"],
+            detail,
+        )
+
     def test_unknown_subscription_and_non_bool_paid_blocks_paid(self):
         for account in self.x["snapshot"]["accounts"]:
             if account["group"] == "openai" and account["paid"] is False:
                 account["state"] = "exhausted"
-        # One subscription unknown -> blocks paid.
+        # One subscription unknown -> blocks paid. Other free lanes are exhausted,
+        # so a paid gate that wrongly returns True would select acct-paid.
+        self._exhaust_non_openai_free_accounts(self.x)
         self.x["snapshot"]["accounts"][0]["state"] = "unknown"
-        self.assertNotEqual(self.run_route()["account"], "acct-paid")
+        self._assert_paid_account_refused(self.x, "unknown subscription")
         # Any account in group with non-bool paid -> blocks paid.
         self.x["snapshot"]["accounts"][0]["state"] = "exhausted"
         for bad_paid in (None, 0, 1, "false", "true"):
@@ -665,6 +685,7 @@ class RouteBoundaryTest(unittest.TestCase):
         for account in self.x["snapshot"]["accounts"]:
             if account["group"] == "openai" and account["paid"] is False:
                 account["state"] = "exhausted"
+        self._exhaust_non_openai_free_accounts(self.x)
         self.x["snapshot"]["accounts"][0]["state"] = "unknown"
         del self.x["snapshot"]["accounts"][0]["group"]
         self.assertNotEqual(self.run_route()["account"], "acct-paid")
@@ -674,10 +695,11 @@ class RouteBoundaryTest(unittest.TestCase):
         self.assertNotEqual(self.run_route()["account"], "acct-paid")
 
         # Missing authoritative member completely dropped from snapshot -> paid blocked.
+        # The malformed row is gone, so only an open paid gate could still choose acct-paid.
         self.x["snapshot"]["accounts"] = [
             a for a in self.x["snapshot"]["accounts"] if a["account"] != "acct-a1"
         ]
-        self.assertNotEqual(self.run_route()["account"], "acct-paid")
+        self._assert_paid_account_refused(self.x, "authoritative member dropped")
 
         # Restore acct-a1 properly -> all 5 authoritative members exhausted -> paid allowed.
         self.x["snapshot"]["accounts"].insert(
@@ -720,7 +742,7 @@ class RouteBoundaryTest(unittest.TestCase):
         # EVEN IF snapshot injects a shortened group_members list!
         del self.x["config"]["routing"]["group_members"]["openai"]
         self.x["snapshot"]["group_members"] = {"openai": ["acct-a2", "acct-a3", "acct-a4", "acct-a5"]}
-        self.assertNotEqual(self.run_route()["account"], "acct-paid")
+        self._assert_paid_account_refused(self.x, "routing group_members missing")
 
         # P1 table: snapshot shortened members + missing configured subscription => NO acct-paid.
         from tests.test_replay import fixture
@@ -797,12 +819,17 @@ class RouteBoundaryTest(unittest.TestCase):
             for a in sample["snapshot"]["accounts"]:
                 if a["group"] == "openai" and a["paid"] is False:
                     a["state"] = "exhausted"
+            self._exhaust_non_openai_free_accounts(sample)
             mutate(sample)
             chosen = route(sample["node"], sample["config"], sample["snapshot"], sample["now"])
             if expect_paid:
                 self.assertEqual(chosen["account"], "acct-paid", f"case failed: {label}")
+            elif label == "one subscription unknown with group field removed":
+                # The row is not a reading, so route stops before the paid predicate.
+                self.assertNotEqual(chosen.get("account"), "acct-paid", f"case failed: {label}")
+                self.assertEqual(chosen.get("reason"), "readings_invalid", f"case failed: {label}")
             else:
-                self.assertNotEqual(chosen["account"], "acct-paid", f"case failed: {label}")
+                self._assert_paid_account_refused(sample, f"case failed: {label}")
 
     def test_key_allows_only_exhausted_boundaries(self):
         from tests.test_replay import fixture
