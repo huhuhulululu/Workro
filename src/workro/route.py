@@ -1633,6 +1633,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
         rating, lane, account, remaining = cand[0], cand[1], cand[2], cand[3]
         lid = lane.get("id", "")
         plane = _plane_of(lane.get("placement"))
+        # Plane load ratio ranks before static lane_priority so a less-loaded plane
+        # is chosen across planes (least-loaded spreading; owner requirement R:1376).
         return (
             account.get("paid") is True, plane == "local", _work_kind_rank(rating, node_work_kinds),
             _weekly_behind(account), _plane_ratio(plane), _priority(rating), _priority(lane),
