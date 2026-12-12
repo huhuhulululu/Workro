@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "7fd5c731ece95ffb3ea88da2f7fd5c4c0b5eca33",
+  "tip": "6062b5fa629806cb50cc3beb95c3418a3fe70388",
+  "diff_sha256": "7aa41e29320392e26ee6ffe87290bedcdb1f579b61ee29580b67a6272763f29c",
+  "verdict": "docs/quota-relay-faq.md:4: The answer says a lane must become unusable before another lane can be selected. On a fresh route, a still-eligible account below 20% weekly quota can lose to another lane in the same paid/local and work-kind class. A deterministic fixture selects the first lane at 20% and the second at 19%, with both lanes eligible. Distinguish ranking a fresh route from the automatic retry after a confirmed pre-submit failure. docs/quota-relay-faq.md:16: The weekly headroom, plane utilization, and remaining quota tiebreakers follow the bundle explanation and read as part of bundle ranking. Attach them to ordinary single-lane ranking. Bundle ranking uses work-kind fit and configured priorities, with eligibility and topology gates. The account-level paid eligibility gate also applies to bundles, so a paid account can outrank an eligible subscription writer in another quota group only after it clears its own group gate and the bundle-specific paid allowlist."
+}
