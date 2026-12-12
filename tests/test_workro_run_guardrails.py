@@ -276,6 +276,100 @@ class BatchGuardrailTests(unittest.TestCase):
         self.assertEqual(shell.call_count, 1)
         self.assertEqual(doc["reason"], "pre_submit_failure")
 
+    def test_placement_constraint_rows_wait_and_malformed_or_late_retry_do_not(self):
+        # route.py labels an off-constraint lane as lane_id/model with reason placement_constraint (route.py:1559).
+        pinned = {
+            "routed": False,
+            "reason": "no_legal_candidate",
+            "excluded": [
+                {"cand": "codex-local/gpt-5.4", "reason": "placement_constraint"},
+                {"cand": "grok-local/grok-4", "reason": "placement_constraint"},
+                {"cand": "claude-cloud/claude-sonnet-4-6", "reason": "placement_constraint"},
+                {"cand": "grok-remote/grok-4.7", "reason": "plane_inflight_cap"},
+                {"cand": "codex-remote/gpt-6.2-sol", "reason": "plane_inflight_cap"},
+                {"cand": "codex-remote-b/gpt-6.2-sol", "reason": "plane_inflight_cap"},
+            ],
+        }
+        ok = subprocess.CompletedProcess([], 0, '{"routed":true}', "")
+        blocked = subprocess.CompletedProcess([], 1, json.dumps(pinned), "")
+
+        def invoke(shell, capacity_wait, *, monotonic=None, sleep=None):
+            err = io.StringIO()
+            contexts = [patch.dict(self.driver, {"sh": shell}), patch.object(self.driver["time"], "sleep", sleep or Mock())]
+            if monotonic is not None:
+                contexts.append(patch.object(self.driver["time"], "monotonic", monotonic))
+            with contextlib.ExitStack() as stack:
+                for item in contexts:
+                    stack.enter_context(item)
+                with contextlib.redirect_stderr(err):
+                    try:
+                        doc = self.driver["run_json"](["route"], {}, "cfg", "route run-tc4g-2-impl", ["status"], capacity_wait)
+                    except SystemExit as exc:
+                        return exc, err.getvalue(), None
+            return None, err.getvalue(), doc
+
+        shell = Mock(side_effect=[blocked, ok])
+        caught, err, doc = invoke(shell, 3)
+        self.assertIsNone(caught, err)
+        self.assertTrue(doc["routed"])
+        self.assertEqual(shell.call_count, 2)
+
+        clock = iter((0.0, 0.4, 10.0))
+
+        def mono():
+            try:
+                mono.last = next(clock)
+            except StopIteration:
+                mono.last = 10.0
+            return mono.last
+
+        def bounded_sleep(_seconds):
+            bounded_sleep.n += 1
+            if bounded_sleep.n > 5:
+                raise AssertionError("capacity wait did not honor the deadline")
+
+        bounded_sleep.n = 0
+        shell = Mock(return_value=blocked)
+        caught, err, _doc = invoke(shell, 1, monotonic=mono, sleep=bounded_sleep)
+        self.assertEqual(getattr(caught, "code", None), 1, err)
+        self.assertEqual(shell.call_count, 1, err)
+        self.assertGreaterEqual(bounded_sleep.n, 1)
+        self.assertGreaterEqual(mono.last, 1.0)
+        self.assertIn("plane_inflight_cap", err)
+        self.assertNotIn("TypeError", err)
+
+        def immediate(payload):
+            shell = Mock(return_value=subprocess.CompletedProcess([], 1, json.dumps(payload), ""))
+            caught, err, _doc = invoke(shell, 3)
+            self.assertEqual(getattr(caught, "code", None), 1, err)
+            self.assertEqual(shell.call_count, 1, err)
+            self.assertNotIn("TypeError", err)
+            self.assertNotIn("AttributeError", err)
+
+        immediate({
+            "routed": False, "reason": "no_legal_candidate",
+            "excluded": [
+                {"cand": "grok-remote/grok-4.7", "reason": "plane_inflight_cap"},
+                {"cand": "codex-local/gpt-5.4", "reason": "placement_constraint"},
+                {"cand": "codex-remote/gpt-6.2-sol", "reason": ["plane_inflight_cap"]},
+                {"cand": "agy-remote/model", "reason": {"kind": "plane_inflight_cap"}},
+                "not-a-row",
+            ],
+        })
+        immediate({
+            "reason": "backpressure",
+            "excluded": ["not-a-row", {"cand": "grok-local/grok-4", "reason": ["local_capacity"]}],
+        })
+        for extra in ("capacity_exhausted", "subscription_not_exhausted"):
+            immediate({
+                "routed": False, "reason": "no_legal_candidate",
+                "excluded": [
+                    {"cand": "codex-local/gpt-5.4", "reason": "placement_constraint"},
+                    {"cand": "grok-remote/grok-4.7", "reason": "plane_inflight_cap"},
+                    {"cand": "codex-remote/gpt-6.2-sol", "reason": extra},
+                ],
+            })
+
     def test_driver_auto_reroutes_on_pre_submit_failure_without_human_message_and_handles_terminals(self):
         task_file = self.root / "task.md"
         task_file.write_text("Implement fixture change.\n", encoding="utf-8")
