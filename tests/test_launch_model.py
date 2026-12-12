@@ -145,6 +145,91 @@ class LaunchModelTests(CliFlowMixin, unittest.TestCase):
                 self.assertIn("impl-codex", result["reason"])
                 self.assertIn("impl-codex", route.preflight_lanes_config(self.config_dir))
 
+    def test_codex_launch_model_without_provider_prefix_is_unqualified(self):
+        catalog = self.root / "catalog.json"
+        catalog.write_text(
+            json.dumps([{"model": "gpt-5.4"}, {"model": "claude-sonnet-4-6"}]),
+            encoding="utf-8",
+        )
+        path = self.config_dir / "routing.json"
+        lanes_path = self.config_dir / "lanes.json"
+        routing = json.loads(path.read_text(encoding="utf-8"))
+        lanes = json.loads(lanes_path.read_text(encoding="utf-8"))
+
+        def written():
+            path.write_text(json.dumps(routing), encoding="utf-8")
+            lanes_path.write_text(json.dumps(lanes), encoding="utf-8")
+            loaded = route.load_config(config_dir=self.config_dir).get("reason", "")
+            preflight = route.preflight_lanes_config(self.config_dir, catalog_path=catalog)
+            return loaded, preflight
+
+        routing["ratings"][0]["launch_model"] = "gpt-5.4"
+        loaded, preflight = written()
+        self.assertIn("launch_model_unqualified", loaded)
+        self.assertIn("impl-codex", loaded)
+        self.assertIn("launch_model_unqualified", preflight or "")
+        self.assertIn("impl-codex", preflight or "")
+
+        routing["ratings"][0]["launch_model"] = "auto/codex/gpt-5.4"
+        loaded, preflight = written()
+        self.assertIn("launch_model_unqualified", loaded)
+        self.assertIn("launch_model_unqualified", preflight or "")
+
+        routing["ratings"][0]["launch_model"] = "acme-gw/codex/gpt-5.4"
+        loaded, preflight = written()
+        self.assertNotIn("launch_model_unqualified", loaded)
+        self.assertIsNone(preflight)
+
+        routing["ratings"][0]["launch_model"] = "group/audit-b"
+        loaded, preflight = written()
+        self.assertNotIn("launch_model_unqualified", loaded)
+        self.assertIsNone(preflight)
+
+        routing["ratings"][0].pop("launch_model")
+        routing["ratings"][1]["launch_model"] = "claude-sonnet-4-6"
+        loaded, preflight = written()
+        self.assertNotIn("launch_model_unqualified", loaded)
+        self.assertIsNone(preflight)
+
+        routing["ratings"][1].pop("launch_model")
+        lanes["lanes"][0]["launch_model"] = "gpt-5.4"
+        loaded, preflight = written()
+        self.assertIn("launch_model_unqualified", loaded)
+        self.assertIn("local_orca_worker", loaded)
+        self.assertIn("local_orca_worker", preflight or "")
+
+        lanes["lanes"][0]["launch_model"] = "auto/gpt-5.4"
+        loaded, preflight = written()
+        self.assertIn("launch_model_unqualified", loaded)
+        self.assertIn("local_orca_worker", preflight or "")
+
+        lanes["lanes"][0]["launch_model"] = "acme-gw/codex/gpt-5.4"
+        loaded, preflight = written()
+        self.assertNotIn("launch_model_unqualified", loaded)
+        self.assertIsNone(preflight)
+
+        sample = fixture("R1")
+        rating = sample["config"]["routing"]["ratings"][0]
+        self.assertEqual(rating["agent"], "codex")
+        rating["launch_model"] = rating["model"]
+        result = route.route(sample["node"], sample["config"], sample["snapshot"], sample["now"])
+        self.assertEqual(result["reason"], "launch_model_unqualified")
+        self.assertIn({"cand": rating["id"], "reason": "launch_model_unqualified"}, result["excluded"])
+
+        rating["launch_model"] = "auto/" + rating["model"]
+        auto_result = route.route(sample["node"], sample["config"], sample["snapshot"], sample["now"])
+        self.assertEqual(auto_result["reason"], "launch_model_unqualified")
+
+        rating["launch_model"] = rating["model"] + "-high"
+        sample["config"]["routing"]["disabled_models"] = [{"model": rating["launch_model"], "source": "test"}]
+        banned = route.route(sample["node"], sample["config"], sample["snapshot"], sample["now"])
+        self.assertEqual(banned["reason"], "invalid_launch_model")
+
+        rating["launch_model"] = "acme-gw/codex/" + rating["model"]
+        sample["config"]["routing"].pop("disabled_models")
+        qualified = route.route(sample["node"], sample["config"], sample["snapshot"], sample["now"])
+        self.assertNotEqual(qualified.get("reason"), "launch_model_unqualified")
+
     def test_launch_model_validation_at_dispatch_boundary(self):
         models = {"codex": ("gpt-5.4",)}
         for value in ("gpt-5.4", "gpt-5.4-high", "group/audit-b"):
@@ -164,7 +249,7 @@ class LaunchModelTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(plan["second_reviewer"], result["second_reviewer"])
 
     def test_local_launch_and_receipt(self):
-        for value in (None, "group/audit-b", "gpt-5.4-high"):
+        for value in (None, "group/audit-b"):
             with self.subTest(value=value):
                 if value is not None:
                     self.set_launch_model(value)
@@ -684,7 +769,7 @@ class RemoteLaunchModelTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(Ledger(self.state).read_events(), [])
 
     def test_remote_launch_and_collected_receipt(self):
-        for value in (None, "group/audit-b", "gpt-5.4-high"):
+        for value in (None, "group/audit-b"):
             with self.subTest(value=value):
                 self.fake_log = self.root / "fake_calls.log"
                 self._configure_remote_env()
