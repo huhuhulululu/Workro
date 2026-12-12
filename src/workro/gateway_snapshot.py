@@ -299,17 +299,22 @@ def parse_models(
     if not out:
         raise RuntimeError("model catalog is empty or unrecognized")
     return out
-def _usage_record(rec: Mapping[str, Any], stamp: datetime) -> Dict[str, Any]:
+def _usage_cost(raw: Any) -> Optional[float]:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)) or raw == "":
+        return None
     try:
-        cost = float(rec.get("cost_usd") or 0)
+        num = float(raw)
     except ValueError:
-        cost = 0.0
+        return None
+    return num if math.isfinite(num) else None
+def _usage_record(rec: Mapping[str, Any], stamp: datetime) -> Dict[str, Any]:
+    cost = _usage_cost(rec.get("cost_usd"))
     return {
         "id": code(rec.get("request_id") or "", rec.get("time"), rec.get("model")),
         "t": iso(stamp), "p": rec.get("provider") or "?", "m": rec.get("model") or "?",
         "rp": (rec.get("requested_model") or "").split("/", 1)[0],
         "ok": rec.get("status") == "200" and rec.get("error") == "false",
-        "c": round(cost, 6),
+        "c": None if cost is None else round(cost, 6),
         "auto": rec.get("swapped") == "true" or rec.get("handed_on") == "true",
     }
 def parse_usage(text: str) -> List[Dict[str, Any]]:
@@ -333,7 +338,9 @@ def usage_stats(usage_rows: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, 
     for rec in usage_rows:
         bucket = st.setdefault(rec["p"], {"calls": 0, "cost": 0.0, "fail": 0, "last_ok": None})
         bucket["calls"] += 1
-        bucket["cost"] += rec["c"]
+        cost = _finite(rec.get("c"))
+        if cost is not None:
+            bucket["cost"] += cost
         if rec["ok"]:
             bucket["last_ok"] = max(bucket["last_ok"] or "", rec["t"])
         else:

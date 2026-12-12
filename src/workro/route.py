@@ -559,7 +559,9 @@ def _has_provider_prefix(value):
         return False
     parsed = parse_qualified_launch_model(value)
     if parsed is not None:
-        prefix, provider, _launch = parsed
+        prefix, provider, launch = parsed
+        if not prefix or not provider or not launch:
+            return False
         if prefix in _UNQUALIFIED_PROVIDER_TOKENS or provider in _UNQUALIFIED_PROVIDER_TOKENS:
             return False
         if "fast" in prefix or "fast" in provider:
@@ -602,6 +604,33 @@ def _invalid_launch_models(routing):
 
 def _unqualified_launch_models(routing, lanes=None):
     return _partition_launch_models(routing, lanes)[1]
+
+def _rating_launch_unqualified(rating):
+    """True when this codex rating's own launch_model has no provider prefix."""
+    if not isinstance(rating, Mapping) or rating.get("agent") != "codex" or "launch_model" not in rating:
+        return False
+    value = rating.get("launch_model")
+    if _auto_launch(value):
+        return True
+    if not valid_launch_model(value, rating.get("model")):
+        return False
+    return not _has_provider_prefix(value)
+
+def _unqualified_for_node(routing, lanes, node_type):
+    """Unqualified codex launch ids for this node's ratings and the lanes those ratings use."""
+    ratings = routing.get("ratings") if isinstance(routing, dict) else None
+    scoped, agents = [], set()
+    for rating in ratings if isinstance(ratings, list) else ():
+        if isinstance(rating, dict) and rating.get("task_type") == node_type:
+            scoped.append(rating)
+            if isinstance(rating.get("agent"), str):
+                agents.add(rating["agent"])
+    lane_items = lanes.get("lanes") if isinstance(lanes, dict) else None
+    if isinstance(lane_items, list):
+        scoped_lanes = {"lanes": [lane for lane in lane_items if isinstance(lane, dict) and lane.get("agent") in agents]}
+    else:
+        scoped_lanes = None
+    return _partition_launch_models({"ratings": scoped}, scoped_lanes)[1]
 
 def load_config(config_dir=None, example_dir=None, env=None):
     """Load operator routing config and expose the first unreadable required file."""
@@ -1091,8 +1120,11 @@ def _agy_claude_5h_ok(account, config):
 
 def _build_item(candidate):
     rating, lane, account, _, norm_model, norm_effort = candidate
+    launch = rating.get("launch_model") if "launch_model" in rating else None
+    parsed = parse_qualified_launch_model(launch) if type(launch) is str else None
+    include_launch = "launch_model" in rating and not (parsed is not None and not all(parsed))
     return { "placement": lane["placement"], "agent": rating["agent"], "family": rating["family"], "model": norm_model,
-        **({"launch_model": rating["launch_model"]} if "launch_model" in rating else {}), "effort": norm_effort,
+        **({"launch_model": launch} if include_launch else {}), "effort": norm_effort,
         "account": account["account"], "lane_id": lane["id"], "entry": lane["entry"],
         "submit_point": lane["submit_point"], "reject_codes": list(lane["reject_codes"]), "decided_by": {
             "capability_rating": rating["id"], "source": rating["source"], }, }
@@ -1389,7 +1421,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     ratings = routing.get("ratings") if isinstance(routing.get("ratings"), list) else []
     if invalid := _invalid_launch_models(routing):
         return stop("invalid_launch_model", [_row(name, "invalid_launch_model") for name in invalid])
-    if unqualified := _unqualified_launch_models(routing, lanes_cfg):
+    if unqualified := _unqualified_for_node(routing, lanes_cfg, node_type):
         return stop("launch_model_unqualified", [_row(name, "launch_model_unqualified") for name in unqualified])
     rating_work_kinds_map, invalid_work_kind_ratings = {}, []
     for idx, rating in enumerate(ratings):

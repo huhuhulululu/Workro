@@ -17,7 +17,7 @@ from . import readings
 from . import cursor_cloud, remote_dispatch
 from . import vm_adapter
 from .ledger import Ledger, LedgerError
-from .policy import ConfigFileError, resolve_config_dir
+from .policy import ConfigFileError
 from .route import _valid_family, load_config, parse_repo_policy, parse_run_placement_constraint, route as route_node
 from .model_lineage import infer_family_from_model
 from .scheduler import HIGH_RISK_REVIEW_ROLES, GraphError, Scheduler, replay_lineage
@@ -712,8 +712,10 @@ def main(argv=None, runner=None, gateway_runner=None):
                 print(payload)
             return 0
         if args.command == "bench-report":
+            raw_cfg = os.environ.get("WORKRO_CONFIG_DIR")
+            explicit_cfg = raw_cfg.strip() if isinstance(raw_cfg, str) and raw_cfg.strip() else None
             sys.stdout.write(render_bench_report(
-                args.state_dir or _state_dir(), as_json=args.json, config_dir=resolve_config_dir(),
+                args.state_dir or _state_dir(), as_json=args.json, config_dir=explicit_cfg,
             ))
             return 0
         ledger = Ledger(args.state_dir or _state_dir())

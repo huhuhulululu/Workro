@@ -61,7 +61,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.fake_home.mkdir(parents=True, exist_ok=True)
         self._home_patch = patch.dict(os.environ, {"HOME": str(self.fake_home)})
         self._home_patch.start()
-        self.addCleanup(self._home_patch.stop)
+        self.addCleanup(self._stop_home_patch)
         os.environ["WORKRO_CONFIG_DIR"] = str(self.config_dir)
         # Seed a real offline local bare remote containing base_sha (no network needed).
         self.bare_remote = self.root / "bare_remote.git"
@@ -74,7 +74,15 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.fake_script = self._write_fake_script("fake_cursor_dispatch.sh")
         self._configure_cursor_env()
 
+    def _stop_home_patch(self) -> None:
+        patcher = getattr(self, "_home_patch", None)
+        if patcher is None:
+            return
+        self._home_patch = None
+        patcher.stop()
+
     def tearDown(self) -> None:
+        self._stop_home_patch()
         super().tearDown()
 
     def _set_fake_ctrl(self, **values: str) -> None:

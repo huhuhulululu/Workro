@@ -237,7 +237,6 @@ def _load_allowed_models_by_agent(consumed=None, node_type=None, *, risk="normal
     ratings = routing.get("ratings") if isinstance(routing, Mapping) else None
     if disabled is None or not isinstance(ratings, list): return None, "invalid_model_config"
     if route._invalid_launch_models(routing): return None, "invalid_launch_model"
-    if route._unqualified_launch_models(routing): return None, "launch_model_unqualified"
     if consumed is not None:
         matches = [rating for rating in ratings if isinstance(rating, Mapping)
                    and rating.get("task_type") == node_type
@@ -246,6 +245,8 @@ def _load_allowed_models_by_agent(consumed=None, node_type=None, *, risk="normal
         if (not matches and "launch_model" in consumed) or any(("launch_model" in rating) != ("launch_model" in consumed)
                               or rating.get("launch_model") != consumed.get("launch_model") for rating in matches):
             return None, "route_launch_model_mismatch"
+        if any(route._rating_launch_unqualified(rating) for rating in matches):
+            return None, "launch_model_unqualified"
     by_agent: Dict[str, set] = {}
     for rating in ratings:
         if not isinstance(rating, Mapping): continue

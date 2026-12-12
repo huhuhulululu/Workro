@@ -323,6 +323,8 @@ class BenchReportTests(unittest.TestCase):
 
     def _usage_snapshot(self, rows, *, status="ok", providers=("sub-provider",)):
         return {
+            "read_at": "2026-12-09T12:00:00Z",
+            "window": "7d",
             "sources": {"usage": {"status": status}},
             "subscription_providers": list(providers),
             "usage": rows,
@@ -362,6 +364,91 @@ class BenchReportTests(unittest.TestCase):
         self.assertEqual(bad["paid_spend"], "unknown")
         self.assertIn("paid_spend: unknown\n", render_bench_report(self.state, snapshot=invalid))
 
+    def test_paid_spend_unknown_when_usage_row_unparseable(self):
+        from datetime import datetime, timezone
+
+        from workro.gateway_snapshot import _usage_record
+
+        self._paid_run()
+        snapshot = self._usage_snapshot([
+            {"p": "api-provider", "c": 1.5, "ok": True, "t": "2026-12-09T10:02:00Z"},
+            {"p": "api-provider", "c": 4.0, "ok": True, "t": "not-a-timestamp"},
+        ])
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+        missing = self._usage_snapshot([
+            {"p": "api-provider", "ok": True, "t": "2026-12-09T10:01:00Z"},
+        ])
+        missing_row = json.loads(render_bench_report(self.state, as_json=True, snapshot=missing))["runs"][0]
+        self.assertEqual(missing_row["paid_spend"], "unknown")
+        stamp = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+        for raw in (None, "", "abc"):
+            recorded = _usage_record(
+                {"request_id": "r", "time": "2026-12-09T10:00:00Z", "provider": "api", "model": "m",
+                 "cost_usd": raw, "status": "200", "error": "false"},
+                stamp,
+            )
+            self.assertIsNone(recorded["c"])
+
+    def test_paid_spend_unknown_when_snapshot_window_misses_run(self):
+        self._mkdir("old")
+        Ledger(self.state).append_many([
+            _event(
+                "submit", "old-impl", "2026-12-01T10:00:00Z", node_type="implement",
+                placement="cursor_cloud", lane="paid-lane", status="submitted",
+            ),
+            _event(
+                "receipt", "old-impl", "2026-12-01T10:05:00Z", node_type="implement",
+                status="completed", exit_code=0, usage={"cost_usd": 9},
+            ),
+        ])
+        snapshot = self._usage_snapshot(
+            [{"p": "api-provider", "c": 3.0, "ok": True, "t": "2026-12-09T11:00:00Z"}],
+            providers=(),
+        )
+        snapshot["window"] = "1d"
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+
+    def test_paid_spend_unknown_when_provider_class_missing(self):
+        self._paid_run()
+        snapshot = self._usage_snapshot([
+            {"p": "sub-provider", "c": 4.0, "ok": True, "t": "2026-12-09T10:01:00Z"},
+        ])
+        del snapshot["subscription_providers"]
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+        explicit_empty = self._usage_snapshot([
+            {"p": "api-provider", "c": 4.0, "ok": True, "t": "2026-12-09T10:01:00Z"},
+        ], providers=())
+        paid = json.loads(render_bench_report(self.state, as_json=True, snapshot=explicit_empty))["runs"][0]
+        self.assertEqual(paid["paid_spend"], 4)
+
+    def test_blank_config_dir_does_not_fall_back_to_home(self):
+        self._mkdir("solo")
+        Ledger(self.state).append_many([
+            _event("submit", "solo-impl", 1, node_type="implement", placement="local", lane="lane-w", status="submitted"),
+            _event("receipt", "solo-impl", 2, node_type="implement", status="completed", exit_code=0),
+        ])
+        home = Path(os.environ["HOME"])
+        script = home / "gw-marker"
+        script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        script.chmod(0o755)
+        home_cfg = home / ".config" / "workro"
+        home_cfg.mkdir(parents=True)
+        (home_cfg / "config.json").write_text(json.dumps({"gateway_argv": [str(script)]}), encoding="utf-8")
+        os.environ["WORKRO_CONFIG_DIR"] = "  "
+        with patch("workro.bench_report.fetch_snapshot") as fetch, patch(
+            "workro.gateway_snapshot.subprocess.Popen",
+        ) as popen:
+            text = render_bench_report(self.state, config_dir="")
+            code, stdout, stderr = self._invoke(["bench-report", "--state-dir", self.state, "--json"])
+        self.assertEqual(fetch.call_count, 0)
+        self.assertEqual(popen.call_count, 0)
+        self.assertIn("paid_spend: unknown", text)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(stdout)["runs"][0]["paid_spend"], "unknown")
+
     def test_no_gateway_command_when_snapshot_source_unconfigured(self):
         self._mkdir("solo")
         Ledger(self.state).append_many([
@@ -370,34 +457,32 @@ class BenchReportTests(unittest.TestCase):
         ])
         home = Path(os.environ["HOME"])
         script = home / "gw-marker"
-        marker = home / "spawned"
-        script.write_text("#!/bin/sh\nprintf hit > %s\n" % marker, encoding="utf-8")
+        script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         script.chmod(0o755)
         planted = json.dumps({"gateway_argv": [str(script)]})
         home_cfg = home / ".config" / "workro"
         home_cfg.mkdir(parents=True)
         (home_cfg / "config.json").write_text(planted, encoding="utf-8")
 
-        def fail_spawn(*_args, **_kwargs):
-            raise AssertionError("gateway command spawned")
-
-        with patch("workro.bench_report.fetch_snapshot", side_effect=fail_spawn), patch(
-            "workro.gateway_snapshot.subprocess.Popen", side_effect=fail_spawn,
-        ):
+        with patch("workro.bench_report.fetch_snapshot") as fetch, patch(
+            "workro.gateway_snapshot.subprocess.Popen",
+        ) as popen:
             text = render_bench_report(self.state)
             code, stdout, stderr = self._invoke(["bench-report", "--state-dir", self.state, "--json"])
         self.assertIn("paid_spend: unknown", text)
         self.assertEqual(code, 0, stderr)
         self.assertEqual(json.loads(stdout)["runs"][0]["paid_spend"], "unknown")
-        self.assertFalse(marker.exists())
+        self.assertEqual(fetch.call_count, 0)
+        self.assertEqual(popen.call_count, 0)
 
         (Path(os.environ["WORKRO_CONFIG_DIR"]) / "config.json").write_text(planted, encoding="utf-8")
-        with patch("workro.bench_report.fetch_snapshot", side_effect=fail_spawn), patch(
-            "workro.gateway_snapshot.subprocess.Popen", side_effect=fail_spawn,
-        ):
+        with patch("workro.bench_report.fetch_snapshot") as fetch, patch(
+            "workro.gateway_snapshot.subprocess.Popen",
+        ) as popen:
             again = render_bench_report(self.state)
         self.assertIn("paid_spend: unknown", again)
-        self.assertFalse(marker.exists())
+        self.assertEqual(fetch.call_count, 0)
+        self.assertEqual(popen.call_count, 0)
 
 
 if __name__ == "__main__":

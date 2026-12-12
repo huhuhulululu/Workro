@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 import json
 import math
 import os
+import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .exec_local import _KNOWN_REMOTE_PLACEMENTS
@@ -14,6 +16,8 @@ from .route import BASE_AGENT_ALLOWED_PLACEMENTS
 from .scheduler import is_needs_human_receipt
 
 _MISSING = object()
+_USAGE_WINDOW_RE = re.compile(r"^[1-9][0-9]*[smhd]$")
+_USAGE_WINDOW_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 _PLACEMENTS = _KNOWN_REMOTE_PLACEMENTS | {"local", "vm"} | set().union(*BASE_AGENT_ALLOWED_PLACEMENTS.values())
 
@@ -148,6 +152,8 @@ def _resolve_usage_snapshot(snapshot: Any, config_dir: Any, snapshot_path: Any) 
         return snapshot
     if snapshot_path is not None:
         return _snapshot_from_path(snapshot_path)
+    if isinstance(config_dir, str) and not config_dir.strip():
+        return None
     if config_dir is not None:
         return _configured_usage_snapshot(config_dir)
     return None
@@ -165,8 +171,10 @@ def _usage_rows(snapshot: Any) -> Any:
     rows = snapshot.get("usage")
     if not isinstance(rows, list):
         return "unknown"
-    providers = snapshot.get("subscription_providers") or ()
-    if isinstance(providers, str) or not isinstance(providers, (list, tuple)):
+    if "subscription_providers" not in snapshot:
+        return "unknown"
+    providers = snapshot.get("subscription_providers")
+    if providers is None or isinstance(providers, str) or not isinstance(providers, (list, tuple)):
         return "unknown"
     if summarize_usage(rows, subscription_providers=providers).get("status") != "ok":
         return "unknown"
@@ -178,15 +186,38 @@ def _bounds(events: Sequence[Mapping[str, Any]]) -> Optional[Tuple[Any, Any]]:
         return None
     return min(stamps), max(stamps)
 
-def _paid_window_cost(rows: Sequence[Mapping[str, Any]], providers: Sequence[str], events: Sequence[Mapping[str, Any]]) -> Any:
+def _snapshot_covers(snapshot: Any, bounds: Optional[Tuple[Any, Any]]) -> bool:
+    if bounds is None or not isinstance(snapshot, Mapping):
+        return False
+    read_at = parse_time(snapshot.get("read_at"))
+    window = snapshot.get("window")
+    if read_at is None or type(window) is not str or _USAGE_WINDOW_RE.fullmatch(window) is None:
+        return False
+    span = timedelta(seconds=int(window[:-1]) * _USAGE_WINDOW_SECONDS[window[-1]])
+    start, end = bounds
+    return read_at - span <= start and end <= read_at
+
+def _usage_row_malformed(row: Mapping[str, Any]) -> bool:
+    provider, cost = row.get("p"), row.get("c")
+    if type(provider) is not str or not provider:
+        return True
+    return isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost)
+
+def _paid_window_cost(rows: Sequence[Mapping[str, Any]], providers: Sequence[str], events: Sequence[Mapping[str, Any]], snapshot: Any) -> Any:
     bounds = _bounds(events)
+    if not _snapshot_covers(snapshot, bounds):
+        return "unknown"
+    start, end = bounds
     chosen: List[Mapping[str, Any]] = []
-    if bounds is not None:
-        start, end = bounds
-        for row in rows:
-            stamp = parse_time(row.get("t")) if isinstance(row, Mapping) else None
-            if stamp is not None and start <= stamp <= end:
-                chosen.append(row)
+    for row in rows:
+        stamp = parse_time(row.get("t")) if isinstance(row, Mapping) else None
+        if stamp is None:
+            return "unknown"
+        if stamp < start or stamp > end:
+            continue
+        if _usage_row_malformed(row):
+            return "unknown"
+        chosen.append(row)
     summary = summarize_usage(chosen, subscription_providers=providers)
     paid = summary.get("paid") if summary.get("status") == "ok" and isinstance(summary.get("paid"), Mapping) else None
     cost = None if paid is None else paid.get("cost")
@@ -195,13 +226,14 @@ def _paid_window_cost(rows: Sequence[Mapping[str, Any]], providers: Sequence[str
     return round(float(cost), 6)
 
 def _paid_spend(events: Sequence[Mapping[str, Any]], snapshot: Any) -> Any:
+    """Ledger cost_usd when no gateway source was passed. Unknown only for a present, unusable reading."""
     parsed = _usage_rows(snapshot)
     if parsed is None:
         return _spend(events)
     if parsed == "unknown":
         return "unknown"
     rows, providers = parsed
-    return _paid_window_cost(rows, providers, events)
+    return _paid_window_cost(rows, providers, events, snapshot)
 
 def _summarize(run_id: str, events: Sequence[Mapping[str, Any]], snapshot: Any) -> Dict[str, Any]:
     writers: Dict[Tuple[str, str], int] = {}

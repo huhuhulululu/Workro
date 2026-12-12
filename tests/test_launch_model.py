@@ -230,6 +230,75 @@ class LaunchModelTests(CliFlowMixin, unittest.TestCase):
         qualified = route.route(sample["node"], sample["config"], sample["snapshot"], sample["now"])
         self.assertNotEqual(qualified.get("reason"), "launch_model_unqualified")
 
+    def test_unrelated_bare_codex_launch_does_not_block_other_route_or_dispatch(self):
+        sample = fixture("R1")
+        sample["config"]["routing"]["ratings"].append({
+            "id": "implement-codex",
+            "source": "owner line",
+            "task_type": "implement",
+            "agent": "codex",
+            "family": "openai",
+            "group": "openai",
+            "model": "gpt-5.4",
+            "effort": "high",
+            "priority": 0,
+            "launch_model": "gpt-5.4",
+        })
+        result = route.route(sample["node"], sample["config"], sample["snapshot"], sample["now"])
+        self.assertNotEqual(result.get("reason"), "launch_model_unqualified")
+        self.assertEqual(result.get("agent"), "codex")
+
+        path = self.config_dir / "routing.json"
+        routing = json.loads(path.read_text(encoding="utf-8"))
+        for rating in routing["ratings"]:
+            if rating.get("id") == "impl-codex":
+                rating["launch_model"] = rating["model"]
+        path.write_text(json.dumps(routing), encoding="utf-8")
+        claude = {
+            "lane": "local_audit", "placement": "local", "agent": "claude",
+            "model": "claude-sonnet-4-6", "effort": "high", "account": "acct", "family": "anthropic",
+        }
+        allowed, err = dispatch._load_allowed_models_by_agent(claude, "review", risk="normal")
+        self.assertIsNone(err)
+        self.assertIn("claude", allowed)
+        untouched, untouched_err = dispatch._load_allowed_models_by_agent(None, None)
+        self.assertIsNone(untouched_err)
+        self.assertIsNotNone(untouched)
+        bare = {
+            "lane": "local_orca_worker", "placement": "local", "agent": "codex",
+            "model": "gpt-5.4", "effort": "high", "account": "acct", "family": "openai",
+            "launch_model": "gpt-5.4",
+        }
+        blocked, blocked_err = dispatch._load_allowed_models_by_agent(bare, "implement", risk="normal")
+        self.assertIsNone(blocked)
+        self.assertEqual(blocked_err, "launch_model_unqualified")
+
+    def test_empty_launch_model_parts_are_not_qualified(self):
+        self.assertFalse(route._has_provider_prefix("//"))
+        self.assertFalse(route._has_provider_prefix("acme-gw//gpt-5.4"))
+        self.assertFalse(route._has_provider_prefix("acme-gw/codex/"))
+        self.assertTrue(route._has_provider_prefix("acme-gw/codex/gpt-5.4"))
+        self.assertTrue(route._has_provider_prefix("group/audit-b"))
+        item = route._build_item((
+            {"id": "impl-codex", "source": "owner line", "agent": "codex", "family": "openai", "launch_model": "//"},
+            {"id": "codex-local", "placement": "local", "entry": "e", "submit_point": "s", "reject_codes": []},
+            {"account": "acct"},
+            None, "gpt-5.4", "high",
+        ))
+        self.assertNotIn("launch_model", item)
+        catalog = self.root / "catalog.json"
+        catalog.write_text(json.dumps([{"model": "gpt-5.4"}, {"model": "claude-sonnet-4-6"}]), encoding="utf-8")
+        lanes_path = self.config_dir / "lanes.json"
+        lanes = json.loads(lanes_path.read_text(encoding="utf-8"))
+        for value in ("//", "acme-gw//gpt-5.4", "acme-gw/codex/"):
+            lanes["lanes"][0]["launch_model"] = value
+            lanes_path.write_text(json.dumps(lanes), encoding="utf-8")
+            preflight = route.preflight_lanes_config(self.config_dir, catalog_path=catalog)
+            self.assertIn("launch_model_unqualified", preflight or "", value)
+        lanes["lanes"][0]["launch_model"] = "acme-gw/codex/gpt-5.4"
+        lanes_path.write_text(json.dumps(lanes), encoding="utf-8")
+        self.assertIsNone(route.preflight_lanes_config(self.config_dir, catalog_path=catalog))
+
     def test_launch_model_validation_at_dispatch_boundary(self):
         models = {"codex": ("gpt-5.4",)}
         for value in ("gpt-5.4", "gpt-5.4-high", "group/audit-b"):
