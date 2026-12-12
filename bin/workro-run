@@ -33,18 +33,18 @@ def run_ok(cmd: list[str], env: dict[str, str], step: str, next_cmd: str, cwd: s
     if p.returncode != 0: fail(f"{step} failed: {_git_err(p)}", next_cmd, p.returncode)
     return p.stdout
 def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False) -> dict:
-    deadline = time.monotonic() + capacity_wait
+    deadline, started = time.monotonic() + capacity_wait, False
+    cap = lambda r: isinstance(r, str) and r in ("plane_inflight_cap", "lane_inflight_cap", "local_capacity", "workro_inflight_cap")
     while True:
-        p = sh(cmd, env)
+        if started and time.monotonic() >= deadline: break
+        started, p = True, sh(cmd, env)
         doc = parse_json(p.stdout)
         reason = doc.get("reason")
-        if allow_reroute and p.returncode and (doc.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"):
-            return doc
-        waitable = reason in ("ledger_submitted_saturated", "workro_inflight_cap") or (
-            reason not in ("no_legal_candidate", "all_lanes_failed") and any(item.get("reason") == "local_capacity" for item in (doc.get("excluded") or ()))
-        )
-        if not (p.returncode and capacity_wait and time.monotonic() < deadline and waitable):
-            break
+        if allow_reroute and p.returncode and (doc.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"): return doc
+        ex = [i.get("reason") if isinstance(i, dict) else None for i in (doc.get("excluded") or ())]
+        neutral = bool(ex) and any(cap(r) for r in ex) and all(cap(r) or r == "placement_constraint" for r in ex)
+        waitable = (isinstance(reason, str) and reason in ("ledger_submitted_saturated", "workro_inflight_cap")) or (reason == "no_legal_candidate" and neutral) or (isinstance(reason, str) and reason not in ("no_legal_candidate", "all_lanes_failed") and all(isinstance(r, str) for r in ex) and any(r == "local_capacity" for r in ex))
+        if not (p.returncode and capacity_wait and waitable and time.monotonic() < deadline): break
         time.sleep(min(0.25, max(0, deadline - time.monotonic())))
     if p.returncode != 0:
         detail = dispatch.format_failure_detail(doc, p)
