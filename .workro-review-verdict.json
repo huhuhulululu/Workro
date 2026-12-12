@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "7fd5c731ece95ffb3ea88da2f7fd5c4c0b5eca33",
+  "tip": "e46833754baadbb8c0aeb687d742ebc67d476858",
+  "diff_sha256": "865ce3d4b0af62479472dc2b636ddb1a015f7eeabb0769454106a5522e49e00c",
+  "verdict": "docs/quota-relay-faq.md:13 的等待规则会误导操作。批处理遇到顶层原因 ledger_submitted_saturated 或 workro_inflight_cap 时，即使没有任何候选排除项也会在预算内重试。候选排除项里的通道、平面或总数在途上限仅在顶层原因为 no_legal_candidate 时触发这条重试规则，例如 two_reviewer_families_unavailable 即使带有 plane_inflight_cap 也会停止。另请说明真正的 all_lanes_failed 会停止，有在途上限的备选通道会保留 no_legal_candidate 供驱动判断是否等待。"
+}
