@@ -163,7 +163,7 @@ class BatchGuardrailTests(unittest.TestCase):
                 self.assertEqual(shell2.call_count, 1)
                 self.assertIn(expected_text, err.getvalue())
 
-    def test_no_legal_candidate_waits_only_when_every_exclusion_is_inflight_capacity(self):
+    def test_no_legal_candidate_waits_when_any_exclusion_is_inflight_cap(self):
         plane = {
             "routed": False,
             "reason": "no_legal_candidate",
@@ -244,23 +244,31 @@ class BatchGuardrailTests(unittest.TestCase):
             self.assertEqual(shell.call_count, 1, err)
             return err
 
-        immediate({
-            "routed": False, "reason": "no_legal_candidate",
-            "excluded": [
+        for extra in ("capability_unrated", "previous_attempt_failed"):
+            body = {"routed": False, "reason": "no_legal_candidate", "excluded": [
                 {"cand": "grok-remote/grok-4.7", "reason": "plane_inflight_cap"},
-                {"cand": "codex-remote/gpt-6.2-sol", "reason": "capability_unrated"},
-            ],
-        })
-        immediate({
-            "routed": False, "reason": "no_legal_candidate",
-            "excluded": [
-                {"cand": "grok-remote/grok-4.7", "reason": "plane_inflight_cap"},
-                {"cand": "codex-remote/gpt-6.2-sol", "reason": "previous_attempt_failed"},
-            ],
-        })
+                {"cand": "codex-remote/gpt-6.2-sol", "reason": extra},
+            ]}
+            shell = Mock(side_effect=[subprocess.CompletedProcess([], 1, json.dumps(body), ""), ok])
+            caught, err, doc = invoke(shell, 3)
+            self.assertIsNone(caught, err)
+            self.assertTrue(doc["routed"])
+            self.assertEqual(shell.call_count, 2, extra)
+
         immediate({
             "routed": False, "reason": "no_legal_candidate",
             "excluded": [{"cand": "grok-local/grok-4", "reason": "capacity_exhausted"}],
+        })
+        immediate({
+            "routed": False, "reason": "no_legal_candidate",
+            "excluded": [{"cand": "grok-local/grok-4/acct-b1", "reason": "local_capacity"}],
+        })
+        immediate({
+            "routed": False, "reason": "no_legal_candidate",
+            "excluded": [
+                {"cand": "agy-cloud/gemini-2.5-pro", "reason": "review_placement_not_deliverable"},
+                {"cand": "grok-local/grok-4/acct-b1", "reason": "local_capacity"},
+            ],
         })
         immediate({"routed": False, "reason": "no_legal_candidate", "excluded": []})
         immediate({"routed": False, "reason": "no_legal_candidate"})
@@ -346,10 +354,24 @@ class BatchGuardrailTests(unittest.TestCase):
             self.assertNotIn("TypeError", err)
             self.assertNotIn("AttributeError", err)
 
-        immediate({
+        mixed_malformed = {
             "routed": False, "reason": "no_legal_candidate",
             "excluded": [
                 {"cand": "grok-remote/grok-4.7", "reason": "plane_inflight_cap"},
+                {"cand": "codex-local/gpt-5.4", "reason": "placement_constraint"},
+                {"cand": "codex-remote/gpt-6.2-sol", "reason": ["plane_inflight_cap"]},
+                {"cand": "agy-remote/model", "reason": {"kind": "plane_inflight_cap"}},
+                "not-a-row",
+            ],
+        }
+        shell = Mock(side_effect=[subprocess.CompletedProcess([], 1, json.dumps(mixed_malformed), ""), ok])
+        caught, err, doc = invoke(shell, 3)
+        self.assertIsNone(caught, err)
+        self.assertTrue(doc["routed"])
+        self.assertEqual(shell.call_count, 2)
+        immediate({
+            "routed": False, "reason": "no_legal_candidate",
+            "excluded": [
                 {"cand": "codex-local/gpt-5.4", "reason": "placement_constraint"},
                 {"cand": "codex-remote/gpt-6.2-sol", "reason": ["plane_inflight_cap"]},
                 {"cand": "agy-remote/model", "reason": {"kind": "plane_inflight_cap"}},
@@ -361,14 +383,42 @@ class BatchGuardrailTests(unittest.TestCase):
             "excluded": ["not-a-row", {"cand": "grok-local/grok-4", "reason": ["local_capacity"]}],
         })
         for extra in ("capacity_exhausted", "subscription_not_exhausted"):
-            immediate({
+            body = {
                 "routed": False, "reason": "no_legal_candidate",
                 "excluded": [
                     {"cand": "codex-local/gpt-5.4", "reason": "placement_constraint"},
                     {"cand": "grok-remote/grok-4.7", "reason": "plane_inflight_cap"},
                     {"cand": "codex-remote/gpt-6.2-sol", "reason": extra},
                 ],
-            })
+            }
+            shell = Mock(side_effect=[subprocess.CompletedProcess([], 1, json.dumps(body), ""), ok])
+            caught, err, doc = invoke(shell, 3)
+            self.assertIsNone(caught, err)
+            self.assertTrue(doc["routed"])
+            self.assertEqual(shell.call_count, 2, extra)
+
+    def test_track_c_review_no_legal_candidate_waits_on_plane_cap_rows(self):
+        evidence = (
+            '{"routed":false,"reason":"no_legal_candidate","excluded":['
+            '{"cand":"cursor-local/composer-2.5/aeef7c","reason":"capacity_exhausted"},'
+            '{"cand":"cursor-cloud/composer-2.5","reason":"lane_not_live"},'
+            '{"cand":"grok-local/grok-4.7","reason":"writer_family"},'
+            '{"cand":"grok-remote/grok-4.7","reason":"writer_family"},'
+            '{"cand":"agy-local/gemini-4-neon/9b8a96","reason":"capacity_exhausted"},'
+            '{"cand":"agy-native/gemini-4-neon","reason":"lane_not_live"},'
+            '{"cand":"agy-cloud/gemini-4-neon/9b8a96","reason":"capacity_exhausted"},'
+            '{"cand":"cursor-local/grok-4.7","reason":"writer_family"},'
+            '{"cand":"cursor-cloud/grok-4.7","reason":"writer_family"},'
+            '{"cand":"codex-local/gpt-6.2-sol","reason":"lane_not_live"},'
+            '{"cand":"codex-remote/gpt-6.2-sol","reason":"plane_inflight_cap"},'
+            '{"cand":"codex-remote-b/gpt-6.2-sol","reason":"plane_inflight_cap"}]}'
+        )
+        ok = subprocess.CompletedProcess([], 0, '{"routed":true}', "")
+        shell = Mock(side_effect=[subprocess.CompletedProcess([], 1, evidence, ""), ok])
+        with patch.dict(self.driver, {"sh": shell}), patch.object(self.driver["time"], "sleep"):
+            doc = self.driver["run_json"](["route"], {}, "cfg", "route run-tc4h-3-rev", ["status"], 3)
+        self.assertTrue(doc["routed"])
+        self.assertEqual(shell.call_count, 2)
 
     def test_driver_auto_reroutes_on_pre_submit_failure_without_human_message_and_handles_terminals(self):
         task_file = self.root / "task.md"
