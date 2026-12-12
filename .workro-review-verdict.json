@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "7fd5c731ece95ffb3ea88da2f7fd5c4c0b5eca33",
+  "tip": "9e9fb60e8d6c1a8a86236243a8a645c29cbff04c",
+  "diff_sha256": "dea8ae053af31c986d18c0fe60d91dbe497ebb9ae108e91fd33d920db01879f2",
+  "verdict": "docs/review-failover-faq.md:13 (also qualify line 4): The FAQ misstates human-wait handling. With waitingOnHuman=true, the remote review collector returns needs_human/waiting_on_human after one poll for both running and stopped reviewers. With waitingOnHuman=\"unknown\", running is polled again and stopped enters the verdict-branch check before any failover. Document the explicit human-wait case separately from the unknown case."
+}
