@@ -40,9 +40,9 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         reason = doc.get("reason")
         if allow_reroute and p.returncode and (doc.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"):
             return doc
-        waitable = reason in ("ledger_submitted_saturated", "workro_inflight_cap") or (
-            reason not in ("no_legal_candidate", "all_lanes_failed") and any(item.get("reason") == "local_capacity" for item in (doc.get("excluded") or ()))
-        )
+        ex, caps = doc.get("excluded") or (), {"plane_inflight_cap", "lane_inflight_cap", "local_capacity", "workro_inflight_cap"}
+        all_cap = bool(ex) and all(isinstance(i, dict) and i.get("reason") in caps for i in ex)
+        waitable = reason in ("ledger_submitted_saturated", "workro_inflight_cap") or (reason == "no_legal_candidate" and all_cap) or (reason not in ("no_legal_candidate", "all_lanes_failed") and any(i.get("reason") == "local_capacity" for i in ex))
         if not (p.returncode and capacity_wait and time.monotonic() < deadline and waitable):
             break
         time.sleep(min(0.25, max(0, deadline - time.monotonic())))

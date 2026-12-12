@@ -163,6 +163,119 @@ class BatchGuardrailTests(unittest.TestCase):
                 self.assertEqual(shell2.call_count, 1)
                 self.assertIn(expected_text, err.getvalue())
 
+    def test_no_legal_candidate_waits_only_when_every_exclusion_is_inflight_capacity(self):
+        plane = {
+            "routed": False,
+            "reason": "no_legal_candidate",
+            "excluded": [
+                {"cand": "grok-remote/grok-4.7", "reason": "plane_inflight_cap"},
+                {"cand": "codex-remote/gpt-6.2-sol", "reason": "plane_inflight_cap"},
+                {"cand": "codex-remote-b/gpt-6.2-sol", "reason": "plane_inflight_cap"},
+            ],
+        }
+        detail = (
+            "no_legal_candidate (grok-remote/grok-4.7: plane_inflight_cap, "
+            "codex-remote/gpt-6.2-sol: plane_inflight_cap, "
+            "codex-remote-b/gpt-6.2-sol: plane_inflight_cap)"
+        )
+        ok = subprocess.CompletedProcess([], 0, '{"routed":true}', "")
+
+        def invoke(shell, capacity_wait, *, monotonic=None, allow_reroute=False, sleep=None):
+            err = io.StringIO()
+            contexts = [
+                patch.dict(self.driver, {"sh": shell}),
+                patch.object(self.driver["time"], "sleep", sleep or Mock()),
+            ]
+            if monotonic is not None:
+                contexts.append(patch.object(self.driver["time"], "monotonic", monotonic))
+            with contextlib.ExitStack() as stack:
+                for item in contexts:
+                    stack.enter_context(item)
+                with contextlib.redirect_stderr(err):
+                    try:
+                        doc = self.driver["run_json"](
+                            ["route"], {}, "cfg", "route run-tc4g-2-impl", ["status"],
+                            capacity_wait, allow_reroute=allow_reroute,
+                        )
+                    except SystemExit as exc:
+                        return exc, err.getvalue(), None
+            return None, err.getvalue(), doc
+
+        shell = Mock(side_effect=[subprocess.CompletedProcess([], 1, json.dumps(plane), ""), ok])
+        caught, err, doc = invoke(shell, 3)
+        self.assertIsNone(caught, err)
+        self.assertTrue(doc["routed"])
+        self.assertEqual(shell.call_count, 2)
+
+        for reason in ("lane_inflight_cap", "local_capacity", "workro_inflight_cap"):
+            body = {"routed": False, "reason": "no_legal_candidate", "excluded": [
+                {"cand": "lane-a/model", "reason": reason},
+                {"cand": "lane-b/model", "reason": "plane_inflight_cap"},
+            ]}
+            shell = Mock(side_effect=[subprocess.CompletedProcess([], 1, json.dumps(body), ""), ok])
+            caught, err, doc = invoke(shell, 3)
+            self.assertIsNone(caught, err)
+            self.assertEqual(shell.call_count, 2, reason)
+
+        ticks = {"n": 0}
+
+        def mono():
+            ticks["n"] += 1
+            return 0.0 if ticks["n"] < 6 else 100.0
+
+        def bounded_sleep(_seconds):
+            bounded_sleep.n += 1
+            if bounded_sleep.n > 20:
+                raise AssertionError("capacity wait did not honor the deadline")
+
+        bounded_sleep.n = 0
+        shell = Mock(return_value=subprocess.CompletedProcess([], 1, json.dumps(plane), ""))
+        caught, err, doc = invoke(shell, 1, monotonic=mono, sleep=bounded_sleep)
+        self.assertEqual(caught.code, 1)
+        self.assertGreaterEqual(shell.call_count, 2)
+        self.assertLess(shell.call_count, 8)
+        self.assertGreaterEqual(bounded_sleep.n, 1)
+        self.assertIn(detail, err)
+
+        def immediate(payload, capacity_wait=3, **kwargs):
+            shell = Mock(return_value=subprocess.CompletedProcess([], 1, json.dumps(payload), ""))
+            caught, err, _doc = invoke(shell, capacity_wait, **kwargs)
+            self.assertEqual(getattr(caught, "code", None), 1, err)
+            self.assertEqual(shell.call_count, 1, err)
+            return err
+
+        immediate({
+            "routed": False, "reason": "no_legal_candidate",
+            "excluded": [
+                {"cand": "grok-remote/grok-4.7", "reason": "plane_inflight_cap"},
+                {"cand": "codex-remote/gpt-6.2-sol", "reason": "capability_unrated"},
+            ],
+        })
+        immediate({
+            "routed": False, "reason": "no_legal_candidate",
+            "excluded": [
+                {"cand": "grok-remote/grok-4.7", "reason": "plane_inflight_cap"},
+                {"cand": "codex-remote/gpt-6.2-sol", "reason": "previous_attempt_failed"},
+            ],
+        })
+        immediate({
+            "routed": False, "reason": "no_legal_candidate",
+            "excluded": [{"cand": "grok-local/grok-4", "reason": "capacity_exhausted"}],
+        })
+        immediate({"routed": False, "reason": "no_legal_candidate", "excluded": []})
+        immediate({"routed": False, "reason": "no_legal_candidate"})
+        self.assertIn(detail, immediate(plane, capacity_wait=0))
+        self.assertIn("all_lanes_failed", immediate({
+            "routed": False, "reason": "all_lanes_failed", "excluded": plane["excluded"],
+        }))
+
+        pre = {"failure_class": "pre_submit_failure", "reason": "pre_submit_failure", "excluded": plane["excluded"]}
+        shell = Mock(return_value=subprocess.CompletedProcess([], 1, json.dumps(pre), ""))
+        caught, err, doc = invoke(shell, 3, allow_reroute=True)
+        self.assertIsNone(caught, err)
+        self.assertEqual(shell.call_count, 1)
+        self.assertEqual(doc["reason"], "pre_submit_failure")
+
     def test_driver_auto_reroutes_on_pre_submit_failure_without_human_message_and_handles_terminals(self):
         task_file = self.root / "task.md"
         task_file.write_text("Implement fixture change.\n", encoding="utf-8")
