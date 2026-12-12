@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "91d305ec52d78a136975f4e3dce3843eac82007d",
+  "tip": "2b4c06550fade04de9055838eb739afb79ceee6e",
+  "diff_sha256": "52957ee60b9890a455acdea36d580ae47f453a1bac5ccad1871ca0ca32a5ed4b",
+  "verdict": "[P2] docs/stuck-stop.md:9 — Output spin measures the last configured number of observations. With four required, a 90-second limit, and unchanged observations at 0, 80, 85, 89, and 90 seconds, the last four span 10 seconds and decide_stop returns continue. The guide measures from the start of the full unchanged streak and would predict an output-spin stop.\n\n[P2] docs/stuck-stop.md:15 — The listed changes reset different checks. Four failures of the same command with unchanged files still trigger command spin even when output and commit change on every observation. Four observations spanning 90 seconds with unchanged output, files, and commit still trigger output spin even when commands differ and succeed. The guide promises continuation in both cases."
+}
