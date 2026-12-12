@@ -625,6 +625,55 @@ class RouteBoundaryTest(unittest.TestCase):
                 account["windows"] = {"5h": 0, "7d": 0}
         self.assertEqual(self.run_route()["account"], "acct-paid")
 
+    def test_paid_path_rejects_unpaid_or_not_enough_when_subscriptions_exhausted(self):
+        from workro.route import (
+            AccountReading, may_choose_paid, parse_accounts, parse_paid_register, parse_windows_spec,
+        )
+
+        for account in self.x["snapshot"]["accounts"]:
+            if account["group"] == "openai" and account["paid"] is False:
+                account.update(state="exhausted", windows={"5h": 0, "7d": 0})
+        paid = next(account for account in self.x["snapshot"]["accounts"] if account["account"] == "acct-paid")
+        # Windows stay positive so only the paid/enough guard can reject this row.
+        paid.update(state="exhausted", windows={"5h": 100, "7d": 100})
+        chosen = self.run_route()
+        self.assertEqual(chosen.get("account"), "acct-b1", chosen)
+        self.assertIn(
+            {"cand": "codex-local/gpt-5.4/acct-paid", "reason": "capacity_exhausted"},
+            chosen["excluded"],
+        )
+
+        routing = self.x["config"]["routing"]
+        parsed = parse_accounts(self.x["snapshot"]["accounts"], routing, self.x["config"]["lanes"])
+        reading = next(item for item in parsed if item.account == "acct-paid")
+        members = tuple(routing["group_members"]["openai"])
+        paid_register = parse_paid_register(routing)
+        windows_spec = parse_windows_spec(routing)
+        groups = routing["groups"]
+        self.assertFalse(may_choose_paid(reading, parsed, members, paid_register, windows_spec, groups))
+
+        for state in ("unknown", "exhausted"):
+            blocked = AccountReading(
+                reading.lane, reading.account, reading.family, reading.group,
+                True, state, reading.windows,
+            )
+            altered = tuple(blocked if item.account == "acct-paid" else item for item in parsed)
+            self.assertFalse(
+                may_choose_paid(blocked, altered, members, paid_register, windows_spec, groups),
+                state,
+            )
+
+        unpaid = AccountReading(
+            reading.lane, reading.account, reading.family, reading.group,
+            False, "exhausted", reading.windows,
+        )
+        altered = tuple(unpaid if item.account == "acct-paid" else item for item in parsed)
+        self.assertFalse(
+            may_choose_paid(
+                unpaid, altered, members + ("acct-paid",), paid_register, windows_spec, groups,
+            )
+        )
+
     def test_optional_rating_bundle_fields_do_not_break_paid_gate(self):
         for account in self.x["snapshot"]["accounts"]:
             if account["group"] == "openai" and account["paid"] is False:
