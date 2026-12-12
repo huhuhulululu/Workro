@@ -48,25 +48,20 @@ _SECTION_FIELDS = {
     "models": ("provider", "model"),
     "usage": ("id",),
 }
+_HEALTHY_STATES = {"ok", "active", "healthy"}
+_QUOTA_FLAGS = ("revoked", "unhealthy", "needssignin")
+_ROLL_FIELDS = ("calls", "ok_calls", "failed_calls", "auto_calls")
+_SOURCE_NAMES = ("quota", "models", "usage")
 
 RunnerFn = Callable[
     [Sequence[str], float, int, Optional[Mapping[str, str]]],
     Tuple[Optional[int], str, Optional[str]],
 ]
-
-
 def now_utc() -> datetime:
-    """Return current UTC datetime."""
     return datetime.now(timezone.utc)
-
-
 def iso(dt: Optional[datetime]) -> Optional[str]:
-    """Format a datetime as UTC ISO-8601 seconds string, or None."""
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt else None
-
-
 def parse_time(s: Any) -> Optional[datetime]:
-    """Parse an ISO-like timestamp into UTC datetime; reject pre-2000 or invalid."""
     if not isinstance(s, str) or not s:
         return None
     m = _TIME_RE.match(s.strip())
@@ -79,71 +74,46 @@ def parse_time(s: Any) -> Optional[datetime]:
     except ValueError:
         return None
     return None if dt.year < 2000 else dt
-
-
 def code(*parts: Any) -> str:
-    """Return a deterministic 6-hex-char digest over pipe-joined parts."""
     return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()[:6]
-
-
+def _redact(text: str) -> str:
+    return EMAIL_RE.sub("[redacted]", text)
 def scrub(v: Any) -> Any:
-    """Replace any email-shaped substring in string values as a final safeguard."""
     if isinstance(v, str):
-        return EMAIL_RE.sub("[redacted]", v)
+        return _redact(v)
     if isinstance(v, dict):
         return {k: scrub(x) for k, x in v.items()}
     if isinstance(v, list):
         return [scrub(x) for x in v]
     return v
-
-
-def _redact(text: str) -> str:
-    return EMAIL_RE.sub("[redacted]", text)
-
-
 def row(
     channel: Any, account: Any, window: Any, remaining: Any, resets_at: Any,
     held: Any, read_at: Any, origin: Any, **extra: Any,
 ) -> Dict[str, Any]:
-    """Construct a normalized measured quota row."""
     body = {
         "channel": channel, "account": account, "window": window, "remaining": remaining,
         "resets_at": resets_at, "held": held, "read_at": read_at, "source": "measured", "origin": origin,
     }
     body.update(extra)
     return body
-
-
 def unknown_row(
     origin: Any, channel: Any, reason: Any, *, read_at: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Construct a normalized unknown quota row for failed/unreadable sources."""
     return row(
         channel, None, None, None, None, None,
-        read_at if read_at is not None else iso(now_utc()), origin,
-        source="unknown", error=reason,
+        read_at if read_at is not None else iso(now_utc()), origin, source="unknown", error=reason,
     )
-
-
 def load_json(text: str) -> Any:
-    """Parse JSON text or raise RuntimeError on invalid JSON."""
     try:
         return json.loads(text)
     except ValueError:
         raise RuntimeError("corrupt JSON") from None
-
-
 def _finite(val: Any) -> Optional[float]:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
     num = float(val)
-    if num != num or num == float("inf") or num == float("-inf"):
-        return None
-    return num
-
-
+    return None if not math.isfinite(num) else num
 def parse_balance(s: Any) -> Optional[float]:
-    """Parse a numeric or currency-formatted balance; 0/0.0 is preserved, None/bool/NaN/Inf -> None."""
     if s is None or isinstance(s, bool):
         return None
     if isinstance(s, (int, float)):
@@ -158,129 +128,101 @@ def parse_balance(s: Any) -> Optional[float]:
     except ValueError:
         return None
     return -val if neg else val
-
-
 def _flag_true(val: Any) -> bool:
-    if val is True or (type(val) is int and val == 1):
-        return True
-    return isinstance(val, str) and val.strip().lower() in ("true", "yes", "1")
-
-
+    return val is True or (type(val) is int and val == 1) or (
+        isinstance(val, str) and val.strip().lower() in ("true", "yes", "1")
+    )
+def _folded_keys(obj: Mapping[str, Any]) -> Dict[str, Any]:
+    seen: Dict[str, Any] = {}
+    for key, val in obj.items():
+        seen.setdefault(str(key).lower().replace("-", "").replace("_", ""), val)
+    return seen
+def _error_unhealthy(err: Any) -> bool:
+    if isinstance(err, str):
+        return err.strip().lower() not in ("", "ok", "none")
+    return err not in (None, False, 0)
 def _quota_row_unhealthy(entry: Mapping[str, Any]) -> bool:
-    """Revoked, unhealthy, needs-sign-in, or a non-ok error/status fails closed."""
     blobs: List[Mapping[str, Any]] = [entry]
     windows = entry.get("windows")
     if isinstance(windows, list):
         blobs.extend(item for item in windows if isinstance(item, dict))
-    healthy = {"ok", "active", "healthy"}
-    for obj in blobs:
-        seen: Dict[str, Any] = {}
-        for key, val in obj.items():
-            seen.setdefault(str(key).lower().replace("-", "").replace("_", ""), val)
-        if any(_flag_true(seen[name]) for name in ("revoked", "unhealthy", "needssignin") if name in seen):
+    for seen in (_folded_keys(obj) for obj in blobs):
+        if any(_flag_true(seen[name]) for name in _QUOTA_FLAGS if name in seen):
             return True
-        if "status" in seen and (
-            not isinstance(seen["status"], str) or seen["status"].strip().lower() not in healthy
-        ):
+        status = seen.get("status")
+        if "status" in seen and (not isinstance(status, str) or status.strip().lower() not in _HEALTHY_STATES):
             return True
-        if "error" in seen:
-            err = seen["error"]
-            text = err.strip().lower() if isinstance(err, str) else None
-            bad_text = text is not None and text not in ("", "ok", "none")
-            bad_other = text is None and err not in (None, False, 0)
-            if bad_text or bad_other:
-                return True
+        if "error" in seen and _error_unhealthy(seen["error"]):
+            return True
     return False
-
-
-def _mark_unhealthy(extra: Dict[str, Any], entry: Mapping[str, Any]) -> Dict[str, Any]:
-    if _quota_row_unhealthy(entry):
-        extra["unhealthy"] = True
-    return extra
-
-
 def _append_measured(
     rows: List[Dict[str, Any]], ch: Any, acct: Any, window: Any, remaining: Any,
     resets: Any, held: Any, read_at: Any, origin: str, entry: Mapping[str, Any],
     expired: bool, extra: Dict[str, Any],
 ) -> None:
-    payload = _mark_unhealthy(extra, entry)
+    if _quota_row_unhealthy(entry):
+        extra["unhealthy"] = True
     if expired:
-        payload["held_why"] = "until"
-    rows.append(row(ch, acct, window, remaining, resets, held, read_at, origin, **payload))
-
-
+        extra["held_why"] = "until"
+    rows.append(row(ch, acct, window, remaining, resets, held, read_at, origin, **extra))
+def _window_specs(entry: Mapping[str, Any], expired: bool) -> List[Tuple[Any, Any, Any, bool, Dict[str, Any]]]:
+    raw = entry.get("windows")
+    seq, keep_empty = (raw or [], True) if raw is None or isinstance(raw, list) else (raw, False)
+    specs: List[Tuple[Any, Any, Any, bool, Dict[str, Any]]] = []
+    for window in seq:
+        if not isinstance(window, dict):
+            continue
+        rem = window.get("remaining")
+        ratio = (
+            round(float(rem) / 100, 4)
+            if isinstance(rem, (int, float)) and not isinstance(rem, bool) else None
+        )
+        specs.append((
+            str(window.get("name") or "?"), ratio, iso(parse_time(window.get("resetsAt"))),
+            bool(expired or (ratio is not None and ratio <= 0)), {"kind": "subscription"},
+        ))
+    if keep_empty and not specs:
+        specs.append((None, None, None, bool(expired), {"kind": "subscription"}))
+    return specs
 def norm_quota(
     entries: Any, origin: str, *, channel_of: Optional[Mapping[str, str]] = None,
     now: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
-    """Normalize gateway quota JSON entries into measured quota rows."""
     if not isinstance(entries, list):
         raise RuntimeError("JSON payload is not a list")
-    ch_map = channel_of or {}
-    rows: List[Dict[str, Any]] = []
-    seen: Dict[Tuple[str, Any], int] = {}
+    ch_map, rows, seen = channel_of or {}, [], {}
     ref_now = now if now is not None else now_utc()
     for entry in entries:
         if not isinstance(entry, dict):
             continue
         prov = str(entry.get("provider") or "?")
-        ch = ch_map.get(prov, prov)
         ident = entry.get("user")
         if not ident:
             name = entry.get("name")
             n = seen.get((prov, name), 0)
             seen[(prov, name)] = n + 1
             ident = "%s#%d" % (name, n)
-        acct = code(prov, ident)
         until = parse_time(entry.get("until"))
         expired = bool(until and until < ref_now)
-        read_at = iso(parse_time(entry.get("readAt")))
+        read_at, acct, ch = iso(parse_time(entry.get("readAt"))), code(prov, ident), ch_map.get(prov, prov)
         if entry.get("kind") == "balance":
             bal = parse_balance(entry.get("balance"))
-            _append_measured(
-                rows, ch, acct, "balance", None, None,
-                bool(expired or (bal is not None and bal <= 0)),
-                read_at, origin, entry, expired, {"balance": bal, "kind": "balance"},
-            )
-            continue
-        raw_windows = entry.get("windows")
-        if raw_windows is None or isinstance(raw_windows, list):
-            seq, keep_empty = raw_windows or [], True
+            specs = [(
+                "balance", None, None, bool(expired or (bal is not None and bal <= 0)),
+                {"balance": bal, "kind": "balance"},
+            )]
         else:
-            seq, keep_empty = raw_windows, False
-        produced = 0
-        for window in seq:
-            if not isinstance(window, dict):
-                continue
-            rem = window.get("remaining")
-            ratio = (
-                round(float(rem) / 100, 4)
-                if isinstance(rem, (int, float)) and not isinstance(rem, bool) else None
-            )
+            specs = _window_specs(entry, expired)
+        for window, remaining, resets, held, extra in specs:
             _append_measured(
-                rows, ch, acct, str(window.get("name") or "?"), ratio,
-                iso(parse_time(window.get("resetsAt"))),
-                bool(expired or (ratio is not None and ratio <= 0)),
-                read_at, origin, entry, expired, {"kind": "subscription"},
-            )
-            produced += 1
-        if keep_empty and produced == 0:
-            _append_measured(
-                rows, ch, acct, None, None, None, bool(expired),
-                read_at, origin, entry, expired, {"kind": "subscription"},
+                rows, ch, acct, window, remaining, resets, held, read_at, origin, entry, expired, extra,
             )
     return rows
-
-
 def _agy_account_token(value: Any) -> Optional[str]:
     if type(value) is str and value != "unknown" and strict_reading_token(value):
         return value
     return None
-
-
 def _agy_lane_account(config_dir: Path) -> Tuple[Optional[str], Optional[str]]:
-    """One shared agy account_ref from lanes.json, or an error when it is not unique."""
     try:
         doc = read_optional_config_object(Path(config_dir) / "lanes.json")
     except ConfigFileError:
@@ -303,10 +245,12 @@ def _agy_lane_account(config_dir: Path) -> Tuple[Optional[str], Optional[str]]:
     if len(found) == 1:
         return found[0], None
     return (None, "agy_account_ambiguous") if found else (None, None)
-
-
+def _subscription_row(
+    channel: str, account: Any, window: Any, remaining: Any, resets: Any,
+    held: bool, read_at: Any, origin: str,
+) -> Dict[str, Any]:
+    return row(channel, account, window, remaining, resets, held, read_at, origin, kind="subscription")
 def norm_agy_usage(doc: Any, *, origin: str, read_at: str, account: str) -> List[Dict[str, Any]]:
-    """Normalize `agy -p /usage --output-format json` into subscription rows."""
     if _agy_account_token(account) is None:
         raise RuntimeError("agy_account")
     if not isinstance(doc, dict) or doc.get("status") != "SUCCESS":
@@ -324,32 +268,21 @@ def norm_agy_usage(doc: Any, *, origin: str, read_at: str, account: str) -> List
         buckets = group.get("buckets")
         seq = [b for b in buckets if isinstance(b, dict)] if isinstance(buckets, list) else []
         if not seq:
-            rows.append(row(
-                "agy", account, "%s/" % gname, None, None, False, read_at, origin, kind="subscription",
-            ))
+            rows.append(_subscription_row("agy", account, "%s/" % gname, None, None, False, read_at, origin))
             continue
         for bucket in seq:
             num = _finite(bucket.get("remaining_fraction"))
             rem = None if num is None else round(num, 4)
             reset = bucket.get("reset_time")
-            rows.append(row(
+            rows.append(_subscription_row(
                 "agy", account, "%s/%s" % (gname, bucket.get("window")), rem,
-                reset if isinstance(reset, str) else None,
-                rem is not None and rem <= 0, read_at, origin, kind="subscription",
+                reset if isinstance(reset, str) else None, rem is not None and rem <= 0, read_at, origin,
             ))
     return rows
-
-
 def parse_models(
     text: str, *, gateways: Iterable[str] = (), not_providers: Iterable[str] = DEFAULT_NOT_PROVIDERS,
 ) -> List[Dict[str, str]]:
-    """Parse two-space indented gateway model lines into provider/model dicts.
-
-    Strips any configured gateway prefix from `<gateway>/<provider>/<model>` lines
-    and skips non-provider routing prefixes (default: `group`, `auto`).
-    """
-    gateway_set, blocked = set(gateways), set(not_providers)
-    out: List[Dict[str, str]] = []
+    gateway_set, blocked, out = set(gateways), set(not_providers), []
     for line in text.splitlines():
         m = _MODEL_LINE_RE.match(line + " ")
         if not m:
@@ -366,10 +299,20 @@ def parse_models(
     if not out:
         raise RuntimeError("model catalog is empty or unrecognized")
     return out
-
-
+def _usage_record(rec: Mapping[str, Any], stamp: datetime) -> Dict[str, Any]:
+    try:
+        cost = float(rec.get("cost_usd") or 0)
+    except ValueError:
+        cost = 0.0
+    return {
+        "id": code(rec.get("request_id") or "", rec.get("time"), rec.get("model")),
+        "t": iso(stamp), "p": rec.get("provider") or "?", "m": rec.get("model") or "?",
+        "rp": (rec.get("requested_model") or "").split("/", 1)[0],
+        "ok": rec.get("status") == "200" and rec.get("error") == "false",
+        "c": round(cost, 6),
+        "auto": rec.get("swapped") == "true" or rec.get("handed_on") == "true",
+    }
 def parse_usage(text: str) -> List[Dict[str, Any]]:
-    """Parse gateway usage CSV text into normalized usage rows."""
     if not isinstance(text, str) or "\x00" in text:
         raise RuntimeError("malformed usage CSV")
     try:
@@ -377,32 +320,15 @@ def parse_usage(text: str) -> List[Dict[str, Any]]:
         names = reader.fieldnames
         if not names or "provider" not in names or "time" not in names:
             raise RuntimeError("usage CSV missing required header")
-        out: List[Dict[str, Any]] = []
+        out = []
         for rec in reader:
             stamp = parse_time(rec.get("time"))
-            if not stamp:
-                continue
-            try:
-                cost = float(rec.get("cost_usd") or 0)
-            except ValueError:
-                cost = 0.0
-            out.append({
-                "id": code(rec.get("request_id") or "", rec.get("time"), rec.get("model")),
-                "t": iso(stamp),
-                "p": rec.get("provider") or "?",
-                "m": rec.get("model") or "?",
-                "rp": (rec.get("requested_model") or "").split("/", 1)[0],
-                "ok": rec.get("status") == "200" and rec.get("error") == "false",
-                "c": round(cost, 6),
-                "auto": rec.get("swapped") == "true" or rec.get("handed_on") == "true",
-            })
+            if stamp:
+                out.append(_usage_record(rec, stamp))
     except csv.Error as exc:
         raise RuntimeError("malformed usage CSV") from exc
     return out
-
-
 def usage_stats(usage_rows: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    """Aggregate per-provider call count, cost, failure count, and last_ok timestamp."""
     st: Dict[str, Dict[str, Any]] = {}
     for rec in usage_rows:
         bucket = st.setdefault(rec["p"], {"calls": 0, "cost": 0.0, "fail": 0, "last_ok": None})
@@ -413,40 +339,26 @@ def usage_stats(usage_rows: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, 
         else:
             bucket["fail"] += 1
     return st
+def _matches(pattern: re.Pattern) -> Callable[[Any], bool]:
+    return lambda value: type(value) is str and bool(pattern.fullmatch(value))
 
-
+_is_valid_window = _matches(_WINDOW_RE)
+_is_valid_label = _matches(_SAFE_LABEL_RE)
 def _is_valid_timeout(value: Any) -> bool:
     return (
         not isinstance(value, bool) and isinstance(value, (int, float))
         and math.isfinite(value) and 0 < float(value) <= MAX_TIMEOUT_S
     )
-
-
 def _is_valid_max_output_bytes(value: Any) -> bool:
     return type(value) is int and 1 <= value <= MAX_OUTPUT_BYTES_LIMIT
-
-
-def _is_valid_window(value: Any) -> bool:
-    return type(value) is str and bool(_WINDOW_RE.fullmatch(value))
-
-
-def _is_valid_label(value: Any) -> bool:
-    return type(value) is str and bool(_SAFE_LABEL_RE.fullmatch(value))
-
-
 def _has_disallowed_arg_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
-
-
 def _strict_text(value: Any) -> bool:
     return (
         type(value) is str and bool(value) and value == value.strip()
         and not _has_disallowed_arg_chars(value)
     )
-
-
 def validate_gateway_argv(raw: Any) -> Tuple[Optional[Tuple[str, ...]], Optional[str]]:
-    """Validate configured gateway command (single path or argv list), fail-closed."""
     if raw is None:
         return None, "missing_gateway_cmd"
     if isinstance(raw, str):
@@ -455,96 +367,57 @@ def validate_gateway_argv(raw: Any) -> Tuple[Optional[Tuple[str, ...]], Optional
         items = raw
     else:
         return None, "invalid_gateway_cmd"
-    if not items or not keyallow._is_strict_command(items[0]):
+    tail_bad = any(type(tok) is not str or not tok or _has_disallowed_arg_chars(tok) for tok in items[1:])
+    if not items or not keyallow._is_strict_command(items[0]) or tail_bad:
         return None, "invalid_gateway_cmd"
-    out = [items[0]]
-    for tok in items[1:]:
-        if type(tok) is not str or not tok or _has_disallowed_arg_chars(tok):
-            return None, "invalid_gateway_cmd"
-        out.append(tok)
-    return tuple(out), None
-
-
+    return tuple(items), None
 def _validate_str_list(raw: Any) -> Optional[Tuple[str, ...]]:
-    if not isinstance(raw, (list, tuple)):
+    if not isinstance(raw, (list, tuple)) or any(not _strict_text(item) for item in raw):
         return None
-    out: List[str] = []
-    for item in raw:
-        if not _strict_text(item):
-            return None
-        out.append(item)
-    return tuple(out)
-
-
+    return tuple(raw)
 def _validate_str_mapping(raw: Any) -> Optional[Dict[str, str]]:
-    if type(raw) is not dict:
+    if type(raw) is not dict or any(not _strict_text(k) or not _strict_text(v) for k, v in raw.items()):
         return None
-    out: Dict[str, str] = {}
-    for key, val in raw.items():
-        if not _strict_text(key) or not _strict_text(val):
-            return None
-        out[key] = val
-    return out
-
-
+    return dict(raw)
 def _present(doc: Mapping[str, Any], key: str, default: Any, parse: Callable[[Any], Any], error: str):
     if key not in doc:
         return default, None
     parsed = parse(doc[key])
-    if parsed is None:
-        return None, error
-    return parsed, None
-
-
+    return (None, error) if parsed is None else (parsed, None)
 def _when(check: Callable[[Any], bool], coerce: Optional[Callable[[Any], Any]] = None) -> Callable[[Any], Any]:
     def parse(raw: Any) -> Any:
         if not check(raw):
             return None
         return raw if coerce is None else coerce(raw)
     return parse
-
-
-def load_gateway_snapshot_config(
-    config_dir: Optional[Union[str, Path]] = None, env: Optional[Mapping[str, str]] = None,
-) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Load gateway snapshot settings from WORKRO_CONFIG_DIR/config.json (fail-closed)."""
-    cfg_path = resolve_config_dir(config_dir=config_dir, env=env) / "config.json"
-    try:
-        doc = read_config_object(cfg_path)
-    except ConfigFileError as exc:
-        if exc.kind == "missing":
-            return None, "missing_gateway_config"
-        if exc.kind == "config_dir_invalid":
-            try:
-                os.lstat(cfg_path)
-            except FileNotFoundError:
-                return None, "missing_gateway_config"
-            except OSError:
-                pass
-        return None, "invalid_gateway_config"
-
+def _config_failure(cfg_path: Path, exc: ConfigFileError) -> str:
+    if exc.kind == "missing":
+        return "missing_gateway_config"
+    if exc.kind == "config_dir_invalid":
+        try:
+            os.lstat(cfg_path)
+        except FileNotFoundError:
+            return "missing_gateway_config"
+        except OSError:
+            pass
+    return "invalid_gateway_config"
+def _configured_argv(doc: Mapping[str, Any]) -> Tuple[Optional[Tuple[str, ...]], Optional[str]]:
     if "gateway_argv" in doc:
-        argv, argv_err = validate_gateway_argv(doc["gateway_argv"])
-    elif "gateway_cmd" in doc:
-        argv, argv_err = validate_gateway_argv(doc["gateway_cmd"])
-    else:
-        return None, "missing_gateway_cmd"
-    if argv_err or argv is None:
-        return None, argv_err or "invalid_gateway_cmd"
-
-    gateways: Tuple[str, ...] = ()
+        return validate_gateway_argv(doc["gateway_argv"])
+    if "gateway_cmd" in doc:
+        return validate_gateway_argv(doc["gateway_cmd"])
+    return None, "missing_gateway_cmd"
+def _gateway_names(doc: Mapping[str, Any]) -> Tuple[Optional[Tuple[str, ...]], Optional[str]]:
     if "gateway_gateways" in doc:
-        parsed_gw = _validate_str_list(doc["gateway_gateways"])
-        if parsed_gw is None:
-            return None, "invalid_gateway_gateways"
-        gateways = parsed_gw
-    elif "gateway_prefix" in doc and doc["gateway_prefix"] is not None:
+        parsed = _validate_str_list(doc["gateway_gateways"])
+        return (None, "invalid_gateway_gateways") if parsed is None else (parsed, None)
+    if "gateway_prefix" in doc and doc["gateway_prefix"] is not None:
         prefix = doc["gateway_prefix"]
         if not keyallow._is_strict_token(prefix):
             return None, "invalid_gateway_prefix"
-        gateways = (prefix,)
-
-    chosen: Dict[str, Any] = {}
+        return (prefix,), None
+    return (), None
+def _optional_settings(doc: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     specs = (
         ("gateway_not_providers", "not_providers", tuple(sorted(DEFAULT_NOT_PROVIDERS)), _validate_str_list, "invalid_gateway_not_providers"),
         ("gateway_channel_of", "channel_of", {}, _validate_str_mapping, "invalid_gateway_channel_of"),
@@ -554,70 +427,71 @@ def load_gateway_snapshot_config(
         ("gateway_timeout_s", "timeout_s", DEFAULT_TIMEOUT_S, _when(_is_valid_timeout, float), "invalid_timeout"),
         ("gateway_max_output_bytes", "max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES, _when(_is_valid_max_output_bytes), "invalid_max_output_bytes"),
     )
+    chosen: Dict[str, Any] = {}
     for key, dest, default, parse, error in specs:
         value, err = _present(doc, key, default, parse, error)
         if err:
             return None, err
         chosen[dest] = value
-
-    agy_enabled = "agy_quota_argv" in doc
-    agy_argv: Optional[Tuple[str, ...]] = None
-    agy_error: Optional[str] = None
-    agy_account: Optional[str] = None
-    if agy_enabled:
-        agy_argv, agy_error = validate_gateway_argv(doc["agy_quota_argv"])
-        if "agy_quota_account" in doc:
-            agy_account = _agy_account_token(doc["agy_quota_account"])
-            if agy_account is None and not agy_error:
-                agy_error = "invalid_agy_quota_account"
-        else:
-            agy_account, lane_err = _agy_lane_account(cfg_path.parent)
-            if not agy_error:
-                agy_error = lane_err or (None if agy_account else "agy_account_missing")
-
+    return chosen, None
+def _agy_settings(
+    doc: Mapping[str, Any], config_dir: Path,
+) -> Tuple[bool, Optional[Tuple[str, ...]], Optional[str], Optional[str]]:
+    if "agy_quota_argv" not in doc:
+        return False, None, None, None
+    agy_argv, agy_error = validate_gateway_argv(doc["agy_quota_argv"])
+    if "agy_quota_account" in doc:
+        agy_account = _agy_account_token(doc["agy_quota_account"])
+        if agy_account is None and not agy_error:
+            agy_error = "invalid_agy_quota_account"
+    else:
+        agy_account, lane_err = _agy_lane_account(config_dir)
+        if not agy_error:
+            agy_error = lane_err or (None if agy_account else "agy_account_missing")
+    return True, agy_argv, agy_error, agy_account
+def load_gateway_snapshot_config(
+    config_dir: Optional[Union[str, Path]] = None, env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    cfg_path = resolve_config_dir(config_dir=config_dir, env=env) / "config.json"
+    try:
+        doc = read_config_object(cfg_path)
+    except ConfigFileError as exc:
+        return None, _config_failure(cfg_path, exc)
+    argv, argv_err = _configured_argv(doc)
+    if argv_err or argv is None:
+        return None, argv_err or "invalid_gateway_cmd"
+    gateways, gw_err = _gateway_names(doc)
+    if gw_err or gateways is None:
+        return None, gw_err or "invalid_gateway_gateways"
+    chosen, field_err = _optional_settings(doc)
+    if field_err or chosen is None:
+        return None, field_err or "invalid_gateway_config"
+    agy_enabled, agy_argv, agy_error, agy_account = _agy_settings(doc, cfg_path.parent)
     return {
-        "gateway_argv": argv,
-        "agy_enabled": agy_enabled,
-        "agy_argv": agy_argv,
-        "agy_error": agy_error,
-        "agy_account": agy_account,
-        "gateways": gateways,
-        "not_providers": chosen["not_providers"],
-        "channel_of": chosen["channel_of"],
-        "subscription_providers": chosen["subscription_providers"],
-        "window": chosen["window"],
-        "origin": chosen["origin"],
-        "timeout_s": chosen["timeout_s"],
+        "gateway_argv": argv, "agy_enabled": agy_enabled, "agy_argv": agy_argv,
+        "agy_error": agy_error, "agy_account": agy_account, "gateways": gateways,
+        "not_providers": chosen["not_providers"], "channel_of": chosen["channel_of"],
+        "subscription_providers": chosen["subscription_providers"], "window": chosen["window"],
+        "origin": chosen["origin"], "timeout_s": chosen["timeout_s"],
         "max_output_bytes": chosen["max_output_bytes"],
     }, None
-
-
 def _os_error_label(exc: BaseException) -> str:
     if isinstance(exc, FileNotFoundError):
         return "command_not_found"
-    if isinstance(exc, PermissionError):
-        return "exec_failed"
-    return "exec_error"
-
-
+    return "exec_failed" if isinstance(exc, PermissionError) else "exec_error"
 def _run_bounded(
     argv: Sequence[str], timeout_s: float, max_output_bytes: int,
     env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Optional[int], str, Optional[str]]:
-    """Run argv directly (shell=False) with strict timeout and stdout byte cap."""
-    proc_env = dict(env) if env is not None else None
     try:
         proc = subprocess.Popen(
             list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, env=proc_env, shell=False,
+            stderr=subprocess.DEVNULL, env=None if env is None else dict(env), shell=False,
         )
     except OSError as exc:
         return None, "", _os_error_label(exc)
-
     assert proc.stdout is not None
-    deadline = time.monotonic() + timeout_s
-    buf = bytearray()
-    sel = selectors.DefaultSelector()
+    deadline, buf, sel = time.monotonic() + timeout_s, bytearray(), selectors.DefaultSelector()
 
     def stop(reason: str) -> Tuple[Optional[int], str, str]:
         proc.kill()
@@ -652,13 +526,10 @@ def _run_bounded(
         return rc, buf.decode("utf-8", errors="strict"), None
     except UnicodeDecodeError:
         return rc, "", "invalid_utf8"
-
-
 def _invoke_source(
     exec_fn: RunnerFn, argv: Sequence[str], timeout_s: float, max_output_bytes: int,
     env: Optional[Mapping[str, str]],
 ) -> Tuple[Optional[str], Optional[str]]:
-    """Invoke a single gateway subcommand and validate exit status and output size."""
     try:
         result = exec_fn(argv, timeout_s, max_output_bytes, env)
     except subprocess.TimeoutExpired:
@@ -679,26 +550,23 @@ def _invoke_source(
     if len(stdout.encode("utf-8", errors="replace")) > max_output_bytes:
         return None, "output_too_large"
     return stdout, None
-
-
 def _status(status: str, error: Optional[str]) -> Dict[str, Any]:
     return {"status": status, "error": error}
-
-
+def _snapshot_body(
+    read_at: Optional[str], origin: Any, window: Any, status: str, quota: Any,
+    models: Any, usage: Any, sources: Mapping[str, Any],
+) -> Dict[str, Any]:
+    return {
+        "read_at": read_at, "origin": origin, "window": window, "status": status,
+        "quota": quota, "models": models, "usage": usage, "sources": sources,
+    }
 def _all_unknown_snapshot(read_at: Optional[str], origin: str, window: str, error: str) -> Dict[str, Any]:
     clean = _redact(error)
-    return {
-        "read_at": read_at,
-        "origin": origin,
-        "window": window,
-        "status": "unknown",
-        "quota": [unknown_row(origin, "*", clean, read_at=read_at)],
-        "models": None,
-        "usage": None,
-        "sources": {name: _status("unknown", clean) for name in ("quota", "models", "usage")},
-    }
-
-
+    return _snapshot_body(
+        read_at, origin, window, "unknown",
+        [unknown_row(origin, "*", clean, read_at=read_at)], None, None,
+        {name: _status("unknown", clean) for name in _SOURCE_NAMES},
+    )
 def _reject_snapshot(read_at: Optional[str], origin: Any, window: Any, error: str) -> Dict[str, Any]:
     return _all_unknown_snapshot(
         read_at,
@@ -706,57 +574,59 @@ def _reject_snapshot(read_at: Optional[str], origin: Any, window: Any, error: st
         window if _is_valid_window(window) else DEFAULT_USAGE_WINDOW,
         error,
     )
-
-
 def _fail_section(reason: str, fail: Optional[Callable[[str], Any]]) -> Tuple[Any, Dict[str, Any]]:
     clean = _redact(reason)
     return (None if fail is None else fail(clean)), _status("unknown", clean)
-
-
 def _load_section(
     exec_fn: RunnerFn, argv: Sequence[str], timeout_s: float, max_output_bytes: int,
     env: Optional[Mapping[str, str]], parse: Callable[[str], Any], fetch_err: str,
     parse_err: str, fail: Optional[Callable[[str], Any]],
 ) -> Tuple[Any, Dict[str, Any]]:
     out, err = _invoke_source(exec_fn, argv, float(timeout_s), max_output_bytes, env)
-    if err is None and out is not None:
-        try:
-            return parse(out), _status("ok", None)
-        except Exception as exc:
-            reason = str(exc) if isinstance(exc, RuntimeError) else parse_err
-            return _fail_section(reason, fail)
-    return _fail_section(err or fetch_err, fail)
-
-
+    if err is not None or out is None:
+        return _fail_section(err or fetch_err, fail)
+    try:
+        return parse(out), _status("ok", None)
+    except RuntimeError as exc:
+        return _fail_section(str(exc), fail)
+    except Exception:
+        return _fail_section(parse_err, fail)
+def _agy_unknown(origin: str, read_at: str, reason: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    rows, src = _fail_section(reason, lambda clean: [unknown_row(origin, "agy", clean, read_at=read_at)])
+    return rows, src
 def collect_agy_quota(
     argv: Optional[Sequence[str]], *, origin: str, read_at: str, timeout_s: float,
     max_output_bytes: int, env: Optional[Mapping[str, str]], runner: RunnerFn,
     argv_error: Optional[str] = None, account: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Run a configured agy usage argv. Missing argv, timeout, or bad JSON stays unknown."""
-    def unknown(reason: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-        rows, src = _fail_section(reason, lambda clean: [unknown_row(origin, "agy", clean, read_at=read_at)])
-        return rows, src
-
     checked, verr = validate_gateway_argv(argv)
     if not argv and not argv_error:
-        return unknown("agy_argv_missing")
-    if argv_error or verr or not checked:
-        return unknown(argv_error or verr or "invalid_gateway_cmd")
-    if _agy_account_token(account) is None:
-        return unknown("agy_account_missing")
+        reason: Optional[str] = "agy_argv_missing"
+    elif argv_error or verr or not checked:
+        reason = argv_error or verr or "invalid_gateway_cmd"
+    elif _agy_account_token(account) is None:
+        reason = "agy_account_missing"
+    else:
+        reason = None
+    if reason:
+        return _agy_unknown(origin, read_at, reason)
     out, err = _invoke_source(runner, list(checked), float(timeout_s), max_output_bytes, env)
     if err is not None or out is None:
-        return unknown(err or "agy_fetch_failed")
+        return _agy_unknown(origin, read_at, err or "agy_fetch_failed")
     try:
         rows = norm_agy_usage(load_json(out), origin=origin, read_at=read_at, account=account or "")
     except RuntimeError as exc:
-        return unknown(str(exc))
+        return _agy_unknown(origin, read_at, str(exc))
     except Exception:
-        return unknown("agy_parse_error")
+        return _agy_unknown(origin, read_at, "agy_parse_error")
     return rows, _status("ok", None)
-
-
+def _override(given: Any, cfg: Mapping[str, Any], key: str, default: Any) -> Any:
+    return cfg.get(key, default) if given is None else given
+def _overall_status(sources: Mapping[str, Mapping[str, Any]]) -> str:
+    ok_count = sum(src["status"] == "ok" for src in sources.values())
+    if ok_count == len(sources):
+        return "ok"
+    return "unknown" if ok_count == 0 else "partial"
 def fetch_snapshot(
     gateway_cmd: Optional[Union[str, Sequence[str]]] = None, *,
     window: Optional[str] = None, origin: Optional[str] = None,
@@ -766,11 +636,6 @@ def fetch_snapshot(
     env: Optional[Mapping[str, str]] = None, runner: Optional[RunnerFn] = None,
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Fetch a read-only gateway snapshot (quota, models, usage) with per-source error state.
-
-    Unknown or failed sources are always reported with status="unknown" (and an
-    explicit unknown row for quota, or None for models/usage), never as zero or enough.
-    """
     ref_now = now if now is not None else now_utc()
     read_at = iso(ref_now)
     cfg: Dict[str, Any] = {}
@@ -778,20 +643,15 @@ def fetch_snapshot(
         loaded, cfg_err = load_gateway_snapshot_config(config_dir=config_dir, env=env)
         if cfg_err or loaded is None:
             return _reject_snapshot(read_at, origin, window, cfg_err or "invalid_gateway_config")
-        cfg = loaded
-        argv: Optional[Tuple[str, ...]] = cfg["gateway_argv"]
+        cfg, argv = loaded, loaded["gateway_argv"]
     else:
         argv, argv_err = validate_gateway_argv(gateway_cmd)
         if argv_err or argv is None:
             return _reject_snapshot(read_at, origin, window, argv_err or "invalid_gateway_cmd")
-
-    eff_window = cfg.get("window", DEFAULT_USAGE_WINDOW) if window is None else window
-    eff_origin = cfg.get("origin", DEFAULT_ORIGIN) if origin is None else origin
-    eff_timeout = cfg.get("timeout_s", DEFAULT_TIMEOUT_S) if timeout_s is None else timeout_s
-    eff_max_bytes = (
-        cfg.get("max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES)
-        if max_output_bytes is None else max_output_bytes
-    )
+    eff_window = _override(window, cfg, "window", DEFAULT_USAGE_WINDOW)
+    eff_origin = _override(origin, cfg, "origin", DEFAULT_ORIGIN)
+    eff_timeout = _override(timeout_s, cfg, "timeout_s", DEFAULT_TIMEOUT_S)
+    eff_max_bytes = _override(max_output_bytes, cfg, "max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES)
     checks = (
         (_is_valid_label(eff_origin), DEFAULT_ORIGIN, DEFAULT_USAGE_WINDOW, "invalid_gateway_origin"),
         (_is_valid_window(eff_window), eff_origin, DEFAULT_USAGE_WINDOW, "invalid_usage_window"),
@@ -801,8 +661,7 @@ def fetch_snapshot(
     for ok, bad_origin, bad_window, err in checks:
         if not ok:
             return _reject_snapshot(read_at, bad_origin, bad_window, err)
-
-    eff_channel_of: Mapping[str, str] = channel_of if channel_of is not None else cfg.get("channel_of", {})
+    eff_channel_of = channel_of if channel_of is not None else cfg.get("channel_of", {})
     eff_gateways = tuple(gateways) if gateways is not None else tuple(cfg.get("gateways", ()))
     eff_not_providers = (
         tuple(not_providers) if not_providers is not None
@@ -814,101 +673,80 @@ def fetch_snapshot(
     def quota_fail(clean: str) -> List[Dict[str, Any]]:
         return [unknown_row(eff_origin, "*", clean, read_at=read_at)]
 
-    quota_data, sources["quota"] = _load_section(
-        exec_fn, [*argv, "quota", "--json"], eff_timeout, eff_max_bytes, env,
-        lambda text: norm_quota(load_json(text), eff_origin, channel_of=eff_channel_of, now=ref_now),
-        "quota_fetch_failed", "quota_parse_error", quota_fail,
+    jobs = (
+        ("quota", [*argv, "quota", "--json"],
+         lambda text: norm_quota(load_json(text), eff_origin, channel_of=eff_channel_of, now=ref_now),
+         "quota_fetch_failed", "quota_parse_error", quota_fail),
+        ("models", [*argv, "models"],
+         lambda text: parse_models(text, gateways=eff_gateways, not_providers=eff_not_providers),
+         "models_fetch_failed", "models_parse_error", None),
+        ("usage", [*argv, "usage", "--csv", "--last", eff_window],
+         parse_usage, "usage_fetch_failed", "usage_parse_error", None),
     )
-    models_data, sources["models"] = _load_section(
-        exec_fn, [*argv, "models"], eff_timeout, eff_max_bytes, env,
-        lambda text: parse_models(text, gateways=eff_gateways, not_providers=eff_not_providers),
-        "models_fetch_failed", "models_parse_error", None,
-    )
-    usage_data, sources["usage"] = _load_section(
-        exec_fn, [*argv, "usage", "--csv", "--last", eff_window], eff_timeout, eff_max_bytes, env,
-        parse_usage, "usage_fetch_failed", "usage_parse_error", None,
-    )
+    loaded_parts: Dict[str, Any] = {}
+    for name, cmd, parse, fetch_err, parse_err, fail in jobs:
+        loaded_parts[name], sources[name] = _load_section(
+            exec_fn, cmd, eff_timeout, eff_max_bytes, env, parse, fetch_err, parse_err, fail,
+        )
     if cfg.get("agy_enabled"):
         agy_rows, sources["agy"] = collect_agy_quota(
             cfg.get("agy_argv"), origin="agy", read_at=read_at or "",
             timeout_s=float(eff_timeout), max_output_bytes=int(eff_max_bytes),
             env=env, runner=exec_fn, argv_error=cfg.get("agy_error"), account=cfg.get("agy_account"),
         )
-        quota_data.extend(agy_rows)
-    ok_count = sum(1 for src in sources.values() if src["status"] == "ok")
-    if ok_count == len(sources):
-        overall = "ok"
-    elif ok_count == 0:
-        overall = "unknown"
-    else:
-        overall = "partial"
-    return scrub({
-        "read_at": read_at, "origin": eff_origin, "window": eff_window, "status": overall,
-        "quota": quota_data, "models": models_data, "usage": usage_data, "sources": sources,
-    })
-
-
+        loaded_parts["quota"].extend(agy_rows)
+    body = _snapshot_body(
+        read_at, eff_origin, eff_window, _overall_status(sources),
+        loaded_parts["quota"], loaded_parts["models"], loaded_parts["usage"], sources,
+    )
+    return scrub(body)
 def _usage_unknown(subs: List[str]) -> Dict[str, Any]:
     return {
         "status": "unknown", "subscription_providers": subs, "by_provider": {},
         "subscription": None, "paid": None, "total": None, "zero_paid_calls": None,
     }
-
-
 def _blank_roll() -> Dict[str, Any]:
-    return {
-        "calls": 0, "ok_calls": 0, "failed_calls": 0, "auto_calls": 0, "cost": 0.0, "seen": set(),
-    }
-
-
+    roll: Dict[str, Any] = {name: 0 for name in _ROLL_FIELDS}
+    roll["cost"] = 0.0
+    roll["seen"] = set()
+    return roll
 def _bump(bucket: Dict[str, Any], cost: float, ok: bool, auto: bool) -> None:
     bucket["calls"] += 1
     bucket["cost"] += cost
     bucket["ok_calls" if ok else "failed_calls"] += 1
     if auto:
         bucket["auto_calls"] += 1
-
-
 def _side(bucket: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "calls": bucket["calls"], "ok_calls": bucket["ok_calls"], "failed_calls": bucket["failed_calls"],
-        "auto_calls": bucket["auto_calls"], "cost": round(bucket["cost"], 6),
-        "providers": sorted(bucket["seen"]),
-    }
-
-
+    out = {name: bucket[name] for name in _ROLL_FIELDS}
+    out["cost"] = round(bucket["cost"], 6)
+    out["providers"] = sorted(bucket["seen"])
+    return out
+def _usage_item_bad(item: Any) -> bool:
+    if not isinstance(item, Mapping):
+        return True
+    prov, cost_val = item.get("p"), item.get("c")
+    return (
+        type(prov) is not str or not prov or _finite(cost_val) is None
+    )
 def summarize_usage(
     usage_rows: Optional[Sequence[Mapping[str, Any]]], *,
     subscription_providers: Iterable[str] = (),
 ) -> Dict[str, Any]:
-    """Summarize usage rows per provider and split paid vs subscription calls and cost.
-
-    If usage_rows is None or malformed, returns status="unknown" with None totals
-    (never reports unknown usage as zero paid calls).
-    """
-    sub_set: Set[str] = {str(p) for p in subscription_providers}
-    subs = sorted(sub_set)
-    if usage_rows is None or not isinstance(usage_rows, (list, tuple)):
+    subs = sorted({str(p) for p in subscription_providers})
+    if not isinstance(usage_rows, (list, tuple)):
         return _usage_unknown(subs)
     by_provider: Dict[str, Dict[str, Any]] = {}
     rolls = {"subscription": _blank_roll(), "paid": _blank_roll()}
+    sub_set = set(subs)
     for item in usage_rows:
-        if not isinstance(item, Mapping):
+        if _usage_item_bad(item):
             return _usage_unknown(subs)
-        prov = item.get("p")
-        cost_val = item.get("c")
-        if (
-            type(prov) is not str or not prov or isinstance(cost_val, bool)
-            or not isinstance(cost_val, (int, float)) or not math.isfinite(float(cost_val))
-        ):
-            return _usage_unknown(subs)
-        cost = float(cost_val)
+        prov, cost = item.get("p"), float(item.get("c"))
         is_ok, is_auto = bool(item.get("ok")), bool(item.get("auto"))
         ts = item.get("t") if isinstance(item.get("t"), str) else None
         billing = "subscription" if prov in sub_set else "paid"
         entry = by_provider.setdefault(prov, {
-            "calls": 0, "ok_calls": 0, "failed_calls": 0, "auto_calls": 0,
-            "cost": 0.0, "last_ok": None, "billing": billing,
+            **{name: 0 for name in _ROLL_FIELDS}, "cost": 0.0, "last_ok": None, "billing": billing,
         })
         _bump(entry, cost, is_ok, is_auto)
         if is_ok and ts is not None:
@@ -921,27 +759,17 @@ def summarize_usage(
         entry["cost"] = round(entry["cost"], 6)
         ordered[prov] = entry
     sub, paid = rolls["subscription"], rolls["paid"]
+    total = {name: sub[name] + paid[name] for name in _ROLL_FIELDS}
+    total["cost"] = round(sub["cost"] + paid["cost"], 6)
     return scrub({
-        "status": "ok",
-        "subscription_providers": subs,
-        "by_provider": ordered,
-        "subscription": _side(sub),
-        "paid": _side(paid),
-        "total": {
-            "calls": sub["calls"] + paid["calls"],
-            "ok_calls": sub["ok_calls"] + paid["ok_calls"],
-            "failed_calls": sub["failed_calls"] + paid["failed_calls"],
-            "auto_calls": sub["auto_calls"] + paid["auto_calls"],
-            "cost": round(sub["cost"] + paid["cost"], 6),
-        },
+        "status": "ok", "subscription_providers": subs, "by_provider": ordered,
+        "subscription": _side(sub), "paid": _side(paid), "total": total,
         "zero_paid_calls": paid["calls"] == 0,
     })
-
-
 def _sort_key_tuple(key: Tuple[Any, ...]) -> Tuple[Tuple[bool, str], ...]:
     return tuple((part is not None, "" if part is None else str(part)) for part in key)
-
-
+def _keyed(fields: Tuple[str, ...], key: Tuple[Any, ...]) -> Dict[str, Any]:
+    return {field: key[i] for i, field in enumerate(fields)}
 def _index_rows(
     rows: Sequence[Mapping[str, Any]], fields: Tuple[str, ...],
     channel_filter: Optional[Set[str]] = None, split_unknown: bool = False,
@@ -953,95 +781,74 @@ def _index_rows(
         if not isinstance(item, Mapping):
             unknowns.append({"error": "malformed_row"})
             continue
-        if channel_filter is not None:
-            ch = item.get("channel")
-            if ch not in channel_filter and ch != "*":
-                continue
+        if channel_filter is not None and item.get("channel") not in channel_filter and item.get("channel") != "*":
+            continue
         if split_unknown and item.get("source") == "unknown":
             unknowns.append(dict(item))
             continue
         key = tuple(item.get(field) for field in fields)
         if key in indexed:
-            duplicates.append({field: key[i] for i, field in enumerate(fields)})
+            duplicates.append(_keyed(fields, key))
             continue
         indexed[key] = dict(item)
     return indexed, unknowns, duplicates
-
-
+def _snapshot_rows(snapshot: Any, section: str) -> Tuple[Any, List[Dict[str, Any]]]:
+    unknown: List[Dict[str, Any]] = []
+    if not isinstance(snapshot, Mapping):
+        unknown.append({"error": "invalid_snapshot"})
+        return None, unknown
+    raw = snapshot.get(section)
+    sources = snapshot.get("sources")
+    state = sources.get(section) if isinstance(sources, Mapping) else None
+    if isinstance(state, Mapping) and state.get("status") != "ok":
+        unknown.append({"source": section, "status": state.get("status"), "error": state.get("error")})
+    if not isinstance(raw, (list, tuple)) and not unknown:
+        unknown.append({"source": section, "error": "missing_snapshot_rows"})
+    return raw, unknown
+def _legacy_rows(legacy_rows: Any, section: str) -> Tuple[Sequence[Mapping[str, Any]], List[Dict[str, Any]]]:
+    if not isinstance(legacy_rows, (list, tuple)):
+        return (), [{"source": section, "error": "invalid_legacy_rows"}]
+    return legacy_rows, []
 def compare_with_legacy(
     snapshot: Mapping[str, Any], legacy_rows: Sequence[Mapping[str, Any]], *,
     section: str = "quota", ignore_fields: Iterable[str] = ("origin",),
     channels: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
-    """Compare a native gateway snapshot against legacy collector rows (shadow-only).
-
-    Pure, CLI-free reconciliation report; performs no automatic action.
-    Default compares quota rows keyed by `(channel, account, window)`.
-    Also supports `section="models"` and `section="usage"`.
-    """
     if section not in _SECTION_FIELDS:
         raise ValueError("section must be 'quota', 'models', or 'usage'")
-    ignored = set(ignore_fields)
-    channel_filter = {str(c) for c in channels} if channels is not None else None
-    snap_unknown: List[Dict[str, Any]] = []
-    legacy_unknown: List[Dict[str, Any]] = []
-    if not isinstance(snapshot, Mapping):
-        snap_unknown.append({"error": "invalid_snapshot"})
-        snap_raw: Any = None
-    else:
-        snap_raw = snapshot.get(section)
-        sources = snapshot.get("sources")
-        src_state = sources.get(section) if isinstance(sources, Mapping) else None
-        if isinstance(src_state, Mapping) and src_state.get("status") != "ok":
-            snap_unknown.append({
-                "source": section, "status": src_state.get("status"), "error": src_state.get("error"),
-            })
-        if (snap_raw is None or not isinstance(snap_raw, (list, tuple))) and not snap_unknown:
-            snap_unknown.append({"source": section, "error": "missing_snapshot_rows"})
-    if legacy_rows is None or not isinstance(legacy_rows, (list, tuple)):
-        legacy_unknown.append({"source": section, "error": "invalid_legacy_rows"})
-        leg_raw: Sequence[Mapping[str, Any]] = ()
-    else:
-        leg_raw = legacy_rows
-    snap_seq: Sequence[Mapping[str, Any]] = snap_raw if isinstance(snap_raw, (list, tuple)) else ()
+    ignored, channel_filter = set(ignore_fields), None if channels is None else {str(c) for c in channels}
+    snap_raw, snap_unknown = _snapshot_rows(snapshot, section)
+    leg_raw, legacy_unknown = _legacy_rows(legacy_rows, section)
     fields = _SECTION_FIELDS[section]
-    filt = channel_filter if section == "quota" else None
-    split = section == "quota"
-    snap_idx, s_unk, s_dup = _index_rows(snap_seq, fields, filt, split)
+    filt, split = (channel_filter, True) if section == "quota" else (None, False)
+    snap_idx, s_unk, s_dup = _index_rows(snap_raw if isinstance(snap_raw, (list, tuple)) else (), fields, filt, split)
     leg_idx, l_unk, l_dup = _index_rows(leg_raw, fields, filt, split)
     snap_unknown.extend(s_unk)
     legacy_unknown.extend(l_unk)
-
-    def key_fmt(key: Tuple[Any, ...]) -> Dict[str, Any]:
-        return {field: key[i] for i, field in enumerate(fields)}
-
     only_in_snapshot: List[Dict[str, Any]] = []
     only_in_legacy: List[Dict[str, Any]] = []
     value_diffs: List[Dict[str, Any]] = []
     matched = 0
     for key in sorted(set(snap_idx) | set(leg_idx), key=_sort_key_tuple):
-        if key in snap_idx and key not in leg_idx:
-            only_in_snapshot.append({"key": key_fmt(key), "row": snap_idx[key]})
+        formatted = _keyed(fields, key)
+        if key not in leg_idx:
+            only_in_snapshot.append({"key": formatted, "row": snap_idx[key]})
             continue
-        if key in leg_idx and key not in snap_idx:
-            only_in_legacy.append({"key": key_fmt(key), "row": leg_idx[key]})
+        if key not in snap_idx:
+            only_in_legacy.append({"key": formatted, "row": leg_idx[key]})
             continue
         s_row, l_row = snap_idx[key], leg_idx[key]
-        field_diffs: Dict[str, Dict[str, Any]] = {}
-        for field in sorted((set(s_row) | set(l_row)) - ignored):
-            s_val, l_val = s_row.get(field), l_row.get(field)
-            if s_val != l_val or type(s_val) is not type(l_val):
-                field_diffs[field] = {"snapshot": s_val, "legacy": l_val}
+        field_diffs = {
+            field: {"snapshot": s_row.get(field), "legacy": l_row.get(field)}
+            for field in sorted((set(s_row) | set(l_row)) - ignored)
+            if s_row.get(field) != l_row.get(field) or type(s_row.get(field)) is not type(l_row.get(field))
+        }
         if field_diffs:
-            value_diffs.append({"key": key_fmt(key), "diffs": field_diffs})
+            value_diffs.append({"key": formatted, "diffs": field_diffs})
         else:
             matched += 1
-    if snap_unknown or legacy_unknown:
-        status = "unknown"
-    elif only_in_snapshot or only_in_legacy or value_diffs or s_dup or l_dup:
-        status = "diff"
-    else:
-        status = "match"
+    drift = only_in_snapshot or only_in_legacy or value_diffs or s_dup or l_dup
+    status = "unknown" if snap_unknown or legacy_unknown else ("diff" if drift else "match")
     return scrub({
         "section": section, "status": status, "matched": matched,
         "snapshot_count": len(snap_idx), "legacy_count": len(leg_idx),
