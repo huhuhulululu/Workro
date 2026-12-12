@@ -5,7 +5,12 @@ import unittest
 from itertools import combinations
 from unittest.mock import patch
 
-from workro.policy import policy_digest
+from tests._helpers_route import (
+    bundle_repo_policy as _bundle_repo_policy,
+    lane as route_lane,
+    limits,
+    rating as route_rating,
+)
 import workro.route as route_mod
 from workro.route import (
     _dedupe_excluded,
@@ -17,16 +22,6 @@ from workro.route import (
 BUNDLE_NOW = "2026-12-09T12:00:00+00:00"
 _VALID_FAMILIES = frozenset({"openai", "anthropic", "google", "xai", "cursor"})
 _AGY_ACCOUNT_GROUPS = ("Gemini Models", "Claude and GPT models")
-
-
-def _bundle_repo_policy(repos):
-    policy = {
-        "version": 1,
-        "repos": repos,
-        "legacy_policy": {"repos": {name: dict(entry) for name, entry in repos.items()}},
-    }
-    policy["sha256"] = policy_digest(policy)
-    return policy
 
 
 def _account_row(cand, agent, family, group):
@@ -139,12 +134,7 @@ def _pool_to_fixtures(pool, rules, task_type="implement"):
             "stages": [{"name": "bundle-stage", "placement_constraint": "any"}],
             "lanes": lanes,
         },
-        "limits": {
-            "freshness_s": {"value": 86400},
-            "local_workers": {"value": [2, 3]},
-            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
-            "external_procs": {"value": 12},
-        },
+        "limits": limits(freshness_s=86400),
         "repo_policy": _bundle_repo_policy({"bundle-repo": {"local_only": False}}),
         "readings_map": {"lanes": map_lanes, "providers": {}, "valid": True},
     }, {
@@ -536,42 +526,24 @@ class MissingFamilyTest(unittest.TestCase):
 class PaidAllowTest(unittest.TestCase):
     """Rule 5: paid/metered excluded unless allow triple matches."""
 
-    def test_paid_excluded_by_default(self):
-        task = base_task()
-        pool = [
-            cand("w-paid", family="openai", paid=True, quota_group="paid-other",
-                 model="gpt-5.4", roles=["writer"], priority=0),
-            cand("w-free", family="google", roles=["writer"], priority=1),
-            cand("r-anthropic", family="anthropic", roles=["reviewer"]),
-        ]
-        ok = build_bundle(task, pool, synth_rules())
-        self.assertTrue(ok["ok"])
-        self.assertEqual(ok["writer"]["cand"], "w-free")
-
-    def test_paid_allowed_when_triple_matches(self):
-        task = base_task()
-        pool = [
-            cand("w-paid", family="openai", paid=True, quota_group="paid-oai",
-                 model="gpt-5.4", roles=["writer"], priority=0),
-            cand("w-free", family="google", roles=["writer"], priority=1),
-            cand("r-anthropic", family="anthropic", roles=["reviewer"]),
-        ]
-        ok = build_bundle(task, pool, synth_rules())
-        self.assertTrue(ok["ok"])
-        self.assertEqual(ok["writer"]["cand"], "w-paid")
-
-    def test_allow_entry_for_one_family_does_not_admit_another(self):
-        task = base_task()
-        pool = [
-            cand("w-xai-paid", family="xai", paid=True, quota_group="paid-oai",
-                 model="gpt-imposter", roles=["writer"], priority=0),
-            cand("w-free", family="google", roles=["writer"], priority=1),
-            cand("r-anthropic", family="anthropic", roles=["reviewer"]),
-        ]
-        ok = build_bundle(task, pool, synth_rules())
-        self.assertTrue(ok["ok"])
-        self.assertEqual(ok["writer"]["cand"], "w-free")
+    def test_paid_allow_triple_admits_only_matching_writer(self):
         # Mutation: MUTATION_RULE5_CROSS_FAMILY_ALLOW — xai paid would win priority 0.
+        cases = (
+            ("excluded_by_default", "w-paid", "openai", "paid-other", "gpt-5.4", "w-free"),
+            ("triple_matches", "w-paid", "openai", "paid-oai", "gpt-5.4", "w-paid"),
+            ("cross_family", "w-xai-paid", "xai", "paid-oai", "gpt-imposter", "w-free"),
+        )
+        for name, cid, family, group, model, winner in cases:
+            with self.subTest(name=name):
+                pool = [
+                    cand(cid, family=family, paid=True, quota_group=group,
+                         model=model, roles=["writer"], priority=0),
+                    cand("w-free", family="google", roles=["writer"], priority=1),
+                    cand("r-anthropic", family="anthropic", roles=["reviewer"]),
+                ]
+                ok = build_bundle(base_task(), pool, synth_rules())
+                self.assertTrue(ok["ok"])
+                self.assertEqual(ok["writer"]["cand"], winner)
 
     def test_rule5_guard_removal_model_prefix_mismatch(self):
         # Stacked: family_mismatch fires before paid_allow; see test_rule5_guard_model_prefix_only.
@@ -586,43 +558,34 @@ class PaidAllowTest(unittest.TestCase):
         self.assertTrue(ok["ok"])
         self.assertEqual(ok["writer"]["cand"], "w-free")
 
-    def test_rule5_guard_model_prefix_only_rejects(self):
+    def test_rule5_guard_prefix_or_family_only_rejects(self):
         # Mutation: MUTATION_RULE5_DROP_MODEL_PREFIX (routing_rules.py:136) — w allowed as writer.
-        task = base_task()
-        rules = copy.deepcopy(synth_rules())
-        rules["paid_allow"][0]["model_prefix"] = "gpt-5"
-        pool = [
-            cand("w", family="openai", model="gpt-other", paid=True, quota_group="paid-oai",
-                 roles=["writer"], priority=0),
-            cand("r-a", family="anthropic", roles=["reviewer"]),
-        ]
-        result = build_bundle(task, pool, rules)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["reason"], "no_writer_candidate")
-        self.assertEqual(
-            [e for e in result["excluded"] if e["reason"] == "paid_not_allowed"],
-            [{"cand": "w", "reason": "paid_not_allowed"}],
-        )
-
-    def test_rule5_guard_allow_family_only_rejects(self):
         # Mutation: MUTATION_RULE5_DROP_ALLOW_FAMILY (routing_rules.py:132) — w allowed as writer.
-        task = base_task()
-        rules = copy.deepcopy(synth_rules())
-        rules["paid_allow"] = [
-            {"family": "google", "quota_group": "paid-oai", "model_prefix": "gpt-"},
-        ]
-        pool = [
-            cand("w", family="openai", model="gpt-other", paid=True, quota_group="paid-oai",
-                 roles=["writer"], priority=0),
-            cand("r-a", family="anthropic", roles=["reviewer"]),
-        ]
-        result = build_bundle(task, pool, rules)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["reason"], "no_writer_candidate")
-        self.assertEqual(
-            [e for e in result["excluded"] if e["reason"] == "paid_not_allowed"],
-            [{"cand": "w", "reason": "paid_not_allowed"}],
+        cases = (
+            ("model_prefix", "prefix"),
+            ("allow_family", "family"),
         )
+        for name, kind in cases:
+            with self.subTest(name=name):
+                rules = copy.deepcopy(synth_rules())
+                if kind == "prefix":
+                    rules["paid_allow"][0]["model_prefix"] = "gpt-5"
+                else:
+                    rules["paid_allow"] = [
+                        {"family": "google", "quota_group": "paid-oai", "model_prefix": "gpt-"},
+                    ]
+                pool = [
+                    cand("w", family="openai", model="gpt-other", paid=True, quota_group="paid-oai",
+                         roles=["writer"], priority=0),
+                    cand("r-a", family="anthropic", roles=["reviewer"]),
+                ]
+                result = build_bundle(base_task(), pool, rules)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["reason"], "no_writer_candidate")
+                self.assertEqual(
+                    [e for e in result["excluded"] if e["reason"] == "paid_not_allowed"],
+                    [{"cand": "w", "reason": "paid_not_allowed"}],
+                )
 
     def test_metered_without_allow_excluded(self):
         # Mutation: MUTATION_METERED_ALLOW
@@ -750,16 +713,22 @@ class CombinatorialSearchTest(unittest.TestCase):
 class AccountAndTierValidationTest(unittest.TestCase):
     """G4/G5 structural validation."""
 
-    def test_g4_invalid_account_excluded(self):
-        task = base_task()
-        pool = [
-            cand("w-bad", account="  padded  ", roles=["writer"], priority=0),
-            cand("w-good", roles=["writer"], priority=1),
-            cand("r-openai", family="openai", roles=["reviewer"]),
-        ]
-        result = build_bundle(task, [pool[0], pool[2]], synth_rules())
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["reason"], "readings_invalid")
+    def test_g4_invalid_account_tokens_excluded(self):
+        # Mutation: MUTATION_ACCOUNT_UNKNOWN
+        cases = (
+            ("padded", "  padded  ", "r-openai"),
+            ("unknown", "unknown", "r-o"),
+        )
+        for name, account, reviewer in cases:
+            with self.subTest(name=name):
+                pool = [
+                    cand("w-bad", account=account, roles=["writer"], priority=0),
+                    cand("w-good", roles=["writer"], priority=1),
+                    cand(reviewer, family="openai", roles=["reviewer"]),
+                ]
+                result = build_bundle(base_task(), [pool[0], pool[2]], synth_rules())
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["reason"], "readings_invalid")
 
     def test_g5_missing_size_refuses_bounded_implement(self):
         # Mutation: MUTATION_TIER_BOUNDED_NO_SIZE — bounded_fix would match without lines.
@@ -784,18 +753,6 @@ class AccountAndTierValidationTest(unittest.TestCase):
         result = build_bundle(task, base_pool(), synth_rules())
         self.assertFalse(result["ok"])
         self.assertEqual(result["reason"], "unknown_task_tier")
-
-    def test_g4_account_unknown_invalid(self):
-        # Mutation: MUTATION_ACCOUNT_UNKNOWN
-        task = base_task()
-        pool = [
-            cand("w-bad", account="unknown", roles=["writer"], priority=0),
-            cand("w-good", roles=["writer"], priority=1),
-            cand("r-o", family="openai", roles=["reviewer"]),
-        ]
-        result = build_bundle(task, [pool[0], pool[2]], synth_rules())
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["reason"], "readings_invalid")
 
     def test_g5_tier_ambiguous_on_overlap(self):
         task = base_task(size={"estimate_lines": 300})
@@ -854,35 +811,25 @@ class RoundThreeAndFlagsTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(any(e["reason"] == "invalid_paid_flag" for e in result["excluded"]))
 
-    def test_g10_unknown_submitted_variants(self):
+    def test_g10_submit_state_matrix(self):
         pool = base_pool()
-        for task in (
-            base_task(submit_state="unknown_submitted"),
-            base_task(unknown_submitted=True),
-            base_task(status="unknown_submitted"),
-        ):
-            result = build_bundle(task, pool, synth_rules())
-            self.assertFalse(result["ok"])
-            self.assertEqual(result["reason"], "unknown_submitted")
-
-    def test_g10_invalid_unknown_submitted_field_values(self):
-        pool = base_pool()
-        for task in (
-            base_task(submit_state=True),
-            base_task(unknown_submitted="true"),
-        ):
-            result = build_bundle(task, pool, synth_rules())
-            self.assertFalse(result["ok"])
-            self.assertEqual(result["reason"], "invalid_task")
-
-    def test_g10_normal_status_and_submit_state_allowed(self):
-        pool = base_pool()
-        for task in (
-            base_task(status="idle", submit_state="normal"),
-            base_task(status="pending", submit_state="submitted"),
-        ):
-            result = build_bundle(task, pool, synth_rules())
-            self.assertTrue(result["ok"], msg=str(task))
+        cases = (
+            ("unknown_submit_state", base_task(submit_state="unknown_submitted"), False, "unknown_submitted"),
+            ("unknown_flag", base_task(unknown_submitted=True), False, "unknown_submitted"),
+            ("unknown_status", base_task(status="unknown_submitted"), False, "unknown_submitted"),
+            ("bad_submit_state", base_task(submit_state=True), False, "invalid_task"),
+            ("bad_flag", base_task(unknown_submitted="true"), False, "invalid_task"),
+            ("idle_normal", base_task(status="idle", submit_state="normal"), True, None),
+            ("pending_submitted", base_task(status="pending", submit_state="submitted"), True, None),
+        )
+        for name, task, ok, reason in cases:
+            with self.subTest(name=name):
+                result = build_bundle(task, pool, synth_rules())
+                if ok:
+                    self.assertTrue(result["ok"], msg=str(task))
+                else:
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["reason"], reason)
 
     def test_rule6_guard_insufficient_rescue_before_reviewers(self):
         # Mutation: MUTATION_RESCUE_BEFORE_REVIEW
@@ -1273,40 +1220,20 @@ class BundleSlotIdentityTest(unittest.TestCase):
                 **rules,
                 "groups": {"sub-g": ["google"]},
                 "group_members": {},
-                "ratings": [{
-                    "id": "w-dual",
-                    "source": "owner line",
-                    "task_type": "implement",
-                    "agent": "ag-w-dual",
-                    "family": "google",
-                    "group": "sub-g",
-                    "model": "gemini-2.5-pro",
-                    "effort": "high",
-                    "priority": 0,
-                    "roles": ["writer"],
-                    "tiers": ["bounded_fix", "review_std"],
-                }],
+                "ratings": [route_rating(
+                    "w-dual", task_type="implement", agent="ag-w-dual", family="google",
+                    group="sub-g", model="gemini-2.5-pro", roles=["writer"],
+                    tiers=["bounded_fix", "review_std"],
+                )],
             },
             "lanes": {
                 "stages": [{"name": "bundle-stage", "placement_constraint": "any"}],
-                "lanes": [{
-                    "id": "lane-w-dual",
-                    "agent": "ag-w-dual",
-                    "placement": "local",
-                    "status": "live",
-                    "entry": "e",
-                    "submit_point": "s",
-                    "probe": "p",
-                    "reject_codes": ["blocked"],
-                    "key": "bundle-key",
-                }],
+                "lanes": [route_lane(
+                    "lane-w-dual", agent="ag-w-dual", key="bundle-key", entry="e",
+                    submit_point="s", probe="p", reject_codes=["blocked"],
+                )],
             },
-            "limits": {
-                "freshness_s": {"value": 86400},
-                "local_workers": {"value": [2, 3]},
-                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
-                "external_procs": {"value": 12},
-            },
+            "limits": limits(freshness_s=86400),
             "repo_policy": _bundle_repo_policy({"bundle-repo": {"local_only": False}}),
         }
         snapshot = {

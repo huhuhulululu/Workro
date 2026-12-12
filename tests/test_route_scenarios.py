@@ -14,14 +14,12 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from tests import config_test_dir
 from workro import dispatch, readings
-from workro.policy import policy_digest
 from workro.route import ROUTE_ITEM_KEYS, load_config, route
 from workro.types import VALID_FAMILIES
 
@@ -32,224 +30,24 @@ NOW_DT = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
 FAM_A, FAM_B, FAM_C, FAM_D, FAM_E = sorted(VALID_FAMILIES)
 
 
-def _repo_policy(repos):
-    policy = {
-        "version": 1,
-        "repos": {name: dict(entry) for name, entry in repos.items()},
-        "legacy_policy": {
-            "repos": {name: dict(entry) for name, entry in repos.items()},
-        },
-    }
-    policy["sha256"] = policy_digest(policy)
-    return policy
-
-
-def _verified_writer(family):
-    return {
-        "actual_family": family,
-        "verified": True,
-        "verified_by": "ledger",
-        "status": "verified",
-    }
-
-
-def _make_rating(
-    rating_id,
-    *,
-    task_type="implement",
-    agent="agent-a",
-    family=FAM_A,
-    group="grp-a",
-    model="model-m1",
-    effort="high",
-    priority=0,
-    source="benchmark",
-):
-    return {
-        "id": rating_id,
-        "source": source,
-        "task_type": task_type,
-        "agent": agent,
-        "family": family,
-        "group": group,
-        "model": model,
-        "effort": effort,
-        "priority": priority,
-    }
-
-
-def _make_lane(
-    lane_id,
-    *,
-    agent="agent-a",
-    account_lane=None,
-    placement="local",
-    priority=0,
-    key="direct",
-    status="live",
-    paused=None,
-    paused_until=None,
-):
-    lane = {
-        "id": lane_id,
-        "agent": agent,
-        "account_lane": account_lane if account_lane is not None else agent,
-        "placement": placement,
-        "priority": priority,
-        "key": key,
-        "status": status,
-        "entry": "synth-entry",
-        "submit_point": "synth-submit",
-        "reject_codes": [17],
-        "probe": "synth-probe",
-        "source": "measured",
-    }
-    if paused is not None:
-        lane["paused"] = paused
-    if paused_until is not None:
-        lane["paused_until"] = paused_until
-    return lane
-
-
-def _make_account(
-    account,
-    *,
-    lane="agent-a",
-    family=FAM_A,
-    group="grp-a",
-    paid=False,
-    state="enough",
-    windows=None,
-    cooldown_until=None,
-    reset_at=None,
-):
-    return {
-        "lane": lane,
-        "account": account,
-        "family": family,
-        "group": group,
-        "paid": paid,
-        "state": state,
-        "windows": {"5h": 80, "7d": 80} if windows is None else windows,
-        "cooldown_until": cooldown_until,
-        "reset_at": reset_at,
-    }
-
-
-def _make_node(
-    node_id="node-s1",
-    *,
-    task_type="implement",
-    risk="normal",
-    repo="org-a/repo-open",
-    stage="work",
-    data_level=None,
-    writer=None,
-    remote_repo=None,
-):
-    node = {
-        "id": node_id,
-        "type": task_type,
-        "risk": risk,
-        "repo": repo,
-        "stages": [{"name": stage}],
-        "data": {
-            "repo_class": "normal",
-            "task_local_only": False,
-            "no_model_read": [],
-        },
-    }
-    if data_level is not None:
-        node["data_level"] = data_level
-    if writer is not None:
-        node["writer"] = writer
-    if remote_repo is not None:
-        node["remote_repo"] = remote_repo
-    return node
-
-
-def _build_env(
-    ratings,
-    lanes,
-    accounts,
-    *,
-    groups=None,
-    group_members=None,
-    paid_accounts=None,
-    account_windows=None,
-    agent_placement_bans=None,
-    repos=None,
-    stages=None,
-    key_allow=None,
-    local=None,
-    taken_at=NOW,
-    freshness_s=600,
-    readings_map=None,
-):
-    if groups is None:
-        groups = {}
-        for r in ratings:
-            groups.setdefault(r["group"], [])
-            if r["family"] not in groups[r["group"]]:
-                groups[r["group"]].append(r["family"])
-        for a in accounts:
-            grp = a.get("group")
-            fam = a.get("family")
-            if isinstance(grp, str) and fam in VALID_FAMILIES:
-                groups.setdefault(grp, [])
-                if fam not in groups[grp]:
-                    groups[grp].append(fam)
-    if group_members is None:
-        group_members = {}
-        for a in accounts:
-            if a.get("paid") is False and isinstance(a.get("group"), str):
-                group_members.setdefault(a["group"], [])
-                if a["account"] not in group_members[a["group"]]:
-                    group_members[a["group"]].append(a["account"])
-    if readings_map is None:
-        lane_specs = {}
-        for a in accounts:
-            lane_name = a.get("lane")
-            if isinstance(lane_name, str) and lane_name not in lane_specs:
-                lane_specs[lane_name] = {"required_windows": ["5h", "7d"]}
-        readings_map = {"lanes": lane_specs, "providers": {}, "valid": True}
-
-    routing = {
-        "ratings": ratings,
-        "groups": groups,
-        "group_members": group_members,
-    }
-    if paid_accounts is not None:
-        routing["paid_accounts"] = paid_accounts
-    if account_windows is not None:
-        routing["account_windows"] = account_windows
-    if agent_placement_bans is not None:
-        routing["agent_placement_bans"] = agent_placement_bans
-
-    config = {
-        "routing": routing,
-        "lanes": {
-            "stages": stages if stages is not None else [{"name": "work", "placement_constraint": "any"}],
-            "lanes": lanes,
-        },
-        "repo_policy": _repo_policy(
-            repos if repos is not None else {"org-a/repo-open": {"local_only": False}}
-        ),
-        "limits": {
-            "freshness_s": {"value": freshness_s},
-            "local_workers": {"value": [2, 3]},
-            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
-            "external_procs": {"value": 12},
-        },
-        "readings_map": readings_map,
-    }
-    snapshot = {
-        "taken_at": taken_at,
-        "accounts": accounts,
-        "key_allow": [] if key_allow is None else key_allow,
-        "local": {"state": "enough"} if local is None else local,
-    }
-    return config, snapshot
+from tests._helpers_route import (
+    build_env as _build_env,
+    capacity_ps_worker_runner,
+    config_dir,
+    limits,
+    make_account as _make_account,
+    make_lane as _make_lane,
+    make_node as _make_node,
+    make_rating as _make_rating,
+    orca_worker,
+    plant_executable,
+    plant_json,
+    provider_row,
+    real_config_root,
+    repo_policy as _repo_policy,
+    verified_writer as _verified_writer,
+    workers_payload,
+)
 
 
 class LiveLaneAvailabilityScenarios(unittest.TestCase):
@@ -294,11 +92,9 @@ class LiveLaneAvailabilityScenarios(unittest.TestCase):
         now = datetime(2026, 12, 9, 17, 48, tzinfo=timezone.utc)
         from tests.test_readings import EXAMPLE_MAP_PATH, _fake_runner
         runner = _fake_runner(capacity_out=summary, capacity_rc=capacity_rc)
-        with config_test_dir() as cfg_dir:
-            cfg_root = Path(os.path.realpath(cfg_dir))
-            cap_script = cfg_root / "capacity.sh"
-            cap_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            cap_script.chmod(0o755)
+        with config_dir() as cfg_dir:
+            cfg_root = real_config_root(cfg_dir)
+            cap_script = plant_executable(cfg_root, "capacity.sh")
             map_path = cfg_root / "readings-map.json"
             map_path.write_bytes(EXAMPLE_MAP_PATH.read_bytes())
             snapshot = readings.snapshot(now=now, capacity_script=str(cap_script), run_cmd=runner,
@@ -775,15 +571,7 @@ class WindowValidityAndStalenessScenarios(unittest.TestCase):
         """Capacity summary rows with negative, missing, or unparsable percentages map to capacity_unknown in route()."""
         rmap = {
             "lanes": {},
-            "providers": {
-                "lane-a": {
-                    "lane": "lane-a",
-                    "family": FAM_A,
-                    "group": "grp-a",
-                    "paid": False,
-                    "required_windows": ("5h", "7d"),
-                },
-            },
+            "providers": {"lane-a": provider_row("lane-a", FAM_A, "grp-a", windows=("5h", "7d"))},
             "valid": True,
         }
         summary = (
@@ -970,17 +758,13 @@ class PaidLaneBalanceScenarios(unittest.TestCase):
                     res["excluded"],
                 )
 
-    def test_paid_lane_positive_int_balance_routes_when_subs_exhausted(self):
-        """Control case: subscriptions exhausted, paid registered, valid int balance chooses the paid lane."""
-        cfg, snap = self._paid_balance_env(25)
-        chosen = route(_make_node(), cfg, snap, NOW)
-        self.assertEqual((chosen["lane_id"], chosen["account"]), ("lane-paid", "acct-paid1"))
-
-    def test_paid_lane_positive_float_balance_routes_when_subs_exhausted(self):
-        """Same legal paid setup with float dollar balance (as returned by readings._parse_balance_value) should route."""
-        cfg, snap = self._paid_balance_env(25.5)
-        chosen = route(_make_node(), cfg, snap, NOW)
-        self.assertEqual((chosen["lane_id"], chosen["account"]), ("lane-paid", "acct-paid1"))
+    def test_paid_lane_positive_balance_routes_when_subs_exhausted(self):
+        """Subscriptions exhausted: int 25 and float 25.5 (readings._parse_balance_value) both choose the paid lane."""
+        for balance in (25, 25.5):
+            with self.subTest(balance=balance):
+                cfg, snap = self._paid_balance_env(balance)
+                chosen = route(_make_node(), cfg, snap, NOW)
+                self.assertEqual((chosen["lane_id"], chosen["account"]), ("lane-paid", "acct-paid1"))
 
     def test_paid_lane_float_balance_preserves_paid_gate_and_rejects_bad_sibling_balances(self):
         """Float balance keeps paid selection rules intact and fails closed on invalid sibling balances."""
@@ -1335,123 +1119,50 @@ class InFlightCapAndTerminalReceiptScenarios(unittest.TestCase):
         """Local lane hits active_workers cap -> local_capacity exclusion; terminal state restores eligibility."""
         rmap_doc = {
             "lanes": {},
-            "providers": {
-                "lane-a": {
-                    "lane": "lane-a",
-                    "family": FAM_A,
-                    "group": "grp-a",
-                    "paid": False,
-                    "required_windows": ["5h", "7d"],
-                },
-            },
+            "providers": {"lane-a": provider_row("lane-a", FAM_A, "grp-a", windows=["5h", "7d"])},
         }
-        limits_doc = {
-            "freshness_s": {"value": 600},
-            "local_workers": {"value": [1, 2]},
-            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 2}},
-            "external_procs": {"value": 12},
-        }
+        limits_doc = limits(
+            local_workers=[1, 2],
+            plane_caps={"cloud": 3, "remote": 3, "vm": 3, "local": 2},
+        )
         cap_out = (
             "实时余量（阈值 10%，生成于 2026-12-09T11:59:30Z）\n"
             "通道    账户      关键窗口剩余                状态   重置/恢复  来源\n"
             "lane-a  acct-a1   5 hours 85% · 7 days 80%   可用   -         实测\n"
         )
-        at_cap_workers = json.dumps({
-            "ok": True,
-            "result": {
-                "workers": [
-                    {
-                        "dispatchId": "ctx_w1",
-                        "state": "running",
-                        "liveness": "live",
-                        "agent": "agent-a/model-m1",
-                        "terminalState": "active",
-                        "host": "local",
-                    },
-                    {
-                        "dispatchId": "ctx_w2",
-                        "state": "running",
-                        "liveness": "live",
-                        "agent": "agent-a/model-m1",
-                        "terminalState": "active",
-                        "host": "local",
-                    },
-                ],
-            },
-        })
-        after_terminal_workers = json.dumps({
-            "ok": True,
-            "result": {
-                "workers": [
-                    {
-                        "dispatchId": "ctx_w1",
-                        "state": "succeeded",
-                        "liveness": "exited",
-                        "agent": "agent-a/model-m1",
-                        "terminalState": "terminal",
-                        "host": "local",
-                    },
-                    {
-                        "dispatchId": "ctx_w2",
-                        "state": "running",
-                        "liveness": "live",
-                        "agent": "agent-a/model-m1",
-                        "terminalState": "active",
-                        "host": "local",
-                    },
-                ],
-            },
-        })
-
-        def make_runner(workers_json):
-            def runner(argv, timeout=None, env=None):
-                cmd = " ".join(argv)
-                if "capacity.sh" in cmd:
-                    return 0, cap_out
-                if "worker-list" in argv:
-                    return 0, workers_json
-                if argv and argv[0] == "ps":
-                    if "stat=,comm=" in cmd:
-                        return 0, "  101 S sleep\n"
-                    return 0, "  101 sleep 60\n"
-                raise AssertionError(f"unexpected command: {argv!r}")
-            return runner
+        active = dict(state="running", liveness="live", agent="agent-a/model-m1", terminal="active")
+        at_cap_workers = workers_payload([
+            orca_worker("ctx_w1", **active),
+            orca_worker("ctx_w2", **active),
+        ])
+        after_terminal_workers = workers_payload([
+            orca_worker("ctx_w1", state="succeeded", liveness="exited", agent="agent-a/model-m1", terminal="terminal"),
+            orca_worker("ctx_w2", **active),
+        ])
 
         ratings = [_make_rating("rate-a", agent="agent-a", family=FAM_A, group="grp-a", priority=0)]
         lanes = [_make_lane("lane-local", agent="agent-a", account_lane="lane-a", placement="local", priority=0)]
         rmap_loaded = {
             "lanes": {},
-            "providers": {
-                "lane-a": {
-                    "lane": "lane-a",
-                    "family": FAM_A,
-                    "group": "grp-a",
-                    "paid": False,
-                    "required_windows": ("5h", "7d"),
-                },
-            },
+            "providers": {"lane-a": provider_row("lane-a", FAM_A, "grp-a", windows=("5h", "7d"))},
             "valid": True,
         }
         config, _ = _build_env(ratings, lanes, [], readings_map=rmap_loaded)
         config["limits"] = limits_doc
         node = _make_node()
 
-        with config_test_dir() as tmp:
-            root = Path(os.path.realpath(tmp))
-            cap_script = root / "capacity.sh"
-            cap_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            cap_script.chmod(0o755)
-            limits_path = root / "limits.json"
-            map_path = root / "readings-map.json"
-            limits_path.write_text(json.dumps(limits_doc), encoding="utf-8")
-            map_path.write_text(json.dumps(rmap_doc), encoding="utf-8")
+        with config_dir() as tmp:
+            root = real_config_root(tmp)
+            cap_script = plant_executable(root, "capacity.sh")
+            limits_path = plant_json(root, "limits.json", limits_doc)
+            map_path = plant_json(root, "readings-map.json", rmap_doc)
 
             snap_full = readings.snapshot(
                 now=NOW_DT,
                 limits_path=limits_path,
                 capacity_script=str(cap_script),
                 readings_map_path=map_path,
-                run_cmd=make_runner(at_cap_workers),
+                run_cmd=capacity_ps_worker_runner(capacity_out=cap_out, workers_json=at_cap_workers),
             )
             self.assertEqual(snap_full["local"]["active_workers"], 2)
             self.assertEqual(snap_full["local"]["state"], "exhausted")
@@ -1468,7 +1179,7 @@ class InFlightCapAndTerminalReceiptScenarios(unittest.TestCase):
                 limits_path=limits_path,
                 capacity_script=str(cap_script),
                 readings_map_path=map_path,
-                run_cmd=make_runner(after_terminal_workers),
+                run_cmd=capacity_ps_worker_runner(capacity_out=cap_out, workers_json=after_terminal_workers),
             )
             self.assertEqual(snap_after["local"]["active_workers"], 1)
             self.assertEqual(snap_after["local"]["state"], "enough")
