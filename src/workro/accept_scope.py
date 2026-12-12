@@ -10,24 +10,19 @@ from .accept_fs import *
 def _run_checked(runner, argv, *, cwd=None, env=None, timeout=None):
     """Return (ok_result, raw_result, error). ok_result is set only when returncode is 0."""
     res, err = _invoke_runner(runner, argv, cwd=cwd, env=env, timeout=timeout)
-    ok = err is None and res is not None and res.returncode == 0
-    return (res if ok else None), res, err
-
-def _stderr_detail(err, res, fallback):
-    return err or (res.stderr.strip() if res else fallback)
+    return (res if err is None and res is not None and res.returncode == 0 else None), res, err
 
 def _run_detail(runner, argv, *, env=None, cwd=None, timeout=None, fallback="", use_stderr=True):
     """Return (ok_result, raw_result, detail). detail is set only when the command did not succeed."""
     ok, res, err = _run_checked(runner, argv, cwd=cwd, env=env, timeout=timeout)
     if ok is not None:
         return ok, res, None
-    if err:
-        detail = err
-    elif use_stderr and res is not None:
-        detail = res.stderr.strip()
-    else:
-        detail = fallback
+    detail = err if err else (res.stderr.strip() if use_stderr and res is not None else fallback)
     return None, res, detail
+
+def _purge_roots(roots):
+    for root in roots:
+        shutil.rmtree(root, ignore_errors=True)
 
 def _not_str_sequence(value: Any) -> bool:
     return isinstance(value, (str, bytes)) or not isinstance(value, Sequence)
@@ -139,32 +134,27 @@ def _inspect_worktree_impl(
         return _fail(fail_code, reach_detail or "tip SHA is not reachable in engine clean repo", tip=tip_sha, violations=(fail_code,))
 
     git_env = _clean_git_env(clean_home)
-
     repo_args = ["git", "-C", str(clean_repo_dir)]
-    anc_ok, _, anc_detail = _run_detail(
-        runner, [*repo_args, "merge-base", "--is-ancestor", norm_base, tip_sha], env=git_env,
-        fallback=f"base {norm_base} is not an ancestor of tip {tip_sha}", use_stderr=False,
+    quoted = ("-c", "core.quotepath=off")
+    # (argv, fallback, parser, fail_reason, use_stderr). Ancestor has no stdout parser.
+    git_steps = (
+        ([*repo_args, "merge-base", "--is-ancestor", norm_base, tip_sha], f"base {norm_base} is not an ancestor of tip {tip_sha}", None, "base_not_ancestor", False),
+        ([*repo_args, *quoted, "diff", "--raw", "-z", "--no-renames", norm_base, tip_sha], "git diff --raw failed", _parse_git_diff_raw_z, "git_error", True),
+        ([*repo_args, *quoted, "ls-tree", "-r", "-z", tip_sha], "git ls-tree failed", _parse_git_ls_tree_z, "git_error", True),
     )
-    if anc_ok is None:
-        return _fail("base_not_ancestor", anc_detail, tip=tip_sha)
-    diff_ok, _, diff_detail = _run_detail(
-        runner, [*repo_args, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", norm_base, tip_sha],
-        env=git_env, fallback="git diff --raw failed",
-    )
-    if diff_ok is None:
-        return _fail("git_error", diff_detail, tip=tip_sha)
-    committed_rows, diff_parse_err = _parse_git_diff_raw_z(diff_ok.stdout)
-    if diff_parse_err is not None:
-        return _fail("git_error", diff_parse_err, tip=tip_sha)
-    ls_ok, _, ls_detail = _run_detail(
-        runner, [*repo_args, "-c", "core.quotepath=off", "ls-tree", "-r", "-z", tip_sha],
-        env=git_env, fallback="git ls-tree failed",
-    )
-    if ls_ok is None:
-        return _fail("git_error", ls_detail, tip=tip_sha)
-    tip_tree, tree_parse_err = _parse_git_ls_tree_z(ls_ok.stdout)
-    if tree_parse_err is not None:
-        return _fail("git_error", tree_parse_err, tip=tip_sha)
+    git_out = []
+    for argv, fallback, parser, reason, use_stderr in git_steps:
+        ok, _, detail = _run_detail(runner, argv, env=git_env, fallback=fallback, use_stderr=use_stderr)
+        if ok is None:
+            return _fail(reason, detail, tip=tip_sha)
+        if parser is None:
+            git_out.append(ok)
+            continue
+        parsed, err = parser(ok.stdout)
+        if err is not None:
+            return _fail("git_error", err, tip=tip_sha)
+        git_out.append(parsed)
+    _ancestor, committed_rows, tip_tree = git_out
 
     committed_paths: List[str] = []
     for _old_mode, new_mode, _status, raw_path in committed_rows:
@@ -269,23 +259,13 @@ def inspect_worktree(
     """Zero-trust inspection of a worker's isolated worktree (Plan §8.4)."""
     snapshot_roots: List[str] = []
     try:
-        intake, _wt_git, _clean_repo, _sd, _sh = _inspect_worktree_impl(
-            worker_path,
-            base_sha,
-            owned_files,
-            main_repo_path=main_repo_path,
-            expected_worktree_path=expected_worktree_path,
-            readonly=readonly,
-            verdict_file=verdict_file,
-            expected_tip=expected_tip,
-            state_dir=state_dir,
-            runner=runner,
-            snapshot_roots=snapshot_roots,
-        )
-        return intake
+        return _inspect_worktree_impl(
+            worker_path, base_sha, owned_files, main_repo_path=main_repo_path,
+            expected_worktree_path=expected_worktree_path, readonly=readonly, verdict_file=verdict_file,
+            expected_tip=expected_tip, state_dir=state_dir, runner=runner, snapshot_roots=snapshot_roots,
+        )[0]
     finally:
-        for root in snapshot_roots:
-            shutil.rmtree(root, ignore_errors=True)
+        _purge_roots(snapshot_roots)
 
 def extract_diff_changed_lines(diff_text: str) -> List[str]:
     if not isinstance(diff_text, str) or not diff_text:
@@ -311,30 +291,23 @@ def _command_is_allowed_read(command: str) -> bool:
     if not tokens:
         return False
     exe = os.path.basename(tokens[0])
-    if exe == "git":
-        i = 1
-        subcmd: Optional[str] = None
-        while i < len(tokens):
-            tok = tokens[i]
-            if tok in ("-C", "-c", "--git-dir", "--work-tree") and i + 1 < len(tokens):
-                i += 2
-            elif tok.startswith("-"):
-                i += 1
-            else:
-                subcmd = tok
-                i += 1
-                break
-        if subcmd not in ALLOWED_GIT_READ_SUBCOMMANDS:
-            return False
-        for flag in tokens[i:]:
-            flag_name = flag.split("=", 1)[0]
-            if flag_name in _FORBIDDEN_GIT_READ_FLAGS:
-                return False
-        return True
     if exe == "sed":
         # Allow strictly `sed -n <start>[,<end>]p <file>` (no -e/-f/substitution synthesis).
         return len(tokens) == 4 and tokens[1] == "-n" and bool(_SAFE_SED_RANGE_RE.match(tokens[2])) and not tokens[3].startswith("-")
-    return exe in ALLOWED_READ_EXECUTABLES
+    if exe != "git":
+        return exe in ALLOWED_READ_EXECUTABLES
+    i, subcmd = 1, None
+    while i < len(tokens) and subcmd is None:
+        tok = tokens[i]
+        if tok in ("-C", "-c", "--git-dir", "--work-tree") and i + 1 < len(tokens):
+            i += 2
+        elif tok.startswith("-"):
+            i += 1
+        else:
+            subcmd, i = tok, i + 1
+    if subcmd not in ALLOWED_GIT_READ_SUBCOMMANDS:
+        return False
+    return all(flag.split("=", 1)[0] not in _FORBIDDEN_GIT_READ_FLAGS for flag in tokens[i:])
 
 def _diff_body_candidates(text: str) -> List[str]:
     bodies = [text]
@@ -359,14 +332,9 @@ def _find_read_evidence_match(
         return None
     changed_set = set(changed_lines)
     for entry in commands:
-        if not _is_strict_int(entry["exit_code"]) or entry["exit_code"] != 0:
+        if not _is_strict_int(entry["exit_code"]) or entry["exit_code"] != 0 or not _command_is_allowed_read(entry["command"]) or not entry["stdout"]:
             continue
-        if not _command_is_allowed_read(entry["command"]):
-            continue
-        stdout = entry["stdout"]
-        if not stdout:
-            continue
-        for out_line in stdout.splitlines():
+        for out_line in entry["stdout"].splitlines():
             for cand in _extract_exact_line_candidates(out_line):
                 if cand in changed_set:
                     return cand
@@ -476,13 +444,9 @@ def _parse_policy_command(cmd: Any) -> Tuple[Optional[List[str]], Dict[str, str]
 
     env_overrides: Dict[str, str] = {}
     idx = 0
-    while idx < len(tokens):
-        m = _ENV_ASSIGN_RE.match(tokens[idx])
-        if not m:
-            break
+    while idx < len(tokens) and (m := _ENV_ASSIGN_RE.match(tokens[idx])):
         env_overrides[m.group(1)] = m.group(2)
         idx += 1
-
     argv = tokens[idx:]
     if not argv:
         return None, {}, "verify command missing executable after env assignments"
@@ -586,10 +550,7 @@ def _execute_verify_commands_in_checkout(
     ran: List[str] = []
 
     def _stop(reason: str, detail: str, rc: int) -> VerifyResult:
-        return VerifyResult(
-            ok=False, reason=reason, detail=detail, red_class=reason,
-            failed_command=display, exit_code=rc, commands_run=tuple(ran),
-        )
+        return VerifyResult(ok=False, reason=reason, detail=detail, red_class=reason, failed_command=display, exit_code=rc, commands_run=tuple(ran))
 
     for argv, env_ov, display in parsed_cmds:
         ran.append(display)
@@ -638,7 +599,6 @@ def run_verify_commands(
             return snap_err or VerifyResult(ok=False, reason="checkout_failed", detail="snapshot creation failed", red_class="infra_red")
         return _execute_verify_commands_in_checkout(checkout_dir, clean_home, parsed_cmds, runner=runner, timeout_s=timeout_s)
     finally:
-        for root in clean_roots:
-            shutil.rmtree(root, ignore_errors=True)
+        _purge_roots(clean_roots)
 
 __all__ = [name for name in globals() if not name.startswith("__")]
