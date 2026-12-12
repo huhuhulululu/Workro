@@ -801,7 +801,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         self.assertEqual(db["handovers"]["t1-impl"]["acceptance"], ["python3 -c 'print(1)'"])
         self.assertIn("Goal:", rev_spec)
         self.assertEqual(rev_spec.count("Allowed files: note.txt"), 1)
-        self.assertEqual(rev_spec.count("Verify commands: python3 -c 'print(1)'"), 1)
+        self.assertNotIn("Verify commands:", rev_spec)
         self.assertEqual(rev_spec.count("Deadline: 30s"), 1)
         for spec in (impl_spec, rev_spec):
             for banned in ("IMPORTANT", "MUST", "NEVER", "READ-ONLY", "ONLY", "NOT"):
@@ -1646,15 +1646,11 @@ raise SystemExit(cli.main(args))
         self.assertEqual(prompt_lines[1], "允许写入的文件：note.txt")
         self.assertEqual(prompt_lines[2], "时间预算：5400s")
         self.assertRegex(prompt_lines[3], r"^截止时间（UTC）：\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
-        self.assertEqual(
-            prompt_lines[4],
-            "推送节奏与时间盒：每完成一组改动即推送进展，截止时间前完成最终推送并列出未完成项而非继续推进；不做无边界扫查，仅运行指定的定向测试",
-        )
-        self.assertEqual(prompt_lines[6], "验收命令：python3 -c 'print(1)'")
+        self.assertNotIn("推送节奏与时间盒：", prompt_text)
+        self.assertEqual(prompt_lines[5], "验收命令：python3 -c 'print(1)'")
         self.assertEqual(prompt_text.count("允许写入的文件："), 1)
         self.assertEqual(prompt_text.count("时间预算："), 1)
         self.assertEqual(prompt_text.count("截止时间（UTC）："), 1)
-        self.assertEqual(prompt_text.count("推送节奏与时间盒："), 1)
         self.assertEqual(prompt_text.count("验收命令："), 1)
         self.assertEqual(prompt_text.count("python3 -c 'print(1)'"), 1)
         for dup in ("Allowed files:", "Verify commands:", "Deadline:", "截止时间："):
