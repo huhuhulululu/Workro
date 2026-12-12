@@ -949,9 +949,76 @@ class TestReviewEvidenceAndStrictSchemas(AcceptTmpCase):
             self.assertFalse(res.ok, f"should reject commands={bad_cmds!r}")
             self.assertEqual(res.reason, exp_reason)
 
+    def test_multiline_verdict_findings_accepted_and_nogo(self) -> None:
+        """Newline findings in the verdict field validate and stay NO-GO."""
+        findings = "docs/x.md:4: finding one\ndocs/x.md:7: finding two"
+        clean, reason, detail = workro_accept._validate_strict_verdict(_make_verdict(verdict=findings))
+        self.assertIsNone(reason, detail)
+        self.assertIsNotNone(clean)
+        assert clean is not None
+        self.assertEqual(clean["verdict"], findings)
+        self.assertNotIn(clean["verdict"].lower(), workro_accept.PASSING_VERDICTS)
 
+        approve, approve_reason, approve_detail = workro_accept._validate_strict_verdict(_make_verdict())
+        self.assertIsNone(approve_reason, approve_detail)
+        self.assertIsNotNone(approve)
+        assert approve is not None
+        self.assertIn(approve["verdict"].lower(), workro_accept.PASSING_VERDICTS)
 
+        runner = FakeRunner(worker_dir=self.worker)
+        for text in (
+            findings,
+            "docs/x.md:4: finding one\r\ndocs/x.md:7: finding two",
+            "docs/x.md:4:\tfinding one",
+            "approve\ndocs/x.md:4: finding one",
+            "docs/x.md:1: please approve\nsecond line",
+        ):
+            with self.subTest(verdict=text):
+                parsed, parsed_reason, parsed_detail = workro_accept._validate_strict_verdict(_make_verdict(verdict=text))
+                self.assertIsNone(parsed_reason, parsed_detail)
+                self.assertIsNotNone(parsed)
+                assert parsed is not None
+                self.assertNotIn(parsed["verdict"].lower(), workro_accept.PASSING_VERDICTS)
+                res = vre(
+                    _make_verdict(verdict=text),
+                    runner,
+                    self.worker,
+                    audit_record=_make_audit_record(),
+                    writer_family="anthropic",
+                )
+                self.assertFalse(res.ok)
+                self.assertEqual(res.reason, "review_verdict_rejected")
 
+        for bad in ("\x00", "\x1b", "\x7f", "\u202e", "\u200b", "\x85"):
+            with self.subTest(forbidden=bad):
+                rejected, rejected_reason, _rejected_detail = workro_accept._validate_strict_verdict(
+                    _make_verdict(verdict=f"reject {bad} inside")
+                )
+                self.assertIsNone(rejected)
+                self.assertEqual(rejected_reason, "invalid_verdict_schema")
+
+        for field, value in (
+            ("repo", "acme/widgets\nextra"),
+            ("base", BASE_SHA + "\n"),
+            ("tip", TIP_SHA + "\n"),
+        ):
+            with self.subTest(field=field):
+                payload = _make_verdict()
+                payload[field] = value
+                rejected, rejected_reason, _rejected_detail = workro_accept._validate_strict_verdict(payload)
+                self.assertIsNone(rejected)
+                self.assertEqual(rejected_reason, "invalid_verdict_schema")
+
+        for edged in (" approve", "reject\n", "approve\n", "\treject", "approve\r\n"):
+            with self.subTest(edged=edged):
+                rejected, rejected_reason, _rejected_detail = workro_accept._validate_strict_verdict(
+                    _make_verdict(verdict=edged)
+                )
+                self.assertIsNone(rejected)
+                self.assertEqual(rejected_reason, "invalid_verdict_schema")
+
+        self.assertFalse(workro_accept._is_clean_str("a\nb"))
+        self.assertTrue(workro_accept._has_control_chars("a\nb"))
 
 
 class TestMachineRerunAndRedClassification(AcceptTmpCase):

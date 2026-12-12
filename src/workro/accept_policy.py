@@ -1,6 +1,8 @@
 """Exact-key record validators and push-credential parsing."""
 from __future__ import annotations
 
+import unicodedata
+
 from .accept_core import *
 from .accept_paths import *
 
@@ -62,6 +64,12 @@ def _is_clean_str(val: Any) -> bool:
     """Return True iff val is a non-empty string with no leading/trailing whitespace or control chars."""
     return isinstance(val, str) and bool(val) and val == val.strip() and not _has_control_chars(val)
 
+def _is_verdict_text(val: Any) -> bool:
+    """Allow tab and newline findings; other Cc/Cf controls stay forbidden."""
+    if not isinstance(val, str) or not val or val != val.strip():
+        return False
+    return all(ch in "\t\n\r" or unicodedata.category(ch) not in ("Cc", "Cf") for ch in val)
+
 def _validate_strict_verdict(
     doc: Any,
 ) -> Tuple[Optional[Dict[str, str]], Optional[str], Optional[str]]:
@@ -94,7 +102,7 @@ def _validate_strict_verdict(
     norm_diff = _normalize_sha256(diff_sha)
     if norm_diff is None:
         return None, "invalid_verdict_schema", "verdict diff_sha256 must be a valid 64-hex SHA-256"
-    if not _is_clean_str(verdict_val):
+    if not _is_verdict_text(verdict_val):
         return None, "invalid_verdict_schema", "verdict decision must be a clean non-empty string"
 
     clean = {
