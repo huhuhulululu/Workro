@@ -1345,7 +1345,9 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
             break
         poll = orca_remote.parse_worker_show_response(stdout, expected_dispatch_id=did)
         # Review workers that are already dead must not wait out collect_timeout. A verdict branch still collects; a missing one reuses the failed-receipt lane path.
-        if is_review and poll.status == "running" and poll.raw_state in ("errored", "dead", "stopped"):
+        # waitingOnHuman "unknown" hides errored/dead/stopped as a non-terminal poll; treat that the same way. Live running/working stays on the re-poll path.
+        dead_unknown = poll.status == "unknown" and poll.reason == "waiting_on_human_unknown"
+        if is_review and poll.raw_state in ("errored", "dead", "stopped") and (poll.status == "running" or dead_unknown):
             sha, sha_err = _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner, timeout_s=float(accept.DEFAULT_CMD_TIMEOUT_S), deadline=deadline, monotonic=mono)
             if sha_err == "deadline_exceeded" or mono() > deadline:
                 timed_out = True
