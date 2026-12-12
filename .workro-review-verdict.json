@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "4aac5eb14a0dd7695cb3024a30155205a71d40c4",
+  "tip": "fc8b1d521a62c160f1198a0b96be3e6caacb4122",
+  "diff_sha256": "ff855b71d97e5a8395eca8a61283858244129f6f88be150ff7e5bca6a935ce83",
+  "verdict": "Reject. docs/stuck-stop.md:5 says Workro periodically collects observations. The standalone decide_stop function receives and sorts observations supplied by its caller and has no production caller, as the final paragraph acknowledges. Describe that distinction when introducing observations. docs/stuck-stop.md:13 says the worker continues when output is new or a file or commit changes within the output-spin window. These changes only rule out output spin. Four failures of the same command with unchanged files still produce spin_command even with new output or a new commit at the last sample. A change early in the latest four samples can still produce stall when the unchanged suffix exceeds 90 seconds."
+}
