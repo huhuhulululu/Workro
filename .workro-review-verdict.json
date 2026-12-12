@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "853874f64773318cd5b5b90b3815795d9912ab55",
+  "tip": "07b683b617ff4be48b06c0fc9d706760bd53e527",
+  "diff_sha256": "912e16d08a73d87c3c338e4467c10a323e2abb298407287f6afb456e762d6e23",
+  "verdict": "Reject. docs/stuck-stop.md:11 omits the minimum observation count for output spin and the time window of exactly the latest spin_repeat observations. With defaults, two unchanged observations 90 seconds apart return continue. An unchanged streak at seconds 0, 90, 90, 90, and 91 returns stall because the latest four span one second. At line 5, the guide claims Workro periodically collects and summarizes observations, but decide_stop only evaluates observations supplied by its caller and has no production callers in this revision. At line 7, clarify that command and failed are optional (defaulting to None and False), and that only a valid repeat value of 1 is clamped to 2, while zero and negative values fall back to 4."
+}
