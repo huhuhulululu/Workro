@@ -108,13 +108,13 @@ def _spend(events: Sequence[Mapping[str, Any]]) -> Any:
         total = float(cost) if total is None else total + float(cost)
     return "unknown" if total is None else round(total, 6)
 
-def _configured_usage_snapshot() -> Optional[Mapping[str, Any]]:
-    """Gateway snapshot already used for quota readings. None when that source is absent."""
+def _configured_usage_snapshot(config_dir: Any) -> Optional[Mapping[str, Any]]:
+    """Gateway usage for an explicit config dir. None when that dir has no gateway source."""
     try:
-        loaded, err = load_gateway_snapshot_config()
+        loaded, err = load_gateway_snapshot_config(config_dir=config_dir)
         if err or not loaded:
             return None
-        snap = fetch_snapshot()
+        snap = fetch_snapshot(config_dir=config_dir)
     except Exception:
         return None
     if not isinstance(snap, dict):
@@ -123,6 +123,34 @@ def _configured_usage_snapshot() -> Optional[Mapping[str, Any]]:
     providers = loaded.get("subscription_providers") or ()
     body["subscription_providers"] = list(providers) if isinstance(providers, (list, tuple)) else []
     return body
+
+def _snapshot_from_path(path: Any) -> Any:
+    """Read an explicit snapshot file. A missing or invalid file is an invalid reading."""
+    raw = os.fspath(path) if isinstance(path, os.PathLike) else path
+    if not isinstance(raw, str) or not raw.strip():
+        return "unknown"
+    try:
+        fd = _open_regular_readonly(raw)
+    except Exception:
+        return "unknown"
+    if fd is None:
+        return "unknown"
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            body = json.load(handle)
+    except Exception:
+        return "unknown"
+    return body if isinstance(body, dict) else "unknown"
+
+def _resolve_usage_snapshot(snapshot: Any, config_dir: Any, snapshot_path: Any) -> Any:
+    """Use gateway usage only when the caller names a snapshot, a snapshot file, or a config dir."""
+    if snapshot is not _MISSING:
+        return snapshot
+    if snapshot_path is not None:
+        return _snapshot_from_path(snapshot_path)
+    if config_dir is not None:
+        return _configured_usage_snapshot(config_dir)
+    return None
 
 def _usage_rows(snapshot: Any) -> Any:
     """Return (rows, providers), 'unknown' when the usage reading is invalid, or None when absent."""
@@ -228,8 +256,10 @@ def _load(path: str):
                 skipped += 1
     return events, skipped
 
-def build_bench_report(state_dir: Any, *, snapshot: Any = _MISSING) -> Dict[str, Any]:
-    usage_snapshot = _configured_usage_snapshot() if snapshot is _MISSING else snapshot
+def build_bench_report(
+    state_dir: Any, *, snapshot: Any = _MISSING, config_dir: Any = None, snapshot_path: Any = None,
+) -> Dict[str, Any]:
+    usage_snapshot = _resolve_usage_snapshot(snapshot, config_dir, snapshot_path)
     raw = os.fspath(state_dir) if isinstance(state_dir, os.PathLike) else state_dir
     ledger = _ReadOnlyLedger(raw)
     root = ledger.state_dir
@@ -249,8 +279,11 @@ def build_bench_report(state_dir: Any, *, snapshot: Any = _MISSING) -> Dict[str,
 def _num(value: float) -> str:
     return f"{value:.6f}".rstrip("0").rstrip(".") or "0"
 
-def render_bench_report(state_dir: Any, *, as_json: bool = False, snapshot: Any = _MISSING) -> str:
-    report = build_bench_report(state_dir, snapshot=snapshot)
+def render_bench_report(
+    state_dir: Any, *, as_json: bool = False, snapshot: Any = _MISSING,
+    config_dir: Any = None, snapshot_path: Any = None,
+) -> str:
+    report = build_bench_report(state_dir, snapshot=snapshot, config_dir=config_dir, snapshot_path=snapshot_path)
     if as_json:
         return json.dumps(report, sort_keys=True, ensure_ascii=True, separators=(",", ":")) + "\n"
     trailer = f"skipped_lines: {report['skipped_lines']}\n"

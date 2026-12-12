@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from workro.bench_report import render_bench_report
 from workro.cli import main as cli_main
@@ -45,6 +46,13 @@ class BenchReportTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.state = self._tmp.name
+        home = os.path.join(self.state, "home")
+        config = os.path.join(self.state, "config")
+        os.makedirs(home)
+        os.makedirs(config)
+        self._env = patch.dict(os.environ, {"HOME": home, "WORKRO_CONFIG_DIR": config})
+        self._env.start()
+        self.addCleanup(self._env.stop)
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -353,6 +361,43 @@ class BenchReportTests(unittest.TestCase):
         bad = json.loads(render_bench_report(self.state, as_json=True, snapshot=malformed))["runs"][0]
         self.assertEqual(bad["paid_spend"], "unknown")
         self.assertIn("paid_spend: unknown\n", render_bench_report(self.state, snapshot=invalid))
+
+    def test_no_gateway_command_when_snapshot_source_unconfigured(self):
+        self._mkdir("solo")
+        Ledger(self.state).append_many([
+            _event("submit", "solo-impl", 1, node_type="implement", placement="local", lane="lane-w", status="submitted"),
+            _event("receipt", "solo-impl", 2, node_type="implement", status="completed", exit_code=0),
+        ])
+        home = Path(os.environ["HOME"])
+        script = home / "gw-marker"
+        marker = home / "spawned"
+        script.write_text("#!/bin/sh\nprintf hit > %s\n" % marker, encoding="utf-8")
+        script.chmod(0o755)
+        planted = json.dumps({"gateway_argv": [str(script)]})
+        home_cfg = home / ".config" / "workro"
+        home_cfg.mkdir(parents=True)
+        (home_cfg / "config.json").write_text(planted, encoding="utf-8")
+
+        def fail_spawn(*_args, **_kwargs):
+            raise AssertionError("gateway command spawned")
+
+        with patch("workro.bench_report.fetch_snapshot", side_effect=fail_spawn), patch(
+            "workro.gateway_snapshot.subprocess.Popen", side_effect=fail_spawn,
+        ):
+            text = render_bench_report(self.state)
+            code, stdout, stderr = self._invoke(["bench-report", "--state-dir", self.state, "--json"])
+        self.assertIn("paid_spend: unknown", text)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(stdout)["runs"][0]["paid_spend"], "unknown")
+        self.assertFalse(marker.exists())
+
+        (Path(os.environ["WORKRO_CONFIG_DIR"]) / "config.json").write_text(planted, encoding="utf-8")
+        with patch("workro.bench_report.fetch_snapshot", side_effect=fail_spawn), patch(
+            "workro.gateway_snapshot.subprocess.Popen", side_effect=fail_spawn,
+        ):
+            again = render_bench_report(self.state)
+        self.assertIn("paid_spend: unknown", again)
+        self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":
