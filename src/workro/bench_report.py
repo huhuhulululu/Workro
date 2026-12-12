@@ -188,7 +188,15 @@ def _usage_rows(snapshot: Any) -> Any:
     return rows, tuple(providers)
 
 def _bounds(events: Sequence[Mapping[str, Any]]) -> Optional[Tuple[Any, Any]]:
-    stamps = [stamp for event in events if (stamp := _parse_timestamp(event.get("timestamp"))) is not None]
+    """Positive ledger times only. Claim rows use timestamp 0 and must not open the window."""
+    stamps = []
+    for event in events:
+        raw = event.get("timestamp")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw <= 0:
+            continue
+        stamp = _parse_timestamp(raw)
+        if stamp is not None and stamp.timestamp() > 0:
+            stamps.append(stamp)
     if not stamps:
         return None
     return min(stamps), max(stamps)

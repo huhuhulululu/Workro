@@ -357,6 +357,44 @@ class BenchReportTests(unittest.TestCase):
         self.assertEqual(row["paid_spend"], 0)
         self.assertIn("paid_spend: 0\n", render_bench_report(self.state, snapshot=snapshot))
 
+    def test_zero_claim_timestamp_does_not_expand_paid_window(self):
+        self._mkdir("tc")
+        Ledger(self.state).append_many([
+            _event("claim", "tc-impl", 0.0, node_type="implement", status="claimed", lease_until=1),
+            _event("claim", "tc-impl", 0, attempt=2, node_type="implement", status="claimed"),
+            _event(
+                "submit", "tc-impl", "2026-12-09T10:00:00Z", node_type="implement",
+                placement="cursor_cloud", lane="paid-lane", status="submitted",
+            ),
+            _event(
+                "receipt", "tc-impl", "2026-12-09T10:05:00Z", node_type="implement",
+                status="completed", exit_code=0, usage={"cost_usd": 9},
+            ),
+        ])
+        snapshot = self._usage_snapshot(
+            [{"p": "codex", "c": 4.0, "ok": True, "t": "2026-12-09T10:01:00Z"}],
+            providers=("codex",),
+        )
+        snapshot["window"] = "24h"
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], 0.0)
+        self.assertEqual(row["wall_clock_s"], 300)
+
+    def test_nonpositive_timestamps_alone_leave_paid_window_unknown(self):
+        self._mkdir("epoch")
+        Ledger(self.state).append_many([
+            _event("claim", "epoch-impl", 0.0, node_type="implement", status="claimed"),
+            _event("claim", "epoch-impl", 0, attempt=2, node_type="implement", status="claimed"),
+        ])
+        snapshot = self._usage_snapshot(
+            [{"p": "codex", "c": 1.0, "ok": True, "t": "2026-12-09T10:01:00Z"}],
+            providers=("codex",),
+        )
+        snapshot["window"] = "30000d"
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+        self.assertEqual(row["wall_clock_s"], None)
+
     def _unknown_cost_row(self, provider, minute):
         from datetime import datetime, timezone
 
