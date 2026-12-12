@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "91d305ec52d78a136975f4e3dce3843eac82007d",
+  "tip": "ad5361c4ddfdde3251366374cae4f232ffffc5d4",
+  "diff_sha256": "88bb81462c3ec9d57d044223ac688dee9850352a13ec820793e5ff64992cd9b2",
+  "verdict": "docs/review-failover-faq.md:4: The FAQ says an errored, dead, or stopped reviewer always fails immediately. The collector first checks the verdict branch. A valid verdict on that branch can still complete collection, and a transient branch lookup failure can keep collection polling until its deadline.\ndocs/review-failover-faq.md:7: The FAQ describes a worker-release failure as terminal. The claim and slot remain held while release is pending. A later collect or an automatic retry by workro-run can confirm release, after which an errored, dead, or stopped review can be reassigned."
+}
