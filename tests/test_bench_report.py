@@ -44,7 +44,10 @@ def _snapshot(root):
 
 class BenchReportTests(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        # macOS temp dirs live under the /var symlink. Config reads reject that
+        # component, so an explicit config dir would be skipped and paid_spend
+        # would fall back to the ledger total.
+        self._tmp = tempfile.TemporaryDirectory(dir=str(Path(tempfile.gettempdir()).resolve()))
         self.state = self._tmp.name
         home = os.path.join(self.state, "home")
         config = os.path.join(self.state, "config")
