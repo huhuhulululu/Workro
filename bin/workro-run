@@ -245,7 +245,7 @@ def run_task(a, raw_argv, batch=False):
         if rec_ev and scheduler.is_unconfirmed_writer_receipt(rec_ev, sub_ev, following_events=post_sub): fail(f"{nid} writer not confirmed stopped: {rec_ev.get('reason')}", fmt_cmd(st_cmd, cfg_dir))
         if sub_ev and dispatch.remote_writer_ok(rec_ev, any(e.get("type") == "reject" for e in post_sub)):
             return dispatch.placement_of(rt_ev, sub_ev)
-        if rec_ev and not a.retry_failed and not dispatch.remote_writer_ok(rec_ev, False):
+        if rec_ev and not a.retry_failed and not dispatch.remote_writer_ok(rec_ev, False) and not (ho.get("kind") == "review" and str(rec_ev.get("reason") or "").startswith("orca_worker_")):
             fail(f"{nid} stopped (exit_code={rec_ev.get('exit_code')}): {rec_ev.get('reason') or rec_ev.get('status')}", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
         pending_sub = bool(sub_ev) and not rec_ev and not any(e.get("type") in ("release", "reject") for e in post_sub)
         prefailed = any(e.get("type") == "receipt" and e.get("state") == "before_submit_point" for e in post_claim)
@@ -291,6 +291,7 @@ def run_task(a, raw_argv, batch=False):
                 fail(f"non-local placement {placement!r} did not complete during dispatch", fmt_cmd(st_cmd, cfg_dir))
             p = sh([*base, "collect", nid], env); col = parse_json(p.stdout)
             if p.returncode == 0 and col.get("status") == "completed": return placement
+            if ho.get("kind") == "review" and col.get("status") == "failed" and str(col.get("reason") or "").startswith("orca_worker_"): return drive(nid, ho, spec_fn)
             detail = col.get("reason") or col.get("error") or col.get("status") or p.stderr.strip() or p.stdout.strip() or f"rc={p.returncode}"
             if col.get("status") == "needs_human" and col.get("exit_code") == 20 and (ask := remote_dispatch.latest_ask_lines(ledger.Ledger(sd).read_events(), nid)) is not None:
                 _task.hook = None

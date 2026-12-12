@@ -355,3 +355,201 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
         self.assertEqual((result.outcome, result.reason), ("refused", "already_collected"))
         receipts = [ev for ev in ledger.read_events() if ev.get("type") == "receipt" and ev.get("node") == "rev-race"]
         self.assertEqual([ev.get("reason") for ev in receipts], ["invalid_review_verdict"])
+
+    def _lane(self, lane_id, agent, account_lane, placement, priority):
+        return {
+            "id": lane_id, "agent": agent, "account_lane": account_lane, "placement": placement,
+            "priority": priority, "key": "direct", "status": "live",
+            "entry": "orca orchestration worker-start", "submit_point": "orca_remote_worker_start_invoked",
+            "reject_codes": [17], "probe": "fixture probe",
+        }
+
+    def _submit_review(self, ledger, node, did, now, *, state):
+        record = dataclasses.replace(
+            self._make_record(agent="grok", model="grok-4", family="xai", node_id=node, task_id="review-task"),
+            node_type="review", owned_files=(),
+        )
+        shows = []
+
+        def run(argv, **kwargs):
+            if argv and argv[0] == "git":
+                return exec_local.default_runner(argv, **kwargs)
+            shows.append(list(argv))
+            if "worker-release" in argv:
+                return exec_local.CommandResult(0, "", "")
+            body = {"ok": True, "result": {"dispatchId": did, "state": state, "waitingOnHuman": False, "detail": "provider status 401"}}
+            return exec_local.CommandResult(0, json.dumps(body), "")
+
+        execution = remote_dispatch.execute_remote(
+            record, placement="remote-a", ledger=ledger, config_dir=self.config_dir, runner=run, git_runner=run, now=now,
+        )
+        self.assertEqual(execution.status, "submitted", execution)
+        return execution, run, shows
+
+    def test_dead_and_stopped_review_workers_fail_fast(self):
+        self.bare_remote = self.root / "origin.git"
+        self.worker_email = mail_address("workro-bot", "example.invalid")
+        subprocess.run(["git", "clone", "--bare", "-q", self.repo_dir, self.bare_remote], check=True)
+        self._write_orca_local_exec()
+        tip = self._push_branch_commit("workro/writer")
+        ledger, now = Ledger(self.state), 1700000000.0
+        writer = dict(
+            node="writer", graph="writer", feature="writer", node_type="implement", attempt=1, fence=1,
+            placement="remote-a", sample_ref="ctx_writer001", repo=self.REPO, sha=self.base_sha,
+            branch="workro/writer", agent="codex", model="gpt-5.4", effort="high", account="acct-a1",
+            family="openai", timestamp=now,
+        )
+        ledger.append_many([
+            dict(writer, type="submit", state="submitted", status="submitted"),
+            dict(writer, type="receipt", state="completed", status="completed", exit_code=0, commit=tip),
+        ])
+        for state in ("dead", "stopped"):
+            with self.subTest(state=state):
+                node, did = f"review-{state}", f"ctx_review{state}"
+                ledger.append({"type": "graph_accepted", "node": node, "writer_node_id": "writer"})
+                execution, run, shows = self._submit_review(ledger, node, did, now, state=state)
+                shows.clear()
+                result = remote_dispatch.collect_remote(
+                    execution, ledger=ledger, placement="remote-a", config_dir=self.config_dir, runner=run,
+                    git_runner=lambda argv, **kw: exec_local.CommandResult(0, "", ""),
+                    now=now, timeout_s=300, sleep=lambda _s: (_ for _ in ()).throw(AssertionError("must not poll")),
+                    monotonic=lambda: 0.0,
+                )
+                self.assertEqual((result.outcome, result.reason), ("failed", f"orca_worker_{state}"))
+                self.assertEqual(sum("worker-show" in argv for argv in shows), 1)
+                self.assertIn("grok-remote", dispatch.failed_lanes(ledger.read_events(), node, 1, fence=1))
+
+    def test_dead_review_worker_fails_fast_and_reroutes_through_failed_lanes(self):
+        """A review worker that is already errored/dead/stopped records the lane and reroutes; it does not poll until collect_timeout."""
+        self.bare_remote = self.root / "origin.git"
+        self.worker_email = mail_address("workro-bot", "example.invalid")
+        subprocess.run(["git", "clone", "--bare", "-q", self.repo_dir, self.bare_remote], check=True)
+        self._write_orca_local_exec()
+        writer_branch, did, node = "workro/writer", "ctx_reviewdead", "review-dead"
+        tip = self._push_branch_commit(writer_branch)
+        ledger, now = Ledger(self.state), 1700000000.0
+        writer = dict(
+            node="writer", graph="writer", feature="writer", node_type="implement", attempt=1, fence=1,
+            placement="remote-a", sample_ref="ctx_writer001", repo=self.REPO, sha=self.base_sha,
+            branch=writer_branch, agent="codex", model="gpt-5.4", effort="high", account="acct-a1",
+            family="openai", timestamp=now,
+        )
+        ledger.append_many([
+            dict(writer, type="submit", state="submitted", status="submitted"),
+            dict(writer, type="receipt", state="completed", status="completed", exit_code=0, commit=tip),
+            {"type": "graph_accepted", "node": node, "writer_node_id": "writer"},
+        ])
+        record = dataclasses.replace(
+            self._make_record(agent="grok", model="grok-4", family="xai", node_id=node, task_id="review-task"),
+            node_type="review", owned_files=(),
+        )
+        shows = []
+
+        def run(argv, **kwargs):
+            if argv and argv[0] == "git":
+                return exec_local.default_runner(argv, **kwargs)
+            shows.append(list(argv))
+            if "worker-release" in argv:
+                return exec_local.CommandResult(0, "", "")
+            # The provider text is a decoy. Failover must key off worker state, not this string.
+            body = {"ok": True, "result": {"dispatchId": did, "state": "errored", "waitingOnHuman": False, "detail": "provider status 401"}}
+            return exec_local.CommandResult(0, json.dumps(body), "")
+
+        execution = remote_dispatch.execute_remote(
+            record, placement="remote-a", ledger=ledger, config_dir=self.config_dir, runner=run, git_runner=run, now=now,
+        )
+        self.assertEqual((execution.status, execution.lane), ("submitted", "grok-remote"), execution)
+        shows.clear()
+
+        def refuse_poll(_seconds):
+            raise AssertionError("dead review worker must not keep polling")
+
+        result = remote_dispatch.collect_remote(
+            execution, ledger=ledger, placement="remote-a", config_dir=self.config_dir, runner=run,
+            git_runner=lambda argv, **kw: exec_local.CommandResult(0, "", ""),
+            now=now, timeout_s=300, sleep=refuse_poll, monotonic=lambda: 0.0,
+        )
+        self.assertEqual((result.outcome, result.reason), ("failed", "orca_worker_errored"), result)
+        self.assertNotIn("401", result.reason or "")
+        self.assertNotEqual(result.reason, "collect_timeout")
+        self.assertEqual(sum("worker-show" in argv for argv in shows), 1)
+        self.assertTrue(any("worker-release" in argv for argv in shows))
+        events = ledger.read_events()
+        self.assertFalse(any(ev.get("type") == "unknown_submitted" and ev.get("reason") == "collect_timeout" for ev in events))
+        self.assertEqual(dispatch.failed_lanes(events, node, 2, fence=2), {"grok-remote"})
+
+        fixture = test_route.ReviewPlacementDeliveryTest()
+        route_node, config, snapshot = fixture._build_env(writer_family="openai", local_state="enough", include_local_review_lanes=False)
+        for lane in config["lanes"]["lanes"]:
+            if lane["id"] == "agy-cloud":
+                lane["priority"] = 9
+        config["lanes"]["lanes"].extend([
+            self._lane("grok-remote", "grok", "grok", "remote-a", 0),
+            self._lane("codex-remote", "codex", "codex", "remote-a", 0),
+            self._lane("cursor-grok", "grok", "grok", "cursor_cloud", 0),
+            self._lane("paid-cloud", "agy", "agy-paid", "agy_cloud", 0),
+            self._lane("low-cloud", "agy", "agy-low", "agy_cloud", 0),
+        ])
+        config["orca_remote"] = test_orca_remote._valid_orca_dict(enabled=True, agents=["codex", "grok"])
+        config["readings_map"]["lanes"]["agy-paid"] = {"group": "google", "required_windows": ["5h", "7d"]}
+        config["readings_map"]["lanes"]["agy-low"] = {"group": "google", "required_windows": ["5h", "7d"]}
+        config["routing"]["group_members"]["google"] = ["acct-c1", "acct-paid", "acct-low"]
+        windows = {"5h": 80, "7d": 80}
+        snapshot["accounts"].extend([
+            {"lane": "agy-paid", "account": "acct-paid", "family": "google", "group": "google", "paid": True, "state": "enough", "windows": dict(windows), "cooldown_until": None, "reset_at": None},
+            {"lane": "agy-low", "account": "acct-low", "family": "google", "group": "google", "paid": False, "state": "enough", "windows": {"5h": 90, "7d": 10}, "cooldown_until": None, "reset_at": None},
+        ])
+        decision = dispatch.route_after_dispatch_failures(
+            route.route, route_node, config, snapshot, fixture.NOW, events=events, fence=2, attempt=2, node_id=node,
+        )
+        self.assertEqual((decision.get("lane_id"), decision.get("family"), decision.get("account"), decision.get("placement")), ("agy-cloud", "google", "acct-c1", "agy_cloud"), decision)
+        excluded = decision.get("excluded") or []
+        reasons = [item.get("reason") for item in excluded]
+        self.assertIn({"cand": "grok-remote", "reason": "lane_excluded:grok-remote:dispatch_failed"}, excluded)
+        self.assertTrue(any(str(reason).startswith("writer_family") for reason in reasons), excluded)
+        self.assertIn("review_placement_not_deliverable", reasons)
+        self.assertIn("subscription_not_exhausted", reasons)
+        self.assertNotEqual(decision.get("account"), "acct-low")
+
+        exhausted = [*events, *(
+            {"type": "dispatch_failed", "status": "pre_submit_failure", "node": node, "lane": lane, "attempt": 2, "fence": 2, "reason": "lane_dead"}
+            for lane in ("agy-cloud", "low-cloud")
+        )]
+        done = dispatch.route_after_dispatch_failures(
+            route.route, route_node, config, snapshot, fixture.NOW, events=exhausted, fence=2, attempt=2, node_id=node,
+        )
+        self.assertFalse(done.get("placement"))
+        self.assertEqual(done.get("reason"), "all_lanes_failed")
+
+    def test_review_with_no_remaining_lane_is_needs_human_immediately(self):
+        self.intake_plan_claim(item_ref="writer-1", owned_files=["src/app.py"])
+        history = Ledger(self.state)
+        claim = next(ev for ev in reversed(history.read_events()) if ev.get("type") == "claim" and ev.get("node") == "writer-1")
+        common = {"node": "writer-1", "attempt": claim["attempt"], "fence": claim["fence"], "timestamp": 10, "placement": "local", "family": "openai", "model": "gpt-5.4", "sample_ref": "ctx_writer1", "node_type": "implement"}
+        history.append_many([
+            {"type": "submit", "status": "submitted", "state": "submitted", **common},
+            {"type": "receipt", "status": "completed", "state": "completed", "exit_code": 0, "commit": self.base_sha, **common},
+        ])
+        review = {
+            "item_ref": "rev-1", "repo": self.REPO, "acceptance": ["review passes"], "data_level": "normal",
+            "risk_tier": "small", "handed_at": "2026-12-10T01:00:00Z", "kind": "review", "base_sha": self.base_sha,
+            "writer_node": {"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "openai", "mainline": "writer-1"},
+        }
+        self.handover_file.write_text(json.dumps(review), encoding="utf-8")
+        self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+        self.assertEqual(self.invoke("plan", "rev-1")[0], 0)
+        nxt = self.invoke("next")[1][0]
+        self.assertEqual((nxt.get("claimable"), nxt.get("node")), (True, "rev-1"), nxt)
+        bound = {"node": "rev-1", "attempt": nxt["attempt"], "fence": nxt["fence"], "timestamp": 20, "lane": "local_audit", "placement": "local", "family": "anthropic", "model": "claude-sonnet-4-6", "sample_ref": "ctx_revdead", "node_type": "review"}
+        history.append_many([
+            {"type": "submit", "status": "submitted", "state": "submitted", **bound},
+            {"type": "receipt", "status": "failed", "state": "failed", "exit_code": 1, "reason": "orca_worker_errored", **bound},
+        ])
+        again = self.invoke("next")[1][0]
+        self.assertEqual((again.get("claimable"), again.get("node"), again.get("attempt")), (True, "rev-1", nxt["attempt"] + 1), again)
+        code, rows, err = self.route_node("rev-1")
+        self.assertEqual(code, 1, rows)
+        self.assertEqual((rows[0].get("status"), rows[0].get("reason")), ("needs_human", "needs_human: no_eligible_review_lane"), rows)
+        self.assertNotIn("collect_timeout", rows[0].get("reason", "") + err)
+        _, status_rows, _ = self.invoke("status")
+        self.assertTrue(status_rows[0]["nodes"]["rev-1"]["unknown_submitted"])
