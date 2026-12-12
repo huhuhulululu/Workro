@@ -136,7 +136,7 @@ def _configured_usage_snapshot(config_dir: Any) -> Optional[Mapping[str, Any]]:
     return body
 
 def _snapshot_from_path(path: Any) -> Any:
-    """Read an explicit snapshot file. A missing or invalid file is an invalid reading."""
+    """A snapshot file drops cost validity, so the usage reading is unknown."""
     raw = os.fspath(path) if isinstance(path, os.PathLike) else path
     if not isinstance(raw, str) or not raw.strip():
         return "unknown"
@@ -148,10 +148,10 @@ def _snapshot_from_path(path: Any) -> Any:
         return "unknown"
     try:
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
-            body = json.load(handle)
+            json.load(handle)
     except Exception:
         return "unknown"
-    return body if isinstance(body, dict) else "unknown"
+    return "unknown"
 
 def _resolve_usage_snapshot(snapshot: Any, config_dir: Any, snapshot_path: Any) -> Any:
     """Use gateway usage only when the caller names a snapshot, a snapshot file, or a config dir."""

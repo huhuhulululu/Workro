@@ -417,6 +417,16 @@ class BenchReportTests(unittest.TestCase):
         row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
         self.assertEqual(row["paid_spend"], "unknown")
 
+    def test_snapshot_file_in_window_row_makes_paid_spend_unknown(self):
+        self._paid_run()
+        path = os.path.join(self.state, "usage-snapshot.json")
+        payload = self._usage_snapshot([
+            {"p": "api-provider", "c": 0.0, "ok": True, "t": "2026-12-09T10:02:00Z"},
+        ])
+        Path(path).write_text(json.dumps(payload), encoding="utf-8")
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot_path=path))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+
     def test_paid_spend_unknown_when_provider_class_missing(self):
         self._paid_run()
         snapshot = self._usage_snapshot([
