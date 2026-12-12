@@ -328,8 +328,9 @@ def parse_usage(text: str) -> List[Dict[str, Any]]:
         out = []
         for rec in reader:
             stamp = parse_time(rec.get("time"))
-            if stamp:
-                out.append(_usage_record(rec, stamp))
+            if not stamp:
+                raise RuntimeError("unparseable usage timestamp")
+            out.append(_usage_record(rec, stamp))
     except csv.Error as exc:
         raise RuntimeError("malformed usage CSV") from exc
     return out
@@ -428,7 +429,7 @@ def _optional_settings(doc: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]]
     specs = (
         ("gateway_not_providers", "not_providers", tuple(sorted(DEFAULT_NOT_PROVIDERS)), _validate_str_list, "invalid_gateway_not_providers"),
         ("gateway_channel_of", "channel_of", {}, _validate_str_mapping, "invalid_gateway_channel_of"),
-        ("gateway_subscription_providers", "subscription_providers", (), _validate_str_list, "invalid_gateway_subscription_providers"),
+        ("gateway_subscription_providers", "subscription_providers", None, _validate_str_list, "invalid_gateway_subscription_providers"),
         ("gateway_usage_window", "window", DEFAULT_USAGE_WINDOW, _when(_is_valid_window), "invalid_usage_window"),
         ("gateway_origin", "origin", DEFAULT_ORIGIN, _when(_is_valid_label), "invalid_gateway_origin"),
         ("gateway_timeout_s", "timeout_s", DEFAULT_TIMEOUT_S, _when(_is_valid_timeout, float), "invalid_timeout"),

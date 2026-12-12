@@ -484,6 +484,87 @@ class BenchReportTests(unittest.TestCase):
         self.assertEqual(fetch.call_count, 0)
         self.assertEqual(popen.call_count, 0)
 
+    def test_live_csv_bad_timestamp_makes_paid_spend_unknown(self):
+        from datetime import datetime, timezone
+
+        from workro.gateway_snapshot import fetch_snapshot
+
+        self._paid_run()
+        csv_text = "\n".join([
+            "request_id,time,provider,model,requested_model,status,error,cost_usd,swapped,handed_on",
+            "req-bad,not-a-time,api-provider,m1,api-provider/m1,200,false,1.5,false,false",
+            "",
+        ])
+
+        def runner(argv, timeout_s, max_output_bytes, env):
+            if argv[-4:] == ["usage", "--csv", "--last", "7d"]:
+                return 0, csv_text, None
+            return 1, "", "unused"
+
+        snap = fetch_snapshot(
+            ["/opt/workro-example/bin/gw"],
+            runner=runner,
+            now=datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc),
+            window="7d",
+        )
+        snap["subscription_providers"] = ["sub-provider"]
+        self.assertNotEqual(snap["sources"]["usage"]["status"], "ok")
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snap))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+
+    def test_missing_gateway_subscription_providers_is_unknown(self):
+        self._paid_run()
+        cfg = Path(os.environ["WORKRO_CONFIG_DIR"])
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / "config.json").write_text(
+            json.dumps({"gateway_argv": ["/opt/workro-example/bin/gw"]}),
+            encoding="utf-8",
+        )
+        snap = {
+            "read_at": "2026-12-09T12:00:00Z",
+            "window": "7d",
+            "sources": {"usage": {"status": "ok"}},
+            "usage": [{"p": "api-provider", "c": 4.0, "ok": True, "t": "2026-12-09T10:01:00Z"}],
+        }
+        with patch("workro.bench_report.fetch_snapshot", return_value=snap):
+            missing = json.loads(render_bench_report(
+                self.state, as_json=True, config_dir=str(cfg),
+            ))["runs"][0]
+        self.assertEqual(missing["paid_spend"], "unknown")
+        self.assertNotIn("subscription_providers", snap)
+        (cfg / "config.json").write_text(
+            json.dumps({
+                "gateway_argv": ["/opt/workro-example/bin/gw"],
+                "gateway_subscription_providers": [],
+            }),
+            encoding="utf-8",
+        )
+        with patch("workro.bench_report.fetch_snapshot", return_value=dict(snap)):
+            explicit = json.loads(render_bench_report(
+                self.state, as_json=True, config_dir=str(cfg),
+            ))["runs"][0]
+        self.assertEqual(explicit["paid_spend"], 4)
+
+    def test_zero_cost_plus_unpriced_usage_is_unknown_without_gateway(self):
+        self._mkdir("mix")
+        Ledger(self.state).append_many([
+            _event("submit", "mix-sub", 1, node_type="implement", placement="local", lane="lane-w", status="submitted"),
+            _event("receipt", "mix-sub", 2, node_type="implement", status="completed", exit_code=0, usage={"cost_usd": 0}),
+            _event("submit", "mix-meter", 3, node_type="implement", placement="cursor_cloud", lane="paid-lane", status="submitted"),
+            _event("receipt", "mix-meter", 4, node_type="implement", status="completed", exit_code=0, usage={"source": "meter"}),
+        ])
+        row = json.loads(render_bench_report(self.state, as_json=True))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+
+    def test_huge_usage_window_is_unknown(self):
+        self._paid_run()
+        snapshot = self._usage_snapshot([
+            {"p": "api-provider", "c": 1.5, "ok": True, "t": "2026-12-09T10:02:00Z"},
+        ])
+        snapshot["window"] = "1000000000d"
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

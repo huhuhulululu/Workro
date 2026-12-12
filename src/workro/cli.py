@@ -959,7 +959,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                     ledger.state_dir,
                     scheduler.nodes,
                 )
-                config = load_config()
+                config = load_config(enforce_launch_qualification=False)
                 if not isinstance(config, dict):
                     return _route_excluded("invalid_routing_config")
                 if "reason" in config:

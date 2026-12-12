@@ -5,6 +5,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from tests._helpers_cli_run import impl_node, review_node, verified_writer
 from tests.cli_harness import CliFlowMixin
 from tests import config_test_dir
 from tests import test_exec_local as local_tests
@@ -762,6 +763,34 @@ class LaunchModelTests(CliFlowMixin, unittest.TestCase):
                     json.dumps({"lanes": {"codex": "codex", "claude": "anthropic"}}),
                     encoding="utf-8",
                 )
+
+    def test_cli_route_of_claude_review_ignores_bare_codex_implement_rating(self):
+        split = [
+            impl_node("impl-1", ["src/app.py"], plan_sha=self.PLAN_SHA),
+            review_node("rev-1", ["impl-1"], review_of="impl-1", writer=verified_writer()),
+        ]
+        self.intake_plan_claim(item_ref="item-bare-impl", draft_split=split)
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        runner, _ = self.make_runner()
+        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+        self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
+        self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
+        next_code, next_rows, _ = self.invoke("next")
+        self.assertEqual((next_code, next_rows[0]["node"]), (0, "rev-1"))
+        self.set_launch_model("gpt-5.4")
+        loaded = route.load_config(config_dir=self.config_dir)
+        self.assertIn("launch_model_unqualified", loaded.get("reason", ""))
+        self.assertIn("impl-codex", loaded["reason"])
+        code, rows, err = self.route_node("rev-1")
+        self.assertEqual(code, 0, (rows, err))
+        self.assertEqual(rows[0]["decision"]["agent"], "claude")
+
+    def test_lane_agent_list_is_rejected_by_lane_validation(self):
+        sample = fixture("R1")
+        lanes = sample["config"]["lanes"]["lanes"]
+        lanes[0] = dict(lanes[0], agent=[])
+        result = route.route(sample["node"], sample["config"], sample["snapshot"], sample["now"])
+        self.assertEqual(result["reason"], "invalid_lanes_config")
 
 
 class RemoteLaunchModelTests(CliFlowMixin, unittest.TestCase):

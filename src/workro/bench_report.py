@@ -104,13 +104,19 @@ def _interrupt(event: Mapping[str, Any]) -> bool:
 
 def _spend(events: Sequence[Mapping[str, Any]]) -> Any:
     total = None
+    unpriced = False
     for event in events:
         usage = event.get("usage")
-        cost = usage.get("cost_usd") if isinstance(usage, dict) else None
+        if not isinstance(usage, dict):
+            continue
+        cost = usage.get("cost_usd")
         if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost < 0:
+            unpriced = True
             continue
         total = float(cost) if total is None else total + float(cost)
-    return "unknown" if total is None else round(total, 6)
+    if total is None or unpriced:
+        return "unknown"
+    return round(total, 6)
 
 def _configured_usage_snapshot(config_dir: Any) -> Optional[Mapping[str, Any]]:
     """Gateway usage for an explicit config dir. None when that dir has no gateway source."""
@@ -124,8 +130,9 @@ def _configured_usage_snapshot(config_dir: Any) -> Optional[Mapping[str, Any]]:
     if not isinstance(snap, dict):
         return None
     body = dict(snap)
-    providers = loaded.get("subscription_providers") or ()
-    body["subscription_providers"] = list(providers) if isinstance(providers, (list, tuple)) else []
+    providers = loaded.get("subscription_providers")
+    if isinstance(providers, (list, tuple)):
+        body["subscription_providers"] = list(providers)
     return body
 
 def _snapshot_from_path(path: Any) -> Any:
@@ -193,7 +200,10 @@ def _snapshot_covers(snapshot: Any, bounds: Optional[Tuple[Any, Any]]) -> bool:
     window = snapshot.get("window")
     if read_at is None or type(window) is not str or _USAGE_WINDOW_RE.fullmatch(window) is None:
         return False
-    span = timedelta(seconds=int(window[:-1]) * _USAGE_WINDOW_SECONDS[window[-1]])
+    try:
+        span = timedelta(seconds=int(window[:-1]) * _USAGE_WINDOW_SECONDS[window[-1]])
+    except OverflowError:
+        return False
     start, end = bounds
     return read_at - span <= start and end <= read_at
 
@@ -226,7 +236,7 @@ def _paid_window_cost(rows: Sequence[Mapping[str, Any]], providers: Sequence[str
     return round(float(cost), 6)
 
 def _paid_spend(events: Sequence[Mapping[str, Any]], snapshot: Any) -> Any:
-    """Ledger cost_usd when no gateway source was passed. Unknown only for a present, unusable reading."""
+    """Ledger cost_usd when no gateway source was passed. Unknown when a receipt usage cost is missing or unusable, or the gateway reading cannot be used."""
     parsed = _usage_rows(snapshot)
     if parsed is None:
         return _spend(events)

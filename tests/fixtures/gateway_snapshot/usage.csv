@@ -5,5 +5,4 @@ req-003,2026-11-23T11:00:00Z,sub-alpha,model-a-2,sub-alpha/model-a-2,429,true,0,
 req-004,2026-11-23T11:30:00Z,pay-beta,model-b-1,pay-beta/model-b-1,200,false,0.1234567,false,false
 req-005,2026-11-23T11:45:00-05:00,pay-beta,model-b-2,sub-alpha/model-a-1,200,false,0.5,true,false
 req-006,2026-11-23T11:50:00Z,pay-beta,model-b-2,model-b-2,500,true,bad-cost,false,true
-req-007,invalid-time,pay-beta,model-b-1,pay-beta/model-b-1,200,false,9.99,false,false
 req-008,2026-11-23T11:55:00Z,,,group/fallback,200,false,,false,false

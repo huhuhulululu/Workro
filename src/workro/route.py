@@ -627,13 +627,20 @@ def _unqualified_for_node(routing, lanes, node_type):
                 agents.add(rating["agent"])
     lane_items = lanes.get("lanes") if isinstance(lanes, dict) else None
     if isinstance(lane_items, list):
-        scoped_lanes = {"lanes": [lane for lane in lane_items if isinstance(lane, dict) and lane.get("agent") in agents]}
+        scoped_lanes = {"lanes": [
+            lane for lane in lane_items
+            if isinstance(lane, dict) and isinstance(lane.get("agent"), str) and lane.get("agent") in agents
+        ]}
     else:
         scoped_lanes = None
     return _partition_launch_models({"ratings": scoped}, scoped_lanes)[1]
 
-def load_config(config_dir=None, example_dir=None, env=None):
-    """Load operator routing config and expose the first unreadable required file."""
+def load_config(config_dir=None, example_dir=None, env=None, *, enforce_launch_qualification=True):
+    """Load operator routing config and expose the first unreadable required file.
+
+    Catalog-wide launch qualification stays on for preflight. The CLI route command
+    turns it off and lets route() check only the rating chosen for that node.
+    """
     from .readings import load_readings_map
 
     config = {}
@@ -645,9 +652,9 @@ def load_config(config_dir=None, example_dir=None, env=None):
             return {"reason": str(exc)}
         if name == "routing" and (invalid := _invalid_launch_models(config[name])):
             return {"reason": f"invalid_launch_model ({', '.join(invalid)})"}
-        if name == "routing" and (unqualified := _unqualified_launch_models(config[name])):
+        if enforce_launch_qualification and name == "routing" and (unqualified := _unqualified_launch_models(config[name])):
             return {"reason": f"launch_model_unqualified ({', '.join(unqualified)})"}
-        if name == "lanes" and (unqualified := _unqualified_launch_models(None, config[name])):
+        if enforce_launch_qualification and name == "lanes" and (unqualified := _unqualified_launch_models(None, config[name])):
             return {"reason": f"launch_model_unqualified ({', '.join(unqualified)})"}
         if name == "limits":
             limits = config[name]
