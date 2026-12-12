@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "7fd5c731ece95ffb3ea88da2f7fd5c4c0b5eca33",
+  "tip": "0293401e52fd3025d1b4c882e2a57c02be555190",
+  "diff_sha256": "cbe2a2e233afa79b22489c17bc5b03ed2f6affb1bbab63d3167cf75c7e8bbe25",
+  "verdict": "NO-GO\ndocs/review-failover-faq.md:13 — “仍在等待人工答复的也继续轮询”会让读者误以为当前收集会自行等待答复。当正常运行的审查者明确报告 waitingOnHuman=true 时，当前收集返回 needs_human（退出码 20），保留该尝试，恢复收集后才继续轮询。仅部分矛盾或不明确的状态会在本次收集内继续轮询（src/workro/remote_dispatch.py:1359、1393，tests/test_remote_dispatch.py:3946）。\ndocs/review-failover-faq.md:7 — 请将“查询远端的短暂失败继续轮询”限定为判断失效审查者是否已推送裁决的首次远端探查。探查找到提交后，正式收集会再次查询远端。若此时查询失败，本次收集返回可重试的 collect_ls_remote_failed，需要恢复收集（src/workro/remote_dispatch.py:1351、1370、1401）。"
+}
