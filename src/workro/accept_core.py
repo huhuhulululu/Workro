@@ -28,131 +28,39 @@ from workro.redclass import VALID_RED_CLASSES, classify_failure
 from workro.scheduler import FORBIDDEN_OWNED_FILES, GraphError, normalize_path, paths_overlap, validate_owned_entry
 
 # Forbidden git configuration files that a worker may never modify, add, or delete.
-
 FORBIDDEN_GIT_CONFIG_FILES = FORBIDDEN_OWNED_FILES
-
 # Git object modes allowed in committed worker diffs / trees.
-
 ALLOWED_GIT_FILE_MODES = frozenset({"000000", "100644", "100755"})
-
 ALLOWED_TREE_BLOB_MODES = frozenset({"100644", "100755"})
-
-GIT_SYMLINK_MODE = "120000"
-
-GIT_GITLINK_MODE = "160000"
-
+GIT_SYMLINK_MODE, GIT_GITLINK_MODE = "120000", "160000"
 # Default branches that open_pr must never push directly.
-
 PROTECTED_DEFAULT_BRANCHES = frozenset({"main", "master"})
-
 # Verdict decision strings accepted as a passing review outcome.
-
 PASSING_VERDICTS = frozenset({"approve", "approved", "pass", "passed", "go", "ok"})
-
 # Valid ledger enums (kept in sync with workro.ledger without importing private symbols).
-
 VALID_NODE_TYPES = frozenset({"implement", "review", "diagnose", "host_accept", "merge", "replay"})
-
 VALID_RISK_LEVELS = frozenset({"small", "normal", "high"})
-
 # Single-family agent harnesses used to cross-check receipt consistency (multi-family harnesses like agy omitted).
-
-_SINGLE_FAMILY_AGENTS = {
-    "claude": "anthropic",
-    "codex": "openai",
-    "gemini": "google",
-    "grok": "xai",
-}
-
+_SINGLE_FAMILY_AGENTS = {"claude": "anthropic", "codex": "openai", "gemini": "google", "grok": "xai"}
 # Allowlisted read-only command executables accepted for audit read evidence (never echo/printf/shells/awk).
-
 ALLOWED_READ_EXECUTABLES = frozenset({"cat", "nl", "head", "tail", "grep", "rg", "diff", "cut"})
-
 ALLOWED_GIT_READ_SUBCOMMANDS = frozenset({"diff", "show", "grep", "cat-file", "log"})
-
 _FORBIDDEN_GIT_READ_FLAGS = frozenset({"--format", "--pretty", "--no-index", "--ext-diff", "--output"})
-
 _SAFE_SED_RANGE_RE = re.compile(r"^\d+(?:,\d+)?p$")
-
 # Exact key schemas per record (zero aliases, zero unknown keys).
-
 VERDICT_EXACT_KEYS = frozenset({"repo", "base", "tip", "diff_sha256", "verdict"})
-
 AUDIT_COMMAND_EXACT_KEYS = frozenset({"command", "exit_code", "stdout"})
-
 MODEL_IDENTITY_EXACT_KEYS = frozenset({"requested", "served", "swapped"})
-
-AUDIT_RECORD_EXACT_KEYS = frozenset(
-    {"session", "node", "repo", "base", "tip", "diff_sha256", "commands", "model_identity"}
-)
-
-ACCEPTED_REVIEW_EXACT_KEYS = frozenset(
-    {
-        "node",
-        "session",
-        "repo",
-        "base",
-        "tip",
-        "diff_sha256",
-        "verdict_sha256",
-        "verdict",
-        "audit_sha256",
-        "served_family",
-        "served_model",
-    }
-)
-
+AUDIT_RECORD_EXACT_KEYS = frozenset({"session", "node", "repo", "base", "tip", "diff_sha256", "commands", "model_identity"})
+ACCEPTED_REVIEW_EXACT_KEYS = frozenset({"node", "session", "repo", "base", "tip", "diff_sha256", "verdict_sha256", "verdict", "audit_sha256", "served_family", "served_model"})
 WRITER_ACTUAL_EXACT_KEYS = frozenset({"family", "served_model"})
-
-GH_PR_VIEW_EXACT_KEYS = frozenset(
-    {
-        "number",
-        "url",
-        "state",
-        "headRefName",
-        "headRefOid",
-        "baseRefName",
-        "isCrossRepository",
-        "headRepository",
-        "headRepositoryOwner",
-    }
-)
-
+GH_PR_VIEW_EXACT_KEYS = frozenset({"number", "url", "state", "headRefName", "headRefOid", "baseRefName", "isCrossRepository", "headRepository", "headRepositoryOwner"})
 GH_HEAD_REPO_ALLOWED_KEYS = frozenset({"id", "name", "nameWithOwner"})
-
 GH_HEAD_OWNER_ALLOWED_KEYS = frozenset({"id", "login", "name"})
-
 # Allowlisted base environment variables passed to untrusted verify_commands subprocesses.
-
-_SAFE_VERIFY_ENV_KEYS = frozenset(
-    {
-        "PATH",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "TERM",
-        "TMPDIR",
-        "PYTHONIOENCODING",
-        "VIRTUAL_ENV",
-    }
-)
-
+_SAFE_VERIFY_ENV_KEYS = frozenset({"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "PYTHONIOENCODING", "VIRTUAL_ENV"})
 # Git environment variables stripped so ambient env cannot hijack git directory resolution.
-
-_STRIPPED_GIT_ENV_KEYS = frozenset(
-    {
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_EXTERNAL_DIFF",
-        "GIT_CURL_VERBOSE", "GIT_ASKPASS", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE",
-    }
-)
+_STRIPPED_GIT_ENV_KEYS = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_EXTERNAL_DIFF", "GIT_CURL_VERBOSE", "GIT_ASKPASS", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE"})
 
 _STRIPPED_GIT_ENV_PREFIXES = ("GIT_TRACE", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 
@@ -202,7 +110,6 @@ class _DuplicateJSONKeyError(ValueError):
     """Internal error raised when JSON contains duplicate object keys."""
 
 @dataclass(frozen=True)
-
 class CommandResult:
     """Normalized result returned by the injectable command runner."""
 
@@ -213,7 +120,6 @@ class CommandResult:
 RunnerFn = Callable[..., Any]
 
 @dataclass(frozen=True)
-
 class AuditCaptureResult:
     """Result of capturing a trusted local audit record into Workro's state store."""
 
@@ -233,7 +139,6 @@ def _result_dict(obj: Any) -> Dict[str, Any]:
     }
 
 @dataclass(frozen=True)
-
 class IntakeResult:
     """Result of zero-trust worker worktree inspection (Plan §8.4)."""
 
@@ -252,7 +157,6 @@ class IntakeResult:
         return _result_dict(self)
 
 @dataclass(frozen=True)
-
 class ReviewEvidenceResult:
     """Result of strict review verdict binding, read evidence, and model identity checks."""
 
@@ -274,7 +178,6 @@ class ReviewEvidenceResult:
         return _result_dict(self)
 
 @dataclass(frozen=True)
-
 class VerifyResult:
     """Result of machine rerun of trusted policy verify_commands in a pinned detached checkout."""
 
@@ -290,7 +193,6 @@ class VerifyResult:
         return _result_dict(self)
 
 @dataclass(frozen=True)
-
 class AcceptResult:
     """End-to-end result of zero-trust acceptance with ledger recording."""
 
@@ -305,7 +207,6 @@ class AcceptResult:
     rules_digest: Optional[str] = None
 
 @dataclass(frozen=True)
-
 class PushCredential:
     host: str
     helper: str
@@ -313,7 +214,6 @@ class PushCredential:
     env_values: Tuple[Tuple[str, str], ...] = ()
 
 @dataclass(frozen=True)
-
 class OpenPRResult:
     """Result of branch push and PR creation verified against ledger accept + strict server readings."""
 
@@ -353,107 +253,69 @@ def _loads_json_strict(raw: str) -> Tuple[Optional[Dict[str, Any]], Optional[str
     if not isinstance(raw, str) or not raw.strip():
         return None, "empty JSON input"
     try:
-        doc = json.loads(
-            raw,
-            object_pairs_hook=_no_dup_object_pairs_hook,
-            parse_constant=_reject_json_constant,
-        )
+        doc = json.loads(raw, object_pairs_hook=_no_dup_object_pairs_hook, parse_constant=_reject_json_constant)
     except _DuplicateJSONKeyError as exc:
         return None, str(exc)
     except (ValueError, TypeError, RecursionError) as exc:
         return None, f"invalid JSON: {exc}"
-    if not isinstance(doc, dict):
-        return None, "JSON root must be an object"
-    return doc, None
+    return (doc, None) if isinstance(doc, dict) else (None, "JSON root must be an object")
 
 def _canonical_json_bytes(obj: Any) -> bytes:
-    return json.dumps(
-        obj,
-        sort_keys=True,
-        ensure_ascii=True,
-        allow_nan=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    return json.dumps(obj, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("utf-8")
 
 def _canonical_sha256(obj: Any) -> str:
     return hashlib.sha256(_canonical_json_bytes(obj)).hexdigest()
 
-def _check_exact_keys(
-    obj: Any,
-    expected_keys: frozenset,
-    label: str,
-) -> Optional[str]:
+def _check_exact_keys(obj: Any, expected_keys: frozenset, label: str) -> Optional[str]:
     if not isinstance(obj, Mapping):
         return f"{label} must be a mapping"
     actual = set(obj.keys())
     if not all(isinstance(k, str) for k in actual):
         return f"{label} contains non-string keys"
-    missing = sorted(expected_keys - actual)
-    extra = sorted(actual - expected_keys)
-    if missing or extra:
-        return f"{label} key mismatch (missing={missing}, extra={extra})"
-    return None
+    missing, extra = sorted(expected_keys - actual), sorted(actual - expected_keys)
+    return f"{label} key mismatch (missing={missing}, extra={extra})" if missing or extra else None
 
-def default_runner(
-    argv: Sequence[str],
-    *,
-    cwd: Optional[str] = None,
-    env: Optional[Mapping[str, str]] = None,
-    timeout: Optional[float] = None,
-) -> CommandResult:
+def default_runner(argv: Sequence[str], *, cwd: Optional[str] = None, env: Optional[Mapping[str, str]] = None, timeout: Optional[float] = None) -> CommandResult:
     """Execute a subprocess command without a shell."""
     proc = subprocess.run(
-        list(argv),
-        cwd=cwd,
-        env=dict(env) if env is not None else None,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-        check=False,
+        list(argv), cwd=cwd, env=dict(env) if env is not None else None, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
     )
-    return CommandResult(
-        returncode=int(proc.returncode),
-        stdout=proc.stdout.decode("utf-8", "replace"),
-        stderr=proc.stderr.decode("utf-8", "replace"),
-    )
+    return CommandResult(returncode=int(proc.returncode), stdout=proc.stdout.decode("utf-8", "replace"), stderr=proc.stderr.decode("utf-8", "replace"))
+
+def _decode_runner_text(value: Any) -> Any:
+    return value.decode("utf-8", "replace") if isinstance(value, bytes) else value
+
+def _runner_parts(raw: Any) -> Tuple[Any, Any, Any, Optional[str]]:
+    """Normalize CommandResult or a 2/3-tuple into (rc, stdout, stderr, error)."""
+    if isinstance(raw, CommandResult):
+        return raw.returncode, raw.stdout, raw.stderr, None
+    if isinstance(raw, tuple) and len(raw) == 3:
+        return raw[0], raw[1], raw[2], None
+    if isinstance(raw, tuple) and len(raw) == 2:
+        return raw[0], raw[1], "", None
+    return None, None, None, "runner returned malformed result"
 
 def _invoke_runner(
-    runner: Optional[RunnerFn],
-    argv: Sequence[str],
-    *,
-    cwd: Optional[str] = None,
-    env: Optional[Mapping[str, str]] = None,
-    timeout: Optional[float] = DEFAULT_CMD_TIMEOUT_S,
+    runner: Optional[RunnerFn], argv: Sequence[str], *, cwd: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None, timeout: Optional[float] = DEFAULT_CMD_TIMEOUT_S,
 ) -> Tuple[Optional[CommandResult], Optional[str]]:
     """Invoke the injectable runner and normalize its output; fail closed on errors."""
     fn = default_runner if runner is None else runner
-    cmd_list = [str(x) for x in argv]
     try:
-        raw = fn(cmd_list, cwd=cwd, env=env, timeout=timeout)
+        raw = fn([str(x) for x in argv], cwd=cwd, env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, "runner unavailable: command timed out"
     except OSError as exc:
         return None, f"runner unavailable: os error ({exc.__class__.__name__})"
     except Exception as exc:
         return None, f"runner unavailable: unexpected error ({exc.__class__.__name__})"
-
-    if isinstance(raw, CommandResult):
-        rc, out, err = raw.returncode, raw.stdout, raw.stderr
-    elif isinstance(raw, tuple) and len(raw) == 3:
-        rc, out, err = raw
-    elif isinstance(raw, tuple) and len(raw) == 2:
-        rc, out = raw
-        err = ""
-    else:
-        return None, "runner returned malformed result"
-
+    rc, out, err, malformed = _runner_parts(raw)
+    if malformed is not None:
+        return None, malformed
     if not _is_strict_int(rc):
         return None, "runner returned non-integer returncode"
-    if isinstance(out, bytes):
-        out = out.decode("utf-8", "replace")
-    if isinstance(err, bytes):
-        err = err.decode("utf-8", "replace")
+    out, err = _decode_runner_text(out), _decode_runner_text(err)
     if not isinstance(out, str) or not isinstance(err, str):
         return None, "runner returned non-string output"
     return CommandResult(returncode=rc, stdout=out, stderr=err), None
@@ -501,49 +363,42 @@ def _safe_verify_env(extra: Mapping[str, str], clean_home: str) -> Dict[str, str
     env.update(extra)
     return env
 
-def _normalize_git_sha(val: Any) -> Optional[str]:
-    if not isinstance(val, str) or not _GIT_SHA_RE.match(val.strip()):
+def _normalize_matched(val: Any, pattern: re.Pattern) -> Optional[str]:
+    if not isinstance(val, str):
         return None
-    return val.strip().lower()
+    stripped = val.strip()
+    return stripped.lower() if pattern.match(stripped) else None
+
+def _normalize_git_sha(val: Any) -> Optional[str]:
+    return _normalize_matched(val, _GIT_SHA_RE)
 
 def _normalize_sha256(val: Any) -> Optional[str]:
-    if not isinstance(val, str) or not _SHA256_RE.match(val.strip()):
-        return None
-    return val.strip().lower()
+    return _normalize_matched(val, _SHA256_RE)
 
 def _is_valid_repo_name(val: Any) -> bool:
     return isinstance(val, str) and bool(_REPO_NAME_RE.match(val.strip()))
 
 def _is_valid_push_url(val: Any) -> bool:
     """Validate an explicit trusted git push URL (never a bare remote name or ext:: helper)."""
-    if not isinstance(val, str) or not val or val != val.strip():
-        return False
-    if _has_control_chars(val) or any(ch.isspace() for ch in val) or val.startswith("-"):
-        return False
-    if "::" in val:
+    if not isinstance(val, str) or not val or val != val.strip() or _has_control_chars(val) or any(ch.isspace() for ch in val) or val.startswith("-") or "::" in val:
         return False
     if val.startswith(("https://", "ssh://")):
         try:
             parsed = urlparse(val)
-            host = parsed.hostname
         except ValueError:
             return False
-        return bool(host) and bool(parsed.path and parsed.path != "/")
+        return bool(parsed.hostname) and bool(parsed.path and parsed.path != "/")
     if val.startswith("file:///"):
         return len(val) > len("file:///") and ".." not in val.split("/")
-    if val.startswith("git@"):
-        return bool(_SCP_PUSH_URL_RE.match(val)) and ".." not in val.split("/")
-    return False
+    return bool(_SCP_PUSH_URL_RE.match(val)) and ".." not in val.split("/") if val.startswith("git@") else False
 
 def _is_valid_branch_name(val: Any) -> bool:
     if not isinstance(val, str):
         return False
-    s = val.strip()
-    if not s or s != val:
+    stripped = val.strip()
+    if not stripped or stripped != val or stripped.startswith(("-", "/")) or stripped.endswith(("/", ".", ".lock")):
         return False
-    if s.startswith("-") or s.startswith("/") or s.endswith("/") or s.endswith(".") or s.endswith(".lock"):
-        return False
-    return not bool(_BRANCH_BAD_RE.search(s))
+    return _BRANCH_BAD_RE.search(stripped) is None
 
 def _resolve_now_safe(now: Optional[float]) -> Tuple[Optional[float], Optional[str]]:
     if now is None:
@@ -555,66 +410,36 @@ def _resolve_now_safe(now: Optional[float]) -> Tuple[Optional[float], Optional[s
 def _has_control_chars(text: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
 
+def _copy_stripped(dest: Dict[str, Any], items: Mapping[str, Any]) -> None:
+    for key, val in items.items():
+        if isinstance(val, str) and val.strip():
+            dest[key] = val.strip()
+
 def _build_whitelisted_event(
-    event_type: str,
-    *,
-    timestamp: float,
-    node: Optional[str] = None,
-    graph: Optional[str] = None,
-    repo: Optional[str] = None,
-    node_type: Optional[str] = None,
-    risk: Optional[str] = None,
-    feature: Optional[str] = None,
-    sample_ref: Optional[str] = None,
-    commit: Optional[str] = None,
-    sha: Optional[str] = None,
-    diff_sha256: Optional[str] = None,
-    reason: Optional[str] = None,
-    status: Optional[str] = None,
-    exit_code: Optional[int] = None,
-    pr_number: Optional[int] = None,
-    attempt: Optional[int] = None,
-    fence: Optional[int] = None,
-    family: Optional[str] = None,
-    model: Optional[str] = None,
-    rules_digest: Optional[str] = None,
-    routing: Optional[Mapping[str, Any]] = None,
+    event_type: str, *, timestamp: float, node: Optional[str] = None, graph: Optional[str] = None,
+    repo: Optional[str] = None, node_type: Optional[str] = None, risk: Optional[str] = None,
+    feature: Optional[str] = None, sample_ref: Optional[str] = None, commit: Optional[str] = None,
+    sha: Optional[str] = None, diff_sha256: Optional[str] = None, reason: Optional[str] = None,
+    status: Optional[str] = None, exit_code: Optional[int] = None, pr_number: Optional[int] = None,
+    attempt: Optional[int] = None, fence: Optional[int] = None, family: Optional[str] = None,
+    model: Optional[str] = None, rules_digest: Optional[str] = None, routing: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     ev: Dict[str, Any] = {"type": event_type, "timestamp": timestamp}
-    str_fields = {
-        "node": node,
-        "graph": graph,
-        "repo": repo,
-        "node_type": node_type,
-        "risk": risk,
-        "feature": feature,
-        "sample_ref": sample_ref,
-        "commit": commit,
-        "sha": sha,
-        "diff_sha256": diff_sha256,
-        "reason": reason,
-        "status": status,
-        "family": family,
-        "model": model,
-        "rules_digest": rules_digest,
-    }
-    for k, v in str_fields.items():
-        if isinstance(v, str) and v.strip():
-            ev[k] = v.strip()
-
+    _copy_stripped(ev, {
+        "node": node, "graph": graph, "repo": repo, "node_type": node_type, "risk": risk, "feature": feature,
+        "sample_ref": sample_ref, "commit": commit, "sha": sha, "diff_sha256": diff_sha256, "reason": reason,
+        "status": status, "family": family, "model": model, "rules_digest": rules_digest,
+    })
     for key, val in (("exit_code", exit_code), ("pr_number", pr_number), ("attempt", attempt), ("fence", fence)):
         if _is_strict_int(val) and (key == "exit_code" or val >= 1):
             ev[key] = val
-
     if isinstance(routing, Mapping):
-        for rk in ("placement", "agent", "model", "effort", "account", "family"):
-            if rk in ev:
-                continue
-            rv = routing.get(rk)
-            if isinstance(rv, str) and rv.strip():
-                ev[rk] = rv.strip()
-
-    ev = {k: v for k, v in ev.items() if k in ALLOWED_KEYS}
+        routed: Dict[str, Any] = {}
+        for key in ("placement", "agent", "model", "effort", "account", "family"):
+            if key not in ev:
+                routed[key] = routing.get(key)
+        _copy_stripped(ev, routed)
+    ev = {key: val for key, val in ev.items() if key in ALLOWED_KEYS}
     validate_event(ev)
     return ev
 
@@ -625,16 +450,32 @@ def _safe_read_ledger_events(ledger: Ledger) -> Tuple[Optional[List[Dict[str, An
     except (LedgerError, OSError, ValueError) as exc:
         return None, "corrupt_ledger", f"unable to read ledger: {exc}"
 
+def _fallback_fields(minimal: Dict[str, Any], keys: Tuple[str, ...], fields: Mapping[str, Any], *, per_field: bool) -> Dict[str, Any]:
+    """Grow a minimal ledger event. per_field keeps each key only when that candidate validates."""
+    if per_field:
+        for key in keys:
+            val = fields.get(key)
+            if val is None:
+                continue
+            cand = dict(minimal)
+            cand[key] = val.strip() if isinstance(val, str) else val
+            try:
+                validate_event(cand)
+            except LedgerError:
+                continue
+            minimal = cand
+        return minimal
+    for key in keys:
+        val = fields.get(key)
+        if isinstance(val, str) and val.strip():
+            minimal[key] = val.strip()
+        elif _is_strict_int(val):
+            minimal[key] = val
+    return minimal
+
 def _append_whitelisted(
-    ledger: Ledger,
-    event_type: str,
-    *,
-    reason: str,
-    timestamp: float,
-    fallback: str,
-    keys: Tuple[str, ...],
-    per_field: bool,
-    fields: Dict[str, Any],
+    ledger: Ledger, event_type: str, *, reason: str, timestamp: float, fallback: str,
+    keys: Tuple[str, ...], per_field: bool, fields: Dict[str, Any],
 ) -> Optional[Dict[str, Any]]:
     """Append a whitelisted ledger event, then a minimal fallback that never raises LedgerError."""
     safe_reason = reason.strip() if isinstance(reason, str) and reason.strip() else fallback
@@ -646,26 +487,7 @@ def _append_whitelisted(
         pass
     except OSError:
         return None
-    minimal: Dict[str, Any] = {"type": event_type, "timestamp": timestamp, "reason": safe_reason}
-    if per_field:
-        for key in keys:
-            val = fields.get(key)
-            if val is None:
-                continue
-            cand = dict(minimal)
-            cand[key] = val.strip() if isinstance(val, str) else val
-            try:
-                validate_event(cand)
-                minimal = cand
-            except LedgerError:
-                continue
-    else:
-        for key in keys:
-            val = fields.get(key)
-            if isinstance(val, str) and val.strip():
-                minimal[key] = val.strip()
-            elif _is_strict_int(val):
-                minimal[key] = val
+    minimal = _fallback_fields({"type": event_type, "timestamp": timestamp, "reason": safe_reason}, keys, fields, per_field=per_field)
     try:
         validate_event(minimal)
         ledger.append(minimal)
@@ -673,20 +495,15 @@ def _append_whitelisted(
     except (LedgerError, OSError):
         return None
 
+def _record_named(ledger: Ledger, event_type: str, *, reason: str, timestamp: float, fallback: str, keys: Tuple[str, ...], per_field: bool, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    return _append_whitelisted(ledger, event_type, reason=reason, timestamp=timestamp, fallback=fallback, keys=keys, per_field=per_field, fields=fields)
+
 def _record_pr_open_failed(ledger: Ledger, *, reason: str, timestamp: float, **kwargs: Any) -> Optional[Dict[str, Any]]:
     """Record a post-push PR-open failure without voiding a prior accept (retry open-pr idempotently)."""
-    return _append_whitelisted(
-        ledger, "pr_open_failed", reason=reason, timestamp=timestamp, fallback="pr_open_failed",
-        keys=("repo", "commit", "sha", "diff_sha256", "exit_code", "status", "node"),
-        per_field=False, fields=kwargs,
-    )
+    return _record_named(ledger, "pr_open_failed", reason=reason, timestamp=timestamp, fallback="pr_open_failed", keys=("repo", "commit", "sha", "diff_sha256", "exit_code", "status", "node"), per_field=False, fields=kwargs)
 
 def _record_reject(ledger: Ledger, *, reason: str, timestamp: float, **kwargs: Any) -> Optional[Dict[str, Any]]:
     """Record a whitelisted reject event; falls back to minimal sanitized event so LedgerError never escapes."""
-    return _append_whitelisted(
-        ledger, "reject", reason=reason, timestamp=timestamp, fallback="rejected",
-        keys=("repo", "commit", "sha", "diff_sha256", "exit_code", "status"),
-        per_field=True, fields=kwargs,
-    )
+    return _record_named(ledger, "reject", reason=reason, timestamp=timestamp, fallback="rejected", keys=("repo", "commit", "sha", "diff_sha256", "exit_code", "status"), per_field=True, fields=kwargs)
 
 __all__ = [name for name in globals() if not name.startswith("__")]
