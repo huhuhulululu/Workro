@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "7fd5c731ece95ffb3ea88da2f7fd5c4c0b5eca33",
+  "tip": "b7bc10e20792831e206f404c93d8280b29a16182",
+  "diff_sha256": "76ecc32287f5e6fb951ae869a56f39290af645a824d89b0e03af358c8a2f7b9e",
+  "verdict": "Reject: docs/stuck-stop.md:9 must specify that output spin measures the time span across exactly the latest configured number of observations (four by default). Only the stall check measures the entire unchanged suffix. With identical observations at 0, 87, 88, 89, and 90 seconds, the unchanged suffix spans 90 seconds, but the latest four observations span 3 seconds. The guard returns continue under the default settings."
+}
