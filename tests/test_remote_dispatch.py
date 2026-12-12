@@ -6106,6 +6106,150 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(orca_calls, [])
         self.assertEqual(ledger_m.read_events(), [])
 
+    def test_stopped_review_waiting_unknown_fails_over_or_collects_verdict(self) -> None:
+        """A dead review with waitingOnHuman unknown must not wait out collect_timeout.
+
+        Live evidence: worker-show state stopped, stage process_stopped, liveness exited,
+        terminalState released, waitingOnHuman unknown. The parser reports status unknown
+        reason waiting_on_human_unknown, which used to stay on the re-poll path.
+        """
+        from workro import accept, orca_remote
+
+        writer_branch = "workro/writer"
+        tip = self._push_branch_commit(writer_branch)
+        worker = self.root / "push-work-workro_writer"
+        digest, _, digest_err = accept.compute_diff_sha256(worker, self.base_sha, tip)
+        self.assertIsNone(digest_err, digest)
+        now = 1700000000.0
+        writer = dict(
+            node="writer", graph="writer", feature="writer", node_type="implement", attempt=1, fence=1,
+            placement="remote-a", sample_ref="ctx_writer001", repo=self.REPO, sha=self.base_sha,
+            branch=writer_branch, agent="codex", model="gpt-5.4", effort="high", account="acct-a1",
+            family="openai", timestamp=now,
+        )
+
+        def show_body(did: str, state: str) -> str:
+            return json.dumps({
+                "ok": True,
+                "result": {
+                    "dispatchId": did,
+                    "state": state,
+                    "stage": "process_stopped",
+                    "liveness": "exited",
+                    "terminalState": "released",
+                    "waitingOnHuman": "unknown",
+                },
+            })
+
+        stopped = orca_remote.parse_worker_show_response(show_body("ctx_revstop1", "stopped"), expected_dispatch_id="ctx_revstop1")
+        self.assertEqual((stopped.status, stopped.raw_state, stopped.reason), ("unknown", "stopped", "waiting_on_human_unknown"))
+        self.assertTrue(orca_remote.is_non_terminal_unknown_poll(stopped))
+
+        def start_review(node: str, did: str):
+            ledger = Ledger(str(self.root / f"state-{node}"))
+            ledger.append_many([
+                dict(writer, type="submit", state="submitted", status="submitted"),
+                dict(writer, type="receipt", state="completed", status="completed", exit_code=0, commit=tip),
+                {"type": "graph_accepted", "node": node, "writer_node_id": "writer"},
+            ])
+            record = dataclasses.replace(
+                self._make_record(agent="grok", model="grok-4", family="xai", node_id=node, task_id="review-task"),
+                node_type="review", owned_files=(),
+            )
+
+            def run(argv, **kwargs):
+                if argv and argv[0] == "git":
+                    return exec_local.default_runner(argv, **kwargs)
+                return exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": did}}), "")
+
+            execution = remote_dispatch.execute_remote(
+                record, placement="remote-a", ledger=ledger, config_dir=self.config_dir, runner=run, git_runner=run, now=now,
+            )
+            self.assertEqual((execution.status, execution.branch), ("submitted", f"workro/rev-{node}"), execution)
+            return ledger, execution
+
+        def collect(execution, ledger, did: str, state: str, *, git_runner=None):
+            shows: List[List[str]] = []
+            clock = [0.0]
+
+            def runner(argv, **kwargs):
+                shows.append(list(argv))
+                if "worker-show" in argv:
+                    return exec_local.CommandResult(0, show_body(did, state), "")
+                if "worker-release" in argv:
+                    return exec_local.CommandResult(0, "", "")
+                raise AssertionError(f"unexpected argv: {argv}")
+
+            result = remote_dispatch.collect_remote(
+                execution, ledger=ledger, placement="remote-a", config_dir=self.config_dir, runner=runner,
+                git_runner=git_runner or (lambda argv, **kw: exec_local.default_runner(argv, **kw)),
+                now=now, timeout_s=12.0, sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds), monotonic=lambda: clock[0],
+            )
+            return result, shows
+
+        for state, node, did in (("stopped", "rev-stop", "ctx_revstop1"), ("errored", "rev-err", "ctx_reverr01"), ("dead", "rev-dead", "ctx_revdead1")):
+            with self.subTest(case="missing-verdict", state=state):
+                ledger, execution = start_review(node, did)
+                result, shows = collect(execution, ledger, did, state)
+                self.assertEqual((result.outcome, result.reason), ("failed", f"orca_worker_{state}"), result)
+                self.assertEqual(sum("worker-show" in argv for argv in shows), 1)
+                self.assertTrue(any("worker-release" in argv for argv in shows))
+                receipts = [ev for ev in ledger.read_events() if ev.get("node") == node and ev.get("type") == "receipt" and ev.get("status") == "failed"]
+                self.assertEqual([ev.get("reason") for ev in receipts], [f"orca_worker_{state}"])
+                self.assertFalse(any(ev.get("reason") == "collect_timeout" for ev in ledger.read_events()))
+
+        with self.subTest(case="verdict-present"):
+            ledger, execution = start_review("rev-have", "ctx_revhave1")
+            self.git(worker, "checkout", "--detach", tip)
+            doc = {"repo": self.REPO, "base": self.base_sha, "tip": tip, "diff_sha256": digest, "verdict": "approve"}
+            (worker / orca_remote.REVIEW_VERDICT_FILE).write_text(json.dumps(doc), encoding="utf-8")
+            self.git(worker, "add", orca_remote.REVIEW_VERDICT_FILE)
+            self.git(worker, "commit", "-m", "Review verdict")
+            verdict_sha = self.git(worker, "rev-parse", "HEAD")
+            self.git(worker, "push", "origin", f"HEAD:refs/heads/{execution.branch}")
+            result, shows = collect(execution, ledger, "ctx_revhave1", "stopped")
+            self.assertEqual((result.outcome, result.reason, result.commit), ("pushed", "pushed", verdict_sha), result)
+            self.assertEqual(sum("worker-show" in argv for argv in shows), 1)
+            done = [ev for ev in ledger.read_events() if ev.get("node") == "rev-have" and ev.get("type") == "receipt" and ev.get("status") == "completed"]
+            self.assertEqual(len(done), 1)
+            self.assertEqual(json.loads((Path(ledger.state_dir) / done[0]["report_path"]).read_text(encoding="utf-8")), doc)
+
+        for state, node, did in (("running", "rev-live", "ctx_revlive1"), ("working", "rev-work", "ctx_revwork1")):
+            with self.subTest(case="still-polling", state=state):
+                parsed = orca_remote.parse_worker_show_response(show_body(did, state), expected_dispatch_id=did)
+                self.assertEqual((parsed.status, parsed.raw_state, parsed.reason), ("unknown", state, "waiting_on_human_unknown"))
+                ledger, execution = start_review(node, did)
+                result, shows = collect(execution, ledger, did, state)
+                self.assertEqual((result.outcome, result.reason), ("needs_human", "collect_timeout"), result)
+                self.assertGreaterEqual(sum("worker-show" in argv for argv in shows), 2)
+                self.assertFalse(any("worker-release" in argv for argv in shows))
+                self.assertFalse(any(ev.get("reason") == f"orca_worker_{state}" for ev in ledger.read_events()))
+
+        with self.subTest(case="ls-remote-error-repolls"):
+            ledger, execution = start_review("rev-ls", "ctx_revls001")
+            git_calls: List[List[str]] = []
+
+            def git_fail(argv, **kwargs):
+                git_calls.append(list(argv))
+                return exec_local.CommandResult(128, "", "temporary")
+
+            result, shows = collect(execution, ledger, "ctx_revls001", "stopped", git_runner=git_fail)
+            self.assertEqual((result.outcome, result.reason), ("needs_human", "collect_timeout"), result)
+            self.assertGreaterEqual(sum("worker-show" in argv for argv in shows), 2)
+            self.assertTrue(any("ls-remote" in arg for argv in git_calls for arg in argv))
+            self.assertFalse(any("worker-release" in argv for argv in shows))
+            self.assertFalse(any(ev.get("reason") == "orca_worker_stopped" for ev in ledger.read_events()))
+
+        with self.subTest(case="writer-unchanged"):
+            ledger = Ledger(str(self.root / "state-writer-stop"))
+            sub = submit_ok(self._make_record(node_id="n-wrstop", task_id="t-wrstop"), ledger, self.config_dir, "ctx_wrstop01", now=now)
+            result, shows = collect(sub, ledger, "ctx_wrstop01", "stopped")
+            self.assertEqual((result.outcome, result.reason), ("needs_human", "collect_timeout"), result)
+            self.assertGreaterEqual(sum("worker-show" in argv for argv in shows), 2)
+            self.assertFalse(any("worker-release" in argv for argv in shows))
+            self.assertFalse(any(ev.get("reason") == "orca_worker_stopped" for ev in ledger.read_events()))
+            self.assertTrue(any(ev.get("type") == "unknown_submitted" and ev.get("reason") == "collect_timeout" for ev in ledger.read_events()))
+
 
 if __name__ == "__main__":
     unittest.main()
