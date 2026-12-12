@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "7fd5c731ece95ffb3ea88da2f7fd5c4c0b5eca33",
+  "tip": "161587379843e7fa9b1338da4da84bf20314cf40",
+  "diff_sha256": "f5f2c71fd574f8f59c4970f91a5f7753f3c5e3c4f0bd61d48f42a4cd0445f875",
+  "verdict": "docs/quota-relay.md:9 把额度不足回报写成足以确认尚未派发。请明确只有被 Workro 判定为 pre_submit_failure 的额度拒绝才会在同一次 attempt 换道。Agy 的退出码 3 还需要无提交证据并确认远端分支不存在，分支核验失败时会记为 unknown_submitted；Cursor Cloud 的额度退出码 3 也记为 unknown_submitted。\ndocs/quota-relay.md:9「没有剩余通道就停止」漏掉批处理中的容量等待。未失败的备选通道暂时被在途上限挡住时，bin/workro-run 会在等待预算内继续尝试路由。请说明等待和终止分别适用的情况。"
+}
