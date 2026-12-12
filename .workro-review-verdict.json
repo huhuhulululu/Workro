@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "7fd5c731ece95ffb3ea88da2f7fd5c4c0b5eca33",
+  "tip": "67aa9e2ccbe6046bf0b2f2dcd0d8d4ad06261275",
+  "diff_sha256": "9336cfb7b792cf06825a7401533cc60bc748ec16e7ee78fd707debc9bdf07561",
+  "verdict": "reject\n1. docs/quota-relay.md:9 把发出前的额度拒绝一概描述成同轮换道。只有 Workro 判定为 pre_submit_failure 时，workro-run 才自动排除失败通道并重选。Cursor Cloud 的额度拒绝（退出码 3）被归为 unknown_submitted，直接停下等待核实。请把条件写成 Workro 已确认未提交，并明确 Cursor Cloud 的处理。\n2. docs/quota-relay.md:15–21 将单通道的排序写成通用规则。bundle_assign 另按角色、能力层级和组合约束选择，合法的付费写手可以因为配置优先级胜过仍可用的订阅写手（tests/test_route_bundle.py 中的 test_paid_allow_triple_admits_only_matching_writer）。请把这里的优先顺序限定为普通的单通道选择。"
+}
