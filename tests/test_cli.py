@@ -8,6 +8,16 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests import config_test_dir
+from tests._helpers_cli_run import (
+    impl_node,
+    load_cli_config_snapshot,
+    load_cli_json,
+    receipt_event,
+    review_node,
+    submit_event,
+    verified_writer,
+    write_config_fragments,
+)
 from tests.cli_harness import CliFlowMixin
 
 from workro import accept as workro_accept
@@ -115,10 +125,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(self.invoke("plan", node)[0], 0)
             with patch.dict(os.environ, {"WORKRO_NEXT_NODE": node}):
                 self.assertEqual(self.invoke("next")[1][0].get("node"), node)
-        fixtures = Path(__file__).parent / "fixtures" / "cli"
-        config = json.loads((fixtures / "config.json").read_text())
-        snapshot = json.loads((fixtures / "snapshot.json").read_text())
-        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        config, snapshot = load_cli_config_snapshot(stamp=True)
         snapshot["local"] = {"state": "enough", "active_workers": 0, "external_procs": 0}
         for lane in config["lanes"]["lanes"]:
             lane["key"] = "direct"
@@ -544,9 +551,11 @@ class CliTests(unittest.TestCase):
         self.assertEqual(events[-1]["type"], "graph_rejected")
         self.assertEqual(events[-1]["reason"], "missing_plan_provenance")
 
-    def test_plan_requires_existing_handover(self):
-        code, _, _ = self.invoke("plan", "missing")
-        self.assertEqual(code, 2)
+    def test_plan_and_next_without_handover_are_rejected(self):
+        for argv in (("plan", "missing"), ("next",)):
+            with self.subTest(argv=argv):
+                code, _, _ = self.invoke(*argv)
+                self.assertEqual(code, 2)
 
     def test_two_node_split_persists_and_plans_both_nodes(self):
         split = [
@@ -560,30 +569,28 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rows[0]["nodes"], ["node-a", "node-b"])
         self.assertEqual(Ledger(self.state).read_events()[-1]["type"], "graph_accepted")
 
-    def test_invalid_split_is_graph_rejected(self):
-        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=[{"id": "node-a", "type": "bogus", "hard_deps": [], "owned_files": [], "data": {}}])
-        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
-        code, _, _ = self.invoke("plan", "item-1")
-        self.assertEqual(code, 2)
-        events = Ledger(self.state).read_events()
-        self.assertEqual(events[-1]["type"], "graph_rejected")
-        self.assertTrue(events[-1]["reason"])
-
-    def test_split_digest_mismatch_is_rejected_by_plan(self):
-        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=[{"id": "node-a", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}])
-        self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
-        split_path = cli._split_path("item-1", self.state)
-        with open(split_path, "wb") as fh:
-            fh.write(b"[] ")
-        code, _, _ = self.invoke("plan", "item-1")
-        self.assertEqual(code, 2)
-        events = Ledger(self.state).read_events()
-        self.assertEqual(events[-1]["type"], "graph_rejected")
-        self.assertEqual(events[-1]["reason"], "draft split digest mismatch")
-
-    def test_next_without_handover_is_rejected(self):
-        code, _, _ = self.invoke("next")
-        self.assertEqual(code, 2)
+    def test_plan_rejects_invalid_split_and_digest_mismatch(self):
+        cases = (
+            ("bogus_type", [{"id": "node-a", "type": "bogus", "hard_deps": [], "owned_files": [], "data": {}}], False, None),
+            ("digest_mismatch", [{"id": "node-a", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}], True, "draft split digest mismatch"),
+        )
+        for label, split, corrupt, reason in cases:
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=split)
+                self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
+                if corrupt:
+                    with open(cli._split_path("item-1", self.state), "wb") as fh:
+                        fh.write(b"[] ")
+                code, _, _ = self.invoke("plan", "item-1")
+                self.assertEqual(code, 2)
+                events = Ledger(self.state).read_events()
+                self.assertEqual(events[-1]["type"], "graph_rejected")
+                if reason is None:
+                    self.assertTrue(events[-1]["reason"])
+                else:
+                    self.assertEqual(events[-1]["reason"], reason)
 
     def test_route_without_fresh_snapshot_does_not_append(self):
         self.seed_writer_receipt()
@@ -657,14 +664,8 @@ class CliTests(unittest.TestCase):
         self.assertTrue(any(event.get("type") == "claim" for event in ledger.read_events()))
 
     def test_review_handover_plan_claim_route_end_to_end(self):
-        fixture_dir = os.path.join(os.path.dirname(__file__), "fixtures", "cli")
-        with open(os.path.join(fixture_dir, "config.json"), encoding="utf-8") as fh:
-            config = json.load(fh)
-        with open(os.path.join(fixture_dir, "snapshot.json"), encoding="utf-8") as fh:
-            snapshot = json.load(fh)
-        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
-        with open(os.path.join(fixture_dir, "handover.json"), encoding="utf-8") as fh:
-            handover = json.load(fh)
+        config, snapshot = load_cli_config_snapshot(stamp=True)
+        handover = load_cli_json("handover.json")
         handover.pop("draft_split")
         handover["writer"] = {"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"}
         handover["writer_node"] = {"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "google", "mainline": "writer-main"}
@@ -704,26 +705,12 @@ class CliTests(unittest.TestCase):
 
     def test_direct_route_rejects_bad_gateway_files_before_collecting(self):
         self._prepare_route()
-        fixtures = Path(__file__).parent / "fixtures" / "cli"
-        config = json.loads((fixtures / "config.json").read_text())
-        snapshot = json.loads((fixtures / "snapshot.json").read_text())
-        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        config, snapshot = load_cli_config_snapshot(stamp=True)
         snapshot["key_allow"] = []
         for lane in config["lanes"]["lanes"]:
             lane["key"] = "direct"
         root = Path(self.tmp.name)
-        from tests.replay_helpers import REPLAY_READINGS_MAP
-
-        readings_map = {
-            key: value for key, value in REPLAY_READINGS_MAP.items() if key != "valid"
-        }
-        for name, doc in (
-            ("routing", config.get("routing", {})),
-            ("lanes", config.get("lanes", {})),
-            ("limits", config.get("limits", {})),
-            ("readings-map", readings_map),
-        ):
-            (root / f"{name}.json").write_text(json.dumps(doc))
+        write_config_fragments(root, config)
         with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(root)}), \
                 patch("workro.cli.readings.snapshot", return_value=snapshot) as collect:
             for filename in ("config.json", "keyallow-map.json"):
@@ -749,12 +736,7 @@ class CliTests(unittest.TestCase):
 
     def test_route_gateway_allow_provider_routes_allowed_account(self):
         self._prepare_route()
-        fixture_dir = os.path.join(os.path.dirname(__file__), "fixtures", "cli")
-        with open(os.path.join(fixture_dir, "config.json"), encoding="utf-8") as fh:
-            config = json.load(fh)
-        with open(os.path.join(fixture_dir, "snapshot.json"), encoding="utf-8") as fh:
-            snapshot = json.load(fh)
-        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        config, snapshot = load_cli_config_snapshot(stamp=True)
         gateway_calls = []
         def gateway_runner(argv, timeout=None, env=None):
             gateway_calls.append(argv)
@@ -771,12 +753,7 @@ class CliTests(unittest.TestCase):
 
     def test_route_gateway_failure_blocks_without_event(self):
         self._prepare_route()
-        fixture_dir = os.path.join(os.path.dirname(__file__), "fixtures", "cli")
-        with open(os.path.join(fixture_dir, "config.json"), encoding="utf-8") as fh:
-            config = json.load(fh)
-        with open(os.path.join(fixture_dir, "snapshot.json"), encoding="utf-8") as fh:
-            snapshot = json.load(fh)
-        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        config, snapshot = load_cli_config_snapshot(stamp=True)
         for gateway_result in ((1, ""), (0, "garbage")):
             with self.subTest(gateway_result=gateway_result):
                 def gateway_runner(argv, timeout=None, env=None, result=gateway_result):
@@ -800,23 +777,11 @@ class CliTests(unittest.TestCase):
 
     def test_route_surfaces_capacity_source_missing_when_env_unset(self):
         self._prepare_route()
-        fixtures = Path(__file__).parent / "fixtures" / "cli"
-        config = json.loads((fixtures / "config.json").read_text())
+        config, _snapshot = load_cli_config_snapshot()
         for lane in config["lanes"]["lanes"]:
             lane["key"] = "direct"
         root = Path(self.tmp.name)
-        from tests.replay_helpers import REPLAY_READINGS_MAP
-
-        readings_map = {
-            key: value for key, value in REPLAY_READINGS_MAP.items() if key != "valid"
-        }
-        for name, doc in (
-            ("routing", config.get("routing", {})),
-            ("lanes", config.get("lanes", {})),
-            ("limits", config.get("limits", {})),
-            ("readings-map", readings_map),
-        ):
-            (root / f"{name}.json").write_text(json.dumps(doc))
+        write_config_fragments(root, config)
         cleaned_env = dict(os.environ)
         cleaned_env.pop("WORKRO_CAPACITY_SCRIPT", None)
         cleaned_env["WORKRO_CONFIG_DIR"] = str(root)
@@ -1082,27 +1047,37 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.invoke("intake-handover", self.handover)[0], 2)
         self.assertEqual(Ledger(self.state).read_events(), [])
 
-    def test_node_id_collision_includes_writer_node_id(self):
-        self.seed_writer_receipt()
-        self.write_handover(writer={"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"}, writer_node={"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "google", "mainline": "writer-main"})
-        self.invoke("intake-handover", self.handover)
-        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
-        split = [{"id": "writer-1", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}]
-        self.write_handover(item_ref="item-2", kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=split)
-        self.invoke("intake-handover", self.handover)
-        self.assertEqual(self.invoke("plan", "item-2")[0], 2)
-        self.assertEqual(Ledger(self.state).read_events()[-1]["reason"], "node_id_collision")
-
-    def test_node_id_collision_includes_accepted_split_node_ids(self):
-        split = [{"id": "split-node", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}]
-        self.write_handover(kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=split)
-        self.invoke("intake-handover", self.handover)
-        self.assertEqual(self.invoke("plan", "item-1")[0], 0)
-        clash = [{"id": "split-node", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}]
-        self.write_handover(item_ref="item-2", kind="implement", source={"plan_sha256": "a" * 64, "approval": "approval-1"}, draft_split=clash)
-        self.invoke("intake-handover", self.handover)
-        self.assertEqual(self.invoke("plan", "item-2")[0], 2)
-        self.assertEqual(Ledger(self.state).read_events()[-1]["reason"], "node_id_collision")
+    def test_node_id_collision_includes_writer_and_accepted_split_ids(self):
+        for label, clash_id, seed_writer in (
+            ("writer_node_id", "writer-1", True),
+            ("accepted_split_node_ids", "split-node", False),
+        ):
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                if seed_writer:
+                    self.seed_writer_receipt()
+                    self.write_handover(
+                        writer=verified_writer(),
+                        writer_node={"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "google", "mainline": "writer-main"},
+                    )
+                else:
+                    self.write_handover(
+                        kind="implement",
+                        source={"plan_sha256": "a" * 64, "approval": "approval-1"},
+                        draft_split=[{"id": clash_id, "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}],
+                    )
+                self.invoke("intake-handover", self.handover)
+                self.assertEqual(self.invoke("plan", "item-1")[0], 0)
+                self.write_handover(
+                    item_ref="item-2",
+                    kind="implement",
+                    source={"plan_sha256": "a" * 64, "approval": "approval-1"},
+                    draft_split=[{"id": clash_id, "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}],
+                )
+                self.invoke("intake-handover", self.handover)
+                self.assertEqual(self.invoke("plan", "item-2")[0], 2)
+                self.assertEqual(Ledger(self.state).read_events()[-1]["reason"], "node_id_collision")
 
     def test_intake_item_ref_collides_with_accepted_writer_node_id(self):
         self.seed_writer_receipt()
@@ -1175,9 +1150,7 @@ class CliTests(unittest.TestCase):
         self.invoke("intake-handover", self.handover)
         self.assertEqual(self.invoke("plan", "item-1")[0], 0)
         self.invoke("next")
-        config = json.loads((Path(__file__).parent / "fixtures" / "cli" / "config.json").read_text())
-        snapshot = json.loads((Path(__file__).parent / "fixtures" / "cli" / "snapshot.json").read_text())
-        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        config, snapshot = load_cli_config_snapshot(stamp=True)
         with patch("workro.cli.load_config", return_value=config), patch("workro.cli.readings.snapshot", return_value=snapshot):
             code, rows, _ = self.invoke("route", "item-1")
         if code == 0:
@@ -1192,7 +1165,7 @@ class CliTests(unittest.TestCase):
         self.invoke("intake-handover", self.handover)
         self.assertEqual(self.invoke("plan", "item-1")[0], 0)
         self.invoke("next")
-        config = json.loads((Path(__file__).parent / "fixtures" / "cli" / "config.json").read_text())
+        config, _snapshot = load_cli_config_snapshot()
         config["lanes"]["lanes"] = [{
             "id": "agy-cloud",
             "agent": "agy",
@@ -1212,47 +1185,42 @@ class CliTests(unittest.TestCase):
             "sha256": "a" * 64,
             "repos": {"example/repo": {"local_only": False}},
         }
-        snapshot = json.loads((Path(__file__).parent / "fixtures" / "cli" / "snapshot.json").read_text())
-        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        _config, snapshot = load_cli_config_snapshot(stamp=True)
         with patch("workro.cli.load_config", return_value=config), patch("workro.cli.readings.snapshot", return_value=snapshot):
             code, rows, _ = self.invoke("route", "item-1")
         self.assertEqual(code, 1)
         self.assertEqual(rows[0]["reason"], "data_level_local_only")
         self.assertFalse(any(event.get("type") == "route" for event in Ledger(self.state).read_events()))
 
-    def test_route_refuses_unclaimed_node_with_json_reason(self):
-        self._prepare_route()
-        ledger = Ledger(self.state)
-        ledger.append({"type": "release", "node": "item-1", "fence": self._claim_fence(), "reason": "test"})
-        before = len(ledger.read_events())
-        code, rows, _ = self.invoke("route", "item-1")
-        self.assertEqual(code, 1)
-        self.assertEqual(rows[0]["reason"], "node_not_claimed")
-        self.assertEqual(len(ledger.read_events()), before)
-
-    def test_route_refuses_unknown_node(self):
-        self._prepare_route()
-        code, rows, _ = self.invoke("route", "missing")
-        self.assertEqual(code, 1)
-        self.assertEqual(rows[0]["reason"], "unknown_node")
-
-    def test_route_refuses_done_node(self):
-        self._prepare_route()
-        fence = self._claim_fence()
-        Ledger(self.state).append_many([
-            {"type": "submit", "node": "item-1", "attempt": 1, "fence": fence, "timestamp": 1, "state": "submitted", "status": "submitted", "sample_ref": "ctx_done_0001"},
-            {"type": "receipt", "node": "item-1", "attempt": 1, "fence": fence, "timestamp": 2, "state": "completed", "status": "completed", "exit_code": 0, "sample_ref": "ctx_done_0001", "family": "anthropic"},
-        ])
-        code, rows, _ = self.invoke("route", "item-1")
-        self.assertEqual(code, 1)
-        self.assertEqual(rows[0]["reason"], "node_not_claimed")
-
-    def test_route_refuses_unknown_submitted_node(self):
-        self._prepare_route()
-        Ledger(self.state).append({"type": "unknown_submitted", "node": "item-1", "attempt": 1, "fence": self._claim_fence(), "timestamp": 1, "reason": "timeout"})
-        code, rows, _ = self.invoke("route", "item-1")
-        self.assertEqual(code, 1)
-        self.assertEqual(rows[0]["reason"], "node_not_claimed")
+    def test_route_refuses_unclaimed_unknown_done_and_unknown_submitted(self):
+        for label, node, reason, prep, check_len in (
+            ("unclaimed", "item-1", "node_not_claimed", "release", True),
+            ("unknown", "missing", "unknown_node", None, False),
+            ("done", "item-1", "node_not_claimed", "done", False),
+            ("unknown_submitted", "item-1", "node_not_claimed", "unknown_submitted", False),
+        ):
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                self._prepare_route()
+                ledger = Ledger(self.state)
+                before = None
+                if prep == "release":
+                    ledger.append({"type": "release", "node": "item-1", "fence": self._claim_fence(), "reason": "test"})
+                    before = len(ledger.read_events())
+                elif prep == "done":
+                    fence = self._claim_fence()
+                    ledger.append_many([
+                        {"type": "submit", "node": "item-1", "attempt": 1, "fence": fence, "timestamp": 1, "state": "submitted", "status": "submitted", "sample_ref": "ctx_done_0001"},
+                        {"type": "receipt", "node": "item-1", "attempt": 1, "fence": fence, "timestamp": 2, "state": "completed", "status": "completed", "exit_code": 0, "sample_ref": "ctx_done_0001", "family": "anthropic"},
+                    ])
+                elif prep == "unknown_submitted":
+                    ledger.append({"type": "unknown_submitted", "node": "item-1", "attempt": 1, "fence": self._claim_fence(), "timestamp": 1, "reason": "timeout"})
+                code, rows, _ = self.invoke("route", node)
+                self.assertEqual(code, 1)
+                self.assertEqual(rows[0]["reason"], reason)
+                if check_len:
+                    self.assertEqual(len(ledger.read_events()), before)
 
     def test_route_refuses_blocked_review_and_returns_exclusions(self):
         self.seed_writer_receipt()
@@ -1296,12 +1264,8 @@ class CliTests(unittest.TestCase):
         ])
 
     def _split_review_readings(self, families):
-        fixtures = Path(__file__).parent / "fixtures" / "cli"
-        config = json.loads((fixtures / "config.json").read_text(encoding="utf-8"))
-        routing = config["routing"]
-        routing["ratings"] = [r for r in routing["ratings"] if r["family"] in families]
-        snapshot = json.loads((fixtures / "snapshot.json").read_text(encoding="utf-8"))
-        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        config, snapshot = load_cli_config_snapshot(stamp=True)
+        config["routing"]["ratings"] = [row for row in config["routing"]["ratings"] if row["family"] in families]
         return config, snapshot
 
     def _route_split_review(self, node, *, families, check_backpressure=False):
@@ -1450,10 +1414,7 @@ class CliTests(unittest.TestCase):
 
     def test_g1_route_refusal_includes_excluded_list(self):
         self._prepare_route()
-        fixture_dir = Path(__file__).parent / "fixtures" / "cli"
-        config = json.loads((fixture_dir / "config.json").read_text(encoding="utf-8"))
-        snapshot = json.loads((fixture_dir / "snapshot.json").read_text(encoding="utf-8"))
-        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        config, snapshot = load_cli_config_snapshot(stamp=True)
         snapshot["local"] = {"active_workers": 9, "external_procs": 2, "state": "exhausted"}
         for lane in config["lanes"]["lanes"]:
             if lane.get("placement") != "local":
@@ -1503,10 +1464,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(accepted["family"], "openai")
         self.assertEqual(self.invoke("next")[0], 0)
 
-        fixture_dir = Path(__file__).parent / "fixtures" / "cli"
-        config = json.loads((fixture_dir / "config.json").read_text(encoding="utf-8"))
-        snapshot = json.loads((fixture_dir / "snapshot.json").read_text(encoding="utf-8"))
-        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        config, snapshot = load_cli_config_snapshot(stamp=True)
         with patch("workro.cli.load_config", return_value=config), patch("workro.cli.readings.snapshot", return_value=snapshot):
             code, rows, _ = self.invoke("route", "item-1")
         self.assertEqual(code, 0, rows)
@@ -1555,10 +1513,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.invoke("plan", "item-1")[0], 0)
         self.assertEqual(self.invoke("next")[0], 0)
 
-        fixture_dir = Path(__file__).parent / "fixtures" / "cli"
-        base_config = json.loads((fixture_dir / "config.json").read_text(encoding="utf-8"))
-        snapshot = json.loads((fixture_dir / "snapshot.json").read_text(encoding="utf-8"))
-        snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+        base_config, snapshot = load_cli_config_snapshot(stamp=True)
 
         # 1. With only openai reviewer live -> refused with writer_family exclusion.
         openai_only_cfg = json.loads(json.dumps(base_config))
@@ -1787,15 +1742,8 @@ class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
 
     def test_cli_accept_readonly_review_node_then_writer_accept(self):
         split = [
-            {
-                "id": "impl-1", "type": "implement", "risk": "small", "hard_deps": [],
-                "owned_files": ["src/app.py"],
-                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
-            },
-            {
-                "id": "rev-1", "type": "review", "risk": "small", "hard_deps": ["impl-1"],
-                "review_of": "impl-1", "owned_files": [], "data": {},
-            },
+            impl_node("impl-1", ["src/app.py"], plan_sha=self.PLAN_SHA),
+            review_node("rev-1", ["impl-1"], review_of="impl-1"),
         ]
         self.intake_plan_claim(item_ref="item-split", draft_split=split)
         self.assertEqual(self.route_node("impl-1")[0], 0)
@@ -1877,16 +1825,8 @@ class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
 
     def test_c1_failed_receipt_never_marks_done_or_unlocks_dependent(self):
         split = [
-            {
-                "id": "impl-1", "type": "implement", "risk": "small", "hard_deps": [],
-                "owned_files": ["src/app.py"],
-                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
-            },
-            {
-                "id": "impl-2", "type": "implement", "risk": "small", "hard_deps": ["impl-1"],
-                "owned_files": ["src/part2.py"],
-                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
-            },
+            impl_node("impl-1", ["src/app.py"], plan_sha=self.PLAN_SHA),
+            impl_node("impl-2", ["src/part2.py"], hard_deps=["impl-1"], plan_sha=self.PLAN_SHA),
         ]
         self.intake_plan_claim(item_ref="item-c1", draft_split=split)
         self.assertEqual(self.route_node("impl-1")[0], 0)
@@ -1919,27 +1859,11 @@ class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
 
     def test_d1_scheduler_receipt_requires_submit_attempt_dispatch_exit_and_explicit_success(self):
         split = [
-            {
-                "id": "impl-1", "type": "implement", "risk": "small", "hard_deps": [],
-                "owned_files": ["src/app.py"],
-                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
-            },
-            {
-                "id": "impl-2", "type": "implement", "risk": "small", "hard_deps": ["impl-1"],
-                "owned_files": ["src/part2.py"],
-                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
-            },
+            impl_node("impl-1", ["src/app.py"], plan_sha=self.PLAN_SHA),
+            impl_node("impl-2", ["src/part2.py"], hard_deps=["impl-1"], plan_sha=self.PLAN_SHA),
         ]
-        submit_ev = {
-            "type": "submit", "node": "impl-1", "attempt": 1, "fence": 1, "timestamp": 5,
-            "placement": "local_orca_worker", "state": "submitted", "status": "submitted",
-            "sample_ref": self.DISPATCH_ID,
-        }
-        good_rec = {
-            "type": "receipt", "node": "impl-1", "attempt": 1, "fence": 1, "timestamp": 6,
-            "state": "completed", "status": "completed", "exit_code": 0,
-            "sample_ref": self.DISPATCH_ID, "family": "openai",
-        }
+        submit_ev = submit_event("impl-1", self.DISPATCH_ID, timestamp=5)
+        good_rec = receipt_event("impl-1", self.DISPATCH_ID, timestamp=6, family="openai")
         defective_cases = (
             ("missing_submit", False, dict(good_rec)),
             ("wrong_attempt", True, {**good_rec, "attempt": 2}),
@@ -2463,42 +2387,23 @@ class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
             (
                 "review_without_hard_deps",
                 [
-                    {
-                        "id": "impl-1", "type": "implement", "risk": "small", "hard_deps": [],
-                        "owned_files": ["src/app.py"],
-                        "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
-                    },
-                    {
-                        "id": "rev-1", "type": "review", "risk": "small", "hard_deps": [],
-                        "owned_files": [], "data": {},
-                        "writer": {"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"},
-                    },
+                    impl_node("impl-1", ["src/app.py"], plan_sha=self.PLAN_SHA),
+                    review_node("rev-1", [], writer=verified_writer()),
                 ],
             ),
             (
                 "review_depending_only_on_diagnose",
                 [
                     {"id": "diag-1", "type": "diagnose", "risk": "small", "hard_deps": [], "owned_files": [], "data": {}},
-                    {"id": "rev-1", "type": "review", "risk": "small", "hard_deps": ["diag-1"], "owned_files": [], "data": {}},
+                    review_node("rev-1", ["diag-1"]),
                 ],
             ),
             (
                 "review_of_not_in_hard_deps",
                 [
-                    {
-                        "id": "impl-1", "type": "implement", "risk": "small", "hard_deps": [],
-                        "owned_files": ["src/app.py"],
-                        "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
-                    },
-                    {
-                        "id": "impl-2", "type": "implement", "risk": "small", "hard_deps": [],
-                        "owned_files": ["src/part2.py"],
-                        "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
-                    },
-                    {
-                        "id": "rev-1", "type": "review", "risk": "small", "hard_deps": ["impl-1"],
-                        "review_of": "impl-2", "owned_files": [], "data": {},
-                    },
+                    impl_node("impl-1", ["src/app.py"], plan_sha=self.PLAN_SHA),
+                    impl_node("impl-2", ["src/part2.py"], plan_sha=self.PLAN_SHA),
+                    review_node("rev-1", ["impl-1"], review_of="impl-2"),
                 ],
             ),
         )
@@ -2526,16 +2431,8 @@ class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
         self.setUp()
         (self.config_dir / "routing.json").write_text(json.dumps(routing), encoding="utf-8")
         split = [
-            {
-                "id": "impl-1", "type": "implement", "risk": "small", "hard_deps": [],
-                "owned_files": ["src/app.py"],
-                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {},
-            },
-            {
-                "id": "rev-1", "type": "review", "risk": "small", "hard_deps": ["impl-1"],
-                "review_of": "impl-1", "owned_files": [], "data": {},
-                "writer": {"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"},
-            },
+            impl_node("impl-1", ["src/app.py"], plan_sha=self.PLAN_SHA),
+            review_node("rev-1", ["impl-1"], review_of="impl-1", writer=verified_writer()),
         ]
         self.intake_plan_claim(item_ref="item-g14", draft_split=split)
         # Before impl-1 has a bound completed receipt, rev-1 is neither claimable nor routable.
@@ -2680,11 +2577,7 @@ class PlanRerunErrorMappingTests(CliFlowMixin, unittest.TestCase):
             "data_level": "normal", "risk_tier": "small", "handed_at": "2026-12-09T10:00:00Z",
             "kind": "implement", "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"},
             "base_sha": self.base_sha,
-            "draft_split": [{
-                "id": "impl-rerun", "type": "implement", "risk": "small", "hard_deps": [],
-                "owned_files": ["src/app.py"], "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"},
-                "data": {},
-            }],
+            "draft_split": [impl_node("impl-rerun", ["src/app.py"], plan_sha=self.PLAN_SHA)],
         }
         self.handover_file.write_text(json.dumps(handover), encoding="utf-8")
         self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)

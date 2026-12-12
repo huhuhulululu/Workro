@@ -11,7 +11,6 @@ import re
 import runpy
 import shlex
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -24,32 +23,27 @@ DRIVER = REPO_ROOT / "bin" / "workro-run"
 SRC_DIR = REPO_ROOT / "src"
 FAKE_AGY_DISPATCH = REPO_ROOT / "tests" / "fixtures" / "remote_dispatch" / "fake_agy_dispatch.sh"
 
-from tests.replay_helpers import REPLAY_READINGS_MAP  # noqa: E402
-from workro import accept, cli, exec_local, ledger, orca_probe, policy, schema  # noqa: E402
+from tests._helpers_cli_run import (  # noqa: E402
+    any_stages,
+    fake_dispatch_env,
+    git_identity_env,
+    materialize_e2e_operator,
+    policy_docs,
+    workro_remote,
+    write_exec as _write_exec,
+)
+from workro import accept, cli, exec_local, ledger, orca_probe, schema  # noqa: E402
 
 REPO_KEY = "org-x/repo-y"
 PROJ_ID = "proj_synth_0001"
 TIP_SHA = "b" * 40
 
 
-def _write_exec(path: Path, body: str) -> None:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-
 def _init_git_repo(repo_dir: Path) -> str:
     repo_dir.mkdir(parents=True, exist_ok=True)
     (repo_dir / "note.txt").write_text("hello\n", encoding="utf-8")
     (repo_dir / "AGENTS.md").write_text("# Synthetic Repo Rules\nFollow task scope.\n", encoding="utf-8")
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        "HOME": str(repo_dir.parent),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_AUTHOR_NAME": "workro-test",
-        "GIT_AUTHOR_EMAIL": "workro-test.invalid",
-        "GIT_COMMITTER_NAME": "workro-test",
-        "GIT_COMMITTER_EMAIL": "workro-test.invalid",
-    }
+    env = git_identity_env(repo_dir.parent)
     subprocess.run(["git", "init", "-q"], cwd=repo_dir, env=env, check=True)
     subprocess.run(["git", "add", "."], cwd=repo_dir, env=env, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_dir, env=env, check=True)
@@ -359,17 +353,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         self._write_stubs()
 
     def _git_env(self) -> dict[str, str]:
-        return {
-            "PATH": os.environ.get("PATH", ""),
-            "HOME": str(self.tmp),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": "/dev/null",
-            "GIT_CONFIG_SYSTEM": "/dev/null",
-            "GIT_AUTHOR_NAME": "workro-test",
-            "GIT_AUTHOR_EMAIL": "workro-test.invalid",
-            "GIT_COMMITTER_NAME": "workro-test",
-            "GIT_COMMITTER_EMAIL": "workro-test.invalid",
-        }
+        return git_identity_env(self.tmp, isolate_config=True)
 
     def _push_remote_main(self) -> str:
         bare = self.tmp / "remote.git"
@@ -399,15 +383,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         if not bare.exists():
             subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
         work = self.tmp / f"remote-work-{branch.replace('/', '_')}"
-        env = {
-            "PATH": os.environ.get("PATH", ""),
-            "HOME": str(self.tmp),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_AUTHOR_NAME": "workro-test",
-            "GIT_AUTHOR_EMAIL": "workro-test.invalid",
-            "GIT_COMMITTER_NAME": "workro-test",
-            "GIT_COMMITTER_EMAIL": "workro-test.invalid",
-        }
+        env = git_identity_env(self.tmp)
         subprocess.run(["git", "clone", "-q", str(self.repo_dir), str(work)], env=env, check=True)
         subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", branch], env=env, check=True)
         (work / "note.txt").write_text(f"updated on {branch}\n", encoding="utf-8")
@@ -620,31 +596,27 @@ class WorkroRunDriverTests(unittest.TestCase):
         self.assertIn("truncated", proc.stderr)
         self.assertEqual(self._read_log(self.workro_log)[-1][0], "dispatch")
 
-    def test_preflight_fails_on_wrong_repos_path(self) -> None:
-        self._write_local_exec(repo_path=self.other_repo, include_push_url=True)
-        proc = self._run_driver()
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("repos[", proc.stderr)
-        self.assertIn(str(self.other_repo), proc.stderr)
-        self.assertIn(str(self.repo_dir), proc.stderr)
-        self.assertEqual(self._read_log(self.workro_log), [])
-        self.assertFalse((self.cfg_dir / "accept-policy.json").exists())
-
-    def test_preflight_fails_on_missing_push_url(self) -> None:
-        self._write_local_exec(repo_path=self.repo_dir, include_push_url=False)
-        proc = self._run_driver()
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("repo_push_urls", proc.stderr)
-        self.assertEqual(self._read_log(self.workro_log), [])
-        self.assertFalse((self.cfg_dir / "accept-policy.json").exists())
-
-    def test_preflight_fails_when_probe_orca_fails(self) -> None:
-        self._write_stubs(orca_overrides={"break_help": True})
-        proc = self._run_driver()
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("probe_orca.py", proc.stderr)
-        self.assertIn("Next command:", proc.stderr)
-        self.assertEqual(self._read_log(self.workro_log), [])
+    def test_preflight_failures_stop_before_workro(self) -> None:
+        for label, kind in (("wrong_repos_path", "path"), ("missing_push_url", "push"), ("probe_orca", "probe")):
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                if kind == "path":
+                    self._write_local_exec(repo_path=self.other_repo, include_push_url=True)
+                    needles, check_policy = ("repos[", str(self.other_repo), str(self.repo_dir)), True
+                elif kind == "push":
+                    self._write_local_exec(repo_path=self.repo_dir, include_push_url=False)
+                    needles, check_policy = ("repo_push_urls",), True
+                else:
+                    self._write_stubs(orca_overrides={"break_help": True})
+                    needles, check_policy = ("probe_orca.py", "Next command:"), False
+                proc = self._run_driver()
+                self.assertNotEqual(proc.returncode, 0)
+                for needle in needles:
+                    self.assertIn(needle, proc.stderr)
+                self.assertEqual(self._read_log(self.workro_log), [])
+                if check_policy:
+                    self.assertFalse((self.cfg_dir / "accept-policy.json").exists())
 
     def test_retry_reroutes_old_claim_and_never_resumes_released_node(self) -> None:
         self._write_stubs(workro_overrides={"fail_at": {"cmd": "route", "node": "t1-impl", "rc": 1, "body": {"reason": "no_legal_candidate"}}})
@@ -749,7 +721,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         self.assertEqual(len(route_calls_bp), 2, f"expected 1 backpressure retry then success: {route_calls_bp}")
 
     def test_non_local_placement_without_cli_support_stops_clearly(self) -> None:
-        self._write_stubs(workro_overrides={"impl_placement": "remote", "remote_supported": False})
+        self._write_stubs(workro_overrides=workro_remote(supported=False))
         proc = self._run_driver()
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("non-local placement", proc.stderr)
@@ -758,7 +730,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         self.assertFalse(any(c[:2] == ["orchestration", "worker-show"] for c in orca_calls))
 
     def test_non_local_placement_completed_skips_local_collect(self) -> None:
-        self._write_stubs(workro_overrides={"impl_placement": "remote", "remote_supported": True, "tip_sha": self._init_remote_branch("workro/t1-impl")})
+        self._write_stubs(workro_overrides=workro_remote(tip_sha=self._init_remote_branch("workro/t1-impl")))
         proc = self._run_driver()
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
         orca_calls = self._read_log(self.orca_log)
@@ -789,7 +761,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         self._write_local_exec(extra={"remote_dispatch": {"wait_timeout_s": 5400}})
         tip = self._init_remote_branch("workro/remote-t1")
         self._write_stubs(
-            workro_overrides={"impl_placement": "remote", "remote_supported": True, "remote_branch": "workro/remote-t1", "tip_sha": tip},
+            workro_overrides=workro_remote(remote_branch="workro/remote-t1", tip_sha=tip),
             gh_overrides={"pr_url": f"https://github.com/{REPO_KEY}/pull/88"},
         )
         proc = self._run_driver()
@@ -865,7 +837,7 @@ class WorkroRunDriverTests(unittest.TestCase):
     def test_remote_writer_out_of_scope_refused_before_pr(self) -> None:
         self._write_local_exec(extra={"remote_dispatch": {"wait_timeout_s": 5400}})
         tip = self._init_remote_branch("workro/remote-oos", extra_files={"extra.txt": "not allowed\n"})
-        self._write_stubs(workro_overrides={"impl_placement": "remote", "remote_supported": True, "remote_branch": "workro/remote-oos", "tip_sha": tip})
+        self._write_stubs(workro_overrides=workro_remote(remote_branch="workro/remote-oos", tip_sha=tip))
         proc = self._run_driver()
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("remote accept guard refused t1-impl: out_of_scope_file", proc.stderr)
@@ -877,7 +849,7 @@ class WorkroRunDriverTests(unittest.TestCase):
     def test_cursor_cloud_writer_keeps_spec_facts_once(self) -> None:
         self._write_local_exec(extra={"remote_dispatch": {"wait_timeout_s": 5400}})
         self._write_stubs(
-            workro_overrides={"impl_placement": "cursor_cloud", "remote_supported": True, "remote_branch": "workro/t1-impl", "tip_sha": self._init_remote_branch("workro/t1-impl")},
+            workro_overrides=workro_remote(placement="cursor_cloud", remote_branch="workro/t1-impl", tip_sha=self._init_remote_branch("workro/t1-impl")),
             gh_overrides={"pr_url": f"https://github.com/{REPO_KEY}/pull/89"},
         )
         proc = self._run_driver()
@@ -889,8 +861,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         self.assertEqual(impl_spec.count("Deadline: 5400s"), 1)
 
     def test_remote_writer_legacy_receipt_never_queries_task_ref(self) -> None:
-        self._write_stubs(workro_overrides={"impl_placement": "agy_cloud", "remote_supported": True,
-                                           "remote_branch": "agy/t1-impl", "remote_record_commit": False},
+        self._write_stubs(workro_overrides=workro_remote(placement="agy_cloud", remote_branch="agy/t1-impl", remote_record_commit=False),
                           use_fake_git=True)
         proc = self._run_driver()
         self.assertNotEqual(proc.returncode, 0)
@@ -902,12 +873,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         self._init_remote_branch("workro/lsr-branch")
         cred_url = "https://user:pass@127.0.0.1/org-x/repo-y.git"
         self._write_stubs(
-            workro_overrides={
-                "impl_placement": "remote",
-                "remote_supported": True,
-                "remote_branch": "workro/lsr-branch",
-                "remote_record_commit": False,
-            },
+            workro_overrides=workro_remote(remote_branch="workro/lsr-branch", remote_record_commit=False),
             use_fake_git=True,
             push_url=cred_url,
             git_overrides={"ls_remote_fail_branches": ["workro/lsr-branch"], "ls_remote_stderr": "fatal: auth failed for https://user:pass@127.0.0.1/x.git"},
@@ -926,13 +892,9 @@ class WorkroRunDriverTests(unittest.TestCase):
     def test_remote_writer_resolves_commit_via_git_ls_remote_when_ledger_omits_commit(self) -> None:
         remote_sha = self._init_remote_branch("workro/lsr-branch")
         self._write_stubs(
-            workro_overrides={
-                "impl_placement": "remote",
-                "remote_supported": True,
-                "remote_branch": "workro/lsr-branch",
-                "remote_record_commit": False,
-                "review_tip_sha": remote_sha,
-            },
+            workro_overrides=workro_remote(
+                remote_branch="workro/lsr-branch", remote_record_commit=False, review_tip_sha=remote_sha,
+            ),
         )
         proc = self._run_driver()
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
@@ -945,35 +907,37 @@ class WorkroRunDriverTests(unittest.TestCase):
         chk = subprocess.run(["git", "-C", str(self.repo_dir), "cat-file", "-e", f"{remote_sha}^{{commit}}"], capture_output=True)
         self.assertNotEqual(chk.returncode, 0)
 
-    def test_remote_writer_review_nogo_stops_without_opening_pr(self) -> None:
-        self._write_stubs(
-            workro_overrides={
-                "impl_placement": "remote",
-                "remote_supported": True,
-                "remote_branch": "workro/remote-nogo",
-                "review_verdict": "reject",
-            },
+    def test_remote_writer_stops_before_opening_pr(self) -> None:
+        cases = (
+            ("default_branch", "main", {}, None, "default/base branch", False),
+            ("ls_remote_missing", "workro/missing-branch", {"remote_record_commit": False}, "workro/other-branch", "ls-remote", False),
+            ("tip_mismatch", "workro/tip-mismatch", {"review_tip_sha": "d" * 40}, None, "mismatched verdict", False),
+            ("review_nogo", "workro/remote-nogo", {"review_verdict": "reject"}, None, "NO-GO", True),
         )
-        proc = self._run_driver(extra_args=["--no-rework"])
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("NO-GO", proc.stderr)
-        self.assertIn("Next command:", proc.stderr)
-        self.assertEqual(self._read_log(self.gh_log), [])
-        workro_calls = self._read_log(self.workro_log)
-        self.assertFalse(any(c[0] in ("accept", "open-pr") for c in workro_calls))
-        self.assertEqual(workro_calls[-1][:2], ["report", "t1-rev"])
+        for label, branch, extra, seed_branch, needle, nogo in cases:
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                if seed_branch:
+                    self._init_remote_branch(seed_branch)
+                self._write_stubs(workro_overrides=workro_remote(remote_branch=branch, **extra))
+                proc = self._run_driver(extra_args=["--no-rework"] if nogo else None)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(needle, proc.stderr)
+                self.assertIn("Next command:", proc.stderr)
+                self.assertEqual(self._read_log(self.gh_log), [])
+                if nogo:
+                    workro_calls = self._read_log(self.workro_log)
+                    self.assertFalse(any(c[0] in ("accept", "open-pr") for c in workro_calls))
+                    self.assertEqual(workro_calls[-1][:2], ["report", "t1-rev"])
 
     def test_remote_writer_nonzero_exit_stops_and_prints_remote_cloud_ask(self) -> None:
         self._init_remote_branch("workro/ask-branch", extra_files={"CLOUD_ASK.md": "Blocked: confirm target API shape.\n"})
         self._write_stubs(
-            workro_overrides={
-                "impl_placement": "remote",
-                "remote_supported": True,
-                "remote_branch": "workro/ask-branch",
-                "remote_exit_code": 20,
-                "remote_receipt_status": "needs_human",
-                "remote_unknown_submitted": True,
-            },
+            workro_overrides=workro_remote(
+                remote_branch="workro/ask-branch", remote_exit_code=20,
+                remote_receipt_status="needs_human", remote_unknown_submitted=True,
+            ),
         )
         proc = self._run_driver()
         self.assertNotEqual(proc.returncode, 0)
@@ -993,24 +957,10 @@ class WorkroRunDriverTests(unittest.TestCase):
         self.assertIn("Need clarification on note.txt format.", proc.stderr)
         self.assertIn("Next command:", proc.stderr)
 
-    def test_remote_writer_refuses_default_branch(self) -> None:
-        self._write_stubs(
-            workro_overrides={
-                "impl_placement": "remote",
-                "remote_supported": True,
-                "remote_branch": "main",
-            },
-        )
-        proc = self._run_driver()
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("default/base branch", proc.stderr)
-        self.assertIn("Next command:", proc.stderr)
-        self.assertEqual(self._read_log(self.gh_log), [])
-
     def _assert_pr_refusal_prints_no_command(self, reason: str, gh: dict) -> None:
         branch = f"workro/{reason.replace('_', '-')}"
         self._write_stubs(
-            workro_overrides={"impl_placement": "remote", "remote_supported": True, "remote_branch": branch, "tip_sha": self._init_remote_branch(branch)},
+            workro_overrides=workro_remote(remote_branch=branch, tip_sha=self._init_remote_branch(branch)),
             gh_overrides=gh,
         )
         proc = self._run_driver()
@@ -1026,47 +976,13 @@ class WorkroRunDriverTests(unittest.TestCase):
     def test_remote_pr_head_mismatch_prints_no_gh_command_or_path(self) -> None:
         self._assert_pr_refusal_prints_no_command("pr_head_sha_mismatch", {"head_oid": "f" * 40})
 
-    def test_remote_writer_ls_remote_missing_branch_stops(self) -> None:
-        self._init_remote_branch("workro/other-branch")
-        self._write_stubs(
-            workro_overrides={
-                "impl_placement": "remote",
-                "remote_supported": True,
-                "remote_branch": "workro/missing-branch",
-                "remote_record_commit": False,
-            },
-        )
-        proc = self._run_driver()
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("ls-remote", proc.stderr)
-        self.assertIn("Next command:", proc.stderr)
-        self.assertEqual(self._read_log(self.gh_log), [])
-
-    def test_remote_writer_review_verdict_tip_mismatch_stops(self) -> None:
-        self._write_stubs(
-            workro_overrides={
-                "impl_placement": "remote",
-                "remote_supported": True,
-                "remote_branch": "workro/tip-mismatch",
-                "review_tip_sha": "d" * 40,
-            },
-        )
-        proc = self._run_driver()
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("mismatched verdict", proc.stderr)
-        self.assertIn("Next command:", proc.stderr)
-        self.assertEqual(self._read_log(self.gh_log), [])
-
     def test_remote_submitted_runs_collect_and_completes_pr(self) -> None:
         self._write_local_exec(extra={"remote_dispatch": {"wait_timeout_s": 5400}})
         self._write_stubs(
-            workro_overrides={
-                "impl_placement": "agy_cloud",
-                "remote_async": True,
-                "remote_branch": "workro/t1-cloud",
-                "tip_sha": self._init_remote_branch("workro/t1-cloud"),
-                "collect_status": "completed",
-            },
+            workro_overrides=workro_remote(
+                placement="agy_cloud", supported=None, remote_async=True, remote_branch="workro/t1-cloud",
+                tip_sha=self._init_remote_branch("workro/t1-cloud"), collect_status="completed",
+            ),
             gh_overrides={"pr_url": f"https://github.com/{REPO_KEY}/pull/91"},
         )
         proc = self._run_driver()
@@ -1090,14 +1006,10 @@ class WorkroRunDriverTests(unittest.TestCase):
     def test_remote_collect_needs_human_stops_and_prints_collect_next_command(self) -> None:
         self._init_remote_branch("workro/t1-ask", extra_files={"CLOUD_ASK.md": "Blocked: confirm cloud scope.\n"})
         self._write_stubs(
-            workro_overrides={
-                "impl_placement": "agy_cloud",
-                "remote_async": True,
-                "remote_branch": "workro/t1-ask",
-                "collect_status": "needs_human",
-                "collect_exit_code": 20,
-                "collect_reason": "out_of_scope_or_manual",
-            },
+            workro_overrides=workro_remote(
+                placement="agy_cloud", supported=None, remote_async=True, remote_branch="workro/t1-ask",
+                collect_status="needs_human", collect_exit_code=20, collect_reason="out_of_scope_or_manual",
+            ),
         )
         proc = self._run_driver()
         self.assertNotEqual(proc.returncode, 0)
@@ -1123,12 +1035,10 @@ class WorkroRunDriverTests(unittest.TestCase):
                 self.tearDown()
                 self.setUp()
                 self._write_stubs(
-                    workro_overrides={
-                        "impl_placement": "agy_cloud",
-                        "remote_async": True,
-                        "remote_branch": "workro/t1-fail",
-                        **overrides,
-                    },
+                    workro_overrides=workro_remote(
+                        placement="agy_cloud", supported=None, remote_async=True,
+                        remote_branch="workro/t1-fail", **overrides,
+                    ),
                 )
                 proc = self._run_driver()
                 self.assertNotEqual(proc.returncode, 0)
@@ -1419,15 +1329,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         if not bare.exists():
             subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
         work = self.tmp / f"remote-work-{branch.replace('/', '_')}"
-        env = {
-            "PATH": os.environ.get("PATH", ""),
-            "HOME": str(self.tmp),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_AUTHOR_NAME": "workro-test",
-            "GIT_AUTHOR_EMAIL": "workro-test.invalid",
-            "GIT_COMMITTER_NAME": "workro-test",
-            "GIT_COMMITTER_EMAIL": "workro-test.invalid",
-        }
+        env = git_identity_env(self.tmp)
         subprocess.run(["git", "clone", "-q", str(self.repo_dir), str(work)], env=env, check=True)
         subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", branch], env=env, check=True)
         (work / "note.txt").write_text(f"remote change on {branch}\n", encoding="utf-8")
@@ -1439,6 +1341,17 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(work), "push", "-q", bare.as_uri(), f"HEAD:refs/heads/{branch}"], env=env, check=True)
         return tip, diff_sha, bare
 
+    def _install_operator(self, *, routing, lanes, push_url, dispatch_script, wait_timeout_s, orca_doc, pr_url, cap_body=None):
+        materialize_e2e_operator(
+            cfg_dir=self.cfg_dir, stub_bin=self.stub_bin, routing=routing, lanes=lanes,
+            repo_key=REPO_KEY, repo_dir=self.repo_dir, push_url=push_url, proj_id=PROJ_ID,
+            dispatch_script=dispatch_script, wait_timeout_s=wait_timeout_s,
+            orca_state=self.orca_state, gh_state=self.gh_state, orca_log=self.orca_log, gh_log=self.gh_log,
+            orca_doc=orca_doc, pr_url=pr_url, python=sys.executable, src_dir=SRC_DIR,
+            orca_template=REAL_E2E_ORCA_TEMPLATE, gh_template=FAKE_GH_TEMPLATE,
+            cap_script=self.cap_script, cap_body=cap_body,
+        )
+
     def _setup_real_stack(self, *, branch: str, dispatch_script: Path = FAKE_AGY_DISPATCH, wait_timeout_s: float = 5400) -> tuple[str, str]:
         tip_sha, diff_sha, bare = self._init_remote_commit(branch)
         routing = {
@@ -1449,62 +1362,20 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             "groups": {"openai": ["openai"], "anthropic": ["anthropic"]},
             "group_members": {"openai": ["acct-a1"], "anthropic": ["acct-d1"]},
         }
-        lanes = {
-            "stages": [
-                {"name": "build", "placement_constraint": "any"},
-                {"name": "review", "placement_constraint": "any"},
-            ],
-            "lanes": [
-                {"id": "agy-cloud-codex", "agent": "codex", "account_lane": "codex", "placement": "agy_cloud", "priority": 0, "key": "direct", "status": "live", "entry": "scripts/cloud/agy-dispatch.sh", "submit_point": "remote_dispatch_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"},
-                {"id": "local_audit", "agent": "claude", "account_lane": "claude", "placement": "local", "priority": 1, "key": "direct", "status": "live", "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"},
-            ],
-        }
-        limits = {
-            "freshness_s": {"value": 600, "source": "default-unsourced"},
-            "local_workers": {"value": [2, 3], "source": "default-unsourced"},
-            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
-            "external_procs": {"value": 9999, "source": "default-unsourced"},
-        }
-        local_exec = {
-            "repos": {REPO_KEY: str(self.repo_dir)},
-            "repo_push_urls": {REPO_KEY: bare.as_uri()},
-            "repo_selectors": {REPO_KEY: f"id:{PROJ_ID}"},
-            "worktree_selectors": {REPO_KEY: "new-top-level"},
-            "entries": {"orca_cmd": "orca", "git_cmd": "git"},
-            "remote_dispatch": {
-                "script": str(dispatch_script),
-                "host": "synth-remote-host",
-                "worktree": f"id:wt-1::{self.repo_dir}",
-                "where": "cloud",
-                "wait_timeout_s": wait_timeout_s,
+        lanes = {"stages": any_stages(), "lanes": [
+            {"id": "agy-cloud-codex", "agent": "codex", "account_lane": "codex", "placement": "agy_cloud", "priority": 0, "key": "direct", "status": "live", "entry": "scripts/cloud/agy-dispatch.sh", "submit_point": "remote_dispatch_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"},
+            {"id": "local_audit", "agent": "claude", "account_lane": "claude", "placement": "local", "priority": 1, "key": "direct", "status": "live", "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"},
+        ]}
+        self._install_operator(
+            routing=routing, lanes=lanes, push_url=bare.as_uri(), dispatch_script=dispatch_script,
+            wait_timeout_s=wait_timeout_s, pr_url=f"https://github.com/{REPO_KEY}/pull/99",
+            orca_doc={
+                "proj_id": PROJ_ID, "repo": REPO_KEY, "repo_path": str(self.repo_dir),
+                "base_sha": self.base_sha, "tip_sha": tip_sha, "diff_sha256": diff_sha,
+                "review_wt": str(self.review_wt), "review_did": "ctx_e2e_rev_1", "review_tid": "task_e2e_rev_1",
+                "poll_dir": str(self.poll_dir), "verdict": "approve",
             },
-        }
-        readings_map = {k: v for k, v in REPLAY_READINGS_MAP.items() if k != "valid"}
-        legacy = {"repos": {REPO_KEY: {"local_only": False, "repo_class": "normal"}}}
-        repo_pol = {"version": 1, "repos": {REPO_KEY: {"local_only": False, "repo_class": "normal"}}, "legacy_policy": legacy}
-        repo_pol["sha256"] = policy.policy_digest(repo_pol)
-        for name, doc in (
-            ("routing.json", routing),
-            ("lanes.json", lanes),
-            ("limits.json", limits),
-            ("readings-map.json", readings_map),
-            ("local-exec.json", local_exec),
-            ("legacy-policy.json", legacy),
-            ("config.json", {"legacy_repo_policy_path": "legacy-policy.json"}),
-            ("repo-policy.json", repo_pol),
-        ):
-            (self.cfg_dir / name).write_text(json.dumps(doc), encoding="utf-8")
-
-        self.orca_state.write_text(json.dumps({
-            "proj_id": PROJ_ID, "repo": REPO_KEY, "repo_path": str(self.repo_dir),
-            "base_sha": self.base_sha, "tip_sha": tip_sha, "diff_sha256": diff_sha,
-            "review_wt": str(self.review_wt), "review_did": "ctx_e2e_rev_1", "review_tid": "task_e2e_rev_1",
-            "poll_dir": str(self.poll_dir), "verdict": "approve",
-        }), encoding="utf-8")
-        self.gh_state.write_text(json.dumps({"pr_url": f"https://github.com/{REPO_KEY}/pull/99"}), encoding="utf-8")
-        _write_exec(self.stub_bin / "orca", REAL_E2E_ORCA_TEMPLATE.format(python=sys.executable, src_dir=str(SRC_DIR), state_file=str(self.orca_state), log_file=str(self.orca_log)))
-        _write_exec(self.stub_bin / "gh", FAKE_GH_TEMPLATE.format(python=sys.executable, state_file=str(self.gh_state), log_file=str(self.gh_log)))
-        _write_exec(self.stub_bin / "ssh", '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n')
+        )
         return tip_sha, diff_sha
 
     def _e2e_env(self, extra_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -1577,17 +1448,15 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
                                "--state-dir", str(self.state_dir), "--run-id", "batch", "--poll-interval", "0.03",
                                "--timeout", "15"], env=env, capture_output=True, text=True, timeout=60)
 
-    def test_batch_opens_each_pr(self):
-        proc = self._run_batch()
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        titles = [a for a in (json.loads(line)["argv"] for line in self.gh_log.read_text().splitlines()) if a[:2] == ["pr", "create"]]
-        self.assertCountEqual([args[args.index("--title") + 1] for args in titles], ["batch task 0", "batch task 1"])
-
-    def test_dag_batch_opens_prs_in_dependency_order(self):
-        proc = self._run_batch(dag=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        titles = [a for a in (json.loads(line)["argv"] for line in self.gh_log.read_text().splitlines()) if a[:2] == ["pr", "create"]]
-        self.assertEqual([args[args.index("--title") + 1] for args in titles], ["batch task 0", "batch task 1"])
+    def test_batch_opens_prs_each_and_in_dependency_order(self):
+        for label, dag, compare in (("each", False, self.assertCountEqual), ("dependency_order", True, self.assertEqual)):
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                proc = self._run_batch(dag=dag)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                titles = [a for a in (json.loads(line)["argv"] for line in self.gh_log.read_text().splitlines()) if a[:2] == ["pr", "create"]]
+                compare([args[args.index("--title") + 1] for args in titles], ["batch task 0", "batch task 1"])
 
     def test_batch_local_cap_routes_second_writer_remote(self):
         proc = self._run_batch(mixed=True)
@@ -1625,9 +1494,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
 
     def _push_child(self, parent: str, branch: str, path: str = "note.txt") -> str:
         work, bare = self.tmp / f"child-{branch.replace('/', '_')}", self.tmp / "remote.git"
-        env = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.tmp), "GIT_CONFIG_NOSYSTEM": "1",
-               "GIT_AUTHOR_NAME": "workro-test", "GIT_AUTHOR_EMAIL": "workro-test.invalid",
-               "GIT_COMMITTER_NAME": "workro-test", "GIT_COMMITTER_EMAIL": "workro-test.invalid"}
+        env = git_identity_env(self.tmp)
         subprocess.run(["git", "clone", "-q", bare.as_uri(), str(work)], env=env, check=True)
         subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", branch, parent], env=env, check=True)
         (work / path).write_text(f"rework on {branch}\n", encoding="utf-8")
@@ -1753,13 +1620,7 @@ raise SystemExit(cli.main(args))
     def test_real_e2e_remote_writer_collect_local_review_acceptances_and_pr(self) -> None:
         branch = "workro/e7-impl"
         tip_sha, diff_sha = self._setup_real_stack(branch=branch)
-        proc = self._run_real_driver("e7", {
-            "FAKE_DISPATCH_MODE": "ok",
-            "FAKE_TERMINAL": "term_00000000-0000-4000-8000-0000000000e7",
-            "FAKE_BRANCH": branch,
-            "FAKE_WAIT_RC": "0",
-            "FAKE_WAIT_COMMIT": tip_sha,
-        })
+        proc = self._run_real_driver("e7", fake_dispatch_env("term_00000000-0000-4000-8000-0000000000e7", FAKE_BRANCH=branch, FAKE_WAIT_RC="0", FAKE_WAIT_COMMIT=tip_sha))
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
         self.assertEqual(proc.stdout.strip(), f"https://github.com/{REPO_KEY}/pull/99")
 
@@ -1896,13 +1757,7 @@ raise SystemExit(cli.main(args))
         branch = "workro/e7-impl"
         tip_sha, _ = self._setup_real_stack(branch=branch)
         workro_bin = str(REPO_ROOT / "bin" / "workro")
-        env_d = self._e2e_env({
-            "FAKE_DISPATCH_MODE": "ok",
-            "FAKE_TERMINAL": "term_00000000-0000-4000-8000-0000000000e7",
-            "FAKE_BRANCH": branch,
-            "FAKE_WAIT_RC": "0",
-            "FAKE_WAIT_COMMIT": tip_sha,
-        })
+        env_d = self._e2e_env(fake_dispatch_env("term_00000000-0000-4000-8000-0000000000e7", FAKE_BRANCH=branch, FAKE_WAIT_RC="0", FAKE_WAIT_COMMIT=tip_sha))
         plan_sha = hashlib.sha256(self.task_file.read_bytes()).hexdigest()
         ho_file = self.tmp / "pre-e7-handover.json"
         ho_file.write_text(json.dumps({
@@ -1930,13 +1785,7 @@ raise SystemExit(cli.main(args))
             self.assertEqual(r.returncode, 0, msg=f"{subcmd}: {r.stdout}\n{r.stderr}")
         self.assertEqual(len(self._parse_dispatch_calls()), 1)
 
-        proc = self._run_real_driver("e7", {
-            "FAKE_DISPATCH_MODE": "ok",
-            "FAKE_TERMINAL": "term_00000000-0000-4000-8000-0000000000e7",
-            "FAKE_BRANCH": branch,
-            "FAKE_WAIT_RC": "0",
-            "FAKE_WAIT_COMMIT": tip_sha,
-        })
+        proc = self._run_real_driver("e7", env_d)
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
         self.assertEqual(proc.stdout.strip(), f"https://github.com/{REPO_KEY}/pull/99")
         dcalls = self._parse_dispatch_calls()
@@ -1956,11 +1805,7 @@ raise SystemExit(cli.main(args))
         lanes = json.loads(lanes_path.read_text())
         lanes["lanes"].append(dict(lanes["lanes"][0], id="agy-cloud-backup", priority=10))
         lanes_path.write_text(json.dumps(lanes))
-        proc_fail = self._run_real_driver("e8", {
-            "FAKE_DISPATCH_MODE": "ok",
-            "FAKE_TERMINAL": "term_00000000-0000-4000-8000-0000000000e8",
-            "FAKE_WAIT_RC": "20",
-        })
+        proc_fail = self._run_real_driver("e8", fake_dispatch_env("term_00000000-0000-4000-8000-0000000000e8", FAKE_WAIT_RC="20"))
         self.assertNotEqual(proc_fail.returncode, 0)
         self.assertIn("status='needs_human'", proc_fail.stderr)
         self.assertIn("Next command:", proc_fail.stderr)
@@ -1991,12 +1836,7 @@ raise SystemExit(cli.main(args))
         wrapper = self.tmp / "toggle_dispatch.sh"
         _write_exec(wrapper, f"#!/bin/sh\nif [ \"${{1:-}}\" != \"wait\" ] && [ -n \"${{DISABLE_AFTER_DISPATCH:-}}\" ]; then\n  chmod 0644 \"$0\"\nfi\nexec {shlex.quote(str(FAKE_AGY_DISPATCH))} \"$@\"\n")
         tip3, _ = self._setup_real_stack(branch=branch3, dispatch_script=wrapper)
-        proc_ref = self._run_real_driver("e9", {
-            "FAKE_DISPATCH_MODE": "ok",
-            "FAKE_TERMINAL": "term_00000000-0000-4000-8000-0000000000e9",
-            "FAKE_BRANCH": branch3,
-            "DISABLE_AFTER_DISPATCH": "1",
-        })
+        proc_ref = self._run_real_driver("e9", fake_dispatch_env("term_00000000-0000-4000-8000-0000000000e9", FAKE_BRANCH=branch3, DISABLE_AFTER_DISPATCH="1"))
         self.assertNotEqual(proc_ref.returncode, 0)
         self.assertIn("remote_dispatch_script_not_executable", proc_ref.stderr)
         next_cmd_3 = proc_ref.stderr.split("Next command:", 1)[1].strip().splitlines()[0].strip()
@@ -2004,13 +1844,7 @@ raise SystemExit(cli.main(args))
         wrapper.chmod(0o755)
         proc_res3 = subprocess.run(
             resume_argv_3,
-            env=self._e2e_env({
-                "FAKE_DISPATCH_MODE": "ok",
-                "FAKE_TERMINAL": "term_00000000-0000-4000-8000-0000000000e9",
-                "FAKE_BRANCH": branch3,
-                "FAKE_WAIT_RC": "0",
-                "FAKE_WAIT_COMMIT": tip3,
-            }),
+            env=self._e2e_env(fake_dispatch_env("term_00000000-0000-4000-8000-0000000000e9", FAKE_BRANCH=branch3, FAKE_WAIT_RC="0", FAKE_WAIT_COMMIT=tip3)),
             text=True, capture_output=True, check=False,
         )
         self.assertEqual(proc_res3.returncode, 0, msg=f"stderr={proc_res3.stderr}\nstdout={proc_res3.stdout}")
@@ -2027,13 +1861,7 @@ raise SystemExit(cli.main(args))
         self.setUp()
         branch4 = "workro/e10-impl"
         self._setup_real_stack(branch=branch4, wait_timeout_s=0.2)
-        proc_to = self._run_real_driver("e10", {
-            "FAKE_DISPATCH_MODE": "ok",
-            "FAKE_TERMINAL": "term_00000000-0000-4000-8000-000000000010",
-            "FAKE_BRANCH": branch4,
-            "FAKE_WAIT_RC": "0",
-            "FAKE_SLEEP": "5",
-        })
+        proc_to = self._run_real_driver("e10", fake_dispatch_env("term_00000000-0000-4000-8000-000000000010", FAKE_BRANCH=branch4, FAKE_WAIT_RC="0", FAKE_SLEEP="5"))
         self.assertNotEqual(proc_to.returncode, 0)
         self.assertIn("collect_timeout", proc_to.stderr)
         next_cmd_4 = proc_to.stderr.split("Next command:", 1)[1].strip().splitlines()[0].strip()
@@ -2051,13 +1879,7 @@ raise SystemExit(cli.main(args))
         branch5 = "workro/e11-impl"
         tip5, _ = self._setup_real_stack(branch=branch5)
         self.gh_state.write_text(json.dumps({"fail_rc": 1, "fail_stderr": "gh transient error"}), encoding="utf-8")
-        env5 = {
-            "FAKE_DISPATCH_MODE": "ok",
-            "FAKE_TERMINAL": "term_00000000-0000-4000-8000-000000000011",
-            "FAKE_BRANCH": branch5,
-            "FAKE_WAIT_RC": "0",
-            "FAKE_WAIT_COMMIT": tip5,
-        }
+        env5 = fake_dispatch_env("term_00000000-0000-4000-8000-000000000011", FAKE_BRANCH=branch5, FAKE_WAIT_RC="0", FAKE_WAIT_COMMIT=tip5)
         proc_gh_fail = self._run_real_driver("e11", env5)
         self.assertNotEqual(proc_gh_fail.returncode, 0)
         self.assertIn("remote PR open refused for e11-impl: gh_pr_create_failed", proc_gh_fail.stderr)
@@ -2087,13 +1909,7 @@ raise SystemExit(cli.main(args))
         orca_cfg = json.loads(self.orca_state.read_text(encoding="utf-8"))
         orca_cfg["verdict"] = "reject"
         self.orca_state.write_text(json.dumps(orca_cfg), encoding="utf-8")
-        proc_nogo = self._run_real_driver("e12", {
-            "FAKE_DISPATCH_MODE": "ok",
-            "FAKE_TERMINAL": "term_00000000-0000-4000-8000-000000000012",
-            "FAKE_BRANCH": branch_nogo,
-            "FAKE_WAIT_RC": "0",
-            "FAKE_WAIT_COMMIT": tip_nogo,
-        }, ["--no-rework"])
+        proc_nogo = self._run_real_driver("e12", fake_dispatch_env("term_00000000-0000-4000-8000-000000000012", FAKE_BRANCH=branch_nogo, FAKE_WAIT_RC="0", FAKE_WAIT_COMMIT=tip_nogo), ["--no-rework"])
         self.assertNotEqual(proc_nogo.returncode, 0)
         self.assertIn("NO-GO", proc_nogo.stderr)
         self.assertFalse(self.gh_log.exists(), "gh pr create must not run when review verdict is not GO")
@@ -2109,12 +1925,7 @@ raise SystemExit(cli.main(args))
                 rid = f"e13-{wait_rc}"
                 branch_nz = f"workro/{rid}-impl"
                 self._setup_real_stack(branch=branch_nz)
-                proc_nz = self._run_real_driver(rid, {
-                    "FAKE_DISPATCH_MODE": "ok",
-                    "FAKE_TERMINAL": f"term_00000000-0000-4000-8000-0000000001{wait_rc.zfill(2)}",
-                    "FAKE_BRANCH": branch_nz,
-                    "FAKE_WAIT_RC": wait_rc,
-                })
+                proc_nz = self._run_real_driver(rid, fake_dispatch_env(f"term_00000000-0000-4000-8000-0000000001{wait_rc.zfill(2)}", FAKE_BRANCH=branch_nz, FAKE_WAIT_RC=wait_rc))
                 self.assertNotEqual(proc_nz.returncode, 0)
                 self.assertFalse(self.gh_log.exists(), f"gh pr create must not run when writer wait exits {wait_rc}")
                 ev_nz = ledger.Ledger(str(self.state_dir)).read_events()
@@ -2150,63 +1961,20 @@ raise SystemExit(cli.main(args))
             lane_entries.append(
                 {"id": "local-codex", "agent": "codex", "account_lane": "codex", "placement": "local", "priority": 3, "key": "direct", "status": "live", "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"}
             )
-        lanes = {
-            "stages": [
-                {"name": "build", "placement_constraint": "any"},
-                {"name": "review", "placement_constraint": "any"},
-            ],
-            "lanes": lane_entries,
-        }
-        limits = {
-            "freshness_s": {"value": 600, "source": "default-unsourced"},
-            "local_workers": {"value": [2, 3], "source": "default-unsourced"},
-            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
-            "external_procs": {"value": 9999, "source": "default-unsourced"},
-        }
-        local_exec = {
-            "repos": {REPO_KEY: str(self.repo_dir)},
-            "repo_push_urls": {REPO_KEY: bare.as_uri()},
-            "repo_selectors": {REPO_KEY: f"id:{PROJ_ID}"},
-            "worktree_selectors": {REPO_KEY: "new-top-level"},
-            "entries": {"orca_cmd": "orca", "git_cmd": "git"},
-            "remote_dispatch": {
-                "script": str(FAKE_AGY_DISPATCH),
-                "host": "synth-remote-host",
-                "worktree": f"id:wt-1::{self.repo_dir}",
-                "where": "cloud",
-                "wait_timeout_s": 60,
-            },
-        }
-        readings_map = {k: v for k, v in REPLAY_READINGS_MAP.items() if k != "valid"}
-        legacy = {"repos": {REPO_KEY: {"local_only": False, "repo_class": "normal"}}}
-        repo_pol = {"version": 1, "repos": {REPO_KEY: {"local_only": False, "repo_class": "normal"}}, "legacy_policy": legacy}
-        repo_pol["sha256"] = policy.policy_digest(repo_pol)
-        for name, doc in (
-            ("routing.json", routing),
-            ("lanes.json", lanes),
-            ("limits.json", limits),
-            ("readings-map.json", readings_map),
-            ("local-exec.json", local_exec),
-            ("legacy-policy.json", legacy),
-            ("config.json", {"legacy_repo_policy_path": "legacy-policy.json"}),
-            ("repo-policy.json", repo_pol),
-        ):
-            (self.cfg_dir / name).write_text(json.dumps(doc), encoding="utf-8")
-
+        lanes = {"stages": any_stages(), "lanes": lane_entries}
         cap_body = FAKE_CAPACITY_SCRIPT + (
             "printf 'agy      acct-g1   Gemini Models/weekly 85%% · Gemini Models/5h 90%% · 够用的组：Gemini Models 可用     -                 实测/agy\\n'\n"
         )
-        _write_exec(self.cap_script, cap_body)
-        self.orca_state.write_text(json.dumps({
-            "proj_id": PROJ_ID, "repo": REPO_KEY, "repo_path": str(self.repo_dir),
-            "base_sha": self.base_sha, "tip_sha": tips[first_label], "diff_sha256": diffs[first_label],
-            "review_wt": str(self.review_wt), "review_did": "ctx_e2e_rev_pl", "review_tid": "task_e2e_rev_pl",
-            "poll_dir": str(self.poll_dir), "verdict": "approve",
-        }), encoding="utf-8")
-        self.gh_state.write_text(json.dumps({"pr_url": f"https://github.com/{REPO_KEY}/pull/105"}), encoding="utf-8")
-        _write_exec(self.stub_bin / "orca", REAL_E2E_ORCA_TEMPLATE.format(python=sys.executable, src_dir=str(SRC_DIR), state_file=str(self.orca_state), log_file=str(self.orca_log)))
-        _write_exec(self.stub_bin / "gh", FAKE_GH_TEMPLATE.format(python=sys.executable, state_file=str(self.gh_state), log_file=str(self.gh_log)))
-        _write_exec(self.stub_bin / "ssh", '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n')
+        self._install_operator(
+            routing=routing, lanes=lanes, push_url=bare.as_uri(), dispatch_script=FAKE_AGY_DISPATCH,
+            wait_timeout_s=60, pr_url=f"https://github.com/{REPO_KEY}/pull/105", cap_body=cap_body,
+            orca_doc={
+                "proj_id": PROJ_ID, "repo": REPO_KEY, "repo_path": str(self.repo_dir),
+                "base_sha": self.base_sha, "tip_sha": tips[first_label], "diff_sha256": diffs[first_label],
+                "review_wt": str(self.review_wt), "review_did": "ctx_e2e_rev_pl", "review_tid": "task_e2e_rev_pl",
+                "poll_dir": str(self.poll_dir), "verdict": "approve",
+            },
+        )
         return tips, diffs
 
     def test_implement_placement_cli_overrides_priority_without_modifying_global_config(self) -> None:
@@ -2215,13 +1983,7 @@ raise SystemExit(cli.main(args))
         tips_def, _ = self._setup_multi_lane_stack(branches={"def": branch_def})
         lanes_path = self.cfg_dir / "lanes.json"
         lanes_before = lanes_path.read_bytes()
-        proc_def = self._run_real_driver("pldef", {
-            "FAKE_DISPATCH_MODE": "ok",
-            "FAKE_TERMINAL": "term_00000000-0000-4000-8000-00000000p001",
-            "FAKE_BRANCH": branch_def,
-            "FAKE_WAIT_RC": "0",
-            "FAKE_WAIT_COMMIT": tips_def["def"],
-        })
+        proc_def = self._run_real_driver("pldef", fake_dispatch_env("term_00000000-0000-4000-8000-00000000p001", FAKE_BRANCH=branch_def, FAKE_WAIT_RC="0", FAKE_WAIT_COMMIT=tips_def["def"]))
         self.assertEqual(proc_def.returncode, 0, f"stderr={proc_def.stderr}\nstdout={proc_def.stdout}")
         ev_def = ledger.Ledger(str(self.state_dir)).read_events()
         by_nt_def = {(e.get("node"), e.get("type")): e for e in ev_def}
@@ -2237,13 +1999,7 @@ raise SystemExit(cli.main(args))
         tips_pin, _ = self._setup_multi_lane_stack(branches={"pin": branch_pin})
         lanes_path = self.cfg_dir / "lanes.json"
         lanes_before = lanes_path.read_bytes()
-        proc_pin = self._run_real_driver("plpin", {
-            "FAKE_DISPATCH_MODE": "ok",
-            "FAKE_TERMINAL": "term_00000000-0000-4000-8000-00000000p002",
-            "FAKE_BRANCH": branch_pin,
-            "FAKE_WAIT_RC": "0",
-            "FAKE_WAIT_COMMIT": tips_pin["pin"],
-        }, ["--implement-placement", "agy@remote-a"])
+        proc_pin = self._run_real_driver("plpin", fake_dispatch_env("term_00000000-0000-4000-8000-00000000p002", FAKE_BRANCH=branch_pin, FAKE_WAIT_RC="0", FAKE_WAIT_COMMIT=tips_pin["pin"]), ["--implement-placement", "agy@remote-a"])
         self.assertEqual(proc_pin.returncode, 0, f"stderr={proc_pin.stderr}\nstdout={proc_pin.stdout}")
         ev_pin = ledger.Ledger(str(self.state_dir)).read_events()
         by_nt_pin = {(e.get("node"), e.get("type")): e for e in ev_pin}
@@ -2276,9 +2032,7 @@ raise SystemExit(cli.main(args))
                     routing["agent_placement_bans"] = [{"agent": "AGY", "placement": "REMOTE-A"}]
                     routing_path.write_text(json.dumps(routing), encoding="utf-8")
                 if repo_local_only:
-                    legacy_lo = {"repos": {REPO_KEY: {"local_only": True, "repo_class": "normal"}}}
-                    rp_lo = {"version": 1, "repos": {REPO_KEY: {"local_only": True, "repo_class": "normal"}}, "legacy_policy": legacy_lo}
-                    rp_lo["sha256"] = policy.policy_digest(rp_lo)
+                    legacy_lo, rp_lo = policy_docs(REPO_KEY, local_only=True)
                     (self.cfg_dir / "legacy-policy.json").write_text(json.dumps(legacy_lo), encoding="utf-8")
                     (self.cfg_dir / "repo-policy.json").write_text(json.dumps(rp_lo), encoding="utf-8")
                 ap_path = self.cfg_dir / "accept-policy.json"
@@ -2337,13 +2091,7 @@ raise SystemExit(cli.main(args))
             "    subprocess.run([real, *unconstrained], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "raise SystemExit(p.returncode)\n"
         ))
-        proc = self._run_real_driver("race", {
-            "FAKE_DISPATCH_MODE": "ok",
-            "FAKE_TERMINAL": "term_00000000-0000-4000-8000-00000000f001",
-            "FAKE_BRANCH": branch,
-            "FAKE_WAIT_RC": "0",
-            "FAKE_WAIT_COMMIT": tips["race"],
-        }, ["--implement-placement", "remote-a"])
+        proc = self._run_real_driver("race", fake_dispatch_env("term_00000000-0000-4000-8000-00000000f001", FAKE_BRANCH=branch, FAKE_WAIT_RC="0", FAKE_WAIT_COMMIT=tips["race"]), ["--implement-placement", "remote-a"])
         self.assertTrue(marker.exists(), "intervening route must have run")
         self.assertNotEqual(proc.returncode, 0, f"driver must refuse after intervening route; stdout={proc.stdout}")
         self.assertIn("route_placement_constraint_mismatch", proc.stderr)
@@ -2398,11 +2146,7 @@ raise SystemExit(cli.main(args))
         ]
         proc = subprocess.run(
             cmd,
-            env=self._e2e_env({
-                "FAKE_DISPATCH_MODE": "ok",
-                "FAKE_TERMINAL": "term_00000000-0000-4000-8000-00000000f002",
-                "FAKE_WAIT_RC": "0",
-            }),
+            env=self._e2e_env(fake_dispatch_env("term_00000000-0000-4000-8000-00000000f002", FAKE_WAIT_RC="0")),
             text=True, capture_output=True, check=False, timeout=60,
         )
         self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
@@ -2418,9 +2162,7 @@ raise SystemExit(cli.main(args))
         tips, diffs = self._setup_multi_lane_stack(branches={"b1": b1, "b2": b2})
         # Add other.txt change on b2 so allowed_files stay disjoint and pass remote accept guard.
         work_b2 = self.tmp / f"remote-work-{b2.replace('/', '_')}"
-        env_git = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.tmp), "GIT_CONFIG_NOSYSTEM": "1",
-                   "GIT_AUTHOR_NAME": "workro-test", "GIT_AUTHOR_EMAIL": "workro-test.invalid",
-                   "GIT_COMMITTER_NAME": "workro-test", "GIT_COMMITTER_EMAIL": "workro-test.invalid"}
+        env_git = git_identity_env(self.tmp)
         subprocess.run(["git", "-C", str(work_b2), "reset", "--hard", self.base_sha], env=env_git, check=True)
         (work_b2 / "other.txt").write_text("other change\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(work_b2), "add", "other.txt"], env=env_git, check=True)
