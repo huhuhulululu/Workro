@@ -12,9 +12,15 @@ from workro.scheduler import (
     GraphError,
     Scheduler,
     generate_review_nodes,
+    is_needs_human_receipt,
     paths_overlap,
     resolve_review_exclusion,
     validate_graph,
+)
+from workro.scheduler_graph import (
+    _validate_implement_provenance,
+    _validate_implement_size_reuses,
+    _validate_repo_for_owned_files,
 )
 
 VALID_SHA = "a" * 64
@@ -338,6 +344,60 @@ class GraphValidationRulesTests(unittest.TestCase):
             validate_graph([n])
         self.assertEqual(ctx.exception.code, "file_isolation_unavailable")
         self.assertIn("file_isolation_unavailable", str(ctx.exception))
+
+    def test_non_string_reason_keeps_pre_diet_short_circuit_results(self):
+        for reason in (123, ["a"]):
+            with self.subTest(reason=reason):
+                self.assertIs(
+                    False,
+                    is_needs_human_receipt({"type": "receipt", "status": "completed", "reason": reason}),
+                )
+                self.assertIs(
+                    True,
+                    is_needs_human_receipt({"type": "receipt", "status": "needs_human", "reason": reason}),
+                )
+                self.assertIs(
+                    False,
+                    is_needs_human_receipt({
+                        "type": "receipt",
+                        "status": "backpressure",
+                        "state": "retryable_failed",
+                        "exit_code": 1,
+                        "reason": reason,
+                    }),
+                )
+                with self.assertRaises(AttributeError):
+                    is_needs_human_receipt({
+                        "type": "receipt",
+                        "status": "backpressure",
+                        "state": "retryable_failed",
+                        "exit_code": 20,
+                        "reason": reason,
+                    })
+
+    def test_node_id_is_read_only_when_require_fails(self):
+        node = {
+            "type": "implement",
+            "repo": "example/repo",
+            "source": {"plan_sha256": VALID_SHA, "approval": "appr-1"},
+        }
+        _validate_implement_size_reuses(node, {"reuses": ["basis"]})
+        _validate_repo_for_owned_files(node, ["src/a.py"])
+        _validate_implement_provenance(node)
+        with self.assertRaises(GraphError) as missing_source:
+            _validate_implement_provenance({"id": "impl-9"})
+        self.assertEqual(missing_source.exception.code, "missing_plan_provenance")
+        self.assertIn("impl-9", str(missing_source.exception))
+        with self.assertRaises(GraphError) as bad_reuses:
+            _validate_implement_size_reuses(
+                {"id": "impl-9", "type": "implement"}, {"reuses": "nope"},
+            )
+        self.assertEqual(bad_reuses.exception.code, "missing_reuses_declaration")
+        self.assertIn("impl-9", str(bad_reuses.exception))
+        with self.assertRaises(GraphError) as missing_repo:
+            _validate_repo_for_owned_files({"id": "impl-9", "repo": "  "}, ["src/a.py"])
+        self.assertEqual(missing_repo.exception.code, "missing_repo")
+        self.assertIn("impl-9", str(missing_repo.exception))
 
 
 class SchedulerDurabilityLeaseAndFencingTests(unittest.TestCase):
