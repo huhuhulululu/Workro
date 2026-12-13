@@ -1,5 +1,6 @@
 """Per-lane dispatch contract. Stdlib only. Bad input returns an error and does not raise.
-A receipt counts only for its attempt token. A lease is stale at expires_at and later."""
+A receipt counts only for its attempt token. A lease is stale at expires_at and later.
+Instances use the same field checks as mappings. One bad receipt row is skipped."""
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -25,10 +26,26 @@ class Receipt:
 def _text(raw, pattern): return type(raw) is str and pattern.fullmatch(raw) is not None
 def _num(raw, low): return type(raw) is int and not isinstance(raw, bool) and low <= raw <= _MAX
 def _iter(raw): return raw if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) else ()
+def _attempt_map(raw):
+    if not isinstance(raw, Attempt): return raw
+    return {"lane_id": raw.lane_id, "task_id": raw.task_id, "attempt_number": raw.attempt_number, "token": raw.token, "base_sha": raw.base_sha, "deadline": raw.deadline, "started_at": raw.started_at}
+def _lease_map(raw):
+    if not isinstance(raw, Lease): return raw
+    return {"token": raw.token, "plane": raw.plane, "holder": raw.holder, "expires_at": raw.expires_at}
+def _receipt_map(raw):
+    if not isinstance(raw, Receipt): return raw
+    body = {"token": raw.token, "outcome": raw.outcome, "finished_at": raw.finished_at}
+    write, review = raw.kind == "write", raw.kind == "review"
+    if write or raw.base_sha is not None or raw.head_sha is not None:
+        body["base_sha"], body["head_sha"] = raw.base_sha, raw.head_sha
+    if review or raw.verdict is not None or raw.diff_sha256 is not None:
+        body["verdict"], body["diff_sha256"] = raw.verdict, raw.diff_sha256
+    if not write and not review: body["base_sha"] = body["verdict"] = None
+    return body
 def validate_attempt(raw):
     try:
-        if not isinstance(raw, Mapping):
-            return None, "malformed_attempt"
+        raw = _attempt_map(raw)
+        if not isinstance(raw, Mapping): return None, "malformed_attempt"
         get = raw.get
         lane, task, number = get("lane_id"), get("task_id"), get("attempt_number")
         token, base, deadline, started = get("token"), get("base_sha"), get("deadline"), get("started_at")
@@ -39,8 +56,8 @@ def validate_attempt(raw):
         return None, "malformed_attempt"
 def validate_lease(raw):
     try:
-        if not isinstance(raw, Mapping):
-            return None, "malformed_lease"
+        raw = _lease_map(raw)
+        if not isinstance(raw, Mapping): return None, "malformed_lease"
         token, plane, holder, expires = (raw.get(key) for key in ("token", "plane", "holder", "expires_at"))
         good = _text(token, _TOKEN) and _text(plane, _NAME) and _text(holder, _NAME) and _num(expires, 0)
         return (Lease(token, plane, holder, expires), None) if good else (None, "invalid_lease")
@@ -48,29 +65,25 @@ def validate_lease(raw):
         return None, "malformed_lease"
 def lease_is_stale(lease, now):
     try:
-        parsed = lease if isinstance(lease, Lease) else validate_lease(lease)[0]
+        parsed, _err = validate_lease(lease)
         return parsed is None or not _num(now, 0) or now >= parsed.expires_at
     except Exception:
         return True
 def validate_receipt(raw, deadline=None):
     try:
-        if not isinstance(raw, Mapping):
-            return None, "malformed_receipt"
+        raw = _receipt_map(raw)
+        if not isinstance(raw, Mapping): return None, "malformed_receipt"
         token, outcome, finished = raw.get("token"), raw.get("outcome"), raw.get("finished_at")
         limit = raw.get("deadline") if deadline is None else deadline
         bad = (not _text(token, _TOKEN) or type(outcome) is not str or outcome not in _OUTCOMES
                or not _num(finished, 0) or not _num(limit, 0))
-        if bad:
-            return None, "invalid_receipt"
-        if finished > limit:
-            return None, "deadline_overrun"
+        if bad: return None, "invalid_receipt"
+        if finished > limit: return None, "deadline_overrun"
         write, review = ("base_sha" in raw or "head_sha" in raw), ("verdict" in raw or "diff_sha256" in raw)
-        if write == review:
-            return None, "invalid_receipt"
+        if write == review: return None, "invalid_receipt"
         if write:
             base, head = raw.get("base_sha"), raw.get("head_sha")
-            if not (_text(base, _SHA40) and _text(head, _SHA40)):
-                return None, "invalid_receipt"
+            if not (_text(base, _SHA40) and _text(head, _SHA40)): return None, "invalid_receipt"
             return Receipt(token, outcome, finished, "write", base, head), None
         verdict, digest = raw.get("verdict"), raw.get("diff_sha256")
         if type(verdict) is not str or verdict not in _VERDICTS or not _text(digest, _SHA256):
@@ -80,71 +93,55 @@ def validate_receipt(raw, deadline=None):
         return None, "malformed_receipt"
 def bind_receipt(attempt, receipt):
     try:
-        parsed, err = (attempt, None) if isinstance(attempt, Attempt) else validate_attempt(attempt)
-        if err or parsed is None:
-            return None, err or "malformed_attempt"
-        if isinstance(receipt, Receipt):
-            bound, err = receipt, ("deadline_overrun" if receipt.finished_at > parsed.deadline else None)
-        else:
-            bound, err = validate_receipt(receipt, parsed.deadline)
-        if err or bound is None:
-            return None, err or "malformed_receipt"
-        if bound.token != parsed.token:
-            return None, "stale_attempt_token"
-        if bound.kind == "write" and bound.base_sha != parsed.base_sha:
-            return None, "base_mismatch"
-        if bound.finished_at < parsed.started_at:
-            return None, "receipt_before_start"
+        parsed, err = validate_attempt(attempt)
+        if err or parsed is None: return None, err or "malformed_attempt"
+        bound, err = validate_receipt(receipt, parsed.deadline)
+        if err or bound is None: return None, err or "malformed_receipt"
+        if bound.token != parsed.token: return None, "stale_attempt_token"
+        if bound.kind == "write" and bound.base_sha != parsed.base_sha: return None, "base_mismatch"
+        if bound.finished_at < parsed.started_at: return None, "receipt_before_start"
         return bound, None
     except Exception:
         return None, "malformed_receipt"
 def _label(item, moment, done, held, live, duplicate):
-    if duplicate or moment is None:
-        return item.token, "stale"
-    if item.token in done:
-        return item.token, "done"
-    if moment > item.deadline or (item.token in held and item.token not in live):
-        return item.token, "stale"
+    if duplicate or moment is None: return item.token, "stale"
+    if item.token in done: return item.token, "done"
+    if moment > item.deadline or (item.token in held and item.token not in live): return item.token, "stale"
     return item.token, ("running" if item.token in live else "orphaned")
 def reconcile(attempts, leases, receipts, now):
     try:
         parsed, counts, held, live, done = [], {}, set(), set(), set()
         for item in _iter(attempts):
-            att, err = (item, None) if isinstance(item, Attempt) else validate_attempt(item)
+            att, err = validate_attempt(item)
             if err is None and att is not None:
                 parsed.append(att); counts[att.token] = counts.get(att.token, 0) + 1
         moment = now if _num(now, 0) else None
         for item in _iter(leases):
-            lease, err = (item, None) if isinstance(item, Lease) else validate_lease(item)
-            if err or lease is None:
-                continue
+            lease, err = validate_lease(item)
+            if err or lease is None: continue
             held.add(lease.token)
             if moment is not None and moment < lease.expires_at: live.add(lease.token)
         owners = {row.token: row for row in parsed if counts[row.token] == 1}
         if moment is not None:
             for item in _iter(receipts):
-                token = item.token if isinstance(item, Receipt) else item.get("token") if isinstance(item, Mapping) else None
-                owner = owners.get(token) if type(token) is str else None
-                if owner is None:
-                    continue
-                bound, err = bind_receipt(owner, item)
-                if err is None and bound is not None and bound.finished_at <= moment:
-                    done.add(owner.token)
+                try:
+                    token = item.get("token") if isinstance(item, Mapping) else getattr(item, "token", None)
+                    owner = owners.get(token) if type(token) is str else None
+                    if owner is None: continue
+                    bound, err = bind_receipt(owner, item)
+                    if err is None and bound is not None and bound.finished_at <= moment: done.add(owner.token)
+                except Exception:
+                    continue  # unreadable row must not drop classifications already made
         return tuple(_label(item, moment, done, held, live, counts[item.token] != 1) for item in parsed)
     except Exception:
         return ()
 def lane_may_go_live(doc):
     try:
-        if not isinstance(doc, Mapping):
-            return False, "malformed_lane"
-        if "deadline_s" not in doc:
-            return False, "missing_deadline_s"
-        if not _num(doc.get("deadline_s"), 1):
-            return False, "invalid_deadline_s"
-        if "cleanup_signal" not in doc:
-            return False, "missing_cleanup_signal"
-        if doc.get("cleanup_signal") != "SIGTERM":
-            return False, "invalid_cleanup_signal"
+        if not isinstance(doc, Mapping): return False, "malformed_lane"
+        if "deadline_s" not in doc: return False, "missing_deadline_s"
+        if not _num(doc.get("deadline_s"), 1): return False, "invalid_deadline_s"
+        if "cleanup_signal" not in doc: return False, "missing_cleanup_signal"
+        if doc.get("cleanup_signal") != "SIGTERM": return False, "invalid_cleanup_signal"
         return True, "ok"
     except Exception:
         return False, "malformed_lane"

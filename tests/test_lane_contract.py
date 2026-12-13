@@ -368,6 +368,100 @@ class LaneLiveTests(unittest.TestCase):
         self.assertEqual(lane.lane_may_go_live(_Boom()), (False, "malformed_lane"))
 
 
+class InstanceValidationTests(unittest.TestCase):
+    def test_receipt_instances_use_the_same_field_checks(self):
+        attempt = lane.Attempt("vm-lane", "task-1", 1, TOKEN, BASE, 200, 100)
+        good = lane.Receipt(TOKEN, "succeeded", 150, "write", BASE, HEAD)
+        bound, error = lane.bind_receipt(attempt, good)
+        self.assertIsNone(error)
+        self.assertEqual(bound, good)
+        review = lane.Receipt(TOKEN, "failed", 150, "review", None, None, "reject", DIFF)
+        bound, error = lane.bind_receipt(attempt, review)
+        self.assertIsNone(error)
+        self.assertEqual(bound.kind, "review")
+        stale = lane.Receipt(TOKEN_B, "succeeded", 150, "write", BASE, HEAD)
+        self.assertEqual(lane.bind_receipt(attempt, stale)[1], "stale_attempt_token")
+        cases = {
+            "kind": lane.Receipt(TOKEN, "succeeded", 150, "other", BASE, HEAD),
+            "outcome": lane.Receipt(TOKEN, "approve", 150, "write", BASE, HEAD),
+            "head": lane.Receipt(TOKEN, "succeeded", 150, "write", BASE, "zz"),
+            "fractional": lane.Receipt(TOKEN, "succeeded", 150.5, "write", BASE, HEAD),
+            "upper-head": lane.Receipt(TOKEN, "succeeded", 150, "write", BASE, "CD" * 20),
+            "mixed": lane.Receipt(TOKEN, "succeeded", 150, "write", BASE, HEAD, "approve", DIFF),
+            "digest": lane.Receipt(TOKEN, "succeeded", 150, "review", None, None, "approve", "zz"),
+        }
+        for name, receipt in cases.items():
+            with self.subTest(name=name):
+                parsed, err = lane.bind_receipt(attempt, receipt)
+                self.assertIsNone(parsed)
+                self.assertEqual(err, "invalid_receipt")
+                self.assertEqual(lane.reconcile([attempt], [], [receipt], 160), ((TOKEN, "orphaned"),))
+        overrun = lane.Receipt(TOKEN, "succeeded", 201, "write", BASE, HEAD)
+        self.assertEqual(lane.bind_receipt(attempt, overrun)[1], "deadline_overrun")
+        self.assertEqual(lane.reconcile([attempt], [], [overrun], 160), ((TOKEN, "orphaned"),))
+        later = lane.Attempt("vm-lane", "task-2", 2, TOKEN_B, BASE, 200, 100)
+        classes = lane.reconcile(
+            [attempt, later],
+            [],
+            [cases["kind"], _write(token=TOKEN_B)],
+            160,
+        )
+        self.assertEqual(classes, ((TOKEN, "orphaned"), (TOKEN_B, "done")))
+
+    def test_lease_instances_use_the_same_field_checks(self):
+        attempt = lane.Attempt("vm-lane", "task-1", 1, TOKEN, BASE, 200, 100)
+        empty = lane.Lease(TOKEN, "", "", 180)
+        parsed, error = lane.validate_lease(empty)
+        self.assertIsNone(parsed)
+        self.assertEqual(error, "invalid_lease")
+        self.assertTrue(lane.lease_is_stale(empty, 100))
+        self.assertEqual(lane.reconcile([attempt], [empty], [], 160), ((TOKEN, "orphaned"),))
+        good = lane.Lease(TOKEN, "vm", "holder-1", 180)
+        self.assertEqual(lane.validate_lease(good)[1], None)
+        self.assertFalse(lane.lease_is_stale(good, 179))
+        self.assertTrue(lane.lease_is_stale(good, 180))
+        self.assertEqual(lane.reconcile([attempt], [good], [], 160), ((TOKEN, "running"),))
+
+    def test_attempt_instances_use_the_same_field_checks(self):
+        bad = lane.Attempt("vm lane", "task-1", 1, TOKEN, BASE, 200, 100)
+        parsed, error = lane.validate_attempt(bad)
+        self.assertIsNone(parsed)
+        self.assertEqual(error, "invalid_attempt")
+        self.assertEqual(lane.bind_receipt(bad, _write())[1], "invalid_attempt")
+        good = lane.Attempt("vm-lane", "task-2", 2, TOKEN_B, BASE, 200, 100)
+        classes = lane.reconcile(
+            [bad, good],
+            [lane.Lease(TOKEN_B, "vm", "holder-1", 180)],
+            [],
+            160,
+        )
+        self.assertEqual(classes, ((TOKEN_B, "running"),))
+
+    def test_unreadable_receipt_row_keeps_other_classifications(self):
+        done = _attempt(token="attempt-done-01")
+        running = _attempt(token="attempt-run-0001", attempt_number=2, task_id="task-2")
+        later = _attempt(token="attempt-later-01", attempt_number=3, task_id="task-3")
+        classes = lane.reconcile(
+            [done, running, later],
+            [_lease(token="attempt-run-0001", expires_at=180)],
+            [
+                _Boom(),
+                _write(token="attempt-done-01"),
+                _Boom(),
+                _write(token="attempt-later-01"),
+            ],
+            160,
+        )
+        self.assertEqual(
+            classes,
+            (
+                ("attempt-done-01", "done"),
+                ("attempt-run-0001", "running"),
+                ("attempt-later-01", "done"),
+            ),
+        )
+
+
 class ModuleShapeTests(unittest.TestCase):
     def test_module_stays_within_the_line_budget_and_stdlib(self):
         path = os.path.realpath(lane.__file__)
