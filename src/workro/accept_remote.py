@@ -35,15 +35,66 @@ REMOTE_ACCEPT_EVENT_KEYS = frozenset({
 
 REMOTE_REVIEW_PROOF_KEYS = frozenset({"review_nodes", "review_families"})
 
-def remote_high_risk_review_proof(ledger, events, *, node, repo, base, tip, diff):
-    """Verify the same review evidence at remote acceptance and before PR creation."""
-    from workro import cli, dispatch
-    from workro.scheduler import BLIND_REVIEW_ROLES, GraphError, replay_lineage
+def _remote_review_scheduler(ledger, events):
+    from workro import cli
+    from workro.scheduler import GraphError
 
     try:
-        scheduler = cli._scheduler_for(events, ledger) if cli._accepted_handovers(events) else None
+        return cli._scheduler_for(events, ledger) if cli._accepted_handovers(events) else None, None
     except (GraphError, LedgerError, OSError, ValueError, KeyError, TypeError):
-        return {}, "insufficient_high_risk_reviews"
+        return None, "insufficient_high_risk_reviews"
+
+def _bound_review_diff(ledger, scheduler, lineage, *, node, repo, base, tip):
+    """Return the diff_sha256 every verified review of (repo, base, tip) for this writer reports, or None if none does.
+
+    Any risk tier: two bound reviews that disagree are a mismatch, never a pick.
+    """
+    from workro import dispatch
+
+    digests = set()
+    for review, upstreams in (scheduler.review_upstreams.items() if scheduler else ()):
+        if node not in upstreams:
+            continue
+        state = lineage.get(review, {})
+        receipt = state.get("receipt")
+        if not receipt or state.get("submit", {}).get("repo") != repo:
+            continue
+        try:
+            verdict, _ = dispatch.driver_review(ledger.state_dir, review, receipt, False, repo, base, tip)
+        except (OSError, ValueError):
+            continue
+        digests.add(verdict["diff_sha256"])
+    if len(digests) > 1:
+        return None, "diff_sha_mismatch"
+    return (digests.pop() if digests else None), None
+
+def remote_review_diff_sha256(ledger, events, *, node, repo, base, tip):
+    """The verified review report diff_sha256 for this writer revision (None when no review is bound to it)."""
+    from workro.scheduler import replay_lineage
+
+    scheduler, err = _remote_review_scheduler(ledger, events)
+    if err:
+        return None, err
+    lineage = replay_lineage(events, scheduler.review_upstreams if scheduler else None)
+    return _bound_review_diff(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip)
+
+def _review_diff_error(ledger, scheduler, lineage, *, node, repo, base, tip, diff):
+    review_diff, err = _bound_review_diff(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip)
+    if err or (review_diff is not None and review_diff != _normalize_sha256(diff)):
+        return "diff_sha_mismatch"
+    return None
+
+def remote_high_risk_review_proof(ledger, events, *, node, repo, base, tip, diff):
+    """Verify the same review evidence at remote acceptance and before PR creation.
+
+    For every risk tier the accepted diff_sha256 must equal the digest the bound review reports.
+    """
+    from workro import dispatch
+    from workro.scheduler import BLIND_REVIEW_ROLES, replay_lineage
+
+    scheduler, err = _remote_review_scheduler(ledger, events)
+    if err:
+        return {}, err
     writer = scheduler.nodes.get(node) if scheduler else None
     lineage = replay_lineage(events, scheduler.review_upstreams if scheduler else None)
     writer_state = lineage.get(node, {})
@@ -53,7 +104,8 @@ def remote_high_risk_review_proof(ledger, events, *, node, repo, base, tip, diff
          if ev.get("node") == node and ev.get("type") == kind and "risk" in ev), "normal"
     )
     if risk != "high":
-        return {}, None
+        diff_err = _review_diff_error(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip, diff=diff)
+        return {}, diff_err
     writer_family = writer_state.get("family")
     if not writer_family or not writer_state.get("receipt") or writer_submit.get("repo") != repo or _normalize_sha256(diff) is None:
         return {}, "insufficient_high_risk_reviews"
@@ -79,6 +131,8 @@ def remote_high_risk_review_proof(ledger, events, *, node, repo, base, tip, diff
         return {}, "insufficient_high_risk_reviews"
     if len(proof) < 2:
         return {}, "duplicate_reviewer_family"
+    if diff_err := _review_diff_error(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip, diff=diff):
+        return {}, diff_err
     families = sorted(proof)
     return {"review_nodes": [proof[family] for family in families], "review_families": families}, None
 

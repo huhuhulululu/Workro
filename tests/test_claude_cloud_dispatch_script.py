@@ -31,6 +31,12 @@ if mode == 'no-id':
     field = 'password'
     print('response ' + json.dumps({field: 'fixture-quoted-value'}), file=sys.stderr)
     sys.exit(1)
+if mode == 'drop-id':
+    # Accepts the job (one external submit), then never prints a session id.
+    with Path(os.environ['FAKE_SUBMITS']).open('a', encoding='utf-8') as stream:
+        stream.write('submit\\n')
+    print('Submitted cloud task; session link unavailable', file=sys.stderr)
+    sys.exit(0)
 if mode in ('hang', 'trailing-csi', 'trailing-csi-text', 'ignore-hup-hang'):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if mode == 'ignore-hup-hang':
@@ -183,9 +189,10 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertFalse(self.record.exists())
 
-    def test_no_session_id_is_before_submit_exit_with_redacted_stderr_tail(self):
+    def test_no_session_id_is_ambiguous_submit_exit_with_redacted_stderr_tail(self):
         result = self.dispatch(FAKE_MODE="no-id")
-        self.assertEqual(result.returncode, 16)
+        self.assertEqual(result.returncode, cursor_cloud.CLAUDE_AMBIGUOUS_SUBMIT_CODE)
+        self.assertNotIn(result.returncode, cursor_cloud._CLAUDE_PRE_SUBMIT_CODES)
         self.assertEqual(result.stdout, "")
         self.assertIn("no unique session ID", result.stderr)
         self.assertIn("synthetic diagnostic", result.stderr)
@@ -196,6 +203,25 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         for hidden in ("\x1b", "ant-fixture-stand-in", "fixture-bearer-value",
                        "fixture-environment-user", "fixture-quoted-value"):
             self.assertNotIn(hidden, result.stderr)
+
+    def test_pre_launch_pause_and_post_launch_dropped_id_have_distinct_exit_codes(self):
+        submits = self.spec_path.parent / "submits.log"
+        sentinel = Path(self.env["HOME"]) / ".claude/state/claude-cloud-paused"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_text("paused\n", encoding="utf-8")
+        paused = self.dispatch(FAKE_MODE="drop-id", FAKE_SUBMITS=str(submits))
+        self.assertEqual(paused.returncode, 16)
+        self.assertIn(paused.returncode, cursor_cloud._CLAUDE_PRE_SUBMIT_CODES)
+        self.assertFalse(self.record.exists())
+        self.assertFalse(submits.exists())
+        sentinel.unlink()
+        dropped = self.dispatch(FAKE_MODE="drop-id", FAKE_SUBMITS=str(submits))
+        self.assertEqual(dropped.stdout, "")
+        self.assertIn("submit outcome unknown", dropped.stderr)
+        self.assertEqual(dropped.returncode, cursor_cloud.CLAUDE_AMBIGUOUS_SUBMIT_CODE)
+        self.assertNotEqual(dropped.returncode, paused.returncode)
+        self.assertNotIn(dropped.returncode, cursor_cloud._CLAUDE_PRE_SUBMIT_CODES)
+        self.assertEqual(submits.read_text(encoding="utf-8").splitlines(), ["submit"])
 
     def test_captures_ansi_terminated_id_without_newline_while_cli_runs(self):
         start = time.monotonic()
