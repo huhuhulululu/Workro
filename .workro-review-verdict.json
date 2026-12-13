@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "b671de166e7e71130fd4d6f1896652c628b403c3",
+  "tip": "c85d2f5b5ced9880e99116ef2b6394f579401329",
+  "diff_sha256": "16c189f253a031557c7b1cdaa9040989039a311dd75d57b4a9ace4ac03e36dab",
+  "verdict": "{\"findings\": [{\"location\": \"src/workro/cli.py:878\", \"invariant\": \"After a valid BLOCK at review round >= 2 the next writer must be dispatched from a different stronger family and recorded as escalated. needs_human is only for a fourth round on the same family or after two codex rewrite rounds, not for the first rewrite when the shipped openai implement rating is legal for the node class.\", \"reproducer\": \"Class S implement node risk=normal est_lines=40 owned_files=[src/app.py], live direct lanes, shipped implement-codex rating gpt-6.2-sol effort high (catalog tier M). route() with every family except openai excluded selects codex-local/gpt-6.2-sol/high. The same input plus min_tier=L, which cli.py sets under --codex-rewrite, returns no_legal_candidate and excludes codex-local/gpt-6.2-sol as below_min_tier. bin/workro-run:287 then raises ReviewNeedsHuman('no stronger writer available') and does not dispatch. Class M est_lines=200 reproduces the same split.\"}]}"
+}
