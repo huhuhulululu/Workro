@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "f1a87bbc0e33633e76d128bf424e8f35ad97362b",
+  "tip": "07b453c515222df849be7f00ab7025a81afe2ca9",
+  "diff_sha256": "8883fda2d673d9aa4af71121e8aac63fbd5477c17ef7ff3fc2e9adbacfde7146",
+  "verdict": "{\"findings\":[{\"location\":\"bin/workro-run (574 lines); tests/test_remote_ask_surface.py:342 and :504; tests/test_workro_run.py:1155\",\"invariant\":\"bin/workro-run must stay within the 380-line hard budget still enforced outside the edited test. This revision grows the driver from 380 to 574 lines and only raises the duplicate cap in tests/test_workro_run.py to 575.\",\"reproducer\":\"At 07b453c515222df849be7f00ab7025a81afe2ca9, PYTHONPATH=src /tmp/pytest-venv/bin/python -m pytest tests/test_remote_ask_surface.py::RemoteAskSurfaceTests::test_workro_run_prints_ask_lines_verbatim_under_needs_human_and_preserves_no_marker_behavior tests/test_remote_ask_surface.py::RemoteAskSurfaceTests::test_rework_r1_blank_prefix_and_print_cloud_ask_never_leak_raw_secret_or_escape fails both tests with AssertionError: 574 not less than or equal to 380.\"}]}"
+}
