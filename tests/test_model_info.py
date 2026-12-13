@@ -489,6 +489,34 @@ class TestModelInfoCatalog(unittest.TestCase):
         self.assertIn("智能 62", docs)
         self.assertIn("智能 61", docs)
 
+    def test_gpt_6_3_astra_codereviewbench_is_model_level_without_effort(self) -> None:
+        entries = validate_model_info_catalog(CATALOG_PATH)
+        astra = [entry for entry in entries if entry.get("model") == "gpt-6.3-astra"]
+        self.assertEqual({entry["effort"] for entry in astra}, {"high", "xhigh"})
+        absent_claims = (
+            "code-review precision and ARC-AGI scores are not published",
+            "public code-review precision and recall are not published",
+        )
+        for entry in astra:
+            gap_text = "\n".join(entry["gaps"])
+            effort = entry["effort"]
+            self.assertIn("F2 61.3", gap_text)
+            self.assertIn("precision 74.2%", gap_text)
+            self.assertIn("recall 58.8%", gap_text)
+            self.assertIn("does not identify an effort tier", gap_text)
+            self.assertIn(f"effort-specific scores for {effort} are absent", gap_text)
+            self.assertNotRegex(gap_text, r"CodeReviewBench[^\n]*do not list")
+            for claim in absent_claims:
+                self.assertNotIn(claim, entry["positioning"])
+            self.assertIn("effort-specific code-review scores are absent", entry["positioning"])
+        docs = DOCS_PATH.read_text(encoding="utf-8")
+        self.assertIn("F2 61.3", docs)
+        self.assertIn("74.2%", docs)
+        self.assertIn("58.8%", docs)
+        self.assertIn("未标思考档", docs)
+        self.assertNotIn("代码审查精度与 ARC-AGI 尚未公布", docs)
+        self.assertNotIn("公开代码审查精确率与召回率尚未公布", docs)
+
     def test_docs_switch_astra_mentions_to_gpt_6_3(self) -> None:
         for rel in ("docs/model-info.md", "docs/quickstart.md"):
             text = (REPO_ROOT / rel).read_text(encoding="utf-8")
