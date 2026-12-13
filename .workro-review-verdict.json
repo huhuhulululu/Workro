@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhululu/Workro",
+  "base": "f1a87bbc0e33633e76d128bf424e8f35ad97362b",
+  "tip": "ea6bef7631df0ea55d66dc8a96dd6bae605ddf45",
+  "diff_sha256": "8c914c0e3e72d3461de095b7c203b2a8fd5de2088516d28eefe6131a06d6fbbf",
+  "verdict": "Reject. src/workro/lane_contract.py:86 accepts directly constructed Receipt objects without validating their outcome or payload. A review Receipt with an invalid outcome, verdict, and digest binds successfully and marks a matching attempt done, while the equivalent mapping is rejected. src/workro/lane_contract.py:126 reads each receipt token outside per-record error handling. An unreadable receipt mapping whose get method raises causes reconcile to return an empty tuple, discarding valid states already computed for other records."
+}
