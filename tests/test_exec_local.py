@@ -2141,6 +2141,68 @@ class TestLocalAuditAndNonRepoLanes(unittest.TestCase):
             self.assertEqual(done.release_status, "released")
             self.assertEqual([e["type"] for e in h.ledger.read_events()], ["claim", "submit", "receipt", "worker_release"])
 
+    def test_local_launch_children_keep_reservation_after_dispatcher_sigkill(self) -> None:
+        from workro.host_reservations import counts, reserve
+
+        for lane in (LANE_IMPLEMENT, LANE_NON_REPO):
+            with self.subTest(lane=lane), fake_env() as h:
+                write_limits(h.config_dir, local_workers=[1, 1], external_procs=12)
+                ready, gate, done = (h.root / name for name in ("ready", "gate", "done"))
+                os.mkfifo(gate)
+                script = h.bin_dir / "orca" if lane == LANE_IMPLEMENT else h.non_repo_script
+                script.write_text(
+                    f"#!{sys.executable}\n"
+                    "from pathlib import Path\n"
+                    f"with open({str(gate)!r}) as gate:\n"
+                    f"    Path({str(ready)!r}).touch()\n"
+                    "    gate.readline()\n"
+                    f"Path({str(done)!r}).touch()\n",
+                    encoding="utf-8",
+                )
+                script.chmod(0o700)
+
+                def dispatch():
+                    with (
+                        patch.dict(os.environ, {"PATH": f"{h.bin_dir}{os.pathsep}{os.environ['PATH']}"}),
+                        patch.object(exec_local, "check_local_saturation", return_value={"ok": True, "state": "enough"}),
+                        patch.object(orca_probe, "probe_orca_contract", return_value=orca_probe.ProbeResult(ok=True)),
+                        patch("workro.exec_local_worker._reverify_rules_at_base", return_value="a" * 64),
+                    ):
+                        run_exec(h, None, lane, fence=1, timeout_s=15)
+
+                gate_fd = os.open(gate, os.O_RDWR)
+                dispatcher = multiprocessing.get_context("fork").Process(target=dispatch)
+                dispatcher.start()
+                try:
+                    deadline = time.monotonic() + 5
+                    while not ready.exists() and dispatcher.is_alive() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(ready.exists(), f"launch did not start, dispatcher exit {dispatcher.exitcode}")
+                    dispatcher.kill()
+                    dispatcher.join(timeout=5)
+                    self.assertEqual(dispatcher.exitcode, -signal.SIGKILL)
+                    self.assertEqual([event["type"] for event in h.ledger.read_events()], ["claim"])
+                    self.assertFalse(done.exists())
+                    other = Ledger(str(h.root / "other"))
+                    observed = counts("local", config_dir=h.config_dir)
+                    competing = reserve("local", "local", "competitor", 1, other.state_dir, config_dir=h.config_dir)
+                    self.assertEqual((observed, competing), ({"local": {"local": 1}}, (False, "pool_cap_reached")))
+                finally:
+                    if dispatcher.is_alive():
+                        dispatcher.kill()
+                        dispatcher.join(timeout=5)
+                    os.write(gate_fd, b"exit\n")
+                    os.close(gate_fd)
+                    if ready.exists():
+                        deadline = time.monotonic() + 5
+                        while not done.exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertTrue(done.exists(), "launched child did not exit")
+                deadline = time.monotonic() + 5
+                while counts("local", config_dir=h.config_dir) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(reserve("local", "local", "competitor", 1, other.state_dir, config_dir=h.config_dir), (True, None))
+
     def test_script_audit_keeps_reservation_after_deadline_and_parent_exit(self) -> None:
         from workro.host_reservations import counts, reserve
 

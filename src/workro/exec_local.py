@@ -205,6 +205,8 @@ def _execute_local_locked(
     attempt_token = f"local:{tok_digest}"
     def _run_reserved(launch_fd: int) -> ExecutionResult:
         nonlocal dispatch
+        # Keep the slot occupied if the dispatcher dies while a launch subprocess is running.
+        launch_runner = runner or partial(default_runner, pass_fds=(launch_fd,))
         # 5. Dispatch by node_type: implement/review via Orca or script audit; non-repo via entry script.
         if dispatch.node_type not in NON_REPO_NODE_TYPES:
             assert target_repo_path is not None
@@ -248,10 +250,9 @@ def _execute_local_locked(
                         return _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=recheck_rules_err or rule_bundle.RULES_UNREADABLE_REASON)
                     dispatch = replace(dispatch, rules_digest=verified_audit_digest)
                     before_load = load_telemetry.sample_local_load()
-                    audit_runner = runner or partial(default_runner, pass_fds=(launch_fd,))
                     rr = review_entry.run_review(base=dispatch.base_sha, cwd=cwd, findings_file=ff, verdict_file=vf,
                         repo=dispatch.target_repo_key, tip=tip, diff_sha256=diff_sha, config_dir=eff_config_dir,
-                        env=review_env, runner=audit_runner, timeout=eff_timeout_s, cmd_prefix=entry_prefix)
+                        env=review_env, runner=launch_runner, timeout=eff_timeout_s, cmd_prefix=entry_prefix)
                 finally:
                     if scratch_root is not None: _scratch_note(_rmtree_scratch(scratch_root, effective_state_dir, forbidden_roots=forbidden_scratch))
                 if rr.status == "refused":
@@ -278,11 +279,12 @@ def _execute_local_locked(
                     exit_code=rec_exit, reason=rr.reason if out == "failed" else None)
             return _execute_local_orca_worker(
                 dispatch=dispatch, lane_cfg=lane_cfg, cfg=cfg, target_repo_path=target_repo_path, state_dir=effective_state_dir,
-                ledger=ledger, runner=active_runner, saturation=sat, ts=ts, timeout_s=eff_timeout_s, item=item, pre_submit_check=pre_submit_check,
+                ledger=ledger, runner=active_runner, launch_runner=launch_runner, saturation=sat, ts=ts,
+                timeout_s=eff_timeout_s, item=item, pre_submit_check=pre_submit_check,
             )
         return _execute_local_non_repo(
             dispatch=dispatch, lane_cfg=lane_cfg, entry_prefix=entry_prefix, state_dir=effective_state_dir, ledger=ledger,
-            runner=active_runner, saturation=sat, ts=ts, timeout_s=eff_timeout_s, now_fixed=(now is not None), pre_submit_check=pre_submit_check,
+            runner=launch_runner, saturation=sat, ts=ts, timeout_s=eff_timeout_s, now_fixed=(now is not None), pre_submit_check=pre_submit_check,
         )
 
     def _reservation_blocked(reason: str) -> ExecutionResult:
