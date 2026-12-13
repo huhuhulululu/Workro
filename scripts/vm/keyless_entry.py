@@ -104,7 +104,8 @@ _SCHEMA_STMTS = (
         quiet_stop_http_status INTEGER,
         claim_pid INTEGER,
         claim_token TEXT,
-        provider_pgid INTEGER
+        provider_pgid INTEGER,
+        image TEXT
     )""",
     """CREATE TABLE IF NOT EXISTS cooldown (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -161,6 +162,47 @@ _REMOTE_EXTRACT_AND_RUN_PY = (
     "    sys.exit(128 + sig)\n"
     "sys.exit(rc)\n"
 )
+
+
+_REMOTE_VM_ACCEPT_SUITE = """\
+import json, os, re, subprocess, time
+
+with open("task.json", encoding="utf-8") as stream:
+    task = json.load(stream)
+if (not re.fullmatch(r"https://github[.]com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+[.]git", task["url"])
+        or not re.fullmatch(r"[0-9a-f]{40}", task["sha"])):
+    raise SystemExit("invalid checkout target")
+os.mkdir("repo")
+os.chdir("repo")
+git_env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL="/dev/null", GIT_ALLOW_PROTOCOL="https")
+git = ["git", "-c", "credential.helper=", "-c", "http.followRedirects=false"]
+for args in (["init", "--quiet", "--template="],
+             ["fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", task["url"], task["sha"]],
+             ["checkout", "--quiet", "--detach", "FETCH_HEAD"]):
+    subprocess.run(git + args, env=git_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+sha = subprocess.check_output(git + ["rev-parse", "HEAD"], env=git_env, text=True).strip()
+if sha != task["sha"]:
+    raise SystemExit("checkout SHA mismatch")
+git_env.pop("GIT_ALLOW_PROTOCOL")
+results = []
+for command in task["commands"]:
+    started = time.monotonic()
+    tail = b""
+    with subprocess.Popen(["sh", "-c", command], env=git_env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+        while True:
+            chunk = proc.stdout.read(4096)
+            if not chunk:
+                break
+            tail = (tail + chunk)[-8192:]
+        code = proc.wait()
+    if len(tail) == 8192:
+        tail = tail.partition(bytes([10]))[2]
+    results.append(dict(exit_code=code, duration_ms=int((time.monotonic()-started)*1000),
+                        output_tail=tail.decode("utf-8", "replace")))
+print(json.dumps(dict(sha=sha, results=results)))
+"""
 
 
 class _CliError(Exception):
@@ -596,6 +638,8 @@ def _open_state_db(sess_fd: int, sess_path: Path, deadline: float) -> sqlite3.Co
                         slot_cols = {r[1] for r in conn.execute("PRAGMA table_info(slot)").fetchall()}
                         if "provider_pgid" not in slot_cols:
                             conn.execute("ALTER TABLE slot ADD COLUMN provider_pgid INTEGER")
+                        if "image" not in slot_cols:
+                            conn.execute("ALTER TABLE slot ADD COLUMN image TEXT")
                         conn.execute("COMMIT")
                     except BaseException:
                         try:
@@ -1151,6 +1195,7 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
         max_runtime_s = min((minutes + 15) * 60, INSTABOX_MAX_TTL_S)
     handle, correlation_id, owner_token = f"h-{secrets.token_hex(16)}", f"workro-{secrets.token_hex(16)}", secrets.token_hex(16)
     corr_supported = 1 if caps_doc.get("correlation_key") is True else 0
+    image = args.image if args.image is not None else ("template:agent-browser" if pid == "instabox" else "")
 
     with _tx(conn, deadline):
         blocked = _check_slot_and_cd()
@@ -1158,13 +1203,12 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
             return blocked
         conn.execute(
             """INSERT INTO slot (id, handle, correlation_id, provider, account, vm_id, mode, state,
-               owner_pid, owner_token, created_at_epoch, max_runtime_s, correlation_key_supported, quiet_stop)
-               VALUES (1, ?, ?, ?, ?, NULL, 'A', 'creating', ?, ?, ?, ?, ?, 0)""",
-            (handle, correlation_id, pid, account, os.getpid(), owner_token, int(time.time()), max_runtime_s, corr_supported),
+               owner_pid, owner_token, created_at_epoch, max_runtime_s, correlation_key_supported, quiet_stop, image)
+               VALUES (1, ?, ?, ?, ?, NULL, 'A', 'creating', ?, ?, ?, ?, ?, 0, ?)""",
+            (handle, correlation_id, pid, account, os.getpid(), owner_token, int(time.time()), max_runtime_s, corr_supported, image),
         )
 
     task_label = args.task or args.task_id or (handle if pid == "instabox" else correlation_id)
-    image = args.image if args.image is not None else ("template:agent-browser" if pid == "instabox" else "")
     create_argv = [provider_cmd, pid, "create"] + (["--correlation-key", correlation_id] if corr_supported else []) + [
         account, args.spec, image, task_label, handle, str(minutes),
     ]
@@ -1286,7 +1330,8 @@ def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connecti
             return err_rc
 
     # 4. Run isolated tarfile data-filter wrapper via exec-json.
-    wrapper = f"exec python3 -c {shlex.quote(_REMOTE_EXTRACT_AND_RUN_PY)} {shlex.quote(remote_tar)} {shlex.quote(args.suite_cmd)}"
+    suite_cmd = args.suite_cmd if args.suite_cmd is not None else f"exec python3 -c {shlex.quote(_REMOTE_VM_ACCEPT_SUITE)}"
+    wrapper = f"exec python3 -c {shlex.quote(_REMOTE_EXTRACT_AND_RUN_PY)} {shlex.quote(remote_tar)} {shlex.quote(suite_cmd)}"
     e_rc, e_out, e_fail = _run_provider(
         [provider_cmd, pid, "exec-json", vm_id, str(suite_timeout), wrapper],
         deadline=deadline, max_stdout_bytes=MAX_OUTPUT_LIMIT,
@@ -1510,7 +1555,9 @@ def _build_parser() -> _JsonArgumentParser:
     p_run = sub.add_parser("run", add_help=False)
     p_run.add_argument("handle")
     p_run.add_argument("--tarball", required=True)
-    p_run.add_argument("--suite-cmd", dest="suite_cmd", required=True)
+    suite = p_run.add_mutually_exclusive_group(required=True)
+    suite.add_argument("--suite-cmd")
+    suite.add_argument("--vm-accept", action="store_true")
     p_run.add_argument("--timeout", required=True)
     for command in (p_acq, p_run):
         command.add_argument("--task-id")
@@ -1550,7 +1597,7 @@ def _compute_operation_budget(parsed: argparse.Namespace) -> Tuple[Optional[floa
         suite_t = _parse_int_range(parsed.timeout, -1, MIN_SUITE_TIMEOUT_S, MAX_SUITE_TIMEOUT_S)
         if suite_t is None:
             return None, None, _emit_run_err("invalid_timeout", 2)
-        if not parsed.suite_cmd or "\x00" in parsed.suite_cmd:
+        if not parsed.vm_accept and (not parsed.suite_cmd or "\x00" in parsed.suite_cmd):
             return None, None, _emit_run_err("invalid_suite_cmd", 2)
         return float(suite_t) + EXEC_OVERHEAD_S, suite_t, None
     if verb == "release":
@@ -1632,7 +1679,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return err_out(env_err)
             if _validate_provider_repo(env.get("PROVIDER_REPO")) is None:
                 return err_out("provider_repo_required")
-            if not _repo_allowed(env, deadline):
+            # Release and reconcile authorize cleanup from the bound slot.
+            if verb in ("acquire", "run") and not _repo_allowed(env, deadline):
                 return err_out("egress_denied")
             if verb == "acquire":
                 return _cmd_acquire(parsed, provider_cmd, conn, deadline, extra_int or DEFAULT_MAX_RUNTIME_S)

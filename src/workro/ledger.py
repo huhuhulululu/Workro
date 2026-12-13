@@ -38,7 +38,7 @@ EVENT_TYPES = frozenset(
 )
 
 _NODE_TYPES = frozenset(
-    {"implement", "review", "diagnose", "host_accept", "merge", "replay"}
+    {"implement", "review", "diagnose", "host_accept", "merge", "replay", "vm_accept"}
 )
 _RISK_LEVELS = frozenset({"small", "normal", "high"})
 _READINGS_STATES = frozenset({"enough", "exhausted", "unknown"})
@@ -184,6 +184,9 @@ _FIELD_SCHEMAS = {
     "review_verdict_file": ("verdict_file", None),
     "review_verdict": ("enum", REVIEW_VERDICTS),
     "review_findings": ("review_findings", None),
+    "verification_results": ("verification_results", {
+        "exit_code": ("int", None), "duration_ms": ("nonneg_int", None), "output_tail": ("output_tail", None),
+    }),
     "rules_digest": ("sha256", None),
     "local_load_before": ("local_load", "sample"),
     "local_load_delta": ("local_load", "delta"),
@@ -238,6 +241,11 @@ def _validate_scalar(key, value, kind, param):
     if kind == "str":
         if not isinstance(value, str) or not value.strip():
             raise LedgerError(f"field {key!r} must be a non-empty string")
+        _scan_raw_string(key, value)
+        return
+    if kind == "output_tail":
+        if not isinstance(value, str) or len(value.encode("utf-8", errors="replace")) > 1024 or has_disallowed_control_or_format_char(value):
+            raise LedgerError(f"field {key!r} must be a sanitized output tail of at most 1024 bytes")
         _scan_raw_string(key, value)
         return
 
@@ -353,8 +361,8 @@ def _validate_dict_against_schema(obj, schema, *, path_prefix="", require_all=Fa
     for k, v in obj.items():
         full = f"{path_prefix}.{k}" if path_prefix else k
         kind, param = schema[k]
-        if kind == "excluded_list":
-            if not isinstance(v, list):
+        if kind in ("excluded_list", "verification_results"):
+            if not isinstance(v, list) or (kind == "verification_results" and len(v) > 16):
                 raise LedgerError(f"field {full!r} must be a list")
             for idx, item in enumerate(v):
                 _validate_dict_against_schema(
@@ -440,6 +448,10 @@ def validate_event(event):
         event.get("node_type") == "review" and event.get("type") == "receipt"
     ):
         raise LedgerError("review_verdict and review_findings are only allowed on review receipt events")
+    if "verification_results" in event:
+        if event.get("node_type") != "vm_accept" or event["type"] != "receipt":
+            raise LedgerError("verification_results requires a VM accept receipt")
+        _validate_scalar("sha", event.get("sha"), "git_sha", None)
     if event.get("type") == "submit" and "review_nonce" in event:
         exp = event.get("expires_at")
         if not _is_finite_number(exp) or exp < 0:

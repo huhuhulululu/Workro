@@ -65,6 +65,19 @@ def _batch_append_worker(state_dir, worker_id):
 
 
 class LedgerWhitelistAndSchemaTests(unittest.TestCase):
+    def test_verification_results_are_bounded_and_scoped_to_vm_accept_receipts(self):
+        item = {"exit_code": 0, "duration_ms": 25, "output_tail": "passed"}
+        receipt = {"type": "receipt", "node_type": "vm_accept", "sha": "a" * 40,
+                   "status": "completed", "exit_code": 0, "verification_results": [item]}
+        self.assertEqual(validate_event(receipt), receipt)
+        for changes in ({"node_type": "review"}, {"node_type": "implement"}, {"type": "submit"},
+                        {"sha": "main"}, {"verification_results": [item] * 17},
+                        {"verification_results": [{**item, "duration_ms": True}]},
+                        {"verification_results": [{**item, "output_tail": "界" * 350}]},
+                        {"verification_results": [{**item, "output_tail": _SK_TOKEN}]}):
+            with self.subTest(fields=changes.keys()), self.assertRaises(LedgerError):
+                validate_event({**receipt, **changes})
+
     def test_append_whitelist_and_roundtrip(self):
         with tempfile.TemporaryDirectory() as d:
             ledger = Ledger(d)

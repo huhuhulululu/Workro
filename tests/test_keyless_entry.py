@@ -466,6 +466,24 @@ elif args[1] not in ('push', 'delete'):
                 self.assertEqual(calls[-1][4], image)
                 self.assertEqual(_run_shim_cli(["release", result["handle"]], self.env)[0], 0)
 
+    def test_a05_acquire_records_selected_image(self):
+        code, result, _ = _run_shim_cli(["acquire", "--image", "snapshot_1"], self.env)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(_db_query(Path(self.env["VM_STATE"]), "SELECT image FROM slot"), [{"image": "snapshot_1"}])
+
+    def test_a05_revoked_egress_refuses_run_and_acquire_but_allows_release(self):
+        code, result, _ = _run_shim_cli(["acquire"], self.env)
+        self.assertEqual(code, 0, result)
+        handle = result["handle"]
+        Path(self.env["WORKRO_REPO_POLICY"]).write_text('{"example/repo":{"local_only":true}}')
+        tarball = _make_tarball(self.root / "repo.tar")
+        code, result, _ = _run_shim_cli(["run", handle, "--tarball", str(tarball), "--suite-cmd", "true", "--timeout", "10"], self.env)
+        self.assertEqual((code, result["error"]), (2, "egress_denied"))
+        code, result, _ = _run_shim_cli(["acquire"], self.env)
+        self.assertEqual((code, result["reason"]), (2, "egress_denied"))
+        code, result, _ = _run_shim_cli(["release", handle], self.env)
+        self.assertEqual((code, result["status"]), (0, "released"))
+
     def test_writer_executes_with_snapshot_metadata_and_local_delivery(self):
         from tests.test_vm_adapter import _init_test_git_repos
         from workro.lane_contract import Attempt
@@ -987,6 +1005,7 @@ class KeylessEntryTests(unittest.TestCase):
                     ],
                 },
             }
+            Path(env["WORKRO_REPO_POLICY"]).write_text('{"example/repo":{"local_only":true}}')
             cfg["delete"] = {"rc": 0}
             cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
             rc_ok, doc_ok, _ = _run_shim_cli(["reconcile"], env=env)
@@ -1218,6 +1237,20 @@ class KeylessEntryTests(unittest.TestCase):
             # 2. Remote wrapper preserves signal termination (Finding 8) AND extracts via tarfile data filter + env -i.
             cfg["exec_json"] = {"run_wrapper_locally": True}
             cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            rc_env, doc_env, _ = _run_shim_cli(
+                ["run", handle, "--tarball", str(tarball), "--suite-cmd",
+                 'test -z "${VM_STATE-}${PROVIDER_REPO-}${PROVIDER_CMD-}${SSH_AUTH_SOCK-}" && test -d "$HOME"',
+                 "--timeout", "30"], env=env,
+            )
+            self.assertEqual((rc_env, doc_env["status"], doc_env["exit_code"]), (0, "exited", 0))
+            vm_task = _make_tarball(root / "verify.tar", {"task.json": json.dumps({
+                "url": "file:///fixture", "sha": "a" * 40, "commands": ["true"],
+            }).encode()})
+            rc_verify, doc_verify, _ = _run_shim_cli(
+                ["run", handle, "--tarball", str(vm_task), "--vm-accept", "--timeout", "30"], env=env,
+            )
+            self.assertEqual((rc_verify, doc_verify["status"], doc_verify["exit_code"]), (0, "exited", 1))
+            self.assertIn("invalid checkout target", doc_verify["stderr"])
             rc_sig, doc_sig, _ = _run_shim_cli(
                 ["run", handle, "--tarball", str(tarball), "--suite-cmd", "kill -9 $$", "--timeout", "30"],
                 env=env,

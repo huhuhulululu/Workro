@@ -2840,6 +2840,34 @@ class CliRoutePlacementConstraintTests(CliFlowMixin, unittest.TestCase):
         ):
             return self.invoke("route", node_id, *extra)
 
+    def test_vm_accept_route_uses_no_gateway_or_model_config(self):
+        self._configure_multi_lane()
+        config = self.config_dir / "lanes.json"
+        lanes = json.loads(config.read_text())
+        lanes["lanes"].append(dict(id="instabox-vm", agent="vm", placement="vm_pro", status="live",
+            key="none", account_lane="instabox", entry="fixture", submit_point="lease acquired",
+            reject_codes=[2], probe="fixture"))
+        config.write_text(json.dumps(lanes))
+        self.intake_plan_claim()
+        with patch.object(cli.readings, "snapshot", return_value=self._snapshot()) as readings:
+            self.assertEqual(self.invoke("route", "impl-1", "--placement", "local")[0], 0)
+            readings.assert_called_once()
+        (self.config_dir / "routing.json").unlink()
+        (self.config_dir / "readings-map.json").unlink()
+        self.handover_file.write_text(json.dumps(dict(item_ref="verify-1", repo=self.REPO, kind="vm_accept",
+            base_sha=self.base_sha, acceptance=["true"], data_level="normal", risk_tier="small",
+            handed_at="2026-01-01T00:00:00Z")))
+        self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+        self.assertEqual(self.invoke("plan", "verify-1")[0], 0)
+        with patch.dict(os.environ, {"WORKRO_NEXT_NODE": "verify-1"}):
+            self.assertEqual(self.invoke("next")[1][0]["node"], "verify-1")
+        with patch.object(cli.keyallow, "make_key_allow_provider", side_effect=AssertionError("gateway")), \
+                patch.object(cli.readings, "snapshot", side_effect=AssertionError("quota read")):
+            code, rows, err = self.invoke("route", "verify-1")
+        self.assertEqual(code, 0, (rows, err))
+        self.assertEqual(rows[0]["decision"]["lane_id"], "instabox-vm")
+        self.assertNotIn("model", Ledger(self.state).read_events()[-1])
+
     def test_route_placement_flag_overrides_default_writer_ranking(self):
         self._configure_multi_lane()
         self.intake_plan_claim()
