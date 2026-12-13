@@ -12,7 +12,6 @@ import runpy
 import subprocess
 import tempfile
 import threading
-import time
 from typing import Optional
 import unittest
 from unittest.mock import Mock, patch
@@ -404,27 +403,43 @@ class LaneCapUnitTests(unittest.TestCase):
         self.assertIsNone(denied.get("lane_id"))
         self.assertIn("lane_inflight_cap", _reasons(denied))
 
-    def test_batch_wave_dispatches_before_the_next_node_is_routed(self) -> None:
-        """Two ready nodes share a process. Route of the second starts only after dispatch of the first returns."""
-        for mode in ("submit", "reject"):
-            with self.subTest(mode=mode):
-                lanes, order, events, err, code = _run_cap_wave(mode)
+    def test_batch_wave_preserves_lane_cap(self) -> None:
+        for mode, interleave in (("submit", False), ("reject", False), ("submit", True), ("reject", True)):
+            with self.subTest(mode=mode, interleave=interleave):
+                lanes, trace, events, err, code = _run_cap_wave(mode, interleave=interleave)
                 self.assertEqual(code, 1, err)
-                self.assertEqual([kind for kind, _node in order], ["route", "dispatch", "route", "dispatch"], err)
-                first, second = order[0][1], order[2][1]
+                dispatches = [(idx, nid) for idx, (kind, nid, _) in enumerate(trace) if kind == "dispatch"]
+                self.assertGreaterEqual(len(dispatches), 2, trace)
+                (first_dispatch, first), (_, second) = dispatches[:2]
                 self.assertNotEqual(first, second)
                 self.assertEqual(lanes[first], "agy-cloud", err)
+                for end in range(1, len(events) + 1):
+                    live = workro_dispatch.count_inflight_dispatches_by_lane(events[:end])
+                    self.assertLessEqual(live.get("agy-cloud", 0), 1, events[:end])
+                if interleave:
+                    self.assertCountEqual(trace[:first_dispatch], [
+                        ("route", first, "agy-cloud"), ("route", second, "agy-cloud"),
+                    ])
                 if mode == "submit":
                     self.assertEqual(lanes[second], "lane-b", err)
                     self.assertEqual(workro_dispatch.count_inflight_dispatches_by_lane(events), {"agy-cloud": 1})
+                    cloud_submits = [ev["node"] for ev in events if ev["type"] == "submit" and ev["lane"] == "agy-cloud"]
+                    self.assertEqual(cloud_submits, [first], events)
+                    peer = [(kind, detail) for kind, nid, detail in trace if nid == second]
+                    if peer[0] == ("route", "agy-cloud"):
+                        self.assertEqual(peer, [
+                            ("route", "agy-cloud"), ("dispatch", "agy-cloud"),
+                            ("refused", "workro_inflight_cap"), ("route", "lane-b"), ("dispatch", "lane-b"),
+                        ])
                 else:
                     self.assertEqual(lanes[second], "agy-cloud", err)
                     self.assertEqual(workro_dispatch.count_inflight_dispatches(events), 0)
                     self.assertFalse(any(event.get("type") == "submit" for event in events))
+                    self.assertFalse(any(kind == "refused" for kind, _, _ in trace), trace)
 
 
-def _run_cap_wave(mode: str):
-    """Drive two independent batch nodes through bin/workro-run and record route/dispatch order."""
+def _run_cap_wave(mode: str, *, interleave: bool):
+    """Drive two independent batch nodes through bin/workro-run with a shared lane cap."""
     # run_path's returned dict is not the function globals; patch the real ones.
     driver = runpy.run_path(str(_DRIVER))["main"].__globals__
     tmp = tempfile.TemporaryDirectory(prefix="workro-cap-wave-")
@@ -440,11 +455,16 @@ def _run_cap_wave(mode: str):
         spec.write_text(json.dumps({"task_file": "task.txt", "title": f"task {index}", "allowed_files": [name], "verify": ["true"]}), encoding="utf-8")
         args.extend(("--task-spec", str(spec)))
     node, config, snapshot = _cloud_lane_env()
+    plane_caps = config["limits"]["plane_caps"]["value"]
+    lane_caps = config["limits"][_LANE_CAP_KEY]
+    total_cap = sum(plane_caps.values())
     events: list = []
-    order: list = []
+    trace: list = []
     lanes: dict = {}
     lock = threading.Lock()
     both_ready = threading.Barrier(2, timeout=5)
+    both_routed = threading.Barrier(2, timeout=5)
+    first_dispatched = threading.Event()
 
     def fake_sh(cmd, env, cwd=None, timeout=None):
         sub = cmd[3] if len(cmd) > 3 and cmd[1] == "--state-dir" else ""
@@ -452,30 +472,39 @@ def _run_cap_wave(mode: str):
         if sub == "next":
             both_ready.wait()
             target = env.get("WORKRO_NEXT_NODE") or nid
+            if not interleave and target == "capwave-2-impl" and not first_dispatched.wait(5):
+                raise AssertionError("first writer did not reach dispatch")
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"claimable": True, "node": target, "attempt": 1}), "")
         if sub in ("intake-handover", "plan", "accept"):
             return subprocess.CompletedProcess(cmd, 0, '{"ok":true}', "")
         if sub == "route" and nid.endswith("-impl"):
             with lock:
+                first_route = nid not in lanes
                 snap = list(events)
             res = _route_node(node, config, snapshot, snap, nid)
             lane = res.get("lane_id")
             with lock:
                 events.append(_route_event(nid, lane=lane or "", placement=res.get("placement") or ""))
-                order.append(("route", nid))
+                trace.append(("route", nid, lane))
                 lanes[nid] = lane
+            if interleave and first_route:
+                both_routed.wait()
             decision = {"placement": res.get("placement"), "lane_id": lane, "excluded": res.get("excluded") or []}
             return subprocess.CompletedProcess(cmd, 0 if res.get("placement") else 1, json.dumps({"routed": bool(res.get("placement")), "decision": decision, "reason": res.get("reason")}), "")
         if sub == "dispatch" and nid.endswith("-impl"):
-            # Hold the call open so a peer that is not waiting on the submit lock can route first.
-            time.sleep(0.05)
             with lock:
-                order.append(("dispatch", nid))
                 lane = lanes.get(nid)
+                trace.append(("dispatch", nid, lane))
+                placement = "agy_cloud" if lane == "agy-cloud" else "local"
+                if workro_dispatch._inflight_cap_exceeded(events, placement, total_cap, plane_caps, lane, lane_caps):
+                    rc, payload = workro_dispatch._refuse_dispatch("workro_inflight_cap")
+                    trace.append(("refused", nid, payload["reason"]))
+                    return subprocess.CompletedProcess(cmd, rc, json.dumps(payload), "")
                 if mode == "submit" and lane == "agy-cloud":
                     events.append(_submit_event(nid, sample=f"term-{nid}"))
                 elif mode == "reject":
                     events.append({"type": "receipt", "node": nid, "attempt": 1, "fence": 1, "state": "before_submit_point", "status": "backpressure", "reason": "before_submit_point:cursor_cloud_exec_failed", "lane": lane})
+                first_dispatched.set()
             if mode == "reject":
                 return subprocess.CompletedProcess(cmd, 1, json.dumps({"dispatched": False, "status": "backpressure", "submitted": False, "reason": "cursor_cloud_exec_failed"}), "")
             if lane == "agy-cloud":
@@ -495,7 +524,7 @@ def _run_cap_wave(mode: str):
                     code = 0
                 except SystemExit as exc:
                     code = exc.code
-        return lanes, order, events, err.getvalue(), code
+        return lanes, trace, events, err.getvalue(), code
     finally:
         tmp.cleanup()
 

@@ -1751,7 +1751,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         ]
         return subprocess.run([*cmd, *extra_args], env=self._e2e_env(extra_env), text=True, capture_output=True, check=False)
 
-    def _run_batch(self, invalid=False, mixed=False, dag=False, stacked_edge=None):
+    def _run_batch(self, invalid=False, mixed=False, dag=False, stacked_edge=None, overlap=False):
         branch, wrapper = "workro/batch-impl", self.tmp / "batch-dispatch.sh"
         tip, _ = self._setup_real_stack(branch=branch, dispatch_script=wrapper)
         # Publish a task branch only when its writer actually goes to the remote lane.
@@ -1764,8 +1764,29 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
                 self.accepted_parent_tip = parent = sha
             cases.append(f"*{task}*) export FAKE_BRANCH=workro/{task} FAKE_WAIT_COMMIT={sha} ;;\n")
         bare = shlex.quote(str(self.tmp / "remote.git"))
+        wait_gate = ""
+        if overlap:
+            limits_path = self.cfg_dir / "limits.json"
+            limits = json.loads(limits_path.read_text())
+            limits["plane_caps"]["value"]["cloud"] = 2
+            limits_path.write_text(json.dumps(limits))
+        if mixed or overlap:
+            markers = shlex.quote(str(self.tmp))
+            ready = (f'[ -f {shlex.quote(str(self.poll_dir / "ctx_batch_local.count"))} ]' if mixed else
+                     f'[ -f {markers}/batch-1-impl.waiting ] && [ -f {markers}/batch-2-impl.waiting ]')
+            wait_gate = (
+                'if [ "$1" = wait ]; then\n'
+                f'  touch {markers}/"${{FAKE_BRANCH##*/}}.waiting"\n'
+                '  for attempt in $(seq 1 200); do\n'
+                f'    if {ready}; then break; fi\n'
+                '    if [ "$attempt" = 200 ]; then exit 1; fi\n'
+                '    sleep 0.05\n'
+                '  done\n'
+                'fi\n'
+            )
         _write_exec(wrapper, '#!/bin/sh\nset -eu\ncase "$*" in\n' + "".join(cases) + "esac\n" +
                     f'if [ "$1" != wait ]; then git -C {bare} update-ref "refs/heads/$FAKE_BRANCH" "$FAKE_WAIT_COMMIT"; fi\n' +
+                    wait_gate +
                     f'exec {shlex.quote(str(FAKE_AGY_DISPATCH))} "$@"\n')
         if mixed:
             lanes_path = self.cfg_dir / "lanes.json"
@@ -1831,12 +1852,23 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
                 titles = [a for a in (json.loads(line)["argv"] for line in self.gh_log.read_text().splitlines()) if a[:2] == ["pr", "create"]]
                 compare([args[args.index("--title") + 1] for args in titles], ["batch task 0", "batch task 1"])
 
-    def test_batch_local_cap_routes_second_writer_remote(self):
+    def test_batch_writers_overlap_on_the_same_plane_under_cap(self):
+        proc = self._run_batch(overlap=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        writers = [ev for ev in events if ev.get("node") in {"batch-1-impl", "batch-2-impl"}]
+        submitted = [idx for idx, ev in enumerate(writers) if ev["type"] == "submit" and ev.get("placement") == "agy_cloud"]
+        completed = [idx for idx, ev in enumerate(writers) if ev["type"] == "receipt" and ev.get("status") == "completed"]
+        self.assertEqual(len(submitted), 2, writers)
+        self.assertEqual(len(completed), 2, writers)
+        self.assertLess(max(submitted), min(completed), writers)
+
+    def test_batch_cloud_cap_spills_peer_to_local(self):
         proc = self._run_batch(mixed=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
-        writers = [e for e in events if e["type"] == "route" and e["node"].endswith("-impl")]
-        self.assertCountEqual([e["placement"] for e in writers], ["local", "agy_cloud"])
+        writers = [e for e in events if e["type"] == "submit" and e["node"].endswith("-impl")]
+        self.assertCountEqual([e["placement"] for e in writers], ["local_orca_worker", "agy_cloud"])
         self.assertEqual(sum(json.loads(line)["argv"][:2] == ["pr", "create"] for line in self.gh_log.read_text().splitlines()), 2)
         remote_calls = [args for args in self._parse_dispatch_calls() if args[0] != "wait"]
         self.assertEqual(len(remote_calls), 1)
