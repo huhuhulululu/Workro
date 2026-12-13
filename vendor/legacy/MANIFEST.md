@@ -15,6 +15,13 @@
 
 The CI scope script and high-risk path list have their own source commit recorded in their manifest shards.
 
+部署门禁来自只读基线 `3e4fe0b1cb58a6d442e97342179974238cdd1738`。四个文件直接放入仓库根下的 `scripts/`，不保留第二份部署入口。分片文件名沿用来源路径，Python 模块在本仓改用下划线。
+
+- [主入口](manifest.d/scripts__deploy-main.sh.md)
+- [漂移检查](manifest.d/scripts__drift-check.sh.md)
+- [门禁壳库](manifest.d/scripts__lib__deploy-gate.sh.md)
+- [审阅与游标](manifest.d/scripts__lib__deploy-gate.py.md)
+
 ---
 
 ## 未收录文件（not vendored）

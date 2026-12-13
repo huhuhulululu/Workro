@@ -21,7 +21,7 @@ jobs:
     # Public repo: GitHub-hosted runners only.
     name: test (${{ matrix.label }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 5 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -70,9 +70,18 @@ jobs:
           set -euo pipefail
           reports="$(mktemp -d)"
           trap 'rm -rf "$reports"' EXIT
-          python -m pytest -n auto --dist loadfile -q tests --ignore=tests/test_workro_run.py --junitxml="$reports/parallel.xml"
-          python -m pytest -q tests/test_workro_run.py --junitxml="$reports/serial.xml"
-          python - "$reports/parallel.xml" "$reports/serial.xml" <<'PY'
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" \
+              tests/test_deploy_gate.py tests/test_boundary.py tests/test_gates.py \
+              tests/test_vendor_legacy_smoke.py::VendorLegacySmokeTests::test_d_manifest_matches_vendored_files_bijection \
+              tests/test_policy.py tests/test_accept_policy.py tests/test_route.py \
+              tests/test_route_lanes_invalid.py tests/test_lane_caps.py \
+              tests/test_readme_paths.py tests/test_docs_cli.py tests/test_cli.py
+          else
+            python -m pytest -n auto --dist loadfile -q tests --ignore=tests/test_workro_run.py --junitxml="$reports/parallel.xml"
+            python -m pytest -q tests/test_workro_run.py --junitxml="$reports/serial.xml"
+          fi
+          python - "$reports"/*.xml <<'PY'
           import sys
           import xml.etree.ElementTree as ET
 

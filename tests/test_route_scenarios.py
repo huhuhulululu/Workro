@@ -126,6 +126,8 @@ class CommittedRoutingScenarios(unittest.TestCase):
     def _inputs(self, lane_ids):
         lanes = [dict(lane, status="live", key="direct")
                  for lane in self.docs["lanes"]["lanes"] if lane["id"] in lane_ids]
+        if "codex-local" in lane_ids:
+            lanes.append(_make_lane("codex-local", agent="codex", priority=3))
         accounts = [_make_account("acct-agy", lane="agy", family="google", group="Gemini Models"),
                     _make_account("acct-codex", lane="codex", family="openai", group="openai")]
         config, snapshot = _build_env(self.docs["routing"]["ratings"], lanes, accounts,

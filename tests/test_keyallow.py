@@ -1393,6 +1393,12 @@ class TestKeyAllowReadingsAndRouteIntegration(unittest.TestCase):
 
     def _make_route_config(self):
         lanes_cfg = json.loads((REPO_ROOT / "config" / "lanes.json").read_text(encoding="utf-8"))
+        fixtures = {lane["id"]: lane for lane in SAMPLE_LANES_CFG["lanes"]}
+        lanes_cfg["lanes"].extend([
+            dict(fixtures["codex-local"], priority=3),
+            dict(fixtures["claude-local"], id="agy-claude", account_lane="agy", priority=1),
+            dict(fixtures["claude-local"]),
+        ])
         for lane in lanes_cfg["lanes"]:
             if lane["status"] == "entry_present_unprobed":
                 lane["status"] = "live"

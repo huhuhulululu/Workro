@@ -51,7 +51,7 @@
     {"name": "verify", "placement_constraint": "local_only"}
   ],
   "lanes": [
-    {"id": "codex-local", "agent": "codex", "account_lane": "codex", "placement": "local", "priority": 3, "key": "direct", "status": "live", "entry": "orca orchestration worker-start", "submit_point": "dispatch accepted", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "orca"},
+    {"id": "grok-local", "agent": "grok", "account_lane": "grok", "placement": "local", "priority": 3, "key": "direct", "status": "live", "entry": "orca orchestration worker-start", "submit_point": "dispatch accepted", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "orca"},
     {"id": "agy-cloud", "agent": "agy", "account_lane": "agy", "placement": "agy_cloud", "priority": 0, "key": "direct", "status": "live", "entry": "/path/to/agy-dispatch.sh", "submit_point": "remote_dispatch_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "agy"},
     {"id": "claude-cloud", "agent": "claude", "account_lane": "claude", "placement": "claude_cloud", "priority": 0, "key": "none", "status": "stopped", "entry": null, "submit_point": null, "reject_codes": null, "probe": null}
   ]
@@ -61,11 +61,11 @@
 ```json
 // routing.json
 {
-  "groups": {"Gemini Models": ["google"], "openai": ["openai"]},
-  "group_members": {"Gemini Models": ["acct-a1"], "openai": ["acct-o1"]},
+  "groups": {"Gemini Models": ["google"], "xai": ["xai"]},
+  "group_members": {"Gemini Models": ["acct-a1"], "xai": ["acct-g1"]},
   "ratings": [
     {"id": "impl-agy", "source": "catalog/model-info.json#gemini-4-neon/high", "task_type": "implement", "agent": "agy", "family": "google", "group": "Gemini Models", "model": "gemini-4-neon", "effort": "high", "priority": 0},
-    {"id": "rev-codex", "source": "catalog/model-info.json#gpt-6.3-astra/high", "task_type": "review", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.3-astra", "effort": "high", "priority": 0}
+    {"id": "rev-grok", "source": "catalog/model-info.json#grok-4.7/high", "task_type": "review", "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4.7", "effort": "high", "priority": 0}
   ]
 }
 ```
