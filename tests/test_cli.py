@@ -1686,6 +1686,96 @@ class CliTests(unittest.TestCase):
 class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
     REPO = "example/repo"
 
+    def _assert_codex_rewrite(self, estimate, expected_class):
+        from workro.route import classify_complexity
+
+        delivered = json.loads((Path(__file__).resolve().parents[1] / "config/routing.json").read_text())
+        rating = next(row for row in delivered["ratings"] if row["id"] == "implement-codex")
+        routing = json.loads((self.config_dir / "routing.json").read_text())
+        routing["ratings"][0] = dict(rating, effort=rating["effort"]["normal"])
+        self.write_operator_configs(routing=routing)
+        self.intake_plan_claim(est_lines=estimate)
+        with patch("workro.cli.readings.snapshot", return_value=self.fresh_snapshot()), patch.object(cli, "route_node", wraps=cli.route_node) as router:
+            code, rows, _ = self.invoke("route", "impl-1", "--codex-rewrite")
+        self.assertEqual(classify_complexity(*router.call_args.args[:2]), expected_class)
+        self.assertEqual(code, 0, rows)
+        decision = rows[0]["decision"]
+        self.assertEqual(decision["decided_by"]["capability_rating"], "implement-codex")
+        self.assertEqual((decision["model"], decision["effort"]), ("gpt-6.2-sol", "high"))
+
+    def test_class_s_codex_rewrite_uses_delivered_rating(self):
+        self._assert_codex_rewrite(42, "S")
+
+    def test_class_m_codex_rewrite_uses_delivered_rating(self):
+        self._assert_codex_rewrite(150, "M")
+
+    def test_intake_projects_estimate_to_writer_route(self):
+        from workro.route import classify_complexity
+
+        self.intake_plan_claim(est_lines=42)
+        with patch.object(cli, "route_node", wraps=cli.route_node) as router:
+            code, rows, _ = self.route_node()
+            self.assertEqual(code, 0, rows)
+            node, config = router.call_args.args[:2]
+        self.assertEqual(classify_complexity(node, config), "S")
+        self.assertEqual(node.pop("est_lines"), 42)
+        self.assertEqual(classify_complexity(node, config), "L")
+
+    def test_dispatch_origin_only_base_uses_host_reservation(self):
+        from workro import host_reservations
+
+        remote = self.root / "upstream"
+        self.git(self.root, "clone", str(self.repo_dir), str(remote))
+        self.git(remote, "branch", "-M", "main")
+        self.git(remote, "commit", "--allow-empty", "-m", "origin only")
+        origin_tip = self.git(remote, "rev-parse", "HEAD")
+        config = self.config_dir / "local-exec.json"
+        doc = json.loads(config.read_text())
+        doc["repo_push_urls"][self.REPO] = remote.as_uri()
+        config.write_text(json.dumps(doc))
+        self.intake_plan_claim()
+        self.assertEqual(self.route_node()[0], 0)
+        runner, _ = self.make_runner()
+        with patch.object(host_reservations, "reserve", wraps=host_reservations.reserve) as reserve:
+            code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), "--base-sha", origin_tip, runner=runner)
+        self.assertEqual(code, 0, rows)
+        reserve.assert_called_once()
+        self.assertEqual(self.git(self.repo_dir, "rev-parse", "HEAD"), self.base_sha)
+        self.assertEqual(next(event for event in Ledger(self.state).read_events() if event["type"] == "submit")["sha"], origin_tip)
+
+    def test_planes_include_idle_and_unknown_submissions(self):
+        Ledger(self.state).append_many([
+            {"node": "first", "type": "submit", "placement": "local_orca_worker", "status": "submitted", "attempt": 1},
+            {"node": "second", "type": "unknown_submitted", "placement": "agy_cloud"},
+        ])
+        code, rows, _ = self.invoke("status", "--planes")
+        self.assertEqual(code, 0, rows)
+        self.assertEqual(rows[0]["planes"], {"local": 1, "cloud": 1, "remote": 0, "vm": 0})
+
+    def test_trial_lane_rechecked_at_dispatch(self):
+        self.intake_plan_claim()
+        lanes = self.config_dir / "lanes.json"
+        original = lanes.read_text()
+        doc = json.loads(original)
+        doc["lanes"][0]["paused"] = True
+        lanes.write_text(json.dumps(doc))
+        self.assertNotEqual(self.route_node()[0], 0)
+        lanes.write_text(original)
+        decision = self.route_node()[1][0]["decision"]
+        Ledger(self.state).append({"type": "submit", "node": "other", "status": "submitted", "state": "submitted",
+            "lane": decision["lane_id"], "placement": "local", "attempt": 1, "timestamp": datetime.now(timezone.utc).timestamp()})
+        runner, calls = self.make_runner()
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(code, 1, rows)
+        self.assertEqual(rows[0]["reason"], "workro_inflight_cap")
+        self.assertFalse(calls)
+        self.assertEqual(self.route_node()[0], 1)
+        Ledger(self.state).append({"type": "receipt", "node": "other", "status": "failed", "state": "failed",
+            "attempt": 1, "exit_code": 1, "timestamp": datetime.now(timezone.utc).timestamp()})
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual((code, rows[0]["reason"]), (1, "lane_cooldown"))
+        self.assertFalse(calls)
+
     def test_happy_path_route_dispatch_report_accept_open_pr(self):
         self.intake_plan_claim()
         code, rows, _ = self.route_node("impl-1")
