@@ -232,7 +232,11 @@ class TestRemoteSuite(unittest.TestCase):
                 dead = True
                 break
             proc_stat = Path(f"/proc/{child_pid}/stat")
-            if proc_stat.is_file() and proc_stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0] == "Z":
+            try:
+                if proc_stat.is_file() and proc_stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0] == "Z":
+                    dead = True
+                    break
+            except (FileNotFoundError, ProcessLookupError):
                 dead = True
                 break
             time.sleep(0.02)

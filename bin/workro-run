@@ -9,21 +9,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
+from workro.accept_policy import MALFORMED_VERDICT, MAX_REVIEW_ROUNDS, MalformedVerdict, ReviewNeedsHuman, write_json  # noqa: E402
 from workro import accept, automerge, cli, dispatch, exec_local, ledger, orca_probe, plan_check, policy, remote_dispatch, route, scheduler, scopecheck  # noqa: E402
 _task = local()
 _submit_lock, _accept_lock, _merge_stop = Lock(), Lock(), Event()
+REVIEW_BUDGET_S = 12 * 60
+def review_time_left():
+    return accept.review_time_remaining(getattr(_task, "review_deadline", None))
 def fail(reason: str, next_cmd: str | None = None, rc: int = 1) -> None:
     hook, _task.hook = getattr(_task, "hook", None), None
-    hook and hook()
+    if hook and getattr(_task, "review_deadline", None) is None: hook()
     print(f"workro-run: {reason}", file=sys.stderr)
     if next_cmd: print(f"Next command: {next_cmd}", file=sys.stderr)
     raise SystemExit(rc or 1)
-def parse_json(text: str) -> dict:
-    try: obj = json.loads(text) if text.strip() else {}; return obj if isinstance(obj, dict) else {}
-    except json.JSONDecodeError: return {}
-def sh(cmd: list[str], env: dict[str, str], cwd: str | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
-    try: return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=False, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as exc: return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+parse_json = accept.parse_driver_response
+def sh(cmd, env, cwd=None, timeout=None):
+    return accept.run_review_bounded(cmd, env, cwd, timeout, review_time_left)
+def collect_local(*args):
+    return accept.collect_local_review_aware(*args, run_ok=run_ok, fail=fail, review_time_left=review_time_left)
 def fmt_cmd(cmd: list[str], cfg_dir: str) -> str:
     return f"WORKRO_CONFIG_DIR={shlex.quote(cfg_dir)} {shlex.join(cmd)}"
 def _git_err(p: subprocess.CompletedProcess[str]) -> str:
@@ -32,7 +35,7 @@ def run_ok(cmd: list[str], env: dict[str, str], step: str, next_cmd: str, cwd: s
     p = sh(cmd, env, cwd=cwd)
     if p.returncode != 0: fail(f"{step} failed: {_git_err(p)}", next_cmd, p.returncode)
     return p.stdout
-def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False) -> dict:
+def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False, review=False) -> dict:
     deadline, started = time.monotonic() + capacity_wait, False
     cap = lambda r: isinstance(r, str) and r in ("plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap")
     while True:
@@ -40,12 +43,16 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         started, p = True, sh(cmd, env)
         doc = parse_json(p.stdout)
         reason = doc.get("reason")
+        if review and p.returncode and isinstance(reason, str):
+            if reason in MALFORMED_VERDICT: raise MalformedVerdict(f"{step}: {reason}")
+            if reason == "report_artifact_empty": return doc
         if allow_reroute and p.returncode and (doc.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"): return doc
         ex = [i.get("reason") if isinstance(i, dict) else None for i in (doc.get("excluded") or ())]
         neutral = any(cap(r) for r in ex)
         waitable = (isinstance(reason, str) and reason in ("ledger_submitted_saturated", "workro_inflight_cap")) or (reason == "no_legal_candidate" and neutral) or (isinstance(reason, str) and reason not in ("no_legal_candidate", "all_lanes_failed") and all(isinstance(r, str) for r in ex) and any(r == "local_capacity" for r in ex))
         if not (p.returncode and capacity_wait and waitable and time.monotonic() < deadline): break
-        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+        remaining = review_time_left()
+        time.sleep(min(0.25, max(0, deadline - time.monotonic()), remaining if remaining is not None else 0.25))
     if p.returncode != 0:
         detail = dispatch.format_failure_detail(doc, p)
         nxt = st_cmd if ("unknown_submitted" in (doc.get("status"), doc.get("reason")) or doc.get("terminal_reason") == "submission_unknown") else cmd
@@ -89,38 +96,13 @@ def preflight(cfg_dir: str, repo: str, verify: list[str], env: dict[str, str], r
     elif not ((ap.get("repos") or {}).get(repo) or ap).get("verify_commands"):
         fail(f"preflight: missing --verify and accept-policy.json has no verify_commands for {repo}")
     return cfg.orca_cmd, cfg.git_cmd, real_cfg, cfg.repo_push_urls[repo], list(verify or ((ap.get("repos") or {}).get(repo) or ap).get("verify_commands") or []), cfg.push_credential, (ap if verify else None)
-def collect_local(orca_cmd: str, did: str, rfile: Path, poll_s: float, timeout_s: float, env: dict[str, str], verdict_ref: tuple[str, str, int] | None = None) -> None:
-    show_cmd = [orca_cmd, "orchestration", "worker-show", "--environment", "local", "--dispatch", did, "--json"]
-    deadline = time.monotonic() + timeout_s
-    while True:
-        res = parse_json(run_ok(show_cmd, env, f"worker-show {did}", shlex.join(show_cmd))).get("result") or {}
-        state = str(res.get("state") or "")
-        if state.startswith(("succeeded", "failed", "stopped", "cancel")):
-            break
-        if time.monotonic() >= deadline:
-            fail(f"timed out waiting for {did} (state={state or 'unknown'})", shlex.join(show_cmd))
-        time.sleep(min(poll_s, max(0.0, deadline - time.monotonic())))
-    limit = 50
-    inbox = [orca_cmd, "orchestration", "inbox", "--environment", "local", *(("--run", res["runId"]) if res.get("runId") else ()), "--limit", str(limit), "--full", "--json"]
-    doc = parse_json(run_ok(inbox, env, f"inbox {did}", shlex.join(inbox)))
-    try:
-        payload = dispatch.worker_done_from_inbox(doc, did, limit)
-    except ValueError as exc:
-        fail(str(exc), shlex.join(inbox))
-    if verdict_ref and payload.get("reportPath") in (None, ""):
-        try:
-            vp = exec_local.verdict_path_for(verdict_ref[0], verdict_ref[1], verdict_ref[1], verdict_ref[2])
-        except exec_local.ExecLocalError:
-            vp = ""
-        if vp and os.path.isfile(vp) and not os.path.islink(vp):
-            payload["reportPath"] = vp
-    exec_local._atomic_write_bytes(str(rfile), (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
-def budget_str(cfg_dir: str, placement: str, default: float) -> str:
-    doc = policy.read_optional_config_object(Path(cfg_dir, "local-exec.json")) if placement != "local" else {}
-    rd = doc.get("remote_dispatch") if isinstance(doc.get("remote_dispatch"), dict) else {}
-    cand = rd.get("wait_timeout_s", doc.get("remote_wait_timeout_s"))
-    val = float(cand) if type(cand) in (int, float) and 0 < cand <= 86400.0 else default
-    return f"{int(val)}s" if float(val).is_integer() else f"{val:g}s"
+def review_needs_human(reason: str) -> None:
+    try: write_json(_task.review_state_path, {**_task.review_state, "status": "needs_human", "reason": reason})
+    except OSError: print("workro-run: could not persist the review stop", file=sys.stderr)
+    _task.hook = None
+    fail(f"needs_human: {reason}", _task.review_status_cmd, rc=20)
+
+
 def build_resume_cmd(raw_argv: list[str], rid: str, sd: str) -> list[str]:
     out, i = [str(Path(__file__).resolve())], 0
     while i < len(raw_argv):
@@ -201,6 +183,18 @@ def main(argv: list[str] | None = None) -> None:
         except (OSError, ledger.LedgerError) as exc: fail(f"batch ledger: {exc}")
     raise SystemExit(0 if ok else 1)
 def run_task(a, raw_argv, batch=False):
+    _task.review_deadline = None
+    try:
+        return _run_task(a, raw_argv, batch)
+    except ReviewNeedsHuman as exc:
+        review_needs_human(str(exc))
+    except accept.ReviewRejected as exc:
+        fail(str(exc), _task.review_status_cmd)
+    finally:
+        _task.review_deadline = _task.hook = None
+
+
+def _run_task(a, raw_argv, batch):
     task_path = Path(a.task_file)
     raw_task = task_path.read_text(encoding="utf-8") if task_path.is_file() else ""
     if not raw_task.strip() or not a.title.strip():
@@ -208,26 +202,38 @@ def run_task(a, raw_argv, batch=False):
     cfg_dir = os.path.realpath(str(policy.resolve_config_dir(a.config_dir)))
     sd = os.path.realpath(os.path.abspath(os.path.expanduser(a.state_dir or os.environ.get("WORKRO_STATE_DIR") or os.path.join(cfg_dir, "state"))))
     env = dict(os.environ, WORKRO_CONFIG_DIR=cfg_dir, PYTHONPATH=f"{ROOT / 'src'}{os.pathsep}{os.environ['PYTHONPATH']}" if os.environ.get("PYTHONPATH") else str(ROOT / "src"))
+    now = datetime.now(timezone.utc)
+    rid = a.run_id or f"run-{now.strftime('%Y%m%dt%H%M%Sz')}-{os.getpid()}"
+    try: exec_local._validate_identifier(rid, "run_id")
+    except exec_local.ExecLocalError: fail("invalid run ID")
+    run_dir, impl_id, first_review_id = Path(sd, "runs", rid), f"{rid}-impl", f"{rid}-rev"
+    if accept._has_symlink_component(run_dir):
+        fail("run directory must be under the resolved state directory without symlink components")
+    base = [shutil.which("workro") or str(ROOT / "bin" / "workro"), "--state-dir", sd]
+    st_cmd = [*base, "status"]
+    _task.review_status_cmd = fmt_cmd(st_cmd, cfg_dir)
+    review_state_path = _task.review_state_path = run_dir / "review-state.json"
+    review_state = _task.review_state = accept.load_review_state(review_state_path)
+    _task.review_deadline = accept.resume_review(review_state, REVIEW_BUDGET_S)
+    review_time_left()
     orca_cmd, git_cmd, repo_path, push_url, verify_cmds, push_cred, ap_doc = preflight(cfg_dir, a.repo, a.verify, env, retry_failed=bool(a.run_id and a.retry_failed), placement=a.implement_placement, data_level=a.data_level, risk=a.risk)
     if not a.scope_check_off and (sc := scopecheck.check_intake_scope(raw_task, a.allowed_file, repo_path, git_cmd=git_cmd)):
         fail(sc[0], fmt_cmd([str(Path(__file__).resolve()), *raw_argv, "--scope-check-off"], cfg_dir) if sc[1] == scopecheck.EXIT_OUTSIDE else None, sc[1])
     if ap_doc is not None and not batch:
         exec_local._atomic_write_bytes(str(Path(cfg_dir, "accept-policy.json")), (json.dumps(ap_doc, indent=2) + "\n").encode("utf-8"))
-    base = [shutil.which("workro") or str(ROOT / "bin" / "workro"), "--state-dir", sd]
-    st_cmd = [*base, "status"]
     base_sha = (a.base_sha or run_ok([git_cmd, "-C", repo_path, "rev-parse", "--verify", "HEAD^{commit}"], env, "git rev-parse HEAD", shlex.join([git_cmd, "-C", repo_path, "rev-parse", "HEAD"]))).strip()
     plan_src = Path(a.plan_file) if a.plan_file else task_path
     if not plan_src.is_file():
         fail(f"plan file missing: {plan_src}")
-    now = datetime.now(timezone.utc)
     plan_sha, now_iso = hashlib.sha256(plan_src.read_bytes()).hexdigest(), now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    rid = a.run_id or f"run-{now.strftime('%Y%m%dt%H%M%Sz')}-{os.getpid()}"
-    run_dir, impl_id, first_review_id = Path(sd, "runs", rid), f"{rid}-impl", f"{rid}-rev"
     resume_cmd = build_resume_cmd(raw_argv, rid, sd)
     node_ref: list[str | None] = [None]
     _task.hook = lambda: node_ref[0] and remote_dispatch.print_cloud_ask(sd, node_ref[0], git_cmd, push_url, push_cred, env, repo_path, dispatch.latest_node, git_remote_opts)
-    def drive(nid: str, ho: dict, spec_fn) -> str:
-        node_ref[0], (hf, sf, rf) = nid, (run_dir / f"{nid}-handover.json", run_dir / f"{nid}-spec.md", run_dir / f"{nid}-report.json")
+    def drive(nid: str, ho: dict, spec_fn, on_routed=None) -> str:
+        review_time_left()
+        is_review = ho["kind"] == "review"
+        if not is_review or not ho.get("review_role"): node_ref[0] = nid
+        hf, sf, rf = (run_dir / f"{nid}-{suffix}" for suffix in ("handover.json", "spec.md", "report.json"))
         remote_dispatch.reconcile_released_orca_failures(ledger.Ledger(sd)); evs = ledger.Ledger(sd).read_events()
         if any(e.get("node") == nid and e.get("type") == "release" and e.get("status") == "released" for e in evs): fail(f"{nid} was released", fmt_cmd(st_cmd, cfg_dir))
         for bad_t in ("unknown_submitted", "dispatch_unknown", "graph_rejected"):
@@ -244,8 +250,13 @@ def run_task(a, raw_argv, batch=False):
         rec_ev = next((e for e in reversed(post_sub) if e.get("type") == "receipt" and (not dispatch.is_before_submit_receipt(e) or scheduler.is_needs_human_receipt(e))), {})
         if rec_ev and scheduler.is_unconfirmed_writer_receipt(rec_ev, sub_ev, following_events=post_sub): fail(f"{nid} writer not confirmed stopped: {rec_ev.get('reason')}", fmt_cmd(st_cmd, cfg_dir))
         if sub_ev and dispatch.remote_writer_ok(rec_ev, any(e.get("type") == "reject" for e in post_sub)):
+            if on_routed: on_routed()
             return dispatch.placement_of(rt_ev, sub_ev)
-        if rec_ev and not a.retry_failed and not dispatch.remote_writer_ok(rec_ev, False) and not (ho.get("kind") == "review" and str(rec_ev.get("reason") or "") in dispatch._REVIEW_DEAD_REASONS):
+        recorded_reason = rec_ev.get("reason")
+        if is_review and isinstance(recorded_reason, str) and recorded_reason in MALFORMED_VERDICT:
+            accept.check_remote_review_binding(history, nid, recorded_reason, cfg_dir, review_time_left)
+            raise MalformedVerdict(f"{nid}: {recorded_reason}")
+        if rec_ev and not a.retry_failed and not dispatch.remote_writer_ok(rec_ev, False) and not (is_review and str(rec_ev.get("reason") or "") in dispatch._REVIEW_DEAD_REASONS):
             fail(f"{nid} stopped (exit_code={rec_ev.get('exit_code')}): {rec_ev.get('reason') or rec_ev.get('status')}", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
         pending_sub = bool(sub_ev) and not rec_ev and not any(e.get("type") in ("release", "reject") for e in post_sub)
         prefailed = any(e.get("type") == "receipt" and e.get("state") == "before_submit_point" for e in post_claim)
@@ -254,6 +265,7 @@ def run_task(a, raw_argv, batch=False):
         active_claim = ci >= 0 and not rec_ev and not any(e.get("type") in ("release", "reject") or (e.get("type") == "receipt" and not dispatch.is_before_submit_receipt(e)) for e in post_claim)
         if pending_sub:
             placement, disp, attempt = dispatch.placement_of(rt_ev, sub_ev), {"status": "submitted", "dispatch_id": sub_ev.get("sample_ref")}, int(sub_ev.get("attempt") or (evs[ci].get("attempt") if ci >= 0 else 1) or 1)
+            if on_routed: on_routed()
         else:
             if not has_ho:
                 exec_local._atomic_write_bytes(str(hf), (json.dumps(ho, indent=2) + "\n").encode("utf-8"))
@@ -263,24 +275,25 @@ def run_task(a, raw_argv, batch=False):
             if active_claim:
                 attempt = int(evs[ci].get("attempt") or 1)
             else:
-                if nid == impl_id and sum(e.get("node") == nid and e.get("type") == "submit" and e.get("status") == "submitted" for e in evs) >= 3:
-                    fail(f"{nid} exhausted three writer attempts", fmt_cmd(st_cmd, cfg_dir))
+                if nid == impl_id and sum(e.get("node") == nid and e.get("type") == "submit" and e.get("status") == "submitted" for e in evs) >= MAX_REVIEW_ROUNDS:
+                    raise ReviewNeedsHuman(f"{nid} exhausted three writer attempts")
                 nxt = run_json([*base, "next"], dict(env, WORKRO_NEXT_NODE=nid), cfg_dir, f"next {nid}", st_cmd)
                 if not nxt.get("claimable") or nxt.get("node") != nid:
                     fail(f"next did not claim {nid}: {nxt}", fmt_cmd(st_cmd, cfg_dir))
                 attempt, rt_ev = int(nxt.get("attempt") or 1), {}
-            with _submit_lock if batch else nullcontext():
+            with accept.review_submit_lock(_submit_lock, review_time_left) if batch and not is_review else nullcontext():
                 failed_set, impl_pl = (dispatch.failed_lanes(evs, nid, attempt, fence=int(evs[ci].get("fence") or 0)) if active_claim else set()), (getattr(a, "implement_placement", None) if nid == impl_id else None)
                 decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
                 overrides = [*(["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if feedback and nid == impl_id else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
                 while True:
                     if not decision.get("placement"):
-                        decision = run_json([*base, "route", nid, *(["--placement", impl_pl] if impl_pl is not None else [])], env, cfg_dir, f"route {nid}", st_cmd, capacity_wait=a.timeout if batch else 0).get("decision") or {}
+                        decision = run_json([*base, "route", nid, *(["--placement", impl_pl] if impl_pl is not None else [])], env, cfg_dir, f"route {nid}", st_cmd, capacity_wait=a.timeout if batch or is_review else 0).get("decision") or {}
                     placement = decision.get("placement")
                     if not isinstance(placement, str) or not placement.strip():
                         fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
+                    if on_routed: on_routed()
                     exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
-                    disp = run_json([*base, "dispatch", nid, "--spec-file", str(sf), *overrides], env, cfg_dir, f"dispatch {nid}", st_cmd, capacity_wait=a.timeout if batch else 0, allow_reroute=True)
+                    disp = run_json([*base, "dispatch", nid, "--spec-file", str(sf), *overrides], env, cfg_dir, f"dispatch {nid}", st_cmd, capacity_wait=a.timeout if batch or is_review else 0, allow_reroute=True, review=is_review)
                     if disp.get("failure_class") != "pre_submit_failure" and disp.get("reason") != "pre_submit_failure":
                         break
                     decision = {}
@@ -291,7 +304,11 @@ def run_task(a, raw_argv, batch=False):
                 fail(f"non-local placement {placement!r} did not complete during dispatch", fmt_cmd(st_cmd, cfg_dir))
             p = sh([*base, "collect", nid], env); col = parse_json(p.stdout)
             if p.returncode == 0 and col.get("status") == "completed": return placement
-            if ho.get("kind") == "review" and col.get("status") == "failed" and str(col.get("reason") or "") in dispatch._REVIEW_DEAD_REASONS: return drive(nid, ho, spec_fn)
+            collected_reason = col.get("reason")
+            if is_review and col.get("status") == "failed" and isinstance(collected_reason, str):
+                accept.check_remote_review_binding(history, nid, collected_reason, cfg_dir, review_time_left)
+                if collected_reason in dispatch._REVIEW_DEAD_REASONS: return drive(nid, ho, spec_fn, on_routed)
+                if collected_reason in MALFORMED_VERDICT: raise MalformedVerdict(f"{nid}: {collected_reason}")
             detail = col.get("reason") or col.get("error") or col.get("status") or p.stderr.strip() or p.stdout.strip() or f"rc={p.returncode}"
             if col.get("status") == "needs_human" and col.get("exit_code") == 20 and (ask := remote_dispatch.latest_ask_lines(ledger.Ledger(sd).read_events(), nid)) is not None:
                 _task.hook = None
@@ -299,61 +316,42 @@ def run_task(a, raw_argv, batch=False):
             fail(f"collect {nid} did not complete (status={col.get('status')!r}, rc={p.returncode}): {detail}", fmt_cmd(resume_cmd, cfg_dir), p.returncode or 1)
         if not isinstance(disp.get("dispatch_id"), str) or not disp["dispatch_id"].strip():
             fail(f"dispatch {nid} missing dispatch_id", fmt_cmd(st_cmd, cfg_dir))
-        collect_local(orca_cmd, disp["dispatch_id"], rf, a.poll_interval, a.timeout, env, (sd, nid, attempt) if ho.get("kind") == "review" else None)
-        run_json([*base, "report", nid, "--file", str(rf)], env, cfg_dir, f"report {nid}", st_cmd)
+        did = disp["dispatch_id"]
+        collect_local(orca_cmd, did, rf, a.poll_interval, a.timeout, env, (sd, nid, attempt) if is_review else None)
+        report_cmd = [*base, "report", nid, "--file", str(rf)]
+        if run_json(report_cmd, env, cfg_dir, f"report {nid}", st_cmd, review=is_review).get("reason") == "report_artifact_empty" and is_review:
+            write_json(rf, accept.verdictless_report(json.loads(dispatch.read_regular_text(str(rf))), did, fail))
+            run_json(report_cmd, env, cfg_dir, f"report {nid}", st_cmd)
         return placement
-    verdict_keys = ", ".join(f"{key}: string" for key in sorted(accept.VERDICT_EXACT_KEYS))
     goal, feedback = raw_task.strip(), ""
     original_base, history = base_sha, ledger.Ledger(sd)
     if rejection := dispatch.last_rework(history.read_events(), impl_id):
-        base_sha, feedback = dispatch.resume_rework(sd, rejection)
+        base_sha, feedback = accept.resume_review_rework(sd, rejection)
     while True:
-        impl_placement = drive(impl_id, {"item_ref": impl_id, "repo": a.repo, "acceptance": verify_cmds, "risk_tier": a.risk, "handed_at": now_iso, "kind": "implement", "data_level": a.data_level, "source": {"plan_sha256": plan_sha, "approval": f"workro-run:{rid}"}, "owned_files": list(a.allowed_file), "base_sha": base_sha}, lambda _att, pl: f"Goal: {goal}\nBase: {base_sha}{feedback}\n" + (f"Allowed files: {', '.join(a.allowed_file)}\nVerify commands: {'; '.join(verify_cmds)}\nDeadline: {budget_str(cfg_dir, pl, a.timeout)}\n" if pl in ("local", "cursor_cloud") else ""))
+        impl_placement = drive(impl_id, {"item_ref": impl_id, "repo": a.repo, "acceptance": verify_cmds, "risk_tier": a.risk, "handed_at": now_iso, "kind": "implement", "data_level": a.data_level, "source": {"plan_sha256": plan_sha, "approval": f"workro-run:{rid}"}, "owned_files": list(a.allowed_file), "base_sha": base_sha}, lambda _att, pl: f"Goal: {goal}\nBase: {base_sha}{feedback}\n" + (f"Allowed files: {', '.join(a.allowed_file)}\nVerify commands: {'; '.join(verify_cmds)}\nDeadline: {accept.review_budget_text(cfg_dir, pl, a.timeout, cap=review_time_left())}\n" if pl in ("local", "cursor_cloud") else ""))
         remote_writer = impl_placement != "local"
         sub, rec, wbad = dispatch.latest_node(ledger.Ledger(sd).read_events(), impl_id)
-        fam, wbase_raw, wrisk = rec.get("family") or sub.get("family"), rec.get("sha") or sub.get("sha"), str(sub.get("risk") or a.risk)
-        if remote_writer:
-            if not dispatch.remote_writer_ok(rec, wbad):
-                fail(f"remote writer {impl_id} did not succeed in ledger (status={rec.get('status')!r}, exit_code={rec.get('exit_code')!r})", fmt_cmd(st_cmd, cfg_dir))
-            branch = rec.get("branch") or sub.get("branch")
-            if branch in accept.PROTECTED_DEFAULT_BRANCHES or branch == a.base_branch:
-                fail(f"refusing default/base branch {branch!r} for {impl_id}", fmt_cmd(st_cmd, cfg_dir))
-            if not (isinstance(fam, str) and fam and accept._is_valid_repo_name(a.repo) and accept._is_valid_branch_name(a.base_branch) and remote_dispatch.is_valid_task_branch(branch)):
-                fail(f"ledger missing/invalid remote writer metadata for {impl_id}", fmt_cmd(st_cmd, cfg_dir))
-            tip, wbase, wt = accept._normalize_git_sha(rec.get("commit") or sub.get("commit") or resolve_remote_tip(git_cmd, push_url, push_cred, branch, env, repo_path)), accept._normalize_git_sha(wbase_raw), None
-            if not tip or not wbase:
-                fail(f"ledger missing/invalid remote commit or base SHA for {impl_id}", fmt_cmd(st_cmd, cfg_dir))
-        else:
-            tip, wt, wbase, branch = rec.get("commit"), sub.get("worktree_path"), wbase_raw, None
-            if wbad or rec.get("status") != "completed" or not all(isinstance(v, str) and v for v in (tip, wt, fam, wbase)):
-                fail(f"ledger missing writer metadata for {impl_id}", fmt_cmd(st_cmd, cfg_dir))
+        tip, wbase, wt, branch, fam, wrisk = accept.writer_revision(
+            impl_id, sub, rec, wbad, remote_writer, a.repo, a.base_branch, a.risk,
+            lambda branch: resolve_remote_tip(git_cmd, push_url, push_cred, branch, env, repo_path))
         wbase = original_base if feedback else wbase
-        review_stem = f"{rid}-rev-attempt-{sub['attempt']}" if feedback else first_review_id
-        roles = ("blind_primary", "blind_secondary") if wrisk == "high" else (None,)
-        review_ids, reviews, rejected = [], [], []
-        for role in roles:
-            rev_id = f"{review_stem}-{role}" if role else review_stem
-            review_ids.append(rev_id)
-            rev_ho = {"item_ref": rev_id, "repo": a.repo, "acceptance": [f"Review {impl_id} ({a.repo} base {a.base_branch} {wbase} branch {branch} commit {tip}) and emit 5-key verdict json." if remote_writer else f"Review {impl_id} ({wbase}..{tip}) and emit 5-key verdict json."], "risk_tier": wrisk, "handed_at": now_iso, "kind": "review", "data_level": a.data_level, "base_sha": wbase, "writer_node": {"id": impl_id, "type": "implement", "risk": wrisk, "actual_family": fam, "mainline": impl_id}}
-            if role is not None: rev_ho["review_role"] = role
-            drive(rev_id, rev_ho, lambda att, pl: (vp := exec_local.verdict_path_for(sd, rev_id, rev_id, att)) and f"Goal: {'Review ' + a.repo + f' base {a.base_branch} ({wbase}) branch {branch} commit {tip} (fetch branch in own workspace)' if remote_writer else f'Review {a.repo} ({wbase}..{tip}) in {wt}'} and write 5-key verdict json to {vp}.\nExact JSON fields: {verdict_keys}. Passing verdict values: {', '.join(sorted(accept.PASSING_VERDICTS))}.\nAllowed files: {', '.join(a.allowed_file)}\nDeadline: {budget_str(cfg_dir, pl, a.timeout)}\n")
-            if a.no_rework and not remote_writer and wrisk != "high":
-                continue
-            try:
-                dispatch.collect_driver_review(history, rev_id, dispatch.latest_node, a.repo, wbase, tip, reviews, rejected)
-            except ValueError as exc:
-                fail(str(exc), fmt_cmd(st_cmd, cfg_dir))
-        if not rejected: break
-        rev_id, path, _ = rejected[0]
-        findings = "\n".join(text for _, _, text in rejected)
-        reason = f"review {rev_id} verdict NO-GO ({findings!r}); refusing to open PR"
-        if a.no_rework:
-            fail(reason, fmt_cmd(st_cmd, cfg_dir))
-        round_no = int(sub.get("attempt") or 1) + 1
-        if round_no > 3:
-            fail(f"{reason}; branch={branch or sub.get('branch')} verdict={path}\n{findings}", fmt_cmd(st_cmd, cfg_dir))
-        feedback, base_sha = f"\nReview findings:\n{findings}", tip
-        dispatch.reject_for_rework(history, impl_id, sub, tip, path, rev_id, other_reviews=rejected[1:])
+        _task.review_deadline = accept.start_review(review_state_path, review_state, tip, _task.review_deadline, REVIEW_BUDGET_S)
+        stem = f"{rid}-rev-attempt-{sub['attempt']}" if feedback else first_review_id
+        target = (f"{a.repo} base {a.base_branch} ({wbase}) branch {branch} commit {tip} (fetch branch in own workspace)"
+                  if remote_writer else f"{a.repo} ({wbase}..{tip})")
+        reviews, rejected = accept.review_revision(
+            history, review_state_path, review_state, stem, (a.repo, wbase, tip), target,
+            writer=(impl_id, wrisk, fam), writer_worktree=wt, handed_at=now_iso, data_level=a.data_level, goal=goal,
+            allowed_files=a.allowed_file, verify_commands=verify_cmds, drive=drive,
+            deadline=_task.review_deadline, task_context=_task, time_left=review_time_left,
+            budget=lambda placement: accept.review_budget_text(cfg_dir, placement, a.timeout, cap=review_time_left()))
+        if reviews is None:
+            continue
+        if not rejected:
+            write_json(review_state_path, {**review_state, "approved_tip": tip})
+            break
+        base_sha, feedback = accept.rework_revision(history, impl_id, sub, tip, branch, rejected, a.no_rework)
+    _task.review_deadline = None
     if remote_writer:
         if not (g := exec_local.accept_remote_writer(state_dir=sd, config_dir=cfg_dir, repo_key=a.repo, branch=branch, expected_base=wbase, tip_sha=tip, allowed_files=list(a.allowed_file), verify_commands=verify_cmds, timeout_s=a.timeout, ledger=history, node=impl_id, decision_path=run_dir / f"{impl_id}-accept-guard.json")).accepted:
             fail(f"remote accept guard refused {impl_id}: {g.reason}", fmt_cmd(st_cmd, cfg_dir))
@@ -367,7 +365,7 @@ def run_task(a, raw_argv, batch=False):
                     scoped = {k: v for k, v in original.items() if k != "verify_commands"}
                     scoped["repos"] = {**scoped.get("repos", {}), a.repo: {**scoped.get("repos", {}).get(a.repo, {}), "repo": a.repo, "verify_commands": a.verify}}
                     exec_local._atomic_write_bytes(str(ap), json.dumps(scoped).encode())
-                for nid in (*review_ids, impl_id):
+                for nid in (*(review for review, _ in reviews), impl_id):
                     node_ref[0] = nid
                     run_json([*base, "accept", nid, *(("--base-sha", wbase) if feedback and nid == impl_id else ())], env, cfg_dir, f"accept {nid}", st_cmd)
                 node_ref[0] = impl_id

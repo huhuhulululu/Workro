@@ -1,6 +1,11 @@
-"""Exact-key record validators and push-credential parsing."""
+"""Record validation, blind review policy, and push-credential parsing."""
 from __future__ import annotations
 
+from concurrent.futures import Future, wait
+from contextlib import contextmanager, suppress
+import math
+import signal
+from threading import Event, Thread
 import unicodedata
 
 from .accept_core import *
@@ -70,8 +75,45 @@ def _is_verdict_text(val: Any) -> bool:
         return False
     return all(ch in "\t\n\r" or unicodedata.category(ch) not in ("Cc", "Cf") for ch in val)
 
+
+def review_verdict_template(repo: str, base: str, tip: str) -> str:
+    template = json.dumps({"repo": repo, "base": base, "tip": tip, "diff_sha256": "<computed SHA-256>", "verdict": "approve"})
+    example = json.dumps(json.dumps({"findings": [
+        {"location": "src/store.py:18", "invariant": "Rejected updates preserve the previous snapshot",
+         "reproducer": "Seed a snapshot and submit a truncated update. The old snapshot is deleted."},
+        {"summary": "Prefer a shorter name"},
+    ]}))
+    return (
+        f"Copy this exact five-key JSON template, preserving repo, base and tip: {template}\n"
+        f"Hash the output of `git -c core.quotepath=off diff --no-color --no-ext-diff {base}..{tip}` with SHA-256.\n"
+        "Keep verdict a plain JSON string. Use approve when there are no findings. To report findings, encode "
+        f"a JSON object as the verdict string, with one key, findings. Example verdict string: {example}.\n"
+        "A finding is a BLOCK only when it demonstrates a violation caused by this revision. In each BLOCK include "
+        "location (file and line or symbol), invariant (the violated acceptance item or correctness, security, data integrity, "
+        "or compatibility guarantee, including downstream regressions), and reproducer (steps or a concrete counterexample).\n"
+        "Put only demonstrated violations in the three evidence fields. Use summary for a NOTE. Preferences, speculation about unsupported inputs, and unrelated baseline defects are notes. "
+        "An unsupported input is relevant when the revision demonstrably violates a stated guarantee for it. "
+        "A structured verdict with only notes passes.\n"
+    )
+
+
+def _structured_review_decision(text: str) -> tuple[Optional[str], Optional[str]]:
+    """Resolve a structured verdict from its evidence fields, regardless of labels or prose."""
+    doc, err = _loads_json_strict(text)
+    if err or doc is None or set(doc) != {"findings"} or not isinstance(doc["findings"], list):
+        return None, "verdict findings must be a JSON object containing a findings array"
+    blockers = {}
+    for finding in doc["findings"]:
+        if not isinstance(finding, dict) or any(value != "" and not _is_verdict_text(value) for value in finding.values()):
+            return None, "verdict findings must contain objects with clean string fields"
+        evidence = tuple(finding.get(field) for field in ("location", "invariant", "reproducer"))
+        if all(evidence):
+            blockers.setdefault(evidence, json.dumps(dict(zip(("location", "invariant", "reproducer"), evidence)), ensure_ascii=True, sort_keys=True))
+    return ("reject: " + "\n".join(blockers.values()) if blockers else "approve"), None
+
+
 def _validate_strict_verdict(
-    doc: Any,
+    doc: Any, *, expected_binding: Optional[Tuple[str, str, str]] = None,
 ) -> Tuple[Optional[Dict[str, str]], Optional[str], Optional[str]]:
     """Validate strict 5-key verdict schema {repo, base, tip, diff_sha256, verdict}."""
     key_err = _check_exact_keys(doc, VERDICT_EXACT_KEYS, "verdict")
@@ -85,6 +127,8 @@ def _validate_strict_verdict(
     diff_sha = doc["diff_sha256"]
     verdict_val = doc["verdict"]
 
+    if expected_binding is not None and isinstance(repo, str) and repo != expected_binding[0]:
+        return None, "invalid_binding", f"verdict repo does not match expected key {expected_binding[0]!r}"
     if not _is_clean_str(repo) or not _is_valid_repo_name(repo):
         return None, "invalid_verdict_schema", "verdict repo must be canonical owner/name"
     if not _is_clean_str(base):
@@ -97,6 +141,10 @@ def _validate_strict_verdict(
     norm_tip = _normalize_git_sha(tip)
     if norm_tip is None:
         return None, "invalid_verdict_schema", "verdict tip must be a valid commit SHA"
+    if expected_binding is not None:
+        for field, actual, expected in zip(("base", "tip"), (norm_base, norm_tip), expected_binding[1:]):
+            if actual != _normalize_git_sha(expected):
+                return None, "invalid_binding", f"verdict {field} does not match expected commit {expected!r}"
     if not _is_clean_str(diff_sha):
         return None, "invalid_verdict_schema", "verdict diff_sha256 must be a clean 64-hex SHA-256"
     norm_diff = _normalize_sha256(diff_sha)
@@ -104,6 +152,10 @@ def _validate_strict_verdict(
         return None, "invalid_verdict_schema", "verdict diff_sha256 must be a valid 64-hex SHA-256"
     if not _is_verdict_text(verdict_val):
         return None, "invalid_verdict_schema", "verdict decision must be a clean non-empty string"
+    if verdict_val.startswith("{"):
+        verdict_val, detail = _structured_review_decision(verdict_val)
+        if detail:
+            return None, "invalid_verdict_schema", detail
 
     clean = {
         "repo": repo,
@@ -113,6 +165,410 @@ def _validate_strict_verdict(
         "verdict": verdict_val,
     }
     return clean, None, None
+
+
+def read_bound_review(state_dir: str, report_path: Any, binding: Tuple[str, str, str]):
+    """Read a recorded review artifact and distinguish invalid input from invalid binding."""
+    from .accept_fs import _read_regular_bytes_nofollow
+
+    if report_path is None or report_path == "":
+        return None, None, "missing_verdict_file", "review receipt is missing its verdict path"
+    if not isinstance(report_path, str) or os.path.isabs(report_path) or report_path.startswith("~"):
+        return None, None, "invalid_report_file", "verdict path must be relative to the state directory"
+    path, _, err, detail = _validate_verdict_path(os.path.join(state_dir, report_path), state_dir=state_dir)
+    if err:
+        return None, None, "invalid_report_file", detail
+    raw, err = _read_regular_bytes_nofollow(Path(path), anchor_dir=Path(state_dir), max_bytes=1048576, reject_dir_symlinks=True)
+    if err:
+        reason = "missing_verdict_file" if err == "unreadable" and not os.path.lexists(path) else "invalid_report_file"
+        return None, path, reason, f"verdict file could not be read ({err})"
+    try:
+        doc, detail = _loads_json_strict(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        return None, path, "invalid_verdict_file", "verdict file must be UTF-8"
+    if doc is None:
+        return None, path, "invalid_verdict_file", detail
+    verdict, err, detail = _validate_strict_verdict(doc, expected_binding=binding)
+    return verdict, path, err, detail
+
+REVIEW_STOP_LOSS = "review stop-loss elapsed (12 minutes from first review)"
+MAX_REVIEW_ROUNDS = 3
+MALFORMED_VERDICT = frozenset({"invalid_verdict_file", "invalid_verdict_schema", "missing_verdict_file",
+                               "invalid_review_verdict", "invalid_review_verdict_size", "review_no_valid_verdict",
+                               "review_findings_invalid", "review_findings_unreadable"})
+
+
+class ReviewNeedsHuman(Exception):
+    pass
+
+
+class MalformedVerdict(Exception):
+    pass
+
+
+def review_time_remaining(deadline):
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ReviewNeedsHuman(REVIEW_STOP_LOSS)
+    return remaining
+
+
+@contextmanager
+def review_submit_lock(lock, time_left):
+    remaining = time_left()
+    acquired = lock.acquire() if remaining is None else lock.acquire(timeout=remaining)
+    if not acquired:
+        raise ReviewNeedsHuman(REVIEW_STOP_LOSS)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def review_budget_text(cfg_dir: str, placement: str, default: float, *, cap: float | None = None) -> str:
+    from . import policy
+
+    doc = policy.read_optional_config_object(Path(cfg_dir, "local-exec.json")) if placement != "local" else {}
+    rd = doc.get("remote_dispatch") if isinstance(doc.get("remote_dispatch"), dict) else {}
+    cand = rd.get("wait_timeout_s", doc.get("remote_wait_timeout_s"))
+    val = float(cand) if type(cand) in (int, float) and 0 < cand <= 86400.0 else default
+    if cap is not None: val = min(val, cap)
+    return f"{int(val)}s" if float(val).is_integer() else f"{val:g}s"
+
+
+def writer_revision(impl_id, sub, rec, wbad, remote_writer, repo, base_branch, risk, resolve_tip):
+    from . import dispatch, remote_dispatch
+
+    fam, wbase_raw, wrisk = rec.get("family") or sub.get("family"), rec.get("sha") or sub.get("sha"), str(sub.get("risk") or risk)
+    if remote_writer:
+        if not dispatch.remote_writer_ok(rec, wbad):
+            raise ReviewRejected(f"remote writer {impl_id} did not succeed in ledger (status={rec.get('status')!r}, exit_code={rec.get('exit_code')!r})")
+        branch = rec.get("branch") or sub.get("branch")
+        if branch in PROTECTED_DEFAULT_BRANCHES or branch == base_branch:
+            raise ReviewRejected(f"refusing default/base branch {branch!r} for {impl_id}")
+        if not (isinstance(fam, str) and fam and _is_valid_repo_name(repo) and _is_valid_branch_name(base_branch) and remote_dispatch.is_valid_task_branch(branch)):
+            raise ReviewRejected(f"ledger missing/invalid remote writer metadata for {impl_id}")
+        tip, wbase, wt = _normalize_git_sha(rec.get("commit") or sub.get("commit") or resolve_tip(branch)), _normalize_git_sha(wbase_raw), None
+        if not tip or not wbase:
+            raise ReviewRejected(f"ledger missing/invalid remote commit or base SHA for {impl_id}")
+    else:
+        tip, wt, wbase, branch = rec.get("commit"), sub.get("worktree_path"), wbase_raw, None
+        if wbad or rec.get("status") != "completed" or not all(isinstance(v, str) and v for v in (tip, wt, fam, wbase)):
+            raise ReviewRejected(f"ledger missing writer metadata for {impl_id}")
+    return tip, wbase, wt, branch, fam, wrisk
+
+
+def parse_driver_response(text: str) -> dict:
+    try:
+        obj = json.loads(text)
+    except (ValueError, RecursionError):
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def run_review_bounded(cmd, env, cwd, timeout, review_time_left) -> subprocess.CompletedProcess[str]:
+    remaining = review_time_left()
+    try:
+        if remaining is None:
+            return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=False, timeout=timeout)
+        # A CLI may have started children holding pipes or the ledger lock.
+        with subprocess.Popen(cmd, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as proc:
+            try:
+                out, err = proc.communicate(timeout=remaining if timeout is None else min(timeout, remaining))
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise
+        review_time_left()
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        review_time_left()
+        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+
+
+def collect_local_review_aware(orca_cmd: str, did: str, rfile: Path, poll_s: float, timeout_s: float, env: dict[str, str], verdict_ref: tuple[str, str, int] | None, *, run_ok, fail, review_time_left) -> None:
+    from . import dispatch, exec_local
+    from .accept_fs import _has_symlink_component
+
+    show_cmd = [orca_cmd, "orchestration", "worker-show", "--environment", "local", "--dispatch", did, "--json"]
+    deadline = time.monotonic() + timeout_s
+    while True:
+        res = parse_driver_response(run_ok(show_cmd, env, f"worker-show {did}", shlex.join(show_cmd))).get("result") or {}
+        state = str(res.get("state") or "")
+        if state.startswith(("succeeded", "failed", "stopped", "cancel")):
+            break
+        if time.monotonic() >= deadline:
+            fail(f"timed out waiting for {did} (state={state or 'unknown'})", shlex.join(show_cmd))
+        remaining = review_time_left()
+        time.sleep(min(poll_s, max(0.0, deadline - time.monotonic()), remaining if remaining is not None else poll_s))
+    limit = 50
+    inbox = [orca_cmd, "orchestration", "inbox", "--environment", "local", *(("--run", res["runId"]) if res.get("runId") else ()), "--limit", str(limit), "--full", "--json"]
+    doc = parse_driver_response(run_ok(inbox, env, f"inbox {did}", shlex.join(inbox)))
+    try:
+        payload = dispatch.worker_done_from_inbox(doc, did, limit)
+    except ValueError as exc:
+        fail(str(exc), shlex.join(inbox))
+    if verdict_ref:
+        try:
+            vp = exec_local.verdict_path_for(verdict_ref[0], verdict_ref[1], verdict_ref[1], verdict_ref[2])
+        except exec_local.ExecLocalError:
+            vp = ""
+        if payload.get("reportPath") in (None, "", vp):
+            if vp and os.path.isfile(vp) and not os.path.islink(vp):
+                payload["reportPath"] = vp
+            elif vp and not _has_symlink_component(vp) and not os.path.lexists(vp):
+                payload = verdictless_report(payload, did, fail)
+            else:
+                fail(f"review {verdict_ref[1]}: invalid_report_file at assigned verdict path")
+    write_json(rfile, payload)
+
+
+def write_json(path: Path, doc: dict) -> None:
+    from .exec_local_support import _atomic_write_bytes
+
+    _atomic_write_bytes(str(path), (json.dumps(doc, separators=(",", ":")) + "\n").encode("utf-8"))
+
+
+def verdictless_report(payload: dict, did: str, fail) -> dict:
+    from . import dispatch
+
+    # Record the confirmed worker exit and release its slot through the usual report command.
+    normalized, _, err = dispatch._normalize_worker_done_payload({k: v for k, v in payload.items() if k != "reportPath"}, expected_did=did)
+    if err or normalized is None:
+        fail(f"invalid_report_file: {err or 'expected worker_done'}")
+    return normalized
+
+
+def load_review_state(path: Path) -> dict:
+    from .accept_fs import _read_regular_bytes_nofollow
+
+    if not os.path.lexists(path):
+        return {}
+    raw, err = _read_regular_bytes_nofollow(path, max_bytes=1048576)
+    if err:
+        raise ReviewRejected(f"review state unreadable ({err})")
+    try:
+        state, _ = _loads_json_strict(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        state = None
+    if state is None or ("started" in state and (
+        type(state["started"]) not in (int, float) or not 0 < state["started"] < math.inf
+    )):
+        raise ReviewRejected("invalid review state")
+    return state
+
+
+class ReviewRejected(Exception):
+    pass
+
+
+def resume_review(state: dict, budget: float) -> float | None:
+    if state.get("status") == "needs_human":
+        raise ReviewNeedsHuman(state.get("reason") or "review stopped")
+    if state.get("status") == "rejected":
+        raise ReviewRejected(state.get("reason") or "review rejected")
+    if "started" in state and "approved_tip" not in state:
+        return time.monotonic() + min(budget, state["started"] + budget - time.time())
+    return None
+
+
+def start_review(path: Path, state: dict, tip: str, deadline: float | None, budget: float) -> float | None:
+    if "started" not in state:
+        deadline = time.monotonic() + budget
+        state["started"] = time.time()
+        write_json(path, state)
+    if state.get("approved_tip", tip) != tip:
+        raise ReviewNeedsHuman("writer tip changed after the review phase completed")
+    return deadline
+
+
+def _wait_for_blind_reviews(review_one, slots, time_left):
+    # Daemon threads let the coordinator stop even if a collector is stuck on a
+    # ledger lock. Every command still has the same deadline and kills its subprocess group.
+    def run(future, slot):
+        try:
+            future.set_result(review_one(slot))
+        except BaseException as exc:
+            future.set_exception(exc)
+
+    futures = []
+    for slot in slots:
+        future = Future()
+        Thread(target=run, args=(future, slot), daemon=True).start()
+        futures.append(future)
+    pending = wait(futures, timeout=time_left()).not_done
+    if pending:
+        # Give timed-out subprocess groups a bounded interval for cleanup.
+        wait(pending, timeout=0.2)
+        raise ReviewNeedsHuman(REVIEW_STOP_LOSS)
+    return [future.result() for future in futures]
+
+
+class ReviewBindingError(Exception):
+    pass
+
+
+def check_remote_review_binding(history, review, reason, config_dir, time_left):
+    """Recover the binding diagnostic when remote collect reports a generic invalid verdict."""
+    if reason != "invalid_review_verdict":
+        return
+    from . import cursor_cloud, dispatch, exec_local, orca_remote, remote_dispatch
+
+    submit, _, _ = dispatch.latest_node(history.read_events(), review)
+    repo, base, tip, branch = (submit.get(key) for key in ("repo", "sha", "commit", "branch"))
+    if not (_is_valid_repo_name(repo) and _normalize_git_sha(base) and _normalize_git_sha(tip)
+            and _is_valid_branch_name(branch) and submit.get("placement") != "local"):
+        return
+    remaining = time_left()
+    deadline = time.monotonic() + remaining if remaining is not None else None
+    commit, err = remote_dispatch._ls_remote_commit(repo, branch, config_dir=config_dir, git_runner=None, deadline=deadline)
+    if err or not commit:
+        time_left()
+        return
+    cfg = exec_local.load_local_exec_config(config_dir=config_dir)
+    url = cfg.repo_push_urls.get(repo)
+    if not _is_valid_push_url(url):
+        return
+
+    def git_runner(argv, *, cwd, env, timeout):
+        result = run_review_bounded(argv, env, cwd, timeout, time_left)
+        return result.returncode, result.stdout, result.stderr
+
+    raw, err, _ = cursor_cloud._verify_and_read_review_verdict(
+        cfg.git_cmd, url, branch, commit, tip, orca_remote.REVIEW_VERDICT_FILE,
+        history.state_dir, tuple(cfg.repos.values()), git_runner, DEFAULT_CMD_TIMEOUT_S,
+        push_credential=cfg.push_credential,
+    )
+    time_left()
+    if err or raw is None:
+        return
+    doc, _ = _loads_json_strict(raw.decode("utf-8", errors="replace"))
+    _, error, detail = _validate_strict_verdict(doc, expected_binding=(repo, base, tip))
+    if error == "invalid_binding":
+        raise ReviewBindingError(detail)
+
+
+def _reject_review(history, review, reason):
+    from . import dispatch
+
+    with history.exclusive_lock():
+        submit, _, retired = dispatch.latest_node(history.read_events(), review)
+        if not retired:
+            history.append({"type": "reject", "node": review, "reason": reason,
+                            **{key: submit[key] for key in ("attempt", "fence") if key in submit}})
+
+
+def review_revision(history, state_path, state, stem, binding, target, *, writer, writer_worktree,
+                    handed_at, data_level,
+                    goal, allowed_files, verify_commands, drive, deadline, task_context, time_left, budget):
+    """Drive and evaluate the current revision's review slots against a shared binding."""
+    from . import dispatch, exec_local
+
+    impl_id, risk, family = writer
+    repo, base, tip = binding
+    state_dir = history.state_dir
+    roles = ("blind_primary", "blind_secondary") if risk == "high" else (None,)
+    slots = [(f"{stem}-{role}" if role else stem, role) for role in roles]
+    retry_slot = state.get("retry_slot")
+    if any(review == retry_slot for review, _ in slots):
+        _reject_review(history, retry_slot, "invalid_verdict")
+        slots = [(f"{review}-verdict-retry" if review == retry_slot else review, role) for review, role in slots]
+    rubric = review_verdict_template(repo, base, tip)
+    primary_routed = Event()
+
+    def review_one(slot):
+        review, role = slot
+        task_context.review_deadline = deadline
+        handover = {
+            "item_ref": review, "repo": repo, "acceptance": [f"Review {impl_id} ({target}) and emit 5-key verdict json."],
+            "risk_tier": risk, "handed_at": handed_at, "kind": "review", "data_level": data_level, "base_sha": base,
+            "writer_node": {"id": impl_id, "type": "implement", "risk": risk, "actual_family": family, "mainline": impl_id},
+        }
+        if role is not None:
+            handover["review_role"] = role
+
+        def spec(attempt, placement):
+            path = exec_local.verdict_path_for(state_dir, review, review, attempt)
+            spec_target = f"{target} in {writer_worktree}" if writer_worktree else target
+            return (f"Goal: Review {spec_target} and write 5-key verdict json to {path}.\n{rubric}"
+                    f"Allowed files: {', '.join(allowed_files)}\nDeadline: {budget(placement)}\n"
+                    f"Task acceptance instructions:\n{goal}\nVerification commands:\n" + "\n".join(verify_commands) + "\n")
+
+        try:
+            # The route reserves the primary family before the secondary chooses its own.
+            if role == "blind_secondary" and not primary_routed.wait(timeout=time_left()):
+                raise ReviewNeedsHuman(REVIEW_STOP_LOSS)
+            try:
+                drive(review, handover, spec, primary_routed.set if role == "blind_primary" else None)
+            except ReviewBindingError as exc:
+                return None, None, "invalid_binding", str(exc)
+            _, receipt, bad = dispatch.latest_node(history.read_events(), review)
+            rc = receipt.get("exit_code")
+            if bad or receipt.get("status") != "completed" or (rc is not None and (type(rc) is not int or rc != 0)):
+                raise ReviewRejected(f"review {review} did not complete cleanly in ledger")
+            verdict, path, error, detail = read_bound_review(state_dir, receipt.get("report_path"), binding)
+            if error in MALFORMED_VERDICT:
+                raise MalformedVerdict(_redact_error_text(f"review {review}: invalid_report_file ({error}): {detail}"))
+            if verdict and receipt.get("reason") == "review_no_go" and verdict["verdict"].lower() in PASSING_VERDICTS:
+                raise ReviewRejected(f"review {review} conflicts with ledger")
+            return verdict, path, error, detail
+        except MalformedVerdict as exc:
+            return None, None, "malformed_verdict", str(exc)
+        finally:
+            if role == "blind_primary":
+                primary_routed.set()
+
+    outcomes = _wait_for_blind_reviews(review_one, slots, time_left) if len(slots) == 2 else [review_one(slots[0])]
+    time_left()
+    passed, rejected, malformed = [], [], []
+    for (review, _), (verdict, path, error, detail) in zip(slots, outcomes):
+        if error == "malformed_verdict":
+            malformed.append((review, detail))
+        elif error:
+            reason = _redact_error_text(f"review {review} invalid/mismatched verdict: {error}: {detail}")
+            if error == "invalid_binding":
+                _reject_review(history, review, error)
+                write_json(state_path, {**state, "status": "rejected", "reason": reason})
+            raise ReviewRejected(reason)
+        elif verdict["verdict"].lower() in PASSING_VERDICTS:
+            passed.append((review, verdict))
+        else:
+            text = verdict["verdict"]
+            if not text.startswith("reject: {"):
+                text = dispatch.review_feedback(state_dir, review, text)
+            rejected.append((review, path, text))
+    if malformed:
+        if retry_slot:
+            raise ReviewNeedsHuman(f"malformed verdict retry exhausted: {malformed[0][1]}")
+        state["retry_slot"] = malformed[0][0]
+        write_json(state_path, state)
+        return None, []
+    return passed, rejected
+
+
+def resume_review_rework(state_dir, rejection):
+    from . import dispatch
+
+    tip, feedback = dispatch.resume_rework(state_dir, rejection)
+    return tip, "\n".join(dict.fromkeys(feedback.split("\n")))
+
+
+def rework_revision(history, writer, submit, tip, branch, rejected, no_rework):
+    from . import dispatch
+
+    review, path, _ = rejected[0]
+    findings = "\n".join(dict.fromkeys(line for _, _, text in rejected for line in text.splitlines()))
+    reason = _redact_error_text(f"review {review} verdict NO-GO ({findings!r}); refusing to open PR")
+    if no_rework:
+        raise ReviewRejected(reason)
+    rounds = sum(e.get("node") == writer and e.get("reason") == "review_rework" for e in history.read_events())
+    if rounds >= MAX_REVIEW_ROUNDS - 1:
+        raise ReviewNeedsHuman(f"three reviewed revisions exhausted: {reason}; branch={branch or submit.get('branch')} verdict={path}\n{findings}")
+    dispatch.reject_for_rework(history, writer, submit, tip, path, review, other_reviews=rejected[1:])
+    return tip, f"\nReview findings:\n{findings}"
+
 
 def _validate_strict_model_identity(
     identity: Any,

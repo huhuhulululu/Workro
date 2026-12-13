@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -19,7 +20,7 @@ class BatchGuardrailTests(unittest.TestCase):
         self.driver = runpy.run_path(str(DRIVER))["main"].__globals__
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve()
+        self.root = Path(os.path.realpath(temp.name))
         self.args = ["--repo", "fixture", "--data-level", "normal", "--config-dir", str(self.root)]
 
     def run_batch(self, changes, expected):
@@ -33,6 +34,14 @@ class BatchGuardrailTests(unittest.TestCase):
             self.driver["main"](args)
         self.assertEqual(caught.exception.code, expected, errors.getvalue())
         return errors.getvalue()
+
+    def record_review(self, state_dir, base, tip):
+        report = state_dir / "reports" / "r1-rev.json"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps({"repo": "example/synth-repo", "base": base, "tip": tip,
+                                      "diff_sha256": "c" * 64, "verdict": "approve"}), encoding="utf-8")
+        ledger.Ledger(str(state_dir)).append({"type": "receipt", "node": "r1-rev", "status": "completed",
+                                              "exit_code": 0, "report_path": str(report.relative_to(state_dir))})
 
     def test_conflicts_reject_before_any_dispatch(self):
         for left, right, label in (
@@ -465,6 +474,8 @@ class BatchGuardrailTests(unittest.TestCase):
                             {"type": "submit", "node": "r1-impl", "attempt": 1, "fence": 1, "status": "submitted", "state": "submitted", "placement": "local", "family": "openai", "sha": base_sha, "worktree_path": str(repo_dir), "sample_ref": "ctx_ok"},
                             {"type": "receipt", "node": "r1-impl", "attempt": 1, "fence": 1, "status": "completed", "state": "completed", "exit_code": 0, "commit": tip_sha, "family": "openai", "sha": base_sha, "sample_ref": "ctx_ok"},
                         ])
+                    if complete_local and rc == 0 and nid == "r1-rev":
+                        self.record_review(state_dir, base_sha, tip_sha)
                     return subprocess.CompletedProcess(cmd, rc, json.dumps(payload), "")
                 return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
@@ -585,6 +596,7 @@ class BatchGuardrailTests(unittest.TestCase):
                             "exit_code": 1, "reason": reason, "lane": "review-1", "sample_ref": "ctx_rev_1", "node_type": "review", "placement": "agy_cloud",
                         })
                         return subprocess.CompletedProcess(cmd, 1, json.dumps({"status": "failed", "reason": reason, "outcome": "failed"}), "")
+                    self.record_review(state_dir, base_sha, tip_sha)
                     return subprocess.CompletedProcess(cmd, 0, json.dumps({"status": "completed", "reason": "pushed", "verdict": "GO"}), "")
                 return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
