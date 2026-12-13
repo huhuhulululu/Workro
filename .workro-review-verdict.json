@@ -1,0 +1,8 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "aed911cc19f44c69bed984c85896711fb4c3eae9",
+  "tip": "7d177e63bb2d9dbdd96746e3ac3162ba0b789fd0",
+  "diff_sha256": "38b017a36ef43a00dfc06288da1798cbe615e05f76d5c9c510aa722b49ad1355",
+  "verdict": "approve",
+  "findings": []
+}
