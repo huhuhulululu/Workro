@@ -126,6 +126,17 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
                      "End the commit message", "never push main", "do not open a PR"):
             self.assertIn(part, prompt)
 
+    def test_spec_acceptance_commands_reach_cloud_prompt(self):
+        self.spec["acceptance"] = ["python -m pytest -q tests/test_example.py", "python -m compileall -q src"]
+        self.spec["goal"] = ("Do the fixture work.\n\nAcceptance commands (run each from the repository root before pushing; all must pass):\n"
+                             "- python -m pytest -q tests/test_example.py\n- python -m compileall -q src\n\n"
+                             "Commit trailer (required): Workro-Attempt-UUID: fixture-attempt")
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        prompt = json.loads(self.record.read_text(encoding="utf-8"))["args"][1]
+        for command in self.spec["acceptance"]:
+            self.assertIn(f"- {command}", prompt)
+
     def test_catalog_model_is_not_forwarded(self):
         self.spec["model"] = "claude-sonnet-4-6"
         result = self.dispatch()

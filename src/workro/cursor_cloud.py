@@ -160,10 +160,25 @@ def _parse_dispatch_stdout(stdout: str, expected_branch: str) -> Tuple[Optional[
     if not aid or not _valid_agent_id(aid): return None, None, ("missing_cursor_agent" if not aid else "invalid_cursor_agent")
     if not br or br != expected_branch or not accept._is_valid_branch_name(br) or exec_local._contains_sensitive_ledger_value(br): return aid, None, ("missing_cursor_branch" if not br else "invalid_cursor_branch")
     return (aid, None, ("missing_cursor_url" if not url else "invalid_cursor_url")) if (not url or not url.startswith(("https://", "http://")) or any(ord(c) < 33 for c in url)) else (aid, br, None)
-def _claude_spec_document(dispatch: exec_local.DispatchRecord, start_sha: str, branch: str, prompt: str, *, attempt_uuid: Optional[str] = None) -> str:
+def _claude_acceptance_commands(dispatch: exec_local.DispatchRecord, handover, node) -> Tuple[Tuple[str, ...], Optional[str]]:
+    """Explicit handover acceptance commands for a Claude writer, picked like the remote header (node first, verify_commands before acceptance)."""
+    if dispatch.node_type == "review": return (), None
+    pick = lambda k: (node.get(k) if isinstance(node, Mapping) and node.get(k) else None) or (handover.get(k) if isinstance(handover, Mapping) and handover.get(k) else None)
+    for key in ("verify_commands", "acceptance"):
+        raw = pick(key)
+        if raw is None: continue
+        if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)) or any(not isinstance(v, str) for v in raw): return (), "invalid_verify_commands"
+        cmds = tuple(v.strip() for v in raw if v.strip())
+        if any("\x00" in c or "\n" in c or "\r" in c or exec_local._contains_secret_shape(c) for c in cmds): return (), "invalid_verify_commands"
+        if cmds: return cmds, None
+    return (), None
+def _claude_spec_document(dispatch: exec_local.DispatchRecord, start_sha: str, branch: str, prompt: str, *, attempt_uuid: Optional[str] = None, acceptance: Sequence[str] = ()) -> str:
     sample = DEFAULT_SAMPLE_LINE.split("：", 1)[-1]
-    goal = f"{prompt}\n\nCommit trailer (required): {CLAUDE_ATTEMPT_TRAILER_KEY}: {attempt_uuid}" if attempt_uuid else prompt
+    goal = prompt + ("\n\nAcceptance commands (run each from the repository root before pushing; all must pass):\n" + "\n".join(f"- {c}" for c in acceptance) if acceptance else "")
+    goal = f"{goal}\n\nCommit trailer (required): {CLAUDE_ATTEMPT_TRAILER_KEY}: {attempt_uuid}" if attempt_uuid else goal
     doc: Dict[str, Any] = {"repo": dispatch.target_repo_key, "model": dispatch.model, "sample": sample, "base": start_sha, "branch_out": branch, "goal": goal, "write": list(dispatch.owned_files), "agent": "claude"}
+    if acceptance:
+        doc["acceptance"] = list(acceptance)
     if attempt_uuid:
         doc["attempt_uuid"] = attempt_uuid
     return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
@@ -751,7 +766,10 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             rv_err = ("invalid_wait_timeout_s" if not remote_dispatch._valid_wait_timeout(eff_wait_t) else "invalid_review_node_type" if dispatch.node_type != "review" else "missing_repo" if not _valid_review_repo(dispatch.target_repo_key) else "invalid_receipt_sha" if not _valid_canonical_sha(review_spec["receipt_sha"]) else "invalid_branch_to_review" if not _valid_review_branch_arg(review_spec["branch_to_review"]) else "invalid_verdict_file" if not _valid_verdict_filename(review_spec["verdict_file"]) else "invalid_cursor_base" if not _valid_review_base(eff_b) else None)
         err = ("invalid_timeout" if not vm_adapter._valid_timeout(eff_t) else "invalid_cursor_placement" if placement not in _CLOUD_ROWS else "invalid_cursor_agent" if (placement == PLACEMENT and dispatch.agent != "cursor") else "invalid_claude_agent" if (claude and dispatch.agent != "claude") else "invalid_cursor_model" if (placement == PLACEMENT and not _valid_cursor_model(dispatch.model)) else "invalid_claude_model" if (claude and not _valid_claude_model(dispatch.model, config_dir)) else "ledger_unreadable" if block == "ledger_unreadable" else "data_level_local_only" if remote_dispatch._is_restricted(handover, node, events, dispatch.node_id) else (cfg_err or lcfg_err or "invalid_exec_config") if (cfg_err or lcfg_err or not cfg or not lcfg) else rv_err if rv_err else "missing_repo" if not dispatch.target_repo_key else "missing_base_sha" if not _valid_sha(dispatch.base_sha) else "missing_push_url" if not accept._is_valid_push_url(url) else "invalid_cursor_base" if (not claude and eff_b is not None and not remote_dispatch._valid_tok(eff_b)) else "invalid_claude_base" if (claude and eff_b is not None and not remote_dispatch._valid_tok(eff_b)) else "invalid_purpose" if (not exec_local._is_canonical_str(eff_p) or "\n" in eff_p or "\r" in eff_p or exec_local._contains_secret_shape(eff_p)) else f"{reason_prefix}_retry_cap" if prior_n >= MAX_RETRIES_PER_NODE else claude_fence_err or block or claim_err or (pre_submit_check() if pre_submit_check else None) or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["dispatch_script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, eff_b or "", eff_p, *extra_sec)) else None))
         if err: return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=(err in (block, claude_fence_err, "prior_attempt_pending_claim") and err != "ledger_unreadable"), reason=err), out_info
+        claude_acceptance: Tuple[str, ...] = ()
         if claude_writer:
+            claude_acceptance, acc_err = _claude_acceptance_commands(dispatch, handover, node)
+            if acc_err: return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=acc_err), out_info
             plane_err = _claude_plane_refusal(dispatch, config_dir)
             if plane_err == "invalid_claude_lane_contract":
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=plane_err), out_info
@@ -809,7 +827,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
                 if lane_contract.validate_attempt(attempt_rec) is not None or lane_contract.validate_lease(lease_rec) is not None:
                     return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="invalid_claude_lane_contract"), out_info
             prompt_text = (compose_cloud_review_prompt(repo=dispatch.target_repo_key, base=eff_b, branch_to_review=review_spec["branch_to_review"], receipt_sha=review_spec["receipt_sha"], nonce=out_info["nonce"], verdict_file=review_spec["verdict_file"]) if review_spec is not None else _compose_prompt(dispatch, handover, node, events))
-            if claude_writer: prompt_text = _claude_spec_document(dispatch, start_sha or "", expected_br, prompt_text, attempt_uuid=(attempt_rec.attempt_token if attempt_rec is not None else None))
+            if claude_writer: prompt_text = _claude_spec_document(dispatch, start_sha or "", expected_br, prompt_text, attempt_uuid=(attempt_rec.attempt_token if attempt_rec is not None else None), acceptance=claude_acceptance)
             spec_file = exec_local._write_spec_file(state_dir, dataclasses.replace(dispatch, spec_text=prompt_text), readonly_review=(dispatch.node_type == "review" and review_spec is None))
             os.makedirs(os.path.dirname(claim_file), mode=0o700, exist_ok=True)
             if not remote_adapter._write_json(pathlib.Path(claim_file), {"state": "write_ahead", "node": dispatch.node_id, "task": dispatch.task_id, "attempt": dispatch.attempt_id, "entry": exec_local._entry_binding_tag(cfg["dispatch_script"])}, exclusive=True): raise FileExistsError(claim_file)
