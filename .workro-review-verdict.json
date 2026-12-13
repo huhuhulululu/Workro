@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "0bf1fbe684ffacacce541b9e1acfea25ae22eb40",
+  "tip": "f5270502181f6fb38877594f98547fd381b5735c",
+  "diff_sha256": "58eeb370580f1c4d784e717e8077807128c8c5417dbe7cfa81b8c3aa85d9e724",
+  "verdict": "{\"findings\":[{\"location\":\"src/workro/exec_local_config.py:277\",\"invariant\":\"Edits stay inside the allowed file list. Another file may change only after stopping to ask with its exact path and reason.\",\"reproducer\":\"git diff --name-status 0bf1fbe684ffacacce541b9e1acfea25ae22eb40..f5270502181f6fb38877594f98547fd381b5735c reports M src/workro/exec_local_config.py and M src/workro/exec_local_validate.py. Neither path is allowed. exec_local_config.py:277 binds an agent-vm receipt, and exec_local_validate.py accepts agent vm for instabox-vm at placement vm_pro.\"}]}"
+}
