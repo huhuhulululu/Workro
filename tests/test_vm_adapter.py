@@ -1205,5 +1205,585 @@ class AdapterRunAndLegacyKeyGuardTests(unittest.TestCase):
             self.assertFalse(res_empty.ambiguous)
 
 
+def _git(repo: Path, *args: str, env=None) -> str:
+    import subprocess as _sp
+    base_env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "GIT_AUTHOR_NAME": "Workro Test",
+        "GIT_AUTHOR_EMAIL": "workro-test.invalid",
+        "GIT_COMMITTER_NAME": "Workro Test",
+        "GIT_COMMITTER_EMAIL": "workro-test.invalid",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    if env:
+        base_env.update(env)
+    proc = _sp.run(
+        ["git", "-C", str(repo), *args],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_test_git_repos(root: Path):
+    """Create a bare remote origin and a base repo with one clean initial commit."""
+    import subprocess as _sp
+    bare = root / "origin.git"
+    base = root / "base-repo"
+    bare.mkdir()
+    base.mkdir()
+    _sp.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    _git(base, "init", "-q", "-b", "main")
+    (base / "src").mkdir()
+    (base / "src" / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    _git(base, "add", "src/app.py")
+    _git(base, "commit", "-q", "-m", "initial")
+    base_sha = _git(base, "rev-parse", "HEAD")
+    _git(base, "remote", "add", "origin", str(bare))
+    _git(base, "push", "-q", "origin", "main")
+    return bare, base, base_sha
+
+
+class VMWriterLaneRequirementsTests(unittest.TestCase):
+    def test_vm_suitability_filter_refuses_shell_and_test_heavy_tasks_with_typed_reason(self):
+        from workro.lane_contract import Attempt
+        from workro.vm_adapter import (
+            VM_SUITABILITY_REFUSAL_REASONS,
+            VMSuitabilityResult,
+            VMWriterAdapter,
+            check_vm_suitability,
+        )
+
+        clean = check_vm_suitability({
+            "task_text": "Refactor helper function parse_name in src/app.py",
+            "verify_commands": ["python3 -m py_compile src/app.py"],
+            "data_level": "normal",
+        })
+        self.assertIsInstance(clean, VMSuitabilityResult)
+        self.assertTrue(clean.suitable)
+        self.assertIsNone(clean.reason)
+        self.assertFalse(clean.fallthrough)
+
+        verify_heavy = [
+            ["bash tests/smoke-vm.sh"],
+            ["PYTHONPATH=src python3 -m pytest tests/test_vm_adapter.py -q"],
+            ["python3 -m unittest discover -s tests"],
+            ["npm test"],
+            ["docker compose up --exit-code-from test"],
+            ["sh -c 'echo hi && false'"],
+        ]
+        for cmds in verify_heavy:
+            with self.subTest(verify_commands=cmds):
+                res = check_vm_suitability({"task_text": "Small edit", "verify_commands": cmds})
+                self.assertFalse(res.suitable)
+                self.assertEqual(res.reason, "vm_unsuitable_verify_env")
+                self.assertIn(res.reason, VM_SUITABILITY_REFUSAL_REASONS)
+                self.assertTrue(res.fallthrough)
+                self.assertTrue(res.matched_signals)
+
+        text_heavy = [
+            "Run the full test suite and verify docker container startup",
+            "Needs a bash 3.2 shell-heavy environment with bats and shellcheck",
+            "Execute playwright e2e integration tests in headless browser",
+        ]
+        for txt in text_heavy:
+            with self.subTest(task_text=txt):
+                res = check_vm_suitability({"task_text": txt, "verify_commands": []})
+                self.assertFalse(res.suitable)
+                self.assertEqual(res.reason, "vm_unsuitable_task_env")
+                self.assertIn(res.reason, VM_SUITABILITY_REFUSAL_REASONS)
+                self.assertTrue(res.fallthrough)
+                self.assertTrue(res.matched_signals)
+
+        restricted = check_vm_suitability({"task_text": "Edit", "data_level": "restricted"})
+        self.assertFalse(restricted.suitable)
+        self.assertEqual(restricted.reason, "vm_unsuitable_data_level")
+        self.assertTrue(restricted.fallthrough)
+
+        heavy_kind = check_vm_suitability({"task_text": "Edit", "kind": "full_suite"})
+        self.assertFalse(heavy_kind.suitable)
+        self.assertEqual(heavy_kind.reason, "vm_unsuitable_task_kind")
+        self.assertTrue(heavy_kind.fallthrough)
+
+        bad_spec = check_vm_suitability(123)
+        self.assertFalse(bad_spec.suitable)
+        self.assertEqual(bad_spec.reason, "invalid_task_spec")
+        self.assertTrue(bad_spec.fallthrough)
+
+        # Unsuitable task makes zero lease/provider calls and returns typed fallthrough refusal.
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            bare, base, base_sha = _init_test_git_repos(root)
+            cfg_dir, _, state_dir = _write_fake_entry(root, [
+                (0, json.dumps({"status": "leased", "handle": "h-never"})),
+            ])
+            writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir))
+            attempt = Attempt("instabox-vm", "task-heavy", 1, base_sha, 200.0, 100.0, "tok-1")
+            res = writer.execute(
+                attempt,
+                task={"task_text": "Edit", "verify_commands": ["pytest -q"]},
+                branch_out="workro/task-heavy-a1-f1",
+                base_repo=base,
+                push_url=str(bare),
+                now_fn=lambda: 110.0,
+            )
+            self.assertEqual(res.status, "refused")
+            self.assertEqual(res.reason, "vm_unsuitable_verify_env")
+            self.assertTrue(res.fallthrough)
+            self.assertFalse(res.global_abort)
+            self.assertEqual(_read_calls(state_dir), [])
+
+    def test_tier_m_turn_budget_is_40_and_forwarded_to_writer(self):
+        from workro.lane_contract import Attempt
+        from workro.vm_adapter import (
+            VM_WRITER_TIER_M_TURNS,
+            VMWriterAdapter,
+            resolve_writer_turn_budget,
+        )
+
+        self.assertEqual(VM_WRITER_TIER_M_TURNS, 40)
+        self.assertEqual(resolve_writer_turn_budget("M"), 40)
+        self.assertEqual(resolve_writer_turn_budget("M", requested_turns=40), 40)
+        self.assertEqual(resolve_writer_turn_budget("M", requested_turns=25), 25)
+        for bad in (0, -1, True, 41, 100, "40"):
+            with self.subTest(bad_turns=bad):
+                with self.assertRaises(ValueError):
+                    resolve_writer_turn_budget("M", requested_turns=bad)
+        for bad_tier in ("", "XL", None, 2):
+            with self.subTest(bad_tier=bad_tier):
+                with self.assertRaises(ValueError):
+                    resolve_writer_turn_budget(bad_tier)
+
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            bare, base, base_sha = _init_test_git_repos(root)
+            patch_text = (
+                "diff --git a/src/app.py b/src/app.py\n"
+                "--- a/src/app.py\n"
+                "+++ b/src/app.py\n"
+                "@@ -1,2 +1,2 @@\n"
+                " def greet():\n"
+                "-    return 'hi'\n"
+                "+    return 'hello'\n"
+            )
+            cfg_dir, _, state_dir = _write_fake_entry(root, [
+                (0, json.dumps({"status": "leased", "handle": "h-m40"})),
+                (0, json.dumps({"status": "exited", "exit_code": 0, "stdout": json.dumps({"patch": patch_text})})),
+                (0, json.dumps({"status": "released"})),
+            ])
+            writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir), tier="M")
+            self.assertEqual(writer.turn_budget, 40)
+            attempt = Attempt("instabox-vm", "task-m", 1, base_sha, 200.0, 100.0, "tok-m")
+            res = writer.execute(
+                attempt,
+                task={"task_text": "Change greet return value", "verify_commands": ["python3 -m py_compile src/app.py"]},
+                branch_out="workro/task-m-a1-f1",
+                base_repo=base,
+                push_url=str(bare),
+                now_fn=lambda: 110.0,
+            )
+            self.assertEqual(res.status, "succeeded")
+            self.assertEqual(res.turn_budget, 40)
+            calls = _read_calls(state_dir)
+            self.assertIn("[--max-turns][40]", calls[0])
+            self.assertIn("[--max-turns][40]", calls[1])
+
+    def test_unique_vm_task_id_per_retry_avoids_legacy_dedup_rc2(self):
+        from workro.lane_contract import Attempt
+        from workro.vm_adapter import MAX_VM_TASK_ID_LEN, VMWriterAdapter, build_vm_task_id
+
+        id_a1_f1 = build_vm_task_id("task-dup", attempt=1, fence=1)
+        id_a2_f1 = build_vm_task_id("task-dup", attempt=2, fence=1)
+        id_a1_f2 = build_vm_task_id("task-dup", attempt=1, fence=2)
+        id_a2_f2 = build_vm_task_id("task-dup", attempt=2, fence=2)
+        self.assertEqual(len({id_a1_f1, id_a2_f1, id_a1_f2, id_a2_f2}), 4)
+        self.assertEqual(id_a1_f1, build_vm_task_id("task-dup", attempt=1, fence=1))
+
+        long_base = "very-long-task-identifier-" + ("x" * 60)
+        long_1 = build_vm_task_id(long_base, attempt=1, fence=1)
+        long_2 = build_vm_task_id(long_base, attempt=2, fence=1)
+        long_3 = build_vm_task_id(long_base, attempt=1, fence=2)
+        self.assertLessEqual(len(long_1), MAX_VM_TASK_ID_LEN)
+        self.assertLessEqual(len(long_2), MAX_VM_TASK_ID_LEN)
+        self.assertLessEqual(len(long_3), MAX_VM_TASK_ID_LEN)
+        self.assertEqual(len({long_1, long_2, long_3}), 3)
+
+        # Fake entry enforcing legacy dedup: identical --task-id returns rc=2, distinct retry succeeds.
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            bare, base, base_sha = _init_test_git_repos(root)
+            seen_file = root / "seen_tasks.log"
+            entry = root / "dedup-entry"
+            patch_text = (
+                "diff --git a/src/app.py b/src/app.py\n"
+                "--- a/src/app.py\n"
+                "+++ b/src/app.py\n"
+                "@@ -1,2 +1,2 @@\n"
+                " def greet():\n"
+                "-    return 'hi'\n"
+                "+    return 'retry-ok'\n"
+            )
+            patch_json = json.dumps({"status": "exited", "exit_code": 0, "stdout": json.dumps({"patch": patch_text})})
+            entry.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                'cmd="$1"; shift\n'
+                'tid=""\n'
+                'prev=""\n'
+                'for a in "$@"; do\n'
+                '  if [ "$prev" = "--task-id" ]; then tid="$a"; fi\n'
+                '  prev="$a"\n'
+                "done\n"
+                'case "$cmd" in\n'
+                "  acquire)\n"
+                f'    if [ -f "{seen_file}" ] && grep -Fxq "$tid" "{seen_file}"; then\n'
+                '      printf \'{"status":"denied","reason":"duplicate_task_id"}\\n\'\n'
+                "      exit 2\n"
+                "    fi\n"
+                f'    printf \'%s\\n\' "$tid" >> "{seen_file}"\n'
+                '    printf \'{"status":"leased","handle":"h-%s"}\\n\' "$tid"\n'
+                "    exit 0 ;;\n"
+                "  run)\n"
+                f"    printf '%s\\n' {json.dumps(patch_json)}\n"
+                "    exit 0 ;;\n"
+                "  release)\n"
+                '    printf \'{"status":"released"}\\n\'\n'
+                "    exit 0 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            entry.chmod(0o755)
+            cfg_dir = root / "cfg"
+            cfg_dir.mkdir()
+            (cfg_dir / "config.json").write_text(json.dumps({"vm_lease_entry": str(entry)}), encoding="utf-8")
+
+            writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir))
+            task_doc = {"task_text": "Update greet", "verify_commands": []}
+            a1 = Attempt("instabox-vm", "task-dup", 1, base_sha, 200.0, 100.0, "tok-1")
+            r1 = writer.execute(a1, task=task_doc, branch_out="workro/task-dup-a1-f1", base_repo=base, push_url=str(bare), fence=1, now_fn=lambda: 110.0)
+            self.assertEqual(r1.status, "succeeded")
+
+            # Legitimate retry with attempt=2 gets a unique task_id and does NOT hit dedup rc=2.
+            a2 = Attempt("instabox-vm", "task-dup", 2, base_sha, 300.0, 200.0, "tok-2")
+            r2 = writer.execute(a2, task=task_doc, branch_out="workro/task-dup-a2-f1", base_repo=base, push_url=str(bare), fence=1, now_fn=lambda: 210.0)
+            self.assertEqual(r2.status, "succeeded")
+
+            # Legitimate retry with new fence=2 on same attempt=1 also gets a unique task_id.
+            a3 = Attempt("instabox-vm", "task-dup", 1, base_sha, 400.0, 300.0, "tok-3")
+            r3 = writer.execute(a3, task=task_doc, branch_out="workro/task-dup-a1-f2", base_repo=base, push_url=str(bare), fence=2, now_fn=lambda: 310.0)
+            self.assertEqual(r3.status, "succeeded")
+
+            # Exact same (task_id, attempt, fence) still triggers legacy dedup rc=2.
+            a_dup = Attempt("instabox-vm", "task-dup", 1, base_sha, 500.0, 400.0, "tok-4")
+            r_dup = writer.execute(a_dup, task=task_doc, branch_out="workro/task-dup-a1-f1", base_repo=base, push_url=str(bare), fence=1, now_fn=lambda: 410.0)
+            self.assertEqual(r_dup.status, "denied")
+            self.assertEqual(r_dup.reason, "duplicate_task_id")
+
+    def test_vm_writer_exports_commit_pushes_branch_out_and_records_receipt(self):
+        from workro.lane_contract import Attempt, Receipt, reconcile, validate_lease, validate_receipt
+        from workro.vm_adapter import VMWriteReceipt, VMWriterAdapter
+
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            bare, base, base_sha = _init_test_git_repos(root)
+
+            # Simulate a commit made inside the VM and exported as a git bundle.
+            vm_clone = root / "vm-clone"
+            _git(root, "clone", "-q", str(base), str(vm_clone))
+            (vm_clone / "src" / "app.py").write_text("def greet():\n    return 'from-vm'\n", encoding="utf-8")
+            _git(vm_clone, "add", "src/app.py")
+            _git(vm_clone, "commit", "-q", "-m", "vm writer edit")
+            expected_sha = _git(vm_clone, "rev-parse", "HEAD")
+            bundle_path = root / "vm-out.bundle"
+            _git(vm_clone, "bundle", "create", str(bundle_path), f"{base_sha}..HEAD")
+
+            cfg_dir, _, _ = _write_fake_entry(root, [
+                (0, json.dumps({"status": "leased", "handle": "h-deliv"})),
+                (0, json.dumps({"status": "exited", "exit_code": 0, "stdout": json.dumps({"bundle_path": str(bundle_path)})})),
+                (0, json.dumps({"status": "released"})),
+            ])
+            writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir))
+            attempt = Attempt("instabox-vm", "task-deliv", 1, base_sha, 200.0, 100.0, "tok-deliv")
+            branch_out = "workro/task-deliv-a1-f1"
+            res = writer.execute(
+                attempt,
+                task={"task_text": "Update greeting", "verify_commands": []},
+                branch_out=branch_out,
+                base_repo=base,
+                push_url=str(bare),
+                owned_files=["src/app.py"],
+                now_fn=lambda: 120.0,
+            )
+            self.assertEqual(res.status, "succeeded")
+            self.assertIsInstance(res.receipt, VMWriteReceipt)
+            self.assertIsInstance(res.receipt, Receipt)
+            self.assertIsNone(validate_lease(res.contract_lease))
+            self.assertIsNone(validate_receipt(res.receipt, attempt))
+            self.assertEqual(res.receipt.branch, branch_out)
+            self.assertEqual(res.receipt.sha, expected_sha)
+            self.assertEqual(res.receipt.head_sha, expected_sha)
+            self.assertEqual(res.receipt.base_sha, base_sha)
+            self.assertEqual(
+                reconcile([attempt], [res.contract_lease], [res.receipt], 125.0),
+                {attempt.attempt_token: "done"},
+            )
+            # Verify the bare remote actually received branch_out at expected_sha.
+            pushed_sha = _git(bare, "rev-parse", f"refs/heads/{branch_out}")
+            self.assertEqual(pushed_sha, expected_sha)
+
+            # Negative control: protected default branch_out refused with zero push.
+            cfg_dir2, _, state_dir2 = _write_fake_entry(root, [
+                (0, json.dumps({"status": "leased", "handle": "h-prot"})),
+                (0, json.dumps({"status": "exited", "exit_code": 0, "stdout": json.dumps({"bundle_path": str(bundle_path)})})),
+                (0, json.dumps({"status": "released"})),
+            ], name="prot-entry")
+            writer2 = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir2))
+            attempt2 = Attempt("instabox-vm", "task-prot", 1, base_sha, 200.0, 100.0, "tok-prot")
+            res_prot = writer2.execute(
+                attempt2,
+                task={"task_text": "Update greeting", "verify_commands": []},
+                branch_out="main",
+                base_repo=base,
+                push_url=str(bare),
+                now_fn=lambda: 120.0,
+            )
+            self.assertEqual(res_prot.status, "rejected")
+            self.assertEqual(res_prot.reason, "protected_branch_forbidden")
+            self.assertEqual(_read_calls(state_dir2), [])
+            self.assertEqual(_git(bare, "rev-parse", "refs/heads/main"), base_sha)
+
+    def test_precheck_t06_clean_patch_passes_and_dirty_patch_fails(self):
+        from workro.vm_adapter import precheck_vm_patch
+
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            _, base, base_sha = _init_test_git_repos(root)
+
+            # 1. Legacy T06 regression: clean patch touching normal source file with NO legacy smoke-*.sh must PASS.
+            clean_patch = (
+                "diff --git a/src/app.py b/src/app.py\n"
+                "--- a/src/app.py\n"
+                "+++ b/src/app.py\n"
+                "@@ -1,2 +1,3 @@\n"
+                " def greet():\n"
+                "+    # clean change\n"
+                "     return 'hi'\n"
+            )
+            res_clean = precheck_vm_patch(base, base_sha=base_sha, patch_text=clean_patch, owned_files=["src/app.py"])
+            self.assertTrue(res_clean.ok, res_clean)
+            self.assertTrue(res_clean.smokes_skipped)
+            self.assertEqual(res_clean.changed_files, ("src/app.py",))
+
+            # 2. Clean shell script with indented comment mentioning timeout and --timeout flag must PASS.
+            clean_sh = (
+                "diff --git a/scripts/helper.sh b/scripts/helper.sh\n"
+                "new file mode 100644\n"
+                "--- /dev/null\n"
+                "+++ b/scripts/helper.sh\n"
+                "@@ -0,0 +1,5 @@\n"
+                "+#!/bin/sh\n"
+                "+run_it() {\n"
+                "+  # timeout and flock are handled by caller\n"
+                "+  printf '%s\\n' \"--timeout 30\"\n"
+                "+}\n"
+            )
+            res_sh = precheck_vm_patch(base, base_sha=base_sha, patch_text=clean_sh)
+            self.assertTrue(res_sh.ok, res_sh)
+
+            # 3. Negative controls: syntax error, conflict markers, GNU/bash32 trap, out-of-scope file, bad patch.
+            bad_py = (
+                "diff --git a/src/app.py b/src/app.py\n"
+                "--- a/src/app.py\n"
+                "+++ b/src/app.py\n"
+                "@@ -1,2 +1,2 @@\n"
+                " def greet():\n"
+                "-    return 'hi'\n"
+                "+    return (\n"
+            )
+            self.assertFalse(precheck_vm_patch(base, base_sha=base_sha, patch_text=bad_py).ok)
+
+            conflict_patch = (
+                "diff --git a/src/app.py b/src/app.py\n"
+                "--- a/src/app.py\n"
+                "+++ b/src/app.py\n"
+                "@@ -1,2 +1,5 @@\n"
+                " def greet():\n"
+                "+<<<<<<< HEAD\n"
+                "     return 'hi'\n"
+                "+=======\n"
+                "+    return 'bye'\n"
+                "+>>>>>>> other\n"
+            )
+            self.assertFalse(precheck_vm_patch(base, base_sha=base_sha, patch_text=conflict_patch).ok)
+
+            bad_sh = (
+                "diff --git a/scripts/bad.sh b/scripts/bad.sh\n"
+                "new file mode 100644\n"
+                "--- /dev/null\n"
+                "+++ b/scripts/bad.sh\n"
+                "@@ -0,0 +1,3 @@\n"
+                "+#!/bin/bash\n"
+                "+declare -A map\n"
+                "+readlink -f /tmp\n"
+            )
+            self.assertFalse(precheck_vm_patch(base, base_sha=base_sha, patch_text=bad_sh).ok)
+
+            res_oos = precheck_vm_patch(base, base_sha=base_sha, patch_text=clean_patch, owned_files=["src/other.py"])
+            self.assertFalse(res_oos.ok)
+            self.assertEqual(res_oos.reason, "out_of_scope")
+
+            res_unapply = precheck_vm_patch(base, base_sha=base_sha, patch_text="diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1,2 +1,2 @@\n-nonexistent\n+boom\n")
+            self.assertFalse(res_unapply.ok)
+            self.assertEqual(res_unapply.reason, "patch_apply_failed")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX signals and process groups required")
+    def test_writer_contract_deadline_and_sigterm_cleanup(self):
+        from workro.lane_contract import Attempt, lane_may_go_live
+        from workro.vm_adapter import VM_WRITER_LANE_CONTRACT, VMWriterAdapter
+
+        allowed, reason = lane_may_go_live(VM_WRITER_LANE_CONTRACT)
+        self.assertTrue(allowed, reason)
+
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            bare, base, base_sha = _init_test_git_repos(root)
+
+            # 1. Invalid attempt rejected fail-closed with 0 entry calls.
+            cfg_dir, _, state_dir = _write_fake_entry(root, [
+                (0, json.dumps({"status": "leased", "handle": "h-bad"})),
+            ])
+            writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir))
+            bad_attempt = Attempt("instabox-vm", "task-1", 0, base_sha, 200.0, 100.0, "tok-bad")
+            r_bad = writer.execute(
+                bad_attempt,
+                task={"task_text": "Edit", "verify_commands": []},
+                branch_out="workro/task-1-a1-f1",
+                base_repo=base,
+                push_url=str(bare),
+                now_fn=lambda: 110.0,
+            )
+            self.assertEqual(r_bad.status, "rejected")
+            self.assertEqual(r_bad.reason, "invalid_attempt")
+            self.assertEqual(_read_calls(state_dir), [])
+
+            # 2. Expired deadline fails immediately with 0 entry calls.
+            exp_attempt = Attempt("instabox-vm", "task-exp", 1, base_sha, 105.0, 100.0, "tok-exp")
+            r_exp = writer.execute(
+                exp_attempt,
+                task={"task_text": "Edit", "verify_commands": []},
+                branch_out="workro/task-exp-a1-f1",
+                base_repo=base,
+                push_url=str(bare),
+                now_fn=lambda: 105.0,
+            )
+            self.assertEqual(r_exp.status, "timeout")
+            self.assertEqual(r_exp.reason, "deadline_exceeded")
+            self.assertEqual(_read_calls(state_dir), [])
+
+            # 3. SIGTERM during active run kills grandchild process group and releases lease cleanly.
+            helper_py = root / "sigterm_gc.py"
+            helper_py.write_text(
+                "import fcntl, os, sys, time\n"
+                "lock_p, pid_p = sys.argv[1], sys.argv[2]\n"
+                "fd = os.open(lock_p, os.O_CREAT | os.O_RDWR, 0o600)\n"
+                "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+                "with open(pid_p, 'w', encoding='utf-8') as fh:\n"
+                "    fh.write(str(os.getpid()))\n"
+                "    fh.flush()\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            lock_path = root / "sig.lock"
+            pid_path = root / "sig.pid"
+            calls_log = root / "sig.calls"
+            entry = root / "sigterm-entry"
+            entry.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                f'printf \'%s\\n\' "$1" >> "{calls_log}"\n'
+                'case "$1" in\n'
+                '  acquire) printf \'{"status":"leased","handle":"h-sig"}\\n\'; exit 0 ;;\n'
+                "  run)\n"
+                f'    "{sys.executable}" "{helper_py}" "{lock_path}" "{pid_path}" </dev/null >/dev/null 2>&1 &\n'
+                f'    while [ ! -s "{pid_path}" ]; do sleep 0.01; done\n'
+                "    exec sleep 60 ;;\n"
+                '  release) printf \'{"status":"released"}\\n\'; exit 0 ;;\n'
+                "esac\n",
+                encoding="utf-8",
+            )
+            entry.chmod(0o755)
+            sig_cfg = root / "sig-cfg"
+            sig_cfg.mkdir()
+            (sig_cfg / "config.json").write_text(json.dumps({"vm_lease_entry": str(entry)}), encoding="utf-8")
+
+            orig_handler = signal.getsignal(signal.SIGTERM)
+            gc_pid = None
+
+            def _send_sigterm_when_ready():
+                deadline = time.monotonic() + 10.0
+                while not pid_path.is_file() or not pid_path.read_text(encoding="utf-8").strip():
+                    if time.monotonic() >= deadline:
+                        return
+                    time.sleep(0.01)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            sender = threading.Thread(target=_send_sigterm_when_ready, daemon=True)
+            sender.start()
+            try:
+                sig_writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=sig_cfg))
+                sig_attempt = Attempt("instabox-vm", "task-sig", 1, base_sha, time.time() + 60.0, time.time(), "tok-sig")
+                r_sig = sig_writer.execute(
+                    sig_attempt,
+                    task={"task_text": "Edit", "verify_commands": []},
+                    branch_out="workro/task-sig-a1-f1",
+                    base_repo=base,
+                    push_url=str(bare),
+                )
+            finally:
+                sender.join(timeout=5.0)
+                if pid_path.is_file() and pid_path.read_text(encoding="utf-8").strip():
+                    gc_pid = int(pid_path.read_text(encoding="utf-8").strip())
+
+            self.assertEqual(signal.getsignal(signal.SIGTERM), orig_handler)
+            self.assertEqual(r_sig.status, "terminated")
+            self.assertEqual(r_sig.reason, "sigterm_cleanup")
+            self.assertFalse(r_sig.global_abort)
+            self.assertTrue(r_sig.released)
+            self.assertEqual(calls_log.read_text(encoding="utf-8").splitlines(), ["acquire", "run", "release"])
+            self.assertIsNotNone(gc_pid)
+            # Confirm grandchild process group is dead and its flock is free.
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(gc_pid, 0)
+
+            # 4. Tight deadline during hanging run times out within deadline and releases lease.
+            to_cfg, _, to_state = _write_fake_entry(root, [
+                (0, json.dumps({"status": "leased", "handle": "h-tight-dl"})),
+                (0, "", "hang"),
+                (0, json.dumps({"status": "released"})),
+            ], name="tight-dl-entry")
+            to_writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=to_cfg))
+            t0 = time.time()
+            to_attempt = Attempt("instabox-vm", "task-tight", 1, base_sha, t0 + 1.6, t0, "tok-tight")
+            r_to = to_writer.execute(
+                to_attempt,
+                task={"task_text": "Edit", "verify_commands": []},
+                branch_out="workro/task-tight-a1-f1",
+                base_repo=base,
+                push_url=str(bare),
+            )
+            self.assertEqual(r_to.status, "timeout")
+            self.assertTrue(r_to.released)
+            self.assertFalse(r_to.global_abort)
+            self.assertEqual(len(_read_calls(to_state)), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

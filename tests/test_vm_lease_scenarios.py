@@ -458,6 +458,126 @@ class VmLeaseScenarioTableTests(unittest.TestCase):
         self.assertIn("cap 2", gv["probe"])
         self.assertIn("no long-lived GitHub or owner credentials", gv["probe"])
 
+    def test_scenario_provider_rc5_trips_vm_plane_breaker_only_other_planes_route_no_exit_23(self) -> None:
+        from tests.test_vm_adapter import _init_test_git_repos
+        from workro.lane_contract import Attempt
+        from workro.vm_adapter import VM_PLANE, VMPlaneBreaker, VMWriterAdapter
+
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            bare, base, base_sha = _init_test_git_repos(root)
+            state_base = root / "vm-breaker-state"
+            breaker = VMPlaneBreaker(state_base=state_base, cooldown_s=300, threshold=1)
+
+            # Before any rc=5, all planes route cleanly.
+            for plane in ("vm", "cloud", "remote", "local"):
+                self.assertTrue(breaker.can_route_plane(plane, now=1000))
+
+            # rc=3 and rc=4 (skip_account) must NOT trip the VM-plane breaker.
+            st_rc3 = breaker.record_provider_rc(3, now=1000)
+            self.assertEqual(st_rc3.classification, "skip_account")
+            self.assertFalse(st_rc3.open)
+            self.assertTrue(breaker.can_route_plane(VM_PLANE, now=1000))
+            st_rc4 = breaker.record_provider_rc(4, now=1001)
+            self.assertEqual(st_rc4.classification, "skip_account")
+            self.assertFalse(st_rc4.open)
+            self.assertTrue(breaker.can_route_plane(VM_PLANE, now=1001))
+
+            # rc=5 from VM entry during execute trips VM plane breaker ONLY (no global abort / no exit 23).
+            cfg_dir, _, state_dir = _write_fake_entry(
+                root,
+                [
+                    (5, json.dumps({"status": "unknown", "http_status": 503})),
+                    (0, json.dumps({"status": "leased", "handle": "h-should-not-run"})),
+                ],
+            )
+            writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir), breaker=breaker)
+            a1 = Attempt("instabox-vm", "task-rc5", 1, base_sha, 1200.0, 1000.0, "tok-rc5-1")
+            res1 = writer.execute(
+                a1,
+                task={"task_text": "Edit src/app.py", "verify_commands": []},
+                branch_out="workro/task-rc5-a1-f1",
+                base_repo=base,
+                push_url=str(bare),
+                now_fn=lambda: 1010.0,
+            )
+            self.assertEqual(res1.status, "breaker_tripped")
+            self.assertEqual(res1.reason, "vm_plane_breaker_open")
+            self.assertTrue(res1.fallthrough)
+            self.assertFalse(res1.global_abort)
+            self.assertIsNotNone(res1.breaker_status)
+            self.assertTrue(res1.breaker_status.open)
+            self.assertEqual(res1.breaker_status.plane, "vm")
+            self.assertEqual(res1.breaker_status.tripped_by_rc, 5)
+
+            # Confirm vendored free-breaker.sh actually wrote its 2-line state file on disk.
+            self.assertTrue(breaker.state_file.is_file())
+            lines = breaker.state_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertGreaterEqual(int(lines[0]), 1310)
+
+            # VM plane is closed while cloud/remote/local planes keep routing!
+            self.assertFalse(breaker.can_route_plane("vm", now=1020))
+            for other_plane in ("cloud", "remote", "local"):
+                self.assertTrue(breaker.can_route_plane(other_plane, now=1020))
+
+            sample_lanes = [
+                {"id": "instabox-vm", "placement": "vm_pro"},
+                {"id": "grok-vm", "placement": "vm_pro"},
+                {"id": "cursor-cloud", "placement": "cursor_cloud"},
+                {"id": "codex-remote", "placement": "remote-a"},
+                {"id": "codex-local", "placement": "local"},
+            ]
+            routable, skipped = breaker.filter_routable_lanes(sample_lanes, now=1020)
+            self.assertEqual([x["id"] for x in routable], ["cursor-cloud", "codex-remote", "codex-local"])
+            self.assertEqual([x["lane_id"] for x in skipped], ["instabox-vm", "grok-vm"])
+            self.assertTrue(all(x["reason"] == "vm_plane_breaker_open" for x in skipped))
+
+            # Second VM execute while breaker open makes ZERO additional entry calls.
+            a2 = Attempt("instabox-vm", "task-rc5-next", 1, base_sha, 1200.0, 1000.0, "tok-rc5-2")
+            res2 = writer.execute(
+                a2,
+                task={"task_text": "Edit src/app.py", "verify_commands": []},
+                branch_out="workro/task-rc5-next-a1-f1",
+                base_repo=base,
+                push_url=str(bare),
+                now_fn=lambda: 1020.0,
+            )
+            self.assertEqual(res2.status, "breaker_open")
+            self.assertTrue(res2.fallthrough)
+            self.assertFalse(res2.global_abort)
+            self.assertEqual(len(_read_calls(state_dir)), 1)
+
+            # After cooldown expires, free-breaker.sh auto-recovers the VM plane.
+            self.assertTrue(breaker.can_route_plane("vm", now=1320))
+
+            # rc=5 during run also trips VM-plane breaker only, releases lease, and never triggers global abort.
+            run_cfg, _, run_state = _write_fake_entry(
+                root,
+                [
+                    (0, json.dumps({"status": "leased", "handle": "h-run-rc5"})),
+                    (5, json.dumps({"status": "error", "error": "provider_5xx"})),
+                    (0, json.dumps({"status": "released"})),
+                ],
+                name="run-rc5-entry",
+            )
+            run_writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=run_cfg), breaker=breaker)
+            a3 = Attempt("instabox-vm", "task-run-rc5", 1, base_sha, 1500.0, 1320.0, "tok-rc5-3")
+            res3 = run_writer.execute(
+                a3,
+                task={"task_text": "Edit src/app.py", "verify_commands": []},
+                branch_out="workro/task-run-rc5-a1-f1",
+                base_repo=base,
+                push_url=str(bare),
+                now_fn=lambda: 1330.0,
+            )
+            self.assertEqual(res3.status, "breaker_tripped")
+            self.assertTrue(res3.released)
+            self.assertFalse(res3.global_abort)
+            self.assertFalse(breaker.can_route_plane("vm", now=1335))
+            self.assertTrue(breaker.can_route_plane("cloud", now=1335))
+            self.assertEqual(len(_read_calls(run_state)), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

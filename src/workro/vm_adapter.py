@@ -9,19 +9,34 @@ restarts is the caller's ledger responsibility.
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import fnmatch
+import hashlib
 import json
 import math
 import os
+from pathlib import Path
+import re
 import selectors
 import signal
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 from types import MappingProxyType
-from typing import Optional, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from .keyallow import _is_strict_command
+from .lane_contract import (
+    Attempt,
+    Lease,
+    Receipt,
+    lane_may_go_live,
+    lease_is_stale,
+    validate_attempt,
+    validate_lease,
+    validate_receipt,
+)
 from .policy import read_config_object, resolve_config_dir
 from .schema import unique_object
 
@@ -55,6 +70,7 @@ class LeaseResult:
     reason: str = ""
     http_status: Optional[int] = None
     _consumed: bool = field(default=False, init=False, repr=False, compare=False)
+    _raw_rc: Optional[int] = field(default=None, init=False, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -274,6 +290,11 @@ def _kill_process_group(proc, *, graceful_s=0.5, escalate_sig=None, reap_timeout
         if proc.poll() is None:
             try:
                 proc.wait(timeout=term_s)
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            try:
+                _wait_process_group_exit(proc.pid, time.monotonic() + term_s, [], term_s)
             except subprocess.TimeoutExpired:
                 pass
         if escalate_sig is not None and proc.poll() is None:
@@ -521,28 +542,33 @@ def _map_run_result(rc, doc, *, fail_reason=None):
     return _build("error", error=base["error"] or "run_error", ambiguous=False)
 
 
+def _with_raw_rc(res: LeaseResult, rc: Optional[int]) -> LeaseResult:
+    object.__setattr__(res, "_raw_rc", rc)
+    return res
+
+
 def _map_result(mode, rc, doc, handle=None):
     if rc is None or doc is None or rc not in (0, 2, 3, 4) or doc.get("ambiguous"):
         code = doc.get("http_status") if isinstance(doc, dict) else None
-        return LeaseResult("unknown", handle=handle, reason="unknown", http_status=code)
+        return _with_raw_rc(LeaseResult("unknown", handle=handle, reason="unknown", http_status=code), rc)
     st, code, reason = doc.get("status"), doc.get("http_status"), doc.get("reason") or ""
     body_h = doc.get("handle")
     if mode == "release" and body_h is not None and body_h != handle:
-        return LeaseResult("unknown", handle=handle, reason="handle_mismatch", http_status=code)
+        return _with_raw_rc(LeaseResult("unknown", handle=handle, reason="handle_mismatch", http_status=code), rc)
     if mode == "acquire" and rc == 0 and st in (None, "leased") and code in (None, 200, 201, 202) and body_h:
-        return LeaseResult("leased", handle=body_h, reason=reason, http_status=code)
+        return _with_raw_rc(LeaseResult("leased", handle=body_h, reason=reason, http_status=code), rc)
     if mode == "release" and rc == 0 and st in (None, "released") and code in (None, 200, 202, 204, 404):
-        return LeaseResult("released", handle=handle, reason=reason, http_status=code)
+        return _with_raw_rc(LeaseResult("released", handle=handle, reason=reason, http_status=code), rc)
     if (mode == "release" or body_h is None) and (
         (rc == 3 and st in (None, "cooling_down") and code in (None, 401, 403, 429))
         or (rc == 4 and code in QUIET_HTTP_CODES and st in (None, "cooling_down", "denied"))
     ):
-        return LeaseResult("cooling_down", handle=handle, reason=reason or "cooling_down", http_status=code)
+        return _with_raw_rc(LeaseResult("cooling_down", handle=handle, reason=reason or "cooling_down", http_status=code), rc)
     if (mode == "release" or body_h is None) and st in (None, "denied") and (
         (rc == 2 and code is None) or (rc == 4 and (code is None or code in DENY_HTTP_CODES))
     ):
-        return LeaseResult("denied", handle=handle, reason=reason or f"{mode}_denied", http_status=code)
-    return LeaseResult("unknown", handle=handle, reason=reason or f"contradictory_{mode}", http_status=code)
+        return _with_raw_rc(LeaseResult("denied", handle=handle, reason=reason or f"{mode}_denied", http_status=code), rc)
+    return _with_raw_rc(LeaseResult("unknown", handle=handle, reason=reason or f"contradictory_{mode}", http_status=code), rc)
 
 
 class VMLeaseAdapter:
@@ -575,16 +601,19 @@ class VMLeaseAdapter:
             _validate_entry(self.provider_cmd)
         return entry
 
-    def _exec(self, cmd, args):
+    def _exec(self, cmd, args, *, timeout=None):
+        eff_timeout = self.timeout if timeout is None else float(timeout)
+        if not _valid_timeout(eff_timeout):
+            raise ValueError("timeout must be a finite number in (0, 3600]")
         argv = [self._validated_entry(), cmd] + _validate_args(args)
-        rc, raw = _run_capped(argv, self.timeout, self._child_env, self.max_output_bytes)
+        rc, raw = _run_capped(argv, eff_timeout, self._child_env, self.max_output_bytes)
         return rc, (None if raw is None else _parse_output(raw))
 
-    def acquire(self, args=()):
+    def acquire(self, args=(), *, timeout=None):
         """Statelessly call external acquire and map to leased/denied/cooling_down/unknown."""
         if self._has_legacy_ssh_key():
             return LeaseResult("denied", reason="legacy_ssh_key_forbidden")
-        return _map_result("acquire", *self._exec("acquire", args))
+        return _map_result("acquire", *self._exec("acquire", args, timeout=timeout))
 
     def run(self, lease, args=(), *, suite_timeout, run_overhead_s=DEFAULT_RUN_OVERHEAD_S,
             max_output_bytes=MAX_OUTPUT_LIMIT):
@@ -613,7 +642,7 @@ class VMLeaseAdapter:
         doc = None if raw is None else _parse_run_output(raw)
         return _map_run_result(rc, doc, fail_reason=fail_reason)
 
-    def release(self, lease, args=()):
+    def release(self, lease, args=(), *, timeout=None):
         """Send release once for a fresh leased LeaseResult; refuse reuse in any adapter."""
         if type(lease) is not LeaseResult:
             raise ValueError("release requires a LeaseResult")
@@ -627,4 +656,1130 @@ class VMLeaseAdapter:
             if lease._consumed:
                 return LeaseResult("unknown", handle=lease.handle, reason="lease_already_consumed")
             object.__setattr__(lease, "_consumed", True)
-        return _map_result("release", *self._exec("release", [lease.handle] + clean_args), handle=lease.handle)
+        return _map_result(
+            "release",
+            *self._exec("release", [lease.handle] + clean_args, timeout=timeout),
+            handle=lease.handle,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Free-VM Writer Lane Adapter (suitability, Tier M budget, retry task IDs,
+# per-plane legacy breaker wrapper, T06-safe patch precheck, commit export/push,
+# and typed lane_contract Attempt/Lease/Receipt + deadline/SIGTERM lifecycle).
+# ---------------------------------------------------------------------------
+
+VM_PLANE = "vm"
+VM_WRITER_TIER_M_TURNS = 40
+VM_WRITER_TURN_BUDGETS = MappingProxyType({"S": 20, "M": VM_WRITER_TIER_M_TURNS, "L": 60})
+VM_WRITER_DEFAULT_DEADLINE_S = 1800.0
+VM_WRITER_LANE_CONTRACT = MappingProxyType({
+    "deadline_s": VM_WRITER_DEFAULT_DEADLINE_S,
+    "cleanup_signal": "SIGTERM",
+})
+MAX_VM_TASK_ID_LEN = 48
+VM_SUITABILITY_REFUSAL_REASONS = frozenset({
+    "invalid_task_spec",
+    "vm_unsuitable_data_level",
+    "vm_unsuitable_task_kind",
+    "vm_unsuitable_verify_env",
+    "vm_unsuitable_task_env",
+})
+_UNSUITABLE_TASK_KINDS = frozenset({
+    "ci_overflow", "full_suite", "build_matrix", "long_test", "shell_heavy", "test_heavy",
+})
+_PROTECTED_BRANCHES = frozenset({"main", "master", "head", "fetch_head", "orig_head", "merge_head"})
+_FORBIDDEN_BRANCH_PREFIXES = ("origin/", "refs/", "remotes/", "tags/")
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
+_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
+_EMBEDDED_CRED_URL_RE = re.compile(r"://[^/\s@]+@")
+_LEGACY_VM_DIR = Path(__file__).resolve().parents[2] / "vendor" / "legacy" / "scripts" / "vm"
+
+_VERIFY_HEAVY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("shell_chain", re.compile(r"&&|\|\||[;|`]|\$\(")),
+    ("shell_runner", re.compile(r"(?i)(?:^|[\s/])(?:bash|sh|zsh|dash|ksh|bats|shellcheck)(?=$|\s)")),
+    ("shell_script", re.compile(r"(?i)(?:^|[\s\"'/])[^\s\"']+\.sh(?=$|[\s\"'])")),
+    ("test_runner", re.compile(
+        r"(?i)\b(?:pytest|unittest|tox|nox|vitest|jest|mocha|playwright|cypress|selenium|rspec|ctest)\b"
+        r"|\b(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b"
+        r"|\b(?:cargo|go|dotnet|swift)\s+test\b"
+        r"|\b(?:mvn|gradle)\s+(?:test|check)\b"
+        r"|\bmake\s+(?:test|check)\b"
+        r"|\bsmoke-[A-Za-z0-9_-]*"
+        r"|\b(?:e2e|integration)[_-]?tests?\b"
+    )),
+    ("heavy_runtime", re.compile(
+        r"(?i)\b(?:docker|docker-compose|podman|kubectl|helm|xcodebuild|brew|sudo|systemctl|launchctl|qemu|vagrant|osascript)\b"
+    )),
+)
+
+_TASK_TEXT_HEAVY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("shell_heavy_text", re.compile(
+        r"(?i)\b(?:shell[- ]heavy|bash\s*3\.2|bash\s+script|shell\s+script|interactive\s+shell|requires\s+shell|bats|shellcheck|pty|tty)\b"
+    )),
+    ("test_heavy_text", re.compile(
+        r"(?i)\b(?:test[- ]heavy|full\s+(?:test\s+)?suite|smoke[- ]?tests?|integration\s+tests?|(?:e2e|end-to-end)\s+tests?|run\s+pytest|pytest|run\s+unittest|build\s+matrix|test\s+matrix)\b"
+    )),
+    ("heavy_env_text", re.compile(
+        r"(?i)\b(?:playwright|cypress|selenium|headless\s+browser|docker|docker-compose|podman|kubernetes|kubectl|xcode|macos\s+only|local\s+database|postgres|redis|systemd)\b"
+    )),
+)
+
+_SH_PORTABILITY_CHECKS: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("readlink -f", re.compile(r"\breadlink\s+-f\b")),
+    ("date -d", re.compile(r"\bdate\s+-d\b")),
+    ("grep -P", re.compile(r"\bgrep\s+-[A-Za-z]*P\b")),
+    ("find -printf", re.compile(r"\bfind\b.*-printf\b")),
+    ("mapfile", re.compile(r"(?:^|[;&|]\s*)mapfile\b")),
+    ("declare -A", re.compile(r"\bdeclare\s+-[A-Za-z]*A\b")),
+    ("${var,,}", re.compile(r"\$\{[^}]*,,[^}]*\}")),
+    ("&>>", re.compile(r"&>>")),
+)
+_SH_SED_I_RE = re.compile(r"\bsed\s+-i(?![.\w]|(?:\s+['\"]\s*['\"]))")
+_SH_UNPROTECTED_ARR_RE = re.compile(r'"\$\{[A-Za-z_][A-Za-z0-9_]*\[@\]\}"')
+_SH_PROTECTED_ARR_RE = re.compile(r'\$\{[A-Za-z_][A-Za-z0-9_]*\[@\]\+')
+
+
+@dataclass(frozen=True)
+class VMSuitabilityResult:
+    suitable: bool
+    reason: Optional[str] = None
+    fallthrough: bool = False
+    matched_signals: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PlaneBreakerStatus:
+    plane: str
+    open: bool
+    allow_routing: bool
+    global_abort: bool = False
+    reason: str = "ok"
+    classification: Optional[str] = None
+    tripped_by_rc: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class VMPrecheckResult:
+    ok: bool
+    reason: str = "ok"
+    details: Tuple[str, ...] = ()
+    changed_files: Tuple[str, ...] = ()
+    smokes_skipped: bool = False
+
+
+@dataclass(frozen=True)
+class VMDeliveryResult:
+    ok: bool
+    branch: str
+    sha: Optional[str] = None
+    reason: str = "ok"
+    precheck: Optional[VMPrecheckResult] = None
+
+
+@dataclass(frozen=True)
+class VMWriteReceipt(Receipt):
+    branch: Optional[str] = None
+    sha: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class VMWriterResult:
+    status: str
+    reason: str
+    fallthrough: bool = False
+    global_abort: bool = False
+    vm_task_id: Optional[str] = None
+    turn_budget: Optional[int] = None
+    contract_lease: Optional[Lease] = None
+    receipt: Optional[VMWriteReceipt] = None
+    delivery: Optional[VMDeliveryResult] = None
+    suitability: Optional[VMSuitabilityResult] = None
+    breaker_status: Optional[PlaneBreakerStatus] = None
+    released: bool = False
+    detail: str = ""
+
+
+class _VMSigtermInterrupt(BaseException):
+    """Scoped BaseException raised by VMWriterAdapter's SIGTERM handler."""
+
+
+def default_legacy_vm_dir() -> Path:
+    return _LEGACY_VM_DIR
+
+
+def _plane_of_placement(placement: Any) -> str:
+    if not isinstance(placement, str) or not placement:
+        return ""
+    if placement == "local" or placement.startswith("local_"):
+        return "local"
+    low = placement.lower()
+    for name in ("cloud", "vm", "remote"):
+        if name in low:
+            return name
+    return low
+
+
+def _validate_script_file(path: Union[str, Path], *, require_exec: bool = False) -> str:
+    raw = os.fspath(path)
+    if type(raw) is not str or not raw or raw != raw.strip() or "\x00" in raw:
+        raise ValueError("script path must be a clean non-empty string")
+    if not os.path.isabs(raw) or ".." in Path(raw).parts:
+        raise ValueError("script path must be absolute without '..'")
+    if require_exec:
+        return _validate_entry(raw)
+    try:
+        st = os.lstat(raw)
+    except OSError as exc:
+        raise ValueError("script path is missing or unreadable") from exc
+    if not stat.S_ISREG(st.st_mode) or not os.access(raw, os.R_OK):
+        raise ValueError("script path must be a readable regular non-symlink file")
+    return raw
+
+
+def _validate_state_base(path: Union[str, Path]) -> str:
+    raw = os.fspath(path)
+    if type(raw) is not str or not raw or "\x00" in raw or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        raise ValueError("state_base must be a clean non-empty path")
+    if not os.path.isabs(raw) or ".." in Path(raw).parts or raw.rstrip("/") == "":
+        raise ValueError("state_base must be a non-root absolute path without '..'")
+    clean = raw.rstrip("/")
+    if os.path.lexists(clean):
+        st = os.lstat(clean)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError("state_base must be a real directory, not a symlink or file")
+    return clean
+
+
+def resolve_writer_turn_budget(tier: str = "M", *, requested_turns: Optional[int] = None) -> int:
+    """Resolve turn budget for a writer complexity tier (Tier M budget is 40 turns)."""
+    if type(tier) is not str or tier not in VM_WRITER_TURN_BUDGETS:
+        raise ValueError(f"unsupported writer tier: {tier!r}")
+    cap = VM_WRITER_TURN_BUDGETS[tier]
+    if requested_turns is None:
+        return cap
+    if type(requested_turns) is not int or requested_turns < 1 or requested_turns > cap:
+        raise ValueError(f"requested_turns for tier {tier} must be an int in [1, {cap}]")
+    return requested_turns
+
+
+def build_vm_task_id(task_id: str, *, attempt: int, fence: int = 1) -> str:
+    """Build a deterministic, retry-unique VM task_id encoding attempt and fence."""
+    if type(task_id) is not str or not _SAFE_TASK_ID_RE.fullmatch(task_id):
+        raise ValueError("task_id must be a clean token matching [A-Za-z0-9][A-Za-z0-9._:-]*")
+    if type(attempt) is not int or attempt < 1:
+        raise ValueError("attempt must be an int >= 1")
+    if type(fence) is not int or fence < 1:
+        raise ValueError("fence must be an int >= 1")
+    suffix = f"-a{attempt}-f{fence}"
+    if len(suffix) >= MAX_VM_TASK_ID_LEN:
+        raise ValueError("attempt/fence suffix exceeds MAX_VM_TASK_ID_LEN")
+    candidate = f"{task_id}{suffix}"
+    if len(candidate) <= MAX_VM_TASK_ID_LEN:
+        return candidate
+    digest = hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:12]
+    head_budget = MAX_VM_TASK_ID_LEN - len(suffix) - len(digest) - 1
+    if head_budget >= 1:
+        head = task_id[:head_budget].rstrip("._:-") or "t"
+        return f"{head}-{digest}{suffix}"
+    return f"{digest[: MAX_VM_TASK_ID_LEN - len(suffix)]}{suffix}"
+
+
+def _extract_verify_commands(task: Optional[Mapping[str, Any]], explicit: Any) -> Tuple[Optional[List[str]], bool]:
+    raw = explicit
+    if raw is None and isinstance(task, Mapping):
+        if "verify_commands" in task:
+            raw = task.get("verify_commands")
+        elif "verify" in task:
+            raw = task.get("verify")
+    if raw is None:
+        return [], True
+    if type(raw) is str:
+        return ([raw] if raw.strip() else []), True
+    if isinstance(raw, (list, tuple)):
+        out: List[str] = []
+        for item in raw:
+            if type(item) is not str:
+                return None, False
+            if item.strip():
+                out.append(item)
+        return out, True
+    return None, False
+
+
+def _extract_task_texts(task: Optional[Mapping[str, Any]], explicit: Any) -> Tuple[Optional[List[str]], bool]:
+    texts: List[str] = []
+    if explicit is not None:
+        if type(explicit) is not str:
+            return None, False
+        if explicit.strip():
+            texts.append(explicit)
+    if isinstance(task, Mapping):
+        for key in ("task_text", "spec_text", "goal", "prompt", "description", "title"):
+            if key in task and task[key] is not None:
+                val = task[key]
+                if type(val) is not str:
+                    return None, False
+                if val.strip():
+                    texts.append(val)
+    return texts, True
+
+
+def check_vm_suitability(
+    task: Optional[Mapping[str, Any]],
+    *,
+    verify_commands: Any = None,
+    task_text: Any = None,
+) -> VMSuitabilityResult:
+    """Keep shell/test-heavy or restricted tasks off the free-VM writer lane (router falls through)."""
+    if task is None:
+        if verify_commands is None and task_text is None:
+            return VMSuitabilityResult(False, "invalid_task_spec", True, ("missing_task",))
+    elif not isinstance(task, Mapping):
+        return VMSuitabilityResult(False, "invalid_task_spec", True, ("non_mapping_task",))
+
+    if isinstance(task, Mapping):
+        data_level = task.get("data_level", "normal")
+        if data_level is not None and data_level != "normal":
+            return VMSuitabilityResult(False, "vm_unsuitable_data_level", True, (f"data_level:{data_level}",))
+        data_block = task.get("data")
+        if isinstance(data_block, Mapping) and data_block.get("task_local_only") is True:
+            return VMSuitabilityResult(False, "vm_unsuitable_data_level", True, ("task_local_only",))
+        raw_kinds: List[str] = []
+        for kfield in ("kind", "work_kinds"):
+            val = task.get(kfield)
+            if type(val) is str:
+                raw_kinds.append(val)
+            elif isinstance(val, (list, tuple, set, frozenset)):
+                raw_kinds.extend(x for x in val if type(x) is str)
+        bad_kinds = tuple(sorted({k for k in raw_kinds if k in _UNSUITABLE_TASK_KINDS}))
+        if bad_kinds:
+            return VMSuitabilityResult(False, "vm_unsuitable_task_kind", True, bad_kinds)
+
+    cmds, cmds_ok = _extract_verify_commands(task, verify_commands)
+    if not cmds_ok or cmds is None:
+        return VMSuitabilityResult(False, "invalid_task_spec", True, ("invalid_verify_commands",))
+    verify_hits: List[str] = []
+    for cmd in cmds:
+        for label, pat in _VERIFY_HEAVY_PATTERNS:
+            if pat.search(cmd) and label not in verify_hits:
+                verify_hits.append(label)
+    if verify_hits:
+        return VMSuitabilityResult(False, "vm_unsuitable_verify_env", True, tuple(verify_hits))
+
+    texts, text_ok = _extract_task_texts(task, task_text)
+    if not text_ok or texts is None:
+        return VMSuitabilityResult(False, "invalid_task_spec", True, ("invalid_task_text",))
+    text_hits: List[str] = []
+    joined = "\n".join(texts)
+    for label, pat in _TASK_TEXT_HEAVY_PATTERNS:
+        if pat.search(joined) and label not in text_hits:
+            text_hits.append(label)
+    if text_hits:
+        return VMSuitabilityResult(False, "vm_unsuitable_task_env", True, tuple(text_hits))
+
+    return VMSuitabilityResult(True, None, False, ())
+
+
+class VMPlaneBreaker:
+    """Thin wrapper over vendor/legacy/scripts/vm/free-breaker.sh scoped strictly to the VM plane.
+
+    rc 5 from the VM provider trips the VM-plane breaker only; other planes (cloud, remote, local)
+    continue routing, and no global abort (no exit 23) is ever raised.
+    """
+
+    def __init__(
+        self,
+        *,
+        state_base: Union[str, Path],
+        breaker_script: Optional[Union[str, Path]] = None,
+        window_s: int = 600,
+        threshold: int = 1,
+        cooldown_s: int = 300,
+        lock_name: str = "vm-plane-breaker",
+        timeout: float = 15.0,
+    ):
+        self.state_base = _validate_state_base(state_base)
+        self.vm_state = os.path.join(self.state_base, "vm")
+        os.makedirs(self.state_base, mode=0o700, exist_ok=True)
+        os.makedirs(self.vm_state, mode=0o700, exist_ok=True)
+        raw_script = breaker_script if breaker_script is not None else (default_legacy_vm_dir() / "free-breaker.sh")
+        self.breaker_script = _validate_script_file(raw_script, require_exec=False)
+        for name, val in (("window_s", window_s), ("threshold", threshold), ("cooldown_s", cooldown_s)):
+            if type(val) is not int or val < 1:
+                raise ValueError(f"{name} must be an int >= 1")
+        if not _clean_token(lock_name):
+            raise ValueError("lock_name must be a clean non-empty token")
+        if not _valid_timeout(timeout):
+            raise ValueError("timeout must be a finite number in (0, 3600]")
+        self.window_s = window_s
+        self.threshold = threshold
+        self.cooldown_s = cooldown_s
+        self.lock_name = lock_name
+        self.timeout = float(timeout)
+        self.state_file = Path(self.vm_state) / "vm-plane-breaker.state"
+        self._env = {
+            "PATH": os.environ.get("PATH") or os.defpath,
+            "WORKRO_VM_STATE_BASE": self.state_base,
+            "VM_STATE": self.vm_state,
+        }
+
+    def _invoke(self, snippet: str, *args: str) -> Tuple[Optional[int], str]:
+        script_path = _validate_script_file(self.breaker_script, require_exec=False)
+        argv = ["/bin/bash", "-c", snippet, "_", script_path, *args]
+        rc, raw, _, _ = _run_proc_capped(argv, self.timeout, self._env, 4096)
+        text = "" if raw is None else raw.decode("utf-8", errors="replace").strip()
+        return rc, text
+
+    def classify_rc(self, rc: int) -> str:
+        if type(rc) is not int:
+            return "env_fail"
+        code, out = self._invoke('. "$1" && free_breaker_classify_create "$2"', str(rc))
+        if code == 0 and out in ("ok", "abort", "skip_account", "env_fail"):
+            return out
+        return "env_fail"
+
+    def check(self, plane: str = VM_PLANE, *, now: Optional[int] = None, dry_run: bool = False) -> PlaneBreakerStatus:
+        if plane != VM_PLANE:
+            return PlaneBreakerStatus(plane=plane, open=False, allow_routing=True, global_abort=False, reason="ok")
+        ts = int(time.time()) if now is None else int(now)
+        rc, _ = self._invoke(
+            '. "$1" && free_breaker_check "$2" "$3" "$4" "$5" "vm-plane-breaker"',
+            str(self.state_file),
+            self.lock_name,
+            str(ts),
+            "1" if dry_run else "0",
+        )
+        if rc == 0:
+            return PlaneBreakerStatus(plane=VM_PLANE, open=False, allow_routing=True, global_abort=False, reason="ok")
+        if rc == 3:
+            return PlaneBreakerStatus(
+                plane=VM_PLANE, open=True, allow_routing=False, global_abort=False, reason="vm_plane_breaker_open"
+            )
+        return PlaneBreakerStatus(
+            plane=VM_PLANE, open=True, allow_routing=False, global_abort=False, reason="vm_plane_breaker_error"
+        )
+
+    def record_provider_rc(self, rc: int, *, now: Optional[int] = None) -> PlaneBreakerStatus:
+        ts = int(time.time()) if now is None else int(now)
+        cls = self.classify_rc(rc)
+        if cls == "ok":
+            self._invoke(
+                '. "$1" && free_breaker_reset "$2" "$3"',
+                str(self.state_file),
+                self.lock_name,
+            )
+            st = self.check(VM_PLANE, now=ts, dry_run=True)
+            return PlaneBreakerStatus(
+                plane=VM_PLANE, open=st.open, allow_routing=st.allow_routing,
+                global_abort=False, reason=st.reason, classification="ok", tripped_by_rc=None,
+            )
+        if cls == "env_fail":
+            rec_rc, _ = self._invoke(
+                '. "$1" && free_breaker_record_env_fail "$2" "$3" "$4" "$5" "$6" "$7" "vm-plane-breaker"',
+                str(self.state_file),
+                self.lock_name,
+                str(ts),
+                str(self.window_s),
+                str(self.threshold),
+                str(self.cooldown_s),
+            )
+            st = self.check(VM_PLANE, now=ts, dry_run=True)
+            if rec_rc != 0:
+                return PlaneBreakerStatus(
+                    plane=VM_PLANE, open=True, allow_routing=False, global_abort=False,
+                    reason="vm_plane_breaker_error", classification="env_fail", tripped_by_rc=rc,
+                )
+            return PlaneBreakerStatus(
+                plane=VM_PLANE, open=st.open, allow_routing=st.allow_routing, global_abort=False,
+                reason=st.reason, classification="env_fail", tripped_by_rc=(rc if st.open else None),
+            )
+        st = self.check(VM_PLANE, now=ts, dry_run=True)
+        return PlaneBreakerStatus(
+            plane=VM_PLANE, open=st.open, allow_routing=st.allow_routing,
+            global_abort=False, reason=st.reason, classification=cls, tripped_by_rc=None,
+        )
+
+    def can_route_plane(self, plane: str, *, now: Optional[int] = None) -> bool:
+        return self.check(plane, now=now).allow_routing
+
+    def filter_routable_lanes(
+        self,
+        lanes: Iterable[Mapping[str, Any]],
+        *,
+        now: Optional[int] = None,
+    ) -> Tuple[List[Mapping[str, Any]], List[Dict[str, str]]]:
+        """Filter out VM-plane lanes when the VM breaker is open; other planes keep routing."""
+        vm_status = self.check(VM_PLANE, now=now)
+        routable: List[Mapping[str, Any]] = []
+        skipped: List[Dict[str, str]] = []
+        for lane in lanes:
+            plane = _plane_of_placement(lane.get("placement")) if isinstance(lane, Mapping) else ""
+            if plane == VM_PLANE and not vm_status.allow_routing:
+                skipped.append({
+                    "lane_id": str(lane.get("id") or ""),
+                    "plane": VM_PLANE,
+                    "reason": vm_status.reason,
+                })
+            else:
+                routable.append(lane)
+        return routable, skipped
+
+
+def _validate_branch_out(branch: Any) -> Optional[str]:
+    if type(branch) is not str or not branch or not _BRANCH_RE.fullmatch(branch):
+        return "invalid_branch_out"
+    if branch.startswith(("-", "/")) or branch.endswith(("/", ".")):
+        return "invalid_branch_out"
+    if ".." in branch or "//" in branch or "@{" in branch or branch.endswith(".lock"):
+        return "invalid_branch_out"
+    segs = branch.split("/")
+    if any(not s or s.startswith(".") or s.endswith(".lock") for s in segs):
+        return "invalid_branch_out"
+    low = branch.lower()
+    if low in _PROTECTED_BRANCHES:
+        return "protected_branch_forbidden"
+    if low.startswith(_FORBIDDEN_BRANCH_PREFIXES):
+        return "invalid_branch_out"
+    return None
+
+
+def _validate_push_url(url: Any) -> Optional[str]:
+    if type(url) is not str or not url or url != url.strip() or "\x00" in url:
+        return "invalid_push_url"
+    if url.startswith("-") or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in url):
+        return "invalid_push_url"
+    if _EMBEDDED_CRED_URL_RE.search(url):
+        return "push_url_embedded_credentials"
+    return None
+
+
+def _isolated_git_env(home_dir: str) -> Dict[str, str]:
+    return {
+        "PATH": os.environ.get("PATH") or os.defpath,
+        "HOME": home_dir,
+        "TMPDIR": home_dir,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_AUTHOR_NAME": "Workro VM Writer",
+        "GIT_AUTHOR_EMAIL": "workro-vm-writer.invalid",
+        "GIT_COMMITTER_NAME": "Workro VM Writer",
+        "GIT_COMMITTER_EMAIL": "workro-vm-writer.invalid",
+    }
+
+
+def _run_git(
+    argv: Sequence[str],
+    *,
+    cwd: str,
+    env: Dict[str, str],
+    timeout: float,
+    max_stdout_bytes: int = MAX_OUTPUT_LIMIT,
+) -> Tuple[Optional[int], bytes, bytes, Optional[str]]:
+    return _run_proc_capped(
+        list(argv),
+        timeout,
+        env,
+        max_stdout_bytes,
+        capture_stderr=True,
+        cwd=cwd,
+    )
+
+
+def _path_matches_owned(path: str, owned_files: Sequence[str]) -> bool:
+    norm = path.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    for pat in owned_files:
+        if type(pat) is not str or not pat.strip():
+            continue
+        p = pat.strip().replace("\\", "/")
+        while p.startswith("./"):
+            p = p[2:]
+        if norm == p:
+            return True
+        if p.endswith("/") and (norm == p.rstrip("/") or norm.startswith(p)):
+            return True
+        if p.endswith("/**"):
+            pref = p[:-3].rstrip("/")
+            if norm == pref or norm.startswith(pref + "/"):
+                return True
+        if fnmatch.fnmatchcase(norm, p):
+            return True
+    return False
+
+
+def _check_shell_portability_lines(rel_path: str, text: str) -> List[str]:
+    """Check macOS/bash3.2 traps while avoiding false positives on indented comments and flags."""
+    issues: List[str] = []
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        stripped = raw_line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "guard-patterns:allow=" in raw_line:
+            continue
+        for label, pat in _SH_PORTABILITY_CHECKS:
+            if pat.search(raw_line):
+                issues.append(f"{rel_path}:{lineno}: {label}")
+        if re.search(r"\bstat\s+-c\b", raw_line) and not re.search(r"\bstat\s+-f\b", raw_line):
+            issues.append(f"{rel_path}:{lineno}: stat -c without stat -f")
+        if _SH_SED_I_RE.search(raw_line):
+            issues.append(f"{rel_path}:{lineno}: sed -i without backup suffix")
+        if _SH_UNPROTECTED_ARR_RE.search(raw_line) and not _SH_PROTECTED_ARR_RE.search(raw_line):
+            issues.append(f"{rel_path}:{lineno}: unprotected array expansion")
+    return issues
+
+
+def _precheck_commit_in_repo(
+    repo_dir: str,
+    *,
+    base_sha: str,
+    head_sha: str,
+    owned_files: Optional[Sequence[str]],
+    env: Dict[str, str],
+    timeout: float,
+    git_cmd: str,
+) -> VMPrecheckResult:
+    deadline = time.monotonic() + float(timeout)
+
+    def _rem() -> float:
+        return max(0.05, deadline - time.monotonic())
+
+    rc, _, _, err = _run_git(
+        [git_cmd, "-C", repo_dir, "merge-base", "--is-ancestor", base_sha, head_sha],
+        cwd=repo_dir, env=env, timeout=_rem(),
+    )
+    if err or rc != 0:
+        return VMPrecheckResult(False, "head_not_descendant", (err or "base_sha is not ancestor of head_sha",))
+
+    rc, raw_status, _, err = _run_git(
+        [git_cmd, "-C", repo_dir, "-c", "core.quotepath=off", "diff", "--name-status", "-z", "--no-renames", f"{base_sha}..{head_sha}"],
+        cwd=repo_dir, env=env, timeout=_rem(),
+    )
+    if err or rc != 0 or raw_status is None:
+        return VMPrecheckResult(False, "diff_failed", (err or "git diff --name-status failed",))
+
+    tokens = raw_status.decode("utf-8", errors="strict").split("\x00")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    if not tokens or len(tokens) % 2 != 0:
+        return VMPrecheckResult(False, "empty_patch", ("patch contains no changed files",))
+
+    changed: List[Tuple[str, str]] = []
+    for idx in range(0, len(tokens), 2):
+        status_tok, rel = tokens[idx], tokens[idx + 1]
+        if not rel or rel.startswith(("/", '"')) or "\\" in rel or ".." in Path(rel).parts:
+            return VMPrecheckResult(False, "invalid_path", (f"unsafe path: {rel}",))
+        if rel == ".git" or rel.startswith(".git/") or "/.git/" in rel:
+            return VMPrecheckResult(False, "forbidden_git_path", (f"forbidden path: {rel}",))
+        changed.append((status_tok, rel))
+
+    changed_paths = tuple(rel for _, rel in changed)
+    if owned_files is not None:
+        oos = tuple(rel for rel in changed_paths if not _path_matches_owned(rel, owned_files))
+        if oos:
+            return VMPrecheckResult(False, "out_of_scope", oos, changed_paths)
+
+    rc, raw_modes, _, err = _run_git(
+        [git_cmd, "-C", repo_dir, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", f"{base_sha}..{head_sha}"],
+        cwd=repo_dir, env=env, timeout=_rem(),
+    )
+    if err or rc != 0 or raw_modes is None:
+        return VMPrecheckResult(False, "diff_failed", (err or "git diff --raw failed",), changed_paths)
+    allowed_modes = frozenset({"000000", "100644", "100755"})
+    mode_toks = raw_modes.decode("utf-8", errors="strict").split("\x00")
+    if mode_toks and mode_toks[-1] == "":
+        mode_toks.pop()
+    for idx in range(0, len(mode_toks) - 1, 2):
+        meta = mode_toks[idx].lstrip(":").split()
+        if len(meta) >= 2 and (meta[0] not in allowed_modes or meta[1] not in allowed_modes):
+            return VMPrecheckResult(False, "forbidden_file_mode", (f"disallowed git mode for {mode_toks[idx + 1]}",), changed_paths)
+
+    rc, raw_diff, _, err = _run_git(
+        [git_cmd, "-C", repo_dir, "-c", "core.quotepath=off", "diff", "-U0", "--no-renames", f"{base_sha}..{head_sha}"],
+        cwd=repo_dir, env=env, timeout=_rem(),
+    )
+    if err or rc != 0 or raw_diff is None:
+        return VMPrecheckResult(False, "diff_failed", (err or "git diff failed",), changed_paths)
+
+    has_left_marker = False
+    has_right_marker = False
+    for line in raw_diff.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("+++ "):
+            continue
+        if line.startswith("+"):
+            body = line[1:]
+            if body.startswith("<<<<<<<"):
+                has_left_marker = True
+            elif body.startswith(">>>>>>>"):
+                has_right_marker = True
+    if has_left_marker or has_right_marker:
+        return VMPrecheckResult(False, "conflict_markers", ("unresolved merge conflict markers in added lines",), changed_paths)
+
+    details: List[str] = []
+    for status_tok, rel in changed:
+        if status_tok.startswith("D"):
+            continue
+        if not (rel.endswith(".py") or rel.endswith(".sh")):
+            continue
+        rc, blob, _, err = _run_git(
+            [git_cmd, "-C", repo_dir, "show", f"{head_sha}:{rel}"],
+            cwd=repo_dir, env=env, timeout=_rem(),
+        )
+        if err or rc != 0 or blob is None:
+            return VMPrecheckResult(False, "read_blob_failed", (f"cannot read {rel}",), changed_paths)
+        if rel.endswith(".py"):
+            try:
+                compile(blob.decode("utf-8", errors="strict"), rel, "exec")
+            except (UnicodeDecodeError, SyntaxError, ValueError) as exc:
+                details.append(f"py_compile {rel}: {exc}")
+        elif rel.endswith(".sh"):
+            with tempfile.NamedTemporaryFile(mode="wb", suffix=".sh", delete=False) as tf:
+                tf.write(blob)
+                tmp_sh = tf.name
+            try:
+                src_rc, _, src_err, s_fail = _run_proc_capped(
+                    ["/bin/bash", "-n", tmp_sh], _rem(), env, 4096, capture_stderr=True
+                )
+            finally:
+                try:
+                    os.unlink(tmp_sh)
+                except OSError:
+                    pass
+            if s_fail or src_rc != 0:
+                msg = src_err.decode("utf-8", errors="replace").strip().splitlines()[:1]
+                details.append(f"bash -n {rel}: {msg[0] if msg else (s_fail or src_rc)}")
+            else:
+                details.extend(_check_shell_portability_lines(rel, blob.decode("utf-8", errors="replace")))
+
+    if details:
+        return VMPrecheckResult(False, "static_check_failed", tuple(details), changed_paths)
+
+    # Legacy T06 fix: clean patches touching normal source files with no matching
+    # legacy smoke-*.sh scripts MUST pass rather than failing with "no smoke selected".
+    return VMPrecheckResult(True, "ok", (), changed_paths, smokes_skipped=True)
+
+
+def _stage_base_repo(
+    stage: str, home: str, base_repo: str, base_sha: str, env: Dict[str, str], rem_fn: Callable[[], float], git_cmd: str
+) -> Optional[str]:
+    for cmd in (
+        [git_cmd, "-c", f"core.hooksPath={os.devnull}", "init", "-q", stage],
+        [git_cmd, "-C", stage, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never",
+         "fetch", "--no-tags", base_repo, base_sha],
+        [git_cmd, "-C", stage, "-c", f"core.hooksPath={os.devnull}", "checkout", "-q", "--detach", base_sha],
+    ):
+        rc, _, _, err = _run_git(cmd, cwd=home, env=env, timeout=rem_fn())
+        if err or rc != 0:
+            return err or f"git setup failed: {cmd[-1]}"
+    return None
+
+
+def _apply_patch_to_stage(
+    stage: str, tmp: str, patch_text: str, commit_message: str,
+    home: str, env: Dict[str, str], rem_fn: Callable[[], float], git_cmd: str,
+) -> Tuple[Optional[str], Optional[str], str]:
+    if type(patch_text) is not str or not patch_text.strip():
+        return None, "empty_patch", "patch_text is empty"
+    pfile = os.path.join(tmp, "candidate.patch")
+    with open(pfile, "w", encoding="utf-8") as fh:
+        fh.write(patch_text)
+    for apply_flag in ("--check", "--index"):
+        rc, _, stderr_b, err = _run_git(
+            [git_cmd, "-C", stage, "apply", apply_flag, pfile],
+            cwd=home, env=env, timeout=rem_fn(),
+        )
+        if err or rc != 0:
+            msg = stderr_b.decode("utf-8", errors="replace").strip() if stderr_b else (err or "git apply failed")
+            return None, "patch_apply_failed", msg
+    rc, _, _, err = _run_git(
+        [git_cmd, "-C", stage, "-c", f"core.hooksPath={os.devnull}", "commit", "-q", "-m", commit_message],
+        cwd=home, env=env, timeout=rem_fn(),
+    )
+    if err or rc != 0:
+        return None, "empty_patch", err or "patch produced no staged changes"
+    rc, rev_b, _, err = _run_git(
+        [git_cmd, "-C", stage, "rev-parse", "--verify", "HEAD^{commit}"],
+        cwd=home, env=env, timeout=rem_fn(),
+    )
+    new_head = (rev_b or b"").decode("utf-8", errors="replace").strip()
+    if err or rc != 0 or not _HEX40_RE.fullmatch(new_head):
+        return None, "staging_failed", "failed to resolve applied commit SHA"
+    return new_head, None, ""
+
+
+def precheck_vm_patch(
+    repo_dir: Union[str, Path],
+    *,
+    base_sha: str,
+    head_sha: Optional[str] = None,
+    patch_text: Optional[str] = None,
+    owned_files: Optional[Sequence[str]] = None,
+    timeout: float = 30.0,
+    git_cmd: str = "git",
+) -> VMPrecheckResult:
+    """Validate a VM commit or patch against base_sha without legacy T06 false failures."""
+    if not _valid_timeout(timeout):
+        raise ValueError("timeout must be a finite number in (0, 3600]")
+    if type(base_sha) is not str or not _HEX40_RE.fullmatch(base_sha):
+        return VMPrecheckResult(False, "invalid_base_sha", ("base_sha must be a 40-hex commit SHA",))
+    repo_path = os.fspath(repo_dir)
+    if not os.path.isdir(repo_path):
+        return VMPrecheckResult(False, "invalid_repo", ("repo_dir is missing",))
+    if (head_sha is None) == (patch_text is None):
+        reason = "missing_precheck_input" if head_sha is None else "ambiguous_precheck_input"
+        return VMPrecheckResult(False, reason, ("provide exactly one of head_sha or patch_text",))
+
+    with tempfile.TemporaryDirectory(prefix="workro-vm-precheck-") as tmp:
+        home = os.path.join(tmp, "home")
+        os.makedirs(home, mode=0o700)
+        env = _isolated_git_env(home)
+        if head_sha is not None:
+            if type(head_sha) is not str or not _HEX40_RE.fullmatch(head_sha):
+                return VMPrecheckResult(False, "invalid_head_sha", ("head_sha must be a 40-hex commit SHA",))
+            return _precheck_commit_in_repo(
+                repo_path, base_sha=base_sha, head_sha=head_sha,
+                owned_files=owned_files, env=env, timeout=timeout, git_cmd=git_cmd,
+            )
+
+        stage = os.path.join(tmp, "stage")
+        os.makedirs(stage, mode=0o700)
+        deadline = time.monotonic() + float(timeout)
+        rem_fn = lambda: max(0.05, deadline - time.monotonic())
+        setup_err = _stage_base_repo(stage, home, repo_path, base_sha, env, rem_fn, git_cmd)
+        if setup_err:
+            return VMPrecheckResult(False, "staging_failed", (setup_err,))
+        assert patch_text is not None
+        new_head, perr, pdetail = _apply_patch_to_stage(
+            stage, tmp, patch_text, "vm precheck snapshot", home, env, rem_fn, git_cmd,
+        )
+        if perr or not new_head:
+            return VMPrecheckResult(False, perr or "staging_failed", (pdetail,))
+        return _precheck_commit_in_repo(
+            stage, base_sha=base_sha, head_sha=new_head,
+            owned_files=owned_files, env=env, timeout=rem_fn(), git_cmd=git_cmd,
+        )
+
+
+def export_and_push_vm_commit(
+    *,
+    base_repo: Union[str, Path],
+    base_sha: str,
+    branch_out: str,
+    push_url: str,
+    bundle_path: Optional[Union[str, Path]] = None,
+    patch_text: Optional[str] = None,
+    commit_message: str = "workro: vm writer commit",
+    owned_files: Optional[Sequence[str]] = None,
+    timeout: float = 60.0,
+    git_cmd: str = "git",
+) -> VMDeliveryResult:
+    """Export a VM commit (from git bundle or patch), run precheck, and push to branch_out."""
+    if not _valid_timeout(timeout):
+        raise ValueError("timeout must be a finite number in (0, 3600]")
+    if type(base_sha) is not str or not _HEX40_RE.fullmatch(base_sha):
+        return VMDeliveryResult(False, str(branch_out), reason="invalid_base_sha")
+    br_err = _validate_branch_out(branch_out)
+    if br_err is not None:
+        return VMDeliveryResult(False, str(branch_out), reason=br_err)
+    url_err = _validate_push_url(push_url)
+    if url_err is not None:
+        return VMDeliveryResult(False, branch_out, reason=url_err)
+    base_path = os.fspath(base_repo)
+    if not os.path.isdir(base_path):
+        return VMDeliveryResult(False, branch_out, reason="invalid_base_repo")
+    if (bundle_path is None) == (patch_text is None):
+        return VMDeliveryResult(False, branch_out, reason="missing_vm_export_artifact")
+
+    deadline = time.monotonic() + float(timeout)
+
+    def _rem() -> float:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("deadline_exceeded")
+        return rem
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="workro-vm-deliver-") as tmp:
+            home = os.path.join(tmp, "home")
+            stage = os.path.join(tmp, "stage")
+            os.makedirs(home, mode=0o700)
+            os.makedirs(stage, mode=0o700)
+            env = _isolated_git_env(home)
+            if _stage_base_repo(stage, home, base_path, base_sha, env, _rem, git_cmd):
+                return VMDeliveryResult(False, branch_out, reason="base_fetch_failed")
+
+            if bundle_path is not None:
+                bpath = os.fspath(bundle_path)
+                try:
+                    bst = os.lstat(bpath)
+                except OSError:
+                    return VMDeliveryResult(False, branch_out, reason="invalid_bundle_path")
+                if not stat.S_ISREG(bst.st_mode):
+                    return VMDeliveryResult(False, branch_out, reason="invalid_bundle_path")
+                rc, _, _, err = _run_git([git_cmd, "-C", stage, "bundle", "verify", bpath], cwd=home, env=env, timeout=_rem())
+                if err or rc != 0:
+                    return VMDeliveryResult(False, branch_out, reason="invalid_bundle")
+                rc, heads_b, _, err = _run_git([git_cmd, "-C", stage, "bundle", "list-heads", bpath], cwd=home, env=env, timeout=_rem())
+                head_lines = [ln.strip() for ln in (heads_b or b"").decode("utf-8", errors="replace").splitlines() if ln.strip()]
+                if err or rc != 0 or not head_lines or len(head_lines[0].split()) < 2:
+                    return VMDeliveryResult(False, branch_out, reason="invalid_bundle")
+                bundle_ref = head_lines[0].split()[1]
+                rc, _, _, err = _run_git(
+                    [git_cmd, "-C", stage, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never",
+                     "fetch", "--no-tags", bpath, f"{bundle_ref}:refs/heads/vm-export"],
+                    cwd=home, env=env, timeout=_rem(),
+                )
+                if err or rc != 0:
+                    return VMDeliveryResult(False, branch_out, reason="bundle_fetch_failed")
+                rc, rev_b, _, err = _run_git([git_cmd, "-C", stage, "rev-parse", "--verify", "refs/heads/vm-export^{commit}"], cwd=home, env=env, timeout=_rem())
+                head_sha = (rev_b or b"").decode("utf-8", errors="replace").strip()
+                if err or rc != 0 or not _HEX40_RE.fullmatch(head_sha):
+                    return VMDeliveryResult(False, branch_out, reason="invalid_exported_commit")
+            else:
+                assert patch_text is not None
+                head_sha, perr, _ = _apply_patch_to_stage(
+                    stage, tmp, patch_text, commit_message, home, env, _rem, git_cmd,
+                )
+                if perr or not head_sha:
+                    return VMDeliveryResult(False, branch_out, reason=perr or "invalid_exported_commit")
+
+            if head_sha.lower() == base_sha.lower():
+                return VMDeliveryResult(False, branch_out, sha=head_sha, reason="empty_patch")
+
+            precheck = _precheck_commit_in_repo(
+                stage, base_sha=base_sha, head_sha=head_sha,
+                owned_files=owned_files, env=env, timeout=_rem(), git_cmd=git_cmd,
+            )
+            if not precheck.ok:
+                return VMDeliveryResult(False, branch_out, sha=head_sha, reason=precheck.reason, precheck=precheck)
+
+            rc, _, _, err = _run_git(
+                [git_cmd, "-C", stage, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never",
+                 "push", "--", push_url, f"{head_sha}:refs/heads/{branch_out}"],
+                cwd=home, env=env, timeout=_rem(),
+            )
+            if err or rc != 0:
+                return VMDeliveryResult(False, branch_out, sha=head_sha, reason="push_failed", precheck=precheck)
+            return VMDeliveryResult(True, branch_out, sha=head_sha, reason="ok", precheck=precheck)
+    except TimeoutError:
+        return VMDeliveryResult(False, branch_out, reason="deadline_exceeded")
+
+
+def _extract_vm_artifact_from_stdout(stdout: str) -> Tuple[Optional[str], Optional[str]]:
+    if not stdout or not stdout.strip():
+        return None, None
+    try:
+        doc = json.loads(stdout.strip(), object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        return None, None
+    if type(doc) is not dict:
+        return None, None
+    bpath = doc.get("bundle_path") if type(doc.get("bundle_path")) is str else None
+    ptext = doc.get("patch") if type(doc.get("patch")) is str else None
+    return bpath, ptext
+
+
+class VMWriterAdapter:
+    """Free-VM writer lane adapter combining lease, breaker, suitability, delivery, and lane_contract."""
+
+    def __init__(
+        self,
+        *,
+        lease_adapter: VMLeaseAdapter,
+        breaker: Optional[VMPlaneBreaker] = None,
+        tier: str = "M",
+        turn_budget: Optional[int] = None,
+        cleanup_timeout_s: float = 30.0,
+    ):
+        if not isinstance(lease_adapter, VMLeaseAdapter):
+            raise ValueError("lease_adapter must be a VMLeaseAdapter")
+        if breaker is not None and not isinstance(breaker, VMPlaneBreaker):
+            raise ValueError("breaker must be a VMPlaneBreaker or None")
+        if not _valid_timeout(cleanup_timeout_s):
+            raise ValueError("cleanup_timeout_s must be a finite number in (0, 3600]")
+        self.lease_adapter = lease_adapter
+        self.breaker = breaker
+        self.tier = tier
+        self.turn_budget = resolve_writer_turn_budget(tier, requested_turns=turn_budget)
+        self.cleanup_timeout_s = float(cleanup_timeout_s)
+        self.lane_contract = VM_WRITER_LANE_CONTRACT
+        allowed, reason = lane_may_go_live(self.lane_contract)
+        if not allowed:
+            raise ValueError(f"invalid lane contract: {reason}")
+
+    def execute(
+        self,
+        attempt: Attempt,
+        *,
+        task: Optional[Mapping[str, Any]],
+        branch_out: str,
+        base_repo: Union[str, Path],
+        push_url: str,
+        fence: int = 1,
+        extra_run_args: Sequence[str] = (),
+        bundle_path: Optional[Union[str, Path]] = None,
+        patch_text: Optional[str] = None,
+        owned_files: Optional[Sequence[str]] = None,
+        now_fn: Callable[[], float] = time.time,
+        git_cmd: str = "git",
+    ) -> VMWriterResult:
+        attempt_err = validate_attempt(attempt)
+        if attempt_err is not None:
+            return VMWriterResult(status="rejected", reason="invalid_attempt", detail=attempt_err)
+        for bad in (_validate_branch_out(branch_out), _validate_push_url(push_url)):
+            if bad is not None:
+                return VMWriterResult(status="rejected", reason=bad)
+        try:
+            vm_task_id = build_vm_task_id(attempt.task_id, attempt=attempt.attempt, fence=fence)
+        except ValueError as exc:
+            return VMWriterResult(status="rejected", reason="invalid_task_id", detail=str(exc))
+
+        lease_res: Optional[LeaseResult] = None
+        contract_lease: Optional[Lease] = None
+        released = False
+
+        def _make_res(status: str, reason: str, **kw: Any) -> VMWriterResult:
+            return VMWriterResult(
+                status=status, reason=reason, global_abort=False, vm_task_id=vm_task_id,
+                turn_budget=self.turn_budget, contract_lease=contract_lease, released=released, **kw,
+            )
+
+        now_start = float(now_fn())
+        if now_start >= attempt.deadline:
+            return _make_res("timeout", "deadline_exceeded", fallthrough=True)
+
+        suitability = check_vm_suitability(task)
+        if not suitability.suitable:
+            return _make_res("refused", suitability.reason or "vm_unsuitable", fallthrough=True, suitability=suitability)
+
+        if self.breaker is not None:
+            bstat = self.breaker.check(VM_PLANE, now=int(now_start))
+            if not bstat.allow_routing:
+                return _make_res("breaker_open", bstat.reason, fallthrough=True, breaker_status=bstat)
+
+        install_sigterm = os.name == "posix" and threading.current_thread() is threading.main_thread()
+        prev_sigterm = None
+
+        def _on_sigterm(_signum, _frame):
+            raise _VMSigtermInterrupt("SIGTERM received")
+
+        def _release_lease_bounded() -> bool:
+            nonlocal released
+            if lease_res is None or lease_res.status != "leased" or lease_res._consumed:
+                return released
+            saved = signal.signal(signal.SIGTERM, signal.SIG_IGN) if install_sigterm else None
+            try:
+                rel = self.lease_adapter.release(lease_res, timeout=self.cleanup_timeout_s)
+                released = rel.status == "released"
+            finally:
+                if install_sigterm and saved is not None:
+                    signal.signal(signal.SIGTERM, saved)
+            return released
+
+        def _trip_rc5() -> VMWriterResult:
+            bstat = (
+                self.breaker.record_provider_rc(5, now=int(now_fn()))
+                if self.breaker is not None
+                else PlaneBreakerStatus(
+                    plane=VM_PLANE, open=True, allow_routing=False, global_abort=False,
+                    reason="vm_plane_breaker_open", classification="env_fail", tripped_by_rc=5,
+                )
+            )
+            _release_lease_bounded()
+            return _make_res("breaker_tripped", "vm_plane_breaker_open", fallthrough=True, breaker_status=bstat)
+
+        if install_sigterm:
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
+        try:
+            rem = attempt.deadline - float(now_fn())
+            if rem <= 0:
+                return _make_res("timeout", "deadline_exceeded", fallthrough=True)
+
+            common_args = ["--task-id", vm_task_id, "--max-turns", str(self.turn_budget)]
+            lease_res = self.lease_adapter.acquire(args=common_args, timeout=min(self.lease_adapter.timeout, rem))
+            if lease_res._raw_rc == 5:
+                return _trip_rc5()
+            if lease_res.status != "leased":
+                if self.breaker is not None and lease_res._raw_rc is not None:
+                    self.breaker.record_provider_rc(lease_res._raw_rc, now=int(now_fn()))
+                return _make_res(lease_res.status, lease_res.reason or lease_res.status, fallthrough=True)
+
+            contract_lease = Lease(
+                attempt_token=attempt.attempt_token, plane=VM_PLANE,
+                holder=lease_res.handle or "", expires_at=attempt.deadline,
+            )
+            if validate_lease(contract_lease) is not None or lease_is_stale(contract_lease, float(now_fn())) is not False:
+                _release_lease_bounded()
+                return _make_res("timeout", "lease_invalid_or_stale", fallthrough=True)
+
+            rem = attempt.deadline - float(now_fn())
+            if rem < float(MIN_SUITE_TIMEOUT_S):
+                _release_lease_bounded()
+                return _make_res("timeout", "deadline_exceeded", fallthrough=True)
+
+            eff_suite_timeout = min(MAX_SUITE_TIMEOUT_S, int(math.floor(rem)))
+            eff_overhead = max(0.0, min(DEFAULT_RUN_OVERHEAD_S, rem - float(eff_suite_timeout)))
+            run_res = self.lease_adapter.run(
+                lease_res, list(common_args) + list(extra_run_args),
+                suite_timeout=eff_suite_timeout, run_overhead_s=eff_overhead,
+            )
+            if run_res.raw_rc == 5:
+                return _trip_rc5()
+            if run_res.status == "timeout" or run_res.timed_out or float(now_fn()) > attempt.deadline:
+                _release_lease_bounded()
+                return _make_res("timeout", run_res.error or "deadline_exceeded", fallthrough=True)
+            if run_res.status != "exited" or run_res.exit_code != 0:
+                _release_lease_bounded()
+                return _make_res("failed", run_res.error or f"writer_exit_{run_res.exit_code}")
+
+            if self.breaker is not None:
+                self.breaker.record_provider_rc(0, now=int(now_fn()))
+
+            out_bundle, out_patch = _extract_vm_artifact_from_stdout(run_res.stdout)
+            rem = attempt.deadline - float(now_fn())
+            if rem <= 0:
+                _release_lease_bounded()
+                return _make_res("timeout", "deadline_exceeded", fallthrough=True)
+
+            delivery = export_and_push_vm_commit(
+                base_repo=base_repo, base_sha=attempt.base_sha, branch_out=branch_out, push_url=push_url,
+                bundle_path=(bundle_path if bundle_path is not None else out_bundle),
+                patch_text=(patch_text if patch_text is not None else out_patch),
+                owned_files=owned_files, timeout=min(60.0, rem), git_cmd=git_cmd,
+            )
+            finished_at = float(now_fn())
+            if finished_at > attempt.deadline:
+                _release_lease_bounded()
+                return _make_res("timeout", "deadline_exceeded", fallthrough=True, delivery=delivery)
+            clamped_finish = max(attempt.started_at, finished_at)
+            if not delivery.ok or not delivery.sha:
+                fail_sha = delivery.sha if (delivery.sha and _HEX40_RE.fullmatch(delivery.sha)) else attempt.base_sha
+                fail_receipt = VMWriteReceipt(
+                    attempt_token=attempt.attempt_token, kind="write", outcome="failed",
+                    finished_at=clamped_finish, base_sha=attempt.base_sha, head_sha=fail_sha,
+                    branch=branch_out, sha=fail_sha,
+                )
+                _release_lease_bounded()
+                return _make_res("failed", delivery.reason, receipt=fail_receipt, delivery=delivery)
+
+            receipt = VMWriteReceipt(
+                attempt_token=attempt.attempt_token, kind="write", outcome="succeeded",
+                finished_at=clamped_finish, base_sha=attempt.base_sha, head_sha=delivery.sha,
+                branch=branch_out, sha=delivery.sha,
+            )
+            rec_err = validate_receipt(receipt, attempt)
+            _release_lease_bounded()
+            if rec_err is not None:
+                return _make_res("failed", "invalid_receipt", detail=rec_err, delivery=delivery)
+            return _make_res("succeeded", "ok", receipt=receipt, delivery=delivery)
+        except _VMSigtermInterrupt:
+            _release_lease_bounded()
+            return _make_res("terminated", "sigterm_cleanup", fallthrough=True)
+        finally:
+            _release_lease_bounded()
+            if install_sigterm and prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
