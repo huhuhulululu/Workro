@@ -416,42 +416,43 @@ def _poll_until_stable(git_cmd: str, url: str, br: str, git_runner, timeout_s: f
         if (rem := deadline - mono()) <= 0: return None, None
         prev_sha = sha; slp(min(poll_s, rem))
 def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, stale_shas: Sequence[str], state_dir: str, git_runner, timeout_s: float, poll_s: float, repo_roots: Sequence[str], mono: Callable[[], float], slp: Callable[[float], None], *, push_credential=None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Poll expected branch or adopt the unique claude/* branch whose UUID trailer matches this attempt."""
-    deadline, prev_direct, prev_adopted = mono() + timeout_s, None, None
+    """Poll expected branch and claude/* branches; adopt the unique commit whose UUID trailer matches this attempt."""
+    deadline, prev_matched = mono() + timeout_s, None
     stale_set = set(stale_shas)
     trailer_cache: Dict[Tuple[str, str], bool] = {}
     while True:
         cmd_t = min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, deadline - mono()))
         sha, poll_err = _poll_ls_remote(git_cmd, url, br, git_runner, cmd_t, repo_roots, push_credential=push_credential)
         if poll_err: return None, None, poll_err
+        cands, cl_err = _ls_remote_claude_branches(git_cmd, url, git_runner, cmd_t, repo_roots, push_credential=push_credential)
+        if cl_err: return None, None, cl_err
+        candidates: List[Tuple[str, str]] = []
         if sha is not None and sha not in stale_set:
-            if sha == prev_direct: return br, sha, None
-            prev_direct, prev_adopted = sha, None
+            candidates.append((br, sha))
+        for cand_br, cand_sha in cands:
+            if cand_sha in stale_set or cand_br == br:
+                continue
+            candidates.append((cand_br, cand_sha))
+        matched: List[Tuple[str, str]] = []
+        for cand_br, cand_sha in candidates:
+            key = (cand_br, cand_sha)
+            if key not in trailer_cache:
+                is_match, insp_err = _inspect_claude_branch_trailer(git_cmd, url, cand_br, cand_sha, expected_uuid, state_dir, repo_roots, git_runner, cmd_t, push_credential=push_credential)
+                if insp_err in _CRED_REFUSE_ERRORS: return None, None, insp_err
+                if insp_err is None:
+                    trailer_cache[key] = is_match
+                else:
+                    continue
+            if trailer_cache.get(key):
+                matched.append(key)
+        if len(matched) > 1:
+            return None, None, "claude_cloud_ambiguous_branch"
+        if len(matched) == 1:
+            if prev_matched == matched[0]:
+                return matched[0][0], matched[0][1], None
+            prev_matched = matched[0]
         else:
-            prev_direct = None
-            cands, cl_err = _ls_remote_claude_branches(git_cmd, url, git_runner, cmd_t, repo_roots, push_credential=push_credential)
-            if cl_err: return None, None, cl_err
-            matched: List[Tuple[str, str]] = []
-            for cand_br, cand_sha in cands:
-                if cand_sha in stale_set: continue
-                key = (cand_br, cand_sha)
-                if key not in trailer_cache:
-                    is_match, insp_err = _inspect_claude_branch_trailer(git_cmd, url, cand_br, cand_sha, expected_uuid, state_dir, repo_roots, git_runner, cmd_t, push_credential=push_credential)
-                    if insp_err in _CRED_REFUSE_ERRORS: return None, None, insp_err
-                    if insp_err is None:
-                        trailer_cache[key] = is_match
-                    else:
-                        continue
-                if trailer_cache.get(key):
-                    matched.append(key)
-            if len(matched) > 1:
-                return None, None, "claude_cloud_ambiguous_branch"
-            if len(matched) == 1:
-                if prev_adopted == matched[0]:
-                    return matched[0][0], matched[0][1], None
-                prev_adopted = matched[0]
-            else:
-                prev_adopted = None
+            prev_matched = None
         if (rem := deadline - mono()) <= 0: return None, None, None
         slp(min(poll_s, rem))
 def _claude_pause_path(env: Optional[Mapping[str, str]] = None) -> str:
@@ -877,13 +878,12 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
             return refuse(poll_err)
         if commit_sha is not None:
             adopted_br = matched_br or br
-            exp_uuid = attempt_rec.attempt_token if adopted_br.startswith("claude/") else None
             fail_reason = (
                 "cursor_stale_head" if commit_sha in stale_shas
                 else _verify_branch(
                     lcfg.git_cmd, url, adopted_br, commit_sha, base_sha, eff_owned, state_dir, repo_roots, git_runner,
                     accept.DEFAULT_CMD_TIMEOUT_S, push_credential=lcfg.push_credential,
-                    require_changes=(execution.node_type != "review"), expected_attempt_uuid=exp_uuid,
+                    require_changes=(execution.node_type != "review"), expected_attempt_uuid=attempt_rec.attempt_token,
                 )
             )
             if fail_reason in _CRED_REFUSE_ERRORS: return refuse(fail_reason)

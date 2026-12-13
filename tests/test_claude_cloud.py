@@ -174,7 +174,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
 
         return monotonic, sleep
 
-    def _fake_git(self, ls_remote_fn, *, commit_sha: str, recorded: List[Tuple[List[str], Optional[str]]]):
+    def _fake_git(self, ls_remote_fn, *, commit_sha: str, recorded: List[Tuple[List[str], Optional[str]]], commit_msg: Optional[str] = None):
         def _runner(cmd, cwd=None, env=None, timeout=None):
             recorded.append((list(cmd), cwd))
             if "ls-remote" in cmd:
@@ -183,6 +183,9 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 return exec_local.CommandResult(0, "", "")
             if "rev-parse" in cmd:
                 return exec_local.CommandResult(0, f"{commit_sha}\n", "")
+            if "cat-file" in cmd and commit_msg is not None:
+                raw = f"tree {'0' * 40}\nauthor Workro <workro> 1700000000 +0000\ncommitter Workro <workro> 1700000000 +0000\n\n{commit_msg}\n"
+                return exec_local.CommandResult(0, raw, "")
             if "merge-base" in cmd:
                 return exec_local.CommandResult(0, "", "")
             if "diff" in cmd:
@@ -289,6 +292,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         fake_git = self._fake_git(
             lambda cmd: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/workro/impl-1\n", ""),
             commit_sha=_SHA_A, recorded=git_calls,
+            commit_msg=f"feat: impl\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {spec['attempt_uuid']}",
         )
         mono, slp = self._clock(1000.0)
         with patch("workro.cursor_cloud.time.sleep", side_effect=slp), patch("workro.cursor_cloud.time.monotonic", side_effect=mono):
@@ -790,3 +794,111 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             timeout_s=20.0, poll_s=1.0, now=1700000110.0, sleep_fn=slp2, monotonic_fn=mono2,
         )
         self.assertEqual((cres2.outcome, cres2.branch, cres2.commit, cres2.reason), ("pushed", "claude/fresh-attempt-2", sha2, "pushed"))
+
+    def test_wrong_trailer_stable_workro_tip_produces_no_receipt(self) -> None:
+        for idx, msg in enumerate((
+            f"feat: wrong trailer\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: 00000000-0000-4000-8000-000000000000",
+            "feat: missing trailer",
+        ), 1):
+            with self.subTest(case=idx):
+                captured: List[Dict[str, Any]] = []
+                state_dir = str(self.root / f"state_wrong_workro_{idx}")
+                ledger = Ledger(state_dir)
+                nid = f"wrong-workro-{idx}"
+                res = cursor_cloud.execute_cursor_cloud(
+                    self._record(node_id=nid, task_id=nid),
+                    placement="claude_cloud", ledger=ledger, config_dir=self.config_dir,
+                    now=1700000000.0, runner=self._spec_capturing_runner(captured, dispatch_id=f"sess_ww_{idx}"),
+                )
+                self.assertEqual(res.status, "submitted")
+                attempt_uuid = captured[0]["attempt_uuid"]
+                self._push_claude_branch(f"workro/{nid}", msg, content=f"print('wrong-{idx}')\n")
+                mono, slp = self._clock(100.0)
+                cres = cursor_cloud.collect_cursor_cloud(
+                    res, ledger=ledger, placement="claude_cloud", config_dir=self.config_dir,
+                    timeout_s=5.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono,
+                )
+                self.assertEqual((cres.outcome, cres.commit, cres.reason), ("timeout", None, "claude_cloud_collect_timeout"))
+                self.assertFalse(any(ev.get("type") == "receipt" and ev.get("status") == "completed" for ev in ledger.read_events()))
+                self.assertFalse((Path(state_dir) / "claude_contracts" / "receipts" / f"{attempt_uuid}.json").exists())
+
+    def test_stable_wrong_trailer_workro_tip_adopts_matching_claude_branch(self) -> None:
+        captured: List[Dict[str, Any]] = []
+        state_dir = str(self.root / "state_adopt_over_workro")
+        ledger = Ledger(state_dir)
+        res = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="adopt-over", task_id="adopt-over"),
+            placement="claude_cloud", ledger=ledger, config_dir=self.config_dir,
+            now=1700000000.0, runner=self._spec_capturing_runner(captured, dispatch_id="sess_aow_1"),
+        )
+        self.assertEqual(res.status, "submitted")
+        attempt_uuid = captured[0]["attempt_uuid"]
+
+        # Push a stable commit to workro/<task> with a wrong UUID trailer, and push the matching commit to claude/*.
+        self._push_claude_branch(
+            "workro/adopt-over",
+            f"feat: foreign workro tip\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: 00000000-0000-4000-8000-000000000000",
+            content="print('foreign-workro')\n",
+        )
+        right_sha = self._push_claude_branch(
+            "claude/matching-delivery",
+            f"feat: real delivery\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {attempt_uuid}",
+            content="print('real-claude')\n",
+        )
+
+        git_cmds: List[List[str]] = []
+
+        def recording_git(cmd, cwd=None, env=None, timeout=None):
+            git_cmds.append(list(cmd))
+            proc = subprocess.run(
+                list(cmd), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
+            )
+            return exec_local.CommandResult(
+                proc.returncode,
+                proc.stdout.decode("utf-8", "replace"),
+                proc.stderr.decode("utf-8", "replace"),
+            )
+
+        mono, slp = self._clock(100.0)
+        cres = cursor_cloud.collect_cursor_cloud(
+            res, ledger=ledger, placement="claude_cloud", config_dir=self.config_dir,
+            timeout_s=30.0, poll_s=1.0, git_runner=recording_git, now=1700000010.0,
+            sleep_fn=slp, monotonic_fn=mono,
+        )
+        self.assertEqual((cres.outcome, cres.branch, cres.commit, cres.reason), ("pushed", "claude/matching-delivery", right_sha, "pushed"))
+        self.assertIn("ls-remote", git_cmds[-1])
+        self.assertIn("refs/heads/claude/matching-delivery", git_cmds[-1])
+        recs = [ev for ev in ledger.read_events() if ev.get("type") == "receipt" and ev.get("node") == "adopt-over"]
+        self.assertEqual(len(recs), 1)
+        self.assertEqual((recs[0]["status"], recs[0]["branch"], recs[0]["commit"]), ("completed", "claude/matching-delivery", right_sha))
+        receipt_doc = json.loads((Path(state_dir) / "claude_contracts" / "receipts" / f"{attempt_uuid}.json").read_text(encoding="utf-8"))
+        self.assertEqual((receipt_doc["outcome"], receipt_doc["head_sha"]), ("succeeded", right_sha))
+
+        # Ambiguity check: both workro/<task> and claude/* carrying the same attempt UUID must fail closed.
+        captured_amb: List[Dict[str, Any]] = []
+        state_amb = str(self.root / "state_ambig_workro_claude")
+        ledger_amb = Ledger(state_amb)
+        res_amb = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="ambig-wc", task_id="ambig-wc"),
+            placement="claude_cloud", ledger=ledger_amb, config_dir=self.config_dir,
+            now=1700000000.0, runner=self._spec_capturing_runner(captured_amb, dispatch_id="sess_amb_wc"),
+        )
+        amb_uuid = captured_amb[0]["attempt_uuid"]
+        self._push_claude_branch(
+            "workro/ambig-wc",
+            f"feat: workro dup\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {amb_uuid}",
+            content="print('workro-dup')\n",
+        )
+        self._push_claude_branch(
+            "claude/ambig-wc",
+            f"feat: claude dup\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {amb_uuid}",
+            content="print('claude-dup')\n",
+        )
+        mono_a, slp_a = self._clock(100.0)
+        cres_amb = cursor_cloud.collect_cursor_cloud(
+            res_amb, ledger=ledger_amb, placement="claude_cloud", config_dir=self.config_dir,
+            timeout_s=10.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp_a, monotonic_fn=mono_a,
+        )
+        self.assertEqual((cres_amb.outcome, cres_amb.commit, cres_amb.reason), ("failed", None, "claude_cloud_ambiguous_branch"))
+        self.assertFalse(any(ev.get("type") == "receipt" and ev.get("status") == "completed" for ev in ledger_amb.read_events()))
