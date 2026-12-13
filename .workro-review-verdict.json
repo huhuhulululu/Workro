@@ -1,0 +1,7 @@
+{
+  "base": "f1a87bbc0e33633e76d128bf424e8f35ad97362b",
+  "diff_sha256": "9e69481ad1b8f4e3e9f0a7ab59415d1527876f3b2196027fa89624891a8e25f2",
+  "repo": "huhuhulululu/Workro",
+  "tip": "61f3db7b6e2b3171efdf0e8bf27cec5d5e21bd99",
+  "verdict": "reject: catalog/model-info.json:223-235,274-292 and docs/model-info.md:22-23,58-60 attribute GPT-6.2 Astra results to GPT-6.3 Astra. The ARC Prize leaderboard links 95.8% on ARC-AGI-2 and 70.3% on ARC-AGI-3 Standard to /results/openai-gpt-6-2-astra. The MacroscopeBench table reports 83.2 overall, 90.0% precision and 77.4% recall for GPT-6.2 Astra high effort. Use model-specific published evidence for the new rows and recommendations, and record unavailable metrics in gaps."
+}
