@@ -1,0 +1,14 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "334d994ec51a325135d5333607e539b8015550c0",
+  "tip": "9619bb80cc47dc9befb6240e894f485c0bdab749",
+  "diff_sha256": "04286ace4e723f4f7263d5da41a598a846e4c8305444c36c62fe4c185ac39b2b",
+  "verdict": "reject",
+  "findings": [
+    {
+      "location": "src/workro/w4_verify.py:_is_presubmit_quota_failure",
+      "invariant": "A quota fallback must cite a strict exhausted-quota reason (zero_quota, quota_exhausted, or key_allows_only_exhausted) on the same attempt and fence. readings_state alone is not that enum, and a non-enum reason must not match by substring.",
+      "reproducer": "Build the batch 6/6 bundle with include_quota_fallback false. Immediately before the w4-t02 implement submit (node run-fixture-2-impl, placement agy_cloud), insert a dispatch_failed with the same node, attempt, and fence, lane other-lane, status pre_submit_failure, readings_state exhausted, and no reason field. verify() returns passed_count 6 and records a pre_submit_quota_fallback whose reason is exhausted. The same bundle with reason local_capacity, a substring such as not_key_allows_only_exhausted, the same lane, a mismatched fence, or a missing attempt scores 5 and I5 missing_zero_quota_fallback."
+    }
+  ]
+}
