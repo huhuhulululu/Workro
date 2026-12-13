@@ -40,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '2' }}
 
       - name: Check for documentation-only changes
         id: scope
@@ -66,17 +66,21 @@ jobs:
         env:
           PYTHONPATH: src
           PYTHONUNBUFFERED: "1"
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           reports="$(mktemp -d)"
           trap 'rm -rf "$reports"' EXIT
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" \
-              tests/test_deploy_gate.py tests/test_boundary.py tests/test_gates.py \
-              tests/test_vendor_legacy_smoke.py::VendorLegacySmokeTests::test_d_manifest_matches_vendored_files_bijection \
-              tests/test_policy.py tests/test_accept_policy.py tests/test_route.py \
-              tests/test_route_lanes_invalid.py tests/test_lane_caps.py \
-              tests/test_readme_paths.py tests/test_docs_cli.py tests/test_cli.py
+            git diff --name-only -z --no-renames --diff-filter=d "${PR_BASE_SHA:?missing PR base SHA}...HEAD" -- |
+              python scripts/ci/select_pr_tests.py \
+                tests/test_deploy_gate.py tests/test_boundary.py tests/test_gates.py \
+                tests/test_vendor_legacy_smoke.py::VendorLegacySmokeTests::test_d_manifest_matches_vendored_files_bijection \
+                tests/test_policy.py tests/test_accept_policy.py tests/test_route.py \
+                tests/test_route_lanes_invalid.py tests/test_lane_caps.py \
+                tests/test_readme_paths.py tests/test_docs_cli.py tests/test_cli.py > "$reports/pr-tests"
+            mapfile -d '' -t pr_tests < "$reports/pr-tests"
+            python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" "${pr_tests[@]}"
           else
             python -m pytest -n auto --dist loadfile -q tests --ignore=tests/test_workro_run.py --junitxml="$reports/parallel.xml"
             python -m pytest -q tests/test_workro_run.py --junitxml="$reports/serial.xml"
