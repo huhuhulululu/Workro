@@ -639,14 +639,14 @@ def record_manifest_nodes(history, batch, entries):
     from workro import accept, dispatch, exec_local
 
     exec_local._validate_identifier(batch, "run_id")
-    path = Path(history.state_dir, "runs", batch, "metadata.json")
+    path = Path(history.state_dir, "run-metadata.json")
     if accept._has_symlink_component(path):
         raise ValueError("batch metadata path contains a symlink")
     node_map = {manifest_id: f"{batch}-{entry[0]}-impl" for manifest_id, entry in entries.items()}
     for runtime_node in node_map.values():
         exec_local._validate_identifier(runtime_node, "node_id")
     with history.exclusive_lock():
-        metadata = json.loads(dispatch.read_regular_text(str(path))) if path.exists() else {}
+        metadata = json.loads(dispatch.read_regular_text(str(path)), object_pairs_hook=_no_dup_object_pairs) if path.exists() else {}
         if not isinstance(metadata, dict) or metadata.get("manifest_node_map", node_map) != node_map:
             raise ValueError("manifest_node_map disagrees with the existing batch metadata")
         if "manifest_node_map" not in metadata:
