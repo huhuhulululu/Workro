@@ -134,6 +134,47 @@ def load_local_exec_config(
     return _parse_local_exec_config_doc(doc)
 
 
+def prepare_local_base(repo, base, state_dir, runner):
+    """Make origin-only commits available to both checkout and clean-repo rule checks."""
+    from . import accept, cursor_cloud
+
+    if not base or accept._normalize_git_sha(base) != base:
+        return None
+    try:
+        cfg = load_local_exec_config()
+    except ExecLocalError as exc:
+        return exc.code
+    source, url = cfg.repos.get(repo), cfg.repo_push_urls.get(repo)
+    if not source or not url or not os.path.isdir(source):
+        return None
+
+    def git(directory, *args, env=None):
+        result, error = accept._invoke_runner(runner, [cfg.git_cmd, "-C", str(directory), "-c", "protocol.ext.allow=never",
+            "-c", f"core.hooksPath={os.devnull}", *args], env=env or accept._clean_git_env(), timeout=15)
+        return result.stdout.strip() if not error and result.returncode == 0 else None
+
+    checkout, _, _ = accept.resolve_worktree_git_source(Path(source))
+    if checkout and checkout.head_sha == base:
+        return None
+    clean, home, error, _ = accept._ensure_and_fetch_clean_repo(Path(source), state_dir=state_dir, runner=runner,
+        snapshot_roots=[], git_cmd=cfg.git_cmd, include_source_head=accept._source_head_is_resolvable(Path(source)))
+    if error or not clean or not home:
+        return "base_commit_unverified"
+    if accept._verify_tip_in_clean_repo(clean, base, clean_home=home, runner=runner, git_cmd=cfg.git_cmd)[0]:
+        options, env, error = cursor_cloud._remote_git_opts(url, cfg.push_credential, home, state_dir, tuple(cfg.repos.values()) + (state_dir,))
+        if error:
+            return error
+        if git(clean, *options, "fetch", "--no-tags", "--prune", "--", url,
+               "+refs/heads/*:refs/remotes/origin/*", env=env) is None:
+            return "base_commit_unverified"
+        if not git(clean, "for-each-ref", "--contains", base, "--count=1", "refs/remotes/origin"):
+            return "base_commit_not_found"
+    if git(source, "rev-parse", "--verify", f"{base}^{{commit}}") != base:
+        if git(source, "fetch", "--no-tags", "--no-auto-maintenance", "--no-write-fetch-head", "--no-recurse-submodules", "--", str(clean), base) is None:
+            return "base_commit_unverified"
+    return None
+
+
 def load_lanes_config(
     config_dir: Optional[Union[str, Path]] = None,
     *,

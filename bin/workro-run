@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
-from workro.accept_policy import MALFORMED_VERDICT, MAX_REVIEW_ROUNDS, MalformedVerdict, ReviewNeedsHuman, write_json  # noqa: E402
+from workro.accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, write_json  # noqa: E402
 from workro import accept, automerge, cli, dispatch, exec_local, ledger, orca_probe, plan_check, policy, remote_dispatch, route, scheduler, scopecheck  # noqa: E402
 _task = local()
 _submit_lock, _accept_lock, _merge_stop = Lock(), Lock(), Event()
@@ -31,8 +31,8 @@ def fmt_cmd(cmd: list[str], cfg_dir: str) -> str:
     return f"WORKRO_CONFIG_DIR={shlex.quote(cfg_dir)} {shlex.join(cmd)}"
 def _git_err(p: subprocess.CompletedProcess[str]) -> str:
     return accept._redact_error_text(p.stderr.strip() or p.stdout.strip() or f"rc={p.returncode}")
-def run_ok(cmd: list[str], env: dict[str, str], step: str, next_cmd: str, cwd: str | None = None) -> str:
-    p = sh(cmd, env, cwd=cwd)
+def run_ok(cmd: list[str], env: dict[str, str], step: str, next_cmd: str, cwd: str | None = None, timeout=None) -> str:
+    p = sh(cmd, env, cwd=cwd, timeout=timeout)
     if p.returncode != 0: fail(f"{step} failed: {_git_err(p)}", next_cmd, p.returncode)
     return p.stdout
 def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False, review=False) -> dict:
@@ -55,10 +55,11 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         time.sleep(min(0.25, max(0, deadline - time.monotonic()), remaining if remaining is not None else 0.25))
     if p.returncode != 0:
         detail = dispatch.format_failure_detail(doc, p)
+        if "--codex-rewrite" in cmd: raise ReviewNeedsHuman(f"no stronger writer available: {detail}")
         nxt = st_cmd if ("unknown_submitted" in (doc.get("status"), doc.get("reason")) or doc.get("terminal_reason") == "submission_unknown") else cmd
         fail(f"{step} failed (rc={p.returncode}): {detail}", fmt_cmd(nxt, cfg_dir), p.returncode)
     return doc if doc else fail(f"{step} returned invalid JSON", fmt_cmd(cmd, cfg_dir))
-def preflight(cfg_dir: str, repo: str, verify: list[str], env: dict[str, str], retry_failed=False, placement=None, data_level=None, risk="normal") -> tuple[str, str, str, str, list[str], object, dict | None]:
+def preflight(cfg_dir: str, repo: str, verify: list[str], env: dict[str, str], retry_failed=False, placement=None, data_level=None, risk="normal", estimate=None, owned_files=None) -> tuple[str, str, str, str, list[str], object, dict | None]:
     try:
         cfg, ap = exec_local.load_local_exec_config(config_dir=cfg_dir), policy.read_optional_config_object(Path(cfg_dir, "accept-policy.json"))
     except (exec_local.ExecLocalError, policy.ConfigFileError) as exc:
@@ -69,6 +70,7 @@ def preflight(cfg_dir: str, repo: str, verify: list[str], env: dict[str, str], r
         routing_cfg = route.load_config(config_dir=cfg_dir)
         if "reason" in routing_cfg: fail(f"preflight: {routing_cfg['reason']}")
         node = {"type": "implement", "stage": "build", "repo": repo, "data_level": data_level, "risk": risk, "data": cli._derive_node_data(repo, data_level, routing_cfg)}
+        if estimate is not None: node.update(est_lines=estimate, owned_files=owned_files)
         decision = route.route(node, routing_cfg, {}, datetime.now(timezone.utc).isoformat(), placement_constraint=placement)
         # With no readings, these exclusions identify lanes that passed the static routing checks.
         if decision.get("reason") and not any(item["reason"] == "account_reading_missing" or item["reason"].endswith(":reading_stale") for item in decision.get("excluded", ())):
@@ -97,22 +99,12 @@ def preflight(cfg_dir: str, repo: str, verify: list[str], env: dict[str, str], r
         fail(f"preflight: missing --verify and accept-policy.json has no verify_commands for {repo}")
     return cfg.orca_cmd, cfg.git_cmd, real_cfg, cfg.repo_push_urls[repo], list(verify or ((ap.get("repos") or {}).get(repo) or ap).get("verify_commands") or []), cfg.push_credential, (ap if verify else None)
 def review_needs_human(reason: str) -> None:
-    try: write_json(_task.review_state_path, {**_task.review_state, "status": "needs_human", "reason": reason})
+    try: write_json(_task.review_state_path, {**_task.review_state, "status": "needs_human", "escalation": "needs_human", "reason": reason})
     except OSError: print("workro-run: could not persist the review stop", file=sys.stderr)
     _task.hook = None
     fail(f"needs_human: {reason}", _task.review_status_cmd, rc=20)
-
-
 def build_resume_cmd(raw_argv: list[str], rid: str, sd: str) -> list[str]:
-    out, i = [str(Path(__file__).resolve())], 0
-    while i < len(raw_argv):
-        if raw_argv[i] in ("--run-id", "--state-dir"):
-            i += 2
-        elif raw_argv[i] == "--retry-failed" or raw_argv[i].startswith(("--run-id=", "--state-dir=")):
-            i += 1
-        else:
-            out.append(raw_argv[i]); i += 1
-    return [*out, "--run-id", rid, "--state-dir", sd]
+    return [str(Path(__file__).resolve()), *accept.driver_resume_args(raw_argv, rid, sd)]
 def git_remote_opts(push_url: str, push_cred, env: dict[str, str], tmp_dir: str, forbidden: tuple[str, ...]) -> tuple[list[str], dict[str, str], str | None]:
     ceiling = str(Path(tmp_dir).parent)
     if push_cred is None:
@@ -143,7 +135,9 @@ def main(argv: list[str] | None = None) -> None:
     for fl, kw in (("--task-spec", {"action": "append", "metavar": "JSON", "help": "task_file (relative to JSON), allowed_files, verify, title and optional data_level/placement_constraint"}), ("--task-file", {}), ("--repo", {"required": True}), ("--allowed-file", {"action": "append"}), ("--verify", {"action": "append", "default": []}), ("--data-level", {"choices": levels, "required": True}), ("--implement-placement", {"help": "Constrain implement routing for this run (placement, host:<alias>, lane:<id>, <id>, or <agent>@<placement>)"}), ("--title", {}), ("--config-dir", {}), ("--state-dir", {}), ("--risk", {"choices": ("small", "normal", "high"), "default": "small"}), ("--run-id", {}), ("--base-branch", {"default": "main"}), ("--base-sha", {}), ("--plan-file", {}), ("--poll-interval", {"type": float, "default": 10.0}), ("--timeout", {"type": float, "default": 1800.0}), ("--retry-failed", {"action": "store_true", "help": "Allow a new writer attempt after a terminal failure"}), ("--no-rework", {"action": "store_true", "help": "Stop on the first non-passing verdict"}), ("--scope-check-off", {"action": "store_true", "help": "Skip intake scope check"})):
         p.add_argument(fl, **kw)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    p.add_argument("--est-lines", type=int)
     a = p.parse_args(raw_argv)
+    if a.est_lines is not None and (a.est_lines < 0 or a.task_spec): p.error("--est-lines requires single-task mode and a non-negative integer")
     if a.implement_placement is not None and route.parse_run_placement_constraint(a.implement_placement)[0] is not None:
         fail(f"invalid --implement-placement: {a.implement_placement!r}")
     if not a.task_spec:
@@ -156,6 +150,8 @@ def main(argv: list[str] | None = None) -> None:
     try:
         dag = plan_check.prepare_dependency_batch(a.task_spec, a.repo, dispatch.validate_batch_specs, route.parse_run_placement_constraint)
         specs, worker_cap = (list(dag[0].values()), dispatch.batch_worker_cap(a.config_dir, example_dir=ROOT / "config")) if dag else dispatch.prepare_batch(a.task_spec, a.repo, levels, a.config_dir, example_dir=ROOT / "config")
+        for _, filename, spec in specs:
+            if "est_lines" in spec and (type(spec["est_lines"]) is not int or spec["est_lines"] < 0): raise ValueError(f"{filename}: invalid est_lines")
         if dag: sd = os.path.realpath(os.path.abspath(os.path.expanduser(a.state_dir or os.environ.get("WORKRO_STATE_DIR") or os.path.join(policy.resolve_config_dir(a.config_dir), "state")))); history, batch_resume = ledger.Ledger(sd), build_resume_cmd(raw_argv, batch, sd)
     except ValueError as exc:
         fail(str(exc))
@@ -166,7 +162,8 @@ def main(argv: list[str] | None = None) -> None:
             allowed, verify = spec["allowed_files"], spec.get("verify", [])
             args = argparse.Namespace(**{**vars(a), "task_file": str(Path(filename).parent / spec["task_file"]), "allowed_file": allowed, "verify": verify, "title": spec["title"], "run_id": rid, "data_level": spec.get("data_level", a.data_level), "implement_placement": spec.get("placement_constraint", a.implement_placement)})
             cmd = [str(Path(__file__).resolve()), "--repo", a.repo, "--data-level", args.data_level, "--task-file", args.task_file, "--title", args.title, "--run-id", rid]
-            for flag in ("allowed_file", "verify", "config_dir", "state_dir", "risk", "base_branch", "base_sha", "plan_file", "poll_interval", "timeout", "implement_placement"):
+            args.est_lines = spec.get("est_lines")
+            for flag in ("allowed_file", "verify", "config_dir", "state_dir", "risk", "base_branch", "base_sha", "plan_file", "poll_interval", "timeout", "implement_placement", "est_lines"):
                 cmd.extend(x for item in (getattr(args, flag) if isinstance(getattr(args, flag), list) else [getattr(args, flag)]) if item is not None for x in ("--" + flag.replace("_", "-"), str(item)))
             cmd.extend([*(["--no-rework"] if a.no_rework else []), *(["--scope-check-off"] if a.scope_check_off else [])])
             run_task(args, cmd[1:], batch=True)
@@ -192,8 +189,6 @@ def run_task(a, raw_argv, batch=False):
         fail(str(exc), _task.review_status_cmd)
     finally:
         _task.review_deadline = _task.hook = None
-
-
 def _run_task(a, raw_argv, batch):
     task_path = Path(a.task_file)
     raw_task = task_path.read_text(encoding="utf-8") if task_path.is_file() else ""
@@ -216,7 +211,7 @@ def _run_task(a, raw_argv, batch):
     review_state = _task.review_state = accept.load_review_state(review_state_path)
     _task.review_deadline = accept.resume_review(review_state, REVIEW_BUDGET_S)
     review_time_left()
-    orca_cmd, git_cmd, repo_path, push_url, verify_cmds, push_cred, ap_doc = preflight(cfg_dir, a.repo, a.verify, env, retry_failed=bool(a.run_id and a.retry_failed), placement=a.implement_placement, data_level=a.data_level, risk=a.risk)
+    orca_cmd, git_cmd, repo_path, push_url, verify_cmds, push_cred, ap_doc = preflight(cfg_dir, a.repo, a.verify, env, retry_failed=bool(a.run_id and a.retry_failed), placement=a.implement_placement, data_level=a.data_level, risk=a.risk, estimate=a.est_lines, owned_files=a.allowed_file)
     if not a.scope_check_off and (sc := scopecheck.check_intake_scope(raw_task, a.allowed_file, repo_path, git_cmd=git_cmd)):
         fail(sc[0], fmt_cmd([str(Path(__file__).resolve()), *raw_argv, "--scope-check-off"], cfg_dir) if sc[1] == scopecheck.EXIT_OUTSIDE else None, sc[1])
     if ap_doc is not None and not batch:
@@ -232,6 +227,8 @@ def _run_task(a, raw_argv, batch):
     def drive(nid: str, ho: dict, spec_fn, on_routed=None) -> str:
         review_time_left()
         is_review = ho["kind"] == "review"
+        rewrite = not is_review and review_state.get("escalation") == "escalated"
+        if not is_review and a.est_lines is not None: ho["est_lines"] = a.est_lines
         if not is_review or not ho.get("review_role"): node_ref[0] = nid
         hf, sf, rf = (run_dir / f"{nid}-{suffix}" for suffix in ("handover.json", "spec.md", "report.json"))
         remote_dispatch.reconcile_released_orca_failures(ledger.Ledger(sd)); evs = ledger.Ledger(sd).read_events()
@@ -275,8 +272,7 @@ def _run_task(a, raw_argv, batch):
             if active_claim:
                 attempt = int(evs[ci].get("attempt") or 1)
             else:
-                if nid == impl_id and sum(e.get("node") == nid and e.get("type") == "submit" and e.get("status") == "submitted" for e in evs) >= MAX_REVIEW_ROUNDS:
-                    raise ReviewNeedsHuman(f"{nid} exhausted three writer attempts")
+                if nid == impl_id: accept.check_writer_budget(evs, impl_id, rewrite)
                 nxt = run_json([*base, "next"], dict(env, WORKRO_NEXT_NODE=nid), cfg_dir, f"next {nid}", st_cmd)
                 if not nxt.get("claimable") or nxt.get("node") != nid:
                     fail(f"next did not claim {nid}: {nxt}", fmt_cmd(st_cmd, cfg_dir))
@@ -287,13 +283,16 @@ def _run_task(a, raw_argv, batch):
                 overrides = [*(["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if feedback and nid == impl_id else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
                 while True:
                     if not decision.get("placement"):
-                        decision = run_json([*base, "route", nid, *(["--placement", impl_pl] if impl_pl is not None else [])], env, cfg_dir, f"route {nid}", st_cmd, capacity_wait=a.timeout if batch or is_review else 0).get("decision") or {}
+                        decision = run_json([*base, "route", nid, *(["--placement", impl_pl] if impl_pl is not None else []), *(["--codex-rewrite"] if rewrite else [])], env, cfg_dir, f"route {nid}", st_cmd, capacity_wait=a.timeout if batch or is_review else 0).get("decision") or {}
+                    if rewrite and (accept.normalize_family(decision.get("family")) != "openai" or decision.get("agent") != "codex"): raise ReviewNeedsHuman("no stronger writer available")
                     placement = decision.get("placement")
                     if not isinstance(placement, str) or not placement.strip():
                         fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
                     if on_routed: on_routed()
+                    if is_review and placement != "local" and not remote_writer:
+                        accept.publish_writer_for_review(sub, tip, wbase, wt, repo_path, sd, git_cmd, push_url, push_cred, review_time_left, repo=a.repo, data_level=a.data_level, base_branch=a.base_branch)
                     exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
-                    disp = run_json([*base, "dispatch", nid, "--spec-file", str(sf), *overrides], env, cfg_dir, f"dispatch {nid}", st_cmd, capacity_wait=a.timeout if batch or is_review else 0, allow_reroute=True, review=is_review)
+                    disp = run_json([*base, "dispatch", nid, "--spec-file", str(sf), *overrides, *(["--agent", "codex", "--model", decision["model"]] if rewrite else [])], env, cfg_dir, f"dispatch {nid}", st_cmd, capacity_wait=a.timeout if batch or is_review else 0, allow_reroute=True, review=is_review)
                     if disp.get("failure_class") != "pre_submit_failure" and disp.get("reason") != "pre_submit_failure":
                         break
                     decision = {}
@@ -335,22 +334,25 @@ def _run_task(a, raw_argv, batch):
             impl_id, sub, rec, wbad, remote_writer, a.repo, a.base_branch, a.risk,
             lambda branch: resolve_remote_tip(git_cmd, push_url, push_cred, branch, env, repo_path))
         wbase = original_base if feedback else wbase
-        _task.review_deadline = accept.start_review(review_state_path, review_state, tip, _task.review_deadline, REVIEW_BUDGET_S)
-        stem = f"{rid}-rev-attempt-{sub['attempt']}" if feedback else first_review_id
+        attempt = sub.get("attempt", 1)
+        review_time_left()
+        accept.start_review(review_state_path, review_state, tip, submit=sub, events=history.read_events())
+        _task.review_deadline = None
+        stem = f"{rid}-rev-attempt-{attempt}" if attempt > 1 else first_review_id
         target = (f"{a.repo} base {a.base_branch} ({wbase}) branch {branch} commit {tip} (fetch branch in own workspace)"
                   if remote_writer else f"{a.repo} ({wbase}..{tip})")
         reviews, rejected = accept.review_revision(
             history, review_state_path, review_state, stem, (a.repo, wbase, tip), target,
             writer=(impl_id, wrisk, fam), writer_worktree=wt, handed_at=now_iso, data_level=a.data_level, goal=goal,
             allowed_files=a.allowed_file, verify_commands=verify_cmds, drive=drive,
-            deadline=_task.review_deadline, task_context=_task, time_left=review_time_left,
-            budget=lambda placement: accept.review_budget_text(cfg_dir, placement, a.timeout, cap=review_time_left()))
+            budget=lambda placement: accept.review_budget_text(cfg_dir, placement, a.timeout))
+        _task.review_deadline = accept.resume_review(review_state, REVIEW_BUDGET_S)
         if reviews is None:
             continue
         if not rejected:
             write_json(review_state_path, {**review_state, "approved_tip": tip})
             break
-        base_sha, feedback = accept.rework_revision(history, impl_id, sub, tip, branch, rejected, a.no_rework)
+        base_sha, feedback = accept.rework_revision(history, impl_id, sub, tip, branch, rejected, a.no_rework, state=review_state, state_path=review_state_path, family=fam)
     _task.review_deadline = None
     if remote_writer:
         if not (g := exec_local.accept_remote_writer(state_dir=sd, config_dir=cfg_dir, repo_key=a.repo, branch=branch, expected_base=wbase, tip_sha=tip, allowed_files=list(a.allowed_file), verify_commands=verify_cmds, timeout_s=a.timeout, ledger=history, node=impl_id, decision_path=run_dir / f"{impl_id}-accept-guard.json")).accepted:

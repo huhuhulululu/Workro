@@ -206,6 +206,7 @@ class CliFlowMixin:
         owned_files=None,
         draft_split=None,
         required_checks=None,
+        est_lines=None,
     ):
         handover = {
             "item_ref": item_ref,
@@ -224,6 +225,8 @@ class CliFlowMixin:
             handover["owned_files"] = list(owned_files if owned_files is not None else ["src/app.py"])
         if required_checks is not None:
             handover["required_checks"] = list(required_checks)
+        if est_lines is not None:
+            handover["est_lines"] = est_lines
         self.handover_file.write_text(json.dumps(handover), encoding="utf-8")
         self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
         self.assertEqual(self.invoke("plan", item_ref)[0], 0)

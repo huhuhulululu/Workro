@@ -18,6 +18,17 @@ def verdict(decision):
 
 
 class TestReviewVerdict(unittest.TestCase):
+    def test_block_escalation_and_codex_limit(self):
+        finding = {"location": "app.py:1", "invariant": "must preserve data", "reproducer": "save twice"}
+        decision, _, _ = accept._validate_strict_verdict(verdict(json.dumps({"findings": [finding]})))
+        rejection = [("rev", "report", decision["verdict"])]
+        self.assertEqual(accept.writer_escalation(["google"], rejection), "same_writer")
+        self.assertEqual(accept.writer_escalation(["google", "google"], rejection), "escalated")
+        self.assertEqual(accept.writer_escalation(["google", "google", "openai"], rejection), "needs_human")
+        self.assertEqual(accept.writer_escalation(["google", "google", "openai", "openai"], rejection), "needs_human")
+        self.assertEqual(accept.writer_escalation(["openai", "openai"], rejection), "needs_human")
+        self.assertEqual(accept.writer_escalation(["google", "google"], [("rev", "report", "reject: note")]), "same_writer")
+
     def test_complete_evidence_blocks_despite_speculation_and_baseline_labels(self):
         finding = {"category": "baseline speculation", "location": "src/parse.py:17",
                    "invariant": "A rejected update preserves the saved snapshot",
