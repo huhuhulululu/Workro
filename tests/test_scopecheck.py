@@ -41,9 +41,28 @@ def _clean_git_env(home_dir: str) -> dict:
     return env
 
 
+# Background auto-gc writes objects/maintenance.lock and can repack between
+# the before/after .git snapshots. Disable it on every git invocation in
+# fixture setup and persist that config in each repo created here.
+_NO_AUTO_MAINTENANCE = (
+    ("maintenance.auto", "false"),
+    ("gc.auto", "0"),
+    ("gc.autoDetach", "false"),
+)
+_GIT_NO_AUTO_ARGS = tuple(
+    arg for key, value in _NO_AUTO_MAINTENANCE for arg in ("-c", f"{key}={value}")
+)
+
+
 def _init_git_repo(repo_dir: str, home_dir: str, files: dict, *, untracked: dict = None) -> None:
     env = _clean_git_env(home_dir)
-    subprocess.run(["git", "init", "-q", repo_dir], env=env, check=True)
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *_GIT_NO_AUTO_ARGS, *args], env=env, check=True)
+
+    git("init", "-q", repo_dir)
+    for key, value in _NO_AUTO_MAINTENANCE:
+        git("-C", repo_dir, "config", key, value)
     for rel, content in files.items():
         path = os.path.join(repo_dir, rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -55,26 +74,17 @@ def _init_git_repo(repo_dir: str, home_dir: str, files: dict, *, untracked: dict
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(content)
     if files:
-        subprocess.run(
-            ["git", "-C", repo_dir, "add", "--", *sorted(files.keys())],
-            env=env,
-            check=True,
-        )
-        subprocess.run(
-            [
-                "git",
-                "-C",
-                repo_dir,
-                "-c",
-                "user.name=workro-test",
-                "-c",
-                "user.email=workro-test.invalid",
-                "commit",
-                "-qm",
-                "init",
-            ],
-            env=env,
-            check=True,
+        git("-C", repo_dir, "add", "--", *sorted(files.keys()))
+        git(
+            "-C",
+            repo_dir,
+            "-c",
+            "user.name=workro-test",
+            "-c",
+            "user.email=workro-test.invalid",
+            "commit",
+            "-qm",
+            "init",
         )
     for rel, content in (untracked or {}).items():
         path = os.path.join(repo_dir, rel)
