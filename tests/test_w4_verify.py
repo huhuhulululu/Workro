@@ -1143,6 +1143,80 @@ class W4VerifyTests(unittest.TestCase):
 
     # --- I5 failing and route-fallback cases ---
 
+    def _run_without_ci_or_deploy_for_t06(self):
+        manifest = _load_example_manifest()
+        events, ci, deploy = self._build_run(manifest)
+        task_id = "w4-t06"
+        ci = [record for record in ci if record["task_id"] != task_id]
+        deploy[0]["included_tasks"].remove(task_id)
+        merge = next(row for row in events if row["graph"] == task_id and row["type"] == "merge")
+        deploy[0]["included_commits"].remove(merge["commit"])
+        events = [row for row in events if row["graph"] != task_id or row["type"] not in ("pr_opened", "merge")]
+        return manifest, events, ci, deploy
+
+    def _assert_t06_has_no_vm_exemption(self, report):
+        self.assertEqual(report["invariants"]["I5"]["reason"], "missing_task_ci_record", report["invariants"]["I5"])
+        self.assertEqual(report["invariants"]["I6"]["reason"], "missing_deploy_task_coverage", report["invariants"]["I6"])
+
+    def test_later_implement_revision_requires_ci_and_deploy_after_vm_accept(self) -> None:
+        manifest, events, ci, deploy = self._run_without_ci_or_deploy_for_t06()
+        writer = "w4-t06-impl"
+        submit = next(row for row in events if row["node"] == writer and row["type"] == "submit")
+        start = submit["timestamp"]
+        vm = {**submit, "node_type": "vm_accept", "placement": "vm", "sample_ref": "vm-accept-t06"}
+        vm_receipt = {
+            **vm, "type": "receipt", "state": "completed", "status": "completed",
+            "exit_code": 0, "timestamp": start + 1,
+        }
+        for row in events:
+            if row["node"] == writer and row["type"] in ("submit", "receipt", "accept"):
+                row.update(attempt=2, fence=2)
+        submit["timestamp"] = start + 2
+        index = events.index(submit)
+        events[index:index] = [vm, vm_receipt]
+        path = self._write_ledger("vm-then-implement.jsonl", events)
+
+        report = self._verify(manifest, path, ci, deploy)
+        for invariant in ("I1", "I2", "I3", "I4"):
+            self.assertTrue(report["invariants"][invariant]["passed"], report["invariants"][invariant])
+        self._assert_t06_has_no_vm_exemption(report)
+
+    def test_only_unrejected_vm_completion_with_integer_zero_is_exempt(self) -> None:
+        for name, exit_code, placement, rejected in (
+            ("valid", 0, "vm", False),
+            ("rejected", 0, "vm", True),
+            ("false", False, "vm", False),
+            ("true", True, "vm", False),
+            ("float", 0.0, "vm", False),
+            ("string", "0", "vm", False),
+            ("non-vm", 0, "local", False),
+        ):
+            with self.subTest(name=name):
+                manifest, events, ci, deploy = self._run_without_ci_or_deploy_for_t06()
+                task_id = "w4-t06"
+                events = [
+                    row for row in events if row["graph"] != task_id or (
+                        row["node"] == f"{task_id}-impl" and row["type"] in ("handover", "submit", "receipt")
+                    )
+                ]
+                vm_events = {row["type"]: row for row in events if row["graph"] == task_id}
+                submit, receipt = vm_events["submit"], vm_events["receipt"]
+                for row in (submit, receipt):
+                    row.update(node_type="vm_accept", placement=placement)
+                receipt["exit_code"] = exit_code
+                if rejected:
+                    events.insert(events.index(receipt) + 1, {
+                        "type": "reject", "graph": task_id, "node": receipt["node"],
+                        "attempt": 1, "fence": 1, "timestamp": receipt["timestamp"] + 1,
+                    })
+                path = self._write_ledger(f"vm-{name}.jsonl", events)
+                report = self._verify(manifest, path, ci, deploy)
+                if name == "valid":
+                    for invariant in ("I5", "I6"):
+                        self.assertTrue(report["invariants"][invariant]["passed"], report["invariants"][invariant])
+                else:
+                    self._assert_t06_has_no_vm_exemption(report)
+
     def test_i5_passes_with_route_quota_exclusion_fallback(self) -> None:
         manifest = _load_example_manifest()
         events, ci_records, deploy_records = self._build_run(

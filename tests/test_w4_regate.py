@@ -1,7 +1,7 @@
 """Replay bin/workro-run and score its ledger with w4_verify.
 
-The entrypoint audit uses the runner's metadata. The scorer tamper cases use
-a copy with a test-only CI map so each can start from a passing score.
+The entrypoint audit uses the runner's metadata. The live score and tamper
+tests share a recorded replay with a test-only CI map.
 """
 from __future__ import annotations
 
@@ -528,9 +528,10 @@ def _brief(report: dict) -> dict:
 
 
 class W4RealEntrypointTests(unittest.TestCase):
-    def test_real_entrypoint_requires_ci_provenance_and_tampers(self) -> None:
+    @classmethod
+    def setUpClass(cls) -> None:
         tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="w4-regate-")))
-        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        cls.addClassCleanup(shutil.rmtree, tmp, ignore_errors=True)
         env = _git_env(tmp)
         repo = tmp / "repo"
         bare = tmp / "remote.git"
@@ -683,21 +684,12 @@ class W4RealEntrypointTests(unittest.TestCase):
         ledger_path = state_dir / "ledger.jsonl"
         detail = (proc.stderr or "")[-4000:]
         if proc.returncode != 0 or not ledger_path.is_file():
-            self.fail(f"rc={proc.returncode}\n{detail}\n--- orca ---\n{_tail(orca_log)}")
+            raise AssertionError(f"rc={proc.returncode}\n{detail}\n--- orca ---\n{_tail(orca_log)}")
         _git(repo, "fetch", "-q", bare.as_uri(), "main", env=env)
         _git(repo, "merge", "--ff-only", "FETCH_HEAD", env=env)
         metadata_path = state_dir / "run-metadata.json"
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        node_map = metadata["manifest_node_map"]
-        self.assertEqual(set(node_map), {task["id"] for task in _TASKS})
-        self.assertTrue(node_map["t10"].endswith("-vm-accept"), node_map)
-        self.assertTrue(all(node.endswith("-impl") for tid, node in node_map.items() if tid != "t10"), node_map)
-        manifest = _manifest()
         ci, deploy = _evidence(ledger_path, metadata, repo, env)
-        report = w4_verify.verify(manifest, ledger_path, ci, deploy, repo_root=repo)
-        self.assertEqual(report["invariants"]["I5"]["reason"], "invalid_ci_run_map", _brief(report))
-        self.assertTrue(report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"], _brief(report))
-        self.assertNotIn("ci_run_map", metadata)
 
         scorer_state = tmp / "scorer-fixture"
         shutil.copytree(state_dir, scorer_state)
@@ -706,11 +698,33 @@ class W4RealEntrypointTests(unittest.TestCase):
         fixture_runs["t10"] = 1
         scorer_metadata = {**metadata, "ci_run_map": fixture_runs}
         _write_json(str(scorer_state / metadata_path.name), scorer_metadata)
-        report = w4_verify.verify(manifest, scorer_state / ledger_path.name, ci, deploy, repo_root=repo)
+        cls.repo = repo
+        cls.ledger_path = ledger_path
+        cls.metadata = metadata
+        cls.scorer_state = scorer_state
+        cls.scorer_metadata = scorer_metadata
+        cls.ci = ci
+        cls.deploy = deploy
+
+    def test_real_entrypoint_requires_ci_provenance(self) -> None:
+        node_map = self.metadata["manifest_node_map"]
+        self.assertEqual(set(node_map), {task["id"] for task in _TASKS})
+        self.assertTrue(node_map["t10"].endswith("-vm-accept"), node_map)
+        self.assertTrue(all(node.endswith("-impl") for tid, node in node_map.items() if tid != "t10"), node_map)
+        report = w4_verify.verify(_manifest(), self.ledger_path, self.ci, self.deploy, repo_root=self.repo)
+        self.assertEqual(report["invariants"]["I5"]["reason"], "invalid_ci_run_map", _brief(report))
+        self.assertTrue(report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"], _brief(report))
+        self.assertNotIn("ci_run_map", self.metadata)
+
+    def test_live_replay_scores_six(self) -> None:
+        report = w4_verify.verify(
+            _manifest(), self.scorer_state / "ledger.jsonl", self.ci, self.deploy, repo_root=self.repo,
+        )
         self.assertEqual(report["summary"]["passed_count"], 6, _brief(report))
         self.assertTrue(report["ok"], _brief(report))
-        self._tampers(manifest, scorer_state, scorer_metadata, ci, deploy, repo)
 
+    def test_tampered_replays_score_below_six(self) -> None:
+        self._tampers(_manifest(), self.scorer_state, self.scorer_metadata, self.ci, self.deploy, self.repo)
 
     def _tampers(self, manifest, state_dir, metadata, ci, deploy, repo) -> None:
         node_map = metadata["manifest_node_map"]
@@ -785,10 +799,11 @@ class W4RealEntrypointTests(unittest.TestCase):
 
 
     def _below(self, manifest, state_dir: Path, ci, deploy, repo, label: str) -> None:
-        report = w4_verify.verify(manifest, state_dir / "ledger.jsonl", ci, deploy, repo_root=repo)
-        passed = (report.get("summary") or {}).get("passed_count")
-        self.assertIsNotNone(passed, _brief(report))
-        self.assertLess(passed, 6, f"{label}: {_brief(report)}")
+        with self.subTest(tamper=label):
+            report = w4_verify.verify(manifest, state_dir / "ledger.jsonl", ci, deploy, repo_root=repo)
+            passed = (report.get("summary") or {}).get("passed_count")
+            self.assertIsNotNone(passed, _brief(report))
+            self.assertLess(passed, 6, _brief(report))
 
 
 def _evidence(ledger_path: Path, metadata: dict, repo: Path, env: dict) -> tuple[list[dict], list[dict]]:

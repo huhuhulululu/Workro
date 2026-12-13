@@ -824,44 +824,20 @@ class _Acceptance:
     accepted_at: float
     review_time: float
     first_pass: bool
+    vm_accept: bool = False
 
 
 def _is_completed_vm_accept(submit: Mapping[str, Any], receipt: Mapping[str, Any]) -> bool:
     """A real vm_accept closes on its own completed receipt: no review, PR, or merge."""
+    exit_code = receipt.get("exit_code")
     return (
         submit.get("node_type") == "vm_accept"
         and receipt.get("node_type") == "vm_accept"
         and receipt.get("status") == "completed"
-        and receipt.get("exit_code") == 0
+        and _is_strict_int(exit_code) and exit_code == 0
         and _canonical_plane(submit.get("placement")) == "vm"
         and _canonical_plane(receipt.get("placement")) == "vm"
     )
-
-
-def _proven_vm_accept_ids(events_by_task: Mapping[str, Sequence[Mapping[str, Any]]]) -> Set[str]:
-    """Task ids whose writer submit and receipt are a completed vm_accept pair.
-
-    A type flag alone does not qualify: both events must match, exit 0, and sit on the vm plane.
-    """
-    found: Set[str] = set()
-    for tid, evs in events_by_task.items():
-        submit: Optional[Mapping[str, Any]] = None
-        for ev in evs:
-            if _worker_role(ev) != "implement":
-                continue
-            if _is_worker_submit(ev) and ev.get("node_type") == "vm_accept":
-                submit = ev
-            elif (
-                submit is not None
-                and ev.get("type") == "receipt"
-                and _receipt_matches_submit(ev, submit)
-                and _is_completed_vm_accept(submit, ev)
-            ):
-                found.add(tid)
-                submit = None
-            elif _is_worker_submit(ev):
-                submit = None
-    return found
 
 
 def _verified_acceptance(events: Sequence[Mapping[str, Any]], state_dir: Path) -> Optional[_Acceptance]:
@@ -875,6 +851,10 @@ def _verified_acceptance(events: Sequence[Mapping[str, Any]], state_dir: Path) -
     prior_rejection = False
     for ev in events:
         kind, node = ev.get("type"), ev["node"]
+        if kind == "reject" and accepted is not None and accepted.vm_accept:
+            prior_rejection |= _is_review_rejection(ev)
+            writer_submit, writer_receipt, accepted = None, None, None
+            continue
         if _worker_role(ev) == "implement":
             if _is_worker_submit(ev):
                 writer_submit, writer_receipt, accepted = ev, None, None
@@ -891,10 +871,13 @@ def _verified_acceptance(events: Sequence[Mapping[str, Any]], state_dir: Path) -
                             accepted = _Acceptance(
                                 ev, ev, closed, closed,
                                 writer_submit.get("attempt") == 1 and not prior_rejection,
+                                vm_accept=True,
                             )
             elif kind == "reject" and writer_submit and _worker_key(ev) == _worker_key(writer_submit):
                 prior_rejection |= _is_review_rejection(ev)
                 writer_receipt, accepted = None, None
+                if writer_submit.get("node_type") == "vm_accept":
+                    writer_submit = None
             elif kind == "accept" and writer_receipt:
                 accepted = _accept_reviewed_revision(
                     ev, writer_receipt, review_submits, review_receipts, review_accepts,
@@ -1489,6 +1472,7 @@ def _check_i5(
     ci_records: Any,
     prs: Mapping[str, Mapping[str, Any]],
     expected_runs: Any,
+    vm_ids: Set[str],
 ) -> Tuple[Dict[str, Any], Dict[str, float]]:
     """I5: At least one observed zero-quota fallback and every PR CI run <= 300s."""
     fallbacks = _find_zero_quota_fallbacks(task_ids, events_by_task)
@@ -1598,7 +1582,6 @@ def _check_i5(
             ci_timestamps[tid] = ci_done_ts
 
     # Completed vm_accept nodes publish no pull request, so they have no CI run.
-    vm_ids = _proven_vm_accept_ids(events_by_task)
     missing_ci_tasks = [tid for tid in task_ids if tid not in ci_timestamps and tid not in vm_ids]
     evidence = {
         "zero_quota_fallbacks": fallbacks,
@@ -1679,6 +1662,7 @@ def _check_i6(
     ci_timestamps: Mapping[str, float],
     deploy_records: Any,
     repo_root: Optional[str],
+    vm_ids: Set[str],
 ) -> Dict[str, Any]:
     """I6: All 10 merged and deployed via one reviewed main SHA via deploy-main with drift 0
     and 7 independent lifecycle timestamps per task."""
@@ -1788,7 +1772,6 @@ def _check_i6(
         })
 
     # Completed vm_accept nodes are not merged or deployed; a type flag alone does not exempt.
-    vm_ids = _proven_vm_accept_ids(events_by_task)
     covered_ids = [tid for tid in task_ids if tid not in vm_ids]
     missing_deploy_tasks = [tid for tid in covered_ids if tid not in deployed_by_task]
     if missing_deploy_tasks:
@@ -2010,9 +1993,10 @@ def verify(
         i4_result = _invariant_result(False, "invalid_dependency_graph", {"detail": "manifest DAG invalid"})
     else:
         i4_result = _check_i4(doc, task_ids, deps, events_by_task, accepted)
-    i5_result, ci_timestamps = _check_i5(task_ids, events_by_task, ci_records, prs, metadata.get("ci_run_map"))
+    vm_ids = {tid for tid, proof in accepted.items() if proof.vm_accept}
+    i5_result, ci_timestamps = _check_i5(task_ids, events_by_task, ci_records, prs, metadata.get("ci_run_map"), vm_ids)
     git_root = os.path.realpath(os.fspath(repo_root)) if repo_root is not None else _detect_git_root(os.getcwd())
-    i6_result = _check_i6(task_ids, events_by_task, accepted, prs, ci_timestamps, deploy_records, git_root)
+    i6_result = _check_i6(task_ids, events_by_task, accepted, prs, ci_timestamps, deploy_records, git_root, vm_ids)
 
     return _finalize_report(
         manifest_id,
