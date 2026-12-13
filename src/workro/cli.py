@@ -664,7 +664,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                 raise ValueError("invalid handover")
             if record["kind"] == "vm_accept" and (not vm_adapter.vm_accept_sha(record.get("base_sha"))
                     or not vm_adapter.valid_vm_verify_commands(record["acceptance"])
-                    or any(exec_local._contains_secret_shape(command) for command in record["acceptance"])):
+                    or any(workro_dispatch.exec_local._contains_secret_shape(command) for command in record["acceptance"])):
                 raise ValueError("invalid vm_accept handover")
             existing_item_refs, existing_split_ids = _handover_item_refs_and_split_ids(events, ledger.state_dir)
             new_item_ref = str(record["item_ref"])
