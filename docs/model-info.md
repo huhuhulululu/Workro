@@ -19,8 +19,8 @@
 
 | 型号与思考档 | 状态 | 一句话定位 | 适合任务 | 避免任务 | 公开依据（2026-12-10） |
 |---|---|---|---|---|---|
-| `gpt-6.2-astra` / `xhigh` | `current` | 高难逻辑校验与高推理审计档，由 AA 62 与 ARC-AGI-2/3 支撑；代码审查精度从 `high` 外推 | `review`, `diagnose`, `block_impl` | `bounded_fix`, `replay` | [AA 型号页](https://artificialanalysis.ai/models/gpt-6-2-astra) 智能 62；[ARC-AGI-2](https://arcprize.org/leaderboard) 95.8% / [ARC-AGI-3 Standard](https://arcprize.org/leaderboard) 70.3%（页未标思考档） |
-| `gpt-6.2-astra` / `high` | `current` | 低噪音代码审查门与对抗方案复核 | `review`, `review_std`, `diagnose` | `bounded_fix`, `replay` | [AA 型号页](https://artificialanalysis.ai/models/gpt-6-2-astra) 智能 60；[MacroscopeBench](https://macroscope.com/benchmark) 83.2（P 90.0%/R 77.4%） |
+| `gpt-6.3-astra` / `xhigh` | `current` | 高难逻辑校验与高推理审计档，由 AA 62 与 ARC-AGI-2/3 支撑；代码审查精度从 `high` 外推 | `review`, `diagnose`, `block_impl` | `bounded_fix`, `replay` | [AA 型号页](https://artificialanalysis.ai/models/gpt-6-3-astra) 智能 62；[ARC-AGI-2](https://arcprize.org/leaderboard) 95.8% / [ARC-AGI-3 Standard](https://arcprize.org/leaderboard) 70.3%（页未标思考档） |
+| `gpt-6.3-astra` / `high` | `current` | 低噪音代码审查门与对抗方案复核 | `review`, `review_std`, `diagnose` | `bounded_fix`, `replay` | [AA 型号页](https://artificialanalysis.ai/models/gpt-6-3-astra) 智能 60；[MacroscopeBench](https://macroscope.com/benchmark) 83.2（P 90.0%/R 77.4%） |
 | `gpt-6.2-sol` / `high` | `current` | 主力低误报 PR 审查门，精度与开销均衡 | `review`, `review_std`, `diagnose` | `block_impl`, `replay` | [AA 型号页](https://artificialanalysis.ai/models/gpt-6-2-sol) 智能 55；[MacroscopeBench](https://macroscope.com/benchmark) 81.7（P 91.6%/R 73.8%/信噪比 3.2） |
 | `gpt-6.2-sol` / `medium` | `current` | 较低思考深度的常规审查档，由 AA 智能 52 支撑；审查精度从 `high` 外推 | `review_std`, `review`, `diagnose` | `block_impl`, `implement` | [AA 型号页](https://artificialanalysis.ai/models/gpt-6-2-sol) 智能 52（MacroscopeBench 仅列 `high` 档） |
 | `gpt-6.1-sol` / `high` | `deprecated` | 被 `gpt-6.2-sol` 取代的前代低误报审查型号 | `review`, `review_std` | `block_impl`, `implement` | [CodeReviewBench](https://codereviewbench.com/leaderboard) F2 37.5 / P 92.8% / R 32.6%（AA 已标废弃） |
@@ -55,9 +55,9 @@
 | `block_impl`（>350 行成块实现） | `gemini-4-carbon` / `high` | `gemini-4-neon` / `xhigh` | [TB 4.1](https://www.tbench.ai/) 64.5% / 61.2%、AA 智能 60 / 62、ARC-AGI-3 Standard 65.1% |
 | `implement`（一般实现） | `gemini-4-neon` / `high` | `gemini-4-carbon` / `high` | AA 智能 60 / 60、MacroscopeBench 80.2、TB 4.1 64.5% |
 | `bounded_fix`（≤350 行有界修改） | `gemini-4-carbon` / `medium` | `grok-4.7` / `xhigh` | `gemini-4-carbon/medium` AA 智能 58（适配从 `high` 外推）；`grok-4.7/xhigh`（AA 35）与 `composer-2.5/high`（无保留证据）作低优先级外推备选 |
-| `review`（高风险 / 独立审查） | `gpt-6.2-astra` / `high` | `claude-fable-5-2` / `xhigh` | MacroscopeBench `gpt-6.2-astra` 83.2（P 90.0%/R 77.4%）低误报；`claude-fable-5-2` 78.5（P 88.8%/R 70.4%）作异族双审，`claude-opus-5-5` 离线 F2 35.1 / P 75.3% 作次选 |
+| `review`（高风险 / 独立审查） | `gpt-6.3-astra` / `high` | `claude-fable-5-2` / `xhigh` | MacroscopeBench `gpt-6.3-astra` 83.2（P 90.0%/R 77.4%）低误报；`claude-fable-5-2` 78.5（P 88.8%/R 70.4%）作异族双审，`claude-opus-5-5` 离线 F2 35.1 / P 75.3% 作次选 |
 | `review_std`（常规标准审查） | `gpt-6.2-sol` / `high` | `gemini-4-neon` / `high` | MacroscopeBench `gpt-6.2-sol` 81.7（P 91.6%/信噪比 3.2）低噪音；`gemini-4-neon` 80.2（P 86.0%/R 75.2%）作异族备选 |
-| `diagnose`（只读诊断与排障） | `gpt-6.2-astra` / `xhigh` | `claude-fable-5-2` / `xhigh` | `gpt-6.2-astra` AA 62 / ARC-AGI-2 95.8% / ARC-AGI-3 Standard 70.3%；`claude-fable-5-2` AA 62 / ARC-AGI-3 Standard 81.2% |
+| `diagnose`（只读诊断与排障） | `gpt-6.3-astra` / `xhigh` | `claude-fable-5-2` / `xhigh` | `gpt-6.3-astra` AA 62 / ARC-AGI-2 95.8% / ARC-AGI-3 Standard 70.3%；`claude-fable-5-2` AA 62 / ARC-AGI-3 Standard 81.2% |
 | `host_accept` / `merge` / `replay` | 确定性命令 / 宿主验证 | — | 依赖机器验收与回放脚本，不按前沿模型能力榜分派 |
 
 ## 三、暂无公开证据或未覆盖的维度清单

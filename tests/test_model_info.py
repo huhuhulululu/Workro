@@ -6,6 +6,7 @@ import copy
 from datetime import date, datetime, timedelta, timezone
 import json
 import math
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -60,6 +61,80 @@ FORBIDDEN_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# Routing risk tiers select a catalog effort. A task_type x risk_tier cell is one
+# best_for task on the entry whose effort that tier selects. An effort outside the
+# map keeps its own label so a rated row cannot drop out of the grid.
+_RISK_TIER_EFFORT = {"small": "medium", "normal": "high", "high": "xhigh"}
+_EFFORT_RISK_TIER = {effort: tier for tier, effort in _RISK_TIER_EFFORT.items()}
+
+
+def _real_temp_dir(tmpdir: str) -> str:
+    """Resolve temp dirs that live under a symlink before tests use them."""
+    return os.path.realpath(tmpdir)
+
+
+def _risk_tier_for_effort(effort: Any) -> str:
+    if isinstance(effort, str) and effort in _EFFORT_RISK_TIER:
+        return _EFFORT_RISK_TIER[effort]
+    return effort if isinstance(effort, str) else ""
+
+
+def task_risk_cells(entries: List[Any]) -> Dict[str, Dict[Tuple[str, str], str]]:
+    """Map each rated catalog model to its non-aggregated task_type x risk_tier cells."""
+    cells: Dict[str, Dict[Tuple[str, str], str]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        model = entry.get("model")
+        if not isinstance(model, str) or not model.strip():
+            continue
+        risk_tier = _risk_tier_for_effort(entry.get("effort"))
+        positioning = entry.get("positioning")
+        text = positioning if isinstance(positioning, str) else ""
+        best_for = entry.get("best_for")
+        grid = cells.setdefault(model, {})
+        if not isinstance(best_for, list) or not best_for:
+            grid[("", risk_tier)] = ""
+            continue
+        for task_type in best_for:
+            task = task_type if isinstance(task_type, str) else ""
+            grid[(task, risk_tier)] = text
+    return cells
+
+
+def empty_task_risk_cells(entries: List[Any]) -> List[str]:
+    """Return errors for any empty task_type x risk_tier cell of a rated model."""
+    cells = task_risk_cells(entries)
+    if not cells:
+        return ["catalog has no rated model"]
+    errors: List[str] = []
+    for model, grid in cells.items():
+        if not grid:
+            errors.append(f"{model}: no task_type x risk_tier cells")
+            continue
+        for (task_type, risk_tier), positioning in grid.items():
+            if not task_type.strip():
+                errors.append(f"{model}: empty task_type at risk_tier {risk_tier!r}")
+            elif not risk_tier.strip():
+                errors.append(f"{model}: empty risk_tier for task_type {task_type!r}")
+            elif not positioning.strip():
+                errors.append(f"{model}: empty cell {task_type} x {risk_tier}")
+    return errors
+
+
+def _coverage_rows(entries: List[Dict[str, Any]], model: str) -> List[Tuple[str, Tuple[str, ...], Tuple[str, ...]]]:
+    rows = []
+    for entry in entries:
+        if entry.get("model") != model:
+            continue
+        rows.append(
+            (
+                _risk_tier_for_effort(entry.get("effort")),
+                tuple(entry.get("best_for") or ()),
+                tuple(entry.get("avoid_for") or ()),
+            )
+        )
+    return sorted(rows)
 
 
 def _is_non_empty_str(value: Any) -> bool:
@@ -334,6 +409,58 @@ class TestModelInfoCatalog(unittest.TestCase):
         self.assertIn("catalog/model-info.json", text)
         self.assertNotIn("config/model-info.json", text)
 
+    def test_rated_model_task_risk_cells_are_nonempty(self) -> None:
+        entries = validate_model_info_catalog(CATALOG_PATH)
+        self.assertEqual(empty_task_risk_cells(entries), [])
+
+    def test_gpt_6_3_astra_is_rated(self) -> None:
+        from workro.policy import load_catalog_models
+        from workro.route import is_allowed_rating_source
+
+        entries = validate_model_info_catalog(CATALOG_PATH)
+        rated = load_catalog_models(CATALOG_PATH)
+        self.assertIsNotNone(rated)
+        self.assertIn("gpt-6.3-astra", rated)
+        self.assertIn("gpt-6.2-astra", rated)
+        self.assertIn("gpt-6.2-sol", rated)
+        self.assertEqual(
+            {entry["status"] for entry in entries if entry["model"] == "gpt-6.3-astra"},
+            {"current"},
+        )
+        cells = task_risk_cells(entries)
+        self.assertEqual(set(cells["gpt-6.3-astra"]), set(cells["gpt-6.2-astra"]))
+        for (task_type, risk_tier), positioning in cells["gpt-6.3-astra"].items():
+            self.assertTrue(task_type.strip())
+            self.assertTrue(risk_tier.strip())
+            self.assertTrue(positioning.strip())
+        self.assertEqual(
+            _coverage_rows(entries, "gpt-6.3-astra"),
+            _coverage_rows(entries, "gpt-6.2-astra"),
+        )
+        efforts = {entry["effort"] for entry in entries if entry["model"] == "gpt-6.3-astra"}
+        self.assertEqual(efforts, {"high", "xhigh"})
+        for effort in efforts:
+            source = f"catalog/model-info.json#gpt-6.3-astra/{effort}"
+            self.assertTrue(is_allowed_rating_source(source, "gpt-6.3-astra", effort))
+            self.assertFalse(is_allowed_rating_source(source, "gpt-6.3-astra", "low"))
+        self.assertEqual(
+            _coverage_rows(entries, "gpt-6.2-sol"),
+            sorted(
+                [
+                    ("normal", ("review", "review_std", "diagnose"), ("block_impl", "replay")),
+                    ("small", ("review_std", "review", "diagnose"), ("block_impl", "implement")),
+                ]
+            ),
+        )
+
+    def test_docs_switch_astra_mentions_to_gpt_6_3(self) -> None:
+        for rel in ("docs/model-info.md", "docs/quickstart.md"):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("gpt-6.3-astra", text)
+            self.assertNotIn("gpt-6.2-astra", text)
+            self.assertNotIn("gpt-6-2-astra", text)
+        self.assertIn("gpt-6.2-sol", DOCS_PATH.read_text(encoding="utf-8"))
+
 
 class TestModelInfoCatalogNegative(unittest.TestCase):
     """Negative checks: broken catalogue copies in temp dirs must be rejected."""
@@ -342,7 +469,7 @@ class TestModelInfoCatalogNegative(unittest.TestCase):
         return copy.deepcopy(validate_model_info_catalog(CATALOG_PATH))
 
     def _write_temp_catalog(self, tmpdir: str, payload: Any) -> Path:
-        target = Path(tmpdir) / "catalog" / "model-info.json"
+        target = Path(_real_temp_dir(tmpdir)) / "catalog" / "model-info.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return target
@@ -456,9 +583,26 @@ class TestModelInfoCatalogNegative(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expected 0 to 2 items"):
                 validate_model_info_catalog(path)
 
+    def test_empty_task_risk_cell_is_reported(self) -> None:
+        blank_position = self._load_valid_copy()
+        blank_position[0]["positioning"] = ""
+        self.assertTrue(empty_task_risk_cells(blank_position))
+
+        blank_task = self._load_valid_copy()
+        blank_task[0]["best_for"] = []
+        self.assertTrue(empty_task_risk_cells(blank_task))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            broken = self._load_valid_copy()
+            broken[0]["positioning"] = "   "
+            path = self._write_temp_catalog(tmpdir, broken)
+            self.assertEqual(path.parent.parent, Path(_real_temp_dir(tmpdir)))
+            with self.assertRaisesRegex(ValueError, "positioning"):
+                validate_model_info_catalog(path)
+
     def test_rejects_docs_with_legacy_config_path_or_missing_catalog_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            docs_file = Path(tmpdir) / "model-info.md"
+            docs_file = Path(_real_temp_dir(tmpdir)) / "model-info.md"
             docs_file.write_text("See config/model-info.json and catalog/model-info.json\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "legacy config/model-info.json"):
                 validate_model_info_docs(docs_file)
