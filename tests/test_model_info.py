@@ -6,13 +6,17 @@ import copy
 from datetime import date, datetime, timedelta, timezone
 import json
 import math
+import os
 from pathlib import Path
 import re
 import tempfile
 import unittest
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
+from workro.policy import load_catalog_models
+from workro.route import is_allowed_rating_source
 from workro.schema import unique_object
 
 
@@ -60,6 +64,16 @@ FORBIDDEN_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# Routing ratings map risk tiers onto catalogue effort (config/routing.json, schema.RISK_EFFORT).
+EFFORT_TO_RISK_TIER = {"medium": "small", "high": "normal", "xhigh": "high"}
+QUICKSTART_PATH = REPO_ROOT / "docs" / "quickstart.md"
+
+
+@contextmanager
+def _resolved_temp_dir():
+    """Acceptance runs on macOS, where TemporaryDirectory sits under a symlink."""
+    with tempfile.TemporaryDirectory() as raw:
+        yield os.path.realpath(raw)
 
 
 def _is_non_empty_str(value: Any) -> bool:
@@ -317,6 +331,44 @@ def validate_model_info_docs(
     return text
 
 
+def declared_task_risk_cells(
+    entries: List[Dict[str, Any]],
+) -> Tuple[List[Tuple[str, str, str, str]], List[str]]:
+    """Cells are (model, task_type, risk_tier, positioning) for each rated best_for task.
+
+    Risk tiers follow the routing effort map. A blank task type or positioning is an empty cell.
+    An effort entry with no task types is an empty cell for that model and risk tier.
+    """
+    cells: List[Tuple[str, str, str, str]] = []
+    empties: List[str] = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            empties.append(f"entry[{index}]")
+            continue
+        model = entry.get("model")
+        effort = entry.get("effort")
+        risk = EFFORT_TO_RISK_TIER.get(effort) if isinstance(effort, str) else None
+        if not isinstance(model, str) or not model.strip() or risk is None:
+            continue
+        positioning = entry.get("positioning")
+        best_for = entry.get("best_for")
+        if not isinstance(best_for, list) or not best_for:
+            empties.append(f"{model}//{risk}")
+            continue
+        for task in best_for:
+            if (
+                not isinstance(task, str)
+                or not task.strip()
+                or not isinstance(positioning, str)
+                or not positioning.strip()
+            ):
+                shown = task if isinstance(task, str) else ""
+                empties.append(f"{model}/{shown}/{risk}")
+                continue
+            cells.append((model, task, risk, positioning))
+    return cells, empties
+
+
 class TestModelInfoCatalog(unittest.TestCase):
     """Positive checks for catalog/model-info.json and docs/model-info.md."""
 
@@ -334,6 +386,60 @@ class TestModelInfoCatalog(unittest.TestCase):
         self.assertIn("catalog/model-info.json", text)
         self.assertNotIn("config/model-info.json", text)
 
+    def test_rated_models_have_no_empty_task_risk_cells(self) -> None:
+        entries = validate_model_info_catalog(CATALOG_PATH)
+        rated = load_catalog_models(CATALOG_PATH)
+        self.assertIsInstance(rated, frozenset)
+        self.assertTrue(rated)
+        cells, empties = declared_task_risk_cells(entries)
+        self.assertEqual(empties, [])
+        covered = {model for model, _task, _risk, _text in cells}
+        self.assertEqual(covered, set(rated))
+        for model, task, risk, text in cells:
+            self.assertIn(model, rated)
+            self.assertTrue(task.strip())
+            self.assertIn(risk, {"small", "normal", "high"})
+            self.assertTrue(text.strip())
+
+    def test_gpt_6_3_astra_is_rated(self) -> None:
+        entries = validate_model_info_catalog(CATALOG_PATH)
+        rated = load_catalog_models(CATALOG_PATH)
+        self.assertIn("gpt-6.3-astra", rated)
+        cells, empties = declared_task_risk_cells(entries)
+        self.assertEqual(empties, [])
+
+        def pairs(model: str) -> Set[Tuple[str, str]]:
+            return {(task, risk) for name, task, risk, _text in cells if name == model}
+
+        previous = pairs("gpt-6.2-astra")
+        current = pairs("gpt-6.3-astra")
+        self.assertTrue(previous)
+        self.assertEqual(current, previous)
+
+        by_model: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        for entry in entries:
+            if entry["model"] not in ("gpt-6.2-astra", "gpt-6.3-astra"):
+                continue
+            by_model.setdefault(entry["model"], {})[entry["effort"]] = entry
+        self.assertEqual(set(by_model["gpt-6.3-astra"]), set(by_model["gpt-6.2-astra"]))
+        for effort, prior in by_model["gpt-6.2-astra"].items():
+            successor = by_model["gpt-6.3-astra"][effort]
+            self.assertEqual(successor["best_for"], prior["best_for"])
+            self.assertEqual(successor["avoid_for"], prior["avoid_for"])
+            self.assertEqual(successor["status"], "current")
+            self.assertTrue(successor["positioning"].strip())
+            source = f"catalog/model-info.json#gpt-6.3-astra/{effort}"
+            self.assertTrue(is_allowed_rating_source(source, "gpt-6.3-astra", effort))
+
+        docs = DOCS_PATH.read_text(encoding="utf-8")
+        quickstart = QUICKSTART_PATH.read_text(encoding="utf-8")
+        self.assertIn("gpt-6.3-astra", docs)
+        self.assertNotIn("gpt-6.2-astra", docs)
+        self.assertIn("gpt-6.2-sol", docs)
+        self.assertIn("gpt-6.3-astra", quickstart)
+        self.assertNotIn("gpt-6.2-astra", quickstart)
+        self.assertIn("catalog/model-info.json#gpt-6.3-astra/high", quickstart)
+
 
 class TestModelInfoCatalogNegative(unittest.TestCase):
     """Negative checks: broken catalogue copies in temp dirs must be rejected."""
@@ -348,7 +454,7 @@ class TestModelInfoCatalogNegative(unittest.TestCase):
         return target
 
     def test_rejects_missing_and_non_https_evidence_url(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with _resolved_temp_dir() as tmpdir:
             broken_missing = self._load_valid_copy()
             del broken_missing[0]["evidence"][0]["url"]
             missing_path = self._write_temp_catalog(tmpdir, broken_missing)
@@ -365,7 +471,7 @@ class TestModelInfoCatalogNegative(unittest.TestCase):
         today_utc = _utc_today()
         tomorrow_utc = today_utc + timedelta(days=1)
         future_utc = today_utc + timedelta(days=2)
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with _resolved_temp_dir() as tmpdir:
             broken_future = self._load_valid_copy()
             broken_future[0]["evidence"][0]["checked"] = future_utc.isoformat()
             future_path = self._write_temp_catalog(tmpdir, broken_future)
@@ -390,7 +496,7 @@ class TestModelInfoCatalogNegative(unittest.TestCase):
                 validate_model_info_catalog(bad_path)
 
     def test_rejects_empty_evidence_with_empty_gaps(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with _resolved_temp_dir() as tmpdir:
             broken = self._load_valid_copy()
             broken[0]["evidence"] = []
             broken[0]["gaps"] = []
@@ -413,7 +519,7 @@ class TestModelInfoCatalogNegative(unittest.TestCase):
             ("measured", True),
             ("measured_pass_rate", 0.88),
         )
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with _resolved_temp_dir() as tmpdir:
             for key, val in forbidden_cases:
                 with self.subTest(forbidden_key=key):
                     broken = self._load_valid_copy()
@@ -429,7 +535,7 @@ class TestModelInfoCatalogNegative(unittest.TestCase):
                 validate_model_info_catalog(nested_path)
 
     def test_rejects_duplicate_model_effort_pair(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with _resolved_temp_dir() as tmpdir:
             broken = self._load_valid_copy()
             broken.append(copy.deepcopy(broken[0]))
             path = self._write_temp_catalog(tmpdir, broken)
@@ -437,7 +543,7 @@ class TestModelInfoCatalogNegative(unittest.TestCase):
                 validate_model_info_catalog(path)
 
     def test_rejects_unknown_task_kind_and_invalid_bounds_or_status(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with _resolved_temp_dir() as tmpdir:
             unknown_kind = self._load_valid_copy()
             unknown_kind[0]["best_for"] = ["review", "invented_kind"]
             path = self._write_temp_catalog(tmpdir, unknown_kind)
@@ -456,8 +562,24 @@ class TestModelInfoCatalogNegative(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expected 0 to 2 items"):
                 validate_model_info_catalog(path)
 
+    def test_blank_positioning_or_task_is_an_empty_task_risk_cell(self) -> None:
+        blank_positioning = self._load_valid_copy()
+        blank_positioning[0]["positioning"] = "   "
+        _cells, empties = declared_task_risk_cells(blank_positioning)
+        self.assertTrue(empties)
+
+        blank_task = self._load_valid_copy()
+        blank_task[0]["best_for"] = ["", blank_task[0]["best_for"][0]]
+        _cells, empties = declared_task_risk_cells(blank_task)
+        self.assertTrue(empties)
+
+        missing_tasks = self._load_valid_copy()
+        missing_tasks[0]["best_for"] = []
+        _cells, empties = declared_task_risk_cells(missing_tasks)
+        self.assertTrue(empties)
+
     def test_rejects_docs_with_legacy_config_path_or_missing_catalog_path(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with _resolved_temp_dir() as tmpdir:
             docs_file = Path(tmpdir) / "model-info.md"
             docs_file.write_text("See config/model-info.json and catalog/model-info.json\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "legacy config/model-info.json"):
