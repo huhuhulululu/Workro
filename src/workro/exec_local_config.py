@@ -274,7 +274,8 @@ def _is_bound_terminal_receipt(
         and ev.get("placement") == pending_submit["lane"]
         and _is_canonical_str(ev.get("node_type"))
         and ev.get("node_type") == pending_submit["node_type"]
-        and ev.get("agent") in VALID_AGENTS
+        and (ev.get("agent") in VALID_AGENTS or (
+            ev.get("agent") == "vm" and ev.get("lane") == "instabox-vm" and ev.get("placement") == "vm_pro"))
         and _is_canonical_str(ev.get("model"))
         and ev["model"].lower() not in FORBIDDEN_MODELS
         and ev.get("effort") in VALID_EFFORTS

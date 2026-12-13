@@ -375,9 +375,11 @@ class DispatchPlacementCapE2ETests(CliFlowMixin, unittest.TestCase):
             self.assertEqual(c_rc, 0, c_rows)
 
         for idx, nid in enumerate(("vm-1", "vm-2"), 1):
-            r_v, _ = self._make_dual_runner(remote_term=f"term_tot_v{idx}", remote_branch=f"workro/{nid}")
-            v_rc, v_rows, _ = self.invoke("dispatch", nid, "--spec-file", str(self.spec_file), runner=r_v)
-            self.assertEqual(v_rc, 0, v_rows)
+            ledger = Ledger(self.state)
+            route = workro_dispatch.latest_route_event(ledger.read_events(), nid)[1]
+            ledger.append(dict(type="submit", node=nid, attempt=route["attempt"], fence=route["fence"],
+                               placement=route["placement"], lane=route["lane"], status="submitted",
+                               state="submitted", sample_ref=f"term_tot_v{idx}"))
 
         # Total is now 5/5: further dispatches on uncapped placements (agy_cloud, vm_pro) are refused.
         for nid, term in (("cld-3", "term_tot_c3"), ("vm-3", "term_tot_v3")):
