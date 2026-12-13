@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import datetime
 import io
@@ -13,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import unittest
@@ -47,6 +49,7 @@ from tests._helpers_remote_dispatch import (
     git_stdio_result,
     git_stdio_tuple,
     init_bare_with_git_env,
+    install_agy_orca_stub,
     make_lane,
     lanes_document,
     make_run_git,
@@ -79,8 +82,83 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         path_patch = patch.dict(os.environ, {"PATH": f"{self.ssh_bin}{os.pathsep}{os.environ.get('PATH', '')}"})
         path_patch.start()
         self.addCleanup(path_patch.stop)
+        install_agy_orca_stub(self)
         self.default_worktree = f"id:wt-1::{self.repo_dir}"
         self._configure_remote_env()
+
+    def test_remote_worktree_selection_prefers_repo_entries(self):
+        path = self.config_dir / "local-exec.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["remote_dispatch"]["worktree_by_repo"] = {self.REPO: "path:/fixture/global"}
+        config["remote_dispatch_by_lane"] = {"agy-cloud": {
+            "worktree": "path:/fixture/lane-default",
+            "worktree_by_repo": {self.REPO: "path:/fixture/lane-repo"},
+        }}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        for lane, repo, expected in (
+            ("agy-cloud", self.REPO, "path:/fixture/lane-repo"),
+            ("other-lane", self.REPO, "path:/fixture/global"),
+            ("agy-cloud", "example/other", "path:/fixture/lane-default"),
+            ("other-lane", "example/other", self.default_worktree),
+        ):
+            with self.subTest(lane=lane, repo=repo):
+                cfg, err = remote_dispatch.load_remote_config(config_dir=self.config_dir, lane=lane, repo=repo)
+                self.assertIsNone(err)
+                self.assertEqual(cfg["worktree"], expected)
+
+        config["remote_dispatch"].pop("worktree")
+        path.write_text(json.dumps(config), encoding="utf-8")
+        cfg, err = remote_dispatch.load_remote_config(config_dir=self.config_dir, repo=self.REPO)
+        self.assertIsNone(err)
+        self.assertEqual(cfg["worktree"], "path:/fixture/global")
+        self.assertEqual(remote_dispatch.load_remote_config(config_dir=self.config_dir, repo="example/missing"),
+                         (None, "missing_remote_worktree"))
+
+        config["remote_dispatch"]["worktree_by_repo"]["example/other"] = "-invalid"
+        path.write_text(json.dumps(config), encoding="utf-8")
+        self.assertEqual(remote_dispatch.load_remote_config(config_dir=self.config_dir, repo=self.REPO), (None, "invalid_remote_worktree"))
+
+    def test_parallel_agy_dispatches_use_distinct_children_of_selected_repo(self):
+        self._configure_remote_env(worktree="path:/fixture/unused", nested_all=True)
+        config_file = self.config_dir / "local-exec.json"
+        config = json.loads(config_file.read_text(encoding="utf-8"))
+        config["remote_dispatch"]["worktree_by_repo"] = {self.REPO: self.default_worktree}
+        config_file.write_text(json.dumps(config), encoding="utf-8")
+        started = threading.Barrier(2)
+        worktrees = {}
+
+        def run(argv, **kwargs):
+            if argv[0] != str(FAKE_SCRIPT):
+                return exec_local.default_runner(argv, **kwargs)
+            task = argv[argv.index("--task") + 1]
+            selector = argv[argv.index("--worktree") + 1]
+            self.assertTrue(selector.startswith("id:wt-1::"), selector)
+            worktree = Path(selector.split("::", 1)[1])
+            worktrees[task] = worktree
+            self.assertEqual(self.git(worktree, "rev-parse", "HEAD"), self.base_sha)
+            (worktree / task).touch()
+            started.wait(timeout=10)
+            self.assertFalse(any((worktree / other).exists() for other in worktrees if other != task))
+            return exec_local.CommandResult(0, f"terminal=term-{task} branch=workro/{task}\n", "")
+
+        def execute(attempt):
+            record = exec_local.DispatchRecord(
+                node_id="parallel-impl", task_id="parallel-impl", attempt_id=attempt, lane="agy-remote",
+                agent="agy", model="gemini-2.5-pro", effort="high", account_handle="acct-a1",
+                target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+                spec_text="Bounded fixture", node_type="implement", family="google", fence=attempt,
+            )
+            return remote_dispatch.execute_remote(
+                record, placement="remote-a", ledger=Ledger(str(self.root / f"parallel-state-{attempt}")),
+                config_dir=self.config_dir, runner=run,
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(execute, (1, 2)))
+        self.assertEqual([result.status for result in results], ["submitted", "submitted"], results)
+        self.assertEqual(len(set(worktrees.values())), 2)
+        self.assertNotIn(self.repo_dir, worktrees.values())
+        self.assertEqual(self.git(self.repo_dir, "status", "--porcelain"), "")
 
     def _preflight_ok_result(self) -> exec_local.CommandResult:
         from workro import rule_bundle
@@ -3252,6 +3330,26 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertNotIn("shasum", preflight_cmd)
         self.assertNotIn("rules_digest", preflight_cmd)
 
+        # The Agy child can pin the published rework object without checking it out in the parent.
+        agy_ledger = Ledger(str(self.root / "state_rw_agy"))
+        agy_ledger.append({"type": "reject", "node": "rw-ok", "attempt": 1, "fence": 1,
+                           "reason": "review_rework", "commit": sha_ok})
+        parent_ref = self.git(rw_wt, "rev-parse", "HEAD")
+        parent_refs = self.git(rw_wt, "show-ref")
+        agy_record = dataclasses.replace(rec_ok, lane="agy-remote", agent="agy", model="gemini-2.5-pro",
+                                         family="google", rules_digest=local_digest)
+        agy_result = remote_dispatch.execute_remote(
+            agy_record, placement="remote-a", ledger=agy_ledger,
+            config_dir=self.config_dir, runner=shell_runner, now=1700001310.0,
+        )
+        self.assertEqual(agy_result.status, "submitted", agy_result)
+        selector = calls[-1][calls[-1].index("--worktree") + 1]
+        child = Path(selector.split("::", 1)[1])
+        self.assertEqual(self.git(child, "rev-parse", "HEAD"), sha_ok)
+        self.assertEqual(self.git(rw_wt, "rev-parse", "HEAD"), parent_ref)
+        self.assertEqual(self.git(rw_wt, "show-ref"), parent_refs)
+        self.assertFalse((rw_wt / ".git" / "FETCH_HEAD").exists())
+
         # Structural check still fails closed when the remote worktree is not a git toplevel.
         non_git = self.root / "rw-not-git"
         non_git.mkdir()
@@ -3820,10 +3918,13 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         def agy_runner(argv, **kwargs):
             agy_calls.append(list(argv))
             if argv[0] == "ssh":
+                if "orca worktree create" in argv[-1]:
+                    return exec_local.default_runner(["sh", "-c", argv[-1]], **kwargs)
                 from workro import rule_bundle
                 return exec_local.CommandResult(0, f"rules_digest={rule_bundle.rules_digest(self.repo_dir)}\n", "")
             return exec_local.CommandResult(0, "terminal=term_agy_01 branch=workro/t-agy\n", "")
 
+        install_agy_orca_stub(self)
         agy_rec = self._make_record(agent="agy", family="google", model="gemini-2.5-pro", node_id="n-agy", task_id="t-agy")
         agy_res = remote_dispatch.execute_remote(
             agy_rec, placement="remote-a", ledger=ledger, config_dir=self.config_dir, runner=agy_runner, now=1700000000.0

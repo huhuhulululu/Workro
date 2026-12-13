@@ -9,7 +9,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from unittest.mock import patch
 
 from workro import exec_local, remote_dispatch
 from workro.policy import policy_digest
@@ -71,6 +73,50 @@ def write_executable(path: Path, text: str, mode: int = 0o700) -> Path:
     path.write_text(text, encoding="utf-8")
     path.chmod(mode)
     return path
+
+
+def install_agy_orca_stub(test) -> None:
+    """Stub Orca metadata while creating real linked Git worktrees in the fixture."""
+    root = Path(os.path.realpath(test.root))
+    bin_dir = root / "fake-orca-bin"
+    bin_dir.mkdir()
+    write_executable(bin_dir / "orca", f"#!{sys.executable}\n" + '''
+import json
+import os
+import subprocess
+import sys
+
+args = sys.argv[1:]
+
+def flag(name):
+    return args[args.index(name) + 1]
+
+if args[:2] == ["worktree", "show"]:
+    project = "fixture-project"
+    path = flag("--worktree").removeprefix("path:")
+    result = {"worktree": {"id": f"{project}::{path}"}}
+elif args[:2] == ["worktree", "create"]:
+    project = flag("--repo").removeprefix("id:")
+    parent = flag("--parent-worktree")
+    parent = parent.split("::", 1)[1] if parent.startswith("id:") else parent.removeprefix("path:")
+    assert flag("--setup") == "skip"
+    path = os.path.realpath(os.path.join(os.path.dirname(parent), flag("--name")))
+    subprocess.run(["git", "-C", parent, "worktree", "add", "--detach", "-q", path, flag("--base-branch")], check=True)
+    result = {"worktree": {"id": f"{project}::{path}"}}
+elif args[:2] == ["terminal", "close"]:
+    assert "--tab" in args
+    handle = flag("--terminal")
+    if path := os.environ.get("FAKE_ORCA_CLOSE_LOG"):
+        with open(path, "a", encoding="utf-8") as log:
+            log.write(f"{handle}\\n")
+    result = {"close": {"handle": handle, "ptyKilled": os.environ.get("FAKE_ORCA_STOP_UNCONFIRMED") != "1"}}
+else:
+    sys.exit(2)
+print(json.dumps({"ok": True, "result": result}))
+''')
+    path_patch = patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"})
+    path_patch.start()
+    test.addCleanup(path_patch.stop)
 
 
 def stages_any() -> List[Dict[str, str]]:

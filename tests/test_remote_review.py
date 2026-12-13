@@ -7,10 +7,11 @@ import unittest
 from unittest.mock import patch
 
 from tests import test_orca_remote, test_remote_dispatch, test_route
+from tests._helpers_remote_dispatch import install_agy_orca_stub, parse_fake_log
 from tests.cli_harness import CliFlowMixin
 from tests.synthetic_shapes import mail_address
 from tests.test_remote_dispatch import FAKE_SCRIPT
-from workro import accept, dispatch, exec_local, orca_remote, remote_dispatch, route
+from workro import accept, dispatch, exec_local, orca_remote, remote_dispatch, route, scheduler
 from workro.ledger import Ledger
 
 
@@ -19,6 +20,10 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
     _set_repo_policy = test_remote_dispatch.RemoteAOrcaDispatchTests._set_repo_policy
     _make_record = test_remote_dispatch.RemoteAOrcaDispatchTests._make_record
     _push_branch_commit = test_remote_dispatch.RemoteAOrcaDispatchTests._push_branch_commit
+
+    def setUp(self):
+        super().setUp()
+        install_agy_orca_stub(self)
 
     def test_routing_prefers_only_configured_cross_family_remote_reviews(self):
         fixture = test_route.ReviewPlacementDeliveryTest()
@@ -158,19 +163,21 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
             ("extra-key", digest, "approve", False, "invalid_review_verdict"),
             ("missing-key", digest, "approve", False, "invalid_review_verdict"),
             ("same-family", digest, "approve", True, "same_family_reviewer"),
-            ("absent", digest, "approve", False, "remote_commit_not_found"),
+            ("absent", digest, "approve", False, "orca_worker_stopped"),
+            ("retry-approve", digest, "approve", False, "pushed"),
         )
         log = self.root / "agy-review.log"
         with patch.dict(os.environ, {"FAKE_LOG": str(log), "FAKE_WAIT_STDOUT": "", "FAKE_WAIT_RC": "0"}):
             for name, verdict_digest, decision, same_family, expected in cases:
                 with self.subTest(name=name):
                     node = f"rev-{name}"
+                    attempt = 2 if name == "retry-approve" else 1
                     ledger.append({"type": "graph_accepted", "node": node, "writer_node_id": "writer"})
                     record = dataclasses.replace(
                         self._make_record(
                             agent="agy", model="grok-4" if same_family else "gemini-2.5-pro",
                             family="xai" if same_family else "google",
-                            node_id=node, task_id="review-task",
+                            node_id=node, task_id="review-task", attempt_id=attempt,
                         ),
                         node_type="review", owned_files=(), lane="agy-cloud",
                     )
@@ -178,13 +185,17 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
                         record, placement="agy_cloud", ledger=ledger,
                         config_dir=self.config_dir, now=now,
                     )
-                    branch = f"workro/rev-{node}"
+                    task = remote_dispatch._agy_review_task(node, attempt)
+                    branch = f"workro/{task}"
+                    if attempt == 2:
+                        self.assertRegex(task, r"^[a-z0-9][a-z0-9-]{0,47}$")
+                        self.assertNotEqual(task, f"rev-{node}")
                     self.assertEqual((execution.status, execution.branch), ("submitted", branch), execution)
                     spec = Path(execution.spec_file).read_text(encoding="utf-8")
                     self.assertIn(orca_remote.REVIEW_VERDICT_FILE, spec)
                     self.assertIn("exactly five JSON keys", spec)
                     self.assertIn(f"git push origin HEAD:refs/heads/{branch}", spec)
-                    self.assertIn(f"--task\nrev-{node}\n", log.read_text(encoding="utf-8").replace("ARG=", ""))
+                    self.assertIn(f"--task\n{task}\n", log.read_text(encoding="utf-8").replace("ARG=", ""))
                     if name == "absent":
                         code, (result,), _ = self.invoke("collect", node)
                         self.assertEqual((code, result["status"], result["reason"]), (1, "failed", expected), result)
@@ -267,6 +278,69 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
         )
         self.assertEqual(execution.status, "submitted", execution)
         return execution
+
+    def test_agy_review_stops_and_fails_over_without_a_pushed_verdict(self):
+        self.intake_plan_claim(item_ref="writer")
+        ledger, tip, digest, _, now = self._prepare_agy_review_repo()
+        fixture = test_route.ReviewPlacementDeliveryTest()
+        route_node, config, snapshot = fixture._build_env(writer_family="xai", local_state="enough")
+
+        for node, wait_exit in (("review-unpublished", 22), ("review-needs-human", 20)):
+            with self.subTest(node=node):
+                review = {
+                    "item_ref": node, "repo": self.REPO, "acceptance": ["review passes"], "data_level": "normal",
+                    "risk_tier": "small", "handed_at": "2026-12-10T01:00:00Z", "kind": "review", "base_sha": self.base_sha,
+                    "writer_node": {"id": "writer", "type": "implement", "risk": "small", "actual_family": "xai", "mainline": "writer"},
+                }
+                self.handover_file.write_text(json.dumps(review), encoding="utf-8")
+                self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+                self.assertEqual(self.invoke("plan", node)[0], 0)
+                with patch.dict(os.environ, {"WORKRO_NEXT_NODE": node}):
+                    first = self.invoke("next")[1][0]
+                self.assertEqual((first["node"], first["attempt"]), (node, 1))
+
+                dispatch_log, close_log = self.root / f"{node}-dispatch", self.root / f"{node}-close"
+                env = {"FAKE_LOG": str(dispatch_log), "FAKE_WAIT_RC": str(wait_exit), "FAKE_WAIT_STDOUT": "",
+                       "FAKE_ORCA_CLOSE_LOG": str(close_log), "FAKE_TERMINAL": f"term-{node}"}
+                with patch.dict(os.environ, env):
+                    execution = remote_dispatch.execute_remote(
+                        dataclasses.replace(self._agy_review_record(node), fence=first["fence"]),
+                        placement="agy_cloud", ledger=ledger, config_dir=self.config_dir, now=now,
+                    )
+                    self.assertEqual(execution.status, "submitted", execution)
+                    if wait_exit == 22:
+                        args = parse_fake_log(dispatch_log)[0]["argv"]
+                        selector = args[args.index("--worktree") + 1]
+                        verdict_path = Path(selector.split("::", 1)[1]) / orca_remote.REVIEW_VERDICT_FILE
+                        verdict = dict(repo=self.REPO, base=self.base_sha, tip=tip, diff_sha256=digest, verdict="approve")
+                        verdict_path.write_text(json.dumps(verdict), encoding="utf-8")
+                    else:
+                        with patch.dict(os.environ, {"FAKE_ORCA_STOP_UNCONFIRMED": "1"}):
+                            _, (unconfirmed,), _ = self.invoke("collect", node)
+                        self.assertEqual(unconfirmed["reason"], "agy_review_stop_unconfirmed")
+                        self.assertFalse(any(e["type"] == "worker_release" and e.get("node") == node for e in ledger.read_events()))
+                        self.assertEqual(dispatch.failed_lanes(ledger.read_events(), node, 2), set())
+                        # Retrying the stop does not need another successful wait.
+                        os.environ["FAKE_WAIT_RC"] = "124"
+                    code, (result,), _ = self.invoke("collect", node)
+
+                self.assertEqual((code, result["status"], result["exit_code"]), (1, "failed", wait_exit), result)
+                self.assertIn(result["reason"], dispatch._REVIEW_DEAD_REASONS)
+                self.assertEqual(close_log.read_text().splitlines(), [execution.dispatch_id] * (2 if wait_exit == 20 else 1))
+                events = ledger.read_events()
+                submit, receipt, _ = dispatch.latest_node(events, node)
+                self.assertTrue(scheduler.is_confirmed_released_failed_writer(receipt, submit, [e for e in events if e.get("node") == node]))
+                self.assertNotIn("report_path", receipt)
+                self.assertNotIn("commit", receipt)
+                self.assertFalse(Path(exec_local.verdict_path_for(self.state, execution.task_id, node, 1)).exists())
+                with patch.dict(os.environ, {"WORKRO_NEXT_NODE": node}):
+                    retry = self.invoke("next")[1][0]
+                self.assertEqual((retry["node"], retry["attempt"]), (node, 2))
+                decision = dispatch.route_after_dispatch_failures(
+                    route.route, route_node, config, snapshot, fixture.NOW, events=events,
+                    fence=retry["fence"], attempt=retry["attempt"], node_id=node,
+                )
+                self.assertEqual(decision.get("lane_id"), "codex-local", decision)
 
     def test_agy_review_refuses_when_submit_is_missing(self):
         self.bare_remote = self.root / "origin.git"
