@@ -5,6 +5,14 @@ import sys
 import tempfile
 import unittest
 
+from tests.test_boundary import (
+    _collect_balanced_flow,
+    _parse_matrix_block,
+    _parse_yaml_flow_mapping,
+    _prepare_yaml_lines,
+    _split_yaml_key_value,
+)
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SELECTOR = ROOT / "scripts/ci/select_pr_tests.py"
@@ -26,6 +34,30 @@ def run_selector(changed, *, root=ROOT, fixed=()):
 
 
 class TestPRSelection(unittest.TestCase):
+    def test_pr_matrix_keeps_macos_py312(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        lines = _prepare_yaml_lines(workflow)
+        for index, (_, line) in enumerate(lines):
+            key, value = _split_yaml_key_value(line) or (None, None)
+            if key == "matrix":
+                break
+        else:
+            self.fail("CI test matrix is missing")
+
+        base, _, end = _parse_matrix_block(lines, index, value)
+        self.assertIn("macos-latest", base.get("os", []))
+        self.assertIn("3.12", base.get("python-version", []))
+        if value.startswith("{"):
+            flow, _ = _collect_balanced_flow(lines, index, value)
+            keys = _parse_yaml_flow_mapping(flow)
+        else:
+            child_indent = lines[index + 1][0]
+            keys = {
+                entry[0] for indent, line in lines[index + 1:end + 1]
+                if indent == child_indent and (entry := _split_yaml_key_value(line))
+            }
+        self.assertNotIn("exclude", keys, "CI must run the macOS matrix entry on pull requests")
+
     def select(self, changed, **kwargs):
         result = run_selector(changed, **kwargs)
         self.assertEqual(result.returncode, 0, os.fsdecode(result.stderr))
