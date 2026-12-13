@@ -1,0 +1,7 @@
+{
+  "base": "f1a87bbc0e33633e76d128bf424e8f35ad97362b",
+  "diff_sha256": "02a67fa394eec4acf2cb9935fcbc7ebae34ae6389dd4eba1a7d391f701dee15e",
+  "repo": "huhuhulululu/Workro",
+  "tip": "ddedcc9cdcb9129358f9af3e70ac62a4b77faaf2",
+  "verdict": "Reject\n1. src/workro/plane_status.py:25 and :35 diverge from the dispatch capacity counters. After a failed receipt and unknown_submitted from a failed worker release, plane-status shows zero local slots and omits the lane while dispatch still counts the occupied slot. A route recorded after submission can also move the slot to the wrong plane, and a stale receipt with the same attempt and a different fence can clear it. Reuse the existing dispatch in-flight counters and cover these sequences.\n2. src/workro/bench_report.py:283 misclassifies a passing product_check with sample_ref=check:deploy as ci_finished and leaves deployed unknown. The existing delivery checker recognizes check:<name> as an alternative to feature=<name>.\n3. src/workro/bench_report.py:298 and src/workro/plane_status.py:42 abort their reports on syntactically valid ledger JSON with review_verdict=[] and attempt=[] respectively. Both readers accept raw JSON objects, so validate these fields before using set membership or a dictionary key."
+}
