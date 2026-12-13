@@ -103,6 +103,19 @@ elif args[:2] == ["worktree", "create"]:
     path = os.path.realpath(os.path.join(os.path.dirname(parent), flag("--name")))
     subprocess.run(["git", "-C", parent, "worktree", "add", "--detach", "-q", path, flag("--base-branch")], check=True)
     result = {"worktree": {"id": f"{project}::{path}"}}
+elif args[:2] == ["worktree", "rm"]:
+    selector = flag("--worktree")
+    path = selector.split("::", 1)[1] if selector.startswith("id:") and "::" in selector else selector.removeprefix("path:")
+    if os.path.exists(path):
+        common = subprocess.check_output(
+            ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True,
+        ).strip()
+        parent = os.path.dirname(common)
+        subprocess.run(["git", "-C", parent, "worktree", "remove", path], check=True)
+    if log_path := os.environ.get("FAKE_ORCA_WORKTREE_RM_LOG"):
+        with open(log_path, "a", encoding="utf-8") as log:
+            log.write(f"{selector}\\n")
+    result = {"removed": True, "worktree": selector}
 elif args[:2] == ["terminal", "close"]:
     assert "--tab" in args
     handle = flag("--terminal")

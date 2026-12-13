@@ -2,8 +2,9 @@
 # agy-key-driver.exp — Agy 代理终端驱动（界面就绪检测与回车提交多行任务书；不读取、不发送任何部署密钥）
 #
 # 用法：
-#   expect -f scripts/cloud/agy-key-driver.exp -- <task_dir> <run_script> "" <ready_marker_unused> [max_enters] [enter_wait]
-#   默认 max_enters=6、enter_wait=45：每次等 45 秒无反应才补一个回车（此前真机跑通的节奏）
+#   expect -f scripts/cloud/agy-key-driver.exp -- <task_dir> <run_script> "" <ready_marker_unused> [max_enters] [enter_wait] [max_wall_s]
+#   默认 max_enters=6、enter_wait=45、max_wall_s=5400：每次等 45 秒无反应才补一个回车（此前真机跑通的节奏）
+#   max_wall_s 为必填有限正整数（未传时默认 5400 秒，不允许 <=0 或无限超时），超时后终止整个子进程组。
 #   补回车只是兜底：先等界面就绪的明确迹象（真机底栏「? for shortcuts」或「esc to cancel」），
 #   见到运行中底栏说明任务书已自动提交，不补回车；只有空闲底栏或等满 enter_wait 仍无迹象时才开始补。
 #
@@ -16,7 +17,7 @@ exp_internal 0
 log_user 1
 
 if {[llength $argv] < 4} {
-    send_error "用法: agy-key-driver.exp -- <task_dir> <run_script> \"\" <ready_marker_unused> \[max_enters\] \[enter_wait\]\n"
+    send_error "用法: agy-key-driver.exp -- <task_dir> <run_script> \"\" <ready_marker_unused> \[max_enters\] \[enter_wait\] \[max_wall_s\]\n"
     exit 64
 }
 
@@ -26,6 +27,13 @@ set key_file     [lindex $argv 2]
 set ready_marker [lindex $argv 3]
 set max_enters   [expr {[llength $argv] >= 5 ? [lindex $argv 4] : 6}]
 set enter_wait   [expr {[llength $argv] >= 6 ? [lindex $argv 5] : 45}]
+if {[llength $argv] >= 7} {
+    set max_wall_s [lindex $argv 6]
+} elseif {[info exists env(WORKRO_AGY_MAX_WALL_S)]} {
+    set max_wall_s $env(WORKRO_AGY_MAX_WALL_S)
+} else {
+    set max_wall_s 5400
+}
 
 if {$task_dir eq "" || $run_script eq ""} {
     send_error "ERROR: task_dir / run_script 不可为空\n"
@@ -37,13 +45,51 @@ if {$key_file ne ""} {
     exit 64
 }
 
-trap {
+if {![regexp {^[1-9][0-9]*$} $max_wall_s] || $max_wall_s > 86400} {
+    send_error "ERROR: max_wall_s 必须为 1..86400 之间的有限正整数\n"
+    exit 64
+}
+
+set child_pid ""
+
+proc kill_child_pgroup {pgid} {
+    if {$pgid eq "" || ![regexp {^[1-9][0-9]*$} $pgid]} {
+        return
+    }
+    catch {exec -- /bin/kill -TERM -- -$pgid}
+    catch {exec -- /bin/kill -TERM $pgid}
+    for {set i 0} {$i < 10} {incr i} {
+        if {[catch {exec -- /bin/kill -0 -- -$pgid}] != 0 && [catch {exec -- /bin/kill -0 $pgid}] != 0} {
+            break
+        }
+        after 100
+    }
+    catch {exec -- /bin/kill -KILL -- -$pgid}
+    catch {exec -- /bin/kill -KILL $pgid}
     catch {close}
     catch {wait}
+}
+
+proc enforce_wall_deadline {deadline max_wall_s pgid} {
+    set rem [expr {$deadline - [clock seconds]}]
+    if {$rem <= 0} {
+        kill_child_pgroup $pgid
+        send_error "ERROR: agy-key-driver 超过最大运行时间 max_wall_s=${max_wall_s}s，已终止进程组\n"
+        exit 124
+    }
+    return $rem
+}
+
+trap {
+    kill_child_pgroup $child_pid
     exit 0
 } {SIGINT SIGTERM SIGHUP}
 
+set start_epoch [clock seconds]
+set deadline [expr {$start_epoch + $max_wall_s}]
+
 spawn /bin/bash $run_script
+set child_pid [exp_pid]
 # 给派发器确认 expect 已启动子进程，回执不带任务输出。
 set ready_fh [open [file join $task_dir driver.ready] w]
 close $ready_fh
@@ -55,11 +101,12 @@ set sep {(?:\s|\x1b\[[0-9;?]*[A-Za-z])+}
 set idle_re "for${sep}shortcuts"
 set busy_re "esc${sep}to${sep}cancel"
 
-# 第一阶段：等界面就绪（最多 enter_wait 秒），不见就绪迹象之前不补回车。
+# 第一阶段：等界面就绪（最多 enter_wait 秒且受 max_wall_s 总预算限制），不见就绪迹象之前不补回车。
 #   运行中底栏 = 任务书已经提交（真机上 -i 传入后会自动提交），不补回车；
 #   空闲底栏 = 界面已就绪但任务书还在输入框里，进入补回车兜底；
 #   一直等不到迹象（超时）时同样进入兜底，保持此前每 enter_wait 秒补一次、最多 max_enters 次的节奏。
-set timeout $enter_wait
+set rem [enforce_wall_deadline $deadline $max_wall_s $child_pid]
+set timeout [expr {$enter_wait < $rem ? $enter_wait : $rem}]
 set ui_state "none"
 expect {
     -ex "Do you trust the contents of this project?" {
@@ -72,17 +119,20 @@ expect {
         set ui_state "idle"
     }
     eof {
+        catch {wait}
         exit 0
     }
     timeout {
+        enforce_wall_deadline $deadline $max_wall_s $child_pid
         set ui_state "none"
     }
 }
 
 if {!$trust_seen && $ui_state ne "busy"} {
     for {set attempt 1} {$attempt <= $max_enters} {incr attempt} {
+        set rem [enforce_wall_deadline $deadline $max_wall_s $child_pid]
         send -- "\r"
-        set timeout $enter_wait
+        set timeout [expr {$enter_wait < $rem ? $enter_wait : $rem}]
         expect {
             -ex "Do you trust the contents of this project?" {
                 set trust_seen 1
@@ -93,19 +143,28 @@ if {!$trust_seen && $ui_state ne "busy"} {
                 break
             }
             eof {
+                catch {wait}
                 exit 0
             }
             timeout {
+                enforce_wall_deadline $deadline $max_wall_s $child_pid
                 # 无反应则继续补回车，受 max_enters 上限约束
             }
         }
     }
 }
 
-# 第二阶段：保持挂载中继输出，等待代理退出或 wait 发 SIGTERM
-set timeout -1
-expect {
-    eof {
-        exit 0
+# 第二阶段：在有限 max_wall_s 墙钟预算内保持挂载中继输出，超时则终止整个子进程组并退出 124
+while {1} {
+    set rem [enforce_wall_deadline $deadline $max_wall_s $child_pid]
+    set timeout $rem
+    expect {
+        eof {
+            catch {wait}
+            exit 0
+        }
+        timeout {
+            enforce_wall_deadline $deadline $max_wall_s $child_pid
+        }
     }
 }

@@ -6333,7 +6333,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
                 self.assertFalse(any("worker-release" in argv for argv in shows))
                 self.assertFalse(any(ev.get("reason") == f"orca_worker_{state}" for ev in ledger.read_events()))
 
-        with self.subTest(case="ls-remote-error-repolls"):
+        with self.subTest(case="ls-remote-error-fails-closed"):
             ledger, execution = start_review("rev-ls", "ctx_revls001")
             git_calls: List[List[str]] = []
 
@@ -6342,11 +6342,12 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
                 return exec_local.CommandResult(128, "", "temporary")
 
             result, shows = collect(execution, ledger, "ctx_revls001", "stopped", git_runner=git_fail)
-            self.assertEqual((result.outcome, result.reason), ("needs_human", "collect_timeout"), result)
-            self.assertGreaterEqual(sum("worker-show" in argv for argv in shows), 2)
+            self.assertEqual((result.outcome, result.reason), ("failed", "collect_ls_remote_failed"), result)
+            self.assertEqual(sum("worker-show" in argv for argv in shows), 1)
             self.assertTrue(any("ls-remote" in arg for argv in git_calls for arg in argv))
             self.assertFalse(any("worker-release" in argv for argv in shows))
             self.assertFalse(any(ev.get("reason") == "orca_worker_stopped" for ev in ledger.read_events()))
+            self.assertFalse(any(ev.get("reason") == "collect_timeout" for ev in ledger.read_events()))
 
         with self.subTest(case="writer-unchanged"):
             ledger = Ledger(str(self.root / "state-writer-stop"))
@@ -6357,6 +6358,233 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
             self.assertFalse(any("worker-release" in argv for argv in shows))
             self.assertFalse(any(ev.get("reason") == "orca_worker_stopped" for ev in ledger.read_events()))
             self.assertTrue(any(ev.get("type") == "unknown_submitted" and ev.get("reason") == "collect_timeout" for ev in ledger.read_events()))
+
+
+class AgyCloudPrefetchAndZeroOrphansTests(CliFlowMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self._spawned_pgids: List[int] = []
+        self._spawned_pids: List[int] = []
+        install_agy_orca_stub(self)
+
+    def tearDown(self) -> None:
+        import signal
+        for pgid in self._spawned_pgids:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+        for pid in self._spawned_pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        super().tearDown()
+
+    def _configure_agy_cloud_lane(self, worktree: str) -> None:
+        doc = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
+        doc["remote_dispatch_by_lane"] = {
+            "agy-cloud": {
+                "script": str(FAKE_SCRIPT),
+                "host": None,
+                "worktree": worktree,
+                "where": "cloud",
+                "wait_timeout_s": 60,
+            },
+        }
+        (self.config_dir / "local-exec.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    def test_agy_cloud_prefetches_origin_before_stale_check_and_fails_closed_on_fetch_error(self) -> None:
+        bare_origin = self.root / "origin.git"
+        remote_parent = self.root / "remote-parent"
+        pusher = self.root / "pusher"
+        subprocess.run(["git", "clone", "--bare", "-q", str(self.repo_dir), str(bare_origin)], check=True)
+        subprocess.run(["git", "clone", "-q", str(bare_origin), str(remote_parent)], check=True)
+        subprocess.run(["git", "clone", "-q", str(bare_origin), str(pusher)], check=True)
+        self.git(pusher, "config", "user.name", "Workro Bot")
+        self.git(pusher, "config", "user.email", mail_address("workro-bot", "example.invalid"))
+        (pusher / "src" / "app.py").write_text("print('fresh base')\n", encoding="utf-8")
+        self.git(pusher, "add", "src/app.py")
+        self.git(pusher, "commit", "-qm", "New base on origin")
+        new_base = self.git(pusher, "rev-parse", "HEAD")
+        self.git(pusher, "push", "-q", "origin", "HEAD")
+
+        # Confirm remote_parent does NOT yet have new_base before agy-cloud dispatch.
+        has_before = subprocess.run(
+            ["git", "-C", str(remote_parent), "cat-file", "-e", f"{new_base}^{{commit}}"],
+            capture_output=True, check=False,
+        )
+        self.assertNotEqual(has_before.returncode, 0)
+
+        self._configure_agy_cloud_lane(str(remote_parent))
+        ledger_ok = Ledger(str(self.root / "state-prefetch-ok"))
+        rec = exec_local.DispatchRecord(
+            node_id="n-pf", task_id="t-pf", attempt_id=1, lane="agy-cloud",
+            agent="agy", model="gemini-2.5-pro", effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=new_base, owned_files=("src/app.py",),
+            spec_text="Goal: prefetch base", node_type="implement", family="google", fence=1,
+        )
+        log = self.root / "prefetch.log"
+        with patch.dict(os.environ, {"FAKE_LOG": str(log), "FAKE_BRANCH": "workro/t-pf"}, clear=False):
+            ex = remote_dispatch.execute_remote(
+                rec, placement="agy_cloud", ledger=ledger_ok,
+                handover={"node": "n-pf", "data_level": "normal"},
+                config_dir=self.config_dir, now=1700000000.0,
+            )
+        self.assertEqual((ex.status, ex.submitted), ("submitted", True), ex)
+
+        # Broken origin remote fails closed with remote_worktree_fetch_failed and zero launches.
+        self.git(remote_parent, "remote", "set-url", "origin", str(self.root / "missing-origin.git"))
+        ledger_fail = Ledger(str(self.root / "state-prefetch-fail"))
+        log_fail = self.root / "prefetch-fail.log"
+        with patch.dict(os.environ, {"FAKE_LOG": str(log_fail), "FAKE_BRANCH": "workro/t-pf"}, clear=False):
+            ex_fail = remote_dispatch.execute_remote(
+                rec, placement="agy_cloud", ledger=ledger_fail,
+                handover={"node": "n-pf", "data_level": "normal"},
+                config_dir=self.config_dir, now=1700000010.0,
+            )
+        self.assertEqual((ex_fail.status, ex_fail.submitted, ex_fail.reason), ("rejected", False, "remote_worktree_fetch_failed"))
+        self.assertEqual(_parse_fake_log(log_fail), [])
+        self.assertEqual(ledger_fail.read_events(), [])
+
+    def test_remote_worktree_reaps_clean_and_keeps_dirty_with_report(self) -> None:
+        self._configure_agy_cloud_lane(str(self.repo_dir))
+        rm_log = self.root / "worktree-rm.log"
+
+        # 1. Clean remote child worktree after a finished pushed run is reaped.
+        ledger_clean = Ledger(str(self.root / "state-reap-clean"))
+        rec_clean = exec_local.DispatchRecord(
+            node_id="n-clean", task_id="t-clean", attempt_id=1, lane="agy-cloud",
+            agent="agy", model="gemini-2.5-pro", effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+            spec_text="Goal: clean reap", node_type="implement", family="google", fence=1,
+        )
+        log_clean = self.root / "clean.log"
+        env_clean = {
+            "FAKE_LOG": str(log_clean),
+            "FAKE_BRANCH": "workro/t-clean",
+            "FAKE_TERMINAL": "term-clean",
+            "FAKE_WAIT_RC": "0",
+            "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
+            "FAKE_ORCA_WORKTREE_RM_LOG": str(rm_log),
+        }
+        with patch.dict(os.environ, env_clean, clear=False):
+            ex_clean = remote_dispatch.execute_remote(
+                rec_clean, placement="agy_cloud", ledger=ledger_clean,
+                handover={"node": "n-clean", "data_level": "normal"},
+                config_dir=self.config_dir, now=1700000100.0,
+            )
+            self.assertEqual(ex_clean.status, "submitted")
+            args_clean = _parse_fake_log(log_clean)[0]["argv"]
+            child_sel_clean = args_clean[args_clean.index("--worktree") + 1]
+            child_path_clean = Path(child_sel_clean.split("::", 1)[1])
+            self.assertTrue(child_path_clean.is_dir())
+            cres_clean = remote_dispatch.collect_remote(
+                ex_clean, ledger=ledger_clean, placement="agy_cloud", config_dir=self.config_dir, now=1700000110.0,
+            )
+        self.assertEqual((cres_clean.outcome, cres_clean.commit), ("pushed", _SYNTH_COMMIT))
+        self.assertFalse(child_path_clean.exists())
+        self.assertIn(child_sel_clean, rm_log.read_text(encoding="utf-8").splitlines())
+
+        # 2. Dirty remote child worktree (untracked file) is kept intact and reported.
+        ledger_dirty = Ledger(str(self.root / "state-reap-dirty"))
+        rec_dirty = dataclasses.replace(rec_clean, node_id="n-dirty", task_id="t-dirty")
+        log_dirty = self.root / "dirty.log"
+        rm_log_dirty = self.root / "worktree-rm-dirty.log"
+        env_dirty = {
+            "FAKE_LOG": str(log_dirty),
+            "FAKE_BRANCH": "workro/t-dirty",
+            "FAKE_TERMINAL": "term-dirty",
+            "FAKE_WAIT_RC": "0",
+            "FAKE_WAIT_COMMIT": _SYNTH_COMMIT,
+            "FAKE_ORCA_WORKTREE_RM_LOG": str(rm_log_dirty),
+        }
+        stderr_buf = io.StringIO()
+        with patch.dict(os.environ, env_dirty, clear=False):
+            ex_dirty = remote_dispatch.execute_remote(
+                rec_dirty, placement="agy_cloud", ledger=ledger_dirty,
+                handover={"node": "n-dirty", "data_level": "normal"},
+                config_dir=self.config_dir, now=1700000200.0,
+            )
+            args_dirty = _parse_fake_log(log_dirty)[0]["argv"]
+            child_sel_dirty = args_dirty[args_dirty.index("--worktree") + 1]
+            child_path_dirty = Path(child_sel_dirty.split("::", 1)[1])
+            (child_path_dirty / "uncommitted.txt").write_text("keep me\n", encoding="utf-8")
+            with patch("sys.stderr", stderr_buf):
+                cres_dirty = remote_dispatch.collect_remote(
+                    ex_dirty, ledger=ledger_dirty, placement="agy_cloud", config_dir=self.config_dir, now=1700000210.0,
+                )
+        self.assertEqual(cres_dirty.outcome, "pushed")
+        self.assertTrue(child_path_dirty.is_dir())
+        self.assertTrue((child_path_dirty / "uncommitted.txt").is_file())
+        self.assertFalse(rm_log_dirty.exists())
+        self.assertIn("kept dirty remote worktree", stderr_buf.getvalue())
+        self.assertIn("uncommitted_changes", stderr_buf.getvalue())
+        _, dirty_rec = remote_dispatch._load_remote_worktree_record(ledger_dirty.state_dir, "t-dirty", "n-dirty", 1)
+        self.assertEqual((dirty_rec["status"], dirty_rec["reason"]), ("kept_dirty", "uncommitted_changes"))
+
+        # 3. Unpushed local commit in child worktree is kept intact and reported as branch_not_pushed.
+        status_unp, reason_unp = remote_dispatch.reap_remote_worktree(
+            None, child_sel_dirty, str(self.repo_dir), base_sha=self.base_sha, expected_commit=None,
+        )
+        self.assertEqual((status_unp, reason_unp), ("kept_dirty", "uncommitted_changes"))
+        (child_path_dirty / "uncommitted.txt").unlink()
+        status_unpushed, reason_unpushed = remote_dispatch.reap_remote_worktree(
+            None, child_sel_dirty, str(self.repo_dir), base_sha=self.base_sha, expected_commit=None,
+        )
+        self.assertEqual((status_unpushed, reason_unpushed), ("kept_dirty", "branch_not_pushed"))
+        self.assertTrue(child_path_dirty.is_dir())
+
+    def test_agy_key_driver_finite_max_wall_s_kills_trap_term_pgroup(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        driver = repo_root / "vendor" / "legacy" / "scripts" / "cloud" / "agy-key-driver.exp"
+        manifest = repo_root / "vendor" / "legacy" / "manifest.d" / "scripts__cloud__agy-key-driver.exp.md"
+        driver_text = driver.read_text(encoding="utf-8")
+        self.assertNotIn("set timeout -1", driver_text)
+        manifest_text = manifest.read_text(encoding="utf-8")
+        self.assertIn("共 4 处", manifest_text)
+        self.assertIn("max-wall-s", manifest_text)
+
+        task_dir = self.root / "driver-task"
+        task_dir.mkdir()
+        pid_file = task_dir / "grandchild.pid"
+        run_script = task_dir / "run_trap_term.sh"
+        run_script.write_text(
+            "#!/bin/bash\n"
+            "trap '' TERM\n"
+            "(\n"
+            "  trap '' TERM\n"
+            f"  printf '%s\\n' \"$$\" > {pid_file}\n"
+            "  while true; do sleep 1; done\n"
+            ") &\n"
+            "echo 'esc to cancel'\n"
+            "while true; do sleep 1; done\n",
+            encoding="utf-8",
+        )
+        run_script.chmod(0o700)
+
+        # Invalid max_wall_s rejected with exit 64.
+        for bad_wall in ("0", "-1", "abc"):
+            with self.subTest(bad_wall=bad_wall):
+                bad_p = subprocess.run(
+                    ["expect", "-f", str(driver), "--", str(task_dir), str(run_script), "", "READY", "1", "1", bad_wall],
+                    capture_output=True, text=True, timeout=10, check=False,
+                )
+                self.assertEqual(bad_p.returncode, 64, bad_p.stderr)
+
+        # Finite max_wall_s=2 kills the entire trap-TERM process group and exits 124.
+        proc = subprocess.Popen(
+            ["expect", "-f", str(driver), "--", str(task_dir), str(run_script), "", "READY", "1", "1", "2"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+        )
+        self._spawned_pgids.append(proc.pid)
+        out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 124, f"stdout={out!r} stderr={err!r}")
+        self.assertTrue(pid_file.is_file(), "trap-TERM grandchild should have started")
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        self._spawned_pids.append(grandchild_pid)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
 
 
 if __name__ == "__main__":
