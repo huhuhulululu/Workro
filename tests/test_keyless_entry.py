@@ -445,12 +445,26 @@ elif args[1] not in ('push', 'delete'):
         calls = [json.loads(line) for line in (self.root / "calls").read_text().splitlines()]
         self.assertEqual([argv[1] for argv, _ in calls[1:]],
                          ["accounts", "caps", "slots", "create", "push", "exec-json", "delete"])
-        self.assertEqual(calls[4][0][2:], ["ready", "-", "default", args[1], lease.handle, "30"])
+        self.assertEqual(calls[4][0][2:], ["ready", "-", "template:agent-browser", args[1], lease.handle, "30"])
         self.assertEqual(calls[-1][0][2:], ["m_synthetic", "ready"])
         for _, keys in calls:
             self.assertTrue(set(KEYLESS_ENV_ALLOWLIST).issubset(keys))
             self.assertFalse(any(key.startswith("SSH_") for key in keys))
             self.assertNotIn("PROVIDER_CALL", keys)
+
+    def test_acquire_passes_valid_image_and_rejects_malformed_image_before_provider(self):
+        for image in ("default", "template:", "template:../base", "--tenant", "snapshot name", "snapshot:other"):
+            with self.subTest(image=image):
+                code, result, _ = _run_shim_cli(["acquire", f"--image={image}"], self.env)
+                self.assertEqual((code, result["reason"]), (2, "invalid_vm_image"))
+        self.assertFalse((self.root / "calls").exists())
+        for image in ("snapshot_1", "template:my-base"):
+            with self.subTest(image=image):
+                code, result, _ = _run_shim_cli(["acquire", "--image", image], self.env)
+                self.assertEqual(code, 0, result)
+                calls = [json.loads(line)[0] for line in (self.root / "calls").read_text().splitlines()]
+                self.assertEqual(calls[-1][4], image)
+                self.assertEqual(_run_shim_cli(["release", result["handle"]], self.env)[0], 0)
 
     def test_writer_executes_with_snapshot_metadata_and_local_delivery(self):
         from tests.test_vm_adapter import _init_test_git_repos

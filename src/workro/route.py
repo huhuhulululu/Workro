@@ -119,6 +119,7 @@ BASE_AGENT_ALLOWED_PLACEMENTS = { "claude": frozenset({"claude_cloud", "agy_clou
     "agy": frozenset({"agy_cloud", "remote-a", "local"}), "cursor": frozenset({"cursor_cloud", "local"}), }
 # Placements that can deliver a review verdict; A2 lifts non-local lanes here one by one.
 DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local", "remote-a", "agy_cloud"})
+VM_IMPLEMENT_EXCLUSION = "vm_implement_not_supported"
 DEFAULT_ACCOUNT_WINDOWS = { "subscription": {"required": ("5h", "7d"), "optional": ("30d",)},
     "paid": {"required": (), "optional": ("5h", "7d", "30d")}, }
 ROUTE_ITEM_KEYS = ( "placement", "agent", "family", "model", "effort", "account", "lane_id", "entry", "submit_point",
@@ -171,7 +172,7 @@ _EXTENDED_NODE = {
         "prior_writer_stickiness": _STICKINESS_OBJ,
     },
 }
-_LANE = { "any_of": [ {**branch, "optional": {**branch.get("optional", {}), "paused_until": _NULLABLE_TEXT}}
+_LANE = { "any_of": [ {**branch, "optional": {**branch.get("optional", {}), "paused_until": _NULLABLE_TEXT, "image": TEXT}}
         for branch in LANE["any_of"] ] }
 _LANES = { **LANES, "keys": { **LANES["keys"], "lanes": {**LANES["keys"]["lanes"], "item": _LANE}, }, }
 _STAGE_CONFIG = { **STAGE_CONFIG, "optional": { **STAGE_CONFIG["optional"], "lanes": _LANES["keys"]["lanes"], }, }
@@ -294,9 +295,21 @@ def _placement_rule_reason(lane, *, restricted, constraint, node_type, orca_remo
         return "local_only"
     if not restricted and constraint.startswith("host:") and placement != constraint[5:]:
         return "placement_constraint"
+    if placement == "vm_pro" and node_type == "implement":
+        return VM_IMPLEMENT_EXCLUSION
+    if placement == "vm_pro" and node_type not in ("test", "accept", "review"):
+        return "unsupported_vm_node_type"
     if node_type == "review" and not _review_placement_deliverable(lane, orca_remote_cfg):
         return "review_placement_not_deliverable"
     return None
+
+def _keyless_vm_lane(lane):
+    return lane.get("placement") == "vm_pro" and lane.get("key") == "none"
+
+def _provider_gated_vm_lane(lane):
+    """Instabox's keyless entry selects a free account and checks its capacity at acquire."""
+    return (_keyless_vm_lane(lane) and lane.get("account_lane") == "instabox"
+            and "account_ref" not in lane)
 
 def _priority(obj):
     val = obj.get("priority", 999)
@@ -1552,7 +1565,7 @@ def may_egress(node, policy, stages):
     return (repos.get(node.repo) is False and constraint is not None and constraint not in ("local_only", "host:local"))
 
 def _key_allow_match(allowed_list, key, account_name, model):
-    if _norm_str(key) is None or account_name is None or _norm_str(model) is None:
+    if _norm_str(key) is None or key == "none" or account_name is None or _norm_str(model) is None:
         return None
     if not all(isinstance(entry, dict) for entry in allowed_list):
         return None
@@ -2108,6 +2121,11 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 excluded.append(_row(label, reason))
                 continue
 
+            if _provider_gated_vm_lane(lane):
+                candidates.append((rating, lane, {"account": "provider-selected", "paid": False},
+                                   None, norm_model, norm_effort, tier_excess))
+                continue
+
             group_accounts = [a for a in accounts if isinstance(a, dict) and a.get("group") == rating_group]
 
             expected_account_lane = _norm_str(lane.get("account_lane")) if "account_lane" in lane else rating_agent
@@ -2121,7 +2139,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             if not lane_accounts:
                 excluded.append(_row(label, "account_reading_missing"))
                 continue
-            direct = lane.get("key") == "direct"
+            skips_key_allow = lane.get("key") == "direct" or _keyless_vm_lane(lane)
             pair_survived = False
 
             for account in lane_accounts:
@@ -2139,8 +2157,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 else:
                     state, remaining = "unknown", None
 
-                key_match = None if direct else _key_allow_match(allowed, lane.get("key"), acct_name, norm_model)
-                key_ok = direct or (key_match is not None and key_match.get("allowed") is True)
+                key_match = None if skips_key_allow else _key_allow_match(allowed, lane.get("key"), acct_name, norm_model)
+                key_ok = skips_key_allow or (key_match is not None and key_match.get("allowed") is True)
                 in_cooldown = _unparsed_or(account.get("cooldown_until"), now_dt, lambda instant, now: instant > now)
                 paid_key = (account.get("lane"), account.get("account"), account.get("group"))
                 acct_reason = _or_reason(
@@ -2178,7 +2196,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 pair_survived = True
                 candidates.append((rating, lane, account, remaining, norm_model, norm_effort, tier_excess))
 
-            if not direct and fresh and not pair_survived and lineage_reason is None:
+            if not skips_key_allow and fresh and not pair_survived and lineage_reason is None:
                 permitted = [ a for a in lane_accounts
                     if _valid_family(af := _account_family_for_model(a, norm_model, readings_map))
                     and af == rating_family and af not in forbidden

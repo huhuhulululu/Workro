@@ -326,14 +326,14 @@ class PlacementCapDispatchFlowTests(CliFlowMixin, unittest.TestCase):
         self._set_limits(total=3, by_placement={"local": 1, "agy_cloud": 2})
         self.intake_plan_claim(
             item_ref="item-pl-cap",
-            draft_split=self._make_split(["loc-1", "loc-2", "cld-1", "cld-2", "cld-3", "vm-1"]),
+            draft_split=self._make_split(["loc-1", "loc-2", "cld-1", "cld-2", "cld-3", "remote-1"]),
         )
         self._claim_and_route("loc-1", placement="local", lane="local_orca_worker", account="acct-a1")
         self._claim_and_route("loc-2", placement="local", lane="local_orca_worker", account="acct-a2")
         self._claim_and_route("cld-1", placement="agy_cloud", lane="agy-cloud", account="acct-a3")
         self._claim_and_route("cld-2", placement="agy_cloud", lane="agy-cloud", account="acct-a4")
         self._claim_and_route("cld-3", placement="agy_cloud", lane="agy-cloud", account="acct-a5")
-        self._claim_and_route("vm-1", placement="vm_pro", lane="codex-vm", account="acct-a1")
+        self._claim_and_route("remote-1", placement="remote-a", lane="codex-remote", account="acct-a1")
 
         # 1. Dispatch loc-1 -> succeeds (local=1/1, total=1/3).
         r_l1, _ = self._make_dual_runner(dispatch_id="ctx_loc_1")
@@ -358,13 +358,13 @@ class PlacementCapDispatchFlowTests(CliFlowMixin, unittest.TestCase):
         code_c2, rows_c2, _ = self.invoke("dispatch", "cld-2", "--spec-file", str(self.spec_file), runner=r_c2)
         self.assertEqual(code_c2, 0, rows_c2)
 
-        # 5. Total is now 3/3: even an unmapped placement (vm_pro, 0 inflight) is refused with workro_inflight_cap.
+        # 5. Total is now 3/3: even an unmapped placement (remote-a, 0 inflight) is refused with workro_inflight_cap.
         before = self.ledger_bytes()
-        r_vm, calls_vm = self._make_dual_runner(remote_term="term_v1", remote_branch="workro/vm-1")
-        code_vm, rows_vm, _ = self.invoke("dispatch", "vm-1", "--spec-file", str(self.spec_file), runner=r_vm)
-        self.assertEqual((code_vm, rows_vm[0]["dispatched"], rows_vm[0]["reason"]), (1, False, "workro_inflight_cap"))
+        runner, calls = self._make_dual_runner(remote_term="term_r1", remote_branch="workro/remote-1")
+        code, rows, _ = self.invoke("dispatch", "remote-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual((code, rows[0]["dispatched"], rows[0]["reason"]), (1, False, "workro_inflight_cap"))
         self.assertEqual(self.ledger_bytes(), before)
-        self.assertEqual(calls_vm, [])
+        self.assertEqual(calls, [])
 
         # 6. Complete loc-1 -> frees local slot and drops total to 2/3.
         self.report_file.write_text(json.dumps({"dispatch_id": "ctx_loc_1", "exit_code": 0}), encoding="utf-8")

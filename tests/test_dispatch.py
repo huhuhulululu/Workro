@@ -452,8 +452,9 @@ elif command == 'release':
         self.entry.chmod(0o700)
         self._update("config.json", vm_lease_entry=os.path.realpath(self.entry))
         self._update("local-exec.json", repo_push_urls={self.REPO: self.bare.as_uri()})
-        self._update("lanes.json", lanes=[dict(id=name, agent=agent, placement="vm_pro", status="live",
-            entry="fake-entry", submit_point="lease acquired") for name, agent in (("instabox-vm", "vm"), ("grok-vm", "grok"))])
+        self.vm_lanes = [dict(id=name, agent=agent, placement="vm_pro", status="live",
+            entry="fake-entry", submit_point="lease acquired") for name, agent in (("instabox-vm", "vm"), ("grok-vm", "grok"))]
+        self._update("lanes.json", lanes=self.vm_lanes)
         self._update("routing.json", ratings=[dict(agent=agent, model="grok-4.7", effort="high", family="xai",
             task_type="implement") for agent in ("vm", "grok")])
         self.ledger = Ledger(self.state)
@@ -474,57 +475,14 @@ elif command == 'release':
         self.assertTrue(rows, errors)
         return code, rows[0]
 
-    def test_vm_writer_submits_and_settles_pushed_commit(self):
-        self._route()
-        code, row = self._dispatch()
-        self.assertEqual(code, 0, row)
-        self.assertEqual(self.calls.read_text().splitlines(), ["acquire", "run", "release"])
-        submit, receipt = self.ledger.read_events()[-2:]
-        self.assertEqual((submit["type"], submit["placement"], submit["lane"]), ("submit", "vm_pro", "grok-vm"))
-        self.assertEqual(workro_dispatch.classify_bound_receipt(receipt, submit), "done")
-        self.assertEqual(receipt["commit"], self.git(self.bare, "rev-parse", "workro/impl-1"))
-        self.assertEqual(workro_dispatch.count_inflight_dispatches(self.ledger.read_events()), 0)
-
-    def test_instabox_denial_is_bound_and_excluded(self):
+    def test_vm_dispatch_refuses_existing_implement_route_without_state_changes(self):
         self._route("instabox-vm", "vm")
-        (self.root / "deny").touch()
-        code, row = self._dispatch()
-        self.assertEqual((code, row["reason"], row["submitted"], row["retryable"]), (1, "synthetic_denial", False, True))
-        receipt, diagnostic = self.ledger.read_events()[-2:]
-        self.assertEqual((receipt["reason"], diagnostic["type"], diagnostic["reason"]), ("synthetic_denial", "dispatch_failed", "synthetic_denial"))
-        self.assertEqual(self._dispatch()[1]["reason"], "lane_already_failed")
-        self.assertEqual(self.calls.read_text().splitlines(), ["acquire"])
-
-    def test_instabox_receipt_settles_only_matching_vm_lane(self):
-        self._route("instabox-vm", "vm")
-        code, row = self._dispatch()
-        self.assertEqual(code, 0, row)
-        events = self.ledger.read_events()
-        submit, receipt = events[-2:]
-        def bound(history):
-            return workro_dispatch.find_bound_submit_and_receipt(history, submit["node"], submit["graph"],
-                submit["attempt"], submit["fence"], workro_dispatch.latest_scheduler_claim_index(history, submit["node"]))[1]
-        self.assertEqual(bound(events), receipt)
-        self.assertIsNone(bound(events[:-1] + [dict(receipt, lane="other")]))
-        self.assertIsNone(bound(events[:-2] + [dict(event, placement="local") for event in (submit, receipt)]))
-
-    def test_vm_run_failure_releases_slot_and_excludes_lane(self):
-        self._route()
-        (self.root / "run-failure").touch()
-        code, row = self._dispatch()
-        self.assertEqual((code, row["status"], row["submitted"], row["reason"]), (1, "failed", True, "writer_exit_1"))
-        events = self.ledger.read_events()
-        self.assertEqual(workro_dispatch.count_inflight_dispatches(events), 0)
-        self.assertEqual(workro_dispatch.failed_lanes(events, "impl-1", 1), {"grok-vm"})
-
-    def test_vm_unconfirmed_release_keeps_slot(self):
-        self._route()
-        (self.root / "run-failure").touch()
-        (self.root / "release-failure").touch()
-        code, row = self._dispatch()
-        self.assertEqual((code, row["status"], row["reason"], row["slot_kept"]),
-                         (1, "unknown_submitted", "vm_release_unconfirmed", True))
-        self.assertEqual(workro_dispatch.count_inflight_dispatches(self.ledger.read_events()), 1)
+        before = self.ledger.read_events()
+        with patch.object(workro_dispatch.exec_local, "prepare_local_base", side_effect=AssertionError("prepared base")):
+            code, row = self._dispatch()
+        self.assertEqual((code, row["dispatched"], row["reason"]), (1, False, "vm_implement_not_supported"))
+        self.assertEqual(self.ledger.read_events(), before)
+        self.assertFalse(self.calls.exists())
 
     def test_restricted_data_and_review_refused_before_lease(self):
         from workro import cli
@@ -532,23 +490,32 @@ elif command == 'release':
         original = cli._find_node_context
         for changes, reason in ((dict(data_level="phi"), "data_level_local_only"),
                                 (dict(data_level="local_only"), "data_level_local_only"),
-                                (dict(type="review", owned_files=[]), "vm_review_not_routed")):
+                                ({}, "vm_review_not_routed")):
             def context(*args):
                 handover, node, scheduler = original(*args)
-                return handover, dict(node, **changes), scheduler
+                return handover, dict(node, type="review", owned_files=[], **changes), scheduler
             with self.subTest(changes=changes), patch.object(cli, "_find_node_context", context):
                 self.assertEqual(self._dispatch()[1]["reason"], reason)
         self.assertFalse(self.calls.exists())
 
     def test_vm_cap_rechecked_before_acquire(self):
+        from workro import cli
+
         self._route()
+        self._update("lanes.json", lanes=[dict(lane, allow_review=True) for lane in self.vm_lanes])
         self._update("limits.json", max_inflight_dispatches_by_placement={"vm_pro": 1})
         read = workro_dispatch.read_regular_text
         def race(path):
             self.ledger.append(dict(type="submit", node="other", attempt=1, fence=1, placement="vm_pro",
                                     lane="instabox-vm", state="submitted", status="submitted", sample_ref="vm_other"))
             return read(path)
-        with patch.object(workro_dispatch, "read_regular_text", race):
+        original = cli._find_node_context
+        def context(*args):
+            handover, node, scheduler = original(*args)
+            return handover, dict(node, type="review", owned_files=[]), scheduler
+        with patch.object(workro_dispatch, "read_regular_text", race), patch.object(cli, "_find_node_context", context), \
+                patch.object(exec_local, "validate_dispatch", side_effect=lambda record, **_: record), \
+                patch.object(workro_dispatch, "_execute_vm", side_effect=AssertionError("passed inflight gate")):
             self.assertEqual(self._dispatch()[1]["reason"], "workro_inflight_cap")
         self.assertFalse(self.calls.exists())
 

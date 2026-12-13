@@ -73,7 +73,7 @@ class DispatchPlacementCapE2ETests(CliFlowMixin, unittest.TestCase):
                 {"name": "build", "placement_constraint": "any"},
                 {"name": "build_local", "placement_constraint": "host:local"},
                 {"name": "build_cloud", "placement_constraint": "host:agy_cloud"},
-                {"name": "build_vm", "placement_constraint": "host:vm_pro"},
+                {"name": "build_cursor", "placement_constraint": "host:cursor_cloud"},
                 {"name": "review", "placement_constraint": "any"},
             ],
             "lanes": [
@@ -106,10 +106,10 @@ class DispatchPlacementCapE2ETests(CliFlowMixin, unittest.TestCase):
                     "source": "plan §7",
                 },
                 {
-                    "id": "vm-pro-codex",
+                    "id": "cursor-cloud-codex",
                     "agent": "codex",
                     "account_lane": "codex",
-                    "placement": "vm_pro",
+                    "placement": "cursor_cloud",
                     "priority": 1,
                     "key": "direct",
                     "status": "live",
@@ -213,7 +213,7 @@ class DispatchPlacementCapE2ETests(CliFlowMixin, unittest.TestCase):
         expected_placement = {
             "build_local": "local",
             "build_cloud": "agy_cloud",
-            "build_vm": "vm_pro",
+            "build_cursor": "cursor_cloud",
         }
         for idx, (nid, stage) in enumerate(node_specs):
             acct = _ACCOUNTS[idx % len(_ACCOUNTS)]
@@ -345,11 +345,11 @@ class DispatchPlacementCapE2ETests(CliFlowMixin, unittest.TestCase):
         self._assert_all_ledger_events_valid()
 
     def test_total_cap_refuses_when_reached_across_placements_and_recovers_after_collect(self) -> None:
-        """limits.json {total: 5, local: 1}: filling 5 slots across local/agy_cloud/vm_pro hits total cap."""
+        """Five slots across local, agy_cloud and cursor_cloud hit the total cap."""
         self._set_limits(total=5, by_placement={"local": 1})
         path = self.config_dir / "limits.json"
         limits = json.loads(path.read_text())
-        limits["plane_caps"]["value"]["remote"] = 5
+        limits["plane_caps"]["value"].update(cloud=5, remote=5)
         path.write_text(json.dumps(limits))
         self._intake_plan_claim_and_route_all(
             "item-e2e-total-cap",
@@ -359,13 +359,13 @@ class DispatchPlacementCapE2ETests(CliFlowMixin, unittest.TestCase):
                 ("cld-1", "build_cloud"),
                 ("cld-2", "build_cloud"),
                 ("cld-3", "build_cloud"),
-                ("vm-1", "build_vm"),
-                ("vm-2", "build_vm"),
-                ("vm-3", "build_vm"),
+                ("cursor-1", "build_cursor"),
+                ("cursor-2", "build_cursor"),
+                ("cursor-3", "build_cursor"),
             ],
         )
 
-        # Fill total=5 across three placements: 1 local + 2 agy_cloud + 2 vm_pro.
+        # Fill total=5 across three placements: 1 local + 2 agy_cloud + 2 cursor_cloud.
         r_l1, _ = self._make_dual_runner(dispatch_id="ctx_tot_l1")
         self.assertEqual(self.invoke("dispatch", "loc-1", "--spec-file", str(self.spec_file), runner=r_l1)[0], 0)
 
@@ -374,15 +374,15 @@ class DispatchPlacementCapE2ETests(CliFlowMixin, unittest.TestCase):
             c_rc, c_rows, _ = self.invoke("dispatch", nid, "--spec-file", str(self.spec_file), runner=r_c)
             self.assertEqual(c_rc, 0, c_rows)
 
-        for idx, nid in enumerate(("vm-1", "vm-2"), 1):
+        for idx, nid in enumerate(("cursor-1", "cursor-2"), 1):
             ledger = Ledger(self.state)
             route = workro_dispatch.latest_route_event(ledger.read_events(), nid)[1]
             ledger.append(dict(type="submit", node=nid, attempt=route["attempt"], fence=route["fence"],
                                placement=route["placement"], lane=route["lane"], status="submitted",
                                state="submitted", sample_ref=f"term_tot_v{idx}"))
 
-        # Total is now 5/5: further dispatches on uncapped placements (agy_cloud, vm_pro) are refused.
-        for nid, term in (("cld-3", "term_tot_c3"), ("vm-3", "term_tot_v3")):
+        # Total is now 5/5: both cloud placements are refused even with a free cloud slot.
+        for nid, term in (("cld-3", "term_tot_c3"), ("cursor-3", "term_tot_v3")):
             with self.subTest(blocked_node=nid):
                 before = self.ledger_bytes()
                 r_blk, calls_blk = self._make_dual_runner(remote_term=term, remote_branch=f"workro/{nid}")
