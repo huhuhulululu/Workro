@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "f1a87bbc0e33633e76d128bf424e8f35ad97362b",
+  "tip": "a395ce133dbbdde2f50c8379f95d7ba950b3a4fa",
+  "diff_sha256": "5a9b1f5f560bbeff186d74953c48f5482aa9a407bc7a4229a72bfe064978f9fb",
+  "verdict": "Reject. src/workro/lane_contract.py:35\u201344 drops the explicit kind when converting a Receipt instance to a mapping. Equality accepts non-str values such as UserString, and the exact-str check at line 84 only runs when the mapping retains kind. This lets a malformed instance bind to an attempt and mark it done. Preserve kind during normalization and test that both receipt representations reject non-str kinds."
+}
