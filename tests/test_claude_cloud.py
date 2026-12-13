@@ -5,13 +5,19 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
+import signal
 import stat
+import subprocess
+import threading
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import unittest
 from unittest.mock import patch
+import uuid
 
 from tests.cli_harness import CliFlowMixin
-from workro import cursor_cloud, exec_local
+from workro import cursor_cloud, exec_local, lane_contract
 from workro.ledger import Ledger
 from workro.policy import policy_digest
 
@@ -319,3 +325,468 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         )
         self.assertEqual((cres.outcome, cres.commit, cres.reason), ("timeout", None, "claude_cloud_collect_timeout"))
         self.assertIn("ls-remote", seen)
+
+    def _push_claude_branch(self, branch: str, message: str, *, content: str = "print('ok')\n") -> str:
+        clone = self.root / f"clone_{uuid.uuid4().hex[:8]}"
+        self.git(self.root, "clone", "-q", str(self.bare_remote), str(clone))
+        self.git(clone, "checkout", "-q", "-b", branch, self.base_sha)
+        (clone / "src" / "app.py").write_text(content, encoding="utf-8")
+        self.git(clone, "add", "src/app.py")
+        self.git(clone, "commit", "-q", "-m", message)
+        sha = self.git(clone, "rev-parse", "HEAD")
+        self.git(clone, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+        return sha
+
+    def _spec_capturing_runner(self, captured_specs: List[Dict[str, Any]], *, dispatch_id: str = "sess_synth_01"):
+        def runner(argv, cwd=None, env=None, timeout=None):
+            spec = json.loads(Path(argv[argv.index("--spec-file") + 1]).read_text(encoding="utf-8"))
+            captured_specs.append(spec)
+            body = json.dumps({"dispatch_id": dispatch_id, "branch": spec["branch_out"], "url": None})
+            return exec_local.CommandResult(0, body + "\n")
+
+        return runner
+
+    def test_branch_adoption_adopts_only_matching_uuid_trailer_and_verifies_delivery(self) -> None:
+        captured: List[Dict[str, Any]] = []
+        ledger = Ledger(str(self.root / "state_adopt"))
+        res = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="adopt-1", task_id="adopt-1"),
+            placement="claude_cloud",
+            ledger=ledger,
+            config_dir=self.config_dir,
+            now=1700000000.0,
+            runner=self._spec_capturing_runner(captured),
+        )
+        self.assertEqual(res.status, "submitted")
+        self.assertEqual(len(captured), 1)
+        attempt_uuid = captured[0].get("attempt_uuid")
+        self.assertIsInstance(attempt_uuid, str)
+        self.assertEqual(str(uuid.UUID(attempt_uuid)), attempt_uuid)
+        self.assertIn(f"{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {attempt_uuid}", captured[0]["goal"])
+
+        self._push_claude_branch("claude/no-trailer", "feat: missing trailer", content="print('no')\n")
+        self._push_claude_branch(
+            "claude/wrong-uuid",
+            f"feat: wrong uuid\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: 00000000-0000-4000-8000-000000000000",
+            content="print('wrong')\n",
+        )
+        self._push_claude_branch(
+            "claude/body-spoof",
+            f"feat: spoof in body\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {attempt_uuid}\n\nNot a trailer paragraph",
+            content="print('spoof')\n",
+        )
+        right_sha = self._push_claude_branch(
+            "claude/right-uuid",
+            f"feat: matching trailer\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {attempt_uuid}",
+            content="print('right')\n",
+        )
+
+        git_cmds: List[List[str]] = []
+
+        def recording_git(cmd, cwd=None, env=None, timeout=None):
+            git_cmds.append(list(cmd))
+            proc = subprocess.run(
+                list(cmd), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
+            )
+            return exec_local.CommandResult(
+                proc.returncode,
+                proc.stdout.decode("utf-8", "replace"),
+                proc.stderr.decode("utf-8", "replace"),
+            )
+
+        mono, slp = self._clock(100.0)
+        cres = cursor_cloud.collect_cursor_cloud(
+            res, ledger=ledger, placement="claude_cloud", config_dir=self.config_dir,
+            timeout_s=30.0, poll_s=1.0, git_runner=recording_git, now=1700000010.0,
+            sleep_fn=slp, monotonic_fn=mono,
+        )
+        self.assertEqual((cres.outcome, cres.branch, cres.commit, cres.reason), ("pushed", "claude/right-uuid", right_sha, "pushed"))
+        # Final git command must verify delivery of the adopted branch via ls-remote before writing the receipt.
+        self.assertIn("ls-remote", git_cmds[-1])
+        self.assertIn("refs/heads/claude/right-uuid", git_cmds[-1])
+        recs = [ev for ev in ledger.read_events() if ev.get("type") == "receipt" and ev.get("node") == "adopt-1"]
+        self.assertEqual(len(recs), 1)
+        self.assertEqual((recs[0]["status"], recs[0]["branch"], recs[0]["commit"]), ("completed", "claude/right-uuid", right_sha))
+
+        # Negative 1a: if delivery verification ls-remote fails (branch vanished before receipt), do not write completed receipt.
+        captured_v: List[Dict[str, Any]] = []
+        ledger_v = Ledger(str(self.root / "state_vanish"))
+        res_v = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="adopt-vanish", task_id="adopt-vanish"),
+            placement="claude_cloud", ledger=ledger_v, config_dir=self.config_dir,
+            now=1700000000.0, runner=self._spec_capturing_runner(captured_v, dispatch_id="sess_synth_02"),
+        )
+        vanish_uuid = captured_v[0]["attempt_uuid"]
+        self._push_claude_branch(
+            "claude/vanish-branch",
+            f"feat: vanishes\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {vanish_uuid}",
+            content="print('vanish')\n",
+        )
+        saw_diff = {"done": False}
+
+        def vanishing_git(cmd, cwd=None, env=None, timeout=None):
+            if "diff" in cmd:
+                saw_diff["done"] = True
+            if saw_diff["done"] and "ls-remote" in cmd and "refs/heads/claude/vanish-branch" in cmd:
+                return exec_local.CommandResult(0, "", "")
+            proc = subprocess.run(
+                list(cmd), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
+            )
+            return exec_local.CommandResult(
+                proc.returncode,
+                proc.stdout.decode("utf-8", "replace"),
+                proc.stderr.decode("utf-8", "replace"),
+            )
+
+        mono_v, slp_v = self._clock(100.0)
+        cres_v = cursor_cloud.collect_cursor_cloud(
+            res_v, ledger=ledger_v, placement="claude_cloud", config_dir=self.config_dir,
+            timeout_s=30.0, poll_s=1.0, git_runner=vanishing_git, now=1700000010.0,
+            sleep_fn=slp_v, monotonic_fn=mono_v,
+        )
+        self.assertEqual((cres_v.outcome, cres_v.commit, cres_v.reason), ("failed", None, "claude_cloud_delivery_unverified"))
+        self.assertFalse(any(ev.get("type") == "receipt" and ev.get("status") == "completed" for ev in ledger_v.read_events()))
+
+        # Negative 1b: foreign-only claude/* branches never get adopted (times out cleanly).
+        captured_f: List[Dict[str, Any]] = []
+        ledger_f = Ledger(str(self.root / "state_foreign"))
+        res_f = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="adopt-foreign", task_id="adopt-foreign"),
+            placement="claude_cloud", ledger=ledger_f, config_dir=self.config_dir,
+            now=1700000000.0, runner=self._spec_capturing_runner(captured_f, dispatch_id="sess_synth_03"),
+        )
+        mono_f, slp_f = self._clock(100.0)
+        cres_f = cursor_cloud.collect_cursor_cloud(
+            res_f, ledger=ledger_f, placement="claude_cloud", config_dir=self.config_dir,
+            timeout_s=1.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp_f, monotonic_fn=mono_f,
+        )
+        self.assertEqual((cres_f.outcome, cres_f.commit, cres_f.reason), ("timeout", None, "claude_cloud_collect_timeout"))
+
+        # Negative 1c: two claude/* branches carrying the same attempt UUID fail closed as ambiguous.
+        captured_a: List[Dict[str, Any]] = []
+        ledger_a = Ledger(str(self.root / "state_ambig"))
+        res_a = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="adopt-ambig", task_id="adopt-ambig"),
+            placement="claude_cloud", ledger=ledger_a, config_dir=self.config_dir,
+            now=1700000000.0, runner=self._spec_capturing_runner(captured_a, dispatch_id="sess_synth_04"),
+        )
+        ambig_uuid = captured_a[0]["attempt_uuid"]
+        self._push_claude_branch(
+            "claude/dup-a",
+            f"feat: dup a\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {ambig_uuid}",
+            content="print('dup-a')\n",
+        )
+        self._push_claude_branch(
+            "claude/dup-b",
+            f"feat: dup b\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {ambig_uuid}",
+            content="print('dup-b')\n",
+        )
+        mono_a, slp_a = self._clock(100.0)
+        cres_a = cursor_cloud.collect_cursor_cloud(
+            res_a, ledger=ledger_a, placement="claude_cloud", config_dir=self.config_dir,
+            timeout_s=10.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp_a, monotonic_fn=mono_a,
+        )
+        self.assertEqual((cres_a.outcome, cres_a.commit, cres_a.reason), ("failed", None, "claude_cloud_ambiguous_branch"))
+
+    def test_paused_or_unavailable_returns_typed_refusal_without_local_fallback(self) -> None:
+        called = {"count": 0}
+
+        def spy_runner(argv, cwd=None, env=None, timeout=None):
+            called["count"] += 1
+            raise AssertionError("dispatch script must not run while paused")
+
+        # Pause sentinel via DISPATCH_CLAUDE_PAUSED.
+        pause_file = self.root / "custom-claude-paused"
+        pause_file.write_text("paused\n", encoding="utf-8")
+        ledger_p = Ledger(str(self.root / "state_paused"))
+        with patch.dict(os.environ, {"DISPATCH_CLAUDE_PAUSED": str(pause_file)}, clear=False):
+            res_p = cursor_cloud.execute_cursor_cloud(
+                self._record(node_id="pause-1", task_id="pause-1"),
+                placement="claude_cloud", ledger=ledger_p, config_dir=self.config_dir,
+                now=1700000000.0, runner=spy_runner,
+            )
+        self.assertEqual(called["count"], 0)
+        self.assertEqual((res_p.status, res_p.submitted, res_p.retryable, res_p.slot_kept, res_p.reason), ("before_submit_point", False, False, False, "claude_cloud_paused"))
+        ev_p = res_p.to_fallback_evidence()
+        self.assertIsNotNone(ev_p)
+        self.assertEqual(ev_p["kind"], "before_submit_point")
+        self.assertFalse(any(ev.get("type") in ("submit", "unknown_submitted") for ev in ledger_p.read_events()))
+
+        # Pause sentinel via default $HOME/.claude/state/claude-cloud-paused.
+        default_pause = self.fake_home / ".claude" / "state" / "claude-cloud-paused"
+        default_pause.parent.mkdir(parents=True, exist_ok=True)
+        default_pause.write_text("paused\n", encoding="utf-8")
+        try:
+            ledger_h = Ledger(str(self.root / "state_paused_home"))
+            env_without_override = {k: v for k, v in os.environ.items() if k != "DISPATCH_CLAUDE_PAUSED"}
+            with patch.dict(os.environ, env_without_override, clear=True):
+                res_h = cursor_cloud.execute_cursor_cloud(
+                    self._record(node_id="pause-2", task_id="pause-2"),
+                    placement="claude_cloud", ledger=ledger_h, config_dir=self.config_dir,
+                    now=1700000000.0, runner=spy_runner,
+                )
+            self.assertEqual((res_h.status, res_h.submitted, res_h.reason), ("before_submit_point", False, "claude_cloud_paused"))
+            self.assertEqual(called["count"], 0)
+        finally:
+            default_pause.unlink(missing_ok=True)
+
+        # CLI dispatch when dispatch.sh exits 16 (cloud plane paused/unavailable):
+        # never silently falls back to local; emits typed pre_submit_failure so router chooses explicitly.
+        lanes_doc = json.loads((self.config_dir / "lanes.json").read_text(encoding="utf-8"))
+        lanes_doc["lanes"].append({
+            "id": "local_orca_worker", "agent": "claude", "account_lane": "claude",
+            "placement": "local", "priority": 1, "key": "direct", "status": "live",
+            "entry": "orca orchestration worker-start", "submit_point": "orca_worker_started",
+            "reject_codes": [1], "probe": "fixture probe", "source": "plan §7",
+        })
+        (self.config_dir / "lanes.json").write_text(json.dumps(lanes_doc), encoding="utf-8")
+        self.intake_plan_claim()
+        with patch("workro.cli.readings.snapshot", return_value=self.fresh_snapshot()):
+            rcode1, rrows1, _ = self.invoke("route", "impl-1")
+        self.assertEqual((rcode1, rrows1[0]["decision"]["placement"]), (0, "claude_cloud"))
+
+        calls_seen: List[List[str]] = []
+
+        def rc16_runner(argv, cwd=None, env=None, timeout=None):
+            calls_seen.append(list(argv))
+            return exec_local.CommandResult(16, "", "dispatch: 通道不可用（暂停或余量耗尽）: claude-cloud\n")
+
+        dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=rc16_runner)
+        self.assertEqual(dcode, 1, drows)
+        self.assertFalse(drows[0]["dispatched"])
+        self.assertEqual((drows[0]["status"], drows[0]["failure_class"], drows[0]["exit_code"]), ("before_submit_point", "pre_submit_failure", 16))
+        self.assertTrue((drows[0]["reason"] or "").startswith("claude_cloud_unavailable"), drows[0]["reason"])
+        # Zero local orca invocations happened silently.
+        self.assertFalse(any(cmd and cmd[0] == "orca" for cmd in calls_seen))
+        events = Ledger(self.state).read_events()
+        self.assertFalse(any(ev.get("type") in ("submit", "unknown_submitted") for ev in events))
+        self.assertTrue(any(ev.get("type") == "dispatch_failed" and ev.get("status") == "pre_submit_failure" for ev in events))
+
+        # Only an explicit subsequent route call selects local_orca_worker.
+        with patch("workro.cli.readings.snapshot", return_value=self.fresh_snapshot()):
+            rcode2, rrows2, _ = self.invoke("route", "impl-1")
+        self.assertEqual((rcode2, rrows2[0]["decision"]["lane_id"], rrows2[0]["decision"]["placement"]), (0, "local_orca_worker", "local"))
+
+        # Contradictory rc 16 WITH an emitted dispatch_id still fails closed as unknown_submitted.
+        ledger_c = Ledger(str(self.root / "state_rc16_contradict"))
+
+        def rc16_with_id(argv, cwd=None, env=None, timeout=None):
+            spec = json.loads(Path(argv[argv.index("--spec-file") + 1]).read_text(encoding="utf-8"))
+            out = json.dumps({"dispatch_id": "sess_contradict_16", "branch": spec["branch_out"]}) + "\n"
+            return exec_local.CommandResult(16, out, "paused after launch")
+
+        res_c = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="rc16-c", task_id="rc16-c"),
+            placement="claude_cloud", ledger=ledger_c, config_dir=self.config_dir,
+            now=1700000000.0, runner=rc16_with_id,
+        )
+        self.assertEqual((res_c.status, res_c.submitted), ("unknown_submitted", None))
+
+    def test_lane_contract_deadlines_and_sigterm_cleanup(self) -> None:
+        # lane_may_go_live rejects non-SIGTERM cleanup_signal in claude_cloud config.
+        bad_cfg_dir = self.root / "bad_lane_cfg"
+        bad_cfg_dir.mkdir()
+        for name in ("routing.json", "lanes.json", "local-exec.json", "legacy-policy.json", "config.json", "repo-policy.json"):
+            (bad_cfg_dir / name).write_text((self.config_dir / name).read_text(encoding="utf-8"), encoding="utf-8")
+        le = json.loads((bad_cfg_dir / "local-exec.json").read_text(encoding="utf-8"))
+        le["claude_cloud"]["cleanup_signal"] = "SIGKILL"
+        (bad_cfg_dir / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
+        res_bad = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="bad-sig", task_id="bad-sig"),
+            placement="claude_cloud", ledger=Ledger(str(self.root / "state_bad_sig")),
+            config_dir=bad_cfg_dir, now=1700000000.0,
+        )
+        self.assertEqual((res_bad.status, res_bad.submitted, res_bad.reason), ("rejected", False, "invalid_claude_lane_contract"))
+
+        # Typed Attempt/Lease/Receipt contract lifecycle + reconcile_claude_cloud.
+        captured: List[Dict[str, Any]] = []
+        state_lc = str(self.root / "state_contract")
+        ledger_lc = Ledger(state_lc)
+        res_lc = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="lc-1", task_id="lc-1"),
+            placement="claude_cloud", ledger=ledger_lc, config_dir=self.config_dir,
+            now=1700000000.0, runner=self._spec_capturing_runner(captured),
+        )
+        self.assertEqual(res_lc.status, "submitted")
+        tok = captured[0]["attempt_uuid"]
+        self.assertEqual(cursor_cloud.reconcile_claude_cloud(state_lc, now=1700000010.0).get(tok), "running")
+        attempt_doc = json.loads((Path(state_lc) / "claude_contracts" / "attempts" / f"{tok}.json").read_text(encoding="utf-8"))
+        lease_doc = json.loads((Path(state_lc) / "claude_contracts" / "leases" / f"{tok}.json").read_text(encoding="utf-8"))
+        self.assertIsNone(lane_contract.validate_attempt(attempt_doc["attempt"]))
+        self.assertIsNone(lane_contract.validate_lease(lease_doc))
+        sha_lc = self._push_claude_branch(
+            "claude/contract-ok",
+            f"feat: contract\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {tok}",
+            content="print('contract')\n",
+        )
+        mono_lc, slp_lc = self._clock(10.0)
+        cres_lc = cursor_cloud.collect_cursor_cloud(
+            res_lc, ledger=ledger_lc, placement="claude_cloud", config_dir=self.config_dir,
+            timeout_s=20.0, poll_s=1.0, now=1700000020.0, sleep_fn=slp_lc, monotonic_fn=mono_lc,
+        )
+        self.assertEqual((cres_lc.outcome, cres_lc.commit), ("pushed", sha_lc))
+        receipt_doc = json.loads((Path(state_lc) / "claude_contracts" / "receipts" / f"{tok}.json").read_text(encoding="utf-8"))
+        self.assertIsNone(lane_contract.validate_receipt(receipt_doc, attempt_doc["attempt"]))
+        self.assertEqual(cursor_cloud.reconcile_claude_cloud(state_lc, now=1700000025.0).get(tok), "done")
+
+        # Deadline timeout sends SIGTERM (not immediate SIGKILL) to the child process group.
+        sig_marker = self.root / "sigterm_deadline_marker.txt"
+        gc_marker = self.root / "sigterm_deadline_gc_marker.txt"
+        gc_pid_file = self.root / "sigterm_deadline_gc.pid"
+        hang_script = self.root / "fake_claude_sigterm_deadline.sh"
+        hang_script.write_text(
+            "#!/bin/sh\n"
+            f"MARKER={shlex.quote(str(sig_marker))}\n"
+            f"GCMARK={shlex.quote(str(gc_marker))}\n"
+            f"PIDF={shlex.quote(str(gc_pid_file))}\n"
+            'CHILD=""\n'
+            'trap \'printf "SIGTERM\\n" > "$MARKER"; [ -n "$CHILD" ] && kill -TERM "$CHILD" 2>/dev/null || true; [ -n "$CHILD" ] && wait "$CHILD" 2>/dev/null || true; exit 143\' TERM\n'
+            'python3 -I -B -c "import signal, sys, time; p = sys.argv[1]; signal.signal(signal.SIGTERM, lambda *a: (open(p, \'w\').write(\'GC_SIGTERM\\n\'), sys.exit(0))); time.sleep(30)" "$GCMARK" &\n'
+            'CHILD=$!\n'
+            'printf "%s\\n" "$CHILD" > "$PIDF"\n'
+            'wait "$CHILD"\n',
+            encoding="utf-8",
+        )
+        hang_script.chmod(0o700)
+        sig_cfg_dir = self.root / "sig_cfg_dir"
+        sig_cfg_dir.mkdir()
+        for name in ("routing.json", "lanes.json", "local-exec.json", "legacy-policy.json", "config.json", "repo-policy.json"):
+            (sig_cfg_dir / name).write_text((self.config_dir / name).read_text(encoding="utf-8"), encoding="utf-8")
+        le_sig = json.loads((sig_cfg_dir / "local-exec.json").read_text(encoding="utf-8"))
+        le_sig["claude_cloud"]["dispatch_script"] = str(hang_script)
+        (sig_cfg_dir / "local-exec.json").write_text(json.dumps(le_sig), encoding="utf-8")
+
+        res_to = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="sig-to", task_id="sig-to"),
+            placement="claude_cloud", ledger=Ledger(str(self.root / "state_sig_to")),
+            config_dir=sig_cfg_dir, now=1700000000.0, timeout_s=0.4,
+        )
+        self.assertEqual((res_to.status, res_to.reason), ("unknown_submitted", "claude_cloud_timeout"))
+        self.assertTrue(sig_marker.is_file(), "child did not receive SIGTERM on deadline timeout")
+        self.assertEqual(sig_marker.read_text(encoding="utf-8").strip(), "SIGTERM")
+        if gc_pid_file.is_file() and gc_pid_file.read_text(encoding="utf-8").strip().isdigit():
+            gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(gc_pid, 0)
+
+        # Parent SIGTERM during dispatch forwards SIGTERM to child process group and cleans up claim.
+        parent_marker = self.root / "sigterm_parent_marker.txt"
+        parent_gc_marker = self.root / "sigterm_parent_gc_marker.txt"
+        parent_ready = self.root / "sigterm_parent_ready.pid"
+        parent_script = self.root / "fake_claude_sigterm_parent.sh"
+        parent_script.write_text(
+            "#!/bin/sh\n"
+            f"MARKER={shlex.quote(str(parent_marker))}\n"
+            f"GCMARK={shlex.quote(str(parent_gc_marker))}\n"
+            f"READY={shlex.quote(str(parent_ready))}\n"
+            'CHILD=""\n'
+            'trap \'printf "SIGTERM\\n" > "$MARKER"; [ -n "$CHILD" ] && kill -TERM "$CHILD" 2>/dev/null || true; [ -n "$CHILD" ] && wait "$CHILD" 2>/dev/null || true; exit 143\' TERM\n'
+            'python3 -I -B -c "import os, signal, sys, time; r, p = sys.argv[1], sys.argv[2]; signal.signal(signal.SIGTERM, lambda *a: (open(p, \'w\').write(\'GC_SIGTERM\\n\'), sys.exit(0))); open(r, \'w\').write(str(os.getpid()) + \'\\n\'); time.sleep(30)" "$READY" "$GCMARK" &\n'
+            'CHILD=$!\n'
+            'wait "$CHILD"\n',
+            encoding="utf-8",
+        )
+        parent_script.chmod(0o700)
+        le_sig["claude_cloud"]["dispatch_script"] = str(parent_script)
+        (sig_cfg_dir / "local-exec.json").write_text(json.dumps(le_sig), encoding="utf-8")
+
+        sent_pid: Dict[str, Optional[int]] = {"gc": None}
+        stop_wait = threading.Event()
+
+        def trigger_parent_sigterm() -> None:
+            deadline = time.monotonic() + 5.0
+            while not stop_wait.is_set() and time.monotonic() < deadline:
+                if parent_ready.is_file():
+                    raw = parent_ready.read_text(encoding="utf-8").strip()
+                    if raw.isdigit():
+                        sent_pid["gc"] = int(raw)
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        return
+                time.sleep(0.01)
+
+        state_psig = str(self.root / "state_sig_parent")
+        helper = threading.Thread(target=trigger_parent_sigterm, daemon=True)
+        helper.start()
+        try:
+            res_psig = cursor_cloud.execute_cursor_cloud(
+                self._record(node_id="sig-parent", task_id="sig-parent"),
+                placement="claude_cloud", ledger=Ledger(state_psig),
+                config_dir=sig_cfg_dir, now=1700000000.0, timeout_s=10.0,
+            )
+        finally:
+            stop_wait.set()
+            helper.join(timeout=2.0)
+        self.assertEqual((res_psig.status, res_psig.reason), ("unknown_submitted", "claude_cloud_sigterm"))
+        self.assertTrue(parent_marker.is_file(), "child did not receive SIGTERM on parent SIGTERM")
+        self.assertEqual(parent_marker.read_text(encoding="utf-8").strip(), "SIGTERM")
+        self.assertTrue(parent_gc_marker.is_file(), "grandchild did not receive SIGTERM on parent SIGTERM")
+        self.assertEqual(parent_gc_marker.read_text(encoding="utf-8").strip(), "GC_SIGTERM")
+        self.assertIsNotNone(sent_pid["gc"])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(sent_pid["gc"], 0)
+        self.assertFalse(cursor_cloud.has_inflight_claim(state_psig, "sig-parent", "sig-parent"))
+
+    def test_restart_fences_stale_attempts_and_blocks_late_adoption(self) -> None:
+        state_rf = str(self.root / "state_restart_fence")
+        ledger_rf = Ledger(state_rf)
+        cap1: List[Dict[str, Any]] = []
+        exec1 = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="rf-1", task_id="rf-1", attempt_id=1),
+            placement="claude_cloud", ledger=ledger_rf, config_dir=self.config_dir,
+            now=1700000000.0, runner=self._spec_capturing_runner(cap1, dispatch_id="sess_rf_1"),
+        )
+        self.assertEqual(exec1.status, "submitted")
+        uuid1 = cap1[0]["attempt_uuid"]
+
+        # While attempt 1 is still running (before deadline 1700000060), attempt 2 is fenced/refused.
+        cap_dup: List[Dict[str, Any]] = []
+        blocked = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="rf-1", task_id="rf-1", attempt_id=2),
+            placement="claude_cloud", ledger=ledger_rf, config_dir=self.config_dir,
+            now=1700000010.0, runner=self._spec_capturing_runner(cap_dup, dispatch_id="sess_rf_dup"),
+        )
+        self.assertEqual((blocked.status, blocked.submitted, blocked.reason), ("rejected", False, "claude_cloud_attempt_in_flight"))
+        self.assertEqual(cap_dup, [])
+
+        # Simulate restart past deadline (now=1700000100.0): reconcile classifies uuid1 as stale and fences it on disk.
+        statuses = cursor_cloud.reconcile_claude_cloud(state_rf, now=1700000100.0)
+        self.assertEqual(statuses.get(uuid1), "stale")
+
+        # Late push from stale attempt 1 arrives on remote; collect for attempt 1 must be fenced even with earlier clock.
+        self._push_claude_branch(
+            "claude/late-attempt-1",
+            f"feat: late attempt 1\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {uuid1}",
+            content="print('late-1')\n",
+        )
+        for collect_now in (1700000100.0, 1700000050.0):
+            mono_s, slp_s = self._clock(10.0)
+            cres_stale = cursor_cloud.collect_cursor_cloud(
+                exec1, ledger=ledger_rf, placement="claude_cloud", config_dir=self.config_dir,
+                timeout_s=10.0, poll_s=1.0, now=collect_now, sleep_fn=slp_s, monotonic_fn=mono_s,
+            )
+            self.assertEqual((cres_stale.outcome, cres_stale.commit, cres_stale.reason), ("refused", None, "claude_cloud_stale_attempt"))
+        self.assertFalse(any(ev.get("type") == "receipt" and ev.get("status") == "completed" for ev in ledger_rf.read_events()))
+
+        # After attempt 1 is stale, attempt 2 dispatches with a fresh UUID and adopts only its own claude/* branch.
+        cap2: List[Dict[str, Any]] = []
+        exec2 = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="rf-1", task_id="rf-1", attempt_id=2),
+            placement="claude_cloud", ledger=ledger_rf, config_dir=self.config_dir,
+            now=1700000105.0, runner=self._spec_capturing_runner(cap2, dispatch_id="sess_rf_2"),
+        )
+        self.assertEqual(exec2.status, "submitted")
+        uuid2 = cap2[0]["attempt_uuid"]
+        self.assertNotEqual(uuid2, uuid1)
+        sha2 = self._push_claude_branch(
+            "claude/fresh-attempt-2",
+            f"feat: fresh attempt 2\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {uuid2}",
+            content="print('fresh-2')\n",
+        )
+        mono2, slp2 = self._clock(10.0)
+        cres2 = cursor_cloud.collect_cursor_cloud(
+            exec2, ledger=ledger_rf, placement="claude_cloud", config_dir=self.config_dir,
+            timeout_s=20.0, poll_s=1.0, now=1700000110.0, sleep_fn=slp2, monotonic_fn=mono2,
+        )
+        self.assertEqual((cres2.outcome, cres2.branch, cres2.commit, cres2.reason), ("pushed", "claude/fresh-attempt-2", sha2, "pushed"))
