@@ -1,6 +1,6 @@
 #!/bin/sh
 exec python3 -I - "$@" <<'PY'
-import contextlib, errno, json, os, pty, re, select, signal, subprocess, sys, time
+import contextlib, errno, fcntl, json, os, pty, re, select, signal, subprocess, sys, time
 from pathlib import Path
 
 
@@ -147,16 +147,97 @@ def stop_group(child):
     return False
 
 
-def proc_start(pid):
+def _signalable(pid):
     try:
-        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as handle:
-            raw = handle.read()
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
     except OSError:
         return None
-    end = raw.rfind(")")
-    fields = raw[end + 2:].split() if end >= 0 else []
-    # starttime is field 22, the 20th token after the comm field.
-    return fields[19] if len(fields) > 19 else None
+    return True
+
+
+def _ps_bin():
+    for candidate in ("/usr/bin/ps", "/bin/ps"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return "ps"
+
+
+def _ps_identity(pid):
+    """Return (consulted, started). A ps blip is not consulted, so a live watch keeps waiting.
+    A zombie or a missing pid is consulted with started None: the process has ended."""
+    try:
+        number = int(pid)
+        if number <= 0:
+            return True, None
+        done = subprocess.run(
+            [_ps_bin(), "-o", "stat=,lstart=", "-p", str(number)],
+            capture_output=True, timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired, TypeError, ValueError):
+        return False, None
+    lines = [line.strip() for line in done.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+    if not lines:
+        return True, None
+    if done.returncode != 0:
+        return False, None
+    state, _, started = lines[-1].partition(" ")
+    started = started.strip()
+    if not state or state[:1] in {"Z", "X"} or not started:
+        return True, None
+    return True, started
+
+
+def proc_start(pid):
+    if _signalable(pid) is not True:
+        return None
+    consulted, started = _ps_identity(pid)
+    return started if consulted else None
+
+
+def proc_still(pid, started):
+    alive = _signalable(pid)
+    if alive is False:
+        return False
+    if alive is None:
+        return True
+    consulted, ident = _ps_identity(pid)
+    if not consulted:
+        return True
+    return ident is not None and ident == started
+
+
+def _close_other_fds(keep):
+    try:
+        limit = os.sysconf("SC_OPEN_MAX")
+    except (OSError, ValueError):
+        limit = 1024
+    if not isinstance(limit, int) or limit <= 3 or limit > 8192:
+        limit = 8192
+    saved = sorted(fd for fd in keep if isinstance(fd, int) and 3 <= fd < limit)
+    cursor = 3
+    for fd in saved:
+        if cursor < fd:
+            os.closerange(cursor, fd)
+        cursor = fd + 1
+    if cursor < limit:
+        os.closerange(cursor, limit)
+
+
+def _drain_pty(fd):
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError as exc:
+            # EAGAIN: nothing buffered. EIO: the slave is gone. Neither leaves the CLI blocked on a full PTY.
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EIO):
+                return
+            return
+        if not chunk:
+            return
 
 
 def write_receipt(path, payload):
@@ -184,7 +265,7 @@ def write_receipt(path, payload):
 def session_receipt_path(raw, sid):
     if not isinstance(raw, str) or not raw or "\0" in raw or not raw.startswith("/"):
         return None
-    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", sid) or ".." in sid:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", sid) or ".." in sid:
         return None
     root = Path(raw)
     if root.is_symlink() or not root.is_dir():
@@ -195,7 +276,52 @@ def session_receipt_path(raw, sid):
     return dest
 
 
-def arm_session(child, receipt, sid, branch):
+def _watch_cli(read_fd, write_fd, master_fd, cli_pid, started, receipt, sid, branch):
+    """Hold the PTY master open and drain it so CLI output cannot block or take EIO.
+    Close that master, and every fd except the handshake pipe, once the CLI has ended."""
+    try:
+        os.close(read_fd)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        if write_fd < 3:
+            moved = os.dup(write_fd)
+            os.close(write_fd)
+            write_fd = moved
+        held = master_fd
+        if isinstance(held, int) and 0 <= held < 3:
+            moved = os.dup(held)
+            os.close(held)
+            held = moved
+        devnull = os.open(os.devnull, os.O_RDWR)
+        os.dup2(devnull, 0)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        if devnull > 2:
+            os.close(devnull)
+        keep = [write_fd, held] if isinstance(held, int) else [write_fd]
+        _close_other_fds(keep)
+        if isinstance(held, int):
+            # O_NONBLOCK is per open-file description. Set it only after fork so the parent's read stays blocking.
+            flags = fcntl.fcntl(held, fcntl.F_GETFL)
+            fcntl.fcntl(held, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+        os.write(write_fd, b"1")
+        os.close(write_fd)
+        while True:
+            if isinstance(held, int):
+                _drain_pty(held)
+            if not proc_still(cli_pid, started):
+                break
+            time.sleep(0.2)
+        if isinstance(held, int):
+            _drain_pty(held)
+            os.close(held)
+        write_receipt(receipt, {"status": "ended", "dispatch_id": sid, "branch": branch})
+    finally:
+        os._exit(0)
+
+
+def arm_session(child, receipt, sid, branch, master_fd):
     """Leave the CLI running and flip the receipt to ended when that process is gone."""
     started = proc_start(child.pid)
     payload = {"status": "running", "dispatch_id": sid, "branch": branch}
@@ -228,29 +354,7 @@ def arm_session(child, receipt, sid, branch):
             except OSError:
                 got = b""
             os._exit(0 if got == b"1" else 1)
-        try:
-            os.close(read_fd)
-            signal.signal(signal.SIGHUP, signal.SIG_IGN)
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
-            if write_fd < 3:
-                moved = os.dup(write_fd)
-                os.close(write_fd)
-                write_fd = moved
-            devnull = os.open(os.devnull, os.O_RDWR)
-            os.dup2(devnull, 0)
-            os.dup2(devnull, 1)
-            os.dup2(devnull, 2)
-            if devnull > 2:
-                os.close(devnull)
-            os.write(write_fd, b"1")
-            os.close(write_fd)
-            cli_pid = child.pid
-            while proc_start(cli_pid) == started:
-                time.sleep(0.2)
-            write_receipt(receipt, {"status": "ended", "dispatch_id": sid, "branch": branch})
-        finally:
-            os._exit(0)
+        _watch_cli(read_fd, write_fd, master_fd, child.pid, started, receipt, sid, branch)
     os.close(write_fd)
     os.close(read_fd)
     try:
@@ -302,7 +406,7 @@ try:
     if len(ids) == 1:
         sid = next(iter(ids)).decode()
         receipt = session_receipt_path(os.environ.get("WORKRO_STATE_DIR"), sid)
-        if receipt is not None and proc is not None and arm_session(proc, receipt, sid, branch):
+        if receipt is not None and proc is not None and arm_session(proc, receipt, sid, branch, master):
             handed_off = True
             if master is not None:
                 os.close(master)
