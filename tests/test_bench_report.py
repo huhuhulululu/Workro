@@ -16,6 +16,16 @@ from workro.cli import main as cli_main
 from workro.ledger import Ledger
 
 
+_STAGES = (
+    "intake", "write_submit", "write_receipt", "review_submit", "verdict",
+    "pr_opened", "ci_finished", "merged", "deployed",
+)
+
+
+def _life(**stamps):
+    return [f"{name}: {stamps.get(name, 'unknown')}" for name in _STAGES]
+
+
 def _event(kind, node, timestamp, **extra):
     row = {
         "type": kind,
@@ -53,7 +63,10 @@ class BenchReportTests(unittest.TestCase):
         config = os.path.join(self.state, "config")
         os.makedirs(home)
         os.makedirs(config)
-        self._env = patch.dict(os.environ, {"HOME": home, "WORKRO_CONFIG_DIR": config})
+        self._env = patch.dict(
+            os.environ,
+            {"HOME": home, "WORKRO_CONFIG_DIR": config, "WORKRO_INDEX_PATH": ""},
+        )
         self._env.start()
         self.addCleanup(self._env.stop)
 
@@ -141,6 +154,7 @@ class BenchReportTests(unittest.TestCase):
                 "human_interrupts: 1",
                 "prs_opened: 1",
                 "paid_spend: unknown",
+                *_life(write_submit=1001, write_receipt=1004, review_submit=1041, verdict=1060, pr_opened=1105),
             ]),
             "batch": "\n".join([
                 "run_id: batch",
@@ -153,6 +167,7 @@ class BenchReportTests(unittest.TestCase):
                 "human_interrupts: 0",
                 "prs_opened: 0",
                 "paid_spend: unknown",
+                *_life(write_submit=10, write_receipt=11),
             ]),
             "batch-1": "\n".join([
                 "run_id: batch-1",
@@ -165,6 +180,7 @@ class BenchReportTests(unittest.TestCase):
                 "human_interrupts: 0",
                 "prs_opened: 0",
                 "paid_spend: unknown",
+                *_life(write_submit=50, write_receipt=54),
             ]),
             "beta": "\n".join([
                 "run_id: beta",
@@ -177,6 +193,7 @@ class BenchReportTests(unittest.TestCase):
                 "human_interrupts: 1",
                 "prs_opened: 0",
                 "paid_spend: 2",
+                *_life(write_submit=2000, write_receipt=2060, review_submit=2070, verdict=2100),
             ]),
             "custom": "\n".join([
                 "run_id: custom",
@@ -189,6 +206,7 @@ class BenchReportTests(unittest.TestCase):
                 "human_interrupts: 0",
                 "prs_opened: 0",
                 "paid_spend: unknown",
+                *_life(write_submit="2026-12-09T10:00:00Z", write_receipt="2026-12-09T10:00:02Z"),
             ]),
             "gamma": "\n".join([
                 "run_id: gamma",
@@ -201,6 +219,7 @@ class BenchReportTests(unittest.TestCase):
                 "human_interrupts: 0",
                 "prs_opened: 0",
                 "paid_spend: unknown",
+                *_life(write_submit=3000, write_receipt=3010, review_submit=3012, verdict=3020),
             ]),
             "quiet": "\n".join([
                 "run_id: quiet",
@@ -213,6 +232,7 @@ class BenchReportTests(unittest.TestCase):
                 "human_interrupts: 0",
                 "prs_opened: 0",
                 "paid_spend: unknown",
+                *_life(),
             ]),
         })
         by_id = {row["run_id"]: row for row in payload["runs"]}
@@ -225,6 +245,19 @@ class BenchReportTests(unittest.TestCase):
         self.assertEqual(sum(row["local_writers"] for row in payload["runs"]), 4)
         self.assertEqual(sum(row["local_reviewers"] for row in payload["runs"]), 1)
         self.assertNotIn("stray", text)
+        self.assertEqual(by_id["alpha"]["lifecycle"], {
+            "intake": "unknown",
+            "write_submit": 1001,
+            "write_receipt": 1004,
+            "review_submit": 1041,
+            "verdict": 1060,
+            "pr_opened": 1105,
+            "ci_finished": "unknown",
+            "merged": "unknown",
+            "deployed": "unknown",
+        })
+        self.assertTrue(all(value == "unknown" for value in by_id["quiet"]["lifecycle"].values()))
+        self.assertNotIn(0, by_id["quiet"]["lifecycle"].values())
 
     def _mkdir(self, run_id):
         os.makedirs(os.path.join(self.state, "runs", run_id))
@@ -689,6 +722,76 @@ class BenchReportTests(unittest.TestCase):
         snapshot["window"] = "1000000000d"
         row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
         self.assertEqual(row["paid_spend"], "unknown")
+
+    def test_complete_lifecycle_chain_on_text_and_json(self):
+        self._mkdir("chain")
+        Ledger(self.state).append_many([
+            _event("handover", "chain", 100),
+            _event("submit", "chain-impl", 110, node_type="implement", placement="local", lane="lane-w", status="submitted"),
+            _event("submit", "chain-impl", 115, attempt=2, fence=2, node_type="implement", placement="local", lane="lane-w", status="submitted"),
+            _event("receipt", "chain-impl", 120, node_type="implement", status="completed", exit_code=0),
+            _event("submit", "chain-rev", 130, node_type="review", placement="local", lane="lane-r", status="submitted"),
+            _event("receipt", "chain-rev", 140, node_type="review", status="completed", exit_code=0, review_verdict="approve"),
+            _event("pr_opened", "chain-impl", 150, status="opened", pr_number=7),
+            _event("product_check", "chain-impl", 160, status="passed", exit_code=0, feature="ci"),
+            _event("merge", "chain-impl", 170, status="merged", exit_code=0, pr_number=7),
+            _event("product_check", "chain-impl", 180, status="passed", exit_code=0, feature="deploy"),
+        ])
+        before = _snapshot(self.state)
+        text = render_bench_report(self.state)
+        row = json.loads(render_bench_report(self.state, as_json=True))["runs"][0]
+        self.assertEqual(_snapshot(self.state), before)
+        expected = {
+            "intake": 100, "write_submit": 110, "write_receipt": 120, "review_submit": 130,
+            "verdict": 140, "pr_opened": 150, "ci_finished": 160, "merged": 170, "deployed": 180,
+        }
+        self.assertEqual(row["lifecycle"], expected)
+        for stage, stamp in expected.items():
+            self.assertIn(f"{stage}: {stamp}\n", text)
+        self.assertNotIn(": 0\n", "\n".join(_life(**expected)) + "\n")
+
+    def test_partial_lifecycle_is_unknown_not_zero_and_index_fills_gaps(self):
+        from workro.export import _format_utc, _parse_timestamp
+        from workro.run_index import update_index
+
+        self._mkdir("part")
+        Ledger(self.state).append_many([
+            _event("handover", "part", 0),
+            _event("submit", "part-impl", 20, node_type="implement", placement="local", lane="lane-w", status="submitted"),
+            _event("receipt", "part-impl", 0, node_type="implement", status="completed", exit_code=0),
+            _event("merge", "part-impl", 1700000070, status="merged", exit_code=0, pr_number=4),
+        ])
+        index_path = os.path.join(self.state, "cross-run.sqlite3")
+        update_index(index_path, [self.state])
+        ledger_path = os.path.join(self.state, "ledger.jsonl")
+        with open(ledger_path, encoding="utf-8") as handle:
+            kept = [line for line in handle if '"type":"merge"' not in line]
+        with open(ledger_path, "w", encoding="utf-8") as handle:
+            handle.writelines(kept)
+        os.environ["WORKRO_INDEX_PATH"] = index_path
+        with open(ledger_path, "rb") as handle:
+            before = handle.read()
+        text = render_bench_report(self.state)
+        life = json.loads(render_bench_report(self.state, as_json=True))["runs"][0]["lifecycle"]
+        with open(ledger_path, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+        merged = _format_utc(_parse_timestamp(1700000070))
+        self.assertEqual(life["intake"], "unknown")
+        self.assertEqual(life["write_submit"], 20)
+        self.assertEqual(life["write_receipt"], "unknown")
+        self.assertEqual(life["review_submit"], "unknown")
+        self.assertEqual(life["verdict"], "unknown")
+        self.assertEqual(life["pr_opened"], "unknown")
+        self.assertEqual(life["ci_finished"], "unknown")
+        self.assertEqual(life["deployed"], "unknown")
+        self.assertEqual(life["merged"], merged)
+        self.assertIn("intake: unknown\n", text)
+        self.assertIn("write_receipt: unknown\n", text)
+        self.assertIn(f"merged: {merged}\n", text)
+        self.assertNotIn("intake: 0", text)
+        self.assertNotIn("write_receipt: 0", text)
+        self.assertNotIn("merged: 0", text)
+        self.assertNotIn(0, life.values())
 
 
 if __name__ == "__main__":

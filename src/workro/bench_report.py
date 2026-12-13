@@ -22,9 +22,32 @@ _USAGE_WINDOW_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 _PLACEMENTS = _KNOWN_REMOTE_PLACEMENTS | {"local", "vm"} | set().union(*BASE_AGENT_ALLOWED_PLACEMENTS.values())
 
 _SUFFIXES = ("-accept-guard.json", "-handover.json", "-report.json", "-spec.md")
+_LIFECYCLE = (
+    "intake", "write_submit", "write_receipt", "review_submit", "verdict",
+    "pr_opened", "ci_finished", "merged", "deployed",
+)
+_VERDICTS = frozenset({"approve", "reject", "unparseable", "missing", "late"})
+_CHECK_OK = frozenset({"passed", "ok", "accepted", "completed"})
 
 def _owns(node: str, run_id: str) -> bool:
     return node == run_id or node.startswith(run_id + "-")
+
+def _assign_run(event: Mapping[str, Any], run_ids: Sequence[str], bound: Mapping[str, str]) -> Optional[str]:
+    node = event.get("node")
+    if not isinstance(node, str) or not node:
+        return None
+    if node in bound:
+        return bound[node]
+    owned = [run_id for run_id in run_ids if _owns(node, run_id)]
+    return max(owned, key=len) if owned else None
+
+def _group_events(events: Sequence[Mapping[str, Any]], run_ids: Sequence[str], bound: Mapping[str, str]):
+    grouped: Dict[str, List[Mapping[str, Any]]] = {run_id: [] for run_id in run_ids}
+    for event in events:
+        run_id = _assign_run(event, run_ids, bound)
+        if run_id is not None:
+            grouped[run_id].append(event)
+    return grouped
 
 def _discover(state_dir: str):
     runs_dir = os.path.join(state_dir, "runs")
@@ -249,6 +272,157 @@ def _paid_window_cost(rows: Sequence[Mapping[str, Any]], providers: Sequence[str
         return "unknown"
     return round(float(cost), 6)
 
+def _exit_clean(event: Mapping[str, Any]) -> bool:
+    code = event.get("exit_code")
+    return code is None or type(code) is int and code == 0
+
+def _check_passed(event: Mapping[str, Any]) -> bool:
+    status = event.get("status")
+    return isinstance(status, str) and status.strip().lower() in _CHECK_OK and _exit_clean(event)
+
+def _deploy_check(event: Mapping[str, Any]) -> bool:
+    feature, sample = event.get("feature"), event.get("sample_ref")
+    if feature == "deploy":
+        return True
+    return isinstance(sample, str) and (sample == "deploy" or sample.startswith("deploy:"))
+
+def _is_merged(event: Mapping[str, Any]) -> bool:
+    if event.get("type") not in ("merge", "receipt"):
+        return False
+    code = event.get("exit_code")
+    return event.get("status") == "merged" and event.get("state") in (None, "merged") and type(code) is int and code == 0
+
+def _is_verdict(event: Mapping[str, Any]) -> bool:
+    node = event.get("node") if isinstance(event.get("node"), str) else ""
+    if event.get("type") == "receipt" and _role(node, event) == "reviewer":
+        if event.get("review_verdict") in _VERDICTS:
+            return True
+        return event.get("status") == "completed" and _exit_clean(event)
+    return event.get("type") == "accept" and _role(node, event) == "reviewer"
+
+def _lifecycle_stage(event: Mapping[str, Any]) -> Optional[str]:
+    kind = event.get("type")
+    node = event.get("node") if isinstance(event.get("node"), str) else ""
+    role = _role(node, event)
+    if kind == "handover":
+        return "intake"
+    if kind == "submit" and role == "writer":
+        return "write_submit"
+    if kind == "receipt" and role == "writer" and event.get("status") == "completed" and _exit_clean(event):
+        return "write_receipt"
+    if kind == "submit" and role == "reviewer":
+        return "review_submit"
+    if _is_verdict(event):
+        return "verdict"
+    if kind == "pr_opened":
+        return "pr_opened"
+    if kind == "product_check" and _check_passed(event) and not _deploy_check(event):
+        return "ci_finished"
+    if _is_merged(event):
+        return "merged"
+    deployed = event.get("status") == "deployed" or (kind == "product_check" and _check_passed(event) and _deploy_check(event))
+    return "deployed" if deployed else None
+
+def _raw_time(event: Mapping[str, Any]) -> Any:
+    raw = event.get("timestamp")
+    if raw is not None:
+        return raw
+    iso = event.get("timestamp_iso")
+    if isinstance(iso, str) and iso.strip():
+        return iso.strip()
+    return event.get("timestamp_epoch")
+
+def _kept_time(raw: Any) -> Any:
+    """Positive ledger time only. Zero is a claim placeholder, not a missing stage."""
+    parsed = _parse_timestamp(raw)
+    if parsed is None:
+        return None
+    try:
+        epoch = parsed.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+    if isinstance(raw, bool) or not math.isfinite(epoch) or epoch <= 0:
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        return int(raw) if raw.is_integer() else raw
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+def _time_before(left: Any, right: Any) -> bool:
+    earlier, later = _parse_timestamp(left), _parse_timestamp(right)
+    if earlier is None:
+        return False
+    if later is None:
+        return True
+    return earlier < later
+
+def _lifecycle_map(events: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    chosen: Dict[str, Any] = {}
+    for event in events:
+        stage = _lifecycle_stage(event)
+        stamp = None if stage is None else _kept_time(_raw_time(event))
+        if stamp is None:
+            continue
+        current = chosen.get(stage)
+        if current is None or _time_before(stamp, current):
+            chosen[stage] = stamp
+    return {stage: chosen.get(stage, "unknown") for stage in _LIFECYCLE}
+
+def _filled_lifecycle(events: Sequence[Mapping[str, Any]], index_events: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    life = _lifecycle_map(events)
+    if "unknown" not in life.values():
+        return life
+    extra = _lifecycle_map(index_events)
+    for stage in _LIFECYCLE:
+        if life[stage] == "unknown" and extra[stage] != "unknown":
+            life[stage] = extra[stage]
+    return life
+
+def _show_life(value: Any) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return "unknown"
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value) or value <= 0:
+            return "unknown"
+        return _num(float(value))
+    text = value.strip()
+    return "unknown" if not text or text in ("unknown", "0") else text
+
+def _chosen_index(index_path: Any) -> Optional[str]:
+    if index_path is not None:
+        raw = os.fspath(index_path) if isinstance(index_path, os.PathLike) else index_path
+        return raw.strip() if isinstance(raw, str) and raw.strip() else None
+    env = os.environ.get("WORKRO_INDEX_PATH")
+    return env.strip() if isinstance(env, str) and env.strip() else None
+
+def _stamp_from_index(event: Mapping[str, Any]) -> Dict[str, Any]:
+    if event.get("timestamp") is not None:
+        return dict(event)
+    iso, epoch = event.get("timestamp_iso"), event.get("timestamp_epoch")
+    stamped = dict(event)
+    if isinstance(iso, str) and iso.strip():
+        stamped["timestamp"] = iso.strip()
+    elif epoch is not None:
+        stamped["timestamp"] = epoch
+    return stamped
+
+def _index_groups(state_dir: str, run_ids: Sequence[str], bound: Mapping[str, str], index_path: Any):
+    empty: Dict[str, List[Mapping[str, Any]]] = {run_id: [] for run_id in run_ids}
+    path = _chosen_index(index_path)
+    if path is None:
+        return empty
+    try:
+        from .run_index import derive_run_id, query_events
+        rows = query_events(path, run_id=derive_run_id(state_dir))
+    except (OSError, ValueError, ImportError):
+        # An absent or unreadable opt-in index must not hide the ledger report.
+        return empty
+    stamped = [_stamp_from_index(row) for row in rows if isinstance(row, dict)]
+    return _group_events(stamped, run_ids, bound)
+
 def _paid_spend(events: Sequence[Mapping[str, Any]], snapshot: Any) -> Any:
     """Ledger cost_usd when no gateway source was passed. Unknown when a receipt usage cost is missing or unusable, or the gateway reading cannot be used."""
     parsed = _usage_rows(snapshot)
@@ -259,7 +433,10 @@ def _paid_spend(events: Sequence[Mapping[str, Any]], snapshot: Any) -> Any:
     rows, providers = parsed
     return _paid_window_cost(rows, providers, events, snapshot)
 
-def _summarize(run_id: str, events: Sequence[Mapping[str, Any]], snapshot: Any) -> Dict[str, Any]:
+def _summarize(
+    run_id: str, events: Sequence[Mapping[str, Any]], snapshot: Any,
+    index_events: Sequence[Mapping[str, Any]] = (),
+) -> Dict[str, Any]:
     writers: Dict[Tuple[str, str], int] = {}
     reviewers: Dict[Tuple[str, str], int] = {}
     local_writers = local_reviewers = 0
@@ -290,6 +467,7 @@ def _summarize(run_id: str, events: Sequence[Mapping[str, Any]], snapshot: Any) 
         "human_interrupts": sum(1 for event in events if _interrupt(event)),
         "prs_opened": sum(1 for event in events if event.get("type") == "pr_opened"),
         "paid_spend": _paid_spend(events, snapshot),
+        "lifecycle": _filled_lifecycle(events, index_events),
     }
 
 def _load(path: str):
@@ -314,6 +492,7 @@ def _load(path: str):
 
 def build_bench_report(
     state_dir: Any, *, snapshot: Any = _MISSING, config_dir: Any = None, snapshot_path: Any = None,
+    index_path: Any = None,
 ) -> Dict[str, Any]:
     usage_snapshot = _resolve_usage_snapshot(snapshot, config_dir, snapshot_path)
     raw = os.fspath(state_dir) if isinstance(state_dir, os.PathLike) else state_dir
@@ -321,25 +500,24 @@ def build_bench_report(
     root = ledger.state_dir
     events, skipped = _load(ledger.path) if os.path.isdir(root) else ([], 0)
     run_ids, bound = _discover(root)
-    grouped: Dict[str, List[Mapping[str, Any]]] = {run_id: [] for run_id in run_ids}
-    for event in events:
-        node = event.get("node")
-        if not isinstance(node, str) or not node:
-            continue
-        owned = [rid for rid in run_ids if _owns(node, rid)]
-        run_id = bound[node] if node in bound else (max(owned, key=len) if owned else None)
-        if run_id is not None:
-            grouped[run_id].append(event)
-    return {"runs": [_summarize(run_id, grouped[run_id], usage_snapshot) for run_id in run_ids], "skipped_lines": skipped}
+    grouped = _group_events(events, run_ids, bound)
+    indexed = _index_groups(root, run_ids, bound, index_path)
+    rows = [
+        _summarize(run_id, grouped[run_id], usage_snapshot, indexed.get(run_id, ()))
+        for run_id in run_ids
+    ]
+    return {"runs": rows, "skipped_lines": skipped}
 
 def _num(value: float) -> str:
     return f"{value:.6f}".rstrip("0").rstrip(".") or "0"
 
 def render_bench_report(
     state_dir: Any, *, as_json: bool = False, snapshot: Any = _MISSING,
-    config_dir: Any = None, snapshot_path: Any = None,
+    config_dir: Any = None, snapshot_path: Any = None, index_path: Any = None,
 ) -> str:
-    report = build_bench_report(state_dir, snapshot=snapshot, config_dir=config_dir, snapshot_path=snapshot_path)
+    report = build_bench_report(
+        state_dir, snapshot=snapshot, config_dir=config_dir, snapshot_path=snapshot_path, index_path=index_path,
+    )
     if as_json:
         return json.dumps(report, sort_keys=True, ensure_ascii=True, separators=(",", ":")) + "\n"
     trailer = f"skipped_lines: {report['skipped_lines']}\n"
@@ -362,5 +540,7 @@ def render_bench_report(
             f"prs_opened: {row['prs_opened']}",
             f"paid_spend: {'unknown' if spend == 'unknown' else _num(spend)}",
         ])
+        life = row.get("lifecycle") if isinstance(row.get("lifecycle"), Mapping) else {}
+        lines.extend(f"{stage}: {_show_life(life.get(stage, 'unknown'))}" for stage in _LIFECYCLE)
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks) + "\n\n" + trailer
