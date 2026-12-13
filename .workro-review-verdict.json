@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "f1a87bbc0e33633e76d128bf424e8f35ad97362b",
+  "tip": "beb75d3e9e6a674520e403c828db8ab0b14c6bb4",
+  "diff_sha256": "3c46932bde89a5ba3d931ada9bfcbceb869e4153555d57d7e850ae6a8d93d798",
+  "verdict": "Reject: catalog/model-info.json:205,230,241,265 and docs/model-info.md:22-23 claim that GPT-6.3 Astra is absent from CodeReviewBench or has no published code-review metrics. The public leaderboard at https://codereviewbench.com/leaderboard lists GPT-6.3 Astra with F2 61.3, precision 74.2%, and recall 58.8%. The leaderboard row does not identify an effort tier. Record the model-level result in gaps and qualify the catalog and guide claims as an absence of effort-specific scores rather than an absence of published metrics."
+}
