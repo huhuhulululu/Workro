@@ -705,10 +705,6 @@ class W4RealEntrypointTests(unittest.TestCase):
         self.scorer_state = parent / "scorer-fixture"
         shutil.copytree(self.ledger_path.parent, self.scorer_state)
         self.ci = self.metadata["runs"]
-        self.scorer_metadata = copy.deepcopy(self.metadata)
-        # I5 requires a map entry even for the VM task, which has no PR CI record.
-        self.scorer_metadata["ci_run_map"]["t10"] = 1
-        _write_json(str(self.scorer_state / "run-metadata.json"), self.scorer_metadata)
 
     def test_real_entrypoint_records_pr_ci(self) -> None:
         events, error = w4_verify._group_task_events(_events(self.ledger_path), self.metadata["manifest_node_map"])
@@ -726,10 +722,18 @@ class W4RealEntrypointTests(unittest.TestCase):
         self.assertTrue(node_map["t10"].endswith("-vm-accept"), node_map)
         self.assertTrue(all(node.endswith("-impl") for tid, node in node_map.items() if tid != "t10"), node_map)
         report = w4_verify.verify(_manifest(), self.ledger_path, self.ledger_path.with_name("run-metadata.json"), self.deploy, repo_root=self.repo)
-        self.assertEqual(report["invariants"]["I5"]["reason"], "invalid_ci_run_map", _brief(report))
+        self.assertTrue(report["invariants"]["I5"]["passed"], _brief(report))
         self.assertTrue(report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"], _brief(report))
         self.assertNotIn("t10", self.metadata["ci_run_map"])
         self.assertNotIn("t10", {row["task_id"] for row in self.ci})
+
+    def test_missing_pr_task_binding_fails_i5(self) -> None:
+        metadata = copy.deepcopy(self.metadata)
+        del metadata["ci_run_map"]["t01"]
+        path = self.scorer_state / "run-metadata.json"
+        _write_json(str(path), metadata)
+        report = w4_verify.verify(_manifest(), self.scorer_state / "ledger.jsonl", path, self.deploy, repo_root=self.repo)
+        self.assertEqual(report["invariants"]["I5"]["reason"], "invalid_ci_run_map", _brief(report))
 
     def test_forged_or_reused_ci_run_id_is_rejected(self) -> None:
         for invalid_id in ("unknown-run", self.ci[1]["run_id"]):
@@ -743,14 +747,14 @@ class W4RealEntrypointTests(unittest.TestCase):
 
     def test_live_replay_scores_six(self) -> None:
         report = w4_verify.verify(
-            _manifest(), self.scorer_state / "ledger.jsonl", self.scorer_state / "run-metadata.json",
+            _manifest(), self.ledger_path, self.ledger_path.with_name("run-metadata.json"),
             self.deploy, repo_root=self.repo,
         )
         self.assertEqual(report["summary"]["passed_count"], 6, _brief(report))
         self.assertTrue(report["ok"], _brief(report))
 
     def test_tampered_replays_score_below_six(self) -> None:
-        self._tampers(_manifest(), self.scorer_state, self.scorer_metadata, self.ci, self.deploy, self.repo)
+        self._tampers(_manifest(), self.scorer_state, self.metadata, self.ci, self.deploy, self.repo)
 
     def _tampers(self, manifest, state_dir, metadata, ci, deploy, repo) -> None:
         node_map = metadata["manifest_node_map"]

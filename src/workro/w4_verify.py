@@ -708,8 +708,9 @@ def _load_run_metadata(
     The top-level `manifest_node_map` object is `{manifest_task_id: runtime_writer_node_id}`.
     Include exactly one entry per manifest task, with distinct nonempty runtime IDs.
     Review nodes are linked by the ledger's `graph_accepted.writer_node_id`.
-    The top-level `ci_run_map` object binds each manifest task ID to its expected CI
-    run ID (a nonempty string or positive integer, matching the CI record's type).
+    The top-level `ci_run_map` object binds manifest task IDs to their expected CI
+    run IDs (nonempty strings or positive integers, matching the CI records' types).
+    A binding is required unless the task's final accepted revision is a VM completion.
     """
     raw, error = _read_regular_bytes_nofollow(
         state_dir / "run-metadata.json", anchor_dir=state_dir, max_bytes=1048576,
@@ -1488,10 +1489,12 @@ def _check_i5(
             {},
         )
 
+    manifest_ids = set(task_ids)
+    required_runs = manifest_ids - vm_ids
     if (
-        not isinstance(expected_runs, dict) or set(expected_runs) != set(task_ids)
+        not isinstance(expected_runs, dict) or not required_runs <= expected_runs.keys() <= manifest_ids
         or any(not _is_ci_run_id(value) for value in expected_runs.values())
-        or len(set(expected_runs.values())) != len(task_ids)
+        or len(set(expected_runs.values())) != len(expected_runs)
     ):
         return _invariant_result(False, "invalid_ci_run_map", {"zero_quota_fallbacks": fallbacks}), {}
 
@@ -1519,7 +1522,7 @@ def _check_i5(
             tid is None or ("task_id" in rec and rec["task_id"] != tid)
             or head is None or head != _valid_git_sha(prs[tid].get("sha"))
             or ("repo" in rec and rec["repo"] != prs[tid].get("repo"))
-            or not _is_ci_run_id(run_id) or run_id != expected_runs[tid] or run_id in seen_runs
+            or not _is_ci_run_id(run_id) or run_id != expected_runs.get(tid) or run_id in seen_runs
         ):
             binding_mismatches.append(idx)
             continue
@@ -1599,6 +1602,9 @@ def _check_i5(
         return _invariant_result(False, "missing_zero_quota_fallback", evidence), ci_timestamps
     if binding_mismatches:
         return _invariant_result(False, "ci_pr_head_run_mismatch", evidence), ci_timestamps
+    unmatched_vm_bindings = sorted(tid for tid in vm_ids & expected_runs.keys() if expected_runs[tid] not in seen_runs)
+    if unmatched_vm_bindings:
+        return _invariant_result(False, "invalid_ci_run_map", {**evidence, "unmatched_vm_bindings": unmatched_vm_bindings}), ci_timestamps
     if missing_duration_runs:
         return _invariant_result(False, "missing_ci_duration", evidence), ci_timestamps
     if duration_mismatches:

@@ -1180,6 +1180,12 @@ class W4VerifyTests(unittest.TestCase):
         for invariant in ("I1", "I2", "I3", "I4"):
             self.assertTrue(report["invariants"][invariant]["passed"], report["invariants"][invariant])
         self._assert_t06_has_no_vm_exemption(report)
+        metadata_path = path.with_name("run-metadata.json")
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        del metadata["ci_run_map"]["w4-t06"]
+        self._write_json(metadata_path.name, metadata)
+        i5 = self._verify(manifest, path, ci, deploy)["invariants"]["I5"]
+        self.assertEqual(i5["reason"], "invalid_ci_run_map", i5)
 
     def test_only_unrejected_vm_completion_with_integer_zero_is_exempt(self) -> None:
         for name, exit_code, placement, rejected in (
@@ -1210,12 +1216,41 @@ class W4VerifyTests(unittest.TestCase):
                         "attempt": 1, "fence": 1, "timestamp": receipt["timestamp"] + 1,
                     })
                 path = self._write_ledger(f"vm-{name}.jsonl", events)
+                if name == "valid":
+                    metadata_path = path.with_name("run-metadata.json")
+                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                    for run_id in ("ci-106", "ci-101", False):
+                        metadata["ci_run_map"][task_id] = run_id
+                        self._write_json(metadata_path.name, metadata)
+                        i5 = self._verify(manifest, path, ci, deploy)["invariants"]["I5"]
+                        self.assertEqual(i5["reason"], "invalid_ci_run_map", i5)
+                    del metadata["ci_run_map"][task_id]
+                    self._write_json(metadata_path.name, metadata)
                 report = self._verify(manifest, path, ci, deploy)
                 if name == "valid":
                     for invariant in ("I5", "I6"):
                         self.assertTrue(report["invariants"][invariant]["passed"], report["invariants"][invariant])
                 else:
                     self._assert_t06_has_no_vm_exemption(report)
+
+    def test_i5_checks_the_run_id_of_an_optional_vm_binding(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci, deploy = self._build_run(manifest)
+        task_id = "w4-t06"
+        writer = f"{task_id}-impl"
+        events = [row for row in events if row["graph"] != task_id or (
+            row["node"] == writer and row["type"] in ("handover", "submit", "receipt", "pr_opened")
+        )]
+        for row in events:
+            if row["node"] == writer and row["type"] in ("submit", "receipt"):
+                row.update(node_type="vm_accept", placement="vm")
+        path = self._write_ledger("optional-vm-ci.jsonl", events)
+        i5 = self._verify(manifest, path, ci, deploy)["invariants"]["I5"]
+        self.assertTrue(i5["passed"], i5)
+        record = next(row for row in ci if row["task_id"] == task_id)
+        record["run_id"] = "forged-ci-run"
+        i5 = self._verify(manifest, path, ci, deploy)["invariants"]["I5"]
+        self.assertEqual(i5["reason"], "ci_pr_head_run_mismatch", i5)
 
     def test_i5_passes_with_route_quota_exclusion_fallback(self) -> None:
         manifest = _load_example_manifest()
