@@ -1,0 +1,23 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "aed911cc19f44c69bed984c85896711fb4c3eae9",
+  "tip": "1cee79f6cfef270ef34ef06d9a3a3e383d127fdd",
+  "diff_sha256": "541aac2565b84146ffc83386c5c4830078e388749073a5d60d5ed725cdde8a8d",
+  "verdict": "approve",
+  "findings": [
+    {
+      "severity": "medium",
+      "blocking": false,
+      "location": "scripts/ci/select_pr_tests.py:61-82",
+      "summary": "Transitive facade re-export submodules and shared test helpers are not traced",
+      "detail": "Direct imports and references are selected accurately, but 15 internal submodules under src/workro/ (accept_{core,decide,fs,paths,policy,remote,scope,store}.py, exec_local_{config,model,report,validate}.py, run_index_{query,write}.py, scheduler_runtime.py) are only imported by tests through their facade modules (workro.accept, workro.exec_local, workro.run_index, workro.scheduler). A PR changing only one of those split submodules—or only a shared helper such as tests/cli_harness.py or tests/_helpers_*.py—will not select tests like tests/test_accept.py, tests/test_exec_local.py, tests/test_exec_local_config.py, tests/test_run_index.py, or tests/test_scheduler.py. Similarly, src/workro/__main__.py is exercised via 'python -m workro' rather than importing workro.__main__."
+    },
+    {
+      "severity": "low",
+      "blocking": false,
+      "location": ".github/workflows/ci.yml:75",
+      "summary": "Deleted or renamed source/script old paths are dropped before matching tests",
+      "detail": "Combining --no-renames --diff-filter=d in ci.yml with path.is_file() in scripts/ci/select_pr_tests.py:25 cleanly ignores deleted test files and selects renamed test destinations, but also drops the old path when a module under src/workro/, scripts/, or bin/ is deleted or renamed. If a PR renames or deletes a source module without updating an untouched test that still imports the old name, that test will not be selected in PR CI."
+    }
+  ]
+}
