@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "0b808f531fde37d1d02a3da74350334a78fe4442",
+  "tip": "0b88942f185320782a1d27905ed8fb5303e37181",
+  "diff_sha256": "fa3a0ea3351840f66482e73fd3f7684a1a7b84a48677d61b00b94a29db5e0578",
+  "verdict": "{\"findings\": [{\"location\": \"src/workro/w4_verify.py:1263\", \"invariant\": \"I5 accepts a route quota exclusion as a zero-quota fallback only when the next same-node same-role submit is off the excluded candidate's plane. A submit that stays on that plane must not satisfy I5, and a run with no real fallback must fail.\", \"reproducer\": \"Build the synthetic passing ledger with no quota fallback, so I5 would otherwise be missing_zero_quota_fallback. w4-t01's implement submit stays on placement vm_pro and lane lane-vm_pro. Immediately before it, append a route event for node w4-t01-impl whose excluded list is [{\\\"cand\\\": \\\"vm_pro\\\", \\\"reason\\\": \\\"quota_exhausted\\\"}] and whose timestamp is two seconds earlier. Ledger validation accepts the event. verify() returns ok true and I5 records route_quota_exclusion with fallback_lane lane-vm_pro and fallback_placement vm. vm_pro is not in _BARE_PLANE_TOKENS, so the same-plane guard does not apply, while lane_different is true because lane-vm_pro is not the cand string.\"}]}"
+}
