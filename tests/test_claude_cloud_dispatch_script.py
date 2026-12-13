@@ -2,9 +2,11 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 
@@ -18,6 +20,7 @@ from pathlib import Path
 
 record = Path(os.environ['FAKE_RECORD'])
 mode = os.environ.get('FAKE_MODE')
+sid = os.environ.get('FAKE_SID') or 'session-fixture'
 with record.open('w', encoding='utf-8') as stream:
     json.dump({'args': sys.argv[1:], 'cwd': os.getcwd(), 'env': sorted(os.environ), 'pid': os.getpid(),
                'shell': os.environ.get('SHELL')}, stream)
@@ -37,13 +40,25 @@ if mode == 'drop-id':
         stream.write('submit\\n')
     print('Submitted cloud task; session link unavailable', file=sys.stderr)
     sys.exit(0)
-if mode in ('hang', 'trailing-csi', 'trailing-csi-text', 'ignore-hup-hang'):
+if mode in ('hang', 'trailing-csi', 'trailing-csi-text', 'ignore-hup-hang', 'flood'):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-if mode == 'ignore-hup-hang':
+if mode in ('ignore-hup-hang', 'flood'):
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
 suffix = {'trailing-csi': '\\x1b[32m', 'trailing-csi-text': '\\x1b[2K\\x1b[1GWorking'}.get(mode, '')
-sys.stderr.write('\\x1b[32mhttps://claude.' + 'ai/code/session-fixture\\x1b[0m' + suffix)
+sys.stderr.write('\\x1b[32mhttps://claude.' + 'ai/code/' + sid + '\\x1b[0m' + suffix)
 sys.stderr.flush()
+if mode == 'flood':
+    # Larger than a Linux PTY buffer, so a watcher that neither drains nor closes blocks here.
+    pending = b'x' * (256 * 1024)
+    while pending:
+        wrote = os.write(sys.stderr.fileno(), pending)
+        if wrote <= 0:
+            raise OSError('short pty write')
+        pending = pending[wrote:]
+    marker = os.environ.get('FAKE_FLOOD_MARKER')
+    if marker:
+        Path(marker).write_text('ok', encoding='utf-8')
+    sys.exit(0)
 if mode in ('hang', 'trailing-csi', 'trailing-csi-text', 'ignore-hup-hang'):
     time.sleep(10)
 """
@@ -347,3 +362,256 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         calls = json.loads(killpg_log.read_text(encoding="utf-8"))
         sigkill_calls = [entry for entry in calls if entry[1] == int(signal.SIGKILL)]
         self.assertGreaterEqual(len(sigkill_calls), 2)
+
+    def test_state_dir_receipt_stays_running_until_the_cli_exits(self):
+        state = self.spec_path.parent / "state"
+        state.mkdir()
+        start = time.monotonic()
+        result = self.dispatch(FAKE_MODE="hang", WORKRO_STATE_DIR=str(state))
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"ok": True, "lane": "claude-cloud", "dispatch_id": "session-fixture",
+             "branch": self.spec["branch_out"], "url": None},
+        )
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        receipt = state / "claude_sessions" / "session-fixture.json"
+
+        def stop_cli():
+            try:
+                os.kill(record["pid"], signal.SIGKILL)
+            except OSError:
+                pass
+
+        self.addCleanup(stop_cli)
+        os.kill(record["pid"], 0)
+        doc = json.loads(receipt.read_text(encoding="utf-8"))
+        self.assertEqual(doc["status"], "running")
+        self.assertEqual(doc["dispatch_id"], "session-fixture")
+        self.assertEqual(stat.S_IMODE(receipt.stat().st_mode), 0o600)
+        os.kill(record["pid"], signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        status = doc["status"]
+        while time.monotonic() < deadline:
+            status = json.loads(receipt.read_text(encoding="utf-8"))["status"]
+            if status == "ended":
+                break
+            time.sleep(0.1)
+        self.assertEqual(status, "ended")
+
+    def _stop_recorded_cli(self):
+        if not self.record.exists():
+            return
+        pid = json.loads(self.record.read_text(encoding="utf-8")).get("pid")
+        if isinstance(pid, int):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def _dispatch_with_watcher_fixture(self, setup):
+        root = self.spec_path.parent
+        state = root / "state"
+        state.mkdir()
+        shim_bin = root / "watcher-shim"
+        shim_bin.mkdir()
+        shim = shim_bin / "python3"
+        shim.write_text(
+            f"#!{sys.executable}\n"
+            "import os, select, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] != ['-I', '-']:\n"
+            f"    os.execv({sys.executable!r}, [{sys.executable!r}, *args])\n"
+            + textwrap.dedent(setup)
+            + "sys.argv = ['-'] + args[2:]\n"
+            "exec(compile(sys.stdin.read(), '<dispatch>', 'exec'), {'__name__': '__main__'})\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o700)
+        self.addCleanup(self._stop_recorded_cli)
+        result = self.dispatch(
+            PATH=os.pathsep.join((str(shim_bin), self.env["PATH"])),
+            FAKE_MODE="ignore-hup-hang", WORKRO_STATE_DIR=str(state),
+        )
+        return result, state / "claude_sessions/session-fixture.json"
+
+    def test_receipt_arm_failure_after_unique_id_leaves_cli_running_and_submit_ambiguous(self):
+        result, receipt = self._dispatch_with_watcher_fixture('''
+            real_mkdir = Path.mkdir
+            def fail_receipt_mkdir(path, *args, **kwargs):
+                if path.name == 'claude_sessions':
+                    raise PermissionError('fixture receipt write failure')
+                return real_mkdir(path, *args, **kwargs)
+            Path.mkdir = fail_receipt_mkdir
+        ''')
+        pid = json.loads(self.record.read_text(encoding="utf-8"))["pid"]
+        with self.subTest(check="CLI remains alive"):
+            os.kill(pid, 0)
+        with self.subTest(check="ambiguous submit"):
+            self.assertEqual(result.returncode, cursor_cloud.CLAUDE_AMBIGUOUS_SUBMIT_CODE, result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertFalse(receipt.exists())
+
+    def test_watcher_cannot_publish_after_handshake_times_out(self):
+        marker = self.spec_path.parent / "watcher-exited"
+        result, receipt = self._dispatch_with_watcher_fixture(f'''
+            real_select = select.select
+            def late_handshake(readers, writers, errors, timeout):
+                if timeout == 1.0:
+                    # Model a ready byte arriving after select timed out, before the reader closes.
+                    ready = real_select(readers, writers, errors, 5.0)[0]
+                    if not ready:
+                        raise AssertionError('watcher did not send its ready byte')
+                    return [], [], []
+                return real_select(readers, writers, errors, timeout)
+            select.select = late_handshake
+
+            real_fork = os.fork
+            real_exit = os._exit
+            forks = 0
+            def track_watcher():
+                global forks
+                forks += 1
+                pid = real_fork()
+                if forks == 2 and pid == 0:
+                    os._exit = record_exit
+                return pid
+            def record_exit(status):
+                Path({str(marker)!r}).touch()
+                real_exit(status)
+            os.fork = track_watcher
+        ''')
+        self._stop_recorded_cli()
+        deadline = time.monotonic() + 5
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(marker.exists(), "fixture watcher did not exit")
+        self.assertFalse(receipt.exists(), "watcher recreated the abandoned receipt")
+        self.assertEqual(result.returncode, cursor_cloud.CLAUDE_AMBIGUOUS_SUBMIT_CODE, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_ps_error_is_unknown_even_with_empty_stdout(self):
+        marker = self.spec_path.parent / "ps-resumed"
+        result, receipt = self._dispatch_with_watcher_fixture(f'''
+            import signal, subprocess
+            real_run = subprocess.run
+            failures = iter(((2, b''), (-signal.SIGTERM, b''), (1, b'fixture ps error'),
+                             (0, b'fixture ps error')))
+            first_ps = True
+            def run_with_ps_failures(argv, *args, **kwargs):
+                global first_ps
+                if Path(argv[0]).name == 'ps':
+                    if first_ps:
+                        first_ps = False
+                    else:
+                        failure = next(failures, None)
+                        if failure is not None:
+                            code, stderr = failure
+                            return subprocess.CompletedProcess(argv, code, stdout=b'', stderr=stderr)
+                        Path({str(marker)!r}).touch()
+                return real_run(argv, *args, **kwargs)
+            subprocess.run = run_with_ps_failures
+        ''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deadline = time.monotonic() + 5
+        while True:
+            status = json.loads(receipt.read_text(encoding="utf-8"))["status"]
+            self.assertEqual(status, "running", "a ps error marked a live CLI as ended")
+            if marker.exists():
+                break
+            self.assertLess(time.monotonic(), deadline, "watcher did not retry after ps errors")
+            time.sleep(0.05)
+
+    def test_mixed_case_session_id_still_writes_a_running_receipt(self):
+        state = self.spec_path.parent / "state"
+        state.mkdir()
+        sid = "AbC123.session-Id"
+        self.addCleanup(self._stop_recorded_cli)
+        result = self.dispatch(FAKE_MODE="hang", FAKE_SID=sid, WORKRO_STATE_DIR=str(state))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"ok": True, "lane": "claude-cloud", "dispatch_id": sid,
+             "branch": self.spec["branch_out"], "url": None},
+        )
+        receipt = state / "claude_sessions" / f"{sid}.json"
+        self.assertTrue(receipt.is_file(), result.stdout)
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        os.kill(record["pid"], 0)
+        doc = json.loads(receipt.read_text(encoding="utf-8"))
+        self.assertEqual(doc["status"], "running")
+        self.assertEqual(doc["dispatch_id"], sid)
+        self.assertEqual(stat.S_IMODE(receipt.stat().st_mode), 0o600)
+
+    def test_cli_output_after_handoff_does_not_block_on_the_pty(self):
+        state = self.spec_path.parent / "state"
+        state.mkdir()
+        marker = self.spec_path.parent / "flood-ok"
+        self.addCleanup(self._stop_recorded_cli)
+        start = time.monotonic()
+        result = self.dispatch(
+            FAKE_MODE="flood", WORKRO_STATE_DIR=str(state), FAKE_FLOOD_MARKER=str(marker),
+        )
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["dispatch_id"], "session-fixture")
+        receipt = state / "claude_sessions" / "session-fixture.json"
+        self.assertTrue(receipt.is_file(), result.stderr)
+        deadline = time.monotonic() + 5
+        status = ""
+        while time.monotonic() < deadline:
+            status = json.loads(receipt.read_text(encoding="utf-8"))["status"]
+            if status == "ended" and marker.is_file():
+                break
+            time.sleep(0.1)
+        self.assertEqual(marker.read_text(encoding="utf-8") if marker.is_file() else "", "ok")
+        self.assertEqual(status, "ended")
+
+    def test_receipt_arms_when_proc_stat_is_unavailable(self):
+        root = self.spec_path.parent
+        state = root / "state"
+        state.mkdir()
+        shim_bin = root / "shim-bin"
+        shim_bin.mkdir()
+        shim_py = shim_bin / "python3"
+        shim_py.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['-I', '-']:\n"
+            "    code = sys.stdin.read()\n"
+            "    sys.argv = ['-'] + args[2:]\n"
+            "    real_open = open\n"
+            "    def guarded_open(file, *pargs, **kwargs):\n"
+            "        name = file\n"
+            "        if not isinstance(name, int):\n"
+            "            try:\n"
+            "                name = os.fspath(name)\n"
+            "            except TypeError:\n"
+            "                name = file\n"
+            "            if isinstance(name, bytes):\n"
+            "                name = name.decode('utf-8', 'replace')\n"
+            "            if isinstance(name, str) and (name == '/proc' or name.startswith('/proc/')):\n"
+            "                raise FileNotFoundError(2, 'No such file or directory', name)\n"
+            "        return real_open(file, *pargs, **kwargs)\n"
+            "    import builtins\n"
+            "    builtins.open = guarded_open\n"
+            "    exec(compile(code, '<dispatch>', 'exec'), {'__name__': '__main__'})\n"
+            "else:\n"
+            f"    os.execv({sys.executable!r}, [{sys.executable!r}, *args])\n",
+            encoding="utf-8",
+        )
+        shim_py.chmod(0o700)
+        self.addCleanup(self._stop_recorded_cli)
+        shim_path = os.pathsep.join((str(shim_bin), self.env["PATH"]))
+        result = self.dispatch(PATH=shim_path, FAKE_MODE="hang", WORKRO_STATE_DIR=str(state))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = state / "claude_sessions" / "session-fixture.json"
+        self.assertTrue(receipt.is_file(), result.stderr + result.stdout)
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        os.kill(record["pid"], 0)
+        doc = json.loads(receipt.read_text(encoding="utf-8"))
+        self.assertEqual(doc["status"], "running")
+        self.assertEqual(doc["dispatch_id"], "session-fixture")
