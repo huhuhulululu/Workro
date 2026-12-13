@@ -875,7 +875,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                     route_input["owned_files"] = node["owned_files"]
                     if args.codex_rewrite:
                         from .types import VALID_FAMILIES
-                        route_input.update(excluded_writer_families=sorted(VALID_FAMILIES - {"openai"}), min_tier="L")
+                        route_input["excluded_writer_families"] = sorted(VALID_FAMILIES - {"openai"})
                 gateway_exec = gateway_runner if gateway_runner is not None else runner
                 try:
                     provider = keyallow.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"], runner=gateway_exec, settings=config.get("settings"))

@@ -1686,6 +1686,29 @@ class CliTests(unittest.TestCase):
 class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
     REPO = "example/repo"
 
+    def _assert_codex_rewrite(self, estimate, expected_class):
+        from workro.route import classify_complexity
+
+        delivered = json.loads((Path(__file__).resolve().parents[1] / "config/routing.json").read_text())
+        rating = next(row for row in delivered["ratings"] if row["id"] == "implement-codex")
+        routing = json.loads((self.config_dir / "routing.json").read_text())
+        routing["ratings"][0] = dict(rating, effort=rating["effort"]["normal"])
+        self.write_operator_configs(routing=routing)
+        self.intake_plan_claim(est_lines=estimate)
+        with patch("workro.cli.readings.snapshot", return_value=self.fresh_snapshot()), patch.object(cli, "route_node", wraps=cli.route_node) as router:
+            code, rows, _ = self.invoke("route", "impl-1", "--codex-rewrite")
+        self.assertEqual(classify_complexity(*router.call_args.args[:2]), expected_class)
+        self.assertEqual(code, 0, rows)
+        decision = rows[0]["decision"]
+        self.assertEqual(decision["decided_by"]["capability_rating"], "implement-codex")
+        self.assertEqual((decision["model"], decision["effort"]), ("gpt-6.2-sol", "high"))
+
+    def test_class_s_codex_rewrite_uses_delivered_rating(self):
+        self._assert_codex_rewrite(42, "S")
+
+    def test_class_m_codex_rewrite_uses_delivered_rating(self):
+        self._assert_codex_rewrite(150, "M")
+
     def test_intake_projects_estimate_to_writer_route(self):
         from workro.route import classify_complexity
 
