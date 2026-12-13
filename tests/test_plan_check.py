@@ -14,6 +14,7 @@ import sys
 import tempfile
 from threading import Event, Lock, Thread
 import unittest
+from unittest.mock import patch
 
 from workro.plan_check import (
     EXIT_CONFLICT,
@@ -764,6 +765,76 @@ class DependencyBatchSafetyTests(unittest.TestCase):
         self.assertIn("not listed", message)
         self.assertIn("tests/test_solo.py", message)
         self.assertNotIn("overlapping owned_files", message)
+
+    def _write_exec(self, config_dir: Path, repo_key: str, checkout: Path) -> None:
+        config_dir.mkdir(parents=True, exist_ok=True)
+        doc = {"repos": {repo_key: os.path.realpath(checkout)}}
+        (config_dir / "local-exec.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    def test_configured_checkout_not_spec_location(self) -> None:
+        repo_key = "org-x/repo-y"
+        checkout = self._init_repo({
+            "src/workro/a.py": "def a():\n    return 1\n",
+            "tests/test_a.py": "import workro.a\n",
+        })
+        decoy = self._init_repo({"README.md": "specs live here\n"})
+        config_dir = self._temp_root() / "cfg"
+        self._write_exec(config_dir, repo_key, checkout)
+        spec = self._write_spec(decoy, "a", ["src/workro/a.py"], include_verify=False)
+        other = self._write_spec(decoy, "b", ["docs/b.md"])
+        with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(config_dir)}):
+            with patch.object(sys, "argv", ["pytest", "tests/test_plan_check.py"]):
+                message = self._reject([spec, other], repo_key)
+        self.assertIn("missing verify command", message)
+        self.assertIn("companion test", message)
+        self.assertIn("tests/test_a.py", message)
+        self.assertIn("a", message)
+
+    def test_config_dir_flag_beats_spec_git_and_env_checkout(self) -> None:
+        repo_key = "org-x/repo-y"
+        flagged = self._init_repo({
+            "src/workro/a.py": "def a():\n    return 1\n",
+            "tests/test_a.py": "import workro.a\n",
+        })
+        env_checkout = self._init_repo({"src/workro/a.py": "def a():\n    return 1\n"})
+        flag_cfg = self._temp_root() / "flag-cfg"
+        env_cfg = self._temp_root() / "env-cfg"
+        self._write_exec(flag_cfg, repo_key, flagged)
+        self._write_exec(env_cfg, repo_key, env_checkout)
+        spec_dir = self._temp_root()
+        spec = self._write_spec(spec_dir, "a", ["src/workro/a.py"])
+        other = self._write_spec(spec_dir, "b", ["docs/b.md"])
+        argv = [
+            "workro-run", "--repo", repo_key, "--config-dir", str(flag_cfg),
+            "--data-level", "normal", "--task-spec", str(spec), "--task-spec", str(other),
+        ]
+        with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(env_cfg)}):
+            with patch.object(sys, "argv", argv):
+                message = self._reject([spec, other], repo_key)
+        self.assertIn("tests/test_a.py", message)
+        self.assertIn("companion test", message)
+        self.assertNotIn("missing verify command", message)
+
+    def test_object_generated_artifact_overlaps_incomparable_owner(self) -> None:
+        cases = (
+            ("object", [{"kind": "generated_artifact", "name": "build/out.txt"}]),
+            ("dotted", [{"kind": "generated_artifact", "name": "./build/out.txt"}]),
+            ("string", ["generated_artifact:build/out.txt"]),
+        )
+        for label, shared in cases:
+            with self.subTest(label=label):
+                root = self._temp_root()
+                slow = self._write_spec(root, "slow", ["build/out.txt"], include_verify=False)
+                fast = self._write_spec(root, "fast", ["docs/fast.md"], include_verify=False)
+                child = self._write_spec(
+                    root, "child", ["docs/child.md"], depends_on=["fast"], include_verify=False,
+                    shared_resources=shared,
+                )
+                message = self._reject([slow, fast, child], "org/example")
+                self.assertIn("build/out.txt", message)
+                self.assertIn("overlapping owned_files", message)
+                self.assertIn("'slow'", message)
+                self.assertIn("'child'", message)
 
 
 if __name__ == "__main__":

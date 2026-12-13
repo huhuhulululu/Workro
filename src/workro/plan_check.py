@@ -282,6 +282,45 @@ def _append_unique(paths: List[str], path: str) -> None:
         paths.append(cleaned)
 
 
+def _resource_kind_name(entry: Any) -> Optional[Tuple[str, str]]:
+    """Return kind and name for a shared_resources string or object entry."""
+    if isinstance(entry, str):
+        if ":" not in entry:
+            return None
+        kind, name = entry.split(":", 1)
+        return kind, name
+    if not isinstance(entry, Mapping):
+        return None
+    kind = entry.get("kind")
+    if not isinstance(kind, str):
+        kind = entry.get("type")
+    name: Any = None
+    for key in ("name", "id", "target"):
+        if key in entry and entry[key] is not None:
+            name = entry[key]
+            break
+    if isinstance(kind, str) and isinstance(name, str):
+        return kind, name
+    return None
+
+
+def _shared_resource_entries(shared: Any) -> List[Any]:
+    """Flatten list entries and kind-to-name maps, keeping object entries intact."""
+    if isinstance(shared, Mapping):
+        entries: List[Any] = []
+        for kind, value in shared.items():
+            items = value if isinstance(value, (list, tuple)) else (value,)
+            for item in items:
+                if isinstance(kind, str) and isinstance(item, str):
+                    entries.append(f"{kind}:{item}")
+                else:
+                    entries.append(item)
+        return entries
+    if isinstance(shared, (list, tuple)):
+        return list(shared)
+    return []
+
+
 def _generated_paths(spec: Mapping[str, Any]) -> List[str]:
     """Return declared generated outputs, including generated_artifact resources."""
     paths: List[str] = []
@@ -292,20 +331,11 @@ def _generated_paths(spec: Mapping[str, Any]) -> List[str]:
         for item in raw:
             if isinstance(item, str):
                 _append_unique(paths, item)
-    shared = spec.get("shared_resources")
-    entries: List[Any] = []
-    if isinstance(shared, dict):
-        for kind, value in shared.items():
-            items = value if isinstance(value, (list, tuple)) else (value,)
-            for item in items:
-                if isinstance(kind, str) and isinstance(item, str):
-                    entries.append(f"{kind}:{item}")
-    elif isinstance(shared, (list, tuple)):
-        entries.extend(shared)
-    for entry in entries:
-        if not isinstance(entry, str) or ":" not in entry:
+    for entry in _shared_resource_entries(spec.get("shared_resources")):
+        parsed = _resource_kind_name(entry)
+        if parsed is None:
             continue
-        kind, name = entry.split(":", 1)
+        kind, name = parsed
         if kind.strip().lower() in _GENERATED_RESOURCE_KINDS:
             _append_unique(paths, name)
     return paths
@@ -332,20 +362,58 @@ def _git_toplevel(directory: str) -> Optional[str]:
     return top if os.path.isdir(top) else None
 
 
-def _batch_checkout(repo: str, paths: Sequence[str]) -> Optional[str]:
-    """Resolve a checkout root from a directory argument or spec files inside one repo."""
+def _cli_config_dir() -> Optional[str]:
+    """Return workro-run --config-dir when this process is that entry point.
+
+    ``prepare_dependency_batch`` receives only the repo key. The entry point
+    resolves that key from ``--config-dir`` before ``WORKRO_CONFIG_DIR``, and
+    does not pass the directory through. Spec file locations are not a checkout.
+    """
+    argv = sys.argv
+    if not argv or os.path.basename(argv[0]) != "workro-run":
+        return None
+    for idx, arg in enumerate(argv):
+        if arg == "--":
+            break
+        if arg == "--config-dir" and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if arg.startswith("--config-dir="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def _checkout_from_config(repo: str, config_dir: Optional[str]) -> Optional[str]:
+    """Return the local-exec checkout configured for a workro-run --repo key."""
+    try:
+        from workro.exec_local_config import load_local_exec_config
+        from workro.exec_local_model import ExecLocalError
+
+        cfg = load_local_exec_config(config_dir=config_dir)
+    except (ExecLocalError, OSError):
+        return None
+    raw = cfg.repos.get(repo.strip())
+    if not isinstance(raw, str) or not raw.strip() or not os.path.isdir(raw):
+        return None
+    real = os.path.realpath(raw)
+    return _git_toplevel(real) or real
+
+
+def _batch_checkout(repo: str, _spec_paths: Sequence[str]) -> Optional[str]:
+    """Resolve the checkout configured for workro-run --repo.
+
+    A directory argument is that checkout. A repo key is read from local-exec.json
+    (``--config-dir`` when the process is workro-run, otherwise ``WORKRO_CONFIG_DIR``).
+    Spec file locations are ignored: task specs often live outside the target repo.
+    """
     if isinstance(repo, str) and repo.strip() and os.path.isdir(repo):
         real = os.path.realpath(repo)
         return _git_toplevel(real) or real
-    tops: List[str] = []
-    for raw in paths:
-        if not isinstance(raw, str) or not raw.strip():
-            continue
-        parent = os.path.dirname(os.path.realpath(raw))
-        top = _git_toplevel(parent) if parent else None
-        if top and top not in tops:
-            tops.append(top)
-    return tops[0] if len(tops) == 1 else None
+    if not isinstance(repo, str) or not repo.strip():
+        return None
+    cli_dir = _cli_config_dir()
+    if cli_dir is not None:
+        return _checkout_from_config(repo, cli_dir)
+    return _checkout_from_config(repo, None)
 
 
 def _is_within(path: str, root: str) -> bool:
