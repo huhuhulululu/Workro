@@ -37,7 +37,7 @@ class Receipt:
 Status = Literal["done", "running", "stale", "orphaned"]
 
 def _text(value: object) -> bool:
-    return type(value) is str and bool(value.strip())
+    return type(value) is str and bool(value) and value == value.strip() and value.isprintable()
 
 def _time(value: object) -> bool:
     return (type(value) is int and value >= 0) or (type(value) is float and isfinite(value) and value >= 0)
@@ -112,10 +112,10 @@ def lease_is_stale(value: object, now: float) -> Union[bool, str]:
 
 def reconcile(attempts: Iterable[object], leases: Iterable[object], receipts: Iterable[object],
               now: float) -> Union[dict[str, Status], str]:
-    """Classify valid attempts by token, ignoring unreadable or invalid records."""
+    """Classify valid attempts as of now, ignoring unreadable or invalid records."""
     current, expiry, done = {}, {}, set()
     try:
-        if not _time(now) or any(isinstance(items, (str, bytes, Mapping)) for items in (attempts, leases, receipts)):
+        if not _time(now) or any(isinstance(items, (str, bytes, bytearray, Mapping)) for items in (attempts, leases, receipts)):
             return "invalid reconciliation time or collection"
         for item in attempts:
             record = _read(item, Attempt)
@@ -125,17 +125,17 @@ def reconcile(attempts: Iterable[object], leases: Iterable[object], receipts: It
                 current[record.attempt_token] = record
         for item in leases:
             lease = _read(item, Lease)
-            if isinstance(lease, Lease) and not _lease_error(lease):
+            if isinstance(lease, Lease) and not _lease_error(lease) and lease.attempt_token in current:
                 expiry[lease.attempt_token] = max(lease.expires_at, expiry.get(lease.attempt_token, 0))
         for item in receipts:
             receipt = _read(item, Receipt)
             if isinstance(receipt, Receipt) and _text(receipt.attempt_token):
                 attempt = current.get(receipt.attempt_token)
-                if attempt and not _receipt_error(receipt, attempt):
+                if attempt and not _receipt_error(receipt, attempt) and receipt.finished_at <= now:
                     done.add(receipt.attempt_token)
     except Exception:
         return "unreadable record collection"
-    leased = {token: "running" if now < expiry[token] else "stale" for token in current.keys() & expiry.keys()}
+    leased = {token: "running" if now < end else "stale" for token, end in expiry.items() if current[token].started_at <= now}
     expired = dict.fromkeys((token for token, attempt in current.items() if now >= attempt.deadline), "stale")
     return dict.fromkeys(current, "orphaned") | leased | expired | dict.fromkeys(done, "done")
 
