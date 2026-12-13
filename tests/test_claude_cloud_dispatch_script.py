@@ -7,6 +7,8 @@ import tempfile
 import time
 import unittest
 
+from workro import cursor_cloud
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/cloud/claude-cloud-dispatch.sh"
 FAKE_CLAUDE = """#!/usr/bin/env python3
@@ -21,11 +23,12 @@ with record.open('w', encoding='utf-8') as stream:
 if mode == 'no-id':
     print('synthetic diagnostic', file=sys.stderr)
     sys.exit(1)
-if mode == 'hang':
+if mode in ('hang', 'trailing-csi', 'trailing-csi-text'):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-sys.stderr.write('\\x1b[32mhttps://claude.' + 'ai/code/session-fixture\\x1b[0m')
+suffix = {'trailing-csi': '\\x1b[32m', 'trailing-csi-text': '\\x1b[2K\\x1b[1GWorking'}.get(mode, '')
+sys.stderr.write('\\x1b[32mhttps://claude.' + 'ai/code/session-fixture\\x1b[0m' + suffix)
 sys.stderr.flush()
-if mode == 'hang':
+if mode in ('hang', 'trailing-csi', 'trailing-csi-text'):
     time.sleep(10)
 """
 
@@ -102,9 +105,59 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
     def test_missing_checkout_does_not_launch_cli(self):
         self.spec["repo"] = "fixture/unmapped"
         result = self.dispatch()
-        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.returncode, 16)
+        self.assertIn(result.returncode, cursor_cloud._CLAUDE_PRE_SUBMIT_CODES)
         self.assertEqual(result.stdout, "")
         self.assertFalse(self.record.exists())
+
+    def test_child_env_uses_operator_config_dir_over_default_home(self):
+        root = self.spec_path.parent
+        checkout_a = root / "checkout-a"
+        checkout_b = root / "checkout-b"
+        checkout_a.mkdir()
+        checkout_b.mkdir()
+        operator_cfg = root / "operator-cfg"
+        operator_cfg.mkdir()
+        (operator_cfg / "local-exec.json").write_text(
+            json.dumps({"repos": {self.spec["repo"]: str(checkout_a)}}), encoding="utf-8",
+        )
+        default_cfg = root / ".config" / "workro"
+        default_cfg.mkdir(parents=True)
+        (default_cfg / "local-exec.json").write_text(
+            json.dumps({"repos": {self.spec["repo"]: str(checkout_b)}}), encoding="utf-8",
+        )
+        bin_dir = root / "bin-no-extra-env"
+        bin_dir.mkdir()
+        baked_record = root / "baked-record.json"
+        fake_cli = bin_dir / "claude"
+        fake_cli.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            f"open({str(baked_record)!r}, 'w', encoding='utf-8').write(json.dumps({{'cwd': os.getcwd()}}))\n"
+            "sys.stderr.write('\\x1b[32mhttps://claude.' + 'ai/code/session-fixture\\x1b[0m')\n"
+            "sys.stderr.flush()\n",
+            encoding="utf-8",
+        )
+        fake_cli.chmod(0o700)
+        parent_env = {
+            "PATH": os.pathsep.join((str(bin_dir), str(Path(sys.executable).parent), os.defpath)),
+            "HOME": str(root),
+            "WORKRO_CONFIG_DIR": str(operator_cfg),
+            "ANTHROPIC_API_KEY": "must-not-pass",
+        }
+        child_env = cursor_cloud._child_env(parent_env, scrub_anthropic=True)
+        self.spec_path.write_text(json.dumps(self.spec), encoding="utf-8")
+        result = subprocess.run(
+            [str(SCRIPT), "--spec-file", str(self.spec_path), "--lane", "claude-cloud"],
+            cwd=root, env=child_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(baked_record.read_text(encoding="utf-8"))["cwd"], str(checkout_a))
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"ok": True, "lane": "claude-cloud", "dispatch_id": "session-fixture",
+             "branch": self.spec["branch_out"], "url": None},
+        )
 
     def test_protected_branch_does_not_launch_cli(self):
         self.spec["branch_out"] = "main"
@@ -130,3 +183,22 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         record = json.loads(self.record.read_text(encoding="utf-8"))
         with self.assertRaises(ProcessLookupError):
             os.kill(record["pid"], 0)
+
+    def test_captures_id_with_trailing_csi_sequences_while_cli_runs(self):
+        for mode in ("trailing-csi", "trailing-csi-text"):
+            with self.subTest(mode=mode):
+                if self.record.exists():
+                    self.record.unlink()
+                start = time.monotonic()
+                result = self.dispatch(FAKE_MODE=mode)
+                self.assertLess(time.monotonic() - start, 8)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.count("\n"), 1)
+                self.assertEqual(
+                    json.loads(result.stdout),
+                    {"ok": True, "lane": "claude-cloud", "dispatch_id": "session-fixture",
+                     "branch": self.spec["branch_out"], "url": None},
+                )
+                record = json.loads(self.record.read_text(encoding="utf-8"))
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(record["pid"], 0)

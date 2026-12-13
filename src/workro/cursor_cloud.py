@@ -24,7 +24,7 @@ _HTTP_CODE_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,64}\Z", re.ASCII)
 _AGENT_ID_RE, _BARE_UNINVOLVED_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"), re.compile(r"^不涉及[：:，,。；;、\s-]*$")
 _EXIT_REASONS: Mapping[int, str] = {2: "cursor_cloud_env", 3: "cursor_cloud_quota", 4: "cursor_cloud_auth", 5: "cursor_cloud_http", 6: "cursor_cloud_not_json", 7: "cursor_cloud_missing_id", 8: "cursor_cloud_rate_limit", 9: "cursor_cloud_network", 64: "cursor_cloud_usage", 65: "cursor_cloud_secret_shape", 66: "cursor_cloud_egress_gate"}
 _RETRYABLE_CODES, _SYS_SYMLINKS = frozenset({8}), frozenset({"/tmp", "/var", "/etc"})
-_ENV_ALLOW = frozenset({"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME"})
+_ENV_ALLOW = frozenset({"PATH", "HOME", "TMPDIR", "WORKRO_CONFIG_DIR", "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME"})
 _valid_poll_s, _valid_sha = (lambda v: type(v) in (int, float) and math.isfinite(v) and 0 < v <= 3600.0), (lambda raw: s if (s := accept._normalize_git_sha(raw)) and s.strip("0") else None)
 _valid_agent_id = lambda v: type(v) is str and ".." not in v and bool(_AGENT_ID_RE.fullmatch(v)) and not exec_local._contains_sensitive_ledger_value(v)
 _valid_cursor_model = lambda m: exec_local._is_canonical_str(m) and m.lower().startswith(("composer", "grok")) and "fast" not in m.lower()
@@ -51,10 +51,13 @@ def _valid_claude_model(m, config_dir=None) -> bool:
     return low in _CLAUDE_ALIAS or m in _claude_catalog()
 _has_sample_line = lambda text: any(ln.startswith(SAMPLE_PREFIX) and (r := ln[len(SAMPLE_PREFIX):].strip()) and not _BARE_UNINVOLVED_RE.fullmatch(r) for ln in text.splitlines()[:20])
 _clean_env = lambda base=None: {k: v for k, v in (os.environ if base is None else base).items() if k in _ENV_ALLOW and type(v) is str and "\x00" not in v}
-def _child_env(base=None, *, scrub_anthropic: bool = False):
+def _child_env(base=None, *, scrub_anthropic: bool = False, config_dir=None):
     """Allowlisted child env. claude_cloud also drops every ANTHROPIC_* name so only the subscription is used."""
     src = os.environ if base is None else base
-    return {k: v for k, v in src.items() if k in _ENV_ALLOW and type(v) is str and "\x00" not in v and not (scrub_anthropic and k.upper().startswith("ANTHROPIC_"))}
+    env = {k: v for k, v in src.items() if k in _ENV_ALLOW and type(v) is str and "\x00" not in v and not (scrub_anthropic and k.upper().startswith("ANTHROPIC_"))}
+    if config_dir is not None and "\x00" not in (cfg := os.path.abspath(os.fspath(policy.resolve_config_dir(config_dir)))):
+        env["WORKRO_CONFIG_DIR"] = cfg
+    return env
 _git_env = lambda home, ceiling: {**_clean_env(), **accept._GIT_ISOLATION_ENV, "GIT_NO_LAZY_FETCH": "1", "HOME": home, "TMPDIR": home, "GIT_CEILING_DIRECTORIES": ceiling}
 _wrap_git_runner = lambda fn: None if fn is None else (lambda argv, **kw: (r.returncode, r.stdout, r.stderr) if isinstance((r := fn(argv, **kw)), exec_local.CommandResult) else r)
 _CRED_REFUSE_ERRORS = frozenset({"tmpdir_inside_repo", "invalid_push_credential", "push_credential_host_mismatch"})
@@ -775,7 +778,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
         argv = ([cfg["dispatch_script"], "--spec-file", spec_file, "--lane", "claude-cloud"] if claude_writer else [cfg["dispatch_script"], "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.model, "--base", start_sha, "--purpose", eff_p])
         before_load = load_telemetry.sample_local_load()
         run_timeout = min(float(eff_t), eff_deadline_s) if claude_writer else float(eff_t)
-        rc, stdout, stderr, run_err = _run_script(argv, run_timeout, runner, script_id, _child_env(scrub_anthropic=True) if claude else None, sigterm_cleanup=claude_writer)
+        rc, stdout, stderr, run_err = _run_script(argv, run_timeout, runner, script_id, _child_env(scrub_anthropic=True, config_dir=policy.resolve_config_dir(config_dir)) if claude else None, sigterm_cleanup=claude_writer)
         is_claude_pre = claude_writer and run_err is None and rc in _CLAUDE_PRE_SUBMIT_CODES and not parse_out(stdout, expected_br)[0]
         if run_err == "entry_exec_failed" or is_claude_pre or (run_err is None and rc in _RETRYABLE_CODES and not parse_out(stdout, expected_br)[0]):
             if run_err == "entry_exec_failed":

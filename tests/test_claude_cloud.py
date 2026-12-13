@@ -9,6 +9,7 @@ import shlex
 import signal
 import stat
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -902,3 +903,74 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         )
         self.assertEqual((cres_amb.outcome, cres_amb.commit, cres_amb.reason), ("failed", None, "claude_cloud_ambiguous_branch"))
         self.assertFalse(any(ev.get("type") == "receipt" and ev.get("status") == "completed" for ev in ledger_amb.read_events()))
+
+    def test_dispatch_script_uses_engine_config_dir_and_missing_checkout_is_before_submit(self) -> None:
+        real_script = Path(__file__).resolve().parents[1] / "scripts" / "cloud" / "claude-cloud-dispatch.sh"
+        fake_bin = self.root / "fake_claude_bin"
+        fake_bin.mkdir()
+        record_path = self.root / "real_script_claude_record.json"
+        fake_claude = fake_bin / "claude"
+        fake_claude.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            f"open({str(record_path)!r}, 'w', encoding='utf-8').write(json.dumps({{'cwd': os.getcwd()}}))\n"
+            "sys.stderr.write('\\x1b[32mhttps://claude.' + 'ai/code/session-fixture\\x1b[0m\\x1b[32m')\n"
+            "sys.stderr.flush()\n",
+            encoding="utf-8",
+        )
+        fake_claude.chmod(0o700)
+
+        wrong_checkout = self.root / "wrong_checkout"
+        wrong_checkout.mkdir()
+        default_cfg = self.fake_home / ".config" / "workro"
+        default_cfg.mkdir(parents=True)
+        (default_cfg / "local-exec.json").write_text(
+            json.dumps({"repos": {self.REPO: str(wrong_checkout)}}), encoding="utf-8",
+        )
+
+        # Operator config dir uses real dispatch script and maps self.REPO -> self.repo_dir.
+        op_cfg = self.root / "operator_cfg_real_script"
+        op_cfg.mkdir()
+        for name in ("routing.json", "lanes.json", "local-exec.json", "legacy-policy.json", "config.json", "repo-policy.json"):
+            (op_cfg / name).write_text((self.config_dir / name).read_text(encoding="utf-8"), encoding="utf-8")
+        le = json.loads((op_cfg / "local-exec.json").read_text(encoding="utf-8"))
+        le["claude_cloud"]["dispatch_script"] = str(real_script)
+        (op_cfg / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
+
+        path_val = os.pathsep.join((str(fake_bin), str(Path(sys.executable).parent), os.environ.get("PATH", os.defpath)))
+        # Even when parent env has a different WORKRO_CONFIG_DIR, the script must see the engine's config_dir.
+        with patch.dict(os.environ, {"PATH": path_val, "WORKRO_CONFIG_DIR": str(default_cfg)}, clear=False):
+            res_ok = cursor_cloud.execute_cursor_cloud(
+                self._record(node_id="cfg-ok", task_id="cfg-ok"),
+                placement="claude_cloud",
+                ledger=Ledger(str(self.root / "state_cfg_ok")),
+                config_dir=op_cfg,
+                now=1700000000.0,
+            )
+        self.assertEqual((res_ok.status, res_ok.submitted, res_ok.dispatch_id), ("submitted", True, "session-fixture"))
+        self.assertEqual(json.loads(record_path.read_text(encoding="utf-8"))["cwd"], str(self.repo_dir))
+
+        # Missing checkout in operator config dir must fail closed as before_submit_point (never unknown_submitted).
+        record_path.unlink()
+        missing_cfg = self.root / "operator_cfg_missing_checkout"
+        missing_cfg.mkdir()
+        for name in ("routing.json", "lanes.json", "local-exec.json", "legacy-policy.json", "config.json", "repo-policy.json"):
+            (missing_cfg / name).write_text((op_cfg / name).read_text(encoding="utf-8"), encoding="utf-8")
+        le_missing = json.loads((missing_cfg / "local-exec.json").read_text(encoding="utf-8"))
+        le_missing["repos"][self.REPO] = str(self.root / "nonexistent_checkout")
+        (missing_cfg / "local-exec.json").write_text(json.dumps(le_missing), encoding="utf-8")
+
+        ledger_miss = Ledger(str(self.root / "state_cfg_missing"))
+        with patch.dict(os.environ, {"PATH": path_val, "WORKRO_CONFIG_DIR": str(default_cfg)}, clear=False):
+            res_miss = cursor_cloud.execute_cursor_cloud(
+                self._record(node_id="cfg-miss", task_id="cfg-miss"),
+                placement="claude_cloud",
+                ledger=ledger_miss,
+                config_dir=missing_cfg,
+                now=1700000000.0,
+            )
+        self.assertEqual((res_miss.status, res_miss.submitted, res_miss.slot_kept, res_miss.exit_code), ("before_submit_point", False, False, 16))
+        self.assertFalse(record_path.exists(), "fake claude CLI must not be launched when checkout is missing")
+        events = ledger_miss.read_events()
+        self.assertFalse(any(ev.get("type") in ("submit", "unknown_submitted") for ev in events), events)
+        self.assertTrue(any(ev.get("type") == "receipt" and ev.get("state") == "before_submit_point" for ev in events), events)
