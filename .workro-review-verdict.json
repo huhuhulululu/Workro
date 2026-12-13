@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "f1a87bbc0e33633e76d128bf424e8f35ad97362b",
+  "tip": "0eca280c57215f89c657dd41f5eadba782b9fccb",
+  "diff_sha256": "58b1086c633b1de87ae2080dec0a4cae772977b6d544683bc2070f014f9aaaa9",
+  "verdict": "Reject. [P1] src/workro/plan_check.py:335 and :416 infer the checkout from spec file locations instead of the checkout configured for workro-run --repo. I ran the batch entry point with specs outside Git and a configured target checkout containing tests/test_a.py. Both workers launched even though a spec omitted verify and excluded its companion test. [P1] src/workro/plan_check.py:304 and :309 skip the supported shared_resources object form. An incomparable node declaring {\"kind\":\"generated_artifact\",\"name\":\"build/out.txt\"} can run alongside a node owning build/out.txt. The batch entry point rejected the equivalent generated_artifact:build/out.txt string and launched all workers for the object form."
+}
