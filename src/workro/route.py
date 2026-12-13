@@ -295,21 +295,22 @@ def _placement_rule_reason(lane, *, restricted, constraint, node_type, orca_remo
         return "local_only"
     if not restricted and constraint.startswith("host:") and placement != constraint[5:]:
         return "placement_constraint"
-    if placement == "vm_pro" and node_type == "implement":
-        return VM_IMPLEMENT_EXCLUSION
-    if placement == "vm_pro" and node_type not in ("test", "accept", "review"):
-        return "unsupported_vm_node_type"
-    if node_type == "review" and not _review_placement_deliverable(lane, orca_remote_cfg):
+    if node_type == "review" and (placement == "vm_pro" or not _review_placement_deliverable(lane, orca_remote_cfg)):
         return "review_placement_not_deliverable"
+    return vm_placement_refusal(placement, node_type)
+
+def vm_placement_refusal(placement, node_type):
+    if placement == "vm_pro":
+        return {"implement": VM_IMPLEMENT_EXCLUSION, "review": "vm_review_not_routed",
+                "vm_accept": None}.get(node_type, "unsupported_vm_node_type")
+    if node_type == "vm_accept":
+        return "vm_accept_requires_vm_pro"
     return None
 
-def _keyless_vm_lane(lane):
-    return lane.get("placement") == "vm_pro" and lane.get("key") == "none"
-
-def _provider_gated_vm_lane(lane):
-    """Instabox's keyless entry selects a free account and checks its capacity at acquire."""
-    return (_keyless_vm_lane(lane) and lane.get("account_lane") == "instabox"
-            and "account_ref" not in lane)
+def _vm_accept_lane(lane):
+    return (lane.get("placement") == "vm_pro" and lane.get("id") == "instabox-vm"
+            and lane.get("agent") == "vm" and lane.get("submit_point") == "lease acquired"
+            and lane.get("key") == "none" and lane.get("account_lane") == "instabox" and "account_ref" not in lane)
 
 def _priority(obj):
     val = obj.get("priority", 999)
@@ -1124,7 +1125,7 @@ def _unqualified_for_node(routing, lanes, node_type):
         scoped_lanes = None
     return _partition_launch_models({"ratings": scoped}, scoped_lanes)[1]
 
-def load_config(config_dir=None, example_dir=None, env=None, *, enforce_launch_qualification=True):
+def load_config(config_dir=None, example_dir=None, env=None, *, enforce_launch_qualification=True, model_free=False):
     """Load operator routing config and expose the first unreadable required file.
 
     Catalog-wide launch qualification stays on for preflight. The CLI route command
@@ -1133,7 +1134,7 @@ def load_config(config_dir=None, example_dir=None, env=None, *, enforce_launch_q
     from .readings import load_readings_map
 
     config = {}
-    for name in ("routing", "lanes", "limits"):
+    for name in (("lanes", "limits") if model_free else ("routing", "lanes", "limits")):
         try:
             config[name] = load_json_config( f"{name}.json", config_dir=config_dir, example_dir=example_dir, env=env,
                 fallback_to_example=example_dir is not None, required=True, )
@@ -1158,6 +1159,8 @@ def load_config(config_dir=None, example_dir=None, env=None, *, enforce_launch_q
     except ConfigFileError as exc:
         return {"reason": str(exc)}
     config["repo_policy"] = load_repo_policy(config_dir=local_dir, example_dir=example_dir, settings=config["settings"])
+    if model_free:
+        return config
     readings_map = load_readings_map(local_dir / "readings-map.json")
     if not readings_map.get("valid"):
         return {"reason": readings_map.get("reason", "invalid readings-map.json")}
@@ -1837,6 +1840,47 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placemen
             return f"repo_local_only_no_local_lane ({repo_name or repo}: {non_local})"
     return None
 
+def _route_vm_accept(node, config, now, constraint, excluded_lanes, lane_loads, plane_loads, stop):
+    lanes = config.get("lanes")
+    if not _valid_lanes_config(lanes):
+        return stop("invalid_lanes_config")
+    error, stage = _resolve_stage_constraint(node, lanes)
+    if error:
+        return stop(error)
+    policy = parse_repo_policy(config.get("repo_policy"), config.get("legacy_repo_policy"))
+    if config.get("legacy_repo_policy", policy) is None or not may_egress(parse_node_egress(node, lanes), policy, parse_stage_register(lanes)):
+        return stop("data_level_local_only")
+    matched = lanes["lanes"]
+    if constraint and constraint[0] != "any":
+        error, matched = _resolve_run_constraint_lanes(constraint, matched)
+        if error:
+            return stop(error)
+    limits = config.get("limits")
+    lane_caps, valid = _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)
+    plane_caps, error = _parse_plane_caps(limits)
+    if error or not valid:
+        return stop(error or "invalid threshold in limits.json")
+    lane_loads = lane_loads if isinstance(lane_loads, Mapping) else {}
+    vm_load = (_positive_count(plane_loads, "vm") if isinstance(plane_loads, Mapping) else
+               sum(_positive_count(lane_loads, lane["id"]) for lane in lanes["lanes"] if _plane_of(lane["placement"]) == "vm"))
+    excluded = []
+    for lane in matched:
+        lid = lane["id"]
+        reason = _placement_rule_reason(lane, restricted=False, constraint=stage, node_type="vm_accept", orca_remote_cfg=None)
+        if not reason:
+            reason = _or_reason(
+                lambda: "invalid_vm_accept_lane" if not _vm_accept_lane(lane) else None,
+                lambda: "previous_attempt_failed" if lid in excluded_lanes else None,
+                lambda: "lane_paused" if _lane_paused(lane, _time(now)) else None,
+                lambda: "lane_inflight_cap" if _positive_count(lane_loads, lid) >= lane_caps.get(lid, math.inf) else None,
+                lambda: "plane_inflight_cap" if vm_load >= plane_caps["vm"] else None,
+            )
+        if not reason:
+            return {**{key: lane[key] for key in ("placement", "agent", "entry", "submit_point", "reject_codes")},
+                    "lane_id": lid, "single_legal_candidate": True, "task_id": node.get("id"), "excluded": excluded}
+        excluded.append(_row(lid, reason))
+    return stop("no_legal_candidate", excluded)
+
 def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(),
           review_excluded_families=(), required_reviewer_families=None,
           placement_constraint=None, inflight_by_plane=None, writer_stickiness=None):
@@ -1880,6 +1924,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
 
     if not isinstance(config, dict):
         config = {}
+    if node_type == "vm_accept":
+        return _route_vm_accept(node, config, now, run_constraint, excluded_lanes, inflight_by_lane, inflight_by_plane, stop)
 
     raw_lanes_cfg = config.get("lanes")
     if data_level_local_only:
@@ -2121,11 +2167,6 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 excluded.append(_row(label, reason))
                 continue
 
-            if _provider_gated_vm_lane(lane):
-                candidates.append((rating, lane, {"account": "provider-selected", "paid": False},
-                                   None, norm_model, norm_effort, tier_excess))
-                continue
-
             group_accounts = [a for a in accounts if isinstance(a, dict) and a.get("group") == rating_group]
 
             expected_account_lane = _norm_str(lane.get("account_lane")) if "account_lane" in lane else rating_agent
@@ -2139,7 +2180,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             if not lane_accounts:
                 excluded.append(_row(label, "account_reading_missing"))
                 continue
-            skips_key_allow = lane.get("key") == "direct" or _keyless_vm_lane(lane)
+            skips_key_allow = lane.get("key") == "direct"
             pair_survived = False
 
             for account in lane_accounts:

@@ -257,14 +257,14 @@ class GraphValidationRulesTests(unittest.TestCase):
 
     # --- Rule 4 & Type Enum ---
     def test_rule4_readonly_nodes_must_have_empty_owned_files(self):
-        for ro_type in ("review", "diagnose", "host_accept", "merge", "replay"):
+        for ro_type in ("review", "diagnose", "host_accept", "merge", "replay", "vm_accept"):
             with self.assertRaises(GraphError):
                 validate_graph([make_node("n1", ["src/x.py"], typ=ro_type)])
 
     def test_node_type_enum_enforced(self):
         self.assertEqual(
             NODE_TYPES,
-            frozenset({"implement", "review", "diagnose", "host_accept", "merge", "replay"}),
+            frozenset({"implement", "review", "diagnose", "host_accept", "merge", "replay", "vm_accept"}),
         )
         for bad_type in ("conflict", "prep", "unknown", "", None, 42):
             with self.assertRaises(GraphError) as ctx:

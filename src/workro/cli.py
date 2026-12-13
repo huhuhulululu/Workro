@@ -41,7 +41,7 @@ HANDOVER = {
     "type": "dict",
     "keys": {
         "item_ref": TEXT, "repo": TEXT, "acceptance": NODE["optional"]["acceptance"], "handed_at": TEXT,
-        "kind": {"type": "str", "enum": {"review", "implement", "diagnose"}},
+        "kind": {"type": "str", "enum": {"review", "implement", "diagnose", "vm_accept"}},
         "data_level": NODE["optional"]["data_level"],
     },
     "optional": {
@@ -315,7 +315,7 @@ def _project_node_for_route(node, handover_record, handover_event, config, *, in
 
 
 def _ensure_default_stages(node, kind):
-    if "stages" not in node and "stage" not in node and kind in ("review", "implement"): node["stages"] = [{"name": "review" if kind == "review" else "build"}]
+    if "stages" not in node and "stage" not in node and kind in ("review", "implement", "vm_accept"): node["stages"] = [{"name": "review" if kind == "review" else "build"}]
 
 
 def _handover_repo_from_event(event):
@@ -662,6 +662,10 @@ def main(argv=None, runner=None, gateway_runner=None):
                     or (record["kind"] != "review" and ("risk_tier" not in record or "review_role" in record))
                     or any("review_role" in node and node["type"] != "review" for node in record.get("draft_split", ()))):
                 raise ValueError("invalid handover")
+            if record["kind"] == "vm_accept" and (not vm_adapter.vm_accept_sha(record.get("base_sha"))
+                    or not vm_adapter.valid_vm_verify_commands(record["acceptance"])
+                    or any(workro_dispatch.exec_local._contains_secret_shape(command) for command in record["acceptance"])):
+                raise ValueError("invalid vm_accept handover")
             existing_item_refs, existing_split_ids = _handover_item_refs_and_split_ids(events, ledger.state_dir)
             new_item_ref = str(record["item_ref"])
             new_split_ids = _id_set(record.get("draft_split"))
@@ -839,7 +843,8 @@ def main(argv=None, runner=None, gateway_runner=None):
                     ledger.state_dir,
                     scheduler.nodes,
                 )
-                config = load_config(enforce_launch_qualification=False)
+                model_free = node.get("type") == "vm_accept"
+                config = load_config(enforce_launch_qualification=False, **({"model_free": True} if model_free else {}))
                 if not isinstance(config, dict):
                     return _route_excluded("invalid_routing_config")
                 if "reason" in config:
@@ -851,16 +856,18 @@ def main(argv=None, runner=None, gateway_runner=None):
                     if args.codex_rewrite:
                         from .types import VALID_FAMILIES
                         route_input["excluded_writer_families"] = sorted(VALID_FAMILIES - {"openai"})
-                gateway_exec = gateway_runner if gateway_runner is not None else runner
-                try:
-                    provider = keyallow.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"], runner=gateway_exec, settings=config.get("settings"))
-                except ConfigFileError as exc: return _route_excluded(str(exc))
-                snapshot_kwargs = {"key_allow_provider": provider}
-                if "limits" in config: snapshot_kwargs["parsed_limits"] = readings.parse_limits(config["limits"])
-                if runner is not None: snapshot_kwargs["run_cmd"] = runner
-                snapshot = readings.snapshot(**snapshot_kwargs)
-                if isinstance(snapshot, dict) and "reason" in snapshot: return _route_excluded(snapshot["reason"])
-                if not isinstance(snapshot, dict) or not isinstance(snapshot.get("taken_at"), str) or not snapshot["taken_at"]: raise ValueError("fresh snapshot required")
+                snapshot = {}
+                if not model_free:
+                    gateway_exec = gateway_runner if gateway_runner is not None else runner
+                    try:
+                        provider = keyallow.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"], runner=gateway_exec, settings=config.get("settings"))
+                    except ConfigFileError as exc: return _route_excluded(str(exc))
+                    snapshot_kwargs = {"key_allow_provider": provider}
+                    if "limits" in config: snapshot_kwargs["parsed_limits"] = readings.parse_limits(config["limits"])
+                    if runner is not None: snapshot_kwargs["run_cmd"] = runner
+                    snapshot = readings.snapshot(**snapshot_kwargs)
+                    if isinstance(snapshot, dict) and "reason" in snapshot: return _route_excluded(snapshot["reason"])
+                    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("taken_at"), str) or not snapshot["taken_at"]: raise ValueError("fresh snapshot required")
                 instant = datetime.now(timezone.utc)
                 now = instant.isoformat()
                 config = plane_status.routing_config(config, events, instant.timestamp(), ledger.state_dir)
@@ -883,7 +890,9 @@ def main(argv=None, runner=None, gateway_runner=None):
                     family = infer_family_from_model(result.get("model"))
                     if family in review_excluded_families: return _route_excluded("no_eligible_reviewer_family")
                     if family is None or family != result.get("family"): return _route_excluded("no_legal_candidate")
-                event = {"type": "route", "node": args.node_id, **{key: result[key] for key in ("placement", "agent", "model", "effort", "account", "family", "single_legal_candidate")}, "reason": "routed"}
+                fields = ("placement", "agent", "single_legal_candidate")
+                if not model_free: fields += ("model", "effort", "account", "family")
+                event = {"type": "route", "node": args.node_id, **{key: result[key] for key in fields}, "reason": "routed"}
                 if "launch_model" in result: event["launch_model"] = result["launch_model"]
                 lane_id = result.get("lane_id")
                 if isinstance(lane_id, str) and lane_id.strip(): event["lane"] = lane_id.strip()

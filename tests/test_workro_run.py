@@ -1376,6 +1376,31 @@ class WorkroRunDagTests(unittest.TestCase):
         self.assertEqual(planned_d["reason"], 'depends_on=["b", "c"]')
         self.assertEqual(planned_d["sample_ref"], "dag-fixture-1")
 
+    def test_vm_accept_depends_on_implement_and_dispatches_the_published_sha(self):
+        seen = []
+        sha = "1" * 40
+        def writer(args, *_argv, **_kwargs):
+            self.assertEqual(args.title, "writer")
+            ledger.Ledger(str(self.state)).append(dict(type="pr_opened", status="opened", node=f"{args.run_id}-impl",
+                                                        repo=REPO_KEY, sha=sha))
+            seen.append("writer")
+        def operator(cmd, env, *_args, **_kwargs):
+            verb = cmd[3]
+            seen.append(verb)
+            if verb == "intake-handover":
+                handover = json.loads(Path(cmd[4]).read_text())
+                self.assertEqual((handover["kind"], handover["base_sha"], handover["acceptance"]),
+                                 ("vm_accept", sha, ["make test"]))
+            if verb == "next":
+                return {"node": env["WORKRO_NEXT_NODE"]}
+            if verb in ("route", "dispatch"):
+                self.assertEqual(cmd[cmd.index("--placement") + 1], "vm_pro")
+            return {"status": "completed"}
+        with patch.dict(self.driver, {"run_json": operator}):
+            self.run_batch({"verify": {**_depends_on("writer"), "type": "vm_accept", "allowed_files": [],
+                                       "verify": ["make test"]}, "writer": {}}, writer, 0)
+        self.assertEqual(seen, ["writer", "intake-handover", "plan", "next", "route", "dispatch"])
+
     def test_ready_child_runs_while_an_unrelated_root_is_still_running(self):
         roots_started = Barrier(2, timeout=5)
         child_started = Event()

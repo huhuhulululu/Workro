@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
 import json
 import os
 import re
+import shutil
 import stat
 import tempfile
+import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import accept, cursor_cloud, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, vm_adapter
@@ -212,14 +215,15 @@ def find_bound_submit_and_receipt(
 
 
 def _consume_route(
-    events: Sequence[Mapping[str, Any]], node_id: str, fence: int, claim_idx: int, overrides: Mapping[str, Optional[str]]
+    events: Sequence[Mapping[str, Any]], node_id: str, fence: int, claim_idx: int, overrides: Mapping[str, Optional[str]], *, model_free=False
 ) -> Tuple[int, Optional[Mapping[str, Any]], Optional[Dict[str, Any]], Optional[str]]:
     ridx, rev = latest_route_event(events, node_id)
     if rev is None: return _route_fail("missing_route")
     if rev.get("fence") != fence or ridx <= claim_idx: return _route_fail("stale_route_fence")
-    for field in REQUIRED_ROUTE_FIELDS:
+    fields = REQUIRED_ROUTE_FIELDS[:3] if model_free else REQUIRED_ROUTE_FIELDS
+    for field in fields:
         if not exec_local._is_canonical_str(rev.get(field)): return _route_fail(f"missing_route_{field}")
-    consumed: Dict[str, Any] = {f: rev[f] for f in REQUIRED_ROUTE_FIELDS}
+    consumed: Dict[str, Any] = {f: rev[f] for f in fields}
     if "launch_model" in rev:
         if not exec_local.valid_launch_model(rev["launch_model"], rev["model"]): return _route_fail("invalid_launch_model")
         consumed["launch_model"] = rev["launch_model"]
@@ -230,7 +234,7 @@ def _consume_route(
         if err is not None or not plan: return _route_fail("invalid_review_plan")
         consumed["review_plan"] = plan
     for key, val in overrides.items():
-        if val is not None and val != consumed[key]: return _route_fail(f"route_{key}_mismatch")
+        if val is not None and val != consumed.get(key): return _route_fail(f"route_{key}_mismatch")
     return ridx, rev, consumed, None
 
 
@@ -635,13 +639,14 @@ def validate_batch_specs(specs: Sequence[Tuple[int, str, Mapping[str, Any]]], re
     nodes: List[Dict[str, Any]] = []
     for _, filename, spec in specs:
         nid = spec["id"] if "id" in spec else (filename if Path(filename).name in dup_bases else Path(filename).name)
+        vm_accept = spec.get("type") == "vm_accept"
         if nid in id_to_file: raise ValueError(f"batch conflict: duplicate spec id {nid!r} ({id_to_file[nid]}, {filename})")
         id_to_file[nid] = filename
         nodes.append({
             "id": nid,
-            "type": "implement",
+            "type": "vm_accept" if vm_accept else "implement",
             "repo": repo,
-            "owned_files": list(spec["allowed_files"]),
+            "owned_files": list(spec.get("allowed_files", ())) if vm_accept else list(spec["allowed_files"]),
             "shared_resources": spec.get("shared_resources"),
             "source": {"plan_sha256": "0" * 64, "approval": "batch-validation"},
             "hard_deps": spec.get("hard_deps"),
@@ -751,130 +756,180 @@ def _dispatch_outcome(result: Any) -> str:
     return "refused"
 
 
-def _vm_lane(consumed, handover, node, events):
-    if node["type"] == "implement": return None, route.VM_IMPLEMENT_EXCLUSION
-    if node.get("data_level", "normal") != "normal" or remote_dispatch._is_restricted(handover, node, events, node["id"]):
-        return None, "data_level_local_only"
-    doc, error = _policy_doc("lanes.json")
-    if error: return None, "invalid_lanes_config"
+def _verification_results(run, sha, count):
+    if not run or run.status != "exited" or run.exit_code != 0 or run.truncated or run.invalid_utf8:
+        return []
+    doc, error = accept._loads_json_strict(run.stdout)
+    results = doc.get("results") if not error and isinstance(doc, dict) and doc.get("sha") == sha else None
+    if not isinstance(results, list) or len(results) != count:
+        return []
+    for result in results:
+        if (not isinstance(result, dict) or result.keys() != {"exit_code", "duration_ms", "output_tail"}
+                or type(result["exit_code"]) is not int or not -255 <= result["exit_code"] <= 255
+                or type(result["duration_ms"]) is not int or not 0 <= result["duration_ms"] <= 3_600_000
+                or not isinstance(result["output_tail"], str)):
+            return []
+        text = remote_dispatch._scrub_stderr_tail(result["output_tail"], limit=1024)
+        text = remote_dispatch._truncate_utf8_bytes(text, 1024)
+        try:
+            _ledger._validate_scalar("output_tail", text, "output_tail", None)
+        except _ledger.LedgerError:
+            text = "[redacted]"
+        result["output_tail"] = text
+    return results
+
+
+def _vm_handover_binding(ctx, state_dir, spec_file, load_record):
+    """Bind the supplied handover to the admitted ledger record before staging commands."""
+    from . import cli
+
+    handover = ctx["handover"]
     try:
-        lane = exec_local._parse_lanes_config_doc(doc).get(consumed["lane"])
-    except exec_local.ExecLocalError as exc:
-        return None, exc.code
-    if not lane or lane.placement != "vm_pro" or lane.status != "live": return None, "invalid_lane"
-    if lane.agent != consumed["agent"] or (lane.lane_id, lane.agent) not in (("instabox-vm", "vm"), ("grok-vm", "grok")):
-        return None, "invalid_agent"
-    row = next(item for item in doc["lanes"] if item["id"] == lane.lane_id)
-    if node["type"] == "review" and row.get("allow_review") is not True: return None, "vm_review_not_routed"
-    if node["type"] != "review": return None, "unsupported_vm_node_type"
-    return row, None
+        supplied, error = accept._loads_json_strict(read_regular_text(spec_file))
+        record = load_record(handover, state_dir)
+        if error or not cli.validate(supplied, cli.HANDOVER):
+            return None, None
+        if record["kind"] != "implement":
+            supplied.pop("source", None)
+        expected = dict(record, repo=handover["repo"], handed_at=handover["timestamp"])
+        if "risk" in handover:
+            expected["risk_tier"] = handover["risk"]
+        digest = hashlib.sha256(cli._ascii(expected, sort=True).encode()).hexdigest()
+        if (hashlib.sha256(cli._ascii(supplied, sort=True).encode()).hexdigest() != digest
+                or record["acceptance"] != handover["acceptance"]):
+            return None, None
+        if handover.get("split_sha256"):
+            binding = _rfind(ctx["events"], lambda ev: ev.get("type") == "graph_accepted" and ev.get("node") == handover["node"])
+            nodes = cli._nodes_from_handover(handover, state_dir, record=record)
+            if binding < 0 or cli._accepted_plan_digest(ctx["events"][binding]) != cli._plan_content_digest(handover, nodes, record):
+                return None, None
+        return record, digest
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
 
 
-def _execute_vm(record, *, cfg, lane, ledger, node, now, timeout_s, recheck, unlock):
-    def result(status, reason, **fields):
-        return exec_local._result_from_dispatch(record, status=status, reason=reason, slot_kept=False,
-            submitted=submit is not None, submit_point="lease acquired", **fields)
+def _vm_accept_egress(ctx, record, lane):
+    from . import cli
 
-    submit = None
-    if cfg is None: return result("rejected", "missing_exec_config", retryable=False)
-    repo = cfg.repos.get(record.target_repo_key)
-    url = cfg.repo_push_urls.get(record.target_repo_key)
-    if not repo: return result("rejected", "missing_repo", retryable=False)
-    if not accept._is_valid_push_url(url): return result("rejected", "missing_push_url", retryable=False)
+    config = route.load_config(model_free=True, enforce_launch_qualification=False)
+    lanes = config.get("lanes")
+    if not route._valid_lanes_config(lanes):
+        return "invalid_lanes_config"
+    if "reason" in config:
+        return "invalid_vm_config"
+    projected = cli._project_node_for_route(ctx["node"], record, ctx["handover"], config)
+    if policy.local_only(projected, config.get("repo_policy"), lanes_cfg=lanes):
+        return "data_level_local_only"
+    error, stage = route._resolve_stage_constraint(projected, lanes)
+    current_lane = next((row for row in lanes["lanes"] if row["id"] == lane["id"]), {})
+    if not route._vm_accept_lane(current_lane):
+        return "invalid_vm_accept_lane"
+    return error or route._placement_rule_reason(current_lane, restricted=False, constraint=stage,
+                                                  node_type="vm_accept", orca_remote_cfg=None)
+
+
+def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_record, timeout_s, now, unlock):
+    from . import plane_status
+
+    node, handover, events = ctx["node"], ctx["handover"], ctx["events"]
+    if remote_dispatch._is_restricted(handover, node, events, node["id"]):
+        return _refuse_dispatch("data_level_local_only")
+    record, digest = _vm_handover_binding(ctx, ledger.state_dir, spec_file, load_record)
+    if record is None:
+        return _refuse_dispatch("vm_handover_digest_mismatch")
+    if any(key in route_ev for key in ("model", "launch_model", "family", "effort", "account")):
+        return _refuse_dispatch("invalid_vm_route")
+    doc, error = _policy_doc("lanes.json")
+    if error or not route._valid_lanes_config(doc):
+        return _refuse_dispatch("invalid_lanes_config")
+    lane = next((row for row in doc["lanes"] if row["id"] == consumed["lane"]), {})
+    if not route._vm_accept_lane(lane) or route._lane_not_live(lane) or consumed["agent"] != lane["agent"]:
+        return _refuse_dispatch("invalid_vm_accept_lane")
+    if error := plane_status.dispatch_block(events, route_ev, exec_local._resolve_now(now), ledger.state_dir):
+        return _refuse_dispatch(error)
+    total_cap, placement_caps, lane_caps, error = _load_all_inflight_caps()
+    if error:
+        return _refuse_dispatch(error)
+    if _inflight_cap_exceeded(events, "vm_pro", total_cap, placement_caps, consumed["lane"], lane_caps):
+        return _refuse_dispatch("workro_inflight_cap")
+    inflight, _ = _resolve_inflight_entries(events)
+    if unresolved_write_ahead(events, node["id"]) or any(row["node"] == node["id"] for row in inflight):
+        return _refuse_dispatch("prior_attempt_pending_submit")
+    sha, commands, repo = vm_adapter.vm_accept_sha(node.get("base_sha")), record["acceptance"], node.get("repo")
+    budget = timeout_s or lane.get("timeout_s", vm_adapter.VM_WRITER_DEFAULT_DEADLINE_S)
+    if not vm_adapter._valid_timeout(budget):
+        return _refuse_dispatch("invalid_vm_config")
     image = lane.get("image")
-    if "image" in lane and not vm_adapter.valid_vm_image(image):
-        return result("rejected", "invalid_vm_image", retryable=False)
-    suite = lane.get("suite_cmd", "workro-vm-writer task.json")
-    if not exec_local._is_canonical_str(suite) or "\x00" in suite or exec_local._contains_secret_shape(suite):
-        return result("rejected", "invalid_suite_cmd", retryable=False)
-    metadata = {"repo": record.target_repo_key, "base": record.base_sha, "type": record.node_type,
-                "owned_files": record.owned_files, "spec": record.spec_text, "model": record.launch_model or record.model,
-                "effort": record.effort}
-    if record.node_type == "review":
-        writer_submit, receipt = exec_local._bound_writer_completed_pair(ledger.read_events(), ledger.state_dir, record.node_id)
-        tip = accept._normalize_git_sha(receipt.get("commit")) if receipt else None
-        if not tip or writer_submit.get("repo") != record.target_repo_key or record.tip_sha not in (None, tip):
-            return result("rejected", "review_tip_mismatch", retryable=False)
-        digest, diff, error = accept.compute_diff_sha256(repo, record.base_sha, tip)
-        if error or record.diff_sha256 not in (None, digest): return result("rejected", "review_diff_hash_mismatch", retryable=False)
-        metadata.update(tip=tip, diff_sha256=digest, diff=diff)
-        record = replace(record, tip_sha=tip, diff_sha256=digest)
-
-    def clock():
-        return exec_local._resolve_now(now)
-
-    started = clock()
-    budget = timeout_s or lane.get("timeout_s") or vm_adapter.VM_WRITER_DEFAULT_DEADLINE_S
-    attempt = vm_adapter.Attempt(record.lane, record.node_id, record.attempt_id, record.base_sha, started + budget, started)
+    if image is not None and not vm_adapter.valid_vm_image(image):
+        return _refuse_dispatch("invalid_vm_image")
+    repos, error = _policy_doc("local-exec.json")
+    repo_path = (repos.get("repos") or {}).get(repo) if not error and isinstance(repos.get("repos"), dict) else None
+    if not isinstance(repo_path, str) or not os.path.isabs(repo_path):
+        return _refuse_dispatch("missing_repo")
+    if not vm_adapter.valid_vm_verify_commands(commands) or any(exec_local._contains_secret_shape(cmd) for cmd in commands):
+        return _refuse_dispatch("invalid_verify_commands")
+    state = ctx["state"]
+    identity = dict(node=node["id"], graph=ctx["task_id"], node_type="vm_accept", placement="vm_pro",
+                    lane=lane["id"], agent=lane["agent"], attempt=state["attempt"], fence=state["fence"], repo=repo, sha=sha,
+                    plan_digest=digest)
 
     def event(kind, **fields):
-        return remote_dispatch._event(record, "vm_pro", clock(), kind, **fields)
+        return dict(identity, type=kind, timestamp=exec_local._resolve_now(now), **fields)
+
+    submitted = False
 
     def on_submit():
-        nonlocal submit
-        if error := recheck(): return error
-        row = event("submit", state="submitted", status="submitted", sample_ref=attempt.attempt_token)
-        ledger.append(row)
-        submit = row
+        nonlocal submitted
+        if error := _vm_accept_egress(ctx, record, lane):
+            return error
+        if not ctx["scheduler"].heartbeat(node["id"], lease_seconds=budget + 30, now=now, fence=state["fence"]):
+            return "stale_fence_at_submit"
+        ledger.append(event("submit", state="submitted", status="submitted", sample_ref=task_id))
+        submitted = True
         unlock()
-        return None
 
-    try:
-        lease = vm_adapter.VMLeaseAdapter(env=dict(os.environ, PROVIDER_REPO=repo), env_allowlist=vm_adapter.KEYLESS_ENV_ALLOWLIST)
-        writer = vm_adapter.VMWriterAdapter(lease_adapter=lease)
-        with tempfile.TemporaryDirectory(prefix="workro-vm-task-") as directory:
-            archive = vm_adapter.prepare_keyless_task(directory, repo, record.tip_sha or record.base_sha, metadata,
-                                                      git_cmd=cfg.git_cmd, timeout=min(60, budget))
-            if error := recheck(): return result("rejected", error, retryable=False)
-            outcome = writer.execute(attempt, task=dict(node, spec_text=record.spec_text), branch_out=record.branch,
-                base_repo=repo, push_url=url, fence=record.fence, owned_files=record.owned_files, git_cmd=cfg.git_cmd,
-                image=image, provider="instabox" if route._provider_gated_vm_lane(lane) else None,
-                push_credential=cfg.push_credential, credential_repo_roots=tuple(cfg.repos.values()),
-                extra_run_args=["--tarball", archive, "--suite-cmd", suite], now_fn=clock, on_submit=on_submit)
-    except (OSError, ValueError) as exc:
-        reason = "vm_archive_failed" if str(exc) == "vm_archive_failed" else "vm_entry_failed"
-        outcome = vm_adapter.VMWriterResult("failed", reason, fallthrough=True)
-
-    reason = outcome.reason
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", reason) or not _safe_optional_ledger_str("reason", reason):
-        reason = "vm_entry_failed"
-    if submit is None:
-        if error := recheck(): return result("rejected", error, retryable=False)
-        row = event("receipt", state="before_submit_point", status="submit_not_started", reason=reason)
-        ledger.append(row)
-        return result("before_submit_point", reason, retryable=outcome.fallthrough, receipt=row)
-
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="workro-vm-accept-") as directory:
+        try:
+            archive = vm_adapter.prepare_vm_accept(directory, repo, sha, commands)
+            task_id = vm_adapter.build_vm_task_id(node["id"], attempt=state["attempt"], fence=state["fence"])
+            lease = vm_adapter.VMLeaseAdapter(env=dict(os.environ, PROVIDER_REPO=repo_path), env_allowlist=vm_adapter.KEYLESS_ENV_ALLOWLIST)
+            lease._validated_entry()
+        except (ValueError, OSError) as exc:
+            reason = str(exc) if str(exc) in {"invalid_vm_repo", "invalid_vm_sha", "invalid_verify_commands"} else "vm_entry_failed"
+            return _refuse_dispatch(reason)
+        if error := _vm_accept_egress(ctx, record, lane):
+            return _refuse_dispatch(error)
+        ledger.append(event("claim", state="write_ahead", status="write_ahead", reason="vm_acquire"))
+        run, reason, _ = vm_adapter.run_vm_accept(lease, task_id, archive, budget, on_submit, image=image)
     with ledger.exclusive_lock():
-        if not outcome.released:
-            row = event("unknown_submitted", state="unknown_submitted", status="needs_you",
-                        reason="vm_release_unconfirmed", sample_ref=attempt.attempt_token)
+        snap = ctx["scheduler"]._replay_locked()
+        current = snap["states"][node["id"]]
+        if (not current["active"] or current["done"] or current["unknown_submitted"]
+                or (current["attempt"], current["fence"]) != (state["attempt"], state["fence"])):
+            return _refuse_dispatch("stale_fence_at_receipt" if submitted else reason)
+        if submitted:
+            bound = snap["active_submits"].get(node["id"])
+            if not bound or _pick(bound, _SUBMIT_PROJECTION) != _pick(dict(identity, sample_ref=task_id), _SUBMIT_PROJECTION):
+                return _refuse_dispatch("stale_fence_at_receipt")
+        if reason in ("vm_acquire_unconfirmed", "vm_release_unconfirmed"):
+            row = event("unknown_submitted", state="unknown_submitted", status="needs_you", reason=reason, sample_ref=task_id)
             ledger.append(row)
-            return exec_local._result_from_dispatch(record, status="unknown_submitted", submitted=None, retryable=False,
-                slot_kept=True, reason=row["reason"], dispatch_id=attempt.attempt_token, receipt=row)
-        report = commit = None
-        if record.node_type == "review" and outcome.status == "reviewed":
-            raw = outcome.review_output or ""
-            doc, _ = accept._loads_json_strict(raw)
-            verdict, _, _ = accept._validate_strict_verdict(doc, expected_binding=(record.target_repo_key, record.base_sha, record.tip_sha))
-            if verdict and verdict["diff_sha256"] == record.diff_sha256:
-                report, error = remote_dispatch._commit_recorded_verdict(ledger, record, submit, raw.encode("utf-8"))
-                reason = error or ("ok" if verdict["verdict"].lower() in accept.PASSING_VERDICTS else "review_no_go")
-            else: reason = "invalid_review_verdict"
-        elif outcome.status == "succeeded" and vm_adapter.validate_receipt(outcome.receipt, attempt) is None:
-            commit = outcome.receipt.head_sha
-        success = bool(report or commit)
-        status = "completed" if success else "failed"
-        if not success and reason == "ok": reason = "invalid_vm_receipt"
-        row = event("receipt", state=status, status=status, reason=reason, sample_ref=attempt.attempt_token,
-                    exit_code=0 if success else 1, commit=commit or record.tip_sha, report_path=report)
-        if not success and record.node_type == "implement":
-            ledger.append_many([row,
-                event("worker_release", state="released", status="released", reason=reason, sample_ref=attempt.attempt_token),
-                event("release", status="attempt_failed", reason=reason, sample_ref=attempt.attempt_token)])
-        else:
-            ledger.append_terminal_receipt(row)
-        return result(status, reason, retryable=outcome.fallthrough, dispatch_id=attempt.attempt_token,
-                      exit_code=row["exit_code"], receipt=row, report_path=report)
+            return _refuse_dispatch(reason, status="unknown_submitted", receipt=row)
+        if not submitted:
+            row = event("receipt", state="before_submit_point", status="submit_not_started", reason=reason)
+            ledger.append(row)
+            return _refuse_dispatch(reason, status="before_submit_point", receipt=row)
+        results = _verification_results(run, sha, len(commands))
+        passed = bool(results) and all(result["exit_code"] == 0 for result in results)
+        status = "completed" if passed else "failed"
+        reason = "ok" if passed else "verify_failed" if results else reason
+        row = event("receipt", state=status, status=status, reason=reason, sample_ref=task_id,
+                    exit_code=0 if passed else 1, verification_results=results,
+                    usage={"duration_s": time.monotonic() - started})
+        ledger.append_terminal_receipt(row)
+    return (0 if passed else 1), {"dispatched": passed, "submitted": True, "status": status, "reason": reason,
+                                 "dispatch_outcome": "dispatched" if passed else "dispatch_failed", "receipt": row, "route": consumed}
 
 
 def dispatch_node(
@@ -894,27 +949,36 @@ def dispatch_node(
     if placement_constraint is not None:
         pl_err, _ = route.parse_run_placement_constraint(placement_constraint)
         if pl_err is not None: return _refuse_dispatch(pl_err)
-    with ledger.exclusive_lock():
+    with ExitStack() as vm_lock:
+        vm_lock.enter_context(ledger.exclusive_lock())
         ctx, err = load_node_state(
             ledger, node_id, find_node_context,
             require_active=True, reject_done=True, require_claim_reason="node_not_claimed",
         )
         if err or ctx is None: return _refuse_dispatch(err or "unknown_node")
         handover, node, state, task_id = ctx["handover"], ctx["node"], ctx["state"], ctx["task_id"]
+        node_type = node.get("type")
+        model_free = node_type == "vm_accept"
         route_idx, route_ev, consumed, route_err = _consume_route(
             ctx["events"], node_id, state["fence"], ctx["claim_idx"],
-            {"lane": lane_override, "agent": agent_override, "account": account_override, "model": model_override},
+            {"lane": lane_override, "agent": agent_override, "account": account_override, "model": model_override}, model_free=model_free,
         )
         if route_err or consumed is None or route_ev is None: return _refuse_dispatch(route_err or "missing_route")
         if pl_check_err := _check_dispatch_placement(consumed, placement_constraint): return _refuse_dispatch(pl_check_err)
-        node_type = node.get("type")
-        if node_type not in _LOCAL_NODE_TYPES: return _refuse_dispatch("unsupported_local_node_type")
         exec_lane, target_placement = consumed["lane"], consumed["placement"]
-        if target_placement == "vm_pro" and node_type == "implement":
-            return _refuse_dispatch(route.VM_IMPLEMENT_EXCLUSION)
+        if reason := route.vm_placement_refusal(target_placement, node_type): return _refuse_dispatch(reason)
         initial_fence, initial_attempt, initial_events = state["fence"], state["attempt"], ctx["events"]
         if exec_lane in failed_lanes(initial_events, node_id, initial_attempt, fence=initial_fence): return _refuse_dispatch("lane_already_failed", failure_class="pre_submit_failure")
-        if target_placement in ("local", "vm_pro") and node_type in ("implement", "review"):
+        if model_free:
+            sha = vm_adapter.vm_accept_sha(node.get("base_sha"))
+            if sha is None or any(value is not None and vm_adapter.vm_accept_sha(value) != sha for value in (base_sha, tip_sha)):
+                return _refuse_dispatch("invalid_vm_sha")
+            if branch is not None or diff_sha256 is not None:
+                return _refuse_dispatch("invalid_vm_accept_options")
+            return _execute_vm_accept(ledger, ctx, consumed, route_ev, spec_file=spec_file,
+                                      load_record=handover_record_loader, timeout_s=timeout_s, now=now, unlock=vm_lock.close)
+        if node_type not in _LOCAL_NODE_TYPES: return _refuse_dispatch("unsupported_local_node_type")
+        if target_placement == "local" and node_type in ("implement", "review"):
             reason = exec_local.prepare_local_base(node.get("repo"), base_sha or node.get("base_sha"),
                                                   ledger.state_dir, adapt_command_runner(runner))
             if reason: return _refuse_dispatch(reason)
@@ -924,9 +988,6 @@ def dispatch_node(
     inflight_cap, placement_caps, lane_caps, cap_err = _load_all_inflight_caps()
     if cap_err is not None or inflight_cap is None or placement_caps is None or lane_caps is None: return _refuse_dispatch(cap_err or "invalid_config")
     if _inflight_cap_exceeded(initial_events, target_placement, inflight_cap, placement_caps, exec_lane, lane_caps): return _refuse_dispatch("workro_inflight_cap")
-    if target_placement == "vm_pro":
-        vm_lane, error = _vm_lane(consumed, handover, node, initial_events)
-        if error: return _refuse_dispatch(error)
     risk = node.get("risk", "normal")
     allowed_models, models_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
     if models_err is not None or allowed_models is None: return _refuse_dispatch(models_err or "invalid_model_config")
@@ -947,7 +1008,7 @@ def dispatch_node(
     is_rework = bool(node_type == "implement" and last_rework(initial_events, node_id))
     computed_rules_digest, cfg, rules_err = _resolve_dispatch_rules_digest(
         is_non_repo, target_repo_key, cfg, resolved_base=resolved_base,
-        target_placement=target_placement, is_rework=is_rework and target_placement != "vm_pro",
+        target_placement=target_placement, is_rework=is_rework,
     )
     if rules_err is not None: return _refuse_dispatch(rules_err)
     try:
@@ -960,11 +1021,11 @@ def dispatch_node(
             node_type=node_type, family=consumed["family"], fence=initial_fence,
             risk=node.get("risk") or handover.get("risk"), tip_sha=tip_sha, diff_sha256=diff_sha256,
             branch=resolved_branch, rules_digest=computed_rules_digest,
-        ), allowed_models_by_agent=allowed_models, **({"target_placement": "vm_pro"} if consumed["agent"] == "vm" and target_placement == "vm_pro" else {}))
+        ), allowed_models_by_agent=allowed_models)
     except exec_local.ExecLocalError as exc: return _refuse_dispatch(exc.code)
 
     def _recheck_under_lock() -> Optional[str]:
-        current_models, config_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
+        _, config_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
         if config_err: return config_err
         cur, cur_err = load_node_state(ledger, node_id, find_node_context, reject_done=True)
         if cur_err or cur is None: return cur_err or "unknown_node"
@@ -974,16 +1035,9 @@ def dispatch_node(
         if cur_ridx != route_idx or cur_rev != route_ev: return "route_changed_at_submit"
         if pl_recheck_err := _check_dispatch_placement(consumed, placement_constraint): return pl_recheck_err
         if _inflight_cap_exceeded(cur["events"], target_placement, inflight_cap, placement_caps, exec_lane, lane_caps): return "workro_inflight_cap"
-        if target_placement == "vm_pro":
-            if reason := plane_status.dispatch_block(cur["events"], route_ev, datetime.now(timezone.utc).timestamp(), ledger.state_dir): return reason
-            current_lane, error = _vm_lane(consumed, cur["handover"], cur["node"], cur["events"])
-            if error or current_lane != vm_lane: return error or "route_changed_at_submit"
-            if validated.model not in current_models.get(validated.agent, ()): return "invalid_model"
-            if exec_lane in failed_lanes(cur["events"], node_id, initial_attempt, fence=initial_fence): return "lane_already_failed"
-            return exec_local._check_ledger_dispatch_allowed(ledger, validated)
         return None
 
-    if target_placement not in ("local", "vm_pro"):
+    if target_placement != "local":
         cloud_placement = target_placement in cursor_cloud._CLOUD_ROWS
         if cloud_placement and node_type == "review": return _refuse_dispatch("cloud_review_not_routed")
         # A rework checkout must take precedence over the configured remote default base.
@@ -1001,14 +1055,10 @@ def dispatch_node(
     with ExitStack() as locks:
         locks.enter_context(ledger.exclusive_lock())
         if check_err := _recheck_under_lock(): return _refuse_dispatch(check_err)
-        if target_placement != "vm_pro":
-            reason = plane_status.dispatch_block(ledger.read_events(), route_ev, datetime.now(timezone.utc).timestamp(), ledger.state_dir)
-            if reason: return _refuse_dispatch(reason)
+        reason = plane_status.dispatch_block(ledger.read_events(), route_ev, datetime.now(timezone.utc).timestamp(), ledger.state_dir)
+        if reason: return _refuse_dispatch(reason)
         if exec_lane in failed_lanes(ledger.read_events(), node_id, initial_attempt, fence=initial_fence): return _refuse_dispatch("lane_already_failed", failure_class="pre_submit_failure")
-        if target_placement == "vm_pro":
-            result = _execute_vm(validated, cfg=cfg, lane=vm_lane, ledger=ledger, node=node, now=now,
-                                 timeout_s=timeout_s, recheck=_recheck_under_lock, unlock=locks.close)
-        elif target_placement == "local":
+        if target_placement == "local":
             result = exec_local.execute_local(validated, **exec_kwargs)
         else:
             result = exec_fn(validated, placement=target_placement, ledger=ledger, handover=handover, node=remote_node, runner=cmd_runner, now=now, timeout_s=timeout_s, pre_submit_check=_recheck_under_lock)
@@ -1240,6 +1290,63 @@ def reject_for_rework(history, writer, submit, tip, path, review, *, other_revie
 
 def remote_writer_ok(rec: dict, bad: bool) -> bool:
     return not bad and rec.get("status") == "completed" and type(rec.get("exit_code")) is int and rec["exit_code"] == 0
+
+
+def drive_vm_accept(spec_entry, dag, batch, a, history, run_json):
+    """Run the model-free operator commands for a task-spec node."""
+    from . import cli
+
+    index, _, spec = spec_entry
+    rid = f"{batch}-{index}"
+    exec_local._validate_identifier(rid, "run_id")
+    events = history.read_events()
+    if "sha" in spec:
+        sha = vm_adapter.vm_accept_sha(spec["sha"])
+    else:
+        entries, deps = dag
+        writer = deps[spec["id"].strip()][0]
+        writer_node = f"{batch}-{entries[writer][0]}-impl"
+        published = next((event for event in reversed(events) if event.get("type") == "pr_opened"
+                          and event.get("status") == "opened" and event.get("node") == writer_node
+                          and event.get("repo") == a.repo), {})
+        sha = vm_adapter.vm_accept_sha(published.get("sha"))
+    if not sha:
+        raise ValueError(f"{rid}: implement dependency did not publish a commit")
+    cfg_dir, sd = str(policy.resolve_config_dir(a.config_dir)), history.state_dir
+    node = f"{rid}-vm-accept"
+    base = [shutil.which("workro") or str(Path(__file__).resolve().parents[2] / "bin" / "workro"), "--state-dir", sd]
+    status = [*base, "status"]
+    env = dict(os.environ, WORKRO_CONFIG_DIR=cfg_dir)
+    handover = {"item_ref": node, "repo": a.repo, "acceptance": spec["verify"], "risk_tier": a.risk,
+                "kind": "vm_accept", "data_level": "normal", "base_sha": sha}
+    path = Path(sd, "runs", rid, f"{node}-handover.json")
+    previous = next((event for event in events if event.get("node") == node and event["type"] == "handover"), None)
+    if previous:
+        recorded = cli._handover_record(previous, sd)
+        if previous.get("repo") != a.repo or any(recorded.get(key) != handover[key] for key in ("base_sha", "acceptance", "data_level", "kind")):
+            raise ValueError(f"{node} already has a different verification handover")
+        _, receipt, bad = latest_node(events, node)
+        if remote_writer_ok(receipt, bad): return True
+        if any(event.get("node") == node and event["type"] in ("submit", "unknown_submitted") for event in events):
+            raise ValueError(f"{node} has a prior VM submission")
+    else:
+        if accept._has_symlink_component(path.parent): raise ValueError(f"unsafe run directory for {node}")
+        accept.write_json(path, dict(handover, handed_at=datetime.now(timezone.utc).isoformat()))
+        run_json([*base, "intake-handover", str(path)], env, cfg_dir, f"intake-handover {node}", status)
+    if not any(event.get("node") == node and event["type"] == "graph_accepted" for event in events):
+        run_json([*base, "plan", node], env, cfg_dir, f"plan {node}", status)
+    if not any(event.get("node") == node and event["type"] == "claim" for event in events):
+        claim = run_json([*base, "next"], dict(env, WORKRO_NEXT_NODE=node), cfg_dir, f"next {node}", status)
+        if claim.get("node") != node: raise ValueError(f"next did not claim {node}")
+    placement = ["--placement", spec.get("placement_constraint", "vm_pro")]
+    run_json([*base, "route", node, *placement], env, cfg_dir, f"route {node}", status, capacity_wait=a.timeout)
+    run_json([*base, "dispatch", node, "--spec-file", str(path), *placement, "--timeout-s", str(a.timeout)],
+             env, cfg_dir, f"dispatch {node}", status, capacity_wait=a.timeout)
+    return True
+
+
+def format_git_failure(proc: Any) -> str:
+    return accept._redact_error_text(proc.stderr.strip() or proc.stdout.strip() or f"rc={proc.returncode}")
 
 
 def format_failure_detail(doc: Mapping[str, Any], proc: Any) -> str:

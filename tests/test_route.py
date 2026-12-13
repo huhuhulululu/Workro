@@ -3553,27 +3553,32 @@ class RouteSpreadTests(unittest.TestCase):
                 self.assertEqual(result["reason"], "no_legal_candidate")
                 self.assertIn({"cand": "instabox-vm/grok-4", "reason": "vm_implement_not_supported"}, result["excluded"])
 
-    def test_keyless_instabox_capacity_is_provider_gated_without_readings(self):
-        lane = dict(_spread_lane("instabox-vm", "grok", "vm_pro", 0), key="none", account_lane="instabox")
-        node, config, snapshot = _spread_env([lane], [])
-        node["type"] = config["routing"]["ratings"][0]["task_type"] = "test"
-        result = route(node, config, snapshot, _SPREAD_NOW)
-        self.assertEqual((result["lane_id"], result["account"]), ("instabox-vm", "provider-selected"))
+    def test_vm_accept_routes_without_models_or_quota_readings(self):
+        _, config, _ = _spread_env([_spread_lane("local-lane", "codex", "local", 0)], [])
+        lane = dict(_spread_lane("instabox-vm", "vm", "vm_pro", 0), key="none", account_lane="instabox",
+                    submit_point="lease acquired")
+        config["lanes"]["lanes"].append(lane)
+        config.pop("routing")
+        node = dict(id="verify-1", type="vm_accept", repo="example/repo", data=node_data(), stage="build")
+        res = route(node, config, {}, _SPREAD_NOW)
+        self.assertEqual((res["placement"], res["agent"], res["lane_id"]), ("vm_pro", "vm", "instabox-vm"))
+        self.assertFalse({"account", "model", "family", "effort"}.intersection(res))
+        self.assertEqual(route(node, config, {}, _SPREAD_NOW, placement_constraint="local")["excluded"],
+                         [{"cand": "local-lane", "reason": "vm_accept_requires_vm_pro"}])
         lane["key"] = "gateway"
-        result = route(node, config, snapshot, _SPREAD_NOW)
-        self.assertEqual(result["excluded"], [{"cand": "instabox-vm/grok-4", "reason": "account_reading_missing"}])
+        self.assertEqual(route(node, config, {}, _SPREAD_NOW, placement_constraint="vm_pro")["excluded"],
+                         [{"cand": "instabox-vm", "reason": "invalid_vm_accept_lane"}])
 
-    def test_no_key_only_bypasses_key_allow_on_vm(self):
-        lane = dict(_spread_lane("candidate", "grok", "vm_pro", 0), key="none")
-        node, config, snapshot = _spread_env([lane], [_spread_account("grok", 80, "acct-grok")])
-        node["type"] = config["routing"]["ratings"][0]["task_type"] = "test"
-        self.assertEqual(route(node, config, snapshot, _SPREAD_NOW)["lane_id"], "candidate")
-        for placement, key in (("local", "none"), ("vm_pro", "gateway")):
-            with self.subTest(placement=placement, key=key):
-                lane.update(placement=placement, key=key)
-                result = route(node, config, snapshot, _SPREAD_NOW)
-                self.assertEqual(result["reason"], "no_legal_candidate")
-                self.assertEqual(result["excluded"], [{"cand": "candidate/grok-4/acct-grok", "reason": "key_not_allowed"}])
+    def test_review_and_generic_test_cannot_route_on_vm(self):
+        lane = dict(_spread_lane("grok-vm", "grok", "vm_pro", 0), key="none", account_lane="instabox")
+        node, config, snapshot = _spread_env([lane], [])
+        for kind, reason in (("review", "review_placement_not_deliverable"), ("test", "unsupported_vm_node_type"),
+                             ("accept", "unsupported_vm_node_type")):
+            with self.subTest(kind=kind):
+                node["type"] = config["routing"]["ratings"][0]["task_type"] = kind
+                node["writer"] = {"actual_family": "openai", "verified": True, "verified_by": "ledger", "status": "verified"}
+                self.assertEqual(route(node, config, snapshot, _SPREAD_NOW, placement_constraint="vm_pro")["excluded"],
+                                 [{"cand": "grok-vm/grok-4", "reason": reason}])
 
     def test_unconstrained_batch_spreads_across_off_machine_planes(self):
         lanes = [
