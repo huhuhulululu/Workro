@@ -12,3 +12,9 @@
 | 本机 | `gemini-app` | `forbidden` |
 
 构建和审阅允许策略选择位置，验证阶段限本机。部署统一使用[主干门禁](deploy.md)，无需配置部署通道。
+
+## Claude 云端派发
+
+在 `WORKRO_CONFIG_DIR/local-exec.json` 中，将 `claude_cloud.dispatch_script` 设为 `scripts/cloud/claude-cloud-dispatch.sh` 的绝对路径，将 `repos["<owner>/<repo>"]` 设为对应本地检出的绝对路径，并在 `repo_push_urls["<owner>/<repo>"]` 配置收集端使用的远端地址。适配器会将当前使用的 `WORKRO_CONFIG_DIR` 传给派发脚本；缺少对应本地检出时，脚本会以提交前退出码失败且不输出回执。
+
+派发进程需能通过 `PATH` 找到 `python3`（3.9 或更新版本）和已登录的 `claude`。脚本只取得会话 ID；分支推送由适配器在收集阶段验证。直接运行脚本时可设置 `DISPATCH_CLAUDE_PAUSED` 暂停；创建 `~/.claude/state/claude-cloud-paused` 也会暂停通过适配器的派发。
