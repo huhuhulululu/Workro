@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "f1a87bbc0e33633e76d128bf424e8f35ad97362b",
+  "tip": "37dc7c26c965a9c0095ab6bb838a0a3a627ce600",
+  "diff_sha256": "5cbe4af831ae39cdf1b839a575108d4e68c8daf671ecf9dff68ce3f5891f0a06",
+  "verdict": "Reject. src/workro/plan_check.py:368-399 re-parses process argv and requires the executable basename to be workro-run. A renamed symlink invocation silently ignores the parsed --config-dir during batch preflight, and main(argv) likewise uses the process arguments instead of argv. In a real CLI fixture the canonical invocation rejected an unlisted tracked companion test, while the same arguments through a symlink created the batch ledger and started task runners. src/workro/plan_check.py:477-484 passes source patterns to check_scope as literal paths. A spec owning src/workro/*.py fails to discover tests/test_example.py importing a tracked workro.example module. A CLI fixture with a second unordered spec owning that test passed batch preflight and started task runners, missing both the unlisted companion test and the ownership overlap."
+}
