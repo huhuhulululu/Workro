@@ -2102,6 +2102,7 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
     load_delta = load_telemetry.delta_from_before(before_load)
     sha, bad = _parse_wait_commit(stdout, br) if (run_err is None and rc == 0) else (None, False)
     commit_sha, commit_err = (None, "conflicting_remote_commit") if bad else ((sha, None) if (sha or run_err is not None or rc != 0) else _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner))
+    resolved_commit_sha = commit_sha if (not agy_review and run_err is None and rc == 0 and commit_err is None and commit_sha) else None
     verdict_raw = None
     report_path = None
     if agy_review and run_err is None and rc == 0 and commit_err is None:
@@ -2110,6 +2111,7 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
             if commit_err is None and commit_sha != sha:
                 commit_err = "conflicting_remote_commit"
         if commit_sha and commit_err is None:
+            resolved_commit_sha = commit_sha
             writer_err = _verify_writer_ref_at_collect(
                 events, ledger.state_dir, sub_ev, config_dir=config_dir, git_runner=git_runner,
                 deadline=time.monotonic() + float(eff_t), monotonic=time.monotonic,
@@ -2174,7 +2176,7 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
     if result.outcome in ("pushed", "failed") and result.exit_code != 24:
         _reap_tracked_remote_worktree(
             ledger.state_dir, execution, cfg["host"],
-            expected_commit=(result.commit if result.outcome == "pushed" else None),
+            expected_commit=(result.commit if result.outcome == "pushed" else resolved_commit_sha),
             timeout=float(eff_t), runner=runner,
         )
     return result

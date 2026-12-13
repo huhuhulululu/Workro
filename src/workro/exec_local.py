@@ -295,6 +295,8 @@ def _execute_local_locked(
             submit_point=lane_cfg.submit_point, readings_state=blocked["state"], saturation=blocked,
         )
 
+    deadline_utc = datetime.fromtimestamp(ts + eff_timeout_s, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    pgid = os.getpgrp()
     result: Optional[ExecutionResult] = None
     launch_id = None
     try:
@@ -303,16 +305,27 @@ def _execute_local_locked(
                 "local", "local", attempt_token, res_fence, ledger.state_dir, config_dir=eff_config_dir,
                 limits_path=eff_limits_path, now=ts, node_id=dispatch.node_id, task_id=dispatch.task_id,
                 attempt_id=dispatch.attempt_id, launch_id=launch_id,
+                deadline_utc=deadline_utc, pgid=pgid, runner=active_runner,
             )
             if not ok:
                 return _reservation_blocked(reason or "pool_cap_reached")
             result = _run_reserved(launch_fd)
+            if result is not None and result.slot_kept and result.dispatch_id:
+                host_reservations.reserve(
+                    "local", "local", attempt_token, res_fence, ledger.state_dir, config_dir=eff_config_dir,
+                    limits_path=eff_limits_path, now=ts, node_id=dispatch.node_id, task_id=dispatch.task_id,
+                    attempt_id=dispatch.attempt_id, dispatch_id=result.dispatch_id, launch_id=launch_id,
+                    terminal_handle=result.dispatch_id, deadline_utc=deadline_utc, pgid=pgid, runner=active_runner,
+                )
             return result
     except host_reservations.HostReservationError as exc:
         return _reservation_blocked(exc.code)
     finally:
         if result is not None and not result.slot_kept:
-            host_reservations.release(attempt_token, res_fence, config_dir=eff_config_dir, launch_id=launch_id)
+            host_reservations.release(
+                attempt_token, res_fence, config_dir=eff_config_dir, now=ts,
+                launch_id=launch_id, runner=active_runner,
+            )
 
 
 

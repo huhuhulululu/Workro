@@ -1366,3 +1366,77 @@ class TestReviewRound2Regressions(unittest.TestCase):
                 reserve("local", "local", "tok-next-slot", 1, state_live, cap=1, config_dir=cfg, now=1700000011.0),
                 (True, None),
             )
+
+    def test_execute_local_persists_terminal_reservation_and_closes_before_releasing_fence(self) -> None:
+        with config_test_dir() as td:
+            h = _FakeEnv(Path(td))
+            write_limits(h.config_dir, local_workers=[1, 1], external_procs=12)
+            base_runner = _make_fake_runner(h, local_active_workers=0, external_procs=0)
+
+            t0 = 1700000000.0
+            res1 = run_exec(
+                h, base_runner, LANE_IMPLEMENT,
+                node_id="n-term-1", task_id="task-term-1", attempt_id=1, fence=1,
+                now=t0, timeout_s=60.0,
+            )
+            self.assertEqual(res1.status, "submitted", res1)
+            self.assertIsNotNone(res1.dispatch_id)
+            did1 = res1.dispatch_id
+            assert did1 is not None
+
+            reg_doc = json.loads(registry_path(h.config_dir).read_text(encoding="utf-8"))
+            self.assertEqual(len(reg_doc["entries"]), 1)
+            tok1, ent1 = next(iter(reg_doc["entries"].items()))
+            self.assertEqual(ent1["host"], "local")
+            self.assertEqual(ent1["terminal_handle"], did1)
+            self.assertEqual(ent1["deadline_utc"], "2023-11-14T22:14:20Z")
+            self.assertEqual(ent1["pgid"], os.getpgrp())
+
+            # Past deadline_utc: if orca terminal close fails, execute_local keeps the fence occupied.
+            t_expired = t0 + 75.0
+            close_calls: List[List[str]] = []
+
+            def failing_close_runner(argv, **kw):
+                if list(argv[:3]) == ["orca", "terminal", "close"]:
+                    close_calls.append(list(argv))
+                    cur = json.loads(registry_path(h.config_dir).read_text(encoding="utf-8"))
+                    self.assertIn(tok1, cur["entries"])
+                    return 1, "", "close failed"
+                return base_runner(argv, **kw)
+
+            other_ledger = Ledger(str(Path(td) / "state-2"))
+            h2_dispatch = _make_valid_dispatch(LANE_IMPLEMENT, node_id="n-term-2", task_id="task-term-2", attempt_id=1, fence=1)
+            res_blocked = execute_local(
+                h2_dispatch, ledger=other_ledger, runner=failing_close_runner,
+                config_dir=h.config_dir, now=t_expired, timeout_s=60.0,
+            )
+            self.assertEqual((res_blocked.status, res_blocked.reason), ("backpressure", "pool_cap_reached"))
+            self.assertEqual(close_calls, [["orca", "terminal", "close", "--terminal", did1, "--tab", "--json"]])
+            self.assertIn(tok1, json.loads(registry_path(h.config_dir).read_text(encoding="utf-8"))["entries"])
+
+            # Once orca terminal close succeeds, the terminal is closed BEFORE the fence releases and the new dispatch succeeds.
+            runner2 = _make_fake_runner(h, local_active_workers=0, external_procs=0)
+            close_verified: List[str] = []
+
+            def ok_close_runner(argv, **kw):
+                if list(argv[:3]) == ["orca", "terminal", "close"]:
+                    cur = json.loads(registry_path(h.config_dir).read_text(encoding="utf-8"))
+                    self.assertIn(tok1, cur["entries"])
+                    close_verified.append(argv[argv.index("--terminal") + 1])
+                    return 0, json.dumps({"ok": True, "result": {"close": {"handle": did1, "ptyKilled": True}}}), ""
+                return runner2(argv, **kw)
+
+            res2 = execute_local(
+                h2_dispatch, ledger=other_ledger, runner=ok_close_runner,
+                config_dir=h.config_dir, now=t_expired, timeout_s=60.0,
+            )
+            self.assertEqual(close_verified, [did1])
+            self.assertEqual(res2.status, "submitted", res2)
+            self.assertIsNotNone(res2.dispatch_id)
+            reg_after = json.loads(registry_path(h.config_dir).read_text(encoding="utf-8"))
+            self.assertNotIn(tok1, reg_after["entries"])
+            self.assertEqual(len(reg_after["entries"]), 1)
+            ent2 = next(iter(reg_after["entries"].values()))
+            self.assertEqual(ent2["terminal_handle"], res2.dispatch_id)
+            self.assertEqual(ent2["host"], "local")
+            self.assertEqual(ent2["pgid"], os.getpgrp())

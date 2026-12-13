@@ -821,3 +821,57 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
             now=now,
         )
         self.assertEqual((ex.status, ex.reason), ("before_submit_point", "ls_remote_failed"))
+
+    def test_agy_review_failed_validation_reaps_clean_pushed_worktree_and_keeps_dirty(self):
+        ledger, tip, digest, _, now = self._prepare_agy_review_repo()
+
+        def push_typo_from_child(child_path: Path, branch: str) -> None:
+            self.git(child_path, "config", "user.name", "Workro Bot")
+            self.git(child_path, "config", "user.email", self.worker_email)
+            self.git(child_path, "fetch", "-q", str(self.bare_remote), "refs/heads/workro/writer")
+            self.git(child_path, "checkout", "--detach", "-q", tip)
+            typo_doc = dict(repo=f"{self.REPO}x", base=self.base_sha, tip=tip, diff_sha256=digest, verdict="approve")
+            (child_path / orca_remote.REVIEW_VERDICT_FILE).write_text(json.dumps(typo_doc), encoding="utf-8")
+            self.git(child_path, "add", orca_remote.REVIEW_VERDICT_FILE)
+            self.git(child_path, "commit", "-qm", "Misspelled repo verdict")
+            self.git(child_path, "push", "-q", str(self.bare_remote), f"HEAD:refs/heads/{branch}")
+
+        # 1. Clean, already-pushed worktree whose verdict validation fails is still reaped.
+        clean_log = self.root / "agy-clean-fail.log"
+        clean_rm = self.root / "agy-clean-fail-rm.log"
+        env_clean = {
+            "FAKE_LOG": str(clean_log), "FAKE_WAIT_STDOUT": "", "FAKE_WAIT_RC": "0",
+            "FAKE_ORCA_WORKTREE_RM_LOG": str(clean_rm),
+        }
+        with patch.dict(os.environ, env_clean):
+            ex_clean = self._submit_agy_review(ledger, "rev-clean-fail", now)
+            args_clean = parse_fake_log(clean_log)[0]["argv"]
+            sel_clean = args_clean[args_clean.index("--worktree") + 1]
+            wt_clean = Path(sel_clean.split("::", 1)[1])
+            push_typo_from_child(wt_clean, ex_clean.branch)
+            self.assertEqual(self.git(wt_clean, "status", "--porcelain"), "")
+            code, (res,), _ = self.invoke("collect", "rev-clean-fail")
+        self.assertEqual((code, res["status"], res["reason"]), (1, "failed", "review_verdict_incomplete"), res)
+        self.assertFalse(wt_clean.exists(), "clean pushed remote worktree should be reaped even when verdict validation fails")
+        self.assertIn(sel_clean, clean_rm.read_text(encoding="utf-8").splitlines())
+
+        # 2. Dirty worktree (untracked file) with the same failed verdict validation stays kept and reported.
+        dirty_log = self.root / "agy-dirty-fail.log"
+        dirty_rm = self.root / "agy-dirty-fail-rm.log"
+        env_dirty = {
+            "FAKE_LOG": str(dirty_log), "FAKE_WAIT_STDOUT": "", "FAKE_WAIT_RC": "0",
+            "FAKE_ORCA_WORKTREE_RM_LOG": str(dirty_rm),
+        }
+        with patch.dict(os.environ, env_dirty):
+            ex_dirty = self._submit_agy_review(ledger, "rev-dirty-fail", now)
+            args_dirty = parse_fake_log(dirty_log)[0]["argv"]
+            sel_dirty = args_dirty[args_dirty.index("--worktree") + 1]
+            wt_dirty = Path(sel_dirty.split("::", 1)[1])
+            push_typo_from_child(wt_dirty, ex_dirty.branch)
+            (wt_dirty / "notes.tmp").write_text("dirty\n", encoding="utf-8")
+            code_d, (res_d,), _ = self.invoke("collect", "rev-dirty-fail")
+        self.assertEqual((code_d, res_d["status"], res_d["reason"]), (1, "failed", "review_verdict_incomplete"), res_d)
+        self.assertTrue(wt_dirty.is_dir())
+        self.assertFalse(dirty_rm.exists())
+        _, rec_d = remote_dispatch._load_remote_worktree_record(ledger.state_dir, ex_dirty.task_id, "rev-dirty-fail", 1)
+        self.assertEqual((rec_d["status"], rec_d["reason"]), ("kept_dirty", "uncommitted_changes"))
