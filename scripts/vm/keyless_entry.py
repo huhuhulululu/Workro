@@ -34,17 +34,24 @@ if _REPO_SRC not in sys.path:
     sys.path.insert(0, _REPO_SRC)
 
 from workro.keyallow import _is_strict_command
+from workro.policy import read_config_object
 from workro.vm_adapter import (
     DENY_HTTP_CODES,
     FORBIDDEN_LEGACY_KEY_VARS,
+    KEYLESS_ENV_ALLOWLIST,
     MAX_OUTPUT_LIMIT,
     MAX_SUITE_TIMEOUT_S,
+    MAX_VM_TASK_ID_LEN,
     MIN_SUITE_TIMEOUT_S,
     QUIET_HTTP_CODES,
+    VM_WRITER_TURN_BUDGETS,
+    _SAFE_TASK_ID_RE,
     _decode_json_object,
     _kill_process_group,
     _run_proc_capped,
     _validate_run_output,
+    default_legacy_vm_dir,
+    instabox_free_accounts,
 )
 
 MAX_ACQUIRE_TIMEOUT_S = 120.0
@@ -56,6 +63,7 @@ EXEC_OVERHEAD_S = 30.0
 DEFAULT_MAX_RUNTIME_S = 1800
 MIN_MAX_RUNTIME_S = 60
 MAX_MAX_RUNTIME_S = 86400
+INSTABOX_MAX_TTL_S = 7200
 MIN_429_BACKOFF_S = 300
 MAX_RETRY_AFTER_S = 86400
 MAX_DB_BUSY_MS = 5000
@@ -67,6 +75,8 @@ MAX_TAR_EXTRACT_BYTES = 1024 * 1024 * 1024
 _PROVIDER_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$")
 _VM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_INSTABOX_ID_RE = re.compile(r"m_[A-Za-z0-9_-]{1,126}")
+_INSTABOX_ACCOUNT_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 _ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _CORRELATION_ID_RE = re.compile(r"^workro-[0-9a-f]{32}$")
 _DECIMAL_INT_RE = re.compile(r"^[0-9]+$")
@@ -176,7 +186,7 @@ def _has_ssh_path_component(raw: str) -> bool:
 def _parse_int_range(raw: Optional[str], default: int, lo: int, hi: int) -> Optional[int]:
     if raw is None:
         return default
-    if type(raw) is not str or not _DECIMAL_INT_RE.fullmatch(raw):
+    if type(raw) is not str or len(raw) > 20 or not _DECIMAL_INT_RE.fullmatch(raw):
         return None
     val = int(raw)
     return val if lo <= val <= hi else None
@@ -665,9 +675,11 @@ def _persist_cooldown_in_tx(
 
 def _valid_slot_ids(row: sqlite3.Row) -> Optional[Tuple[str, str, str]]:
     pid, account, vm_id = row["provider"], row["account"], row["vm_id"]
+    account_pattern = _INSTABOX_ACCOUNT_RE if pid == "instabox" else _ACCOUNT_RE
+    machine_pattern = _INSTABOX_ID_RE if pid == "instabox" else _VM_ID_RE
     if (type(pid) is str and _PROVIDER_ID_RE.fullmatch(pid)
-            and type(account) is str and _ACCOUNT_RE.fullmatch(account)
-            and type(vm_id) is str and _VM_ID_RE.fullmatch(vm_id)):
+            and type(account) is str and account_pattern.fullmatch(account)
+            and type(vm_id) is str and machine_pattern.fullmatch(vm_id)):
         return pid, account, vm_id
     return None
 
@@ -677,7 +689,7 @@ def _valid_slot_ids(row: sqlite3.Row) -> Optional[Tuple[str, str, str]]:
 def _build_provider_env(extra: Optional[Dict[str, str]] = None) -> Tuple[Optional[Dict[str, str]], str]:
     raw_path = os.environ.get("PATH") or os.defpath
     env: Dict[str, str] = {"PATH": raw_path if ("\x00" not in raw_path) else os.defpath}
-    for key in ("PROVIDER_REPO", "VM_STATE", "TMPDIR", "LANG", "LC_ALL"):
+    for key in KEYLESS_ENV_ALLOWLIST:
         val = os.environ.get(key)
         if type(val) is str and "\x00" not in val:
             env[key] = val
@@ -693,7 +705,7 @@ def _build_provider_env(extra: Optional[Dict[str, str]] = None) -> Tuple[Optiona
         return None, "invalid_test_api"
     if extra:
         for k, v in extra.items():
-            if type(v) is str and "\x00" not in v:
+            if k == "PROVIDER_CALL" and type(v) is str and _CORRELATION_ID_RE.fullmatch(v):
                 env[k] = v
     return env, ""
 
@@ -843,7 +855,57 @@ def _validated_staged_tarball(raw_path: str, sess_fd: int, sess_path: Path, dead
             os.close(stage_fd)
 
 
-# --- Contract validators (strict typed JSON across all verbs) ---
+# --- Provider contract validators ---
+
+def _repo_allowed(env: Dict[str, str], deadline: float) -> bool:
+    repo = _validate_provider_repo(env.get("PROVIDER_REPO"))
+    policy = env.get("WORKRO_REPO_POLICY", "")
+    cloud = env.get("WORKRO_CLOUD_LANE_FILE", "")
+    if not repo or not os.path.isabs(repo):
+        return False
+    try:
+        for path in (policy, cloud):
+            fd, _ = _open_regular_nofollow(path)
+            os.close(fd)
+        rules = read_config_object(policy)
+        if any(not key or _has_control_chars(key) for key in rules):
+            return False
+    except (ValueError, OSError):
+        return False
+    script = default_legacy_vm_dir().parent / "legion" / "policy.sh"
+    rc, out, _, _ = _run_proc_capped(
+        ["/bin/bash", "-c", '. "$1" && repo_egress_verdict "$2"', "_", str(script), repo],
+        deadline - time.monotonic(), env, 128, graceful_kill_s=0.0,
+    )
+    return rc == 0 and out == b"allow\n"
+
+
+def _instabox_available(account: str, free: Dict[str, str]) -> bool:
+    state = Path(os.environ["VM_STATE"])
+    base = Path(os.environ.get("WORKRO_VM_STATE_BASE", ""))
+    if base not in state.parents or ".." in str(state) or account not in free:
+        return False
+    for folder in ("cooldown", "quarantine"):
+        try:
+            fd, _ = _open_regular_nofollow(str(state / folder / account))
+            with os.fdopen(fd, "rb") as marker:
+                raw = marker.read(22).removesuffix(b"\n")
+            if not re.fullmatch(rb"[0-9]{1,20}", raw) or int(raw) > time.time():
+                return False
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+    return True
+
+
+def _instabox_caps_valid(caps: Optional[Dict[str, Any]]) -> bool:
+    return bool(caps and caps.get("tier") == "instabox" and caps.get("max_runtime") is False
+                and caps.get("accept") is True and caps.get("labels") is True
+                and type(caps.get("max_concurrent")) is int and caps["max_concurrent"] > 0
+                and caps.get("route_order_ok", True) is True and caps.get("repo_allowed", True) is True
+                and caps.get("egress_enforced", True) is True and caps.get("correlation_key", False) is False
+                and caps.get("strict_manual_reconcile", True) is True)
 
 def _validate_caps_doc(caps: Optional[Dict[str, Any]]) -> Tuple[str, str]:
     if caps is None:
@@ -878,12 +940,49 @@ def _validate_slots_doc(doc: Optional[Dict[str, Any]]) -> Optional[int]:
 
 def _parse_token_list(raw: bytes, key: str, pattern: re.Pattern) -> Optional[List[str]]:
     doc = _decode_json_object(raw)
-    if doc is None or type(doc.get(key)) is not list or not doc[key]:
+    if doc is None:
+        try:
+            items = raw.decode("ascii").removesuffix("\n").split("\n")
+        except UnicodeDecodeError:
+            return None
+    else:
+        items = doc.get(key)
+    if type(items) is not list or not items:
         return None
-    items = doc[key]
-    if all(type(x) is str and pattern.fullmatch(x) for x in items):
+    if all(type(x) is str and pattern.fullmatch(x) for x in items) and len(set(items)) == len(items):
         return items
     return None
+
+
+def _parse_instabox_create(raw: bytes) -> Optional[str]:
+    try:
+        lines = raw.decode("ascii").removesuffix("\n").split("\n")
+    except UnicodeDecodeError:
+        return None
+    if len(lines) == 2 and re.fullmatch(r"image_id=[A-Za-z0-9_-]{1,128}", lines[1]):
+        lines.pop()
+    return lines[0] if len(lines) == 1 and _INSTABOX_ID_RE.fullmatch(lines[0]) else None
+
+
+def _parse_instabox_list(raw: bytes) -> Optional[List[Tuple[str, str, str]]]:
+    """Parse inventory for manual inspection. Task labels cannot prove correlation."""
+    rows = []
+    seen = set()
+    try:
+        lines = raw.decode("ascii").removesuffix("\n").split("\n") if raw else []
+    except UnicodeDecodeError:
+        return None
+    for line in lines:
+        fields = line.split("\t")
+        if len(fields) != 3:
+            return None
+        machine, label, ownership = fields
+        if (not _INSTABOX_ID_RE.fullmatch(machine) or machine in seen
+                or not re.fullmatch(r"[A-Za-z0-9._:-]{1,512}", label) or ownership not in ("own", "foreign")):
+            return None
+        seen.add(machine)
+        rows.append((machine, label, ownership))
+    return rows
 
 
 def _parse_authoritative_list(raw: bytes) -> Optional[List[Tuple[str, str, str]]]:
@@ -922,12 +1021,6 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
         blocked = _check_slot_and_cd()
         if blocked is not None:
             return blocked
-
-    if _validate_provider_repo(os.environ.get("PROVIDER_REPO")) is None:
-        return _emit({"status": "denied", "reason": "provider_repo_required"}, 2)
-    _, env_err = _build_provider_env()
-    if env_err:
-        return _emit({"status": "denied", "reason": env_err}, 2)
 
     def _probe_cooldown(pid: str, account: Optional[str], doc: Optional[Dict[str, Any]], reason: str) -> Optional[int]:
         code, ra = _http_and_retry(doc)
@@ -968,6 +1061,11 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
             else:
                 saw_contract_err = True
             return None, None
+        if pid == "instabox":
+            if account is not None and _instabox_caps_valid(c_doc):
+                return c_doc, None
+            saw_contract_err = True
+            return None, None
         m_status, m_reason = _validate_caps_doc(c_doc)
         if m_status == "mode_b":
             saw_mode_b = True
@@ -980,12 +1078,17 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
         return None, None
 
     for pid in providers:
-        # Gate BEFORE any `accounts` call: provider-level `caps` MUST attest `repo_allowed: true` + Mode A contract.
-        p_caps, early_rc = _probe_caps(pid, None)
-        if early_rc is not None:
-            return early_rc
-        if p_caps is None:
-            continue
+        if pid == "instabox":
+            free = instabox_free_accounts(os.environ)
+            if max_runtime_s > INSTABOX_MAX_TTL_S or not free:
+                saw_contract_err = True
+                continue
+        else:
+            p_caps, early_rc = _probe_caps(pid, None)
+            if early_rc is not None:
+                return early_rc
+            if p_caps is None:
+                continue
 
         rc, out, _ = _run_provider([provider_cmd, pid, "accounts"], deadline=deadline)
         doc = _decode_json_object(out)
@@ -998,12 +1101,14 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
             else:
                 saw_contract_err = True
             continue
-        accounts = _parse_token_list(out, "accounts", _ACCOUNT_RE)
+        accounts = _parse_token_list(out, "accounts", _INSTABOX_ACCOUNT_RE if pid == "instabox" else _ACCOUNT_RE)
         if not accounts:
             saw_contract_err = True
             continue
 
         for account in accounts:
+            if pid == "instabox" and not _instabox_available(account, free):
+                continue
             c_doc, early_rc = _probe_caps(pid, account)
             if early_rc is not None:
                 return early_rc
@@ -1038,6 +1143,11 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
         return _emit({"status": "denied", "reason": "provider_contract_unverified"}, 2)
 
     pid, account, caps_doc = chosen
+    minutes = (max_runtime_s + 59) // 60
+    if pid == "instabox":
+        if not _instabox_available(account, instabox_free_accounts(os.environ)):
+            return _emit({"status": "denied", "reason": "account_unavailable"}, 2)
+        max_runtime_s = min((minutes + 15) * 60, INSTABOX_MAX_TTL_S)
     handle, correlation_id, owner_token = f"h-{secrets.token_hex(16)}", f"workro-{secrets.token_hex(16)}", secrets.token_hex(16)
     corr_supported = 1 if caps_doc.get("correlation_key") is True else 0
 
@@ -1052,12 +1162,16 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
             (handle, correlation_id, pid, account, os.getpid(), owner_token, int(time.time()), max_runtime_s, corr_supported),
         )
 
+    task_label = args.task or args.task_id or (handle if pid == "instabox" else correlation_id)
     create_argv = [provider_cmd, pid, "create"] + (["--correlation-key", correlation_id] if corr_supported else []) + [
-        account, args.spec, args.image, args.task or correlation_id, handle, str((max_runtime_s + 59) // 60),
+        account, args.spec, args.image, task_label, handle, str(minutes),
     ]
-    c_rc, c_out, c_fail = _run_provider(create_argv, deadline=deadline, extra_env={"PROVIDER_CALL": correlation_id})
+    extra_env = None if pid == "instabox" else {"PROVIDER_CALL": correlation_id}
+    c_rc, c_out, c_fail = _run_provider(create_argv, deadline=deadline, extra_env=extra_env)
     resp_doc = _decode_json_object(c_out)
     http_status, retry_after = _http_and_retry(resp_doc)
+    if pid == "instabox" and c_rc == 0:
+        resp_doc = {"vm_id": _parse_instabox_create(c_out)}
 
     # Outcome write bounded strictly by operation deadline (Finding 5).
     with _tx(conn, deadline):
@@ -1098,12 +1212,6 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
 
 
 def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connection, sess_fd: int, sess_path: Path, deadline: float, suite_timeout: int) -> int:
-    if _validate_provider_repo(os.environ.get("PROVIDER_REPO")) is None:
-        return _emit_run_err("provider_repo_required", 2)
-    _, env_err = _build_provider_env()
-    if env_err:
-        return _emit_run_err(env_err, 2)
-
     run_token = secrets.token_hex(16)
 
     def _check_slot_runnable() -> Tuple[Optional[Tuple[str, str, str]], Optional[int]]:
@@ -1275,7 +1383,7 @@ def _cmd_release(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
         return _emit(out_p, 5)
 
 
-def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float) -> int:
+def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float, *, inspect: bool = False) -> int:
     claim_token = secrets.token_hex(16)
 
     with _tx(conn, deadline):
@@ -1301,13 +1409,17 @@ def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float)
             return _emit({"status": "denied", "reason": "teardown_in_flight"}, 2)
         if st in ("releasing", "reconciling") and row["claim_pid"] is not None and not _is_pid_dead(row["claim_pid"]):
             return _emit({"status": "denied", "reason": "teardown_in_flight"}, 2)
-        if row["correlation_key_supported"] != 1:
+        if inspect:
+            if (row["provider"] != "instabox" or row["quiet_stop"]
+                    or not _instabox_available(row["account"], instabox_free_accounts(os.environ))):
+                return _emit({"status": "denied", "reason": "inspection_unavailable"}, 2)
+        elif row["provider"] == "instabox" or row["correlation_key_supported"] != 1:
             return _emit({"status": "denied", "reason": "manual_reconcile_required"}, 2)
         pid, account, corr_id = row["provider"], row["account"], row["correlation_id"]
         handle, recorded_vm_id, owner_token = row["handle"], row["vm_id"], row["owner_token"]
         created_at, max_rt = row["created_at_epoch"], row["max_runtime_s"]
         if (type(pid) is not str or not _PROVIDER_ID_RE.fullmatch(pid)
-                or type(account) is not str or not _ACCOUNT_RE.fullmatch(account)
+                or type(account) is not str or not (_INSTABOX_ACCOUNT_RE if inspect else _ACCOUNT_RE).fullmatch(account)
                 or type(corr_id) is not str or not _CORRELATION_ID_RE.fullmatch(corr_id)):
             return _emit({"ambiguous": True, "reason": "reservation_invalid"}, 5)
         conn.execute("UPDATE slot SET state = 'reconciling', claim_pid = ?, claim_token = ?, provider_pgid = NULL WHERE id = 1 AND owner_token = ?", (os.getpid(), claim_token, owner_token))
@@ -1324,7 +1436,8 @@ def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float)
                 (proc.pid, owner_token, claim_token),
             )
 
-    l_rc, l_out, l_fail = _run_provider([provider_cmd, pid, "list", account, corr_id], deadline=deadline)
+    list_args = [provider_cmd, pid, "list", account] + ([] if inspect else [corr_id])
+    l_rc, l_out, l_fail = _run_provider(list_args, deadline=deadline)
     code, ra = _http_and_retry(_decode_json_object(l_out))
     if code in QUIET_HTTP_CODES:
         with _tx(conn, deadline):
@@ -1335,6 +1448,15 @@ def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float)
         with _tx(conn, deadline):
             _revert_retained()
         return _emit({"ambiguous": True, "reason": l_fail or "reconcile_list_failed"}, 5)
+
+    if inspect:
+        inventory = _parse_instabox_list(l_out)
+        with _tx(conn, deadline):
+            _revert_retained()
+        if inventory is None:
+            return _emit({"ambiguous": True, "reason": "reconcile_list_malformed"}, 5)
+        return _emit({"status": "denied", "reason": "manual_reconcile_required",
+                      "own_count": sum(owner == "own" for _, _, owner in inventory)}, 2)
 
     rows = _parse_authoritative_list(l_out)
     if rows is None:
@@ -1388,16 +1510,25 @@ def _build_parser() -> _JsonArgumentParser:
     p_run.add_argument("--tarball", required=True)
     p_run.add_argument("--suite-cmd", dest="suite_cmd", required=True)
     p_run.add_argument("--timeout", required=True)
+    for command in (p_acq, p_run):
+        command.add_argument("--task-id")
+        command.add_argument("--max-turns")
     p_rel = sub.add_parser("release", add_help=False)
     p_rel.add_argument("handle")
     p_rel.add_argument("--delete-timeout", dest="delete_timeout", default=None)
-    sub.add_parser("reconcile", add_help=False)
+    sub.add_parser("reconcile", add_help=False).add_argument("--inspect", action="store_true")
     return parser
 
 
 def _compute_operation_budget(parsed: argparse.Namespace) -> Tuple[Optional[float], Optional[int], Optional[int]]:
     """Validate CLI args and return (budget_s, extra_int, err_rc) before DB setup."""
     verb = parsed.verb
+    if verb in ("acquire", "run"):
+        if ((parsed.task_id is not None and (len(parsed.task_id) > MAX_VM_TASK_ID_LEN
+                or not _SAFE_TASK_ID_RE.fullmatch(parsed.task_id) or getattr(parsed, "task", None) is not None))
+                or _parse_int_range(parsed.max_turns, 1, 1, max(VM_WRITER_TURN_BUDGETS.values())) is None):
+            return None, None, (_emit_run_err("invalid_writer_args", 2) if verb == "run" else
+                                _emit({"status": "denied", "reason": "invalid_writer_args"}, 2))
     if verb == "acquire":
         max_rt = _parse_int_range(parsed.max_runtime_s, DEFAULT_MAX_RUNTIME_S, MIN_MAX_RUNTIME_S, MAX_MAX_RUNTIME_S)
         if max_rt is None:
@@ -1492,13 +1623,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return _emit({"ambiguous": True, "handle": parsed.handle, "reason": "corrupt_state_db"}, 4)
             return _emit({"status": "cooling_down", "reason": "corrupt_state_db"}, 3)
         try:
+            env, env_err = _build_provider_env()
+            if env is None:
+                return err_out(env_err)
+            if _validate_provider_repo(env.get("PROVIDER_REPO")) is None:
+                return err_out("provider_repo_required")
+            if not _repo_allowed(env, deadline):
+                return err_out("egress_denied")
             if verb == "acquire":
                 return _cmd_acquire(parsed, provider_cmd, conn, deadline, extra_int or DEFAULT_MAX_RUNTIME_S)
             if verb == "run":
                 return _cmd_run(parsed, provider_cmd, conn, sess_fd, sess_path, deadline, extra_int or 1)
             if verb == "release":
                 return _cmd_release(parsed, provider_cmd, conn, sess_fd, deadline)
-            return _cmd_reconcile(provider_cmd, conn, deadline)
+            return _cmd_reconcile(provider_cmd, conn, deadline, inspect=parsed.inspect)
         except sqlite3.Error:
             return _emit_run_err("state_db_error", 4, ambiguous=True) if verb == "run" else _emit({"ambiguous": True, "reason": "state_db_error"}, 5)
     finally:

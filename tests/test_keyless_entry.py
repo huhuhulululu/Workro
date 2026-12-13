@@ -52,11 +52,24 @@ def _make_tarball(path: Path, files: dict[str, bytes] | None = None, *, extra_me
     return path
 
 
+def _repo_env(root: Path) -> dict:
+    repo = root / "repo"
+    policy = root / "repo-policy.json"
+    cloud = root / "cloud.md"
+    if not repo.exists():
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                        "https://example.invalid/example/repo.git"], check=True)
+        policy.write_text('{"example/repo":{"local_only":false}}', encoding="utf-8")
+        cloud.write_text("| example/repo | synthetic |\n", encoding="utf-8")
+    return {"PROVIDER_REPO": str(repo), "WORKRO_REPO_POLICY": str(policy),
+            "WORKRO_CLOUD_LANE_FILE": str(cloud)}
+
+
 def _default_provider_cfg() -> dict:
     return {
         "providers": ["fakeprov"],
         "accounts": ["acct-1"],
-        "allowed_repos": ["example/repo"],
         "caps": {
             "max_runtime": True,
             "egress_enforced": True,
@@ -357,6 +370,146 @@ def _wait_for_file(path: Path, timeout: float = 5.0) -> None:
         time.sleep(0.01)
 
 
+class InstaboxEntryTests(unittest.TestCase):
+    def setUp(self):
+        temp = config_test_dir()
+        self.addCleanup(temp.cleanup)
+        root = self.root = Path(os.path.realpath(temp.name))
+        state = root / "vm"
+        state.mkdir(mode=0o700)
+        registry = root / "console" / "shared.json"
+        registry.parent.mkdir()
+        registry.write_text(json.dumps({"instabox": {"accounts": [
+            {"id": name, "tier": "pro" if name == "paid" else "free"}
+            for name in ("paid", "cooldown", "quarantine", "ready")
+        ]}}))
+        for name in ("cooldown", "quarantine"):
+            (state / name).mkdir(parents=True)
+            (state / name / name).write_text("4102444800\n")
+        self.provider = root / "provider"
+        self.provider.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, sqlite3, sys
+from pathlib import Path
+root = Path(__file__).parent
+args = sys.argv[1:]
+with (root / 'calls').open('a') as stream:
+    print(json.dumps([args, sorted(os.environ)]), file=stream)
+if args == ['--list']:
+    print('instabox')
+elif args == ['instabox', 'accounts']:
+    print('paid\ncooldown\nquarantine\nready')
+elif args == ['instabox', 'caps', 'ready']:
+    print((root / 'caps').read_text())
+elif args == ['instabox', 'slots', 'ready']:
+    print('{"total":0,"labeled":0,"unlabeled":0}')
+elif args[1] == 'create':
+    with sqlite3.connect(root / 'vm/vm-sessions/state.sqlite3') as db:
+        row = db.execute('SELECT state,correlation_id,correlation_key_supported,max_runtime_s FROM slot').fetchone()
+        (root / 'reserved').write_text(json.dumps(row))
+    print((root / 'result').read_text())
+elif args[1] == 'exec-json':
+    print('{"v":1,"status":"exited","exit_code":0,"error":null,"oom_killed":null}')
+elif args == ['instabox', 'list', 'ready']:
+    print((root / 'inventory').read_text())
+elif args[1] not in ('push', 'delete'):
+    sys.exit(2)
+''')
+        self.provider.chmod(0o700)
+        self.caps = {"tier": "instabox", "max_runtime": False, "accept": True,
+                     "labels": True, "max_concurrent": 1, "route_order_ok": True}
+        (root / "caps").write_text(json.dumps(self.caps))
+        (root / "result").write_text("m_synthetic")
+        self.env = {**_repo_env(root), "WORKRO_VM_STATE_BASE": str(root), "VM_STATE": str(state),
+                    "WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX": "synthetic", "HOME": str(root),
+                    "WORKRO_INSTABOX_BIN": str(root / "stub"), "SSH_AGENT_PID": "1",
+                    "SSH_AUTH_SOCK": "unused", "PROVIDER_CMD": str(self.provider),
+                    "PATH": os.environ.get("PATH", os.defpath)}
+
+    def test_writer_args_free_selection_and_plain_provider_lifecycle(self):
+        cfg = _write_adapter_config(self.root, provider_cmd=self.provider)
+        adapter = VMLeaseAdapter(config_dir=cfg, env=self.env, env_allowlist=KEYLESS_ENV_ALLOWLIST)
+        args = ["--task-id", "test-a1-f1", "--max-turns", "40"]
+        lease = adapter.acquire(args)
+        self.assertEqual(lease.status, "leased", lease)
+        reservation = json.loads((self.root / "reserved").read_text())
+        self.assertEqual(reservation, ["creating", reservation[1], 0, 2700])
+        self.assertRegex(reservation[1], r"^workro-[0-9a-f]{32}$")
+        tar = _make_tarball(self.root / "repo.tar")
+        result = adapter.run(lease, args + ["--tarball", str(tar), "--suite-cmd", "true"], suite_timeout=10)
+        self.assertEqual(result.exit_code, 0, result)
+        self.assertEqual(adapter.release(lease).status, "released")
+        calls = [json.loads(line) for line in (self.root / "calls").read_text().splitlines()]
+        self.assertEqual([argv[1] for argv, _ in calls[1:]],
+                         ["accounts", "caps", "slots", "create", "push", "exec-json", "delete"])
+        self.assertEqual(calls[4][0][2:], ["ready", "-", "default", args[1], lease.handle, "30"])
+        self.assertEqual(calls[-1][0][2:], ["m_synthetic", "ready"])
+        for _, keys in calls:
+            self.assertTrue(set(KEYLESS_ENV_ALLOWLIST).issubset(keys))
+            self.assertFalse(any(key.startswith("SSH_") for key in keys))
+            self.assertNotIn("PROVIDER_CALL", keys)
+
+    def test_writer_executes_with_snapshot_metadata_and_local_delivery(self):
+        from tests.test_vm_adapter import _init_test_git_repos
+        from workro.lane_contract import Attempt
+        from workro.vm_adapter import VMWriterAdapter
+
+        bare, base, base_sha = _init_test_git_repos(self.root)
+        cfg = _write_adapter_config(self.root, provider_cmd=self.provider)
+        writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(
+            config_dir=cfg, env=self.env, env_allowlist=KEYLESS_ENV_ALLOWLIST))
+        (self.root / "result").write_text("m_synthetic\nimage_id=snapshot_1")
+        tar = _make_tarball(self.root / "repo.tar")
+        result = writer.execute(
+            Attempt("instabox-vm", "synthetic", 1, base_sha, 200.0, 100.0, "attempt"),
+            task={"task_text": "Edit greeting"}, branch_out="workro/synthetic", base_repo=base,
+            push_url=str(bare), now_fn=lambda: 110.0,
+            extra_run_args=["--tarball", str(tar), "--suite-cmd", "true"],
+            patch_text=("diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n"
+                        "@@ -1,2 +1,2 @@\n def greet():\n-    return 'hi'\n+    return 'hello'\n"),
+        )
+        self.assertEqual(result.status, "succeeded", result)
+        self.assertTrue(result.released)
+
+    def test_local_denial_precedes_discovery(self):
+        for key, text in (("WORKRO_REPO_POLICY", '{"example/repo":{"local_only":true}}'),
+                          ("WORKRO_CLOUD_LANE_FILE", "| other/repo |")):
+            path = Path(self.env[key])
+            original = path.read_text()
+            path.write_text(text)
+            self.assertEqual(_run_shim_cli(["acquire"], self.env)[0], 2)
+            self.assertFalse((self.root / "calls").exists())
+            path.write_text(original)
+
+    def test_unverified_free_contract_and_invalid_writer_arguments(self):
+        for option, value in (("--task-id", "bad/name"), ("--max-turns", "0"), ("--max-turns", "61")):
+            for args in (["acquire"], ["run", "h", "--timeout", "5", "--tarball", "x", "--suite-cmd", "true"]):
+                self.assertEqual(_run_shim_cli(args + [option, value], self.env)[0], 2)
+        self.assertFalse((self.root / "calls").exists())
+        for field, value in (("tier", "other"), ("max_runtime", None), ("repo_allowed", False),
+                             ("accept", 1), ("max_concurrent", True), ("route_order_ok", False)):
+            (self.root / "caps").write_text(json.dumps({**self.caps, field: value}))
+            self.assertEqual(_run_shim_cli(["acquire"], self.env)[0], 2)
+        (self.root / "caps").write_text(json.dumps(self.caps))
+        self.assertEqual(_run_shim_cli(["acquire", "--max-runtime-s", "7201"], self.env)[0], 2)
+        (self.root / "console/shared.json").unlink()
+        self.assertEqual(_run_shim_cli(["acquire"], self.env)[0], 2)
+        self.assertNotIn('"create"', (self.root / "calls").read_text())
+
+    def test_ambiguous_plain_id_requires_manual_reconcile(self):
+        (self.root / "result").write_text("m_one\nm_two")
+        self.assertEqual(_run_shim_cli(["acquire", "--max-runtime-s", "7200"], self.env)[0], 5)
+        self.assertEqual(json.loads((self.root / "reserved").read_text())[-1], 7200)
+        self.assertEqual(_run_shim_cli(["reconcile"], self.env)[1]["reason"], "manual_reconcile_required")
+        self.assertNotIn('"list"', (self.root / "calls").read_text())
+        (self.root / "inventory").write_text("m_one\tlabel\town\nm_two\tlabel\tforeign")
+        rc, doc, _ = _run_shim_cli(["reconcile", "--inspect"], self.env)
+        self.assertEqual((rc, doc), (2, {"status": "denied", "reason": "manual_reconcile_required", "own_count": 1}))
+        (self.root / "inventory").write_text("m_one\tlabel\tunknown")
+        self.assertEqual(_run_shim_cli(["reconcile", "--inspect"], self.env)[0], 5)
+        self.assertEqual(_run_shim_cli(["acquire"], self.env)[1]["reason"], "slot_retained")
+        self.assertNotIn('"delete"', (self.root / "calls").read_text())
+
+
 class KeylessEntryTests(unittest.TestCase):
     def test_no_ssh_dir_or_owner_key_access(self):
         with config_test_dir() as tmp:
@@ -389,7 +542,7 @@ class KeylessEntryTests(unittest.TestCase):
             poisoned_env = {
                 "PATH": f"{trap_bin}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
                 "WORKRO_CONFIG_DIR": str(cfg_dir),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
                 "TMPDIR": str(tmp_dir),
                 "LANG": "C",
@@ -399,7 +552,6 @@ class KeylessEntryTests(unittest.TestCase):
                 "SSH_AGENT_PID": "99999",
             }
             try:
-                # Exact 5-entry spec allowlist; PROVIDER_CMD comes from operator config.json.
                 adapter = VMLeaseAdapter(env=poisoned_env, timeout=30.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
                 lease = adapter.acquire()
                 self.assertEqual(lease.status, "leased")
@@ -419,7 +571,8 @@ class KeylessEntryTests(unittest.TestCase):
                 calls = _read_provider_calls(p_state)
                 self.assertTrue(calls)
                 for call in calls:
-                    for forbidden in ("HOME", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "WORKRO_VM_SSH_KEY", "VM_SSH_KEY"):
+                    self.assertIn("HOME", call["env_keys"])
+                    for forbidden in ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "WORKRO_VM_SSH_KEY", "VM_SSH_KEY"):
                         self.assertNotIn(forbidden, call["env_keys"])
             finally:
                 decoy_ssh.chmod(0o700)
@@ -454,7 +607,7 @@ class KeylessEntryTests(unittest.TestCase):
                     "PATH": os.environ.get("PATH", os.defpath),
                     "WORKRO_CONFIG_DIR": str(cfg_dir),
                     "PROVIDER_CMD": str(provider),
-                    "PROVIDER_REPO": "example/repo",
+                    **_repo_env(root),
                     "VM_STATE": str(root / "state"),
                     var_name: str(root / "owner-key"),
                 }
@@ -498,7 +651,7 @@ class KeylessEntryTests(unittest.TestCase):
                 env = {
                     "PATH": os.environ.get("PATH", os.defpath),
                     "PROVIDER_CMD": str(provider),
-                    "PROVIDER_REPO": "example/repo",
+                    **_repo_env(root),
                     "VM_STATE": str(root / "state"),
                 }
                 rc, doc, _ = _run_shim_cli(["acquire"], env=env)
@@ -535,7 +688,7 @@ class KeylessEntryTests(unittest.TestCase):
             base = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(root / "state"),
             }
             for label, extra in (
@@ -567,7 +720,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(root / "state"),
             }
             rc, doc, _ = _run_shim_cli(["acquire"], env=env)
@@ -593,7 +746,7 @@ class KeylessEntryTests(unittest.TestCase):
             base_env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(alias_parent / "state"),
             }
             # 1. Ancestor symlink in VM_STATE rejected fail-closed with 0 provider calls (Finding 3).
@@ -700,7 +853,7 @@ class KeylessEntryTests(unittest.TestCase):
                 env = {
                     "PATH": os.environ.get("PATH", os.defpath),
                     "PROVIDER_CMD": str(provider),
-                    "PROVIDER_REPO": "example/repo",
+                    **_repo_env(root),
                     "VM_STATE": str(vm_state),
                 }
                 rc, _, _ = _run_shim_cli(["acquire"], env=env)
@@ -729,7 +882,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
 
@@ -836,7 +989,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
 
@@ -898,7 +1051,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
             rc, acq, _ = _run_shim_cli(["acquire"], env=env)
@@ -940,7 +1093,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(root / "state"),
             }
             rc, doc, _ = _run_shim_cli(["acquire"], env=env)
@@ -958,7 +1111,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(root / "state"),
             }
             _, acq, _ = _run_shim_cli(["acquire"], env=env)
@@ -978,7 +1131,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
             _, acq, _ = _run_shim_cli(["acquire"], env=env)
@@ -1016,7 +1169,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
             _, acq, _ = _run_shim_cli(["acquire"], env=env)
@@ -1077,7 +1230,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
 
@@ -1169,6 +1322,15 @@ class KeylessEntryTests(unittest.TestCase):
         spec.loader.exec_module(mod)
         return mod
 
+    def test_instabox_tsv_is_validated_separately_from_authoritative_json(self):
+        shim = self._load_shim_module()
+        raw = b"m_one\ttask-a\town\nm_two\ttask-b\tforeign\n"
+        self.assertEqual(shim._parse_instabox_list(raw),
+                         [("m_one", "task-a", "own"), ("m_two", "task-b", "foreign")])
+        self.assertIsNone(shim._parse_authoritative_list(raw))
+        for bad in (raw + raw, raw + b"bad", b"m_\tx\town", b"m_x\tx\tother", b"m_x\t\town", b"\xff"):
+            self.assertIsNone(shim._parse_instabox_list(bad))
+
     def test_r2_finding3_db_inode_verification_and_copy_then_validate_staging(self):
         # Finding 3: post-connect SQLite inode verification + copy-then-validate staging against in-place source mutation.
         ke = self._load_shim_module()
@@ -1232,7 +1394,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
             rc, acq, _ = _run_shim_cli(["acquire"], env=env)
@@ -1284,7 +1446,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(safe_state),
             }
             rc, acq, _ = _run_shim_cli(["acquire"], env=env)
@@ -1330,7 +1492,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
             rc, doc, _ = _run_shim_cli(["acquire"], env=env)
@@ -1479,7 +1641,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
             rc, acq, _ = _run_shim_cli(["acquire"], env=env)
@@ -1522,7 +1684,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
             rc, acq, _ = _run_shim_cli(["acquire"], env=env)
@@ -1569,7 +1731,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "WORKRO_CONFIG_DIR": str(cfg_dir),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
             acq_adapter = VMLeaseAdapter(env=env, timeout=30.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
@@ -1596,7 +1758,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
             # Initialize DB once, then hold an exclusive lock in a separate connection.
@@ -1639,7 +1801,7 @@ class KeylessEntryTests(unittest.TestCase):
                 env = {
                     "PATH": os.environ.get("PATH", os.defpath),
                     "PROVIDER_CMD": str(provider),
-                    "PROVIDER_REPO": "example/repo",
+                    **_repo_env(root),
                     "VM_STATE": str(vm_state),
                 }
                 rc_acq, acq, _ = _run_shim_cli(["acquire"], env=env)
@@ -1710,7 +1872,7 @@ class KeylessEntryTests(unittest.TestCase):
                 env = {
                     "PATH": os.environ.get("PATH", os.defpath),
                     "PROVIDER_CMD": str(provider),
-                    "PROVIDER_REPO": "example/repo",
+                    **_repo_env(root),
                     "VM_STATE": str(vm_state),
                 }
                 rc_acq, doc_acq, _ = _run_shim_cli(["acquire"], env=env)
@@ -1732,7 +1894,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
             rc_acq, _, _ = _run_shim_cli(["acquire"], env=env)
@@ -1771,7 +1933,7 @@ class KeylessEntryTests(unittest.TestCase):
                 "PATH": os.environ.get("PATH", os.defpath),
                 "WORKRO_CONFIG_DIR": str(cfg_dir),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
             acq_adapter = VMLeaseAdapter(env=env, timeout=30.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
@@ -1826,7 +1988,7 @@ class KeylessEntryTests(unittest.TestCase):
                 "PATH": os.environ.get("PATH", os.defpath),
                 "WORKRO_CONFIG_DIR": str(cfg_dir),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
             acq_adapter = VMLeaseAdapter(env=env, timeout=30.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
@@ -1896,7 +2058,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
             }
             rc_acq, acq, _ = _run_shim_cli(["acquire"], env=env)
@@ -1990,7 +2152,7 @@ class KeylessEntryTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
                 "TMPDIR": str(tmp_dir),
                 "HOME": str(fake_home),
@@ -2088,7 +2250,7 @@ class KeylessEntryTests(unittest.TestCase):
                 "PATH": os.environ.get("PATH", os.defpath),
                 "WORKRO_CONFIG_DIR": str(cfg_dir),
                 "PROVIDER_CMD": str(provider),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(vm_state),
                 "TMPDIR": str(tmp_dir),
                 "HOME": str(fake_home),

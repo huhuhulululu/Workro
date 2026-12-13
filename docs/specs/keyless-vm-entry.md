@@ -1,6 +1,31 @@
-# Keyless Free-VM Test-Suite Entry — Design Spec (Proposed)
+# Keyless Free-VM Test-Suite Entry
 
-**Status: proposed behaviour — not yet implemented on `origin/main`.** Replaces the owner-key-file entry model in `vendor/legacy/scripts/vm/suite-entry.sh` (which requires `WORKRO_VM_SSH_KEY`) and aligns keyless VM execution with `src/workro/vm_adapter.py`.
+## Implemented Instabox contract
+
+Configure `vm_lease_entry` and `vm_provider_cmd` as described in [the operator guide](../grok-vm.md). `scripts/vm/keyless_entry.py` implements Mode A only. The vendored dispatcher uses `push` and `exec-json` and requires no SSH transport. The JSON contract for other providers still requires a provider-level capability probe.
+
+`VMLeaseAdapter` callers select `KEYLESS_ENV_ALLOWLIST` explicitly. Both process boundaries pass `PATH` and only these operator settings for production Instabox runs.
+
+| Settings | Use |
+|---|---|
+| `WORKRO_VM_STATE_BASE`, `VM_STATE` | Registry root and private state directory below it |
+| `WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX`, `HOME` | macOS Keychain service lookup by the provider |
+| `WORKRO_INSTABOX_BIN` | Optional Instabox CLI path |
+| `PROVIDER_REPO`, `WORKRO_REPO_POLICY`, `WORKRO_CLOUD_LANE_FILE` | Absolute local repository, legacy policy JSON and cloud-lane table paths |
+
+The adapter supplies `PROVIDER_CMD` from trusted configuration. Neither layer forwards SSH agent variables. Presence of either legacy VM SSH key variable blocks entry. The remote suite runs with a separate empty home.
+
+1. Before contacting the dispatcher, the entry checks the local repository with the vendored `repo_egress_verdict`. Missing or unreadable inputs, local-only matches and unlisted repositories block discovery. The dispatcher independently rechecks mutations and execution.
+2. Discovery and `accounts` return one token per line. Intersect the account list with unique `tier == "free"` records from `$WORKRO_VM_STATE_BASE/console/shared.json` under `instabox.accounts`. Exclude accounts with active or malformed epoch markers in `$VM_STATE/cooldown` or `$VM_STATE/quarantine`. Probe `caps <account>` and `slots <account>` only for eligible candidates. Recheck eligibility before reservation.
+3. The vendored free-tier contract requires `tier="instabox"`, `accept=true`, `labels=true`, positive integer `max_concurrent` and `max_runtime=false`. Explicit negative egress or routing assertions fail closed. The local policy gate supplies the missing egress attestations. The provider sets server-side `deleteAfterSeconds` to `min((ceil(requested_seconds / 60) + 15) * 60, 7200)`. Requests above 7200 seconds are refused. The default 1800-second request therefore has a 2700-second deletion bound.
+4. Commit a `creating` row in `$VM_STATE/vm-sessions/state.sqlite3` with a random local correlation ID, the deletion bound and `correlation_key_supported=0` before `create`. Pass positional account, spec, image, task label, handle and minutes. Accept a single `m_…` machine ID with optional `image_id=…` snapshot metadata. Hold ambiguous reservations for manual review.
+5. `acquire` and `run` accept `--task-id` (a writer token of up to 48 characters) and `--max-turns` (1–60). The task ID supplies the create label. Turn count is validated writer metadata. `run` also needs `--tarball`, `--suite-cmd` and `--timeout` (1–600 seconds). `release` deletes the recorded machine once.
+6. Instabox `list` emits TSV machine ID, task label and `own` or `foreign`. A label cannot establish correlation. `reconcile` refuses automatic recovery. For an eligible retained reservation, `reconcile --inspect` can report the number of locally owned machines without disclosing identifiers. Even an empty inventory leaves the reservation blocked. The operator must verify the outcome independently.
+
+## Historical design proposal
+
+The original proposal below records the earlier JSON contract, filesystem design and unimplemented Mode B. The implemented Instabox contract above supersedes those assumptions.
+
 **Goal:** Run the full repository test suite on a disposable free-tier provider VM with **no owner SSH key file anywhere**—no static private key on disk, no `$HOME/.ssh` access, and no `ssh-agent` use.
 
 ## 1. Existing Repo Interface, External Assumptions & New Pieces
