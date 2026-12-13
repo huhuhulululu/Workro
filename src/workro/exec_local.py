@@ -420,6 +420,10 @@ def report_timed_out_worker_start(ledger, submit, active, report_file, *, runner
     return (0 if reported else 1), {"reported": reported, **asdict(result), **(meta or {})}
 
 
+REVIEW_SCRATCH_MAX_FETCH_BYTES = 200 * 1024 * 1024
+REVIEW_SCRATCH_MAX_FETCH_OBJECTS = 200_000
+
+
 def _apply_scratch_git_isolation(env: Dict[str, str], scratch_root: str) -> Dict[str, str]:
     """Allowlisted git env plus the fixed hooksPath / protocol.ext deny pair. Does not loosen the allowlist."""
     env["GIT_CEILING_DIRECTORIES"] = scratch_root
