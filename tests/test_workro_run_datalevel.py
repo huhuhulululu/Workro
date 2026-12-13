@@ -371,6 +371,17 @@ class WorkroRunTaskSpecDataLevelStubTests(unittest.TestCase):
     def _read_handover(self, nid: str) -> dict:
         return json.loads((self.state_dir / "stub-ho" / f"{nid}.json").read_text(encoding="utf-8"))
 
+    def test_est_lines_validated_before_batch_and_preserved(self):
+        spec = {"task_file": "task.txt", "allowed_files": ["a.txt"], "title": "estimate", "verify": ["true"]}
+        for invalid in (-1, True, 1.5, "2", None):
+            result = self._run_specs([self._write_spec("spec.json", dict(spec, est_lines=invalid))])
+            self.assertIn("est_lines", result.stderr)
+            self.assertFalse(self.workro_log.exists())
+        result = self._run_specs([self._write_spec("spec.json", dict(spec, est_lines=0))])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._read_handover("dl-1-impl")["est_lines"], 0)
+        self.assertNotIn("est_lines", self._read_handover("dl-1-rev"))
+
     def test_spec_data_level_overrides_implement_and_review_and_falls_back(self) -> None:
         s1 = self._write_spec("s1.json", {
             "task_file": "task.txt", "allowed_files": ["a.txt"], "verify": ["true"],

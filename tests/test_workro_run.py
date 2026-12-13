@@ -75,10 +75,16 @@ if args[:2] == ["repo", "list"]:
 if args[:2] == ["orchestration", "worker-show"]:
     did = args[args.index("--dispatch") + 1]
     if did == "ctx_synth_blind_primary" and cfg.get("primary_wait"):
-        if cfg["primary_wait"] == "hang":
-            import subprocess
-            Path(cfg["poll_dir"], "primary-waiting").touch()
-            subprocess.run([sys.executable, "-c", "import time; time.sleep(60)"], check=True)
+        if cfg["primary_wait"] == "slow":
+            import time
+            state = Path(cfg["review_state"])
+            until = time.monotonic() + 8
+            while "started" not in json.loads(state.read_text()):
+                if time.monotonic() >= until:
+                    raise SystemExit("secondary did not start the review clock")
+                time.sleep(0.02)
+            Path(cfg["poll_dir"], "primary-waiting").write_text(str(json.loads(state.read_text())["started"]))
+            time.sleep(0.2)
         else:
             secondary = Path(cfg["poll_dir"], "ctx_synth_blind_secondary.count")
             print(json.dumps({{"result": {{"state": "succeeded" if secondary.exists() else "running"}}}}))
@@ -233,7 +239,7 @@ elif cmd == "route":
     nid = args[1]
     ho = db["handovers"][nid]
     is_rev = ho["kind"] == "review"
-    placement = cfg.get("impl_placement", "local") if not is_rev else "local"
+    placement = cfg.get("impl_placement", "local") if not is_rev else cfg.get("review_placement", "local")
     family = ("google" if ho.get("review_role") == "blind_secondary" else "anthropic") if ho["risk_tier"] == "high" and is_rev else ("fam-b" if is_rev else "fam-a")
     if is_rev and ho["writer_node"]["actual_family"] == family:
         print(json.dumps({{"routed": False, "reason": "no_legal_candidate"}}))
@@ -277,7 +283,8 @@ elif cmd == "dispatch":
     if nid.endswith("-verdict-retry"):
         did += "_retry"
     wt = cfg["review_wt"] if is_rev else cfg["writer_wt"]
-    append_ledger({{"type": "submit", "node": nid, "status": "submitted", "worktree_path": wt, "sha": ho["base_sha"], "family": rt["family"], "risk": ho["risk_tier"], "sample_ref": did}})
+    binding = {{}} if is_rev else {{"attempt": cfg.get("attempt", 1), "fence": cfg.get("attempt", 1), "branch": "workro/" + nid}}
+    append_ledger({{"type": "submit", "node": nid, **binding, "status": "submitted", "worktree_path": wt, "sha": ho["base_sha"], "family": rt["family"], "risk": ho["risk_tier"], "sample_ref": did}})
     if is_rev:
         vp = exec_local.verdict_path_for(state_dir, nid, nid, 1)
         Path(vp).parent.mkdir(parents=True, exist_ok=True)
@@ -557,23 +564,19 @@ class WorkroRunDriverTests(unittest.TestCase):
         self.assertIn("Rejected records leave the existing snapshot intact", result.stderr)
         self.assertFalse(any(c[0] == "open-pr" for c in self._read_log(self.workro_log)))
 
-    def test_high_risk_stop_loss_ends_while_primary_worker_show_is_blocked(self):
-        self._write_stubs(orca_overrides={"primary_wait": "hang"})
-        start = time.monotonic()
-        result = self._run_driver(["--risk", "high"], review_budget=5, process_timeout=15)
-        self.assertEqual(result.returncode, 20, result.stderr)
-        self.assertIn("needs_human: review stop-loss elapsed", result.stderr)
-        self.assertLess(time.monotonic() - start, 15)
-        self.assertTrue((self.poll_dir / "primary-waiting").exists())
-        state = json.loads((self.state_dir / "runs" / "t1" / "review-state.json").read_text())
-        self.assertEqual(state["status"], "needs_human")
+    def test_stop_loss_starts_at_verdict_and_allows_in_flight_blind_review(self):
+        state_path = self.state_dir / "runs" / "t1" / "review-state.json"
+        self._write_stubs(orca_overrides={"primary_wait": "slow", "review_state": str(state_path)})
+        result = self._run_driver(["--risk", "high"], review_budget=0.1, process_timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads(state_path.read_text())
+        self.assertEqual(state["started"], float((self.poll_dir / "primary-waiting").read_text()))
+        self.assertGreaterEqual(state["started"], (self.poll_dir / "ctx_synth_blind_secondary.count").stat().st_mtime)
+        self.assertEqual(state["approved_tip"], TIP_SHA)
         calls = self._read_log(self.workro_log)
         self.assertIn(["report", "t1-rev-blind_secondary"], [c[:2] for c in calls])
-        self.assertNotIn(["report", "t1-rev-blind_primary"], [c[:2] for c in calls])
-        self.assertFalse(any(c[0] in ("accept", "open-pr") for c in calls))
-        resumed = self._run_driver(["--risk", "high", "--retry-failed"])
-        self.assertEqual(resumed.returncode, 20, resumed.stderr)
-        self.assertEqual(self._read_log(self.workro_log), calls)
+        self.assertIn(["report", "t1-rev-blind_primary"], [c[:2] for c in calls])
+        self.assertEqual(calls[-1][:2], ["open-pr", "t1-impl"])
 
     def test_resume_keeps_the_first_review_deadline(self):
         review_state = self.state_dir / "runs" / "t1" / "review-state.json"
@@ -610,6 +613,35 @@ class WorkroRunDriverTests(unittest.TestCase):
         calls = self._read_log(self.workro_log)
         self.assertEqual([c[1] for c in calls if c[0] == "dispatch"], ["t1-impl", "t1-rev", "t1-rev-verdict-retry"])
         self.assertFalse(any(c[0] in ("accept", "open-pr") for c in calls))
+
+    def test_local_writer_published_before_remote_review(self):
+        env = dict(self._git_env(), GIT_AUTHOR_NAME="Workro")
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(self.writer_wt), *args], env=env, text=True).strip()
+        git("clone", "-q", str(self.repo_dir), ".")
+        git("commit", "--allow-empty", "-m", "synthetic writer")
+        tip = git("rev-parse", "HEAD")
+        self._write_stubs(workro_overrides={"tip_sha": tip, "review_placement": "remote-a",
+            "fail_at": {"cmd": "dispatch", "node": "t1-rev", "body": {"reason": "review_started"}}})
+        self.assertIn("review_started", self._run_driver().stderr)
+        remote = str(self.tmp / "remote.git")
+        self.assertEqual(git("-C", remote, "rev-parse", "workro/t1-impl"), tip)
+        self.assertEqual(git("-C", remote, "show", "-s", "--format=%an <%ae>", tip), f"Workro <{env['GIT_AUTHOR_EMAIL']}>")
+        git("commit", "--allow-empty", "-m", "other contributor")
+        other = git("rev-parse", "HEAD")
+        git("push", "-q", remote, "HEAD:refs/heads/workro/t1-impl")
+        git("checkout", "-q", "--detach", tip)
+        self.assertIn("local writer push refused", self._run_driver().stderr)
+        self.assertEqual(git("-C", remote, "rev-parse", "workro/t1-impl"), other)
+
+    def test_accept_rejection_retry_gets_fresh_review(self):
+        self._write_stubs(workro_overrides={"fail_at": {"cmd": "accept", "node": "t1-impl"}})
+        self.assertIn("injected_failure", self._run_driver().stderr)
+        ledger.Ledger(str(self.state_dir)).append({"type": "reject", "node": "t1-impl", "attempt": 1, "fence": 1, "reason": "verify_failed"})
+        self._write_stubs(workro_overrides={"tip_sha": "d" * 40, "attempt": 2})
+        proc = self._run_driver(["--retry-failed"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(["accept", "t1-rev-attempt-2"], self._read_log(self.workro_log))
 
     def test_happy_path_chains_e2e3_commands_and_builds_review_from_ledger(self) -> None:
         proc = self._run_driver()
@@ -1672,6 +1704,34 @@ raise SystemExit(cli.main(args))
         self.assertEqual(json.loads(path.read_text())["tip"], self.attempt_tips[3])
         self.assertFalse(self.gh_log.exists())
 
+    def test_second_valid_block_on_codex_stops_before_third_writer(self):
+        block = json.dumps({"findings": [{"location": "note.txt:1", "invariant": "keep whitespace", "reproducer": "compare indent"}]})
+        proc = self._rework_run(["reject: first finding", block])
+        self.assertEqual(proc.returncode, 20, proc.stderr)
+        state = json.loads((self.state_dir / "runs/r/review-state.json").read_text())
+        self.assertEqual(state["escalation"], "needs_human")
+        self.assertFalse(self.gh_log.exists())
+
+    def test_second_block_escalates_writer_and_rebinds_review(self):
+        wrapper = self.tmp / "escalate.sh"
+        tips, _ = self._setup_multi_lane_stack(branches={"initial": "workro/r-impl"}, dispatch_script=wrapper)
+        second = self._push_child(tips["initial"], "workro/r-impl-attempt-2")
+        third = self._push_child(second, "workro/r-impl-attempt-3")
+        _write_exec(wrapper, "#!/bin/sh\ncase \"$*\" in\n" +
+                    f"*attempt-2*) export FAKE_WAIT_COMMIT={second} ;;\n*attempt-3*) export FAKE_WAIT_COMMIT={third} ;;\n" +
+                    f"esac\nexec {shlex.quote(str(FAKE_AGY_DISPATCH))} \"$@\"\n")
+        block = json.dumps({"findings": [{"location": "note.txt:1", "invariant": "keep whitespace", "reproducer": "compare indent"}]})
+        cfg = json.loads(self.orca_state.read_text())
+        self.orca_state.write_text(json.dumps(dict(cfg, decisions=[block, block, "approve"])))
+        proc = self._run_real_driver("r", {"FAKE_WAIT_COMMIT": tips["initial"]})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        self.assertEqual([row["family"] for row in events if row["type"] == "route" and row["node"] == "r-impl"],
+                         ["google", "google", "openai"])
+        self.assertEqual([row["node"] for row in events if row["type"] == "handover" and row["node_type"] == "review"],
+                         ["r-rev", "r-rev-attempt-2", "r-rev-attempt-3"])
+        self.assertEqual(json.loads((self.state_dir / "runs/r/review-state.json").read_text())["escalation"], "escalated")
+
     def _setup_high_risk_stack(self, branch, dispatch_script=FAKE_AGY_DISPATCH):
         tip, _ = self._setup_real_stack(branch=branch, dispatch_script=dispatch_script)
         routing_path = self.cfg_dir / "routing.json"
@@ -2085,7 +2145,7 @@ raise SystemExit(cli.main(args))
                 self.assertEqual((recs[0]["status"], recs[0]["exit_code"]), (exp_status, int(wait_rc)))
                 self.assertFalse(any(e.get("node") == f"{rid}-rev" for e in ev_nz))
 
-    def _setup_multi_lane_stack(self, *, branches: dict[str, str], include_local_codex: bool = False):
+    def _setup_multi_lane_stack(self, *, branches: dict[str, str], include_local_codex: bool = False, dispatch_script=FAKE_AGY_DISPATCH):
         tips, diffs = {}, {}
         bare = None
         for label, branch in branches.items():
@@ -2117,7 +2177,7 @@ raise SystemExit(cli.main(args))
             "printf 'agy      acct-g1   Gemini Models/weekly 85%% · Gemini Models/5h 90%% · 够用的组：Gemini Models 可用     -                 实测/agy\\n'\n"
         )
         self._install_operator(
-            routing=routing, lanes=lanes, push_url=bare.as_uri(), dispatch_script=FAKE_AGY_DISPATCH,
+            routing=routing, lanes=lanes, push_url=bare.as_uri(), dispatch_script=dispatch_script,
             wait_timeout_s=60, pr_url=f"https://github.com/{REPO_KEY}/pull/105", cap_body=cap_body,
             orca_doc={
                 "proj_id": PROJ_ID, "repo": REPO_KEY, "repo_path": str(self.repo_dir),

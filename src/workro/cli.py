@@ -7,7 +7,7 @@ import tempfile
 import sys
 from datetime import datetime, timezone
 
-from . import delivery
+from . import delivery, plane_status
 from . import dispatch as workro_dispatch
 from . import doctor as workro_doctor
 from . import export as workro_export
@@ -45,6 +45,7 @@ HANDOVER = {
         "data_level": NODE["optional"]["data_level"],
     },
     "optional": {
+        "est_lines": INTEGER,
         "risk_tier": RISK_SCHEMA, "review_role": REVIEW_ROLE_SCHEMA, "source": _SOURCE_SCHEMA, "writer": WRITER_SCHEMA,
         "writer_node": {"type": "dict", "keys": {"id": TEXT, "type": {"type": "str", "enum": {"implement"}}, "risk": RISK_SCHEMA, "actual_family": TEXT, "mainline": TEXT}},
         "owned_files": _TEXT_LIST, "required_checks": _TEXT_LIST, "stages": _STAGE_LIST, "stage": TEXT, "base_sha": TEXT,
@@ -299,6 +300,8 @@ def _project_node_for_route(node, handover_record, handover_event, config, *, in
     )
     projected["data_level"] = data_level
     projected["acceptance"] = handover_record.get("acceptance", [])
+    if node.get("type") == "implement" and "est_lines" in handover_record:
+        projected["est_lines"] = handover_record["est_lines"]
     size = projected.get("size")
     if isinstance(size, dict) and validate(size, _SPLIT_SIZE_SCHEMA) and set(TASK_SIZE["keys"]) <= set(size): projected["size"] = {key: size[key] for key in size if key in _TASK_SIZE_ALLOWED_KEYS}
     derived = _derive_node_data(projected.get("repo"), data_level, config)
@@ -556,7 +559,7 @@ def _build_parser():
     _add_args(sub.add_parser("plan"), (check_parallel, (("handover_id",), {"nargs": "?"})))
     sub.add_parser("next")
     _add_args(sub.add_parser("release", parents=[node]), ((("--reason",), {"required": True}),))
-    _add_args(sub.add_parser("route", parents=[node]), ("--placement",))
+    _add_args(sub.add_parser("route", parents=[node]), ("--placement", (("--codex-rewrite",), {"action": "store_true"})))
     _add_args(sub.add_parser("dispatch", parents=[node]), (
         (("--spec-file",), {"required": True}),
         "--base-sha", "--tip-sha", "--diff-sha256", "--branch", "--lane", "--agent", "--account", "--model", "--placement",
@@ -574,7 +577,7 @@ def _build_parser():
         "--title", "--body", "--body-file", (("--remote",), {"default": "origin"}),
         (("--require-check",), {"action": "append", "dest": "required_checks", "default": None}),
     ))
-    sub.add_parser("status")
+    sub.add_parser("status").add_argument("--planes", action="store_true")
     sub.add_parser("reconcile")
     _add_args(sub.add_parser("init"), ("--config-dir",))
     _add_args(sub.add_parser("doctor"), ((("--gateway",), {"action": "store_true", "default": False}),))
@@ -590,6 +593,31 @@ def _emit_report(report):
 
 def _call_json(fn, ledger, **kwargs):
     return _emit_result(*fn(ledger=ledger, find_node_context=_find_node_context, **kwargs))
+
+
+def _dispatch_checked(ledger, args, runner):
+    with ledger.exclusive_lock():
+        context, error = workro_dispatch.load_node_state(ledger, args.node_id, _find_node_context,
+            require_active=True, reject_done=True, require_claim_reason="node_not_claimed")
+        if error:
+            return _emit_result(*workro_dispatch._refuse_dispatch(error))
+        events, node = context["events"], context["node"]
+        index, decision = workro_dispatch.latest_route_event(events, args.node_id)
+        if index > context["claim_idx"] and decision.get("fence") == context["state"]["fence"]:
+            reason = plane_status.dispatch_block(events, decision, datetime.now(timezone.utc).timestamp(), ledger.state_dir)
+            if reason:
+                return _emit_result(*workro_dispatch._refuse_dispatch(reason))
+            if decision.get("placement") == "local" and node["type"] in ("implement", "review"):
+                reason = workro_dispatch.exec_local.prepare_local_base(node.get("repo"), args.base_sha or node.get("base_sha"),
+                    ledger.state_dir, workro_dispatch.adapt_command_runner(runner))
+                if reason:
+                    return _emit_result(*workro_dispatch._refuse_dispatch(reason))
+        extra = {"placement_constraint": args.placement} if args.placement is not None else {}
+        return _call_json(
+            workro_dispatch.dispatch_node, ledger, node_id=args.node_id, spec_file=args.spec_file, handover_record_loader=_handover_record,
+            base_sha=args.base_sha, tip_sha=args.tip_sha, diff_sha256=args.diff_sha256, branch=args.branch, lane_override=args.lane,
+            agent_override=args.agent, account_override=args.account, model_override=args.model, timeout_s=args.timeout_s, runner=runner, **extra,
+        )
 
 
 def _timed_out_local_worker(events, ledger, node_id, find_context):
@@ -655,6 +683,7 @@ def main(argv=None, runner=None, gateway_runner=None):
         if args.command == "intake-handover":
             record = _load_json(args.file)
             if (not validate(record, HANDOVER)
+                    or ("est_lines" in record and (record["kind"] != "implement" or "draft_split" in record or type(record["est_lines"]) is not int or record["est_lines"] < 0))
                     or (record["kind"] != "review" and ("risk_tier" not in record or "review_role" in record))
                     or any("review_role" in node and node["type"] != "review" for node in record.get("draft_split", ()))):
                 raise ValueError("invalid handover")
@@ -669,7 +698,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                 raise ValueError("invalid implement provenance")
             persisted = {"item_ref": record["item_ref"], "kind": record["kind"], "acceptance": record["acceptance"], "data_level": record["data_level"]}
             if record["kind"] == "implement": persisted["source"] = record.get("source", {})
-            _copy_present(persisted, record, ("writer", "writer_node", "owned_files", "required_checks", "stages", "stage", "base_sha", "review_role"))
+            _copy_present(persisted, record, ("writer", "writer_node", "owned_files", "required_checks", "stages", "stage", "base_sha", "review_role", "est_lines"))
             split_raw = None
             split_digest = None
             if "draft_split" in record:
@@ -844,6 +873,9 @@ def main(argv=None, runner=None, gateway_runner=None):
                 if route_input is None: return _route_excluded("invalid_node")
                 if route_input.get("type") == "implement" and "owned_files" in node:
                     route_input["owned_files"] = node["owned_files"]
+                    if args.codex_rewrite:
+                        from .types import VALID_FAMILIES
+                        route_input.update(excluded_writer_families=sorted(VALID_FAMILIES - {"openai"}), min_tier="L")
                 gateway_exec = gateway_runner if gateway_runner is not None else runner
                 try:
                     provider = keyallow.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"], runner=gateway_exec, settings=config.get("settings"))
@@ -854,7 +886,9 @@ def main(argv=None, runner=None, gateway_runner=None):
                 snapshot = readings.snapshot(**snapshot_kwargs)
                 if isinstance(snapshot, dict) and "reason" in snapshot: return _route_excluded(snapshot["reason"])
                 if not isinstance(snapshot, dict) or not isinstance(snapshot.get("taken_at"), str) or not snapshot["taken_at"]: raise ValueError("fresh snapshot required")
-                now = datetime.now(timezone.utc).isoformat()
+                instant = datetime.now(timezone.utc)
+                now = instant.isoformat()
+                config = plane_status.routing_config(config, events, instant.timestamp(), ledger.state_dir)
                 route_extra = {"placement_constraint": args.placement} if args.placement is not None else {}
                 result = workro_dispatch.route_after_dispatch_failures(
                     route_node, route_input, config, snapshot, now, events=events, fence=state["fence"], attempt=state["attempt"],
@@ -886,12 +920,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                 _emit({"routed": True, "decision": result})
                 return 0
         if args.command == "dispatch":
-            extra = {"placement_constraint": args.placement} if args.placement is not None else {}
-            return _call_json(
-                workro_dispatch.dispatch_node, ledger, node_id=args.node_id, spec_file=args.spec_file, handover_record_loader=_handover_record,
-                base_sha=args.base_sha, tip_sha=args.tip_sha, diff_sha256=args.diff_sha256, branch=args.branch, lane_override=args.lane,
-                agent_override=args.agent, account_override=args.account, model_override=args.model, timeout_s=args.timeout_s, runner=runner, **extra,
-            )
+            return _dispatch_checked(ledger, args, runner)
         if args.command == "report":
             with ledger.exclusive_lock():
                 code, payload = workro_dispatch.report_node(
@@ -936,7 +965,9 @@ def main(argv=None, runner=None, gateway_runner=None):
             )
         if args.command == "status":
             nodes = {nid: {k: st[k] for k in ("state", "lease_holder", "lease_until", "fence", "unknown_submitted")} for nid, st in workro_dispatch.replay_ledger_nodes(events).items()}
-            _emit({"events": len(events), "unknown_submitted": sum(state["unknown_submitted"] for state in nodes.values()), "nodes": nodes})
+            payload = {"events": len(events), "unknown_submitted": sum(state["unknown_submitted"] for state in nodes.values()), "nodes": nodes}
+            if args.planes: payload["planes"] = plane_status.plane_counts(events)
+            _emit(payload)
             return 0
     except (OSError, ValueError, KeyError, TypeError, LedgerError, GraphError, json.JSONDecodeError) as exc:
         safe_msg = delivery.accept._redact_error_text(str(exc))

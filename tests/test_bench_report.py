@@ -78,6 +78,20 @@ class BenchReportTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("git work tree", stderr + stdout)
 
+    def test_full_chain_timestamps(self):
+        os.makedirs(os.path.join(self.state, "runs", "chain"))
+        events = [_event("handover", "chain-impl", 1), _event("submit", "chain-impl", 2),
+                  _event("submit", "chain-rev", 3), _event("pr_opened", "chain-impl", 4),
+                  _event("product_check", "chain-impl", 5, status="passed", sample_ref="check:ci"),
+                  _event("merge", "chain-impl", 6, status="merged"),
+                  _event("product_check", "chain-impl", 7, status="deployed")]
+        Ledger(self.state).append_many(events)
+        code, out, err = self._invoke(["--state-dir", self.state, "bench-report", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["runs"][0]["timestamps"],
+                         dict(intake=1, write=2, review=3, pr=4, ci=5, merge=6, deployed=7))
+        self.assertIn("timestamps: intake=1 write=2 review=3 pr=4 ci=5 merge=6 deployed=7", render_bench_report(self.state))
+
     def test_synthetic_ledger_reports_each_run(self):
         for run_id in ("alpha", "batch", "batch-1", "beta", "custom", "gamma", "quiet"):
             os.makedirs(os.path.join(self.state, "runs", run_id))
@@ -132,6 +146,7 @@ class BenchReportTests(unittest.TestCase):
             "alpha": "\n".join([
                 "run_id: alpha",
                 "wall_clock_s: 104",
+                "timestamps: write=1001 review=1041 pr=1105",
                 "writers: lane=lane-w placement=local count=2",
                 "writers: lane=unknown placement=unknown count=1",
                 "reviewers: lane=lane-r placement=local count=1",
@@ -145,6 +160,7 @@ class BenchReportTests(unittest.TestCase):
             "batch": "\n".join([
                 "run_id: batch",
                 "wall_clock_s: 1",
+                "timestamps: write=10",
                 "writers: lane=lane-w placement=local count=1",
                 "reviewers: none",
                 "local_writers: 1",
@@ -157,6 +173,7 @@ class BenchReportTests(unittest.TestCase):
             "batch-1": "\n".join([
                 "run_id: batch-1",
                 "wall_clock_s: 4",
+                "timestamps: write=50",
                 "writers: lane=paid-lane placement=cursor_cloud count=1",
                 "reviewers: none",
                 "local_writers: 0",
@@ -169,6 +186,7 @@ class BenchReportTests(unittest.TestCase):
             "beta": "\n".join([
                 "run_id: beta",
                 "wall_clock_s: 100",
+                "timestamps: write=2000 review=2070",
                 "writers: lane=paid-lane placement=cursor_cloud count=1",
                 "reviewers: lane=paid-lane placement=cursor_cloud count=1",
                 "local_writers: 0",
@@ -181,6 +199,7 @@ class BenchReportTests(unittest.TestCase):
             "custom": "\n".join([
                 "run_id: custom",
                 "wall_clock_s: 2",
+                "timestamps: write=2026-12-09T10:00:00Z",
                 "writers: lane=lane-w placement=local count=1",
                 "reviewers: none",
                 "local_writers: 1",
@@ -193,6 +212,7 @@ class BenchReportTests(unittest.TestCase):
             "gamma": "\n".join([
                 "run_id: gamma",
                 "wall_clock_s: 20",
+                "timestamps: write=3000 review=3012",
                 "writers: lane=unknown placement=unknown count=1",
                 "reviewers: lane=unknown placement=unknown count=1",
                 "local_writers: 0",

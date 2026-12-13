@@ -259,6 +259,30 @@ def _paid_spend(events: Sequence[Mapping[str, Any]], snapshot: Any) -> Any:
     rows, providers = parsed
     return _paid_window_cost(rows, providers, events, snapshot)
 
+def _timestamps(events):
+    stages = {"handover": "intake", "intake": "intake", "write": "write", "review": "review",
+              "pr_opened": "pr", "ci": "ci", "ci_passed": "ci", "merge": "merge", "merged": "merge",
+              "deploy": "deployed", "deployed": "deployed"}
+    times = {}
+    for event in events:
+        kind, status = event.get("type"), event.get("status")
+        stage = stages.get(kind) if isinstance(kind, str) else None
+        if kind == "handover" and _role(event["node"], event) == "reviewer":
+            continue
+        if kind == "submit":
+            stage = {"writer": "write", "reviewer": "review"}.get(_role(event["node"], event))
+        elif kind == "product_check":
+            if status == "deployed" or (status == "passed" and event.get("sample_ref") == "check:deployed"):
+                stage = "deployed"
+            elif status in ("ci_passed", "passed"):
+                stage = "ci"
+        if kind == "merge" and status not in (None, "merged"):
+            continue
+        if stage and status not in ("failed", "stopped") and _parse_timestamp(event.get("timestamp")) is not None:
+            times.setdefault(stage, event["timestamp"])
+    return times
+
+
 def _summarize(run_id: str, events: Sequence[Mapping[str, Any]], snapshot: Any) -> Dict[str, Any]:
     writers: Dict[Tuple[str, str], int] = {}
     reviewers: Dict[Tuple[str, str], int] = {}
@@ -281,6 +305,7 @@ def _summarize(run_id: str, events: Sequence[Mapping[str, Any]], snapshot: Any) 
     groups = lambda counts: [{"lane": lane, "placement": place, "count": counts[(lane, place)]} for lane, place in sorted(counts)]
     return {
         "run_id": run_id,
+        "timestamps": _timestamps(events),
         "wall_clock_s": _wall_clock(events),
         "writers": groups(writers),
         "reviewers": groups(reviewers),
@@ -349,6 +374,9 @@ def render_bench_report(
     for row in report["runs"]:
         wall, spend = row["wall_clock_s"], row["paid_spend"]
         lines = [f"run_id: {row['run_id']}", f"wall_clock_s: {'none' if wall is None else _num(wall)}"]
+        if row["timestamps"]:
+            lines.append("timestamps: " + " ".join(f"{stage}={row['timestamps'][stage]}" for stage in
+                ("intake", "write", "review", "pr", "ci", "merge", "deployed") if stage in row["timestamps"]))
         for label in ("writers", "reviewers"):
             rows = row[label]
             if not rows:

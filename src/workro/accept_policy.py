@@ -1,11 +1,11 @@
 """Record validation, blind review policy, and push-credential parsing."""
 from __future__ import annotations
 
-from concurrent.futures import Future, wait
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 import math
 import signal
-from threading import Event, Thread
+from threading import Event, Lock
 import unicodedata
 
 from .accept_core import *
@@ -191,7 +191,7 @@ def read_bound_review(state_dir: str, report_path: Any, binding: Tuple[str, str,
     verdict, err, detail = _validate_strict_verdict(doc, expected_binding=binding)
     return verdict, path, err, detail
 
-REVIEW_STOP_LOSS = "review stop-loss elapsed (12 minutes from first review)"
+REVIEW_STOP_LOSS = "review stop-loss elapsed (12 minutes from first review verdict)"
 MAX_REVIEW_ROUNDS = 3
 MALFORMED_VERDICT = frozenset({"invalid_verdict_file", "invalid_verdict_schema", "missing_verdict_file",
                                "invalid_review_verdict", "invalid_review_verdict_size", "review_no_valid_verdict",
@@ -260,6 +260,54 @@ def writer_revision(impl_id, sub, rec, wbad, remote_writer, repo, base_branch, r
     return tip, wbase, wt, branch, fam, wrisk
 
 
+def publish_writer_for_review(submit, tip, base, worktree, repo_path, state_dir, git_cmd, url, credential, time_left, *, repo, data_level, base_branch):
+    """Publish the bound local commit from an isolated repository without rewriting history."""
+    from . import accept, cursor_cloud, dispatch
+
+    branch, node = submit.get("branch"), submit.get("node")
+    attempt = submit.get("attempt", 1)
+    if (data_level != "normal" or submit.get("repo", repo) != repo or branch == base_branch
+            or not node or type(attempt) is not int or attempt < 1 or not _is_valid_push_url(url)
+            or not _is_valid_branch_name(branch) or branch not in (
+                dispatch.default_branch_for_node(node), dispatch.default_branch_for_node(f"{node}-attempt-{attempt}"))
+            or not tip or not base or _normalize_git_sha(tip) != tip or _normalize_git_sha(base) != base):
+        raise ReviewRejected("invalid local writer publication binding")
+    source, error, _ = accept.resolve_worktree_git_source(Path(worktree), main_repo_path=repo_path, expected_worktree_path=worktree)
+    if error or not source or source.head_sha != tip:
+        raise ReviewRejected("local writer HEAD does not match the receipt")
+
+    def bounded(argv, *, cwd, env, timeout):
+        result = run_review_bounded(argv, env, cwd, timeout, time_left)
+        return result.returncode, result.stdout, result.stderr
+
+    clean, home, error, _ = accept._ensure_and_fetch_clean_repo(source.source_repo, state_dir=state_dir,
+        runner=bounded, snapshot_roots=[], git_cmd=git_cmd, include_source_head=accept._source_head_is_resolvable(source.source_repo))
+    if error or not clean or not home or accept._verify_tip_in_clean_repo(clean, tip, clean_home=home, runner=bounded, git_cmd=git_cmd)[0]:
+        raise ReviewRejected("local writer revision unavailable")
+    command = [git_cmd, "-C", str(clean), "-c", "protocol.ext.allow=never", "-c", f"core.hooksPath={os.devnull}"]
+    if run_review_bounded([*command, "merge-base", "--is-ancestor", base, tip], _clean_git_env(home), None, DEFAULT_CMD_TIMEOUT_S, time_left).returncode:
+        raise ReviewRejected("local writer revision is not based on the task base")
+    options, env, error = cursor_cloud._remote_git_opts(url, credential, home, state_dir, (repo_path, worktree, state_dir))
+    if error:
+        raise ReviewRejected("invalid writer publication credentials")
+    result = run_review_bounded([*command, *options, "push", "--no-follow-tags", "--", url, f"{tip}:refs/heads/{branch}"],
+                                env, None, DEFAULT_CMD_TIMEOUT_S, time_left)
+    time_left()
+    if result.returncode:
+        raise ReviewRejected("local writer push refused before remote review")
+
+
+def driver_resume_args(raw_argv, rid, state_dir):
+    args = iter(raw_argv)
+    result = []
+    for arg in args:
+        if arg in ("--run-id", "--state-dir"):
+            next(args, None)
+        elif arg != "--retry-failed" and not arg.startswith(("--run-id=", "--state-dir=")):
+            result.append(arg)
+    return [*result, "--run-id", rid, "--state-dir", state_dir]
+
+
 def parse_driver_response(text: str) -> dict:
     try:
         obj = json.loads(text)
@@ -271,12 +319,12 @@ def parse_driver_response(text: str) -> dict:
 def run_review_bounded(cmd, env, cwd, timeout, review_time_left) -> subprocess.CompletedProcess[str]:
     remaining = review_time_left()
     try:
-        if remaining is None:
+        if remaining is None and timeout is None:
             return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=False, timeout=timeout)
         # A CLI may have started children holding pipes or the ledger lock.
         with subprocess.Popen(cmd, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as proc:
             try:
-                out, err = proc.communicate(timeout=remaining if timeout is None else min(timeout, remaining))
+                out, err = proc.communicate(timeout=min(value for value in (remaining, timeout) if value is not None))
             except subprocess.TimeoutExpired:
                 with suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -295,7 +343,8 @@ def collect_local_review_aware(orca_cmd: str, did: str, rfile: Path, poll_s: flo
     show_cmd = [orca_cmd, "orchestration", "worker-show", "--environment", "local", "--dispatch", did, "--json"]
     deadline = time.monotonic() + timeout_s
     while True:
-        res = parse_driver_response(run_ok(show_cmd, env, f"worker-show {did}", shlex.join(show_cmd))).get("result") or {}
+        limit_s = max(0, deadline - time.monotonic()) if verdict_ref else None
+        res = parse_driver_response(run_ok(show_cmd, env, f"worker-show {did}", shlex.join(show_cmd), timeout=limit_s)).get("result") or {}
         state = str(res.get("state") or "")
         if state.startswith(("succeeded", "failed", "stopped", "cancel")):
             break
@@ -353,9 +402,10 @@ def load_review_state(path: Path) -> dict:
         state, _ = _loads_json_strict(raw.decode("utf-8"))
     except UnicodeDecodeError:
         state = None
-    if state is None or ("started" in state and (
-        type(state["started"]) not in (int, float) or not 0 < state["started"] < math.inf
-    )):
+    if (not isinstance(state, dict) or type(state.get("writer_attempt", 1)) is not int or state.get("writer_attempt", 1) < 1
+            or type(state.get("reviewing", False)) is not bool
+            or state.get("escalation", "same_writer") not in ("same_writer", "escalated", "needs_human")
+            or ("started" in state and (type(state["started"]) not in (int, float) or not 0 < state["started"] < math.inf))):
         raise ReviewRejected("invalid review state")
     return state
 
@@ -365,45 +415,38 @@ class ReviewRejected(Exception):
 
 
 def resume_review(state: dict, budget: float) -> float | None:
-    if state.get("status") == "needs_human":
+    if state.get("status") == "needs_human" or state.get("escalation") == "needs_human":
         raise ReviewNeedsHuman(state.get("reason") or "review stopped")
     if state.get("status") == "rejected":
         raise ReviewRejected(state.get("reason") or "review rejected")
-    if "started" in state and "approved_tip" not in state:
+    if "started" in state and "approved_tip" not in state and not state.get("reviewing"):
         return time.monotonic() + min(budget, state["started"] + budget - time.time())
     return None
 
 
-def start_review(path: Path, state: dict, tip: str, deadline: float | None, budget: float) -> float | None:
-    if "started" not in state:
-        deadline = time.monotonic() + budget
-        state["started"] = time.time()
-        write_json(path, state)
+def start_review(path: Path, state: dict, tip: str, *, submit, events) -> None:
+    attempt, previous = submit.get("attempt", 1), state.get("writer_attempt", 1)
+    if type(attempt) is not int or attempt < previous:
+        raise ReviewNeedsHuman("invalid writer attempt")
+    if attempt > previous and any(event.get("node") == submit["node"] and event.get("type") == "reject"
+                                  and event.get("attempt", 1) == previous for event in events):
+        state.pop("approved_tip", None)
+        state.pop("retry_slot", None)
+    state["writer_attempt"] = attempt
+    state.setdefault("escalation", "same_writer")
     if state.get("approved_tip", tip) != tip:
         raise ReviewNeedsHuman("writer tip changed after the review phase completed")
-    return deadline
+    state["reviewing"] = True
+    write_json(path, state)
 
 
-def _wait_for_blind_reviews(review_one, slots, time_left):
-    # Daemon threads let the coordinator stop even if a collector is stuck on a
-    # ledger lock. Every command still has the same deadline and kills its subprocess group.
-    def run(future, slot):
-        try:
-            future.set_result(review_one(slot))
-        except BaseException as exc:
-            future.set_exception(exc)
-
-    futures = []
-    for slot in slots:
-        future = Future()
-        Thread(target=run, args=(future, slot), daemon=True).start()
-        futures.append(future)
-    pending = wait(futures, timeout=time_left()).not_done
-    if pending:
-        # Give timed-out subprocess groups a bounded interval for cleanup.
-        wait(pending, timeout=0.2)
-        raise ReviewNeedsHuman(REVIEW_STOP_LOSS)
-    return [future.result() for future in futures]
+def check_writer_budget(events, writer, rewrite):
+    submissions = [event for event in events if event.get("node") == writer and event.get("type") == "submit"
+                   and event.get("status") == "submitted"]
+    if len(submissions) >= MAX_REVIEW_ROUNDS:
+        raise ReviewNeedsHuman(f"{writer} exhausted writer attempts")
+    if rewrite and sum(normalize_family(event.get("family")) == "openai" for event in submissions) >= 2:
+        raise ReviewNeedsHuman("codex rewrite exhausted")
 
 
 class ReviewBindingError(Exception):
@@ -462,7 +505,7 @@ def _reject_review(history, review, reason):
 
 def review_revision(history, state_path, state, stem, binding, target, *, writer, writer_worktree,
                     handed_at, data_level,
-                    goal, allowed_files, verify_commands, drive, deadline, task_context, time_left, budget):
+                    goal, allowed_files, verify_commands, drive, budget):
     """Drive and evaluate the current revision's review slots against a shared binding."""
     from . import dispatch, exec_local
 
@@ -477,10 +520,10 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
         slots = [(f"{review}-verdict-retry" if review == retry_slot else review, role) for review, role in slots]
     rubric = review_verdict_template(repo, base, tip)
     primary_routed = Event()
+    verdict_lock = Lock()
 
     def review_one(slot):
         review, role = slot
-        task_context.review_deadline = deadline
         handover = {
             "item_ref": review, "repo": repo, "acceptance": [f"Review {impl_id} ({target}) and emit 5-key verdict json."],
             "risk_tier": risk, "handed_at": handed_at, "kind": "review", "data_level": data_level, "base_sha": base,
@@ -491,15 +534,15 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
 
         def spec(attempt, placement):
             path = exec_local.verdict_path_for(state_dir, review, review, attempt)
-            spec_target = f"{target} in {writer_worktree}" if writer_worktree else target
+            spec_target = f"{target} in {writer_worktree}" if writer_worktree and placement == "local" else target
             return (f"Goal: Review {spec_target} and write 5-key verdict json to {path}.\n{rubric}"
                     f"Allowed files: {', '.join(allowed_files)}\nDeadline: {budget(placement)}\n"
                     f"Task acceptance instructions:\n{goal}\nVerification commands:\n" + "\n".join(verify_commands) + "\n")
 
         try:
             # The route reserves the primary family before the secondary chooses its own.
-            if role == "blind_secondary" and not primary_routed.wait(timeout=time_left()):
-                raise ReviewNeedsHuman(REVIEW_STOP_LOSS)
+            if role == "blind_secondary":
+                primary_routed.wait()
             try:
                 drive(review, handover, spec, primary_routed.set if role == "blind_primary" else None)
             except ReviewBindingError as exc:
@@ -513,6 +556,11 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
                 raise MalformedVerdict(_redact_error_text(f"review {review}: invalid_report_file ({error}): {detail}"))
             if verdict and receipt.get("reason") == "review_no_go" and verdict["verdict"].lower() in PASSING_VERDICTS:
                 raise ReviewRejected(f"review {review} conflicts with ledger")
+            if verdict and not error:
+                with verdict_lock:
+                    if "started" not in state:
+                        state["started"] = time.time()
+                        write_json(state_path, state)
             return verdict, path, error, detail
         except MalformedVerdict as exc:
             return None, None, "malformed_verdict", str(exc)
@@ -520,8 +568,12 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
             if role == "blind_primary":
                 primary_routed.set()
 
-    outcomes = _wait_for_blind_reviews(review_one, slots, time_left) if len(slots) == 2 else [review_one(slots[0])]
-    time_left()
+    if len(slots) == 2:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(review_one, slots))
+    else:
+        outcomes = [review_one(slots[0])]
+    state.pop("reviewing", None)
     passed, rejected, malformed = [], [], []
     for (review, _), (verdict, path, error, detail) in zip(slots, outcomes):
         if error == "malformed_verdict":
@@ -555,7 +607,25 @@ def resume_review_rework(state_dir, rejection):
     return tip, "\n".join(dict.fromkeys(feedback.split("\n")))
 
 
-def rework_revision(history, writer, submit, tip, branch, rejected, no_rework):
+def writer_escalation(families, rejected):
+    """Only evidence-backed blockers require a stronger rewrite family."""
+    families = [normalize_family(family) for family in families]
+    if len(families) >= MAX_REVIEW_ROUNDS:
+        return "needs_human"
+    blocked = False
+    for _, _, text in rejected:
+        if text.startswith("reject: {"):
+            finding, error = _loads_json_strict(text[len("reject: "):].splitlines()[0])
+            if not error and isinstance(finding, dict) and all(_is_verdict_text(finding.get(key)) for key in ("location", "invariant", "reproducer")):
+                blocked = True
+    if len(families) >= 2 and blocked:
+        if not families[-1] or families[-1] == "openai":
+            return "needs_human"
+        return "escalated"
+    return "same_writer"
+
+
+def rework_revision(history, writer, submit, tip, branch, rejected, no_rework, *, state, state_path, family):
     from . import dispatch
 
     review, path, _ = rejected[0]
@@ -563,9 +633,14 @@ def rework_revision(history, writer, submit, tip, branch, rejected, no_rework):
     reason = _redact_error_text(f"review {review} verdict NO-GO ({findings!r}); refusing to open PR")
     if no_rework:
         raise ReviewRejected(reason)
-    rounds = sum(e.get("node") == writer and e.get("reason") == "review_rework" for e in history.read_events())
-    if rounds >= MAX_REVIEW_ROUNDS - 1:
-        raise ReviewNeedsHuman(f"three reviewed revisions exhausted: {reason}; branch={branch or submit.get('branch')} verdict={path}\n{findings}")
+    events = [event for event in history.read_events() if event.get("node") == writer]
+    submitted = {event.get("fence"): event.get("family") for event in events if event["type"] == "submit"}
+    families = [submitted.get(event.get("fence")) for event in events if event.get("reason") == "review_rework"] + [family]
+    state["escalation"] = writer_escalation(families, rejected)
+    if state["escalation"] == "needs_human":
+        stop = "three reviewed revisions exhausted" if len(families) == 3 else "writer escalation exhausted"
+        raise ReviewNeedsHuman(f"{stop}: {reason}; branch={branch or submit.get('branch')} verdict={path}\n{findings}")
+    write_json(state_path, state)
     dispatch.reject_for_rework(history, writer, submit, tip, path, review, other_reviews=rejected[1:])
     return tip, f"\nReview findings:\n{findings}"
 

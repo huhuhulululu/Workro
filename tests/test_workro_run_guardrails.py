@@ -602,13 +602,14 @@ class BatchGuardrailTests(unittest.TestCase):
 
             preflight = Mock(return_value=("orca", "git", str(repo_dir), "https://example.invalid/r.git", ["true"], None, None))
             err = io.StringIO()
-            with patch.dict(self.driver, {"sh": fake_sh, "preflight": preflight, "collect_local": Mock()}):
+            with patch.dict(self.driver, {"sh": fake_sh, "preflight": preflight, "collect_local": Mock()}), patch.object(self.driver["accept"], "publish_writer_for_review") as publish:
                 with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
                     try:
                         self.driver["main"](args)
                         code = 0
                     except SystemExit as exc:
                         code = exc.code
+            self.assertEqual(publish.call_count, len(review_dispatches))
             return code, err.getvalue(), review_dispatches, review_collects
 
         for reason in dead:
