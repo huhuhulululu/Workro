@@ -1,0 +1,21 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "3b02648ac276f07c6501d2f8e65e53aee71f8fb6",
+  "tip": "1ab61388b12d1cabb9d4d92d70d19d20523d9bbe",
+  "diff_sha256": "8aa1e9e2d987b014500961ec236e43cdf458f8b5a8dc9657ad06a83bb30b23f5",
+  "verdict": "reject",
+  "findings": [
+    {
+      "severity": "high",
+      "location": "tests/test_w4_regate.py:710",
+      "summary": "test_real_entrypoint_requires_ci_provenance_and_tampers fails I4 (excessive_idle_slot_seconds) before executing the 9 tamper cases",
+      "reproducer": "Run PYTHONPATH=src python3 -B -m unittest tests.test_w4_verify tests.test_w4_regate tests.test_plan_check tests.test_cli on HEAD 1ab61388b12d1cabb9d4d92d70d19d20523d9bbe. On a 4-CPU Linux host, bin/workro-run:269 serializes route+dispatch across batch tasks under _submit_lock while each task runs preflight/dependency subprocesses before its first submit. With ROOT_SLEEP=12, SLOW_SLEEP=30, and WAVE_SLEEP=90, Wave-0 local peak drops to 3 and idle_eligible_ratio reaches 0.152929 (>= 0.10), failing line 710 (AssertionError: 5 != 6, I4 reason=excessive_idle_slot_seconds) and skipping self._tampers at line 712."
+    },
+    {
+      "severity": "high",
+      "location": "src/workro/w4_verify.py:829-864",
+      "summary": "Sticky _proven_vm_accept_ids exemption allows an accepted implement task to skip PR, CI, merge, and deploy verification and score 6/6",
+      "reproducer": "_group_task_events (line 772) permits mixing vm_accept and implement events on the same writer node, and _proven_vm_accept_ids (lines 841-864) adds tid to found on any completed vm_accept submit+receipt pair without clearing tid on a subsequent _is_worker_submit or reject event. For up to 3 tasks in a 10-task run (keeping >= 7 first-pass approvals for I2), a task with an attempt-1 completed vm_accept pair on vm followed by an attempt-2 reviewed and accepted implement pair on local (with no PR, CI record, merge, or deploy) is accepted as local by _verified_acceptance (I2/I3 pass) while remaining in vm_ids so _check_i5 and _check_i6 exempt it from CI, PR, merge, and deploy, yielding 6/6. In addition, _is_completed_vm_accept checks receipt.get('exit_code') == 0 (matching Python bool False) rather than _is_strict_int(ec) and ec == 0, and _proven_vm_accept_ids omits _is_terminal_worker_receipt(ev, submit)."
+    }
+  ]
+}
