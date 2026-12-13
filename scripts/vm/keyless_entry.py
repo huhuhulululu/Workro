@@ -36,9 +36,11 @@ if _REPO_SRC not in sys.path:
 from workro.keyallow import _is_strict_command
 from workro.policy import read_config_object
 from workro.vm_adapter import (
+    DEFAULT_ACQUIRE_TIMEOUT_S,
     DENY_HTTP_CODES,
     FORBIDDEN_LEGACY_KEY_VARS,
     KEYLESS_ENV_ALLOWLIST,
+    MAX_ACQUIRE_TIMEOUT_S,
     MAX_OUTPUT_LIMIT,
     MAX_SUITE_TIMEOUT_S,
     MAX_VM_TASK_ID_LEN,
@@ -52,10 +54,9 @@ from workro.vm_adapter import (
     _validate_run_output,
     default_legacy_vm_dir,
     instabox_free_accounts,
+    valid_vm_image,
 )
 
-MAX_ACQUIRE_TIMEOUT_S = 120.0
-DEFAULT_ACQUIRE_TIMEOUT_S = 90.0
 MAX_DELETE_TIMEOUT_S = 120.0
 DEFAULT_DELETE_TIMEOUT_S = 90.0
 PUSH_TIMEOUT_CAP_S = 30.0
@@ -1163,8 +1164,9 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
         )
 
     task_label = args.task or args.task_id or (handle if pid == "instabox" else correlation_id)
+    image = args.image if args.image is not None else ("template:agent-browser" if pid == "instabox" else "")
     create_argv = [provider_cmd, pid, "create"] + (["--correlation-key", correlation_id] if corr_supported else []) + [
-        account, args.spec, args.image, task_label, handle, str(minutes),
+        account, args.spec, image, task_label, handle, str(minutes),
     ]
     extra_env = None if pid == "instabox" else {"PROVIDER_CALL": correlation_id}
     c_rc, c_out, c_fail = _run_provider(create_argv, deadline=deadline, extra_env=extra_env)
@@ -1503,7 +1505,7 @@ def _build_parser() -> _JsonArgumentParser:
     parser = _JsonArgumentParser(prog="keyless_entry", add_help=False)
     sub = parser.add_subparsers(dest="verb", required=True)
     p_acq = sub.add_parser("acquire", add_help=False)
-    for opt, default in (("--provider", None), ("--spec", "-"), ("--image", "default"), ("--task", None), ("--max-runtime-s", None), ("--acquire-timeout", None)):
+    for opt, default in (("--provider", None), ("--spec", "-"), ("--image", None), ("--task", None), ("--max-runtime-s", None), ("--acquire-timeout", None)):
         p_acq.add_argument(opt, default=default)
     p_run = sub.add_parser("run", add_help=False)
     p_run.add_argument("handle")
@@ -1537,8 +1539,10 @@ def _compute_operation_budget(parsed: argparse.Namespace) -> Tuple[Optional[floa
         if acq_t is None:
             return None, None, _emit({"status": "denied", "reason": "invalid_acquire_timeout"}, 2)
         if any(opt is not None and (not opt or opt != opt.strip() or _has_control_chars(opt))
-               for opt in (parsed.provider, parsed.spec, parsed.image, parsed.task)):
+               for opt in (parsed.provider, parsed.spec, parsed.task)):
             return None, None, _emit({"status": "denied", "reason": "invalid_acquire_args"}, 2)
+        if parsed.image is not None and not valid_vm_image(parsed.image):
+            return None, None, _emit({"status": "denied", "reason": "invalid_vm_image"}, 2)
         return float(acq_t), max_rt, None
     if verb == "run":
         if not _HANDLE_RE.fullmatch(parsed.handle):

@@ -853,11 +853,13 @@ class RouteBoundaryTest(unittest.TestCase):
 
     def test_key_allows_only_exhausted_boundaries(self):
         from tests.test_replay import fixture
-        # Review nodes exclude non-local vm_pro as review_placement_not_deliverable before key checks; test key_allows_only_exhausted on implement.
         def _r2_implement():
             data = fixture("R2")
             data["node"]["type"] = "implement"
             data["node"].pop("writer", None)
+            for lane in data["config"]["lanes"]["lanes"]:
+                if lane["placement"] == "vm_pro":
+                    lane["placement"] = "cursor_cloud"
             for rating in data["config"]["routing"]["ratings"]:
                 rating["task_type"] = "implement"
             return data
@@ -3524,6 +3526,7 @@ def _spread_env(lanes, accounts, lane_caps=None):
     }
     config = {
         "repo_policy": repo_policy, "legacy_repo_policy": legacy, "readings_map": REPLAY_READINGS_MAP,
+        "orca_remote": orca_remote(agents=("codex", "grok")),
         "limits": limits,
         "routing": {
             "ratings": ratings,
@@ -3541,10 +3544,41 @@ def _spread_env(lanes, accounts, lane_caps=None):
 
 
 class RouteSpreadTests(unittest.TestCase):
+    def test_vm_implement_refused_even_when_pinned(self):
+        lane = dict(_spread_lane("instabox-vm", "grok", "vm_pro", 0), key="none", account_lane="instabox")
+        node, config, snapshot = _spread_env([lane], [])
+        for constraint in (None, "lane:instabox-vm"):
+            with self.subTest(constraint=constraint):
+                result = route(node, config, snapshot, _SPREAD_NOW, placement_constraint=constraint)
+                self.assertEqual(result["reason"], "no_legal_candidate")
+                self.assertIn({"cand": "instabox-vm/grok-4", "reason": "vm_implement_not_supported"}, result["excluded"])
+
+    def test_keyless_instabox_capacity_is_provider_gated_without_readings(self):
+        lane = dict(_spread_lane("instabox-vm", "grok", "vm_pro", 0), key="none", account_lane="instabox")
+        node, config, snapshot = _spread_env([lane], [])
+        node["type"] = config["routing"]["ratings"][0]["task_type"] = "test"
+        result = route(node, config, snapshot, _SPREAD_NOW)
+        self.assertEqual((result["lane_id"], result["account"]), ("instabox-vm", "provider-selected"))
+        lane["key"] = "gateway"
+        result = route(node, config, snapshot, _SPREAD_NOW)
+        self.assertEqual(result["excluded"], [{"cand": "instabox-vm/grok-4", "reason": "account_reading_missing"}])
+
+    def test_no_key_only_bypasses_key_allow_on_vm(self):
+        lane = dict(_spread_lane("candidate", "grok", "vm_pro", 0), key="none")
+        node, config, snapshot = _spread_env([lane], [_spread_account("grok", 80, "acct-grok")])
+        node["type"] = config["routing"]["ratings"][0]["task_type"] = "test"
+        self.assertEqual(route(node, config, snapshot, _SPREAD_NOW)["lane_id"], "candidate")
+        for placement, key in (("local", "none"), ("vm_pro", "gateway")):
+            with self.subTest(placement=placement, key=key):
+                lane.update(placement=placement, key=key)
+                result = route(node, config, snapshot, _SPREAD_NOW)
+                self.assertEqual(result["reason"], "no_legal_candidate")
+                self.assertEqual(result["excluded"], [{"cand": "candidate/grok-4/acct-grok", "reason": "key_not_allowed"}])
+
     def test_unconstrained_batch_spreads_across_off_machine_planes(self):
         lanes = [
             _spread_lane("cloud-a", "codex", "cursor_cloud", 0),
-            _spread_lane("vm-b", "codex", "vm_pro", 0),
+            _spread_lane("remote-b", "codex", "remote-a", 0),
         ]
         node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 80, "acct-codex")])
         inflight = {}
@@ -3554,30 +3588,30 @@ class RouteSpreadTests(unittest.TestCase):
             self.assertIsNotNone(res.get("placement"), res.get("reason"))
             chosen.append(res["lane_id"])
             inflight[res["lane_id"]] = inflight.get(res["lane_id"], 0) + 1
-        self.assertEqual(chosen, ["cloud-a", "vm-b", "cloud-a"])
+        self.assertEqual(chosen, ["cloud-a", "remote-b", "cloud-a"])
 
     def test_less_loaded_plane_wins_across_priority_and_raw_count(self):
         lanes = [
             _spread_lane("cloud-busy", "codex", "cursor_cloud", 4),
-            _spread_lane("vm-light", "codex", "vm_pro", 0),
+            _spread_lane("remote-light", "codex", "remote-a", 0),
         ]
         node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 80, "acct-codex")])
         caps = config["limits"]["plane_caps"]["value"]
         caps["cloud"] = 6
-        caps["vm"] = 2
+        caps["remote"] = 2
         # 2/6 < 1/2, so the higher raw count and worse lane priority still wins.
-        ratio = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"cloud-busy": 2, "vm-light": 1})
+        ratio = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"cloud-busy": 2, "remote-light": 1})
         self.assertEqual(ratio["lane_id"], "cloud-busy")
         self.assertFalse(any(item["reason"] == "lane_inflight_cap" for item in ratio["excluded"]))
         caps["cloud"] = 3
-        caps["vm"] = 3
+        caps["remote"] = 3
         idle = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"cloud-busy": 2})
-        self.assertEqual(idle["lane_id"], "vm-light")
+        self.assertEqual(idle["lane_id"], "remote-light")
 
     def test_low_quota_demoted_below_healthy_account(self):
         lanes = [
             _spread_lane("healthy", "codex", "cursor_cloud", 5),
-            _spread_lane("low", "grok", "vm_pro", 0),
+            _spread_lane("low", "grok", "remote-a", 0),
         ]
         accounts = [
             _spread_account("codex", 80, "acct-codex"),
@@ -3592,7 +3626,7 @@ class RouteSpreadTests(unittest.TestCase):
             _spread_account("grok", 19, "acct-grok"),
         ]
         node, config, snapshot = _spread_env(
-            [_spread_lane("at-floor", "codex", "cursor_cloud", 4), _spread_lane("below", "grok", "vm_pro", 0)],
+            [_spread_lane("at-floor", "codex", "cursor_cloud", 4), _spread_lane("below", "grok", "remote-a", 0)],
             boundary,
         )
         held = route(node, config, snapshot, _SPREAD_NOW)
@@ -3606,7 +3640,7 @@ class RouteSpreadTests(unittest.TestCase):
         lanes = [
             _spread_lane("stopped", "codex", "cursor_cloud", 0, status="stopped"),
             _spread_lane("unprobed", "codex", "cursor_cloud", 0, status="entry_present_unprobed"),
-            _spread_lane("live", "codex", "vm_pro", 9),
+            _spread_lane("live", "codex", "remote-a", 9),
         ]
         node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 10, "acct-codex")])
         res = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"live": 2})
@@ -3622,21 +3656,21 @@ class RouteSpreadTests(unittest.TestCase):
 
     def test_local_never_ahead_of_off_machine_for_normal_work(self):
         lanes = [
-            _spread_lane("codex-vm", "codex", "vm_pro", 9),
+            _spread_lane("codex-remote", "codex", "remote-a", 9),
             _spread_lane("local_orca_worker", "codex", "local", 0),
         ]
         node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 80, "acct-a1")])
-        # Equal load (0/3 == 0/6): lane_id tie-break chooses codex-vm; loaded vm (2/3) spills to idle local (0/6).
+        # Equal load: lane_id chooses remote; loaded remote spills to idle local.
         idle = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={})
-        loaded = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"codex-vm": 2}, inflight_by_plane={"vm": 2})
-        self.assertEqual(idle["lane_id"], "codex-vm")
+        loaded = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"codex-remote": 2}, inflight_by_plane={"remote": 2})
+        self.assertEqual(idle["lane_id"], "codex-remote")
         self.assertEqual(loaded["lane_id"], "local_orca_worker")
         self.assertEqual(loaded["placement"], "local")
 
     def test_low_quota_peers_keep_lane_priority(self):
         lanes = [
             _spread_lane("better", "codex", "cursor_cloud", 0),
-            _spread_lane("worse", "grok", "vm_pro", 4),
+            _spread_lane("worse", "grok", "remote-a", 4),
         ]
         accounts = [
             _spread_account("codex", 10, "acct-codex"),
@@ -3678,12 +3712,12 @@ class RouteSpreadTests(unittest.TestCase):
     def test_plane_cap_is_a_hard_exclusion(self):
         lanes = [
             _spread_lane("cloud-a", "codex", "cursor_cloud", 0),
-            _spread_lane("vm-b", "codex", "vm_pro", 4),
+            _spread_lane("remote-b", "codex", "remote-a", 4),
         ]
         node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 80, "acct-codex")])
         config["limits"]["plane_caps"]["value"]["cloud"] = 2
         res = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"cloud-a": 2})
-        self.assertEqual(res["lane_id"], "vm-b")
+        self.assertEqual(res["lane_id"], "remote-b")
         self.assertTrue(any(
             item["reason"] == "plane_inflight_cap" and item["cand"].startswith("cloud-a/")
             for item in res["excluded"]
@@ -3698,7 +3732,7 @@ class RouteSpreadTests(unittest.TestCase):
     def test_free_lane_beats_paid_without_weekly_window(self):
         lanes = [
             _spread_lane("free-cloud", "codex", "cursor_cloud", 9),
-            _spread_lane("paid-vm", "grok", "vm_pro", 0),
+            _spread_lane("paid-remote", "grok", "remote-a", 0),
             _spread_lane("free-local", "codex", "local", 0),
         ]
         free = _spread_account("codex", 10, "acct-codex")
@@ -3713,7 +3747,7 @@ class RouteSpreadTests(unittest.TestCase):
         res = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"free-cloud": 2})
         self.assertEqual(res["lane_id"], "free-local")
         self.assertFalse(any(item["cand"].endswith("/acct-paid") for item in res["excluded"]))
-        # Even with only the loaded free-cloud lane vs idle paid-vm (unknown weekly), free still beats paid.
+        # Even with only the loaded free-cloud lane vs idle paid-remote (unknown weekly), free still beats paid.
         cfg_no_local = dict(config, lanes=dict(
             config["lanes"],
             lanes=[l for l in config["lanes"]["lanes"] if l["id"] != "free-local"],

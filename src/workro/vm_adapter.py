@@ -50,6 +50,8 @@ MAX_ESTIMATED_MINUTES = 10080
 MAX_TIMEOUT_S = 3600.0
 MIN_SUITE_TIMEOUT_S = 1
 MAX_SUITE_TIMEOUT_S = 600
+DEFAULT_ACQUIRE_TIMEOUT_S = 90.0
+MAX_ACQUIRE_TIMEOUT_S = 120.0
 DEFAULT_RUN_OVERHEAD_S = 60.0
 DEFAULT_MAX_OUTPUT_BYTES = 65536
 MAX_OUTPUT_LIMIT = 1048576
@@ -115,6 +117,12 @@ def _validate_args(args):
     if not isinstance(args, (list, tuple)) or any(type(x) is not str or "\x00" in x for x in args):
         raise ValueError("args must be a list or tuple of NUL-free strings")
     return list(args)
+
+
+def valid_vm_image(image):
+    """Allow template:<id> or a bare snapshot ID, not provider options or sentinel names."""
+    return (type(image) is str and image != "default"
+            and re.fullmatch(r"(?:template:)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}", image) is not None)
 
 
 def is_long_running(task, rules=DEFAULT_LONG_RUNNING_RULES):
@@ -579,9 +587,9 @@ def _map_result(mode, rc, doc, handle=None):
 class VMLeaseAdapter:
     """Thin wrapper over an external VM lease entry loaded strictly from operator config."""
 
-    def __init__(self, *, config_dir=None, env=None, timeout=30.0, env_allowlist=(),
+    def __init__(self, *, config_dir=None, env=None, timeout=None, env_allowlist=(),
                  max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES):
-        if not _valid_timeout(timeout):
+        if timeout is not None and not _valid_timeout(timeout):
             raise ValueError("timeout must be a finite number in (0, 3600]")
         if type(max_output_bytes) is not int or not (1 <= max_output_bytes <= MAX_OUTPUT_LIMIT):
             raise ValueError("max_output_bytes must be an int in [1, 1048576]")
@@ -589,7 +597,8 @@ class VMLeaseAdapter:
         src_env = os.environ if env is None else env
         self._legacy_ssh_key_present = _has_forbidden_legacy_key_env(src_env)
         self.entry, self.provider_cmd = load_lease_config(config_dir=config_dir, env=env)
-        self.timeout = float(timeout)
+        self.timeout = 30.0 if timeout is None else float(timeout)
+        self.acquire_timeout = DEFAULT_ACQUIRE_TIMEOUT_S if timeout is None else min(float(timeout), MAX_ACQUIRE_TIMEOUT_S)
         self.max_output_bytes = max_output_bytes
         self._child_env = _build_env(env, env_allowlist)
         if self.provider_cmd is not None:
@@ -618,7 +627,10 @@ class VMLeaseAdapter:
         """Statelessly call external acquire and map to leased/denied/cooling_down/unknown."""
         if self._has_legacy_ssh_key():
             return LeaseResult("denied", reason="legacy_ssh_key_forbidden")
-        return _map_result("acquire", *self._exec("acquire", args, timeout=timeout))
+        if timeout is not None and not _valid_timeout(timeout):
+            raise ValueError("timeout must be a finite number in (0, 3600]")
+        budget = self.acquire_timeout if timeout is None else min(float(timeout), MAX_ACQUIRE_TIMEOUT_S)
+        return _map_result("acquire", *self._exec("acquire", args, timeout=budget))
 
     def run(self, lease, args=(), *, suite_timeout, run_overhead_s=DEFAULT_RUN_OVERHEAD_S,
             max_output_bytes=MAX_OUTPUT_LIMIT):
@@ -1509,6 +1521,8 @@ def export_and_push_vm_commit(
     owned_files: Optional[Sequence[str]] = None,
     timeout: float = 60.0,
     git_cmd: str = "git",
+    push_credential=None,
+    credential_repo_roots: Sequence[str] = (),
 ) -> VMDeliveryResult:
     """Export a VM commit (from git bundle or patch), run precheck, and push to branch_out."""
     if not _valid_timeout(timeout):
@@ -1542,6 +1556,21 @@ def export_and_push_vm_commit(
             os.makedirs(home, mode=0o700)
             os.makedirs(stage, mode=0o700)
             env = _isolated_git_env(home)
+            push_env, cred_args = env, []
+            if push_credential is not None:
+                from . import accept
+
+                cred, cred_err = accept.parse_push_credential(
+                    push_credential, forbidden_roots=(base_path, tmp, *credential_repo_roots), push_url=push_url,
+                )
+                if cred_err or cred is None:
+                    return VMDeliveryResult(False, branch_out, reason=cred_err or "invalid_push_credential")
+                cred_env, env_err = accept._push_git_env(home, cred)
+                if env_err or cred_env is None:
+                    return VMDeliveryResult(False, branch_out, reason="invalid_push_credential")
+                push_env = {**env, **cred_env, "TMPDIR": home, "GIT_CEILING_DIRECTORIES": tmp}
+                cred_args = ["-c", f"credential.https://{cred.host}.helper=",
+                             "-c", f"credential.https://{cred.host}.helper={cred.helper}"]
             if _stage_base_repo(stage, home, base_path, base_sha, env, _rem, git_cmd):
                 return VMDeliveryResult(False, branch_out, reason="base_fetch_failed")
 
@@ -1592,8 +1621,8 @@ def export_and_push_vm_commit(
 
             rc, _, _, err = _run_git(
                 [git_cmd, "-C", stage, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never",
-                 "push", "--", push_url, f"{head_sha}:refs/heads/{branch_out}"],
-                cwd=home, env=env, timeout=_rem(),
+                 *cred_args, "push", "--", push_url, f"{head_sha}:refs/heads/{branch_out}"],
+                cwd=home, env=push_env, timeout=_rem(),
             )
             if err or rc != 0:
                 return VMDeliveryResult(False, branch_out, sha=head_sha, reason="push_failed", precheck=precheck)
@@ -1678,6 +1707,10 @@ class VMWriterAdapter:
         now_fn: Callable[[], float] = time.time,
         git_cmd: str = "git",
         on_submit: Optional[Callable[[], Optional[str]]] = None,
+        image: Optional[str] = None,
+        provider: Optional[str] = None,
+        push_credential=None,
+        credential_repo_roots: Sequence[str] = (),
     ) -> VMWriterResult:
         attempt_err = validate_attempt(attempt)
         if attempt_err is not None:
@@ -1685,6 +1718,8 @@ class VMWriterAdapter:
         for bad in (_validate_branch_out(branch_out), _validate_push_url(push_url)):
             if bad is not None:
                 return VMWriterResult(status="rejected", reason=bad)
+        if image is not None and not valid_vm_image(image):
+            return VMWriterResult(status="rejected", reason="invalid_vm_image")
         try:
             vm_task_id = build_vm_task_id(attempt.task_id, attempt=attempt.attempt, fence=fence)
         except ValueError as exc:
@@ -1753,7 +1788,10 @@ class VMWriterAdapter:
                 return _make_res("timeout", "deadline_exceeded", fallthrough=True)
 
             common_args = ["--task-id", vm_task_id, "--max-turns", str(self.turn_budget)]
-            lease_res = self.lease_adapter.acquire(args=common_args, timeout=min(self.lease_adapter.timeout, rem))
+            acquire_args = common_args + (["--image", image] if image is not None else [])
+            if provider is not None:
+                acquire_args += ["--provider", provider]
+            lease_res = self.lease_adapter.acquire(args=acquire_args, timeout=min(self.lease_adapter.acquire_timeout, rem))
             if lease_res._raw_rc == 5:
                 return _trip_rc5()
             if lease_res.status != "leased":
@@ -1813,6 +1851,7 @@ class VMWriterAdapter:
                 bundle_path=(bundle_path if bundle_path is not None else out_bundle),
                 patch_text=(patch_text if patch_text is not None else out_patch),
                 owned_files=owned_files, timeout=min(60.0, rem), git_cmd=git_cmd,
+                push_credential=push_credential, credential_repo_roots=credential_repo_roots,
             )
             finished_at = float(now_fn())
             if finished_at > attempt.deadline:
