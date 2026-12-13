@@ -31,6 +31,9 @@ def _r2_base(*, allow_vm_enough: bool = False, remote_only: bool = False, with_i
             lane for lane in base["config"]["lanes"]["lanes"] if lane.get("placement") != "local"
         ]
     if with_implement:
+        lanes = base["config"]["lanes"]["lanes"]
+        vm = next(lane for lane in lanes if lane["id"] == "codex-vm")
+        lanes.append(dict(vm, id="codex-cloud", placement="cursor_cloud", entry="fixture cloud entry", submit_point="fixture cloud submit"))
         base["config"]["lanes"]["stages"].append({"name": "build", "placement_constraint": "any"})
         for rating in list(base["config"]["routing"]["ratings"]):
             if rating["agent"] in ("codex", "grok"):
@@ -272,7 +275,6 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
         return node
 
     def test_r2_replay_cli_codex_vm_key_allows_only_exhausted_and_remote_selection(self) -> None:
-        # Review nodes reject non-local vm_pro as review_placement_not_deliverable; implement nodes still exercise key_allows_only_exhausted and vm_pro selection.
         item_ref = self._prepare_review_handover("r2-base")
         code, rows, _ = self._route_with_base(item_ref, _r2_base(allow_vm_enough=False))
         self.assertEqual(code, 0, rows)
@@ -294,7 +296,7 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
         impl_exh = self._prepare_split_handover("r2-impl-exh", [self._sample_split_impl("impl-r2-exh")])
         code, rows, _ = self._route_with_base(impl_exh, _r2_base(allow_vm_enough=False, with_implement=True))
         self.assertEqual(code, 0, rows)
-        self.assertIn({"cand": "codex-vm/gpt-5.4", "reason": "key_allows_only_exhausted"}, rows[0]["decision"].get("excluded") or [])
+        self.assertIn({"cand": "codex-cloud/gpt-5.4", "reason": "key_allows_only_exhausted"}, rows[0]["decision"]["excluded"])
 
         impl_rem = self._prepare_split_handover("r2-impl-rem", [self._sample_split_impl("impl-r2-rem")])
         code, rows, _ = self._route_with_base(impl_rem, _r2_base(allow_vm_enough=True, with_implement=True))
@@ -308,12 +310,12 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
         )
         self.assertEqual(code, 0, rows)
         decision = rows[0]["decision"]
-        self.assertEqual((decision["agent"], decision["lane_id"], decision["placement"], decision["account"]), ("codex", "codex-vm", "vm_pro", "acct-a5"))
+        self.assertEqual((decision["agent"], decision["lane_id"], decision["placement"], decision["account"]), ("codex", "codex-cloud", "cursor_cloud", "acct-a5"))
+        self.assertIn({"cand": "codex-vm/gpt-5.4", "reason": "vm_implement_not_supported"}, decision["excluded"])
         events = Ledger(self.state).read_events()
-        self.assertEqual((events[-1]["type"], events[-1]["placement"], events[-1]["lane"]), ("route", "vm_pro", "codex-vm"))
+        self.assertEqual((events[-1]["type"], events[-1]["placement"], events[-1]["lane"]), ("route", "cursor_cloud", "codex-cloud"))
 
     def test_cli_route_remote_via_real_on_disk_repo_policy_and_draft_split(self) -> None:
-        # Give the VM account the most remaining quota for eligible writers.
         base = _r2_base(allow_vm_enough=True, with_implement=True)
         vm_account = next(row for row in base["snapshot"]["accounts"] if row["account"] == "acct-a5")
         vm_account["windows"] = {"5h": 95, "7d": 95}
@@ -339,7 +341,7 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
         with patch("workro.cli.readings.snapshot", return_value=base["snapshot"]):
             code, rows, _ = self.invoke("route", node_id)
         self.assertEqual(code, 0, rows)
-        self.assertEqual((rows[0]["decision"]["lane_id"], rows[0]["decision"]["placement"]), ("codex-vm", "vm_pro"))
+        self.assertEqual((rows[0]["decision"]["lane_id"], rows[0]["decision"]["placement"]), ("codex-cloud", "cursor_cloud"))
 
     def test_cli_route_non_normal_data_level_stays_local_only(self) -> None:
         # Normal review control stays local via review_placement_not_deliverable (not data_level_local_only or local_only).
@@ -380,10 +382,10 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
                 code, rows, _ = self._route_with_base(node_id, base)
                 self.assertEqual(code, expected_code, rows)
                 if expected_code == 0:
-                    self.assertEqual(rows[0]["decision"]["lane_id"], "codex-vm")
+                    self.assertEqual(rows[0]["decision"]["lane_id"], "codex-cloud")
                 else:
                     self.assertEqual(rows[0]["reason"], "no_legal_candidate")
-                    self.assertIn({"cand": "codex-vm/gpt-5.4", "reason": "below_min_tier"}, rows[0]["excluded"])
+                    self.assertIn({"cand": "codex-cloud/gpt-5.4", "reason": "below_min_tier"}, rows[0]["excluded"])
 
     def test_cli_route_split_non_normal_data_level_never_routes_to_vm_pro(self) -> None:
         """Direct CLI test: draft_split with phi/local_only and permissive self-reported data never picks vm_pro."""
@@ -394,7 +396,7 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
         code, rows, _ = self._route_with_base(
             ctrl_nid, _r2_base(allow_vm_enough=True, remote_only=True, with_implement=True)
         )
-        self.assertEqual((code, rows[0]["decision"]["placement"]), (0, "vm_pro"))
+        self.assertEqual((code, rows[0]["decision"]["placement"]), (0, "cursor_cloud"))
 
         for level in ("phi", "local_only"):
             with self.subTest(data_level=level, lanes="mixed"):
@@ -516,7 +518,7 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
         code, rows, _ = self._route_with_base(
             ok_nid, _r2_base(allow_vm_enough=True, remote_only=True, with_implement=True)
         )
-        self.assertEqual((code, rows[0]["decision"]["placement"]), (0, "vm_pro"))
+        self.assertEqual((code, rows[0]["decision"]["placement"]), (0, "cursor_cloud"))
 
         for label, node_data in (
             ("task_local_only_true", {"repo_class": "normal", "task_local_only": True, "no_model_read": []}),
@@ -527,6 +529,7 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
                 code, rows, _ = self._route_with_base(nid, _r2_base(allow_vm_enough=True, remote_only=True, with_implement=True))
                 self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, "no_legal_candidate"))
                 self.assertIn({"cand": "codex-vm/gpt-5.4", "reason": "local_only"}, rows[0]["excluded"])
+                self.assertIn({"cand": "codex-cloud/gpt-5.4", "reason": "local_only"}, rows[0]["excluded"])
 
         for label, dl, repo_name in (
             ("empty_data_phi", "phi", "example/repo"),
@@ -544,23 +547,22 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
         impl_base = _r2_base(allow_vm_enough=True, with_implement=True)
         vm_account = next(row for row in impl_base["snapshot"]["accounts"] if row["account"] == "acct-a5")
         vm_account["windows"] = {"5h": 95, "7d": 95}
-        # 1. Failed VM receipt on attempt 1 -> next claims attempt 2 -> route succeeds locally.
         with self.subTest(case="failed_receipt_retry"):
             self._fresh_state("retry-failed")
             claim1 = self.intake_plan_claim(item_ref="impl-retry-1")
             self.assertEqual((claim1["node"], claim1["attempt"], claim1["fence"]), ("impl-retry-1", 1, 1))
             code, rows, _ = self._route_with_base("impl-retry-1", impl_base)
-            self.assertEqual((code, rows[0]["decision"]["placement"]), (0, "vm_pro"))
+            self.assertEqual((code, rows[0]["decision"]["placement"]), (0, "cursor_cloud"))
             Ledger(self.state).append_many(
                 [
                     {
                         "type": "submit", "node": "impl-retry-1", "attempt": 1, "fence": 1, "timestamp": 10,
-                        "placement": "vm_pro", "family": "openai", "state": "submitted", "status": "submitted",
+                        "placement": "cursor_cloud", "family": "openai", "state": "submitted", "status": "submitted",
                         "sample_ref": "ctx_retry_1",
                     },
                     {
                         "type": "receipt", "node": "impl-retry-1", "attempt": 1, "fence": 1, "timestamp": 11,
-                        "placement": "vm_pro", "family": "openai", "state": "failed", "status": "failed",
+                        "placement": "cursor_cloud", "family": "openai", "state": "failed", "status": "failed",
                         "exit_code": 1, "sample_ref": "ctx_retry_1",
                     },
                 ]
@@ -576,17 +578,17 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
             claim1 = self.intake_plan_claim(item_ref="impl-rej-1")
             self.assertEqual((claim1["node"], claim1["attempt"], claim1["fence"]), ("impl-rej-1", 1, 1))
             code, rows, _ = self._route_with_base("impl-rej-1", impl_base)
-            self.assertEqual((code, rows[0]["decision"]["placement"]), (0, "vm_pro"))
+            self.assertEqual((code, rows[0]["decision"]["placement"]), (0, "cursor_cloud"))
             Ledger(self.state).append_many(
                 [
                     {
                         "type": "submit", "node": "impl-rej-1", "attempt": 1, "fence": 1, "timestamp": 10,
-                        "placement": "vm_pro", "family": "openai", "state": "submitted", "status": "submitted",
+                        "placement": "cursor_cloud", "family": "openai", "state": "submitted", "status": "submitted",
                         "sample_ref": "ctx_rej_1",
                     },
                     {
                         "type": "receipt", "node": "impl-rej-1", "attempt": 1, "fence": 1, "timestamp": 11,
-                        "placement": "vm_pro", "family": "openai", "state": "completed", "status": "completed",
+                        "placement": "cursor_cloud", "family": "openai", "state": "completed", "status": "completed",
                         "exit_code": 0, "sample_ref": "ctx_rej_1",
                     },
                 ]
@@ -601,7 +603,7 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
             ncode, nrows, _ = self.invoke("next")
             self.assertEqual((ncode, nrows[0]["claimable"], nrows[0]["attempt"]), (0, True, 2))
             rcode, rrows, _ = self._route_with_base("impl-rej-1", impl_base)
-            self.assertEqual((rcode, rrows[0]["decision"]["placement"]), (0, "vm_pro"))
+            self.assertEqual((rcode, rrows[0]["decision"]["placement"]), (0, "cursor_cloud"))
 
     def test_cli_route_malformed_nodes_refused_or_local(self) -> None:
         good_split = self._sample_split_impl(

@@ -1197,7 +1197,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 # 2. Defense-in-depth: even with a forged non-local route in ledger, dispatch refuses.
                 Ledger(self.state).append({
                     "type": "route", "node": f"priv-{level}", "fence": 1, "lane": "codex-vm",
-                    "placement": "vm_pro", "agent": "codex", "model": "gpt-5.4", "effort": "high",
+                    "placement": "agy_cloud", "agent": "codex", "model": "gpt-5.4", "effort": "high",
                     "account": "acct-a1", "family": "openai", "single_legal_candidate": True, "reason": "forged",
                 })
                 before_bytes = self.ledger_bytes()
