@@ -176,12 +176,13 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         push_url: Optional[str] = None,
         nested_all: bool = False,
         include_local_lane: bool = True,
+        placement: str = "agy_cloud",
     ) -> None:
         if worktree is _DEFAULT_WORKTREE:
             worktree = self.default_worktree
         lanes = [make_lane(
             lane_id="codex-vm", agent="codex", account_lane="codex",
-            placement="vm_pro", priority=0,
+            placement=placement, priority=0,
             entry=AGY_DISPATCH_ENTRY, submit_point=REMOTE_DISPATCH_SUBMIT,
         )]
         if include_local_lane:
@@ -222,13 +223,13 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         write_repo_policy(self.config_dir, self.REPO)
 
     def _prepare_remote_routed_node(
-        self, item_ref: str = "impl-1", owned_files: Optional[List[str]] = None
+        self, item_ref: str = "impl-1", owned_files: Optional[List[str]] = None, *, placement: str = "agy_cloud"
     ) -> None:
         self.intake_plan_claim(item_ref=item_ref, owned_files=owned_files or ["src/app.py"])
         with patch("workro.cli.readings.snapshot", return_value=self.fresh_snapshot()):
             code, rows, _ = self.invoke("route", item_ref, "--placement", "codex-vm")
         self.assertEqual(code, 0, rows)
-        self.assertEqual(rows[0]["decision"]["placement"], "vm_pro")
+        self.assertEqual(rows[0]["decision"]["placement"], placement)
         self.assertEqual(rows[0]["decision"]["lane_id"], "codex-vm")
 
     def _execution_from_dispatch_row(self, row: dict) -> exec_local.ExecutionResult:
@@ -343,7 +344,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(calls[0]["stdin_bytes"], 0)
         argv = calls[0]["argv"]
         prompt_path = Path(argv[argv.index("--prompt-file") + 1])
-        # Placement vm_pro MUST yield operator-configured --where (local), never vm_pro.
+        # Placement agy_cloud MUST yield operator-configured --where (local).
         self.assertEqual(
             argv,
             [
@@ -377,7 +378,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(submits[0]["sample_ref"], "term-remote-42")
         self.assertEqual(submits[0]["branch"], "workro/impl-1")
         self.assertEqual(submits[0]["graph"], "impl-1")
-        self.assertEqual(submits[0]["placement"], "vm_pro")
+        self.assertEqual(submits[0]["placement"], "agy_cloud")
         self.assertEqual(submits[0]["lane"], "codex-vm")
         raw_ledger = (Path(self.state) / "ledger.jsonl").read_text(encoding="utf-8")
         self.assertNotIn("synth-remote-host", raw_ledger)
@@ -393,7 +394,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
 
     def test_prompt_header_allowed_files_where_mapping_and_operator_config_passthrough(self) -> None:
-        # Routed placement vm_pro still passes configured --where (cloud) and all operator fields.
+        # Routed placement agy_cloud still passes configured --where (cloud) and all operator fields.
         nested_wt = f"id:wt-nested::{self.repo_dir}"
         self._configure_remote_env(
             nested_all=True,
@@ -424,7 +425,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 "--task", "impl-multi",
                 "--prompt-file", str(prompt_path),
                 "--model", "gpt-5.4",
-                "--base", "release/v1",
+                "--base", self.base_sha,
                 "--purpose", "implement:impl-multi",
             ],
         )
@@ -2750,8 +2751,8 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
 
         # 1a. Non-40-hex base keeps on-disk check: divergent remote AGENTS.md -> rules_digest_mismatch.
         (remote_wt / "AGENTS.md").write_text("# Divergent remote worktree rules\n", encoding="utf-8")
-        self._configure_remote_env(worktree=f"path:{remote_wt}", base="origin/main")
-        self._prepare_remote_routed_node(item_ref="impl-rem-div")
+        self._configure_remote_env(worktree=f"path:{remote_wt}", base="origin/main", placement="legacy_remote")
+        self._prepare_remote_routed_node(item_ref="impl-rem-div", placement="legacy_remote")
         before = self.ledger_bytes()
         with patch.dict(os.environ, {"PATH": f"{self.root}:{os.environ['PATH']}", "FAKE_LOG": str(self.fake_log)}, clear=False):
             code_d, rows_d, _ = self.invoke("dispatch", "impl-rem-div", "--spec-file", str(self.spec_file))

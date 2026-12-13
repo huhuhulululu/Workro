@@ -21,6 +21,7 @@ def _is_valid_timeout_s(val: Any) -> bool:
 
 
 _AGENT_COMPAT_FAMILIES: Mapping[str, FrozenSet[str]] = {
+    "vm": VALID_FAMILIES,
     "codex": frozenset({"openai"}),
     "grok": frozenset({"xai"}),
     "cursor": frozenset({"cursor"}),
@@ -46,6 +47,8 @@ def _infer_family(agent: str, model: str) -> str:
     inferred = infer_family_from_model(model)
     if inferred is not None:
         return inferred
+    if agent == "vm":
+        raise ExecLocalError("vm requires a model family", code="contradictory_family")
     return "google" if agent == "agy" else next(iter(allowed))
 
 
@@ -85,7 +88,7 @@ def _load_allowed_models_from_routing(
         model = rating.get("model")
         if (
             _is_canonical_str(agent)
-            and agent in VALID_AGENTS
+            and agent in _AGENT_COMPAT_FAMILIES
             and _is_canonical_str(model)
             and model.lower() not in FORBIDDEN_MODELS
             and model.lower() not in disabled
@@ -108,7 +111,7 @@ def _validate_allowed_models_map(
         raise ExecLocalError("allowed_models_by_agent must be a non-empty mapping", code="invalid_model_config")
     out: Dict[str, FrozenSet[str]] = {}
     for agent, models in allowed_models_by_agent.items():
-        if not _is_canonical_str(agent) or agent not in VALID_AGENTS:
+        if not _is_canonical_str(agent) or agent not in _AGENT_COMPAT_FAMILIES:
             raise ExecLocalError(f"invalid agent in model config: {agent!r}", code="invalid_model_config")
         if not isinstance(models, (list, tuple, set, frozenset)) or not models:
             raise ExecLocalError(f"models for agent {agent!r} must be non-empty", code="invalid_model_config")
@@ -219,6 +222,7 @@ def validate_dispatch(
     allowed_models_by_agent: Optional[Mapping[str, Sequence[str]]] = None,
     config_dir: Optional[Union[str, Path]] = None,
     lanes_config: Optional[Union[Mapping[str, LaneConfig], Mapping[str, Any]]] = None,
+    target_placement: str = "local",
 ) -> DispatchRecord:
     """Strictly validate a dispatch record against closed enums and canonical rules."""
     if isinstance(record, DispatchRecord):
@@ -281,7 +285,8 @@ def validate_dispatch(
             raise ExecLocalError(f"lane {lane!r} is not a live local lane in registry", code="invalid_lane")
 
     agent = raw["agent"]
-    if not _is_canonical_str(agent) or agent not in VALID_AGENTS:
+    vm_agent = agent == "vm" and lane == "instabox-vm" and target_placement == "vm_pro"
+    if not _is_canonical_str(agent) or (agent not in VALID_AGENTS and not vm_agent):
         raise ExecLocalError(f"invalid agent: {agent!r}", code="invalid_agent")
 
     model = raw["model"]
@@ -476,7 +481,8 @@ def _parse_lanes_config_doc(doc: Mapping[str, Any]) -> Dict[str, LaneConfig]:
                 raise ExecLocalError(f"lane {lane_id!r} has invalid {key} {raw!r}", code="invalid_lanes_config")
             return raw
 
-        lane_agent = _lane_opt("agent", lambda raw: _is_canonical_str(raw) and raw in VALID_AGENTS)
+        lane_agent = _lane_opt("agent", lambda raw: _is_canonical_str(raw) and (
+            raw in VALID_AGENTS or (raw == "vm" and lane_id == "instabox-vm" and placement == "vm_pro")))
         lane_account_lane = _lane_opt("account_lane", _is_canonical_str)
         lane_orca_agent = _lane_opt("orca_agent", orca_probe.is_valid_orca_agent)
         raw_timeout_s = _lane_opt("timeout_s", _is_valid_timeout_s)
