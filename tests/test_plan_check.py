@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Event, Lock, Thread
 import unittest
 
 from workro.plan_check import (
@@ -17,11 +20,13 @@ from workro.plan_check import (
     EXIT_ERROR,
     EXIT_OK,
     check_parallel,
+    drive_dependency_batch,
     find_cycles,
     group_waves,
     literal_prefix,
     main,
     paths_conflict,
+    prepare_dependency_batch,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -524,6 +529,241 @@ class PlanCheckCliTests(unittest.TestCase):
         diag_flag = json.loads(proc_flag.stdout)
         self.assertFalse(diag_flag["ok"])
         self.assertIn("unrecognized", diag_flag["error"])
+
+
+class _BatchHistory:
+    def __init__(self) -> None:
+        self.rows: list[dict] = []
+
+    def append_many(self, rows: list[dict]) -> None:
+        self.rows.extend(rows)
+
+    def append(self, row: dict) -> None:
+        self.rows.append(row)
+
+
+class DependencyBatchSafetyTests(unittest.TestCase):
+    def _temp_root(self) -> Path:
+        root = Path(os.path.realpath(tempfile.mkdtemp(prefix="plan-batch-")))
+        self.addCleanup(shutil.rmtree, root, True)
+        return root
+
+    def _git(self, repo: Path, *args: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=workro-test", "-c", "user.email=workro-test.invalid", *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def _init_repo(self, files: dict[str, str]) -> Path:
+        root = self._temp_root()
+        self._git(root, "init", "-q", "-b", "main")
+        for rel, text in files.items():
+            path = root.joinpath(*rel.split("/"))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        self._git(root, "add", ".")
+        self._git(root, "commit", "-qm", "init")
+        return root
+
+    def _write_spec(
+        self,
+        directory: Path,
+        name: str,
+        allowed: list[str],
+        *,
+        depends_on: list[str] | None = None,
+        verify: list[str] | None = None,
+        include_verify: bool = True,
+        **extra: object,
+    ) -> Path:
+        doc: dict[str, object] = {
+            "id": name,
+            "task_file": f"{name}.md",
+            "title": name,
+            "allowed_files": list(allowed),
+            "depends_on": [] if depends_on is None else list(depends_on),
+        }
+        if include_verify:
+            doc["verify"] = ["python3 -m unittest"] if verify is None else list(verify)
+        doc.update(extra)
+        path = directory / f"{name}.json"
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        return path
+
+    def _reject(self, paths: list[Path], repo: str) -> str:
+        calls: list[str] = []
+
+        def validate(_specs: object, repo_arg: str) -> None:
+            calls.append(repo_arg)
+
+        with self.assertRaises(ValueError) as caught:
+            prepare_dependency_batch([str(path) for path in paths], repo, validate, lambda _value: (None,))
+        self.assertEqual(calls, [])
+        return str(caught.exception)
+
+    def test_incomparable_slow_root_overlaps_fast_roots_child(self) -> None:
+        root = self._temp_root()
+        slow = self._write_spec(root, "slow", ["src/slow.py"], include_verify=False)
+        fast = self._write_spec(root, "fast", ["src/fast.py"], include_verify=False)
+        child = self._write_spec(root, "child", ["src/slow.py"], depends_on=["fast"], include_verify=False)
+        message = self._reject([slow, fast, child], "org/example")
+        self.assertIn("src/slow.py", message)
+        self.assertIn("'slow'", message)
+        self.assertIn("'child'", message)
+        self.assertIn("overlapping owned_files", message)
+
+    def test_companion_tests_count_toward_incomparable_overlap(self) -> None:
+        repo = self._init_repo({
+            "src/workro/slow.py": "def slow():\n    return 1\n",
+            "src/workro/fast.py": "def fast():\n    return 2\n",
+            "src/workro/child.py": "def child():\n    return 3\n",
+            "tests/test_pair.py": "import workro.slow\nimport workro.child\n",
+        })
+        slow_allowed = ["src/workro/slow.py"]
+        child_allowed = ["src/workro/child.py"]
+        slow = self._write_spec(repo, "slow", slow_allowed)
+        fast = self._write_spec(repo, "fast", ["src/workro/fast.py"])
+        child = self._write_spec(repo, "child", child_allowed, depends_on=["fast"])
+        message = self._reject([slow, fast, child], str(repo))
+        self.assertNotIn("tests/test_pair.py", slow_allowed)
+        self.assertNotIn("tests/test_pair.py", child_allowed)
+        self.assertIn("tests/test_pair.py", message)
+        self.assertIn("overlapping owned_files", message)
+        self.assertIn("'slow'", message)
+        self.assertIn("'child'", message)
+
+    def test_generated_files_count_toward_incomparable_overlap(self) -> None:
+        root = self._temp_root()
+        slow = self._write_spec(
+            root, "slow", ["docs/slow.md"], include_verify=False, generated_files=["build/out.txt"],
+        )
+        fast = self._write_spec(root, "fast", ["docs/fast.md"], include_verify=False)
+        child = self._write_spec(
+            root, "child", ["docs/child.md"], depends_on=["fast"], include_verify=False,
+            generated_files=["build/out.txt"],
+        )
+        message = self._reject([slow, fast, child], "org/example")
+        self.assertIn("build/out.txt", message)
+        self.assertIn("overlapping owned_files", message)
+        self.assertIn("'slow'", message)
+        self.assertIn("'child'", message)
+
+    def test_backfill_starts_ready_children_while_slow_root_runs(self) -> None:
+        names = ("slow", "fast", "left", "right")
+        started = {name: Event() for name in names}
+        release = {name: Event() for name in names}
+        order: list[tuple[str, str]] = []
+        lock = Lock()
+
+        def worker(entry: tuple) -> bool:
+            node = entry[2]["id"]
+            with lock:
+                order.append(("start", node))
+            started[node].set()
+            self.assertTrue(release[node].wait(5), node)
+            with lock:
+                order.append(("finish", node))
+            return True
+
+        entries = {name: (index, f"{name}.json", {"id": name}) for index, name in enumerate(names, 1)}
+        deps = {"slow": (), "fast": (), "left": ("fast",), "right": ("fast",)}
+        holder: dict[str, bool] = {}
+
+        def run() -> None:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                holder["ok"] = drive_dependency_batch(pool, worker, entries, deps, 4, _BatchHistory(), "batch")
+
+        thread = Thread(target=run)
+        thread.start()
+        try:
+            self.assertTrue(started["slow"].wait(5))
+            self.assertTrue(started["fast"].wait(5))
+            release["fast"].set()
+            self.assertTrue(started["left"].wait(5))
+            self.assertTrue(started["right"].wait(5))
+            with lock:
+                snapshot = list(order)
+            self.assertIn(("start", "slow"), snapshot)
+            self.assertIn(("start", "left"), snapshot)
+            self.assertIn(("start", "right"), snapshot)
+            self.assertNotIn(("finish", "slow"), snapshot)
+            self.assertFalse(release["slow"].is_set())
+        finally:
+            for event in release.values():
+                event.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(holder["ok"])
+
+    def test_checklist_rejects_missing_verify_command(self) -> None:
+        repo = self._init_repo({"docs/solo.md": "note\n"})
+        cases = (
+            ("absent", None, False),
+            ("empty", [], True),
+            ("blank", ["  "], True),
+        )
+        for label, verify, include in cases:
+            with self.subTest(label=label):
+                path = self._write_spec(
+                    repo, "solo", ["docs/solo.md"], verify=verify, include_verify=include,
+                )
+                message = self._reject([path], str(repo))
+                self.assertIn("missing verify command", message)
+                self.assertIn("solo", message)
+
+    def test_checklist_rejects_empty_allowed_files(self) -> None:
+        root = self._temp_root()
+        path = self._write_spec(root, "solo", [], include_verify=False)
+        message = self._reject([path], "org/example")
+        self.assertIn("empty allowed_files", message)
+        self.assertIn("solo", message)
+
+    def test_checklist_rejects_allowed_file_outside_repo(self) -> None:
+        repo = self._init_repo({"docs/solo.md": "note\n"})
+        outside = self._temp_root() / "outside.md"
+        outside.write_text("nope\n", encoding="utf-8")
+        link = repo / "escape.md"
+        link.symlink_to(outside)
+        cases = {
+            "parent": ["../outside.md"],
+            "absolute": [str(outside)],
+            "symlink": ["escape.md"],
+        }
+        for label, allowed in cases.items():
+            with self.subTest(label=label):
+                path = self._write_spec(repo, "solo", allowed)
+                message = self._reject([path], str(repo))
+                self.assertIn("outside the repo", message)
+                self.assertIn(allowed[0], message)
+
+    def test_symlink_checkout_accepts_files_inside_the_repo(self) -> None:
+        repo = self._init_repo({"docs/inside.md": "note\n"})
+        link_dir = self._temp_root()
+        link = link_dir / "checkout"
+        link.symlink_to(repo)
+        path = self._write_spec(link, "solo", ["docs/inside.md"])
+        calls: list[str] = []
+
+        def validate(_specs: object, repo_arg: str) -> None:
+            calls.append(repo_arg)
+
+        result = prepare_dependency_batch([str(path)], str(link), validate, lambda _value: (None,))
+        self.assertIsNotNone(result)
+        self.assertEqual(calls, [str(link)])
+
+    def test_checklist_rejects_unlisted_companion_test(self) -> None:
+        repo = self._init_repo({
+            "src/workro/solo.py": "def solo():\n    return 1\n",
+            "tests/test_solo.py": "import workro.solo\n",
+        })
+        path = self._write_spec(repo, "solo", ["src/workro/solo.py"])
+        message = self._reject([path], str(repo))
+        self.assertIn("companion test", message)
+        self.assertIn("not listed", message)
+        self.assertIn("tests/test_solo.py", message)
+        self.assertNotIn("overlapping owned_files", message)
 
 
 if __name__ == "__main__":

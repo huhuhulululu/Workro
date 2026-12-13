@@ -8,7 +8,9 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, wait
 import graphlib
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -203,29 +205,53 @@ def dependency_graph(specs: Sequence[Mapping[str, Any]]) -> Dict[str, Tuple[str,
     return {label: tuple(ids[dep] for dep in adj[idx]) for idx, label in enumerate(ids)}
 
 
+def _owned_with_extras(spec: Mapping[str, Any], extra: Sequence[str]) -> List[str]:
+    owned = list(spec["allowed_files"])
+    for path in extra:
+        if path not in owned:
+            owned.append(path)
+    return owned
+
+
+def _overlap_graph_nodes(
+    entries: Mapping[str, Tuple[int, str, Mapping[str, Any]]],
+    deps: Mapping[str, Sequence[str]],
+    repo: str,
+    extra_files: Optional[Mapping[str, Sequence[str]]],
+) -> List[Dict[str, Any]]:
+    """Build scheduler nodes whose owned files include companion and generated paths."""
+    extras = extra_files or {}
+    nodes: List[Dict[str, Any]] = []
+    for node, (_idx, _path, spec) in entries.items():
+        nodes.append({
+            "id": node,
+            "type": "implement",
+            "repo": repo,
+            "owned_files": _owned_with_extras(spec, extras.get(node, ())),
+            "shared_resources": spec.get("shared_resources"),
+            "source": {"plan_sha256": "0" * 64, "approval": "batch-validation"},
+            "hard_deps": list(deps[node]),
+        })
+    return nodes
+
+
 def _reject_unordered_overlaps(
     entries: Mapping[str, Tuple[int, str, Mapping[str, Any]]],
     deps: Mapping[str, Sequence[str]],
     repo: str,
+    extra_files: Optional[Mapping[str, Sequence[str]]] = None,
 ) -> None:
     """Reject file or shared-resource overlap unless a transitive dependency orders the pair.
 
     Dynamic scheduling can run a later wave beside an unfinished, incomparable
-    root, so a static wave split is not enough. Ordering comes from
+    root, so a static wave split is not enough. ``extra_files`` adds companion
+    tests and generated files on top of ``allowed_files``. Ordering comes from
     ``scheduler.validate_graph``; pattern overlap reuses ``owned_patterns_overlap``.
     """
     from workro.accept import owned_patterns_overlap
     from workro.scheduler import GraphError, _compute_ancestors, validate_graph
 
-    nodes = [{
-        "id": node,
-        "type": "implement",
-        "repo": repo,
-        "owned_files": list(spec["allowed_files"]),
-        "shared_resources": spec.get("shared_resources"),
-        "source": {"plan_sha256": "0" * 64, "approval": "batch-validation"},
-        "hard_deps": list(deps[node]),
-    } for node, (_idx, _path, spec) in entries.items()]
+    nodes = _overlap_graph_nodes(entries, deps, repo, extra_files)
     try:
         validate_graph(nodes)
     except GraphError as exc:
@@ -247,24 +273,171 @@ def _reject_unordered_overlaps(
                         )
 
 
-def prepare_dependency_batch(
-    paths: Sequence[str],
-    repo: str,
-    validate_wave: Any,
-    parse_placement: Any,
-) -> Optional[Tuple[Dict[str, Tuple[int, str, Mapping[str, Any]]], Dict[str, Tuple[str, ...]]]]:
-    """Return ``(entries, deps)`` when any spec declares ``depends_on``, else None.
+_GENERATED_RESOURCE_KINDS = frozenset({"generated", "generated_artifact", "generated_artifacts"})
 
-    Cycles, missing dependencies, and overlaps between tasks that are not ordered
-    by a transitive dependency raise ``ValueError`` before launch. Unreadable JSON
-    returns None so the flat loader can emit its usual per-file diagnostic.
-    """
+
+def _append_unique(paths: List[str], path: str) -> None:
+    cleaned = path.strip()
+    if cleaned and cleaned not in paths:
+        paths.append(cleaned)
+
+
+def _generated_paths(spec: Mapping[str, Any]) -> List[str]:
+    """Return declared generated outputs, including generated_artifact resources."""
+    paths: List[str] = []
+    for key in ("generated_files", "generated"):
+        raw = spec.get(key)
+        if not isinstance(raw, (list, tuple)):
+            continue
+        for item in raw:
+            if isinstance(item, str):
+                _append_unique(paths, item)
+    shared = spec.get("shared_resources")
+    entries: List[Any] = []
+    if isinstance(shared, dict):
+        for kind, value in shared.items():
+            items = value if isinstance(value, (list, tuple)) else (value,)
+            for item in items:
+                if isinstance(kind, str) and isinstance(item, str):
+                    entries.append(f"{kind}:{item}")
+    elif isinstance(shared, (list, tuple)):
+        entries.extend(shared)
+    for entry in entries:
+        if not isinstance(entry, str) or ":" not in entry:
+            continue
+        kind, name = entry.split(":", 1)
+        if kind.strip().lower() in _GENERATED_RESOURCE_KINDS:
+            _append_unique(paths, name)
+    return paths
+
+
+def _git_toplevel(directory: str) -> Optional[str]:
+    from workro.scopecheck import _GIT_ENV_STRIP
+
+    real = os.path.realpath(directory)
+    if not os.path.isdir(real):
+        return None
+    env = {key: value for key, value in os.environ.items() if key not in _GIT_ENV_STRIP}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
     try:
-        specs = [(idx, path, json.loads(Path(path).read_text(encoding="utf-8"))) for idx, path in enumerate(paths, 1)]
+        proc = subprocess.run(
+            ["git", "-C", real, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    top = os.path.realpath(proc.stdout.strip())
+    return top if os.path.isdir(top) else None
+
+
+def _batch_checkout(repo: str, paths: Sequence[str]) -> Optional[str]:
+    """Resolve a checkout root from a directory argument or spec files inside one repo."""
+    if isinstance(repo, str) and repo.strip() and os.path.isdir(repo):
+        real = os.path.realpath(repo)
+        return _git_toplevel(real) or real
+    tops: List[str] = []
+    for raw in paths:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        parent = os.path.dirname(os.path.realpath(raw))
+        top = _git_toplevel(parent) if parent else None
+        if top and top not in tops:
+            tops.append(top)
+    return tops[0] if len(tops) == 1 else None
+
+
+def _is_within(path: str, root: str) -> bool:
+    return path == root or path.startswith(root + os.sep)
+
+
+def _existing_ancestor(path: str) -> str:
+    current = path
+    while current:
+        if os.path.lexists(current):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            return ""
+        current = parent
+    return ""
+
+
+def _path_outside_repo(raw: str, root: str) -> bool:
+    from workro.scopecheck import _normalize_path
+
+    root_real = os.path.realpath(root)
+    norm = _normalize_path(raw, root_real)
+    if norm is None:
+        return True
+    full = os.path.join(root_real, *norm.split("/"))
+    probe = full if os.path.lexists(full) else _existing_ancestor(full)
+    if not probe:
+        return False
+    real = os.path.realpath(probe)
+    return not _is_within(real, root_real)
+
+
+def _verify_missing(spec: Mapping[str, Any]) -> bool:
+    verify = spec.get("verify")
+    if not isinstance(verify, list) or not verify:
+        return True
+    return any(type(item) is not str or not item.strip() for item in verify)
+
+
+def _companion_paths(allowed: Sequence[str], root: str) -> List[str]:
+    real = os.path.realpath(root)
+    if _git_toplevel(real) != real:
+        return []
+    from workro.scopecheck import check_scope
+
+    try:
+        result = check_scope("", list(allowed), real)
     except (OSError, ValueError):
-        return None
-    if not any(isinstance(spec, dict) and "depends_on" in spec for _, _, spec in specs):
-        return None
+        return []
+    found: List[str] = []
+    for paths in result.get("companion_tests", {}).values():
+        for path in paths:
+            if isinstance(path, str):
+                _append_unique(found, path)
+    return found
+
+
+def _node_safety(
+    node: str, spec: Mapping[str, Any], root: Optional[str],
+) -> Tuple[List[str], List[str]]:
+    """Return pitfall reasons and extra overlap paths for one dependency-batch node."""
+    reasons: List[str] = []
+    extras = _generated_paths(spec)
+    allowed = spec.get("allowed_files")
+    if isinstance(allowed, list) and len(allowed) == 0:
+        reasons.append(f"pitfall: {node}: empty allowed_files")
+    if root is None:
+        return reasons, extras
+    if _verify_missing(spec):
+        reasons.append(f"pitfall: {node}: missing verify command")
+    if not isinstance(allowed, list):
+        return reasons, extras
+    for raw in allowed:
+        if isinstance(raw, str) and raw.strip() and _path_outside_repo(raw, root):
+            reasons.append(f"pitfall: {node}: allowed file {raw.strip()!r} is outside the repo")
+    companions = _companion_paths([item for item in allowed if isinstance(item, str)], root)
+    for path in companions:
+        reasons.append(f"pitfall: {node}: companion test {path!r} is not listed in allowed_files")
+        _append_unique(extras, path)
+    return reasons, extras
+
+
+def _raise_joined(reasons: List[str]) -> None:
+    if reasons:
+        raise ValueError("\n".join(reasons))
+
+
+def _index_batch_entries(
+    specs: Sequence[Tuple[int, str, Any]],
+    parse_placement: Any,
+) -> Dict[str, Tuple[int, str, Mapping[str, Any]]]:
     entries: Dict[str, Tuple[int, str, Mapping[str, Any]]] = {}
     for idx, path, spec in specs:
         if not isinstance(spec, dict) or any(not isinstance(spec.get(key), str) or not spec[key].strip() for key in ("id", "task_file", "title")):
@@ -274,18 +447,103 @@ def prepare_dependency_batch(
         if "allowed_files" not in spec:
             raise ValueError(f"{path}: missing required field 'allowed_files'")
         entries[spec["id"].strip()] = (idx, path, spec)
+    return entries
+
+
+def _collect_batch_reasons(
+    entries: Mapping[str, Tuple[int, str, Mapping[str, Any]]],
+    specs: Sequence[Tuple[int, str, Any]],
+    repo: str,
+) -> Tuple[List[str], Dict[str, Tuple[str, ...]]]:
+    """Gather pitfall and incomparable-overlap reasons. A broken graph still raises."""
+    checkout = _batch_checkout(repo, [path for _idx, path, _spec in specs])
+    reasons: List[str] = []
+    extras: Dict[str, List[str]] = {}
+    for node, (_idx, _path, spec) in entries.items():
+        node_reasons, node_extras = _node_safety(node, spec, checkout)
+        reasons.extend(node_reasons)
+        extras[node] = node_extras
     docs = [spec for _, _, spec in specs]
-    deps = dependency_graph(docs)
-    if conflicts := check_parallel(docs, plan=True):
-        raise ValueError(f"batch conflict: {json.dumps(conflicts)}")
-    _reject_unordered_overlaps(entries, deps, repo)
+    try:
+        deps = dependency_graph(docs)
+    except ValueError as exc:
+        reasons.append(str(exc))
+        raise ValueError("\n".join(reasons)) from exc
+    try:
+        conflicts = check_parallel(docs, plan=True)
+    except ValueError as exc:
+        reasons.append(str(exc))
+        raise ValueError("\n".join(reasons)) from exc
+    if conflicts:
+        reasons.append(f"batch conflict: {json.dumps(conflicts)}")
+    try:
+        _reject_unordered_overlaps(entries, deps, repo, extras)
+    except ValueError as exc:
+        reasons.append(str(exc))
+    return reasons, deps
+
+
+def prepare_dependency_batch(
+    paths: Sequence[str],
+    repo: str,
+    validate_wave: Any,
+    parse_placement: Any,
+) -> Optional[Tuple[Dict[str, Tuple[int, str, Mapping[str, Any]]], Dict[str, Tuple[str, ...]]]]:
+    """Return ``(entries, deps)`` when any spec declares ``depends_on``, else None.
+
+    Cycles, missing dependencies, pitfall-checklist failures, and overlaps between
+    tasks that are not ordered by a transitive dependency raise ``ValueError``
+    before launch. Overlap counts allowed files, companion tests, and generated
+    files. Unreadable JSON returns None so the flat loader can emit its usual
+    per-file diagnostic.
+    """
+    try:
+        specs = [(idx, path, json.loads(Path(path).read_text(encoding="utf-8"))) for idx, path in enumerate(paths, 1)]
+    except (OSError, ValueError):
+        return None
+    if not any(isinstance(spec, dict) and "depends_on" in spec for _, _, spec in specs):
+        return None
+    entries = _index_batch_entries(specs, parse_placement)
+    reasons, deps = _collect_batch_reasons(entries, specs, repo)
+    _raise_joined(reasons)
+    docs = [spec for _, _, spec in specs]
     for wave in group_waves(docs):
         validate_wave([(idx, path, {**spec, "hard_deps": []}) for idx, path, spec in (entries[node] for node in wave)], repo)
     return entries, deps
 
 
+def _drive_submit_ready(
+    sorter: Any,
+    ready: deque[str],
+    active: Dict[Any, str],
+    failed: Dict[str, str],
+    deps: Mapping[str, Sequence[str]],
+    pool: Any,
+    worker: Any,
+    entries: Mapping[str, Any],
+    events: Mapping[str, Mapping[str, Any]],
+    history: Any,
+    batch: str,
+    cap: int,
+) -> None:
+    """Submit ready nodes up to ``cap``, and skip nodes whose upstream already failed."""
+    ready.extend(sorter.get_ready())
+    while ready and len(active) < cap:
+        node = ready.popleft()
+        upstream = next((failed[dep] for dep in deps[node] if dep in failed), None)
+        if upstream is None:
+            active[pool.submit(worker, entries[node])] = node
+            continue
+        reason = f"upstream task {upstream!r} failed"
+        history.append({**events[node], "status": "skipped", "reason": reason})
+        print(f"[{batch}] skipped {node!r}: {reason}", file=sys.stderr)
+        failed[node] = upstream
+        sorter.done(node)
+        ready.extend(sorter.get_ready())
+
+
 def drive_dependency_batch(pool: Any, worker: Any, entries: Mapping[str, Any], deps: Mapping[str, Sequence[str]], cap: int, history: Any, batch: str) -> bool:
-    """Launch ready specs up to ``cap`` and skip dependents of a failed upstream."""
+    """Launch ready specs up to ``cap`` and backfill every newly ready node when one finishes."""
     sorter = graphlib.TopologicalSorter(deps)
     sorter.prepare()
     events = {node: {"type": "supervisor_message", "graph": batch, "feature": node, "sample_ref": f"{batch}-{entry[0]}"} for node, entry in entries.items()}
@@ -294,19 +552,7 @@ def drive_dependency_batch(pool: Any, worker: Any, entries: Mapping[str, Any], d
     active: Dict[Any, str] = {}
     failed: Dict[str, str] = {}
     while sorter.is_active():
-        ready.extend(sorter.get_ready())
-        while ready and len(active) < cap:
-            node = ready.popleft()
-            upstream = next((failed[dep] for dep in deps[node] if dep in failed), None)
-            if upstream is None:
-                active[pool.submit(worker, entries[node])] = node
-                continue
-            reason = f"upstream task {upstream!r} failed"
-            history.append({**events[node], "status": "skipped", "reason": reason})
-            print(f"[{batch}] skipped {node!r}: {reason}", file=sys.stderr)
-            failed[node] = upstream
-            sorter.done(node)
-            ready.extend(sorter.get_ready())
+        _drive_submit_ready(sorter, ready, active, failed, deps, pool, worker, entries, events, history, batch, cap)
         if not active:
             continue
         done, _pending = wait(set(active), return_when=FIRST_COMPLETED)
@@ -317,6 +563,7 @@ def drive_dependency_batch(pool: Any, worker: Any, entries: Mapping[str, Any], d
             if not ok:
                 failed[node] = node
             sorter.done(node)
+            _drive_submit_ready(sorter, ready, active, failed, deps, pool, worker, entries, events, history, batch, cap)
     return not failed
 
 
