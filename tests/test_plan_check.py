@@ -20,6 +20,7 @@ from workro.plan_check import (
     EXIT_ERROR,
     EXIT_OK,
     check_parallel,
+    dependency_graph,
     drive_dependency_batch,
     find_cycles,
     group_waves,
@@ -29,9 +30,14 @@ from workro.plan_check import (
     prepare_dependency_batch,
 )
 from workro.route import parse_run_placement_constraint
+from workro.scheduler_graph import GraphError
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
+
+
+def _edge(producer: str, kind: str, ref: str) -> dict:
+    return {"id": producer, "evidence": {"kind": kind, "ref": ref}}
 
 
 def _spec(
@@ -50,10 +56,12 @@ def _spec(
         "title": f"task: {spec_id}",
         "data_level": data_level,
     }
-    if depends_on is not None:
-        doc["depends_on"] = list(depends_on)
-    if hard_deps is not None:
-        doc["hard_deps"] = list(hard_deps)
+    doc["owned_interfaces"] = [f"api.{spec_id}"]
+    doc["imports"] = []
+    for key, producers in (("depends_on", depends_on), ("hard_deps", hard_deps)):
+        if producers is not None:
+            doc[key] = [_edge(producer, "interface", f"api.{producer}") for producer in producers]
+            doc["imports"].extend(f"api.{producer}" for producer in producers)
     return doc
 
 
@@ -227,9 +235,9 @@ class CheckParallelTests(unittest.TestCase):
         ]
         self.assertEqual(find_cycles(disjoint_cycles), [["a", "b", "a"], ["c", "d", "c"]])
 
-    def test_acyclic_diamond_and_external_dep_have_no_cycle(self) -> None:
+    def test_acyclic_diamond_has_no_cycle(self) -> None:
         diamond = [
-            _spec("a", ["src/a.py"], depends_on=["external-w0"]),
+            _spec("a", ["src/a.py"]),
             _spec("b", ["src/b.py"], depends_on=["a"]),
             _spec("c", ["src/c.py"], depends_on=["a"]),
             _spec("d", ["src/d.py"], depends_on=["b", "c"]),
@@ -383,8 +391,102 @@ class DependencyBatchTests(unittest.TestCase):
             self.prepare(slow, fast, child)
         self.validate_wave.assert_not_called()
 
-        child["depends_on"] = ["fast-root", "slow-root"]
+        child = _spec("fast-child", ["src/shared.py"], depends_on=["fast-root", "slow-root"])
         self.assertIsNotNone(self.prepare(slow, fast, child))
+
+    def assert_rejected(self, reason: str, *specs: dict) -> None:
+        for check in (dependency_graph, check_parallel):
+            with self.subTest(check=check.__name__):
+                with self.assertRaises(GraphError) as error:
+                    check(specs)
+                self.assertEqual(error.exception.code, reason)
+        with self.assertRaises(GraphError) as error:
+            self.prepare(*specs)
+        self.assertEqual(error.exception.code, reason)
+        self.validate_wave.assert_not_called()
+
+    def test_duplicate_evidence_key_cannot_fall_back_to_flat_batch(self) -> None:
+        path = self.root / "duplicate.json"
+        path.write_text('{"depends_on":[{"id":"root","evidence":null,"evidence":{}}]}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "duplicate JSON key.*evidence"):
+            prepare_dependency_batch([str(path)], "example/fixture", self.validate_wave, parse_run_placement_constraint)
+        self.validate_wave.assert_not_called()
+
+    def test_missing_dependency_evidence(self) -> None:
+        producer = _spec("root", ["src/root.py"])
+        child = _spec("child", ["src/child.py"], depends_on=["root"])
+        for item in ("root", {"id": "root"}, {"id": "root", "evidence": {}}):
+            with self.subTest(item=item):
+                self.assert_rejected("missing_dependency_evidence", producer, {**child, "depends_on": [item]})
+
+    def test_unknown_evidence_kind(self) -> None:
+        producer = _spec("root", ["src/root.py"])
+        child = _spec("child", ["src/child.py"], depends_on=["root"])
+        child["depends_on"].append(_edge("root", "wave", "api.root"))
+        self.assert_rejected("unknown_evidence_kind", producer, child)
+
+    def test_invalid_evidence_ref(self) -> None:
+        producer = _spec("root", ["src/root.py"])
+        child = _spec("child", ["src/child.py"], depends_on=["root"])
+        for ref in (None, 5, "  "):
+            with self.subTest(ref=ref):
+                child["depends_on"][0]["evidence"]["ref"] = ref
+                self.assert_rejected("invalid_evidence_ref", producer, child)
+
+    def test_missing_producer(self) -> None:
+        self.assert_rejected("missing_dependency", _spec("child", ["child.py"], depends_on=["external"]))
+
+    def test_decorative_file_and_interface_edges(self) -> None:
+        producer = _spec("root", ["src/*.py"])
+        child = _spec("child", ["tests/child.py"])
+        for kind, ref in (("interface", "api.root"), ("file", "src/root.py")):
+            with self.subTest(kind=kind):
+                child["depends_on"] = [_edge("root", kind, ref)]
+                self.assert_rejected("decorative_dependency", producer, child)
+                wrong = "src/root.json" if kind == "file" else "api.other"
+                self.assert_rejected("decorative_dependency", producer, {
+                    **child, "reads": [wrong], "depends_on": [_edge("root", kind, wrong)],
+                })
+
+    def test_resource_must_name_the_conflict(self) -> None:
+        producer = _spec("root", ["src/root.py"])
+        child = _spec("child", ["src/child.py"])
+        producer["shared_resources"] = ["deploy:fixture", "lockfile:one.lock"]
+        child["shared_resources"] = ["deploy:fixture", "lockfile:two.lock"]
+        child["depends_on"] = [_edge("root", "resource", "lockfile:one.lock")]
+        self.assert_rejected("decorative_dependency", producer, child)
+        child["shared_resources"] = []
+        self.assert_rejected("decorative_dependency", producer, child)
+
+    def test_evidenced_cycle_rejected_before_launch(self) -> None:
+        specs = [_spec("a", ["a.py"], depends_on=["b"]), _spec("b", ["b.py"], depends_on=["a"])]
+        with self.assertRaises(GraphError) as error:
+            self.prepare(*specs)
+        self.assertEqual(error.exception.code, "dependency_cycle")
+        self.validate_wave.assert_not_called()
+
+    def test_valid_mixed_evidence_dag(self) -> None:
+        producer = _spec("root", ["src/*.py"])
+        reader = _spec("reader", ["tests/reader.py"])
+        reader["reads"] = ["src/root.py"]
+        reader["depends_on"] = [_edge("root", "file", "src/root.py")]
+        child = _spec("child", ["docs/child.md"], depends_on=["root"])
+        reader["shared_resources"] = {"deploy_targets": ["fixture"]}
+        child["shared_resources"] = ["deploy:fixture"]
+        child["depends_on"].append(_edge("reader", "resource", "deploy_target:fixture"))
+        specs = [child, reader, producer]
+        _, deps = self.prepare(*specs)
+        self.assertEqual(deps, {"child": ("root", "reader"), "reader": ("root",), "root": ()})
+        self.assertEqual(check_parallel(specs, plan=True), [])
+
+    def test_plan_checks_incomparable_pairs_across_display_waves(self) -> None:
+        slow = _spec("slow", ["shared.py"])
+        fast = _spec("fast", ["fast.py"])
+        child = _spec("child", ["shared.py"], depends_on=["fast"])
+        slow["shared_resources"] = child["shared_resources"] = ["deploy:fixture"]
+        issues = check_parallel([slow, fast, child], plan=True)
+        self.assertEqual([issue["kind"] for issue in issues], ["file_overlap", "overlapping_shared_resources"])
+        self.assertTrue(all(issue["tasks"] == ["slow", "child"] for issue in issues))
 
     def test_generated_artifact_forms_overlap_allowed_files_across_waves(self) -> None:
         for declaration in (
@@ -454,15 +556,18 @@ class DependencyBatchTests(unittest.TestCase):
         self.validate_wave.assert_not_called()
 
     def test_backfill_submits_all_ready_children_while_slow_root_runs(self) -> None:
-        deps = {"slow": (), "fast": (), "child-a": ("fast",), "child-b": ("fast",)}
-        entries = {node: (i, node, {}) for i, node in enumerate(deps, 1)}
+        entries, deps = self.prepare(
+            _spec("slow", ["slow.py"]), _spec("fast", ["fast.py"]),
+            _spec("child-a", ["a.py"], depends_on=["fast"]),
+            _spec("child-b", ["b.py"], depends_on=["fast"]),
+        )
         submitted = {}
         worker, history = Mock(), Mock()
 
         def submit(callback, entry):
             self.assertIs(callback, worker)
             future = Future()
-            submitted[entry[1]] = future
+            submitted[entry[2]["id"]] = future
             return future
 
         def finish_one(futures, *, return_when):
@@ -523,6 +628,12 @@ class PlanCheckCliTests(unittest.TestCase):
         self.assertEqual(len(doc["conflicts"]), 1)
         self.assertEqual(doc["conflicts"][0]["tasks"], ["t1", "t2"])
         self.assertEqual(doc["cycles"], [])
+
+    def test_cli_reports_typed_missing_evidence(self) -> None:
+        specs = [_spec("a", ["a.py"]), {**_spec("b", ["b.py"]), "depends_on": ["a"]}]
+        proc = self._run_cli("--plan", self._write_json("missing.json", specs))
+        self.assertEqual(proc.returncode, EXIT_ERROR)
+        self.assertEqual(json.loads(proc.stdout)["kind"], "missing_dependency_evidence")
 
     def test_cli_exits_1_on_cycle(self) -> None:
         s1 = self._write_json("s1.json", _spec("a", ["src/a.py"], depends_on=["b"]))

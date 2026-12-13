@@ -1286,6 +1286,16 @@ printf 'claude   acct-d1   5 hours 90%% · 7 days 85%%                 可用   
 '''
 
 
+def _depends_on(*producers):
+    return {
+        "imports": [f"api.{producer}" for producer in producers],
+        "depends_on": [
+            {"id": producer, "evidence": {"kind": "interface", "ref": f"api.{producer}"}}
+            for producer in producers
+        ],
+    }
+
+
 class WorkroRunDagTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -1301,7 +1311,8 @@ class WorkroRunDagTests(unittest.TestCase):
         for task, fields in tasks.items():
             spec = self.root / f"spec-{task}.json"
             spec.write_text(json.dumps({"id": task, "task_file": "task.txt", "title": task,
-                                        "allowed_files": [f"src/{task}.py"], **fields}))
+                                        "allowed_files": [f"src/{task}.py"],
+                                        "owned_interfaces": [f"api.{task}"], **fields}))
             args.extend(("--task-spec", str(spec)))
         errors = io.StringIO()
         with patch.dict(self.driver, {"run_task": execute}), redirect_stdout(io.StringIO()), redirect_stderr(errors):
@@ -1323,8 +1334,8 @@ class WorkroRunDagTests(unittest.TestCase):
                 self.assertTrue(ready["b"].is_set() and ready["c"].is_set())
             ready[task].set()
 
-        self.run_batch({"d": {"depends_on": ["b", "c"]}, "b": {"depends_on": ["a"]},
-                        "c": {"depends_on": ["a"]}, "a": {}}, execute, 0)
+        self.run_batch({"d": _depends_on("b", "c"), "b": _depends_on("a"),
+                        "c": _depends_on("a"), "a": {}}, execute, 0)
         self.assertTrue(all(event.is_set() for event in ready.values()))
         events = ledger.Ledger(str(self.state)).read_events()
         statuses = {(event["feature"], event["status"]) for event in events}
@@ -1345,7 +1356,7 @@ class WorkroRunDagTests(unittest.TestCase):
             if args.title == "c":
                 child_started.set()
 
-        self.run_batch({"a": {"depends_on": []}, "b": {}, "c": {"depends_on": ["a"]}}, execute, 0)
+        self.run_batch({"a": {"depends_on": []}, "b": {}, "c": _depends_on("a")}, execute, 0)
 
     def test_failure_skips_transitive_dependents_and_runs_independent_work(self):
         def execute(args, *_argv, **_kwargs):
@@ -1353,8 +1364,8 @@ class WorkroRunDagTests(unittest.TestCase):
                 raise SystemExit(7)
 
         fake = Mock(side_effect=execute)
-        errors = self.run_batch({"a": {}, "b": {"depends_on": ["a"]}, "c": {"depends_on": ["a"]},
-                                 "d": {"depends_on": ["b", "c", "e"]}, "e": {}}, fake, 1)
+        errors = self.run_batch({"a": {}, "b": _depends_on("a"), "c": _depends_on("a"),
+                                 "d": _depends_on("b", "c", "e"), "e": {}}, fake, 1)
         self.assertCountEqual([call.args[0].title for call in fake.call_args_list], ["a", "e"])
         events = ledger.Ledger(str(self.state)).read_events()
         skipped = {event["feature"]: event["reason"] for event in events if event["status"] == "skipped"}
@@ -1363,8 +1374,8 @@ class WorkroRunDagTests(unittest.TestCase):
 
     def test_invalid_dag_blocks_all_launches(self):
         for fields, diagnostic in (
-            ({"a": {"depends_on": ["b"]}, "b": {"depends_on": ["a"]}}, "dependency_cycle"),
-            ({"a": {}, "b": {"depends_on": ["typo"]}}, "missing dependency 'typo'"),
+            ({"a": _depends_on("b"), "b": _depends_on("a")}, "dependency_cycle"),
+            ({"a": {}, "b": _depends_on("typo")}, "missing dependency 'typo'"),
             ({"a": {"depends_on": []}, "b": {"allowed_files": ["src/a.py"]}}, "file_overlap"),
             ({"a": {}, "b": {"depends_on": "a"}}, "depends_on must be a list"),
         ):
@@ -1377,12 +1388,12 @@ class WorkroRunDagTests(unittest.TestCase):
     def test_incomparable_cross_wave_overlap_rejected_before_launch(self):
         cases = (
             ({"b": {"allowed_files": ["src/shared.py"]},
-              "c": {"depends_on": ["a"], "allowed_files": ["src/shared.py"]}}, "src/shared.py"),
+              "c": {**_depends_on("a"), "allowed_files": ["src/shared.py"]}}, "src/shared.py"),
             ({"b": {"allowed_files": ["src/*/x.py"]},
-              "c": {"depends_on": ["a"], "allowed_files": ["src/a/b/x.py"]},
+              "c": {**_depends_on("a"), "allowed_files": ["src/a/b/x.py"]},
               "a": {"depends_on": [], "allowed_files": ["lib/a.py"]}}, "src/*/x.py"),
             ({"b": {"shared_resources": ["lockfile:pkg.lock"]},
-              "c": {"depends_on": ["a"], "shared_resources": ["lockfile:pkg.lock"]}}, "overlapping_shared_resources"),
+              "c": {**_depends_on("a"), "shared_resources": ["lockfile:pkg.lock"]}}, "overlapping_shared_resources"),
         )
         for extra, diagnostic in cases:
             with self.subTest(diagnostic=diagnostic):
@@ -1399,7 +1410,7 @@ class WorkroRunDagTests(unittest.TestCase):
             seen.append(args.title)
 
         self.run_batch({"a": {"depends_on": []}, "b": {"allowed_files": ["src/shared.py"]},
-                        "c": {"depends_on": ["b"], "allowed_files": ["src/shared.py"]}}, execute, 0)
+                        "c": {**_depends_on("b"), "allowed_files": ["src/shared.py"]}}, execute, 0)
         self.assertCountEqual(seen, ["a", "b", "c"])
         self.assertLess(seen.index("b"), seen.index("c"))
 
@@ -1549,7 +1560,10 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             spec = {"task_file": "task.txt", "allowed_files": [f"file-{index}.txt"],
                     "verify": ["true"], "title": f"batch task {index}"}
             if dag:
-                spec.update(id=f"task-{index}", depends_on=["task-0"] if index else [])
+                spec.update(id=f"task-{index}", depends_on=[])
+                if index:
+                    spec["reads"] = ["file-0.txt"]
+                    spec["depends_on"] = [{"id": "task-0", "evidence": {"kind": "file", "ref": "file-0.txt"}}]
             path.write_text(json.dumps(spec))
             if index == 0 and invalid:
                 path.write_text("{}")
