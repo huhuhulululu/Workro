@@ -92,7 +92,7 @@ secret_shape = re.compile(
     r"|[A-Za-z0-9_+/-]{32,}={0,2}"
 )
 proc, master, ids, output = None, None, set(), b""
-interrupted = output_truncated = False
+interrupted = output_truncated = handed_off = False
 
 
 def print_cli_tail(raw, truncated):
@@ -147,6 +147,123 @@ def stop_group(child):
     return False
 
 
+def proc_start(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as handle:
+            raw = handle.read()
+    except OSError:
+        return None
+    end = raw.rfind(")")
+    fields = raw[end + 2:].split() if end >= 0 else []
+    # starttime is field 22, the 20th token after the comm field.
+    return fields[19] if len(fields) > 19 else None
+
+
+def write_receipt(path, payload):
+    try:
+        if path.is_symlink():
+            return False
+        folder = path.parent
+        folder.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(folder, 0o700)
+        tmp = path.with_name("." + path.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+        return True
+    except OSError:
+        return False
+
+
+def session_receipt_path(raw, sid):
+    if not isinstance(raw, str) or not raw or "\0" in raw or not raw.startswith("/"):
+        return None
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", sid) or ".." in sid:
+        return None
+    root = Path(raw)
+    if root.is_symlink() or not root.is_dir():
+        return None
+    dest = root / "claude_sessions" / f"{sid}.json"
+    if dest.is_symlink() or dest.parent != root / "claude_sessions":
+        return None
+    return dest
+
+
+def arm_session(child, receipt, sid, branch):
+    """Leave the CLI running and flip the receipt to ended when that process is gone."""
+    started = proc_start(child.pid)
+    payload = {"status": "running", "dispatch_id": sid, "branch": branch}
+    if started is None or not write_receipt(receipt, payload):
+        return False
+    try:
+        read_fd, write_fd = os.pipe()
+    except OSError:
+        receipt.unlink(missing_ok=True)
+        return False
+    try:
+        intermediate = os.fork()
+    except OSError:
+        os.close(read_fd)
+        os.close(write_fd)
+        receipt.unlink(missing_ok=True)
+        return False
+    if intermediate == 0:
+        try:
+            os.setsid()
+            grandchild = os.fork()
+        except OSError:
+            os.close(write_fd)
+            os._exit(1)
+        if grandchild > 0:
+            os.close(write_fd)
+            try:
+                ready = bool(select.select([read_fd], [], [], 1.0)[0])
+                got = os.read(read_fd, 1) if ready else b""
+            except OSError:
+                got = b""
+            os._exit(0 if got == b"1" else 1)
+        try:
+            os.close(read_fd)
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            if write_fd < 3:
+                moved = os.dup(write_fd)
+                os.close(write_fd)
+                write_fd = moved
+            devnull = os.open(os.devnull, os.O_RDWR)
+            os.dup2(devnull, 0)
+            os.dup2(devnull, 1)
+            os.dup2(devnull, 2)
+            if devnull > 2:
+                os.close(devnull)
+            os.write(write_fd, b"1")
+            os.close(write_fd)
+            cli_pid = child.pid
+            while proc_start(cli_pid) == started:
+                time.sleep(0.2)
+            write_receipt(receipt, {"status": "ended", "dispatch_id": sid, "branch": branch})
+        finally:
+            os._exit(0)
+    os.close(write_fd)
+    os.close(read_fd)
+    try:
+        _done, status = os.waitpid(intermediate, 0)
+    except OSError:
+        receipt.unlink(missing_ok=True)
+        return False
+    if status != 0:
+        receipt.unlink(missing_ok=True)
+        return False
+    return True
+
+
 def stop(*_):
     global interrupted
     interrupted = True
@@ -182,6 +299,16 @@ try:
                if b".." not in token}
         if ids or not chunk:
             break
+    if len(ids) == 1:
+        sid = next(iter(ids)).decode()
+        receipt = session_receipt_path(os.environ.get("WORKRO_STATE_DIR"), sid)
+        if receipt is not None and proc is not None and arm_session(proc, receipt, sid, branch):
+            handed_off = True
+            if master is not None:
+                os.close(master)
+                master = None
+            print(json.dumps(dict(ok=True, lane="claude-cloud", dispatch_id=sid, branch=branch, url=None)))
+            sys.exit(0)
 except OSError:
     if proc is not None:
         fail(AMBIGUOUS_SUBMIT, "could not read Claude CLI output; submit outcome unknown")
@@ -190,7 +317,7 @@ finally:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if master is not None:
         os.close(master)
-    if not stop_group(proc):
+    if not handed_off and not stop_group(proc):
         fail(1, "could not stop Claude CLI process group")
 if len(ids) != 1:
     print_cli_tail(output, output_truncated)

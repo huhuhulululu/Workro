@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -347,3 +348,40 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         calls = json.loads(killpg_log.read_text(encoding="utf-8"))
         sigkill_calls = [entry for entry in calls if entry[1] == int(signal.SIGKILL)]
         self.assertGreaterEqual(len(sigkill_calls), 2)
+
+    def test_state_dir_receipt_stays_running_until_the_cli_exits(self):
+        state = self.spec_path.parent / "state"
+        state.mkdir()
+        start = time.monotonic()
+        result = self.dispatch(FAKE_MODE="hang", WORKRO_STATE_DIR=str(state))
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"ok": True, "lane": "claude-cloud", "dispatch_id": "session-fixture",
+             "branch": self.spec["branch_out"], "url": None},
+        )
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        receipt = state / "claude_sessions" / "session-fixture.json"
+
+        def stop_cli():
+            try:
+                os.kill(record["pid"], signal.SIGKILL)
+            except OSError:
+                pass
+
+        self.addCleanup(stop_cli)
+        os.kill(record["pid"], 0)
+        doc = json.loads(receipt.read_text(encoding="utf-8"))
+        self.assertEqual(doc["status"], "running")
+        self.assertEqual(doc["dispatch_id"], "session-fixture")
+        self.assertEqual(stat.S_IMODE(receipt.stat().st_mode), 0o600)
+        os.kill(record["pid"], signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        status = doc["status"]
+        while time.monotonic() < deadline:
+            status = json.loads(receipt.read_text(encoding="utf-8"))["status"]
+            if status == "ended":
+                break
+            time.sleep(0.1)
+        self.assertEqual(status, "ended")
