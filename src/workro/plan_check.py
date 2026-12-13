@@ -135,6 +135,11 @@ def _validate_optional_fields(spec: Mapping[str, Any], label: str) -> None:
 
 
 def _spec_allowed_files(spec: Mapping[str, Any], label: str) -> List[str]:
+    if spec.get("type") == "vm_accept":
+        if spec.get("allowed_files", []) != [] or spec.get("owned_files", []) != []:
+            raise ValueError(f"{label}: vm_accept cannot own files")
+        _validate_str_list(spec.get("verify"), label, "verify", allow_empty=False)
+        return []
     has_allowed = "allowed_files" in spec
     has_owned = "owned_files" in spec
     if not has_allowed and not has_owned:
@@ -363,6 +368,7 @@ def prepare_dependency_batch(
     parse_placement: Any,
     *,
     checkout: Optional[str | Path] = None,
+    data_level: str = "normal",
 ) -> Optional[Tuple[Dict[str, Tuple[int, str, Mapping[str, Any]]], Dict[str, Tuple[str, ...]]]]:
     """Return ``(entries, deps)`` when any spec declares ``depends_on``, else None.
 
@@ -372,6 +378,7 @@ def prepare_dependency_batch(
     explicit checkout enables verify, symlink containment and companion-test checks.
     """
     from workro.accept import path_within_owned_files
+    from workro.vm_adapter import valid_vm_verify_commands, vm_accept_sha
 
     try:
         specs = [
@@ -380,15 +387,16 @@ def prepare_dependency_batch(
         ]
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    if not any(isinstance(spec, dict) and "depends_on" in spec for _, _, spec in specs):
+    if not any(isinstance(spec, dict) and ("depends_on" in spec or spec.get("type") == "vm_accept") for _, _, spec in specs):
         return None
     entries: Dict[str, Tuple[int, str, Mapping[str, Any]]] = {}
     for idx, path, spec in specs:
-        if not isinstance(spec, dict) or any(not isinstance(spec.get(key), str) or not spec[key].strip() for key in ("id", "task_file", "title")):
+        if not isinstance(spec, dict) or any(not isinstance(spec.get(key), str) or not spec[key].strip()
+                for key in (("id",) if spec.get("type") == "vm_accept" else ("id", "task_file", "title"))):
             raise ValueError(f"{path}: expected non-empty id, task_file and title")
         if "placement_constraint" in spec and parse_placement(spec["placement_constraint"])[0] is not None:
             raise ValueError(f"{path}: invalid placement_constraint {spec['placement_constraint']!r}")
-        if "allowed_files" not in spec:
+        if spec.get("type") != "vm_accept" and "allowed_files" not in spec:
             raise ValueError(f"{path}: missing required field 'allowed_files'")
         entries[spec["id"].strip()] = (idx, path, spec)
     ids, allowed_files, adj = _normalize_specs([spec for _, _, spec in specs])
@@ -398,6 +406,21 @@ def prepare_dependency_batch(
         raise GraphError(f"batch conflict: {json.dumps(conflicts)}", code="dependency_cycle")
     waves = [[ids[idx] for idx in wave] for wave in waves_idx]
     deps = {node: tuple(ids[dep] for dep in adj[idx]) for idx, node in enumerate(ids)}
+    for node, (_, path, spec) in entries.items():
+        if spec.get("type") != "vm_accept":
+            continue
+        if not valid_vm_verify_commands(spec["verify"]):
+            raise ValueError(f"{path}: invalid vm_accept verify commands")
+        if spec.get("data_level", data_level) != "normal":
+            raise ValueError(f"{path}: vm_accept requires normal data_level")
+        if "sha" in spec:
+            if not vm_accept_sha(spec["sha"]):
+                raise ValueError(f"{path}: invalid vm_accept sha")
+        else:
+            parents = [entries[dep][2] for dep in deps[node]]
+            if (len(parents) != 1 or parents[0].get("type") == "vm_accept"
+                    or parents[0].get("data_level", data_level) != "normal"):
+                raise ValueError(f"{path}: vm_accept requires a SHA or one normal implement dependency")
 
     root = None
     if checkout is not None:

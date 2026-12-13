@@ -1645,22 +1645,72 @@ def _extract_vm_artifact_from_stdout(stdout: str) -> Tuple[Optional[str], Option
     return bpath, ptext
 
 
-def prepare_keyless_task(directory, repo, revision, metadata, *, git_cmd, timeout):
-    """Package only the pinned Git tree and the dispatch's explicit task metadata."""
-    root = Path(directory).resolve()
-    archive = root / "task.tar"
-    rc, _, _, _ = _run_git(
-        [git_cmd, "archive", "--format=tar", "--prefix=repo/", "--output", str(archive), revision],
-        cwd=os.fspath(repo), env=_isolated_git_env(str(root)), timeout=timeout,
-    )
-    if rc != 0:
-        raise ValueError("vm_archive_failed")
-    data = json.dumps(metadata, ensure_ascii=True).encode("utf-8")
-    with tarfile.open(archive, "a") as package:
+def vm_accept_sha(value):
+    return (value.lower() if isinstance(value, str) and _HEX40_RE.fullmatch(value)
+            and value.strip("0") else None)
+
+
+def valid_vm_verify_commands(commands):
+    return (isinstance(commands, list) and 1 <= len(commands) <= 16
+            and all(isinstance(cmd, str) and cmd.strip() and "\x00" not in cmd and len(cmd) <= 4096 for cmd in commands))
+
+
+def prepare_vm_accept(directory, repo, sha, commands):
+    if (not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repo)
+            or repo.split("/")[1] in (".", "..")):
+        raise ValueError("invalid_vm_repo")
+    if not vm_accept_sha(sha):
+        raise ValueError("invalid_vm_sha")
+    if not valid_vm_verify_commands(commands):
+        raise ValueError("invalid_verify_commands")
+    archive = Path(directory) / "task.tar"
+    data = json.dumps({"url": f"https://github.com/{repo}.git", "sha": sha.lower(), "commands": commands}).encode("utf-8")
+    with tarfile.open(archive, "w") as package:
         info = tarfile.TarInfo("task.json")
         info.size = len(data)
         package.addfile(info, io.BytesIO(data))
     return str(archive)
+
+
+def run_vm_accept(lease_adapter, task_id, archive, budget, on_submit):
+    """Lease and run the fixed verification program, releasing on every exit path."""
+    deadline = time.monotonic() + budget
+    install_signal = threading.current_thread() is threading.main_thread()
+
+    def interrupt(_sig, _frame):
+        raise _VMSigtermInterrupt()
+
+    previous = signal.signal(signal.SIGTERM, interrupt) if install_signal else None
+    lease, run, released = None, None, False
+    reason = "vm_acquire_unconfirmed"
+    try:
+        args = ["--provider", "instabox", "--task-id", task_id]
+        lease = lease_adapter.acquire(args, timeout=min(lease_adapter.acquire_timeout, budget))
+        if lease.status != "leased":
+            reason = lease.status if lease.status in ("denied", "cooling_down") else reason
+        else:
+            on_submit()
+            rem = deadline - time.monotonic()
+            if rem >= MIN_SUITE_TIMEOUT_S:
+                suite = min(MAX_SUITE_TIMEOUT_S, int(rem))
+                run = lease_adapter.run(lease, ["--tarball", archive, "--vm-accept"],
+                    suite_timeout=suite, run_overhead_s=min(DEFAULT_RUN_OVERHEAD_S, rem - suite))
+            reason = "vm_timeout" if run is None or run.timed_out else "vm_run_failed"
+    except (OSError, ValueError, _VMSigtermInterrupt):
+        if lease is not None and lease.status == "leased":
+            reason = "vm_run_failed"
+    finally:
+        if install_signal:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            if lease is not None and lease.status == "leased":
+                released = lease_adapter.release(lease, ["--delete-timeout", "25"], timeout=30).status == "released"
+        except (OSError, ValueError):
+            pass
+        finally:
+            if install_signal:
+                signal.signal(signal.SIGTERM, previous)
+    return run, reason, released
 
 
 class VMWriterAdapter:
