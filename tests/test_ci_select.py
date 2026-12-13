@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 from tests.test_boundary import (
@@ -16,17 +17,22 @@ from tests.test_boundary import (
 
 ROOT = Path(__file__).resolve().parents[1]
 SELECTOR = ROOT / "scripts/ci/select_pr_tests.py"
+WORKFLOW = ROOT / ".github/workflows/ci.yml"
 FIXED = (
     "tests/test_boundary.py",
     "tests/test_vendor_legacy_smoke.py::VendorLegacySmokeTests::"
     "test_d_manifest_matches_vendored_files_bijection",
 )
 CLAUDE_TESTS = {"tests/test_claude_cloud.py", "tests/test_claude_cloud_dispatch_script.py"}
+PR_178_CHANGED = sorted(CLAUDE_TESTS) + [
+    "src/workro/cursor_cloud.py",
+    "scripts/cloud/claude-cloud-dispatch.sh",
+]
 
 
-def run_selector(changed, *, root=ROOT, fixed=()):
+def run_selector(changed, *, root=ROOT, fixed=(), runner_os="Linux"):
     return subprocess.run(
-        [sys.executable, str(SELECTOR), *fixed],
+        [sys.executable, str(SELECTOR), "--runner-os", runner_os, *fixed],
         cwd=root,
         input=b"".join(os.fsencode(path) + b"\0" for path in changed),
         capture_output=True,
@@ -35,7 +41,7 @@ def run_selector(changed, *, root=ROOT, fixed=()):
 
 class TestPRSelection(unittest.TestCase):
     def test_pr_matrix_keeps_macos_py312(self):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = WORKFLOW.read_text(encoding="utf-8")
         lines = _prepare_yaml_lines(workflow)
         for index, (_, line) in enumerate(lines):
             key, value = _split_yaml_key_value(line) or (None, None)
@@ -67,13 +73,57 @@ class TestPRSelection(unittest.TestCase):
         self.assertFalse(changed_tests - selected, "Changed tests missing from PR selection")
 
     def test_pr_178_includes_changed_tests_alongside_fixed_selection(self):
-        changed = sorted(CLAUDE_TESTS) + [
-            "src/workro/cursor_cloud.py",
-            "scripts/cloud/claude-cloud-dispatch.sh",
-        ]
-        selected = self.select(changed, fixed=FIXED)
+        selected = self.select(PR_178_CHANGED, fixed=FIXED)
         self.require_changed_tests(CLAUDE_TESTS, selected)
         self.assertTrue(set(FIXED) <= selected)
+
+    def test_pr_178_includes_claude_dispatch_script_on_macos(self):
+        selected = self.select(PR_178_CHANGED, fixed=FIXED, runner_os="macOS")
+        self.assertIn("tests/test_claude_cloud_dispatch_script.py", selected)
+
+    def test_macos_filters_changed_modules_and_fixed_node_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            pure = "tests/test_logic.py"
+            shell = "tests/test_shell.py"
+            wait = "tests/test_wait.py"
+            (root / pure).write_text("import os\nassert os.path.join('a', 'b') == 'a/b'\n", encoding="utf-8")
+            (root / shell).write_text("from os import fork as spawn\n", encoding="utf-8")
+            (root / wait).write_text("import time as clock\ndeadline = clock.time() + 1\n", encoding="utf-8")
+            fixed = [f"{pure}::test_logic", f"{wait}::test_wait"]
+            self.assertEqual(self.select([shell], root=root, fixed=fixed, runner_os="macOS"), {shell, fixed[1]})
+            self.assertEqual(self.select([pure, shell], root=root, fixed=fixed), {pure, shell, fixed[1]})
+
+    def test_workflow_passes_when_macos_selection_is_empty(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        step = workflow.split("      - name: Run pytest suite (fail on skip)\n", 1)[1]
+        run = step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
+        fixture_commands = r"""
+git() { printf 'tests/test_logic.py\0'; }
+python() {
+    if [[ "$1" != scripts/ci/select_pr_tests.py ]]; then
+        echo 'Unexpected Python invocation for empty selection' >&2
+        return 1
+    fi
+    # Exercise the real selector with the workflow's options and one fixed fixture.
+    "$TEST_PYTHON" "$TEST_SELECTOR" "$2" "$3" tests/test_logic.py
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests/test_logic.py").write_text("assert 2 + 2 == 4\n", encoding="utf-8")
+            result = subprocess.run(
+                ["bash", "-c", fixture_commands + textwrap.dedent(run)],
+                cwd=root,
+                env=dict(os.environ, GITHUB_EVENT_NAME="pull_request", RUNNER_OS="macOS",
+                         PR_BASE_SHA="fixture", TEST_PYTHON=sys.executable, TEST_SELECTOR=str(SELECTOR)),
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("No selected PR tests require macOS.", result.stdout)
 
     def test_changed_test_omission_is_detected(self):
         changed = {"tests/test_claude_cloud.py"}

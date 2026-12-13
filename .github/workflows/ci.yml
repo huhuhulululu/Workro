@@ -72,12 +72,16 @@ jobs:
           trap 'rm -rf "$reports"' EXIT
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             git diff --name-only -z --no-renames --diff-filter=d "${PR_BASE_SHA:?missing PR base SHA}...HEAD" -- |
-              python scripts/ci/select_pr_tests.py \
+              python scripts/ci/select_pr_tests.py --runner-os "$RUNNER_OS" \
                 tests/test_deploy_gate.py tests/test_boundary.py tests/test_gates.py \
                 tests/test_vendor_legacy_smoke.py::VendorLegacySmokeTests::test_d_manifest_matches_vendored_files_bijection \
                 tests/test_policy.py tests/test_accept_policy.py tests/test_route.py \
                 tests/test_route_lanes_invalid.py tests/test_lane_caps.py \
                 tests/test_readme_paths.py tests/test_docs_cli.py tests/test_cli.py > "$reports/pr-tests"
+            if [[ "$RUNNER_OS" == macOS && ! -s "$reports/pr-tests" ]]; then
+              echo 'No selected PR tests require macOS.'
+              exit 0
+            fi
             pr_tests=()
             while IFS= read -r -d '' target; do
               pr_tests+=("$target")

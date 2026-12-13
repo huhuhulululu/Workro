@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """Read NUL-delimited changed paths on stdin and emit NUL-delimited pytest targets.
 
-Run from the repository root. Optional arguments are the fixed pytest targets.
+Run from the repository root. Positional arguments are the fixed pytest targets.
 """
 
+import argparse
 import ast
 import os
 from pathlib import Path
 import re
 import sys
 import tokenize
+
+
+PLATFORM_MODULES = {"pty", "subprocess", "select", "signal", "termios"}
+PLATFORM_NAMES = {
+    "os.fork", "os.kill", "time.sleep", "time.monotonic", "time.monotonic_ns",
+    "time.time", "time.time_ns",
+}
+DATETIME_CLOCKS = {"datetime.datetime.now", "datetime.datetime.utcnow"}
 
 
 def is_test(path):
@@ -37,10 +46,16 @@ def import_names(tree):
             yield from (f"{node.module}.{alias.name}" for alias in node.names)
 
 
-def references(test, module_refs, file_refs):
+def read_test(test):
+    if not test.resolve().is_relative_to(Path.cwd()):
+        raise ValueError(f"test path escapes the repository: {str(test)!r}")
     with tokenize.open(test) as source:
         text = source.read()
-    tree = ast.parse(text, filename=str(test))
+    return text, ast.parse(text, filename=str(test))
+
+
+def references(test, module_refs, file_refs):
+    text, tree = read_test(test)
     return (
         any(module_refs.search(name) for name in import_names(tree))
         or module_refs.search(text)
@@ -50,6 +65,43 @@ def references(test, module_refs, file_refs):
             if isinstance(node, ast.Constant) and isinstance(node.value, str)
         )
     )
+
+
+def qualified_name(node, aliases):
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        return ".".join([aliases.get(node.id, node.id), *reversed(parts)])
+    return ""
+
+
+def platform_sensitive(target):
+    _, tree = read_test(Path(target.split("::", 1)[0]))
+    if any(name.partition(".")[0] in PLATFORM_MODULES or name in PLATFORM_NAMES
+           for name in import_names(tree)):
+        return True
+
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            aliases.update((alias.asname, alias.name) for alias in node.names if alias.asname)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            aliases.update((alias.asname or alias.name, f"{node.module}.{alias.name}") for alias in node.names)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and qualified_name(node, aliases) in PLATFORM_NAMES:
+            return True
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "wait":
+            if any(keyword.arg == "timeout" for keyword in node.keywords):
+                return True
+        if isinstance(node, (ast.BinOp, ast.Compare)) and any(
+            isinstance(part, ast.Call) and qualified_name(part.func, aliases) in DATETIME_CLOCKS
+            for part in ast.walk(node)
+        ):
+            return True
+    return False
 
 
 def alternatives(names):
@@ -75,11 +127,8 @@ def select_tests(paths):
     if files:
         module_refs = re.compile(rf"(?<![\w.])(?:{alternatives(modules)})(?![\w-])")
         file_refs = re.compile(rf"(?<![\w.-])(?:{alternatives(files)})(?![\w.-])")
-        root = Path.cwd()
         for test in Path("tests").rglob("*.py"):
             if is_test(test) and test not in selected and test.is_file():
-                if not test.resolve().is_relative_to(root):
-                    raise ValueError(f"test path escapes the repository: {str(test)!r}")
                 if references(test, module_refs, file_refs):
                     selected.add(test)
 
@@ -87,11 +136,17 @@ def select_tests(paths):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runner-os", help="GitHub Actions runner OS")
+    parser.add_argument("fixed", nargs="*")
+    args = parser.parse_args()
     try:
         selected = select_tests(changed_paths(sys.stdin.buffer.read()))
         # An entire selected module also includes any fixed node IDs in that module.
-        fixed = (target for target in sys.argv[1:] if target.split("::", 1)[0] not in selected)
+        fixed = (target for target in args.fixed if target.split("::", 1)[0] not in selected)
         targets = [*fixed, *sorted(selected)]
+        if args.runner_os == "macOS":
+            targets = [target for target in targets if platform_sensitive(target)]
         sys.stdout.buffer.write(b"".join(os.fsencode(target) + b"\0" for target in targets))
     except (OSError, SyntaxError, ValueError) as exc:
         sys.exit(f"PR test selection failed: {exc}")
