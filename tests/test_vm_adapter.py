@@ -1409,6 +1409,40 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
                             vm_adapter.build_vm_task_id(prefix + "y", attempt=1))
         with self.assertRaises(ValueError):
             vm_adapter.build_vm_task_id(prefix, attempt=10**39)
+
+    def test_vm_task_id_rejects_unbounded_attempt_and_fence_before_formatting(self):
+        build = vm_adapter.build_vm_task_id
+        max_len = vm_adapter.MAX_VM_TASK_ID_LEN
+        widest = 10**42 - 1  # 42 digits: "-a<42>-f1" is 47 chars, the widest suffix that still fits.
+        accepted = build("t", attempt=widest, fence=1)
+        self.assertEqual(accepted, f"t-a{widest}-f1")
+        self.assertLessEqual(len(accepted), max_len)
+        self.assertLessEqual(len(build("t", attempt=1, fence=widest)), max_len)
+        # Huge values exceed Python's int->str digit limit; the error must come from the bound check,
+        # proving no decimal formatting happened.
+        for kwargs in ({"attempt": 10**42}, {"fence": 10**42}, {"attempt": 10**5000},
+                       {"fence": 10**5000}, {"attempt": 10**5000, "fence": 10**5000}):
+            with self.subTest(kwargs={k: v.bit_length() for k, v in kwargs.items()}):
+                with self.assertRaisesRegex(ValueError, "^attempt/fence suffix exceeds MAX_VM_TASK_ID_LEN$"):
+                    build("t", **{"attempt": 1, "fence": 1, **kwargs})
+        for bad in (0, -1, True, 1.0, "1"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    build("t", attempt=bad)
+                with self.assertRaises(ValueError):
+                    build("t", attempt=1, fence=bad)
+
+    def test_writer_rejects_unbounded_fence_before_acquiring_lease(self):
+        with config_test_dir() as tmp:
+            root = Path(os.path.realpath(tmp))
+            cfg, _, state = _write_fake_entry(root, [(0, json.dumps({"status": "leased", "handle": "fixture"}))])
+            writer = vm_adapter.VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg))
+            outcome = writer.execute(vm_adapter.Attempt("grok-vm", "task", 1, "a" * 40, 200, 100),
+                task={"type": "implement"}, branch_out="workro/task", base_repo=root, push_url=str(root),
+                fence=10**5000, now_fn=lambda: 110)
+            self.assertEqual((outcome.status, outcome.reason), ("rejected", "invalid_task_id"))
+            self.assertEqual(outcome.detail, "attempt/fence suffix exceeds MAX_VM_TASK_ID_LEN")
+            self.assertEqual(_read_calls(state), [])
         with patch.object(vm_adapter, "_run_git", return_value=(0, b"A\0nested/.git\0", b"", None)):
             result = vm_adapter._precheck_commit_in_repo(
                 ".", base_sha="base", head_sha="head", owned_files=None, env={}, timeout=1, git_cmd="git")
