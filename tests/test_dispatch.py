@@ -11,6 +11,7 @@ from unittest.mock import patch
 from tests.cli_harness import CliFlowMixin
 from workro import dispatch as workro_dispatch, exec_local
 from workro.ledger import Ledger
+from workro.policy import policy_digest
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _FAKE_REMOTE_SCRIPT = os.path.join(_REPO_ROOT, "tests", "fixtures", "remote_dispatch", "fake_agy_dispatch.sh")
@@ -429,6 +430,10 @@ assert os.environ['PROVIDER_REPO'] == str(root / 'repo')
 if command == 'acquire':
     assert sys.argv[sys.argv.index('--provider') + 1] == 'instabox'
     assert '--max-turns' not in sys.argv
+    (root / 'acquire-args').write_text(json.dumps(sys.argv[2:]))
+    if '--image' in sys.argv and sys.argv[sys.argv.index('--image') + 1] == 'unsupported_snapshot':
+        print(json.dumps(dict(status='denied', reason='create_denied')))
+        sys.exit(2)
     print(json.dumps(dict(status='leased', handle='synthetic_lease')))
 elif command == 'run':
     assert '--vm-accept' in sys.argv and '--suite-cmd' not in sys.argv
@@ -457,8 +462,15 @@ elif command == 'release':
         self.vm_lanes = [dict(id="instabox-vm", agent="vm", placement="vm_pro", status="live", key="none",
                               account_lane="instabox", entry="fake-entry", submit_point="lease acquired",
                               reject_codes=[2], probe="fixture probe")]
-        self._update("lanes.json", lanes=self.vm_lanes)
+        self._update("lanes.json", lanes=self.vm_lanes, stages=[dict(name="build", placement_constraint="any")])
+        self._update("legacy-policy.json", repos={self.REPO: {"repo_class": "normal", "local_only": False}})
+        self._set_egress(local_only=False)
         self.ledger = Ledger(self.state)
+
+    def _set_egress(self, *, local_only):
+        repos = {self.REPO: {"repo_class": "normal", "local_only": local_only}}
+        policy = {"version": 1, "repos": repos, "legacy_policy_path": "legacy-policy.json"}
+        self._update("repo-policy.json", **policy, sha256=policy_digest(policy))
 
     def _update(self, filename, **fields):
         path = self.config_dir / filename
@@ -497,11 +509,12 @@ elif command == 'release':
         claim = rows[0]
         self.ledger.append(dict(type="route", node="verify-1", attempt=claim["attempt"], fence=claim["fence"],
                                 lane="instabox-vm", placement=placement, agent="vm"))
+        return claim
 
     def _dispatch_accept(self, *args):
         with patch.object(workro_dispatch, "_load_allowed_models_by_agent", side_effect=AssertionError("model lookup")), \
                 patch.object(workro_dispatch.vm_adapter.VMWriterAdapter, "execute", side_effect=AssertionError("writer")):
-            code, rows, err = self.invoke("dispatch", "verify-1", "--spec-file", str(self.spec_file), *args)
+            code, rows, err = self.invoke("dispatch", "verify-1", "--spec-file", str(self.handover_file), *args)
         self.assertTrue(rows, err)
         return code, rows[0]
 
@@ -534,6 +547,103 @@ elif command == 'release':
         self.assertEqual(self._dispatch_accept()[1]["reason"], "workro_inflight_cap")
         self.assertFalse(self.calls.exists())
 
+    def test_a05_failed_lane_refuses_stale_route_before_acquire(self):
+        claim = self._claim_accept()
+        self.ledger.append(dict(type="dispatch_failed", status="pre_submit_failure", node="verify-1",
+                                lane="instabox-vm", attempt=claim["attempt"], fence=claim["fence"], reason="fixture_failure"))
+        self.assertEqual(self._dispatch_accept()[1]["reason"], "lane_already_failed")
+        self.assertFalse(self.calls.exists())
+
+    def test_a05_handover_change_conflicts_with_supplied_handover(self):
+        self._claim_accept()
+        events = self.ledger.read_events()
+        handover = next(event for event in events if event["type"] == "handover")
+        changed = ["echo changed", "true"]
+        handover["graph"] = json.dumps(dict(json.loads(handover["graph"]), acceptance=changed))
+        handover["acceptance"] = changed
+        with open(self.ledger.path, "w", encoding="utf-8") as stream:
+            stream.writelines(json.dumps(event) + "\n" for event in events)
+        self.assertEqual(self._dispatch_accept()[1]["reason"], "vm_handover_digest_mismatch")
+        self.assertFalse(self.calls.exists())
+
+    def test_a05_supplied_handover_change_is_refused(self):
+        self._claim_accept()
+        changed = dict(json.loads(self.handover_file.read_text()), base_sha="b" * 40)
+        self.handover_file.write_text(json.dumps(changed))
+        self.assertEqual(self._dispatch_accept()[1]["reason"], "vm_handover_digest_mismatch")
+        self.assertFalse(self.calls.exists())
+
+    def test_a05_repo_egress_revoked_before_acquire(self):
+        self._claim_accept()
+        self._set_egress(local_only=True)
+        self.assertEqual(self._dispatch_accept()[1]["reason"], "data_level_local_only")
+        self.assertFalse(self.calls.exists())
+
+    def test_a05_stage_egress_revoked_after_acquire(self):
+        self._claim_accept()
+        original = workro_dispatch.vm_adapter.VMLeaseAdapter.acquire
+
+        def acquire(adapter, *args, **kwargs):
+            lease = original(adapter, *args, **kwargs)
+            self._update("lanes.json", stages=[dict(name="build", placement_constraint="local_only")])
+            return lease
+
+        with patch.object(workro_dispatch.vm_adapter.VMLeaseAdapter, "acquire", acquire):
+            self.assertEqual(self._dispatch_accept()[1]["reason"], "data_level_local_only")
+        self.assertEqual(self.calls.read_text().splitlines(), ["acquire", "release"])
+
+    def test_a05_repo_egress_revoked_after_acquire(self):
+        self._claim_accept()
+        original = workro_dispatch.vm_adapter.VMLeaseAdapter.acquire
+
+        def acquire(adapter, *args, **kwargs):
+            lease = original(adapter, *args, **kwargs)
+            self._set_egress(local_only=True)
+            return lease
+
+        with patch.object(workro_dispatch.vm_adapter.VMLeaseAdapter, "acquire", acquire):
+            self.assertEqual(self._dispatch_accept()[1]["reason"], "data_level_local_only")
+        self.assertEqual(self.calls.read_text().splitlines(), ["acquire", "release"])
+
+    def test_a05_configured_image_is_forwarded(self):
+        self._claim_accept()
+        self._update("lanes.json", lanes=[dict(self.vm_lanes[0], image="snapshot_fixture")])
+        code, doc = self._dispatch_accept()
+        self.assertEqual(code, 0, doc)
+        args = json.loads((self.root / "acquire-args").read_text())
+        self.assertEqual(args[-2:], ["--image", "snapshot_fixture"])
+
+    def test_a05_unsupported_image_does_not_retry_with_default(self):
+        self._claim_accept()
+        self._update("lanes.json", lanes=[dict(self.vm_lanes[0], image="unsupported_snapshot")])
+        code, doc = self._dispatch_accept()
+        self.assertEqual((code, doc["reason"]), (1, "denied"))
+        self.assertEqual(self.calls.read_text().splitlines(), ["acquire"])
+
+    def test_a05_false_heartbeat_prevents_run_and_releases_lease(self):
+        self._claim_accept()
+        from workro.scheduler import Scheduler
+
+        with patch.object(Scheduler, "heartbeat", return_value=False):
+            self.assertEqual(self._dispatch_accept()[1]["reason"], "stale_fence_at_submit")
+        self.assertEqual(self.calls.read_text().splitlines(), ["acquire", "release"])
+        self.assertFalse(any(event["type"] == "submit" for event in self.ledger.read_events()))
+
+    def test_a05_late_result_cannot_finish_revoked_fence(self):
+        claim = self._claim_accept()
+        original = workro_dispatch.vm_adapter.VMLeaseAdapter.run
+
+        def run(adapter, *args, **kwargs):
+            result = original(adapter, *args, **kwargs)
+            self.ledger.append(dict(type="release", status="released", node="verify-1", node_type="vm_accept",
+                                    attempt=claim["attempt"], fence=claim["fence"], reason="fixture_revocation"))
+            return result
+
+        with patch.object(workro_dispatch.vm_adapter.VMLeaseAdapter, "run", run):
+            self.assertEqual(self._dispatch_accept()[1]["reason"], "stale_fence_at_receipt")
+        self.assertEqual(self.calls.read_text().splitlines(), ["acquire", "run", "release"])
+        self.assertFalse(any("verification_results" in event for event in self.ledger.read_events()))
+
     def test_verify_receipt_is_sha_bound_and_redacted(self):
         self._claim_accept()
         self.assertEqual(self._dispatch_accept("--tip-sha", "b" * 40)[1]["reason"], "invalid_vm_sha")
@@ -542,6 +652,7 @@ elif command == 'release':
         self.assertEqual(code, 0, doc)
         receipt = doc["receipt"]
         self.assertEqual(self.ledger.read_events()[-1], receipt)
+        self.assertRegex(receipt["plan_digest"], r"^[0-9a-f]{64}$")
         self.assertEqual((receipt["sha"], receipt["node_type"], receipt["status"]), ("a" * 40, "vm_accept", "completed"))
         self.assertEqual(receipt["verification_results"], [
             {"exit_code": 0, "duration_ms": 14, "output_tail": "retained output; [redacted]"},

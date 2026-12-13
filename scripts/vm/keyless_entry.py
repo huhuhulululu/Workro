@@ -104,7 +104,8 @@ _SCHEMA_STMTS = (
         quiet_stop_http_status INTEGER,
         claim_pid INTEGER,
         claim_token TEXT,
-        provider_pgid INTEGER
+        provider_pgid INTEGER,
+        image TEXT
     )""",
     """CREATE TABLE IF NOT EXISTS cooldown (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -637,6 +638,8 @@ def _open_state_db(sess_fd: int, sess_path: Path, deadline: float) -> sqlite3.Co
                         slot_cols = {r[1] for r in conn.execute("PRAGMA table_info(slot)").fetchall()}
                         if "provider_pgid" not in slot_cols:
                             conn.execute("ALTER TABLE slot ADD COLUMN provider_pgid INTEGER")
+                        if "image" not in slot_cols:
+                            conn.execute("ALTER TABLE slot ADD COLUMN image TEXT")
                         conn.execute("COMMIT")
                     except BaseException:
                         try:
@@ -1192,6 +1195,7 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
         max_runtime_s = min((minutes + 15) * 60, INSTABOX_MAX_TTL_S)
     handle, correlation_id, owner_token = f"h-{secrets.token_hex(16)}", f"workro-{secrets.token_hex(16)}", secrets.token_hex(16)
     corr_supported = 1 if caps_doc.get("correlation_key") is True else 0
+    image = args.image if args.image is not None else ("template:agent-browser" if pid == "instabox" else "")
 
     with _tx(conn, deadline):
         blocked = _check_slot_and_cd()
@@ -1199,13 +1203,12 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
             return blocked
         conn.execute(
             """INSERT INTO slot (id, handle, correlation_id, provider, account, vm_id, mode, state,
-               owner_pid, owner_token, created_at_epoch, max_runtime_s, correlation_key_supported, quiet_stop)
-               VALUES (1, ?, ?, ?, ?, NULL, 'A', 'creating', ?, ?, ?, ?, ?, 0)""",
-            (handle, correlation_id, pid, account, os.getpid(), owner_token, int(time.time()), max_runtime_s, corr_supported),
+               owner_pid, owner_token, created_at_epoch, max_runtime_s, correlation_key_supported, quiet_stop, image)
+               VALUES (1, ?, ?, ?, ?, NULL, 'A', 'creating', ?, ?, ?, ?, ?, 0, ?)""",
+            (handle, correlation_id, pid, account, os.getpid(), owner_token, int(time.time()), max_runtime_s, corr_supported, image),
         )
 
     task_label = args.task or args.task_id or (handle if pid == "instabox" else correlation_id)
-    image = args.image if args.image is not None else ("template:agent-browser" if pid == "instabox" else "")
     create_argv = [provider_cmd, pid, "create"] + (["--correlation-key", correlation_id] if corr_supported else []) + [
         account, args.spec, image, task_label, handle, str(minutes),
     ]
@@ -1676,7 +1679,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return err_out(env_err)
             if _validate_provider_repo(env.get("PROVIDER_REPO")) is None:
                 return err_out("provider_repo_required")
-            if not _repo_allowed(env, deadline):
+            # Release and reconcile authorize cleanup from the bound slot.
+            if verb in ("acquire", "run") and not _repo_allowed(env, deadline):
                 return err_out("egress_denied")
             if verb == "acquire":
                 return _cmd_acquire(parsed, provider_cmd, conn, deadline, extra_int or DEFAULT_MAX_RUNTIME_S)

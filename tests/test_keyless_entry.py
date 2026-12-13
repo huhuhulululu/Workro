@@ -466,6 +466,24 @@ elif args[1] not in ('push', 'delete'):
                 self.assertEqual(calls[-1][4], image)
                 self.assertEqual(_run_shim_cli(["release", result["handle"]], self.env)[0], 0)
 
+    def test_a05_acquire_records_selected_image(self):
+        code, result, _ = _run_shim_cli(["acquire", "--image", "snapshot_1"], self.env)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(_db_query(Path(self.env["VM_STATE"]), "SELECT image FROM slot"), [{"image": "snapshot_1"}])
+
+    def test_a05_revoked_egress_refuses_run_and_acquire_but_allows_release(self):
+        code, result, _ = _run_shim_cli(["acquire"], self.env)
+        self.assertEqual(code, 0, result)
+        handle = result["handle"]
+        Path(self.env["WORKRO_REPO_POLICY"]).write_text('{"example/repo":{"local_only":true}}')
+        tarball = _make_tarball(self.root / "repo.tar")
+        code, result, _ = _run_shim_cli(["run", handle, "--tarball", str(tarball), "--suite-cmd", "true", "--timeout", "10"], self.env)
+        self.assertEqual((code, result["error"]), (2, "egress_denied"))
+        code, result, _ = _run_shim_cli(["acquire"], self.env)
+        self.assertEqual((code, result["reason"]), (2, "egress_denied"))
+        code, result, _ = _run_shim_cli(["release", handle], self.env)
+        self.assertEqual((code, result["status"]), (0, "released"))
+
     def test_writer_executes_with_snapshot_metadata_and_local_delivery(self):
         from tests.test_vm_adapter import _init_test_git_repos
         from workro.lane_contract import Attempt
@@ -987,6 +1005,7 @@ class KeylessEntryTests(unittest.TestCase):
                     ],
                 },
             }
+            Path(env["WORKRO_REPO_POLICY"]).write_text('{"example/repo":{"local_only":true}}')
             cfg["delete"] = {"rc": 0}
             cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
             rc_ok, doc_ok, _ = _run_shim_cli(["reconcile"], env=env)

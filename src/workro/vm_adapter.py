@@ -1672,7 +1672,7 @@ def prepare_vm_accept(directory, repo, sha, commands):
     return str(archive)
 
 
-def run_vm_accept(lease_adapter, task_id, archive, budget, on_submit):
+def run_vm_accept(lease_adapter, task_id, archive, budget, on_submit, *, image=None):
     """Lease and run the fixed verification program, releasing on every exit path."""
     deadline = time.monotonic() + budget
     install_signal = threading.current_thread() is threading.main_thread()
@@ -1685,11 +1685,12 @@ def run_vm_accept(lease_adapter, task_id, archive, budget, on_submit):
     reason = "vm_acquire_unconfirmed"
     try:
         args = ["--provider", "instabox", "--task-id", task_id]
+        if image is not None:
+            args.extend(["--image", image])
         lease = lease_adapter.acquire(args, timeout=min(lease_adapter.acquire_timeout, budget))
         if lease.status != "leased":
             reason = lease.status if lease.status in ("denied", "cooling_down") else reason
-        else:
-            on_submit()
+        elif not (reason := on_submit()):
             rem = deadline - time.monotonic()
             if rem >= MIN_SUITE_TIMEOUT_S:
                 suite = min(MAX_SUITE_TIMEOUT_S, int(rem))
@@ -1710,6 +1711,8 @@ def run_vm_accept(lease_adapter, task_id, archive, budget, on_submit):
         finally:
             if install_signal:
                 signal.signal(signal.SIGTERM, previous)
+    if lease is not None and lease.status == "leased" and not released:
+        reason = "vm_release_unconfirmed"
     return run, reason, released
 
 
