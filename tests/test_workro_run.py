@@ -1080,6 +1080,17 @@ if args[:2] == ["repo", "list"]:
     print(orca_probe.build_fake_repo_list_json([{{"id": cfg["proj_id"], "path": cfg["repo_path"], "displayName": "repo-y"}}]))
     raise SystemExit(0)
 
+if args[:2] == ["worktree", "create"]:
+    project = args[args.index("--repo") + 1].removeprefix("id:")
+    parent = args[args.index("--parent-worktree") + 1]
+    assert parent == f"id:{{project}}::{{cfg['repo_path']}}"
+    assert args[args.index("--setup") + 1] == "skip"
+    base = args[args.index("--base-branch") + 1]
+    child = Path(cfg["repo_path"]).parent / args[args.index("--name") + 1]
+    subprocess.run(["git", "-C", cfg["repo_path"], "worktree", "add", "--detach", "-q", str(child), base], check=True)
+    print(json.dumps({{"ok": True, "result": {{"worktree": {{"id": f"{{project}}::{{child}}"}}}}}}))
+    raise SystemExit(0)
+
 if args[:2] == ["orchestration", "worker-list"]:
     active = Path(cfg["poll_dir"], "active").exists()
     print(json.dumps({{"ok": True, "result": {{"workers": [{{"agent":"codex"}}] if active else []}}}}))

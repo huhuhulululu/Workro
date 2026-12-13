@@ -32,6 +32,16 @@ def _require_repo_key(key: Any, where: str) -> None:
         raise ExecLocalError(f"invalid repo key in {where}: {key!r}", code="invalid_exec_config")
 
 
+def _parse_remote_worktrees(raw: Any, valid_selector: Callable[[Any], bool]) -> Dict[str, str]:
+    if not isinstance(raw, dict):
+        raise ExecLocalError("remote worktree selectors must be a mapping", code="invalid_remote_worktree")
+    for repo, selector in raw.items():
+        _require_repo_key(repo, "remote worktree selectors")
+        if not valid_selector(selector):
+            raise ExecLocalError("invalid remote worktree selector", code="invalid_remote_worktree")
+    return dict(raw)
+
+
 def _parse_local_exec_config_doc(doc: Mapping[str, Any]) -> LocalExecConfig:
     if not isinstance(doc, Mapping):
         raise ExecLocalError("local exec config must be a mapping", code="invalid_exec_config")
