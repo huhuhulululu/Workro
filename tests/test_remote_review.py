@@ -658,3 +658,220 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
         self.assertFalse(any(ev.get("type") == "unknown_submitted" for ev in history.read_events()))
         _, status_rows, _ = self.invoke("status")
         self.assertFalse(status_rows[0]["nodes"]["rev-1"]["unknown_submitted"])
+
+    def test_trusted_verdict_wrapper_checks_both_refs_and_exact_repo_binding(self):
+        ledger, tip, digest, worker, now = self._prepare_agy_review_repo()
+        env_base = {"FAKE_LOG": str(self.root / "agy-wrap.log"), "FAKE_WAIT_STDOUT": "", "FAKE_WAIT_RC": "0"}
+        with patch.dict(os.environ, env_base):
+            # 1. Review instructions pin exact repo, base, tip, diff_sha256, and wrapper; approve collects cleanly.
+            ex_ok = self._submit_agy_review(ledger, "rev-wrap-ok", now)
+            spec = Path(ex_ok.spec_file).read_text(encoding="utf-8")
+            self.assertIn(self.REPO, spec)
+            self.assertIn(self.base_sha, spec)
+            self.assertIn(tip, spec)
+            self.assertIn(digest, spec)
+            self.assertIn("Trusted verdict wrapper", spec)
+            sub_ok = next(ev for ev in reversed(ledger.read_events()) if ev.get("node") == "rev-wrap-ok" and ev.get("type") == "submit")
+            self.assertEqual(sub_ok.get("diff_sha256"), digest)
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Workro Bot", "GIT_AUTHOR_EMAIL": self.worker_email,
+                "GIT_COMMITTER_NAME": "Workro Bot", "GIT_COMMITTER_EMAIL": self.worker_email,
+            }
+
+            def git_id_runner(argv, **kw):
+                merged = {**(kw.get("env") or os.environ), **git_env}
+                p = subprocess.run(argv, cwd=kw.get("cwd"), env=merged, capture_output=True, text=True, timeout=kw.get("timeout"))
+                return p.returncode, p.stdout, p.stderr
+
+            child_sha, push_err = orca_remote.write_and_push_review_verdict(
+                worker, repo=self.REPO, expected_repo=self.REPO, base_ref=self.base_sha, tip=tip,
+                diff_sha256=digest, verdict_branch=ex_ok.branch, verdict="approve", runner=git_id_runner,
+            )
+            self.assertIsNone(push_err)
+            code, (result,), _ = self.invoke("collect", "rev-wrap-ok")
+            self.assertEqual((code, result["status"], result["commit"]), (0, "completed", child_sha), result)
+
+            # 2. Misspelled repo pushed directly stays incomplete (never invalid_review_verdict, never approve).
+            ex_typo = self._submit_agy_review(ledger, "rev-wrap-typo", now)
+            self.git(worker, "checkout", "--detach", tip)
+            typo_doc = dict(repo=f"{self.REPO}x", base=self.base_sha, tip=tip, diff_sha256=digest, verdict="approve")
+            (worker / orca_remote.REVIEW_VERDICT_FILE).write_text(json.dumps(typo_doc), encoding="utf-8")
+            self.git(worker, "add", orca_remote.REVIEW_VERDICT_FILE)
+            self.git(worker, "commit", "-m", "Misspelled repo verdict")
+            self.git(worker, "push", "origin", f"HEAD:refs/heads/{ex_typo.branch}")
+            code_typo, (res_typo,), _ = self.invoke("collect", "rev-wrap-typo")
+            self.assertEqual(code_typo, 1)
+            self.assertEqual(res_typo["reason"], "review_verdict_incomplete")
+            self.assertNotEqual(res_typo["reason"], "invalid_review_verdict")
+            self.assertNotEqual(res_typo["status"], "completed")
+            _, rec_typo, _ = dispatch.latest_node(ledger.read_events(), "rev-wrap-typo")
+            self.assertNotIn("report_path", rec_typo)
+
+            # 3. Unpushed approve stays incomplete (never invalid_review_verdict, never approve).
+            ex_unpushed = self._submit_agy_review(ledger, "rev-wrap-unpushed", now)
+            self.git(worker, "checkout", "--detach", tip)
+            (worker / orca_remote.REVIEW_VERDICT_FILE).write_text(
+                json.dumps(dict(repo=self.REPO, base=self.base_sha, tip=tip, diff_sha256=digest, verdict="approve")),
+                encoding="utf-8",
+            )
+            code_unp, (res_unp,), _ = self.invoke("collect", "rev-wrap-unpushed")
+            self.assertEqual(code_unp, 1)
+            self.assertNotEqual(res_unp["reason"], "invalid_review_verdict")
+            self.assertNotEqual(res_unp["status"], "completed")
+            _, rec_unp, _ = dispatch.latest_node(ledger.read_events(), "rev-wrap-unpushed")
+            self.assertNotIn("report_path", rec_unp)
+
+            # 4. Writer ref moved on origin before collect -> rejected via ls-remote writer ref check.
+            ex_moved = self._submit_agy_review(ledger, "rev-wrap-moved", now)
+            self._push_review_verdict(worker, tip, ex_moved, digest=digest)
+            self.git(worker, "checkout", "--detach", tip)
+            (worker / "src" / "app.py").write_text("moved = True\n", encoding="utf-8")
+            self.git(worker, "add", "src/app.py")
+            self.git(worker, "commit", "-m", "Writer moved tip")
+            self.git(worker, "push", "origin", "HEAD:refs/heads/workro/writer")
+            code_mv, (res_mv,), _ = self.invoke("collect", "rev-wrap-moved")
+            self.assertEqual((code_mv, res_mv["reason"]), (1, "review_tip_mismatch"), res_mv)
+            self.assertNotEqual(res_mv["status"], "completed")
+
+    def test_review_targets_adopted_claude_branch_and_rejects_non_claude_mismatch(self):
+        self.bare_remote = self.root / "origin.git"
+        self.worker_email = mail_address("workro-bot", "example.invalid")
+        subprocess.run(["git", "clone", "--bare", "-q", self.repo_dir, self.bare_remote], check=True)
+        self._write_orca_local_exec()
+        # Push stale base commit on submit branch workro/writer-c1 and actual work on adopted claude/fix-42.
+        adopted_branch = "claude/fix-42"
+        tip = self._push_branch_commit(adopted_branch)
+        worker = self.root / "push-work-claude_fix-42"
+        self.git(worker, "push", "origin", f"{self.base_sha}:refs/heads/workro/writer-c1")
+        self.assertNotEqual(self.base_sha, tip)
+        digest, _, err = accept.compute_diff_sha256(worker, self.base_sha, tip)
+        self.assertIsNone(err)
+        ledger, now, did = Ledger(self.state), 1700000000.0, "ctx_revclaude1"
+        writer_sub = dict(
+            type="submit", state="submitted", status="submitted",
+            node="writer-claude", graph="writer-claude", feature="writer-claude",
+            node_type="implement", attempt=1, fence=1, placement="claude_cloud",
+            sample_ref="cs_writer1", repo=self.REPO, sha=self.base_sha,
+            branch="workro/writer-c1", agent="claude", model="claude-sonnet-4-6",
+            effort="high", account="acct-c1", family="anthropic", timestamp=now,
+        )
+        writer_rec = dict(
+            writer_sub, type="receipt", state="completed", status="completed",
+            exit_code=0, commit=tip, branch=adopted_branch,
+        )
+        self.assertEqual(exec_local._remote_writer_branch(writer_sub, writer_rec), adopted_branch)
+        ledger.append_many([writer_sub, writer_rec, {"type": "graph_accepted", "node": "rev-claude", "writer_node_id": "writer-claude"}])
+
+        def run(argv, **kwargs):
+            if argv[0] == "git":
+                return exec_local.default_runner(argv, **kwargs)
+            return exec_local.CommandResult(0, json.dumps({"ok": True, "result": {
+                "dispatchId": did, "state": "succeeded", "waitingOnHuman": False,
+            }}), "")
+
+        record = dataclasses.replace(
+            self._make_record(agent="grok", model="grok-4", family="xai", node_id="rev-claude", task_id="review-task"),
+            node_type="review", owned_files=(),
+        )
+        ex = remote_dispatch.execute_remote(
+            record, placement="remote-a", ledger=ledger, config_dir=self.config_dir, runner=run, git_runner=run, now=now,
+        )
+        self.assertEqual(ex.status, "submitted", ex)
+        spec_text = Path(ex.spec_file).read_text(encoding="utf-8")
+        self.assertIn(f"refs/heads/{adopted_branch}", spec_text)
+        self.assertNotIn("refs/heads/workro/writer-c1", spec_text)
+        self.assertIn(digest, spec_text)
+
+        self._push_review_verdict(worker, tip, ex, digest=digest)
+        code, (res,), _ = self.invoke("collect", "rev-claude", runner=run)
+        self.assertEqual((code, res["status"], res["reason"]), (0, "completed", "pushed"), res)
+
+        # If the adopted claude/* branch vanishes while stale submit branch still exists, fail closed (never review stale ref).
+        self.git(worker, "push", "origin", "--delete", adopted_branch)
+        ledger.append({"type": "graph_accepted", "node": "rev-claude-gone", "writer_node_id": "writer-claude"})
+        rec_gone = dataclasses.replace(record, node_id="rev-claude-gone")
+        ex_gone = remote_dispatch.execute_remote(
+            rec_gone, placement="remote-a", ledger=ledger, config_dir=self.config_dir, runner=run, git_runner=run, now=now,
+        )
+        self.assertEqual((ex_gone.status, ex_gone.reason), ("before_submit_point", "remote_writer_revision_unavailable"))
+
+        # Non-claude_cloud branch mismatch fails closed with writer_branch_mismatch.
+        bad_sub = dict(writer_sub, node="writer-bad", placement="remote-a", branch="workro/locked")
+        bad_rec = dict(bad_sub, type="receipt", state="completed", status="completed", exit_code=0, commit=tip, branch="workro/other")
+        self.assertIsNone(exec_local._remote_writer_branch(bad_sub, bad_rec))
+        ledger.append_many([bad_sub, bad_rec, {"type": "graph_accepted", "node": "rev-bad-br", "writer_node_id": "writer-bad"}])
+        rec_bad = dataclasses.replace(record, node_id="rev-bad-br")
+        ex_bad = remote_dispatch.execute_remote(
+            rec_bad, placement="remote-a", ledger=ledger, config_dir=self.config_dir, runner=run, git_runner=run, now=now,
+        )
+        self.assertEqual((ex_bad.status, ex_bad.reason), ("before_submit_point", "writer_branch_mismatch"))
+
+    def test_review_target_ls_remote_error_fails_closed_distinctly(self):
+        ledger, tip, _, _, now = self._prepare_agy_review_repo()
+        ledger.append({"type": "graph_accepted", "node": "rev-ls-err", "writer_node_id": "writer"})
+        record = dataclasses.replace(
+            self._make_record(agent="grok", model="grok-4", family="xai", node_id="rev-ls-err", task_id="review-task"),
+            node_type="review", owned_files=(),
+        )
+        ex = remote_dispatch.execute_remote(
+            record, placement="remote-a", ledger=ledger, config_dir=self.config_dir,
+            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_r1"}}), ""),
+            git_runner=lambda argv, **kw: exec_local.CommandResult(128, "", "fatal: Authentication failed"),
+            now=now,
+        )
+        self.assertEqual((ex.status, ex.reason), ("before_submit_point", "ls_remote_failed"))
+
+    def test_agy_review_failed_validation_reaps_clean_pushed_worktree_and_keeps_dirty(self):
+        ledger, tip, digest, _, now = self._prepare_agy_review_repo()
+
+        def push_typo_from_child(child_path: Path, branch: str) -> None:
+            self.git(child_path, "config", "user.name", "Workro Bot")
+            self.git(child_path, "config", "user.email", self.worker_email)
+            self.git(child_path, "fetch", "-q", str(self.bare_remote), "refs/heads/workro/writer")
+            self.git(child_path, "checkout", "--detach", "-q", tip)
+            typo_doc = dict(repo=f"{self.REPO}x", base=self.base_sha, tip=tip, diff_sha256=digest, verdict="approve")
+            (child_path / orca_remote.REVIEW_VERDICT_FILE).write_text(json.dumps(typo_doc), encoding="utf-8")
+            self.git(child_path, "add", orca_remote.REVIEW_VERDICT_FILE)
+            self.git(child_path, "commit", "-qm", "Misspelled repo verdict")
+            self.git(child_path, "push", "-q", str(self.bare_remote), f"HEAD:refs/heads/{branch}")
+
+        # 1. Clean, already-pushed worktree whose verdict validation fails is still reaped.
+        clean_log = self.root / "agy-clean-fail.log"
+        clean_rm = self.root / "agy-clean-fail-rm.log"
+        env_clean = {
+            "FAKE_LOG": str(clean_log), "FAKE_WAIT_STDOUT": "", "FAKE_WAIT_RC": "0",
+            "FAKE_ORCA_WORKTREE_RM_LOG": str(clean_rm),
+        }
+        with patch.dict(os.environ, env_clean):
+            ex_clean = self._submit_agy_review(ledger, "rev-clean-fail", now)
+            args_clean = parse_fake_log(clean_log)[0]["argv"]
+            sel_clean = args_clean[args_clean.index("--worktree") + 1]
+            wt_clean = Path(sel_clean.split("::", 1)[1])
+            push_typo_from_child(wt_clean, ex_clean.branch)
+            self.assertEqual(self.git(wt_clean, "status", "--porcelain"), "")
+            code, (res,), _ = self.invoke("collect", "rev-clean-fail")
+        self.assertEqual((code, res["status"], res["reason"]), (1, "failed", "review_verdict_incomplete"), res)
+        self.assertFalse(wt_clean.exists(), "clean pushed remote worktree should be reaped even when verdict validation fails")
+        self.assertIn(sel_clean, clean_rm.read_text(encoding="utf-8").splitlines())
+
+        # 2. Dirty worktree (untracked file) with the same failed verdict validation stays kept and reported.
+        dirty_log = self.root / "agy-dirty-fail.log"
+        dirty_rm = self.root / "agy-dirty-fail-rm.log"
+        env_dirty = {
+            "FAKE_LOG": str(dirty_log), "FAKE_WAIT_STDOUT": "", "FAKE_WAIT_RC": "0",
+            "FAKE_ORCA_WORKTREE_RM_LOG": str(dirty_rm),
+        }
+        with patch.dict(os.environ, env_dirty):
+            ex_dirty = self._submit_agy_review(ledger, "rev-dirty-fail", now)
+            args_dirty = parse_fake_log(dirty_log)[0]["argv"]
+            sel_dirty = args_dirty[args_dirty.index("--worktree") + 1]
+            wt_dirty = Path(sel_dirty.split("::", 1)[1])
+            push_typo_from_child(wt_dirty, ex_dirty.branch)
+            (wt_dirty / "notes.tmp").write_text("dirty\n", encoding="utf-8")
+            code_d, (res_d,), _ = self.invoke("collect", "rev-dirty-fail")
+        self.assertEqual((code_d, res_d["status"], res_d["reason"]), (1, "failed", "review_verdict_incomplete"), res_d)
+        self.assertTrue(wt_dirty.is_dir())
+        self.assertFalse(dirty_rm.exists())
+        _, rec_d = remote_dispatch._load_remote_worktree_record(ledger.state_dir, ex_dirty.task_id, "rev-dirty-fail", 1)
+        self.assertEqual((rec_d["status"], rec_d["reason"]), ("kept_dirty", "uncommitted_changes"))

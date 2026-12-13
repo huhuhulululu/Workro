@@ -845,7 +845,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             exec_local.CommandResult(0, "", ""),                                  # 1: branch absent
             exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/workro/impl-1\n"), # 2: first SHA_A
             exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/workro/impl-1\n"), # 3: head moved to SHA_B
-            exec_local.CommandResult(128, "", "transient net error"),             # 4: error breaks stability
+            exec_local.CommandResult(0, "", ""),                                  # 4: absent resets stability
             exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/workro/impl-1\n"), # 5: 1st consecutive SHA_B
             exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/workro/impl-1\n"), # 6: 2nd consecutive SHA_B -> done
         ]
@@ -2559,6 +2559,43 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         rec_old = next(e for e in legacy_ledger.read_events() if e["type"] == "receipt")
         self.assertNotIn("rules_digest", rec_old)
         self.assertNotIn("local_load_delta", rec_old)
+
+    def test_ls_remote_errors_fail_closed_without_waiting_until_timeout(self) -> None:
+        self._configure_cursor_env(include_repos=False, wait_timeout_s=120, poll_s=10)
+        ledger = Ledger(self.state)
+        rec = self._make_record()
+        ex = cursor_cloud.execute_cursor_cloud(
+            rec, placement="cursor_cloud", ledger=ledger,
+            handover={"node": "impl-1", "data_level": "normal"},
+            config_dir=self.config_dir, now=1700000000.0,
+        )
+        self.assertEqual(ex.status, "submitted")
+
+        for case, err_text in (("auth_failure", "fatal: Authentication failed"), ("network_failure", "fatal: Could not resolve host")):
+            with self.subTest(case=case):
+                clock_state, mono, slp = self._fake_clock(1000.0)
+                ls_calls: List[List[str]] = []
+
+                def failing_git(cmd, cwd=None, env=None, timeout=None):
+                    ls_calls.append(list(cmd))
+                    return exec_local.CommandResult(128, "", err_text)
+
+                cres = cursor_cloud.collect_cursor_cloud(
+                    ex, ledger=ledger, config_dir=self.config_dir, git_runner=failing_git,
+                    now=1700000005.0, sleep_fn=slp, monotonic_fn=mono,
+                )
+                self.assertEqual((cres.outcome, cres.reason), ("refused", "ls_remote_failed"))
+                self.assertEqual(len(ls_calls), 1)
+                self.assertEqual(clock_state["sleeps"], [])
+                self.assertEqual([ev for ev in ledger.read_events() if ev["type"] == "receipt"], [])
+
+        # _ls_remote_claude_branches also reports ls_remote_failed instead of empty branch list.
+        branches, cl_err = cursor_cloud._ls_remote_claude_branches(
+            "git", self.bare_remote.as_uri(),
+            lambda argv, **kw: exec_local.CommandResult(128, "", "fatal: Authentication failed"),
+            10.0, (),
+        )
+        self.assertEqual((branches, cl_err), ([], "ls_remote_failed"))
 
 
 if __name__ == "__main__":

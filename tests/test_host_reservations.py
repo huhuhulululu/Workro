@@ -8,6 +8,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import stat
+import subprocess
 import threading
 import unittest
 from unittest.mock import patch
@@ -1261,3 +1262,242 @@ class TestReviewRound2Regressions(unittest.TestCase):
             self.assertEqual(reserve(
                 "local", "local", "other", 1, other.state_dir, cap=1, config_dir=cfg,
             ), (True, None))
+
+    def test_terminal_metadata_persisted_and_closed_before_releasing_fence(self) -> None:
+        import subprocess
+        from workro import exec_local_support
+
+        with config_test_dir() as td:
+            root = Path(td)
+            cfg = root / "cfg"
+            cfg.mkdir()
+            state = root / "state"
+            state.mkdir()
+
+            # 1. Persist terminal_handle, host, deadline_utc, and pgid in host-reservations.json.
+            my_pgid = os.getpgrp()
+            ok, err = exec_local_support.reserve_slot(
+                "remote-box", "cloud", "tok-term-1", 1, state, cap=1, config_dir=cfg,
+                node_id="n-term-1", task_id="t-term-1", attempt_id=1, dispatch_id="term_abc123",
+                terminal_handle="term_abc123", deadline_utc="2026-12-13T12:00:00Z", pgid=my_pgid,
+                now=1700000000.0,
+            )
+            self.assertEqual((ok, err), (True, None))
+            reg_doc = json.loads(registry_path(cfg).read_text(encoding="utf-8"))
+            ent = reg_doc["entries"]["tok-term-1"]
+            self.assertEqual(ent["terminal_handle"], "term_abc123")
+            self.assertEqual(ent["host"], "remote-box")
+            self.assertEqual(ent["deadline_utc"], "2026-12-13T12:00:00Z")
+            self.assertEqual(ent["pgid"], my_pgid)
+
+            # 2. Past deadline_utc: if orca terminal close fails, fence is NOT released.
+            past_deadline = 1797163205.0  # 2026-12-13T12:00:05Z
+            seen_argvs: List[List[str]] = []
+
+            def fail_close_runner(argv, **kw):
+                seen_argvs.append(list(argv))
+                # Entry must STILL exist in registry when close is attempted.
+                cur = json.loads(registry_path(cfg).read_text(encoding="utf-8"))
+                self.assertIn("tok-term-1", cur["entries"])
+                return 1, "", "close failed"
+
+            rep_fail = exec_local_support.reap_expired_reservations(
+                config_dir=cfg, now=past_deadline, runner=fail_close_runner,
+            )
+            self.assertEqual(len(rep_fail["close_failed"]), 1)
+            self.assertEqual(rep_fail["closed"], [])
+            self.assertTrue(any("orca terminal close" in " ".join(a) and "term_abc123" in " ".join(a) for a in seen_argvs))
+            self.assertEqual(
+                reserve("remote-box", "cloud", "tok-other", 1, state, cap=1, config_dir=cfg, now=past_deadline, runner=fail_close_runner),
+                (False, "pool_cap_reached"),
+            )
+            self.assertEqual(
+                release("tok-term-1", 1, config_dir=cfg, now=past_deadline, runner=fail_close_runner),
+                (False, "terminal_close_failed"),
+            )
+
+            # 3. Past deadline_utc: once orca terminal close confirms ptyKilled=True, fence IS released.
+            close_order: List[str] = []
+
+            def ok_close_runner(argv, **kw):
+                self.assertIn("remote-box", argv)
+                self.assertIn("orca terminal close", argv[-1])
+                self.assertIn("term_abc123", argv[-1])
+                cur = json.loads(registry_path(cfg).read_text(encoding="utf-8"))
+                self.assertIn("tok-term-1", cur["entries"])
+                close_order.append("closed_while_fenced")
+                return 0, json.dumps({"ok": True, "result": {"close": {"handle": "term_abc123", "ptyKilled": True}}}), ""
+
+            rep_ok = exec_local_support.reap_expired_reservations(
+                config_dir=cfg, now=past_deadline, runner=ok_close_runner,
+            )
+            self.assertEqual(close_order, ["closed_while_fenced"])
+            self.assertEqual(len(rep_ok["closed"]), 1)
+            self.assertEqual(rep_ok["close_failed"], [])
+            self.assertEqual(json.loads(registry_path(cfg).read_text(encoding="utf-8"))["entries"], {})
+            self.assertEqual(counts("remote-box", config_dir=cfg, now=past_deadline), {})
+
+            # 4. Dead process group (pgid) before deadline_utc with a live ledger submit closes terminal before releasing fence.
+            dead_proc = subprocess.Popen(["/bin/sh", "-c", "exit 0"], start_new_session=True)
+            dead_pgid = dead_proc.pid
+            dead_proc.wait(timeout=5.0)
+            state_live = root / "state-live"
+            state_live.mkdir()
+            ledger = Ledger(str(state_live))
+            ok_live, err_live = reserve(
+                "local", "local", "tok-dead-pgid", 1, state_live, cap=1, config_dir=cfg,
+                node_id="n-dead-1", task_id="t-dead-1", attempt_id=1, dispatch_id="term_dead99",
+                terminal_handle="term_dead99", deadline_utc="2099-01-01T00:00:00Z", pgid=dead_pgid,
+                now=1700000000.0,
+            )
+            self.assertEqual((ok_live, err_live), (True, None))
+            ledger.append(_submit_event(node="n-dead-1", task_id="t-dead-1", attempt=1, fence=1, dispatch_id="term_dead99"))
+
+            local_argvs: List[List[str]] = []
+
+            def local_close_runner(argv, **kw):
+                local_argvs.append(list(argv))
+                cur = json.loads(registry_path(cfg).read_text(encoding="utf-8"))
+                self.assertIn("tok-dead-pgid", cur["entries"])
+                return 0, json.dumps({"ok": True, "result": {"close": {"handle": "term_dead99", "ptyKilled": True}}}), ""
+
+            self.assertEqual(counts("local", config_dir=cfg, now=1700000010.0, runner=local_close_runner), {})
+            self.assertEqual(local_argvs, [["orca", "terminal", "close", "--terminal", "term_dead99", "--tab", "--json", "--environment", "local"]])
+            self.assertEqual(
+                reserve("local", "local", "tok-next-slot", 1, state_live, cap=1, config_dir=cfg, now=1700000011.0),
+                (True, None),
+            )
+
+    def test_execute_local_persists_terminal_reservation_and_closes_before_releasing_fence(self) -> None:
+        with config_test_dir() as td:
+            h = _FakeEnv(Path(td))
+            write_limits(h.config_dir, local_workers=[1, 1], external_procs=12)
+            base_runner = _make_fake_runner(h, local_active_workers=0, external_procs=0)
+
+            t0 = 1700000000.0
+            res1 = run_exec(
+                h, base_runner, LANE_IMPLEMENT,
+                node_id="n-term-1", task_id="task-term-1", attempt_id=1, fence=1,
+                now=t0, timeout_s=60.0,
+            )
+            self.assertEqual(res1.status, "submitted", res1)
+            self.assertIsNotNone(res1.dispatch_id)
+            did1 = res1.dispatch_id
+            assert did1 is not None
+
+            reg_doc = json.loads(registry_path(h.config_dir).read_text(encoding="utf-8"))
+            self.assertEqual(len(reg_doc["entries"]), 1)
+            tok1, ent1 = next(iter(reg_doc["entries"].items()))
+            self.assertEqual(ent1["host"], "local")
+            terminal = "term_synth_0001"
+            self.assertNotEqual(terminal, did1)
+            self.assertEqual(ent1["terminal_handle"], terminal)
+            self.assertEqual(ent1["deadline_utc"], "2023-11-14T22:14:20Z")
+            self.assertNotIn("pgid", ent1)
+
+            # Past deadline_utc: if orca terminal close fails, execute_local keeps the fence occupied.
+            t_expired = t0 + 75.0
+            close_calls: List[List[str]] = []
+
+            def failing_close_runner(argv, **kw):
+                if list(argv[:3]) == ["orca", "terminal", "close"]:
+                    close_calls.append(list(argv))
+                    cur = json.loads(registry_path(h.config_dir).read_text(encoding="utf-8"))
+                    self.assertIn(tok1, cur["entries"])
+                    return 1, "", "close failed"
+                return base_runner(argv, **kw)
+
+            other_ledger = Ledger(str(Path(td) / "state-2"))
+            h2_dispatch = _make_valid_dispatch(LANE_IMPLEMENT, node_id="n-term-2", task_id="task-term-2", attempt_id=1, fence=1)
+            res_blocked = execute_local(
+                h2_dispatch, ledger=other_ledger, runner=failing_close_runner,
+                config_dir=h.config_dir, now=t_expired, timeout_s=60.0,
+            )
+            self.assertEqual((res_blocked.status, res_blocked.reason), ("backpressure", "pool_cap_reached"))
+            self.assertEqual(close_calls, [["orca", "terminal", "close", "--terminal", terminal, "--tab", "--json", "--environment", "local"]])
+            self.assertIn(tok1, json.loads(registry_path(h.config_dir).read_text(encoding="utf-8"))["entries"])
+
+            # Once orca terminal close succeeds, the terminal is closed BEFORE the fence releases and the new dispatch succeeds.
+            runner2 = _make_fake_runner(h, local_active_workers=0, external_procs=0)
+            close_verified: List[str] = []
+
+            def ok_close_runner(argv, **kw):
+                if list(argv[:3]) == ["orca", "terminal", "close"]:
+                    cur = json.loads(registry_path(h.config_dir).read_text(encoding="utf-8"))
+                    self.assertIn(tok1, cur["entries"])
+                    close_verified.append(argv[argv.index("--terminal") + 1])
+                    return 0, json.dumps({"ok": True, "result": {"close": {"handle": terminal, "ptyKilled": True}}}), ""
+                return runner2(argv, **kw)
+
+            res2 = execute_local(
+                h2_dispatch, ledger=other_ledger, runner=ok_close_runner,
+                config_dir=h.config_dir, now=t_expired, timeout_s=60.0,
+            )
+            self.assertEqual(close_verified, [terminal])
+            self.assertEqual(res2.status, "submitted", res2)
+            self.assertIsNotNone(res2.dispatch_id)
+            reg_after = json.loads(registry_path(h.config_dir).read_text(encoding="utf-8"))
+            self.assertNotIn(tok1, reg_after["entries"])
+            self.assertEqual(len(reg_after["entries"]), 1)
+            ent2 = next(iter(reg_after["entries"].values()))
+            self.assertEqual(ent2["terminal_handle"], terminal)
+            self.assertEqual(ent2["host"], "local")
+            self.assertNotIn("pgid", ent2)
+
+    def test_local_worker_liveness_not_dispatcher_liveness_controls_reaping(self) -> None:
+        with config_test_dir() as td:
+            harness = _FakeEnv(Path(td))
+            write_limits(harness.config_dir, local_workers=[1, 1], external_procs=12)
+            base_runner = _make_fake_runner(harness, local_active_workers=0, external_procs=0)
+            now = 1700000000.0
+            result = run_exec(harness, base_runner, LANE_IMPLEMENT, fence=1, now=now, timeout_s=60.0)
+            self.assertEqual(result.status, "submitted")
+            registry = registry_path(harness.config_dir)
+            token = next(iter(json.loads(registry.read_text())["entries"]))
+            terminal = "term_synth_0001"
+            close_calls = []
+            show_calls = []
+            liveness = "live"
+            observed_terminal = terminal
+
+            def runner(argv, **kwargs):
+                if argv[1:3] == ["orchestration", "worker-show"]:
+                    show_calls.append(argv)
+                    return 0, json.dumps({"ok": True, "result": {
+                        "dispatchId": result.dispatch_id, "terminal": observed_terminal, "liveness": liveness,
+                    }})
+                if argv[1:3] == ["terminal", "close"]:
+                    self.assertIn(token, json.loads(registry.read_text())["entries"])
+                    close_calls.append(argv[argv.index("--terminal") + 1])
+                    return 0, json.dumps({"ok": True, "result": {"close": {
+                        "handle": terminal, "closeMode": "tab", "ptyKilled": False,
+                    }}})
+                return base_runner(argv, **kwargs)
+
+            with patch.object(host_reservations, "_is_pid_dead", return_value=True):
+                self.assertEqual(counts("local", config_dir=harness.config_dir, now=now + 1, runner=runner), {"local": {"local": 1}})
+                self.assertEqual(show_calls, [["orca", "orchestration", "worker-show", "--dispatch", result.dispatch_id, "--environment", "local", "--json"]])
+                self.assertEqual(close_calls, [])
+
+            liveness = "exited"
+            observed_terminal = "term_unrelated"
+            self.assertEqual(counts("local", config_dir=harness.config_dir, now=now + 2, runner=runner), {"local": {"local": 1}})
+            self.assertEqual(close_calls, [])
+
+            observed_terminal = terminal
+            self.assertEqual(counts("local", config_dir=harness.config_dir, now=now + 3, runner=runner), {})
+            self.assertEqual(close_calls, [terminal])
+            self.assertNotIn(token, json.loads(registry.read_text())["entries"])
+
+    def test_local_timeout_keeps_worker_identity_from_partial_receipt(self) -> None:
+        with config_test_dir() as td:
+            harness = _FakeEnv(Path(td))
+            runner = _make_fake_runner(harness, worker_start_exc=subprocess.TimeoutExpired(
+                cmd=["orca"], timeout=60, output=b"dispatchId=ctx_timed_out terminal=term_timed_out\n",
+            ))
+            result = run_exec(harness, runner, LANE_IMPLEMENT, fence=1, now=1700000000.0, timeout_s=60)
+            self.assertEqual((result.status, result.dispatch_id), ("unknown_submitted", "ctx_timed_out"))
+            entries = json.loads(registry_path(harness.config_dir).read_text())["entries"]
+            entry, = entries.values()
+            self.assertEqual(entry["terminal_handle"], "term_timed_out")
+            self.assertNotIn("owner_pid", entry)

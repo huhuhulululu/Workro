@@ -10,6 +10,7 @@ acquiring or releasing capacity.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import errno
 import fcntl
 import json
@@ -17,11 +18,14 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
+import subprocess
 import time
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .ledger import EVENT_TYPES
+from .orca_probe import is_valid_dispatch_id
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .readings import _parse_local_workers
 from .route import (
@@ -52,6 +56,10 @@ _PLACEMENT_CAP_KEY = "max_inflight_dispatches_by_placement"
 _LOCAL_LANE_NAMES = frozenset({"local_orca_worker", "local_audit", "local_non_repo"})
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _LAUNCH_ID_RE = re.compile(r"[0-9a-f]{32}")
+_TERMINAL_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_SSH_HOST_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SENSITIVE_ENV_KEY_RE = re.compile(r"(?i)(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH|CREDENTIAL|COOKIE)")
+DEFAULT_TERMINAL_CLOSE_TIMEOUT_S = 30.0
 
 class HostReservationError(ValueError):
     """Fail-closed error raised when host reservation state is ambiguous or unavailable."""
@@ -91,6 +99,167 @@ def _is_pid_dead(pid: Any) -> bool:
         return True
     except OSError as exc:
         return exc.errno == errno.ESRCH
+
+
+def _is_pgid_dead(pgid: Any) -> bool:
+    """Return True iff local process group is provably absent (ESRCH); fail closed on EPERM/other errors."""
+    if not _is_strict_int(pgid) or pgid < 1:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OverflowError:
+        return True
+    except OSError as exc:
+        return exc.errno == errno.ESRCH
+
+
+def is_valid_terminal_handle(val: Any) -> bool:
+    return (
+        _is_canonical_token(val)
+        and ".." not in val
+        and not any(ch.isspace() for ch in val)
+        and _TERMINAL_HANDLE_RE.fullmatch(val) is not None
+    )
+
+
+def _parse_deadline_utc(val: Any) -> Optional[float]:
+    """Parse an ISO-8601 UTC timestamp string into a finite non-negative epoch float."""
+    if not _is_canonical_token(val):
+        return None
+    raw = val[:-1] + "+00:00" if val.endswith("Z") else val
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    ts = dt.astimezone(timezone.utc).timestamp()
+    return ts if _is_finite_nonneg(ts) else None
+
+
+def _normalize_deadline_utc(val: Any) -> Optional[str]:
+    ts = _parse_deadline_utc(val)
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _scrubbed_orca_env() -> Dict[str, str]:
+    env = {
+        k: v for k, v in os.environ.items()
+        if not _SENSITIVE_ENV_KEY_RE.search(k)
+        and not k.startswith(("AWS_", "GH_", "GITHUB_", "OPENAI_", "ANTHROPIC_", "XAI_", "GEMINI_", "CURSOR_API"))
+    }
+    if env.get("HOME"):
+        env["PATH"] = os.pathsep.join((env.get("PATH", os.defpath), os.path.join(env["HOME"], ".local", "bin")))
+    return env
+
+
+def _close_reservation_terminal(
+    host: str,
+    terminal_handle: str,
+    *,
+    runner: Optional[Callable[..., Any]] = None,
+    terminal_closer: Optional[Callable[[str, str], bool]] = None,
+    timeout_s: float = DEFAULT_TERMINAL_CLOSE_TIMEOUT_S,
+    worker_exited: bool = False,
+) -> bool:
+    """Close an Orca terminal before releasing its reservation fence; fail closed on any error."""
+    if not is_valid_terminal_handle(terminal_handle) or not _is_canonical_token(host):
+        return False
+    if terminal_closer is not None:
+        try:
+            return bool(terminal_closer(host, terminal_handle))
+        except Exception:
+            return False
+    base_argv = ["orca", "terminal", "close", "--terminal", terminal_handle, "--tab", "--json"]
+    if host == "local":
+        argv = [*base_argv, "--environment", "local"]
+    else:
+        if _SSH_HOST_ALIAS_RE.fullmatch(host) is None:
+            return False
+        remote_cmd = 'PATH="$PATH:$HOME/.local/bin" ' + shlex.join(base_argv)
+        argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, remote_cmd]
+    env = _scrubbed_orca_env()
+    result = _run_orca_json(argv, runner=runner, env=env, timeout_s=timeout_s)
+    close = result.get("close") if isinstance(result, dict) else None
+    return isinstance(close, dict) and close.get("handle") == terminal_handle and (
+        close.get("ptyKilled") is True
+        or (worker_exited and close.get("closeMode") == "tab" and close.get("ptyKilled") is False
+            and close.get("ptyStopVerdict") is None)
+    )
+
+
+def _run_orca_json(argv, *, runner, env, timeout_s):
+    try:
+        if runner is not None:
+            raw = runner(argv, cwd=None, env=env, timeout=timeout_s)
+            if isinstance(raw, tuple) and len(raw) in (2, 3):
+                rc, stdout = raw[:2]
+            else:
+                rc, stdout = getattr(raw, "returncode", None), getattr(raw, "stdout", "")
+        else:
+            proc = subprocess.run(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=env, timeout=timeout_s, check=False,
+            )
+            rc, stdout = proc.returncode, proc.stdout.decode("utf-8", "replace")
+        if not _is_strict_int(rc) or rc != 0 or not isinstance(stdout, str):
+            return None
+        doc = json.loads(stdout, object_pairs_hook=unique_object)
+    except Exception:
+        return None
+    return doc.get("result") if isinstance(doc, dict) and doc.get("ok") is True else None
+
+
+def _uses_local_worker_liveness(entry: Mapping[str, Any]) -> bool:
+    return (
+        entry["host"] == "local" and entry.get("launch_id") is not None and entry.get("owner_pid") is None
+        and is_valid_dispatch_id(entry.get("dispatch_id")) and entry.get("terminal_handle") is not None
+    )
+
+
+def _local_worker_exited(entry: Mapping[str, Any], *, runner: Optional[Callable[..., Any]]) -> bool:
+    dispatch_id = entry["dispatch_id"]
+    result = _run_orca_json(
+        ["orca", "orchestration", "worker-show", "--dispatch", dispatch_id, "--environment", "local", "--json"],
+        runner=runner, env=_scrubbed_orca_env(), timeout_s=5.0,
+    )
+    return (
+        isinstance(result, dict) and result.get("dispatchId") == dispatch_id
+        and result.get("terminal") == entry["terminal_handle"] and result.get("liveness") == "exited"
+    )
+
+
+def _entry_is_expired_or_dead(
+    entry: Mapping[str, Any], *, now: float, state: str, worker_exited: bool,
+) -> bool:
+    deadline_ts = _parse_deadline_utc(entry.get("deadline_utc")) if entry.get("deadline_utc") is not None else None
+    past_deadline = (
+        (deadline_ts is not None and now >= deadline_ts)
+        or (state == "reserved" and now >= entry.get("expires_at", float("inf")))
+    )
+    if _uses_local_worker_liveness(entry):
+        return past_deadline or worker_exited
+    proc_dead = _is_pgid_dead(entry.get("pgid")) or _is_pid_dead(entry.get("owner_pid"))
+    return past_deadline or proc_dead
+
+
+def _release_marker_for_entry(entry: Mapping[str, Any]) -> Dict[str, Any]:
+    marker: Dict[str, Any] = {
+        "attempt_token": entry["attempt_token"],
+        "fence": entry["fence"],
+        "state_dir": entry["state_dir"],
+    }
+    for opt_key in ("node_id", "task_id", "attempt_id", "dispatch_id"):
+        if opt_key in entry:
+            marker[opt_key] = entry[opt_key]
+    return marker
 
 
 def _is_non_submitted_unknown_marker(ev: Mapping[str, Any]) -> bool:
@@ -332,6 +501,21 @@ def _validate_entry_dict(token_key: Any, raw: Any) -> Dict[str, Any]:
         if not isinstance(launch_id, str) or not _LAUNCH_ID_RE.fullmatch(launch_id):
             raise HostReservationError("invalid launch identity", code="registry_unreadable")
         entry["launch_id"] = launch_id
+    if "terminal_handle" in raw and raw["terminal_handle"] is not None:
+        th = raw["terminal_handle"]
+        if not is_valid_terminal_handle(th):
+            raise HostReservationError("invalid terminal_handle in reservation entry", code="registry_unreadable")
+        entry["terminal_handle"] = th
+    if "deadline_utc" in raw and raw["deadline_utc"] is not None:
+        norm_dl = _normalize_deadline_utc(raw["deadline_utc"])
+        if norm_dl is None:
+            raise HostReservationError("invalid deadline_utc in reservation entry", code="registry_unreadable")
+        entry["deadline_utc"] = norm_dl
+    if "pgid" in raw and raw["pgid"] is not None:
+        pgid = raw["pgid"]
+        if not _is_strict_int(pgid) or pgid < 1:
+            raise HostReservationError("invalid pgid in reservation entry", code="registry_unreadable")
+        entry["pgid"] = pgid
     return entry
 
 
@@ -788,11 +972,18 @@ def _settles(activity: Dict[str, Any], ev: Mapping[str, Any]) -> bool:
 
 
 def _evaluate_entry_against_events(
-    entry: Mapping[str, Any], events: Sequence[Mapping[str, Any]], *, now: float, cfg_dir: Path,
-) -> Optional[Dict[str, Any]]:
-    """Replay only events that can belong to this reservation generation."""
+    entry: Mapping[str, Any],
+    events: Sequence[Mapping[str, Any]],
+    *,
+    now: float,
+    cfg_dir: Path,
+    runner: Optional[Callable[..., Any]] = None,
+    terminal_closer: Optional[Callable[[str, str], bool]] = None,
+    reap_report: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Replay events for this reservation generation; return (surviving_entry_or_None, needs_release_marker)."""
     if _launch_lock_held(cfg_dir, entry.get("launch_id")):
-        return dict(entry)
+        return dict(entry), False
 
     state = entry["state"]
     activity: Dict[str, Any] = {"event": {"sample_ref": entry.get("dispatch_id")}}
@@ -821,14 +1012,33 @@ def _evaluate_entry_against_events(
         if known.get("sample_ref") is not None and ev.get("sample_ref") != known["sample_ref"]:
             continue
         if _settles(activity, ev):
-            return None
+            return None, False
+
+    terminal_handle = entry.get("terminal_handle")
+    worker_exited = _uses_local_worker_liveness(entry) and _local_worker_exited(entry, runner=runner)
+    if terminal_handle is not None and _entry_is_expired_or_dead(entry, now=now, state=state, worker_exited=worker_exited):
+        closed = _close_reservation_terminal(
+            entry["host"], terminal_handle, runner=runner, terminal_closer=terminal_closer, worker_exited=worker_exited,
+        )
+        info = {"attempt_token": entry["attempt_token"], "fence": entry["fence"], "host": entry["host"], "terminal_handle": terminal_handle}
+        if not closed:
+            if reap_report is not None:
+                reap_report["close_failed"].append(info)
+            return dict(entry, state=state), False
+        if reap_report is not None:
+            reap_report["closed"].append(info)
+        return None, state in ("live", "unknown")
+
+    if _uses_local_worker_liveness(entry):
+        return dict(entry, state=state), False
 
     if state == "reserved" and (
-        entry.get("launch_id") is not None or _is_pid_dead(entry.get("owner_pid"))
+        entry.get("launch_id") is not None or _is_pid_dead(entry.get("owner_pid")) or _is_pgid_dead(entry.get("pgid"))
         or now >= entry.get("expires_at", float("inf"))
+        or (entry.get("deadline_utc") is not None and now >= (_parse_deadline_utc(entry["deadline_utc"]) or float("inf")))
     ):
-        return None
-    return dict(entry, state=state)
+        return None, False
+    return dict(entry, state=state), False
 
 
 def _extract_unsettled_ledger_attempts(events: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
@@ -881,6 +1091,9 @@ def _reconcile_registry(
     cfg_dir: Path,
     now: float,
     extra_state_dirs: Sequence[str] = (),
+    runner: Optional[Callable[..., Any]] = None,
+    terminal_closer: Optional[Callable[[str, str], bool]] = None,
+    reap_report: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> Tuple[Dict[str, Any], Dict[Tuple[str, str], int], Dict[str, List[Dict[str, Any]]], Dict[str, int], bool]:
     """Reconcile reservations and count unsettled attempts across tracked ledgers."""
     entries: Dict[str, Dict[str, Any]] = {k: dict(v) for k, v in doc["entries"].items()}
@@ -907,9 +1120,16 @@ def _reconcile_registry(
     surviving_entries: Dict[str, Dict[str, Any]] = {}
     for token, entry in entries.items():
         sd = entry["state_dir"]
-        updated = _evaluate_entry_against_events(entry, events_by_dir[sd], now=now, cfg_dir=cfg_dir)
+        updated, add_marker = _evaluate_entry_against_events(
+            entry, events_by_dir[sd], now=now, cfg_dir=cfg_dir,
+            runner=runner, terminal_closer=terminal_closer, reap_report=reap_report,
+        )
         if updated is None:
             dirty = True
+            if add_marker:
+                marker = _release_marker_for_entry(entry)
+                if marker not in released_markers:
+                    released_markers.append(marker)
             continue
         dirty |= updated != entry
         surviving_entries[token] = updated
@@ -997,6 +1217,11 @@ def reserve(
     owner_pid: Optional[int] = None,
     reserve_ttl_s: Optional[float] = None,
     launch_id: Optional[str] = None,
+    terminal_handle: Optional[str] = None,
+    deadline_utc: Optional[str] = None,
+    pgid: Optional[int] = None,
+    runner: Optional[Callable[..., Any]] = None,
+    terminal_closer: Optional[Callable[[str, str], bool]] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Atomically reserve one capacity slot for ``(host, pool)`` under the host-wide flock.
 
@@ -1023,6 +1248,15 @@ def reserve(
             return False, "invalid_reservation_input"
         if launch_id is not None and (not isinstance(launch_id, str) or not _LAUNCH_ID_RE.fullmatch(launch_id)):
             return False, "invalid_reservation_input"
+        if terminal_handle is not None and not is_valid_terminal_handle(terminal_handle):
+            return False, "invalid_reservation_input"
+        norm_deadline_utc: Optional[str] = None
+        if deadline_utc is not None:
+            norm_deadline_utc = _normalize_deadline_utc(deadline_utc)
+            if norm_deadline_utc is None:
+                return False, "invalid_reservation_input"
+        if pgid is not None and (not _is_strict_int(pgid) or pgid < 1):
+            return False, "invalid_reservation_input"
         ts = _resolve_now(now)
         hb_ts = ts if heartbeat_at is None else _resolve_now(heartbeat_at)
         eff_owner_pid = os.getpid() if owner_pid is None else owner_pid
@@ -1038,6 +1272,7 @@ def reserve(
             doc = _read_registry_locked(cfg_dir)
             reconciled, pair_counts, unsettled_by_dir, ledger_sizes, dirty = _reconcile_registry(
                 doc, cfg_dir=cfg_dir, extra_state_dirs=(norm_state_dir,), now=ts,
+                runner=runner, terminal_closer=terminal_closer,
             )
             entries = reconciled["entries"]
             existing = entries.get(attempt_token)
@@ -1078,6 +1313,12 @@ def reserve(
                     updated["attempt_id"] = attempt_id
                 if dispatch_id is not None:
                     updated["dispatch_id"] = dispatch_id
+                if terminal_handle is not None:
+                    updated["terminal_handle"] = terminal_handle
+                if norm_deadline_utc is not None:
+                    updated["deadline_utc"] = norm_deadline_utc
+                if pgid is not None:
+                    updated["pgid"] = pgid
                 entries[attempt_token] = updated
                 _atomic_write_registry_locked(cfg_dir, reconciled)
                 return True, None
@@ -1106,6 +1347,12 @@ def reserve(
                 new_entry["dispatch_id"] = dispatch_id
             if launch_id is not None:
                 new_entry["launch_id"] = launch_id
+            if terminal_handle is not None:
+                new_entry["terminal_handle"] = terminal_handle
+            if norm_deadline_utc is not None:
+                new_entry["deadline_utc"] = norm_deadline_utc
+            if pgid is not None:
+                new_entry["pgid"] = pgid
 
             adoptable = [
                 att for att in unsettled_by_dir.get(norm_state_dir, ())
@@ -1140,6 +1387,27 @@ def reserve(
         return False, exc.code
 
 
+def bind_local_worker(
+    attempt_token: str, fence: int, launch_id: str, dispatch_id: str, terminal_handle: str,
+    *, config_dir: Union[str, Path],
+) -> None:
+    """Replace dispatcher ownership with the receipt's Orca worker identity."""
+    if not is_valid_dispatch_id(dispatch_id) or not is_valid_terminal_handle(terminal_handle):
+        raise HostReservationError("invalid worker identity", code="invalid_reservation_input")
+    cfg_dir = _resolve_validated_config_dir(config_dir, create=False)
+    with _host_lock(cfg_dir, DEFAULT_LOCK_TIMEOUT_S):
+        doc = _read_registry_locked(cfg_dir)
+        entry = doc["entries"].get(attempt_token)
+        if (entry is None or entry["host"] != "local" or entry["fence"] != fence
+                or entry.get("launch_id") != launch_id or not _launch_lock_held(cfg_dir, launch_id)):
+            raise HostReservationError("local launch does not own the reservation", code="attempt_token_conflict")
+        entry.update(dispatch_id=dispatch_id, terminal_handle=terminal_handle)
+        entry.pop("owner_pid", None)
+        entry.pop("pgid", None)
+        entry.pop("expires_at", None)
+        _atomic_write_registry_locked(cfg_dir, doc)
+
+
 def release(
     attempt_token: str,
     fence: int,
@@ -1148,15 +1416,20 @@ def release(
     now: Optional[float] = None,
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
     launch_id: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+    terminal_closer: Optional[Callable[[str, str], bool]] = None,
+    close_terminal: bool = False,
 ) -> Tuple[bool, Optional[str]]:
     """Release an active reservation iff ``fence`` exactly matches the recorded fence.
 
     Stale or mismatched fences are ignored without modifying the slot.
+    When an entry has a ``terminal_handle`` and is past its deadline or its process is dead
+    (or ``close_terminal=True``), closes the terminal before releasing the fence.
     """
     try:
         if not _is_canonical_token(attempt_token) or not _is_strict_int(fence) or fence < 1:
             return False, "invalid_reservation_input"
-        _resolve_now(now)
+        ts = _resolve_now(now)
         timeout = _validate_lock_timeout(lock_timeout_s)
         cfg_dir = _resolve_validated_config_dir(config_dir, create=False)
         if not cfg_dir.exists():
@@ -1176,6 +1449,16 @@ def release(
                 return False, "attempt_token_conflict"
             if _launch_lock_held(cfg_dir, existing.get("launch_id")):
                 return False, "reservation_live"
+            terminal_handle = existing.get("terminal_handle")
+            worker_exited = _uses_local_worker_liveness(existing) and _local_worker_exited(existing, runner=runner)
+            if terminal_handle is not None and (close_terminal or _entry_is_expired_or_dead(
+                existing, now=ts, state=existing["state"], worker_exited=worker_exited,
+            )):
+                if not _close_reservation_terminal(
+                    existing["host"], terminal_handle, runner=runner, terminal_closer=terminal_closer,
+                    worker_exited=worker_exited,
+                ):
+                    return False, "terminal_close_failed"
             released_entry = entries.pop(attempt_token)
             # If the ledger still holds an unsettled submit/unknown event for this exact fence,
             # record a fence-scoped release marker so reconciliation honors this explicit release.
@@ -1245,6 +1528,8 @@ def counts(
     config_dir: Optional[Union[str, Path]] = None,
     now: Optional[float] = None,
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+    runner: Optional[Callable[..., Any]] = None,
+    terminal_closer: Optional[Callable[[str, str], bool]] = None,
 ) -> Dict[str, Dict[str, int]]:
     """Read out reconciled active attempt counts as ``{host: {pool: count}}``.
 
@@ -1261,7 +1546,9 @@ def counts(
 
     with _host_lock(cfg_dir, timeout):
         doc = _read_registry_locked(cfg_dir)
-        reconciled, pair_counts, _, _, dirty = _reconcile_registry(doc, cfg_dir=cfg_dir, now=ts)
+        reconciled, pair_counts, _, _, dirty = _reconcile_registry(
+            doc, cfg_dir=cfg_dir, now=ts, runner=runner, terminal_closer=terminal_closer,
+        )
         if dirty:
             _atomic_write_registry_locked(cfg_dir, reconciled)
 
@@ -1275,6 +1562,32 @@ def counts(
     return result
 
 
+def reap_expired_reservations(
+    *,
+    config_dir: Optional[Union[str, Path]] = None,
+    now: Optional[float] = None,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+    runner: Optional[Callable[..., Any]] = None,
+    terminal_closer: Optional[Callable[[str, str], bool]] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Close terminals of dead/past-deadline reservations before releasing their fences."""
+    ts = _resolve_now(now)
+    timeout = _validate_lock_timeout(lock_timeout_s)
+    cfg_dir = _resolve_validated_config_dir(config_dir, create=False)
+    report: Dict[str, List[Dict[str, Any]]] = {"closed": [], "close_failed": []}
+    if not cfg_dir.exists():
+        return report
+
+    with _host_lock(cfg_dir, timeout):
+        doc = _read_registry_locked(cfg_dir)
+        reconciled, _, _, _, dirty = _reconcile_registry(
+            doc, cfg_dir=cfg_dir, now=ts, runner=runner, terminal_closer=terminal_closer, reap_report=report,
+        )
+        if dirty:
+            _atomic_write_registry_locked(cfg_dir, reconciled)
+    return report
+
+
 __all__ = [
     "DEFAULT_LOCK_TIMEOUT_S",
     "DEFAULT_RESERVE_TTL_S",
@@ -1285,6 +1598,7 @@ __all__ = [
     "counts",
     "heartbeat",
     "lock_path",
+    "reap_expired_reservations",
     "registry_path",
     "release",
     "reserve",
