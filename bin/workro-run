@@ -58,8 +58,10 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         nxt = st_cmd if ("unknown_submitted" in (doc.get("status"), doc.get("reason")) or doc.get("terminal_reason") == "submission_unknown") else (resume or cmd)
         fail(f"{step} failed (rc={p.returncode}): {detail}", fmt_cmd(nxt, cfg_dir), p.returncode)
     return doc if doc else fail(f"{step} returned invalid JSON", fmt_cmd(cmd, cfg_dir))
-def preflight(*args, **kwargs):
-    return plan_check.preflight_checkout(*args, **kwargs, run_ok=run_ok, fail=fail)
+def preflight(cfg_dir, repo, verify, env, **kwargs):
+    orca_cmd, git_cmd, checkout, push_url, credential = plan_check.preflight_checkout(
+        cfg_dir, repo, env, **kwargs, run_ok=run_ok, fail=fail)
+    return orca_cmd, git_cmd, checkout, push_url, verify, credential, None
 def run_policy_document(cfg_dir, repo, verify):
     ap = policy.read_optional_config_object(Path(cfg_dir, "accept-policy.json"))
     if verify:
@@ -176,7 +178,7 @@ def _run_task(a, raw_argv, batch):
     review_state = _task.review_state = accept.load_review_state(review_state_path)
     _task.review_deadline = accept.resume_review(review_state, REVIEW_BUDGET_S)
     review_time_left()
-    orca_cmd, git_cmd, repo_path, push_url, push_cred = preflight(cfg_dir, a.repo, env, retry_failed=bool(a.run_id and a.retry_failed), placement=a.implement_placement, data_level=a.data_level, risk=a.risk, estimate=a.est_lines, owned_files=a.allowed_file)
+    orca_cmd, git_cmd, repo_path, push_url, verify, push_cred, _ = preflight(cfg_dir, a.repo, a.verify, env, retry_failed=bool(a.run_id and a.retry_failed), placement=a.implement_placement, data_level=a.data_level, risk=a.risk, estimate=a.est_lines, owned_files=a.allowed_file)
     if getattr(a, "checkout", None) is not None and Path(repo_path) != a.checkout:
         fail("preflight: checkout differs from the validated batch checkout")
     if not a.scope_check_off and (sc := scopecheck.check_intake_scope(raw_task, a.allowed_file, repo_path, git_cmd=git_cmd)):
@@ -191,7 +193,7 @@ def _run_task(a, raw_argv, batch):
         plan_check.import_dependency_base(git_cmd, repo_path, push_url, push_cred, upstream_tip, fmt_cmd(resume_cmd, cfg_dir), run_ok=run_ok, sh=sh, fail=fail)
     history = ledger.Ledger(sd)
     try:
-        policy_path, policy_digest, verify_cmds = pin_run_policy(history, run_dir, cfg_dir, a.repo, a.verify)
+        policy_path, policy_digest, verify_cmds = pin_run_policy(history, run_dir, cfg_dir, a.repo, verify)
     except (OSError, ValueError, ledger.LedgerError) as exc:
         fail(str(exc))
 
