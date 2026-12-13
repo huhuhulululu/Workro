@@ -63,7 +63,7 @@ class LiveLaneAvailabilityScenarios(unittest.TestCase):
             ("未知", 23, "unknown", {}),
             ("可用", 9, "low_headroom", {}),
             ("可用", 10, "low_quota", {}),
-            ("可用", 23, None, {}),
+            ("可用", 50, None, {}),
             ("可用", 23, "reading_stale", {"stamp": "2026-12-09T17:30:00Z"}),
             ("可用", 23, "reading_stale", {"stamp": "2026-12-09T17:47:29+99:00"}),
             ("可用", 23, "reading_stale", {"capacity_rc": 1}),
@@ -140,14 +140,29 @@ class CommittedRoutingScenarios(unittest.TestCase):
 
     def test_codex_writer_effort_tracks_risk(self):
         config, snapshot = self._inputs({"codex-remote", "codex-local"})
-        for risk, effort in (("small", "medium"), ("normal", "high"), ("high", "xhigh")):
+        for risk, effort, est_lines in (("small", "medium", 50), ("normal", "high", 150)):
             with self.subTest(risk=risk):
-                result = route(_make_node(stage="build", risk=risk), config, snapshot, NOW)
+                node = dict(_make_node(stage="build", risk=risk), est_lines=est_lines, owned_files=["src/a.py"])
+                result = route(node, config, snapshot, NOW)
                 self.assertEqual(result["lane_id"], "codex-local")
                 self._assert_codex_remote_excluded(result)
                 self.assertEqual((result["agent"], result["family"], result["effort"]),
                                  ("codex", "openai", effort))
                 self.assertTrue(set(ROUTE_ITEM_KEYS) <= result.keys())
+        # High-risk node classifies as L: gpt-6.2-sol (Tier M) is below_min_tier, while L-tier gpt-6.3-astra routes with xhigh.
+        high_node = dict(_make_node(stage="build", risk="high"), est_lines=400, owned_files=["src/a.py"])
+        blocked_high = route(high_node, config, snapshot, NOW)
+        self.assertIsNone(blocked_high["lane_id"])
+        self.assertIn("below_min_tier", [entry["reason"] for entry in blocked_high["excluded"]])
+        cfg_high = copy.deepcopy(config)
+        for rating in cfg_high["routing"]["ratings"]:
+            if rating["agent"] == "codex" and rating["task_type"] == "implement":
+                rating["model"] = "gpt-6.3-astra"
+                rating["source"] = "catalog/model-info.json#gpt-6.3-astra/high"
+        res_high = route(high_node, cfg_high, snapshot, NOW)
+        self.assertEqual(res_high["lane_id"], "codex-local")
+        self.assertEqual((res_high["agent"], res_high["family"], res_high["effort"]),
+                         ("codex", "openai", "xhigh"))
         for unknown in ("unexpected", [], {}):
             with self.subTest(unknown=unknown):
                 result = route(_make_node(stage="build", risk=unknown), config, snapshot, NOW)
@@ -172,7 +187,7 @@ class CommittedRoutingScenarios(unittest.TestCase):
 
     def test_malformed_effort_map_does_not_route_even_when_selected_tier_is_valid(self):
         config, snapshot = self._inputs({"codex-remote", "codex-local"})
-        node = _make_node(stage="build", risk="small")
+        node = dict(_make_node(stage="build", risk="small"), est_lines=50, owned_files=["src/a.py"])
         result = route(node, config, snapshot, NOW)
         self.assertEqual(result["lane_id"], "codex-local")
         self._assert_codex_remote_excluded(result)
@@ -188,7 +203,7 @@ class CommittedRoutingScenarios(unittest.TestCase):
         node = _make_node(stage="build")
         self.assertEqual(route(node, config, snapshot, NOW)["lane_id"], "agy-cloud")
         config["lanes"]["lanes"] = [lane for lane in config["lanes"]["lanes"] if lane["id"] != "agy-cloud"]
-        result = route(node, config, snapshot, NOW)
+        result = route(node, config, snapshot, NOW, inflight_by_lane={"agy-local": 1})
         self.assertEqual(result["lane_id"], "agy-remote")
         self._assert_codex_remote_excluded(result)
         for restricted in (_make_node(stage="verify"), _make_node(stage="build", data_level="phi"),
@@ -240,12 +255,15 @@ class CapabilityFitAndOrderingScenarios(unittest.TestCase):
     """Priority 1, Priority 8, and material R4a-R4e capability/headroom ordering."""
 
     def test_higher_capability_tier_beats_headroom_then_downgrades_on_exhaustion(self):
-        """Primary rating (18%) beats usable rating (96%); downgrades to best usable when exhausted."""
+        """Exact tier fit (tier_excess=0, 18%) beats over-tiered headroom (96%); falls back to highest headroom when exhausted."""
         ratings = [
             _make_rating("rate-primary", agent="agent-a", family=FAM_A, group="grp-a", priority=0),
             _make_rating("rate-usable-hi", agent="agent-b", family=FAM_B, group="grp-b", model="model-m2", priority=1),
             _make_rating("rate-usable-lo", agent="agent-c", family=FAM_C, group="grp-c", model="model-m3", priority=1),
         ]
+        ratings[0]["tier"] = "S"
+        ratings[1]["tier"] = "M"
+        ratings[2]["tier"] = "M"
         lanes = [
             _make_lane("lane-a", agent="agent-a", priority=0),
             _make_lane("lane-b", agent="agent-b", priority=0),
@@ -257,9 +275,9 @@ class CapabilityFitAndOrderingScenarios(unittest.TestCase):
             _make_account("acct-c1", lane="agent-c", family=FAM_C, group="grp-c", windows={"5h": 60, "7d": 60}),
         ]
         config, snapshot = _build_env(ratings, lanes, accounts)
-        node = _make_node(task_type="implement")
+        node = dict(_make_node(task_type="implement", risk="small"), est_lines=50, owned_files=["src/a.py"])
 
-        # Knock-out: ranking by headroom ahead of rating priority would pick lane-b (96%).
+        # Knock-out: ranking by headroom ahead of tier_excess would pick lane-b (96%).
         first = route(node, config, snapshot, NOW)
         self.assertEqual((first["lane_id"], first["account"]), ("lane-a", "acct-a1"))
 
@@ -465,9 +483,12 @@ class PlacementAndDataLevelScenarios(unittest.TestCase):
         return _build_env(ratings, lanes, accounts)
 
     def test_non_normal_data_level_routes_to_available_local_lane(self):
-        # Boundary beyond test_route.test_phi_data_level_blocks_cloud_only_lanes and test_route_bundle.test_f1_phi_local_only: non-normal/unknown data_level filters a higher-priority remote lane and succeeds onto an available live local lane.
+        # Boundary beyond test_route.test_phi_data_level_blocks_cloud_only_lanes and test_route_bundle.test_f1_phi_local_only: non-normal/unknown data_level filters a remote lane and succeeds onto an available live local lane.
         config, snapshot = self._remote_and_local_env()
-        self.assertEqual(route(_make_node(data_level="normal"), config, snapshot, NOW)["placement"], "remote-x")
+        self.assertEqual(
+            route(_make_node(data_level="normal"), config, snapshot, NOW, inflight_by_lane={"lane-local": 1})["placement"],
+            "remote-x",
+        )
         for level in ("phi", "restricted"):
             with self.subTest(data_level=level):
                 res = route(_make_node(data_level=level), config, snapshot, NOW)
@@ -938,8 +959,8 @@ class PauseCooldownAndFailoverScenarios(unittest.TestCase):
         config, snapshot = _build_env(ratings, lanes, accounts, agent_placement_bans=bans)
         node = _make_node()
 
-        # 1. lane-a-cloud paused -> switches to live lane-b-cloud.
-        res1 = route(node, config, snapshot, NOW)
+        # 1. lane-a-cloud paused -> switches to live lane-b-cloud when lane-b has higher quota than lane-a-remote.
+        res1 = route(node, config, snapshot, NOW, inflight_by_lane={"lane-a-remote": 1})
         self.assertEqual((res1["lane_id"], res1["placement"]), ("lane-b-cloud", "cloud-y"))
         self.assertIn({"cand": "lane-a-cloud/model-m1", "reason": "lane_paused"}, res1["excluded"])
 

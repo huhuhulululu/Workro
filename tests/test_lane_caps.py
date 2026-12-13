@@ -204,12 +204,34 @@ class LaneCapUnitTests(unittest.TestCase):
         self.assertEqual(chosen, ["lane-a", "lane-b", "lane-a", "lane-b", "lane-a", "lane-b"])
 
     def test_keys_before_lane_id_still_dominate_inflight_count(self) -> None:
-        # lane-a has strictly better priority (0 < 1) -> stays preferred even with more inflight.
+        # Under writer sort key (weekly<20|unk, paid, tier_excess, inflight/cap, -remaining_pct, lane_id):
+        # inflight/cap beats static lane priority, while earlier keys (e.g. weekly band) still dominate inflight/cap.
         node, config, snapshot = _make_route_inputs(
             [_make_lane("lane-a", priority=0), _make_lane("lane-b", priority=1)]
         )
         res = workro_route.route(node, config, snapshot, _NOW, inflight_by_lane={"lane-a": 5, "lane-b": 0})
-        self.assertEqual(res["lane_id"], "lane-a")
+        self.assertEqual(res["lane_id"], "lane-b")
+
+        # Healthy weekly (>=20%) lane still dominates an idle low-weekly (<20%) lane even with higher inflight.
+        node2, config2, snapshot2 = _make_route_inputs(
+            [_make_lane("lane-a", priority=1, agent="codex"), _make_lane("lane-b", priority=0, agent="grok")],
+            accounts=[
+                {"lane": "codex", "account": "acct-a1", "family": "openai", "group": "openai",
+                 "paid": False, "state": "enough", "windows": {"5h": 80, "7d": 80},
+                 "cooldown_until": None, "reset_at": None},
+                {"lane": "grok", "account": "acct-b1", "family": "xai", "group": "xai",
+                 "paid": False, "state": "enough", "windows": {"5h": 80, "7d": 15},
+                 "cooldown_until": None, "reset_at": None},
+            ],
+        )
+        config2["routing"]["ratings"].append({
+            "id": "impl-grok", "source": "owner line", "task_type": "implement",
+            "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4", "effort": "high", "priority": 0,
+        })
+        config2["routing"]["groups"]["xai"] = ["xai"]
+        config2["routing"]["group_members"]["xai"] = ["acct-b1"]
+        res2 = workro_route.route(node2, config2, snapshot2, _NOW, inflight_by_lane={"lane-a": 5, "lane-b": 0})
+        self.assertEqual(res2["lane_id"], "lane-a")
 
     def test_lane_cap_skip_falls_through_to_next_lane_and_records_reason(self) -> None:
         # Flat map + wrapper map + zero cap (int >= 0).
@@ -217,7 +239,7 @@ class LaneCapUnitTests(unittest.TestCase):
             ("flat_at_cap", {"lane-a": 1}, {"lane-a": 1}, "lane-b"),
             ("wrapped_at_cap", {"value": {"lane-a": 2}, "source": "ops", "trial_until": "2026-12-31"}, {"lane-a": 2}, "lane-b"),
             ("zero_cap_skips_at_zero", {"lane-a": 0}, {}, "lane-b"),
-            ("below_cap_uses_first", {"lane-a": 2}, {"lane-a": 1}, "lane-a"),
+            ("below_cap_uses_first", {"lane-a": 2, "lane-b": 2}, {"lane-a": 1, "lane-b": 1}, "lane-a"),
         ):
             with self.subTest(case=label):
                 node, config, snapshot = _make_route_inputs(

@@ -241,7 +241,7 @@ class WorkKindsRoutingTest(unittest.TestCase):
         res_plain = route(node_a, cfg_a, snap_a, NOW)
         res_tagged = route(node_b, cfg_b, snap_b, NOW)
         self.assertEqual(res_tagged, res_plain)
-        self.assertEqual(res_tagged["agent"], "codex")
+        self.assertEqual(res_tagged["agent"], "agy")
         self.assertEqual(res_tagged["excluded"], [])
 
     def test_host_verify_routes_only_to_local_placement(self):
@@ -320,7 +320,7 @@ class WorkKindsRoutingTest(unittest.TestCase):
         ]
         node, config, snapshot = _build_fixture(ratings=ratings, lanes=lanes, local_only=False)
         node["work_kinds"] = ["frontend"]
-        result = route(node, config, snapshot, NOW)
+        result = route(node, config, snapshot, NOW, inflight_by_lane={"agy-local": 1})
         self.assertEqual(result["placement"], "remote-a")
         self.assertEqual(result["lane_id"], "agy-remote")
 
@@ -406,7 +406,7 @@ class WorkKindsRoutingTest(unittest.TestCase):
         first = route(node, config, snapshot, NOW)
         second = route(node, config, snapshot, NOW)
         self.assertEqual(first, second)
-        self.assertEqual(first["agent"], "grok")
+        self.assertEqual(first["agent"], "agy")
         self.assertEqual(node, node_before)
         self.assertEqual(config, config_before)
         self.assertEqual(snapshot, snapshot_before)

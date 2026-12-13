@@ -4,11 +4,15 @@ from collections.abc import Mapping
 import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import fnmatch
 from itertools import combinations
+import json
 import math
+import os
 from pathlib import Path
+import stat
 from .model_lineage import infer_family_from_model
-from .policy import (ConfigFileError, load_json_config, load_repo_policy, merge_repo_policies,
+from .policy import (ConfigFileError, default_catalog_path, load_json_config, load_repo_policy, merge_repo_policies,
                      read_config_object, read_optional_config_object, resolve_config_dir,
                      validate_routing_catalog, _entry_explicitly_allows_egress)
 from .scheduler import _resolve_claimed_and_model
@@ -16,9 +20,20 @@ from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, parse_
 from .readings import restrict_lane_accounts
 from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, WORK_KINDS,
                      GROUPS, MEMBERS, PAID_REGISTER, WINDOWS, ACCOUNT, LANE, LANES,
-                     STAGE, ROUTING, RISK_EFFORT, NODE, STAGE_CONFIG, REPO_POLICY, LEGACY_POLICY)
+                     STAGE, ROUTING, RATING, RISK_EFFORT, NODE, STAGE_CONFIG, REPO_POLICY,
+                     LEGACY_POLICY, INTEGER, TEXT, unique_object)
 
 ALLOWED_RISKS = frozenset(RISK_EFFORT["keys"])
+COMPLEXITY_CLASSES = ("S", "M", "L")
+COMPLEXITY_ORDER = {"S": 0, "M": 1, "L": 2}
+_CLASS_BY_ORDER = {0: "S", 1: "M", 2: "L"}
+_ROUTE_RISK_TO_EFFORT = {
+    "small": "small",
+    "low": "small",
+    "normal": "normal",
+    "medium": "normal",
+    "high": "high",
+}
 LANE_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_lane"
 PLANE_CAP_KEY = "plane_caps"
 PLANES = frozenset({"cloud", "remote", "vm", "local"})
@@ -110,6 +125,52 @@ ROUTE_ITEM_KEYS = ( "placement", "agent", "family", "model", "effort", "account"
     "reject_codes", "decided_by", )
 
 _NULLABLE_TEXT = {"any_of": [{"type": "str"}, {"type": "null"}]}
+_TIER_ENUM = {"type": "str", "enum": frozenset(COMPLEXITY_CLASSES)}
+_STICKINESS_OBJ = {
+    "type": "dict",
+    "keys": {},
+    "optional": {
+        "spec_revision": TEXT,
+        "excluded_writer_families": {"type": "list", "item": TEXT},
+        "min_tier": _TIER_ENUM,
+        "min_model_tier": _TIER_ENUM,
+    },
+}
+_EXTENDED_RATING = {
+    **RATING,
+    "optional": {
+        **RATING.get("optional", {}),
+        "tier": _TIER_ENUM,
+        "model_tier": _TIER_ENUM,
+    },
+}
+_EXTENDED_ROUTING = {
+    **ROUTING,
+    "keys": {
+        **ROUTING["keys"],
+        "ratings": {**ROUTING["keys"]["ratings"], "item": _EXTENDED_RATING},
+    },
+    "optional": {
+        **ROUTING.get("optional", {}),
+        "state_machine_paths": {"type": "list", "item": TEXT},
+        "model_tiers": {"type": "map", "key": TEXT, "value": _TIER_ENUM},
+    },
+}
+_EXTENDED_NODE = {
+    **NODE,
+    "optional": {
+        **NODE.get("optional", {}),
+        "owned_files": {"type": "list", "item": TEXT},
+        "est_lines": INTEGER,
+        "kind": {"any_of": [TEXT, {"type": "list", "item": TEXT, "min": 1}]},
+        "excluded_writer_families": {"type": "list", "item": TEXT},
+        "min_tier": _TIER_ENUM,
+        "min_model_tier": _TIER_ENUM,
+        "spec_revision": TEXT,
+        "writer_stickiness": _STICKINESS_OBJ,
+        "prior_writer_stickiness": _STICKINESS_OBJ,
+    },
+}
 _LANE = { "any_of": [ {**branch, "optional": {**branch.get("optional", {}), "paused_until": _NULLABLE_TEXT}}
         for branch in LANE["any_of"] ] }
 _LANES = { **LANES, "keys": { **LANES["keys"], "lanes": {**LANES["keys"]["lanes"], "item": _LANE}, }, }
@@ -252,10 +313,387 @@ def _plane_of(placement):
             return name
     return low
 
-def _weekly_behind(account):
+def _weekly_band(account):
+    """Return (weekly_low_or_unknown, weekly_unknown) from account's 7d window."""
     windows = account.get("windows") if isinstance(account, dict) else None
     weekly = windows.get("7d") if isinstance(windows, dict) else None
-    return _is_finite_number(weekly) and weekly < 20
+    if not _is_nonneg_finite_number(weekly):
+        return True, True
+    return weekly < 20, False
+
+def _weekly_behind(account):
+    return _weekly_band(account)[0]
+
+_CATALOG_TIER_CACHE = {}
+
+def _parse_tier(value):
+    if type(value) is str and value in COMPLEXITY_ORDER:
+        return COMPLEXITY_ORDER[value]
+    return None
+
+def _norm_rel_path(path):
+    cleaned = _norm_str(path)
+    if cleaned is None:
+        return None
+    norm = cleaned.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+def _path_matches_pattern(owned, pattern):
+    owned_norm = _norm_rel_path(owned)
+    pat_norm = _norm_rel_path(pattern)
+    if owned_norm is None or pat_norm is None:
+        return False
+    owned_clean = owned_norm.rstrip("/")
+    pat_clean = pat_norm.rstrip("/")
+    if not owned_clean or not pat_clean:
+        return False
+    if owned_clean == pat_clean:
+        return True
+    if pat_norm.endswith("/") and (owned_clean == pat_clean or owned_clean.startswith(pat_clean + "/")):
+        return True
+    if pat_clean.endswith("/**"):
+        prefix = pat_clean[:-3].rstrip("/")
+        if not prefix or owned_clean == prefix or owned_clean.startswith(prefix + "/"):
+            return True
+    if owned_clean.endswith("/**"):
+        prefix = owned_clean[:-3].rstrip("/")
+        if not prefix or pat_clean == prefix or pat_clean.startswith(prefix + "/"):
+            return True
+    return fnmatch.fnmatchcase(owned_clean, pat_clean) or fnmatch.fnmatchcase(pat_clean, owned_clean)
+
+def _extract_state_machine_paths(config, explicit_paths=None):
+    raw = explicit_paths
+    if raw is None and isinstance(config, Mapping):
+        routing = config.get("routing") if isinstance(config.get("routing"), Mapping) else config
+        if isinstance(routing, Mapping) and "state_machine_paths" in routing:
+            raw = routing["state_machine_paths"]
+    if raw is None:
+        return (), True
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return None, False
+    out = []
+    for item in raw:
+        norm = _norm_str(item)
+        if norm is None:
+            return None, False
+        out.append(norm)
+    return tuple(out), True
+
+def _extract_est_lines(node):
+    has_direct = "est_lines" in node
+    direct = node.get("est_lines")
+    if has_direct and not _count_ok(direct):
+        return None, False
+    size_val = None
+    has_size_est = False
+    if "size" in node:
+        size = node.get("size")
+        if not isinstance(size, Mapping):
+            return None, False
+        if "estimate_lines" in size:
+            has_size_est = True
+            size_val = size.get("estimate_lines")
+            if not _count_ok(size_val):
+                return None, False
+        elif "est_lines" in size:
+            has_size_est = True
+            size_val = size.get("est_lines")
+            if not _count_ok(size_val):
+                return None, False
+    if has_direct and has_size_est:
+        return (direct, True) if direct == size_val else (None, False)
+    if has_direct:
+        return direct, True
+    if has_size_est:
+        return size_val, True
+    return None, False
+
+def classify_complexity(node, config=None, *, state_machine_paths=None):
+    """Closed S/M/L complexity classifier for a node (missing/invalid inputs mean L)."""
+    if not isinstance(node, Mapping):
+        return "L"
+    sm_paths, sm_ok = _extract_state_machine_paths(config, state_machine_paths)
+    if not sm_ok:
+        return "L"
+    raw_risk = node.get("risk") if "risk" in node else None
+    if type(raw_risk) is not str or raw_risk not in _ROUTE_RISK_TO_EFFORT:
+        return "L"
+    if raw_risk == "high":
+        return "L"
+    if "kind" in node:
+        raw_kind = node.get("kind")
+        if type(raw_kind) is str:
+            if _norm_str(raw_kind) is None or raw_kind == "multi_file":
+                return "L"
+        elif isinstance(raw_kind, (list, tuple, set, frozenset)):
+            if not raw_kind or any(_norm_str(item) is None for item in raw_kind) or "multi_file" in raw_kind:
+                return "L"
+        else:
+            return "L"
+    if "work_kinds" in node:
+        wk_err, wk_set = _validate_work_kinds(node)
+        if wk_err is not None or "multi_file" in wk_set:
+            return "L"
+    est_lines, est_ok = _extract_est_lines(node)
+    if not est_ok or est_lines is None or est_lines > 350:
+        return "L"
+    if "owned_files" not in node:
+        return "L"
+    raw_files = node.get("owned_files")
+    if not isinstance(raw_files, (list, tuple)) or not raw_files:
+        return "L"
+    owned_files = []
+    for item in raw_files:
+        norm = _norm_str(item)
+        if norm is None:
+            return "L"
+        owned_files.append(norm)
+    if len(owned_files) >= 3:
+        return "L"
+    if sm_paths and any(_path_matches_pattern(path, pat) for path in owned_files for pat in sm_paths):
+        return "L"
+    if raw_risk == "medium" or len(owned_files) == 2 or est_lines > 100:
+        return "M"
+    return "S"
+
+def _tier_from_catalog_entry(entry):
+    if not isinstance(entry, Mapping):
+        return None
+    if "tier" in entry and entry["tier"] is not None:
+        return _parse_tier(entry["tier"])
+    best_for = entry.get("best_for")
+    avoid_for = entry.get("avoid_for")
+    if not isinstance(best_for, list) or not isinstance(avoid_for, list):
+        return None
+    best_set, avoid_set = set(best_for), set(avoid_for)
+    if "block_impl" in best_set and "block_impl" not in avoid_set:
+        return COMPLEXITY_ORDER["L"]
+    if "implement" in best_set and "implement" not in avoid_set:
+        return COMPLEXITY_ORDER["M"]
+    if "implement" not in avoid_set and "block_impl" in avoid_set:
+        aa_vals = [
+            ev.get("value") for ev in (entry.get("evidence") or ())
+            if isinstance(ev, Mapping)
+            and ev.get("benchmark") == "Artificial Analysis Intelligence Index"
+            and _is_finite_number(ev.get("value"))
+        ]
+        if aa_vals and max(aa_vals) >= 50:
+            return COMPLEXITY_ORDER["M"]
+    return COMPLEXITY_ORDER["S"]
+
+def _tiers_from_catalog_entries(entries):
+    if not isinstance(entries, list) or not entries:
+        return None
+    tiers = {}
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            return None
+        model = _norm_str(entry.get("model"))
+        tier = _tier_from_catalog_entry(entry)
+        if model is None or tier is None:
+            return None
+        prev = tiers.get(model)
+        tiers[model] = tier if prev is None else max(prev, tier)
+    return tiers
+
+def _load_catalog_model_tiers(catalog_path=None):
+    path = Path(catalog_path) if catalog_path is not None else default_catalog_path()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {}
+        cache_key = (str(path), st.st_mtime_ns, st.st_size)
+        cached = _CATALOG_TIER_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            fd = None
+            data = json.load(stream, object_pairs_hook=unique_object)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    finally:
+        if fd is not None:
+            os.close(fd)
+    tiers = _tiers_from_catalog_entries(data) or {}
+    _CATALOG_TIER_CACHE.clear()
+    _CATALOG_TIER_CACHE[cache_key] = tiers
+    return tiers
+
+def _resolve_model_tiers_map(config, catalog_path=None):
+    if isinstance(config, Mapping) and "catalog" in config:
+        cat_tiers = _tiers_from_catalog_entries(config.get("catalog"))
+        if cat_tiers is None:
+            return None, False, False
+        base = dict(cat_tiers)
+    else:
+        base = dict(_load_catalog_model_tiers(catalog_path))
+    routing = (config.get("routing") if isinstance(config, Mapping) and isinstance(config.get("routing"), Mapping)
+               else (config if isinstance(config, Mapping) else {}))
+    explicit = False
+    if isinstance(routing, Mapping) and "model_tiers" in routing:
+        raw_map = routing.get("model_tiers")
+        if not isinstance(raw_map, Mapping):
+            return None, False, False
+        explicit = True
+        for model_name, raw_tier in raw_map.items():
+            norm_m, parsed_t = _norm_str(model_name), _parse_tier(raw_tier)
+            if norm_m is None or parsed_t is None:
+                return None, False, False
+            base[norm_m] = parsed_t
+    return base, explicit, True
+
+def model_tier_from_catalog(model, config=None, *, rating=None, catalog_path=None):
+    """Return model tier ('S'/'M'/'L') from rating override, config model_tiers, or catalog; else None."""
+    if isinstance(rating, Mapping):
+        for field in ("tier", "model_tier"):
+            if field in rating and rating[field] is not None:
+                parsed = _parse_tier(rating[field])
+                return _CLASS_BY_ORDER[parsed] if parsed is not None else None
+    norm_model = _norm_str(model)
+    if norm_model is None:
+        return None
+    tier_map, _, ok = _resolve_model_tiers_map(config, catalog_path=catalog_path)
+    if not ok or not tier_map:
+        return None
+    tier = tier_map.get(norm_model)
+    return _CLASS_BY_ORDER[tier] if tier is not None else None
+
+def _parse_writer_family_list(raw):
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return None
+    if any(not _valid_family(item) for item in raw):
+        return None
+    return frozenset(raw)
+
+def _parse_stickiness_obj(raw):
+    if raw is None:
+        return {"spec_revision": None, "excluded_writer_families": frozenset(), "min_tier": None}, True
+    if not isinstance(raw, Mapping):
+        return None, False
+    if not set(raw).issubset({"spec_revision", "excluded_writer_families", "min_tier", "min_model_tier"}):
+        return None, False
+    rev = None
+    if "spec_revision" in raw and raw["spec_revision"] is not None:
+        rev = _norm_str(raw["spec_revision"])
+        if rev is None:
+            return None, False
+    excluded = frozenset()
+    if "excluded_writer_families" in raw:
+        parsed_fams = _parse_writer_family_list(raw["excluded_writer_families"])
+        if parsed_fams is None:
+            return None, False
+        excluded = parsed_fams
+    min_tier = None
+    for field in ("min_tier", "min_model_tier"):
+        if field in raw and raw[field] is not None:
+            parsed_t = _parse_tier(raw[field])
+            if parsed_t is None:
+                return None, False
+            min_tier = parsed_t if min_tier is None else max(min_tier, parsed_t)
+    return {"spec_revision": rev, "excluded_writer_families": excluded, "min_tier": min_tier}, True
+
+def update_writer_stickiness(
+    prior=None,
+    *,
+    spec_revision=None,
+    block_family=None,
+    substantive_block=False,
+    raised_min_tier=None,
+    excluded_writer_families=(),
+):
+    """Monotonically update writer family exclusions and raised min_tier within a spec revision."""
+    prior_parsed, ok = _parse_stickiness_obj(prior)
+    if not ok:
+        raise ValueError("invalid prior writer stickiness")
+    rev = None
+    if spec_revision is not None:
+        rev = _norm_str(spec_revision)
+        if rev is None:
+            raise ValueError("invalid spec_revision")
+    extra_fams = _parse_writer_family_list(excluded_writer_families)
+    if extra_fams is None:
+        raise ValueError("invalid excluded_writer_families")
+    inc_tier = None
+    if raised_min_tier is not None:
+        inc_tier = _parse_tier(raised_min_tier)
+        if inc_tier is None:
+            raise ValueError("invalid raised_min_tier")
+    if block_family is not None and not _valid_family(block_family):
+        raise ValueError("invalid block_family")
+    if type(substantive_block) is not bool:
+        raise ValueError("invalid substantive_block")
+
+    revision_changed = (
+        prior_parsed["spec_revision"] is not None
+        and rev is not None
+        and prior_parsed["spec_revision"] != rev
+    )
+    if revision_changed:
+        eff_rev, fams, eff_tier = rev, set(), None
+    else:
+        eff_rev = rev if rev is not None else prior_parsed["spec_revision"]
+        fams = set(prior_parsed["excluded_writer_families"])
+        eff_tier = prior_parsed["min_tier"]
+
+    fams.update(extra_fams)
+    if substantive_block and block_family is not None:
+        fams.add(block_family)
+    if inc_tier is not None:
+        eff_tier = inc_tier if eff_tier is None else max(eff_tier, inc_tier)
+
+    out = {"excluded_writer_families": sorted(fams)}
+    if eff_rev is not None:
+        out["spec_revision"] = eff_rev
+    if eff_tier is not None:
+        out["min_tier"] = _CLASS_BY_ORDER[eff_tier]
+    return out
+
+def _resolve_node_writer_stickiness(node, extra_stickiness=None):
+    """Extract and monotonically merge writer stickiness from node and optional extra state."""
+    node_rev = None
+    if "spec_revision" in node:
+        node_rev = _norm_str(node.get("spec_revision"))
+        if node_rev is None:
+            return "invalid_writer_stickiness", frozenset(), None
+    node_excl = frozenset()
+    if "excluded_writer_families" in node:
+        parsed_excl = _parse_writer_family_list(node.get("excluded_writer_families"))
+        if parsed_excl is None:
+            return "invalid_excluded_writer_families", frozenset(), None
+        node_excl = parsed_excl
+    node_min_tier = None
+    for field in ("min_tier", "min_model_tier"):
+        if field in node:
+            parsed_t = _parse_tier(node.get(field))
+            if parsed_t is None:
+                return "invalid_min_tier", frozenset(), None
+            node_min_tier = parsed_t if node_min_tier is None else max(node_min_tier, parsed_t)
+
+    sources = []
+    for raw_src in (node.get("prior_writer_stickiness"), node.get("writer_stickiness"), extra_stickiness):
+        if raw_src is None:
+            continue
+        parsed_src, ok = _parse_stickiness_obj(raw_src)
+        if not ok:
+            return "invalid_writer_stickiness", frozenset(), None
+        sources.append(parsed_src)
+
+    eff_excl = set(node_excl)
+    eff_tier = node_min_tier
+    for src in sources:
+        src_rev = src["spec_revision"]
+        if src_rev is not None and node_rev is not None and src_rev != node_rev:
+            continue
+        eff_excl.update(src["excluded_writer_families"])
+        if src["min_tier"] is not None:
+            eff_tier = src["min_tier"] if eff_tier is None else max(eff_tier, src["min_tier"])
+    return None, frozenset(eff_excl), eff_tier
 
 def _positive_count(mapping, key):
     val = mapping.get(key, 0) if isinstance(mapping, Mapping) else 0
@@ -299,8 +737,9 @@ def _normalize_model(model, disabled_models):
 
 def _resolve_rating_effort(effort, risk):
     if isinstance(effort, dict):
-        if isinstance(risk, str) and risk in ALLOWED_RISKS and validate(effort, RISK_EFFORT):
-            return effort[risk], effort["normal"]
+        mapped = _ROUTE_RISK_TO_EFFORT.get(risk) if isinstance(risk, str) else None
+        if mapped is not None and validate(effort, RISK_EFFORT):
+            return effort[mapped], effort["normal"]
         return None, None
     normalized = _normalize_model(effort, ())
     return normalized, normalized
@@ -870,7 +1309,7 @@ class PaidRegister:
     groups: tuple
 
 def parse_paid_register(routing):
-    if not validate(routing, ROUTING) or not isinstance(routing.get("paid_accounts"), dict):
+    if not validate(routing, _EXTENDED_ROUTING) or not isinstance(routing.get("paid_accounts"), dict):
         return None
     if not validate(routing["paid_accounts"], PAID_REGISTER):
         return None
@@ -886,7 +1325,7 @@ def parse_paid_register(routing):
     return PaidRegister(tuple(groups)) if groups else None
 
 def parse_windows_spec(routing):
-    if not validate(routing, ROUTING):
+    if not validate(routing, _EXTENDED_ROUTING):
         return None
     if "account_windows" in routing:
         specs = routing["account_windows"]
@@ -981,7 +1420,7 @@ def parse_stage_register(lanes):
     return StageRegister(tuple((name, entry["placement_constraint"]) for name, entry in indexed.items()))
 
 def parse_node_egress(node, lanes):
-    if not validate(node, NODE) or not validate(lanes, _STAGE_CONFIG) or _has_duplicate_lane_ids(lanes):
+    if not validate(node, _EXTENDED_NODE) or not validate(lanes, _STAGE_CONFIG) or _has_duplicate_lane_ids(lanes):
         return None
     data = node.get("data")
     if not isinstance(data, dict) or data.get("no_model_read") != []:
@@ -1126,7 +1565,7 @@ def _agy_claude_5h_ok(account, config):
     return w5h > threshold
 
 def _build_item(candidate):
-    rating, lane, account, _, norm_model, norm_effort = candidate
+    rating, lane, account, _, norm_model, norm_effort = candidate[:6]
     launch = rating.get("launch_model") if "launch_model" in rating else None
     parsed = parse_qualified_launch_model(launch) if type(launch) is str else None
     include_launch = "launch_model" in rating and not (parsed is not None and not all(parsed))
@@ -1186,7 +1625,7 @@ def _bundle_task_precheck(node, routing):
     return None
 
 def _legal_tuple_to_bundle_candidate(entry, node_work_kinds=frozenset()):
-    rating, lane, account, _remaining, norm_model, _norm_effort = entry
+    rating, lane, account, _remaining, norm_model, _norm_effort = entry[:6]
     metered = rating.get("metered") is True if isinstance(rating, dict) else False
     paid = account.get("paid") is True or metered
     rating_id = rating["id"]
@@ -1350,7 +1789,7 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placemen
 
 def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(),
           review_excluded_families=(), required_reviewer_families=None,
-          placement_constraint=None, inflight_by_plane=None):
+          placement_constraint=None, inflight_by_plane=None, writer_stickiness=None):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -1407,13 +1846,33 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
         node["data"] = {**dict(node.get("data") or {}), "task_local_only": True, "repo_class": "normal"}
 
     risk = node.get("risk", "normal")
-    if not isinstance(risk, str) or risk not in ALLOWED_RISKS:
+    if not isinstance(risk, str) or risk not in _ROUTE_RISK_TO_EFFORT:
         return stop("invalid_risk")
     wk_err, node_work_kinds = _validate_work_kinds(node)
     if wk_err is not None:
         return stop(wk_err)
     routing = config.get("routing") if isinstance(config.get("routing"), dict) else {}
     lanes_cfg = config.get("lanes") if isinstance(config.get("lanes"), dict) else {}
+
+    _, sm_ok = _extract_state_machine_paths(config)
+    if not sm_ok:
+        return stop("invalid_routing_config")
+    model_tiers_map, explicit_model_tiers, tiers_ok = _resolve_model_tiers_map(config)
+    if not tiers_ok:
+        return stop("invalid_routing_config")
+
+    stick_err, writer_excluded, stickiness_min_tier = _resolve_node_writer_stickiness(node, writer_stickiness)
+    if stick_err is not None:
+        return stop(stick_err)
+    if node_type == "implement":
+        base_class = classify_complexity(node, config)
+        base_min_tier = COMPLEXITY_ORDER[base_class]
+        effective_min_tier = base_min_tier if stickiness_min_tier is None else max(base_min_tier, stickiness_min_tier)
+        enforce_writer_tier = True
+    else:
+        effective_min_tier = stickiness_min_tier
+        enforce_writer_tier = stickiness_min_tier is not None
+        writer_excluded = frozenset()
 
     constraint_err, constraint = _resolve_stage_constraint(node, lanes_cfg)
     if constraint_err is not None:
@@ -1430,7 +1889,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
         return stop("invalid_launch_model", [_row(name, "invalid_launch_model") for name in invalid])
     if unqualified := _unqualified_for_node(routing, lanes_cfg, node_type):
         return stop("launch_model_unqualified", [_row(name, "launch_model_unqualified") for name in unqualified])
-    rating_work_kinds_map, invalid_work_kind_ratings = {}, []
+    rating_work_kinds_map, rating_tier_overrides, invalid_work_kind_ratings = {}, {}, []
     for idx, rating in enumerate(ratings):
         if not isinstance(rating, dict):
             continue
@@ -1439,6 +1898,12 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             invalid_work_kind_ratings.append(_row(_norm_str(rating.get("id")) or f"ratings[{idx}]", r_wk_err))
         else:
             rating_work_kinds_map[idx] = r_wk
+        for tfield in ("tier", "model_tier"):
+            if tfield in rating:
+                parsed_rt = _parse_tier(rating.get(tfield))
+                if parsed_rt is None:
+                    return stop("invalid_routing_config")
+                rating_tier_overrides[idx] = parsed_rt
     if invalid_work_kind_ratings:
         return stop("invalid_work_kinds", invalid_work_kind_ratings)
 
@@ -1547,6 +2012,24 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             derived_family = infer_family_from_model(norm_model)
             lineage_reason = ("unknown_model" if derived_family is None else
                               "family_mismatch" if derived_family != rating_family else None)
+        writer_inferred_family = (
+            infer_family_from_model(norm_model)
+            if node_type == "implement" and writer_excluded and norm_model is not None else None
+        )
+        rating_model_tier = rating_tier_overrides.get(idx)
+        if rating_model_tier is None and norm_model is not None:
+            rating_model_tier = model_tiers_map.get(norm_model)
+        bundle_reviewer_only = bundle_assign and "writer" not in (rating.get("roles") or ())
+        below_min_tier = False
+        tier_excess = 0
+        if enforce_writer_tier and effective_min_tier is not None and not bundle_reviewer_only:
+            if rating_model_tier is not None:
+                if rating_model_tier < effective_min_tier:
+                    below_min_tier = True
+                else:
+                    tier_excess = rating_model_tier - effective_min_tier
+            elif stickiness_min_tier is not None or explicit_model_tiers:
+                below_min_tier = True
 
         for lane in lane_list:
             if not isinstance(lane, dict) or _norm_str(lane.get("agent")) != rating_agent:
@@ -1566,6 +2049,9 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                     or rating_group is None) else None,
                 lambda: "invalid_family" if not _valid_family(rating_family) else None,
                 lambda: "writer_family" if rating_family in forbidden else None,
+                lambda: "excluded_writer_family" if (
+                    not bundle_reviewer_only
+                    and (rating_family in writer_excluded or writer_inferred_family in writer_excluded)) else None,
                 lambda: "work_kind_mismatch" if (
                     node_work_kinds and rating_work_kinds and node_work_kinds.isdisjoint(rating_work_kinds)) else None,
                 lambda: "agent_placement_banned" if _placement_banned(rating_agent, lane.get("placement"), routing) else None,
@@ -1576,7 +2062,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 plane_capped = (plane not in ("", "local") and type(plane_caps.get(plane)) is int
                                 and _positive_count(plane_loads, plane) >= plane_caps[plane])
                 reason = ("lane_inflight_cap" if lane_capped else "plane_inflight_cap" if plane_capped else
-                          remote_dispatch_exclusion(rating_agent, lane.get("placement"), orca_config=orca_remote_cfg))
+                          remote_dispatch_exclusion(rating_agent, lane.get("placement"), orca_config=orca_remote_cfg)
+                          or ("below_min_tier" if below_min_tier else None))
             if reason:
                 excluded.append(_row(label, reason))
                 continue
@@ -1621,6 +2108,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                         acct_name is None or acct_name in invalid_accounts or _reading_identity_bad(account)
                         or acct_name == "unknown" or _family_unhashable(acct_family)) else None,
                     lambda: "writer_family" if acct_family in forbidden or derived_family in forbidden else None,
+                    lambda: "excluded_writer_family" if (
+                        not bundle_reviewer_only and acct_family in writer_excluded) else None,
                     lambda: "account_family_mismatch" if (
                         not _valid_family(acct_family) or acct_family != rating_family) else None,
                     lambda: lineage_reason,
@@ -1643,11 +2132,11 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 if acct_reason:
                     excluded.append(_row(entry_label, acct_reason))
                     if acct_reason == "local_capacity":
-                        local_capacity_blocked.append((rating, lane, account, remaining, norm_model, norm_effort))
+                        local_capacity_blocked.append((rating, lane, account, remaining, norm_model, norm_effort, tier_excess))
                     continue
 
                 pair_survived = True
-                candidates.append((rating, lane, account, remaining, norm_model, norm_effort))
+                candidates.append((rating, lane, account, remaining, norm_model, norm_effort, tier_excess))
 
             if not direct and fresh and not pair_survived and lineage_reason is None:
                 permitted = [ a for a in lane_accounts
@@ -1668,17 +2157,56 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             return raw / 1
         return raw / cap if type(cap) is int and cap > 0 else math.inf
 
+    def _lane_load_ratio(lid, plane):
+        cap = lane_caps.get(lid) if lid in lane_caps else (
+            plane_caps.get(plane) if isinstance(plane_caps, Mapping) else None
+        )
+        if cap is None:
+            cap = 1
+        if type(cap) is not int or cap <= 0:
+            return math.inf
+        in_lane = _positive_count(lane_inflight, lid)
+        if not lane_inflight and isinstance(inflight_by_plane, Mapping):
+            raw_plane = inflight_by_plane.get(plane, 0)
+            if type(raw_plane) is int and raw_plane > 0:
+                return raw_plane / cap
+        return in_lane / cap
+
     def _rank_key(cand):
-        rating, lane, account, remaining = cand[0], cand[1], cand[2], cand[3]
+        rating, lane, account, remaining, _norm_model, _norm_effort, cand_tier_excess = cand
         lid = lane.get("id", "")
         plane = _plane_of(lane.get("placement"))
-        # Plane load ratio ranks before static lane_priority so a less-loaded plane
-        # is chosen across planes (least-loaded spreading; owner requirement R:1376).
+        weekly_low_or_unk, weekly_unk = _weekly_band(account)
+        rem_known = _is_finite_number(remaining)
+        unknown_in_band = weekly_unk or not rem_known
+        neg_rem = -remaining if rem_known else math.inf
+        if node_type == "implement":
+            return (
+                weekly_low_or_unk,
+                account.get("paid") is True,
+                cand_tier_excess,
+                _lane_load_ratio(lid, plane),
+                unknown_in_band,
+                neg_rem,
+                _work_kind_rank(rating, node_work_kinds),
+                lid,
+                account.get("account", ""),
+                rating.get("id", ""),
+            )
         return (
-            account.get("paid") is True, plane == "local", _work_kind_rank(rating, node_work_kinds),
-            _weekly_behind(account), _plane_ratio(plane), _priority(rating), _priority(lane),
-            -remaining if _is_finite_number(remaining) else math.inf, account.get("account", ""),
-            _positive_count(lane_inflight, lid), lid, rating.get("id", ""),
+            account.get("paid") is True,
+            plane == "local",
+            _work_kind_rank(rating, node_work_kinds),
+            weekly_low_or_unk,
+            _plane_ratio(plane),
+            _priority(rating),
+            _priority(lane),
+            unknown_in_band,
+            neg_rem,
+            account.get("account", ""),
+            _positive_count(lane_inflight, lid),
+            lid,
+            rating.get("id", ""),
         )
 
     candidates.sort(key=_rank_key)
