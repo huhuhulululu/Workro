@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "f1a87bbc0e33633e76d128bf424e8f35ad97362b",
+  "tip": "6ea98781b168b4df3ca0fa32e2646418c07aa4c1",
+  "diff_sha256": "72eb6177b475a12fa3f5592c3d6908f5e520513ed224efcd115a6e6dc5fd0130",
+  "verdict": "Reject. src/workro/lane_contract.py:82 accepts a write-shaped mapping with an explicit kind of other, while the equivalent Receipt instance is rejected at line 38. Reconciliation can therefore count the malformed mapping as done. src/workro/lane_contract.py:144 accepts a non-string cleanup_signal, such as collections.UserString(\"SIGTERM\"), and marks that lane eligible to go live."
+}
