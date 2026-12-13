@@ -82,11 +82,12 @@ def _py(code: str) -> List[str]:
     return [PY, "-c", code]
 
 
-def _high_risk_evidence(ledger, writer, info, models, *, verdict_override=None, unrelated=False, secondary_role="blind_secondary"):
+def _high_risk_evidence(ledger, writer, info, models, *, verdict_override=None, unrelated=False, secondary_role="blind_secondary",
+                        risk="high", review_diff=None):
     repo = "owner/demo-repo"
     writer_model = "gpt-5.4"
     ledger.append_many([
-        {"type": "handover", "node": writer, "node_type": "implement", "repo": repo, "risk": "high",
+        {"type": "handover", "node": writer, "node_type": "implement", "repo": repo, "risk": risk,
          "graph": json.dumps({"item_ref": writer, "kind": "implement", "source": {"plan_sha256": "a" * 64, "approval": "approval-1"}})},
         {"type": "graph_accepted", "node": writer},
     ])
@@ -101,13 +102,13 @@ def _high_risk_evidence(ledger, writer, info, models, *, verdict_override=None, 
         nid = f"review-{i}"
         role = ("blind_primary", secondary_role)[i]
         ledger.append_many([
-            {"type": "handover", "node": nid, "node_type": "review", "repo": repo, "risk": "high",
+            {"type": "handover", "node": nid, "node_type": "review", "repo": repo, "risk": risk,
              "graph": json.dumps({"item_ref": nid, "kind": "review", "review_role": role})},
             {"type": "graph_accepted", "node": nid, "writer_node_id": "unrelated-writer" if unrelated and i else writer},
         ])
         path = Path(exec_local.verdict_path_for(ledger.state_dir, nid, nid, 1))
         path.parent.mkdir(parents=True, exist_ok=True)
-        verdict = {"repo": repo, "base": info["base"], "tip": info["tip"], "diff_sha256": info["diff_sha"], "verdict": "approve"}
+        verdict = {"repo": repo, "base": info["base"], "tip": info["tip"], "diff_sha256": review_diff or info["diff_sha"], "verdict": "approve"}
         if i and verdict_override:
             verdict.update(verdict_override)
         path.write_text(json.dumps(verdict))
@@ -192,6 +193,20 @@ class RemoteAcceptGuardTests(unittest.TestCase):
                     event = ledger.read_events()[-1]
                     self.assertEqual(event["review_nodes"], ["review-0", "review-1"])
                     self.assertEqual(event["review_families"], ["anthropic", "google"])
+
+    def test_normal_risk_review_diff_sha_is_checked_against_snapshot(self):
+        # A valid-hex but wrong review diff_sha256 must not reach an accept, whatever the risk tier.
+        for case, review_diff, reason in (("wrong", "f" * 64, "diff_sha_mismatch"), ("match", None, None)):
+            with self.subTest(case=case):
+                root, info, harness, ledger = self._setup()
+                _high_risk_evidence(ledger, "run-impl", info, [_ANTHROPIC], risk="normal", review_diff=review_diff)
+                result = self._call(root, info, harness, ledger)
+                self.assertTrue(result.decision["diff_sha256_compared"], result.decision)
+                if reason:
+                    self._assert_refused(result, ledger, reason)
+                else:
+                    self.assertTrue(result.accepted, result)
+                    self.assertEqual(ledger.read_events()[-1]["diff_sha256"], info["diff_sha"])
 
     def test_high_risk_handover_takes_precedence_over_submit_risk(self):
         with tempfile.TemporaryDirectory() as state_dir:
@@ -509,6 +524,20 @@ class OpenRemotePRTests(unittest.TestCase):
                 accepted = accept._remote_decision("ok", base_sha=self.info["base"], tip_sha=self.info["tip"],
                                                    diff_sha256=self.info["diff_sha"], changed_files=1,
                                                    review_nodes=["review-0", "review-1"], review_families=["anthropic", "google"])
+                self.assertIsNotNone(accept.record_remote_accept_decision(
+                    self.ledger, node="n-impl", repo="owner/demo-repo", attempt=1, fence=1, result=accepted, timestamp=2))
+                result = self._open()
+                self.assertEqual((result.ok, result.reason), (reason is None, reason))
+                self.assertEqual(sum(call[:3] == ["gh", "pr", "create"] for call in self.gh), int(reason is None))
+
+    def test_normal_risk_open_pr_rebinds_review_diff_sha_to_accept(self):
+        for case, review_diff, reason in (("wrong", "f" * 64, "diff_sha_mismatch"), ("match", None, None)):
+            with self.subTest(case=case):
+                self.ledger = Ledger(str(self.root / f"normal-{case}"))
+                self.gh.clear()
+                _high_risk_evidence(self.ledger, "n-impl", self.info, [_ANTHROPIC], risk="normal", review_diff=review_diff)
+                accepted = accept._remote_decision("ok", base_sha=self.info["base"], tip_sha=self.info["tip"],
+                                                   diff_sha256=self.info["diff_sha"], changed_files=1)
                 self.assertIsNotNone(accept.record_remote_accept_decision(
                     self.ledger, node="n-impl", repo="owner/demo-repo", attempt=1, fence=1, result=accepted, timestamp=2))
                 result = self._open()
