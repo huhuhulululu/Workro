@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "f1a87bbc0e33633e76d128bf424e8f35ad97362b",
+  "tip": "ea6bef7631df0ea55d66dc8a96dd6bae605ddf45",
+  "diff_sha256": "8c914c0e3e72d3461de095b7c203b2a8fd5de2088516d28eefe6131a06d6fbbf",
+  "verdict": "Reject. src/workro/lane_contract.py:83 and :86 and :113 trust public dataclass instances without validating their fields. A Receipt with an unknown kind or outcome, an invalid head SHA, or a fractional finished_at binds successfully and marks an attempt done. At :51 and :118, a Lease with an empty plane and holder is treated as live and marks the attempt running. Apply the same field validation to instances and mappings. At :126, a receipt Mapping whose get raises causes the outer handler at :134 to discard every classification, even when a valid receipt was already processed. Handle unreadable receipt rows individually so valid attempts and receipts still reconcile."
+}
