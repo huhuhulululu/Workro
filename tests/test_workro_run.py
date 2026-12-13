@@ -593,7 +593,7 @@ class WorkroRunDriverTests(unittest.TestCase):
                               capture_output=True, text=True, timeout=25)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         db = json.loads((self.state_dir / "stub-db.json").read_text())
-        metadata = json.loads((self.state_dir / "runs" / "planner" / "metadata.json").read_text())
+        metadata = json.loads((self.state_dir / "run-metadata.json").read_text())
         self.assertEqual(metadata["manifest_node_map"], {"outputs": "planner-1-impl", "inputs": "planner-2-impl"})
         for runtime_node in metadata["manifest_node_map"].values():
             self.assertEqual(db["handovers"][runtime_node]["base_sha"], self.base_sha)
