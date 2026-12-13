@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from workro import plan_check, scopecheck
 from workro.export import _parse_timestamp
+from workro.scheduler import is_unconfirmed_writer_receipt
 
 SCHEMA_VERSION = "w4-manifest-v1"
 EXPECTED_TASK_COUNT = 10
@@ -43,6 +44,19 @@ _REJECT_REVIEW_VERDICTS = frozenset({"reject", "unparseable", "missing", "late"}
 _PASSING_DEPLOY_STATUSES = frozenset({"deployed", "succeeded", "success", "ok", "completed"})
 _GIT_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _QUOTA_REASON_TOKENS = ("zero_quota", "quota", "exhausted")
+_BARE_PLANE_TOKENS = frozenset(
+    {
+        "aanao",
+        "remote",
+        "remote-a",
+        "vm",
+        "claude_cloud",
+        "claude-cloud",
+        "agy_cloud",
+        "agy-cloud",
+        "local",
+    }
+)
 _GIT_ENV_STRIP = frozenset(
     {
         "GIT_DIR",
@@ -910,6 +924,32 @@ def _check_i3(
     return _invariant_result(True, None, evidence)
 
 
+def _is_terminal_worker_receipt(
+    ev: Mapping[str, Any],
+    sub_ev: Mapping[str, Any],
+    following_events: Sequence[Mapping[str, Any]] = (),
+) -> bool:
+    """Return True only when ev is a verified terminal receipt closing sub_ev."""
+    if ev.get("type") != "receipt":
+        return False
+    state = ev.get("state")
+    status = ev.get("status")
+    if state in ("before_submit_point", "retryable_failed", "writer_unconfirmed"):
+        return False
+    if status in ("before_submit_point", "submit_not_started", "backpressure"):
+        return False
+    ec = ev.get("exit_code")
+    if status == "completed" and state in (None, "completed"):
+        return ec is None or (_is_strict_int(ec) and ec == 0)
+    if is_unconfirmed_writer_receipt(ev, sub_ev, following_events=following_events):
+        return False
+    if status == "needs_human" and state in (None, "needs_human"):
+        return True
+    if status == "failed" and state in (None, "failed"):
+        return ec is None or (_is_strict_int(ec) and ec != 0)
+    return False
+
+
 def _extract_verified_worker_intervals(
     task_ids: Sequence[str],
     events_by_task: Mapping[str, Sequence[Mapping[str, Any]]],
@@ -918,7 +958,8 @@ def _extract_verified_worker_intervals(
     intervals: List[_WorkerInterval] = []
     for tid in task_ids:
         pending: List[Tuple[Mapping[str, Any], float, str, str, int, str]] = []
-        for ev in events_by_task.get(tid, ()):
+        evs = events_by_task.get(tid, ())
+        for ev_idx, ev in enumerate(evs):
             etype = ev.get("type")
             if etype == "submit":
                 if ev.get("status") not in (None, "submitted") or ev.get("state") not in (None, "submitted"):
@@ -939,14 +980,15 @@ def _extract_verified_worker_intervals(
                     "detail": "unknown_submitted event present",
                 }
             elif etype == "receipt":
-                if ev.get("state") == "before_submit_point" or ev.get("status") == "before_submit_point":
+                if ev.get("state") in ("before_submit_point", "retryable_failed", "writer_unconfirmed"):
                     continue
-                if ev.get("status") == "backpressure" and ev.get("state") != "retryable_failed":
+                if ev.get("status") in ("before_submit_point", "submit_not_started", "backpressure"):
                     continue
                 rec_node = _clean_str(ev.get("node")) or tid
                 rec_att = ev.get("attempt") if _is_strict_int(ev.get("attempt")) else None
                 rec_ref = _clean_str(ev.get("sample_ref"))
                 rec_fence = ev.get("fence") if _is_strict_int(ev.get("fence")) else None
+                following = evs[ev_idx + 1 :]
                 matched_idx: Optional[int] = None
                 for idx, (sub_ev, _ts, sub_node, _nt, sub_att, _pl) in enumerate(pending):
                     if sub_node != rec_node:
@@ -958,6 +1000,8 @@ def _extract_verified_worker_intervals(
                         continue
                     sub_fence = sub_ev.get("fence") if _is_strict_int(sub_ev.get("fence")) else None
                     if sub_fence is not None and rec_fence is not None and sub_fence != rec_fence:
+                        continue
+                    if not _is_terminal_worker_receipt(ev, sub_ev, following):
                         continue
                     matched_idx = idx
                     break
@@ -1142,6 +1186,32 @@ def _is_quota_reason(reason: Any) -> bool:
     return any(tok in low for tok in _QUOTA_REASON_TOKENS)
 
 
+def _next_same_node_submit(
+    ev: Mapping[str, Any],
+    following_events: Sequence[Mapping[str, Any]],
+) -> Optional[Mapping[str, Any]]:
+    """Return the first valid subsequent submit event for the same node and role as ev."""
+    ev_node = _clean_str(ev.get("node"))
+    ev_nt = _clean_str(ev.get("node_type")) or ("review" if _is_review_node(ev) else "implement")
+    ev_ts = _parse_ts_seconds(ev.get("timestamp"))
+    for later in following_events:
+        if later.get("type") != "submit":
+            continue
+        if later.get("status") not in (None, "submitted") or later.get("state") not in (None, "submitted"):
+            continue
+        sub_node = _clean_str(later.get("node"))
+        sub_nt = _clean_str(later.get("node_type")) or ("review" if _is_review_node(later) else "implement")
+        if sub_nt != ev_nt:
+            continue
+        if ev_node is not None and sub_node is not None and sub_node != ev_node:
+            continue
+        sub_ts = _parse_ts_seconds(later.get("timestamp"))
+        if ev_ts is not None and sub_ts is not None and sub_ts < ev_ts:
+            continue
+        return later
+    return None
+
+
 def _find_zero_quota_fallbacks(
     task_ids: Sequence[str],
     events_by_task: Mapping[str, Sequence[Mapping[str, Any]]],
@@ -1149,7 +1219,7 @@ def _find_zero_quota_fallbacks(
     fallbacks: List[Dict[str, Any]] = []
     for tid in task_ids:
         evs = events_by_task.get(tid, ())
-        # Mechanism 1: route event with quota-exhausted excluded candidate followed by submit on fallback.
+        # Mechanism 1: route event with quota-exhausted excluded candidate followed by same-node submit on fallback.
         for idx, ev in enumerate(evs):
             if ev.get("type") != "route":
                 continue
@@ -1165,37 +1235,47 @@ def _find_zero_quota_fallbacks(
                 continue
             routed_lane = _clean_str(ev.get("lane"))
             routed_place = _canonical_plane(ev.get("placement")) or _clean_str(ev.get("placement"))
-            # Confirm a subsequent submit actually ran on a fallback target.
-            for later in evs[idx + 1 :]:
-                if later.get("type") != "submit":
-                    continue
-                sub_place = _canonical_plane(later.get("placement")) or _clean_str(later.get("placement"))
-                sub_lane = _clean_str(later.get("lane"))
-                cand_names = {c for item in quota_excl for c in (_clean_str(item.get("cand")),) if c is not None}
-                cand_planes = {p for item in quota_excl for p in (_canonical_plane(item.get("cand")),) if p is not None}
-                lane_different = sub_lane is not None and sub_lane not in cand_names
-                place_different = (
-                    sub_place is not None
-                    and sub_place not in cand_planes
-                    and sub_place not in cand_names
+            later = _next_same_node_submit(ev, evs[idx + 1 :])
+            if later is None:
+                continue
+            sub_place = _canonical_plane(later.get("placement")) or _clean_str(later.get("placement"))
+            sub_lane = _clean_str(later.get("lane"))
+            cand_names = {c for item in quota_excl for c in (_clean_str(item.get("cand")),) if c is not None}
+            cand_planes = {p for item in quota_excl for p in (_canonical_plane(item.get("cand")),) if p is not None}
+            bare_excl_planes = {
+                p
+                for item in quota_excl
+                for c in (_clean_str(item.get("cand")),)
+                if c is not None and c.lower() in _BARE_PLANE_TOKENS
+                for p in (_canonical_plane(c),)
+                if p is not None
+            }
+            if sub_lane is not None and sub_lane in cand_names:
+                continue
+            if sub_place is not None and sub_place in bare_excl_planes:
+                continue
+            lane_different = sub_lane is not None and sub_lane not in cand_names
+            place_different = (
+                sub_place is not None
+                and sub_place not in cand_planes
+                and sub_place not in cand_names
+            )
+            if lane_different or place_different:
+                fallbacks.append(
+                    {
+                        "task_id": tid,
+                        "kind": "route_quota_exclusion",
+                        "excluded_candidates": [
+                            {"cand": item.get("cand"), "reason": item.get("reason")}
+                            for item in quota_excl
+                        ],
+                        "fallback_placement": sub_place or routed_place,
+                        "fallback_lane": sub_lane or routed_lane,
+                    }
                 )
-                if (lane_different or place_different) and (sub_lane is None or sub_lane not in cand_names):
-                    fallbacks.append(
-                        {
-                            "task_id": tid,
-                            "kind": "route_quota_exclusion",
-                            "excluded_candidates": [
-                                {"cand": item.get("cand"), "reason": item.get("reason")}
-                                for item in quota_excl
-                            ],
-                            "fallback_placement": sub_place or routed_place,
-                            "fallback_lane": sub_lane or routed_lane,
-                        }
-                    )
-                    break
 
         # Mechanism 2: pre-submit quota failure (dispatch_failed or before_submit_point receipt)
-        # followed by a fallback submit on a different lane or placement.
+        # followed immediately by a same-node fallback submit on a different lane or placement.
         for idx, ev in enumerate(evs):
             etype = ev.get("type")
             is_pre_quota = (
@@ -1204,33 +1284,36 @@ def _find_zero_quota_fallbacks(
                 and (_is_quota_reason(ev.get("reason")) or ev.get("readings_state") == "exhausted")
             ) or (
                 etype == "receipt"
-                and (ev.get("state") == "before_submit_point" or ev.get("status") == "backpressure")
+                and (
+                    ev.get("state") == "before_submit_point"
+                    or (ev.get("status") == "backpressure" and ev.get("state") in (None, "before_submit_point"))
+                )
                 and (_is_quota_reason(ev.get("reason")) or ev.get("readings_state") == "exhausted")
             )
             if not is_pre_quota:
                 continue
             failed_lane = _clean_str(ev.get("lane"))
             failed_place = _canonical_plane(ev.get("placement")) or _clean_str(ev.get("placement"))
-            for later in evs[idx + 1 :]:
-                if later.get("type") != "submit":
-                    continue
-                sub_lane = _clean_str(later.get("lane"))
-                sub_place = _canonical_plane(later.get("placement")) or _clean_str(later.get("placement"))
-                diff_lane = failed_lane is not None and sub_lane is not None and sub_lane != failed_lane
-                diff_place = failed_place is not None and sub_place is not None and sub_place != failed_place
-                if diff_lane or diff_place:
-                    fallbacks.append(
-                        {
-                            "task_id": tid,
-                            "kind": "pre_submit_quota_fallback",
-                            "failed_lane": failed_lane,
-                            "failed_placement": failed_place,
-                            "reason": ev.get("reason") or ev.get("readings_state"),
-                            "fallback_lane": sub_lane,
-                            "fallback_placement": sub_place,
-                        }
-                    )
-                    break
+            later = _next_same_node_submit(ev, evs[idx + 1 :])
+            if later is None:
+                continue
+            sub_lane = _clean_str(later.get("lane"))
+            sub_place = _canonical_plane(later.get("placement")) or _clean_str(later.get("placement"))
+            same_lane = failed_lane is not None and sub_lane is not None and sub_lane == failed_lane
+            diff_lane = failed_lane is not None and sub_lane is not None and sub_lane != failed_lane
+            diff_place = failed_place is not None and sub_place is not None and sub_place != failed_place
+            if not same_lane and (diff_lane or diff_place):
+                fallbacks.append(
+                    {
+                        "task_id": tid,
+                        "kind": "pre_submit_quota_fallback",
+                        "failed_lane": failed_lane,
+                        "failed_placement": failed_place,
+                        "reason": ev.get("reason") or ev.get("readings_state"),
+                        "fallback_lane": sub_lane,
+                        "fallback_placement": sub_place,
+                    }
+                )
     return fallbacks
 
 
