@@ -2160,6 +2160,60 @@ class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
         code, rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
         self.assertEqual((code, rows[0]["reason"], self.ledger_bytes()), (1, "unknown_submitted", before_bytes))
 
+    def test_release_settles_timed_out_local_worker_start(self):
+        from workro.host_reservations import counts
+
+        self.intake_plan_claim()
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        runner, _ = self.make_runner(worker_start_exc=subprocess.TimeoutExpired(cmd=["orca"], timeout=5))
+        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[1][0]["reason"], "worker_start_timeout")
+        self.assertEqual(counts("local", config_dir=self.config_dir), {"local": {"local": 1}})
+        self.assertEqual(self.invoke("release", "impl-1", "--reason", "verified worker absent")[0], 0)
+        self.assertEqual(counts("local", config_dir=self.config_dir), {})
+        before = self.ledger_bytes()
+        self.assertEqual(self.invoke("release", "impl-1", "--reason", "verified worker absent")[0], 0)
+        self.assertEqual(self.ledger_bytes(), before)
+
+    def test_report_settles_timed_out_local_worker_start(self):
+        from workro.host_reservations import counts
+
+        self.intake_plan_claim()
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        runner, _ = self.make_runner(worker_start_exc=subprocess.TimeoutExpired(cmd=["orca"], timeout=5))
+        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[1][0]["reason"], "worker_start_timeout")
+        self.assertEqual(counts("local", config_dir=self.config_dir), {"local": {"local": 1}})
+        report = {
+            "dispatch_id": self.DISPATCH_ID, "node_id": "impl-1", "task_id": "impl-1",
+            "attempt_id": 1, "fence": 2, "exit_code": 0,
+        }
+        self.report_file.write_text(json.dumps(report), encoding="utf-8")
+        before = self.ledger_bytes()
+        self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[1][0]["reason"], "worker_report_identity_mismatch")
+        self.assertEqual(self.ledger_bytes(), before)
+        report["fence"] = 1
+        self.report_file.write_text(json.dumps(report), encoding="utf-8")
+        self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
+        self.assertEqual(counts("local", config_dir=self.config_dir), {})
+        before = self.ledger_bytes()
+        self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[1][0]["reason"], "already_reported")
+        self.assertEqual(self.ledger_bytes(), before)
+
+    def test_timeout_report_binds_to_dispatch_id_from_partial_stdout(self):
+        from workro.host_reservations import counts
+
+        self.intake_plan_claim()
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        timeout = subprocess.TimeoutExpired(cmd=["orca"], timeout=5, output=f"dispatchId={self.DISPATCH_ID}\n".encode())
+        runner, _ = self.make_runner(worker_start_exc=timeout)
+        result = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[1][0]
+        self.assertEqual((result["reason"], result["dispatch_id"]), ("worker_start_timeout", self.DISPATCH_ID))
+        self.report_file.write_text(json.dumps({"dispatch_id": "ctx_other", "exit_code": 0}), encoding="utf-8")
+        self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[1][0]["reason"], "worker_report_dispatch_id_mismatch")
+        self.assertEqual(counts("local", config_dir=self.config_dir), {"local": {"local": 1}})
+        self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
+        self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
+        self.assertEqual(counts("local", config_dir=self.config_dir), {})
+
     def test_c6_precondition_refusals_write_nothing_and_never_lock_legitimate_attempt(self):
         # 1. Missing lanes.json / local-exec.json refuse with byte-identical ledger.
         self.intake_plan_claim()

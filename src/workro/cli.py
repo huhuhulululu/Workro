@@ -592,6 +592,16 @@ def _call_json(fn, ledger, **kwargs):
     return _emit_result(*fn(ledger=ledger, find_node_context=_find_node_context, **kwargs))
 
 
+def _timed_out_local_worker(events, ledger, node_id, find_context):
+    _, node, scheduler = find_context(events, ledger, node_id)
+    if node is None:
+        return None
+    state = scheduler._replay_locked()["states"][node_id]
+    return workro_dispatch.exec_local.timed_out_worker_start(
+        events, node_id, workro_dispatch.node_task_id(node), state,
+    )
+
+
 def main(argv=None, runner=None, gateway_runner=None):
     parser = _build_parser()
     try:
@@ -762,6 +772,13 @@ def main(argv=None, runner=None, gateway_runner=None):
             with ledger.exclusive_lock():
                 fresh = ledger.read_events()
                 ctx, reason = workro_dispatch.load_node_state(ledger, args.node_id, _find_release_node_context, reject_done=True)
+                if reason == "unknown_submitted":
+                    timed_out = _timed_out_local_worker(fresh, ledger, args.node_id, _find_release_node_context)
+                    if timed_out is not None:
+                        if not args.reason.strip():
+                            return _emit_result(2, {"released": False, "reason": "release_reason_required"})
+                        workro_dispatch.exec_local.release_timed_out_worker_start(ledger, timed_out[1], args.reason.strip())
+                        return _emit_result(0, {"released": True, "node": args.node_id, "slot_released": True})
                 if ctx is None: return _emit_result(1, {"released": False, "reason": reason})
                 inflight, unknown = workro_dispatch._resolve_inflight_entries(fresh)
                 if args.node_id in unknown or any(entry["node"] == args.node_id for entry in inflight):
@@ -873,7 +890,18 @@ def main(argv=None, runner=None, gateway_runner=None):
                 base_sha=args.base_sha, tip_sha=args.tip_sha, diff_sha256=args.diff_sha256, branch=args.branch, lane_override=args.lane,
                 agent_override=args.agent, account_override=args.account, model_override=args.model, timeout_s=args.timeout_s, runner=runner, **extra,
             )
-        if args.command == "report": return _call_json(workro_dispatch.report_node, ledger, node_id=args.node_id, report_file=args.file)
+        if args.command == "report":
+            with ledger.exclusive_lock():
+                code, payload = workro_dispatch.report_node(
+                    ledger=ledger, node_id=args.node_id, report_file=args.file, find_node_context=_find_node_context,
+                )
+                if payload.get("reason") == "unknown_submitted":
+                    timed_out = _timed_out_local_worker(ledger.read_events(), ledger, args.node_id, _find_node_context)
+                    if timed_out is not None:
+                        code, payload = workro_dispatch.exec_local.report_timed_out_worker_start(
+                            ledger, *timed_out, args.file, runner=workro_dispatch.adapt_command_runner(runner),
+                        )
+            return _emit_result(code, payload)
         if args.command == "collect":
             execution, placement, err = remote_dispatch.load_submitted_remote_execution(events, args.node_id)
             if err or execution is None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 from workro.exec_local_config import *
 from workro.accept import _is_path_within_dir as _is_within_dir
+from workro.host_reservations import HostReservationError, count_local_attempts
 
 # ---------- Injectable Runner & Environment Helpers ----------
 
@@ -32,13 +33,15 @@ def default_runner(
     cwd: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
     timeout: Optional[float] = None,
+    pass_fds: Tuple[int, ...] = (),
 ) -> CommandResult:
     """Default subprocess runner used when no fake runner is injected."""
     fsize = _FETCH_RLIMIT_FSIZE.get()
     preexec = _make_fsize_preexec(fsize) if (fsize is not None and resource is not None and hasattr(resource, "RLIMIT_FSIZE")) else None
     proc = subprocess.run(
         list(argv), cwd=cwd, env=dict(env) if env is not None else None, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, preexec_fn=preexec, check=False,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, preexec_fn=preexec,
+        check=False, pass_fds=pass_fds,
     )
     return CommandResult(proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace"))
 
@@ -80,6 +83,13 @@ def _scrubbed_worker_env() -> Dict[str, str]:
 
 
 # ---------- Concurrency / Local Saturation (readings.py) ----------
+
+
+def _count_local_submitted_unsettled(ledger: Ledger) -> Optional[int]:
+    try:
+        return count_local_attempts(ledger.read_events())
+    except (LedgerError, OSError, HostReservationError):
+        return None
 
 
 def check_local_saturation(
@@ -132,7 +142,7 @@ def check_local_saturation(
     if ep >= proc_cap:
         return _sat(False, "external_procs_saturated", "exhausted", aw, ep)
     if ledger is not None and isinstance(soft_workers, int):
-        unsettled = _count_ledger_submitted_unsettled(ledger)
+        unsettled = _count_local_submitted_unsettled(ledger)
         if unsettled is None:
             return _sat(False, "ledger_unreadable", "unknown", aw, ep)
         if unsettled >= soft_workers:
@@ -641,10 +651,16 @@ def _invoke_at_submit_point(
         if check_err is not None:
             return None, _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=check_err)
     _append_write_ahead_claim(ledger, dispatch, lane_cfg, saturation["state"], ts)
+    dispatch_id = None
     try:
         return _invoke_runner(runner, cmd, cwd=cwd, env=env, timeout=timeout_s), None
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         reason = f"{prefix}_timeout"
+        if prefix == "worker_start":
+            output = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else exc.stdout
+            fields = orca_probe.parse_receipt_line(output)
+            if fields is not None and _is_valid_dispatch_id(fields.get("dispatchId")):
+                dispatch_id = fields["dispatchId"]
     except OSError as exc:
         if _is_pre_exec_os_error(exc):
             return None, _emit_before_submit(
@@ -656,7 +672,8 @@ def _invoke_at_submit_point(
         reason = f"{prefix}_runner_error"
     return None, _emit_unknown_submitted(
         ledger, dispatch, ts, submit_point=lane_cfg.submit_point, reason=reason, readings_state=saturation["state"],
-        saturation=saturation, worktree_path=worktree_path, workdir_path=workdir_path, spec_file=spec_file,
+        saturation=saturation, dispatch_id=dispatch_id, worktree_path=worktree_path,
+        workdir_path=workdir_path, spec_file=spec_file,
     )
 
 
