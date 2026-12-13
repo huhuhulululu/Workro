@@ -13,6 +13,8 @@ Never accepts worker artifacts (hands off paths/ids to accept.py).
 
 from __future__ import annotations
 
+from functools import partial
+
 from workro import host_reservations
 from workro.exec_local_worker import *
 from workro.exec_local_report import *
@@ -196,40 +198,12 @@ def _execute_local_locked(
     res_fence = dispatch.fence if dispatch.fence is not None else 1
     tok_digest = hashlib.sha256(
         json.dumps(
-            [os.path.realpath(effective_state_dir), dispatch.task_id, dispatch.node_id, dispatch.attempt_id],
+            [os.path.realpath(ledger.state_dir), dispatch.task_id, dispatch.node_id, dispatch.attempt_id],
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()[:24]
     attempt_token = f"local:{tok_digest}"
-    res_ttl_s = max(eff_timeout_s, host_reservations.DEFAULT_RESERVE_TTL_S)
-    res_ok, res_reason = host_reservations.reserve(
-        "local",
-        "local",
-        attempt_token,
-        res_fence,
-        effective_state_dir,
-        config_dir=eff_config_dir,
-        limits_path=eff_limits_path,
-        now=ts,
-        node_id=dispatch.node_id,
-        task_id=dispatch.task_id,
-        attempt_id=dispatch.attempt_id,
-        reserve_ttl_s=res_ttl_s,
-    )
-    if not res_ok:
-        sat_blocked = dict(sat)
-        sat_blocked.update(
-            ok=False,
-            saturated=True,
-            reason=res_reason or "pool_cap_reached",
-            state="exhausted" if res_reason == "pool_cap_reached" else "unknown",
-        )
-        return _emit_before_submit(
-            ledger, dispatch, ts, status="backpressure", reason=str(res_reason or "pool_cap_reached"),
-            submit_point=lane_cfg.submit_point, readings_state=sat_blocked["state"], saturation=sat_blocked,
-        )
-
-    def _run_reserved() -> ExecutionResult:
+    def _run_reserved(launch_fd: int) -> ExecutionResult:
         nonlocal dispatch
         # 5. Dispatch by node_type: implement/review via Orca or script audit; non-repo via entry script.
         if dispatch.node_type not in NON_REPO_NODE_TYPES:
@@ -274,9 +248,10 @@ def _execute_local_locked(
                         return _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=recheck_rules_err or rule_bundle.RULES_UNREADABLE_REASON)
                     dispatch = replace(dispatch, rules_digest=verified_audit_digest)
                     before_load = load_telemetry.sample_local_load()
+                    audit_runner = runner or partial(default_runner, pass_fds=(launch_fd,))
                     rr = review_entry.run_review(base=dispatch.base_sha, cwd=cwd, findings_file=ff, verdict_file=vf,
                         repo=dispatch.target_repo_key, tip=tip, diff_sha256=diff_sha, config_dir=eff_config_dir,
-                        env=review_env, runner=active_runner, timeout=eff_timeout_s, cmd_prefix=entry_prefix)
+                        env=review_env, runner=audit_runner, timeout=eff_timeout_s, cmd_prefix=entry_prefix)
                 finally:
                     if scratch_root is not None: _scratch_note(_rmtree_scratch(scratch_root, effective_state_dir, forbidden_roots=forbidden_scratch))
                 if rr.status == "refused":
@@ -310,34 +285,137 @@ def _execute_local_locked(
             runner=active_runner, saturation=sat, ts=ts, timeout_s=eff_timeout_s, now_fixed=(now is not None), pre_submit_check=pre_submit_check,
         )
 
+    def _reservation_blocked(reason: str) -> ExecutionResult:
+        blocked = dict(sat, ok=False, saturated=True, reason=reason,
+                       state="exhausted" if reason == "pool_cap_reached" else "unknown")
+        return _emit_before_submit(
+            ledger, dispatch, ts, status="backpressure", reason=reason,
+            submit_point=lane_cfg.submit_point, readings_state=blocked["state"], saturation=blocked,
+        )
+
     result: Optional[ExecutionResult] = None
+    launch_id = None
     try:
-        result = _run_reserved()
-        return result
+        with host_reservations.launch_guard(eff_config_dir) as (launch_id, launch_fd):
+            ok, reason = host_reservations.reserve(
+                "local", "local", attempt_token, res_fence, ledger.state_dir, config_dir=eff_config_dir,
+                limits_path=eff_limits_path, now=ts, node_id=dispatch.node_id, task_id=dispatch.task_id,
+                attempt_id=dispatch.attempt_id, launch_id=launch_id,
+            )
+            if not ok:
+                return _reservation_blocked(reason or "pool_cap_reached")
+            result = _run_reserved(launch_fd)
+            return result
+    except host_reservations.HostReservationError as exc:
+        return _reservation_blocked(exc.code)
     finally:
         if result is not None and not result.slot_kept:
-            host_reservations.release(attempt_token, res_fence, config_dir=eff_config_dir, now=ts)
-        elif result is not None and result.slot_kept:
-            host_reservations.reserve(
-                "local",
-                "local",
-                attempt_token,
-                res_fence,
-                effective_state_dir,
-                config_dir=eff_config_dir,
-                limits_path=eff_limits_path,
-                now=ts,
-                node_id=dispatch.node_id,
-                task_id=dispatch.task_id,
-                attempt_id=dispatch.attempt_id,
-                dispatch_id=result.dispatch_id,
-                reserve_ttl_s=res_ttl_s,
-            )
-        elif result is None and _check_ledger_dispatch_allowed(ledger, dispatch) is None:
-            host_reservations.release(attempt_token, res_fence, config_dir=eff_config_dir, now=ts)
+            host_reservations.release(attempt_token, res_fence, config_dir=eff_config_dir, launch_id=launch_id)
 
-REVIEW_SCRATCH_MAX_FETCH_BYTES = 200 * 1024 * 1024
-REVIEW_SCRATCH_MAX_FETCH_OBJECTS = 200_000
+
+
+def timed_out_worker_start(events, node_id, task_id, state):
+    """Find the local worker-start timeout bound to the node's current scheduler claim."""
+    from workro import dispatch as dispatch_module
+
+    if not state["unknown_submitted"]:
+        return None
+    attempt, fence = state["attempt"], state["fence"]
+    claim_idx = dispatch_module.latest_scheduler_claim_index(events, node_id, fence)
+    route_idx, route = dispatch_module.latest_route_event(events, node_id)
+    if claim_idx < 0 or route_idx <= claim_idx or route.get("placement") != "local":
+        return None
+    bound = [
+        event for event in events[route_idx + 1:]
+        if event.get("graph") == task_id and dispatch_module._bound_ids(event, node_id, attempt, fence)
+    ]
+    claim_idx = dispatch_module._rfind(bound, _is_write_ahead_claim)
+    if claim_idx < 0:
+        return None
+    subsequent = bound[claim_idx + 1:]
+    if len(subsequent) < 2:
+        return None
+    submit, unknown = subsequent[:2]
+    if (
+        not dispatch_module._is_open_submit(submit)
+        or submit.get("placement") not in (LANE_IMPLEMENT, LANE_AUDIT)
+        or unknown.get("type") != "unknown_submitted"
+        or unknown.get("reason") != "worker_start_timeout"
+        or unknown.get("sample_ref") != submit.get("sample_ref")
+        or any(submit.get(key) != bound[claim_idx].get(key) for key in dispatch_module._CLAIM_SUBMIT_KEYS)
+    ):
+        return None
+    active = [
+        item["event"] for item in host_reservations._extract_unsettled_ledger_attempts(events)
+        if item["host"] == "local" and item["pool"] == "local"
+        and dispatch_module._bound_ids(item["event"], node_id, attempt, fence)
+        and item["event"].get("graph") == task_id
+    ]
+    if len(active) > 1:
+        return None
+    return submit, active[0] if active else None
+
+
+def release_timed_out_worker_start(ledger, active, reason):
+    """Record the operator's release of an uncertain launch's capacity slot."""
+    if active is not None:
+        identity = {key: active[key] for key in ("node", "graph", "attempt", "fence", "placement", "sample_ref") if key in active}
+        ledger.append({"type": "worker_release", "status": "operator_override", "reason": reason, **identity})
+
+
+def report_timed_out_worker_start(ledger, submit, active, report_file, *, runner=None):
+    """Validate a late report against the timeout and use the usual worker cleanup."""
+    from dataclasses import asdict
+    from workro import accept, dispatch as dispatch_module
+
+    refuse = dispatch_module._refuse_report
+    if active is None:
+        return refuse("already_reported")
+    try:
+        doc, error = accept._loads_json_strict(dispatch_module.read_regular_text(report_file))
+    except (OSError, ValueError):
+        return refuse("invalid_report_file")
+    if error is not None or doc is None:
+        return refuse("invalid_report_file")
+
+    node, task_id, attempt, fence = (submit[key] for key in ("node", "graph", "attempt", "fence"))
+    if "fence" in doc and (not _is_strict_int(doc["fence"]) or doc["fence"] != fence):
+        return refuse("worker_report_identity_mismatch")
+    dispatch_id = active.get("sample_ref") or submit.get("sample_ref")
+    if dispatch_id is None:
+        # Without a launch receipt, the operator's report must explicitly identify the fenced claim.
+        if (doc.get("node_id"), doc.get("task_id"), doc.get("attempt_id", doc.get("attempt")), doc.get("fence")) != (node, task_id, attempt, fence):
+            return refuse("unknown_submitted")
+        dispatch_id = doc.get("dispatch_id")
+    if not _is_valid_dispatch_id(dispatch_id):
+        return refuse("worker_report_dispatch_id_mismatch")
+    normalized, meta, error = dispatch_module._normalize_worker_done_payload(
+        doc, expected_did=dispatch_id, require_report_path=(submit.get("node_type") == "review"),
+    )
+    if error is not None:
+        return refuse(error)
+    report = normalized if normalized is not None else doc
+    error = dispatch_module._validate_report_doc(
+        report, node_id=node, task_id=task_id, attempt=attempt, expected_did=dispatch_id, routed_family=submit["family"],
+    )
+    if error is not None:
+        return refuse(error)
+    if report.get("timeout") or report.get("lost_reply"):
+        return refuse("unknown_submitted")
+
+    execution = ExecutionResult(
+        status="submitted", submitted=True, retryable=False, slot_kept=True,
+        lane=submit["placement"], node_id=node, task_id=task_id, attempt_id=attempt, fence=fence,
+        dispatch_id=dispatch_id, node_type=submit["node_type"], agent=submit["agent"], model=submit["model"],
+        launch_model=submit.get("launch_model"), effort=submit["effort"], account_handle=submit["account"],
+        family=submit["family"], branch=submit.get("branch"), base_sha=submit.get("sha"),
+        target_repo_key=submit.get("repo"), rules_digest=submit.get("rules_digest"),
+    )
+    result = record_worker_report(
+        execution, report, ledger=ledger, report_path=(meta or {}).get("reportPath"), runner=runner,
+    )
+    reported = result.status == "completed"
+    return (0 if reported else 1), {"reported": reported, **asdict(result), **(meta or {})}
 
 
 def _apply_scratch_git_isolation(env: Dict[str, str], scratch_root: str) -> Dict[str, str]:

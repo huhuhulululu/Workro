@@ -67,7 +67,7 @@ def _mp_hold_lock_worker(lpath_str: str, ready_q: Any, release_q: Any) -> None:
             os.close(fd)
 
 
-def _mp_reserve_then_crash_worker(args: Tuple[str, str, str, str, int, int, str, bool]) -> None:
+def _mp_reserve_then_crash_worker(args: Tuple[str, str, str, str, int, int, str, bool | str]) -> None:
     cfg_dir, host, pool, token, fence, cap, state_dir, append_submit = args
     ok, reason = reserve(
         host,
@@ -80,11 +80,16 @@ def _mp_reserve_then_crash_worker(args: Tuple[str, str, str, str, int, int, str,
         node_id="n-crash",
         task_id="task-crash",
         attempt_id=1,
-        dispatch_id="ctx_crash1" if append_submit else None,
+        dispatch_id="ctx_crash1" if append_submit is True else None,
     )
     if not ok:
         os._exit(2)
-    if append_submit:
+    if append_submit == "claim":
+        Ledger(state_dir).append({
+            "type": "claim", "state": "write_ahead", "status": "write_ahead",
+            "node": "n-crash", "graph": "task-crash", "attempt": 1, "fence": fence,
+        })
+    elif append_submit:
         Ledger(state_dir).append(
             _submit_event(
                 node="n-crash",
@@ -1212,3 +1217,47 @@ class TestReviewRound1Regressions(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReviewRound2Regressions(unittest.TestCase):
+    def test_same_fence_fallback_ignores_historical_lane_failure(self) -> None:
+        with config_test_dir() as td:
+            root = Path(td)
+            cfg = root / "cfg"
+            cfg.mkdir()
+            ledger = Ledger(str(root / "state"))
+            ledger.append({
+                "type": "dispatch_failed", "status": "pre_submit_failure", "node": "review",
+                "attempt": 1, "fence": 1, "lane": "local_audit", "reason": "worker_start_preflight_rejected", "timestamp": 1000.0,
+            })
+            self.assertEqual(reserve(
+                "local", "local", "fallback", 1, ledger.state_dir, cap=1, config_dir=cfg,
+                node_id="review", attempt_id=1, now=1000.0,
+            ), (True, None))
+            other = Ledger(str(root / "other"))
+            self.assertEqual(reserve(
+                "local", "local", "other", 1, other.state_dir, cap=1, config_dir=cfg,
+                now=1001.0,
+            ), (False, "pool_cap_reached"))
+
+    def test_crash_after_write_ahead_claim_reclaims_slot(self) -> None:
+        with config_test_dir() as td:
+            root = Path(td)
+            cfg = root / "cfg"
+            cfg.mkdir()
+            ledger = Ledger(str(root / "state"))
+            proc = multiprocessing.get_context("spawn").Process(
+                target=_mp_reserve_then_crash_worker,
+                args=((str(cfg), "local", "local", "claim-only", 1, 1, ledger.state_dir, "claim"),),
+            )
+            proc.start()
+            proc.join(timeout=10.0)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+            self.assertEqual(proc.exitcode, 1)
+            self.assertEqual([ev["type"] for ev in ledger.read_events()], ["claim"])
+            other = Ledger(str(root / "other"))
+            self.assertEqual(reserve(
+                "local", "local", "other", 1, other.state_dir, cap=1, config_dir=cfg,
+            ), (True, None))

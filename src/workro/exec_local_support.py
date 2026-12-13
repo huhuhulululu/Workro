@@ -1,6 +1,7 @@
 from __future__ import annotations
 from workro.exec_local_config import *
 from workro.accept import _is_path_within_dir as _is_within_dir
+from workro.host_reservations import HostReservationError, count_local_attempts
 
 # ---------- Injectable Runner & Environment Helpers ----------
 
@@ -32,13 +33,15 @@ def default_runner(
     cwd: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
     timeout: Optional[float] = None,
+    pass_fds: Tuple[int, ...] = (),
 ) -> CommandResult:
     """Default subprocess runner used when no fake runner is injected."""
     fsize = _FETCH_RLIMIT_FSIZE.get()
     preexec = _make_fsize_preexec(fsize) if (fsize is not None and resource is not None and hasattr(resource, "RLIMIT_FSIZE")) else None
     proc = subprocess.run(
         list(argv), cwd=cwd, env=dict(env) if env is not None else None, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, preexec_fn=preexec, check=False,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, preexec_fn=preexec,
+        check=False, pass_fds=pass_fds,
     )
     return CommandResult(proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace"))
 
@@ -82,274 +85,11 @@ def _scrubbed_worker_env() -> Dict[str, str]:
 # ---------- Concurrency / Local Saturation (readings.py) ----------
 
 
-def _is_local_ledger_event(ev: Mapping[str, Any], route_placement: Optional[str]) -> bool:
-    """Return True iff a ledger event belongs to local execution (fail closed if ambiguous)."""
-    if isinstance(route_placement, str) and route_placement.strip():
-        rp = route_placement.strip()
-        return rp == "local" or rp in LOCAL_LANES or rp.startswith("local_")
-    raw_pl = ev.get("placement")
-    raw_ln = ev.get("lane")
-    if isinstance(raw_pl, str) and raw_pl.strip():
-        pl = raw_pl.strip()
-        if pl == "local" or pl in LOCAL_LANES or pl.startswith("local_"):
-            return True
-        if isinstance(raw_ln, str) and raw_ln.strip():
-            return False
-        low = pl.lower()
-        return not any(tok in low for tok in ("cloud", "vm", "remote"))
-    if isinstance(raw_ln, str) and raw_ln.strip():
-        ln = raw_ln.strip()
-        if ln == "local" or ln in LOCAL_LANES or ln.startswith("local_"):
-            return True
-        low = ln.lower()
-        return not any(tok in low for tok in ("cloud", "vm", "remote"))
-    return True
-
-
-_NON_SUBMITTED_UNKNOWN_REASONS: FrozenSet[str] = frozenset({"needs_human: no_eligible_review_lane"})
-
-
-def _is_non_submitted_unknown_marker(ev: Mapping[str, Any]) -> bool:
-    """True for routing-only unknown_submitted markers where no worker was ever submitted."""
-    return (
-        ev.get("type") == "unknown_submitted"
-        and ev.get("reason") in _NON_SUBMITTED_UNKNOWN_REASONS
-    )
-
-
-def _is_unknown_receipt(ev: Mapping[str, Any]) -> bool:
-    if ev.get("type") != "receipt":
-        return False
-    return ev.get("status") == "unknown" or ev.get("state") in ("unknown", "unknown_submitted")
-
-
 def _count_local_submitted_unsettled(ledger: Ledger) -> Optional[int]:
-    """Count distinct unsettled local attempts (submits + unknown) without double-counting."""
     try:
-        events = ledger.read_events()
-    except (LedgerError, OSError):
+        return count_local_attempts(ledger.read_events())
+    except (LedgerError, OSError, HostReservationError):
         return None
-
-    routes_by_fence: Dict[Tuple[str, Any], str] = {}
-    latest_route_by_node: Dict[str, Tuple[Any, str]] = {}
-    pending_submits: List[Dict[str, Any]] = []
-    local_unknown: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
-    remote_unknown: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
-
-    def _route_pl(node: Any, fence: Any) -> Optional[str]:
-        if not isinstance(node, str) or not node:
-            return None
-        if fence is not None and (node, fence) in routes_by_fence:
-            return routes_by_fence[(node, fence)]
-        latest = latest_route_by_node.get(node)
-        if latest is not None and (fence is None or latest[0] is None or latest[0] == fence):
-            return latest[1]
-        return None
-
-    def _match_pending(node: Any, task_id: Optional[str], attempt: Any, fence: Any) -> Optional[int]:
-        if not isinstance(node, str) or not node:
-            return None
-        for idx, sub in enumerate(pending_submits):
-            if sub["node"] != node:
-                continue
-            if task_id is not None and sub["task_id"] is not None and sub["task_id"] != task_id:
-                continue
-            if attempt is not None and sub["attempt"] is not None and sub["attempt"] != attempt:
-                continue
-            if fence is not None and sub["fence"] is not None and sub["fence"] != fence:
-                continue
-            return idx
-        return None
-
-    def _match_unknown_key(keys: Mapping[Tuple[Any, ...], Dict[str, Any]], node: Any, task_id: Optional[str], attempt: Any, fence: Any) -> Optional[Tuple[Any, ...]]:
-        if not isinstance(node, str) or not node:
-            return None
-        for k in keys:
-            if len(k) != 4:
-                continue
-            k_task, k_node, k_att, k_fence = k
-            if k_node != node:
-                continue
-            if task_id is not None and k_task is not None and k_task != task_id:
-                continue
-            if attempt is not None and k_att is not None and k_att != attempt:
-                continue
-            if fence is not None and k_fence is not None and k_fence != fence:
-                continue
-            return k
-        return None
-
-    def _record_unknown(ev_obj: Mapping[str, Any], idx_val: int, node_val: Any, task_val: Optional[str], att_val: Any, fence_val: Any, prefix: str) -> None:
-        matched_idx = _match_pending(node_val, task_val, att_val, fence_val)
-        if matched_idx is not None:
-            sub = pending_submits.pop(matched_idx)
-            if sub["dispatch_id"] is None and ev_obj.get("sample_ref") is not None:
-                sub["dispatch_id"] = ev_obj.get("sample_ref")
-            target_map = local_unknown if sub["is_local"] else remote_unknown
-            target_map[sub["attempt_key"]] = sub
-            return
-        for existing_map in (local_unknown, remote_unknown):
-            existing_k = _match_unknown_key(existing_map, node_val, task_val, att_val, fence_val)
-            if existing_k is not None:
-                meta = existing_map[existing_k]
-                if meta["dispatch_id"] is None and ev_obj.get("sample_ref") is not None:
-                    meta["dispatch_id"] = ev_obj.get("sample_ref")
-                if existing_k[0] is None and task_val is not None:
-                    del existing_map[existing_k]
-                    meta["task_id"] = task_val
-                    existing_map[(task_val, existing_k[1], existing_k[2], existing_k[3])] = meta
-                return
-        is_local = _is_local_ledger_event(ev_obj, _route_pl(node_val, fence_val))
-        key = (task_val, node_val, att_val, fence_val) if isinstance(node_val, str) and node_val else (prefix, idx_val)
-        target_map = local_unknown if is_local else remote_unknown
-        target_map[key] = {
-            "attempt_key": key,
-            "is_local": is_local,
-            "node": node_val,
-            "attempt": att_val,
-            "lane": ev_obj.get("placement"),
-            "dispatch_id": ev_obj.get("sample_ref"),
-            "node_type": ev_obj.get("node_type"),
-            "fence": fence_val,
-            "repo": ev_obj.get("repo"),
-            "sha": ev_obj.get("sha"),
-            "task_id": task_val,
-            "failed_receipt_seen": False,
-        }
-
-    def _is_terminal_receipt_for_unknown(ev_obj: Mapping[str, Any], unk: Mapping[str, Any], ev_task: Optional[str]) -> bool:
-        if ev_obj.get("state") == "before_submit_point" or ev_obj.get("status") in ("before_submit_point", "backpressure"):
-            return False
-        if unk["node"] != ev_obj.get("node"):
-            return False
-        if unk["fence"] is not None and ev_obj.get("fence") != unk["fence"]:
-            return False
-        if unk["task_id"] is not None and ev_task is not None and unk["task_id"] != ev_task:
-            return False
-        if unk["attempt"] is not None and ev_obj.get("attempt") != unk["attempt"]:
-            return False
-        if unk["dispatch_id"] is not None:
-            if ev_obj.get("sample_ref") != unk["dispatch_id"]:
-                return False
-            if isinstance(ev_task, str) and unk["task_id"] == ev_task:
-                return _is_bound_terminal_receipt(ev_obj, unk, ev_task)
-        if ev_obj.get("state") == "writer_unconfirmed":
-            return False
-        ec = ev_obj.get("exit_code")
-        st, sv = ev_obj.get("status"), ev_obj.get("state")
-        if st == "completed" and sv in (None, "completed") and _is_strict_int(ec) and ec == 0:
-            return True
-        if is_needs_human_receipt(ev_obj):
-            return True
-        if st == "failed" and sv in (None, "failed") and _is_strict_int(ec) and ec != 0:
-            return True
-        return False
-
-    for idx, ev in enumerate(events):
-        if not isinstance(ev, Mapping):
-            return None
-        ev_type = ev.get("type")
-        if not isinstance(ev_type, str) or ev_type not in EVENT_TYPES:
-            return None
-
-        node = ev.get("node")
-        fence = ev.get("fence")
-        attempt = ev.get("attempt")
-        task_id = ev.get("graph") if isinstance(ev.get("graph"), str) else (
-            ev.get("feature") if isinstance(ev.get("feature"), str) else None
-        )
-
-        if ev_type == "route":
-            pl = ev.get("placement")
-            if isinstance(node, str) and node and isinstance(pl, str) and pl.strip():
-                if fence is not None:
-                    routes_by_fence[(node, fence)] = pl.strip()
-                latest_route_by_node[node] = (fence, pl.strip())
-            continue
-
-        if ev_type in ("unknown_submitted", "dispatch_unknown"):
-            if _is_non_submitted_unknown_marker(ev):
-                continue
-            _record_unknown(ev, idx, node, task_id, attempt, fence, "__unk__")
-            continue
-
-        if ev_type == "submit":
-            if ev.get("status") not in (None, "submitted") or ev.get("state") not in (None, "submitted"):
-                continue
-            key = (task_id, node, attempt, fence) if isinstance(node, str) and node else ("__sub__", idx)
-            if (
-                _match_unknown_key(local_unknown, node, task_id, attempt, fence) is not None
-                or _match_unknown_key(remote_unknown, node, task_id, attempt, fence) is not None
-            ):
-                continue
-            if any(sub["attempt_key"] == key for sub in pending_submits):
-                continue
-            pending_submits.append({
-                "attempt_key": key,
-                "is_local": _is_local_ledger_event(ev, _route_pl(node, fence)),
-                "node": node,
-                "attempt": attempt,
-                "lane": ev.get("placement"),
-                "dispatch_id": ev.get("sample_ref"),
-                "node_type": ev.get("node_type"),
-                "fence": fence,
-                "repo": ev.get("repo"),
-                "sha": ev.get("sha"),
-                "task_id": task_id,
-                "failed_receipt_seen": False,
-            })
-            continue
-
-        if ev_type == "worker_release":
-            for sidx, sub in enumerate(pending_submits):
-                if _is_bound_worker_release(ev, sub):
-                    pending_submits.pop(sidx)
-                    break
-            for unk_map in (local_unknown, remote_unknown):
-                for uk, unk in list(unk_map.items()):
-                    if _is_bound_worker_release(ev, unk) or (
-                        ev.get("status") == "operator_override"
-                        and unk["node"] == node
-                        and (unk["fence"] is None or fence == unk["fence"])
-                    ):
-                        del unk_map[uk]
-                        break
-            continue
-
-        if ev_type != "receipt":
-            continue
-
-        if _is_unknown_receipt(ev):
-            _record_unknown(ev, idx, node, task_id, attempt, fence, "__unk_rec__")
-            continue
-
-        matched_pending = False
-        if isinstance(task_id, str):
-            for sidx, sub in enumerate(pending_submits):
-                if sub["task_id"] == task_id and _is_bound_terminal_receipt(ev, sub, task_id):
-                    pending_submits.pop(sidx)
-                    matched_pending = True
-                    break
-                if sub["task_id"] == task_id and _is_bound_failed_receipt_for_release(ev, sub):
-                    sub["failed_receipt_seen"] = True
-                    matched_pending = True
-                    break
-        if matched_pending:
-            continue
-        for unk_map in (local_unknown, remote_unknown):
-            settled_uk = None
-            for uk, unk in unk_map.items():
-                if _is_terminal_receipt_for_unknown(ev, unk, task_id):
-                    settled_uk = uk
-                    break
-                if isinstance(task_id, str) and unk["task_id"] == task_id and _is_bound_failed_receipt_for_release(ev, unk):
-                    unk["failed_receipt_seen"] = True
-                    break
-            if settled_uk is not None:
-                del unk_map[settled_uk]
-                break
-
-    return len(local_unknown) + sum(1 for sub in pending_submits if sub["is_local"])
 
 
 def check_local_saturation(
@@ -911,10 +651,16 @@ def _invoke_at_submit_point(
         if check_err is not None:
             return None, _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=check_err)
     _append_write_ahead_claim(ledger, dispatch, lane_cfg, saturation["state"], ts)
+    dispatch_id = None
     try:
         return _invoke_runner(runner, cmd, cwd=cwd, env=env, timeout=timeout_s), None
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         reason = f"{prefix}_timeout"
+        if prefix == "worker_start":
+            output = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else exc.stdout
+            fields = orca_probe.parse_receipt_line(output)
+            if fields is not None and _is_valid_dispatch_id(fields.get("dispatchId")):
+                dispatch_id = fields["dispatchId"]
     except OSError as exc:
         if _is_pre_exec_os_error(exc):
             return None, _emit_before_submit(
@@ -926,7 +672,8 @@ def _invoke_at_submit_point(
         reason = f"{prefix}_runner_error"
     return None, _emit_unknown_submitted(
         ledger, dispatch, ts, submit_point=lane_cfg.submit_point, reason=reason, readings_state=saturation["state"],
-        saturation=saturation, worktree_path=worktree_path, workdir_path=workdir_path, spec_file=spec_file,
+        saturation=saturation, dispatch_id=dispatch_id, worktree_path=worktree_path,
+        workdir_path=workdir_path, spec_file=spec_file,
     )
 
 

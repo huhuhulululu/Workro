@@ -1,22 +1,10 @@
-"""Host-wide durable capacity reservation registry across Workro ledgers (stdlib only).
+"""Host-wide, flock-protected capacity reservations for ledgers sharing a config directory.
 
-Maintains a single durable JSON registry and a single host-wide ``fcntl.flock``
-lock file under ``WORKRO_CONFIG_DIR`` so multiple concurrent ledgers / runs
-sharing a host enforce pool capacity caps atomically without over-committing.
-
-Core invariants:
-- Fail closed on any ambiguity: unreadable/corrupt/symlinked registry, lock
-  timeout, malformed limits, unknown pool cap, or unreadable/corrupt ledger.
-- Distinct attempt counting: each reserved, live, or unknown attempt is counted
-  at most once per ``(host, pool)`` across all tracked ledgers, even when both
-  a reservation entry, a ``submit`` event, and an ``unknown_submitted`` event
-  exist for the same attempt.
-- Stale heartbeats NEVER free a slot by themselves; only ``release`` with the
-  exact matching ``fence`` or an explicit terminal ledger record with the exact
-  matching ``fence`` frees a slot.
-- Never acquires per-ledger locks while holding the host-wide reservation lock
-  (prevents AB-BA deadlocks with callers holding a ledger lock); ledgers are
-  scanned strictly read-only.
+An unlaunched reservation has a PID and deadline. A Workro launch additionally
+holds a lock that the subprocess can inherit. Submitted and uncertain workers
+hold capacity until matching ledger evidence settles them. The registry reads
+ledgers without taking their locks, so callers can hold a ledger lock while
+acquiring or releasing capacity.
 """
 
 from __future__ import annotations
@@ -30,7 +18,6 @@ import os
 from pathlib import Path
 import re
 import stat
-import threading
 import time
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
@@ -60,14 +47,11 @@ DEFAULT_RESERVE_TTL_S = 120.0
 _LOCK_POLL_INTERVAL_S = 0.01
 
 _VALID_ENTRY_STATES = frozenset({"reserved", "live", "unknown"})
-_NON_SUBMITTED_UNKNOWN_REASONS = frozenset({"needs_human: no_eligible_review_lane"})
+_CONFIRMED_RELEASES = tuple(CONFIRMED_WORKER_RELEASE_STATUSES)
 _PLACEMENT_CAP_KEY = "max_inflight_dispatches_by_placement"
 _LOCAL_LANE_NAMES = frozenset({"local_orca_worker", "local_audit", "local_non_repo"})
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
-
-_THREAD_LOCKS_GUARD = threading.Lock()
-_THREAD_LOCKS: Dict[str, threading.Lock] = {}
-
+_LAUNCH_ID_RE = re.compile(r"[0-9a-f]{32}")
 
 class HostReservationError(ValueError):
     """Fail-closed error raised when host reservation state is ambiguous or unavailable."""
@@ -82,12 +66,10 @@ def _is_strict_int(val: Any) -> bool:
 
 
 def _is_finite_nonneg(val: Any) -> bool:
-    return (
-        isinstance(val, (int, float))
-        and not isinstance(val, bool)
-        and math.isfinite(val)
-        and val >= 0
-    )
+    try:
+        return type(val) in (int, float) and val >= 0 and math.isfinite(val)
+    except OverflowError:
+        return False
 
 
 def _is_positive_finite(val: Any) -> bool:
@@ -105,6 +87,8 @@ def _is_pid_dead(pid: Any) -> bool:
         return True
     except PermissionError:
         return False
+    except OverflowError:
+        return True
     except OSError as exc:
         return exc.errno == errno.ESRCH
 
@@ -113,7 +97,7 @@ def _is_non_submitted_unknown_marker(ev: Mapping[str, Any]) -> bool:
     """True for routing-only unknown_submitted markers where no worker was ever submitted."""
     return (
         ev.get("type") == "unknown_submitted"
-        and ev.get("reason") in _NON_SUBMITTED_UNKNOWN_REASONS
+        and ev.get("reason") == "needs_human: no_eligible_review_lane"
     )
 
 
@@ -178,72 +162,85 @@ def lock_path(config_dir: Optional[Union[str, Path]] = None) -> Path:
     return resolve_config_dir(config_dir) / LOCK_FILENAME
 
 
-def _get_thread_lock(canonical_lock_path: str) -> threading.Lock:
-    with _THREAD_LOCKS_GUARD:
-        lock = _THREAD_LOCKS.get(canonical_lock_path)
-        if lock is None:
-            lock = threading.Lock()
-            _THREAD_LOCKS[canonical_lock_path] = lock
-        return lock
-
-
 @contextmanager
 def _host_lock(cfg_dir: Path, lock_timeout_s: float) -> Iterator[None]:
-    """Acquire process-wide thread lock + host-wide fcntl.flock with bounded timeout."""
-    lpath = cfg_dir / LOCK_FILENAME
-    canonical = os.path.join(os.path.realpath(os.fspath(cfg_dir)), LOCK_FILENAME)
+    """Take the registry flock on an independent open file description."""
     deadline = time.monotonic() + lock_timeout_s
-    tlock = _get_thread_lock(canonical)
-
-    acquired_thread = tlock.acquire(timeout=lock_timeout_s)
-    if not acquired_thread:
-        raise HostReservationError("timed out waiting for host reservation thread lock", code="reservation_lock_timeout")
-
-    fd = -1
-    flocked = False
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        if os.path.lexists(lpath) and os.path.islink(lpath):
-            raise HostReservationError("lock file must not be a symlink", code="reservation_lock_invalid")
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(lpath, flags, 0o600)
-        except OSError as exc:
-            code = "reservation_lock_invalid" if exc.errno == errno.ELOOP else "reservation_lock_invalid"
-            raise HostReservationError(f"cannot open host reservation lock file: {exc}", code=code) from exc
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise HostReservationError("host reservation lock file must be a regular file", code="reservation_lock_invalid")
-
+        fd = os.open(cfg_dir / LOCK_FILENAME, flags, 0o600)
+    except OSError as exc:
+        raise HostReservationError("cannot open reservation lock", code="reservation_lock_invalid") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise HostReservationError("invalid reservation lock", code="reservation_lock_invalid")
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                flocked = True
                 break
+            except (BlockingIOError, InterruptedError):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise HostReservationError("timed out acquiring reservation lock", code="reservation_lock_timeout")
+                time.sleep(min(_LOCK_POLL_INTERVAL_S, remaining))
             except OSError as exc:
-                if exc.errno == errno.EINTR:
-                    if time.monotonic() >= deadline:
-                        raise HostReservationError("timed out acquiring host reservation flock", code="reservation_lock_timeout") from exc
-                    continue
-                if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise HostReservationError("timed out acquiring host reservation flock", code="reservation_lock_timeout") from exc
-                    time.sleep(min(_LOCK_POLL_INTERVAL_S, remaining))
-                    continue
-                raise HostReservationError(f"flock failed: {exc}", code="reservation_lock_invalid") from exc
+                raise HostReservationError("cannot acquire reservation lock", code="reservation_lock_invalid") from exc
         yield
     finally:
-        if fd >= 0:
-            if flocked:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        tlock.release()
+        os.close(fd)
+
+
+def _launch_path(cfg_dir: Path, launch_id: str) -> Path:
+    return cfg_dir / f".host-reservation-{launch_id}.lock"
+
+
+def _launch_lock_held(cfg_dir: Path, launch_id: Optional[str]) -> bool:
+    if launch_id is None:
+        return False
+    path = _launch_path(cfg_dir, launch_id)
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise HostReservationError("invalid launch lock", code="reservation_lock_invalid")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        path.unlink(missing_ok=True)
+        return False
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise HostReservationError("cannot check launch lock", code="reservation_lock_invalid") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+@contextmanager
+def launch_guard(config_dir: Union[str, Path]) -> Iterator[Tuple[str, int]]:
+    """Hold an exclusive lock until the dispatcher and inheriting subprocesses exit."""
+    cfg_dir = _resolve_validated_config_dir(config_dir, create=True)
+    launch_id = os.urandom(16).hex()
+    path = _launch_path(cfg_dir, launch_id)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    except OSError as exc:
+        raise HostReservationError("cannot create launch lock", code="reservation_lock_invalid") from exc
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise HostReservationError("cannot acquire launch lock", code="reservation_lock_invalid") from exc
+        yield launch_id, fd
+    finally:
+        os.close(fd)
+        try:
+            _launch_lock_held(cfg_dir, launch_id)
+        except HostReservationError:
+            # A later registry read can retry cleanup under the host lock.
+            pass
 
 
 def _normalize_state_dir(state_dir: Any) -> str:
@@ -325,6 +322,16 @@ def _validate_entry_dict(token_key: Any, raw: Any) -> Dict[str, Any]:
         if not _is_finite_nonneg(expires_at):
             raise HostReservationError("invalid expires_at in reservation entry", code="registry_unreadable")
         entry["expires_at"] = float(expires_at)
+    if "ledger_start" in raw:
+        start = raw["ledger_start"]
+        if not _is_strict_int(start) or start < 0:
+            raise HostReservationError("invalid ledger position", code="registry_unreadable")
+        entry["ledger_start"] = start
+    if "launch_id" in raw:
+        launch_id = raw["launch_id"]
+        if not isinstance(launch_id, str) or not _LAUNCH_ID_RE.fullmatch(launch_id):
+            raise HostReservationError("invalid launch identity", code="registry_unreadable")
+        entry["launch_id"] = launch_id
     return entry
 
 
@@ -629,13 +636,15 @@ def _event_candidate_tokens(ev: Mapping[str, Any]) -> Set[str]:
     return tokens
 
 
-def _entry_matches_event(entry: Mapping[str, Any], ev: Mapping[str, Any], *, require_fence: bool) -> bool:
+def _entry_matches_event(
+    entry: Mapping[str, Any], ev: Mapping[str, Any], *, require_fence: bool, observation: bool = True,
+) -> bool:
     entry_fence = entry["fence"]
     ev_fence = ev.get("fence")
     if require_fence:
         if not _is_strict_int(ev_fence) or ev_fence != entry_fence:
             return False
-    elif ev_fence is not None and (not _is_strict_int(ev_fence) or ev_fence != entry_fence):
+    elif (ev_fence is not None or entry_fence != 1) and (not _is_strict_int(ev_fence) or ev_fence != entry_fence):
         return False
 
     e_did = entry.get("dispatch_id")
@@ -644,11 +653,11 @@ def _entry_matches_event(entry: Mapping[str, Any], ev: Mapping[str, Any], *, req
     e_att = entry.get("attempt_id")
 
     if e_did is not None or e_node is not None:
-        if e_did is not None and ev.get("sample_ref") != e_did:
+        if e_did is not None and ev.get("sample_ref") != e_did and (not observation or ev.get("sample_ref") is not None):
             return False
         if e_node is not None and ev.get("node") != e_node:
             return False
-        if e_att is not None and ev.get("attempt") is not None and ev.get("attempt") != e_att:
+        if e_att is not None and ev.get("attempt") != e_att and (not observation or ev.get("attempt") is not None):
             return False
         ev_task = _event_task_id(ev)
         if e_task is not None and ev_task is not None and ev_task != e_task:
@@ -730,351 +739,150 @@ def _is_pre_submit_terminal(ev: Mapping[str, Any]) -> bool:
     return False
 
 
-def _allows_unfenced_settlement(entry: Mapping[str, Any], matched_submit: Optional[Mapping[str, Any]]) -> bool:
-    return (
-        matched_submit is not None
-        and matched_submit.get("fence") is None
-        and entry["fence"] == 1
-    )
+def _same_attempt(first: Mapping[str, Any], second: Mapping[str, Any], *, observation: bool = False) -> bool:
+    """Match ledger identity. Old observations may omit fields supplied by the submit."""
+    if not _is_canonical_token(first.get("node")) or first.get("node") != second.get("node"):
+        return False
+    fields = ("attempt", "fence", "sample_ref")
+    for name in fields:
+        expected, actual = first.get(name), second.get(name)
+        if expected != actual and expected is not None and (actual is not None or not observation):
+            return False
+    task, other_task = _event_task_id(first), _event_task_id(second)
+    return task is None or other_task is None or task == other_task
+
+
+def _activity_state(ev: Mapping[str, Any]) -> Optional[str]:
+    kind = ev.get("type")
+    if kind == "submit" and ev.get("status") in (None, "submitted") and ev.get("state") in (None, "submitted"):
+        return "live"
+    if (kind in ("unknown_submitted", "dispatch_unknown") or _is_unknown_receipt(ev)) and not _is_non_submitted_unknown_marker(ev):
+        return "unknown"
+    return None
+
+
+def _record_activity(activity: Dict[str, Any], ev: Mapping[str, Any], state: str) -> None:
+    current = activity["event"]
+    identity = {
+        key: ev[key] for key in ("graph", "feature", "attempt", "fence", "sample_ref")
+        if current.get(key) is None and ev.get(key) is not None
+    }
+    activity["event"] = {**current, **identity}
+    if state == "unknown":
+        activity.update(state=state, failed=False, worker_released=False)
+
+
+def _settles(activity: Dict[str, Any], ev: Mapping[str, Any]) -> bool:
+    kind = ev.get("type")
+    if kind == "worker_release" and ev.get("status") in _CONFIRMED_RELEASES:
+        if ev.get("status") == "operator_override":
+            return True
+        activity["worker_released"] = True
+    elif kind == "receipt":
+        basis = activity["event"]
+        if _is_explicit_terminal_receipt(ev, basis if basis.get("node") is not None else None):
+            return True
+        if ev.get("status") == "failed" or is_needs_human_receipt(ev):
+            activity["failed"] = True
+    return activity.get("failed", False) and activity.get("worker_released", False)
 
 
 def _evaluate_entry_against_events(
-    entry: Mapping[str, Any],
-    events: Sequence[Mapping[str, Any]],
-    *,
-    now: Optional[float] = None,
-) -> Optional[str]:
-    """Return reconciled entry state ('reserved'|'live'|'unknown'), or None if explicitly terminal or orphaned."""
-    state: Optional[str] = entry["state"]
-    saw_failed_receipt = False
-    saw_worker_release = False
-    has_uncleared_write_ahead = False
-    matched_submit: Optional[Mapping[str, Any]] = None
-    known_sample_ref: Optional[str] = entry.get("dispatch_id")
+    entry: Mapping[str, Any], events: Sequence[Mapping[str, Any]], *, now: float, cfg_dir: Path,
+) -> Optional[Dict[str, Any]]:
+    """Replay only events that can belong to this reservation generation."""
+    if _launch_lock_held(cfg_dir, entry.get("launch_id")):
+        return dict(entry)
 
-    for ev in events:
-        ev_type = ev.get("type")
-        if ev_type == "claim":
-            if ev.get("state") == "write_ahead" and _entry_matches_event(entry, ev, require_fence=False):
-                has_uncleared_write_ahead = True
+    state = entry["state"]
+    activity: Dict[str, Any] = {"event": {"sample_ref": entry.get("dispatch_id")}}
+    for ev in events[entry.get("ledger_start", 0):]:
+        if _is_non_submitted_unknown_marker(ev):
             continue
-        if ev_type in ("unknown_submitted", "dispatch_unknown"):
-            if _is_non_submitted_unknown_marker(ev):
-                continue
-            if _entry_matches_event(entry, ev, require_fence=False):
-                if known_sample_ref is None and isinstance(ev.get("sample_ref"), str) and ev.get("sample_ref"):
-                    known_sample_ref = ev["sample_ref"]
-                state = "unknown"
-                saw_failed_receipt = False
-                saw_worker_release = False
+        observation = _activity_state(ev)
+        if not _entry_matches_event(entry, ev, require_fence=False, observation=observation is not None):
             continue
-        if ev_type == "submit":
-            if ev.get("status") in (None, "submitted") and ev.get("state") in (None, "submitted"):
-                if _entry_matches_event(entry, ev, require_fence=False):
-                    matched_submit = ev
-                    if known_sample_ref is None and isinstance(ev.get("sample_ref"), str) and ev.get("sample_ref"):
-                        known_sample_ref = ev["sample_ref"]
-                    if state == "reserved":
-                        state = "live"
-            continue
-        if ev_type == "dispatch_failed":
-            if _is_pre_submit_terminal(ev) and _entry_matches_event(entry, ev, require_fence=True):
-                has_uncleared_write_ahead = False
-                if state == "reserved":
-                    state = None
-            continue
-        if ev_type == "worker_release":
-            req_fence = not _allows_unfenced_settlement(entry, matched_submit)
-            if ev.get("status") in CONFIRMED_WORKER_RELEASE_STATUSES and _entry_matches_event(entry, ev, require_fence=req_fence):
-                if known_sample_ref is not None and ev.get("status") != "operator_override" and ev.get("sample_ref") != known_sample_ref:
-                    continue
-                if ev.get("status") == "operator_override":
-                    state = None
-                    saw_failed_receipt = False
-                    saw_worker_release = False
-                else:
-                    saw_worker_release = True
-                    if saw_failed_receipt:
-                        state = None
-                        saw_failed_receipt = False
-                        saw_worker_release = False
-            continue
-        if ev_type == "receipt":
-            if _is_unknown_receipt(ev):
-                if _entry_matches_event(entry, ev, require_fence=False):
-                    if known_sample_ref is None and isinstance(ev.get("sample_ref"), str) and ev.get("sample_ref"):
-                        known_sample_ref = ev["sample_ref"]
-                    state = "unknown"
-                    saw_failed_receipt = False
-                    saw_worker_release = False
+        known = activity["event"]
+        if observation is not None:
+            if (known.get("sample_ref") is not None and ev.get("sample_ref") is not None
+                    and known["sample_ref"] != ev["sample_ref"]):
                 continue
-            req_fence = not _allows_unfenced_settlement(entry, matched_submit)
-            if _is_pre_submit_terminal(ev):
-                if _entry_matches_event(entry, ev, require_fence=req_fence):
-                    has_uncleared_write_ahead = False
-                    if state == "reserved":
-                        state = None
-                continue
-            if not _entry_matches_event(entry, ev, require_fence=req_fence):
-                continue
-            if known_sample_ref is not None and ev.get("sample_ref") != known_sample_ref:
-                continue
-            if _is_explicit_terminal_receipt(ev, matched_submit):
-                state = None
-                saw_failed_receipt = False
-                saw_worker_release = False
-            elif ev.get("status") == "failed" or is_needs_human_receipt(ev):
-                saw_failed_receipt = True
-                if saw_worker_release:
-                    state = None
-                    saw_failed_receipt = False
-                    saw_worker_release = False
-
-    if state == "reserved" and not has_uncleared_write_ahead:
-        owner_pid = entry.get("owner_pid")
-        if owner_pid is not None and _is_pid_dead(owner_pid):
-            return None
-        expires_at = entry.get("expires_at")
-        if expires_at is not None and now is not None and now >= expires_at:
-            return None
-    return state
-
-
-def _extract_unsettled_ledger_attempts(
-    state_dir: str,
-    events: Sequence[Mapping[str, Any]],
-) -> List[Dict[str, Any]]:
-    """Return distinct unsettled live/unknown attempts from one ledger's events."""
-    routes_by_fence: Dict[Tuple[str, Any], str] = {}
-    latest_route_by_node: Dict[str, Tuple[Any, str]] = {}
-    pending_submits: List[Dict[str, Any]] = []
-    unknown_by_key: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
-
-    def _route_pl(node: Any, fence: Any) -> Optional[str]:
-        if not isinstance(node, str) or not node:
-            return None
-        if fence is not None and (node, fence) in routes_by_fence:
-            return routes_by_fence[(node, fence)]
-        latest = latest_route_by_node.get(node)
-        if latest is not None and (fence is None or latest[0] is None or latest[0] == fence):
-            return latest[1]
-        return None
-
-    def _match_unknown_key(node_val: Any, task_val: Optional[str], att_val: Any, fence_val: Any) -> Optional[Tuple[Any, ...]]:
-        if not isinstance(node_val, str) or not node_val:
-            return None
-        for k in unknown_by_key:
-            if len(k) != 5:
-                continue
-            _sd, k_task, k_node, k_att, k_fence = k
-            if k_node != node_val:
-                continue
-            if task_val is not None and k_task is not None and k_task != task_val:
-                continue
-            if att_val is not None and k_att is not None and k_att != att_val:
-                continue
-            if fence_val is not None and k_fence is not None and k_fence != fence_val:
-                continue
-            return k
-        return None
-
-    for idx, ev in enumerate(events):
-        ev_type = ev.get("type")
-        node = ev.get("node")
-        fence = ev.get("fence")
-        task_id = _event_task_id(ev)
-
-        if ev_type == "route":
-            pl = ev.get("placement")
-            if isinstance(node, str) and node and isinstance(pl, str) and pl.strip():
-                if fence is not None:
-                    routes_by_fence[(node, fence)] = pl.strip()
-                latest_route_by_node[node] = (fence, pl.strip())
-            continue
-
-        if ev_type in ("unknown_submitted", "dispatch_unknown") or _is_unknown_receipt(ev):
-            if _is_non_submitted_unknown_marker(ev):
-                continue
-            matched_sub: Optional[Dict[str, Any]] = None
-            kept: List[Dict[str, Any]] = []
-            for sub in pending_submits:
-                same_node = isinstance(node, str) and sub["node"] == node
-                same_task = task_id is None or sub["task_id"] is None or sub["task_id"] == task_id
-                same_att = ev.get("attempt") is None or sub["attempt"] is None or sub["attempt"] == ev.get("attempt")
-                same_fence = fence is None or sub["fence"] is None or sub["fence"] == fence
-                if matched_sub is None and same_node and same_task and same_att and same_fence:
-                    matched_sub = sub
-                else:
-                    kept.append(sub)
-            pending_submits = kept
-            if matched_sub is not None:
-                key = matched_sub["attempt_key"]
-                host, pool = matched_sub["host"], matched_sub["pool"]
-                rep_ev = matched_sub["event"]
-                ev_tokens = matched_sub["tokens"] | _event_candidate_tokens(ev)
-                eff_fence = matched_sub["fence"] if matched_sub["fence"] is not None else fence
-                eff_sample = matched_sub["sample_ref"] if matched_sub["sample_ref"] is not None else ev.get("sample_ref")
-                unknown_by_key[key] = {
-                    "state_dir": state_dir,
-                    "host": host,
-                    "pool": pool,
-                    "state": "unknown",
-                    "node": matched_sub["node"],
-                    "task_id": matched_sub["task_id"],
-                    "attempt": matched_sub["attempt"],
-                    "fence": eff_fence,
-                    "sample_ref": eff_sample,
-                    "submit_event": matched_sub["event"],
-                    "event": rep_ev,
-                    "tokens": ev_tokens,
-                    "failed_receipt_seen": False,
-                    "worker_release_seen": False,
-                }
+            if state == "reserved" or observation == "unknown":
+                state = observation
+            if known.get("node") is None:
+                activity["event"] = {**ev, "sample_ref": known.get("sample_ref") or ev.get("sample_ref")}
             else:
-                existing_uk = _match_unknown_key(node, task_id, ev.get("attempt"), fence)
-                if existing_uk is not None:
-                    unknown_by_key[existing_uk]["tokens"] |= _event_candidate_tokens(ev)
-                    if unknown_by_key[existing_uk]["sample_ref"] is None and ev.get("sample_ref") is not None:
-                        unknown_by_key[existing_uk]["sample_ref"] = ev.get("sample_ref")
-                else:
-                    host, pool = _ledger_event_host_pool(ev, _route_pl(node, fence))
-                    key = (
-                        (state_dir, task_id, node, ev.get("attempt"), fence)
-                        if isinstance(node, str) and node
-                        else (state_dir, "__anon__", idx)
-                    )
-                    unknown_by_key[key] = {
-                        "state_dir": state_dir,
-                        "host": host,
-                        "pool": pool,
-                        "state": "unknown",
-                        "node": node,
-                        "task_id": task_id,
-                        "attempt": ev.get("attempt"),
-                        "fence": fence,
-                        "sample_ref": ev.get("sample_ref"),
-                        "submit_event": None,
-                        "event": ev,
-                        "tokens": _event_candidate_tokens(ev),
-                        "failed_receipt_seen": False,
-                        "worker_release_seen": False,
-                    }
+                _record_activity(activity, ev, observation)
+            continue
+        if ev.get("type") not in ("receipt", "worker_release") or _is_pre_submit_terminal(ev):
+            continue
+        if ev.get("fence") is None and not (known.get("node") and known.get("fence") is None and entry["fence"] == 1):
+            continue
+        if known.get("sample_ref") is not None and ev.get("sample_ref") != known["sample_ref"]:
+            continue
+        if _settles(activity, ev):
+            return None
+
+    if state == "reserved" and (
+        entry.get("launch_id") is not None or _is_pid_dead(entry.get("owner_pid"))
+        or now >= entry.get("expires_at", float("inf"))
+    ):
+        return None
+    return dict(entry, state=state)
+
+
+def _extract_unsettled_ledger_attempts(events: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Project submit and unknown observations into active attempts, in ledger order."""
+    routes: Dict[Tuple[str, Optional[int]], str] = {}
+    latest_routes: Dict[str, Tuple[Optional[int], str]] = {}
+    active: List[Dict[str, Any]] = []
+    for index, ev in enumerate(events):
+        kind, node, fence = ev.get("type"), ev.get("node"), ev.get("fence")
+        if kind == "route":
+            placement = ev.get("placement")
+            if _is_canonical_token(node) and _is_canonical_token(placement) and (fence is None or _is_strict_int(fence)):
+                routes[node, fence] = placement
+                latest_routes[node] = (fence, placement)
             continue
 
-        if ev_type == "submit":
-            if ev.get("status") not in (None, "submitted") or ev.get("state") not in (None, "submitted"):
-                continue
-            key = (
-                (state_dir, task_id, node, ev.get("attempt"), fence)
-                if isinstance(node, str) and node
-                else (state_dir, "__submit__", idx)
-            )
-            if _match_unknown_key(node, task_id, ev.get("attempt"), fence) is not None:
-                continue
-            host, pool = _ledger_event_host_pool(ev, _route_pl(node, fence))
-            pending_submits.append({
-                "attempt_key": key,
-                "state_dir": state_dir,
-                "host": host,
-                "pool": pool,
-                "state": "live",
-                "node": node,
-                "task_id": task_id,
-                "attempt": ev.get("attempt"),
-                "fence": fence,
-                "sample_ref": ev.get("sample_ref"),
-                "event": ev,
-                "tokens": _event_candidate_tokens(ev),
-                "failed_receipt_seen": False,
-                "worker_release_seen": False,
-            })
+        state = _activity_state(ev)
+        if state is not None:
+            matches = [item for item in active if _same_attempt(item["event"], ev, observation=True)]
+            if len(matches) == 1:
+                _record_activity(matches[0], ev, state)
+            elif not matches:
+                route = None
+                if _is_canonical_token(node) and (fence is None or _is_strict_int(fence)):
+                    route = routes.get((node, fence))
+                    last_fence, last_placement = latest_routes.get(node, (None, None))
+                    if route is None and (last_fence is None or fence is None):
+                        route = last_placement
+                host, pool = _ledger_event_host_pool(ev, route)
+                active.append({"state": state, "event": ev, "host": host, "pool": pool, "index": index})
             continue
 
-        if ev_type == "worker_release":
-            if ev.get("status") not in CONFIRMED_WORKER_RELEASE_STATUSES:
-                continue
-            for k, unk in list(unknown_by_key.items()):
-                if not isinstance(node, str) or unk["node"] != node:
-                    continue
-                if unk["fence"] is not None and fence != unk["fence"]:
-                    continue
-                if unk["attempt"] is not None and ev.get("attempt") is not None and ev.get("attempt") != unk["attempt"]:
-                    continue
-                if unk["sample_ref"] is not None and ev.get("sample_ref") != unk["sample_ref"]:
-                    continue
-                unk["worker_release_seen"] = True
-                if unk["failed_receipt_seen"] or ev.get("status") == "operator_override":
-                    del unknown_by_key[k]
-            for sidx, sub in enumerate(pending_submits):
-                if sub["node"] != node:
-                    continue
-                if sub["fence"] is not None and fence != sub["fence"]:
-                    continue
-                if sub["attempt"] is not None and ev.get("attempt") is not None and ev.get("attempt") != sub["attempt"]:
-                    continue
-                if sub["sample_ref"] is not None and ev.get("sample_ref") != sub["sample_ref"]:
-                    continue
-                sub["worker_release_seen"] = True
-                if sub["failed_receipt_seen"] or ev.get("status") == "operator_override":
-                    pending_submits.pop(sidx)
-                break
+        if kind not in ("receipt", "worker_release") or _is_pre_submit_terminal(ev):
             continue
+        matches = [item for item in active if _same_attempt(item["event"], ev)]
+        if len(matches) == 1 and _settles(matches[0], ev):
+            active.remove(matches[0])
+    return active
 
-        if ev_type == "receipt":
-            if _is_pre_submit_terminal(ev):
-                continue
-            matched_pending = False
-            for sidx, sub in enumerate(pending_submits):
-                if sub["node"] != node:
-                    continue
-                if sub["fence"] is not None and fence != sub["fence"]:
-                    continue
-                if sub["task_id"] is not None and task_id is not None and sub["task_id"] != task_id:
-                    continue
-                if _is_explicit_terminal_receipt(ev, sub["event"]):
-                    pending_submits.pop(sidx)
-                    matched_pending = True
-                    break
-                if (ev.get("status") == "failed" or is_needs_human_receipt(ev)) and (
-                    sub["attempt"] is None or ev.get("attempt") == sub["attempt"]
-                ) and (sub["sample_ref"] is None or ev.get("sample_ref") == sub["sample_ref"]):
-                    sub["failed_receipt_seen"] = True
-                    if sub["worker_release_seen"]:
-                        pending_submits.pop(sidx)
-                    matched_pending = True
-                    break
-            if matched_pending:
-                continue
-            for k, unk in list(unknown_by_key.items()):
-                if not isinstance(node, str) or unk["node"] != node:
-                    continue
-                if unk["fence"] is not None and fence != unk["fence"]:
-                    continue
-                if unk["task_id"] is not None and task_id is not None and unk["task_id"] != task_id:
-                    continue
-                if unk["attempt"] is not None and ev.get("attempt") != unk["attempt"]:
-                    continue
-                if unk["sample_ref"] is not None and ev.get("sample_ref") != unk["sample_ref"]:
-                    continue
-                if _is_explicit_terminal_receipt(ev, unk["submit_event"]):
-                    del unknown_by_key[k]
-                    break
-                if ev.get("status") == "failed" or is_needs_human_receipt(ev):
-                    unk["failed_receipt_seen"] = True
-                    if unk["worker_release_seen"]:
-                        del unknown_by_key[k]
-                    break
 
-    return [*pending_submits, *unknown_by_key.values()]
+def count_local_attempts(events: Sequence[Mapping[str, Any]]) -> int:
+    if any(not isinstance(ev.get("type"), str) or ev["type"] not in EVENT_TYPES for ev in events):
+        raise HostReservationError("unknown ledger event type", code="ledger_unreadable")
+    return sum(item["pool"] == "local" and item["host"] == "local" for item in _extract_unsettled_ledger_attempts(events))
 
 
 def _reconcile_registry(
     doc: Dict[str, Any],
     *,
+    cfg_dir: Path,
+    now: float,
     extra_state_dirs: Sequence[str] = (),
-    now: Optional[float] = None,
-) -> Tuple[Dict[str, Any], Dict[Tuple[str, str], int], Dict[str, List[Dict[str, Any]]], bool]:
-    """Reconcile registry entries against all tracked ledgers; return (new_doc, host_pool_counts, unsettled_by_dir, dirty)."""
+) -> Tuple[Dict[str, Any], Dict[Tuple[str, str], int], Dict[str, List[Dict[str, Any]]], Dict[str, int], bool]:
+    """Reconcile reservations and count unsettled attempts across tracked ledgers."""
     entries: Dict[str, Dict[str, Any]] = {k: dict(v) for k, v in doc["entries"].items()}
     tracked_dirs: List[str] = list(doc.get("state_dirs", []))
     released_markers: List[Dict[str, Any]] = [dict(r) for r in doc.get("released", [])]
@@ -1099,14 +907,12 @@ def _reconcile_registry(
     surviving_entries: Dict[str, Dict[str, Any]] = {}
     for token, entry in entries.items():
         sd = entry["state_dir"]
-        new_state = _evaluate_entry_against_events(entry, events_by_dir.get(sd, ()), now=now)
-        if new_state is None:
+        updated = _evaluate_entry_against_events(entry, events_by_dir[sd], now=now, cfg_dir=cfg_dir)
+        if updated is None:
             dirty = True
             continue
-        if new_state != entry["state"]:
-            entry = dict(entry, state=new_state)
-            dirty = True
-        surviving_entries[token] = entry
+        dirty |= updated != entry
+        surviving_entries[token] = updated
 
     # Prune nonexistent state_dirs that have no surviving entries.
     active_entry_dirs = {e["state_dir"] for e in surviving_entries.values()}
@@ -1131,14 +937,18 @@ def _reconcile_registry(
         if not ev_list:
             continue
         dir_entries = entries_by_dir.get(sd, ())
-        unsettled = _extract_unsettled_ledger_attempts(sd, ev_list)
+        unsettled = _extract_unsettled_ledger_attempts(ev_list)
         counted_unsettled: List[Dict[str, Any]] = []
         for attempt in unsettled:
-            if any(_entry_matches_event(ent, attempt["event"], require_fence=False) for ent in dir_entries):
+            if any(
+                attempt["index"] >= ent.get("ledger_start", 0)
+                and _entry_matches_event(ent, attempt["event"], require_fence=False)
+                for ent in dir_entries
+            ):
                 continue
             suppressed = False
             for ridx, rel in enumerate(released_markers):
-                if rel["state_dir"] == sd and _entry_matches_event(rel, attempt["event"], require_fence=True):
+                if rel["state_dir"] == sd and _entry_matches_event(rel, attempt["event"], require_fence=True, observation=False):
                     used_release_indices.add(ridx)
                     suppressed = True
                     break
@@ -1161,7 +971,7 @@ def _reconcile_registry(
     }
     if kept_released:
         new_doc["released"] = kept_released
-    return new_doc, pair_counts, unsettled_by_dir, dirty
+    return new_doc, pair_counts, unsettled_by_dir, {sd: len(events) for sd, events in events_by_dir.items()}, dirty
 
 
 # ---------- Public API ----------
@@ -1186,6 +996,7 @@ def reserve(
     heartbeat_at: Optional[float] = None,
     owner_pid: Optional[int] = None,
     reserve_ttl_s: Optional[float] = None,
+    launch_id: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Atomically reserve one capacity slot for ``(host, pool)`` under the host-wide flock.
 
@@ -1210,6 +1021,8 @@ def reserve(
             return False, "invalid_reservation_input"
         if reserve_ttl_s is not None and not _is_positive_finite(reserve_ttl_s):
             return False, "invalid_reservation_input"
+        if launch_id is not None and (not isinstance(launch_id, str) or not _LAUNCH_ID_RE.fullmatch(launch_id)):
+            return False, "invalid_reservation_input"
         ts = _resolve_now(now)
         hb_ts = ts if heartbeat_at is None else _resolve_now(heartbeat_at)
         eff_owner_pid = os.getpid() if owner_pid is None else owner_pid
@@ -1220,9 +1033,11 @@ def reserve(
         eff_cap = _resolve_pool_cap(host, pool, cap=cap, cfg_dir=cfg_dir, limits_path=limits_path)
 
         with _host_lock(cfg_dir, timeout):
+            if launch_id is not None and not _launch_lock_held(cfg_dir, launch_id):
+                return False, "reservation_lock_invalid"
             doc = _read_registry_locked(cfg_dir)
-            reconciled, pair_counts, unsettled_by_dir, dirty = _reconcile_registry(
-                doc, extra_state_dirs=(norm_state_dir,), now=ts,
+            reconciled, pair_counts, unsettled_by_dir, ledger_sizes, dirty = _reconcile_registry(
+                doc, cfg_dir=cfg_dir, extra_state_dirs=(norm_state_dir,), now=ts,
             )
             entries = reconciled["entries"]
             existing = entries.get(attempt_token)
@@ -1242,6 +1057,8 @@ def reserve(
                         _atomic_write_registry_locked(cfg_dir, reconciled)
                     if pair_counts.get((host, pool), 0) >= eff_cap:
                         return False, "pool_cap_reached"
+                    return False, "attempt_token_conflict"
+                if existing.get("launch_id") != launch_id:
                     return False, "attempt_token_conflict"
                 current_other = pair_counts.get((host, pool), 0) - 1
                 if current_other >= eff_cap:
@@ -1277,6 +1094,7 @@ def reserve(
                 "heartbeat_at": hb_ts,
                 "owner_pid": eff_owner_pid,
                 "expires_at": ts + eff_ttl_s,
+                "ledger_start": ledger_sizes[norm_state_dir],
             }
             if node_id is not None:
                 new_entry["node_id"] = node_id
@@ -1286,15 +1104,21 @@ def reserve(
                 new_entry["attempt_id"] = attempt_id
             if dispatch_id is not None:
                 new_entry["dispatch_id"] = dispatch_id
+            if launch_id is not None:
+                new_entry["launch_id"] = launch_id
 
-            already_counted_in_ledger = False
-            for att in unsettled_by_dir.get(norm_state_dir, ()):
-                if att["host"] == host and att["pool"] == pool and _entry_matches_event(new_entry, att["event"], require_fence=False):
-                    already_counted_in_ledger = True
-                    new_entry["state"] = att["state"]
-                    break
+            adoptable = [
+                att for att in unsettled_by_dir.get(norm_state_dir, ())
+                if att["host"] == host and att["pool"] == pool
+                and _entry_matches_event(new_entry, att["event"], require_fence=False)
+            ]
+            adopt = launch_id is None and len(adoptable) == 1
+            if adopt:
+                new_entry.update(state=adoptable[0]["state"], ledger_start=adoptable[0]["index"])
+            if launch_id is not None and adoptable:
+                return False, "attempt_token_conflict"
 
-            current_count = pair_counts.get((host, pool), 0) - (1 if already_counted_in_ledger else 0)
+            current_count = pair_counts.get((host, pool), 0) - int(adopt)
             if current_count >= eff_cap:
                 if dirty:
                     _atomic_write_registry_locked(cfg_dir, reconciled)
@@ -1323,6 +1147,7 @@ def release(
     config_dir: Optional[Union[str, Path]] = None,
     now: Optional[float] = None,
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+    launch_id: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Release an active reservation iff ``fence`` exactly matches the recorded fence.
 
@@ -1347,16 +1172,20 @@ def release(
                 return False, "stale_fence"
             if fence != existing["fence"]:
                 return False, "fence_mismatch"
+            if launch_id is not None and existing.get("launch_id") != launch_id:
+                return False, "attempt_token_conflict"
+            if _launch_lock_held(cfg_dir, existing.get("launch_id")):
+                return False, "reservation_live"
             released_entry = entries.pop(attempt_token)
             # If the ledger still holds an unsettled submit/unknown event for this exact fence,
             # record a fence-scoped release marker so reconciliation honors this explicit release.
             rel_sd = released_entry["state_dir"]
-            if os.path.isdir(rel_sd):
+            if launch_id is None and os.path.isdir(rel_sd):
                 try:
                     sd_events = _read_ledger_events_readonly(rel_sd)
                 except HostReservationError:
                     sd_events = []
-                unsettled = _extract_unsettled_ledger_attempts(rel_sd, sd_events)
+                unsettled = _extract_unsettled_ledger_attempts(sd_events)
                 if any(_entry_matches_event(released_entry, att["event"], require_fence=True) for att in unsettled):
                     marker: Dict[str, Any] = {
                         "attempt_token": released_entry["attempt_token"],
@@ -1432,7 +1261,9 @@ def counts(
 
     with _host_lock(cfg_dir, timeout):
         doc = _read_registry_locked(cfg_dir)
-        _reconciled, pair_counts, _unsettled, _dirty = _reconcile_registry(doc, now=ts)
+        reconciled, pair_counts, _, _, dirty = _reconcile_registry(doc, cfg_dir=cfg_dir, now=ts)
+        if dirty:
+            _atomic_write_registry_locked(cfg_dir, reconciled)
 
     result: Dict[str, Dict[str, int]] = {}
     for (h, p), cnt in sorted(pair_counts.items()):

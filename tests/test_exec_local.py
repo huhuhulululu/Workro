@@ -2141,6 +2141,64 @@ class TestLocalAuditAndNonRepoLanes(unittest.TestCase):
             self.assertEqual(done.release_status, "released")
             self.assertEqual([e["type"] for e in h.ledger.read_events()], ["claim", "submit", "receipt", "worker_release"])
 
+    def test_script_audit_keeps_reservation_after_deadline_and_parent_exit(self) -> None:
+        from workro.host_reservations import counts, reserve
+
+        with fake_env() as h:
+            script = h.root / "audit.sh"
+            ready = h.root / "audit-ready"
+            gate = h.root / "audit-gate"
+            os.mkfifo(gate)
+            script.write_text(f'#!/bin/sh\n: > "{ready}"\nread -r line < "{gate}"\nexit 4\n', encoding="utf-8")
+            script.chmod(0o700)
+            lanes_path = h.config_dir / "lanes.json"
+            lanes = json.loads(lanes_path.read_text(encoding="utf-8"))
+            lane = next(lane for lane in lanes["lanes"] if lane["id"] == LANE_AUDIT)
+            lane.update(entry=f"{script} review", submit_point="audit_entry_invoked")
+            lanes_path.write_text(json.dumps(lanes), encoding="utf-8")
+            h.write_exec_config(entries={"review_script": str(script), "review_reviewer": "rev-bot", "orca_cmd": "orca", "git_cmd": "git"})
+            h.ledger.append({"type": "submit", "node": "writer", "node_type": "implement", "placement": "remote-a",
+                             "worktree_path": str(h.repo_dir), "status": "submitted"})
+
+            def dispatch_audit():
+                with (
+                    patch.object(exec_local, "check_local_saturation", return_value={"ok": True, "state": "enough"}),
+                    patch.object(exec_local, "_bound_writer_completed_pair", return_value=(None, {"commit": TIP_SHA})),
+                    patch.object(exec_local, "resolve_writer_node_id", return_value="writer"),
+                    patch.object(exec_local, "_compute_review_diff_sha256", return_value=(DIFF_SHA256, None, None)),
+                    patch.object(exec_local.rule_bundle, "verify_checkout_rules", return_value=("a" * 64, None)),
+                ):
+                    run_exec(h, None, LANE_AUDIT, node_id="review", task_id="review", fence=1,
+                             now=1700000000.0, timeout_s=10)
+
+            gate_fd = os.open(gate, os.O_RDWR)
+            parent = multiprocessing.get_context("fork").Process(target=dispatch_audit)
+            parent.start()
+            try:
+                deadline = time.monotonic() + 5
+                while not ready.exists() and parent.is_alive() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(ready.exists(), f"audit did not start, dispatcher exit {parent.exitcode}")
+                future = 1700010000.0
+                other = Ledger(str(h.root / "other"))
+                self.assertEqual(reserve("local", "local", "competitor", 1, other.state_dir,
+                                         cap=1, config_dir=h.config_dir, now=future), (False, "pool_cap_reached"))
+                parent.kill()
+                parent.join(timeout=5)
+                self.assertEqual(parent.exitcode, -signal.SIGKILL)
+                self.assertEqual(reserve("local", "local", "competitor", 1, other.state_dir,
+                                         cap=1, config_dir=h.config_dir, now=future), (False, "pool_cap_reached"))
+            finally:
+                if parent.is_alive():
+                    parent.kill()
+                    parent.join(timeout=5)
+                os.write(gate_fd, b"done\n")
+                os.close(gate_fd)
+            deadline = time.monotonic() + 5
+            while counts("local", config_dir=h.config_dir, now=future) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(counts("local", config_dir=h.config_dir, now=future), {})
+
     def test_negative_audit_worker_start_failures_and_probe_block(self) -> None:
         # 1. Missing project registration in Orca probe => fail closed before submit.
         with fake_env() as h:
