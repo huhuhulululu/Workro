@@ -16,3 +16,32 @@ class LaneTrialTests(unittest.TestCase):
         lanes[0]["paused_until"] = "1970-01-03T00:00:01Z"
         self.assertEqual(lane_limits(events, lanes, 172800)["first"], 0)
         self.assertEqual(lane_limits(events, lanes, 172801)["first"], 1)
+
+
+class LaneActivationStateTests(unittest.TestCase):
+    def _routing(self, state_dir, enabled):
+        import json
+        from pathlib import Path
+        from workro.plane_status import routing_config
+
+        Path(state_dir, "lane-activation.json").write_text(json.dumps({"enabled": enabled}))
+        config = {"limits": {}, "lanes": {"lanes": [{"id": "first", "status": "live"}]}}
+        return routing_config(config, [], 100, state_dir)
+
+    def test_out_of_range_activation_timestamp_is_invalid_state(self):
+        import tempfile
+
+        for value in (10**400, 10**20, -1):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as state_dir:
+                with self.assertRaisesRegex(ValueError, "invalid lane activation state"):
+                    self._routing(state_dir, {"first": value})
+
+    def test_in_range_activation_timestamp_is_retained(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as state_dir:
+            self._routing(state_dir, {"first": 50})
+            saved = json.loads(Path(state_dir, "lane-activation.json").read_text())
+            self.assertEqual(saved, {"enabled": {"first": 50}})

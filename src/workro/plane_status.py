@@ -15,12 +15,22 @@ def plane_counts(events):
     return {plane: counts.get(plane, 0) for plane in ("local", "remote", "vm", "cloud")}
 
 
+def _valid_activation_time(value):
+    """Accept only numeric epochs that convert to a real UTC instant."""
+    if type(value) not in (int, float):
+        return False
+    try:
+        return _parse_timestamp(value) is not None
+    except OverflowError:
+        return False
+
+
 def _activation_times(state_dir, lanes, now):
     """Remember enable transitions under the ledger lock, retaining pre-existing live lanes."""
     path = Path(state_dir, "lane-activation.json")
     prior = policy.read_optional_config_object(path)
     previous = prior.get("enabled", {})
-    if not isinstance(previous, dict) or any(type(value) not in (int, float) or _parse_timestamp(value) is None for value in previous.values()):
+    if not isinstance(previous, dict) or not all(_valid_activation_time(value) for value in previous.values()):
         raise ValueError("invalid lane activation state")
     enabled = {}
     for row in lanes:
