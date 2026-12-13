@@ -16,6 +16,9 @@ import sys
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from workro import plan_check, scopecheck
+from workro.accept_core import PASSING_VERDICTS, _canonical_sha256, _clean_git_env
+from workro.accept_fs import _read_regular_bytes_nofollow
+from workro.accept_policy import read_bound_review
 from workro.export import _parse_timestamp
 from workro.scheduler import is_unconfirmed_writer_receipt
 
@@ -38,31 +41,15 @@ CANONICAL_PLANES = frozenset({"remote_a", "vm", "claude_cloud", "agy_cloud", "lo
 LIFECYCLE_STAGES = ("intake", "write", "review", "pr", "ci", "merge", "deployed")
 
 _PASSING_CI_STATUSES = frozenset({"passed", "pass", "success", "succeeded", "completed", "ok"})
-_PASSING_REVIEW_STATUSES = frozenset({"approve", "approved", "pass", "passed", "go"})
-_REJECT_REVIEW_STATUSES = frozenset({"reject", "rejected", "rework", "fail", "failed", "no_go"})
-_REJECT_REVIEW_VERDICTS = frozenset({"reject", "unparseable", "missing", "late"})
 _PASSING_DEPLOY_STATUSES = frozenset({"deployed", "succeeded", "success", "ok", "completed"})
 _GIT_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
-_QUOTA_REASON_TOKENS = ("zero_quota", "quota", "exhausted")
-_GIT_ENV_STRIP = frozenset(
-    {
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_SUPER_PREFIX",
-    }
-)
+_EXHAUSTED_QUOTA_REASONS = frozenset({"zero_quota", "quota_exhausted", "key_allows_only_exhausted"})
 
 
 @dataclass(frozen=True)
 class _WorkerInterval:
     task_id: str
-    node: str
     node_type: str
-    attempt: int
     plane: str
     t_submit: float
     t_receipt: float
@@ -73,12 +60,10 @@ def _is_strict_int(value: Any) -> bool:
 
 
 def _is_finite_nonneg(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value >= 0
-    )
+    try:
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
 
 
 def _clean_str(value: Any) -> Optional[str]:
@@ -91,9 +76,7 @@ def _parse_ts_seconds(value: Any) -> Optional[float]:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        if not math.isfinite(value) or value <= 0:
-            return None
-        return float(value)
+        return float(value) if _is_finite_nonneg(value) and value > 0 else None
     dt = _parse_timestamp(value)
     if dt is None:
         return None
@@ -219,20 +202,7 @@ def _load_ledger_events(ledger_path: Any) -> Tuple[Optional[List[Dict[str, Any]]
 
 
 def _detect_git_root(start_dir: str) -> Optional[str]:
-    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    try:
-        proc = subprocess.run(
-            ["git", "-C", os.path.realpath(start_dir), "rev-parse", "--show-toplevel"],
-            env=env,
-            capture_output=True,
-            check=False,
-        )
-    except OSError:
-        return None
-    if proc.returncode != 0:
-        return None
-    top = os.fsdecode(proc.stdout).strip()
+    top = _git_proof(os.path.realpath(start_dir), "rev-parse", "--show-toplevel")
     return os.path.realpath(top) if top and os.path.isdir(top) else None
 
 
@@ -545,18 +515,19 @@ def _check_i1(
                 if plan_check.paths_conflict(pa, pb):
                     overlaps.append({"tasks": [left, right], "paths": [pa, pb]})
 
-    # Cross-check with plan_check._reject_unordered_overlaps directly.
-    empty_resources: Dict[str, Set[Tuple[str, str]]] = {tid: set() for tid in task_ids}
+    resources = {task["id"]: plan_check.extract_shared_resources(task) for task in tasks}
     plan_check_err: Optional[str] = None
     try:
-        plan_check._reject_unordered_overlaps(deps, waves, allowed_by_node, empty_resources)
+        plan_check._reject_unordered_overlaps(deps, waves, allowed_by_node, resources)
     except ValueError as exc:
         plan_check_err = str(exc)
 
     if overlaps or plan_check_err is not None:
         return _invariant_result(
             False,
-            "incomparable_file_overlap",
+            "incomparable_shared_resource_overlap"
+            if plan_check_err and "overlapping_shared_resources" in plan_check_err
+            else "incomparable_file_overlap",
             {
                 "overlaps": overlaps,
                 "plan_check_error": plan_check_err,
@@ -725,149 +696,261 @@ def _check_i1(
     ), deps
 
 
-def _match_task_prefix(raw: Any, task_ids_desc: Sequence[str], task_id_set: Set[str]) -> Optional[str]:
-    text = _clean_str(raw)
-    if text is None:
-        return None
-    if text in task_id_set:
-        return text
-    for tid in task_ids_desc:
-        if text.startswith(tid + "-") or text.startswith("rev-" + tid + "-"):
-            return tid
+def _load_run_metadata(
+    state_dir: Path, task_ids: Sequence[str],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Read run-metadata.json beside the physical ledger file.
+
+    The top-level `manifest_node_map` object is `{manifest_task_id: runtime_writer_node_id}`.
+    Include exactly one entry per manifest task, with distinct nonempty runtime IDs.
+    Review nodes are linked by the ledger's `graph_accepted.writer_node_id`.
+    The top-level `ci_run_map` object binds each manifest task ID to its expected CI
+    run ID (a nonempty string or positive integer, matching the CI record's type).
+    """
+    raw, error = _read_regular_bytes_nofollow(
+        state_dir / "run-metadata.json", anchor_dir=state_dir, max_bytes=1048576,
+    )
+    if error:
+        return None, "missing_or_unreadable_run_metadata"
+    try:
+        metadata = json.loads(raw, object_pairs_hook=plan_check._no_dup_object_pairs)
+    except (ValueError, RecursionError):
+        return None, "invalid_run_metadata"
+    node_map = metadata.get("manifest_node_map") if isinstance(metadata, dict) else None
+    if not isinstance(node_map, dict):
+        return None, "missing_manifest_node_map"
+    if (
+        set(node_map) != set(task_ids)
+        or any(not _is_token(node) for node in node_map.values())
+        or len(set(node_map.values())) != len(task_ids)
+    ):
+        return None, "invalid_manifest_node_map"
+    return metadata, None
+
+
+def _is_token(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and all(ch.isprintable() and not ch.isspace() for ch in value)
+
+
+def _group_task_events(
+    events: Sequence[Dict[str, Any]], node_map: Mapping[str, str],
+) -> Tuple[Dict[str, List[Dict[str, Any]]], Optional[str]]:
+    writers = {node: tid for tid, node in node_map.items()}
+    review_writers: Dict[str, str] = {}
+    for ev in events:
+        if ev.get("type") != "graph_accepted" or "writer_node_id" not in ev:
+            continue
+        node, writer = ev.get("node"), ev.get("writer_node_id")
+        if not _is_token(node) or not _is_token(writer):
+            continue
+        previous = review_writers.setdefault(node, writer)
+        if (previous != writer and (previous in writers or writer in writers)) or node in writers:
+            return {}, "conflicting_review_node_binding"
+
+    grouped: Dict[str, List[Dict[str, Any]]] = {tid: [] for tid in node_map}
+    planned_reviews: Set[str] = set()
+    for ev in events:
+        node = ev.get("node")
+        if not _is_token(node):
+            continue
+        writer = review_writers.get(node)
+        if writer in writers:
+            if ev.get("node_type") not in (None, "review"):
+                return {}, "conflicting_review_node_type"
+            if ev.get("type") == "graph_accepted" and ev.get("writer_node_id") == writer:
+                planned_reviews.add(node)
+            elif ev.get("type") in ("submit", "receipt", "accept") and node not in planned_reviews:
+                return {}, "review_before_writer_binding"
+            grouped[writers[writer]].append({**ev, "node_type": "review"})
+        elif node in writers:
+            expected_type = "merge" if ev.get("type") == "merge" else "implement"
+            if ev.get("node_type") not in (None, expected_type):
+                return {}, "conflicting_writer_node_type"
+            grouped[writers[node]].append(ev)
+    return grouped, None
+
+
+def _worker_role(ev: Mapping[str, Any]) -> str:
+    return "review" if ev.get("node_type") == "review" else "implement"
+
+
+def _worker_key(ev: Mapping[str, Any]) -> Optional[Tuple[str, str, int, int]]:
+    node, attempt, fence = ev.get("node"), ev.get("attempt"), ev.get("fence")
+    if _is_token(node) and all(_is_strict_int(n) and n >= 1 for n in (attempt, fence)):
+        return node, _worker_role(ev), attempt, fence
     return None
 
 
-def _event_task_id(ev: Mapping[str, Any], task_ids_desc: Sequence[str], task_id_set: Set[str]) -> Optional[str]:
-    for key in ("graph", "feature"):
-        val = _clean_str(ev.get(key))
-        if val in task_id_set:
-            return val
-    for key in ("node", "writer_node_id"):
-        matched = _match_task_prefix(ev.get(key), task_ids_desc, task_id_set)
-        if matched is not None:
-            return matched
-    return None
+def _is_worker_submit(ev: Mapping[str, Any]) -> bool:
+    return (
+        ev.get("type") == "submit"
+        and ev.get("status") in (None, "submitted")
+        and ev.get("state") in (None, "submitted")
+    )
 
 
-def _is_review_node(ev: Mapping[str, Any]) -> bool:
-    if ev.get("node_type") == "review":
-        return True
-    node = _clean_str(ev.get("node")) or ""
-    return "-rev" in node or node.startswith("rev-")
+def _receipt_matches_submit(ev: Mapping[str, Any], submit: Mapping[str, Any]) -> bool:
+    key = _worker_key(submit)
+    return (
+        key is not None and _worker_key(ev) == key and _valid_submit_reference(submit)
+        and ev.get("sample_ref") == submit.get("sample_ref")
+    )
 
 
-def _is_implement_event(ev: Mapping[str, Any]) -> bool:
-    nt = ev.get("node_type")
-    if nt == "implement":
-        return True
-    if nt is not None:
-        return False
-    return not _is_review_node(ev)
-
-
-def _is_review_approval(ev: Mapping[str, Any]) -> bool:
-    etype = ev.get("type")
-    if etype == "accept" and _is_review_node(ev):
-        return True
-    if etype == "receipt" and _is_review_node(ev) and ev.get("review_verdict") == "approve":
-        return True
-    if etype == "review":
-        verdict = (_clean_str(ev.get("review_verdict")) or "").lower()
-        status = (_clean_str(ev.get("status")) or "").lower()
-        return verdict == "approve" or status in _PASSING_REVIEW_STATUSES
-    return False
+def _valid_submit_reference(submit: Mapping[str, Any]) -> bool:
+    ref = submit.get("sample_ref")
+    # The synchronous local audit emits submit and receipt together without a dispatch ID.
+    return _is_token(ref) or (
+        ref is None and _worker_role(submit) == "review" and submit.get("placement") == "local_audit"
+    )
 
 
 def _is_review_rejection(ev: Mapping[str, Any]) -> bool:
-    etype = ev.get("type")
-    if etype == "reject":
-        reason = (_clean_str(ev.get("reason")) or "").lower()
-        return (
-            _is_review_node(ev)
-            or reason in ("review_rework", "review_rejected", "review_verdict_rejected")
-        )
-    if etype == "receipt" and _is_review_node(ev):
-        verdict = (_clean_str(ev.get("review_verdict")) or "").lower()
-        return verdict in _REJECT_REVIEW_VERDICTS
-    if etype == "review":
-        verdict = (_clean_str(ev.get("review_verdict")) or "").lower()
-        status = (_clean_str(ev.get("status")) or "").lower()
-        return verdict in _REJECT_REVIEW_VERDICTS or status in _REJECT_REVIEW_STATUSES
-    return False
+    return ev.get("type") == "reject" and (
+        _worker_role(ev) == "review" or ev.get("reason") == "review_rework"
+    )
 
 
-def _check_i2(
-    task_ids: Sequence[str],
-    events_by_task: Mapping[str, Sequence[Mapping[str, Any]]],
-) -> Dict[str, Any]:
-    """I2: At least 7 of 10 tasks approved on first review pass."""
-    first_pass_tasks: List[str] = []
-    rework_or_rejected_tasks: List[str] = []
-    missing_review_tasks: List[str] = []
+@dataclass(frozen=True)
+class _Acceptance:
+    receipt: Mapping[str, Any]
+    accept: Mapping[str, Any]
+    accepted_at: float
+    review_time: float
+    first_pass: bool
 
-    for tid in task_ids:
-        approvals: List[Mapping[str, Any]] = []
-        rejections: List[Mapping[str, Any]] = []
-        for ev in events_by_task.get(tid, ()):
-            if _is_review_rejection(ev):
-                rejections.append(ev)
-            elif _is_review_approval(ev):
-                approvals.append(ev)
 
-        if not approvals and not rejections:
-            missing_review_tasks.append(tid)
+def _verified_acceptance(events: Sequence[Mapping[str, Any]], state_dir: Path) -> Optional[_Acceptance]:
+    """Replay writer revisions and the review workers bound to each revision."""
+    writer_submit: Optional[Mapping[str, Any]] = None
+    writer_receipt: Optional[Mapping[str, Any]] = None
+    accepted: Optional[_Acceptance] = None
+    review_submits: Dict[str, Mapping[str, Any]] = {}
+    review_receipts: Dict[str, Mapping[str, Any]] = {}
+    review_accepts: Dict[str, Mapping[str, Any]] = {}
+    prior_rejection = False
+    for ev in events:
+        kind, node = ev.get("type"), ev["node"]
+        if _worker_role(ev) == "implement":
+            if _is_worker_submit(ev):
+                writer_submit, writer_receipt, accepted = ev, None, None
+                review_submits.clear()
+                review_receipts.clear()
+                review_accepts.clear()
+            elif kind == "receipt" and writer_submit and _receipt_matches_submit(ev, writer_submit):
+                if ev.get("status") == "completed" and _is_terminal_worker_receipt(ev, writer_submit):
+                    writer_receipt, accepted = ev, None
+            elif kind == "reject" and writer_submit and _worker_key(ev) == _worker_key(writer_submit):
+                prior_rejection |= _is_review_rejection(ev)
+                writer_receipt, accepted = None, None
+            elif kind == "accept" and writer_receipt:
+                accepted = _accept_reviewed_revision(
+                    ev, writer_receipt, review_submits, review_receipts, review_accepts,
+                    state_dir, prior_rejection, writer_submit.get("risk"),
+                )
+        elif writer_receipt is not None:
+            if _is_worker_submit(ev):
+                review_submits[node] = ev
+                review_receipts.pop(node, None)
+                review_accepts.pop(node, None)
+            elif node in review_submits:
+                submit = review_submits[node]
+                if kind == "receipt" and _receipt_matches_submit(ev, submit):
+                    if ev.get("status") == "completed" and _is_terminal_worker_receipt(ev, submit):
+                        review_receipts[node] = ev
+                elif _worker_key(submit) is not None and _worker_key(ev) == _worker_key(submit):
+                    if kind == "accept" and node in review_receipts:
+                        review_accepts[node] = ev
+                    elif kind == "reject":
+                        prior_rejection = True
+                        review_receipts.pop(node, None)
+                        review_accepts.pop(node, None)
+                        accepted = None
+    return accepted
+
+
+def _accept_reviewed_revision(
+    accept: Mapping[str, Any], writer: Mapping[str, Any],
+    submits: Mapping[str, Mapping[str, Any]], receipts: Mapping[str, Mapping[str, Any]],
+    accepts: Mapping[str, Mapping[str, Any]], state_dir: Path, prior_rejection: bool, writer_risk: Any,
+) -> Optional[_Acceptance]:
+    repo = accept.get("repo")
+    base, tip = _valid_git_sha(accept.get("commit")), _valid_git_sha(accept.get("sha"))
+    diff = accept.get("diff_sha256")
+    written, accepted_at = (_parse_ts_seconds(ev.get("timestamp")) for ev in (writer, accept))
+    if (
+        accept.get("status") != "accepted" or _worker_key(accept) != _worker_key(writer)
+        or not _is_token(repo) or writer.get("repo") != repo
+        or not base or not tip or tip != _valid_git_sha(writer.get("commit"))
+        or not isinstance(diff, str) or re.fullmatch(r"[0-9a-f]{64}", diff) is None
+        or written is None or accepted_at is None
+    ):
+        return None
+
+    review_times: Dict[str, float] = {}
+    writer_plane = _canonical_plane(writer.get("placement"))
+    remote = writer_plane not in (None, "local") and accept.get("reason") == "remote_accept_ok"
+    for node, receipt in receipts.items():
+        submit = submits[node]
+        started, finished = (_parse_ts_seconds(ev.get("timestamp")) for ev in (submit, receipt))
+        if started is None or finished is None or not written <= started < finished <= accepted_at:
             continue
-
-        first_attempt_ok = True
-        if approvals:
-            att = approvals[0].get("attempt")
-            if att is not None and (not _is_strict_int(att) or att != 1):
-                first_attempt_ok = False
-
-        if approvals and not rejections and first_attempt_ok:
-            first_pass_tasks.append(tid)
+        if (submit.get("repo"), _valid_git_sha(submit.get("sha")), _valid_git_sha(submit.get("commit"))) != (repo, base, tip):
+            continue
+        verdict, _, error, _ = read_bound_review(str(state_dir), receipt.get("report_path"), (repo, base, tip))
+        if (
+            error or verdict["diff_sha256"] != diff or verdict["verdict"].lower() not in PASSING_VERDICTS
+            or receipt.get("reason") == "review_no_go"
+            or receipt.get("review_verdict") not in (None, "approve")
+        ):
+            continue
+        review_accept = accepts.get(node)
+        if review_accept is not None:
+            review_time = _parse_ts_seconds(review_accept.get("timestamp"))
+            if (
+                review_accept.get("status") != "accepted" or review_time is None
+                or review_accept.get("sample_ref") != f"verdict:{_canonical_sha256(verdict)}"
+                or not finished <= review_time <= accepted_at
+                or (review_accept.get("repo"), _valid_git_sha(review_accept.get("commit")),
+                    _valid_git_sha(review_accept.get("sha")), review_accept.get("diff_sha256")) != (repo, base, tip, diff)
+            ):
+                continue
+        elif remote:
+            review_time = finished
         else:
-            rework_or_rejected_tasks.append(tid)
+            continue
+        review_times[node] = review_time
 
+    required = accept.get("review_nodes", list(review_times))
+    if not isinstance(required, list) or not required or any(not _is_token(node) or node not in review_times for node in required):
+        return None
+    high_risk = "high" in (writer_risk, writer.get("risk"), accept.get("risk"))
+    if len(required) != len(set(required)) or (high_risk and len(required) < 2):
+        return None
+    first_pass = (
+        writer["attempt"] == 1 and not prior_rejection
+        and all(submits[node]["attempt"] == 1 for node in required)
+    )
+    return _Acceptance(writer, accept, accepted_at, max(review_times[node] for node in required), first_pass)
+
+
+def _check_i2(task_ids: Sequence[str], accepted: Mapping[str, _Acceptance]) -> Dict[str, Any]:
+    """I2: At least 7 of 10 tasks approved on first review pass."""
+    first_pass = [tid for tid in task_ids if tid in accepted and accepted[tid].first_pass]
+    missing = [tid for tid in task_ids if tid not in accepted]
     evidence = {
-        "first_pass_approved_count": len(first_pass_tasks),
+        "first_pass_approved_count": len(first_pass),
         "required_min": MIN_FIRST_PASS_APPROVALS,
         "total_tasks": len(task_ids),
-        "first_pass_tasks": first_pass_tasks,
-        "rework_or_rejected_tasks": rework_or_rejected_tasks,
-        "missing_review_tasks": missing_review_tasks,
+        "first_pass_tasks": first_pass,
+        "rework_or_rejected_tasks": [tid for tid in accepted if not accepted[tid].first_pass],
+        "missing_review_tasks": missing,
     }
-    if missing_review_tasks:
+    if missing:
         return _invariant_result(False, "missing_review_evidence", evidence)
-    if len(first_pass_tasks) < MIN_FIRST_PASS_APPROVALS:
+    if len(first_pass) < MIN_FIRST_PASS_APPROVALS:
         return _invariant_result(False, "insufficient_first_pass_approvals", evidence)
     return _invariant_result(True, None, evidence)
-
-
-def _accepted_impl_receipts(
-    task_ids: Sequence[str],
-    events_by_task: Mapping[str, Sequence[Mapping[str, Any]]],
-) -> Dict[str, Optional[Mapping[str, Any]]]:
-    """Find the accepted implementation receipt for each task from ledger events."""
-    accepted: Dict[str, Optional[Mapping[str, Any]]] = {}
-    for tid in task_ids:
-        current: Optional[Mapping[str, Any]] = None
-        for ev in events_by_task.get(tid, ()):
-            etype = ev.get("type")
-            if etype == "receipt" and _is_implement_event(ev):
-                if ev.get("state") == "before_submit_point" or ev.get("status") == "before_submit_point":
-                    continue
-                ec = ev.get("exit_code")
-                ec_ok = ec is None or (_is_strict_int(ec) and ec == 0)
-                if ev.get("status") == "completed" and ev.get("state") in (None, "completed") and ec_ok:
-                    current = ev
-            elif etype == "reject" and current is not None:
-                rej_att = ev.get("attempt")
-                cur_att = current.get("attempt")
-                if rej_att is None or cur_att is None or rej_att == cur_att:
-                    current = None
-        accepted[tid] = current
-    return accepted
 
 
 def _check_i3(
@@ -950,85 +1033,52 @@ def _extract_verified_worker_intervals(
     """Pair worker submit and terminal receipt events into verified intervals."""
     intervals: List[_WorkerInterval] = []
     for tid in task_ids:
-        pending: List[Tuple[Mapping[str, Any], float, str, str, int, str]] = []
+        pending: Dict[Tuple[str, str, int, int], Tuple[Mapping[str, Any], float, str]] = {}
+        seen_dispatches: Set[str] = set()
         evs = events_by_task.get(tid, ())
         for ev_idx, ev in enumerate(evs):
             etype = ev.get("type")
-            if etype == "submit":
-                if ev.get("status") not in (None, "submitted") or ev.get("state") not in (None, "submitted"):
-                    continue
+            key = _worker_key(ev)
+            if _is_worker_submit(ev):
+                ref = ev.get("sample_ref")
+                if key is None or key in pending or not _valid_submit_reference(ev) or ref in seen_dispatches:
+                    return None, "invalid_worker_submit_binding", {"task_id": tid, "node": ev["node"]}
                 t_sub = _parse_ts_seconds(ev.get("timestamp"))
                 if t_sub is None:
                     return None, "missing_worker_timestamp", {"task_id": tid, "event_type": "submit"}
                 plane = _canonical_plane(ev.get("placement"))
                 if plane is None:
                     return None, "missing_worker_plane", {"task_id": tid, "event_type": "submit"}
-                node = _clean_str(ev.get("node")) or tid
-                nt = _clean_str(ev.get("node_type")) or ("review" if _is_review_node(ev) else "implement")
-                att = ev.get("attempt") if _is_strict_int(ev.get("attempt")) else 1
-                pending.append((ev, t_sub, node, nt, att, plane))
+                pending[key] = ev, t_sub, plane
+                if ref is not None:
+                    seen_dispatches.add(ref)
             elif etype == "unknown_submitted":
-                return None, "unverified_inflight_worker", {
-                    "task_id": tid,
-                    "detail": "unknown_submitted event present",
-                }
+                return None, "unverified_inflight_worker", {"task_id": tid, "detail": "unknown_submitted event present"}
             elif etype == "receipt":
-                if ev.get("state") in ("before_submit_point", "retryable_failed", "writer_unconfirmed"):
+                match = pending.get(key)
+                if match is None or not _receipt_matches_submit(ev, match[0]):
+                    if _is_terminal_worker_receipt(ev, match[0] if match else {}, evs[ev_idx + 1 :]):
+                        return None, "orphan_worker_receipt", {"task_id": tid, "node": ev["node"]}
                     continue
-                if ev.get("status") in ("before_submit_point", "submit_not_started", "backpressure"):
+                submit, t_sub, plane = match
+                if not _is_terminal_worker_receipt(ev, submit, evs[ev_idx + 1 :]):
                     continue
-                rec_node = _clean_str(ev.get("node")) or tid
-                rec_att = ev.get("attempt") if _is_strict_int(ev.get("attempt")) else None
-                rec_ref = _clean_str(ev.get("sample_ref"))
-                rec_fence = ev.get("fence") if _is_strict_int(ev.get("fence")) else None
-                following = evs[ev_idx + 1 :]
-                matched_idx: Optional[int] = None
-                for idx, (sub_ev, _ts, sub_node, _nt, sub_att, _pl) in enumerate(pending):
-                    if sub_node != rec_node:
-                        continue
-                    if rec_att is not None and sub_att != rec_att:
-                        continue
-                    sub_ref = _clean_str(sub_ev.get("sample_ref"))
-                    if sub_ref is not None and rec_ref is not None and sub_ref != rec_ref:
-                        continue
-                    sub_fence = sub_ev.get("fence") if _is_strict_int(sub_ev.get("fence")) else None
-                    if sub_fence is not None and rec_fence is not None and sub_fence != rec_fence:
-                        continue
-                    if not _is_terminal_worker_receipt(ev, sub_ev, following):
-                        continue
-                    matched_idx = idx
-                    break
-                if matched_idx is None:
-                    continue
-                _sub_ev, t_sub, sub_node, sub_nt, sub_att, sub_plane = pending.pop(matched_idx)
+                del pending[key]
                 t_rec = _parse_ts_seconds(ev.get("timestamp"))
-                if t_rec is None:
-                    return None, "missing_worker_timestamp", {"task_id": tid, "event_type": "receipt"}
-                if t_rec <= t_sub:
+                if t_rec is None or t_rec <= t_sub:
                     return None, "invalid_worker_interval", {
-                        "task_id": tid,
-                        "node": sub_node,
-                        "t_submit": t_sub,
-                        "t_receipt": t_rec,
+                        "task_id": tid, "node": ev["node"], "t_submit": t_sub, "t_receipt": t_rec,
                     }
-                rec_plane = _canonical_plane(ev.get("placement"))
-                plane = rec_plane or sub_plane
-                intervals.append(
-                    _WorkerInterval(
-                        task_id=tid,
-                        node=sub_node,
-                        node_type=sub_nt,
-                        attempt=sub_att,
-                        plane=plane,
-                        t_submit=t_sub,
-                        t_receipt=t_rec,
-                    )
-                )
+                if "placement" in ev and _canonical_plane(ev["placement"]) != plane:
+                    return None, "worker_plane_mismatch", {"task_id": tid, "node": ev["node"]}
+                intervals.append(_WorkerInterval(tid, key[1], plane, t_sub, t_rec))
         if pending:
-            unclosed = [{"node": node, "attempt": att, "t_submit": t_sub} for _, t_sub, node, _, att, _ in pending]
             return None, "unverified_inflight_worker", {
                 "task_id": tid,
-                "unclosed_submits": unclosed,
+                "unclosed_submits": [
+                    {"node": node, "attempt": attempt, "t_submit": ts}
+                    for (node, _, attempt, _), (_, ts, _) in pending.items()
+                ],
             }
     return intervals, None, {}
 
@@ -1038,6 +1088,7 @@ def _check_i4(
     task_ids: Sequence[str],
     deps: Mapping[str, Sequence[str]],
     events_by_task: Mapping[str, Sequence[Mapping[str, Any]]],
+    accepted: Mapping[str, _Acceptance],
 ) -> Dict[str, Any]:
     """I4: Peak 4..6 verified in-flight workers across planes & idle eligible slot-seconds < 10%."""
     caps, cap_err, cap_detail = _parse_declared_caps(doc)
@@ -1065,23 +1116,32 @@ def _check_i4(
 
     for tid in task_ids:
         impl_by_task[tid].sort(key=lambda w: w.t_submit)
-        all_by_task[tid].sort(key=lambda w: w.t_submit)
 
     t_start = min(impl_by_task[tid][0].t_submit for tid in task_ids)
-    impl_done: Dict[str, float] = {tid: max(w.t_receipt for w in impl_by_task[tid]) for tid in task_ids}
-    full_done: Dict[str, float] = {tid: max(w.t_receipt for w in all_by_task[tid]) for tid in task_ids}
+    completed_at: Dict[str, float] = {}
+    for tid in task_ids:
+        completion = [iv.t_receipt for iv in all_by_task[tid]]
+        completion.extend(
+            ts for ev in events_by_task[tid]
+            if ev.get("type") == "merge" and ev.get("status") == "merged"
+            for ts in (_parse_ts_seconds(ev.get("timestamp")),) if ts is not None
+        )
+        if tid in accepted:
+            completion.append(accepted[tid].accepted_at)
+        completed_at[tid] = max(completion)
 
     waiting_intervals: List[Tuple[float, float]] = []
+    dependency_violations: List[Dict[str, Any]] = []
     for tid in task_ids:
         first_submit = impl_by_task[tid][0].t_submit
         task_deps = deps.get(tid, ())
-        if not task_deps:
-            ready_at = t_start
-        else:
-            dep_times: List[float] = []
-            for dep in task_deps:
-                dep_times.append(full_done[dep] if first_submit >= full_done[dep] else impl_done[dep])
-            ready_at = max(dep_times)
+        ready_at = max((completed_at[dep] for dep in task_deps), default=t_start)
+        for dep in task_deps:
+            if first_submit < completed_at[dep]:
+                dependency_violations.append({
+                    "task_id": tid, "dependency": dep,
+                    "first_submit": first_submit, "dependency_completed": completed_at[dep],
+                })
         if first_submit > ready_at:
             waiting_intervals.append((ready_at, first_submit))
 
@@ -1115,6 +1175,7 @@ def _check_i4(
     total_cap = caps["total_cap"]
     peak_inflight = 0
     peak_planes: Set[str] = set()
+    per_plane_peaks: Dict[str, int] = {}
     idle_eligible_slot_s = 0.0
     eligible_slot_s = 0.0
     active_slot_s = 0.0
@@ -1125,7 +1186,11 @@ def _check_i4(
             continue
         active_ws = [iv for iv in intervals if iv.t_submit <= a and b <= iv.t_receipt]
         active = len(active_ws)
-        planes_now = {iv.plane for iv in active_ws}
+        counts: Dict[str, int] = {}
+        for iv in active_ws:
+            counts[iv.plane] = counts.get(iv.plane, 0) + 1
+            per_plane_peaks[iv.plane] = max(per_plane_peaks.get(iv.plane, 0), counts[iv.plane])
+        planes_now = set(counts)
         if active > peak_inflight:
             peak_inflight = active
             peak_planes = set(planes_now)
@@ -1146,6 +1211,8 @@ def _check_i4(
     evidence = {
         "total_cap": total_cap,
         "per_plane_caps": caps["per_plane"],
+        "per_plane_peaks": per_plane_peaks,
+        "dependency_order_violations": dependency_violations,
         "verified_worker_intervals": len(intervals),
         "peak_inflight": peak_inflight,
         "peak_required_range": [PEAK_INFLIGHT_MIN, PEAK_INFLIGHT_MAX],
@@ -1164,6 +1231,10 @@ def _check_i4(
         return _invariant_result(False, "peak_inflight_above_max", evidence)
     if peak_inflight > total_cap:
         return _invariant_result(False, "peak_exceeds_declared_cap", evidence)
+    if any(peak > caps["per_plane"].get(plane, 0) for plane, peak in per_plane_peaks.items()):
+        return _invariant_result(False, "peak_exceeds_declared_plane_cap", evidence)
+    if dependency_violations:
+        return _invariant_result(False, "dependency_started_before_parent_completion", evidence)
     if len(peak_planes) < 2:
         return _invariant_result(False, "peak_not_across_planes", evidence)
     if idle_ratio >= MAX_IDLE_SLOT_RATIO:
@@ -1172,36 +1243,51 @@ def _check_i4(
 
 
 def _is_quota_reason(reason: Any) -> bool:
-    text = _clean_str(reason)
-    if text is None:
-        return False
-    low = text.lower()
-    return any(tok in low for tok in _QUOTA_REASON_TOKENS)
+    return isinstance(reason, str) and reason in _EXHAUSTED_QUOTA_REASONS
+
+
+def _is_presubmit_quota_failure(ev: Mapping[str, Any]) -> bool:
+    reason = ev.get("reason")
+    if isinstance(reason, str) and ev.get("type") == "receipt":
+        reason = reason.removeprefix("before_submit_point:")
+    # Local capacity can also emit readings_state=exhausted. Prefer a recorded reason.
+    return _is_quota_reason(reason) or (reason is None and ev.get("readings_state") == "exhausted")
 
 
 def _next_same_node_submit(
     ev: Mapping[str, Any],
     following_events: Sequence[Mapping[str, Any]],
 ) -> Optional[Mapping[str, Any]]:
-    """Return the first valid subsequent submit event for the same node and role as ev."""
-    ev_node = _clean_str(ev.get("node"))
-    ev_nt = _clean_str(ev.get("node_type")) or ("review" if _is_review_node(ev) else "implement")
+    """Find the next submit on the same node without crossing an attempt or fence."""
+    key = _worker_key(ev)
     ev_ts = _parse_ts_seconds(ev.get("timestamp"))
-    for later in following_events:
-        if later.get("type") != "submit":
+    if key is None or ev_ts is None:
+        return None
+    for idx, later in enumerate(following_events):
+        if later.get("node") != ev.get("node"):
             continue
-        if later.get("status") not in (None, "submitted") or later.get("state") not in (None, "submitted"):
-            continue
-        sub_node = _clean_str(later.get("node"))
-        sub_nt = _clean_str(later.get("node_type")) or ("review" if _is_review_node(later) else "implement")
-        if sub_nt != ev_nt:
-            continue
-        if ev_node is not None and sub_node is not None and sub_node != ev_node:
-            continue
-        sub_ts = _parse_ts_seconds(later.get("timestamp"))
-        if ev_ts is not None and sub_ts is not None and sub_ts < ev_ts:
-            continue
-        return later
+        if ev.get("type") == "route" and later.get("type") == "route":
+            return None
+        if later.get("type") in ("claim", "route", "reject", "release"):
+            later_key = _worker_key(later)
+            if later_key is not None and later_key != key:
+                return None
+        if _is_worker_submit(later):
+            sub_ts = _parse_ts_seconds(later.get("timestamp"))
+            if _worker_key(later) != key or sub_ts is None or sub_ts < ev_ts:
+                return None
+            for receipt_idx in range(idx + 1, len(following_events)):
+                receipt = following_events[receipt_idx]
+                if receipt.get("node") != later.get("node"):
+                    continue
+                if _is_worker_submit(receipt):
+                    break
+                if _receipt_matches_submit(receipt, later) and _is_terminal_worker_receipt(
+                    receipt, later, following_events[receipt_idx + 1 :],
+                ):
+                    finished = _parse_ts_seconds(receipt.get("timestamp"))
+                    return later if finished is not None and finished > sub_ts else None
+            return None
     return None
 
 
@@ -1234,8 +1320,16 @@ def _find_zero_quota_fallbacks(
             sub_plane = _canonical_plane(later.get("placement"))
             sub_place = sub_plane or _clean_str(later.get("placement"))
             sub_lane = _clean_str(later.get("lane"))
-            cand_names = {c for item in quota_excl for c in (_clean_str(item.get("cand")),) if c is not None}
-            cand_planes = {p for item in quota_excl for p in (_canonical_plane(item.get("cand")),) if p is not None}
+            if routed_place != sub_place or (routed_lane and sub_lane and routed_lane != sub_lane):
+                continue
+            sub_lane = sub_lane or routed_lane
+            cand_names = {
+                name.split("/", 1)[0] for item in quota_excl
+                for name in (_clean_str(item.get("cand")),) if name is not None
+            }
+            if not cand_names:
+                continue
+            cand_planes = {p for name in cand_names for p in (_canonical_plane(name),) if p is not None}
             if sub_lane is not None and sub_lane in cand_names:
                 continue
             if cand_planes and (sub_plane is None or sub_plane in cand_planes):
@@ -1260,19 +1354,17 @@ def _find_zero_quota_fallbacks(
         # followed immediately by a same-node fallback submit on a different lane or placement.
         for idx, ev in enumerate(evs):
             etype = ev.get("type")
-            is_pre_quota = (
+            before_submit = (
                 etype == "dispatch_failed"
                 and ev.get("status") == "pre_submit_failure"
-                and (_is_quota_reason(ev.get("reason")) or ev.get("readings_state") == "exhausted")
             ) or (
                 etype == "receipt"
                 and (
                     ev.get("state") == "before_submit_point"
                     or (ev.get("status") == "backpressure" and ev.get("state") in (None, "before_submit_point"))
                 )
-                and (_is_quota_reason(ev.get("reason")) or ev.get("readings_state") == "exhausted")
             )
-            if not is_pre_quota:
+            if not before_submit or not _is_presubmit_quota_failure(ev):
                 continue
             failed_lane = _clean_str(ev.get("lane"))
             failed_place = _canonical_plane(ev.get("placement")) or _clean_str(ev.get("placement"))
@@ -1328,22 +1420,26 @@ def _load_ci_records(ci_records: Any) -> Tuple[Optional[List[Dict[str, Any]]], O
     return out, None, {}
 
 
+def _pr_number(ev: Mapping[str, Any]) -> Optional[int]:
+    number = ev.get("pr_number", ev.get("pr"))
+    if "pr_number" in ev and "pr" in ev and ev["pr_number"] != ev["pr"]:
+        return None
+    return number if _is_strict_int(number) and number >= 1 else None
+
+
+def _is_ci_run_id(value: Any) -> bool:
+    return _is_token(value) or (_is_strict_int(value) and value >= 1)
+
+
 def _check_i5(
     task_ids: Sequence[str],
     events_by_task: Mapping[str, Sequence[Mapping[str, Any]]],
     ci_records: Any,
+    prs: Mapping[str, Mapping[str, Any]],
+    expected_runs: Any,
 ) -> Tuple[Dict[str, Any], Dict[str, float]]:
     """I5: At least one observed zero-quota fallback and every PR CI run <= 300s."""
     fallbacks = _find_zero_quota_fallbacks(task_ids, events_by_task)
-
-    # Map PR numbers from ledger pr_opened/merge events to task IDs.
-    pr_to_task: Dict[int, str] = {}
-    for tid in task_ids:
-        for ev in events_by_task.get(tid, ()):
-            if ev.get("type") in ("pr_opened", "merge"):
-                pr_num = ev.get("pr_number") if _is_strict_int(ev.get("pr_number")) else ev.get("pr")
-                if _is_strict_int(pr_num) and pr_num >= 1:
-                    pr_to_task[pr_num] = tid
 
     parsed_ci, ci_err, ci_detail = _load_ci_records(ci_records)
     if ci_err is not None or parsed_ci is None:
@@ -1356,7 +1452,22 @@ def _check_i5(
             {},
         )
 
-    task_id_set = set(task_ids)
+    if (
+        not isinstance(expected_runs, dict) or set(expected_runs) != set(task_ids)
+        or any(not _is_ci_run_id(value) for value in expected_runs.values())
+        or len(set(expected_runs.values())) != len(task_ids)
+    ):
+        return _invariant_result(False, "invalid_ci_run_map", {"zero_quota_fallbacks": fallbacks}), {}
+
+    pr_to_task: Dict[int, str] = {}
+    for tid, pr in prs.items():
+        number = _pr_number(pr)
+        if number is None or number in pr_to_task:
+            return _invariant_result(False, "invalid_ledger_pr_binding", {"task_id": tid}), {}
+        pr_to_task[number] = tid
+
+    binding_mismatches: List[int] = []
+    seen_runs: Set[Any] = set()
     ci_timestamps: Dict[str, float] = {}
     slow_runs: List[Dict[str, Any]] = []
     failed_runs: List[Dict[str, Any]] = []
@@ -1365,15 +1476,20 @@ def _check_i5(
     max_duration_s = 0.0
 
     for idx, rec in enumerate(parsed_ci):
-        tid = _clean_str(rec.get("task_id"))
-        if tid is None:
-            pr_num = rec.get("pr_number") if _is_strict_int(rec.get("pr_number")) else rec.get("pr")
-            if _is_strict_int(pr_num):
-                tid = pr_to_task.get(pr_num)
-        if tid is not None and tid not in task_id_set:
-            tid = None
+        tid = pr_to_task.get(_pr_number(rec))
+        run_id = rec.get("run_id")
+        head = _valid_git_sha(rec.get("head_sha"))
+        if (
+            tid is None or ("task_id" in rec and rec["task_id"] != tid)
+            or head is None or head != _valid_git_sha(prs[tid].get("sha"))
+            or ("repo" in rec and rec["repo"] != prs[tid].get("repo"))
+            or not _is_ci_run_id(run_id) or run_id != expected_runs[tid] or run_id in seen_runs
+        ):
+            binding_mismatches.append(idx)
+            continue
+        seen_runs.add(run_id)
 
-        status_raw = _clean_str(rec.get("status")) or _clean_str(rec.get("conclusion"))
+        status_raw = _clean_str(rec.get("conclusion") if "conclusion" in rec else rec.get("status"))
         if status_raw is None or status_raw.lower() not in _PASSING_CI_STATUSES:
             failed_runs.append({"index": idx, "task_id": tid, "status": status_raw})
 
@@ -1426,14 +1542,8 @@ def _check_i5(
         ci_done_ts = completed_ts or ts_fallback
         if ci_done_ts is None and started_ts is not None and duration_s is not None:
             ci_done_ts = started_ts + duration_s
-        if (
-            tid is not None
-            and ci_done_ts is not None
-            and status_raw is not None
-            and status_raw.lower() in _PASSING_CI_STATUSES
-        ):
-            if tid not in ci_timestamps or ci_done_ts > ci_timestamps[tid]:
-                ci_timestamps[tid] = ci_done_ts
+        if ci_done_ts is not None and status_raw is not None and status_raw.lower() in _PASSING_CI_STATUSES:
+            ci_timestamps[tid] = ci_done_ts
 
     missing_ci_tasks = [tid for tid in task_ids if tid not in ci_timestamps]
     evidence = {
@@ -1443,12 +1553,15 @@ def _check_i5(
         "limit_s": MAX_CI_DURATION_S,
         "slow_ci_runs": slow_runs,
         "failed_ci_runs": failed_runs,
+        "ci_binding_mismatches": binding_mismatches,
         "missing_duration_runs": missing_duration_runs,
         "duration_mismatches": duration_mismatches,
         "missing_ci_tasks": missing_ci_tasks,
     }
     if not fallbacks:
         return _invariant_result(False, "missing_zero_quota_fallback", evidence), ci_timestamps
+    if binding_mismatches:
+        return _invariant_result(False, "ci_pr_head_run_mismatch", evidence), ci_timestamps
     if missing_duration_runs:
         return _invariant_result(False, "missing_ci_duration", evidence), ci_timestamps
     if duration_mismatches:
@@ -1491,12 +1604,27 @@ def _load_deploy_records(deploy_records: Any) -> Tuple[Optional[List[Dict[str, A
     return out, None, {}
 
 
+def _git_proof(repo_root: str, *args: str) -> Optional[str]:
+    env = _clean_git_env()
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_GRAFT_FILE=os.devnull)
+    try:
+        result = subprocess.run(
+            ["git", "--no-replace-objects", "-C", repo_root, *args], env=env,
+            capture_output=True, check=False, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return os.fsdecode(result.stdout).strip() if result.returncode == 0 else None
+
+
 def _check_i6(
     task_ids: Sequence[str],
     events_by_task: Mapping[str, Sequence[Mapping[str, Any]]],
-    accepted_receipts: Mapping[str, Optional[Mapping[str, Any]]],
+    accepted: Mapping[str, _Acceptance],
+    prs: Mapping[str, Mapping[str, Any]],
     ci_timestamps: Mapping[str, float],
     deploy_records: Any,
+    repo_root: Optional[str],
 ) -> Dict[str, Any]:
     """I6: All 10 merged and deployed via one reviewed main SHA via deploy-main with drift 0
     and 7 independent lifecycle timestamps per task."""
@@ -1508,7 +1636,7 @@ def _check_i6(
     deployed_by_task: Dict[str, Dict[str, Any]] = {}
     main_shas: Set[str] = set()
     included_commits_all: Set[str] = set()
-    has_included_commits_field = False
+    missing_commits_records: List[int] = []
 
     for idx, rec in enumerate(parsed_deploys):
         mechanism = _clean_str(rec.get("command")) or _clean_str(rec.get("via")) or _clean_str(rec.get("tool"))
@@ -1560,28 +1688,29 @@ def _check_i6(
         elif _clean_str(rec.get("task_id")) in task_id_set:
             covered.append(str(_clean_str(rec.get("task_id"))))
 
-        if "included_commits" in rec:
-            has_included_commits_field = True
-            raw_commits = rec["included_commits"]
-            if not isinstance(raw_commits, list):
-                return _invariant_result(
-                    False,
-                    "invalid_deploy_records",
-                    {"index": idx, "detail": "included_commits must be a list of git SHAs"},
-                )
-            for raw_c in raw_commits:
-                valid_c = _valid_git_sha(raw_c)
-                if valid_c is None:
-                    return _invariant_result(
-                        False,
-                        "invalid_deploy_records",
-                        {"index": idx, "detail": f"invalid commit SHA in included_commits: {raw_c!r}"},
-                    )
-                included_commits_all.add(valid_c)
+        raw_commits = rec.get("included_commits")
+        commits: Set[str] = set()
+        if "included_commits" not in rec:
+            missing_commits_records.append(idx)
+        elif not isinstance(raw_commits, list) or not raw_commits:
+            return _invariant_result(False, "invalid_deploy_records", {
+                "index": idx, "detail": "included_commits must be a nonempty list of git SHAs",
+            })
+        else:
+            for raw_commit in raw_commits:
+                commit = _valid_git_sha(raw_commit)
+                if commit is None:
+                    return _invariant_result(False, "invalid_deploy_records", {
+                        "index": idx, "detail": "invalid SHA in included_commits",
+                    })
+                commits.add(commit)
+            included_commits_all.update(commits)
 
         main_shas.add(main_sha)
         for tid in covered:
-            deployed_by_task[tid] = {"main_sha": main_sha, "deployed_at": dep_ts}
+            if tid in deployed_by_task:
+                return _invariant_result(False, "duplicate_deploy_task_coverage", {"task_id": tid})
+            deployed_by_task[tid] = {"deployed_at": dep_ts, "included_commits": commits}
 
     if len(main_shas) != 1:
         return _invariant_result(
@@ -1590,6 +1719,19 @@ def _check_i6(
             {"main_shas": sorted(main_shas)},
         )
     single_main_sha = next(iter(main_shas))
+    if missing_commits_records:
+        return _invariant_result(False, "missing_deploy_included_commits", {"records": missing_commits_records})
+    if not repo_root or _git_proof(repo_root, "rev-parse", "--verify", f"{single_main_sha}^{{commit}}") != single_main_sha:
+        return _invariant_result(False, "unverified_deploy_main_sha", {"main_sha": single_main_sha})
+    unproven_commits = [
+        commit for commit in sorted(included_commits_all)
+        if _git_proof(repo_root, "rev-parse", "--verify", f"{commit}^{{commit}}") != commit
+        or _git_proof(repo_root, "merge-base", "--is-ancestor", commit, single_main_sha) is None
+    ]
+    if unproven_commits:
+        return _invariant_result(False, "unproven_deploy_ancestry", {
+            "main_sha": single_main_sha, "commits": unproven_commits,
+        })
 
     missing_deploy_tasks = [tid for tid in task_ids if tid not in deployed_by_task]
     if missing_deploy_tasks:
@@ -1601,7 +1743,8 @@ def _check_i6(
 
     # Extract lifecycle timestamps and merge evidence for all 10 tasks.
     missing_merges: List[str] = []
-    commit_mismatches: Dict[str, str] = {}
+    commit_mismatches: Dict[str, Optional[str]] = {}
+    pr_mismatches: List[str] = []
     missing_timestamps: Dict[str, List[str]] = {}
     non_independent: Dict[str, List[Tuple[str, str, float]]] = {}
     order_violations: Dict[str, List[Dict[str, Any]]] = {}
@@ -1610,8 +1753,8 @@ def _check_i6(
     for tid in task_ids:
         evs = events_by_task.get(tid, ())
         intake_ts: Optional[float] = None
-        review_ts: Optional[float] = None
-        pr_ts: Optional[float] = None
+        pr = prs.get(tid)
+        proof = accepted.get(tid)
         merge_ts: Optional[float] = None
         merge_ev: Optional[Mapping[str, Any]] = None
 
@@ -1620,17 +1763,9 @@ def _check_i6(
             ts = _parse_ts_seconds(ev.get("timestamp"))
             if ts is None:
                 continue
-            if etype in ("handover", "graph_accepted") or (
-                etype == "supervisor_message" and ev.get("status") == "planned"
-            ):
+            if etype in ("handover", "graph_accepted") and _worker_role(ev) == "implement":
                 if intake_ts is None or ts < intake_ts:
                     intake_ts = ts
-            if _is_review_approval(ev):
-                if review_ts is None or ts > review_ts:
-                    review_ts = ts
-            if etype == "pr_opened":
-                if pr_ts is None or ts > pr_ts:
-                    pr_ts = ts
             if etype == "merge" and ev.get("status") == "merged":
                 if merge_ts is None or ts > merge_ts:
                     merge_ts = ts
@@ -1638,13 +1773,23 @@ def _check_i6(
 
         if merge_ev is None or merge_ts is None:
             missing_merges.append(tid)
-        elif has_included_commits_field:
-            m_sha = _valid_git_sha(merge_ev.get("commit") or merge_ev.get("sha"))
-            if m_sha is not None and m_sha != single_main_sha and m_sha not in included_commits_all:
+        else:
+            m_sha = _valid_git_sha(merge_ev.get("commit"))
+            if m_sha not in deployed_by_task[tid]["included_commits"]:
                 commit_mismatches[tid] = m_sha
+            if pr is not None and proof is not None:
+                pr_head = _valid_git_sha(pr.get("sha"))
+                if (
+                    _pr_number(pr) is None or _pr_number(merge_ev) != _pr_number(pr)
+                    or pr_head is None or pr_head != _valid_git_sha(merge_ev.get("sha"))
+                    or pr_head != _valid_git_sha(proof.accept.get("sha"))
+                    or pr.get("repo") != proof.accept.get("repo") or merge_ev.get("repo") != pr.get("repo")
+                ):
+                    pr_mismatches.append(tid)
 
-        write_rec = accepted_receipts.get(tid)
-        write_ts = _parse_ts_seconds(write_rec.get("timestamp")) if write_rec is not None else None
+        write_ts = _parse_ts_seconds(proof.receipt.get("timestamp")) if proof else None
+        review_ts = proof.review_time if proof else None
+        pr_ts = _parse_ts_seconds(pr.get("timestamp")) if pr else None
         ci_ts = ci_timestamps.get(tid)
         deployed_ts = deployed_by_task[tid]["deployed_at"]
 
@@ -1699,6 +1844,7 @@ def _check_i6(
         "merged_tasks": [tid for tid in task_ids if tid not in missing_merges],
         "missing_merges": missing_merges,
         "commit_mismatches": commit_mismatches,
+        "pr_binding_mismatches": pr_mismatches,
         "missing_timestamps": missing_timestamps,
         "non_independent_timestamps": non_independent,
         "order_violations": order_violations,
@@ -1708,6 +1854,8 @@ def _check_i6(
         return _invariant_result(False, "missing_merge_evidence", evidence)
     if commit_mismatches:
         return _invariant_result(False, "deploy_commit_mismatch", evidence)
+    if pr_mismatches:
+        return _invariant_result(False, "merge_pr_head_mismatch", evidence)
     if missing_timestamps:
         return _invariant_result(False, "missing_lifecycle_timestamp", evidence)
     if order_violations:
@@ -1745,7 +1893,11 @@ def verify(
     *,
     repo_root: Optional[Union[str, os.PathLike]] = None,
 ) -> Dict[str, Any]:
-    """Offline-verify a Wave 4 preregistered manifest and execution evidence against I1..I6."""
+    """Verify I1–I6 using the ledger and its sibling run-metadata.json (see _load_run_metadata).
+
+    CI records identify a run with `pr_number`, `head_sha` and `run_id`.
+    Deploy commit ancestry is verified offline in `repo_root` or the current Git checkout.
+    """
     doc, doc_err, doc_detail = _load_manifest_doc(manifest)
     if doc_err is not None or doc is None:
         fail = _invariant_result(False, doc_err or "invalid_manifest", doc_detail)
@@ -1765,37 +1917,45 @@ def verify(
 
     i1_result, deps = _check_i1(tasks, repo_root=repo_root)
     task_ids = [task["id"] for task in tasks]
-    task_id_set = set(task_ids)
-    task_ids_desc = sorted(task_ids, key=len, reverse=True)
 
     events, ledger_err, ledger_detail = _load_ledger_events(ledger_path)
-    if ledger_err is not None or events is None:
-        ledger_fail = _invariant_result(False, ledger_err or "missing_ledger", ledger_detail)
-        invariants = {
-            "I1": i1_result,
-            "I2": dict(ledger_fail),
-            "I3": dict(ledger_fail),
-            "I4": dict(ledger_fail),
-            "I5": dict(ledger_fail),
-            "I6": dict(ledger_fail),
-        }
-        return _finalize_report(manifest_id, schema_version, invariants)
+    events_by_task: Dict[str, List[Dict[str, Any]]] = {}
+    metadata: Dict[str, Any] = {}
+    evidence_error = ledger_err
+    if events is not None:
+        state_dir = Path(ledger_detail["path"]).parent
+        loaded_metadata, evidence_error = _load_run_metadata(state_dir, task_ids)
+        if loaded_metadata is not None:
+            metadata = loaded_metadata
+            events_by_task, evidence_error = _group_task_events(events, metadata["manifest_node_map"])
+    if evidence_error is not None:
+        failed = _invariant_result(False, evidence_error, ledger_detail)
+        return _finalize_report(
+            manifest_id, schema_version,
+            {"I1": i1_result, **{key: dict(failed) for key in ("I2", "I3", "I4", "I5", "I6")}},
+        )
 
-    events_by_task: Dict[str, List[Dict[str, Any]]] = {tid: [] for tid in task_ids}
-    for ev in events:
-        tid = _event_task_id(ev, task_ids_desc, task_id_set)
-        if tid is not None:
-            events_by_task[tid].append(ev)
+    accepted: Dict[str, _Acceptance] = {}
+    prs: Dict[str, Mapping[str, Any]] = {}
+    for tid, task_events in events_by_task.items():
+        proof = _verified_acceptance(task_events, state_dir)
+        if proof is not None:
+            accepted[tid] = proof
+        pr = next((ev for ev in reversed(task_events)
+                   if ev.get("type") == "pr_opened" and ev.get("status") == "opened"
+                   and _worker_role(ev) == "implement"), None)
+        if pr is not None:
+            prs[tid] = pr
 
-    i2_result = _check_i2(task_ids, events_by_task)
-    accepted_receipts = _accepted_impl_receipts(task_ids, events_by_task)
-    i3_result = _check_i3(task_ids, accepted_receipts)
+    i2_result = _check_i2(task_ids, accepted)
+    i3_result = _check_i3(task_ids, {tid: proof.receipt for tid, proof in accepted.items()})
     if deps is None:
         i4_result = _invariant_result(False, "invalid_dependency_graph", {"detail": "manifest DAG invalid"})
     else:
-        i4_result = _check_i4(doc, task_ids, deps, events_by_task)
-    i5_result, ci_timestamps = _check_i5(task_ids, events_by_task, ci_records)
-    i6_result = _check_i6(task_ids, events_by_task, accepted_receipts, ci_timestamps, deploy_records)
+        i4_result = _check_i4(doc, task_ids, deps, events_by_task, accepted)
+    i5_result, ci_timestamps = _check_i5(task_ids, events_by_task, ci_records, prs, metadata.get("ci_run_map"))
+    git_root = os.path.realpath(os.fspath(repo_root)) if repo_root is not None else _detect_git_root(os.getcwd())
+    i6_result = _check_i6(task_ids, events_by_task, accepted, prs, ci_timestamps, deploy_records, git_root)
 
     return _finalize_report(
         manifest_id,
@@ -1818,10 +1978,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--manifest", required=True, metavar="M", help="Path to Wave 4 manifest JSON")
     parser.add_argument("--ledger", required=True, metavar="L", help="Path to ledger JSONL")
+    parser.add_argument("--repo-root", default=None, help="Git checkout containing deployed and merged commits")
     parser.add_argument("--ci", default=None, metavar="C", help="Path to PR CI records JSON/JSONL")
     parser.add_argument("--deploy", default=None, metavar="D", help="Path to deploy-main records JSON/JSONL")
     args = parser.parse_args(argv)
-    report = verify(args.manifest, args.ledger, args.ci, args.deploy)
+    report = verify(args.manifest, args.ledger, args.ci, args.deploy, repo_root=args.repo_root)
     print(json.dumps(report, sort_keys=True, indent=2))
     return EXIT_OK if report["ok"] else EXIT_FAIL
 

@@ -26,8 +26,8 @@
       "est_lines": 90,
       "depends_on": [],
       "owned_interfaces": ["workro.w4_synth_alpha.normalize_record"],
-      "expected_plane": "vm",
-      "fallback_planes": ["agy_cloud", "local"],
+      "expected_plane": "local",
+      "fallback_planes": ["agy_cloud"],
       "pitfall_check": false
     },
     {
@@ -44,7 +44,7 @@
       "depends_on": [],
       "owned_interfaces": ["workro.w4_synth_beta.parse_payload"],
       "expected_plane": "claude_cloud",
-      "fallback_planes": ["agy_cloud", "vm"],
+      "fallback_planes": ["agy_cloud"],
       "pitfall_check": false
     },
     {
@@ -60,7 +60,7 @@
       "est_lines": 85,
       "depends_on": [],
       "expected_plane": "agy_cloud",
-      "fallback_planes": ["vm", "local"],
+      "fallback_planes": ["local"],
       "pitfall_check": false
     },
     {
@@ -77,7 +77,6 @@
       "depends_on": [],
       "shared_resources": ["generated_artifact:build/w4_synth_delta_schema.json"],
       "expected_plane": "local",
-      "fallback_planes": ["vm"],
       "pitfall_check": false
     },
     {
@@ -93,7 +92,7 @@
       "est_lines": 95,
       "depends_on": [],
       "expected_plane": "remote_a",
-      "fallback_planes": ["vm", "local"],
+      "fallback_planes": ["local"],
       "pitfall_check": false
     },
     {
@@ -108,7 +107,7 @@
       ],
       "est_lines": 65,
       "depends_on": [],
-      "expected_plane": "vm",
+      "expected_plane": "claude_cloud",
       "fallback_planes": ["local"],
       "pitfall_check": true,
       "pitfall_note": "Verifies symlinked temp directory canonicalization and dual-platform BSD/GNU stat fallback."
@@ -136,7 +135,7 @@
         }
       ],
       "expected_plane": "remote_a",
-      "fallback_planes": ["vm", "local"],
+      "fallback_planes": ["local"],
       "pitfall_check": false
     },
     {
@@ -197,7 +196,7 @@
         }
       ],
       "expected_plane": "agy_cloud",
-      "fallback_planes": ["vm", "local"],
+      "fallback_planes": ["local"],
       "pitfall_check": false
     },
     {
@@ -238,7 +237,7 @@
         }
       ],
       "expected_plane": "local",
-      "fallback_planes": ["remote_a", "vm"],
+      "fallback_planes": ["remote_a"],
       "pitfall_check": false
     }
   ]
