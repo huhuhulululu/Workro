@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -175,6 +176,14 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
 
         return monotonic, sleep
 
+    def _collect_clock(self, start: float):
+        """Inject the poll clock through the CLI without patching subprocess sleeps."""
+        mono, slp = self._clock(start)
+        return patch.object(
+            cursor_cloud, "collect_cursor_cloud",
+            partial(cursor_cloud.collect_cursor_cloud, monotonic_fn=mono, sleep_fn=slp),
+        )
+
     def _fake_git(self, ls_remote_fn, *, commit_sha: str, recorded: List[Tuple[List[str], Optional[str]]], commit_msg: Optional[str] = None):
         def _runner(cmd, cwd=None, env=None, timeout=None):
             recorded.append((list(cmd), cwd))
@@ -295,8 +304,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             commit_sha=_SHA_A, recorded=git_calls,
             commit_msg=f"feat: impl\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {spec['attempt_uuid']}",
         )
-        mono, slp = self._clock(1000.0)
-        with patch("workro.cursor_cloud.time.sleep", side_effect=slp), patch("workro.cursor_cloud.time.monotonic", side_effect=mono):
+        with self._collect_clock(1000.0):
             ccode, crows, _ = self.invoke("collect", "impl-1", runner=fake_git)
         self.assertEqual(ccode, 0, crows)
         self.assertEqual((crows[0]["outcome"], crows[0]["commit"], crows[0]["reason"]), ("pushed", _SHA_A, "pushed"))
@@ -1092,8 +1100,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
 
         # A branch carrying a different Workro-Attempt-UUID never completes the attempt.
         self._push_claude_branch("workro/impl-1", f"feat: other\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {uuid.uuid4()}", content="print('other')\n")
-        mono, slp = self._clock(1000.0)
-        with patch("workro.cursor_cloud.time.sleep", side_effect=slp), patch("workro.cursor_cloud.time.monotonic", side_effect=mono):
+        with self._collect_clock(1000.0):
             ccode, crows, _ = self.invoke("collect", "impl-1")
         self.assertEqual((ccode, crows[0]["status"]), (1, "failed"), crows)
         self.assertNotEqual(crows[0]["outcome"], "pushed")
@@ -1102,9 +1109,24 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
 
         # The matching Workro-Attempt-UUID branch completes it: collect + reconcile succeed and the slot is freed.
         sha_ok = self._push_claude_branch("claude/lease-ok", f"feat: impl\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {tok}", content="print('ok')\n")
-        mono, slp = self._clock(2000.0)
-        with patch("workro.cursor_cloud.time.sleep", side_effect=slp), patch("workro.cursor_cloud.time.monotonic", side_effect=mono):
+        # Make one subprocess backoff (1 ms) enough to exhaust the fake poll budget.
+        le["claude_cloud"]["wait_timeout_s"] = 0.0005
+        le["claude_cloud"]["poll_s"] = 0.00025
+        (self.config_dir / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
+        try_wait = subprocess.Popen._try_wait
+        forced_wait = False
+
+        def wait_for_trailer(proc, flags):
+            nonlocal forced_wait
+            if flags == os.WNOHANG and not forced_wait and proc.args[-3:] == ["cat-file", "-p", sha_ok]:
+                # Simulate Git closing its output pipes before the process exits.
+                forced_wait = True
+                return 0, 0
+            return try_wait(proc, flags)
+
+        with self._collect_clock(2000.0), patch.object(subprocess.Popen, "_try_wait", wait_for_trailer):
             ccode, crows, _ = self.invoke("collect", "impl-1")
+        self.assertTrue(forced_wait)
         self.assertEqual((ccode, crows[0]["status"], crows[0]["outcome"], crows[0]["commit"]), (0, "completed", "pushed", sha_ok), crows)
         self.assertEqual(cursor_cloud.reconcile_claude_cloud(self.state, now=time.time() + 30_000.0).get(tok), "done")
         self.assertEqual(exec_local._count_ledger_submitted_unsettled(ledger), 0)
