@@ -31,6 +31,10 @@ A Wave 4 manifest is a JSON object with no duplicate keys.
 | `verify` | array[string] | Yes | Non-empty list of verification commands for the task. |
 | `est_lines` | integer | Yes | Strict positive integer (`>= 1`) estimating changed line count. |
 | `depends_on` | array[DepEdge] | Yes | Dependency edges (empty array `[]` for ready root tasks). Must form an acyclic DAG. |
+| `owned_interfaces` | array[string] | No | Interface references this task produces. |
+| `reads` | array[string] | No | File or interface references this task consumes. |
+| `imports` | array[string] | No | File or interface references this task imports. |
+| `shared_resources` | array[string] | No | Shared resources in the planner's `kind:name` format, e.g. `generated_artifact:build/output.json`. |
 | `expected_plane` | string | Yes | Expected execution plane hint: one of `"aanao"`, `"vm"`, `"claude_cloud"`, `"agy_cloud"`, `"local"`. |
 | `fallback_planes` | array[string] | No | Optional ordered list of canonical fallback plane hints. |
 | `pitfall_check` | boolean | No | Marks a task dedicated to checking a known acceptance pitfall (default `false`). |
@@ -42,7 +46,7 @@ Each dependency edge declares an upstream task and typed evidence justifying the
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `task_id` | string | Yes | ID of an upstream task present in `tasks` (no self-dependency, no duplicate `task_id` per task). |
+| `id` | string | Yes | ID of an upstream task present in `tasks` (no self-dependency or duplicate dependency ID within a task). |
 | `evidence` | object | Yes | Typed dependency justification `{ "kind": ..., "ref": ... }`. |
 
 #### `evidence` Object
@@ -50,7 +54,13 @@ Each dependency edge declares an upstream task and typed evidence justifying the
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `kind` | string | Yes | Enum: `"interface"`, `"file"`, or `"resource"`. |
-| `ref` | string | Yes | Non-empty reference string (symbol/API path, repo-relative file path, or shared resource identifier). |
+| `ref` | string | Yes | Non-empty reference string without leading or trailing whitespace. |
+
+`workro.plan_check` validates that the declarations support each edge:
+
+- `interface`: The producer lists `ref` in `owned_interfaces`, and the consumer lists it in `reads` or `imports`.
+- `file`: The producer's `allowed_files` covers the literal repo-relative `ref`, and the consumer lists it in `reads` or `imports`.
+- `resource`: Both tasks declare the shared resource in `shared_resources`, using planner-supported types such as `lockfile`, `migration_seq`, `generated_artifact`, or `deploy_target`.
 
 ## 3. Canonical Planes
 

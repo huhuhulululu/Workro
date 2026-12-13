@@ -25,6 +25,7 @@
       ],
       "est_lines": 90,
       "depends_on": [],
+      "owned_interfaces": ["workro.w4_synth_alpha.normalize_record"],
       "expected_plane": "vm",
       "fallback_planes": ["agy_cloud", "local"],
       "pitfall_check": false
@@ -41,6 +42,7 @@
       ],
       "est_lines": 110,
       "depends_on": [],
+      "owned_interfaces": ["workro.w4_synth_beta.parse_payload"],
       "expected_plane": "claude_cloud",
       "fallback_planes": ["agy_cloud", "vm"],
       "pitfall_check": false
@@ -73,6 +75,7 @@
       ],
       "est_lines": 75,
       "depends_on": [],
+      "shared_resources": ["generated_artifact:build/w4_synth_delta_schema.json"],
       "expected_plane": "local",
       "fallback_planes": ["vm"],
       "pitfall_check": false
@@ -121,9 +124,11 @@
         "PYTHONPATH=src python3 -I -B -m unittest tests.test_w4_synth_zeta"
       ],
       "est_lines": 100,
+      "imports": ["workro.w4_synth_alpha.normalize_record"],
+      "owned_interfaces": ["workro.w4_synth_zeta.summarize_alpha"],
       "depends_on": [
         {
-          "task_id": "w4-t01",
+          "id": "w4-t01",
           "evidence": {
             "kind": "interface",
             "ref": "workro.w4_synth_alpha.normalize_record"
@@ -145,16 +150,18 @@
         "PYTHONPATH=src python3 -I -B -m unittest tests.test_w4_synth_eta"
       ],
       "est_lines": 120,
+      "imports": ["workro.w4_synth_beta.parse_payload"],
+      "reads": ["src/workro/w4_synth_gamma.py"],
       "depends_on": [
         {
-          "task_id": "w4-t02",
+          "id": "w4-t02",
           "evidence": {
             "kind": "interface",
             "ref": "workro.w4_synth_beta.parse_payload"
           }
         },
         {
-          "task_id": "w4-t03",
+          "id": "w4-t03",
           "evidence": {
             "kind": "file",
             "ref": "src/workro/w4_synth_gamma.py"
@@ -176,12 +183,16 @@
         "PYTHONPATH=src python3 -I -B -m unittest tests.test_w4_synth_theta"
       ],
       "est_lines": 90,
+      "shared_resources": [
+        "generated_artifact:build/w4_synth_delta_schema.json",
+        "generated_artifact:build/w4_synth_theta_output.json"
+      ],
       "depends_on": [
         {
-          "task_id": "w4-t04",
+          "id": "w4-t04",
           "evidence": {
             "kind": "resource",
-            "ref": "registry:w4_synth_delta_schema"
+            "ref": "generated_artifact:build/w4_synth_delta_schema.json"
           }
         }
       ],
@@ -200,26 +211,29 @@
         "PYTHONPATH=src python3 -I -B -m unittest tests.test_w4_synth_iota"
       ],
       "est_lines": 130,
+      "imports": ["workro.w4_synth_zeta.summarize_alpha"],
+      "reads": ["src/workro/w4_synth_eta.py"],
+      "shared_resources": ["generated_artifact:build/w4_synth_theta_output.json"],
       "depends_on": [
         {
-          "task_id": "w4-t07",
+          "id": "w4-t07",
           "evidence": {
             "kind": "interface",
             "ref": "workro.w4_synth_zeta.summarize_alpha"
           }
         },
         {
-          "task_id": "w4-t08",
+          "id": "w4-t08",
           "evidence": {
             "kind": "file",
             "ref": "src/workro/w4_synth_eta.py"
           }
         },
         {
-          "task_id": "w4-t09",
+          "id": "w4-t09",
           "evidence": {
             "kind": "resource",
-            "ref": "registry:w4_synth_theta_output"
+            "ref": "generated_artifact:build/w4_synth_theta_output.json"
           }
         }
       ],

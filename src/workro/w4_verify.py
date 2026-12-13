@@ -336,6 +336,20 @@ def _validate_manifest_structure(
         if "pitfall_note" in raw_task and _clean_str(raw_task["pitfall_note"]) is None:
             return None, "invalid_task", {"task_id": tid, "detail": "pitfall_note must be a non-empty string"}
 
+        declarations = {}
+        for field in ("reads", "imports", "owned_interfaces", "shared_resources"):
+            values = raw_task.get(field, [])
+            if not isinstance(values, list) or any(_clean_str(value) is None for value in values):
+                return None, "invalid_task", {
+                    "task_id": tid,
+                    "detail": f"{field} must be a list of non-empty strings",
+                }
+            declarations[field] = values
+        try:
+            plan_check.extract_shared_resources(declarations)
+        except plan_check.GraphError as exc:
+            return None, "invalid_task", {"task_id": tid, "detail": str(exc)}
+
         raw_deps = raw_task.get("depends_on")
         if not isinstance(raw_deps, list):
             return None, "invalid_dependency_edge", {
@@ -349,14 +363,14 @@ def _validate_manifest_structure(
                 return None, "invalid_dependency_edge", {
                     "task_id": tid,
                     "edge_index": eidx,
-                    "detail": "depends_on entry must be an object with task_id and evidence",
+                    "detail": "depends_on entry must be an object with id and evidence",
                 }
-            dep_id = _clean_str(edge.get("task_id"))
+            dep_id = _clean_str(edge.get("id"))
             if dep_id is None:
                 return None, "invalid_dependency_edge", {
                     "task_id": tid,
                     "edge_index": eidx,
-                    "detail": "edge missing non-empty task_id",
+                    "detail": "edge missing non-empty id",
                 }
             if dep_id == tid:
                 return None, "dependency_cycle", {
@@ -377,13 +391,18 @@ def _validate_manifest_structure(
                 }
             ev_kind = ev.get("kind")
             ev_ref = _clean_str(ev.get("ref"))
-            if ev_kind not in VALID_EDGE_KINDS or ev_ref is None:
+            if (
+                not isinstance(ev_kind, str)
+                or ev_kind not in VALID_EDGE_KINDS
+                or ev_ref is None
+                or ev_ref != ev.get("ref")
+            ):
                 return None, "invalid_dependency_edge", {
                     "task_id": tid,
                     "dep_id": dep_id,
-                    "detail": "evidence requires kind in {interface, file, resource} and non-empty ref",
+                    "detail": "evidence requires kind in {interface, file, resource} and a non-empty trimmed ref",
                 }
-            parsed_edges.append({"task_id": dep_id, "evidence": {"kind": ev_kind, "ref": ev_ref}})
+            parsed_edges.append({"id": dep_id, "evidence": {"kind": ev_kind, "ref": ev_ref}})
 
         tasks.append(
             {
@@ -395,15 +414,16 @@ def _validate_manifest_structure(
                 "depends_on": parsed_edges,
                 "expected_plane": expected_plane,
                 "pitfall_check": bool(raw_task.get("pitfall_check", False)),
+                **declarations,
             }
         )
 
     for task in tasks:
         for edge in task["depends_on"]:
-            if edge["task_id"] not in seen_ids:
+            if edge["id"] not in seen_ids:
                 return None, "missing_dependency", {
                     "task_id": task["id"],
-                    "missing_dep": edge["task_id"],
+                    "missing_dep": edge["id"],
                 }
 
     return tasks, None, {"manifest_id": manifest_id, "task_count": len(tasks)}
@@ -471,26 +491,14 @@ def _check_i1(
     repo_root: Optional[Union[str, os.PathLike]] = None,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Tuple[str, ...]]]]:
     """I1: Zero incomparable-pair file overlap and companion tests in allowed_files."""
-    specs = [
-        {
-            "id": task["id"],
-            "allowed_files": list(task["allowed_files"]),
-            "depends_on": [edge["task_id"] for edge in task["depends_on"]],
-            "verify": list(task["verify"]),
-        }
-        for task in tasks
-    ]
-
     try:
-        deps = plan_check.dependency_graph(specs)
+        cycles = plan_check.find_cycles(tasks)
+        if cycles:
+            return _invariant_result(False, "dependency_cycle", {"cycles": cycles}), None
+        deps = plan_check.dependency_graph(tasks)
+        waves = plan_check.group_waves(tasks)
     except ValueError as exc:
         return _invariant_result(False, "invalid_dependency_graph", {"error": str(exc)}), None
-
-    cycles = plan_check.find_cycles(specs)
-    if cycles:
-        return _invariant_result(False, "dependency_cycle", {"cycles": cycles}), None
-
-    waves = plan_check.group_waves(specs)
 
     real_repo: Optional[str] = None
     if repo_root is not None:

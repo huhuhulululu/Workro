@@ -559,8 +559,12 @@ class W4VerifyTests(unittest.TestCase):
 
     def test_i1_fails_on_dependency_cycle(self) -> None:
         manifest = _load_example_manifest()
+        manifest["tasks"][0]["imports"] = ["workro.w4_synth_zeta.summarize_alpha"]
         manifest["tasks"][0]["depends_on"] = [
-            {"task_id": "w4-t07", "evidence": {"kind": "interface", "ref": "cycle.ref"}}
+            {
+                "id": "w4-t07",
+                "evidence": {"kind": "interface", "ref": "workro.w4_synth_zeta.summarize_alpha"},
+            }
         ]
         events, ci_records, deploy_records = _build_passing_run(manifest)
         ledger_path = self._write_ledger("i1-cycle.jsonl", events)
@@ -578,6 +582,19 @@ class W4VerifyTests(unittest.TestCase):
         report = self._verify(manifest, ledger_path, ci_records, deploy_records)
         self.assertFalse(report["ok"])
         self.assertEqual(report["invariants"]["I1"]["reason"], "invalid_dependency_edge")
+
+    def test_i1_fails_on_unsupported_dependency_evidence(self) -> None:
+        for index, declaration in ((0, "owned_interfaces"), (7, "reads"), (8, "shared_resources")):
+            with self.subTest(declaration=declaration):
+                manifest = _load_example_manifest()
+                manifest["tasks"][index].pop(declaration)
+                events, ci_records, deploy_records = _build_passing_run(manifest)
+                ledger_path = self._write_ledger("i1-decorative-edge.jsonl", events)
+
+                report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["invariants"]["I1"]["reason"], "invalid_dependency_graph")
+                self.assertIn("decorative_dependency", report["invariants"]["I1"]["evidence"]["error"])
 
     # --- I2 failing cases ---
 
