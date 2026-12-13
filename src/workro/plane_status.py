@@ -18,10 +18,29 @@ from .route import _parse_plane_caps
 _PLANES = ("local", "remote", "vm", "cloud")
 
 
+def _countable(event: Any) -> bool:
+    """Leave out a row whose fence cannot key the dispatch tables.
+
+    A list or object fence raises TypeError inside the counters and drops every
+    later count. Clearing the fence would make that route match every submit.
+    """
+    if not isinstance(event, Mapping):
+        return False
+    fence = event.get("fence")
+    if fence is None:
+        return True
+    try:
+        hash(fence)
+    except TypeError:
+        return False
+    return True
+
+
 def _counts(events: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, int], Dict[str, int]]:
     """Occupied slots from the dispatch in-flight counters, folded into planes."""
-    by_plane = count_inflight_dispatches_by_plane(events)
-    by_lane = count_inflight_dispatches_by_lane(events)
+    usable = [event for event in events if _countable(event)]
+    by_plane = count_inflight_dispatches_by_plane(usable)
+    by_lane = count_inflight_dispatches_by_lane(usable)
     planes = {plane: by_plane.get(plane, 0) for plane in _PLANES}
     lanes = {lane: count for lane, count in by_lane.items() if count}
     return planes, lanes

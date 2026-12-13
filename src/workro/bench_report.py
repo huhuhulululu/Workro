@@ -287,6 +287,9 @@ def _names_check(event: Mapping[str, Any], name: str) -> bool:
 def _deploy_check(event: Mapping[str, Any]) -> bool:
     return _names_check(event, "deploy")
 
+def _ci_check(event: Mapping[str, Any]) -> bool:
+    return _names_check(event, "ci")
+
 def _is_merged(event: Mapping[str, Any]) -> bool:
     if event.get("type") not in ("merge", "receipt"):
         return False
@@ -318,7 +321,7 @@ def _lifecycle_stage(event: Mapping[str, Any]) -> Optional[str]:
         return "verdict"
     if kind == "pr_opened":
         return "pr_opened"
-    if kind == "product_check" and _check_passed(event) and not _deploy_check(event):
+    if kind == "product_check" and _check_passed(event) and _ci_check(event) and not _deploy_check(event):
         return "ci_finished"
     if _is_merged(event):
         return "merged"

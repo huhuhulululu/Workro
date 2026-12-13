@@ -826,6 +826,25 @@ class BenchReportTests(unittest.TestCase):
         self.assertNotIn("deployed: unknown", text)
         self.assertNotIn("ci_finished: 60", text)
 
+    def test_smoke_check_does_not_count_as_ci_finished(self):
+        self._mkdir("gate")
+        Ledger(self.state).append_many([
+            _event("product_check", "gate-impl", 49, status="passed", exit_code=0),
+            _event("product_check", "gate-impl", 51, status="passed", exit_code=0, feature="smoke"),
+            _event("product_check", "gate-impl", 52, status="passed", exit_code=0, sample_ref="check:smoke"),
+            _event("pr_opened", "gate-impl", 53, status="opened", pr_number=3),
+        ])
+        text = render_bench_report(self.state)
+        life = json.loads(render_bench_report(self.state, as_json=True))["runs"][0]["lifecycle"]
+        self.assertEqual(life["pr_opened"], 53)
+        self.assertEqual(life["ci_finished"], "unknown")
+        self.assertIn("ci_finished: unknown\n", text)
+        self.assertIn("pr_opened: 53\n", text)
+        self.assertNotIn("ci_finished: 49", text)
+        self.assertNotIn("ci_finished: 51", text)
+        self.assertNotIn("ci_finished: 52", text)
+        self.assertNotIn("ci_finished: 0", text)
+
 
 if __name__ == "__main__":
     unittest.main()

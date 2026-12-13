@@ -242,6 +242,50 @@ class PlaneStatusTests(unittest.TestCase):
         text = render_plane_status(self.state, self.config)
         self.assertIn("local: inflight=1 cap=2\n", text)
 
+    def test_list_fence_on_route_does_not_hide_other_counts(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        import io
+
+        self._limits()
+        path = os.path.join(self.state, "ledger.jsonl")
+        rows = [
+            _event("route", "keep-local", 1, placement="local", lane="lane-keep", reason="routed"),
+            _event("submit", "keep-local", 2, placement="local", lane="lane-keep", status="submitted", state="submitted", sample_ref="keep-1"),
+            {
+                "type": "route",
+                "node": "bad-fence",
+                "timestamp": 3,
+                "placement": "local",
+                "lane": "lane-bad",
+                "fence": [],
+            },
+            {
+                "type": "route",
+                "node": "bad-object",
+                "timestamp": 4,
+                "placement": "vm-host",
+                "lane": "lane-object",
+                "fence": {},
+            },
+            _event("submit", "stay-cloud", 5, placement="agy_cloud", lane="agy-cloud", status="submitted", state="submitted", sample_ref="cloud-1"),
+        ]
+        with open(path, "w", encoding="utf-8") as handle:
+            for row in rows:
+                handle.write(json.dumps(row, ensure_ascii=True) + "\n")
+        report = plane_status(self.state, self.config)
+        self.assertEqual(report["planes"]["local"]["inflight"], 1)
+        self.assertEqual(report["planes"]["cloud"]["inflight"], 1)
+        self.assertEqual(report["lanes"]["lane-keep"], 1)
+        self.assertEqual(report["lanes"]["agy-cloud"], 1)
+        self.assertNotIn("lane-bad", report["lanes"])
+        self.assertNotIn("lane-object", report["lanes"])
+        self.assertEqual(report["planes"]["vm"]["inflight"], 0)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = main(["--state-dir", self.state, "--config-dir", self.config, "--json"])
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertEqual(json.loads(stdout.getvalue()), report)
+
 
 if __name__ == "__main__":
     unittest.main()
