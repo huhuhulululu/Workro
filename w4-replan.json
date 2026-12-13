@@ -1,0 +1,225 @@
+{
+  "tasks": [
+    {
+      "id": "w4-t01",
+      "title": "Handle unrepresentable paid usage windows",
+      "verdict": "VALID",
+      "evidence": "Open on main 93adcc64598289c5f2400eb48c286df217c6ee12 (issue #130 item 1 still open). src/workro/bench_report.py:204-216 parses int(window[:-1]) at :212 without catching ValueError (Python >4300-digit int limit) and evaluates read_at - span at :216 outside the try block (raises OverflowError on e.g. 1000000d). scopecheck passes (None); tests/test_bench_report.py exists with __main__.",
+      "goal": "Close issue #130 item 1: report unknown paid spend when a gateway usage window cannot be represented, rather than crashing.",
+      "allowed_files": [
+        "src/workro/bench_report.py",
+        "tests/test_bench_report.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src:. python3 -B tests/test_bench_report.py"
+      ],
+      "est_lines": 40,
+      "depends_on": []
+    },
+    {
+      "id": "w4-t02",
+      "title": "Carry acceptance commands in Claude writer specs",
+      "verdict": "VALID",
+      "evidence": "Open on main 93adcc64598289c5f2400eb48c286df217c6ee12 (issue #132 item 3 still open). workro.cursor_cloud._claude_spec_document exists at src/workro/cursor_cloud.py:163-169 and is called at :812 without carrying handover acceptance/verify_commands into the Claude writer JSON spec. scopecheck passes (None); tests/test_claude_cloud.py exists.",
+      "goal": "Close the adapter half of issue #132 item 3: carry the implementation handover's explicit acceptance commands into the Claude writer JSON spec.",
+      "allowed_files": [
+        "src/workro/cursor_cloud.py",
+        "tests/test_claude_cloud.py",
+        "tests/test_claude_cloud_dispatch_script.py",
+        "tests/test_cloud_review_delivery.py",
+        "tests/test_cursor_cloud.py",
+        "tests/test_launch_model.py",
+        "tests/test_remote_dispatch.py",
+        "tests/test_remote_review.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_claude_cloud"
+      ],
+      "est_lines": 65,
+      "owned_interfaces": [
+        "workro.cursor_cloud._claude_spec_document"
+      ],
+      "depends_on": []
+    },
+    {
+      "id": "w4-t03",
+      "title": "Select affected PR test files from changed paths",
+      "verdict": "DONE",
+      "evidence": "Closed on main 93adcc64598289c5f2400eb48c286df217c6ee12 (PRs #175/#176/#184): the Wave 4 ledger correlation gap is closed by plan_check.record_manifest_nodes (src/workro/plan_check.py:587,680-699) writing manifest_node_map into run-metadata.json and w4_verify._load_run_metadata / _group_task_events (src/workro/w4_verify.py:703-777) requiring explicit metadata instead of prefix guessing (tests/test_w4_verify.py:562-587); original allowed_files also failed scopecheck due to new companion test tests/test_w4_verify.py. Replaced with open issue #179 selector half extending workro.scopecheck.main (src/workro/scopecheck.py:254); replacement allowed_files passes scopecheck (None).",
+      "goal": "Replacement (issue #179 selector half): extend workro.scopecheck.main with a PR test-subset mode that maps changed paths to all changed test files plus tests importing or referencing changed src/, scripts/, or bin/ files (covering #178-style changes), and fails negative-sample checks when any affected test is omitted.",
+      "allowed_files": [
+        "src/workro/scopecheck.py",
+        "tests/test_scopecheck.py",
+        "tests/test_workro_run_intake.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_scopecheck"
+      ],
+      "est_lines": 70,
+      "owned_interfaces": [
+        "workro.scopecheck.main"
+      ],
+      "depends_on": []
+    },
+    {
+      "id": "w4-t04",
+      "title": "Reject cross-task duplicate dispatch IDs in I4",
+      "verdict": "DONE",
+      "evidence": "Closed on main 93adcc64598289c5f2400eb48c286df217c6ee12 (PR #175, commit 7ea7cd4) at src/workro/w4_verify.py:1359-1372: route-exclusion fallback now checks routed_place == sub_place, inherits sub_lane = sub_lane or routed_lane, extracts exact leading lane segments via name.split('/', 1)[0], rejects sub_lane in cand_names and cand_planes matching sub_plane without guessing opaque labels (tests/test_w4_verify.py:571-581,1315-1331); original allowed_files also failed scopecheck due to new companion test tests/test_w4_regate.py. Replaced with a real I4 gap in src/workro/w4_verify.py:1070-1091 where seen_dispatches is reset per task inside for tid in task_ids: (:1073), allowing duplicate non-null sample_ref dispatch IDs across tasks; replacement allowed_files passes scopecheck (None).",
+      "goal": "Replacement (I4 verifier gap in src/workro/w4_verify.py): enforce unique non-null worker sample_ref dispatch IDs across all tasks in _extract_verified_worker_intervals rather than per task so one dispatch cannot be replayed across tasks to inflate concurrency, while preserving local_audit null refs.",
+      "allowed_files": [
+        "src/workro/w4_verify.py",
+        "tests/test_w4_regate.py",
+        "tests/test_w4_verify.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_w4_verify"
+      ],
+      "est_lines": 45,
+      "depends_on": []
+    },
+    {
+      "id": "w4-t05",
+      "title": "Reject invalid lane activation timestamps cleanly",
+      "verdict": "VALID",
+      "evidence": "Open on main 93adcc64598289c5f2400eb48c286df217c6ee12. src/workro/plane_status.py:23-24 calls _parse_timestamp(value), and src/workro/export.py:122 evaluates math.isfinite(value) outside try, still leaking OverflowError on huge integers (e.g. 10**400) instead of ValueError('invalid lane activation state'). scopecheck passes (None); tests/test_plane_status.py exists.",
+      "goal": "Close a lane circuit-breaker state gap: reject activation records with out-of-range numeric timestamps using the existing invalid-state error rather than leaking an OverflowError.",
+      "allowed_files": [
+        "src/workro/plane_status.py",
+        "tests/test_plane_status.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_plane_status"
+      ],
+      "est_lines": 40,
+      "depends_on": []
+    },
+    {
+      "id": "w4-t06",
+      "title": "Refuse unsupported VM task identifier magnitude",
+      "verdict": "VALID",
+      "evidence": "Open on main 93adcc64598289c5f2400eb48c286df217c6ee12. src/workro/vm_adapter.py:911-921 still formats suffix = f'-a{attempt}-f{fence}' at :919 before bounding attempt/fence magnitude against MAX_VM_TASK_ID_LEN (:697). scopecheck passes (None); tests/test_vm_adapter.py exists with __main__.",
+      "goal": "Close a VM dispatch validation gap: reject attempt and fence values that cannot fit the VM task identifier before formatting unbounded decimal integers.",
+      "allowed_files": [
+        "src/workro/vm_adapter.py",
+        "tests/test_keyless_entry.py",
+        "tests/test_vm_adapter.py",
+        "tests/test_vm_lease_scenarios.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src:. python3 -B tests/test_vm_adapter.py"
+      ],
+      "est_lines": 40,
+      "depends_on": []
+    },
+    {
+      "id": "w4-t07",
+      "title": "Separate rejected gateway configuration from no source",
+      "verdict": "VALID",
+      "evidence": "Open on main 93adcc64598289c5f2400eb48c286df217c6ee12 (issue #130 item 2 still open). src/workro/bench_report.py:121-136 still returns None on config or snapshot errors (:125-131), causing _paid_spend (:252-260) to silently fall back to _spend(events). scopecheck passes (None); file edge to w4-t01 shares src/workro/bench_report.py; tests/test_bench_report.py exists.",
+      "goal": "Close issue #130 item 2: an explicitly selected gateway configuration that cannot be read must not make paid spend silently fall back to receipt totals.",
+      "allowed_files": [
+        "src/workro/bench_report.py",
+        "tests/test_bench_report.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_bench_report"
+      ],
+      "est_lines": 55,
+      "reads": [
+        "src/workro/bench_report.py"
+      ],
+      "depends_on": [
+        {
+          "id": "w4-t01",
+          "evidence": {
+            "kind": "file",
+            "ref": "src/workro/bench_report.py"
+          }
+        }
+      ]
+    },
+    {
+      "id": "w4-t08",
+      "title": "Render structured Claude writer verification commands",
+      "verdict": "VALID",
+      "evidence": "Open on main 93adcc64598289c5f2400eb48c286df217c6ee12 (issue #132 item 3 still open). scripts/cloud/claude-cloud-dispatch.sh:27-40,68-73 still does not parse, validate, or render verify_commands in the Claude writer prompt. scopecheck passes (None); interface edge workro.cursor_cloud._claude_spec_document exists at src/workro/cursor_cloud.py:163; tests/test_claude_cloud_dispatch_script.py exists.",
+      "goal": "Complete issue #132 item 3 by rendering the adapter's verify_commands array in the Claude writer prompt.",
+      "allowed_files": [
+        "scripts/cloud/claude-cloud-dispatch.sh",
+        "tests/test_claude_cloud_dispatch_script.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_claude_cloud_dispatch_script"
+      ],
+      "est_lines": 55,
+      "reads": [
+        "workro.cursor_cloud._claude_spec_document"
+      ],
+      "depends_on": [
+        {
+          "id": "w4-t02",
+          "evidence": {
+            "kind": "interface",
+            "ref": "workro.cursor_cloud._claude_spec_document"
+          }
+        }
+      ]
+    },
+    {
+      "id": "w4-t09",
+      "title": "Wire PR CI workflow to changed-path test selector",
+      "verdict": "DONE",
+      "evidence": "Closed on main 93adcc64598289c5f2400eb48c286df217c6ee12 (PRs #176/#184): batch orchestration moved from bin/workro-run (:145) into plan_check.run_task_specs (src/workro/plan_check.py:554-627), which persists manifest_node_map and ci_run_map via record_manifest_nodes / record_ci_run (src/workro/plan_check.py:587,602,680-726) and scores 6/6 in tests/test_w4_regate.py, while w4_verify rejects prefix-based mapping (src/workro/w4_verify.py:703-733, tests/test_w4_verify.py:562-569). Replaced with open issue #179 workflow half wiring .github/workflows/ci.yml:73-79 to workro.scopecheck.main (src/workro/scopecheck.py:254) from w4-t03; replacement allowed_files passes scopecheck (None).",
+      "goal": "Replacement (issue #179 workflow half): wire .github/workflows/ci.yml pull_request runs to append tests selected by workro.scopecheck.main for the PR's changed paths, and add workflow and negative-sample coverage in tests/test_boundary.py.",
+      "allowed_files": [
+        ".github/workflows/ci.yml",
+        "tests/test_boundary.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_boundary"
+      ],
+      "est_lines": 65,
+      "reads": [
+        "workro.scopecheck.main"
+      ],
+      "depends_on": [
+        {
+          "id": "w4-t03",
+          "evidence": {
+            "kind": "interface",
+            "ref": "workro.scopecheck.main"
+          }
+        }
+      ]
+    },
+    {
+      "id": "w4-t10",
+      "title": "Reject same-plane pre-submit quota retries as fallback",
+      "verdict": "STALE",
+      "evidence": "Goal still open on main 93adcc64598289c5f2400eb48c286df217c6ee12 at src/workro/w4_verify.py:1405-1415 (if not same_lane and (diff_lane or diff_place): still credits a same-plane lane change on a canonical plane as pre-submit quota fallback). Marked STALE because original allowed_files fails scopecheck (missing companion test tests/test_w4_regate.py added in 93adcc6) and prior dependency w4-t04 was closed on main without factoring a shared helper; corrected allowed_files adds tests/test_w4_regate.py (scopecheck returns None) and keeps the file edge on src/workro/w4_verify.py against replacement w4-t04.",
+      "goal": "Close the remaining I5 cross-plane evidence gap for pre-submit quota failure in src/workro/w4_verify.py: when the failed placement resolves to a canonical plane, require an identified different canonical plane even if the lane ID changed, while preserving legacy different-lane fallback when no canonical failed placement exists.",
+      "allowed_files": [
+        "src/workro/w4_verify.py",
+        "tests/test_w4_regate.py",
+        "tests/test_w4_verify.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_w4_verify"
+      ],
+      "est_lines": 45,
+      "reads": [
+        "src/workro/w4_verify.py"
+      ],
+      "depends_on": [
+        {
+          "id": "w4-t04",
+          "evidence": {
+            "kind": "file",
+            "ref": "src/workro/w4_verify.py"
+          }
+        }
+      ]
+    }
+  ]
+}
