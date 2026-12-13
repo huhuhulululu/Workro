@@ -409,13 +409,13 @@ class BatchGuardrailTests(unittest.TestCase):
     def test_track_c_review_no_legal_candidate_waits_on_plane_cap_rows(self):
         evidence = (
             '{"routed":false,"reason":"no_legal_candidate","excluded":['
-            '{"cand":"cursor-local/composer-2.5/aeef7c","reason":"capacity_exhausted"},'
+            '{"cand":"cursor-local/composer-2.5/000000","reason":"capacity_exhausted"},'
             '{"cand":"cursor-cloud/composer-2.5","reason":"lane_not_live"},'
             '{"cand":"grok-local/grok-4.7","reason":"writer_family"},'
             '{"cand":"grok-remote/grok-4.7","reason":"writer_family"},'
-            '{"cand":"agy-local/gemini-4-neon/9b8a96","reason":"capacity_exhausted"},'
+            '{"cand":"agy-local/gemini-4-neon/111111","reason":"capacity_exhausted"},'
             '{"cand":"agy-native/gemini-4-neon","reason":"lane_not_live"},'
-            '{"cand":"agy-cloud/gemini-4-neon/9b8a96","reason":"capacity_exhausted"},'
+            '{"cand":"agy-cloud/gemini-4-neon/111111","reason":"capacity_exhausted"},'
             '{"cand":"cursor-local/grok-4.7","reason":"writer_family"},'
             '{"cand":"cursor-cloud/grok-4.7","reason":"writer_family"},'
             '{"cand":"codex-local/gpt-6.2-sol","reason":"lane_not_live"},'
