@@ -30,4 +30,10 @@ def load_replay_fixture(name):
     data = json.loads((Path(__file__).parent / "fixtures" / "replay" / (name + ".json")).read_text())
     config = data.setdefault("config", {})
     config.setdefault("readings_map", REPLAY_READINGS_MAP)
+    routing = config.get("routing")
+    if isinstance(routing, dict):
+        routing.setdefault(
+            "model_tiers",
+            {"gpt-5.4": "L", "grok-4": "L", "gemini-2.5-pro": "L", "claude-sonnet-4-6": "L"},
+        )
     return data

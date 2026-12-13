@@ -12,6 +12,7 @@ from pathlib import Path
 
 from tests import config_test_dir
 from workro.policy import policy_digest
+from workro.route import _load_catalog_model_tiers
 from workro.types import VALID_FAMILIES
 
 _UNSET = object()
@@ -333,6 +334,17 @@ def build_env(
         "groups": groups,
         "group_members": group_members,
     }
+    catalog_tiers = _load_catalog_model_tiers() or {}
+    synthetic_tiers = {
+        item["model"]: "L"
+        for item in ratings
+        if isinstance(item, dict)
+        and isinstance(item.get("model"), str)
+        and item["model"].strip()
+        and item["model"] not in catalog_tiers
+    }
+    if synthetic_tiers:
+        routing["model_tiers"] = synthetic_tiers
     if paid_accounts is not None:
         routing["paid_accounts"] = paid_accounts
     if account_windows is not None:
@@ -421,7 +433,17 @@ def review_delivery_env(
     if node_type == "review":
         node["writer"] = verified_writer(writer_family)
     config = {
-        "routing": {"ratings": ratings, "groups": groups, "group_members": group_members},
+        "routing": {
+            "ratings": ratings,
+            "groups": groups,
+            "group_members": group_members,
+            "model_tiers": {
+                "gemini-2.5-pro": "L",
+                "gpt-5.4": "L",
+                "grok-4": "L",
+                "claude-sonnet-4-6": "L",
+            },
+        },
         "lanes": {
             "stages": [
                 {"name": "build", "placement_constraint": "any"},

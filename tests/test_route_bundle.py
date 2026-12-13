@@ -105,6 +105,18 @@ def _pool_to_fixtures(pool, rules, task_type="implement"):
     routing["groups"] = {**groups, **routing.get("groups", {})}
     routing["group_members"] = routing.get("group_members", {})
     routing["ratings"] = ratings
+    if "model_tiers" not in routing:
+        catalog_tiers = route_mod._load_catalog_model_tiers() or {}
+        synthetic_tiers = {
+            r["model"]: "L"
+            for r in ratings
+            if isinstance(r, dict)
+            and isinstance(r.get("model"), str)
+            and r["model"].strip()
+            and r["model"] not in catalog_tiers
+        }
+        if synthetic_tiers:
+            routing["model_tiers"] = synthetic_tiers
     paid_candidates = [c for c in pool if isinstance(c, dict) and c.get("paid") is True]
     if paid_candidates:
         paid_accts = [c.get("account", f"acct-{c.get('id', 'paid')}") for c in paid_candidates]
@@ -1225,6 +1237,7 @@ class BundleSlotIdentityTest(unittest.TestCase):
                     group="sub-g", model="gemini-2.5-pro", roles=["writer"],
                     tiers=["bounded_fix", "review_std"],
                 )],
+                "model_tiers": {"gemini-2.5-pro": "L"},
             },
             "lanes": {
                 "stages": [{"name": "bundle-stage", "placement_constraint": "any"}],

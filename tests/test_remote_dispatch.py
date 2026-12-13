@@ -5522,7 +5522,9 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         fake_orca.chmod(0o755)
         lanes_doc = codex_remote_lanes(failover=True)
         self._write_orca_local_exec(orca_overrides={"command": str(fake_orca), "poll_interval_s": 0.1}, lanes=lanes_doc)
-        set_routing_ratings(self.config_dir, [dict(IMPL_CODEX_SOL_RATING, model_tier="L")])
+        set_routing_ratings(self.config_dir, [dict(
+            IMPL_CODEX_SOL_RATING, model="gpt-6.2-astra", source="catalog/model-info.json#gpt-6.2-astra/high"
+        )])
         env, verify_cmd = self._hermetic_driver_env(
             state_dir=Path(self.state), repo_root=repo_root, fake_orca=fake_orca, name="rw1h2"
         )
@@ -5911,7 +5913,9 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         )
         fake_orca.chmod(0o755)
         self._write_orca_local_exec(orca_overrides={"command": str(fake_orca), "poll_interval_s": 0.1}, lanes=lanes_doc)
-        set_routing_ratings(self.config_dir, [dict(IMPL_CODEX_SOL_RATING, model_tier="L")])
+        set_routing_ratings(self.config_dir, [dict(
+            IMPL_CODEX_SOL_RATING, model="gpt-6.2-astra", source="catalog/model-info.json#gpt-6.2-astra/high"
+        )])
         env, verify_cmd = self._hermetic_driver_env(
             state_dir=state_c, repo_root=repo_root, fake_orca=fake_orca, name="rw2i2c"
         )

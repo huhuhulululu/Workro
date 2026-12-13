@@ -2698,6 +2698,7 @@ class CliRoutePlacementConstraintTests(CliFlowMixin, unittest.TestCase):
             ],
             "groups": {"openai": ["openai"], "xai": ["xai"], "anthropic": ["anthropic"]},
             "group_members": {"openai": ["acct-a1"], "xai": ["acct-x1"], "anthropic": ["acct-d1"]},
+            "model_tiers": {"gpt-5.4": "L", "grok-4": "L"},
         }
         lanes = {
             "stages": [

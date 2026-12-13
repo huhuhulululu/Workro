@@ -894,6 +894,7 @@ class RouteBoundaryTest(unittest.TestCase):
                 "priority": 0,
             },
         )
+        per_pair["config"]["routing"].setdefault("model_tiers", {})["gpt-5.4-alt"] = "L"
         for acct in per_pair["snapshot"]["accounts"]:
             if acct["account"] == "acct-a5":
                 acct["windows"] = {"5h": 95, "7d": 95}
@@ -2076,6 +2077,7 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
             "ratings": ratings,
             "groups": groups,
             "group_members": group_members,
+            "model_tiers": {"gpt-5.4": "L", "grok-4": "L", "composer-1": "L"},
         }
         if bundle_assign:
             routing["tier_table"] = [{"task_type": node_type, "tier": "high"}]
@@ -2937,6 +2939,7 @@ class TestKeyAllowWhyRouting(unittest.TestCase):
             },
         ]
         x["config"]["routing"]["group_members"] = {"openai": ["acct-a1"]}
+        x["config"]["routing"]["model_tiers"] = {"gpt-5.4": "L"}
         x["snapshot"]["accounts"] = [
             {
                 "lane": "codex",
@@ -3157,6 +3160,7 @@ class RunPlacementConstraintTests(unittest.TestCase):
                     ],
                     "groups": {"openai": ["openai"], "xai": ["xai"], "anthropic": ["anthropic"]},
                     "group_members": {"openai": ["acct-o1"], "xai": ["acct-x1"], "anthropic": ["acct-c1"]},
+                    "model_tiers": {"gpt-5.4": "L", "grok-4": "L", "claude-sonnet-4-6": "L"},
                 },
                 "lanes": {
                     "stages": [
@@ -3524,7 +3528,12 @@ def _spread_env(lanes, accounts, lane_caps=None):
     config = {
         "repo_policy": repo_policy, "legacy_repo_policy": legacy, "readings_map": REPLAY_READINGS_MAP,
         "limits": limits,
-        "routing": {"ratings": ratings, "groups": groups, "group_members": members},
+        "routing": {
+            "ratings": ratings,
+            "groups": groups,
+            "group_members": members,
+            "model_tiers": {model: "L" for model in _SPREAD_MODEL.values()},
+        },
         "lanes": {"stages": [{"name": "build", "placement_constraint": "any"}], "lanes": lanes},
     }
     snapshot = {
@@ -3995,6 +4004,7 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
                 "codex": {"group": "openai", "required_windows": ["5h"]},
             },
         )
+        cfg_unk["routing"]["model_tiers"] = {"gpt-5.4": "S"}
         # Even though lane-a-unk has alphabetically smaller lane_id and 5h=95%, known 7d=5% MUST beat unknown weekly!
         res_unk = route(self._impl_node(), cfg_unk, snap_unk, self.NOW)
         self.assertEqual((res_unk["lane_id"], res_unk["account"]), ("lane-z-low", "acct-low-5"))
@@ -4051,6 +4061,7 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
             ratings=ratio_ratings, lanes=ratio_lanes, accounts=ratio_accts,
             lane_caps={"lane-a": 2, "lane-z": 4},
         )
+        cfg_rat["routing"]["model_tiers"] = {"m-a": "M", "m-z": "M"}
         m_node = self._impl_node(risk="medium", est_lines=150)
         res_rat = route(m_node, cfg_rat, snap_rat, self.NOW, inflight_by_lane={"lane-a": 1, "lane-z": 1})
         self.assertEqual(res_rat["lane_id"], "lane-z")
@@ -4227,6 +4238,171 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
             {dual_res["agent"], dual_res["second_reviewer"]["agent"]},
             {"codex", "grok"},
         )
+
+    def test_unreadable_or_invalid_catalog_fails_closed(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+        from workro import route as route_mod
+
+        config, snapshot = self._base_env()
+        # Keep only S (grok-4.7) and M (gpt-6.2-sol) ratings; with valid catalog both are below_min_tier for L.
+        config["routing"]["ratings"] = [
+            r for r in config["routing"]["ratings"] if r["model"] in ("grok-4.7", "gpt-6.2-sol")
+        ]
+        l_node = self._impl_node(risk="high", est_lines=400)
+
+        # Positive control: with real catalog, both S and M are excluded below_min_tier.
+        res_ok = route(l_node, config, snapshot, self.NOW)
+        self.assertIsNone(res_ok["placement"], res_ok)
+        self.assertEqual(res_ok["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_ok["excluded"])
+        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, res_ok["excluded"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            missing = tmp / "missing.json"
+            bad_json = tmp / "corrupt.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            empty_list = tmp / "empty.json"
+            empty_list.write_text("[]", encoding="utf-8")
+            bad_entry = tmp / "bad-entry.json"
+            bad_entry.write_text(json.dumps([{"model": ""}]), encoding="utf-8")
+            good_target = tmp / "good.json"
+            good_target.write_text(
+                json.dumps([{"model": "grok-4.7", "best_for": [], "avoid_for": ["implement"]}]),
+                encoding="utf-8",
+            )
+            symlink_cat = tmp / "link.json"
+            os.symlink(good_target, symlink_cat)
+
+            for label, bad_path in (
+                ("missing", missing),
+                ("corrupt_json", bad_json),
+                ("empty_list", empty_list),
+                ("bad_entry", bad_entry),
+                ("symlink", symlink_cat),
+            ):
+                with self.subTest(case=label):
+                    route_mod._CATALOG_TIER_CACHE.clear()
+                    with patch.object(route_mod, "default_catalog_path", return_value=bad_path):
+                        res = route(l_node, config, snapshot, self.NOW)
+                    self.assertIsNone(res["placement"], res)
+                    self.assertEqual(res["reason"], "invalid_routing_config", res)
+
+    def test_unknown_model_tier_fails_closed_above_s(self):
+        # Catalog present, NO routing.model_tiers key; rating uses a model absent from the catalog.
+        ratings = [
+            {
+                "id": "impl-grok", "source": "catalog/model-info.json#grok-4.7/high",
+                "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai",
+                "model": "grok-4.7", "effort": "high", "priority": 2,
+            },
+            {
+                "id": "impl-unlisted", "source": "owner line",
+                "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai",
+                "model": "gpt-unlisted-9.9", "effort": "high", "priority": 0,
+            },
+            {
+                "id": "impl-agy", "source": "catalog/model-info.json#gemini-4-neon/high",
+                "task_type": "implement", "agent": "agy", "family": "google", "group": "google",
+                "model": "gemini-4-neon", "effort": "high", "priority": 1,
+            },
+        ]
+        config, snapshot = self._base_env(ratings=ratings)
+        self.assertNotIn("model_tiers", config["routing"])
+
+        # Class L node: unlisted model MUST NOT be selected; both grok-4.7 and unlisted model excluded below_min_tier.
+        res_l = route(self._impl_node(risk="high", est_lines=400), config, snapshot, self.NOW)
+        self.assertEqual((res_l["agent"], res_l["model"]), ("agy", "gemini-4-neon"), res_l)
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_l["excluded"])
+        self.assertIn({"cand": "codex-local/gpt-unlisted-9.9", "reason": "below_min_tier"}, res_l["excluded"])
+
+        # Class M node: unlisted model also fails closed below_min_tier (minimum above S).
+        res_m = route(self._impl_node(risk="medium", est_lines=150), config, snapshot, self.NOW)
+        self.assertEqual((res_m["agent"], res_m["model"]), ("agy", "gemini-4-neon"), res_m)
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_m["excluded"])
+        self.assertIn({"cand": "codex-local/gpt-unlisted-9.9", "reason": "below_min_tier"}, res_m["excluded"])
+
+        # Without any L-tier fallback, class L blocks with no_legal_candidate and records both below_min_tier.
+        cfg_no_l = dict(config, routing=dict(config["routing"], ratings=ratings[:2]))
+        res_blocked = route(self._impl_node(risk="high", est_lines=400), cfg_no_l, snapshot, self.NOW)
+        self.assertIsNone(res_blocked["placement"], res_blocked)
+        self.assertEqual(res_blocked["reason"], "no_legal_candidate", res_blocked)
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_blocked["excluded"])
+        self.assertIn({"cand": "codex-local/gpt-unlisted-9.9", "reason": "below_min_tier"}, res_blocked["excluded"])
+
+    def test_rating_tier_may_only_lower_never_raise_catalog_tier(self):
+        # Attempting to raise grok-4.7 (catalog S) via rating.tier=L or gpt-6.2-sol (catalog M) via model_tier=L must fail.
+        ratings_raise = [
+            {
+                "id": "impl-grok-forged", "source": "catalog/model-info.json#grok-4.7/high",
+                "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai",
+                "model": "grok-4.7", "effort": "high", "priority": 0, "tier": "L",
+            },
+            {
+                "id": "impl-sol-forged", "source": "catalog/model-info.json#gpt-6.2-sol/high",
+                "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai",
+                "model": "gpt-6.2-sol", "effort": "high", "priority": 0, "model_tier": "L",
+            },
+        ]
+        config, snapshot = self._base_env(ratings=ratings_raise)
+        l_node = self._impl_node(risk="high", est_lines=400)
+        res_blocked = route(l_node, config, snapshot, self.NOW)
+        self.assertIsNone(res_blocked["placement"], res_blocked)
+        self.assertEqual(res_blocked["reason"], "no_legal_candidate", res_blocked)
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_blocked["excluded"])
+        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, res_blocked["excluded"])
+
+        # Same for model_tier_from_catalog helper.
+        self.assertEqual(model_tier_from_catalog("grok-4.7", rating={"tier": "L"}), "S")
+        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", rating={"model_tier": "L"}), "M")
+        self.assertEqual(model_tier_from_catalog("gemini-4-neon", rating={"tier": "M"}), "M")
+        self.assertEqual(model_tier_from_catalog("gemini-4-neon", rating={"tier": "L", "model_tier": "S"}), "S")
+        self.assertIsNone(model_tier_from_catalog("gpt-unlisted-9.9", rating={"tier": "L"}))
+
+        # Unlisted model claiming rating.tier=L also cannot satisfy a class L node.
+        ratings_unlisted_forged = [
+            {
+                "id": "impl-unlisted-forged", "source": "owner line",
+                "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai",
+                "model": "gpt-unlisted-9.9", "effort": "high", "priority": 0, "tier": "L",
+            },
+        ]
+        cfg_uf, snap_uf = self._base_env(ratings=ratings_unlisted_forged)
+        res_uf = route(l_node, cfg_uf, snap_uf, self.NOW)
+        self.assertIsNone(res_uf["placement"], res_uf)
+        self.assertEqual(res_uf["reason"], "no_legal_candidate", res_uf)
+        self.assertIn({"cand": "codex-local/gpt-unlisted-9.9", "reason": "below_min_tier"}, res_uf["excluded"])
+
+        # Positive control: rating MAY lower a catalog L model (gemini-4-neon) down to M or S.
+        ratings_lower = [
+            {
+                "id": "impl-agy-capped-m", "source": "catalog/model-info.json#gemini-4-neon/high",
+                "task_type": "implement", "agent": "agy", "family": "google", "group": "google",
+                "model": "gemini-4-neon", "effort": "high", "priority": 0, "tier": "M",
+            },
+        ]
+        cfg_low, snap_low = self._base_env(ratings=ratings_lower)
+        res_low_l = route(l_node, cfg_low, snap_low, self.NOW)
+        self.assertIsNone(res_low_l["placement"], res_low_l)
+        self.assertIn({"cand": "agy-local/gemini-4-neon", "reason": "below_min_tier"}, res_low_l["excluded"])
+        res_low_m = route(self._impl_node(risk="medium", est_lines=150), cfg_low, snap_low, self.NOW)
+        self.assertEqual((res_low_m["agent"], res_low_m["model"]), ("agy", "gemini-4-neon"), res_low_m)
+
+        # When both tier and model_tier are present on a rating, the stricter (lower) one wins.
+        ratings_both = [
+            {
+                "id": "impl-agy-both", "source": "catalog/model-info.json#gemini-4-neon/high",
+                "task_type": "implement", "agent": "agy", "family": "google", "group": "google",
+                "model": "gemini-4-neon", "effort": "high", "priority": 0, "tier": "S", "model_tier": "L",
+            },
+        ]
+        cfg_both, snap_both = self._base_env(ratings=ratings_both)
+        res_both_m = route(self._impl_node(risk="medium", est_lines=150), cfg_both, snap_both, self.NOW)
+        self.assertIsNone(res_both_m["placement"], res_both_m)
+        self.assertIn({"cand": "agy-local/gemini-4-neon", "reason": "below_min_tier"}, res_both_m["excluded"])
+
 
 
 

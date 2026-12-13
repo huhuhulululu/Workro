@@ -503,12 +503,12 @@ def _load_catalog_model_tiers(catalog_path=None):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
-        return {}
+        return None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return {}
-        cache_key = (str(path), st.st_mtime_ns, st.st_size)
+            return None
+        cache_key = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
         cached = _CATALOG_TIER_CACHE.get(cache_key)
         if cached is not None:
             return cached
@@ -516,11 +516,13 @@ def _load_catalog_model_tiers(catalog_path=None):
             fd = None
             data = json.load(stream, object_pairs_hook=unique_object)
     except (OSError, ValueError, RecursionError):
-        return {}
+        return None
     finally:
         if fd is not None:
             os.close(fd)
-    tiers = _tiers_from_catalog_entries(data) or {}
+    tiers = _tiers_from_catalog_entries(data)
+    if tiers is None:
+        return None
     _CATALOG_TIER_CACHE.clear()
     _CATALOG_TIER_CACHE[cache_key] = tiers
     return tiers
@@ -528,11 +530,11 @@ def _load_catalog_model_tiers(catalog_path=None):
 def _resolve_model_tiers_map(config, catalog_path=None):
     if isinstance(config, Mapping) and "catalog" in config:
         cat_tiers = _tiers_from_catalog_entries(config.get("catalog"))
-        if cat_tiers is None:
-            return None, False, False
-        base = dict(cat_tiers)
     else:
-        base = dict(_load_catalog_model_tiers(catalog_path))
+        cat_tiers = _load_catalog_model_tiers(catalog_path)
+    if cat_tiers is None:
+        return None, False, False
+    base = dict(cat_tiers)
     routing = (config.get("routing") if isinstance(config, Mapping) and isinstance(config.get("routing"), Mapping)
                else (config if isinstance(config, Mapping) else {}))
     explicit = False
@@ -548,20 +550,31 @@ def _resolve_model_tiers_map(config, catalog_path=None):
             base[norm_m] = parsed_t
     return base, explicit, True
 
+def _effective_rating_tier(catalog_tier, rating_override_tier):
+    """Apply an optional rating tier override strictly: a rating may only lower, never raise, the catalog tier."""
+    if catalog_tier is None:
+        return None
+    if rating_override_tier is None:
+        return catalog_tier
+    return min(catalog_tier, rating_override_tier)
+
 def model_tier_from_catalog(model, config=None, *, rating=None, catalog_path=None):
-    """Return model tier ('S'/'M'/'L') from rating override, config model_tiers, or catalog; else None."""
+    """Return model tier ('S'/'M'/'L') from catalog/config model_tiers, optionally lowered by rating; else None."""
+    norm_model = _norm_str(model)
+    if norm_model is None:
+        return None
+    rating_override = None
     if isinstance(rating, Mapping):
         for field in ("tier", "model_tier"):
             if field in rating and rating[field] is not None:
                 parsed = _parse_tier(rating[field])
-                return _CLASS_BY_ORDER[parsed] if parsed is not None else None
-    norm_model = _norm_str(model)
-    if norm_model is None:
-        return None
+                if parsed is None:
+                    return None
+                rating_override = parsed if rating_override is None else min(rating_override, parsed)
     tier_map, _, ok = _resolve_model_tiers_map(config, catalog_path=catalog_path)
     if not ok or not tier_map:
         return None
-    tier = tier_map.get(norm_model)
+    tier = _effective_rating_tier(tier_map.get(norm_model), rating_override)
     return _CLASS_BY_ORDER[tier] if tier is not None else None
 
 def _parse_writer_family_list(raw):
@@ -1903,7 +1916,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 parsed_rt = _parse_tier(rating.get(tfield))
                 if parsed_rt is None:
                     return stop("invalid_routing_config")
-                rating_tier_overrides[idx] = parsed_rt
+                prev_rt = rating_tier_overrides.get(idx)
+                rating_tier_overrides[idx] = parsed_rt if prev_rt is None else min(prev_rt, parsed_rt)
     if invalid_work_kind_ratings:
         return stop("invalid_work_kinds", invalid_work_kind_ratings)
 
@@ -2016,9 +2030,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             infer_family_from_model(norm_model)
             if node_type == "implement" and writer_excluded and norm_model is not None else None
         )
-        rating_model_tier = rating_tier_overrides.get(idx)
-        if rating_model_tier is None and norm_model is not None:
-            rating_model_tier = model_tiers_map.get(norm_model)
+        catalog_tier = model_tiers_map.get(norm_model) if norm_model is not None else None
+        rating_model_tier = _effective_rating_tier(catalog_tier, rating_tier_overrides.get(idx))
         bundle_reviewer_only = bundle_assign and "writer" not in (rating.get("roles") or ())
         below_min_tier = False
         tier_excess = 0
@@ -2028,7 +2041,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                     below_min_tier = True
                 else:
                     tier_excess = rating_model_tier - effective_min_tier
-            elif stickiness_min_tier is not None or explicit_model_tiers:
+            elif effective_min_tier > COMPLEXITY_ORDER["S"] or stickiness_min_tier is not None or explicit_model_tiers:
                 below_min_tier = True
 
         for lane in lane_list:

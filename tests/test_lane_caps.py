@@ -65,6 +65,7 @@ def _make_route_inputs(lanes: list, *, limits: Optional[dict] = None, accounts: 
         ],
         "groups": {"openai": ["openai"]},
         "group_members": {"openai": ["acct-a1"]},
+        "model_tiers": {"gpt-5.4": "L"},
     }
     eff_limits = {
         "freshness_s": {"value": 600, "source": "default-unsourced"},

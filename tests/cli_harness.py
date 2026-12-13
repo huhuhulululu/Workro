@@ -109,6 +109,7 @@ class CliFlowMixin:
                 ],
                 "groups": {"openai": ["openai"], "anthropic": ["anthropic"]},
                 "group_members": {"openai": ["acct-a1"], "anthropic": ["acct-d1"]},
+                "model_tiers": {"gpt-5.4": "L"},
             }
         if lanes is None:
             lanes = {

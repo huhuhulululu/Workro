@@ -106,9 +106,19 @@ def _build_fixture(ratings=None, lanes=None, accounts=None, local_only=False, st
         "stages": [{"name": "implement"}],
         "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
     }
+    catalog_tiers = route_mod._load_catalog_model_tiers() or {}
+    synthetic_tiers = {
+        r["model"]: "L"
+        for r in ratings
+        if isinstance(r, dict)
+        and isinstance(r.get("model"), str)
+        and r["model"].strip()
+        and r["model"] not in catalog_tiers
+    }
     config = {
         "routing": {
             "ratings": ratings,
+            **({"model_tiers": synthetic_tiers} if synthetic_tiers else {}),
             "groups": {
                 "openai": ["openai"],
                 "xai": ["xai"],
@@ -488,6 +498,7 @@ class WorkKindsRoutingTest(unittest.TestCase):
         self.assertIs(schema_mod.RATING["optional"].get("work_kinds"), schema_mod.WORK_KINDS)
 
         node, config, _ = _build_fixture()
+        config["routing"].pop("model_tiers", None)
         config["routing"]["paid_accounts"] = {"openai": ["acct-paid"]}
 
         # Valid work_kinds pass schema.NODE / schema.ROUTING and parse_* helpers.
