@@ -1,4 +1,11 @@
-"""Parallel-safety checker for Workro task specs: allowed_files overlap and dependency cycles."""
+"""Check parallel safety and dependency evidence in Workro task specs.
+
+Each depends_on (alias hard_deps) entry has the form
+{"id": producer, "evidence": {"kind": kind, "ref": ref}}.
+Interfaces are declared in owned_interfaces and consumed via imports or reads.
+File refs are literal paths covered by the producer's allowed_files and listed
+in the consumer's reads or imports. Resource refs use shared_resources kind:name.
+"""
 
 from __future__ import annotations
 
@@ -14,6 +21,8 @@ from pathlib import Path, PureWindowsPath
 import sys
 import tokenize
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+from workro.scheduler_graph import GraphError, _shared_overlap, extract_shared_resources
 
 EXIT_OK = 0
 EXIT_CONFLICT = 1
@@ -145,29 +154,43 @@ def _spec_allowed_files(spec: Mapping[str, Any], label: str) -> List[str]:
     return allowed if allowed is not None else owned  # type: ignore[return-value]
 
 
-def _spec_deps(spec: Mapping[str, Any], label: str) -> List[str]:
-    deps: List[str] = []
-    seen: Set[str] = set()
-    for key in _DEP_KEYS:
-        if key not in spec:
-            continue
-        entries = _validate_str_list(spec[key], label, key, allow_empty=True)
-        for item in entries:
-            dep = item.strip()
-            if dep not in seen:
-                seen.add(dep)
-                deps.append(dep)
-    return deps
+def _validate_evidence(
+    evidence: Any, producer: Mapping[str, Any], consumer: Mapping[str, Any],
+    owned: Sequence[str], edge: str,
+) -> None:
+    from workro.accept import path_within_owned_files
+
+    if not isinstance(evidence, Mapping) or "kind" not in evidence or "ref" not in evidence:
+        raise GraphError(edge, code="missing_dependency_evidence")
+    kind, ref = evidence["kind"], evidence["ref"]
+    if kind not in ("file", "interface", "resource"):
+        raise GraphError(f"{edge}: {kind!r}", code="unknown_evidence_kind")
+    if not isinstance(ref, str) or not ref.strip() or ref != ref.strip():
+        raise GraphError(f"{edge}: expected a non-empty ref", code="invalid_evidence_ref")
+    if kind == "resource":
+        try:
+            named = extract_shared_resources({"shared_resources": [ref]})
+        except GraphError as exc:
+            raise GraphError(f"{edge}: {ref!r}", code="invalid_evidence_ref") from exc
+        left, right = extract_shared_resources(producer), extract_shared_resources(consumer)
+        valid = bool(_shared_overlap(named & left, right) or _shared_overlap(named & right, left))
+    else:
+        consumed = ref in consumer.get("reads", ()) or ref in consumer.get("imports", ())
+        if kind == "file":
+            valid = consumed and not _has_glob(ref) and path_within_owned_files(ref, owned)
+        else:
+            valid = consumed and ref in producer.get("owned_interfaces", ())
+    if not valid:
+        raise GraphError(f"{edge}: {kind} {ref!r}", code="decorative_dependency")
 
 
 def _normalize_specs(
-    specs: Sequence[Mapping[str, Any]], *, require_known_deps: bool = False,
+    specs: Sequence[Mapping[str, Any]],
 ) -> Tuple[List[str], List[List[str]], Dict[int, List[int]]]:
     if isinstance(specs, (str, bytes)) or not isinstance(specs, Sequence):
         raise ValueError("specs must be a sequence of task-spec mappings")
     ids: List[str] = []
     files_by_idx: List[List[str]] = []
-    raw_deps: List[List[str]] = []
     index_by_id: Dict[str, int] = {}
 
     for idx, spec in enumerate(specs):
@@ -182,27 +205,36 @@ def _normalize_specs(
         ids.append(label)
         _validate_optional_fields(spec, label)
         files_by_idx.append(_spec_allowed_files(spec, label))
-        raw_deps.append(_spec_deps(spec, label))
+        for field in ("reads", "imports", "owned_interfaces"):
+            if field in spec:
+                _validate_str_list(spec[field], label, field, allow_empty=True)
 
     adj: Dict[int, List[int]] = {}
-    for idx, dep_names in enumerate(raw_deps):
-        targets: List[int] = []
-        seen: Set[int] = set()
-        for dep in dep_names:
-            target_idx = index_by_id.get(dep)
-            if target_idx is None and require_known_deps:
-                raise ValueError(f"task {ids[idx]!r} references missing dependency {dep!r}")
-            if target_idx is not None and target_idx not in seen:
-                seen.add(target_idx)
-                targets.append(target_idx)
-        adj[idx] = targets
+    for idx, spec in enumerate(specs):
+        targets: Dict[int, None] = {}
+        for key in _DEP_KEYS:
+            entries = spec.get(key, ())
+            if not isinstance(entries, (list, tuple)):
+                raise ValueError(f"{ids[idx]}: {key} must be a list")
+            for item in entries:
+                edge = item if isinstance(item, Mapping) else {"id": item}
+                dep = _validate_nonempty_str(edge.get("id"), ids[idx], key)
+                if dep not in index_by_id:
+                    raise GraphError(f"task {ids[idx]!r} references missing dependency {dep!r}", code="missing_dependency")
+                target = index_by_id[dep]
+                _validate_evidence(edge.get("evidence"), specs[target], spec, files_by_idx[target], f"{ids[idx]} -> {dep}")
+                targets[target] = None
+        adj[idx] = list(targets)
 
     return ids, files_by_idx, adj
 
 
 def dependency_graph(specs: Sequence[Mapping[str, Any]]) -> Dict[str, Tuple[str, ...]]:
     """Return normalized task predecessors, requiring every dependency to be present."""
-    ids, _, adj = _normalize_specs(specs, require_known_deps=True)
+    ids, _, adj = _normalize_specs(specs)
+    _, _, cycles = _toposort_waves_and_cycles(ids, adj)
+    if cycles:
+        raise GraphError(json.dumps(cycles), code="dependency_cycle")
     return {label: tuple(ids[dep] for dep in adj[idx]) for idx, label in enumerate(ids)}
 
 
@@ -280,15 +312,9 @@ def _checkout_test_imports(checkout: Path) -> Dict[str, Set[str]]:
     return imports
 
 
-def _reject_unordered_overlaps(
-    deps: Mapping[str, Sequence[str]],
-    waves: Sequence[Sequence[str]],
-    files: Mapping[str, Sequence[str]],
-    resources: Mapping[str, Set[Tuple[str, str]]],
-) -> None:
-    from workro.accept import _owned_pattern_literal_prefix
-    from workro.scheduler_graph import _shared_overlap
-
+def _ancestors(
+    deps: Mapping[str, Sequence[str]], waves: Sequence[Sequence[str]],
+) -> Dict[str, Set[str]]:
     ancestors: Dict[str, Set[str]] = {}
     for wave in waves:
         for node in wave:
@@ -296,7 +322,18 @@ def _reject_unordered_overlaps(
             for dep in deps[node]:
                 predecessors.update(ancestors[dep])
             ancestors[node] = predecessors
+    return ancestors
 
+
+def _reject_unordered_overlaps(
+    deps: Mapping[str, Sequence[str]],
+    waves: Sequence[Sequence[str]],
+    files: Mapping[str, Sequence[str]],
+    resources: Mapping[str, Set[Tuple[str, str]]],
+) -> None:
+    from workro.accept import _owned_pattern_literal_prefix
+
+    ancestors = _ancestors(deps, waves)
     prefixes = {
         node: [(path, tuple(seg.casefold() for seg in _owned_pattern_literal_prefix(path))) for path in paths]
         for node, paths in files.items()
@@ -335,11 +372,13 @@ def prepare_dependency_batch(
     explicit checkout enables verify, symlink containment and companion-test checks.
     """
     from workro.accept import path_within_owned_files
-    from workro.scheduler_graph import GraphError, extract_shared_resources
 
     try:
-        specs = [(idx, path, json.loads(Path(path).read_text(encoding="utf-8"))) for idx, path in enumerate(paths, 1)]
-    except (OSError, ValueError):
+        specs = [
+            (idx, path, json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_no_dup_object_pairs))
+            for idx, path in enumerate(paths, 1)
+        ]
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     if not any(isinstance(spec, dict) and "depends_on" in spec for _, _, spec in specs):
         return None
@@ -352,11 +391,11 @@ def prepare_dependency_batch(
         if "allowed_files" not in spec:
             raise ValueError(f"{path}: missing required field 'allowed_files'")
         entries[spec["id"].strip()] = (idx, path, spec)
-    ids, allowed_files, adj = _normalize_specs([spec for _, _, spec in specs], require_known_deps=True)
+    ids, allowed_files, adj = _normalize_specs([spec for _, _, spec in specs])
     waves_idx, _, cycles = _toposort_waves_and_cycles(ids, adj)
     if cycles:
         conflicts = [{"kind": "dependency_cycle", "cycle": cycle} for cycle in cycles]
-        raise ValueError(f"batch conflict: {json.dumps(conflicts)}")
+        raise GraphError(f"batch conflict: {json.dumps(conflicts)}", code="dependency_cycle")
     waves = [[ids[idx] for idx in wave] for wave in waves_idx]
     deps = {node: tuple(ids[dep] for dep in adj[idx]) for idx, node in enumerate(ids)}
 
@@ -514,37 +553,6 @@ def _toposort_waves_and_cycles(
     return waves_idx, blocked, cycles
 
 
-def _check_group_overlaps(
-    group: Sequence[int],
-    ids: Sequence[str],
-    files_by_idx: Sequence[Sequence[str]],
-    prefixes_by_idx: Sequence[Sequence[Tuple[str, ...]]],
-    *,
-    wave: Optional[int] = None,
-) -> List[Dict[str, Any]]:
-    conflicts: List[Dict[str, Any]] = []
-    for pos_a in range(len(group)):
-        i = group[pos_a]
-        files_i = files_by_idx[i]
-        prefs_i = prefixes_by_idx[i]
-        for pos_b in range(pos_a + 1, len(group)):
-            j = group[pos_b]
-            files_j = files_by_idx[j]
-            prefs_j = prefixes_by_idx[j]
-            for pa, pref_a in zip(files_i, prefs_i):
-                for pb, pref_b in zip(files_j, prefs_j):
-                    if _prefixes_conflict(pref_a, pref_b):
-                        entry: Dict[str, Any] = {
-                            "kind": "file_overlap",
-                            "tasks": [ids[i], ids[j]],
-                            "paths": [pa, pb],
-                        }
-                        if wave is not None:
-                            entry["wave"] = wave
-                        conflicts.append(entry)
-    return conflicts
-
-
 def find_cycles(specs: Sequence[Mapping[str, Any]]) -> List[List[str]]:
     """Return canonical dependency cycles detected across task specs."""
     ids, _, adj = _normalize_specs(specs)
@@ -553,11 +561,11 @@ def find_cycles(specs: Sequence[Mapping[str, Any]]) -> List[List[str]]:
 
 
 def group_waves(specs: Sequence[Mapping[str, Any]]) -> List[List[str]]:
-    """Group acyclic task specs into sequential execution waves by dependency."""
+    """Group acyclic task specs by depth for display only."""
     ids, _, adj = _normalize_specs(specs)
     waves_idx, blocked, _ = _toposort_waves_and_cycles(ids, adj)
     if blocked:
-        raise ValueError("cannot group waves: dependency cycle detected")
+        raise GraphError("cannot group waves: dependency cycle detected", code="dependency_cycle")
     return [[ids[i] for i in group] for group in waves_idx]
 
 
@@ -572,28 +580,35 @@ def check_parallel(
     in the given set is checked for allowed_files overlap, even when the specs
     declare depends_on.
 
-    Whole-plan mode (plan=True): groups specs into sequential dependency waves
-    via graphlib.TopologicalSorter and checks allowed_files overlap only inside
-    each wave (plus among any cycle-blocked specs). Dependency cycles are
-    reported in both modes.
+    Whole-plan mode checks every pair without transitive dependency ordering.
+    Waves only annotate conflicts. Dependency cycles are reported in both modes.
     """
     ids, files_by_idx, adj = _normalize_specs(specs)
-    waves_idx, blocked, cycles = _toposort_waves_and_cycles(ids, adj)
-    prefixes_by_idx = [[literal_prefix(p) for p in paths] for paths in files_by_idx]
+    waves_idx, _, cycles = _toposort_waves_and_cycles(ids, adj)
+    prefixes = [[(path, literal_prefix(path)) for path in paths] for paths in files_by_idx]
+    resources = [extract_shared_resources(spec) for spec in specs]
 
     conflicts: List[Dict[str, Any]] = []
+    ancestors: Dict[str, Set[str]] = {}
+    depths: Dict[str, int] = {}
     if plan:
-        for wave_num, group in enumerate(waves_idx):
-            conflicts.extend(
-                _check_group_overlaps(group, ids, files_by_idx, prefixes_by_idx, wave=wave_num)
-            )
-        if blocked:
-            conflicts.extend(
-                _check_group_overlaps(blocked, ids, files_by_idx, prefixes_by_idx)
-            )
-    else:
-        all_indices = list(range(len(ids)))
-        conflicts.extend(_check_group_overlaps(all_indices, ids, files_by_idx, prefixes_by_idx))
+        deps = {node: tuple(ids[dep] for dep in adj[idx]) for idx, node in enumerate(ids)}
+        waves = [[ids[idx] for idx in wave] for wave in waves_idx]
+        ancestors = _ancestors(deps, waves)
+        depths = {node: depth for depth, wave in enumerate(waves) for node in wave}
+    for left, right in combinations(range(len(ids)), 2):
+        first, second = ids[left], ids[right]
+        if first in ancestors.get(second, ()) or second in ancestors.get(first, ()):
+            continue
+        context: Dict[str, Any] = {"tasks": [first, second]}
+        if first in depths and depths[first] == depths.get(second):
+            context["wave"] = depths[first]
+        for path_a, prefix_a in prefixes[left]:
+            for path_b, prefix_b in prefixes[right]:
+                if _prefixes_conflict(prefix_a, prefix_b):
+                    conflicts.append({**context, "kind": "file_overlap", "paths": [path_a, path_b]})
+        if resources[left] and resources[right] and _shared_overlap(resources[left], resources[right]):
+            conflicts.append({**context, "kind": "overlapping_shared_resources"})
 
     for cycle in cycles:
         conflicts.append({"kind": "dependency_cycle", "cycle": cycle})
@@ -650,7 +665,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--plan",
         action="store_true",
-        help="Group specs into sequential dependency waves and check overlap only inside each wave.",
+        help="Display dependency waves and check overlap between all unordered tasks.",
     )
     parser.add_argument("spec_files", nargs="+", metavar="SPEC_JSON", help="Task-spec JSON files to check")
 
@@ -661,14 +676,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         issues = check_parallel(specs, plan=args.plan)
     except ValueError as exc:
         print(f"plan_check: {exc}", file=sys.stderr)
-        print(json.dumps({"error": str(exc), "ok": False}, sort_keys=True))
+        diagnostic = {"error": str(exc), "ok": False}
+        if isinstance(exc, GraphError):
+            diagnostic["kind"] = exc.code
+        print(json.dumps(diagnostic, sort_keys=True))
         return EXIT_ERROR
 
-    file_conflicts = [item for item in issues if item["kind"] == "file_overlap"]
+    conflicts = [item for item in issues if item["kind"] != "dependency_cycle"]
     cycles = [item["cycle"] for item in issues if item["kind"] == "dependency_cycle"]
     result: Dict[str, Any] = {
-        "ok": not file_conflicts and not cycles,
-        "conflicts": file_conflicts,
+        "ok": not issues,
+        "conflicts": conflicts,
         "cycles": cycles,
     }
     if args.plan:
