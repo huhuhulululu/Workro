@@ -48,6 +48,12 @@ WORKRO_INSTABOX_KEY_DIR=/path/to/instabox-keys
 
 `config/lanes.json` 已有 `id` 为 `grok-vm` 的条目，`placement` 为 `vm_pro`，`status` 为 `entry_present_unprobed`，不是 `live`。`config/` 没有 `local-exec.json` 模板，因此不加。复制到 `WORKRO_CONFIG_DIR` 后，探针通过前不要改成 `live`。
 
+## 启用 VM 写入通道
+
+在 `WORKRO_CONFIG_DIR` 配好上面的 `config.json`，并在 `local-exec.json` 的 `repos` 和 `repo_push_urls` 中为同一仓库配置本地检出目录和可信推送地址。探针通过后，在 `lanes.json` 将选用的 `grok-vm`（`agent=grok`）或 `instabox-vm`（`agent=vm`）设为 `placement=vm_pro`、`status=live`，在 `routing.json` 配置匹配的模型评分，在 `limits.json` 设置 `plane_caps.value.vm`。仅接收 `normal` 数据，默认拒绝审查。
+
+通道的 `suite_cmd` 默认为 `workro-vm-writer task.json`，需在 VM 中提供对应命令。入口解包后，`repo/` 是固定提交的快照，`task.json` 包含任务说明和文件范围。写入命令在标准输出返回 `{"patch":"<统一差异>"}`，由本机校验并推送。`allow_review: true` 只为已路由的审查节点放行分发，不改变自动路由；审查命令须返回绑定版本和差异摘要的判决 JSON。
+
 ## doctor
 
 `lanes.json` 存在 `grok-vm` 时，`workro doctor` 复用 `_finding`，检查名为 `grok_vm_prerequisites`。缺项顺序固定为 `PROVIDER_CMD`、`cloud_lane_list`、`instabox_key`。通道不是 `live` 时为 `warn`，不因此失败；已经是 `live` 仍缺项时为 `error`。密钥只看是否存在和模式，不读取内容。输出不含路径、账号或密钥。

@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 import fnmatch
 import hashlib
+import io
 import json
 import math
 import os
@@ -20,6 +21,7 @@ import selectors
 import signal
 import stat
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -802,6 +804,7 @@ class VMWriterResult:
     breaker_status: Optional[PlaneBreakerStatus] = None
     released: bool = False
     detail: str = ""
+    review_output: Optional[str] = field(default=None, repr=False)
 
 
 class _VMSigtermInterrupt(BaseException):
@@ -1613,6 +1616,24 @@ def _extract_vm_artifact_from_stdout(stdout: str) -> Tuple[Optional[str], Option
     return bpath, ptext
 
 
+def prepare_keyless_task(directory, repo, revision, metadata, *, git_cmd, timeout):
+    """Package only the pinned Git tree and the dispatch's explicit task metadata."""
+    root = Path(directory).resolve()
+    archive = root / "task.tar"
+    rc, _, _, _ = _run_git(
+        [git_cmd, "archive", "--format=tar", "--prefix=repo/", "--output", str(archive), revision],
+        cwd=os.fspath(repo), env=_isolated_git_env(str(root)), timeout=timeout,
+    )
+    if rc != 0:
+        raise ValueError("vm_archive_failed")
+    data = json.dumps(metadata, ensure_ascii=True).encode("utf-8")
+    with tarfile.open(archive, "a") as package:
+        info = tarfile.TarInfo("task.json")
+        info.size = len(data)
+        package.addfile(info, io.BytesIO(data))
+    return str(archive)
+
+
 class VMWriterAdapter:
     """Free-VM writer lane adapter combining lease, breaker, suitability, delivery, and lane_contract."""
 
@@ -1656,6 +1677,7 @@ class VMWriterAdapter:
         owned_files: Optional[Sequence[str]] = None,
         now_fn: Callable[[], float] = time.time,
         git_cmd: str = "git",
+        on_submit: Optional[Callable[[], Optional[str]]] = None,
     ) -> VMWriterResult:
         attempt_err = validate_attempt(attempt)
         if attempt_err is not None:
@@ -1752,6 +1774,10 @@ class VMWriterAdapter:
                 _release_lease_bounded()
                 return _make_res("timeout", "deadline_exceeded", fallthrough=True)
 
+            if on_submit is not None and (reason := on_submit()):
+                _release_lease_bounded()
+                return _make_res("rejected", reason)
+
             eff_suite_timeout = min(MAX_SUITE_TIMEOUT_S, int(math.floor(rem)))
             eff_overhead = max(0.0, min(DEFAULT_RUN_OVERHEAD_S, rem - float(eff_suite_timeout)))
             run_res = self.lease_adapter.run(
@@ -1770,7 +1796,13 @@ class VMWriterAdapter:
             if self.breaker is not None:
                 self.breaker.record_provider_rc(0, now=int(now_fn()))
 
+            if isinstance(task, Mapping) and task.get("type") == "review":
+                _release_lease_bounded()
+                return _make_res("reviewed", "ok", review_output=run_res.stdout)
             out_bundle, out_patch = _extract_vm_artifact_from_stdout(run_res.stdout)
+            if on_submit is not None and out_bundle is not None:
+                _release_lease_bounded()
+                return _make_res("failed", "vm_bundle_path_forbidden")
             rem = attempt.deadline - float(now_fn())
             if rem <= 0:
                 _release_lease_bounded()

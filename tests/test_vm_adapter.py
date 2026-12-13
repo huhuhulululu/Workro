@@ -1248,6 +1248,20 @@ def _init_test_git_repos(root: Path):
 
 
 class VMWriterLaneRequirementsTests(unittest.TestCase):
+    def test_submit_recheck_releases_lease_without_running(self):
+        with config_test_dir() as tmp:
+            root = Path(os.path.realpath(tmp))
+            cfg, _, state = _write_fake_entry(root, [
+                (0, json.dumps({"status": "leased", "handle": "fixture"})),
+                (0, json.dumps({"status": "released"})),
+            ])
+            writer = vm_adapter.VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg))
+            outcome = writer.execute(vm_adapter.Attempt("grok-vm", "task", 1, "a" * 40, 200, 100),
+                task={"type": "implement"}, branch_out="workro/task", base_repo=root, push_url=str(root),
+                now_fn=lambda: 110, on_submit=lambda: "stale_fence_at_submit")
+            self.assertEqual((outcome.status, outcome.reason, outcome.released), ("rejected", "stale_fence_at_submit", True))
+            self.assertEqual([line.split("]")[0] for line in _read_calls(state)], ["[acquire", "[release"])
+
     def test_truncation_preserves_full_digest_and_precheck_rejects_nested_git_file(self):
         prefix = "task" * 20
         self.assertNotEqual(vm_adapter.build_vm_task_id(prefix + "x", attempt=1),
