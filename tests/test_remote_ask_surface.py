@@ -64,7 +64,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         lanes = [
             {
                 "id": "codex-vm", "agent": "codex", "account_lane": "codex",
-                "placement": "vm_pro", "priority": 0, "key": "direct", "status": "live",
+                "placement": "agy_cloud", "priority": 0, "key": "direct", "status": "live",
                 "entry": "scripts/cloud/agy-dispatch.sh",
                 "submit_point": "remote_dispatch_invoked",
                 "reject_codes": [17, "REJECTED_PREFLIGHT"],
