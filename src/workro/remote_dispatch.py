@@ -778,6 +778,33 @@ def _prepare_agy_rework_base(host, path, base, push_url, timeout, runner):
     return rc == 0 and err is None
 
 
+# Git can discover another child while its linked-worktree metadata is only
+# partially written. Lock the common directory across callers and parent aliases
+# on the dispatch host, holding the lock only until Orca finishes creating it.
+_AGY_WORKTREE_CREATE_LOCK = """
+import fcntl
+import os
+import stat
+import subprocess
+import sys
+
+parent, *argv = sys.argv[1:]
+common = os.fsdecode(subprocess.check_output([
+    "git", "-C", parent, "rev-parse", "--path-format=absolute", "--git-common-dir",
+])).removesuffix("\\n")
+lock_path = os.path.join(common, "workro-agy-create.lock")
+fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+if not stat.S_ISREG(os.fstat(fd).st_mode):
+    sys.exit(1)
+fcntl.flock(fd, fcntl.LOCK_EX)
+home = os.environ.get("HOME")
+if home:
+    os.environ["PATH"] = os.pathsep.join((os.environ.get("PATH", os.defpath), os.path.join(home, ".local", "bin")))
+os.set_inheritable(fd, True)
+os.execvp(argv[0], argv)
+"""
+
+
 def _create_agy_worktree(cfg, base, expected_digest, timeout, runner, *, rework_url=None):
     """Create a registered child on the host that will run agy-dispatch."""
     selector, host = cfg["worktree"], cfg["host"]
@@ -795,7 +822,8 @@ def _create_agy_worktree(cfg, base, expected_digest, timeout, runner, *, rework_
         return None, "remote_child_worktree_base_unavailable"
 
     name = f"workro-agy-{uuid.uuid4().hex}"
-    argv = ["orca", "worktree", "create", "--repo", f"id:{project}", "--parent-worktree", parent_selector,
+    argv = ["python3", "-I", "-c", _AGY_WORKTREE_CREATE_LOCK, parent_path,
+            "orca", "worktree", "create", "--repo", f"id:{project}", "--parent-worktree", parent_selector,
             "--name", name, "--base-branch", base, "--setup", "skip", "--json"]
     rc, stdout, _, err = _run_on_dispatch_host(host, argv, timeout, runner)
     child = _orca_workspace(stdout) if rc == 0 and err is None else None
