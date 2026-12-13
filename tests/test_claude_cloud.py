@@ -975,6 +975,61 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertFalse(any(ev.get("type") in ("submit", "unknown_submitted") for ev in events), events)
         self.assertTrue(any(ev.get("type") == "receipt" and ev.get("state") == "before_submit_point" for ev in events), events)
 
+    def test_cli_accepts_then_drops_session_id_is_unknown_submitted_not_before_submit(self) -> None:
+        real_script = Path(__file__).resolve().parents[1] / "scripts" / "cloud" / "claude-cloud-dispatch.sh"
+        fake_bin = self.root / "fake_claude_drop_bin"
+        fake_bin.mkdir()
+        submits = self.root / "drop_id_submits.log"
+        fake_claude = fake_bin / "claude"
+        fake_claude.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            f"open({str(submits)!r}, 'a', encoding='utf-8').write('submit\\n')\n"
+            "sys.stderr.write('Submitted cloud task\\n')\n",
+            encoding="utf-8",
+        )
+        fake_claude.chmod(0o700)
+        op_cfg = self.root / "operator_cfg_drop_id"
+        op_cfg.mkdir()
+        for name in ("routing.json", "lanes.json", "local-exec.json", "legacy-policy.json", "config.json", "repo-policy.json"):
+            (op_cfg / name).write_text((self.config_dir / name).read_text(encoding="utf-8"), encoding="utf-8")
+        le = json.loads((op_cfg / "local-exec.json").read_text(encoding="utf-8"))
+        le["claude_cloud"]["dispatch_script"] = str(real_script)
+        (op_cfg / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
+        path_val = os.pathsep.join((str(fake_bin), str(Path(sys.executable).parent), os.environ.get("PATH", os.defpath)))
+        state = str(self.root / "state_drop_id")
+        ledger_d = Ledger(state)
+        with patch.dict(os.environ, {"PATH": path_val}, clear=False):
+            res = cursor_cloud.execute_cursor_cloud(
+                self._record(node_id="drop-id", task_id="drop-id"),
+                placement="claude_cloud", ledger=ledger_d, config_dir=op_cfg, now=1700000000.0,
+            )
+        self.assertEqual(
+            (res.status, res.submitted, res.retryable, res.slot_kept, res.exit_code),
+            ("unknown_submitted", None, False, True, cursor_cloud.CLAUDE_AMBIGUOUS_SUBMIT_CODE),
+        )
+        self.assertTrue((res.reason or "").startswith("claude_cloud_submit_ambiguous"), res.reason)
+        self.assertIsNone(res.to_fallback_evidence())
+        events = ledger_d.read_events()
+        self.assertFalse(any(ev.get("state") == "before_submit_point" for ev in events), events)
+        self.assertEqual([ev["type"] for ev in events if ev.get("node") == "drop-id"][-3:], ["claim", "submit", "unknown_submitted"])
+        # The Workro-Attempt-UUID is persisted so reconciliation can look for its trailer.
+        attempts = list((Path(state) / "claude_contracts" / "attempts").glob("*.json"))
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(str(uuid.UUID(attempts[0].stem)), attempts[0].stem)
+
+        # Even past the attempt deadline, no second writer launches and the slot is not auto-released.
+        with patch.dict(os.environ, {"PATH": path_val}, clear=False):
+            again = cursor_cloud.execute_cursor_cloud(
+                self._record(node_id="drop-id", task_id="drop-id", attempt_id=2),
+                placement="claude_cloud", ledger=ledger_d, config_dir=op_cfg, now=1700100000.0,
+            )
+        self.assertEqual((again.status, again.submitted, again.slot_kept, again.reason), ("rejected", False, True, "prior_attempt_unknown_submitted"))
+        self.assertEqual(submits.read_text(encoding="utf-8").splitlines(), ["submit"])
+        after = ledger_d.read_events()
+        self.assertFalse(any(ev.get("type") == "worker_release" for ev in after), after)
+        self.assertFalse(any(ev.get("type") == "receipt" and ev.get("reason") == "claude_cloud_stale_attempt" for ev in after), after)
+
     def test_config_dir_with_trailing_space_is_preserved_byte_for_byte(self) -> None:
         real_script = Path(__file__).resolve().parents[1] / "scripts" / "cloud" / "claude-cloud-dispatch.sh"
         fake_bin = self.root / "fake_claude_space_bin"

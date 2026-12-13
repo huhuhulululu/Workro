@@ -8,7 +8,9 @@ MAX_RETRIES_PER_NODE, SAMPLE_PREFIX, DEFAULT_SAMPLE_LINE = 3, "真实样本：",
 MAX_TASK_LEN = 48
 CLAUDE_ATTEMPT_TRAILER_KEY, CLAUDE_CLOUD_CLEANUP_SIGNAL, _SIGTERM_GRACE_S = "Workro-Attempt-UUID", "SIGTERM", 1.5
 _CLAUDE_PRE_SUBMIT_CODES = frozenset({16})
-_CLAUDE_EXTRA_EXIT_REASONS: Mapping[int, str] = {16: "claude_cloud_unavailable"}
+# Exit code for a Claude CLI that was launched but gave no unique session id: the submit may have happened.
+CLAUDE_AMBIGUOUS_SUBMIT_CODE = 17
+_CLAUDE_EXTRA_EXIT_REASONS: Mapping[int, str] = {16: "claude_cloud_unavailable", CLAUDE_AMBIGUOUS_SUBMIT_CODE: "claude_cloud_submit_ambiguous"}
 _TRAILER_LINE_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):[ \t]+(.+)$")
 
 
@@ -567,7 +569,9 @@ def _settle_stale_claude_submit(ledger: _ledger.Ledger, events: Sequence[Mapping
     same_id = lambda ev: ev.get("node") == node_id and ev.get("attempt") == prior_attempt and ev.get("sample_ref") == sub_did and ev.get("fence") == sub_fence
     has_completed = any(ev.get("type") == "receipt" and same_id(ev) and ev.get("status") == "completed" for ev in events)
     has_release = any(ev.get("type") == "worker_release" and same_id(ev) and ev.get("status") in ("released", "stopped_and_released", "operator_override") for ev in events)
-    if has_completed or has_release:
+    # An ambiguous submit may still have a live cloud writer: only Workro-Attempt-UUID reconciliation may settle it.
+    unknown = any(ev.get("type") == "unknown_submitted" and same_id(ev) for ev in events)
+    if has_completed or has_release or unknown:
         return False
     copied = {k: sub[k] for k in ("node", "graph", "feature", "node_type", "placement", "lane", "agent", "model", "launch_model", "effort", "account", "family", "attempt", "fence", "sample_ref", "branch", "repo", "sha", "rules_digest") if k in sub and sub[k] is not None}
     to_append: List[Dict[str, Any]] = []
