@@ -256,7 +256,7 @@ def _poll_ls_remote(git_cmd: str, url: str, branch: str, git_runner, timeout: fl
         cred_args, git_env, cred_err = _remote_git_opts(url, push_credential, home, os.path.dirname(home), (*repo_roots, home))
         if cred_err: return None, cred_err
         res, err = accept._invoke_runner(fn, [git_cmd, "-c", "protocol.ext.allow=never", *cred_args, "ls-remote", "--", url, full_ref], cwd=home, env=git_env, timeout=timeout)
-    if err or not res or res.returncode != 0: return None, ("cursor_precheck_ls_remote_failed" if strict else None)
+    if err or not res or res.returncode != 0: return None, ("cursor_precheck_ls_remote_failed" if strict else "ls_remote_failed")
     if not (raw_lines := [ln for ln in res.stdout.splitlines() if ln.strip()]): return None, None
     sha = _valid_sha(parts[0]) if (len(raw_lines) == 1 and len(parts := raw_lines[0].split("\t")) == 2 and parts[1] == full_ref) else None
     return (sha, None) if sha is not None else (None, "cursor_precheck_invalid_ref" if strict else None)
@@ -313,7 +313,7 @@ def _ls_remote_claude_branches(git_cmd: str, url: str, git_runner, timeout: floa
         cred_args, git_env, cred_err = _remote_git_opts(url, push_credential, home, os.path.dirname(home), (*repo_roots, home))
         if cred_err: return [], cred_err
         res, err = accept._invoke_runner(fn, [git_cmd, "-c", "protocol.ext.allow=never", *cred_args, "ls-remote", "--", url, "refs/heads/claude/*"], cwd=home, env=git_env, timeout=timeout)
-    if err or not res or res.returncode != 0: return [], None
+    if err or not res or res.returncode != 0: return [], "ls_remote_failed"
     out: List[Tuple[str, str]] = []
     for raw_ln in res.stdout.splitlines():
         if not raw_ln.strip(): continue

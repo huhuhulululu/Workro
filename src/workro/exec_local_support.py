@@ -1,7 +1,17 @@
 from __future__ import annotations
 from workro.exec_local_config import *
 from workro.accept import _is_path_within_dir as _is_within_dir
-from workro.host_reservations import HostReservationError, count_local_attempts
+from workro.host_reservations import (
+    HostReservationError,
+    count_local_attempts,
+    counts as reservation_counts,
+    heartbeat as reservation_heartbeat,
+    lock_path as reservation_lock_path,
+    reap_expired_reservations,
+    registry_path as reservation_registry_path,
+    release as release_reservation,
+    reserve as reserve_slot,
+)
 
 # ---------- Injectable Runner & Environment Helpers ----------
 
@@ -749,10 +759,25 @@ def _bound_writer_tip_from_ledger(events: Sequence[Mapping[str, Any]], state_dir
     _, rec = _bound_writer_completed_pair(events, state_dir, review_node_id)
     return rec["commit"].lower() if rec is not None else None
 
+def _is_adopted_claude_branch(sub_ev: Mapping[str, Any], rec_ev: Mapping[str, Any], branch: Any) -> bool:
+    placement = sub_ev.get("placement") or rec_ev.get("placement")
+    return (
+        placement == "claude_cloud"
+        and isinstance(branch, str)
+        and branch.startswith("claude/")
+        and _is_valid_branch_name(branch)
+        and not _contains_sensitive_ledger_value(branch)
+    )
+
+
 def _remote_writer_branch(sub_ev: Optional[Mapping[str, Any]], rec_ev: Optional[Mapping[str, Any]]) -> Optional[str]:
-    if sub_ev is None or rec_ev is None or sub_ev.get("worktree_path") is not None or sub_ev.get("placement") in LOCAL_LANES or sub_ev.get("placement") == "local": return None
+    if sub_ev is None or rec_ev is None or sub_ev.get("worktree_path") is not None or sub_ev.get("placement") in LOCAL_LANES or sub_ev.get("placement") == "local":
+        return None
     sub_b, rec_b = sub_ev.get("branch"), rec_ev.get("branch")
-    branch = None if (sub_b is not None and rec_b is not None and sub_b != rec_b) else (rec_b if rec_b is not None else sub_b)
-    return branch if _is_valid_branch_name(branch) else None
+    if sub_b is not None and rec_b is not None and sub_b != rec_b:
+        branch = rec_b if _is_adopted_claude_branch(sub_ev, rec_ev, rec_b) else None
+    else:
+        branch = rec_b if rec_b is not None else sub_b
+    return branch if (_is_valid_branch_name(branch) and not _contains_sensitive_ledger_value(branch)) else None
 
 __all__ = [n for n in globals() if not n.startswith("__")]

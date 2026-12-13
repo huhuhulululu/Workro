@@ -408,16 +408,152 @@ def build_task_title(task_id: str, node_id: str, attempt_id: int) -> str:
     return title
 
 
-def review_verdict_instructions(repo: str, writer_branch: str, tip: str, base_ref: str) -> str:
+def build_review_verdict_payload(
+    repo: str,
+    base_ref: str,
+    tip: str,
+    diff_sha256: str,
+    verdict: Union[str, Mapping[str, Any]],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Serialize and locally validate the strict 5-key review verdict JSON."""
+    from . import accept
+
+    norm_base = accept._normalize_git_sha(base_ref)
+    norm_tip = accept._normalize_git_sha(tip)
+    norm_diff = accept._normalize_sha256(diff_sha256)
+    if not accept._is_valid_repo_name(repo):
+        return None, "invalid_verdict_repo"
+    if norm_base is None or norm_tip is None:
+        return None, "invalid_verdict_sha"
+    if norm_diff is None:
+        return None, "invalid_verdict_diff_sha256"
+    if isinstance(verdict, Mapping):
+        try:
+            verdict_str = json.dumps(dict(verdict), ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            return None, "invalid_verdict_decision"
+    elif isinstance(verdict, str):
+        verdict_str = verdict
+    else:
+        return None, "invalid_verdict_decision"
+    doc = {
+        "repo": repo,
+        "base": norm_base,
+        "tip": norm_tip,
+        "diff_sha256": norm_diff,
+        "verdict": verdict_str,
+    }
+    clean, err, _ = accept._validate_strict_verdict(doc, expected_binding=(repo, norm_base, norm_tip))
+    if err or clean is None or clean["repo"] != repo or clean["diff_sha256"] != norm_diff:
+        return None, err or "invalid_verdict_schema"
+    return json.dumps(doc, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n", None
+
+
+def write_and_push_review_verdict(
+    cwd: Union[str, Path],
+    *,
+    repo: str,
+    base_ref: str,
+    tip: str,
+    diff_sha256: str,
+    verdict_branch: str,
+    verdict: Union[str, Mapping[str, Any]],
+    expected_repo: Optional[str] = None,
+    git_cmd: str = "git",
+    runner: Any = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Trusted verdict wrapper: validate locally, commit verdict-only child of tip, and push."""
+    from . import accept
+
+    if expected_repo is not None and repo != expected_repo:
+        return None, "invalid_binding"
+    payload, err = build_review_verdict_payload(repo, base_ref, tip, diff_sha256, verdict)
+    if err or payload is None:
+        return None, err or "invalid_verdict_schema"
+    if not accept._is_valid_branch_name(verdict_branch) or exec_local._contains_sensitive_ledger_value(verdict_branch):
+        return None, "invalid_remote_branch"
+    norm_base = accept._normalize_git_sha(base_ref)
+    norm_tip = accept._normalize_git_sha(tip)
+    norm_diff = accept._normalize_sha256(diff_sha256)
+    assert norm_base and norm_tip and norm_diff
+    run_fn = runner or exec_local.default_runner
+    wd = os.fspath(cwd)
+
+    def _diff_runner(argv: Sequence[str], **kw: Any) -> Any:
+        eff_argv = [git_cmd, *argv[1:]] if (argv and argv[0] == "git" and git_cmd != "git") else list(argv)
+        res = exec_local._invoke_runner(run_fn, eff_argv, cwd=kw.get("cwd"), env=kw.get("env"), timeout=kw.get("timeout"))
+        return accept.CommandResult(res.returncode, res.stdout, res.stderr)
+
+    actual_diff, _, diff_err = accept.compute_diff_sha256(wd, norm_base, norm_tip, runner=_diff_runner)
+    if diff_err or actual_diff != norm_diff:
+        return None, "review_diff_hash_mismatch"
+
+    def _git(*args: str) -> Tuple[bool, str]:
+        res = exec_local._invoke_runner(run_fn, [git_cmd, "-C", wd, *args])
+        return res.returncode == 0, res.stdout
+
+    if not _git("checkout", "--detach", norm_tip)[0]:
+        return None, "verdict_checkout_failed"
+    verdict_path = Path(wd) / REVIEW_VERDICT_FILE
+    verdict_path.write_text(payload, encoding="utf-8")
+    if not _git("add", "--", REVIEW_VERDICT_FILE)[0]:
+        return None, "verdict_stage_failed"
+    if not _git("commit", "-m", "Review verdict")[0]:
+        return None, "verdict_commit_failed"
+    ok_sha, sha_out = _git("rev-parse", "--verify", "HEAD")
+    child_sha = accept._normalize_git_sha(sha_out.strip()) if ok_sha else None
+    ok_par, par_out = _git("rev-list", "--parents", "-n", "1", "HEAD")
+    if not child_sha or not ok_par or par_out.strip().split() != [child_sha, norm_tip]:
+        return None, "review_verdict_wrong_parent"
+    ok_dt, dt_out = _git("diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-commit-id", norm_tip, child_sha)
+    rows, dt_err = accept._parse_git_diff_raw_z(dt_out) if ok_dt else ([], "diff_tree_failed")
+    if dt_err or rows != [("000000", "100644", "A", REVIEW_VERDICT_FILE)]:
+        return None, "review_verdict_wrong_files"
+    if not _git("push", "origin", f"HEAD:refs/heads/{verdict_branch}")[0]:
+        return None, "verdict_push_failed"
+    return child_sha, None
+
+
+def review_verdict_instructions(
+    repo: str,
+    writer_branch: str,
+    tip: str,
+    base_ref: str,
+    diff_sha256: Optional[str] = None,
+    *,
+    verdict_branch: Optional[str] = None,
+) -> str:
     """#70 review delivery: strict 5-key verdict committed on the writer tip."""
-    return "\n".join((
+    pinned_diff = diff_sha256 if isinstance(diff_sha256, str) and diff_sha256 else "<computed SHA-256>"
+    target_ref = f"refs/heads/{verdict_branch}" if isinstance(verdict_branch, str) and verdict_branch else "<verdict-branch>"
+    lines = [
         "For this review, the delivery instructions here override any verdict path in the task spec.",
         f"- Fetch the writer branch `refs/heads/{writer_branch}` from origin and review immutable tip `{tip}` against `{base_ref}`.",
-        f"- Write `{REVIEW_VERDICT_FILE}` with exactly five JSON keys: `repo` ({repo}), `base` ({base_ref}), `tip` ({tip}), `diff_sha256`, and `verdict`.",
-        f"- Hash the UTF-8 output of `git -c core.quotepath=off diff --no-color --no-ext-diff {base_ref}..{tip}` with SHA-256.",
-        "- Use `approve` for a passing verdict or put the rejection findings in the verdict string.",
-        f"- Make a single commit directly on `{tip}` adding only `{REVIEW_VERDICT_FILE}`, then push it to the verdict branch above.",
-    ))
+        f"- Exact pinned binding: `repo`={json.dumps(repo)}, `base`={json.dumps(base_ref)}, `tip`={json.dumps(tip)}, `diff_sha256`={json.dumps(pinned_diff)}.",
+        f"- Write `{REVIEW_VERDICT_FILE}` with exactly five JSON keys: `repo` ({repo}), `base` ({base_ref}), `tip` ({tip}), `diff_sha256` ({pinned_diff}), and `verdict`.",
+        f"- Hash the UTF-8 output of `git -c core.quotepath=off diff --no-color --no-ext-diff {base_ref}..{tip}` with SHA-256 and confirm it equals `{pinned_diff}`.",
+        "- Use `approve` for a passing verdict or serialize the rejection findings inside the `verdict` string.",
+        f"- Validate `{REVIEW_VERDICT_FILE}` locally (exact 5 keys, exact `repo`/`base`/`tip`/`diff_sha256`, non-empty `verdict`), make a single commit directly on `{tip}` adding only `{REVIEW_VERDICT_FILE}`, then push it to the verdict branch above (`git push origin HEAD:{target_ref}`).",
+    ]
+    if (isinstance(diff_sha256, str) and diff_sha256
+            and isinstance(verdict_branch, str) and verdict_branch
+            and all("'" not in tok for tok in (repo, base_ref, tip, diff_sha256, verdict_branch))):
+        wrapper = (
+            "python3 -c 'import hashlib,json,os,subprocess; "
+            f"repo,base,tip,want,br={json.dumps(repo)},{json.dumps(base_ref)},{json.dumps(tip)},{json.dumps(diff_sha256)},{json.dumps(verdict_branch)}; "
+            "v=os.environ.get(\"WORKRO_VERDICT\",\"\").strip(); assert v; "
+            "d=subprocess.check_output([\"git\",\"-c\",\"core.quotepath=off\",\"diff\",\"--no-color\",\"--no-ext-diff\",f\"{base}..{tip}\"]); "
+            "assert hashlib.sha256(d).hexdigest()==want; "
+            "doc={\"repo\":repo,\"base\":base,\"tip\":tip,\"diff_sha256\":want,\"verdict\":v}; "
+            "assert list(doc)==[\"repo\",\"base\",\"tip\",\"diff_sha256\",\"verdict\"] and doc[\"repo\"]==repo; "
+            "subprocess.run([\"git\",\"checkout\",\"--detach\",tip],check=True); "
+            f"open({json.dumps(REVIEW_VERDICT_FILE)},\"w\",encoding=\"utf-8\").write(json.dumps(doc,ensure_ascii=True,separators=(\",\",\":\"))+\"\\n\"); "
+            f"subprocess.run([\"git\",\"add\",\"--\",{json.dumps(REVIEW_VERDICT_FILE)}],check=True); "
+            "subprocess.run([\"git\",\"commit\",\"-m\",\"Review verdict\"],check=True); "
+            "subprocess.run([\"git\",\"push\",\"origin\",f\"HEAD:refs/heads/{br}\"],check=True)'"
+        )
+        lines.append(f"- Trusted verdict wrapper (set `WORKRO_VERDICT` to `approve` or serialized rejection findings): `{wrapper}`")
+    return "\n".join(lines)
 
 
 def compose_worker_spec(
@@ -426,7 +562,7 @@ def compose_worker_spec(
     branch: str,
     base_ref: str,
     identity: WorkerIdentity,
-    review: Optional[Tuple[str, str, str]] = None,
+    review: Optional[Union[Tuple[str, str, str], Tuple[str, str, str, Optional[str]]]] = None,
 ) -> str:
     """Append remote-a Orca git identity, branch push, and final SHA instructions to the spec."""
     if not exec_local._is_canonical_str(branch) or not branch.startswith("workro/") or any(ch.isspace() for ch in branch):
@@ -443,8 +579,11 @@ def compose_worker_spec(
         "- End your final report with the exact pushed commit SHA (`pushed_sha: <40-hex-sha>`).",
     ))
     if review is not None:
-        repo, writer_branch, tip = review
-        footer += "\n" + review_verdict_instructions(repo, writer_branch, tip, base_ref)
+        repo, writer_branch, tip = review[:3]
+        diff_sha256 = review[3] if len(review) > 3 else None
+        footer += "\n" + review_verdict_instructions(
+            repo, writer_branch, tip, base_ref, diff_sha256=diff_sha256, verdict_branch=branch,
+        )
     return f"{base_prompt.rstrip()}\n\n{footer}\n"
 
 
