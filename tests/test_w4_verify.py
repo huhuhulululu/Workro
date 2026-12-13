@@ -569,6 +569,16 @@ class W4VerifyTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertEqual(report["invariants"]["I1"]["reason"], "dependency_cycle")
 
+    def test_i1_fails_on_invalid_dependency_edge_kind(self) -> None:
+        manifest = _load_example_manifest()
+        manifest["tasks"][6]["depends_on"][0]["evidence"]["kind"] = "comment"
+        events, ci_records, deploy_records = _build_passing_run(manifest)
+        ledger_path = self._write_ledger("i1-bad-edge.jsonl", events)
+
+        report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["invariants"]["I1"]["reason"], "invalid_dependency_edge")
+
     # --- I2 failing cases ---
 
     def test_i2_fails_when_fewer_than_7_first_pass_approvals(self) -> None:
@@ -748,6 +758,19 @@ class W4VerifyTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertEqual(report["invariants"]["I4"]["reason"], "missing_declared_caps")
 
+    def test_i4_fails_when_peak_not_across_planes(self) -> None:
+        manifest = _load_example_manifest()
+        manifest["caps"]["per_plane"]["local"] = 6
+        events, ci_records, deploy_records = _build_passing_run(
+            manifest,
+            planes_override={f"w4-t0{i}": "local" for i in range(1, 7)},
+        )
+        ledger_path = self._write_ledger("i4-one-plane.jsonl", events)
+
+        report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["invariants"]["I4"]["reason"], "peak_not_across_planes")
+
     # --- I5 failing and route-fallback cases ---
 
     def test_i5_passes_with_route_quota_exclusion_fallback(self) -> None:
@@ -789,6 +812,22 @@ class W4VerifyTests(unittest.TestCase):
         self.assertFalse(report["invariants"]["I5"]["passed"])
         self.assertEqual(report["invariants"]["I5"]["reason"], "ci_duration_exceeded")
         self.assertEqual(report["invariants"]["I5"]["evidence"]["slow_ci_runs"][0]["task_id"], "w4-t03")
+
+    def test_i5_accepts_300s_boundary_and_rejects_failed_ci(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci_records, deploy_records = _build_passing_run(
+            manifest,
+            ci_durations={"w4-t03": 300.0},
+        )
+        ledger_path = self._write_ledger("i5-300s-ok.jsonl", events)
+        report_ok = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        self.assertTrue(report_ok["ok"], report_ok["invariants"]["I5"])
+
+        events2, ci2, deploy2 = _build_passing_run(manifest, ci_statuses={"w4-t03": "failed"})
+        ledger_path2 = self._write_ledger("i5-failed-ci.jsonl", events2)
+        report_fail = self._verify(manifest, ledger_path2, ci2, deploy2)
+        self.assertFalse(report_fail["ok"])
+        self.assertEqual(report_fail["invariants"]["I5"]["reason"], "ci_run_not_passed")
 
     def test_i5_fails_when_ci_records_missing(self) -> None:
         manifest = _load_example_manifest()
@@ -875,6 +914,37 @@ class W4VerifyTests(unittest.TestCase):
         report = self._verify(manifest, ledger_path, ci_records, None)
         self.assertFalse(report["ok"])
         self.assertEqual(report["invariants"]["I6"]["reason"], "missing_deploy_records")
+
+    def test_i6_accepts_iso8601_timestamps_and_fails_on_missing_merge_or_pr(self) -> None:
+        from datetime import datetime, timezone
+
+        def _iso(ts: float) -> str:
+            return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        manifest = _load_example_manifest()
+        events, ci_records, deploy_records = _build_passing_run(manifest)
+        for ev in events:
+            if "timestamp" in ev:
+                ev["timestamp"] = _iso(ev["timestamp"])
+        for rec in ci_records:
+            rec["started_at"] = _iso(rec["started_at"])
+            rec["completed_at"] = _iso(rec["completed_at"])
+        for dep in deploy_records:
+            dep["deployed_at"] = _iso(dep["deployed_at"])
+
+        ledger_ok = self._write_ledger("i6-iso.jsonl", events)
+        report_ok = self._verify(manifest, ledger_ok, ci_records, deploy_records)
+        self.assertTrue(report_ok["ok"], report_ok)
+
+        no_merge = [ev for ev in events if not (ev.get("graph") == "w4-t08" and ev.get("type") == "merge")]
+        ledger_nm = self._write_ledger("i6-no-merge.jsonl", no_merge)
+        report_nm = self._verify(manifest, ledger_nm, ci_records, deploy_records)
+        self.assertEqual(report_nm["invariants"]["I6"]["reason"], "missing_merge_evidence")
+
+        no_pr = [ev for ev in events if not (ev.get("graph") == "w4-t08" and ev.get("type") == "pr_opened")]
+        ledger_np = self._write_ledger("i6-no-pr.jsonl", no_pr)
+        report_np = self._verify(manifest, ledger_np, ci_records, deploy_records)
+        self.assertEqual(report_np["invariants"]["I6"]["reason"], "missing_lifecycle_timestamp")
 
     def test_missing_ledger_fails_closed(self) -> None:
         manifest = _load_example_manifest()
