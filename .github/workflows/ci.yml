@@ -21,7 +21,7 @@ jobs:
     # Public repo: GitHub-hosted runners only.
     name: test (${{ matrix.label }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 5 || 30 }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
