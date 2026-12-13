@@ -13,6 +13,7 @@ Never accepts worker artifacts (hands off paths/ids to accept.py).
 
 from __future__ import annotations
 
+from workro import host_reservations
 from workro.exec_local_worker import *
 from workro.exec_local_report import *
 
@@ -180,8 +181,9 @@ def _execute_local_locked(
         )
     eff_timeout_s = float(timeout_s) if timeout_s is not None else (lane_cfg.timeout_s if lane_cfg.timeout_s is not None else DEFAULT_EXEC_TIMEOUT_S)
     active_runner = runner or default_runner
+    eff_limits_path = limits_path if limits_path is not None else eff_config_dir / "limits.json"
     sat = check_local_saturation(
-        active_runner, limits_path=limits_path if limits_path is not None else eff_config_dir / "limits.json",
+        active_runner, limits_path=eff_limits_path,
         orca_cmd=cfg.orca_cmd, capacity_script=cfg.capacity_script, readings_map_path=eff_config_dir / "readings-map.json",
         now=datetime.fromtimestamp(ts, tz=timezone.utc) if now is not None else None, ledger=ledger,
     )
@@ -191,84 +193,148 @@ def _execute_local_locked(
             submit_point=lane_cfg.submit_point, readings_state=sat["state"], saturation=sat,
         )
 
-    # 5. Dispatch by node_type: implement/review via Orca or script audit; non-repo via entry script.
-    if dispatch.node_type not in NON_REPO_NODE_TYPES:
-        assert target_repo_path is not None
-        if (dispatch.node_type == "review" and lane_cfg.lane_id == LANE_AUDIT
-                and lane_cfg.entry != "orca orchestration worker-start"):
-            forbidden_scratch = tuple(r for r in (target_repo_path, *cfg.repos.values()) if r)
-            _prune_stale_review_scratch(effective_state_dir, ts, forbidden_roots=forbidden_scratch)
-            evs = ledger.read_events()
-            tip_from_dispatch = dispatch.tip_sha
-            sub_w, rec_w = _bound_writer_completed_pair(evs, effective_state_dir, dispatch.node_id)
-            tip = rec_w["commit"].lower() if rec_w is not None else None
-            wid = resolve_writer_node_id(evs, dispatch.node_id, state_dir=effective_state_dir)
-            cwd = next((e.get("worktree_path") for e in reversed(evs) if wid and e.get("type") == "submit" and e.get("node") == wid
-                        and e.get("node_type") == "implement" and _is_canonical_str(e.get("worktree_path")) and os.path.isdir(e["worktree_path"])), None)
-            bsub = lambda r: _emit_before_submit(ledger, dispatch, ts, status="before_submit_point", reason=r,
-                submit_point=lane_cfg.submit_point, readings_state=sat["state"], saturation=sat)
-            if tip is None or (tip_from_dispatch is not None and tip_from_dispatch.lower() != tip):
-                return bsub("missing_writer_tip" if tip is None else "review_tip_mismatch")
-            assert dispatch.base_sha is not None and dispatch.target_repo_key is not None
-            scratch_root: Optional[str] = None
-            try:
-                if not (isinstance(cwd, str) and os.path.isabs(cwd) and not os.path.islink(cwd)):
-                    writer_branch = _remote_writer_branch(sub_w, rec_w)
-                    if writer_branch is None or (sub_w is not None and sub_w.get("repo") not in (None, dispatch.target_repo_key)): return bsub("missing_writer_worktree")
-                    scratch_root, cwd, scratch_err = _materialize_review_scratch(effective_state_dir, cfg, dispatch.target_repo_key, target_repo_path, writer_branch, tip, active_runner, eff_timeout_s)
-                    if scratch_err is not None or cwd is None: return bsub(scratch_err or "review_scratch_fetch_failed")
-                diff_sha, _, diff_err = _compute_review_diff_sha256(
-                    cwd,
-                    dispatch.base_sha,
-                    tip,
-                    scratch_root=scratch_root,
-                    git_cmd=cfg.git_cmd,
-                    runner=active_runner,
-                    timeout=eff_timeout_s,
-                )
-                if diff_err is not None or diff_sha is None: return bsub(diff_err or "diff_compute_failed")
-                ff, vf = _attempt_subpath(effective_state_dir, "review_findings", dispatch, "findings.json"), verdict_path_for(effective_state_dir, dispatch.task_id, dispatch.node_id, dispatch.attempt_id)
-                review_env = None if scratch_root is None else _scratch_review_git_env(scratch_root)
-                verified_audit_digest, recheck_rules_err = rule_bundle.verify_checkout_rules(cwd, dispatch.rules_digest)
-                if recheck_rules_err is not None or verified_audit_digest is None:
-                    return _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=recheck_rules_err or rule_bundle.RULES_UNREADABLE_REASON)
-                dispatch = replace(dispatch, rules_digest=verified_audit_digest)
-                before_load = load_telemetry.sample_local_load()
-                rr = review_entry.run_review(base=dispatch.base_sha, cwd=cwd, findings_file=ff, verdict_file=vf,
-                    repo=dispatch.target_repo_key, tip=tip, diff_sha256=diff_sha, config_dir=eff_config_dir,
-                    env=review_env, runner=active_runner, timeout=eff_timeout_s, cmd_prefix=entry_prefix)
-            finally:
-                if scratch_root is not None: _scratch_note(_rmtree_scratch(scratch_root, effective_state_dir, forbidden_roots=forbidden_scratch))
-            if rr.status == "refused":
-                return bsub(rr.reason)
-            rec_ts = ts if now is not None else time.time()
-            out = "completed" if rr.status == "completed" else "failed"
-            rec_exit = rr.exit_code if isinstance(rr.exit_code, int) else 1
-            if out == "failed" and rec_exit == 0: rec_exit = 1
-            sub = _base_ledger_event("submit", dispatch, ts, include_fence=True)
-            sub.update(state="submitted", status="submitted", readings_state=sat["state"], local_load_before=before_load,
-                **({} if scratch_root is not None else {"worktree_handle": _register_worktree_handle(effective_state_dir, cwd)}))
-            if tip_from_dispatch is None:
-                sub["commit"] = tip
-            raw_usage = _read_findings_usage(ff, effective_state_dir) if out == "completed" else None
-            rec = _base_ledger_event("receipt", dispatch, rec_ts, include_fence=True)
-            rec.update(state=out, status=out, exit_code=rec_exit, readings_state=sat["state"],
-                usage=_build_usage(raw_usage, duration_s=_compute_duration_s(ts, rec_ts), default_source="review_script"),
-                local_load_delta=load_telemetry.local_load_delta(before_load, load_telemetry.sample_local_load()))
-            if out == "failed": rec["reason"] = rr.reason
-            if rr.verdict_path: rec["report_path"] = os.path.relpath(rr.verdict_path, effective_state_dir)
-            ledger.append_many([sub, rec])
-            return _result_from_dispatch(dispatch, status=out, submitted=True, retryable=rr.retryable, slot_kept=False,
-                worktree_path=None if scratch_root is not None else cwd, verdict_file=rr.verdict_path, submit_point=lane_cfg.submit_point, saturation=sat,
-                exit_code=rec_exit, reason=rr.reason if out == "failed" else None)
-        return _execute_local_orca_worker(
-            dispatch=dispatch, lane_cfg=lane_cfg, cfg=cfg, target_repo_path=target_repo_path, state_dir=effective_state_dir,
-            ledger=ledger, runner=active_runner, saturation=sat, ts=ts, timeout_s=eff_timeout_s, item=item, pre_submit_check=pre_submit_check,
-        )
-    return _execute_local_non_repo(
-        dispatch=dispatch, lane_cfg=lane_cfg, entry_prefix=entry_prefix, state_dir=effective_state_dir, ledger=ledger,
-        runner=active_runner, saturation=sat, ts=ts, timeout_s=eff_timeout_s, now_fixed=(now is not None), pre_submit_check=pre_submit_check,
+    res_fence = dispatch.fence if dispatch.fence is not None else 1
+    tok_digest = hashlib.sha256(
+        json.dumps(
+            [os.path.realpath(effective_state_dir), dispatch.task_id, dispatch.node_id, dispatch.attempt_id],
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()[:24]
+    attempt_token = f"local:{tok_digest}"
+    res_ttl_s = max(eff_timeout_s, host_reservations.DEFAULT_RESERVE_TTL_S)
+    res_ok, res_reason = host_reservations.reserve(
+        "local",
+        "local",
+        attempt_token,
+        res_fence,
+        effective_state_dir,
+        config_dir=eff_config_dir,
+        limits_path=eff_limits_path,
+        now=ts,
+        node_id=dispatch.node_id,
+        task_id=dispatch.task_id,
+        attempt_id=dispatch.attempt_id,
+        reserve_ttl_s=res_ttl_s,
     )
+    if not res_ok:
+        sat_blocked = dict(sat)
+        sat_blocked.update(
+            ok=False,
+            saturated=True,
+            reason=res_reason or "pool_cap_reached",
+            state="exhausted" if res_reason == "pool_cap_reached" else "unknown",
+        )
+        return _emit_before_submit(
+            ledger, dispatch, ts, status="backpressure", reason=str(res_reason or "pool_cap_reached"),
+            submit_point=lane_cfg.submit_point, readings_state=sat_blocked["state"], saturation=sat_blocked,
+        )
+
+    def _run_reserved() -> ExecutionResult:
+        nonlocal dispatch
+        # 5. Dispatch by node_type: implement/review via Orca or script audit; non-repo via entry script.
+        if dispatch.node_type not in NON_REPO_NODE_TYPES:
+            assert target_repo_path is not None
+            if (dispatch.node_type == "review" and lane_cfg.lane_id == LANE_AUDIT
+                    and lane_cfg.entry != "orca orchestration worker-start"):
+                forbidden_scratch = tuple(r for r in (target_repo_path, *cfg.repos.values()) if r)
+                _prune_stale_review_scratch(effective_state_dir, ts, forbidden_roots=forbidden_scratch)
+                evs = ledger.read_events()
+                tip_from_dispatch = dispatch.tip_sha
+                sub_w, rec_w = _bound_writer_completed_pair(evs, effective_state_dir, dispatch.node_id)
+                tip = rec_w["commit"].lower() if rec_w is not None else None
+                wid = resolve_writer_node_id(evs, dispatch.node_id, state_dir=effective_state_dir)
+                cwd = next((e.get("worktree_path") for e in reversed(evs) if wid and e.get("type") == "submit" and e.get("node") == wid
+                            and e.get("node_type") == "implement" and _is_canonical_str(e.get("worktree_path")) and os.path.isdir(e["worktree_path"])), None)
+                bsub = lambda r: _emit_before_submit(ledger, dispatch, ts, status="before_submit_point", reason=r,
+                    submit_point=lane_cfg.submit_point, readings_state=sat["state"], saturation=sat)
+                if tip is None or (tip_from_dispatch is not None and tip_from_dispatch.lower() != tip):
+                    return bsub("missing_writer_tip" if tip is None else "review_tip_mismatch")
+                assert dispatch.base_sha is not None and dispatch.target_repo_key is not None
+                scratch_root: Optional[str] = None
+                try:
+                    if not (isinstance(cwd, str) and os.path.isabs(cwd) and not os.path.islink(cwd)):
+                        writer_branch = _remote_writer_branch(sub_w, rec_w)
+                        if writer_branch is None or (sub_w is not None and sub_w.get("repo") not in (None, dispatch.target_repo_key)): return bsub("missing_writer_worktree")
+                        scratch_root, cwd, scratch_err = _materialize_review_scratch(effective_state_dir, cfg, dispatch.target_repo_key, target_repo_path, writer_branch, tip, active_runner, eff_timeout_s)
+                        if scratch_err is not None or cwd is None: return bsub(scratch_err or "review_scratch_fetch_failed")
+                    diff_sha, _, diff_err = _compute_review_diff_sha256(
+                        cwd,
+                        dispatch.base_sha,
+                        tip,
+                        scratch_root=scratch_root,
+                        git_cmd=cfg.git_cmd,
+                        runner=active_runner,
+                        timeout=eff_timeout_s,
+                    )
+                    if diff_err is not None or diff_sha is None: return bsub(diff_err or "diff_compute_failed")
+                    ff, vf = _attempt_subpath(effective_state_dir, "review_findings", dispatch, "findings.json"), verdict_path_for(effective_state_dir, dispatch.task_id, dispatch.node_id, dispatch.attempt_id)
+                    review_env = None if scratch_root is None else _scratch_review_git_env(scratch_root)
+                    verified_audit_digest, recheck_rules_err = rule_bundle.verify_checkout_rules(cwd, dispatch.rules_digest)
+                    if recheck_rules_err is not None or verified_audit_digest is None:
+                        return _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=recheck_rules_err or rule_bundle.RULES_UNREADABLE_REASON)
+                    dispatch = replace(dispatch, rules_digest=verified_audit_digest)
+                    before_load = load_telemetry.sample_local_load()
+                    rr = review_entry.run_review(base=dispatch.base_sha, cwd=cwd, findings_file=ff, verdict_file=vf,
+                        repo=dispatch.target_repo_key, tip=tip, diff_sha256=diff_sha, config_dir=eff_config_dir,
+                        env=review_env, runner=active_runner, timeout=eff_timeout_s, cmd_prefix=entry_prefix)
+                finally:
+                    if scratch_root is not None: _scratch_note(_rmtree_scratch(scratch_root, effective_state_dir, forbidden_roots=forbidden_scratch))
+                if rr.status == "refused":
+                    return bsub(rr.reason)
+                rec_ts = ts if now is not None else time.time()
+                out = "completed" if rr.status == "completed" else "failed"
+                rec_exit = rr.exit_code if isinstance(rr.exit_code, int) else 1
+                if out == "failed" and rec_exit == 0: rec_exit = 1
+                sub = _base_ledger_event("submit", dispatch, ts, include_fence=True)
+                sub.update(state="submitted", status="submitted", readings_state=sat["state"], local_load_before=before_load,
+                    **({} if scratch_root is not None else {"worktree_handle": _register_worktree_handle(effective_state_dir, cwd)}))
+                if tip_from_dispatch is None:
+                    sub["commit"] = tip
+                raw_usage = _read_findings_usage(ff, effective_state_dir) if out == "completed" else None
+                rec = _base_ledger_event("receipt", dispatch, rec_ts, include_fence=True)
+                rec.update(state=out, status=out, exit_code=rec_exit, readings_state=sat["state"],
+                    usage=_build_usage(raw_usage, duration_s=_compute_duration_s(ts, rec_ts), default_source="review_script"),
+                    local_load_delta=load_telemetry.local_load_delta(before_load, load_telemetry.sample_local_load()))
+                if out == "failed": rec["reason"] = rr.reason
+                if rr.verdict_path: rec["report_path"] = os.path.relpath(rr.verdict_path, effective_state_dir)
+                ledger.append_many([sub, rec])
+                return _result_from_dispatch(dispatch, status=out, submitted=True, retryable=rr.retryable, slot_kept=False,
+                    worktree_path=None if scratch_root is not None else cwd, verdict_file=rr.verdict_path, submit_point=lane_cfg.submit_point, saturation=sat,
+                    exit_code=rec_exit, reason=rr.reason if out == "failed" else None)
+            return _execute_local_orca_worker(
+                dispatch=dispatch, lane_cfg=lane_cfg, cfg=cfg, target_repo_path=target_repo_path, state_dir=effective_state_dir,
+                ledger=ledger, runner=active_runner, saturation=sat, ts=ts, timeout_s=eff_timeout_s, item=item, pre_submit_check=pre_submit_check,
+            )
+        return _execute_local_non_repo(
+            dispatch=dispatch, lane_cfg=lane_cfg, entry_prefix=entry_prefix, state_dir=effective_state_dir, ledger=ledger,
+            runner=active_runner, saturation=sat, ts=ts, timeout_s=eff_timeout_s, now_fixed=(now is not None), pre_submit_check=pre_submit_check,
+        )
+
+    result: Optional[ExecutionResult] = None
+    try:
+        result = _run_reserved()
+        return result
+    finally:
+        if result is not None and not result.slot_kept:
+            host_reservations.release(attempt_token, res_fence, config_dir=eff_config_dir, now=ts)
+        elif result is not None and result.slot_kept:
+            host_reservations.reserve(
+                "local",
+                "local",
+                attempt_token,
+                res_fence,
+                effective_state_dir,
+                config_dir=eff_config_dir,
+                limits_path=eff_limits_path,
+                now=ts,
+                node_id=dispatch.node_id,
+                task_id=dispatch.task_id,
+                attempt_id=dispatch.attempt_id,
+                dispatch_id=result.dispatch_id,
+                reserve_ttl_s=res_ttl_s,
+            )
+        elif result is None and _check_ledger_dispatch_allowed(ledger, dispatch) is None:
+            host_reservations.release(attempt_token, res_fence, config_dir=eff_config_dir, now=ts)
 
 REVIEW_SCRATCH_MAX_FETCH_BYTES = 200 * 1024 * 1024
 REVIEW_SCRATCH_MAX_FETCH_OBJECTS = 200_000
