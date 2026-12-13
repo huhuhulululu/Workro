@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhululu/Workro",
+  "base": "f1a87bbc0e33633e76d128bf424e8f35ad97362b",
+  "tip": "fe4abf0119ce62f01e53df74f2729eb8ea396375",
+  "diff_sha256": "82f5e2359d9268df8808e1089c79bb4235c393dc057e61754fc717835142b9f6",
+  "verdict": "Reject. src/workro/plan_check.py:365 and :401: workro-run uses the last --config-dir value and resolves --repo as a configured key. Batch validation takes the first flag or prefers a same-named directory under the current working directory, so it can check a different checkout and miss required companion tests before starting the batch. src/workro/plan_check.py:285: the resource parser skips a generated artifact with an empty kind and type=generated_artifact, a form accepted by the scheduler. An incomparable task that owns the same path therefore clears batch validation and the runner starts task execution. Both findings were reproduced through bin/workro-run with temporary fixtures."
+}
