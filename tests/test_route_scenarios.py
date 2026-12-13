@@ -138,9 +138,20 @@ class CommittedRoutingScenarios(unittest.TestCase):
         reasons = [entry["reason"] for entry in result["excluded"] if entry["cand"].startswith("codex-remote/")]
         self.assertIn("remote_a_orca_unconfigured", reasons)
 
+    def test_class_m_codex_writer_cannot_use_medium_effort(self):
+        config, snapshot = self._inputs({"codex-local"})
+        node = dict(_make_node(stage="build", risk="small"), est_lines=101, owned_files=["src/app.py"])
+        result = route(node, config, snapshot, NOW)
+        self.assertEqual(result.get("reason"), "no_legal_candidate", result)
+        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, result["excluded"])
+
     def test_codex_writer_effort_tracks_risk(self):
         config, snapshot = self._inputs({"codex-remote", "codex-local"})
-        for risk, effort, est_lines in (("small", "medium", 50), ("normal", "high", 150)):
+        blocked_small = route(dict(_make_node(stage="build", risk="small"), est_lines=50,
+                                   owned_files=["src/a.py"]), config, snapshot, NOW)
+        self.assertIsNone(blocked_small["lane_id"])
+        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, blocked_small["excluded"])
+        for risk, effort, est_lines in (("normal", "high", 150), ("medium", "high", 50)):
             with self.subTest(risk=risk):
                 node = dict(_make_node(stage="build", risk=risk), est_lines=est_lines, owned_files=["src/a.py"])
                 result = route(node, config, snapshot, NOW)
@@ -188,12 +199,12 @@ class CommittedRoutingScenarios(unittest.TestCase):
     def test_malformed_effort_map_does_not_route_even_when_selected_tier_is_valid(self):
         config, snapshot = self._inputs({"codex-remote", "codex-local"})
         node = dict(_make_node(stage="build", risk="small"), est_lines=50, owned_files=["src/a.py"])
+        writer = next(rating for rating in config["routing"]["ratings"] if rating["id"] == "implement-codex")
+        writer["effort"] = {"small": "high", "normal": "high", "high": "xhigh"}
         result = route(node, config, snapshot, NOW)
         self.assertEqual(result["lane_id"], "codex-local")
         self._assert_codex_remote_excluded(result)
-        for rating in config["routing"]["ratings"]:
-            if rating["agent"] == "codex" and rating["task_type"] == "implement":
-                rating["effort"] = {"small": "medium", "normal": "high", "high": "invalid"}
+        writer["effort"]["high"] = "invalid"
         result = route(node, config, snapshot, NOW)
         self.assertIsNone(result["lane_id"])
         self.assertIn("disabled_model", [entry["reason"] for entry in result["excluded"]])

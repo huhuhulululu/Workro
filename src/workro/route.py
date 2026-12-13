@@ -21,7 +21,7 @@ from .readings import restrict_lane_accounts
 from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, WORK_KINDS,
                      GROUPS, MEMBERS, PAID_REGISTER, WINDOWS, ACCOUNT, LANE, LANES,
                      STAGE, ROUTING, RATING, RISK_EFFORT, NODE, STAGE_CONFIG, REPO_POLICY,
-                     LEGACY_POLICY, INTEGER, TEXT, unique_object)
+                     LEGACY_POLICY, EFFORT, INTEGER, TEXT, unique_object)
 
 ALLOWED_RISKS = frozenset(RISK_EFFORT["keys"])
 COMPLEXITY_CLASSES = ("S", "M", "L")
@@ -458,23 +458,21 @@ def classify_complexity(node, config=None, *, state_machine_paths=None):
         return "M"
     return "S"
 
-def _tier_from_catalog_entry(entry):
-    if not isinstance(entry, Mapping):
-        return None
+def _tier_from_catalog_entry(entry, avoid_for):
     if "tier" in entry and entry["tier"] is not None:
         return _parse_tier(entry["tier"])
     best_for = entry.get("best_for")
-    avoid_for = entry.get("avoid_for")
-    if not isinstance(best_for, list) or not isinstance(avoid_for, list):
+    evidence = entry.get("evidence", [])
+    if (not isinstance(best_for, list) or any(_norm_str(kind) is None for kind in best_for)
+            or "avoid_for" not in entry or not isinstance(evidence, list)):
         return None
-    best_set, avoid_set = set(best_for), set(avoid_for)
-    if "block_impl" in best_set and "block_impl" not in avoid_set:
+    if "block_impl" in best_for and "block_impl" not in avoid_for:
         return COMPLEXITY_ORDER["L"]
-    if "implement" in best_set and "implement" not in avoid_set:
+    if "implement" in best_for and "implement" not in avoid_for:
         return COMPLEXITY_ORDER["M"]
-    if "implement" not in avoid_set and "block_impl" in avoid_set:
+    if "implement" not in avoid_for and "block_impl" in avoid_for:
         aa_vals = [
-            ev.get("value") for ev in (entry.get("evidence") or ())
+            ev.get("value") for ev in evidence
             if isinstance(ev, Mapping)
             and ev.get("benchmark") == "Artificial Analysis Intelligence Index"
             and _is_finite_number(ev.get("value"))
@@ -491,17 +489,23 @@ def _tiers_from_catalog_entries(entries):
         if not isinstance(entry, Mapping):
             return None
         model = _norm_str(entry.get("model"))
-        tier = _tier_from_catalog_entry(entry)
-        if model is None or tier is None:
+        effort = entry.get("effort")
+        avoid_for = entry.get("avoid_for", [])
+        if (model is None or not validate(effort, EFFORT) or not isinstance(avoid_for, list)
+                or any(_norm_str(kind) is None for kind in avoid_for)):
             return None
-        prev = tiers.get(model)
-        tiers[model] = tier if prev is None else max(prev, tier)
+        avoided_kinds = frozenset(avoid_for)
+        tier = _tier_from_catalog_entry(entry, avoided_kinds)
+        by_effort = tiers.setdefault(model, {})
+        if tier is None or effort in by_effort:
+            return None
+        by_effort[effort] = (tier, avoided_kinds)
     return tiers
 
 def _load_catalog_model_tiers(catalog_path=None):
     path = Path(catalog_path) if catalog_path is not None else default_catalog_path()
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
     try:
@@ -533,22 +537,22 @@ def _resolve_model_tiers_map(config, catalog_path=None):
     else:
         cat_tiers = _load_catalog_model_tiers(catalog_path)
     if cat_tiers is None:
-        return None, False, False
-    base = dict(cat_tiers)
+        return None, None, False
+    configured = {}
     routing = (config.get("routing") if isinstance(config, Mapping) and isinstance(config.get("routing"), Mapping)
                else (config if isinstance(config, Mapping) else {}))
     explicit = False
     if isinstance(routing, Mapping) and "model_tiers" in routing:
         raw_map = routing.get("model_tiers")
         if not isinstance(raw_map, Mapping):
-            return None, False, False
+            return None, None, False
         explicit = True
         for model_name, raw_tier in raw_map.items():
             norm_m, parsed_t = _norm_str(model_name), _parse_tier(raw_tier)
             if norm_m is None or parsed_t is None:
-                return None, False, False
-            base[norm_m] = parsed_t
-    return base, explicit, True
+                return None, None, False
+            configured[norm_m] = parsed_t
+    return cat_tiers, configured, explicit
 
 def _effective_rating_tier(catalog_tier, rating_override_tier):
     """Apply an optional rating tier override strictly: a rating may only lower, never raise, the catalog tier."""
@@ -558,23 +562,43 @@ def _effective_rating_tier(catalog_tier, rating_override_tier):
         return catalog_tier
     return min(catalog_tier, rating_override_tier)
 
-def model_tier_from_catalog(model, config=None, *, rating=None, catalog_path=None):
-    """Return model tier ('S'/'M'/'L') from catalog/config model_tiers, optionally lowered by rating; else None."""
+def _catalog_effort_tier(by_effort, effort, task_type, configured_tier):
+    # A model-wide configuration supplies a tier for unlisted models and caps known catalog rows.
+    if by_effort is None:
+        return configured_tier, False
+    tier, avoided_kinds = by_effort.get(effort, (None, ()))
+    return _effective_rating_tier(tier, configured_tier), task_type in avoided_kinds
+
+def model_tier_from_catalog(model, config=None, *, effort=None, task_type=None, rating=None, catalog_path=None):
+    """Return the tier for an effort, or the common tier if the model's efforts agree."""
     norm_model = _norm_str(model)
-    if norm_model is None:
+    if norm_model is None or (task_type is not None and _norm_str(task_type) is None):
         return None
     rating_override = None
     if isinstance(rating, Mapping):
+        if effort is None:
+            effort = _norm_str(rating.get("effort"))
+        if task_type is None:
+            task_type = _norm_str(rating.get("task_type"))
         for field in ("tier", "model_tier"):
             if field in rating and rating[field] is not None:
                 parsed = _parse_tier(rating[field])
                 if parsed is None:
                     return None
                 rating_override = parsed if rating_override is None else min(rating_override, parsed)
-    tier_map, _, ok = _resolve_model_tiers_map(config, catalog_path=catalog_path)
-    if not ok or not tier_map:
+    tier_map, configured_tiers, _ = _resolve_model_tiers_map(config, catalog_path=catalog_path)
+    if tier_map is None or (effort is not None and not validate(effort, EFFORT)):
         return None
-    tier = _effective_rating_tier(tier_map.get(norm_model), rating_override)
+    by_effort = tier_map.get(norm_model)
+    configured_tier = configured_tiers.get(norm_model)
+    efforts = by_effort if effort is None and by_effort is not None else (effort,)
+    tiers = set()
+    for selected_effort in efforts:
+        tier, avoided = _catalog_effort_tier(by_effort, selected_effort, task_type, configured_tier)
+        tiers.add(None if avoided else tier)
+    if len(tiers) != 1:
+        return None
+    tier = _effective_rating_tier(tiers.pop(), rating_override)
     return _CLASS_BY_ORDER[tier] if tier is not None else None
 
 def _parse_writer_family_list(raw):
@@ -1870,8 +1894,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     _, sm_ok = _extract_state_machine_paths(config)
     if not sm_ok:
         return stop("invalid_routing_config")
-    model_tiers_map, explicit_model_tiers, tiers_ok = _resolve_model_tiers_map(config)
-    if not tiers_ok:
+    model_tiers_map, configured_tiers, explicit_model_tiers = _resolve_model_tiers_map(config)
+    if model_tiers_map is None:
         return stop("invalid_routing_config")
 
     stick_err, writer_excluded, stickiness_min_tier = _resolve_node_writer_stickiness(node, writer_stickiness)
@@ -2030,12 +2054,15 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             infer_family_from_model(norm_model)
             if node_type == "implement" and writer_excluded and norm_model is not None else None
         )
-        catalog_tier = model_tiers_map.get(norm_model) if norm_model is not None else None
-        rating_model_tier = _effective_rating_tier(catalog_tier, rating_tier_overrides.get(idx))
         bundle_reviewer_only = bundle_assign and "writer" not in (rating.get("roles") or ())
-        below_min_tier = False
+        catalog_tier, avoided = _catalog_effort_tier(
+            model_tiers_map.get(norm_model), norm_effort,
+            "review" if bundle_reviewer_only else node_type, configured_tiers.get(norm_model),
+        )
+        rating_model_tier = _effective_rating_tier(catalog_tier, rating_tier_overrides.get(idx))
         tier_excess = 0
-        if enforce_writer_tier and effective_min_tier is not None and not bundle_reviewer_only:
+        below_min_tier = avoided
+        if not avoided and enforce_writer_tier and effective_min_tier is not None and not bundle_reviewer_only:
             if rating_model_tier is not None:
                 if rating_model_tier < effective_min_tier:
                     below_min_tier = True

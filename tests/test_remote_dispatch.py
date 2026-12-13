@@ -1847,13 +1847,13 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 "ratings": [
                     {
                         "id": "impl-codex",
-                        "source": "catalog/model-info.json#gpt-6.2-astra/high",
+                        "source": "catalog/model-info.json#gpt-6.2-astra/xhigh",
                         "task_type": "implement",
                         "agent": "codex",
                         "family": "openai",
                         "group": "openai",
                         "model": "gpt-6.2-astra",
-                        "effort": "high",
+                        "effort": "xhigh",
                         "priority": 0,
                     },
                 ],
@@ -5523,7 +5523,8 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         lanes_doc = codex_remote_lanes(failover=True)
         self._write_orca_local_exec(orca_overrides={"command": str(fake_orca), "poll_interval_s": 0.1}, lanes=lanes_doc)
         set_routing_ratings(self.config_dir, [dict(
-            IMPL_CODEX_SOL_RATING, model="gpt-6.2-astra", source="catalog/model-info.json#gpt-6.2-astra/high"
+            IMPL_CODEX_SOL_RATING, model="gpt-6.2-astra", effort="xhigh",
+            source="catalog/model-info.json#gpt-6.2-astra/xhigh",
         )])
         env, verify_cmd = self._hermetic_driver_env(
             state_dir=Path(self.state), repo_root=repo_root, fake_orca=fake_orca, name="rw1h2"
@@ -5914,7 +5915,8 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         fake_orca.chmod(0o755)
         self._write_orca_local_exec(orca_overrides={"command": str(fake_orca), "poll_interval_s": 0.1}, lanes=lanes_doc)
         set_routing_ratings(self.config_dir, [dict(
-            IMPL_CODEX_SOL_RATING, model="gpt-6.2-astra", source="catalog/model-info.json#gpt-6.2-astra/high"
+            IMPL_CODEX_SOL_RATING, model="gpt-6.2-astra", effort="xhigh",
+            source="catalog/model-info.json#gpt-6.2-astra/xhigh",
         )])
         env, verify_cmd = self._hermetic_driver_env(
             state_dir=state_c, repo_root=repo_root, fake_orca=fake_orca, name="rw2i2c"

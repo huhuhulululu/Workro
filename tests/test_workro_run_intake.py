@@ -843,7 +843,7 @@ class WorkroRunReviewFallbackRealStackTests(unittest.TestCase):
     def _setup_real_stack(self, *, verdict_mode: str = "write", include_report_path: bool = False) -> None:
         routing = {
             "ratings": [
-                {"id": "impl-codex", "source": "catalog/model-info.json#gpt-6.2-astra/high", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-astra", "effort": "high", "priority": 0},
+                {"id": "impl-codex", "source": "catalog/model-info.json#gpt-6.2-astra/xhigh", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-astra", "effort": "xhigh", "priority": 0},
                 {"id": "rev-claude", "source": "catalog/model-info.json#claude-fable-5-2/high", "task_type": "review", "agent": "claude", "family": "anthropic", "group": "anthropic", "model": "claude-fable-5-2", "effort": "high", "priority": 0},
             ],
             "groups": {"openai": ["openai"], "anthropic": ["anthropic"]},

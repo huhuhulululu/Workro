@@ -388,13 +388,13 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
                     "ratings": [
                         {
                             "id": "impl-codex",
-                            "source": "catalog/model-info.json#gpt-6.2-astra/high",
+                            "source": "catalog/model-info.json#gpt-6.2-astra/xhigh",
                             "task_type": "implement",
                             "agent": "codex",
                             "family": "openai",
                             "group": "openai",
                             "model": "gpt-6.2-astra",
-                            "effort": "high",
+                            "effort": "xhigh",
                             "priority": 0,
                         },
                     ],
@@ -552,13 +552,13 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
                 json.dumps({
                     "ratings": [{
                         "id": "impl-codex",
-                        "source": "catalog/model-info.json#gpt-6.2-astra/high",
+                        "source": "catalog/model-info.json#gpt-6.2-astra/xhigh",
                         "task_type": "implement",
                         "agent": "codex",
                         "family": "openai",
                         "group": "openai",
                         "model": "gpt-6.2-astra",
-                        "effort": "high",
+                        "effort": "xhigh",
                         "priority": 0,
                     }],
                     "groups": {"openai": ["openai"]},

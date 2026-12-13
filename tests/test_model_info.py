@@ -334,6 +334,13 @@ class TestModelInfoCatalog(unittest.TestCase):
         self.assertEqual(observed_kinds, ALLOWED_TASK_KINDS)
 
     def test_catalog_rated_tasks_route_at_each_eligible_risk_tier(self) -> None:
+        # These implement rows have tier M at the listed effort.
+        below_high_risk_minimum = {
+            ("claude-fable-5-2", "high"),
+            ("claude-opus-5-5", "high"),
+            ("composer-2.5", "high"),
+            ("gemini-4-carbon", "medium"),
+        }
         for entry in validate_model_info_catalog(CATALOG_PATH):
             model, effort, family = entry["model"], entry["effort"], entry["family"]
             source = f"catalog/model-info.json#{model}/{effort}"
@@ -361,9 +368,9 @@ class TestModelInfoCatalog(unittest.TestCase):
                             "owned_files": ["src/app.py"], "est_lines": 100,
                         }
                         result = route(node, config, snapshot, ROUTE_NOW, required_reviewer_families=1)
-                        if model == "composer-2.5" and task_type == "implement" and risk == "high":
+                        if task_type == "implement" and risk == "high" and (model, effort) in below_high_risk_minimum:
                             self.assertEqual(result["reason"], "no_legal_candidate", result)
-                            self.assertIn({"cand": "local-a/composer-2.5", "reason": "below_min_tier"}, result["excluded"])
+                            self.assertIn({"cand": f"local-a/{model}", "reason": "below_min_tier"}, result["excluded"])
                             continue
                         self.assertEqual((result["model"], result["effort"]), (model, effort), result)
                         self.assertEqual(result["decided_by"]["source"], source)

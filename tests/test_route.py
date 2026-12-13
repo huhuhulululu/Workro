@@ -2923,7 +2923,7 @@ class TestKeyAllowWhyRouting(unittest.TestCase):
                 "family": "openai",
                 "group": "openai",
                 "model": "gpt-6.2-astra",
-                "effort": "high",
+                "effort": "xhigh",
                 "priority": 1,
             },
             {
@@ -3360,7 +3360,6 @@ class UnconstrainedRemoteACandidateTests(unittest.TestCase):
         repo_policy = digested_policy(
             {"example/repo": {"local_only": False, "repo_class": "normal"}}, legacy=legacy,
         )
-        effort = {"small": "medium", "normal": "high", "high": "xhigh"}
         allow = []
         if key_allow:
             allow.append({
@@ -3402,8 +3401,8 @@ class UnconstrainedRemoteACandidateTests(unittest.TestCase):
                     "ratings": [
                         {"id": "implement-agy", "source": "owner line", "task_type": "implement", "agent": "agy", "family": "google", "group": "google", "model": "gemini-4-neon", "effort": "high", "priority": 0},
                         {"id": "implement-cursor", "source": "owner line", "task_type": "implement", "agent": "cursor", "family": "cursor", "group": "cursor", "model": "composer-2.5", "effort": "high", "priority": 1},
-                        {"id": "implement-grok", "source": "catalog/model-info.json#grok-4.7/high", "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4.7", "effort": effort, "priority": 0},
-                        {"id": "implement-codex", "source": "catalog/model-info.json#gpt-6.2-sol/high", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-sol", "effort": effort, "priority": 1},
+                        {"id": "implement-grok", "source": "catalog/model-info.json#grok-4.7/high", "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4.7", "effort": "high", "priority": 0},
+                        {"id": "implement-codex", "source": "catalog/model-info.json#gpt-6.2-sol/high", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-sol", "effort": "high", "priority": 1},
                     ],
                     "groups": {"google": ["google"], "cursor": ["cursor"], "xai": ["xai"], "openai": ["openai"]},
                 },
@@ -3751,17 +3750,17 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
             {
                 "id": "impl-grok", "source": "catalog/model-info.json#grok-4.7/high",
                 "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai",
-                "model": "grok-4.7", "effort": {"small": "medium", "normal": "high", "high": "xhigh"}, "priority": 2,
+                "model": "grok-4.7", "effort": "high", "priority": 2,
             },
             {
                 "id": "impl-codex-sol", "source": "catalog/model-info.json#gpt-6.2-sol/high",
                 "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai",
-                "model": "gpt-6.2-sol", "effort": {"small": "medium", "normal": "high", "high": "xhigh"}, "priority": 1,
+                "model": "gpt-6.2-sol", "effort": "high", "priority": 1,
             },
             {
                 "id": "impl-agy", "source": "catalog/model-info.json#gemini-4-neon/high",
                 "task_type": "implement", "agent": "agy", "family": "google", "group": "google",
-                "model": "gemini-4-neon", "effort": {"small": "medium", "normal": "high", "high": "xhigh"}, "priority": 0,
+                "model": "gemini-4-neon", "effort": "high", "priority": 0,
             },
         ]
         eff_lanes = lanes if lanes is not None else [
@@ -3909,14 +3908,48 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
                 self.assertEqual(classify_complexity(missing_or_bad, sm_cfg), "L")
         self.assertEqual(classify_complexity(base, {"routing": {"state_machine_paths": "bad"}}), "L")
 
+    def test_catalog_tier_helper_resolves_effort_and_task_type(self):
+        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", effort="medium"), "S")
+        self.assertIsNone(model_tier_from_catalog("gpt-6.2-sol", effort="medium", task_type="implement"))
+        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", effort="high", task_type="implement"), "M")
+        self.assertIsNone(model_tier_from_catalog("gpt-6.2-sol", effort="xhigh"))
+        self.assertIsNone(model_tier_from_catalog("gpt-6.2-sol"))
+
+    def test_catalog_avoid_for_disqualifies_matching_effort_even_at_class_s(self):
+        config, snapshot = self._base_env()
+        rating = dict(config["routing"]["ratings"][1], tier="L", effort="medium", source="owner line")
+        config["routing"]["ratings"] = [rating]
+        config["routing"]["model_tiers"] = {"gpt-6.2-sol": "L"}
+        config["catalog"] = [
+            {"model": "gpt-6.2-sol", "effort": "medium", "tier": "L", "avoid_for": ["implement"]},
+            {"model": "gpt-6.2-sol", "effort": "high", "tier": "L", "avoid_for": []},
+        ]
+        result = route(self._impl_node(), config, snapshot, self.NOW)
+        self.assertEqual(result.get("reason"), "no_legal_candidate", result)
+        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, result["excluded"])
+        rating["effort"] = "high"
+        self.assertEqual(route(self._impl_node(), config, snapshot, self.NOW)["effort"], "high")
+
+    def test_catalog_tier_requires_matching_effort_above_class_s(self):
+        config, snapshot = self._base_env()
+        rating = dict(config["routing"]["ratings"][1], tier="L", effort="xhigh", source="owner line")
+        config["routing"]["ratings"] = [rating]
+        config["routing"]["model_tiers"] = {rating["model"]: "L"}
+        node = self._impl_node(est_lines=101)
+        result = route(node, config, snapshot, self.NOW)
+        self.assertEqual(result.get("reason"), "no_legal_candidate", result)
+        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, result["excluded"])
+        rating["effort"] = "high"
+        self.assertEqual(route(node, config, snapshot, self.NOW)["effort"], "high")
+
     def test_catalog_tiers_filter_and_tier_excess_routing_for_s_m_l(self):
         # Catalog tier derivation
         self.assertEqual(model_tier_from_catalog("grok-4.7"), "S")
-        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol"), "M")
+        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", effort="high"), "M")
         self.assertEqual(model_tier_from_catalog("composer-2.5"), "M")
         self.assertEqual(model_tier_from_catalog("gemini-4-neon"), "L")
-        self.assertEqual(model_tier_from_catalog("gpt-6.3-astra"), "L")
-        self.assertEqual(model_tier_from_catalog("claude-fable-5-2"), "L")
+        self.assertEqual(model_tier_from_catalog("gpt-6.3-astra", effort="xhigh"), "L")
+        self.assertEqual(model_tier_from_catalog("claude-fable-5-2", effort="xhigh"), "L")
 
         config, snapshot = self._base_env(state_machine_paths=["src/workro/route.py"])
 
@@ -4268,9 +4301,12 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
             empty_list.write_text("[]", encoding="utf-8")
             bad_entry = tmp / "bad-entry.json"
             bad_entry.write_text(json.dumps([{"model": ""}]), encoding="utf-8")
+            duplicate_effort = tmp / "duplicate-effort.json"
+            catalog_row = {"model": "gpt-6.2-sol", "effort": "high", "tier": "M"}
+            duplicate_effort.write_text(json.dumps([catalog_row, dict(catalog_row, tier="L")]), encoding="utf-8")
             good_target = tmp / "good.json"
             good_target.write_text(
-                json.dumps([{"model": "grok-4.7", "best_for": [], "avoid_for": ["implement"]}]),
+                json.dumps([{"model": "grok-4.7", "effort": "high", "best_for": [], "avoid_for": ["implement"]}]),
                 encoding="utf-8",
             )
             symlink_cat = tmp / "link.json"
@@ -4281,6 +4317,7 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
                 ("corrupt_json", bad_json),
                 ("empty_list", empty_list),
                 ("bad_entry", bad_entry),
+                ("duplicate_effort", duplicate_effort),
                 ("symlink", symlink_cat),
             ):
                 with self.subTest(case=label):
@@ -4356,7 +4393,7 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
 
         # Same for model_tier_from_catalog helper.
         self.assertEqual(model_tier_from_catalog("grok-4.7", rating={"tier": "L"}), "S")
-        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", rating={"model_tier": "L"}), "M")
+        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", rating={"effort": "high", "model_tier": "L"}), "M")
         self.assertEqual(model_tier_from_catalog("gemini-4-neon", rating={"tier": "M"}), "M")
         self.assertEqual(model_tier_from_catalog("gemini-4-neon", rating={"tier": "L", "model_tier": "S"}), "S")
         self.assertIsNone(model_tier_from_catalog("gpt-unlisted-9.9", rating={"tier": "L"}))
