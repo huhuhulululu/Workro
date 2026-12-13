@@ -23,10 +23,10 @@ if mode == 'no-id':
     sys.exit(1)
 if mode == 'hang':
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-sys.stderr.write('\\x1b[32mhttps://claude.' + 'ai/code/session-fixture\\x1b[0m' + ('\\n' if mode == 'hang' else ''))
+sys.stderr.write('\\x1b[32mhttps://claude.' + 'ai/code/session-fixture\\x1b[0m')
 sys.stderr.flush()
 if mode == 'hang':
-    time.sleep(60)
+    time.sleep(10)
 """
 
 
@@ -58,7 +58,7 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         self.spec_path.write_text(json.dumps(self.spec), encoding="utf-8")
         return subprocess.run([str(SCRIPT), "--spec-file", str(self.spec_path), "--lane", "claude-cloud"],
                               cwd=self.spec_path.parent, env={**self.env, **env},
-                              capture_output=True, text=True, timeout=8)
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8)
 
     def test_paused_by_environment_or_pause_file(self):
         result = self.dispatch(DISPATCH_CLAUDE_PAUSED="")
@@ -119,12 +119,14 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertNotIn("synthetic diagnostic", result.stderr)
 
-    def test_returns_promptly_even_if_cli_keeps_running(self):
+    def test_captures_ansi_terminated_id_without_newline_while_cli_runs(self):
         start = time.monotonic()
         result = self.dispatch(FAKE_MODE="hang")
         self.assertLess(time.monotonic() - start, 8)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["dispatch_id"], "session-fixture")
+        self.assertEqual(result.stdout.count("\n"), 1)
+        self.assertEqual(json.loads(result.stdout), {"ok": True, "lane": "claude-cloud", "dispatch_id": "session-fixture",
+                                                     "branch": self.spec["branch_out"], "url": None})
         record = json.loads(self.record.read_text(encoding="utf-8"))
         with self.assertRaises(ProcessLookupError):
             os.kill(record["pid"], 0)

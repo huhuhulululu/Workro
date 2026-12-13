@@ -65,6 +65,7 @@ if model.removesuffix("[1m]") in {"sonnet", "opus", "haiku", "opusplan"}:
 session = re.compile(rb"(?:https://claude\.ai/code/|\bsession[ _-]?id[\"']?\s*[:=]\s*[\"']?)"
                      rb"([a-z0-9][a-z0-9._-]{0,127})(?=[^a-z0-9._-])", re.I)
 ansi = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+color_resets = (b"\x1b[0m", b"\x1b[m", b"\x1b[39m")
 proc, master, ids, output = None, None, set(), b""
 interrupted = False
 
@@ -96,7 +97,10 @@ try:
                 raise
             chunk = b""
         output = output[-8192:] + chunk
-        ids = {token.rstrip(b".") for token in session.findall(ansi.sub(b"", output + (b"\n" if not chunk else b"")))
+        visible = ansi.sub(b"", output)
+        if not chunk or output.endswith(color_resets):
+            visible += b"\n"
+        ids = {token.rstrip(b".") for token in session.findall(visible)
                if b".." not in token}
         if ids or not chunk:
             break
