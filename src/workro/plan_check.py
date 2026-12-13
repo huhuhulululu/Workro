@@ -283,7 +283,12 @@ def _append_unique(paths: List[str], path: str) -> None:
 
 
 def _resource_kind_name(entry: Any) -> Optional[Tuple[str, str]]:
-    """Return kind and name for a shared_resources string or object entry."""
+    """Return kind and name for a shared_resources string or object entry.
+
+    A blank ``kind`` falls back to ``type``, matching the scheduler. An object
+    ``{"kind": "", "type": "generated_artifact", "target": "build/out.txt"}`` is
+    therefore a generated artifact named by ``target``.
+    """
     if isinstance(entry, str):
         if ":" not in entry:
             return None
@@ -291,9 +296,7 @@ def _resource_kind_name(entry: Any) -> Optional[Tuple[str, str]]:
         return kind, name
     if not isinstance(entry, Mapping):
         return None
-    kind = entry.get("kind")
-    if not isinstance(kind, str):
-        kind = entry.get("type")
+    kind = entry.get("kind") or entry.get("type")
     name: Any = None
     for key in ("name", "id", "target"):
         if key in entry and entry[key] is not None:
@@ -363,23 +366,38 @@ def _git_toplevel(directory: str) -> Optional[str]:
 
 
 def _cli_config_dir() -> Optional[str]:
-    """Return workro-run --config-dir when this process is that entry point.
+    """Return the config directory workro-run would pass to local-exec.
 
-    ``prepare_dependency_batch`` receives only the repo key. The entry point
-    resolves that key from ``--config-dir`` before ``WORKRO_CONFIG_DIR``, and
-    does not pass the directory through. Spec file locations are not a checkout.
+    ``prepare_dependency_batch`` receives only the repo key. argparse keeps the
+    last ``--config-dir`` (before ``--``) and ignores ``WORKRO_CONFIG_DIR`` when
+    that flag is present. The returned path is expanded and realpathed the same
+    way ``bin/workro-run`` resolves ``a.config_dir``. Spec locations are not a checkout.
     """
     argv = sys.argv
     if not argv or os.path.basename(argv[0]) != "workro-run":
         return None
-    for idx, arg in enumerate(argv):
+    chosen: Optional[str] = None
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
         if arg == "--":
             break
-        if arg == "--config-dir" and idx + 1 < len(argv):
-            return argv[idx + 1]
+        if arg == "--config-dir" and index + 1 < len(argv):
+            chosen = argv[index + 1]
+            index += 2
+            continue
         if arg.startswith("--config-dir="):
-            return arg.split("=", 1)[1]
-    return None
+            chosen = arg.split("=", 1)[1]
+        index += 1
+    if chosen is None:
+        return None
+    from workro.policy import resolve_config_dir
+
+    resolved = os.fspath(resolve_config_dir(chosen))
+    try:
+        return os.path.realpath(resolved)
+    except OSError:
+        return resolved
 
 
 def _checkout_from_config(repo: str, config_dir: Optional[str]) -> Optional[str]:
@@ -399,21 +417,23 @@ def _checkout_from_config(repo: str, config_dir: Optional[str]) -> Optional[str]
 
 
 def _batch_checkout(repo: str, _spec_paths: Sequence[str]) -> Optional[str]:
-    """Resolve the checkout configured for workro-run --repo.
+    """Resolve the checkout workro-run uses for ``--repo``.
 
-    A directory argument is that checkout. A repo key is read from local-exec.json
-    (``--config-dir`` when the process is workro-run, otherwise ``WORKRO_CONFIG_DIR``).
-    Spec file locations are ignored: task specs often live outside the target repo.
+    The local-exec checkout wins. A current-directory path that matches the repo
+    key must not replace it. A directory argument is used only when local-exec
+    has no checkout for that string, so direct callers can still pass a repo path.
+    ``--config-dir`` on workro-run is the last flag; otherwise the directory is
+    ``WORKRO_CONFIG_DIR``. Spec file locations are ignored.
     """
-    if isinstance(repo, str) and repo.strip() and os.path.isdir(repo):
-        real = os.path.realpath(repo)
-        return _git_toplevel(real) or real
     if not isinstance(repo, str) or not repo.strip():
         return None
-    cli_dir = _cli_config_dir()
-    if cli_dir is not None:
-        return _checkout_from_config(repo, cli_dir)
-    return _checkout_from_config(repo, None)
+    configured = _checkout_from_config(repo, _cli_config_dir())
+    if configured is not None:
+        return configured
+    if os.path.isdir(repo):
+        real = os.path.realpath(repo)
+        return _git_toplevel(real) or real
+    return None
 
 
 def _is_within(path: str, root: str) -> bool:

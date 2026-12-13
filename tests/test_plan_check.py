@@ -820,6 +820,7 @@ class DependencyBatchSafetyTests(unittest.TestCase):
             ("object", [{"kind": "generated_artifact", "name": "build/out.txt"}]),
             ("dotted", [{"kind": "generated_artifact", "name": "./build/out.txt"}]),
             ("string", ["generated_artifact:build/out.txt"]),
+            ("blank-kind", [{"kind": "", "type": "generated_artifact", "target": "build/out.txt"}]),
         )
         for label, shared in cases:
             with self.subTest(label=label):
@@ -835,6 +836,96 @@ class DependencyBatchSafetyTests(unittest.TestCase):
                 self.assertIn("overlapping owned_files", message)
                 self.assertIn("'slow'", message)
                 self.assertIn("'child'", message)
+
+    def test_last_config_dir_is_the_checkout_workro_run_uses(self) -> None:
+        repo_key = "org-x/repo-y"
+        quiet = self._init_repo({"src/workro/a.py": "def a():\n    return 1\n"})
+        companion = self._init_repo({
+            "src/workro/a.py": "def a():\n    return 1\n",
+            "tests/test_a.py": "import workro.a\n",
+        })
+        first_cfg = self._temp_root() / "first-cfg"
+        last_cfg = self._temp_root() / "last-cfg"
+        self._write_exec(first_cfg, repo_key, quiet)
+        self._write_exec(last_cfg, repo_key, companion)
+        spec_dir = self._temp_root()
+        spec = self._write_spec(spec_dir, "a", ["src/workro/a.py"])
+        other = self._write_spec(spec_dir, "b", ["docs/b.md"])
+        argv = [
+            "workro-run", "--repo", repo_key,
+            "--config-dir", str(first_cfg),
+            "--data-level", "normal",
+            "--config-dir=" + str(last_cfg),
+            "--task-spec", str(spec), "--task-spec", str(other),
+        ]
+        with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(first_cfg)}):
+            with patch.object(sys, "argv", argv):
+                message = self._reject([spec, other], repo_key)
+        self.assertIn("tests/test_a.py", message)
+        self.assertIn("companion test", message)
+        self.assertIn("a", message)
+
+    def test_earlier_config_dir_companion_does_not_reject_the_selected_checkout(self) -> None:
+        repo_key = "org-x/repo-y"
+        companion = self._init_repo({
+            "src/workro/a.py": "def a():\n    return 1\n",
+            "tests/test_a.py": "import workro.a\n",
+        })
+        quiet = self._init_repo({"src/workro/a.py": "def a():\n    return 1\n"})
+        first_cfg = self._temp_root() / "first-cfg"
+        last_cfg = self._temp_root() / "last-cfg"
+        self._write_exec(first_cfg, repo_key, companion)
+        self._write_exec(last_cfg, repo_key, quiet)
+        spec_dir = self._temp_root()
+        spec = self._write_spec(spec_dir, "a", ["src/workro/a.py"])
+        other = self._write_spec(spec_dir, "b", ["docs/b.md"])
+        argv = [
+            "workro-run", "--repo", repo_key,
+            "--config-dir", str(first_cfg),
+            "--config-dir", str(last_cfg),
+        ]
+        calls: list[str] = []
+
+        def validate(_specs: object, repo_arg: str) -> None:
+            calls.append(repo_arg)
+
+        with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(first_cfg)}):
+            with patch.object(sys, "argv", argv):
+                result = prepare_dependency_batch(
+                    [str(spec), str(other)], repo_key, validate, lambda _value: (None,),
+                )
+        self.assertIsNotNone(result)
+        self.assertEqual(calls, [repo_key])
+
+    def test_cwd_path_matching_repo_key_does_not_override_configured_checkout(self) -> None:
+        repo_key = "org-x/repo-y"
+        checkout = self._init_repo({
+            "src/workro/a.py": "def a():\n    return 1\n",
+            "tests/test_a.py": "import workro.a\n",
+        })
+        base = self._temp_root()
+        decoy = base / "org-x" / "repo-y"
+        decoy.mkdir(parents=True)
+        self._git(decoy, "init", "-q", "-b", "main")
+        (decoy / "README.md").write_text("decoy\n", encoding="utf-8")
+        self._git(decoy, "add", ".")
+        self._git(decoy, "commit", "-qm", "init")
+        config_dir = base / "cfg"
+        self._write_exec(config_dir, repo_key, checkout)
+        spec_dir = base / "specs"
+        spec_dir.mkdir()
+        spec = self._write_spec(spec_dir, "a", ["src/workro/a.py"])
+        other = self._write_spec(spec_dir, "b", ["docs/b.md"])
+        previous = os.getcwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(base)
+        self.assertTrue(os.path.isdir(repo_key))
+        with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(config_dir)}):
+            with patch.object(sys, "argv", ["pytest", "tests/test_plan_check.py"]):
+                message = self._reject([spec, other], repo_key)
+        self.assertIn("tests/test_a.py", message)
+        self.assertIn("companion test", message)
+        self.assertIn("a", message)
 
 
 if __name__ == "__main__":
