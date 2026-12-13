@@ -56,12 +56,15 @@ def _valid_claude_model(m, config_dir=None) -> bool:
     return low in _CLAUDE_ALIAS or m in _claude_catalog()
 _has_sample_line = lambda text: any(ln.startswith(SAMPLE_PREFIX) and (r := ln[len(SAMPLE_PREFIX):].strip()) and not _BARE_UNINVOLVED_RE.fullmatch(r) for ln in text.splitlines()[:20])
 _clean_env = lambda base=None: {k: v for k, v in (os.environ if base is None else base).items() if k in _ENV_ALLOW and type(v) is str and "\x00" not in v}
-def _child_env(base=None, *, scrub_anthropic: bool = False, config_dir=None):
+def _child_env(base=None, *, scrub_anthropic: bool = False, config_dir=None, state_dir=None):
     """Allowlisted child env. claude_cloud also drops every ANTHROPIC_* name so only the subscription is used."""
     src = os.environ if base is None else base
     env = {k: v for k, v in src.items() if k in _ENV_ALLOW and type(v) is str and "\x00" not in v and not (scrub_anthropic and k.upper().startswith("ANTHROPIC_"))}
     if config_dir is not None and (raw_cfg := os.fspath(config_dir)) and "\x00" not in raw_cfg:
         env["WORKRO_CONFIG_DIR"] = os.path.abspath(os.path.expanduser(raw_cfg))
+    if state_dir is not None and (raw_sd := os.fspath(state_dir)) and "\x00" not in raw_sd:
+        # Explicit assignment: WORKRO_STATE_DIR is not allowlisted, so a parent value cannot redirect the receipt.
+        env["WORKRO_STATE_DIR"] = os.path.abspath(os.path.expanduser(raw_sd))
     return env
 _git_env = lambda home, ceiling: {**_clean_env(), **accept._GIT_ISOLATION_ENV, "GIT_NO_LAZY_FETCH": "1", "HOME": home, "TMPDIR": home, "GIT_CEILING_DIRECTORIES": ceiling}
 _wrap_git_runner = lambda fn: None if fn is None else (lambda argv, **kw: (r.returncode, r.stdout, r.stderr) if isinstance((r := fn(argv, **kw)), exec_local.CommandResult) else r)
@@ -423,12 +426,33 @@ def _poll_until_stable(git_cmd: str, url: str, br: str, git_runner, timeout_s: f
         if sha is not None and sha == prev_sha: return sha, None
         if (rem := deadline - mono()) <= 0: return None, None
         prev_sha = sha; slp(min(poll_s, rem))
-def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, stale_shas: Sequence[str], state_dir: str, git_runner, timeout_s: float, poll_s: float, repo_roots: Sequence[str], mono: Callable[[], float], slp: Callable[[float], None], *, push_credential=None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Poll expected branch and claude/* branches; adopt the unique commit whose UUID trailer matches this attempt."""
+def _claude_session_phase(state_dir: str, dispatch_id: Optional[str]) -> Optional[str]:
+    """Return running or ended from the session receipt. Missing or unreadable keeps the two-poll rule."""
+    if not isinstance(dispatch_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", dispatch_id) or ".." in dispatch_id:
+        return None
+    try:
+        path = os.path.join(state_dir, "claude_sessions", f"{exec_local._safe_segment(dispatch_id)}.json")
+        if os.path.islink(path) or not os.path.isfile(path) or not exec_local._is_within_dir(path, state_dir):
+            return None
+        doc = policy.read_config_object(pathlib.Path(path), allow_checkout=True)
+    except (exec_local.ExecLocalError, policy.ConfigFileError, OSError, ValueError):
+        return None
+    if not isinstance(doc, Mapping) or doc.get("dispatch_id") != dispatch_id:
+        return None
+    status = doc.get("status")
+    return status if status in ("running", "ended") else None
+def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, stale_shas: Sequence[str], state_dir: str, git_runner, timeout_s: float, poll_s: float, repo_roots: Sequence[str], mono: Callable[[], float], slp: Callable[[float], None], *, push_credential=None, session_phase: Optional[Callable[[], Optional[str]]] = None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Poll expected branch and claude/* branches; adopt the unique commit whose UUID trailer matches this attempt.
+
+    A running session receipt blocks the lock so a later push in the same session is not review_tip_mismatch.
+    Once the receipt is ended, one observation is enough, including a push seen only as the window expires.
+    No receipt keeps the two consecutive observations.
+    """
     deadline, prev_matched = mono() + timeout_s, None
     stale_set = set(stale_shas)
     trailer_cache: Dict[Tuple[str, str], bool] = {}
     while True:
+        phase = session_phase() if session_phase is not None else None
         cmd_t = min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, deadline - mono()))
         sha, poll_err = _poll_ls_remote(git_cmd, url, br, git_runner, cmd_t, repo_roots, push_credential=push_credential)
         if poll_err: return None, None, poll_err
@@ -455,8 +479,9 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
                 matched.append(key)
         if len(matched) > 1:
             return None, None, "claude_cloud_ambiguous_branch"
-        if len(matched) == 1:
-            if prev_matched == matched[0]:
+        if len(matched) == 1 and phase != "running":
+            # ended: the session will not push again, so the single sighting is the tip.
+            if phase == "ended" or prev_matched == matched[0]:
                 return matched[0][0], matched[0][1], None
             prev_matched = matched[0]
         else:
@@ -796,7 +821,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
         argv = ([cfg["dispatch_script"], "--spec-file", spec_file, "--lane", "claude-cloud"] if claude_writer else [cfg["dispatch_script"], "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.model, "--base", start_sha, "--purpose", eff_p])
         before_load = load_telemetry.sample_local_load()
         run_timeout = min(float(eff_t), eff_deadline_s) if claude_writer else float(eff_t)
-        rc, stdout, stderr, run_err = _run_script(argv, run_timeout, runner, script_id, _child_env(scrub_anthropic=True, config_dir=policy.resolve_config_dir(config_dir)) if claude else None, sigterm_cleanup=claude_writer)
+        rc, stdout, stderr, run_err = _run_script(argv, run_timeout, runner, script_id, _child_env(scrub_anthropic=True, config_dir=policy.resolve_config_dir(config_dir), state_dir=(state_dir if claude_writer else None)) if claude else None, sigterm_cleanup=claude_writer)
         is_claude_pre = claude_writer and run_err is None and rc in _CLAUDE_PRE_SUBMIT_CODES and not parse_out(stdout, expected_br)[0]
         if run_err == "entry_exec_failed" or is_claude_pre or (run_err is None and rc in _RETRYABLE_CODES and not parse_out(stdout, expected_br)[0]):
             if run_err == "entry_exec_failed":
@@ -911,6 +936,7 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
             lcfg.git_cmd, url, br, attempt_rec.attempt_token, tuple(stale_shas), state_dir, git_runner,
             eff_timeout, float(cfg["poll_s"] if poll_s is None else poll_s), repo_roots, mono, slp,
             push_credential=lcfg.push_credential,
+            session_phase=lambda: _claude_session_phase(state_dir, execution.dispatch_id),
         )
         fail_reason: Optional[str] = None
         if poll_err == "claude_cloud_ambiguous_branch":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ from workro.ledger import Ledger
 from workro.policy import policy_digest
 
 _SHA_A = "1111111111111111111111111111111111111111"
+_SHA_B = "2222222222222222222222222222222222222222"
 _A_KEY = "ANTHROPIC_" + "API_KEY"
 _A_TOK = "ANTHROPIC_" + "AUTH_TOKEN"
 _A_EXTRA = "ANTHROPIC_" + "BASE_URL"
@@ -175,6 +177,14 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
 
         return monotonic, sleep
 
+    def _collect_clock(self, start: float):
+        """Inject the poll clock through the CLI without patching subprocess sleeps."""
+        mono, slp = self._clock(start)
+        return patch.object(
+            cursor_cloud, "collect_cursor_cloud",
+            partial(cursor_cloud.collect_cursor_cloud, monotonic_fn=mono, sleep_fn=slp),
+        )
+
     def _fake_git(self, ls_remote_fn, *, commit_sha: str, recorded: List[Tuple[List[str], Optional[str]]], commit_msg: Optional[str] = None):
         def _runner(cmd, cwd=None, env=None, timeout=None):
             recorded.append((list(cmd), cwd))
@@ -295,8 +305,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             commit_sha=_SHA_A, recorded=git_calls,
             commit_msg=f"feat: impl\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {spec['attempt_uuid']}",
         )
-        mono, slp = self._clock(1000.0)
-        with patch("workro.cursor_cloud.time.sleep", side_effect=slp), patch("workro.cursor_cloud.time.monotonic", side_effect=mono):
+        with self._collect_clock(1000.0):
             ccode, crows, _ = self.invoke("collect", "impl-1", runner=fake_git)
         self.assertEqual(ccode, 0, crows)
         self.assertEqual((crows[0]["outcome"], crows[0]["commit"], crows[0]["reason"]), ("pushed", _SHA_A, "pushed"))
@@ -330,6 +339,136 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         )
         self.assertEqual((cres.outcome, cres.commit, cres.reason), ("timeout", None, "claude_cloud_collect_timeout"))
         self.assertIn("ls-remote", seen)
+
+    def _write_session(self, state_dir: str, dispatch_id: str, status: str) -> Path:
+        folder = Path(state_dir) / "claude_sessions"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{dispatch_id}.json"
+        path.write_text(
+            json.dumps({"status": status, "dispatch_id": dispatch_id}),
+            encoding="utf-8",
+        )
+        return path
+
+    def _session_git(self, *, branch: str, trailer: str, current: Dict[str, str], clock: Optional[Dict[str, float]] = None, step: float = 0.0):
+        def runner(cmd, cwd=None, env=None, timeout=None):
+            if clock is not None and step:
+                clock["now"] += step
+            argv = [str(part) for part in cmd]
+            if "ls-remote" in argv:
+                ref = argv[-1]
+                if ref == f"refs/heads/{branch}":
+                    return exec_local.CommandResult(0, f"{current['sha']}\t{ref}\n", "")
+                return exec_local.CommandResult(0, "", "")
+            if "init" in argv or "fetch" in argv:
+                return exec_local.CommandResult(0, "", "")
+            if "rev-parse" in argv:
+                return exec_local.CommandResult(0, f"{current['sha']}\n", "")
+            if "cat-file" in argv:
+                msg = f"feat: push\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {trailer}"
+                raw = (
+                    f"tree {'0' * 40}\n"
+                    "author Workro <workro> 1700000000 +0000\n"
+                    "committer Workro <workro> 1700000000 +0000\n"
+                    f"\n{msg}\n"
+                )
+                return exec_local.CommandResult(0, raw, "")
+            if "merge-base" in argv:
+                return exec_local.CommandResult(0, "", "")
+            if "diff" in argv:
+                row = f":100644 100644 {'a' * 40} {'b' * 40} M\x00src/app.py\x00"
+                return exec_local.CommandResult(0, row, "")
+            return exec_local.CommandResult(1, "", "unexpected git")
+
+        return runner
+
+    def test_running_session_does_not_lock_first_push_before_the_second(self) -> None:
+        captured: List[Dict[str, Any]] = []
+        ledger = Ledger(str(self.root / "state_mid_session"))
+        res = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="mid-1", task_id="mid-1"),
+            placement="claude_cloud", ledger=ledger, config_dir=self.config_dir,
+            now=1700000000.0, runner=self._spec_capturing_runner(captured, dispatch_id="sess_mid_01"),
+        )
+        self.assertEqual(res.status, "submitted")
+        branch, attempt = captured[0]["branch_out"], captured[0]["attempt_uuid"]
+        receipt = self._write_session(ledger.state_dir, res.dispatch_id, "running")
+        current = {"sha": _SHA_A}
+        sleeps = {"n": 0}
+
+        def sleep(dt: float) -> None:
+            sleeps["n"] += 1
+            if sleeps["n"] == 2:
+                current["sha"] = _SHA_B
+            elif sleeps["n"] >= 3:
+                receipt.write_text(
+                    json.dumps({"status": "ended", "dispatch_id": res.dispatch_id}),
+                    encoding="utf-8",
+                )
+
+        mono, _base_sleep = self._clock(100.0)
+        cres = cursor_cloud.collect_cursor_cloud(
+            res, ledger=ledger, placement="claude_cloud", config_dir=self.config_dir,
+            timeout_s=30.0, poll_s=1.0, git_runner=self._session_git(branch=branch, trailer=attempt, current=current),
+            now=1700000010.0, sleep_fn=lambda dt: (sleep(dt), _base_sleep(dt)), monotonic_fn=mono,
+        )
+        self.assertEqual((cres.outcome, cres.branch, cres.commit, cres.reason), ("pushed", branch, _SHA_B, "pushed"))
+
+    def test_ended_session_collects_one_matching_push_inside_the_timeout(self) -> None:
+        captured: List[Dict[str, Any]] = []
+        # The attempt window stays open while the fake clock jumps past one poll interval.
+        # A second confirming poll never runs; the ended receipt must accept the single sighting.
+        le_path = self.config_dir / "local-exec.json"
+        le = json.loads(le_path.read_text(encoding="utf-8"))
+        le["claude_cloud"]["deadline_s"] = 3600
+        le["claude_cloud"]["wait_timeout_s"] = 3600
+        le_path.write_text(json.dumps(le), encoding="utf-8")
+        ledger = Ledger(str(self.root / "state_ended_once"))
+        res = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="end-1", task_id="end-1"),
+            placement="claude_cloud", ledger=ledger, config_dir=self.config_dir,
+            now=1700000000.0, runner=self._spec_capturing_runner(captured, dispatch_id="sess_end_01"),
+        )
+        self.assertEqual(res.status, "submitted")
+        branch, attempt = captured[0]["branch_out"], captured[0]["attempt_uuid"]
+        self._write_session(ledger.state_dir, res.dispatch_id, "ended")
+        clock = {"now": 100.0}
+        sleeps = {"n": 0}
+        cres = cursor_cloud.collect_cursor_cloud(
+            res, ledger=ledger, placement="claude_cloud", config_dir=self.config_dir,
+            timeout_s=30.0, poll_s=30.0,
+            git_runner=self._session_git(
+                branch=branch, trailer=attempt, current={"sha": _SHA_A}, clock=clock, step=20.0,
+            ),
+            now=1700000010.0,
+            sleep_fn=lambda dt: sleeps.__setitem__("n", sleeps["n"] + 1),
+            monotonic_fn=lambda: clock["now"],
+        )
+        self.assertEqual((cres.outcome, cres.commit, cres.reason), ("pushed", _SHA_A, "pushed"))
+        self.assertEqual(sleeps["n"], 0)
+
+    def test_ended_session_wrong_uuid_never_collects(self) -> None:
+        captured: List[Dict[str, Any]] = []
+        ledger = Ledger(str(self.root / "state_ended_wrong"))
+        res = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="bad-1", task_id="bad-1"),
+            placement="claude_cloud", ledger=ledger, config_dir=self.config_dir,
+            now=1700000000.0, runner=self._spec_capturing_runner(captured, dispatch_id="sess_bad_01"),
+        )
+        self.assertEqual(res.status, "submitted")
+        branch = captured[0]["branch_out"]
+        self._write_session(ledger.state_dir, res.dispatch_id, "ended")
+        mono, slp = self._clock(100.0)
+        cres = cursor_cloud.collect_cursor_cloud(
+            res, ledger=ledger, placement="claude_cloud", config_dir=self.config_dir,
+            timeout_s=3.0, poll_s=1.0,
+            git_runner=self._session_git(
+                branch=branch, trailer="00000000-0000-4000-8000-000000000099", current={"sha": _SHA_A},
+            ),
+            now=1700000010.0, sleep_fn=slp, monotonic_fn=mono,
+        )
+        self.assertEqual((cres.outcome, cres.commit, cres.reason), ("timeout", None, "claude_cloud_collect_timeout"))
+        self.assertFalse(any(ev.get("type") == "receipt" and ev.get("status") == "completed" for ev in ledger.read_events()))
 
     def _push_claude_branch(self, branch: str, message: str, *, content: str = "print('ok')\n") -> str:
         clone = self.root / f"clone_{uuid.uuid4().hex[:8]}"
@@ -1092,8 +1231,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
 
         # A branch carrying a different Workro-Attempt-UUID never completes the attempt.
         self._push_claude_branch("workro/impl-1", f"feat: other\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {uuid.uuid4()}", content="print('other')\n")
-        mono, slp = self._clock(1000.0)
-        with patch("workro.cursor_cloud.time.sleep", side_effect=slp), patch("workro.cursor_cloud.time.monotonic", side_effect=mono):
+        with self._collect_clock(1000.0):
             ccode, crows, _ = self.invoke("collect", "impl-1")
         self.assertEqual((ccode, crows[0]["status"]), (1, "failed"), crows)
         self.assertNotEqual(crows[0]["outcome"], "pushed")
@@ -1102,9 +1240,24 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
 
         # The matching Workro-Attempt-UUID branch completes it: collect + reconcile succeed and the slot is freed.
         sha_ok = self._push_claude_branch("claude/lease-ok", f"feat: impl\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {tok}", content="print('ok')\n")
-        mono, slp = self._clock(2000.0)
-        with patch("workro.cursor_cloud.time.sleep", side_effect=slp), patch("workro.cursor_cloud.time.monotonic", side_effect=mono):
+        # Make one subprocess backoff (1 ms) enough to exhaust the fake poll budget.
+        le["claude_cloud"]["wait_timeout_s"] = 0.0005
+        le["claude_cloud"]["poll_s"] = 0.00025
+        (self.config_dir / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
+        try_wait = subprocess.Popen._try_wait
+        forced_wait = False
+
+        def wait_for_trailer(proc, flags):
+            nonlocal forced_wait
+            if flags == os.WNOHANG and not forced_wait and proc.args[-3:] == ["cat-file", "-p", sha_ok]:
+                # Simulate Git closing its output pipes before the process exits.
+                forced_wait = True
+                return 0, 0
+            return try_wait(proc, flags)
+
+        with self._collect_clock(2000.0), patch.object(subprocess.Popen, "_try_wait", wait_for_trailer):
             ccode, crows, _ = self.invoke("collect", "impl-1")
+        self.assertTrue(forced_wait)
         self.assertEqual((ccode, crows[0]["status"], crows[0]["outcome"], crows[0]["commit"]), (0, "completed", "pushed", sha_ok), crows)
         self.assertEqual(cursor_cloud.reconcile_claude_cloud(self.state, now=time.time() + 30_000.0).get(tok), "done")
         self.assertEqual(exec_local._count_ledger_submitted_unsettled(ledger), 0)

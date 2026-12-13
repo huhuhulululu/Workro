@@ -1,11 +1,11 @@
 #!/bin/sh
 exec python3 -I - "$@" <<'PY'
-import contextlib, errno, json, os, pty, re, select, signal, subprocess, sys, time
+import contextlib, errno, fcntl, json, os, pty, re, select, signal, socket, subprocess, sys, time
 from pathlib import Path
 
 
 # 16: refused before the Claude CLI started (nothing submitted).
-# 17: the CLI started, so a cloud submit may exist, but no unique session ID was read.
+# 17: the CLI started, but dispatch could not confirm the session handoff.
 PRE_LAUNCH, AMBIGUOUS_SUBMIT = 16, 17
 
 
@@ -92,7 +92,7 @@ secret_shape = re.compile(
     r"|[A-Za-z0-9_+/-]{32,}={0,2}"
 )
 proc, master, ids, output = None, None, set(), b""
-interrupted = output_truncated = False
+interrupted = output_truncated = preserve_cli = False
 
 
 def print_cli_tail(raw, truncated):
@@ -147,6 +147,244 @@ def stop_group(child):
     return False
 
 
+def _signalable(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
+
+
+def _ps_bin():
+    for candidate in ("/usr/bin/ps", "/bin/ps"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return "ps"
+
+
+def _ps_identity(pid):
+    """Return (consulted, started). A ps blip is not consulted, so a live watch keeps waiting.
+    A zombie or a missing pid is consulted with started None: the process has ended."""
+    try:
+        number = int(pid)
+        if number <= 0:
+            return True, None
+        done = subprocess.run(
+            [_ps_bin(), "-o", "stat=,lstart=", "-p", str(number)],
+            capture_output=True, timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired, TypeError, ValueError):
+        return False, None
+    if done.stderr:
+        return False, None
+    lines = [line.strip() for line in done.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+    if not lines:
+        return done.returncode == 1, None
+    if done.returncode != 0:
+        return False, None
+    state, _, started = lines[-1].partition(" ")
+    started = started.strip()
+    if not state or state[:1] in {"Z", "X"} or not started:
+        return True, None
+    return True, started
+
+
+def proc_start(pid):
+    if _signalable(pid) is not True:
+        return None
+    consulted, started = _ps_identity(pid)
+    return started if consulted else None
+
+
+def proc_still(pid, started):
+    alive = _signalable(pid)
+    if alive is False:
+        return False
+    if alive is None:
+        return True
+    consulted, ident = _ps_identity(pid)
+    if not consulted:
+        return True
+    return ident is not None and ident == started
+
+
+def _close_other_fds(keep):
+    try:
+        limit = os.sysconf("SC_OPEN_MAX")
+    except (OSError, ValueError):
+        limit = 1024
+    if not isinstance(limit, int) or limit <= 3 or limit > 8192:
+        limit = 8192
+    saved = sorted(fd for fd in keep if isinstance(fd, int) and 3 <= fd < limit)
+    cursor = 3
+    for fd in saved:
+        if cursor < fd:
+            os.closerange(cursor, fd)
+        cursor = fd + 1
+    if cursor < limit:
+        os.closerange(cursor, limit)
+
+
+def _drain_pty(fd):
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError as exc:
+            # EAGAIN means the slave is still open with no buffered output. EIO means it closed.
+            return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
+        if not chunk:
+            return False
+
+
+def write_receipt(path, payload):
+    try:
+        if path.is_symlink():
+            return False
+        folder = path.parent
+        folder.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(folder, 0o700)
+        tmp = path.with_name("." + path.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def session_receipt_path(raw, sid):
+    if not isinstance(raw, str) or not raw or "\0" in raw or not raw.startswith("/"):
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", sid) or ".." in sid:
+        return None
+    root = Path(raw)
+    if root.is_symlink() or not root.is_dir():
+        return None
+    dest = root / "claude_sessions" / f"{sid}.json"
+    if dest.is_symlink() or dest.parent != root / "claude_sessions":
+        return None
+    return dest
+
+
+def _watch_cli(handshake, master_fd, cli_pid, started, receipt, sid, branch):
+    """Drain CLI output and update the receipt after the parent accepts the handoff."""
+    try:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        if handshake is not None and handshake.fileno() < 3:
+            moved = handshake.dup()
+            handshake.close()
+            handshake = moved
+        held = master_fd
+        if isinstance(held, int) and 0 <= held < 3:
+            moved = os.dup(held)
+            os.close(held)
+            held = moved
+        devnull = os.open(os.devnull, os.O_RDWR)
+        os.dup2(devnull, 0)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        if devnull > 2:
+            os.close(devnull)
+        keep = [held]
+        if handshake is not None:
+            keep.append(handshake.fileno())
+        _close_other_fds(keep)
+        if isinstance(held, int):
+            # The parent has finished reading. Both descriptors share the nonblocking flag.
+            flags = fcntl.fcntl(held, fcntl.F_GETFL)
+            fcntl.fcntl(held, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+        accepted = False
+        if handshake is not None:
+            with handshake, contextlib.suppress(OSError):
+                handshake.sendall(b"1")
+                accepted = handshake.recv(1) == b"1"
+        while True:
+            pty_open = isinstance(held, int) and _drain_pty(held)
+            if not (proc_still(cli_pid, started) if accepted else pty_open):
+                break
+            time.sleep(0.2)
+        if isinstance(held, int):
+            _drain_pty(held)
+            os.close(held)
+        if accepted:
+            write_receipt(receipt, {"status": "ended", "dispatch_id": sid, "branch": branch})
+    finally:
+        os._exit(0)
+
+
+def _detach_watcher(parent_socket, watcher_socket, master_fd, cli_pid, started, receipt, sid, branch):
+    try:
+        intermediate = os.fork()
+    except OSError:
+        return False
+    if intermediate == 0:
+        try:
+            if parent_socket is not None:
+                parent_socket.close()
+            os.setsid()
+            grandchild = os.fork()
+        except OSError:
+            os._exit(1)
+        if grandchild > 0:
+            os._exit(0)
+        _watch_cli(watcher_socket, master_fd, cli_pid, started, receipt, sid, branch)
+    try:
+        _done, status = os.waitpid(intermediate, 0)
+    except OSError:
+        return False
+    return status == 0
+
+
+def arm_session(child, receipt, sid, branch, master_fd):
+    """Arm the receipt and hand over the PTY, or try to drain it without a receipt."""
+    watcher_started = False
+    try:
+        started = proc_start(child.pid)
+        payload = {"status": "running", "dispatch_id": sid, "branch": branch}
+        if started is None:
+            if child.poll() is None:
+                return False
+            payload["status"] = "ended"
+            return write_receipt(receipt, payload)
+        if not write_receipt(receipt, payload):
+            return False
+        accepted = False
+        try:
+            parent_socket, watcher_socket = socket.socketpair()
+            with parent_socket, watcher_socket:
+                watcher_started = _detach_watcher(
+                    parent_socket, watcher_socket, master_fd, child.pid, started, receipt, sid, branch,
+                )
+                watcher_socket.close()
+                if not watcher_started or not select.select([parent_socket], [], [], 1.0)[0]:
+                    return False
+                if parent_socket.recv(1) != b"1":
+                    return False
+                # A late watcher cannot update the receipt without this acknowledgement.
+                parent_socket.sendall(b"1")
+                accepted = True
+                return True
+        finally:
+            if not accepted:
+                receipt.unlink(missing_ok=True)
+    except OSError:
+        return False
+    finally:
+        if not watcher_started and child.poll() is None:
+            _detach_watcher(None, None, master_fd, child.pid, None, None, sid, branch)
+
+
 def stop(*_):
     global interrupted
     interrupted = True
@@ -182,6 +420,15 @@ try:
                if b".." not in token}
         if ids or not chunk:
             break
+    if len(ids) == 1:
+        sid = next(iter(ids)).decode()
+        receipt = session_receipt_path(os.environ.get("WORKRO_STATE_DIR"), sid)
+        if receipt is not None:
+            preserve_cli = True
+            if not arm_session(proc, receipt, sid, branch, master):
+                fail(AMBIGUOUS_SUBMIT, "could not arm Claude session receipt; submit outcome unknown")
+            print(json.dumps(dict(ok=True, lane="claude-cloud", dispatch_id=sid, branch=branch, url=None)))
+            sys.exit(0)
 except OSError:
     if proc is not None:
         fail(AMBIGUOUS_SUBMIT, "could not read Claude CLI output; submit outcome unknown")
@@ -190,7 +437,7 @@ finally:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if master is not None:
         os.close(master)
-    if not stop_group(proc):
+    if not preserve_cli and not stop_group(proc):
         fail(1, "could not stop Claude CLI process group")
 if len(ids) != 1:
     print_cli_tail(output, output_truncated)
