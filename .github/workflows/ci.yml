@@ -56,10 +56,6 @@ jobs:
       - name: Show Python version
         run: python --version
 
-      - name: Install Expect on Ubuntu
-        if: runner.os == 'Linux' && steps.scope.outputs.docs_only != 'true'
-        run: sudo apt-get update && sudo apt-get install -y expect
-
       - name: Install test dependencies
         if: steps.scope.outputs.docs_only != 'true'
         run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0
