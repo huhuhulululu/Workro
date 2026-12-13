@@ -478,7 +478,7 @@ class BatchGuardrailTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, rc, json.dumps(payload), "")
                 return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
-            preflight = Mock(return_value=("orca", "git", str(repo_dir), "https://example.invalid/r.git", None))
+            preflight = Mock(return_value=("orca", "git", str(repo_dir), "https://example.invalid/r.git", ["true"], None, None))
             err, out = io.StringIO(), io.StringIO()
             with patch.dict(self.driver, {"sh": fake_sh, "preflight": preflight, "collect_local": Mock()}):
                 with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
@@ -600,7 +600,7 @@ class BatchGuardrailTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, json.dumps({"status": "completed", "reason": "pushed", "verdict": "GO"}), "")
                 return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
-            preflight = Mock(return_value=("orca", "git", str(repo_dir), "https://example.invalid/r.git", None))
+            preflight = Mock(return_value=("orca", "git", str(repo_dir), "https://example.invalid/r.git", ["true"], None, None))
             err = io.StringIO()
             with patch.dict(self.driver, {"sh": fake_sh, "preflight": preflight, "collect_local": Mock()}), patch.object(self.driver["accept"], "publish_writer_for_review") as publish:
                 with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
