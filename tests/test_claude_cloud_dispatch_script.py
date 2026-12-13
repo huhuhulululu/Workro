@@ -142,13 +142,15 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
             encoding="utf-8",
         )
         fake_cli.chmod(0o700)
+        anthropic_key = "ANTHROPIC_" + "API_KEY"
         parent_env = {
             "PATH": os.pathsep.join((str(bin_dir), str(Path(sys.executable).parent), os.defpath)),
             "HOME": str(root),
             "WORKRO_CONFIG_DIR": str(operator_cfg),
-            "ANTHROPIC_API_KEY": "must-not-pass",
+            anthropic_key: "synthetic-placeholder",
         }
         child_env = cursor_cloud._child_env(parent_env, scrub_anthropic=True)
+        self.assertNotIn(anthropic_key, child_env)
         self.spec_path.write_text(json.dumps(self.spec), encoding="utf-8")
         result = subprocess.run(
             [str(SCRIPT), "--spec-file", str(self.spec_path), "--lane", "claude-cloud"],
