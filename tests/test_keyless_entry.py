@@ -7,6 +7,7 @@ directory, temporary `VM_STATE`/`HOME`/`TMPDIR`, and zero network/SSH calls.
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import io
 import json
@@ -138,6 +139,14 @@ def _spawn_grandchild(marker_name):
     (STATE / marker_name).write_text(json.dumps({{"provider_pid": os.getpid(), "grandchild_pid": gc.pid}}), encoding="utf-8")
     return gc
 
+def _wait_to_finish(cfg, action):
+    if cfg.get("finish_file"):
+        deadline = time.monotonic() + 20
+        while not Path(cfg["finish_file"]).exists():
+            if time.monotonic() >= deadline:
+                sys.exit(f"timed out waiting to finish the fixture {{action}}")
+            time.sleep(0.01)
+
 if act == "accounts":
     a_rc = CFG.get("accounts_rc", 0)
     if "accounts_doc" in CFG:
@@ -193,6 +202,7 @@ if act == "create":
         (STATE / "create_observed.json").write_text(json.dumps(obs), encoding="utf-8")
     if c.get("ready_file"):
         Path(c["ready_file"]).write_text(str(os.getpid()), encoding="utf-8")
+    _wait_to_finish(c, "create")
     if c.get("spawn_grandchild_and_hang"):
         _spawn_grandchild("create_pids.json")
         time.sleep(60)
@@ -283,12 +293,7 @@ if act == "delete":
     if d.get("spawn_grandchild_and_hang"):
         _spawn_grandchild("delete_pids.json")
         time.sleep(60)
-    if d.get("finish_file"):
-        deadline = time.monotonic() + 20
-        while not Path(d["finish_file"]).exists():
-            if time.monotonic() >= deadline:
-                sys.exit("timed out waiting to finish the fixture delete")
-            time.sleep(0.01)
+    _wait_to_finish(d, "delete")
     if "doc" in d:
         sys.stdout.write(json.dumps(d["doc"]) + "\\n")
     sys.exit(d.get("rc", 0))
@@ -1291,25 +1296,19 @@ class KeylessEntryTests(unittest.TestCase):
 
             # Concurrent acquires: exactly 1 succeeds with 1 total create.
             barrier = threading.Barrier(4)
-            results = []
-            lock = threading.Lock()
 
             def worker():
-                barrier.wait()
-                r = _run_shim_cli(["acquire"], env=env)
-                with lock:
-                    results.append(r)
+                barrier.wait(timeout=30)
+                return _run_shim_cli(["acquire"], env=env)
 
-            threads = [threading.Thread(target=worker) for _ in range(4)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join(timeout=30)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                racers = [pool.submit(worker) for _ in range(4)]
+                results = [racer.result() for racer in racers]
 
             leased = [doc for rc, doc, _ in results if rc == 0 and doc and doc.get("status") == "leased"]
             denied = [doc for rc, doc, _ in results if rc == 2 and doc and doc.get("status") == "denied"]
-            self.assertEqual(len(leased), 1)
-            self.assertEqual(len(denied), 3)
+            self.assertEqual(len(leased), 1, results)
+            self.assertEqual(len(denied), 3, results)
             self.assertEqual(len([c for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2 and c["argv"][1] == "create"]), 1)
 
             handle = leased[0]["handle"]
@@ -1333,6 +1332,45 @@ class KeylessEntryTests(unittest.TestCase):
                 self.assertEqual(rc_b, 2)
                 self.assertEqual(doc_b["error"], "invalid_tarball")
             self.assertEqual(len(_read_provider_calls(p_state)), calls_before)
+
+    def test_concurrent_acquires_keep_sqlite_wal_locked_during_create(self):
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            ready, finish = root / "create-ready", root / "create-finish"
+            cfg = _default_provider_cfg()
+            cfg["create"].update(ready_file=str(ready), finish_file=str(finish))
+            provider, _, p_state = _write_fake_provider(root, cfg)
+            vm_state = root / "state"
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PROVIDER_CMD": str(provider),
+                **_repo_env(root),
+                "VM_STATE": str(vm_state),
+            }
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                first = pool.submit(_run_shim_cli, ["acquire"], env)
+                try:
+                    _wait_for_file(ready, timeout=10)
+                    # Leaving WAL mode needs an exclusive database lock. The
+                    # shim must still hold its shared lock while create waits.
+                    db = sqlite3.connect(vm_state / "vm-sessions" / "state.sqlite3", timeout=0)
+                    try:
+                        with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+                            db.execute("PRAGMA journal_mode = DELETE").fetchone()
+                    finally:
+                        db.close()
+                    racers = [pool.submit(_run_shim_cli, ["acquire"], env) for _ in range(3)]
+                    denied = [racer.result() for racer in racers]
+                finally:
+                    finish.touch()
+                rc, doc, stderr = first.result()
+
+            self.assertEqual(rc, 0, (doc, stderr))
+            self.assertEqual(doc["status"], "leased")
+            self.assertEqual([r[:2] for r in denied], [(2, {"status": "denied", "reason": "slot_retained"})] * 3, denied)
+            creates = [call for call in _read_provider_calls(p_state) if call["argv"][1:2] == ["create"]]
+            self.assertEqual(len(creates), 1)
 
     def test_vendored_provider_dispatcher_and_free_breaker_smoke(self):
         provider_sh = REPO_ROOT / "vendor" / "legacy" / "scripts" / "vm" / "provider.sh"
