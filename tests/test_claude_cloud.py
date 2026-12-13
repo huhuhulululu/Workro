@@ -975,6 +975,146 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertFalse(any(ev.get("type") in ("submit", "unknown_submitted") for ev in events), events)
         self.assertTrue(any(ev.get("type") == "receipt" and ev.get("state") == "before_submit_point" for ev in events), events)
 
+    def test_cli_accepts_then_drops_session_id_is_unknown_submitted_not_before_submit(self) -> None:
+        real_script = Path(__file__).resolve().parents[1] / "scripts" / "cloud" / "claude-cloud-dispatch.sh"
+        fake_bin = self.root / "fake_claude_drop_bin"
+        fake_bin.mkdir()
+        submits = self.root / "drop_id_submits.log"
+        fake_claude = fake_bin / "claude"
+        fake_claude.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            f"open({str(submits)!r}, 'a', encoding='utf-8').write('submit\\n')\n"
+            "sys.stderr.write('Submitted cloud task\\n')\n",
+            encoding="utf-8",
+        )
+        fake_claude.chmod(0o700)
+        op_cfg = self.root / "operator_cfg_drop_id"
+        op_cfg.mkdir()
+        for name in ("routing.json", "lanes.json", "local-exec.json", "legacy-policy.json", "config.json", "repo-policy.json"):
+            (op_cfg / name).write_text((self.config_dir / name).read_text(encoding="utf-8"), encoding="utf-8")
+        le = json.loads((op_cfg / "local-exec.json").read_text(encoding="utf-8"))
+        le["claude_cloud"]["dispatch_script"] = str(real_script)
+        (op_cfg / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
+        path_val = os.pathsep.join((str(fake_bin), str(Path(sys.executable).parent), os.environ.get("PATH", os.defpath)))
+        state = str(self.root / "state_drop_id")
+        ledger_d = Ledger(state)
+        with patch.dict(os.environ, {"PATH": path_val}, clear=False):
+            res = cursor_cloud.execute_cursor_cloud(
+                self._record(node_id="drop-id", task_id="drop-id"),
+                placement="claude_cloud", ledger=ledger_d, config_dir=op_cfg, now=1700000000.0,
+            )
+        self.assertEqual(
+            (res.status, res.submitted, res.retryable, res.slot_kept, res.exit_code),
+            ("unknown_submitted", None, False, True, cursor_cloud.CLAUDE_AMBIGUOUS_SUBMIT_CODE),
+        )
+        self.assertTrue((res.reason or "").startswith("claude_cloud_submit_ambiguous"), res.reason)
+        self.assertIsNone(res.to_fallback_evidence())
+        events = ledger_d.read_events()
+        self.assertFalse(any(ev.get("state") == "before_submit_point" for ev in events), events)
+        # The ambiguous submit is a leased open submit (not a ledger unknown_submitted, which nothing could settle).
+        self.assertEqual([ev["type"] for ev in events if ev.get("node") == "drop-id"][-2:], ["claim", "submit"])
+        self.assertFalse(any(ev.get("type") == "unknown_submitted" for ev in events), events)
+        self.assertEqual(res.dispatch_id, next(ev for ev in events if ev.get("type") == "submit").get("sample_ref"))
+        # The Workro-Attempt-UUID is persisted so reconciliation can look for its trailer.
+        attempts = list((Path(state) / "claude_contracts" / "attempts").glob("*.json"))
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(str(uuid.UUID(attempts[0].stem)), attempts[0].stem)
+
+        # Even past the attempt deadline, no second writer launches and the slot is not auto-released.
+        with patch.dict(os.environ, {"PATH": path_val}, clear=False):
+            again = cursor_cloud.execute_cursor_cloud(
+                self._record(node_id="drop-id", task_id="drop-id", attempt_id=2),
+                placement="claude_cloud", ledger=ledger_d, config_dir=op_cfg, now=1700100000.0,
+            )
+        self.assertEqual((again.status, again.submitted, again.slot_kept, again.reason), ("rejected", False, True, "prior_attempt_unknown_submitted"))
+        self.assertEqual(submits.read_text(encoding="utf-8").splitlines(), ["submit"])
+        after = ledger_d.read_events()
+        self.assertFalse(any(ev.get("type") == "worker_release" for ev in after), after)
+        self.assertFalse(any(ev.get("type") == "receipt" and ev.get("reason") == "claude_cloud_stale_attempt" for ev in after), after)
+
+    def test_ambiguous_submit_holds_leased_slot_until_matching_uuid_branch_lands(self) -> None:
+        real_script = Path(__file__).resolve().parents[1] / "scripts" / "cloud" / "claude-cloud-dispatch.sh"
+        fake_bin = self.root / "fake_claude_lease_bin"
+        fake_bin.mkdir()
+        submits = self.root / "lease_submits.log"
+        fake_claude = fake_bin / "claude"
+        # Stub CLI: accepts the cloud task, then exits without printing a session id.
+        fake_claude.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            f"open({str(submits)!r}, 'a', encoding='utf-8').write('submit\\n')\n"
+            "sys.stderr.write('Submitted cloud task\\n')\n",
+            encoding="utf-8",
+        )
+        fake_claude.chmod(0o700)
+        le = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
+        le["claude_cloud"]["dispatch_script"] = str(real_script)
+        (self.config_dir / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
+        path_val = os.pathsep.join((str(fake_bin), str(Path(sys.executable).parent), os.environ.get("PATH", os.defpath)))
+        ledger = Ledger(self.state)
+
+        self.intake_plan_claim()
+        with patch("workro.cli.readings.snapshot", return_value=self.fresh_snapshot()):
+            rcode, rrows, _ = self.invoke("route", "impl-1")
+        self.assertEqual((rcode, rrows[0]["decision"]["placement"]), (0, "claude_cloud"), rrows)
+        with patch.dict(os.environ, {"PATH": path_val}, clear=False):
+            dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+        self.assertEqual(dcode, 1, drows)
+        self.assertEqual((drows[0]["status"], drows[0]["submitted"], drows[0]["slot_kept"]), ("unknown_submitted", None, True), drows)
+        self.assertEqual(drows[0]["exit_code"], cursor_cloud.CLAUDE_AMBIGUOUS_SUBMIT_CODE)
+        attempts = list((Path(self.state) / "claude_contracts" / "attempts").glob("*.json"))
+        self.assertEqual(len(attempts), 1)
+        tok = attempts[0].stem
+        lease_path = Path(self.state) / "claude_contracts" / "leases" / f"{tok}.json"
+        self.assertTrue(lease_path.is_file(), "ambiguous submit must persist a lease")
+        self.assertIsNone(lane_contract.validate_lease(json.loads(lease_path.read_text(encoding="utf-8"))))
+        self.assertFalse(json.loads(attempts[0].read_text(encoding="utf-8")).get("fenced"))
+
+        def held(when: float) -> None:
+            self.assertEqual(cursor_cloud.reconcile_claude_cloud(self.state, now=when).get(tok), "unknown_submitted")
+            self.assertFalse(json.loads(attempts[0].read_text(encoding="utf-8")).get("fenced"))
+            code, rows, _ = self.invoke("release", "impl-1", "--reason", "operator wants slot")
+            self.assertEqual((code, rows[0]["released"], rows[0]["reason"]), (1, False, "submission_live"), rows)
+            with patch("workro.cli.readings.snapshot", return_value=self.fresh_snapshot()):
+                rc2, rows2, _ = self.invoke("route", "impl-1")
+            self.assertNotEqual(rc2, 0, rows2)
+            with patch.dict(os.environ, {"PATH": path_val}, clear=False):
+                again = cursor_cloud.execute_cursor_cloud(
+                    self._record(attempt_id=2), placement="claude_cloud", ledger=ledger, config_dir=self.config_dir, now=when,
+                )
+            self.assertEqual((again.status, again.submitted, again.slot_kept), ("rejected", False, True), again)
+            self.assertEqual(submits.read_text(encoding="utf-8").splitlines(), ["submit"])
+            self.assertFalse(any(ev.get("type") in ("worker_release", "release") and ev.get("node") == "impl-1" for ev in ledger.read_events()))
+
+        # Slot is held while ambiguous, even far past the attempt deadline.
+        held(time.time() + 10_000.0)
+
+        # A branch carrying a different Workro-Attempt-UUID never completes the attempt.
+        self._push_claude_branch("workro/impl-1", f"feat: other\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {uuid.uuid4()}", content="print('other')\n")
+        mono, slp = self._clock(1000.0)
+        with patch("workro.cursor_cloud.time.sleep", side_effect=slp), patch("workro.cursor_cloud.time.monotonic", side_effect=mono):
+            ccode, crows, _ = self.invoke("collect", "impl-1")
+        self.assertEqual((ccode, crows[0]["status"]), (1, "failed"), crows)
+        self.assertNotEqual(crows[0]["outcome"], "pushed")
+        self.assertFalse(any(ev.get("type") == "receipt" and ev.get("status") == "completed" for ev in ledger.read_events()))
+        held(time.time() + 20_000.0)
+
+        # The matching Workro-Attempt-UUID branch completes it: collect + reconcile succeed and the slot is freed.
+        sha_ok = self._push_claude_branch("claude/lease-ok", f"feat: impl\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {tok}", content="print('ok')\n")
+        mono, slp = self._clock(2000.0)
+        with patch("workro.cursor_cloud.time.sleep", side_effect=slp), patch("workro.cursor_cloud.time.monotonic", side_effect=mono):
+            ccode, crows, _ = self.invoke("collect", "impl-1")
+        self.assertEqual((ccode, crows[0]["status"], crows[0]["outcome"], crows[0]["commit"]), (0, "completed", "pushed", sha_ok), crows)
+        self.assertEqual(cursor_cloud.reconcile_claude_cloud(self.state, now=time.time() + 30_000.0).get(tok), "done")
+        self.assertEqual(exec_local._count_ledger_submitted_unsettled(ledger), 0)
+        self.assertIsNone(exec_local._check_ledger_dispatch_allowed(ledger, self._record(attempt_id=2)))
+        code, rows, _ = self.invoke("release", "impl-1", "--reason", "done")
+        self.assertNotIn(rows[0]["reason"], ("unknown_submitted", "submission_live", "submission_unknown"), rows)
+        scode, srows, _ = self.invoke("status")
+        self.assertEqual((scode, srows[0]["unknown_submitted"]), (0, 0), srows)
+        self.assertEqual(submits.read_text(encoding="utf-8").splitlines(), ["submit"])
+
     def test_config_dir_with_trailing_space_is_preserved_byte_for_byte(self) -> None:
         real_script = Path(__file__).resolve().parents[1] / "scripts" / "cloud" / "claude-cloud-dispatch.sh"
         fake_bin = self.root / "fake_claude_space_bin"

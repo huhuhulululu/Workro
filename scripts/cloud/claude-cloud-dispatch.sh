@@ -4,6 +4,11 @@ import contextlib, errno, json, os, pty, re, select, signal, subprocess, sys, ti
 from pathlib import Path
 
 
+# 16: refused before the Claude CLI started (nothing submitted).
+# 17: the CLI started, so a cloud submit may exist, but no unique session ID was read.
+PRE_LAUNCH, AMBIGUOUS_SUBMIT = 16, 17
+
+
 def fail(code, reason):
     print(f"claude-cloud: {reason}", file=sys.stderr)
     sys.exit(code)
@@ -146,7 +151,7 @@ def stop(*_):
     global interrupted
     interrupted = True
     if proc is not None:
-        sys.exit(16)
+        sys.exit(AMBIGUOUS_SUBMIT)
 
 
 signal.signal(signal.SIGTERM, stop)
@@ -154,12 +159,12 @@ try:
     master, slave = pty.openpty()
     try:
         if interrupted:
-            sys.exit(16)
+            sys.exit(PRE_LAUNCH)
         proc = subprocess.Popen(argv, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     finally:
         os.close(slave)
     if interrupted:
-        sys.exit(16)
+        sys.exit(AMBIGUOUS_SUBMIT)
     deadline = time.monotonic() + 45
     while (remaining := deadline - time.monotonic()) > 0 and select.select([master], [], [], remaining)[0]:
         try:
@@ -178,7 +183,9 @@ try:
         if ids or not chunk:
             break
 except OSError:
-    fail(16, "could not launch or read Claude CLI")
+    if proc is not None:
+        fail(AMBIGUOUS_SUBMIT, "could not read Claude CLI output; submit outcome unknown")
+    fail(PRE_LAUNCH, "could not launch Claude CLI")
 finally:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if master is not None:
@@ -187,6 +194,6 @@ finally:
         fail(1, "could not stop Claude CLI process group")
 if len(ids) != 1:
     print_cli_tail(output, output_truncated)
-    fail(16, "no unique session ID")
+    fail(AMBIGUOUS_SUBMIT, "no unique session ID; submit outcome unknown")
 print(json.dumps(dict(ok=True, lane="claude-cloud", dispatch_id=ids.pop().decode(), branch=branch, url=None)))
 PY

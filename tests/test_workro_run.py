@@ -1416,6 +1416,12 @@ if args[:2] == ["orchestration", "worker-start"]:
         doc.update(base=base, tip=tip, verdict=cfg["decisions"][index])
         doc["diff_sha256"] = cfg.get("diff_by_tip", {{}}).get(tip, doc["diff_sha256"])
         vp.write_text(json.dumps(doc))
+    # Like a real reviewer, hash `git diff base..tip` for the revision under review (fetched from the push remote).
+    from workro import accept
+    doc = json.loads(vp.read_text())
+    real_diff = accept.compute_diff_sha256(Path(cfg["poll_dir"]).parent / "remote.git", doc["base"], doc["tip"])[0]
+    if real_diff and doc["tip"] not in cfg.get("diff_by_tip", {{}}):
+        vp.write_text(json.dumps(dict(doc, diff_sha256=real_diff)))
     if os.environ.get("FAKE_BATCH_MIXED") and "local-writer" in spec_text:
         from workro import accept
         writer = Path(cfg["poll_dir"]).parent / "local-writer"

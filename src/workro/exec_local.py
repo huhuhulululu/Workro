@@ -787,6 +787,8 @@ def accept_remote_writer(
         return _no("verify_command_invalid")
     if not (isinstance(timeout_s, (int, float)) and not isinstance(timeout_s, bool) and math.isfinite(timeout_s) and timeout_s > 0):
         return _no("invalid_timeout")
+    # Reviews that disagree yield None here and are refused by the review proof under the ledger lock.
+    review_diff, _ = _accept.remote_review_diff_sha256(ledger, evs, node=node, repo=repo_key, base=base, tip=tip)
     deadline = time.monotonic() + float(timeout_s)
     try:
         cfg = load_local_exec_config(config_dir=config_dir)
@@ -811,8 +813,10 @@ def accept_remote_writer(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return _no("verify_timeout")
+        # The verified review report digest (any risk tier) is compared exactly with the snapshot's own diff.
         res = _accept.guard_remote_snapshot(cwd, base_sha=base, tip_sha=tip, allowed_files=allowed_files, verify_commands=verify_commands,
                                             env=_scratch_isolation_env(scratch_root, verify_home), timeout_s=remaining, git_cmd=cfg.git_cmd,
+                                            recorded_diff_sha256=review_diff, recorded_by_driver=review_diff is not None,
                                             git_runner=_adapt_accept_runner(runner) if runner is not None else None)
     finally:
         if scratch_root is not None:
