@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import deque
 from collections.abc import Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, wait
 import graphlib
+from itertools import combinations
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import sys
+import tokenize
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 EXIT_OK = 0
@@ -203,48 +206,117 @@ def dependency_graph(specs: Sequence[Mapping[str, Any]]) -> Dict[str, Tuple[str,
     return {label: tuple(ids[dep] for dep in adj[idx]) for idx, label in enumerate(ids)}
 
 
+def _allowed_batch_paths(
+    files: Sequence[str], label: str, checkout: Optional[Path],
+) -> List[str]:
+    from workro.scheduler_graph import validate_owned_entry
+
+    allowed: List[str] = []
+    for raw_path in files:
+        try:
+            if PureWindowsPath(raw_path).drive:
+                raise ValueError("expected a repo-relative path")
+            pattern = validate_owned_entry(raw_path, strict_canonical=False)
+        except ValueError as exc:
+            raise ValueError(f"{label}: invalid allowed_files path {raw_path!r}: {exc}") from exc
+        allowed.append(pattern)
+        if checkout is None:
+            continue
+        try:
+            resolved = (checkout / pattern).resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"{label}: cannot resolve allowed_files path {raw_path!r}: {exc}") from exc
+        if not resolved.is_relative_to(checkout):
+            raise ValueError(f"{label}: allowed_files path {raw_path!r} is outside the repo checkout")
+        canonical = resolved.relative_to(checkout).as_posix()
+        if canonical != pattern:
+            allowed.append(canonical if canonical != "." else "**")
+    return allowed
+
+
+def _imported_source_paths(tree: ast.AST, test: Path) -> Set[str]:
+    """Map static imports to Python source paths in root and src layouts."""
+    names: Set[str] = set()
+    for entry in ast.walk(tree):
+        if isinstance(entry, ast.Import):
+            names.update(alias.name for alias in entry.names)
+        elif isinstance(entry, ast.ImportFrom):
+            module = entry.module or ""
+            if entry.level:
+                package = test.parts[:-entry.level]
+                if not package:
+                    continue
+                module = ".".join((*package, module)) if module else ".".join(package)
+            if module:
+                names.add(module)
+                names.update(f"{module}.{alias.name}" for alias in entry.names if alias.name != "*")
+
+    sources: Set[str] = set()
+    for name in names:
+        parts = name.split(".")
+        for prefix in ("", "src/"):
+            sources.add(prefix + "/".join(parts) + ".py")
+            for end in range(1, len(parts) + 1):
+                sources.add(prefix + "/".join(parts[:end]) + "/__init__.py")
+    return sources
+
+
+def _checkout_test_imports(checkout: Path) -> Dict[str, Set[str]]:
+    """Index Python tests within the supplied checkout without importing them."""
+    imports: Dict[str, Set[str]] = {}
+    tests_dir = checkout / "tests"
+    if tests_dir.is_symlink() and not tests_dir.resolve().is_relative_to(checkout):
+        return imports
+    for path in sorted(tests_dir.rglob("*.py")):
+        if not path.resolve().is_relative_to(checkout) or not path.is_file():
+            continue
+        relative = path.relative_to(checkout)
+        try:
+            with tokenize.open(path) as test_file:
+                tree = ast.parse(test_file.read())
+        except (OSError, SyntaxError, UnicodeError, ValueError, RecursionError):
+            continue
+        imports[relative.as_posix()] = _imported_source_paths(tree, relative)
+    return imports
+
+
 def _reject_unordered_overlaps(
-    entries: Mapping[str, Tuple[int, str, Mapping[str, Any]]],
     deps: Mapping[str, Sequence[str]],
-    repo: str,
+    waves: Sequence[Sequence[str]],
+    files: Mapping[str, Sequence[str]],
+    resources: Mapping[str, Set[Tuple[str, str]]],
 ) -> None:
-    """Reject file or shared-resource overlap unless a transitive dependency orders the pair.
+    from workro.accept import _owned_pattern_literal_prefix
+    from workro.scheduler_graph import _shared_overlap
 
-    Dynamic scheduling can run a later wave beside an unfinished, incomparable
-    root, so a static wave split is not enough. Ordering comes from
-    ``scheduler.validate_graph``; pattern overlap reuses ``owned_patterns_overlap``.
-    """
-    from workro.accept import owned_patterns_overlap
-    from workro.scheduler import GraphError, _compute_ancestors, validate_graph
+    ancestors: Dict[str, Set[str]] = {}
+    for wave in waves:
+        for node in wave:
+            predecessors = set(deps[node])
+            for dep in deps[node]:
+                predecessors.update(ancestors[dep])
+            ancestors[node] = predecessors
 
-    nodes = [{
-        "id": node,
-        "type": "implement",
-        "repo": repo,
-        "owned_files": list(spec["allowed_files"]),
-        "shared_resources": spec.get("shared_resources"),
-        "source": {"plan_sha256": "0" * 64, "approval": "batch-validation"},
-        "hard_deps": list(deps[node]),
-    } for node, (_idx, _path, spec) in entries.items()]
-    try:
-        validate_graph(nodes)
-    except GraphError as exc:
-        raise ValueError(f"batch conflict: {exc}") from exc
-    by_id = {node["id"]: node for node in nodes}
-    ancestors = _compute_ancestors(by_id)
-    ids = list(by_id)
-    for pos, left in enumerate(ids):
-        for right in ids[pos + 1 :]:
-            if left in ancestors[right] or right in ancestors[left]:
-                continue
-            for path_a in by_id[left]["owned_files"]:
-                for path_b in by_id[right]["owned_files"]:
-                    if owned_patterns_overlap(path_a, path_b):
-                        raise ValueError(
-                            "batch conflict: nodes "
-                            f"{left!r} and {right!r} have overlapping owned_files "
-                            f"({path_a!r}, {path_b!r}) without hard_deps ordering"
-                        )
+    prefixes = {
+        node: [(path, tuple(seg.casefold() for seg in _owned_pattern_literal_prefix(path))) for path in paths]
+        for node, paths in files.items()
+    }
+    for left, right in combinations(deps, 2):
+        if left in ancestors[right] or right in ancestors[left]:
+            continue
+        for path_a, prefix_a in prefixes[left]:
+            for path_b, prefix_b in prefixes[right]:
+                if _prefixes_conflict(prefix_a, prefix_b):
+                    raise ValueError(
+                        f"batch conflict: file_overlap between nodes {left!r} and {right!r} "
+                        f"({path_a!r}, {path_b!r}) without dependency ordering"
+                    )
+        conflict = _shared_overlap(resources[left], resources[right])
+        if conflict:
+            raise ValueError(
+                f"batch conflict: overlapping_shared_resources between nodes {left!r} and {right!r} "
+                f"({sorted(conflict)!r}) without dependency ordering"
+            )
 
 
 def prepare_dependency_batch(
@@ -252,13 +324,19 @@ def prepare_dependency_batch(
     repo: str,
     validate_wave: Any,
     parse_placement: Any,
+    *,
+    checkout: Optional[str | Path] = None,
 ) -> Optional[Tuple[Dict[str, Tuple[int, str, Mapping[str, Any]]], Dict[str, Tuple[str, ...]]]]:
     """Return ``(entries, deps)`` when any spec declares ``depends_on``, else None.
 
     Cycles, missing dependencies, and overlaps between tasks that are not ordered
     by a transitive dependency raise ``ValueError`` before launch. Unreadable JSON
-    returns None so the flat loader can emit its usual per-file diagnostic.
+    returns None so the flat loader can emit its usual per-file diagnostic. An
+    explicit checkout enables verify, symlink containment and companion-test checks.
     """
+    from workro.accept import path_within_owned_files
+    from workro.scheduler_graph import GraphError, extract_shared_resources
+
     try:
         specs = [(idx, path, json.loads(Path(path).read_text(encoding="utf-8"))) for idx, path in enumerate(paths, 1)]
     except (OSError, ValueError):
@@ -274,27 +352,80 @@ def prepare_dependency_batch(
         if "allowed_files" not in spec:
             raise ValueError(f"{path}: missing required field 'allowed_files'")
         entries[spec["id"].strip()] = (idx, path, spec)
-    docs = [spec for _, _, spec in specs]
-    deps = dependency_graph(docs)
-    if conflicts := check_parallel(docs, plan=True):
+    ids, allowed_files, adj = _normalize_specs([spec for _, _, spec in specs], require_known_deps=True)
+    waves_idx, _, cycles = _toposort_waves_and_cycles(ids, adj)
+    if cycles:
+        conflicts = [{"kind": "dependency_cycle", "cycle": cycle} for cycle in cycles]
         raise ValueError(f"batch conflict: {json.dumps(conflicts)}")
-    _reject_unordered_overlaps(entries, deps, repo)
-    for wave in group_waves(docs):
+    waves = [[ids[idx] for idx in wave] for wave in waves_idx]
+    deps = {node: tuple(ids[dep] for dep in adj[idx]) for idx, node in enumerate(ids)}
+
+    root = None
+    if checkout is not None:
+        try:
+            root = Path(checkout).resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"batch checkout cannot be resolved: {exc}") from exc
+        if not root.is_dir():
+            raise ValueError(f"batch checkout must be a directory: {root}")
+
+    files: Dict[str, List[str]] = {}
+    allowed_by_node: Dict[str, List[str]] = {}
+    resources: Dict[str, Set[Tuple[str, str]]] = {}
+    for node, raw_files in zip(ids, allowed_files):
+        _, path, spec = entries[node]
+        if root is not None:
+            _validate_str_list(spec.get("verify", []), path, "verify", allow_empty=False)
+        allowed = _allowed_batch_paths(raw_files, path, root)
+        allowed_by_node[node] = allowed
+        try:
+            resources[node] = set(extract_shared_resources(spec))
+        except GraphError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+        artifacts = sorted(name for kind, name in resources[node] if kind == "generated_artifact")
+        files[node] = [*allowed, *artifacts]
+
+    missing_tests: Dict[str, List[str]] = {}
+    if root is not None:
+        test_imports = _checkout_test_imports(root)
+        source_paths = set().union(*test_imports.values())
+        existing_sources = {path for path in source_paths if (root / path).is_file()}
+        for node, allowed in allowed_by_node.items():
+            # An exact declaration can name a module the task will create. A
+            # glob or directory covers only actual source files in the checkout.
+            owned_sources = source_paths.intersection(allowed)
+            owned_sources.update(
+                source for source in existing_sources - owned_sources
+                if path_within_owned_files(source, allowed)
+            )
+            for test, sources in test_imports.items():
+                if sources.isdisjoint(owned_sources):
+                    continue
+                files[node].append(test)
+                if not path_within_owned_files(test, allowed):
+                    missing_tests.setdefault(node, []).append(test)
+
+    _reject_unordered_overlaps(deps, waves, files, resources)
+    if missing_tests:
+        node, tests = next(iter(missing_tests.items()))
+        raise ValueError(f"{node}: companion test(s) missing from allowed_files: {', '.join(tests)}")
+    for wave in waves:
         validate_wave([(idx, path, {**spec, "hard_deps": []}) for idx, path, spec in (entries[node] for node in wave)], repo)
     return entries, deps
 
 
 def drive_dependency_batch(pool: Any, worker: Any, entries: Mapping[str, Any], deps: Mapping[str, Sequence[str]], cap: int, history: Any, batch: str) -> bool:
     """Launch ready specs up to ``cap`` and skip dependents of a failed upstream."""
+    if cap < 1:
+        raise ValueError("dependency batch worker cap must be positive")
     sorter = graphlib.TopologicalSorter(deps)
     sorter.prepare()
     events = {node: {"type": "supervisor_message", "graph": batch, "feature": node, "sample_ref": f"{batch}-{entry[0]}"} for node, entry in entries.items()}
     history.append_many([{**event, "status": "planned", "reason": f"depends_on={json.dumps(deps[node])}"} for node, event in events.items()])
-    ready: deque[str] = deque()
+    ready: deque[str] = deque(sorter.get_ready())
     active: Dict[Any, str] = {}
     failed: Dict[str, str] = {}
-    while sorter.is_active():
-        ready.extend(sorter.get_ready())
+    while ready or active:
         while ready and len(active) < cap:
             node = ready.popleft()
             upstream = next((failed[dep] for dep in deps[node] if dep in failed), None)
@@ -309,7 +440,7 @@ def drive_dependency_batch(pool: Any, worker: Any, entries: Mapping[str, Any], d
             ready.extend(sorter.get_ready())
         if not active:
             continue
-        done, _pending = wait(set(active), return_when=FIRST_COMPLETED)
+        done, _pending = wait(active, return_when=FIRST_COMPLETED)
         for future in done:
             node = active.pop(future)
             ok = future.result()
@@ -317,6 +448,7 @@ def drive_dependency_batch(pool: Any, worker: Any, entries: Mapping[str, Any], d
             if not ok:
                 failed[node] = node
             sorter.done(node)
+        ready.extend(sorter.get_ready())
     return not failed
 
 

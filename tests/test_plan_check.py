@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from concurrent.futures import FIRST_COMPLETED, Future
 import io
 import json
 import os
@@ -11,18 +12,23 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
+from workro.dispatch import validate_batch_specs
 from workro.plan_check import (
     EXIT_CONFLICT,
     EXIT_ERROR,
     EXIT_OK,
     check_parallel,
+    drive_dependency_batch,
     find_cycles,
     group_waves,
     literal_prefix,
     main,
     paths_conflict,
+    prepare_dependency_batch,
 )
+from workro.route import parse_run_placement_constraint
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
@@ -343,11 +349,144 @@ class CheckParallelTests(unittest.TestCase):
         self.assertEqual([c["kind"] for c in conflicts], ["file_overlap"])
 
 
+class DependencyBatchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="workro-dependency-batch-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name))
+        self.checkout = self.root / "checkout"
+        self.checkout.mkdir()
+        self.validate_wave = Mock(wraps=validate_batch_specs)
+
+    def prepare(self, *specs: dict, **options):
+        paths = []
+        for index, spec in enumerate(specs):
+            path = self.root / f"spec-{index}.json"
+            path.write_text(json.dumps(spec), encoding="utf-8")
+            paths.append(str(path))
+        return prepare_dependency_batch(
+            paths, "example/fixture", self.validate_wave, parse_run_placement_constraint, **options,
+        )
+
+    def write_companion(self, source: str) -> str:
+        test = self.checkout / "tests" / "test_fixture.py"
+        test.parent.mkdir(exist_ok=True)
+        test.write_text(source, encoding="utf-8")
+        return test.relative_to(self.checkout).as_posix()
+
+    def test_incomparable_root_and_child_cannot_overlap(self) -> None:
+        slow = _spec("slow-root", ["src/shared.py"])
+        fast = _spec("fast-root", ["src/fast.py"])
+        child = _spec("fast-child", ["src/shared.py"], depends_on=["fast-root"])
+
+        with self.assertRaisesRegex(ValueError, "file_overlap.*slow-root.*fast-child.*src/shared.py"):
+            self.prepare(slow, fast, child)
+        self.validate_wave.assert_not_called()
+
+        child["depends_on"] = ["fast-root", "slow-root"]
+        self.assertIsNotNone(self.prepare(slow, fast, child))
+
+    def test_generated_artifact_forms_overlap_allowed_files_across_waves(self) -> None:
+        for declaration in (
+            ["generated_artifact:build/output.json"],
+            [{"kind": "generated_artifact", "name": "build/output.json"}],
+            [{"type": "generated_artifact", "target": "build/output.json"}],
+            [{"kind": "", "type": "generated_artifact", "id": "build/output.json"}],
+            {"generated_artifacts": ["build/output.json"]},
+        ):
+            with self.subTest(declaration=declaration):
+                writer = _spec("writer", ["src/writer.py"], depends_on=[])
+                writer["shared_resources"] = declaration
+                root = _spec("root", ["src/root.py"])
+                child = _spec("child", ["build/*.json"], depends_on=["root"])
+                with self.assertRaisesRegex(ValueError, "file_overlap.*writer.*child.*build/output.json"):
+                    self.prepare(writer, root, child)
+                self.validate_wave.assert_not_called()
+
+    def test_companion_test_overlaps_an_incomparable_task_with_explicit_checkout(self) -> None:
+        companion = self.write_companion("from example import primary\nimport example.secondary\n")
+        first = _spec("first", ["src/example/primary.py"], depends_on=[])
+        second = _spec("second", ["src/example/secondary.py"])
+
+        self.assertIsNotNone(self.prepare(first, second))
+        self.validate_wave.reset_mock()
+        with self.assertRaisesRegex(ValueError, f"file_overlap.*first.*second.*{companion}"):
+            self.prepare(first, second, checkout=self.checkout)
+        self.validate_wave.assert_not_called()
+
+    def test_companion_test_must_be_listed_with_explicit_checkout(self) -> None:
+        companion = self.write_companion("import example.module\n")
+        spec = _spec("missing-test", ["src/example/module.py"], depends_on=[])
+        with self.assertRaisesRegex(ValueError, f"missing-test.*companion test.*allowed_files.*{companion}"):
+            self.prepare(spec, checkout=self.checkout)
+        self.validate_wave.assert_not_called()
+
+        spec["allowed_files"].append("tests/test_*.py")
+        self.assertIsNotNone(self.prepare(spec, checkout=self.checkout))
+
+    def test_verify_command_is_required_with_explicit_checkout(self) -> None:
+        spec = _spec("no-verify", ["docs/fixture.md"], depends_on=[])
+        del spec["verify"]
+        with self.assertRaisesRegex(ValueError, "verify must be a non-empty list"):
+            self.prepare(spec, checkout=self.checkout)
+        self.validate_wave.assert_not_called()
+        self.assertIsNotNone(self.prepare(spec))
+
+    def test_empty_allowed_files_is_rejected_without_checkout(self) -> None:
+        with self.assertRaisesRegex(ValueError, "empty-files.*allowed_files must be a non-empty list"):
+            self.prepare(_spec("empty-files", [], depends_on=[]))
+        self.validate_wave.assert_not_called()
+
+    def test_allowed_files_must_stay_inside_repo(self) -> None:
+        for outside in ("../outside.py", str(self.root / "outside.py")):
+            with self.subTest(outside=outside):
+                spec = _spec("outside", [outside], depends_on=[])
+                with self.assertRaisesRegex(ValueError, "invalid allowed_files path.*outside.py"):
+                    self.prepare(spec)
+        self.validate_wave.assert_not_called()
+
+        outside_dir = self.root / "outside"
+        outside_dir.mkdir()
+        (self.checkout / "link").symlink_to(outside_dir, target_is_directory=True)
+        spec = _spec("outside-link", ["link/*.py"], depends_on=[])
+        with self.assertRaisesRegex(ValueError, "allowed_files path.*link/.*outside the repo checkout"):
+            self.prepare(spec, checkout=self.checkout)
+        self.validate_wave.assert_not_called()
+
+    def test_backfill_submits_all_ready_children_while_slow_root_runs(self) -> None:
+        deps = {"slow": (), "fast": (), "child-a": ("fast",), "child-b": ("fast",)}
+        entries = {node: (i, node, {}) for i, node in enumerate(deps, 1)}
+        submitted = {}
+        worker, history = Mock(), Mock()
+
+        def submit(callback, entry):
+            self.assertIs(callback, worker)
+            future = Future()
+            submitted[entry[1]] = future
+            return future
+
+        def finish_one(futures, *, return_when):
+            self.assertEqual(return_when, FIRST_COMPLETED)
+            if not submitted["fast"].done():
+                self.assertEqual(list(submitted), ["slow", "fast"])
+                finished = submitted["fast"]
+            else:
+                self.assertEqual(list(submitted), ["slow", "fast", "child-a", "child-b"])
+                finished = next(iter(futures))
+            finished.set_result(True)
+            return {finished}, set(futures) - {finished}
+
+        with patch("workro.plan_check.wait", side_effect=finish_one):
+            pool = Mock()
+            pool.submit.side_effect = submit
+            self.assertTrue(drive_dependency_batch(pool, worker, entries, deps, 3, history, "fixture"))
+
+
 class PlanCheckCliTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="workro-plan-check-")
         self.addCleanup(self._tmp.cleanup)
-        self.root = Path(self._tmp.name)
+        self.root = Path(os.path.realpath(self._tmp.name))
 
     def _write_json(self, name: str, payload: object) -> Path:
         path = self.root / name
