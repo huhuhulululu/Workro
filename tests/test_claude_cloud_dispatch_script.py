@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -23,12 +24,14 @@ with record.open('w', encoding='utf-8') as stream:
 if mode == 'no-id':
     print('synthetic diagnostic', file=sys.stderr)
     sys.exit(1)
-if mode in ('hang', 'trailing-csi', 'trailing-csi-text'):
+if mode in ('hang', 'trailing-csi', 'trailing-csi-text', 'ignore-hup-hang'):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if mode == 'ignore-hup-hang':
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
 suffix = {'trailing-csi': '\\x1b[32m', 'trailing-csi-text': '\\x1b[2K\\x1b[1GWorking'}.get(mode, '')
 sys.stderr.write('\\x1b[32mhttps://claude.' + 'ai/code/session-fixture\\x1b[0m' + suffix)
 sys.stderr.flush()
-if mode in ('hang', 'trailing-csi', 'trailing-csi-text'):
+if mode in ('hang', 'trailing-csi', 'trailing-csi-text', 'ignore-hup-hang'):
     time.sleep(10)
 """
 
@@ -202,3 +205,97 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
                 record = json.loads(self.record.read_text(encoding="utf-8"))
                 with self.assertRaises(ProcessLookupError):
                     os.kill(record["pid"], 0)
+
+    def test_config_dir_exact_path_and_non_absolute_or_missing_fails_closed(self):
+        root = self.spec_path.parent
+        checkout_a = root / "checkout-space-a"
+        checkout_b = root / "checkout-space-b"
+        checkout_a.mkdir()
+        checkout_b.mkdir()
+
+        # Trailing-space directory vs sibling without trailing space.
+        cfg_space = root / "cfg_dir "
+        cfg_plain = root / "cfg_dir"
+        cfg_space.mkdir()
+        cfg_plain.mkdir()
+        (cfg_space / "local-exec.json").write_text(
+            json.dumps({"repos": {self.spec["repo"]: str(checkout_a)}}), encoding="utf-8",
+        )
+        (cfg_plain / "local-exec.json").write_text(
+            json.dumps({"repos": {self.spec["repo"]: str(checkout_b)}}), encoding="utf-8",
+        )
+
+        # Must use exact trailing-space directory byte-for-byte.
+        result = self.dispatch(WORKRO_CONFIG_DIR=str(cfg_space))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.record.read_text(encoding="utf-8"))["cwd"], str(checkout_a))
+
+        # Nonexistent trailing-space directory must fail closed, never trim to sibling cfg_plain.
+        self.record.unlink()
+        missing_space = root / "cfg_dir  "
+        result = self.dispatch(WORKRO_CONFIG_DIR=str(missing_space))
+        self.assertEqual(result.returncode, 16)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(self.record.exists())
+
+        # Relative config dir must fail closed even when it exists relative to cwd.
+        result = self.dispatch(WORKRO_CONFIG_DIR="cfg_dir")
+        self.assertEqual(result.returncode, 16)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(self.record.exists())
+
+        # Empty WORKRO_CONFIG_DIR must fail closed even when default ~/.config/workro exists.
+        default_cfg = root / ".config" / "workro"
+        default_cfg.mkdir(parents=True)
+        (default_cfg / "local-exec.json").write_text(
+            json.dumps({"repos": {self.spec["repo"]: str(checkout_b)}}), encoding="utf-8",
+        )
+        result = self.dispatch(WORKRO_CONFIG_DIR="")
+        self.assertEqual(result.returncode, 16)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(self.record.exists())
+
+    def test_surviving_cli_when_killpg_denied_returns_nonzero_and_no_receipt(self):
+        root = self.spec_path.parent
+        shim_bin = root / "shim-bin"
+        shim_bin.mkdir()
+        killpg_log = root / "killpg-calls.json"
+        shim_py = shim_bin / "python3"
+        shim_py.write_text(
+            f"#!{sys.executable}\n"
+            "import errno, json, os, sys\n"
+            f"log_path = {str(killpg_log)!r}\n"
+            "calls = []\n"
+            "def denied_killpg(pgid, sig):\n"
+            "    calls.append([pgid, int(sig)])\n"
+            "    with open(log_path, 'w', encoding='utf-8') as fh:\n"
+            "        json.dump(calls, fh)\n"
+            "    raise PermissionError(errno.EPERM, 'Operation not permitted')\n"
+            "os.killpg = denied_killpg\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['-I', '-']:\n"
+            "    code = sys.stdin.read()\n"
+            "    sys.argv = ['-'] + args[2:]\n"
+            "    exec(compile(code, '<dispatch>', 'exec'), {'__name__': '__main__'})\n"
+            "else:\n"
+            f"    os.execv({sys.executable!r}, [{sys.executable!r}, *args])\n",
+            encoding="utf-8",
+        )
+        shim_py.chmod(0o700)
+
+        def cleanup_surviving_cli():
+            if self.record.exists():
+                pid = json.loads(self.record.read_text(encoding="utf-8"))["pid"]
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        self.addCleanup(cleanup_surviving_cli)
+        shim_path = os.pathsep.join((str(shim_bin), self.env["PATH"]))
+        result = self.dispatch(PATH=shim_path, FAKE_MODE="ignore-hup-hang")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        calls = json.loads(killpg_log.read_text(encoding="utf-8"))
+        sigkill_calls = [entry for entry in calls if entry[1] == int(signal.SIGKILL)]
+        self.assertGreaterEqual(len(sigkill_calls), 2)

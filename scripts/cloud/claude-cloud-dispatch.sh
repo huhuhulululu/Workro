@@ -9,7 +9,7 @@ def fail(code, reason):
     sys.exit(code)
 
 
-home = Path((os.environ.get("HOME") or "").strip() or Path.home())
+home = Path(os.environ.get("HOME") or Path.home())
 if "DISPATCH_CLAUDE_PAUSED" in os.environ or os.path.lexists(home / ".claude/state/claude-cloud-paused"):
     fail(16, "paused")
 if len(sys.argv) != 5 or sys.argv[1] != "--spec-file" or sys.argv[3:] != ["--lane", "claude-cloud"]:
@@ -35,7 +35,15 @@ except (OSError, ValueError, TypeError, KeyError):
     fail(64, "invalid spec")
 
 try:
-    config_dir = Path((os.environ.get("WORKRO_CONFIG_DIR") or "").strip() or home / ".config/workro").expanduser()
+    raw_config_dir = os.environ.get("WORKRO_CONFIG_DIR")
+    if raw_config_dir is None:
+        config_dir = home / ".config/workro"
+    else:
+        if not raw_config_dir:
+            raise ValueError
+        config_dir = Path(raw_config_dir)
+    if not config_dir.is_absolute() or not config_dir.is_dir():
+        raise ValueError
     config = config_dir / "local-exec.json"
     if config.is_symlink() or not config.is_file():
         raise ValueError
@@ -67,6 +75,43 @@ session = re.compile(rb"(?:https://claude\.ai/code/|\bsession[ _-]?id[\"']?\s*[:
 ansi = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 proc, master, ids, output = None, None, set(), b""
 interrupted = False
+
+
+def stop_group(child):
+    if child is None:
+        return True
+    pgid = child.pid
+    for _ in range(2):
+        child.poll()
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            if child.poll() is not None:
+                return True
+        except OSError:
+            pass
+        end = time.monotonic() + 0.5
+        while time.monotonic() < end:
+            if child.poll() is None:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    child.wait(timeout=min(0.05, max(0.0, end - time.monotonic())))
+            if child.poll() is not None:
+                try:
+                    os.killpg(pgid, 0)
+                except ProcessLookupError:
+                    return True
+                except OSError:
+                    pass
+            time.sleep(0.01)
+    if child.poll() is None:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def stop(*_):
@@ -107,13 +152,10 @@ except OSError:
     fail(16, "could not launch or read Claude CLI")
 finally:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    if proc is not None:
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=1)
     if master is not None:
         os.close(master)
+    if not stop_group(proc):
+        fail(1, "could not stop Claude CLI process group")
 if len(ids) != 1:
     fail(16, "no unique session ID")
 print(json.dumps(dict(ok=True, lane="claude-cloud", dispatch_id=ids.pop().decode(), branch=branch, url=None)))

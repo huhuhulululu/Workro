@@ -55,8 +55,8 @@ def _child_env(base=None, *, scrub_anthropic: bool = False, config_dir=None):
     """Allowlisted child env. claude_cloud also drops every ANTHROPIC_* name so only the subscription is used."""
     src = os.environ if base is None else base
     env = {k: v for k, v in src.items() if k in _ENV_ALLOW and type(v) is str and "\x00" not in v and not (scrub_anthropic and k.upper().startswith("ANTHROPIC_"))}
-    if config_dir is not None and "\x00" not in (cfg := os.path.abspath(os.fspath(policy.resolve_config_dir(config_dir)))):
-        env["WORKRO_CONFIG_DIR"] = cfg
+    if config_dir is not None and (raw_cfg := os.fspath(config_dir)) and "\x00" not in raw_cfg:
+        env["WORKRO_CONFIG_DIR"] = os.path.abspath(os.path.expanduser(raw_cfg))
     return env
 _git_env = lambda home, ceiling: {**_clean_env(), **accept._GIT_ISOLATION_ENV, "GIT_NO_LAZY_FETCH": "1", "HOME": home, "TMPDIR": home, "GIT_CEILING_DIRECTORIES": ceiling}
 _wrap_git_runner = lambda fn: None if fn is None else (lambda argv, **kw: (r.returncode, r.stdout, r.stderr) if isinstance((r := fn(argv, **kw)), exec_local.CommandResult) else r)

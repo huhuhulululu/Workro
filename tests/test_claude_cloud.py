@@ -974,3 +974,66 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         events = ledger_miss.read_events()
         self.assertFalse(any(ev.get("type") in ("submit", "unknown_submitted") for ev in events), events)
         self.assertTrue(any(ev.get("type") == "receipt" and ev.get("state") == "before_submit_point" for ev in events), events)
+
+    def test_config_dir_with_trailing_space_is_preserved_byte_for_byte(self) -> None:
+        real_script = Path(__file__).resolve().parents[1] / "scripts" / "cloud" / "claude-cloud-dispatch.sh"
+        fake_bin = self.root / "fake_claude_space_bin"
+        fake_bin.mkdir()
+        record_path = self.root / "space_cfg_claude_record.json"
+        fake_claude = fake_bin / "claude"
+        fake_claude.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            f"open({str(record_path)!r}, 'w', encoding='utf-8').write(json.dumps({{'cwd': os.getcwd()}}))\n"
+            "sys.stderr.write('\\x1b[32mhttps://claude.' + 'ai/code/session-fixture\\x1b[0m')\n"
+            "sys.stderr.flush()\n",
+            encoding="utf-8",
+        )
+        fake_claude.chmod(0o700)
+
+        wrong_checkout = self.root / "wrong_sibling_checkout"
+        wrong_checkout.mkdir()
+        cfg_plain = self.root / "operator_cfg_space"
+        cfg_space = self.root / "operator_cfg_space "
+        cfg_plain.mkdir()
+        cfg_space.mkdir()
+        for cfg_dir, checkout_path in ((cfg_plain, wrong_checkout), (cfg_space, self.repo_dir)):
+            for name in ("routing.json", "lanes.json", "local-exec.json", "legacy-policy.json", "config.json", "repo-policy.json"):
+                (cfg_dir / name).write_text((self.config_dir / name).read_text(encoding="utf-8"), encoding="utf-8")
+            le = json.loads((cfg_dir / "local-exec.json").read_text(encoding="utf-8"))
+            le["claude_cloud"]["dispatch_script"] = str(real_script)
+            le["repos"][self.REPO] = str(checkout_path)
+            (cfg_dir / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
+
+        path_val = os.pathsep.join((str(fake_bin), str(Path(sys.executable).parent), os.environ.get("PATH", os.defpath)))
+        with patch.dict(os.environ, {"PATH": path_val}, clear=False):
+            res_ok = cursor_cloud.execute_cursor_cloud(
+                self._record(node_id="cfg-space-ok", task_id="cfg-space-ok"),
+                placement="claude_cloud",
+                ledger=Ledger(str(self.root / "state_cfg_space_ok")),
+                config_dir=cfg_space,
+                now=1700000000.0,
+            )
+        self.assertEqual((res_ok.status, res_ok.submitted, res_ok.dispatch_id), ("submitted", True, "session-fixture"))
+        self.assertEqual(json.loads(record_path.read_text(encoding="utf-8"))["cwd"], str(self.repo_dir))
+
+        # When checkout in cfg_space is missing, adapter must fail closed as before_submit_point,
+        # never trimming to cfg_plain and succeeding against wrong_checkout.
+        record_path.unlink()
+        le_space = json.loads((cfg_space / "local-exec.json").read_text(encoding="utf-8"))
+        le_space["repos"][self.REPO] = str(self.root / "nonexistent_space_checkout")
+        (cfg_space / "local-exec.json").write_text(json.dumps(le_space), encoding="utf-8")
+
+        ledger_miss = Ledger(str(self.root / "state_cfg_space_miss"))
+        with patch.dict(os.environ, {"PATH": path_val}, clear=False):
+            res_miss = cursor_cloud.execute_cursor_cloud(
+                self._record(node_id="cfg-space-miss", task_id="cfg-space-miss"),
+                placement="claude_cloud",
+                ledger=ledger_miss,
+                config_dir=cfg_space,
+                now=1700000000.0,
+            )
+        self.assertEqual((res_miss.status, res_miss.submitted, res_miss.slot_kept, res_miss.exit_code), ("before_submit_point", False, False, 16))
+        self.assertFalse(record_path.exists())
+        events = ledger_miss.read_events()
+        self.assertFalse(any(ev.get("type") in ("submit", "unknown_submitted") for ev in events), events)
