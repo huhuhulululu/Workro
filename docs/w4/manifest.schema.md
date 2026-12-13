@@ -82,6 +82,7 @@ Ledger `placement` values normalize to canonical planes as follows:
   - Using manifest `depends_on` and declared `caps`, computes continuous sweep-line `idle_eligible_slot_seconds / eligible_slot_seconds` while runnable demand exists (`idle_eligible = min(waiting, max(0, total_cap - active))`, `eligible = min(total_cap, active + waiting)`). Ratio must be strictly under **10%** (`< 0.10`).
 - **I5 (Zero-quota fallback & PR CI duration):**
   - At least one observed zero-quota fallback event in the ledger: either a `route` event excluding a candidate due to quota exhaustion followed immediately by a same-node/same-role fallback `submit` off the excluded candidate/plane, or a pre-submit quota failure (`dispatch_failed` with `status == "pre_submit_failure"` or pre-submit `receipt` with quota/exhausted reason or `readings_state == "exhausted"`) followed immediately by a same-node/same-role fallback `submit` on a different lane/placement (a same-lane retry or a later review submit does not qualify).
+  - If an excluded route candidate resolves to a canonical plane, the fallback submit must identify a different canonical plane. A lane change or a placement alias change alone (e.g. `vm_pro` to `vm`) does not qualify.
   - `ci_records` must cover all 10 tasks with passing PR CI runs, and **every** PR CI run must complete in `<= 300` seconds.
 - **I6 (Unified `deploy-main` & independent lifecycle timestamps):**
   - All 10 tasks must be merged in the ledger and deployed via `deploy-main` through **one** reviewed `main_sha` (40/64-char hex) with `drift == 0`.

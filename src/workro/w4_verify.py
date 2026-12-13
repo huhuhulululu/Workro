@@ -44,19 +44,6 @@ _REJECT_REVIEW_VERDICTS = frozenset({"reject", "unparseable", "missing", "late"}
 _PASSING_DEPLOY_STATUSES = frozenset({"deployed", "succeeded", "success", "ok", "completed"})
 _GIT_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _QUOTA_REASON_TOKENS = ("zero_quota", "quota", "exhausted")
-_BARE_PLANE_TOKENS = frozenset(
-    {
-        "aanao",
-        "remote",
-        "remote-a",
-        "vm",
-        "claude_cloud",
-        "claude-cloud",
-        "agy_cloud",
-        "agy-cloud",
-        "local",
-    }
-)
 _GIT_ENV_STRIP = frozenset(
     {
         "GIT_DIR",
@@ -1238,28 +1225,17 @@ def _find_zero_quota_fallbacks(
             later = _next_same_node_submit(ev, evs[idx + 1 :])
             if later is None:
                 continue
-            sub_place = _canonical_plane(later.get("placement")) or _clean_str(later.get("placement"))
+            sub_plane = _canonical_plane(later.get("placement"))
+            sub_place = sub_plane or _clean_str(later.get("placement"))
             sub_lane = _clean_str(later.get("lane"))
             cand_names = {c for item in quota_excl for c in (_clean_str(item.get("cand")),) if c is not None}
             cand_planes = {p for item in quota_excl for p in (_canonical_plane(item.get("cand")),) if p is not None}
-            bare_excl_planes = {
-                p
-                for item in quota_excl
-                for c in (_clean_str(item.get("cand")),)
-                if c is not None and c.lower() in _BARE_PLANE_TOKENS
-                for p in (_canonical_plane(c),)
-                if p is not None
-            }
             if sub_lane is not None and sub_lane in cand_names:
                 continue
-            if sub_place is not None and sub_place in bare_excl_planes:
+            if cand_planes and (sub_plane is None or sub_plane in cand_planes):
                 continue
             lane_different = sub_lane is not None and sub_lane not in cand_names
-            place_different = (
-                sub_place is not None
-                and sub_place not in cand_planes
-                and sub_place not in cand_names
-            )
+            place_different = sub_place is not None and sub_place not in cand_names
             if lane_different or place_different:
                 fallbacks.append(
                     {

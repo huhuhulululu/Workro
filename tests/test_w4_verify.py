@@ -913,6 +913,24 @@ class W4VerifyTests(unittest.TestCase):
         self.assertFalse(report["invariants"]["I5"]["passed"])
         self.assertEqual(report["invariants"]["I5"]["reason"], "missing_zero_quota_fallback")
 
+    def test_i5_fails_on_route_exclusion_with_same_canonical_plane(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci_records, deploy_records = _build_passing_run(
+            manifest,
+            planes_override={"w4-t02": "vm"},
+            quota_fallback_kind="route_excluded",
+        )
+        route = next(event for event in events if event.get("type") == "route")
+        route["excluded"] = [{"cand": "vm_pro", "reason": "quota_exhausted"}]
+        workro_ledger.validate_event(route)
+        ledger_path = self._write_ledger("i5-route-same-canonical-plane.jsonl", events)
+
+        report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        self.assertFalse(report["invariants"]["I5"]["passed"], report["invariants"]["I5"])
+        self.assertEqual(report["invariants"]["I5"]["reason"], "missing_zero_quota_fallback")
+        self.assertEqual(report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"], [])
+        self.assertFalse(report["ok"])
+
     def test_i5_fails_on_same_lane_retry_followed_by_review_submit(self) -> None:
         manifest = _load_example_manifest()
         events, ci_records, deploy_records = _build_passing_run(manifest, include_quota_fallback=False)
