@@ -1,0 +1,1426 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base_ref": "origin/main",
+  "base_sha": "becbf45e6634ab8105b7d981f5746f3bc5a94620",
+  "summary": {
+    "total_hits": 97,
+    "actionable_hits": 90,
+    "by_class": {
+      "concurrent_outcome_race": 2,
+      "global_clock_patch": 21,
+      "product_timeout_race": 22,
+      "wall_clock_wait_or_bound": 52
+    },
+    "by_severity": {
+      "likely": 41,
+      "possible": 49,
+      "benign": 7
+    },
+    "by_class_and_severity": {
+      "concurrent_outcome_race": {
+        "likely": 2,
+        "possible": 0,
+        "benign": 0
+      },
+      "global_clock_patch": {
+        "likely": 11,
+        "possible": 10,
+        "benign": 0
+      },
+      "product_timeout_race": {
+        "likely": 15,
+        "possible": 7,
+        "benign": 0
+      },
+      "wall_clock_wait_or_bound": {
+        "likely": 13,
+        "possible": 32,
+        "benign": 7
+      }
+    },
+    "skipped_deterministic_count": 30,
+    "batch_count": 6,
+    "actionable_file_count": 27
+  },
+  "hits": [
+    {
+      "location": "tests/test_cursor_cloud.py:442",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 442,
+      "pattern_class": "global_clock_patch",
+      "severity": "possible",
+      "why_flaky": "Patches global stdlib time.sleep and time.monotonic via workro.cursor_cloud.time; although this test passes a fake git_runner, any background thread or future subprocess wait inside invoke() hits the patched clock.",
+      "replacement": "Inject monotonic_fn and sleep_fn through a _collect_clock helper using patch.object(cursor_cloud, 'collect_cursor_cloud', partial(cursor_cloud.collect_cursor_cloud, monotonic_fn=mono, sleep_fn=slp)) as in PR #180.",
+      "id": "H01"
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:751",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 751,
+      "pattern_class": "global_clock_patch",
+      "severity": "possible",
+      "why_flaky": "Patches global stdlib time.sleep and time.monotonic via workro.cursor_cloud.time; leaks fake clock process-wide across invoke() and any helper/framework timers.",
+      "replacement": "Use a _collect_clock helper that binds monotonic_fn and sleep_fn on cursor_cloud.collect_cursor_cloud via functools.partial (as in PR #180).",
+      "id": "H02"
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:900",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 900,
+      "pattern_class": "global_clock_patch",
+      "severity": "likely",
+      "why_flaky": "Exact PR #180 bug: patches global time.sleep and time.monotonic while running real git subprocesses via spy_real_git/accept.default_runner; subprocess.Popen._wait() backoff calls the fake sleep/monotonic and corrupts poll or subprocess timeout accounting on a slow runner.",
+      "replacement": "Replace global time patches with a _collect_clock helper binding monotonic_fn and sleep_fn on cursor_cloud.collect_cursor_cloud via functools.partial.",
+      "id": "H03"
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:924",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 924,
+      "pattern_class": "global_clock_patch",
+      "severity": "likely",
+      "why_flaky": "Exact PR #180 bug: patches global time.sleep and time.monotonic while invoke('collect') spawns real git subprocesses; subprocess wait backoff advances the fake poll clock and distorts subprocess timeout checks.",
+      "replacement": "Replace global time patches with a _collect_clock helper binding monotonic_fn and sleep_fn on cursor_cloud.collect_cursor_cloud via functools.partial.",
+      "id": "H04"
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:962",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 962,
+      "pattern_class": "global_clock_patch",
+      "severity": "likely",
+      "why_flaky": "Exact PR #180 bug: patches global time.sleep and time.monotonic across real git subprocess calls in invoke('collect') subtests for non-descendant/orphan refs.",
+      "replacement": "Replace global time patches with a _collect_clock helper binding monotonic_fn and sleep_fn on cursor_cloud.collect_cursor_cloud via functools.partial.",
+      "id": "H05"
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:979",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 979,
+      "pattern_class": "global_clock_patch",
+      "severity": "likely",
+      "why_flaky": "Exact PR #180 bug: patches global time.sleep and time.monotonic while invoke('collect') runs real git subprocesses for out-of-scope verification.",
+      "replacement": "Replace global time patches with a _collect_clock helper binding monotonic_fn and sleep_fn on cursor_cloud.collect_cursor_cloud via functools.partial.",
+      "id": "H06"
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:1000",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 1000,
+      "pattern_class": "global_clock_patch",
+      "severity": "likely",
+      "why_flaky": "Exact PR #180 bug: patches global time.sleep and time.monotonic while invoke('collect') runs real git subprocesses for rename-into-scope verification.",
+      "replacement": "Replace global time patches with a _collect_clock helper binding monotonic_fn and sleep_fn on cursor_cloud.collect_cursor_cloud via functools.partial.",
+      "id": "H07"
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:1168",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 1168,
+      "pattern_class": "global_clock_patch",
+      "severity": "possible",
+      "why_flaky": "Patches global stdlib time.sleep and time.monotonic via workro.cursor_cloud.time during collect timeout retry sub-step; mutates process-wide time module even though collect_cursor_cloud accepts sleep_fn/monotonic_fn.",
+      "replacement": "Use a _collect_clock helper binding monotonic_fn=mono1 and sleep_fn=slp1 on cursor_cloud.collect_cursor_cloud via functools.partial.",
+      "id": "H08"
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:1199",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 1199,
+      "pattern_class": "global_clock_patch",
+      "severity": "possible",
+      "why_flaky": "Patches global stdlib time.sleep and time.monotonic via workro.cursor_cloud.time during the second collect pass; mutates process-wide time module.",
+      "replacement": "Use a _collect_clock helper binding monotonic_fn=mono2 and sleep_fn=slp2 on cursor_cloud.collect_cursor_cloud via functools.partial.",
+      "id": "H09"
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:1460",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 1460,
+      "pattern_class": "global_clock_patch",
+      "severity": "likely",
+      "why_flaky": "Exact PR #180 bug: patches global time.sleep and time.monotonic while spy_git executes real git subprocesses (accept.default_runner) in subtests.",
+      "replacement": "Replace global time patches with a _collect_clock helper binding monotonic_fn and sleep_fn on cursor_cloud.collect_cursor_cloud via functools.partial.",
+      "id": "H10"
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:1511",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 1511,
+      "pattern_class": "global_clock_patch",
+      "severity": "likely",
+      "why_flaky": "Exact PR #180 bug: patches global time.sleep and time.monotonic while invoke('collect') runs real git subprocesses in case-sensitive owned_files subtests.",
+      "replacement": "Replace global time patches with a _collect_clock helper binding monotonic_fn and sleep_fn on cursor_cloud.collect_cursor_cloud via functools.partial.",
+      "id": "H11"
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:1545",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 1545,
+      "pattern_class": "global_clock_patch",
+      "severity": "likely",
+      "why_flaky": "Exact PR #180 bug: patches global time.sleep and time.monotonic while spy_real_git runs real git subprocesses and subprocess.check_output inside invoke('collect').",
+      "replacement": "Replace global time patches with a _collect_clock helper binding monotonic_fn and sleep_fn on cursor_cloud.collect_cursor_cloud via functools.partial.",
+      "id": "H12"
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:1573",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 1573,
+      "pattern_class": "global_clock_patch",
+      "severity": "likely",
+      "why_flaky": "Exact PR #180 bug: patches global time.sleep and time.monotonic while invoke('collect') runs real git subprocesses in forbidden git config subtests.",
+      "replacement": "Replace global time patches with a _collect_clock helper binding monotonic_fn and sleep_fn on cursor_cloud.collect_cursor_cloud via functools.partial.",
+      "id": "H13"
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:1905",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 1905,
+      "pattern_class": "global_clock_patch",
+      "severity": "likely",
+      "why_flaky": "Exact PR #180 bug: patches global time.sleep and time.monotonic while invoke('collect') runs real git subprocesses on rework attempt 1.",
+      "replacement": "Replace global time patches with a _collect_clock helper binding monotonic_fn and sleep_fn on cursor_cloud.collect_cursor_cloud via functools.partial.",
+      "id": "H14"
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:1989",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 1989,
+      "pattern_class": "global_clock_patch",
+      "severity": "likely",
+      "why_flaky": "Exact PR #180 bug: patches global time.sleep and time.monotonic while invoke('collect') runs real git subprocesses on rework attempt 2.",
+      "replacement": "Replace global time patches with a _collect_clock helper binding monotonic_fn and sleep_fn on cursor_cloud.collect_cursor_cloud via functools.partial.",
+      "id": "H15"
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:1613",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 1613,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "benign",
+      "why_flaky": "Local HTTPServer cleanup calls thread.join(timeout=5) after httpd.shutdown() with poll_interval=0.05; benign unless the runner stalls >5s during teardown.",
+      "replacement": "Raise cleanup thread.join(timeout=15) for extra headroom.",
+      "id": "H16"
+    },
+    {
+      "location": "tests/test_claude_cloud.py:808",
+      "file": "tests/test_claude_cloud.py",
+      "line": 808,
+      "pattern_class": "product_timeout_race",
+      "severity": "likely",
+      "why_flaky": "execute_cursor_cloud(..., timeout_s=0.4) races a 400ms product timeout against /bin/sh installing its TERM trap and spawning python3 -I -B to write gc_pid_file; on a slow macOS runner, timeout fires before the trap is installed, leaving sig_marker unwritten and failing L811.",
+      "replacement": "Write a readiness sentinel from the child/grandchild once traps are installed and trigger the deadline deterministically after readiness (or use a readiness-gated wait / larger timeout_s with a longer child sleep).",
+      "id": "H17"
+    },
+    {
+      "location": "tests/test_claude_cloud.py:843",
+      "file": "tests/test_claude_cloud.py",
+      "line": 843,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "trigger_parent_sigterm polls parent_ready with a fixed 5.0s deadline (and helper.join(timeout=2.0) at L864) while execute_cursor_cloud has timeout_s=10.0 (L860); if /bin/sh + python3 startup exceeds 5s on a loaded runner, the helper exits silently without sending SIGTERM and execute_cursor_cloud hits timeout_s=10.0 instead of claude_cloud_sigterm.",
+      "replacement": "Raise execute_cursor_cloud timeout_s to 60.0, raise trigger_parent_sigterm poll cap to 30.0 (recording a timeout failure if missed), raise helper.join(timeout=15.0), and check grandchild exit portably (handling zombies).",
+      "id": "H18"
+    },
+    {
+      "location": "tests/test_claude_cloud_dispatch_script.py:63",
+      "file": "tests/test_claude_cloud_dispatch_script.py",
+      "line": 63,
+      "pattern_class": "product_timeout_race",
+      "severity": "likely",
+      "why_flaky": "FAKE_CLAUDE sleeps only 10s for hang/trailing-csi/ignore-hup-hang modes; on a slow runner, dispatch plus receipt checks (especially test_ps_error_is_unknown_even_with_empty_stdout waiting for 5 watcher ps polls) can exceed 10s, causing the fake CLI to exit naturally and fail os.kill(pid, 0) or status=='running' checks.",
+      "replacement": "Increase FAKE_CLAUDE hang sleep to 300s (or block until killed / sentinel removed), since tests already kill the recorded PID in cleanup.",
+      "id": "H19"
+    },
+    {
+      "location": "tests/test_claude_cloud_dispatch_script.py:95",
+      "file": "tests/test_claude_cloud_dispatch_script.py",
+      "line": 95,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "dispatch() helper sets subprocess.run(..., timeout=8) (and L188 also uses timeout=8) for real PTY + Python shim execution; on a slow macOS runner, 8s can expire during legitimate startup or PTY flood.",
+      "replacement": "Raise subprocess.run safety timeout to 60s and assert early return structurally (CLI still alive or no post-sleep marker written) rather than via an 8s subprocess kill.",
+      "id": "H20"
+    },
+    {
+      "location": "tests/test_claude_cloud_dispatch_script.py:244",
+      "file": "tests/test_claude_cloud_dispatch_script.py",
+      "line": 244,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "Asserts time.monotonic() - start < 8 around self.dispatch(FAKE_MODE='hang') to prove dispatch returned before FAKE_CLAUDE's 10s sleep finished; flakes if runner startup + PTY handshake exceeds 8s.",
+      "replacement": "Have FAKE_CLAUDE sleep 300s and write a post-sleep marker only if it finishes naturally; assert dispatch returned while the marker is absent (with a generous 60s cap).",
+      "id": "H21"
+    },
+    {
+      "location": "tests/test_claude_cloud_dispatch_script.py:260",
+      "file": "tests/test_claude_cloud_dispatch_script.py",
+      "line": 260,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "Asserts time.monotonic() - start < 8 for trailing-csi and trailing-csi-text modes; flakes if slow runner startup exceeds 8s.",
+      "replacement": "Use a 300s hang sleep with a post-sleep exit marker (asserting marker absent after dispatch) and a generous 60s safety cap.",
+      "id": "H22"
+    },
+    {
+      "location": "tests/test_claude_cloud_dispatch_script.py:371",
+      "file": "tests/test_claude_cloud_dispatch_script.py",
+      "line": 371,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "Asserts time.monotonic() - start < 8 in test_state_dir_receipt_stays_running_until_the_cli_exits; flakes if dispatch startup exceeds 8s (and races FAKE_CLAUDE's 10s sleep).",
+      "replacement": "Remove the tight < 8s wall-clock bound once FAKE_CLAUDE sleeps 300s; os.kill(record['pid'], 0) at L388 already proves dispatch returned while the CLI was still running.",
+      "id": "H23"
+    },
+    {
+      "location": "tests/test_claude_cloud_dispatch_script.py:394",
+      "file": "tests/test_claude_cloud_dispatch_script.py",
+      "line": 394,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "Fixed 5s polling loop (deadline = time.monotonic() + 5) waiting for the background watcher to observe SIGKILL via 0.2s ps polls and update the receipt to 'ended'; can time out on a loaded macOS runner.",
+      "replacement": "Wait on _cli_running(pid) becoming False and status == 'ended' with a generous 60-120s cap (matching PR #182).",
+      "id": "H24"
+    },
+    {
+      "location": "tests/test_claude_cloud_dispatch_script.py:464",
+      "file": "tests/test_claude_cloud_dispatch_script.py",
+      "line": 464,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "late_handshake shim uses real_select(..., 5.0) waiting for the forked watcher's ready byte; on a slow runner, fork + watcher startup can exceed 5s and raise AssertionError.",
+      "replacement": "Raise the ready-byte wait cap inside late_handshake to 30s.",
+      "id": "H25"
+    },
+    {
+      "location": "tests/test_claude_cloud_dispatch_script.py:487",
+      "file": "tests/test_claude_cloud_dispatch_script.py",
+      "line": 487,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "Fixed 5s wall-clock poll (deadline = time.monotonic() + 5) waiting for the abandoned watcher to touch watcher-exited after stopping the CLI.",
+      "replacement": "Raise the marker wait cap to 60s (or wait on the recorded watcher PID exiting with a 60s cap).",
+      "id": "H26"
+    },
+    {
+      "location": "tests/test_claude_cloud_dispatch_script.py:518",
+      "file": "tests/test_claude_cloud_dispatch_script.py",
+      "line": 518,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "likely",
+      "why_flaky": "Fixed 5s deadline waiting for 5 watcher polling cycles (0.2s sleep + python-shimmed ps invocations) to finish and touch ps-resumed; on a slow macOS runner, 5 cycles + startup can easily exceed 5s (and races FAKE_CLAUDE's 10s sleep).",
+      "replacement": "Increase FAKE_CLAUDE sleep to 300s and raise the marker wait cap to 60s while asserting _cli_running(pid) and receipt status == 'running'.",
+      "id": "H27"
+    },
+    {
+      "location": "tests/test_claude_cloud_dispatch_script.py:557",
+      "file": "tests/test_claude_cloud_dispatch_script.py",
+      "line": 557,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "Asserts time.monotonic() - start < 8 on the PTY flood dispatch return; while the post-dispatch drain loop at L565 was fixed in PR #182, this 8s wall-clock check can still flake on slow macOS.",
+      "replacement": "Remove the tight 8s check or raise it to a generous cap (e.g., 60s) since the post-dispatch loop at L565 already verifies the watcher keeps draining until CLI exit.",
+      "id": "H28"
+    },
+    {
+      "location": "tests/test_cloud_review_delivery.py:367",
+      "file": "tests/test_cloud_review_delivery.py",
+      "line": 367,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "Asserts strict 0.5s wall-clock bounds on 40 kB regex/scrub/parse runs (L367, L373, L382); a CPU throttle or GC pause on a loaded runner can push linear-time processing past 0.5s.",
+      "replacement": "Raise the wall-clock sanity cap to 5.0s (catastrophic ReDoS on 40 kB takes orders of magnitude longer) or assert linear scaling ratio across two input sizes.",
+      "id": "H29"
+    },
+    {
+      "location": "tests/test_workro_run_guardrails.py:156",
+      "file": "tests/test_workro_run_guardrails.py",
+      "line": 156,
+      "pattern_class": "global_clock_patch",
+      "severity": "possible",
+      "why_flaky": "patch.object(self.driver['time'], 'sleep') mutates global stdlib time.sleep (self.driver['time'] is the stdlib time module) while leaving time.monotonic live against capacity_wait=3.",
+      "replacement": "Replace with patch.dict(self.driver, {'sh': shell, 'time': SimpleNamespace(sleep=Mock(), monotonic=...)}) so only bin/workro-run's globals see the fake clock and stdlib time stays untouched.",
+      "id": "H30"
+    },
+    {
+      "location": "tests/test_workro_run_guardrails.py:167",
+      "file": "tests/test_workro_run_guardrails.py",
+      "line": 167,
+      "pattern_class": "global_clock_patch",
+      "severity": "possible",
+      "why_flaky": "patch.object(self.driver['time'], 'sleep') mutates global stdlib time.sleep process-wide while running run_json with live time.monotonic.",
+      "replacement": "Replace with patch.dict(self.driver, {'sh': shell2, 'time': SimpleNamespace(sleep=Mock(), monotonic=...)}) to keep clock faking scoped to self.driver.",
+      "id": "H31"
+    },
+    {
+      "location": "tests/test_workro_run_guardrails.py:194",
+      "file": "tests/test_workro_run_guardrails.py",
+      "line": 194,
+      "pattern_class": "global_clock_patch",
+      "severity": "possible",
+      "why_flaky": "invoke() helper calls patch.object(self.driver['time'], 'sleep', ...) (L194) and patch.object(self.driver['time'], 'monotonic', ...) (L197), mutating global stdlib time.sleep and time.monotonic process-wide; calls without monotonic also race live time.monotonic against capacity_wait=3.",
+      "replacement": "Use patch.dict(self.driver, {'sh': shell, 'time': SimpleNamespace(sleep=sleep or Mock(), monotonic=monotonic or fake_mono)}) so stdlib time is never mutated and every invoke() uses a deterministic clock.",
+      "id": "H32"
+    },
+    {
+      "location": "tests/test_workro_run_guardrails.py:313",
+      "file": "tests/test_workro_run_guardrails.py",
+      "line": 313,
+      "pattern_class": "global_clock_patch",
+      "severity": "possible",
+      "why_flaky": "invoke() helper calls patch.object(self.driver['time'], 'sleep', ...) (L313) and patch.object(self.driver['time'], 'monotonic', ...) (L315), mutating global stdlib time process-wide and leaving monotonic live when omitted.",
+      "replacement": "Use patch.dict(self.driver, {'sh': shell, 'time': SimpleNamespace(sleep=sleep or Mock(), monotonic=monotonic or fake_mono)}) scoped to self.driver.",
+      "id": "H33"
+    },
+    {
+      "location": "tests/test_workro_run_guardrails.py:425",
+      "file": "tests/test_workro_run_guardrails.py",
+      "line": 425,
+      "pattern_class": "global_clock_patch",
+      "severity": "possible",
+      "why_flaky": "patch.object(self.driver['time'], 'sleep') mutates global stdlib time.sleep while running run_json with capacity_wait=3 against live time.monotonic.",
+      "replacement": "Replace with patch.dict(self.driver, {'sh': shell, 'time': SimpleNamespace(sleep=Mock(), monotonic=...)}) scoped to self.driver.",
+      "id": "H34"
+    },
+    {
+      "location": "tests/test_workro_run.py:82",
+      "file": "tests/test_workro_run.py",
+      "line": 82,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "likely",
+      "why_flaky": "Fake orca 'slow' mode polls review-state.json for only 8s (until = time.monotonic() + 8) then sleeps 0.2s while L719 runs with review_budget=0.1 and process_timeout=20, and L723 compares time.time() (state['started']) against filesystem stat().st_mtime; slow secondary startup >8s or coarse FS mtime granularity causes flakes.",
+      "replacement": "Raise the poll cap to 60s and process_timeout to 90s, synchronize primary completion on an atomic marker written after review-state.json, and assert ordering via logged event/file sequence instead of st_mtime vs time.time().",
+      "id": "H35"
+    },
+    {
+      "location": "tests/test_workro_run.py:632",
+      "file": "tests/test_workro_run.py",
+      "line": 632,
+      "pattern_class": "product_timeout_race",
+      "severity": "likely",
+      "why_flaky": "Spawns two concurrent bin/workro-run subprocesses with '--timeout 10', polls for review.exists() with a 12s deadline (L638), blocks fake workro up to 15s waiting for 'continue' (L357), and uses communicate(timeout=10/15) (L644/L647/L668); on a slow runner, process 1's 10s --timeout can expire before process 0 reaches review and releases it.",
+      "replacement": "Raise --timeout to 90, fake workro continue wait (L357) to 90, review poll cap (L638) to 60, and communicate timeouts to 60.",
+      "id": "H36"
+    },
+    {
+      "location": "tests/test_workro_run.py:677",
+      "file": "tests/test_workro_run.py",
+      "line": 677,
+      "pattern_class": "product_timeout_race",
+      "severity": "possible",
+      "why_flaky": "Full high-risk run with two blind reviews uses '--timeout 8' and process_timeout=20; spawning multiple stub subprocesses on a loaded macOS runner can exceed 8s.",
+      "replacement": "Raise --timeout to 60 and process_timeout to 90.",
+      "id": "H37"
+    },
+    {
+      "location": "tests/test_workro_run.py:1448",
+      "file": "tests/test_workro_run.py",
+      "line": 1448,
+      "pattern_class": "concurrent_outcome_race",
+      "severity": "likely",
+      "why_flaky": "FAKE_BATCH_MIXED (test_batch_local_cap_routes_second_writer_remote, L1834) sleeps only 0.6s before unlinking poll_dir/active (L1448-1449) and completing on poll 2; if the second concurrent batch writer takes >0.6s to call route/worker-list on a slow runner, active is already gone and both writers route to the same placement, failing L1839 assertCountEqual(['local', 'agy_cloud']).",
+      "replacement": "Replace time.sleep(0.6) with a deterministic file gate: keep poll_dir/active present until the second writer has routed/dispatched (e.g., until fake_dispatch_log or a second route marker exists, with a generous 60s cap).",
+      "id": "H38"
+    },
+    {
+      "location": "tests/test_workro_run.py:1514",
+      "file": "tests/test_workro_run.py",
+      "line": 1514,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "WorkroRunDagTests uses 5s timeouts on Barrier(2, timeout=5) (L1514, L1563, L1636) and child_started.wait(timeout=5) (L1570); under heavy thread contention on a loaded runner, 5s can raise BrokenBarrierError or fail wait().",
+      "replacement": "Raise barrier and Event wait timeouts to 30s.",
+      "id": "H39"
+    },
+    {
+      "location": "tests/test_workro_run.py:1750",
+      "file": "tests/test_workro_run.py",
+      "line": 1750,
+      "pattern_class": "product_timeout_race",
+      "severity": "possible",
+      "why_flaky": "_run_real_driver passes '--timeout 10' (and _run_batch at L1803 plus L2522/L2609/L2688 pass '--timeout 10' or '15' with subprocess timeout=30/60) for full E2E bin/workro-run -> bin/workro -> real git -> fake dispatch runs; on slow macOS, 10-15s can expire mid-run.",
+      "replacement": "Raise --timeout to 90 and subprocess timeout to 120 on E2E tests that are not testing timeout expiry.",
+      "id": "H40"
+    },
+    {
+      "location": "tests/test_workro_run_datalevel.py:366",
+      "file": "tests/test_workro_run_datalevel.py",
+      "line": 366,
+      "pattern_class": "product_timeout_race",
+      "severity": "possible",
+      "why_flaky": "_run_specs passes '--timeout 10' (timeout=30 at L369) and L671 passes '--timeout 15' (timeout=60 at L672) to full multi-spec E2E bin/workro-run batch subprocesses; slow macOS runners can hit the 10-15s driver deadline before batch completion.",
+      "replacement": "Raise --timeout to 90 and subprocess timeout to 120.",
+      "id": "H41"
+    },
+    {
+      "location": "tests/test_workro_run_intake.py:935",
+      "file": "tests/test_workro_run_intake.py",
+      "line": 935,
+      "pattern_class": "product_timeout_race",
+      "severity": "possible",
+      "why_flaky": "_run_real_driver passes '--timeout 15' (subprocess timeout=60 at L941) to a full E2E bin/workro-run flow with real git and fake dispatch/orca/gh subprocesses; on a slow runner, 15s can expire prematurely.",
+      "replacement": "Raise --timeout to 90 and subprocess timeout to 120.",
+      "id": "H42"
+    },
+    {
+      "location": "tests/test_lane_caps.py:437",
+      "file": "tests/test_lane_caps.py",
+      "line": 437,
+      "pattern_class": "product_timeout_race",
+      "severity": "possible",
+      "why_flaky": "_run_cap_wave passes '--timeout 2' to bin/workro-run while running two threads behind Barrier(2, timeout=5) (L447) with a 0.05s sleep in dispatch (L471); if scheduling stalls >2s mid-wave, workro-run times out, or >5s breaks the barrier.",
+      "replacement": "Raise '--timeout' to 60 and Barrier timeout to 30s (and replace sleep(0.05) with an Event handshake if explicitly testing peer arrival during dispatch).",
+      "id": "H43"
+    },
+    {
+      "location": "tests/test_remote_dispatch.py:141",
+      "file": "tests/test_remote_dispatch.py",
+      "line": 141,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "test_parallel_remote_dispatch uses started.wait(timeout=10) while two threads concurrently run real git worktree creation and rev-parse; on a slow runner, git worktree setup can exceed 10s and raise BrokenBarrierError.",
+      "replacement": "Raise started.wait(timeout=60).",
+      "id": "H44"
+    },
+    {
+      "location": "tests/test_remote_dispatch.py:770",
+      "file": "tests/test_remote_dispatch.py",
+      "line": 770,
+      "pattern_class": "global_clock_patch",
+      "severity": "possible",
+      "why_flaky": "patch.object(exec_local.time, 'time', return_value=fixed_ts) patches global stdlib time.time() across the full CLI dispatch invocation (affecting subprocesses, ledger timestamps, and tempfiles).",
+      "replacement": "Inject now=fixed_ts via patch.object(workro_dispatch, 'dispatch_node', partial(workro_dispatch.dispatch_node, now=fixed_ts)) (dispatch_node and execute_remote already accept now).",
+      "id": "H45"
+    },
+    {
+      "location": "tests/test_remote_dispatch.py:6581",
+      "file": "tests/test_remote_dispatch.py",
+      "line": 6581,
+      "pattern_class": "product_timeout_race",
+      "severity": "likely",
+      "why_flaky": "Runs agy-key-driver.exp with max_wall_s='2' and then asserts pid_file.is_file() at L6643; on a slow runner, if expect + bash startup takes >2s, the 2s wall deadline kills run_trap_term.sh before pid_file is written.",
+      "replacement": "Pass a larger max_wall_s (e.g. '6') with communicate(timeout=30) so run_trap_term.sh reliably writes pid_file before the deadline fires.",
+      "id": "H46"
+    },
+    {
+      "location": "tests/test_remote_dispatch.py:6618",
+      "file": "tests/test_remote_dispatch.py",
+      "line": 6618,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "Fallback PTY path waits only 5s (deadline = time.monotonic() + 5) for pid_file.is_file() (and proc.wait(timeout=5) at L6638) without checking proc.poll() is None in the loop.",
+      "replacement": "Raise pid_file wait and proc.wait caps to 30s and break early with diagnostics if proc.poll() is not None.",
+      "id": "H47"
+    },
+    {
+      "location": "tests/test_remote_dispatch.py:6649",
+      "file": "tests/test_remote_dispatch.py",
+      "line": 6649,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "likely",
+      "why_flaky": "Polls subprocess.run(['ps', '-o', 'stat=', '-p', str(child_pid)]) every 10ms with a tight 2s deadline (time.monotonic() + 2); spawning ps repeatedly on a loaded macOS runner can exceed 2s before the killed grandchild exits or becomes a zombie.",
+      "replacement": "Raise the poll deadline to 30-60s and poll every 0.05-0.1s (matching PR #182).",
+      "id": "H48"
+    },
+    {
+      "location": "tests/test_keyless_entry.py:369",
+      "file": "tests/test_keyless_entry.py",
+      "line": 369,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "_wait_for_file(path, timeout=5.0) waits only 5s for spawned shim+provider subprocesses (used at L933, L1108, L2134), and fake provider writes ready_file non-atomically (write_text at L282), risking empty/partial read right after path.exists() (e.g., L934 int(ready.read_text())).",
+      "replacement": "Write all fake-provider ready/pid files atomically via temp file + os.replace and raise _wait_for_file default timeout to 30.0s (optionally checking process liveness).",
+      "id": "H49"
+    },
+    {
+      "location": "tests/test_keyless_entry.py:1034",
+      "file": "tests/test_keyless_entry.py",
+      "line": 1034,
+      "pattern_class": "product_timeout_race",
+      "severity": "likely",
+      "why_flaky": "_run_shim_cli(['acquire', '--acquire-timeout', '1'], timeout=10.0) races a 1s shim timeout against spawning Python + fake provider + grandchild + writing create_pids.json; on slow macOS, timeout fires before create_pids.json exists (FileNotFoundError at L1037), and L1039 gives only 2.0s to observe both PIDs dead.",
+      "replacement": "Gate timeout on create_pids.json readiness (e.g., via a readiness-gated selector or larger acquire timeout once ready) and raise the L1039 reap poll deadline to 30s with portable zombie detection.",
+      "id": "H50"
+    },
+    {
+      "location": "tests/test_keyless_entry.py:1063",
+      "file": "tests/test_keyless_entry.py",
+      "line": 1063,
+      "pattern_class": "product_timeout_race",
+      "severity": "likely",
+      "why_flaky": "adapter.run(..., suite_timeout=1, run_overhead_s=0.0) races a 1s outer timeout against shim + SQLite + fake provider + grandchild writing exec_pids.json (FileNotFoundError at L1072), followed by a 2.0s reap poll at L1073.",
+      "replacement": "Use a readiness-gated DefaultSelector (like _timeout_on_ready(p_state / 'exec_pids.json') in test_vm_adapter.py) with a generous suite_timeout=30 and a 30s reap poll.",
+      "id": "H51"
+    },
+    {
+      "location": "tests/test_keyless_entry.py:1293",
+      "file": "tests/test_keyless_entry.py",
+      "line": 1293,
+      "pattern_class": "concurrent_outcome_race",
+      "severity": "likely",
+      "why_flaky": "Known flake #3 (being fixed): 4 threads behind Barrier(4) spawn 4 shim subprocesses racing acquire against a fake provider with wall-clock delay_s=0.25, asserting exactly len(leased)==1 and len(denied)==3 (L1312). Under SQLite lock contention or slow startup, peers can hit SQLite busy/timeout (rc=3 cooling_down) or arrive after 0.25s, yielding fewer than 3 denied.",
+      "replacement": "Replace delay_s=0.25 with a deterministic ready_file/finish_file gate holding the winning create in flight while peers contend, ensure SQLite busy handling doesn't misclassify contention as corrupt_state_db, and raise thread join cap.",
+      "id": "H52"
+    },
+    {
+      "location": "tests/test_keyless_entry.py:1797",
+      "file": "tests/test_keyless_entry.py",
+      "line": 1797,
+      "pattern_class": "product_timeout_race",
+      "severity": "likely",
+      "why_flaky": "VMLeaseAdapter(..., timeout=1.0) on release races a 1s outer timeout against shim + SQLite + fake provider + grandchild writing delete_pids.json (FileNotFoundError at L1800), followed by a 2.0s reap poll at L1801.",
+      "replacement": "Use a readiness-gated selector waiting for delete_pids.json (matching _InterruptWhenDeleteLiveSelector at L2070 in the same file) with generous timeout=30.0 and a 30s reap poll.",
+      "id": "H53"
+    },
+    {
+      "location": "tests/test_keyless_entry.py:1827",
+      "file": "tests/test_keyless_entry.py",
+      "line": 1827,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "likely",
+      "why_flaky": "Times a real _run_shim_cli(['acquire', '--acquire-timeout', '1']) subprocess and asserts elapsed < 4.0s (L1832); on a slow macOS runner, Python subprocess startup + 1s SQLite timeout + exit can easily exceed 4.0s.",
+      "replacement": "Verify bounded deadline enforcement directly in-process via ke._open_state_db / ke._tx with an injected/fake monotonic clock (or raise the subprocess sanity bound generously, e.g., comparing against a 15s sentinel while testing exact bounds in-process).",
+      "id": "H54"
+    },
+    {
+      "location": "tests/test_keyless_entry.py:2071",
+      "file": "tests/test_keyless_entry.py",
+      "line": 2071,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "_InterruptWhenDeleteLiveSelector.select polls dpids_path for only 5.0s while waiting for shim + SQLite + fake provider + grandchild startup.",
+      "replacement": "Raise wait cap to 30.0s (matching rel_adapter timeout=30.0) and write delete_pids.json atomically.",
+      "id": "H55"
+    },
+    {
+      "location": "tests/test_keyless_entry.py:2137",
+      "file": "tests/test_keyless_entry.py",
+      "line": 2137,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "likely",
+      "why_flaky": "wait_dl = time.monotonic() + 2.0 polls SQLite for provider_pgid and silently falls through on timeout without asserting it was written, causing SIGKILL to hit rel_proc before provider_pgid is committed and failing reconcile at L2148; followed by a 2.0s reap poll (dead_dl at L2158).",
+      "replacement": "Raise both wait_dl and dead_dl caps to 30.0s, explicitly assert provider_pgid == dpids['provider_pid'] was observed before sending SIGKILL, and check zombie status portably.",
+      "id": "H56"
+    },
+    {
+      "location": "tests/test_keyless_entry.py:945",
+      "file": "tests/test_keyless_entry.py",
+      "line": 945,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "benign",
+      "why_flaky": "shim_proc.wait(timeout=5) after SIGKILL (also L953, L2144); kernel terminates SIGKILLed processes almost immediately, only vulnerable under extreme host stalls.",
+      "replacement": "Raise wait(timeout=15) for extra safety margin.",
+      "id": "H57"
+    },
+    {
+      "location": "tests/test_vm_adapter.py:1069",
+      "file": "tests/test_vm_adapter.py",
+      "line": 1069,
+      "pattern_class": "product_timeout_race",
+      "severity": "likely",
+      "why_flaky": "VMLeaseAdapter(config_dir=cfg_dir, timeout=0.6) races a 600ms timeout against /bin/sh spawning python3 delete_helper.py, taking flock, and writing pid_path; on slow macOS, timeout fires before pid_path is written, failing L1076 int(pid_path.read_text()).",
+      "replacement": "Wrap adapter.release() with the existing _timeout_on_ready(pid_path) helper (L155) and generous timeout=30.0, and write pid_path atomically via os.replace.",
+      "id": "H58"
+    },
+    {
+      "location": "tests/test_vm_adapter.py:1121",
+      "file": "tests/test_vm_adapter.py",
+      "line": 1121,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "_CancelOnReadySelector.select polls pid_path for a fixed 5.0s deadline while waiting for /bin/sh + python3 helper startup (and pid_path is written non-atomically at L1038).",
+      "replacement": "Write pid_path atomically via os.replace and raise the selector readiness wait cap to 30.0s.",
+      "id": "H59"
+    },
+    {
+      "location": "tests/test_vm_adapter.py:1202",
+      "file": "tests/test_vm_adapter.py",
+      "line": 1202,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "_CancelNestedOnReadySelector.select polls pid_path for a fixed 5.0s deadline while waiting for nested python3 -> python3 grandchild startup.",
+      "replacement": "Write pid_path atomically via os.replace and raise the readiness wait cap to 30.0s.",
+      "id": "H60"
+    },
+    {
+      "location": "tests/test_vm_adapter.py:1854",
+      "file": "tests/test_vm_adapter.py",
+      "line": 1854,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "_send_sigterm_when_ready polls pid_path for 10.0s and returns silently without sending SIGTERM if acquire + tarball + run + python3 helper startup exceeds 10s, causing execute() to wait out its 60s deadline and return 'timeout' instead of 'terminated'; also sender.join(timeout=5.0) at L1874.",
+      "replacement": "Raise readiness wait cap to 45.0s (recording failure if missed), write pid_path atomically, and raise sender.join(timeout=15.0).",
+      "id": "H61"
+    },
+    {
+      "location": "tests/test_vm_adapter.py:1903",
+      "file": "tests/test_vm_adapter.py",
+      "line": 1903,
+      "pattern_class": "product_timeout_race",
+      "severity": "likely",
+      "why_flaky": "Attempt(..., t0 + 1.6, t0, ...) gives VMWriterAdapter.execute() only 1.6s total to run acquire + git tarball + start hanging run + release; on slow macOS, 1.6s can expire before 'run' starts, failing len(_read_calls(to_state)) == 3 at L1914.",
+      "replacement": "Use _timeout_on_ready(to_state / 'ready_2') with a generous attempt deadline (e.g., t0 + 60.0) so timeout triggers deterministically after 'run' is active.",
+      "id": "H62"
+    },
+    {
+      "location": "tests/test_suite_entry_vm.py:142",
+      "file": "tests/test_suite_entry_vm.py",
+      "line": 142,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "FAKE_LEASE slow_fail (L142) and slow_ok (L144) use a fixed 'sleep 2' window while tests at L706-708 and L728-730 poll wait_for('delete_start') and send SIGTERM+SIGINT/SIGHUP expecting delivery during delete; on a slow runner, sleep 2 can finish before the signals arrive.",
+      "replacement": "Replace 'sleep 2' with a file-signal gate (e.g., wait for __ST__/delete.go with a generous cap) that the test touches only after sending the signals.",
+      "id": "H63"
+    },
+    {
+      "location": "tests/test_suite_entry_vm.py:449",
+      "file": "tests/test_suite_entry_vm.py",
+      "line": 449,
+      "pattern_class": "product_timeout_race",
+      "severity": "likely",
+      "why_flaky": "run_entry(\"touch '...'; sleep 60\", timeout_arg='8') asserts ready.exists() (L451); on a slow runner, bash startup + acquire + create + scp + ssh can exceed 8s before the suite command runs, causing the deadline to hit during setup instead of the suite.",
+      "replacement": "Increase timeout_arg (or gate create/scp/ssh completion or inject a test clock) so setup always finishes well before the suite deadline triggers.",
+      "id": "H64"
+    },
+    {
+      "location": "tests/test_suite_entry_vm.py:458",
+      "file": "tests/test_suite_entry_vm.py",
+      "line": 458,
+      "pattern_class": "product_timeout_race",
+      "severity": "likely",
+      "why_flaky": "run_entry(extra_env={'WORKRO_VM_PRECREATE_WAIT_SECS': '2'}, timeout_arg='4') asserts VM_OP_DEADLINE <= 2 (L462); on a slow runner, startup + 2s precreate wait can reach >=4s so create is never invoked and self.vmop('create') fails.",
+      "replacement": "Use wider numbers preserving the same invariant (e.g., WORKRO_VM_PRECREATE_WAIT_SECS='3', timeout_arg='15', assert 0 < VM_OP_DEADLINE <= 12) or inject a deterministic clock.",
+      "id": "H65"
+    },
+    {
+      "location": "tests/test_suite_entry_vm.py:544",
+      "file": "tests/test_suite_entry_vm.py",
+      "line": 544,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "Asserts time.monotonic() - t0 < 20 to prove refusal ended without backing off; redundant with the deterministic request-count assertion at L548 (['req:POST', 'req:GET']) and can flake on a heavily loaded runner.",
+      "replacement": "Drop the wall-clock < 20s assertion and rely on the exact self.requests() == ['req:POST', 'req:GET'] check (or raise cap generously).",
+      "id": "H66"
+    },
+    {
+      "location": "tests/test_suite_entry_vm.py:572",
+      "file": "tests/test_suite_entry_vm.py",
+      "line": 572,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "Asserts time.monotonic() - t0 < 20 in test_get_phase_401_403_429_sends_nothing_more; redundant with self.requests() == ['req:GET'] at L574 and vulnerable to slow-runner stalls.",
+      "replacement": "Drop the wall-clock < 20s assertion and rely on the deterministic self.requests() == ['req:GET'] check.",
+      "id": "H67"
+    },
+    {
+      "location": "tests/test_suite_entry_vm.py:863",
+      "file": "tests/test_suite_entry_vm.py",
+      "line": 863,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "Asserts time.monotonic() - start < 15 around WORKRO_VM_DELETE_TIMEOUT='2' against delete=hang ('sleep 30'); on a loaded macOS runner, bash+python+scp+ssh+delete teardown can exceed 15s.",
+      "replacement": "Raise hang sleep to 120s and either assert a post-sleep marker was never written (proving delete was killed early) or raise the sanity cap to 60s.",
+      "id": "H68"
+    },
+    {
+      "location": "tests/test_suite_entry_vm_real_helper.py:215",
+      "file": "tests/test_suite_entry_vm_real_helper.py",
+      "line": 215,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "Asserts time.monotonic() - t0 < 20 to prove refusal did not back off and retry, even though stub request counts deterministically verify zero retries.",
+      "replacement": "Assert exact self.stub.requests count instead of a 20s wall-clock bound.",
+      "id": "H69"
+    },
+    {
+      "location": "tests/test_suite_entry_vm_real_helper.py:281",
+      "file": "tests/test_suite_entry_vm_real_helper.py",
+      "line": 281,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "benign",
+      "why_flaky": "Asserts time.monotonic() - t0 < 50 for timeout_arg='20' vs delay=60.0; 30s headroom makes this unlikely to flake except under extreme stalls.",
+      "replacement": "Raise delay to 120s and bound to 60s (or verify request cancellation via stub state).",
+      "id": "H70"
+    },
+    {
+      "location": "tests/test_suite_entry_vm_real_helper.py:298",
+      "file": "tests/test_suite_entry_vm_real_helper.py",
+      "line": 298,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "Asserts self.cooldown_until() > int(time.time()) + 60 using live wall clock AFTER run_entry() returns; a slow teardown eats into the margin between recorded cooldown and int(time.time()) + 60.",
+      "replacement": "Capture before = int(time.time()) before run_entry() (as L239 already does) and compare cooldown_until() against before + expected_min_cooldown.",
+      "id": "H71"
+    },
+    {
+      "location": "tests/test_suite_entry_vm_real_helper.py:360",
+      "file": "tests/test_suite_entry_vm_real_helper.py",
+      "line": 360,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "Holds DELETE /machines/m_c1 open with a fixed delay=2.0 while main thread waits on stub.seen and sends SIGTERM+SIGINT (L366-367); if the test thread is preempted >2s after stub.seen.set(), DELETE completes before the signals arrive.",
+      "replacement": "Gate the stub DELETE response on a threading.Event released by the test after sending SIGTERM and SIGINT (with a generous timeout fallback).",
+      "id": "H72"
+    },
+    {
+      "location": "tests/_helpers_accept_exec.py:978",
+      "file": "tests/_helpers_accept_exec.py",
+      "line": 978,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "_mp_race_worker uses time.sleep(0.08) and barrier.wait(timeout=10.0) (L985) across spawned multiprocessing.Process workers; on macOS, spawning 2 Python interpreters + imports can exceed 10s and break the barrier.",
+      "replacement": "Raise barrier.wait(timeout=60.0) (and pair with 60s process join in test_exec_local.py).",
+      "id": "H73"
+    },
+    {
+      "location": "tests/test_exec_local.py:1808",
+      "file": "tests/test_exec_local.py",
+      "line": 1808,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "test_negative_concurrent_threads_race_only_one_launch uses time.sleep(0.08), barrier.wait(timeout=5.0) (L1819), and t1/t2.join(timeout=10.0) (L1834-1835); a 5s barrier timeout can fail on a heavily loaded runner.",
+      "replacement": "Raise barrier.wait(timeout=30.0) and thread.join(timeout=60.0).",
+      "id": "H74"
+    },
+    {
+      "location": "tests/test_exec_local.py:1861",
+      "file": "tests/test_exec_local.py",
+      "line": 1861,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "Uses p1/p2.join(timeout=15.0) and result_queue.get(timeout=5.0) (L1866) for two multiprocessing.Process workers; on slow macOS spawn, 15s join / 5s queue wait can expire prematurely.",
+      "replacement": "Raise p.join(timeout=60.0) and result_queue.get(timeout=30.0).",
+      "id": "H75"
+    },
+    {
+      "location": "tests/test_exec_local.py:2177",
+      "file": "tests/test_exec_local.py",
+      "line": 2177,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "likely",
+      "why_flaky": "Four separate 5s wall-clock polling loops (L2177 waiting for ready, L2197 waiting for done, L2201 waiting for reservation reclaim) plus dispatcher.join(timeout=5) (L2182/L2193) and timeout_s=15 (L2171) around a forked process and FIFO-gated shell child; 5s can easily expire on a slow macOS runner.",
+      "replacement": "Raise all poll caps and join timeouts to 30-60s (and timeout_s=60), and wait on child exit before checking reservation reclaim.",
+      "id": "H76"
+    },
+    {
+      "location": "tests/test_exec_local.py:2240",
+      "file": "tests/test_exec_local.py",
+      "line": 2240,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "likely",
+      "why_flaky": "Two 5s wall-clock polling loops (L2240 waiting for audit ready, L2259 waiting for reservation reclaim) plus parent.join(timeout=5) (L2249/L2256) and timeout_s=10 (L2234) around a forked audit dispatcher; 5s can time out on a slow runner.",
+      "replacement": "Raise poll caps and join timeouts to 30-60s and timeout_s to 60.",
+      "id": "H77"
+    },
+    {
+      "location": "tests/test_host_reservations.py:383",
+      "file": "tests/test_host_reservations.py",
+      "line": 383,
+      "pattern_class": "product_timeout_race",
+      "severity": "likely",
+      "why_flaky": "16 concurrent threads behind Barrier(16) call reserve(..., lock_timeout_s=5.0) and assert every refused thread got 'pool_cap_reached' (L397) with t.join(timeout=15.0) (L390); under heavy disk/CPU load, 16 threads serializing through flock + JSON fsync can exceed 5.0s and return 'reservation_lock_timeout'.",
+      "replacement": "Raise lock_timeout_s to 30.0 and t.join(timeout=60.0) so lock contention never times out while verifying pool cap enforcement.",
+      "id": "H78"
+    },
+    {
+      "location": "tests/test_host_reservations.py:644",
+      "file": "tests/test_host_reservations.py",
+      "line": 644,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "likely",
+      "why_flaky": "Spawns a multiprocessing 'spawn' worker and calls ready_q.get(timeout=5.0), holder.join(timeout=5.0) (L658), and release_q.get(timeout=10.0) (L63); on slow macOS, spawning Python + importing the module can exceed 5s and raise queue.Empty.",
+      "replacement": "Raise ready_q.get, release_q.get, and holder.join timeouts to 30-60s (keeping the intentionally-blocked lock_timeout_s=0.05 calls once 'locked' is received).",
+      "id": "H79"
+    },
+    {
+      "location": "tests/test_host_reservations.py:978",
+      "file": "tests/test_host_reservations.py",
+      "line": 978,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "crash_proc.join(timeout=10.0) (and live_proc.join(timeout=10.0) at L1008, proc.join(timeout=10.0) at L1255) for 'spawn'ed Python child processes; 10s can be tight on a heavily loaded macOS runner.",
+      "replacement": "Raise spawn worker join timeouts to 60.0s.",
+      "id": "H80"
+    },
+    {
+      "location": "tests/test_harness_guard.py:261",
+      "file": "tests/test_harness_guard.py",
+      "line": 261,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "likely",
+      "why_flaky": "test_process_race_allows_one_handoff_each_round spawns 4 'spawn' Python processes with barrier.wait(10) (L53/L69/L261/L262), results.get(timeout=5) (L263), and process.join(timeout=3) (L292) before calling process.terminate() and asserting exitcode == 0 (L304); on slow macOS, spawning 4 interpreters can exceed 10s or teardown can exceed 3s, causing terminate() and exitcode != 0.",
+      "replacement": "Raise barrier.wait to 60s, results.get to 30s, and process.join before terminate() to 30s.",
+      "id": "H81"
+    },
+    {
+      "location": "tests/test_harness_guard.py:207",
+      "file": "tests/test_harness_guard.py",
+      "line": 207,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "benign",
+      "why_flaky": "thread.join(timeout=10) for 2 in-process threads calling claim_handoff; fast in-process operation, benign unless runner freezes >10s.",
+      "replacement": "Raise thread.join(timeout=30) for consistency.",
+      "id": "H82"
+    },
+    {
+      "location": "tests/test_cli.py:180",
+      "file": "tests/test_cli.py",
+      "line": 180,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "test_concurrent_blind_routes_cannot_commit_same_family uses 5s timeouts on release_first.wait(5), first_entered.wait(5) (L194), second_started.wait(5) (L196), and future.result(5) (L204); under heavy load, thread scheduling + file locks can exceed 5s.",
+      "replacement": "Raise Event.wait and Future.result caps to 30s (keeping second.result(timeout=0.15) at L201 which deterministically times out while first holds the lock).",
+      "id": "H83"
+    },
+    {
+      "location": "tests/test_run_index.py:879",
+      "file": "tests/test_run_index.py",
+      "line": 879,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "test_no_abba_deadlock_phase1_holds_no_index_lock uses rebuild_started.wait(timeout=5.0) and t.join(timeout=10.0) (L886); under heavy SQLite/IO load, 5s/10s can time out.",
+      "replacement": "Raise wait and join caps to 30.0s.",
+      "id": "H84"
+    },
+    {
+      "location": "tests/test_accept_remote_guard.py:293",
+      "file": "tests/test_accept_remote_guard.py",
+      "line": 293,
+      "pattern_class": "product_timeout_race",
+      "severity": "likely",
+      "why_flaky": "_run_guard(verify=[_py(code)], timeout_s=6.0) races a 6s verify timeout against Python spawning a grandchild Python and writing pidfile, then reads int(pidfile.read_text()) (L297) and polls os.kill(child, 0) for 5.0s (L298); if startup >6s pidfile is missing/empty, and if the killed grandchild lingers as a zombie/slow reap >5s L309 fails.",
+      "replacement": "Write pidfile atomically, gate timeout on pidfile existence (or raise timeout_s generously with longer child sleep), and poll grandchild exit up to 30s treating zombies as exited via ps.",
+      "id": "H85"
+    },
+    {
+      "location": "tests/test_accept_remote_guard.py:482",
+      "file": "tests/test_accept_remote_guard.py",
+      "line": 482,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "likely",
+      "why_flaky": "accept.run_isolated_capped(_py(code), ..., timeout_s=2.0) asserts time.monotonic() - t0 < 6.0 (L483); only 4s of overhead above the 2.0s timeout for spawning Python + os.fork() + setsid + killpg + teardown can easily flake on slow macOS.",
+      "replacement": "Increase the descendant's sleep from 30s to 60s and raise the wall-clock sanity bound from 6.0s to 30.0s (proving run_isolated_capped did not block for the descendant's full sleep).",
+      "id": "H86"
+    },
+    {
+      "location": "tests/test_remote_suite.py:198",
+      "file": "tests/test_remote_suite.py",
+      "line": 198,
+      "pattern_class": "product_timeout_race",
+      "severity": "likely",
+      "why_flaky": "rs.run_remote_suite(..., timeout_s=0.6) races a 600ms timeout against archiving the git tree + launching /bin/sh + spawning python3 -I -B grandchild.py + acquiring flock + writing pid_file, then asserts pid_file.is_file() (L202); on slow macOS, startup easily exceeds 0.6s.",
+      "replacement": "Trigger timeout deterministically after pid_file exists (via a readiness-gated runner/selector wrapper like _timeout_on_ready) with a generous timeout_s.",
+      "id": "H87"
+    },
+    {
+      "location": "tests/test_remote_suite.py:215",
+      "file": "tests/test_remote_suite.py",
+      "line": 215,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "likely",
+      "why_flaky": "Shares a single 2.0s deadline (time.monotonic() + 2.0) across both flock-release polling and grandchild death polling, AND checks /proc/{child_pid}/stat for zombies (L234) which does not exist on macOS; slow reaping or a brief zombie on macOS exhausts 2.0s and fails L243.",
+      "replacement": "Raise the deadline to 30.0s and check zombie state portably with 'ps -o stat= -p <pid>' (matching PR #182).",
+      "id": "H88"
+    },
+    {
+      "location": "tests/test_automerge.py:451",
+      "file": "tests/test_automerge.py",
+      "line": 451,
+      "pattern_class": "product_timeout_race",
+      "severity": "possible",
+      "why_flaky": "Sets automerge.GIT_TIMEOUT_S = 2 (L451) and HOST_TIMEOUT_S = 2 (L454) while running real git / fake gh with 5s sleeps (L447/L455/L457); because the 2s cap applies to every git/gh call in run_merge, an earlier command (e.g., git clone or gh pr view before gh pr merge) exceeding 2s on a slow runner fails with the wrong timeout step.",
+      "replacement": "Patch automerge._run_cmd (or inject a runner) to raise TimeoutExpired deterministically on the target step (git_fetch, gh_pr_view, gh_pr_merge), or only slow the target command with a longer sleep (30s) and wider timeout (8s).",
+      "id": "H89"
+    },
+    {
+      "location": "tests/test_gateway_snapshot.py:523",
+      "file": "tests/test_gateway_snapshot.py",
+      "line": 523,
+      "pattern_class": "product_timeout_race",
+      "severity": "likely",
+      "why_flaky": "Real Python subprocess error tests (gw_big at L523, gw_fail at L536, gw_bad_utf8 at L547, missing at L554) pass timeout_s=2.0 across 3 subprocesses each (quota/models/usage); on slow macOS, Python startup can exceed 2.0s, turning expected errors ('output_too_large', 'exit_code_7', 'invalid_utf8') into 'timeout'.",
+      "replacement": "Raise timeout_s to 30.0 on all non-timeout subprocess tests (L523, L536, L547, L554).",
+      "id": "H90"
+    },
+    {
+      "location": "tests/test_keyallow.py:372",
+      "file": "tests/test_keyallow.py",
+      "line": 372,
+      "pattern_class": "product_timeout_race",
+      "severity": "possible",
+      "why_flaky": "Non-timeout real /bin/sh subprocess tests (L372 ok_script, L385 nz_script, L395 bad_utf8_script) pass timeout=5.0; on a heavily loaded macOS runner, exceeding 5.0s turns ok_script into None and fails L373.",
+      "replacement": "Raise timeout to 30.0 for the non-timeout subprocess tests (L372, L385, L395).",
+      "id": "H91"
+    },
+    {
+      "location": "tests/test_ledger.py:650",
+      "file": "tests/test_ledger.py",
+      "line": 650,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "likely",
+      "why_flaky": "Asserts time.perf_counter() - start < 0.2 (200ms) while validating a 200,000-character string; any CPU throttle or GC pause on a loaded CI runner can push a linear 200 KB regex scan over 200ms.",
+      "replacement": "Raise the wall-clock sanity cap generously (e.g., 5.0s — catastrophic ReDoS on 200 KB takes hours) or assert linear scaling ratio across two input lengths.",
+      "id": "H92"
+    },
+    {
+      "location": "tests/test_leak_scan.py:48",
+      "file": "tests/test_leak_scan.py",
+      "line": 48,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "possible",
+      "why_flaky": "self.scan() runs subprocess.run(..., timeout=5) for every test in TestLeakScan; on a slow macOS runner, 5s can expire while spawning the scanner subprocess.",
+      "replacement": "Raise subprocess.run timeout in self.scan() to 30s.",
+      "id": "H93"
+    },
+    {
+      "location": "tests/test_leak_scan.py:184",
+      "file": "tests/test_leak_scan.py",
+      "line": 184,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "likely",
+      "why_flaky": "test_long_lines_complete_promptly asserts time.monotonic() - start < 1.0 around self.scan(), which spawns a real subprocess to scan 200,000-character lines; on a slow or loaded macOS runner, subprocess startup + 200 KB scan readily exceeds 1.0s.",
+      "replacement": "Test regex/scanner linear-time behavior directly in-process (or raise the subprocess wall-clock cap to 10.0s / compare scaling ratio across two sizes).",
+      "id": "H94"
+    },
+    {
+      "location": "tests/test_remote_adapter.py:558",
+      "file": "tests/test_remote_adapter.py",
+      "line": 558,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "benign",
+      "why_flaky": "slow_ok runs 'sleep 0.05' across 6 concurrent threads calling ra.submit(..., task_id='task-conc'); because _write_json(..., exclusive=True) uses atomic mkstemp+os.link, exactly 1 invocation occurs regardless of timing.",
+      "replacement": "No urgent change needed; optionally replace sleep 0.05 with a file gate if verifying in-flight overlap.",
+      "id": "H95"
+    },
+    {
+      "location": "tests/test_push_credential.py:71",
+      "file": "tests/test_push_credential.py",
+      "line": 71,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "benign",
+      "why_flaky": "Local HTTPServer teardown calls self._thread.join(timeout=5.0) after server.shutdown() and urlopen(..., timeout=5.0) (L186, L192) on 127.0.0.1.",
+      "replacement": "Optionally raise loopback teardown/urlopen timeouts to 15.0s.",
+      "id": "H96"
+    },
+    {
+      "location": "tests/test_vendor_cursor_neg.py:115",
+      "file": "tests/test_vendor_cursor_neg.py",
+      "line": 115,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "severity": "benign",
+      "why_flaky": "Local HTTPServer teardown calls self.thread.join(timeout=5) after httpd.shutdown() with poll_interval=0.05.",
+      "replacement": "Optionally raise teardown join timeout to 15s.",
+      "id": "H97"
+    }
+  ],
+  "batches": [
+    {
+      "id": "batch-1-cloud-dispatch-and-clock",
+      "title": "Cloud adapter clock injection (PR #180 parity), claude dispatch script waits, and cloud review regex bounds",
+      "files": [
+        "tests/test_claude_cloud.py",
+        "tests/test_claude_cloud_dispatch_script.py",
+        "tests/test_cloud_review_delivery.py",
+        "tests/test_cursor_cloud.py"
+      ],
+      "hit_count": 28,
+      "severity_counts": {
+        "possible": 14,
+        "likely": 14
+      },
+      "hits": [
+        "tests/test_cursor_cloud.py:442",
+        "tests/test_cursor_cloud.py:751",
+        "tests/test_cursor_cloud.py:900",
+        "tests/test_cursor_cloud.py:924",
+        "tests/test_cursor_cloud.py:962",
+        "tests/test_cursor_cloud.py:979",
+        "tests/test_cursor_cloud.py:1000",
+        "tests/test_cursor_cloud.py:1168",
+        "tests/test_cursor_cloud.py:1199",
+        "tests/test_cursor_cloud.py:1460",
+        "tests/test_cursor_cloud.py:1511",
+        "tests/test_cursor_cloud.py:1545",
+        "tests/test_cursor_cloud.py:1573",
+        "tests/test_cursor_cloud.py:1905",
+        "tests/test_cursor_cloud.py:1989",
+        "tests/test_claude_cloud.py:808",
+        "tests/test_claude_cloud.py:843",
+        "tests/test_claude_cloud_dispatch_script.py:63",
+        "tests/test_claude_cloud_dispatch_script.py:95",
+        "tests/test_claude_cloud_dispatch_script.py:244",
+        "tests/test_claude_cloud_dispatch_script.py:260",
+        "tests/test_claude_cloud_dispatch_script.py:371",
+        "tests/test_claude_cloud_dispatch_script.py:394",
+        "tests/test_claude_cloud_dispatch_script.py:464",
+        "tests/test_claude_cloud_dispatch_script.py:487",
+        "tests/test_claude_cloud_dispatch_script.py:518",
+        "tests/test_claude_cloud_dispatch_script.py:557",
+        "tests/test_cloud_review_delivery.py:367"
+      ]
+    },
+    {
+      "id": "batch-2-workro-run-and-driver",
+      "title": "workro-run driver clock isolation, batch cap file-gating, and E2E/DAG timeouts",
+      "files": [
+        "tests/test_lane_caps.py",
+        "tests/test_workro_run.py",
+        "tests/test_workro_run_datalevel.py",
+        "tests/test_workro_run_guardrails.py",
+        "tests/test_workro_run_intake.py"
+      ],
+      "hit_count": 14,
+      "severity_counts": {
+        "possible": 11,
+        "likely": 3
+      },
+      "hits": [
+        "tests/test_workro_run_guardrails.py:156",
+        "tests/test_workro_run_guardrails.py:167",
+        "tests/test_workro_run_guardrails.py:194",
+        "tests/test_workro_run_guardrails.py:313",
+        "tests/test_workro_run_guardrails.py:425",
+        "tests/test_workro_run.py:82",
+        "tests/test_workro_run.py:632",
+        "tests/test_workro_run.py:677",
+        "tests/test_workro_run.py:1448",
+        "tests/test_workro_run.py:1514",
+        "tests/test_workro_run.py:1750",
+        "tests/test_workro_run_datalevel.py:366",
+        "tests/test_workro_run_intake.py:935",
+        "tests/test_lane_caps.py:437"
+      ]
+    },
+    {
+      "id": "batch-3-vm-lease-and-keyless",
+      "title": "Keyless entry concurrent acquire/timeout races, VM adapter ready-gated timeouts, and VM suite entry waits",
+      "files": [
+        "tests/test_keyless_entry.py",
+        "tests/test_suite_entry_vm.py",
+        "tests/test_suite_entry_vm_real_helper.py",
+        "tests/test_vm_adapter.py"
+      ],
+      "hit_count": 22,
+      "severity_counts": {
+        "possible": 12,
+        "likely": 10
+      },
+      "hits": [
+        "tests/test_keyless_entry.py:369",
+        "tests/test_keyless_entry.py:1034",
+        "tests/test_keyless_entry.py:1063",
+        "tests/test_keyless_entry.py:1293",
+        "tests/test_keyless_entry.py:1797",
+        "tests/test_keyless_entry.py:1827",
+        "tests/test_keyless_entry.py:2071",
+        "tests/test_keyless_entry.py:2137",
+        "tests/test_vm_adapter.py:1069",
+        "tests/test_vm_adapter.py:1121",
+        "tests/test_vm_adapter.py:1202",
+        "tests/test_vm_adapter.py:1854",
+        "tests/test_vm_adapter.py:1903",
+        "tests/test_suite_entry_vm.py:142",
+        "tests/test_suite_entry_vm.py:449",
+        "tests/test_suite_entry_vm.py:458",
+        "tests/test_suite_entry_vm.py:544",
+        "tests/test_suite_entry_vm.py:572",
+        "tests/test_suite_entry_vm.py:863",
+        "tests/test_suite_entry_vm_real_helper.py:215",
+        "tests/test_suite_entry_vm_real_helper.py:298",
+        "tests/test_suite_entry_vm_real_helper.py:360"
+      ]
+    },
+    {
+      "id": "batch-4-local-exec-and-locks",
+      "title": "Local exec, host reservations, harness guard, CLI, and run-index concurrency/wait caps",
+      "files": [
+        "tests/_helpers_accept_exec.py",
+        "tests/test_cli.py",
+        "tests/test_exec_local.py",
+        "tests/test_harness_guard.py",
+        "tests/test_host_reservations.py",
+        "tests/test_run_index.py"
+      ],
+      "hit_count": 11,
+      "severity_counts": {
+        "possible": 6,
+        "likely": 5
+      },
+      "hits": [
+        "tests/_helpers_accept_exec.py:978",
+        "tests/test_exec_local.py:1808",
+        "tests/test_exec_local.py:1861",
+        "tests/test_exec_local.py:2177",
+        "tests/test_exec_local.py:2240",
+        "tests/test_host_reservations.py:383",
+        "tests/test_host_reservations.py:644",
+        "tests/test_host_reservations.py:978",
+        "tests/test_harness_guard.py:261",
+        "tests/test_cli.py:180",
+        "tests/test_run_index.py:879"
+      ]
+    },
+    {
+      "id": "batch-5-remote-accept-and-merge",
+      "title": "Remote dispatch clock injection and process cleanup, remote suite/accept timeout races, and automerge timeout stubs",
+      "files": [
+        "tests/test_accept_remote_guard.py",
+        "tests/test_automerge.py",
+        "tests/test_remote_dispatch.py",
+        "tests/test_remote_suite.py"
+      ],
+      "hit_count": 10,
+      "severity_counts": {
+        "possible": 4,
+        "likely": 6
+      },
+      "hits": [
+        "tests/test_remote_dispatch.py:141",
+        "tests/test_remote_dispatch.py:770",
+        "tests/test_remote_dispatch.py:6581",
+        "tests/test_remote_dispatch.py:6618",
+        "tests/test_remote_dispatch.py:6649",
+        "tests/test_accept_remote_guard.py:293",
+        "tests/test_accept_remote_guard.py:482",
+        "tests/test_remote_suite.py:198",
+        "tests/test_remote_suite.py:215",
+        "tests/test_automerge.py:451"
+      ]
+    },
+    {
+      "id": "batch-6-subproc-and-regex-bounds",
+      "title": "Standalone subprocess timeout headroom and linear-time regex/scanner latency bounds",
+      "files": [
+        "tests/test_gateway_snapshot.py",
+        "tests/test_keyallow.py",
+        "tests/test_leak_scan.py",
+        "tests/test_ledger.py"
+      ],
+      "hit_count": 5,
+      "severity_counts": {
+        "likely": 3,
+        "possible": 2
+      },
+      "hits": [
+        "tests/test_gateway_snapshot.py:523",
+        "tests/test_keyallow.py:372",
+        "tests/test_ledger.py:650",
+        "tests/test_leak_scan.py:48",
+        "tests/test_leak_scan.py:184"
+      ]
+    }
+  ],
+  "skipped": [
+    {
+      "location": "tests/test_claude_cloud.py:180",
+      "file": "tests/test_claude_cloud.py",
+      "line": 180,
+      "pattern_class": "global_clock_patch",
+      "reason": "Already fixed in PR #180: _collect_clock injects monotonic_fn/sleep_fn via functools.partial on collect_cursor_cloud without patching global time."
+    },
+    {
+      "location": "tests/test_claude_cloud.py:412",
+      "file": "tests/test_claude_cloud.py",
+      "line": 412,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "reason": "Direct collect_cursor_cloud unit tests (L338-L1041) already inject deterministic fake monotonic_fn and sleep_fn callbacks."
+    },
+    {
+      "location": "tests/test_claude_cloud_dispatch_script.py:565",
+      "file": "tests/test_claude_cloud_dispatch_script.py",
+      "line": 565,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "reason": "Already fixed in PR #182: waits on recorded CLI PID exiting (_cli_running) with a generous 120s upper bound."
+    },
+    {
+      "location": "tests/test_claude_cloud_extract.py:262",
+      "file": "tests/test_claude_cloud_extract.py",
+      "line": 262,
+      "pattern_class": "product_timeout_race",
+      "reason": "CLAUDE_FAKE_MODE='hang' sleeps 8s against DISPATCH_CLAUDE_TIMEOUT_SEC='1'; 8s strictly exceeds 1s so rc=124 is deterministic."
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:1091",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 1091,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "reason": "Passes sleep_fn=lambda _: None with generous wait_timeout_s=60 against an already-pushed local bare remote (finishes in 2 polls)."
+    },
+    {
+      "location": "tests/test_cursor_cloud.py:1121",
+      "file": "tests/test_cursor_cloud.py",
+      "line": 1121,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "reason": "Calls collect_cursor_cloud directly with injected sleep_fn=slp and monotonic_fn=mono (same at L1146)."
+    },
+    {
+      "location": "tests/test_cloud_review_delivery.py:628",
+      "file": "tests/test_cloud_review_delivery.py",
+      "line": 628,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "reason": "Review collect tests (L628, L823, L831, L835) already inject fake sleep_fn and monotonic_fn."
+    },
+    {
+      "location": "tests/test_remote_dispatch.py:1510",
+      "file": "tests/test_remote_dispatch.py",
+      "line": 1510,
+      "pattern_class": "product_timeout_race",
+      "reason": "wait_timeout_s=0.2 against FAKE_SLEEP='5': 5s sleep strictly outlasts 0.2s timeout so collect_timeout always triggers."
+    },
+    {
+      "location": "tests/test_remote_dispatch.py:4176",
+      "file": "tests/test_remote_dispatch.py",
+      "line": 4176,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "reason": "Orca collect deadline tests (L4176-L6296) inject deterministic monotonic and sleep callbacks."
+    },
+    {
+      "location": "tests/test_remote_dispatch.py:6628",
+      "file": "tests/test_remote_dispatch.py",
+      "line": 6628,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "reason": "proc.wait(timeout=0.2) (and L6631) asserts a trap-TERM infinite loop ignores SIGTERM; process never exits on its own so TimeoutExpired is deterministic."
+    },
+    {
+      "location": "tests/test_remote_review.py:489",
+      "file": "tests/test_remote_review.py",
+      "line": 489,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "reason": "Injects deterministic sleep and monotonic callbacks directly into collect_remote (also L544)."
+    },
+    {
+      "location": "tests/test_vm_adapter.py:177",
+      "file": "tests/test_vm_adapter.py",
+      "line": 177,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "reason": "_timeout_on_ready is already a deterministic selector helper gated on ready_path.exists()."
+    },
+    {
+      "location": "tests/test_vm_adapter.py:593",
+      "file": "tests/test_vm_adapter.py",
+      "line": 593,
+      "pattern_class": "concurrent_outcome_race",
+      "reason": "Concurrent release test uses Barrier(2, timeout=30) and join(timeout=30) on an in-process atomic flag on LeaseResult; outcome ['released', 'unknown'] is deterministic."
+    },
+    {
+      "location": "tests/test_vm_lease_scenarios.py:162",
+      "file": "tests/test_vm_lease_scenarios.py",
+      "line": 162,
+      "pattern_class": "concurrent_outcome_race",
+      "reason": "CapSimulatingEntry claims slots via atomic os.mkdir with no lock-timeout error path or concurrent releases; 2 leased + 3 cooling_down is deterministic."
+    },
+    {
+      "location": "tests/test_suite_entry_vm.py:466",
+      "file": "tests/test_suite_entry_vm.py",
+      "line": 466,
+      "pattern_class": "product_timeout_race",
+      "reason": "WORKRO_VM_PRECREATE_WAIT_SECS='30' strictly exceeds timeout_arg='1', so exit 124 with empty lease log is deterministic."
+    },
+    {
+      "location": "tests/test_automerge.py:466",
+      "file": "tests/test_automerge.py",
+      "line": 466,
+      "pattern_class": "concurrent_outcome_race",
+      "reason": "automerge._RUN_LOCK serializes both ThreadPoolExecutor tasks and sets stop under _RUN_LOCK before releasing (also L481), so outcomes are deterministic."
+    },
+    {
+      "location": "tests/test_cli.py:201",
+      "file": "tests/test_cli.py",
+      "line": 201,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "reason": "second.result(timeout=0.15) runs while first holds the ledger lock blocked on release_first, so TimeoutError is deterministic."
+    },
+    {
+      "location": "tests/test_gateway_snapshot.py:510",
+      "file": "tests/test_gateway_snapshot.py",
+      "line": 510,
+      "pattern_class": "product_timeout_race",
+      "reason": "gw_slow sleeps 5s against timeout_s=0.15; 5s strictly exceeds 0.15s so error=='timeout' is deterministic."
+    },
+    {
+      "location": "tests/test_keyallow.py:400",
+      "file": "tests/test_keyallow.py",
+      "line": 400,
+      "pattern_class": "product_timeout_race",
+      "reason": "slow_script runs 'sleep 2' against timeout=0.05; 2s strictly exceeds 0.05s so None return is deterministic."
+    },
+    {
+      "location": "tests/test_host_reservations.py:646",
+      "file": "tests/test_host_reservations.py",
+      "line": 646,
+      "pattern_class": "product_timeout_race",
+      "reason": "lock_timeout_s=0.05 runs while holder holds LOCK_EX until release_q.put('go'), so reservation_lock_timeout is deterministic."
+    },
+    {
+      "location": "tests/test_ledger.py:606",
+      "file": "tests/test_ledger.py",
+      "line": 606,
+      "pattern_class": "concurrent_outcome_race",
+      "reason": "Multi-process atomic append tests (L606, L628) use unbounded p.join() and flock-serialized ledger writes."
+    },
+    {
+      "location": "tests/test_remote_adapter.py:413",
+      "file": "tests/test_remote_adapter.py",
+      "line": 413,
+      "pattern_class": "product_timeout_race",
+      "reason": "exec sleep 5 against timeout=0.15 (also L703 watch_hang): 5s strictly exceeds 0.15s so unknown mapping is deterministic."
+    },
+    {
+      "location": "tests/test_remote_adapter.py:545",
+      "file": "tests/test_remote_adapter.py",
+      "line": 545,
+      "pattern_class": "concurrent_outcome_race",
+      "reason": "register_handle uses atomic mkstemp+os.link, so 1 True and 15 False across 16 concurrent calls is deterministic."
+    },
+    {
+      "location": "tests/test_run_index.py:771",
+      "file": "tests/test_run_index.py",
+      "line": 771,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "reason": "Concurrent index worker test uses explicit READY/GO pipe handshake and generous communicate(timeout=60)."
+    },
+    {
+      "location": "tests/test_scheduler.py:512",
+      "file": "tests/test_scheduler.py",
+      "line": 512,
+      "pattern_class": "concurrent_outcome_race",
+      "reason": "Two spawned processes race flock-serialized Scheduler.claim with unbounded p.join(); strictly 1 ok and 1 err is deterministic."
+    },
+    {
+      "location": "tests/test_workro_run.py:733",
+      "file": "tests/test_workro_run.py",
+      "line": 733,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "reason": "Seeds review-state started=time.time()-721 against 720s 12-minute budget; wall clock only advances so expiry is deterministic."
+    },
+    {
+      "location": "tests/test_workro_run.py:2329",
+      "file": "tests/test_workro_run.py",
+      "line": 2329,
+      "pattern_class": "product_timeout_race",
+      "reason": "wait_timeout_s=0.2 against FAKE_SLEEP='5': 5s sleep strictly exceeds 0.2s so collect_timeout always triggers."
+    },
+    {
+      "location": "tests/test_workro_run_guardrails.py:442",
+      "file": "tests/test_workro_run_guardrails.py",
+      "line": 442,
+      "pattern_class": "product_timeout_race",
+      "reason": "'--timeout 5' (also L559) runs wholly in-process with fake_sh and mocked collect_local (no real subprocesses; finishes in milliseconds)."
+    },
+    {
+      "location": "tests/_helpers_readings_boundary.py:329",
+      "file": "tests/_helpers_readings_boundary.py",
+      "line": 329,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "reason": "Generous 10-60s subprocess safety caps on fast local commands (also test_deploy_gate.py:107, test_graph_refill_cases.py:558, test_prompt_tail.py:319, test_vendor_cloud_return.py:90, test_vendor_legacy_smoke.py:2083, test_vendor_wait_ask.py:212); not used as correctness bounds."
+    },
+    {
+      "location": "tests/_helpers_cli_run.py:29",
+      "file": "tests/_helpers_cli_run.py",
+      "line": 29,
+      "pattern_class": "wall_clock_wait_or_bound",
+      "reason": "datetime.now(timezone.utc) stamps fresh snapshot taken_at/date well inside staleness windows (also cli_harness.py:173, test_cli_route_egress.py:24, test_model_info.py:31, test_model_lineage.py:483, test_replay_scenarios.py:679)."
+    }
+  ]
+}
