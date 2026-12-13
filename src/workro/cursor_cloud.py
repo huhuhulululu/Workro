@@ -24,7 +24,8 @@ _HTTP_CODE_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,64}\Z", re.ASCII)
 _AGENT_ID_RE, _BARE_UNINVOLVED_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"), re.compile(r"^不涉及[：:，,。；;、\s-]*$")
 _EXIT_REASONS: Mapping[int, str] = {2: "cursor_cloud_env", 3: "cursor_cloud_quota", 4: "cursor_cloud_auth", 5: "cursor_cloud_http", 6: "cursor_cloud_not_json", 7: "cursor_cloud_missing_id", 8: "cursor_cloud_rate_limit", 9: "cursor_cloud_network", 64: "cursor_cloud_usage", 65: "cursor_cloud_secret_shape", 66: "cursor_cloud_egress_gate"}
 _RETRYABLE_CODES, _SYS_SYMLINKS = frozenset({8}), frozenset({"/tmp", "/var", "/etc"})
-_ENV_ALLOW = frozenset({"PATH", "HOME", "TMPDIR", "WORKRO_CONFIG_DIR", "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME"})
+# Claude CLI uses USER to locate the subscription login in the macOS Keychain.
+_ENV_ALLOW = frozenset({"PATH", "HOME", "USER", "TMPDIR", "WORKRO_CONFIG_DIR", "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME"})
 _valid_poll_s, _valid_sha = (lambda v: type(v) in (int, float) and math.isfinite(v) and 0 < v <= 3600.0), (lambda raw: s if (s := accept._normalize_git_sha(raw)) and s.strip("0") else None)
 _valid_agent_id = lambda v: type(v) is str and ".." not in v and bool(_AGENT_ID_RE.fullmatch(v)) and not exec_local._contains_sensitive_ledger_value(v)
 _valid_cursor_model = lambda m: exec_local._is_canonical_str(m) and m.lower().startswith(("composer", "grok")) and "fast" not in m.lower()
