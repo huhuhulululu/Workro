@@ -1021,17 +1021,14 @@ def _prefetch_agy_parent_origin(cfg: Mapping[str, Any], base: Optional[str], tim
     return None
 
 
-def _check_remote_worktree(cfg: Mapping[str, Any], timeout: float, runner, *, expected_digest: Optional[str] = None, base: Optional[str] = None, check_rules: bool = True) -> Tuple[Optional[str], Optional[str]]:
+def _run_remote_worktree_preflight(cfg: Mapping[str, Any], timeout: float, runner, *, rules_command: str = "") -> Tuple[Optional[str], Optional[str]]:
     selector, host = cfg["worktree"], cfg["host"]
     path = _selector_path(selector)
     if not path.startswith("/"):
         return None, rule_bundle.RULES_UNVERIFIABLE_REMOTE_SELECTOR_REASON
     command = (f"cd -P {shlex.quote(path)} 2>/dev/null || exit 41; top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 41; " '[ "$PWD" = "$top" ] || exit 41')
-    if check_rules:
-        use_sha = rule_bundle.is_hex40_sha(base)
-        if not (base is None or use_sha or (isinstance(base, str) and _valid_tok(base) and _SAFE_REMOTE_BASE_RE.fullmatch(base))):
-            return None, "invalid_remote_base"
-        command += "; " + rule_bundle.remote_worktree_rules_shell_check(**({"base_sha": base} if use_sha else {}))
+    if rules_command:
+        command += "; " + rules_command
     if host is not None and not _HOST_ALIAS_RE.fullmatch(host):
         return None, "invalid_remote_host"
     argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, command] if host is not None else ["sh", "-c", command]
@@ -1043,6 +1040,19 @@ def _check_remote_worktree(cfg: Mapping[str, Any], timeout: float, runner, *, ex
         return None, mapped
     if rc != 0:
         return None, "remote_worktree_preflight_failed"
+    return stdout, None
+
+
+def _check_remote_worktree(cfg: Mapping[str, Any], timeout: float, runner, *, expected_digest: Optional[str] = None, base: Optional[str] = None, check_rules: bool = True) -> Tuple[Optional[str], Optional[str]]:
+    rules_command = ""
+    if check_rules:
+        use_sha = rule_bundle.is_hex40_sha(base)
+        if not (base is None or use_sha or (isinstance(base, str) and _valid_tok(base) and _SAFE_REMOTE_BASE_RE.fullmatch(base))):
+            return None, "invalid_remote_base"
+        rules_command = rule_bundle.remote_worktree_rules_shell_check(**({"base_sha": base} if use_sha else {}))
+    stdout, preflight_err = _run_remote_worktree_preflight(cfg, timeout, runner, rules_command=rules_command)
+    if preflight_err:
+        return None, preflight_err
     if not check_rules:
         if not isinstance(expected_digest, str) or not rule_bundle._DIGEST.fullmatch(expected_digest):
             return None, rule_bundle.RULES_UNREADABLE_REASON
@@ -1944,6 +1954,9 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
                 return _done(dispatch, "rejected", base_err or "missing_base_sha")
             dispatch, eff_base = updated_dispatch, pinned_base
         if placement == "agy_cloud":
+            _, preflight_err = _run_remote_worktree_preflight(cfg, float(eff_timeout), runner)
+            if preflight_err:
+                return _done(dispatch, "rejected", preflight_err)
             fetch_err = _prefetch_agy_parent_origin(cfg, None if is_rework else eff_base, float(eff_timeout), runner)
             if fetch_err:
                 return _done(dispatch, "rejected", fetch_err)
