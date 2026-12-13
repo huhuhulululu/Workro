@@ -518,15 +518,21 @@ def _validate_db_files(sess_fd: int, *, chmod_0600: bool = False) -> None:
     euid = os.geteuid()
     for fname in ("state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"):
         try:
+            st = os.stat(fname, dir_fd=sess_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != euid:
+            raise OSError(f"invalid state db file: {fname}")
+        if not chmod_0600 or stat.S_IMODE(st.st_mode) == 0o600:
+            continue
+        try:
             fd = os.open(fname, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=sess_fd)
         except FileNotFoundError:
             continue
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != euid:
-                raise OSError(f"invalid state db file: {fname}")
-            if chmod_0600:
-                os.fchmod(fd, 0o600)
+            if not os.path.samestat(os.fstat(fd), st):
+                raise OSError(f"state db file replaced: {fname}")
+            os.fchmod(fd, 0o600)
         finally:
             os.close(fd)
 
@@ -604,7 +610,7 @@ def _set_db_busy_timeout(conn: sqlite3.Connection, deadline: float) -> None:
 
 
 def _open_state_db(sess_fd: int, sess_path: Path, deadline: float) -> sqlite3.Connection:
-    _validate_db_files(sess_fd)
+    _validate_db_files(sess_fd, chmod_0600=True)
     try:
         db_fd = os.open("state.sqlite3", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=sess_fd)
     except FileExistsError:
@@ -625,6 +631,12 @@ def _open_state_db(sess_fd: int, sess_path: Path, deadline: float) -> sqlite3.Co
         conn.row_factory = sqlite3.Row
         try:
             _verify_db_inode(conn, sess_fd, sess_path, expected_stat, before_fds)
+            # PRAGMA database_list reads connection metadata. Close the inode
+            # check fd before the statements below take any SQLite locks.
+            # Closing any fd for a database or -shm inode drops this process's
+            # POSIX locks on that inode, including those held by SQLite.
+            os.close(db_fd)
+            db_fd = None
             while True:
                 _set_db_busy_timeout(conn, deadline)
                 try:
@@ -654,13 +666,14 @@ def _open_state_db(sess_fd: int, sess_path: Path, deadline: float) -> sqlite3.Co
                         time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
                         continue
                     raise
-            _validate_db_files(sess_fd, chmod_0600=True)
+            _validate_db_files(sess_fd)
             return conn
         except BaseException:
             conn.close()
             raise
     finally:
-        os.close(db_fd)
+        if db_fd is not None:
+            os.close(db_fd)
 
 
 @contextmanager
