@@ -529,6 +529,11 @@ class WorkroRunDriverTests(unittest.TestCase):
             handover = db["handovers"][review]
             self.assertEqual((handover["review_role"], handover["writer_node"]["id"]), (role, writer))
             self.assertEqual(db["routed"][review]["family"], family)
+            template_line = next(line for line in db["specs"][review].splitlines() if line.startswith("Copy this exact five-key"))
+            template = json.loads(template_line.split(": ", 1)[1])
+            self.assertEqual(set(template), accept.VERDICT_EXACT_KEYS)
+            self.assertEqual((template["repo"], template["base"], template["tip"]), (REPO_KEY, self.base_sha, TIP_SHA))
+            self.assertIsInstance(template["verdict"], str)
 
     def test_high_risk_no_rework_refuses_secondary_rejection(self):
         self._write_stubs(workro_overrides={"review_verdicts": {"blind_secondary": "reject: secondary finding"}})
@@ -560,6 +565,8 @@ class WorkroRunDriverTests(unittest.TestCase):
         self.assertIn("needs_human: review stop-loss elapsed", result.stderr)
         self.assertLess(time.monotonic() - start, 15)
         self.assertTrue((self.poll_dir / "primary-waiting").exists())
+        state = json.loads((self.state_dir / "runs" / "t1" / "review-state.json").read_text())
+        self.assertEqual(state["status"], "needs_human")
         calls = self._read_log(self.workro_log)
         self.assertIn(["report", "t1-rev-blind_secondary"], [c[:2] for c in calls])
         self.assertNotIn(["report", "t1-rev-blind_primary"], [c[:2] for c in calls])
@@ -1150,9 +1157,7 @@ class WorkroRunDriverTests(unittest.TestCase):
 
     def test_driver_within_380_line_hard_budget(self) -> None:
         lines = DRIVER.read_text(encoding="utf-8").splitlines()
-        # Keep the method name used by the routing test harness. The driver also owns the
-        # concurrent review gate, bounded subprocess lifecycle, and persisted review stop-loss.
-        self.assertLessEqual(len(lines), 575, f"bin/workro-run exceeded the 575-line budget: {len(lines)}")
+        self.assertLessEqual(len(lines), 380, f"bin/workro-run exceeded the 380-line budget: {len(lines)}")
 
 
 REAL_E2E_ORCA_TEMPLATE = '''#!{python}
@@ -1726,16 +1731,27 @@ raise SystemExit(cli.main(args))
                     f"*attempt-2*) export FAKE_WAIT_COMMIT={next_tip} FAKE_BRANCH={next_branch} ;;\n" +
                     f"esac\nexec {shlex.quote(str(FAKE_AGY_DISPATCH))} \"$@\"\n")
         orca_doc = json.loads(self.orca_state.read_text())
+        shared = {"location": "note.txt:1", "invariant": "Preserve the record terminator",
+                  "reproducer": "Read an empty record and observe that its terminator is missing"}
+        primary = json.dumps({"findings": [shared, {"location": "note.txt:2", "invariant": "first finding", "reproducer": "First fixture"}]})
+        secondary = json.dumps({"findings": [{**shared, "category": "baseline speculation"},
+                                             {"location": "note.txt:3", "invariant": "second finding", "reproducer": "Second fixture"}]})
         diff, _, err = accept.compute_diff_sha256(self.tmp / f"child-{next_branch.replace('/', '_')}", self.base_sha, next_tip)
         self.assertIsNone(err)
         self.orca_state.write_text(json.dumps(dict(orca_doc, diff_by_tip={next_tip: diff},
-                                                  decisions=["reject: first finding", "reject: second finding", "approve", "approve"])))
+                                                  decisions=[primary, secondary, "approve", "approve"])))
         process = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
         self.assertEqual(process.returncode, 0, process.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
-        rejection = next(ev for ev in events if ev.get("reason") == "review_rework")
+        rejections = [ev for ev in events if ev.get("reason") == "review_rework"]
+        self.assertEqual(len(rejections), 1)
+        rejection = rejections[0]
         from workro import dispatch
-        _, findings = dispatch.resume_rework(str(self.state_dir), rejection)
+        _, findings = accept.resume_review_rework(str(self.state_dir), rejection)
+        self.assertEqual(findings.count(shared["invariant"]), 1)
+        dispatch_calls = [args for args in self._parse_dispatch_calls() if args[0] != "wait"]
+        rework_prompt = Path(dispatch_calls[1][dispatch_calls[1].index("--prompt-file") + 1]).read_text()
+        self.assertEqual(rework_prompt.count(shared["invariant"]), 1)
         self.assertIn("first finding", findings)
         self.assertIn("second finding", findings)
         for path in ("verdict.json", "../outside/verdict.json", str(self.tmp / "outside/verdict.json")):
