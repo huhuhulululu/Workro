@@ -2868,6 +2868,20 @@ class CliRoutePlacementConstraintTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(rows[0]["decision"]["lane_id"], "instabox-vm")
         self.assertNotIn("model", Ledger(self.state).read_events()[-1])
 
+    def test_route_records_epoch_timestamp(self):
+        self._configure_multi_lane()
+        self.intake_plan_claim()
+        instant = datetime(2026, 12, 13, 12, tzinfo=timezone.utc)
+        snapshot = {**self._snapshot(), "taken_at": instant.isoformat()}
+        with patch.object(cli, "datetime", wraps=datetime) as clock, patch.object(self, "_snapshot", return_value=snapshot):
+            clock.now.return_value = instant
+            code, rows, err = self._route_with("impl-1")
+
+        self.assertEqual(code, 0, (rows, err))
+        event = Ledger(self.state).read_events()[-1]
+        self.assertEqual(event["type"], "route")
+        self.assertEqual(event.get("timestamp"), instant.timestamp())
+
     def test_route_placement_flag_overrides_default_writer_ranking(self):
         self._configure_multi_lane()
         self.intake_plan_claim()

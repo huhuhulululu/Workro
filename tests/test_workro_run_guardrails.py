@@ -6,6 +6,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -169,6 +170,50 @@ class BatchGuardrailTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 1)
                 self.assertEqual(shell2.call_count, 1)
                 self.assertIn(expected_text, err.getvalue())
+
+    def test_batch_writer_submits_while_peer_waits_on_dispatch_capacity(self):
+        (self.root / "task.txt").write_text("Implement fixture change.\n")
+        (self.root / "limits.json").write_text(json.dumps({
+            "local_workers": {"value": [1, 1]},
+            "plane_caps": {"value": {"remote": 1, "local": 1, "cloud": 1, "vm": 1}},
+        }))
+        self.args.extend(("--run-id", "batch", "--base-sha", "a" * 40,
+                          "--scope-check-off", "--timeout", "2"))
+        first, second = "batch-1-impl", "batch-2-impl"
+        first_at_cap, second_submitted = threading.Event(), threading.Event()
+        placements, submits = {first: "remote-a", second: "local"}, []
+
+        def fake_sh(cmd, env, cwd=None, timeout=None):
+            step = cmd[3]
+            rc, payload = 0, {"ok": True}
+            if step == "next":
+                target = env["WORKRO_NEXT_NODE"]
+                if target == second:
+                    self.assertTrue(first_at_cap.wait(5), "first writer never hit the dispatch cap")
+                payload = {"claimable": True, "node": target, "attempt": 1}
+            elif step == "route":
+                payload = {"decision": {"placement": placements[cmd[4]]}}
+            elif step == "dispatch":
+                nid = cmd[4]
+                # Keep the remote slot occupied until the local writer submits.
+                if nid == first and not second_submitted.is_set():
+                    first_at_cap.set()
+                    rc, payload = 1, {"dispatched": False, "dispatch_outcome": "refused", "reason": "workro_inflight_cap"}
+                else:
+                    submits.append((nid, placements[nid]))
+                    if nid == second:
+                        second_submitted.set()
+                    payload = {"status": "submitted", "dispatch_id": nid}
+            elif step == "collect":
+                rc, payload = 1, {"reason": "fixture stops after submit"}
+            return subprocess.CompletedProcess(cmd, rc, json.dumps(payload), "")
+
+        preflight = Mock(return_value=("orca", "git", str(self.root), "https://example.invalid/r.git", ["true"], None, None))
+        with patch.dict(self.driver, {"sh": fake_sh, "preflight": preflight,
+                                      "collect_local": Mock(side_effect=SystemExit("fixture stops after submit"))}):
+            err = self.run_batch([{"verify": ["true"]}, {"verify": ["true"]}], 1)
+        self.assertTrue(first_at_cap.is_set(), err)
+        self.assertEqual(submits, [(second, "local"), (first, "remote-a")], err)
 
     def test_no_legal_candidate_waits_when_any_exclusion_is_inflight_cap(self):
         plane = {

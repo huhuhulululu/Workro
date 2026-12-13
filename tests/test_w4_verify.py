@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import unittest
 
 from workro import ledger as workro_ledger
+from workro import plan_check
 from workro import w4_verify
 
 REPO_ROOT = Path(os.path.realpath(__file__)).parent.parent
@@ -1142,6 +1143,115 @@ class W4VerifyTests(unittest.TestCase):
 
     # --- I5 failing and route-fallback cases ---
 
+    def _run_without_ci_or_deploy_for_t06(self):
+        manifest = _load_example_manifest()
+        events, ci, deploy = self._build_run(manifest)
+        task_id = "w4-t06"
+        ci = [record for record in ci if record["task_id"] != task_id]
+        deploy[0]["included_tasks"].remove(task_id)
+        merge = next(row for row in events if row["graph"] == task_id and row["type"] == "merge")
+        deploy[0]["included_commits"].remove(merge["commit"])
+        events = [row for row in events if row["graph"] != task_id or row["type"] not in ("pr_opened", "merge")]
+        return manifest, events, ci, deploy
+
+    def _assert_t06_has_no_vm_exemption(self, report):
+        self.assertEqual(report["invariants"]["I5"]["reason"], "missing_task_ci_record", report["invariants"]["I5"])
+        self.assertEqual(report["invariants"]["I6"]["reason"], "missing_deploy_task_coverage", report["invariants"]["I6"])
+
+    def test_later_implement_revision_requires_ci_and_deploy_after_vm_accept(self) -> None:
+        manifest, events, ci, deploy = self._run_without_ci_or_deploy_for_t06()
+        writer = "w4-t06-impl"
+        submit = next(row for row in events if row["node"] == writer and row["type"] == "submit")
+        start = submit["timestamp"]
+        vm = {**submit, "node_type": "vm_accept", "placement": "vm", "sample_ref": "vm-accept-t06"}
+        vm_receipt = {
+            **vm, "type": "receipt", "state": "completed", "status": "completed",
+            "exit_code": 0, "timestamp": start + 1,
+        }
+        for row in events:
+            if row["node"] == writer and row["type"] in ("submit", "receipt", "accept"):
+                row.update(attempt=2, fence=2)
+        submit["timestamp"] = start + 2
+        index = events.index(submit)
+        events[index:index] = [vm, vm_receipt]
+        path = self._write_ledger("vm-then-implement.jsonl", events)
+
+        report = self._verify(manifest, path, ci, deploy)
+        for invariant in ("I1", "I2", "I3", "I4"):
+            self.assertTrue(report["invariants"][invariant]["passed"], report["invariants"][invariant])
+        self._assert_t06_has_no_vm_exemption(report)
+        metadata_path = path.with_name("run-metadata.json")
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        del metadata["ci_run_map"]["w4-t06"]
+        self._write_json(metadata_path.name, metadata)
+        i5 = self._verify(manifest, path, ci, deploy)["invariants"]["I5"]
+        self.assertEqual(i5["reason"], "invalid_ci_run_map", i5)
+
+    def test_only_unrejected_vm_completion_with_integer_zero_is_exempt(self) -> None:
+        for name, exit_code, placement, rejected in (
+            ("valid", 0, "vm", False),
+            ("rejected", 0, "vm", True),
+            ("false", False, "vm", False),
+            ("true", True, "vm", False),
+            ("float", 0.0, "vm", False),
+            ("string", "0", "vm", False),
+            ("non-vm", 0, "local", False),
+        ):
+            with self.subTest(name=name):
+                manifest, events, ci, deploy = self._run_without_ci_or_deploy_for_t06()
+                task_id = "w4-t06"
+                events = [
+                    row for row in events if row["graph"] != task_id or (
+                        row["node"] == f"{task_id}-impl" and row["type"] in ("handover", "submit", "receipt")
+                    )
+                ]
+                vm_events = {row["type"]: row for row in events if row["graph"] == task_id}
+                submit, receipt = vm_events["submit"], vm_events["receipt"]
+                for row in (submit, receipt):
+                    row.update(node_type="vm_accept", placement=placement)
+                receipt["exit_code"] = exit_code
+                if rejected:
+                    events.insert(events.index(receipt) + 1, {
+                        "type": "reject", "graph": task_id, "node": receipt["node"],
+                        "attempt": 1, "fence": 1, "timestamp": receipt["timestamp"] + 1,
+                    })
+                path = self._write_ledger(f"vm-{name}.jsonl", events)
+                if name == "valid":
+                    metadata_path = path.with_name("run-metadata.json")
+                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                    for run_id in ("ci-106", "ci-101", False):
+                        metadata["ci_run_map"][task_id] = run_id
+                        self._write_json(metadata_path.name, metadata)
+                        i5 = self._verify(manifest, path, ci, deploy)["invariants"]["I5"]
+                        self.assertEqual(i5["reason"], "invalid_ci_run_map", i5)
+                    del metadata["ci_run_map"][task_id]
+                    self._write_json(metadata_path.name, metadata)
+                report = self._verify(manifest, path, ci, deploy)
+                if name == "valid":
+                    for invariant in ("I5", "I6"):
+                        self.assertTrue(report["invariants"][invariant]["passed"], report["invariants"][invariant])
+                else:
+                    self._assert_t06_has_no_vm_exemption(report)
+
+    def test_i5_checks_the_run_id_of_an_optional_vm_binding(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci, deploy = self._build_run(manifest)
+        task_id = "w4-t06"
+        writer = f"{task_id}-impl"
+        events = [row for row in events if row["graph"] != task_id or (
+            row["node"] == writer and row["type"] in ("handover", "submit", "receipt", "pr_opened")
+        )]
+        for row in events:
+            if row["node"] == writer and row["type"] in ("submit", "receipt"):
+                row.update(node_type="vm_accept", placement="vm")
+        path = self._write_ledger("optional-vm-ci.jsonl", events)
+        i5 = self._verify(manifest, path, ci, deploy)["invariants"]["I5"]
+        self.assertTrue(i5["passed"], i5)
+        record = next(row for row in ci if row["task_id"] == task_id)
+        record["run_id"] = "forged-ci-run"
+        i5 = self._verify(manifest, path, ci, deploy)["invariants"]["I5"]
+        self.assertEqual(i5["reason"], "ci_pr_head_run_mismatch", i5)
+
     def test_i5_passes_with_route_quota_exclusion_fallback(self) -> None:
         manifest = _load_example_manifest()
         events, ci_records, deploy_records = self._build_run(
@@ -1157,6 +1267,40 @@ class W4VerifyTests(unittest.TestCase):
             report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"][0]["kind"],
             "route_quota_exclusion",
         )
+
+    def test_i5_fails_on_route_exclusion_without_timestamp(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci, deploy = self._build_run(manifest, quota_fallback_kind="route_excluded")
+        route = next(event for event in events if event["type"] == "route")
+        route.pop("timestamp")
+
+        report = self._verify(manifest, self._write_ledger("untimed-route.jsonl", events), ci, deploy)
+        self.assertFalse(report["invariants"]["I5"]["passed"])
+        self.assertEqual(report["invariants"]["I5"]["reason"], "missing_zero_quota_fallback")
+
+    def test_i5_rejects_ci_evidence_without_observed_run_ids(self) -> None:
+        manifest = _load_example_manifest()
+        for supply_spec_run_id in (False, True):
+            with self.subTest(supply_spec_run_id=supply_spec_run_id):
+                events, ci, deploy = self._build_run(manifest, batch_nodes=True)
+                ledger_path = self._write_ledger(
+                    f"ci-spec-{supply_spec_run_id}/ledger.jsonl", events, write_metadata=False,
+                )
+                entries = {}
+                for index, (task, record) in enumerate(zip(manifest["tasks"], ci), 1):
+                    # Match the old planner's guessed ID, or a forged ID supplied by the spec.
+                    run_id = 9000 + index if supply_spec_run_id else f"run-fixture-{index}-ci"
+                    record["run_id"] = run_id
+                    spec = {"ci_run_id": run_id} if supply_spec_run_id else {}
+                    entries[task["id"]] = (index, None, spec)
+                history = workro_ledger.Ledger(str(ledger_path.parent))
+                plan_check.record_manifest_nodes(history, "run-fixture", entries)
+
+                report = self._verify(manifest, ledger_path, ci, deploy)
+                self.assertFalse(report["invariants"]["I5"]["passed"])
+                self.assertEqual(report["invariants"]["I5"]["reason"], "invalid_ci_run_map")
+                metadata = json.loads((ledger_path.parent / "run-metadata.json").read_text(encoding="utf-8"))
+                self.assertNotIn("ci_run_map", metadata)
 
     def test_i5_fails_without_zero_quota_fallback(self) -> None:
         manifest = _load_example_manifest()

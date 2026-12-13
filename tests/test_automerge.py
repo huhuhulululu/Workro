@@ -107,13 +107,16 @@ class AutoMergeTests(unittest.TestCase):
     def _restore_remote_suite(self):
         automerge.remote_suite = self._orig_rs
 
-    def _stub_remote_suite(self, tree_sha, *, repo_path, config_dir=None, runner=None, timeout_s=None):
+    def _stub_remote_suite(self, tree_sha, *, repo_path, config_dir=None, runner=None, timeout_s=None, on_complete=None):
         files = sorted(self.git("-C", str(repo_path), "ls-tree", "-r", "--name-only", tree_sha).splitlines())
         self.suite_calls.append({"tree_sha": tree_sha, "repo_path": str(repo_path), "config_dir": str(config_dir), "timeout_s": timeout_s, "files": files})
         with self.log.open("a", encoding="utf-8") as fh:
             fh.write(f"remote_suite {','.join(files)}\n")
         if self.suite_hook is not None:
             self.suite_hook(tree_sha, repo_path, config_dir)
+        if on_complete is not None and self.suite_result[0] != "refused":
+            on_complete({"run_id": "fixture-ci-run", "tree_sha": tree_sha, "status": self.suite_result[0],
+                         "started_at": 20, "completed_at": 22})
         return self.suite_result
 
     def advance_remote_main(self):
@@ -152,14 +155,14 @@ class AutoMergeTests(unittest.TestCase):
 
     def run_merge(self, tip, branch="feature", risk="small", env=None, base=None,
                   base_branch="main", git_cmd="git", number=42, stop=None,
-                  repo="owner/repo", remote_options=None, use_ledger=False, node="n1"):
+                  repo="owner/repo", remote_options=None, use_ledger=False, node="n1", on_ci_complete=None):
         use_env = self.env if env is None else env
         ro = (lambda tmp: ([], use_env, None)) if remote_options is None else remote_options
         return automerge.merge_if_enabled(
             self.config, repo, base_branch, branch,
             self.base if base is None else base, tip, number, risk,
             git_cmd, str(self.remote), use_env, ro, stop,
-            ledger=self.ledger if use_ledger else None, node=node if use_ledger else None,
+            ledger=self.ledger if use_ledger else None, node=node if use_ledger else None, on_ci_complete=on_ci_complete,
         )
 
     def calls(self):
@@ -487,8 +490,12 @@ class AutoMergeTests(unittest.TestCase):
     def test_main_moving_during_suite_before_merge_and_during_merge(self):
         tip = self.tip()
         self.suite_hook = lambda *_a: self.advance_remote_main()
-        self.assertIn("main moved", self.run_merge(tip))
+        records = []
+        self.assertIn("main moved", self.run_merge(tip, on_ci_complete=records.append))
         self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(records, [{"run_id": "fixture-ci-run", "tree_sha": self.suite_calls[0]["tree_sha"],
+                                    "status": "passed", "started_at": 20, "completed_at": 22,
+                                    "head_sha": tip, "pr_number": 42, "repo": "owner/repo"}])
 
         self.suite_hook = None
         self.log.unlink()
@@ -511,6 +518,13 @@ class AutoMergeTests(unittest.TestCase):
         self.assertIn(cur_main, reason)
         self.assertIn(parent, reason)
         self.assertIn("earlier auto-merge failed", self.run_merge(tip3, "race2", stop=stop))
+
+    def test_ci_recording_failure_stops_before_merge(self):
+        def fail_record(_run):
+            raise OSError("fixture write failed")
+
+        self.assertEqual(self.run_merge(self.tip(), on_ci_complete=fail_record), "auto_merge_ci_recording_failed")
+        self.assertEqual([line.split()[0] for line in self.calls()], ["remote_suite"])
 
     def test_base_ancestor_merge_base_empty_diff_and_merge_refusal(self):
         c1 = self.tip("src/workro/accept.py", "two-step")

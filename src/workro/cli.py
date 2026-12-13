@@ -892,7 +892,10 @@ def main(argv=None, runner=None, gateway_runner=None):
                     if family is None or family != result.get("family"): return _route_excluded("no_legal_candidate")
                 fields = ("placement", "agent", "single_legal_candidate")
                 if not model_free: fields += ("model", "effort", "account", "family")
-                event = {"type": "route", "node": args.node_id, **{key: result[key] for key in fields}, "reason": "routed"}
+                event = {
+                    "type": "route", "node": args.node_id, "timestamp": instant.timestamp(),
+                    **{key: result[key] for key in fields}, "reason": "routed",
+                }
                 if "launch_model" in result: event["launch_model"] = result["launch_model"]
                 lane_id = result.get("lane_id")
                 if isinstance(lane_id, str) and lane_id.strip(): event["lane"] = lane_id.strip()

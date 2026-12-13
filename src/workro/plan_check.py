@@ -15,6 +15,7 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import contextmanager
+from functools import partial
 import graphlib
 import hashlib
 from datetime import datetime, timezone
@@ -583,7 +584,7 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
     batch_resume = [str(driver), *accept.driver_resume_args(raw_argv, batch, sd)]
     if dag:
         history = ledger.Ledger(sd)
-        record_manifest_nodes(history, batch, entries)
+        manifest_nodes = record_manifest_nodes(history, batch, entries)
 
     def worker(entry, upstream_tip=None):
         index, filename, spec = entry
@@ -596,6 +597,9 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
             args.task_file = str(Path(filename).parent / spec["task_file"])
             args.allowed_file, args.verify, args.title = spec["allowed_files"], spec.get("verify", []), spec["title"]
             args.run_id, args.checkout, args.upstream_tip = rid, checkout, upstream_tip
+            if dag:
+                task_id = spec["id"].strip()
+                args.on_ci_complete = partial(record_ci_run, history, task_id, manifest_nodes[task_id])
             args.base_sha = upstream_tip if upstream_tip is not None else a.base_sha
             args.data_level = spec.get("data_level", a.data_level)
             args.implement_placement = spec.get("placement_constraint", a.implement_placement)
@@ -662,22 +666,64 @@ def state_dir(config_dir, explicit):
     return os.path.realpath(os.path.expanduser(explicit or os.environ.get("WORKRO_STATE_DIR") or str(Path(config_dir, "state"))))
 
 
+def _read_run_metadata(path):
+    from workro import accept, dispatch
+
+    if accept._has_symlink_component(path):
+        raise ValueError("batch metadata path contains a symlink")
+    metadata = json.loads(dispatch.read_regular_text(str(path)), object_pairs_hook=_no_dup_object_pairs) if path.exists() else {}
+    if not isinstance(metadata, dict):
+        raise ValueError("batch metadata must be a JSON object")
+    return metadata
+
+
 def record_manifest_nodes(history, batch, entries):
-    from workro import accept, dispatch, exec_local
+    from workro import accept, exec_local
 
     exec_local._validate_identifier(batch, "run_id")
     path = Path(history.state_dir, "run-metadata.json")
-    if accept._has_symlink_component(path):
-        raise ValueError("batch metadata path contains a symlink")
-    node_map = {manifest_id: f"{batch}-{entry[0]}-impl" for manifest_id, entry in entries.items()}
-    for runtime_node in node_map.values():
+    node_map = {}
+    for manifest_id, entry in entries.items():
+        spec = entry[2] if isinstance(entry[2], dict) else {}
+        # vm_accept's real ledger node is `{batch}-{index}-vm-accept` (drive_vm_accept).
+        suffix = "vm-accept" if spec.get("type") == "vm_accept" else "impl"
+        runtime_node = f"{batch}-{entry[0]}-{suffix}"
         exec_local._validate_identifier(runtime_node, "node_id")
+        node_map[manifest_id] = runtime_node
     with history.exclusive_lock():
-        metadata = json.loads(dispatch.read_regular_text(str(path)), object_pairs_hook=_no_dup_object_pairs) if path.exists() else {}
-        if not isinstance(metadata, dict) or metadata.get("manifest_node_map", node_map) != node_map:
+        metadata = _read_run_metadata(path)
+        if metadata.get("manifest_node_map", node_map) != node_map:
             raise ValueError("manifest_node_map disagrees with the existing batch metadata")
         if "manifest_node_map" not in metadata:
             accept.write_json(path, {**metadata, "manifest_node_map": node_map})
+    return node_map
+
+
+def record_ci_run(history, task_id, node, record):
+    """Publish a manifest task's CI binding and verifier input in one atomic write."""
+    from workro import accept
+
+    path = Path(history.state_dir, "run-metadata.json")
+    run_id = record["run_id"]
+    with history.exclusive_lock():
+        metadata = _read_run_metadata(path)
+        node_map = metadata.get("manifest_node_map")
+        if not isinstance(node_map, dict) or node_map.get(task_id) != node:
+            raise ValueError("CI task does not match the batch manifest node")
+        run_map = metadata.get("ci_run_map", {})
+        runs = metadata.get("runs", [])
+        if not isinstance(run_map, dict) or not isinstance(runs, list) or len(run_map) != len(runs):
+            raise ValueError("invalid batch CI metadata")
+        if any(not isinstance(row, dict) or type(row.get("task_id")) is not str
+               or row["task_id"] not in run_map or row.get("run_id") != run_map[row["task_id"]] for row in runs):
+            raise ValueError("CI records disagree with ci_run_map")
+        if run_id in run_map.values():
+            raise ValueError("CI run ID was already recorded")
+        # A fresh gate attempt supersedes the prior record for the same task.
+        run_map[task_id] = run_id
+        metadata["ci_run_map"] = run_map
+        metadata["runs"] = [row for row in runs if row["task_id"] != task_id] + [{**record, "task_id": task_id}]
+        accept.write_json(path, metadata)
 
 
 def git_remote_opts(push_url: str, push_cred, env, tmp_dir: str, forbidden: tuple[str, ...]) -> tuple[list[str], dict[str, str], str | None]:
