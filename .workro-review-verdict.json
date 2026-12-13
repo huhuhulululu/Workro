@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "f1a87bbc0e33633e76d128bf424e8f35ad97362b",
+  "tip": "fe4abf0119ce62f01e53df74f2729eb8ea396375",
+  "diff_sha256": "82f5e2359d9268df8808e1089c79bb4235c393dc057e61754fc717835142b9f6",
+  "verdict": "Reject. src/workro/plan_check.py:294 ignores a valid generated artifact expressed as {\"kind\":\"\",\"type\":\"generated_artifact\",\"target\":\"build/out.txt\"}; the scheduler falls back to type, but DAG preflight launched both incomparable workers even though the other task owned build/out.txt. src/workro/plan_check.py:375 and :408 can validate a different checkout from the one workro-run uses: the argument scan takes the first --config-dir while argparse uses the last, and a current-directory path matching the repo key overrides the configured checkout. The CLI reached worker execution in both cases with an unlisted companion test in the selected checkout."
+}
