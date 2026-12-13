@@ -52,6 +52,7 @@ PRE_SUBMIT_ERROR_CODES: FrozenSet[str] = frozenset({
     "selector_not_found",
     "selector_ambiguous",
     "agent_unconfigured",
+    "invalid_argument",
     "invalid_arguments",
     "invalid_selector",
     "invalid_request",

@@ -367,6 +367,22 @@ class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
             "unknown_submitted",
         )
 
+    def test_invalid_argument_is_rejected_before_submit(self) -> None:
+        stdout = json.dumps({
+            "ok": False,
+            "error": {
+                "code": "invalid_argument",
+                "message": "Invalid worker-start argument",
+                "data": {"effectsApplied": False},
+            },
+        })
+
+        result = orca_remote.classify_submit_outcome(1, stdout, "", None)
+
+        self.assertEqual(result.outcome, "rejected")
+        self.assertIsNone(result.dispatch_id)
+        self.assertEqual(result.reason, "orca_submit_rejected:invalid_argument")
+
     def test_worker_show_state_mapping_exhaustive(self) -> None:
         cases = [
             ({"ok": True, "result": {"state": "succeeded", "waitingOnHuman": False, "lastReport": "done"}}, "done"),
