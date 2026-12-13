@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -437,6 +438,13 @@ if command == 'acquire':
     print(json.dumps(dict(status='leased', handle='synthetic_lease')))
 elif command == 'run':
     assert '--vm-accept' in sys.argv and '--suite-cmd' not in sys.argv
+    tarball = sys.argv[sys.argv.index('--tarball') + 1]
+    if os.path.realpath(tarball) != tarball:
+        print(json.dumps(dict(status='error', error='invalid_tarball')))
+        sys.exit(2)
+    if (root / 'run-error').exists():
+        print(json.dumps(dict(status='error', error='suite crashed token=sk-' + 'placeholder1234567890 ' + 'x' * 600)))
+        sys.exit(2)
     with tarfile.open(sys.argv[sys.argv.index('--tarball') + 1]) as archive:
         assert set(archive.getnames()) == {'task.json'}
         task = json.load(archive.extractfile('task.json'))
@@ -619,6 +627,33 @@ elif command == 'release':
         code, doc = self._dispatch_accept()
         self.assertEqual((code, doc["reason"]), (1, "denied"))
         self.assertEqual(self.calls.read_text().splitlines(), ["acquire"])
+        self.assertEqual(doc["error"], "create_denied")
+        self.assertEqual(doc["receipt"]["reason"], "denied: create_denied")
+        self.assertEqual(self.ledger.read_events()[-1], doc["receipt"])
+
+    def test_vm_run_error_is_kept_bounded_and_redacted_in_receipt(self):
+        self._claim_accept()
+        (self.root / "run-error").touch()
+        code, doc = self._dispatch_accept()
+        self.assertEqual((code, doc["reason"]), (1, "vm_run_failed"))
+        receipt = doc["receipt"]
+        self.assertEqual(self.ledger.read_events()[-1], receipt)
+        self.assertTrue(receipt["reason"].startswith("vm_run_failed: suite crashed"), receipt["reason"])
+        self.assertNotIn("placeholder1234567890", receipt["reason"])
+        self.assertLessEqual(len(receipt["reason"].encode()), 300)
+        self.assertTrue(doc["error"].startswith("suite crashed"))
+        self.assertEqual(self.calls.read_text().splitlines(), ["acquire", "run", "release"])
+
+    def test_vm_accept_temp_dir_is_canonical_under_symlinked_tmp(self):
+        self._claim_accept()
+        real = self.root / "real-tmp"
+        real.mkdir()
+        link = self.root / "link-tmp"
+        link.symlink_to(real, target_is_directory=True)
+        with patch.object(tempfile, "tempdir", str(link)):
+            code, doc = self._dispatch_accept()
+        self.assertEqual(code, 0, doc)
+        self.assertEqual(self.calls.read_text().splitlines(), ["acquire", "run", "release"])
 
     def test_a05_false_heartbeat_prevents_run_and_releases_lease(self):
         self._claim_accept()
