@@ -595,31 +595,6 @@ def _call_json(fn, ledger, **kwargs):
     return _emit_result(*fn(ledger=ledger, find_node_context=_find_node_context, **kwargs))
 
 
-def _dispatch_checked(ledger, args, runner):
-    with ledger.exclusive_lock():
-        context, error = workro_dispatch.load_node_state(ledger, args.node_id, _find_node_context,
-            require_active=True, reject_done=True, require_claim_reason="node_not_claimed")
-        if error:
-            return _emit_result(*workro_dispatch._refuse_dispatch(error))
-        events, node = context["events"], context["node"]
-        index, decision = workro_dispatch.latest_route_event(events, args.node_id)
-        if index > context["claim_idx"] and decision.get("fence") == context["state"]["fence"]:
-            reason = plane_status.dispatch_block(events, decision, datetime.now(timezone.utc).timestamp(), ledger.state_dir)
-            if reason:
-                return _emit_result(*workro_dispatch._refuse_dispatch(reason))
-            if decision.get("placement") == "local" and node["type"] in ("implement", "review"):
-                reason = workro_dispatch.exec_local.prepare_local_base(node.get("repo"), args.base_sha or node.get("base_sha"),
-                    ledger.state_dir, workro_dispatch.adapt_command_runner(runner))
-                if reason:
-                    return _emit_result(*workro_dispatch._refuse_dispatch(reason))
-        extra = {"placement_constraint": args.placement} if args.placement is not None else {}
-        return _call_json(
-            workro_dispatch.dispatch_node, ledger, node_id=args.node_id, spec_file=args.spec_file, handover_record_loader=_handover_record,
-            base_sha=args.base_sha, tip_sha=args.tip_sha, diff_sha256=args.diff_sha256, branch=args.branch, lane_override=args.lane,
-            agent_override=args.agent, account_override=args.account, model_override=args.model, timeout_s=args.timeout_s, runner=runner, **extra,
-        )
-
-
 def _timed_out_local_worker(events, ledger, node_id, find_context):
     _, node, scheduler = find_context(events, ledger, node_id)
     if node is None:
@@ -920,7 +895,12 @@ def main(argv=None, runner=None, gateway_runner=None):
                 _emit({"routed": True, "decision": result})
                 return 0
         if args.command == "dispatch":
-            return _dispatch_checked(ledger, args, runner)
+            extra = {"placement_constraint": args.placement} if args.placement is not None else {}
+            return _call_json(
+                workro_dispatch.dispatch_node, ledger, node_id=args.node_id, spec_file=args.spec_file, handover_record_loader=_handover_record,
+                base_sha=args.base_sha, tip_sha=args.tip_sha, diff_sha256=args.diff_sha256, branch=args.branch, lane_override=args.lane,
+                agent_override=args.agent, account_override=args.account, model_override=args.model, timeout_s=args.timeout_s, runner=runner, **extra,
+            )
         if args.command == "report":
             with ledger.exclusive_lock():
                 code, payload = workro_dispatch.report_node(

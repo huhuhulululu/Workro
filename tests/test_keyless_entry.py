@@ -283,8 +283,12 @@ if act == "delete":
     if d.get("spawn_grandchild_and_hang"):
         _spawn_grandchild("delete_pids.json")
         time.sleep(60)
-    if d.get("delay_s"):
-        time.sleep(float(d["delay_s"]))
+    if d.get("finish_file"):
+        deadline = time.monotonic() + 20
+        while not Path(d["finish_file"]).exists():
+            if time.monotonic() >= deadline:
+                sys.exit("timed out waiting to finish the fixture delete")
+            time.sleep(0.01)
     if "doc" in d:
         sys.stdout.write(json.dumps(d["doc"]) + "\\n")
     sys.exit(d.get("rc", 0))
@@ -1044,8 +1048,9 @@ class KeylessEntryTests(unittest.TestCase):
         with config_test_dir() as tmp:
             root = Path(tmp)
             ready = root / "delete.ready"
+            finish = root / "delete.finish"
             cfg = _default_provider_cfg()
-            cfg["delete"] = {"rc": 0, "ready_file": str(ready), "delay_s": 0.4}
+            cfg["delete"] = {"rc": 0, "ready_file": str(ready), "finish_file": str(finish)}
             provider, _, p_state = _write_fake_provider(root, cfg)
             vm_state = root / "state"
             env = {
@@ -1066,16 +1071,19 @@ class KeylessEntryTests(unittest.TestCase):
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            _wait_for_file(ready)
-            rel1.send_signal(signal.SIGTERM)
-            rel1.send_signal(signal.SIGINT)
+            try:
+                _wait_for_file(ready)
+                rel1.send_signal(signal.SIGTERM)
+                rel1.send_signal(signal.SIGINT)
 
-            # Concurrent release #2 while release #1 owns the claim -> MUST NOT send a second delete!
-            rc2, doc2, _ = _run_shim_cli(["release", handle], env=env)
+                # Release #2 must see the claim held by release #1.
+                rc2, doc2, _ = _run_shim_cli(["release", handle], env=env, timeout=10)
+            finally:
+                finish.touch()
+                out1, _ = rel1.communicate(timeout=10)
+
             self.assertEqual(rc2, 5)
             self.assertEqual(doc2["reason"], "teardown_already_claimed")
-
-            out1, _ = rel1.communicate(timeout=10)
             self.assertEqual(rel1.returncode, 0, "release must ignore SIGTERM/SIGINT and finish cleanly")
             self.assertEqual(json.loads(out1.strip()), {"status": "released", "handle": handle})
             self.assertEqual(_db_query(vm_state, "SELECT * FROM slot"), [])

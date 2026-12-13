@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 import json
 import os
@@ -758,6 +759,8 @@ def dispatch_node(
     runner: Optional[Callable[..., Any]] = None, now: Optional[float] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Validate preconditions, consume latest fenced route, and invoke exec_local once."""
+    from . import plane_status
+
     if timeout_s is not None and not vm_adapter._valid_timeout(timeout_s): return _refuse_dispatch("invalid_timeout")
     if placement_constraint is not None:
         pl_err, _ = route.parse_run_placement_constraint(placement_constraint)
@@ -780,6 +783,10 @@ def dispatch_node(
         exec_lane, target_placement = consumed["lane"], consumed["placement"]
         initial_fence, initial_attempt, initial_events = state["fence"], state["attempt"], ctx["events"]
         if exec_lane in failed_lanes(initial_events, node_id, initial_attempt, fence=initial_fence): return _refuse_dispatch("lane_already_failed", failure_class="pre_submit_failure")
+        if target_placement == "local" and node_type in ("implement", "review"):
+            reason = exec_local.prepare_local_base(node.get("repo"), base_sha or node.get("base_sha"),
+                                                  ledger.state_dir, adapt_command_runner(runner))
+            if reason: return _refuse_dispatch(reason)
     try: raw_spec = read_regular_text(spec_file).strip()
     except (OSError, ValueError): return _refuse_dispatch("invalid_spec_file")
     if not raw_spec: return _refuse_dispatch("empty_spec_file")
@@ -852,6 +859,8 @@ def dispatch_node(
         }
     with ledger.exclusive_lock():
         if check_err := _recheck_under_lock(): return _refuse_dispatch(check_err)
+        reason = plane_status.dispatch_block(ledger.read_events(), route_ev, datetime.now(timezone.utc).timestamp(), ledger.state_dir)
+        if reason: return _refuse_dispatch(reason)
         if exec_lane in failed_lanes(ledger.read_events(), node_id, initial_attempt, fence=initial_fence): return _refuse_dispatch("lane_already_failed", failure_class="pre_submit_failure")
         result = (
             exec_fn(validated, placement=target_placement, ledger=ledger, handover=handover, node=remote_node, runner=cmd_runner, now=now, timeout_s=timeout_s, pre_submit_check=_recheck_under_lock)
