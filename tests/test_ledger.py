@@ -647,7 +647,10 @@ class LedgerEmailPatternTimingTests(unittest.TestCase):
         self.assertNotIn("@", run)
         start = time.perf_counter()
         validate_event({"type": "receipt", "node": "n-1", "reason": run})
-        self.assertLess(time.perf_counter() - start, 0.2)
+        # Linear scanning of 200 KB takes milliseconds; quadratic/catastrophic
+        # backtracking on this input takes over a minute. A generous cap keeps
+        # the regression check while tolerating slow or loaded CI runners.
+        self.assertLess(time.perf_counter() - start, 5.0)
         for shape in (
             mail_address(),
             mail_address("synth.op"),

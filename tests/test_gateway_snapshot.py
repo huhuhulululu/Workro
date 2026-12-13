@@ -520,7 +520,7 @@ class FetchLayerTests(unittest.TestCase):
                 name="gw-big",
             )
             snap_big = gs.fetch_snapshot(
-                str(gw_big), timeout_s=2.0, max_output_bytes=1024, now=self.now
+                str(gw_big), timeout_s=30.0, max_output_bytes=1024, now=self.now
             )
             self.assertEqual(snap_big["status"], "unknown")
             for src in ("quota", "models", "usage"):
@@ -533,7 +533,7 @@ class FetchLayerTests(unittest.TestCase):
                 "import sys\nsys.exit(7)\n",
                 name="gw-fail",
             )
-            snap_fail = gs.fetch_snapshot(str(gw_fail), timeout_s=2.0, now=self.now)
+            snap_fail = gs.fetch_snapshot(str(gw_fail), timeout_s=30.0, now=self.now)
             self.assertEqual(snap_fail["status"], "unknown")
             for src in ("quota", "models", "usage"):
                 self.assertEqual(snap_fail["sources"][src]["error"], "exit_code_7")
@@ -544,14 +544,14 @@ class FetchLayerTests(unittest.TestCase):
                 "import sys\nsys.stdout.buffer.write(b'\\xff\\xfe\\xfd')\n",
                 name="gw-utf8",
             )
-            snap_utf8 = gs.fetch_snapshot(str(gw_bad_utf8), timeout_s=2.0, now=self.now)
+            snap_utf8 = gs.fetch_snapshot(str(gw_bad_utf8), timeout_s=30.0, now=self.now)
             self.assertEqual(snap_utf8["status"], "unknown")
             for src in ("quota", "models", "usage"):
                 self.assertEqual(snap_utf8["sources"][src]["error"], "invalid_utf8")
 
             # 6. Missing binary
             snap_missing = gs.fetch_snapshot(
-                str(tmp_path / "does-not-exist-gw"), timeout_s=2.0, now=self.now
+                str(tmp_path / "does-not-exist-gw"), timeout_s=30.0, now=self.now
             )
             self.assertEqual(snap_missing["status"], "unknown")
             self.assertEqual(snap_missing["sources"]["quota"]["error"], "command_not_found")

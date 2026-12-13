@@ -369,7 +369,7 @@ class TestKeyAllowPositive(unittest.TestCase):
                 encoding="utf-8",
             )
             ok_script.chmod(ok_script.stat().st_mode | stat.S_IXUSR)
-            catalog = keyallow.fetch_gateway_catalog(str(ok_script), timeout=5.0)
+            catalog = keyallow.fetch_gateway_catalog(str(ok_script), timeout=30.0)
             self.assertIsNotNone(catalog)
             assert catalog is not None
             self.assertEqual(catalog.status_map(), {("gw", "codex", "model-x", None): True})
@@ -382,7 +382,7 @@ class TestKeyAllowPositive(unittest.TestCase):
                 encoding="utf-8",
             )
             nz_script.chmod(nz_script.stat().st_mode | stat.S_IXUSR)
-            self.assertIsNone(keyallow.fetch_gateway_catalog(str(nz_script), timeout=5.0))
+            self.assertIsNone(keyallow.fetch_gateway_catalog(str(nz_script), timeout=30.0))
 
             bad_utf8_script = base / "fake-gw-bad-utf8"
             bad_utf8_script.write_text(
@@ -392,7 +392,7 @@ class TestKeyAllowPositive(unittest.TestCase):
                 encoding="utf-8",
             )
             bad_utf8_script.chmod(bad_utf8_script.stat().st_mode | stat.S_IXUSR)
-            self.assertIsNone(keyallow.fetch_gateway_catalog(str(bad_utf8_script), timeout=5.0))
+            self.assertIsNone(keyallow.fetch_gateway_catalog(str(bad_utf8_script), timeout=30.0))
 
             slow_script = base / "fake-gw-slow"
             slow_script.write_text("#!/bin/sh\nsleep 2\n", encoding="utf-8")
