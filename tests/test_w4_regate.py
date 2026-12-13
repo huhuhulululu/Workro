@@ -1,7 +1,7 @@
-"""Replay the real bin/workro-run entrypoint and score it with w4_verify.
+"""Replay bin/workro-run and score its ledger with w4_verify.
 
-The happy path writes nothing the runner itself does not write. Tamper cases
-copy that state directory and then break one audit condition each.
+The entrypoint audit uses the runner's metadata. The scorer tamper cases use
+a copy with a test-only CI map so each can start from a passing score.
 """
 from __future__ import annotations
 
@@ -528,7 +528,7 @@ def _brief(report: dict) -> dict:
 
 
 class W4RealEntrypointTests(unittest.TestCase):
-    def test_real_entrypoint_scores_six_and_tampers(self) -> None:
+    def test_real_entrypoint_requires_ci_provenance_and_tampers(self) -> None:
         tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="w4-regate-")))
         self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
         env = _git_env(tmp)
@@ -692,13 +692,24 @@ class W4RealEntrypointTests(unittest.TestCase):
         self.assertEqual(set(node_map), {task["id"] for task in _TASKS})
         self.assertTrue(node_map["t10"].endswith("-vm-accept"), node_map)
         self.assertTrue(all(node.endswith("-impl") for tid, node in node_map.items() if tid != "t10"), node_map)
-        self.assertEqual(set(metadata["ci_run_map"]), set(node_map))
         manifest = _manifest()
         ci, deploy = _evidence(ledger_path, metadata, repo, env)
         report = w4_verify.verify(manifest, ledger_path, ci, deploy, repo_root=repo)
+        self.assertEqual(report["invariants"]["I5"]["reason"], "invalid_ci_run_map", _brief(report))
+        self.assertTrue(report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"], _brief(report))
+        self.assertNotIn("ci_run_map", metadata)
+
+        scorer_state = tmp / "scorer-fixture"
+        shutil.copytree(state_dir, scorer_state)
+        fixture_runs = {record["task_id"]: record["run_id"] for record in ci}
+        # I5 currently requires a map entry even for t10, which has no PR CI record.
+        fixture_runs["t10"] = 1
+        scorer_metadata = {**metadata, "ci_run_map": fixture_runs}
+        _write_json(str(scorer_state / metadata_path.name), scorer_metadata)
+        report = w4_verify.verify(manifest, scorer_state / ledger_path.name, ci, deploy, repo_root=repo)
         self.assertEqual(report["summary"]["passed_count"], 6, _brief(report))
         self.assertTrue(report["ok"], _brief(report))
-        self._tampers(manifest, state_dir, metadata, ci, deploy, repo)
+        self._tampers(manifest, scorer_state, scorer_metadata, ci, deploy, repo)
 
 
     def _tampers(self, manifest, state_dir, metadata, ci, deploy, repo) -> None:
@@ -804,7 +815,7 @@ def _evidence(ledger_path: Path, metadata: dict, repo: Path, env: dict) -> tuple
         records.append({
             "task_id": task["id"],
             "pr_number": opened["pr_number"],
-            "run_id": metadata["ci_run_map"][task["id"]],
+            "run_id": 1000 + opened["pr_number"],
             "head_sha": opened["sha"],
             "status": "passed",
             "duration_s": 30,

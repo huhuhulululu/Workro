@@ -1313,10 +1313,7 @@ def _next_same_node_submit(
     """Find the next submit on the same node without crossing an attempt or fence."""
     key = _worker_key(ev)
     ev_ts = _parse_ts_seconds(ev.get("timestamp"))
-    # The route command appends the decision with no timestamp. Ledger order is
-    # the clock; a present timestamp still has to be <= the submit.
-    untimed_route = ev.get("type") == "route" and ev_ts is None
-    if key is None or (ev_ts is None and not untimed_route):
+    if key is None or ev_ts is None:
         return None
     for idx, later in enumerate(following_events):
         if later.get("node") != ev.get("node"):
@@ -1329,7 +1326,7 @@ def _next_same_node_submit(
                 return None
         if _is_worker_submit(later):
             sub_ts = _parse_ts_seconds(later.get("timestamp"))
-            if _worker_key(later) != key or sub_ts is None or (ev_ts is not None and sub_ts < ev_ts):
+            if _worker_key(later) != key or sub_ts is None or sub_ts < ev_ts:
                 return None
             for receipt_idx in range(idx + 1, len(following_events)):
                 receipt = following_events[receipt_idx]

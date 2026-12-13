@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import unittest
 
 from workro import ledger as workro_ledger
+from workro import plan_check
 from workro import w4_verify
 
 REPO_ROOT = Path(os.path.realpath(__file__)).parent.parent
@@ -1157,6 +1158,40 @@ class W4VerifyTests(unittest.TestCase):
             report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"][0]["kind"],
             "route_quota_exclusion",
         )
+
+    def test_i5_fails_on_route_exclusion_without_timestamp(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci, deploy = self._build_run(manifest, quota_fallback_kind="route_excluded")
+        route = next(event for event in events if event["type"] == "route")
+        route.pop("timestamp")
+
+        report = self._verify(manifest, self._write_ledger("untimed-route.jsonl", events), ci, deploy)
+        self.assertFalse(report["invariants"]["I5"]["passed"])
+        self.assertEqual(report["invariants"]["I5"]["reason"], "missing_zero_quota_fallback")
+
+    def test_i5_rejects_ci_evidence_without_observed_run_ids(self) -> None:
+        manifest = _load_example_manifest()
+        for supply_spec_run_id in (False, True):
+            with self.subTest(supply_spec_run_id=supply_spec_run_id):
+                events, ci, deploy = self._build_run(manifest, batch_nodes=True)
+                ledger_path = self._write_ledger(
+                    f"ci-spec-{supply_spec_run_id}/ledger.jsonl", events, write_metadata=False,
+                )
+                entries = {}
+                for index, (task, record) in enumerate(zip(manifest["tasks"], ci), 1):
+                    # Match the old planner's guessed ID, or a forged ID supplied by the spec.
+                    run_id = 9000 + index if supply_spec_run_id else f"run-fixture-{index}-ci"
+                    record["run_id"] = run_id
+                    spec = {"ci_run_id": run_id} if supply_spec_run_id else {}
+                    entries[task["id"]] = (index, None, spec)
+                history = workro_ledger.Ledger(str(ledger_path.parent))
+                plan_check.record_manifest_nodes(history, "run-fixture", entries)
+
+                report = self._verify(manifest, ledger_path, ci, deploy)
+                self.assertFalse(report["invariants"]["I5"]["passed"])
+                self.assertEqual(report["invariants"]["I5"]["reason"], "invalid_ci_run_map")
+                metadata = json.loads((ledger_path.parent / "run-metadata.json").read_text(encoding="utf-8"))
+                self.assertNotIn("ci_run_map", metadata)
 
     def test_i5_fails_without_zero_quota_fallback(self) -> None:
         manifest = _load_example_manifest()
