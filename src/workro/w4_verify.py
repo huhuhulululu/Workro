@@ -22,8 +22,8 @@ from workro.scheduler import is_unconfirmed_writer_receipt
 SCHEMA_VERSION = "w4-manifest-v1"
 EXPECTED_TASK_COUNT = 10
 MIN_FIRST_PASS_APPROVALS = 7
-MIN_NON_AANAO_IMPLEMENTATIONS = 5
-MIN_DISTINCT_NON_AANAO_PLANES = 2
+MIN_NON_REMOTE_A_IMPLEMENTATIONS = 5
+MIN_DISTINCT_NON_REMOTE_A_PLANES = 2
 PEAK_INFLIGHT_MIN = 4
 PEAK_INFLIGHT_MAX = 6
 MAX_IDLE_SLOT_RATIO = 0.10
@@ -33,8 +33,8 @@ EXIT_FAIL = 1
 EXIT_ARG_ERROR = 2
 
 VALID_EDGE_KINDS = frozenset({"interface", "file", "resource"})
-NON_AANAO_PLANES = frozenset({"vm", "claude_cloud", "agy_cloud", "local"})
-CANONICAL_PLANES = frozenset({"aanao", "vm", "claude_cloud", "agy_cloud", "local"})
+NON_REMOTE_A_PLANES = frozenset({"vm", "claude_cloud", "agy_cloud", "local"})
+CANONICAL_PLANES = frozenset({"remote_a", "vm", "claude_cloud", "agy_cloud", "local"})
 LIFECYCLE_STAGES = ("intake", "write", "review", "pr", "ci", "merge", "deployed")
 
 _PASSING_CI_STATUSES = frozenset({"passed", "pass", "success", "succeeded", "completed", "ok"})
@@ -106,10 +106,8 @@ def _canonical_plane(raw: Any) -> Optional[str]:
     if text is None:
         return None
     low = text.lower()
-    if low == "aanao" or low.startswith("aanao_") or low.startswith("aanao-"):
-        return "aanao"
-    if low in ("remote", "remote-a") or low.startswith("remote-") or low.startswith("remote_"):
-        return "aanao"
+    if low == "remote" or low.startswith(("remote-", "remote_")):
+        return "remote_a"
     if low == "vm" or low.startswith("vm_") or low.startswith("vm-"):
         return "vm"
     if low in ("claude_cloud", "claude-cloud"):
@@ -876,7 +874,7 @@ def _check_i3(
     task_ids: Sequence[str],
     accepted_receipts: Mapping[str, Optional[Mapping[str, Any]]],
 ) -> Dict[str, Any]:
-    """I3: At least 5 of 10 accepted implementations from distinct non-aanao planes."""
+    """I3: At least 5 of 10 accepted implementations from planes other than remote_a."""
     missing_receipts: List[str] = []
     missing_planes: List[str] = []
     task_planes: Dict[str, str] = {}
@@ -894,17 +892,17 @@ def _check_i3(
         task_planes[tid] = plane
         plane_counts[plane] = plane_counts.get(plane, 0) + 1
 
-    non_aanao_tasks = [tid for tid in task_ids if task_planes.get(tid) in NON_AANAO_PLANES]
-    distinct_non_aanao = sorted({task_planes[tid] for tid in non_aanao_tasks})
+    non_remote_a_tasks = [tid for tid in task_ids if task_planes.get(tid) in NON_REMOTE_A_PLANES]
+    distinct_non_remote_a = sorted({task_planes[tid] for tid in non_remote_a_tasks})
 
     evidence = {
         "task_planes": task_planes,
         "plane_counts": plane_counts,
-        "non_aanao_count": len(non_aanao_tasks),
-        "non_aanao_tasks": non_aanao_tasks,
-        "distinct_non_aanao_planes": distinct_non_aanao,
-        "required_min_tasks": MIN_NON_AANAO_IMPLEMENTATIONS,
-        "required_min_distinct_planes": MIN_DISTINCT_NON_AANAO_PLANES,
+        "non_remote_a_count": len(non_remote_a_tasks),
+        "non_remote_a_tasks": non_remote_a_tasks,
+        "distinct_non_remote_a_planes": distinct_non_remote_a,
+        "required_min_tasks": MIN_NON_REMOTE_A_IMPLEMENTATIONS,
+        "required_min_distinct_planes": MIN_DISTINCT_NON_REMOTE_A_PLANES,
         "missing_receipt_tasks": missing_receipts,
         "missing_plane_tasks": missing_planes,
     }
@@ -912,10 +910,10 @@ def _check_i3(
         return _invariant_result(False, "missing_implementation_receipt", evidence)
     if missing_planes:
         return _invariant_result(False, "missing_receipt_plane", evidence)
-    if len(non_aanao_tasks) < MIN_NON_AANAO_IMPLEMENTATIONS:
-        return _invariant_result(False, "insufficient_non_aanao_implementations", evidence)
-    if len(distinct_non_aanao) < MIN_DISTINCT_NON_AANAO_PLANES:
-        return _invariant_result(False, "insufficient_distinct_non_aanao_planes", evidence)
+    if len(non_remote_a_tasks) < MIN_NON_REMOTE_A_IMPLEMENTATIONS:
+        return _invariant_result(False, "insufficient_non_remote_a_implementations", evidence)
+    if len(distinct_non_remote_a) < MIN_DISTINCT_NON_REMOTE_A_PLANES:
+        return _invariant_result(False, "insufficient_distinct_non_remote_a_planes", evidence)
     return _invariant_result(True, None, evidence)
 
 

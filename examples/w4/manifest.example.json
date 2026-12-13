@@ -5,7 +5,7 @@
   "caps": {
     "max_inflight": 6,
     "per_plane": {
-      "aanao": 2,
+      "remote_a": 2,
       "vm": 2,
       "claude_cloud": 1,
       "agy_cloud": 1,
@@ -92,7 +92,7 @@
       ],
       "est_lines": 95,
       "depends_on": [],
-      "expected_plane": "aanao",
+      "expected_plane": "remote_a",
       "fallback_planes": ["vm", "local"],
       "pitfall_check": false
     },
@@ -135,7 +135,7 @@
           }
         }
       ],
-      "expected_plane": "aanao",
+      "expected_plane": "remote_a",
       "fallback_planes": ["vm", "local"],
       "pitfall_check": false
     },
@@ -238,7 +238,7 @@
         }
       ],
       "expected_plane": "local",
-      "fallback_planes": ["aanao", "vm"],
+      "fallback_planes": ["remote_a", "vm"],
       "pitfall_check": false
     }
   ]

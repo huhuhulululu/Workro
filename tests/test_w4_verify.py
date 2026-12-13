@@ -86,12 +86,12 @@ def _build_passing_run(
         "w4-t02": "agy_cloud",       # fell back from claude_cloud on zero_quota
         "w4-t03": "agy_cloud",
         "w4-t04": "local",
-        "w4-t05": "remote-a",        # aanao
+        "w4-t05": "remote-a",
         "w4-t06": "vm",
-        "w4-t07": "aanao",
+        "w4-t07": "remote-a",
         "w4-t08": "claude_cloud",
         "w4-t09": "local_orca_worker",
-        "w4-t10": "aanao",
+        "w4-t10": "remote-a",
     }
     if planes_override:
         default_planes.update(planes_override)
@@ -476,9 +476,10 @@ class W4VerifyTests(unittest.TestCase):
             self.assertIsNone(report["invariants"][key]["reason"])
 
         self.assertEqual(report["invariants"]["I2"]["evidence"]["first_pass_approved_count"], 8)
-        self.assertEqual(report["invariants"]["I3"]["evidence"]["non_aanao_count"], 7)
+        self.assertEqual(report["invariants"]["I3"]["evidence"]["non_remote_a_count"], 7)
+        self.assertEqual(report["invariants"]["I3"]["evidence"]["task_planes"]["w4-t05"], "remote_a")
         self.assertEqual(
-            set(report["invariants"]["I3"]["evidence"]["distinct_non_aanao_planes"]),
+            set(report["invariants"]["I3"]["evidence"]["distinct_non_remote_a_planes"]),
             {"vm", "claude_cloud", "agy_cloud", "local"},
         )
         self.assertEqual(report["invariants"]["I4"]["evidence"]["peak_inflight"], 6)
@@ -625,17 +626,17 @@ class W4VerifyTests(unittest.TestCase):
 
     # --- I3 failing cases ---
 
-    def test_i3_fails_when_fewer_than_5_non_aanao_implementations(self) -> None:
+    def test_i3_fails_when_fewer_than_5_non_remote_a_implementations(self) -> None:
         manifest = _load_example_manifest()
         events, ci_records, deploy_records = _build_passing_run(
             manifest,
             planes_override={
-                "w4-t01": "aanao",
-                "w4-t02": "aanao",
-                "w4-t03": "aanao",
+                "w4-t01": "remote-a",
+                "w4-t02": "remote-a",
+                "w4-t03": "remote-a",
                 "w4-t05": "remote-a",
-                "w4-t07": "aanao",
-                "w4-t10": "aanao",
+                "w4-t07": "remote-a",
+                "w4-t10": "remote-a",
             },
         )
         ledger_path = self._write_ledger("i3-low-count.jsonl", events)
@@ -643,10 +644,10 @@ class W4VerifyTests(unittest.TestCase):
         report = self._verify(manifest, ledger_path, ci_records, deploy_records)
         self.assertFalse(report["ok"])
         self.assertFalse(report["invariants"]["I3"]["passed"])
-        self.assertEqual(report["invariants"]["I3"]["reason"], "insufficient_non_aanao_implementations")
-        self.assertEqual(report["invariants"]["I3"]["evidence"]["non_aanao_count"], 4)
+        self.assertEqual(report["invariants"]["I3"]["reason"], "insufficient_non_remote_a_implementations")
+        self.assertEqual(report["invariants"]["I3"]["evidence"]["non_remote_a_count"], 4)
 
-    def test_i3_fails_when_all_non_aanao_on_single_plane(self) -> None:
+    def test_i3_fails_when_all_non_remote_a_on_single_plane(self) -> None:
         manifest = _load_example_manifest()
         events, ci_records, deploy_records = _build_passing_run(
             manifest,
@@ -665,7 +666,7 @@ class W4VerifyTests(unittest.TestCase):
         report = self._verify(manifest, ledger_path, ci_records, deploy_records)
         self.assertFalse(report["ok"])
         self.assertFalse(report["invariants"]["I3"]["passed"])
-        self.assertEqual(report["invariants"]["I3"]["reason"], "insufficient_distinct_non_aanao_planes")
+        self.assertEqual(report["invariants"]["I3"]["reason"], "insufficient_distinct_non_remote_a_planes")
 
     def test_i3_fails_when_receipt_missing_placement(self) -> None:
         manifest = _load_example_manifest()

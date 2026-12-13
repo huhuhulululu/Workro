@@ -18,7 +18,7 @@ A Wave 4 manifest is a JSON object with no duplicate keys.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `per_plane` | object | Yes | Non-empty mapping from canonical plane name (`aanao`, `vm`, `claude_cloud`, `agy_cloud`, `local`) to a positive integer cap (`>= 1`). |
+| `per_plane` | object | Yes | Non-empty mapping from canonical plane name (`remote_a`, `vm`, `claude_cloud`, `agy_cloud`, `local`) to a positive integer cap (`>= 1`). |
 | `max_inflight` | integer | No | Optional global in-flight cap (`>= 1`). Effective total cap is `min(max_inflight, sum(per_plane.values()))` when provided, or `sum(per_plane.values())` otherwise. |
 
 ## 2. Task Object (`tasks[]`)
@@ -35,7 +35,7 @@ A Wave 4 manifest is a JSON object with no duplicate keys.
 | `reads` | array[string] | No | File or interface references this task consumes. |
 | `imports` | array[string] | No | File or interface references this task imports. |
 | `shared_resources` | array[string] | No | Shared resources in the planner's `kind:name` format, e.g. `generated_artifact:build/output.json`. |
-| `expected_plane` | string | Yes | Expected execution plane hint: one of `"aanao"`, `"vm"`, `"claude_cloud"`, `"agy_cloud"`, `"local"`. |
+| `expected_plane` | string | Yes | Expected execution plane hint: one of `"remote_a"`, `"vm"`, `"claude_cloud"`, `"agy_cloud"`, `"local"`. |
 | `fallback_planes` | array[string] | No | Optional ordered list of canonical fallback plane hints. |
 | `pitfall_check` | boolean | No | Marks a task dedicated to checking a known acceptance pitfall (default `false`). |
 | `pitfall_note` | string | No | Optional description of the pitfall exercised when `pitfall_check` is `true`. |
@@ -66,9 +66,9 @@ Each dependency edge declares an upstream task and typed evidence justifying the
 
 Ledger `placement` values normalize to canonical planes as follows:
 
-| Canonical Plane | Accepted `placement` Values | Non-aanao? |
+| Canonical Plane | Accepted `placement` Values | Counts toward I3? |
 |---|---|---|
-| `aanao` | `aanao`, `remote-a`, `remote`, `aanao_*`, `remote-*` | No |
+| `remote_a` | `remote-a`, `remote_a`, `remote`, `remote-*`, `remote_*` | No |
 | `vm` | `vm`, `vm_pro`, `vm_*`, `vm-*` | Yes |
 | `claude_cloud` | `claude_cloud`, `claude-cloud` | Yes |
 | `agy_cloud` | `agy_cloud`, `agy-cloud` | Yes |
@@ -83,9 +83,9 @@ Ledger `placement` values normalize to canonical planes as follows:
   - Reuses `workro.scopecheck` (`check_scope`, `_allowed_set`, `_allowed_workro_modules`, `_extract_workro_imports`) so every touched module includes all tracked companion tests and at least one declared companion test in `allowed_files`.
 - **I2 (First-pass review approval):**
   - Every task must have review evidence in the ledger, and at least **7 of 10** tasks must be approved on their first review pass (no prior review rejection/rework, first review outcome is approval on attempt 1).
-- **I3 (Non-aanao plane implementations):**
+- **I3 (Implementations outside `remote_a`):**
   - Measured from each task's accepted implementation `receipt` event in the ledger (`placement` field required).
-  - At least **5 of 10** accepted implementations must come from non-aanao planes (`vm`, `claude_cloud`, `agy_cloud`, `local`) across at least **2** distinct non-aanao planes.
+  - At least **5 of 10** accepted implementations must come from at least **2** distinct planes other than `remote_a` (`vm`, `claude_cloud`, `agy_cloud`, `local`).
 - **I4 (Peak in-flight workers & idle eligible slot-seconds):**
   - Pairs every worker `submit` with its terminal `receipt` (`t_receipt > t_submit`) to form verified in-flight intervals `[t_submit, t_receipt)`. Non-terminal receipts (e.g. `before_submit_point`, `backpressure`, `retryable_failed`, `writer_unconfirmed`, or unconfirmed remote failures) do not close an in-flight interval; unclosed or invalid worker intervals fail.
   - Peak simultaneous verified in-flight workers must be in **[4, 6]** across at least 2 distinct planes.
