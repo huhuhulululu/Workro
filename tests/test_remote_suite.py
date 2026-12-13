@@ -155,13 +155,20 @@ class TestRemoteSuite(unittest.TestCase):
         )
         _write_cfg(self.cfg_dir, {"remote_suite": {"script": str(FAKE_ENTRY), "timeout_s": 30, "log_limit_bytes": 4096}})
 
-        status, exit_code, log, reason = rs.run_remote_suite(tree_sha, repo_path=repo, config_dir=self.cfg_dir)
+        runs = []
+        status, exit_code, log, reason = rs.run_remote_suite(
+            tree_sha, repo_path=repo, config_dir=self.cfg_dir, on_complete=runs.append,
+        )
 
         self.assertEqual(status, "failed")
         self.assertEqual(reason, "suite_failed")
         self.assertIsInstance(exit_code, int)
         self.assertNotEqual(exit_code, 0)
         self.assertIn("synthetic_suite_failure", log)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["status"], "failed")
+        self.assertEqual(runs[0]["tree_sha"], tree_sha)
+        self.assertLessEqual(runs[0]["started_at"], runs[0]["completed_at"])
         self.assertEqual([], self._scratch_leftovers())
 
     def test_timeout_kills_entire_process_group_and_cleans_scratch(self) -> None:
@@ -249,8 +256,9 @@ class TestRemoteSuite(unittest.TestCase):
             "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
         )
         # Case 1: local-exec.json absent
+        runs = []
         self.assertEqual(
-            rs.run_remote_suite(tree_sha, repo_path=repo, config_dir=self.cfg_dir),
+            rs.run_remote_suite(tree_sha, repo_path=repo, config_dir=self.cfg_dir, on_complete=runs.append),
             ("refused", None, "", "suite_config_missing"),
         )
         # Case 2: local-exec.json exists without remote_suite key
@@ -260,6 +268,7 @@ class TestRemoteSuite(unittest.TestCase):
             ("refused", None, "", "suite_config_missing"),
         )
         self.assertEqual([], self._scratch_leftovers())
+        self.assertEqual(runs, [])
 
     def test_symlinked_entry_and_symlinked_parent_refused(self) -> None:
         repo, tree_sha = _make_synthetic_repo(

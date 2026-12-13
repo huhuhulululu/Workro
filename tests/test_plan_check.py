@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from concurrent.futures import FIRST_COMPLETED, Future
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
 import io
 import json
 import os
@@ -11,10 +11,13 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
 
+from workro import plan_check
 from workro.dispatch import validate_batch_specs
+from workro.ledger import Ledger
 from workro.plan_check import (
     EXIT_CONFLICT,
     EXIT_ERROR,
@@ -587,6 +590,34 @@ class DependencyBatchTests(unittest.TestCase):
             pool = Mock()
             pool.submit.side_effect = submit
             self.assertTrue(drive_dependency_batch(pool, worker, entries, deps, 3, history, "fixture"))
+
+
+class ManifestCiTests(unittest.TestCase):
+    def test_concurrent_tasks_preserve_both_ci_bindings(self):
+        with tempfile.TemporaryDirectory() as state:
+            history = Ledger(state)
+            plan_check.record_manifest_nodes(history, "batch", {
+                "first": (1, "first.json", {}), "second": (2, "second.json", {}),
+            })
+            barrier = Barrier(2, timeout=5)
+
+            def finish_task(task_id, index):
+                record = {"run_id": f"run-{index}", "pr_number": index, "repo": "owner/repo",
+                          "head_sha": str(index) * 40, "tree_sha": str(index + 2) * 40,
+                          "status": "passed", "started_at": 20, "completed_at": 22}
+                worker_history = Ledger(state)
+                barrier.wait()
+                plan_check.record_ci_run(worker_history, task_id, f"batch-{index}-impl", record)
+                return {**record, "task_id": task_id}
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(finish_task, "first", 1)
+                second = pool.submit(finish_task, "second", 2)
+                expected = [first.result(), second.result()]
+            metadata = json.loads(Path(state, "run-metadata.json").read_text())
+            self.assertEqual(metadata["ci_run_map"], {"first": "run-1", "second": "run-2"})
+            self.assertCountEqual(metadata["runs"], expected)
+            self.assertEqual(metadata["manifest_node_map"], {"first": "batch-1-impl", "second": "batch-2-impl"})
 
 
 class PlanCheckCliTests(unittest.TestCase):

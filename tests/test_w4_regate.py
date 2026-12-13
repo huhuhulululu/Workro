@@ -1,8 +1,4 @@
-"""Replay bin/workro-run and score its ledger with w4_verify.
-
-The entrypoint audit uses the runner's metadata. The live score and tamper
-tests share a recorded replay with a test-only CI map.
-"""
+"""Replay bin/workro-run and score its ledger with w4_verify."""
 from __future__ import annotations
 
 import copy
@@ -539,6 +535,14 @@ class W4RealEntrypointTests(unittest.TestCase):
         (repo / "AGENTS.md").write_text("# Synthetic Repo Rules\nFollow task scope.\n", encoding="utf-8")
         (repo / "docs").mkdir()
         (repo / "docs" / "note.md").write_text("seed\n", encoding="utf-8")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_export.py").write_text(
+            "from pathlib import Path\nfrom unittest import TestCase\n\n"
+            "class ExportTest(TestCase):\n"
+            "    def test_docs_exported(self):\n"
+            "        self.assertTrue(Path('docs/note.md').is_file())\n",
+            encoding="utf-8",
+        )
         _git(repo, "init", "-q", "-b", "main", env=env)
         _git(repo, "add", ".", env=env)
         _git(repo, "-c", "user.name=workro-test", "-c", "user.email=workro-test.invalid", "commit", "-qm", "init", env=env)
@@ -578,8 +582,7 @@ class W4RealEntrypointTests(unittest.TestCase):
         orca_log = tmp / "orca.log"
         task_file = tmp / "task.txt"
         task_file.write_text("Write the note for this task.\n", encoding="utf-8")
-        suite = tmp / "suite.sh"
-        write_exec(suite, "#!/bin/sh\nexit 0\n")
+        suite = REPO_ROOT / "tests" / "fixtures" / "remote_suite" / "fake_entry.sh"
         lease = tmp / "vm-lease.py"
         _stub(lease, "mod.serve_lease()")
         wrapper = tmp / "agy-wrapper.sh"
@@ -689,36 +692,59 @@ class W4RealEntrypointTests(unittest.TestCase):
         _git(repo, "merge", "--ff-only", "FETCH_HEAD", env=env)
         metadata_path = state_dir / "run-metadata.json"
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        ci, deploy = _evidence(ledger_path, metadata, repo, env)
-
-        scorer_state = tmp / "scorer-fixture"
-        shutil.copytree(state_dir, scorer_state)
-        fixture_runs = {record["task_id"]: record["run_id"] for record in ci}
-        # I5 currently requires a map entry even for t10, which has no PR CI record.
-        fixture_runs["t10"] = 1
-        scorer_metadata = {**metadata, "ci_run_map": fixture_runs}
-        _write_json(str(scorer_state / metadata_path.name), scorer_metadata)
+        deploy = _deploy_evidence(ledger_path, metadata, repo, env)
         cls.repo = repo
         cls.ledger_path = ledger_path
         cls.metadata = metadata
-        cls.scorer_state = scorer_state
-        cls.scorer_metadata = scorer_metadata
-        cls.ci = ci
         cls.deploy = deploy
 
-    def test_real_entrypoint_requires_ci_provenance(self) -> None:
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        parent = Path(tmp.name)
+        self.scorer_state = parent / "scorer-fixture"
+        shutil.copytree(self.ledger_path.parent, self.scorer_state)
+        self.ci = self.metadata["runs"]
+        self.scorer_metadata = copy.deepcopy(self.metadata)
+        # I5 requires a map entry even for the VM task, which has no PR CI record.
+        self.scorer_metadata["ci_run_map"]["t10"] = 1
+        _write_json(str(self.scorer_state / "run-metadata.json"), self.scorer_metadata)
+
+    def test_real_entrypoint_records_pr_ci(self) -> None:
+        events, error = w4_verify._group_task_events(_events(self.ledger_path), self.metadata["manifest_node_map"])
+        self.assertIsNone(error)
+        pr_tasks = [task["id"] for task in _TASKS if not task.get("vm")]
+        prs = {tid: next(row for row in reversed(events[tid]) if row["type"] == "pr_opened") for tid in pr_tasks}
+        path = self.ledger_path.with_name("run-metadata.json")
+        result, _ = w4_verify._check_i5(pr_tasks, events, path, prs, self.metadata["ci_run_map"], set())
+        self.assertTrue(result["passed"], result)
+        self.assertEqual(self.metadata["ci_run_map"], {row["task_id"]: row["run_id"] for row in self.ci})
+
+    def test_task_with_no_suite_run_has_no_ci_evidence(self) -> None:
         node_map = self.metadata["manifest_node_map"]
         self.assertEqual(set(node_map), {task["id"] for task in _TASKS})
         self.assertTrue(node_map["t10"].endswith("-vm-accept"), node_map)
         self.assertTrue(all(node.endswith("-impl") for tid, node in node_map.items() if tid != "t10"), node_map)
-        report = w4_verify.verify(_manifest(), self.ledger_path, self.ci, self.deploy, repo_root=self.repo)
+        report = w4_verify.verify(_manifest(), self.ledger_path, self.ledger_path.with_name("run-metadata.json"), self.deploy, repo_root=self.repo)
         self.assertEqual(report["invariants"]["I5"]["reason"], "invalid_ci_run_map", _brief(report))
         self.assertTrue(report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"], _brief(report))
-        self.assertNotIn("ci_run_map", self.metadata)
+        self.assertNotIn("t10", self.metadata["ci_run_map"])
+        self.assertNotIn("t10", {row["task_id"] for row in self.ci})
+
+    def test_forged_or_reused_ci_run_id_is_rejected(self) -> None:
+        for invalid_id in ("unknown-run", self.ci[1]["run_id"]):
+            with self.subTest(run_id=invalid_id):
+                ci = copy.deepcopy(self.ci)
+                ci[0]["run_id"] = invalid_id
+                report = w4_verify.verify(
+                    _manifest(), self.scorer_state / "ledger.jsonl", ci, self.deploy, repo_root=self.repo,
+                )
+                self.assertEqual(report["invariants"]["I5"]["reason"], "ci_pr_head_run_mismatch", _brief(report))
 
     def test_live_replay_scores_six(self) -> None:
         report = w4_verify.verify(
-            _manifest(), self.scorer_state / "ledger.jsonl", self.ci, self.deploy, repo_root=self.repo,
+            _manifest(), self.scorer_state / "ledger.jsonl", self.scorer_state / "run-metadata.json",
+            self.deploy, repo_root=self.repo,
         )
         self.assertEqual(report["summary"]["passed_count"], 6, _brief(report))
         self.assertTrue(report["ok"], _brief(report))
@@ -806,7 +832,7 @@ class W4RealEntrypointTests(unittest.TestCase):
             self.assertLess(passed, 6, _brief(report))
 
 
-def _evidence(ledger_path: Path, metadata: dict, repo: Path, env: dict) -> tuple[list[dict], list[dict]]:
+def _deploy_evidence(ledger_path: Path, metadata: dict, repo: Path, env: dict) -> list[dict]:
     prs = {}
     merges = {}
     for row in _events(ledger_path):
@@ -815,7 +841,6 @@ def _evidence(ledger_path: Path, metadata: dict, repo: Path, env: dict) -> tuple
             prs[node] = row
         if row.get("type") == "merge" and row.get("status") == "merged":
             merges[node] = row
-    records = []
     commits = []
     merge_times = []
     included = []
@@ -827,19 +852,10 @@ def _evidence(ledger_path: Path, metadata: dict, repo: Path, env: dict) -> tuple
         opened_at, merged_at = float(opened["timestamp"]), float(merged["timestamp"])
         if not opened_at < merged_at:
             raise AssertionError(f"{task['id']} pr {opened_at} merge {merged_at}")
-        records.append({
-            "task_id": task["id"],
-            "pr_number": opened["pr_number"],
-            "run_id": 1000 + opened["pr_number"],
-            "head_sha": opened["sha"],
-            "status": "passed",
-            "duration_s": 30,
-            "timestamp": (opened_at + merged_at) / 2,
-        })
         commits.append(merged["commit"])
         merge_times.append(merged_at)
         included.append(task["id"])
-    return records, [{
+    return [{
         "command": "deploy-main",
         "main_sha": _rev(repo, env),
         "reviewed": True,

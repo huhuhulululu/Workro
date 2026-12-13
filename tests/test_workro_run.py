@@ -595,6 +595,8 @@ class WorkroRunDriverTests(unittest.TestCase):
         db = json.loads((self.state_dir / "stub-db.json").read_text())
         metadata = json.loads((self.state_dir / "run-metadata.json").read_text())
         self.assertEqual(metadata["manifest_node_map"], {"outputs": "planner-1-impl", "inputs": "planner-2-impl"})
+        self.assertNotIn("ci_run_map", metadata)
+        self.assertNotIn("runs", metadata)
         for runtime_node in metadata["manifest_node_map"].values():
             self.assertEqual(db["handovers"][runtime_node]["base_sha"], self.base_sha)
 

@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import contextlib, math, os, selectors, shutil, signal, stat, subprocess, tempfile, time
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, Union
+from uuid import uuid4
 from . import accept, exec_local, policy, remote_adapter
 
 SUITE_CMD = "PYTHONPATH=src python3 -m unittest discover -s tests"
@@ -82,9 +83,11 @@ def _exec_cmd(
         sel.close(); proc.stdout.close()
         if proc.poll() is None: _kill_pgrp(proc)
 def run_remote_suite(
-    tree_sha: str, *, repo_path: Union[str, Path], config_dir: Optional[Union[str, Path]] = None, runner: Any = None, timeout_s: Optional[float] = None
+    tree_sha: str, *, repo_path: Union[str, Path], config_dir: Optional[Union[str, Path]] = None,
+    runner: Any = None, timeout_s: Optional[float] = None,
+    on_complete: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Tuple[str, Optional[int], str, str]:
-    """Export tree_sha via git archive into a 0700 scratch dir and run the remote suite entry."""
+    """Run the suite on an archived tree and report each executed entry at completion."""
     cfg, cfg_err = _load_suite_config(config_dir)
     if cfg_err or cfg is None: return "refused", None, "", cfg_err or "suite_entry_invalid"
     eff_t = cfg["timeout_s"] if timeout_s is None else (float(timeout_s) if _valid_timeout(timeout_s) else None)
@@ -104,9 +107,25 @@ def run_remote_suite(
         g_rc, g_out, g_to, g_err = _exec_cmd(["git", "-C", repo_real, "archive", "--format=tar", "--output", tarball, sha], scratch, {**env, **accept._GIT_ISOLATION_ENV}, eff_t, limit, runner)
         if g_to or g_err or g_rc != 0 or (runner is None and not os.path.isfile(tarball)):
             return "failed", None, g_out, "suite_entry_failed"
+        started_at = time.time()
         rc, out, timed_out, err = _exec_cmd([cfg["script"], "--tarball", tarball, "--suite-cmd", SUITE_CMD], scratch, env, eff_t, limit, runner)
-        if timed_out: return "timeout", None, out, "suite_timeout"
-        if err or rc is None: return "failed", None, out, "suite_entry_failed"
-        return ("passed", 0, out, "suite_passed") if rc == 0 else ("failed", rc, out, "suite_failed")
+        completed_at = time.time()
+        if err or (rc is None and not timed_out):
+            return "failed", None, out, "suite_entry_failed"
+        if timed_out:
+            status, reason = "timeout", "suite_timeout"
+        elif rc == 0:
+            status, reason = "passed", "suite_passed"
+        else:
+            status, reason = "failed", "suite_failed"
+        if on_complete is not None:
+            on_complete({
+                "run_id": f"remote-suite-{uuid4().hex}",
+                "tree_sha": sha,
+                "status": status,
+                "started_at": started_at,
+                "completed_at": completed_at,
+            })
+        return status, rc, out, reason
     finally:
         shutil.rmtree(scratch, ignore_errors=True)

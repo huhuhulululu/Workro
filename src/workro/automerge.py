@@ -23,6 +23,9 @@ _DENIED_PATHS = frozenset({"docs/model-info.md", "readme.md", "cloud_ask.md"})
 class _StepTimeout(Exception):
     def __init__(self, step): self.step = step
 
+class _CiRecordingError(Exception):
+    pass
+
 def _norm_nfc(raw): return unicodedata.normalize("NFC", unicodedata.normalize("NFC", raw).casefold())
 
 def _check_eligibility(old_m, new_m, raw_path, extra_excludes=()):
@@ -131,21 +134,21 @@ def _git_context(git, work_dir, remote_options):
     return options, (lambda *a, step="git": _run_cmd([git, "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never", *a], cwd=work_dir, env=git_env, timeout=GIT_TIMEOUT_S, step=step)), None
 
 
-def merge_if_enabled(config, repo, base_branch, branch, base, tip, number, risk, git, remote, env, remote_options, stop=None, *, ledger=None, node=None):
+def merge_if_enabled(config, repo, base_branch, branch, base, tip, number, risk, git, remote, env, remote_options, stop=None, *, ledger=None, node=None, on_ci_complete=None):
     with _RUN_LOCK:
         pr_num = _parse_pr_number(number, repo)
         extra_rules, pol_err = _load_policy(config, repo)
         if pol_err is None and extra_rules is None: status, reason, commit = "off", None, None
         elif pol_err: status, reason, commit = "stopped", pol_err, None
         elif stop is not None and stop.is_set(): status, reason, commit = "stopped", "an earlier auto-merge failed", None
-        else: status, reason, commit = _merge(config, extra_rules, repo, base_branch, branch, base, tip, pr_num, risk, git, remote, env, remote_options)
+        else: status, reason, commit = _merge(config, extra_rules, repo, base_branch, branch, base, tip, pr_num, risk, git, remote, env, remote_options, on_ci_complete)
         if reason and stop is not None: stop.set()
         try: _record_decision(ledger, status, node=node, repo=repo, branch=branch, tip=tip, pr_num=pr_num, risk=risk, reason=reason, commit=commit)
         except (OSError, ValueError): return "ALERT: PR merged but ledger recording failed; inspect manually" if status == "merged" else (reason or "auto-merge ledger recording failed")
         return reason
 
 
-def _merge(config, extra_rules, repo, base_branch, branch, base, tip, number, risk, git, remote, env, remote_options):
+def _merge(config, extra_rules, repo, base_branch, branch, base, tip, number, risk, git, remote, env, remote_options, on_ci_complete):
     with _LOCK:
         merged_on_github, alert, stop = False, (lambda m: f"ALERT: PR merged but {m}; inspect manually"), (lambda r: ("stopped", r, None))
         try:
@@ -185,7 +188,17 @@ def _merge(config, extra_rules, repo, base_branch, branch, base, tip, number, ri
                     if not _SHA40_RE.fullmatch(tree_sha): return stop("merge tree unavailable")
                     run_rs = getattr(remote_suite, "run_remote_suite", None)
                     if not callable(run_rs): return stop("auto_merge_suite_unavailable")
-                    rs_res = run_rs(tree_sha, repo_path=prep_dir, config_dir=Path(config).resolve().parent, timeout_s=SUITE_TIMEOUT_S)
+
+                    def record_run(run):
+                        try:
+                            on_ci_complete({**run, "pr_number": number, "repo": repo, "head_sha": tip})
+                        except (OSError, ValueError) as exc:
+                            raise _CiRecordingError from exc
+
+                    rs_res = run_rs(
+                        tree_sha, repo_path=prep_dir, config_dir=Path(config).resolve().parent,
+                        timeout_s=SUITE_TIMEOUT_S, on_complete=record_run if on_ci_complete is not None else None,
+                    )
                     if not isinstance(rs_res, tuple) or len(rs_res) != 4: return stop("auto_merge_suite_unavailable")
                     rs_status, rs_rc, _rs_log, _rs_reason = rs_res
                     if rs_status == "refused": return stop("auto_merge_suite_unavailable")
@@ -216,6 +229,8 @@ def _merge(config, extra_rules, repo, base_branch, branch, base, tip, number, ri
                 if parents.returncode or len(parts) < 2 or parts[0] != commit: return stop(alert("merge parent is unavailable"))
                 if parts[1] != main: return stop(f"ALERT: auto_merge_untested_base tested_main={main} actual_parent={parts[1]}; PR already merged, inspect manually")
                 return "merged", None, commit
+        except _CiRecordingError:
+            return stop("auto_merge_ci_recording_failed")
         except _StepTimeout as exc:
             return stop(f"ALERT: auto_merge_timeout:{exc.step}; PR merge state uncertain or already merged, inspect manually" if (merged_on_github or exc.step == "gh_pr_merge") else f"auto_merge_timeout:{exc.step}")
         except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
