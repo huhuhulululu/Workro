@@ -365,8 +365,9 @@ def _run_task(a, raw_argv, batch):
                               dict(pinned_env(scoped_path), WORKRO_CONFIG_DIR=scoped), cfg_dir, f"open-pr {impl_id}", st_cmd, resume=resume_cmd)
             print(json.dumps(pr_doc, separators=(",", ":")))
             pr_url, branch = pr_doc.get("pr_url", ""), pr_doc.get("branch")
-    checked_policy()
-    if reason := automerge.merge_if_enabled(policy_path, a.repo, a.base_branch, branch, wbase, tip, pr_url, wrisk, git_cmd, push_url, env, lambda tmp: plan_check.git_remote_opts(push_url, push_cred, env, tmp, (repo_path, tmp)), _merge_stop, ledger=history, node=impl_id): fail(f"auto-merge {impl_id}: {reason}")
+        checked_policy()
+        # remote_suite reads local-exec.json beside the policy file. That file exists only in this snapshot.
+        if reason := automerge.merge_if_enabled(str(scoped_path), a.repo, a.base_branch, branch, wbase, tip, pr_url, wrisk, git_cmd, push_url, env, lambda tmp: plan_check.git_remote_opts(push_url, push_cred, env, tmp, (repo_path, tmp)), _merge_stop, ledger=history, node=impl_id): fail(f"auto-merge {impl_id}: {reason}")
     return tip
 if __name__ == "__main__":
     main()

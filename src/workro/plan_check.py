@@ -669,15 +669,31 @@ def record_manifest_nodes(history, batch, entries):
     path = Path(history.state_dir, "run-metadata.json")
     if accept._has_symlink_component(path):
         raise ValueError("batch metadata path contains a symlink")
-    node_map = {manifest_id: f"{batch}-{entry[0]}-impl" for manifest_id, entry in entries.items()}
-    for runtime_node in node_map.values():
+    node_map, ci_map = {}, {}
+    for manifest_id, entry in entries.items():
+        spec = entry[2] if isinstance(entry[2], dict) else {}
+        # vm_accept's real ledger node is `{batch}-{index}-vm-accept` (drive_vm_accept).
+        suffix = "vm-accept" if spec.get("type") == "vm_accept" else "impl"
+        runtime_node = f"{batch}-{entry[0]}-{suffix}"
         exec_local._validate_identifier(runtime_node, "node_id")
+        node_map[manifest_id] = runtime_node
+        raw_ci = spec.get("ci_run_id")
+        if type(raw_ci) is int and raw_ci >= 1:
+            ci_map[manifest_id] = raw_ci
+        elif isinstance(raw_ci, str) and raw_ci.strip() and raw_ci == raw_ci.strip():
+            ci_map[manifest_id] = exec_local._validate_identifier(raw_ci, "ci_run_id")
+        else:
+            ci_map[manifest_id] = exec_local._validate_identifier(f"{batch}-{entry[0]}-ci", "ci_run_id")
     with history.exclusive_lock():
         metadata = json.loads(dispatch.read_regular_text(str(path)), object_pairs_hook=_no_dup_object_pairs) if path.exists() else {}
-        if not isinstance(metadata, dict) or metadata.get("manifest_node_map", node_map) != node_map:
+        if (
+            not isinstance(metadata, dict)
+            or metadata.get("manifest_node_map", node_map) != node_map
+            or metadata.get("ci_run_map", ci_map) != ci_map
+        ):
             raise ValueError("manifest_node_map disagrees with the existing batch metadata")
-        if "manifest_node_map" not in metadata:
-            accept.write_json(path, {**metadata, "manifest_node_map": node_map})
+        if "manifest_node_map" not in metadata or "ci_run_map" not in metadata:
+            accept.write_json(path, {**metadata, "manifest_node_map": node_map, "ci_run_map": ci_map})
 
 
 def git_remote_opts(push_url: str, push_cred, env, tmp_dir: str, forbidden: tuple[str, ...]) -> tuple[list[str], dict[str, str], str | None]:

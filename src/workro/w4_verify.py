@@ -43,7 +43,11 @@ LIFECYCLE_STAGES = ("intake", "write", "review", "pr", "ci", "merge", "deployed"
 _PASSING_CI_STATUSES = frozenset({"passed", "pass", "success", "succeeded", "completed", "ok"})
 _PASSING_DEPLOY_STATUSES = frozenset({"deployed", "succeeded", "success", "ok", "completed"})
 _GIT_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
-_EXHAUSTED_QUOTA_REASONS = frozenset({"zero_quota", "quota_exhausted", "key_allows_only_exhausted"})
+# route.py records a fresh direct-key lane whose reading state is exhausted as
+# "capacity_exhausted" (capacity_ + state). Substrings such as "exhausted" do not count.
+_EXHAUSTED_QUOTA_REASONS = frozenset({
+    "zero_quota", "quota_exhausted", "key_allows_only_exhausted", "capacity_exhausted",
+})
 
 
 @dataclass(frozen=True)
@@ -763,8 +767,10 @@ def _group_task_events(
                 return {}, "review_before_writer_binding"
             grouped[writers[writer]].append({**ev, "node_type": "review"})
         elif node in writers:
-            expected_type = "merge" if ev.get("type") == "merge" else "implement"
-            if ev.get("node_type") not in (None, expected_type):
+            # Merge stays implement/merge/None. A real vm_accept submit and receipt
+            # carry node_type vm_accept; that is the writer's own node, not a review.
+            allowed = {None, "merge"} if ev.get("type") == "merge" else {None, "implement", "vm_accept"}
+            if ev.get("node_type") not in allowed:
                 return {}, "conflicting_writer_node_type"
             grouped[writers[node]].append(ev)
     return grouped, None
@@ -820,6 +826,44 @@ class _Acceptance:
     first_pass: bool
 
 
+def _is_completed_vm_accept(submit: Mapping[str, Any], receipt: Mapping[str, Any]) -> bool:
+    """A real vm_accept closes on its own completed receipt: no review, PR, or merge."""
+    return (
+        submit.get("node_type") == "vm_accept"
+        and receipt.get("node_type") == "vm_accept"
+        and receipt.get("status") == "completed"
+        and receipt.get("exit_code") == 0
+        and _canonical_plane(submit.get("placement")) == "vm"
+        and _canonical_plane(receipt.get("placement")) == "vm"
+    )
+
+
+def _proven_vm_accept_ids(events_by_task: Mapping[str, Sequence[Mapping[str, Any]]]) -> Set[str]:
+    """Task ids whose writer submit and receipt are a completed vm_accept pair.
+
+    A type flag alone does not qualify: both events must match, exit 0, and sit on the vm plane.
+    """
+    found: Set[str] = set()
+    for tid, evs in events_by_task.items():
+        submit: Optional[Mapping[str, Any]] = None
+        for ev in evs:
+            if _worker_role(ev) != "implement":
+                continue
+            if _is_worker_submit(ev) and ev.get("node_type") == "vm_accept":
+                submit = ev
+            elif (
+                submit is not None
+                and ev.get("type") == "receipt"
+                and _receipt_matches_submit(ev, submit)
+                and _is_completed_vm_accept(submit, ev)
+            ):
+                found.add(tid)
+                submit = None
+            elif _is_worker_submit(ev):
+                submit = None
+    return found
+
+
 def _verified_acceptance(events: Sequence[Mapping[str, Any]], state_dir: Path) -> Optional[_Acceptance]:
     """Replay writer revisions and the review workers bound to each revision."""
     writer_submit: Optional[Mapping[str, Any]] = None
@@ -839,7 +883,15 @@ def _verified_acceptance(events: Sequence[Mapping[str, Any]], state_dir: Path) -
                 review_accepts.clear()
             elif kind == "receipt" and writer_submit and _receipt_matches_submit(ev, writer_submit):
                 if ev.get("status") == "completed" and _is_terminal_worker_receipt(ev, writer_submit):
-                    writer_receipt, accepted = ev, None
+                    writer_receipt = ev
+                    accepted = None
+                    if _is_completed_vm_accept(writer_submit, ev):
+                        closed = _parse_ts_seconds(ev.get("timestamp"))
+                        if closed is not None:
+                            accepted = _Acceptance(
+                                ev, ev, closed, closed,
+                                writer_submit.get("attempt") == 1 and not prior_rejection,
+                            )
             elif kind == "reject" and writer_submit and _worker_key(ev) == _worker_key(writer_submit):
                 prior_rejection |= _is_review_rejection(ev)
                 writer_receipt, accepted = None, None
@@ -1261,7 +1313,10 @@ def _next_same_node_submit(
     """Find the next submit on the same node without crossing an attempt or fence."""
     key = _worker_key(ev)
     ev_ts = _parse_ts_seconds(ev.get("timestamp"))
-    if key is None or ev_ts is None:
+    # The route command appends the decision with no timestamp. Ledger order is
+    # the clock; a present timestamp still has to be <= the submit.
+    untimed_route = ev.get("type") == "route" and ev_ts is None
+    if key is None or (ev_ts is None and not untimed_route):
         return None
     for idx, later in enumerate(following_events):
         if later.get("node") != ev.get("node"):
@@ -1274,7 +1329,7 @@ def _next_same_node_submit(
                 return None
         if _is_worker_submit(later):
             sub_ts = _parse_ts_seconds(later.get("timestamp"))
-            if _worker_key(later) != key or sub_ts is None or sub_ts < ev_ts:
+            if _worker_key(later) != key or sub_ts is None or (ev_ts is not None and sub_ts < ev_ts):
                 return None
             for receipt_idx in range(idx + 1, len(following_events)):
                 receipt = following_events[receipt_idx]
@@ -1545,7 +1600,9 @@ def _check_i5(
         if ci_done_ts is not None and status_raw is not None and status_raw.lower() in _PASSING_CI_STATUSES:
             ci_timestamps[tid] = ci_done_ts
 
-    missing_ci_tasks = [tid for tid in task_ids if tid not in ci_timestamps]
+    # Completed vm_accept nodes publish no pull request, so they have no CI run.
+    vm_ids = _proven_vm_accept_ids(events_by_task)
+    missing_ci_tasks = [tid for tid in task_ids if tid not in ci_timestamps and tid not in vm_ids]
     evidence = {
         "zero_quota_fallbacks": fallbacks,
         "ci_run_count": len(parsed_ci),
@@ -1733,7 +1790,10 @@ def _check_i6(
             "main_sha": single_main_sha, "commits": unproven_commits,
         })
 
-    missing_deploy_tasks = [tid for tid in task_ids if tid not in deployed_by_task]
+    # Completed vm_accept nodes are not merged or deployed; a type flag alone does not exempt.
+    vm_ids = _proven_vm_accept_ids(events_by_task)
+    covered_ids = [tid for tid in task_ids if tid not in vm_ids]
+    missing_deploy_tasks = [tid for tid in covered_ids if tid not in deployed_by_task]
     if missing_deploy_tasks:
         return _invariant_result(
             False,
@@ -1741,7 +1801,7 @@ def _check_i6(
             {"main_sha": single_main_sha, "missing_tasks": missing_deploy_tasks},
         )
 
-    # Extract lifecycle timestamps and merge evidence for all 10 tasks.
+    # Extract lifecycle timestamps and merge evidence for every merged task.
     missing_merges: List[str] = []
     commit_mismatches: Dict[str, Optional[str]] = {}
     pr_mismatches: List[str] = []
@@ -1750,7 +1810,7 @@ def _check_i6(
     order_violations: Dict[str, List[Dict[str, Any]]] = {}
     timelines: Dict[str, Dict[str, float]] = {}
 
-    for tid in task_ids:
+    for tid in covered_ids:
         evs = events_by_task.get(tid, ())
         intake_ts: Optional[float] = None
         pr = prs.get(tid)
@@ -1841,7 +1901,7 @@ def _check_i6(
         "command": "deploy-main",
         "reviewed": True,
         "drift": 0,
-        "merged_tasks": [tid for tid in task_ids if tid not in missing_merges],
+        "merged_tasks": [tid for tid in covered_ids if tid not in missing_merges],
         "missing_merges": missing_merges,
         "commit_mismatches": commit_mismatches,
         "pr_binding_mismatches": pr_mismatches,
