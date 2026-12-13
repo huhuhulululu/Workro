@@ -1,0 +1,130 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/cloud/claude-cloud-dispatch.sh"
+FAKE_CLAUDE = """#!/usr/bin/env python3
+import json, os, signal, sys, time
+from pathlib import Path
+
+record = Path(os.environ['FAKE_RECORD'])
+mode = os.environ.get('FAKE_MODE')
+with record.open('w', encoding='utf-8') as stream:
+    json.dump({'args': sys.argv[1:], 'cwd': os.getcwd(), 'env': sorted(os.environ), 'pid': os.getpid(),
+               'shell': os.environ.get('SHELL')}, stream)
+if mode == 'no-id':
+    print('synthetic diagnostic', file=sys.stderr)
+    sys.exit(1)
+if mode == 'hang':
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+sys.stderr.write('\\x1b[32mhttps://claude.' + 'ai/code/session-fixture\\x1b[0m' + ('\\n' if mode == 'hang' else ''))
+sys.stderr.flush()
+if mode == 'hang':
+    time.sleep(60)
+"""
+
+
+class ClaudeCloudDispatchScriptTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(os.path.realpath(scratch.name))
+        checkout = root / "checkout"
+        checkout.mkdir()
+        self.checkout = checkout
+        fake = root / "claude"
+        fake.write_text(FAKE_CLAUDE, encoding="utf-8")
+        fake.chmod(0o700)
+        self.spec = {
+            "repo": "fixture/repo", "model": "sonnet[1m]", "sample": "synthetic only",
+            "base": "a" * 40, "branch_out": "workro/fixture-1", "agent": "claude",
+            "write": ["src/example.py", "tests/example.py"],
+            "goal": "Do the fixture work.\n\nCommit trailer (required): Workro-Attempt-UUID: fixture-attempt",
+        }
+        self.spec_path = root / "spec.json"
+        self.config = root / "local-exec.json"
+        self.config.write_text(json.dumps({"repos": {self.spec["repo"]: str(checkout)}}), encoding="utf-8")
+        self.record = root / "record.json"
+        self.env = dict(PATH=os.pathsep.join((str(root), str(Path(sys.executable).parent), os.defpath)),
+                        HOME=str(root), WORKRO_CONFIG_DIR=str(root), FAKE_RECORD=str(self.record))
+
+    def dispatch(self, **env):
+        self.spec_path.write_text(json.dumps(self.spec), encoding="utf-8")
+        return subprocess.run([str(SCRIPT), "--spec-file", str(self.spec_path), "--lane", "claude-cloud"],
+                              cwd=self.spec_path.parent, env={**self.env, **env},
+                              capture_output=True, text=True, timeout=8)
+
+    def test_paused_by_environment_or_pause_file(self):
+        result = self.dispatch(DISPATCH_CLAUDE_PAUSED="")
+        self.assertEqual(result.returncode, 16)
+        self.assertEqual(result.stdout, "")
+        sentinel = Path(self.env["HOME"]) / ".claude/state/claude-cloud-paused"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.symlink_to("missing")
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 16)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(self.record.exists())
+
+    def test_dispatch_receipt_prompt_alias_and_environment(self):
+        scrubbed = dict.fromkeys(("ANTHROPIC_FIXTURE", "ANTHROPIC_ANOTHER", "CLAUDECODE", "CLAUDE_CODE_FIXTURE",
+                                  "CLAUDE_CONFIG_DIR", "BASH_ENV", "ENV", "ZDOTDIR"), "fixture-value")
+        result = self.dispatch(**scrubbed, SHELL="fixture-shell")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        self.assertEqual(json.loads(result.stdout), {"ok": True, "lane": "claude-cloud", "dispatch_id": "session-fixture",
+                                                     "branch": self.spec["branch_out"], "url": None})
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        self.assertEqual(record["cwd"], str(self.checkout))
+        self.assertFalse(set(record["env"]).intersection(scrubbed))
+        self.assertEqual(record["shell"], "/bin/sh")
+        cloud, prompt, *model_args = record["args"]
+        self.assertEqual(cloud, "--cloud")
+        self.assertEqual(model_args, ["--model", "sonnet[1m]"])
+        for part in (self.spec["base"], self.spec["sample"], self.spec["branch_out"], self.spec["goal"],
+                     *self.spec["write"], "Workro <noreply" + "@users.noreply.github.com>", "author and committer",
+                     "End the commit message", "never push main", "do not open a PR"):
+            self.assertIn(part, prompt)
+
+    def test_catalog_model_is_not_forwarded(self):
+        self.spec["model"] = "claude-sonnet-4-6"
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        self.assertEqual(len(record["args"]), 2)
+
+    def test_missing_checkout_does_not_launch_cli(self):
+        self.spec["repo"] = "fixture/unmapped"
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(self.record.exists())
+
+    def test_protected_branch_does_not_launch_cli(self):
+        self.spec["branch_out"] = "main"
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 64)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(self.record.exists())
+
+    def test_no_session_id_is_before_submit_exit(self):
+        result = self.dispatch(FAKE_MODE="no-id")
+        self.assertEqual(result.returncode, 16)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("synthetic diagnostic", result.stderr)
+
+    def test_returns_promptly_even_if_cli_keeps_running(self):
+        start = time.monotonic()
+        result = self.dispatch(FAKE_MODE="hang")
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["dispatch_id"], "session-fixture")
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(record["pid"], 0)

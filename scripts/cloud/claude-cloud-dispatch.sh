@@ -1,0 +1,117 @@
+#!/bin/sh
+exec python3 -I - "$@" <<'PY'
+import contextlib, errno, json, os, pty, re, select, signal, subprocess, sys, time
+from pathlib import Path
+
+
+def fail(code, reason):
+    print(f"claude-cloud: {reason}", file=sys.stderr)
+    sys.exit(code)
+
+
+home = Path((os.environ.get("HOME") or "").strip() or Path.home())
+if "DISPATCH_CLAUDE_PAUSED" in os.environ or os.path.lexists(home / ".claude/state/claude-cloud-paused"):
+    fail(16, "paused")
+if len(sys.argv) != 5 or sys.argv[1] != "--spec-file" or sys.argv[3:] != ["--lane", "claude-cloud"]:
+    fail(64, "expected --spec-file <absolute path> --lane claude-cloud")
+
+try:
+    spec_path = Path(sys.argv[2])
+    if not spec_path.is_absolute() or not spec_path.is_file():
+        raise ValueError
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    repo, model, sample, base, branch, goal, agent = (spec[key] for key in
+        ("repo", "model", "sample", "base", "branch_out", "goal", "agent"))
+    write = spec["write"]
+    if (not all(isinstance(value, str) and value and "\0" not in value
+                for value in (repo, model, sample, base, branch, goal, agent))
+            or agent != "claude" or not re.fullmatch(r"[a-fA-F0-9]{40}", base) or not base.strip("0")
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", branch)
+            or branch.lower() in {"main", "master", "head"} or ".." in branch or branch.endswith(".")
+            or any(not part or part.startswith(".") or part.endswith(".lock") for part in branch.split("/"))
+            or not isinstance(write, list) or any(not isinstance(item, str) or not item or "\0" in item for item in write)):
+        raise ValueError
+except (OSError, ValueError, TypeError, KeyError):
+    fail(64, "invalid spec")
+
+try:
+    config_dir = Path((os.environ.get("WORKRO_CONFIG_DIR") or "").strip() or home / ".config/workro").expanduser()
+    config = config_dir / "local-exec.json"
+    if config.is_symlink() or not config.is_file():
+        raise ValueError
+    raw_checkout = json.loads(config.read_text(encoding="utf-8"))["repos"][repo]
+    checkout = Path(raw_checkout)
+    if raw_checkout != raw_checkout.strip() or not checkout.is_absolute():
+        raise ValueError
+    os.chdir(checkout)
+except (OSError, ValueError, TypeError, KeyError):
+    fail(2, "repository checkout unavailable")
+
+env = {key: value for key, value in os.environ.items()
+       if key.upper() not in {"CLAUDECODE", "CLAUDE_CONFIG_DIR", "BASH_ENV", "ENV", "ZDOTDIR"}
+       and not key.upper().startswith(("ANTHROPIC_", "CLAUDE_CODE_"))}
+env["SHELL"] = "/bin/sh"
+identity = "Workro <noreply" + "@users.noreply.github.com>"
+prompt = (f"Start branch {branch} at base commit {base} (a commit SHA, not a branch).\n"
+          f"Write only these files: {json.dumps(write, ensure_ascii=False)}.\n"
+          f"Commit with {identity} as both author and committer. "
+          "End the commit message with the exact required attempt trailer in the goal.\n"
+          f"Push only branch {branch}; never push main and do not open a PR.\n"
+          f"真实样本：{sample}\n\nGoal:\n{goal}")
+argv = ["claude", "--cloud", prompt]
+if model.removesuffix("[1m]") in {"sonnet", "opus", "haiku", "opusplan"}:
+    argv.extend(("--model", model))
+
+session = re.compile(rb"(?:https://claude\.ai/code/|\bsession[ _-]?id[\"']?\s*[:=]\s*[\"']?)"
+                     rb"([a-z0-9][a-z0-9._-]{0,127})(?=[^a-z0-9._-])", re.I)
+ansi = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+proc, master, ids, output = None, None, set(), b""
+interrupted = False
+
+
+def stop(*_):
+    global interrupted
+    interrupted = True
+    if proc is not None:
+        sys.exit(16)
+
+
+signal.signal(signal.SIGTERM, stop)
+try:
+    master, slave = pty.openpty()
+    try:
+        if interrupted:
+            sys.exit(16)
+        proc = subprocess.Popen(argv, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+    finally:
+        os.close(slave)
+    if interrupted:
+        sys.exit(16)
+    deadline = time.monotonic() + 45
+    while (remaining := deadline - time.monotonic()) > 0 and select.select([master], [], [], remaining)[0]:
+        try:
+            chunk = os.read(master, 8192)
+        except OSError as exc:
+            if exc.errno != errno.EIO:
+                raise
+            chunk = b""
+        output = output[-8192:] + chunk
+        ids = {token.rstrip(b".") for token in session.findall(ansi.sub(b"", output + (b"\n" if not chunk else b"")))
+               if b".." not in token}
+        if ids or not chunk:
+            break
+except OSError:
+    fail(16, "could not launch or read Claude CLI")
+finally:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if proc is not None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=1)
+    if master is not None:
+        os.close(master)
+if len(ids) != 1:
+    fail(16, "no unique session ID")
+print(json.dumps(dict(ok=True, lane="claude-cloud", dispatch_id=ids.pop().decode(), branch=branch, url=None)))
+PY
