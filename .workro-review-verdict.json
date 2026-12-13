@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "f1a87bbc0e33633e76d128bf424e8f35ad97362b",
+  "tip": "259ef63d2bef89a2b4f74c89a10628125b7f373c",
+  "diff_sha256": "1df9cf84a6014f892c667b0880f7c3f22a0e8c0ddec81ff4ae771af0e8638c7a",
+  "verdict": "Reject. src/workro/plane_status.py:41 filters unhashable fences but lets malformed receipts crash the status command. After a valid bound submit, append a receipt with status=backpressure, state=retryable_failed, exit_code=20, and reason=[\"needs_human\"]. The dispatch counter reaches src/workro/scheduler_graph.py:169 and calls split on the list. The module CLI exits 1 with an AttributeError and emits no counts, including for valid submits after the damaged row. Validate the receipt fields used by the counter before counting and cover this case with a CLI regression test."
+}
