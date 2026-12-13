@@ -771,6 +771,120 @@ class W4VerifyTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertEqual(report["invariants"]["I4"]["reason"], "peak_not_across_planes")
 
+    def test_i4_ignores_nonterminal_waiting_on_human_receipt_and_counts_peak_7(self) -> None:
+        manifest = _load_example_manifest()
+        manifest["caps"]["max_inflight"] = 8
+        base_t = 1_700_000_000.0
+        starts = {
+            "w4-t01": base_t + 10.0,
+            "w4-t02": base_t + 10.0,
+            "w4-t03": base_t + 10.0,
+            "w4-t04": base_t + 10.0,
+            "w4-t05": base_t + 10.0,
+            "w4-t06": base_t + 10.0,
+            "w4-t07": base_t + 12.0,
+            "w4-t08": base_t + 111.0,
+            "w4-t09": base_t + 111.0,
+            "w4-t10": base_t + 212.0,
+        }
+        durs = {f"w4-t{i:02d}": 100.0 for i in range(1, 11)}
+        events, ci_records, deploy_records = _build_passing_run(
+            manifest,
+            rework_tasks=set(),
+            start_overrides=starts,
+            duration_overrides=durs,
+        )
+        augmented: List[Dict[str, Any]] = []
+        for ev in events:
+            augmented.append(ev)
+            if (
+                ev.get("type") == "submit"
+                and ev.get("node_type") == "implement"
+                and ev.get("graph") in ("w4-t01", "w4-t02")
+            ):
+                augmented.append(
+                    {
+                        "type": "receipt",
+                        "graph": ev["graph"],
+                        "node": ev["node"],
+                        "node_type": "implement",
+                        "attempt": ev["attempt"],
+                        "fence": ev["fence"],
+                        "placement": ev["placement"],
+                        "sample_ref": ev["sample_ref"],
+                        "status": "backpressure",
+                        "state": "retryable_failed",
+                        "reason": "waiting_on_human",
+                        "exit_code": 20,
+                        "timestamp": ev["timestamp"] + 1.0,
+                    }
+                )
+        for ev in augmented:
+            workro_ledger.validate_event(ev)
+        ledger_path = self._write_ledger("i4-waiting-on-human-peak7.jsonl", augmented)
+
+        report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["invariants"]["I4"]["passed"])
+        self.assertEqual(report["invariants"]["I4"]["reason"], "peak_inflight_above_max")
+        self.assertEqual(report["invariants"]["I4"]["evidence"]["peak_inflight"], 7)
+
+    def test_i4_fails_when_only_nonterminal_waiting_on_human_receipt_present(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci_records, deploy_records = _build_passing_run(manifest)
+        replaced: List[Dict[str, Any]] = []
+        for ev in events:
+            if ev.get("graph") == "w4-t06" and ev.get("type") == "receipt" and ev.get("node_type") == "implement":
+                non_term = copy.deepcopy(ev)
+                non_term["status"] = "backpressure"
+                non_term["state"] = "retryable_failed"
+                non_term["reason"] = "waiting_on_human"
+                non_term["exit_code"] = 20
+                replaced.append(non_term)
+            else:
+                replaced.append(ev)
+        for ev in replaced:
+            workro_ledger.validate_event(ev)
+        ledger_path = self._write_ledger("i4-only-nonterminal.jsonl", replaced)
+
+        report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["invariants"]["I4"]["passed"])
+        self.assertEqual(report["invariants"]["I4"]["reason"], "unverified_inflight_worker")
+
+    def test_i4_passes_when_nonterminal_receipt_closed_by_later_completed_within_peak(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci_records, deploy_records = _build_passing_run(manifest)
+        augmented: List[Dict[str, Any]] = []
+        for ev in events:
+            augmented.append(ev)
+            if ev.get("graph") == "w4-t01" and ev.get("type") == "submit" and ev.get("node_type") == "implement":
+                augmented.append(
+                    {
+                        "type": "receipt",
+                        "graph": ev["graph"],
+                        "node": ev["node"],
+                        "node_type": "implement",
+                        "attempt": ev["attempt"],
+                        "fence": ev["fence"],
+                        "placement": ev["placement"],
+                        "sample_ref": ev["sample_ref"],
+                        "status": "backpressure",
+                        "state": "retryable_failed",
+                        "reason": "waiting_on_human",
+                        "exit_code": 20,
+                        "timestamp": ev["timestamp"] + 1.0,
+                    }
+                )
+        for ev in augmented:
+            workro_ledger.validate_event(ev)
+        ledger_path = self._write_ledger("i4-nonterminal-then-completed.jsonl", augmented)
+
+        report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        self.assertTrue(report["ok"], json.dumps(report, indent=2))
+        self.assertEqual(report["invariants"]["I4"]["evidence"]["peak_inflight"], 6)
+        self.assertEqual(report["invariants"]["I4"]["evidence"]["verified_worker_intervals"], 12)
+
     # --- I5 failing and route-fallback cases ---
 
     def test_i5_passes_with_route_quota_exclusion_fallback(self) -> None:
@@ -798,6 +912,175 @@ class W4VerifyTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertFalse(report["invariants"]["I5"]["passed"])
         self.assertEqual(report["invariants"]["I5"]["reason"], "missing_zero_quota_fallback")
+
+    def test_i5_fails_on_same_lane_retry_followed_by_review_submit(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci_records, deploy_records = _build_passing_run(manifest, include_quota_fallback=False)
+        augmented: List[Dict[str, Any]] = []
+        for ev in events:
+            if ev.get("graph") == "w4-t02" and ev.get("type") == "submit" and ev.get("node_type") == "implement":
+                augmented.append(
+                    {
+                        "type": "dispatch_failed",
+                        "graph": "w4-t02",
+                        "node": ev["node"],
+                        "lane": "lane-agy_cloud",
+                        "placement": "agy_cloud",
+                        "reason": "zero_quota",
+                        "attempt": 1,
+                        "fence": 1,
+                        "status": "pre_submit_failure",
+                        "readings_state": "exhausted",
+                        "timestamp": ev["timestamp"] - 2.0,
+                    }
+                )
+                augmented.append(ev)
+            elif ev.get("graph") == "w4-t02" and ev.get("type") == "receipt" and ev.get("node_type") == "implement":
+                augmented.append(ev)
+                augmented.append(
+                    {
+                        "type": "submit",
+                        "graph": "w4-t02",
+                        "node": "w4-t02-rev-1",
+                        "node_type": "review",
+                        "attempt": 1,
+                        "fence": 1,
+                        "lane": "lane-reviewer",
+                        "placement": "local",
+                        "status": "submitted",
+                        "state": "submitted",
+                        "sample_ref": "disp-w4-t02-rev-1",
+                        "timestamp": ev["timestamp"] + 1.0,
+                    }
+                )
+            elif ev.get("graph") == "w4-t02" and ev.get("type") == "receipt" and ev.get("node_type") == "review":
+                rev_rec = copy.deepcopy(ev)
+                rev_rec["placement"] = "local"
+                rev_rec["lane"] = "lane-reviewer"
+                rev_rec["sample_ref"] = "disp-w4-t02-rev-1"
+                augmented.append(rev_rec)
+            else:
+                augmented.append(ev)
+        for ev in augmented:
+            workro_ledger.validate_event(ev)
+        ledger_path = self._write_ledger("i5-same-lane-plus-review.jsonl", augmented)
+
+        report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        self.assertFalse(report["ok"])
+        for key in ("I1", "I2", "I3", "I4", "I6"):
+            self.assertTrue(report["invariants"][key]["passed"], f"{key}: {report['invariants'][key]}")
+        self.assertFalse(report["invariants"]["I5"]["passed"])
+        self.assertEqual(report["invariants"]["I5"]["reason"], "missing_zero_quota_fallback")
+        self.assertEqual(report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"], [])
+
+    def test_i5_fails_on_same_lane_retry_followed_by_rework_on_other_plane(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci_records, deploy_records = _build_passing_run(
+            manifest,
+            include_quota_fallback=False,
+            rework_tasks={"w4-t02", "w4-t05"},
+        )
+        augmented: List[Dict[str, Any]] = []
+        for ev in events:
+            if (
+                ev.get("graph") == "w4-t02"
+                and ev.get("type") == "submit"
+                and ev.get("node_type") == "implement"
+                and ev.get("attempt") == 1
+            ):
+                augmented.append(
+                    {
+                        "type": "dispatch_failed",
+                        "graph": "w4-t02",
+                        "node": ev["node"],
+                        "lane": "lane-agy_cloud",
+                        "placement": "agy_cloud",
+                        "reason": "zero_quota",
+                        "attempt": 1,
+                        "fence": 1,
+                        "status": "pre_submit_failure",
+                        "readings_state": "exhausted",
+                        "timestamp": ev["timestamp"] - 2.0,
+                    }
+                )
+                augmented.append(ev)
+            elif (
+                ev.get("graph") == "w4-t02"
+                and ev.get("node_type") == "implement"
+                and ev.get("attempt") == 2
+            ):
+                rework_ev = copy.deepcopy(ev)
+                rework_ev["placement"] = "vm"
+                if "lane" in rework_ev:
+                    rework_ev["lane"] = "lane-vm"
+                augmented.append(rework_ev)
+            else:
+                augmented.append(ev)
+        for ev in augmented:
+            workro_ledger.validate_event(ev)
+        ledger_path = self._write_ledger("i5-same-lane-then-rework.jsonl", augmented)
+
+        report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["invariants"]["I5"]["passed"])
+        self.assertEqual(report["invariants"]["I5"]["reason"], "missing_zero_quota_fallback")
+        self.assertEqual(report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"], [])
+
+    def test_i5_fails_on_route_exclusion_with_same_plane_impl_and_review_submit(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci_records, deploy_records = _build_passing_run(manifest, include_quota_fallback=False)
+        augmented: List[Dict[str, Any]] = []
+        for ev in events:
+            if ev.get("graph") == "w4-t02" and ev.get("type") == "submit" and ev.get("node_type") == "implement":
+                augmented.append(
+                    {
+                        "type": "route",
+                        "graph": "w4-t02",
+                        "node": ev["node"],
+                        "lane": "lane-agy_cloud",
+                        "placement": "agy_cloud",
+                        "attempt": 1,
+                        "fence": 1,
+                        "excluded": [{"cand": "agy-cloud", "reason": "quota_exhausted"}],
+                        "timestamp": ev["timestamp"] - 2.0,
+                    }
+                )
+                augmented.append(ev)
+            elif ev.get("graph") == "w4-t02" and ev.get("type") == "receipt" and ev.get("node_type") == "implement":
+                augmented.append(ev)
+                augmented.append(
+                    {
+                        "type": "submit",
+                        "graph": "w4-t02",
+                        "node": "w4-t02-rev-1",
+                        "node_type": "review",
+                        "attempt": 1,
+                        "fence": 1,
+                        "lane": "lane-reviewer",
+                        "placement": "local",
+                        "status": "submitted",
+                        "state": "submitted",
+                        "sample_ref": "disp-w4-t02-rev-1",
+                        "timestamp": ev["timestamp"] + 1.0,
+                    }
+                )
+            elif ev.get("graph") == "w4-t02" and ev.get("type") == "receipt" and ev.get("node_type") == "review":
+                rev_rec = copy.deepcopy(ev)
+                rev_rec["placement"] = "local"
+                rev_rec["lane"] = "lane-reviewer"
+                rev_rec["sample_ref"] = "disp-w4-t02-rev-1"
+                augmented.append(rev_rec)
+            else:
+                augmented.append(ev)
+        for ev in augmented:
+            workro_ledger.validate_event(ev)
+        ledger_path = self._write_ledger("i5-route-same-plane-plus-review.jsonl", augmented)
+
+        report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["invariants"]["I5"]["passed"])
+        self.assertEqual(report["invariants"]["I5"]["reason"], "missing_zero_quota_fallback")
+        self.assertEqual(report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"], [])
 
     def test_i5_fails_when_ci_run_exceeds_300s(self) -> None:
         manifest = _load_example_manifest()
