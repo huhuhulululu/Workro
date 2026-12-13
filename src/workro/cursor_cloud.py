@@ -10,6 +10,8 @@ CLAUDE_ATTEMPT_TRAILER_KEY, CLAUDE_CLOUD_CLEANUP_SIGNAL, _SIGTERM_GRACE_S = "Wor
 _CLAUDE_PRE_SUBMIT_CODES = frozenset({16})
 # Exit code for a Claude CLI that was launched but gave no unique session id: the submit may have happened.
 CLAUDE_AMBIGUOUS_SUBMIT_CODE = 17
+# reconcile_claude_cloud status for an ambiguous attempt whose lease holds the slot until its UUID branch is collected.
+CLAUDE_HELD_STATUS = "unknown_submitted"
 _CLAUDE_EXTRA_EXIT_REASONS: Mapping[int, str] = {16: "claude_cloud_unavailable", CLAUDE_AMBIGUOUS_SUBMIT_CODE: "claude_cloud_submit_ambiguous"}
 _TRAILER_LINE_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):[ \t]+(.+)$")
 
@@ -520,14 +522,17 @@ def _load_claude_contracts(state_dir: str) -> Tuple[Dict[str, Dict[str, Any]], L
             else:
                 target.append(doc)
     return attempt_docs, attempts, leases, receipts
-def _save_claude_attempt_and_lease(state_dir: str, attempt_rec: lane_contract.Attempt, lease_rec: Optional[lane_contract.Lease], *, node_id: str, branch: str, fenced: bool = False) -> None:
+def _save_claude_attempt_and_lease(state_dir: str, attempt_rec: lane_contract.Attempt, lease_rec: Optional[lane_contract.Lease], *, node_id: str, branch: str, fenced: bool = False, ambiguous: bool = False) -> None:
     if (aerr := lane_contract.validate_attempt(attempt_rec)) is not None:
         raise ValueError(aerr)
     if lease_rec is not None and (lerr := lane_contract.validate_lease(lease_rec)) is not None:
         raise ValueError(lerr)
     apath = _claude_contract_path(state_dir, "attempts", attempt_rec.attempt_token)
     os.makedirs(os.path.dirname(apath), mode=0o700, exist_ok=True)
-    remote_adapter._write_json(pathlib.Path(apath), {"attempt": dataclasses.asdict(attempt_rec), "node_id": node_id, "branch": branch, "fenced": fenced})
+    doc = {"attempt": dataclasses.asdict(attempt_rec), "node_id": node_id, "branch": branch, "fenced": fenced}
+    if ambiguous:
+        doc["ambiguous"] = True
+    remote_adapter._write_json(pathlib.Path(apath), doc)
     if lease_rec is not None:
         lpath = _claude_contract_path(state_dir, "leases", lease_rec.attempt_token)
         os.makedirs(os.path.dirname(lpath), mode=0o700, exist_ok=True)
@@ -557,9 +562,15 @@ def reconcile_claude_cloud(state_dir: str, *, now: Optional[float] = None) -> Di
     if isinstance(statuses, str):
         raise ValueError(statuses)
     for tok, st in statuses.items():
-        if st in ("stale", "orphaned") and not attempt_docs.get(tok, {}).get("fenced"):
+        if _claude_attempt_held(attempt_docs.get(tok, {}), st):
+            # A post-launch ambiguous submit may still have a live cloud writer: hold its slot, never time it out.
+            statuses[tok] = CLAUDE_HELD_STATUS
+        elif st in ("stale", "orphaned") and not attempt_docs.get(tok, {}).get("fenced"):
             _fence_claude_attempt(sd, tok)
     return statuses
+def _claude_attempt_held(doc: Mapping[str, Any], status: Optional[str]) -> bool:
+    """True for an unfenced ambiguous attempt that has no receipt yet: only its Workro-Attempt-UUID branch settles it."""
+    return bool(doc.get("ambiguous")) and not doc.get("fenced") and status != "done"
 def _settle_stale_claude_submit(ledger: _ledger.Ledger, events: Sequence[Mapping[str, Any]], task_id: str, node_id: str, prior_attempt: int, ts: float) -> bool:
     """Append a bound failed receipt + worker_release for a fenced stale claude_cloud submit so a newer attempt can proceed."""
     sub = next((ev for ev in reversed(events) if ev.get("type") == "submit" and ev.get("placement") == "claude_cloud" and ev.get("node") == node_id and ev.get("attempt") == prior_attempt and (ev.get("graph") == task_id or ev.get("feature") == task_id)), None)
@@ -589,6 +600,8 @@ def _reconcile_claude_for_dispatch(state_dir: str, ledger: _ledger.Ledger, dispa
         if att.get("task_id") != dispatch.task_id or doc.get("node_id") != dispatch.node_id:
             continue
         st = statuses.get(tok)
+        if st == CLAUDE_HELD_STATUS:
+            return "prior_attempt_unknown_submitted"
         if st == "running" and not doc.get("fenced"):
             return "claude_cloud_attempt_in_flight"
         if st in ("stale", "orphaned") or doc.get("fenced"):
@@ -802,6 +815,22 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             out_info["expires_at"] = ts + float(eff_wait_t)
             closed_extra = {"branch": expected_br, "review_nonce": out_info["nonce"], "receipt_sha": review_spec["receipt_sha"], "review_verdict_file": review_spec["verdict_file"], "expires_at": out_info["expires_at"], **({"dispatched_agent_id": aid} if (aid and _valid_agent_id(aid)) else {})}
         if unk or not aid or not br:
+            if claude_writer and attempt_rec is not None and lease_rec is not None and state_dir is not None:
+                # The cloud submit may exist: record a leased open submit bound to the Workro-Attempt-UUID so the slot
+                # stays held and only collecting the matching trailer branch can settle it.
+                held_aid = aid if (aid and _valid_agent_id(aid)) else f"claude-attempt-{attempt_rec.attempt_token}"
+                try:
+                    os.makedirs(os.path.dirname(mf := _meta_path(state_dir, dispatch.task_id, dispatch.node_id, dispatch.attempt_id)), mode=0o700, exist_ok=True)
+                    _save_claude_attempt_and_lease(state_dir, attempt_rec, lease_rec, node_id=dispatch.node_id, branch=expected_br, fenced=False, ambiguous=True)
+                    if not remote_adapter._write_json(pathlib.Path(mf), {"owned_files": list(dispatch.owned_files), "base_sha": _valid_sha(dispatch.base_sha), "pre_head": pre_sha, "attempt_token": attempt_rec.attempt_token}):
+                        raise OSError(mf)
+                except (exec_local.ExecLocalError, OSError, ValueError):
+                    held_aid = None
+                if held_aid is not None:
+                    sub = dataclasses.replace(dispatch, branch=expected_br)
+                    ledger.append_many([claim_ev, remote_dispatch._event(sub, placement, ts, "submit", state="submitted", status="submitted", sample_ref=held_aid, branch=expected_br, reason=(f"pre_head:{pre_sha}" if pre_sha else "pre_head:absent"), local_load_before=before_load)])
+                    _unlink_quiet(claim_file, spec_file if run_err == "sigterm" else None)
+                    return exec_local._result_from_dispatch(sub, status="unknown_submitted", submitted=None, retryable=False, slot_kept=True, dispatch_id=held_aid, submit_point=submit_point, reason=unk, exit_code=rc), out_info
             if claude_writer and attempt_rec is not None and state_dir is not None:
                 _save_claude_attempt_and_lease(state_dir, attempt_rec, None, node_id=dispatch.node_id, branch=expected_br, fenced=True)
             ledger.append_many([claim_ev, remote_dispatch._event(ev_disp, placement, ts, "submit", state="submitted", status="submitted", sample_ref=aid, **closed_extra), remote_dispatch._event(ev_disp, placement, ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=unk, sample_ref=aid, exit_code=rc, **closed_extra)])
@@ -866,14 +895,18 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
         )
         if statuses.get(tok) == "done":
             return refuse("already_collected")
-        if superseded or statuses.get(tok) in ("stale", "orphaned") or lane_contract.lease_is_stale(lease_rec, cur_ts) is not False:
+        # An ambiguous submit's lease holds the slot past its deadline until the Workro-Attempt-UUID branch is collected.
+        held = statuses.get(tok) == CLAUDE_HELD_STATUS and not superseded
+        if not held and (superseded or statuses.get(tok) in ("stale", "orphaned") or lane_contract.lease_is_stale(lease_rec, cur_ts) is not False):
             _fence_claude_attempt(state_dir, tok)
             return refuse("claude_cloud_stale_attempt")
         rem_deadline = attempt_rec.deadline - cur_ts
-        if rem_deadline <= 0:
+        if rem_deadline <= 0 and not held:
             _fence_claude_attempt(state_dir, tok)
             return refuse("claude_cloud_stale_attempt")
-        eff_timeout = min(float(cfg["wait_timeout_s"] if timeout_s is None else timeout_s), rem_deadline)
+        eff_timeout = float(cfg["wait_timeout_s"] if timeout_s is None else timeout_s)
+        if not held:
+            eff_timeout = min(eff_timeout, rem_deadline)
         matched_br, commit_sha, poll_err = _poll_claude_branch(
             lcfg.git_cmd, url, br, attempt_rec.attempt_token, tuple(stale_shas), state_dir, git_runner,
             eff_timeout, float(cfg["poll_s"] if poll_s is None else poll_s), repo_roots, mono, slp,
@@ -904,20 +937,22 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
                 if deliv_err or deliv_sha != commit_sha:
                     fail_reason = "claude_cloud_delivery_unverified"
         rec_ts = (ts + max(0.0, mono() - start_m)) if now is not None else time.time()
+        # A held attempt is settled late by design; its contract receipt stays inside the attempt window.
+        fin_ts = min(max(rec_ts, attempt_rec.started_at), attempt_rec.deadline) if held else rec_ts
         contract_receipt: Optional[lane_contract.Receipt] = None
         if fail_reason:
             outcome, ev_kw, out_sha = "failed", dict(state="writer_unconfirmed", status="failed", reason=fail_reason, exit_code=1), None
-            if attempt_rec.started_at <= rec_ts <= attempt_rec.deadline:
-                contract_receipt = lane_contract.Receipt(attempt_token=tok, kind="write", outcome="failed", finished_at=rec_ts, base_sha=attempt_rec.base_sha, head_sha=(commit_sha or attempt_rec.base_sha))
+            if attempt_rec.started_at <= fin_ts <= attempt_rec.deadline:
+                contract_receipt = lane_contract.Receipt(attempt_token=tok, kind="write", outcome="failed", finished_at=fin_ts, base_sha=attempt_rec.base_sha, head_sha=(commit_sha or attempt_rec.base_sha))
         elif commit_sha:
-            contract_receipt = lane_contract.Receipt(attempt_token=tok, kind="write", outcome="succeeded", finished_at=rec_ts, base_sha=attempt_rec.base_sha, head_sha=commit_sha)
+            contract_receipt = lane_contract.Receipt(attempt_token=tok, kind="write", outcome="succeeded", finished_at=fin_ts, base_sha=attempt_rec.base_sha, head_sha=commit_sha)
             if lane_contract.validate_receipt(contract_receipt, attempt_rec) is not None:
                 _fence_claude_attempt(state_dir, tok)
                 return refuse("claude_cloud_stale_attempt")
             outcome, ev_kw, out_sha = "pushed", dict(state="completed", status="completed", reason="pushed", exit_code=0, branch=adopted_br, commit=commit_sha), commit_sha
         else:
             outcome, ev_kw, out_sha = "timeout", dict(state="retryable_failed", status="backpressure", reason="claude_cloud_collect_timeout", exit_code=124), None
-            if rec_ts >= attempt_rec.deadline:
+            if rec_ts >= attempt_rec.deadline and not held:
                 _fence_claude_attempt(state_dir, tok)
         with ledger.exclusive_lock():
             if outcome == "pushed" and _check_claude_attempt_fenced(state_dir, execution):
