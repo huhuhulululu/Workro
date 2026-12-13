@@ -906,16 +906,17 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
             if lane_contract.validate_receipt(contract_receipt, attempt_rec) is not None:
                 _fence_claude_attempt(state_dir, tok)
                 return refuse("claude_cloud_stale_attempt")
-            if _check_claude_attempt_fenced(state_dir, execution):
-                return refuse("claude_cloud_stale_attempt")
             outcome, ev_kw, out_sha = "pushed", dict(state="completed", status="completed", reason="pushed", exit_code=0, branch=adopted_br, commit=commit_sha), commit_sha
         else:
             outcome, ev_kw, out_sha = "timeout", dict(state="retryable_failed", status="backpressure", reason="claude_cloud_collect_timeout", exit_code=124), None
             if rec_ts >= attempt_rec.deadline:
                 _fence_claude_attempt(state_dir, tok)
-        if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev)): return refuse(re_err)
-        if contract_receipt is not None:
-            _save_claude_receipt(state_dir, contract_receipt, attempt_rec)
+        with ledger.exclusive_lock():
+            if outcome == "pushed" and _check_claude_attempt_fenced(state_dir, execution):
+                return refuse("claude_cloud_stale_attempt")
+            if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev)): return refuse(re_err)
+            if contract_receipt is not None:
+                _save_claude_receipt(state_dir, contract_receipt, attempt_rec)
         return remote_dispatch.CollectResult(outcome, aid, tid, adopted_br, ev_kw["exit_code"], ev_kw["reason"], out_sha)
     commit_sha, poll_err = _poll_until_stable(lcfg.git_cmd, url, br, git_runner, float(cfg["wait_timeout_s"] if timeout_s is None else timeout_s), float(cfg["poll_s"] if poll_s is None else poll_s), repo_roots, mono, slp, push_credential=lcfg.push_credential)
     if poll_err: return refuse(poll_err)

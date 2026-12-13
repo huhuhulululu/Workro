@@ -683,7 +683,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             f"READY={shlex.quote(str(parent_ready))}\n"
             'CHILD=""\n'
             'trap \'printf "SIGTERM\\n" > "$MARKER"; [ -n "$CHILD" ] && kill -TERM "$CHILD" 2>/dev/null || true; [ -n "$CHILD" ] && wait "$CHILD" 2>/dev/null || true; exit 143\' TERM\n'
-            'python3 -I -B -c "import os, signal, sys, time; r, p = sys.argv[1], sys.argv[2]; signal.signal(signal.SIGTERM, lambda *a: (open(p, \'w\').write(\'GC_SIGTERM\\n\'), sys.exit(0))); open(r, \'w\').write(str(os.getpid()) + \'\\n\'); time.sleep(30)" "$READY" "$GCMARK" &\n'
+            'python3 -I -B -c "import os, signal, sys, time; r, p = sys.argv[1], sys.argv[2]; signal.signal(signal.SIGTERM, lambda *a: (open(p, \'w\').write(\'GC_SIGTERM\\n\'), sys.exit(0))); tmp = r + \'.tmp\'; open(tmp, \'w\').write(str(os.getpid()) + \'\\n\'); os.replace(tmp, r); time.sleep(30)" "$READY" "$GCMARK" &\n'
             'CHILD=$!\n'
             'wait "$CHILD"\n',
             encoding="utf-8",
