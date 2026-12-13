@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 import math
 import signal
 from threading import Event, Lock
@@ -213,18 +213,6 @@ def review_time_remaining(deadline):
     if remaining <= 0:
         raise ReviewNeedsHuman(REVIEW_STOP_LOSS)
     return remaining
-
-
-@contextmanager
-def review_submit_lock(lock, time_left):
-    remaining = time_left()
-    acquired = lock.acquire() if remaining is None else lock.acquire(timeout=remaining)
-    if not acquired:
-        raise ReviewNeedsHuman(REVIEW_STOP_LOSS)
-    try:
-        yield
-    finally:
-        lock.release()
 
 
 def review_budget_text(cfg_dir: str, placement: str, default: float, *, cap: float | None = None) -> str:

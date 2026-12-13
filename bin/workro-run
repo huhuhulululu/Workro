@@ -2,8 +2,7 @@
 """Minimal Workro driver chaining the e2e3 operator commands in order."""
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
-from threading import Event, Lock, local
+from threading import Event, local
 import argparse, hashlib, json, os, shlex, shutil, subprocess, sys, tempfile, time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,7 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from workro.accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, write_json  # noqa: E402
 from workro import accept, automerge, dispatch, exec_local, ledger, plan_check, policy, remote_dispatch, route, scheduler, scopecheck  # noqa: E402
 _task = local()
-_submit_lock, _merge_stop = Lock(), Event()
+_merge_stop = Event()
 REVIEW_BUDGET_S = 12 * 60
 def review_time_left():
     return accept.review_time_remaining(getattr(_task, "review_deadline", None))
@@ -34,7 +33,7 @@ def run_ok(cmd: list[str], env: dict[str, str], step: str, next_cmd: str, cwd: s
     p = sh(cmd, env, cwd=cwd, timeout=timeout)
     if p.returncode != 0: fail(f"{step} failed: {_git_err(p)}", next_cmd, p.returncode)
     return p.stdout
-def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False, review=False, resume=None) -> dict:
+def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False, reroute_on_cap=False, review=False, resume=None) -> dict:
     deadline, started = time.monotonic() + capacity_wait, False
     cap = lambda r: isinstance(r, str) and r in ("plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap")
     while True:
@@ -52,6 +51,7 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         if not (p.returncode and capacity_wait and waitable and time.monotonic() < deadline): break
         remaining = review_time_left()
         time.sleep(min(0.25, max(0, deadline - time.monotonic()), remaining if remaining is not None else 0.25))
+        if reroute_on_cap and reason == "workro_inflight_cap" and doc.get("dispatch_outcome") == "refused" and time.monotonic() < deadline: return doc
     if p.returncode != 0:
         detail = dispatch.format_failure_detail(doc, p)
         if "--codex-rewrite" in cmd: raise ReviewNeedsHuman(f"no stronger writer available: {detail}")
@@ -266,26 +266,33 @@ def _run_task(a, raw_argv, batch):
                 if not nxt.get("claimable") or nxt.get("node") != nid:
                     fail(f"next did not claim {nid}: {nxt}", fmt_cmd(st_cmd, cfg_dir))
                 attempt, rt_ev = int(nxt.get("attempt") or 1), {}
-            with accept.review_submit_lock(_submit_lock, review_time_left) if batch and not is_review else nullcontext():
-                failed_set, impl_pl = (dispatch.failed_lanes(evs, nid, attempt, fence=int(evs[ci].get("fence") or 0)) if active_claim else set()), (getattr(a, "implement_placement", None) if nid == impl_id else None)
-                decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
-                overrides = [*(["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if feedback and nid == impl_id else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
-                while True:
-                    if not decision.get("placement"):
-                        decision = run_json([*base, "route", nid, *(["--placement", impl_pl] if impl_pl is not None else []), *(["--codex-rewrite"] if rewrite else [])], env, cfg_dir, f"route {nid}", st_cmd, capacity_wait=a.timeout if batch or is_review else 0).get("decision") or {}
-                    if rewrite and (accept.normalize_family(decision.get("family")) != "openai" or decision.get("agent") != "codex"): raise ReviewNeedsHuman("no stronger writer available")
-                    placement = decision.get("placement")
-                    if not isinstance(placement, str) or not placement.strip():
-                        fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
-                    if on_routed: on_routed()
-                    if is_review and placement != "local" and not remote_writer:
-                        accept.publish_writer_for_review(sub, tip, wbase, wt, repo_path, sd, git_cmd, push_url, push_cred, review_time_left, repo=a.repo, data_level=a.data_level, base_branch=a.base_branch)
-                    exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
-                    reworking = bool(feedback and nid == impl_id)
-                    disp = run_json([*base, "dispatch", nid, "--spec-file", str(sf), *overrides, *(["--agent", "codex", "--model", decision["model"]] if rewrite else [])], pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd, capacity_wait=a.timeout if batch or is_review else 0, allow_reroute=True, review=is_review, resume=resume_cmd if reworking else None)
-                    if disp.get("failure_class") != "pre_submit_failure" and disp.get("reason") != "pre_submit_failure":
-                        break
-                    decision = {}
+            failed_set, impl_pl = (dispatch.failed_lanes(evs, nid, attempt, fence=int(evs[ci].get("fence") or 0)) if active_claim else set()), (getattr(a, "implement_placement", None) if nid == impl_id else None)
+            decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
+            overrides = [*(["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if feedback and nid == impl_id else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
+            batch_writer = batch and not is_review
+            deadline = time.monotonic() + a.timeout if batch_writer else None
+            def capacity_left():
+                if deadline is not None:
+                    return max(0, deadline - time.monotonic())
+                return a.timeout if is_review else 0
+            while True:
+                if not decision.get("placement"):
+                    decision = run_json([*base, "route", nid, *(["--placement", impl_pl] if impl_pl is not None else []), *(["--codex-rewrite"] if rewrite else [])], env, cfg_dir, f"route {nid}", st_cmd, capacity_wait=capacity_left()).get("decision") or {}
+                if rewrite and (accept.normalize_family(decision.get("family")) != "openai" or decision.get("agent") != "codex"): raise ReviewNeedsHuman("no stronger writer available")
+                placement = decision.get("placement")
+                if not isinstance(placement, str) or not placement.strip():
+                    fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
+                if on_routed: on_routed()
+                if is_review and placement != "local" and not remote_writer:
+                    accept.publish_writer_for_review(sub, tip, wbase, wt, repo_path, sd, git_cmd, push_url, push_cred, review_time_left, repo=a.repo, data_level=a.data_level, base_branch=a.base_branch)
+                exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
+                reworking = bool(feedback and nid == impl_id)
+                disp = run_json([*base, "dispatch", nid, "--spec-file", str(sf), *overrides, *(["--agent", "codex", "--model", decision["model"]] if rewrite else [])], pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd, capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=batch_writer, review=is_review, resume=resume_cmd if reworking else None)
+                # Dispatch atomically checks caps and submits. A capacity refusal lets us read fresh routing state.
+                reason = disp.get("reason")
+                pre_submit_failure = disp.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"
+                if not (pre_submit_failure or (batch_writer and reason == "workro_inflight_cap")): break
+                decision = {}
         if disp.get("status") == "completed":
             return placement
         if placement != "local":
