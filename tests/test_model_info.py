@@ -333,7 +333,14 @@ class TestModelInfoCatalog(unittest.TestCase):
             observed_kinds.update(entry["avoid_for"])
         self.assertEqual(observed_kinds, ALLOWED_TASK_KINDS)
 
-    def test_catalog_rated_tasks_have_coverage_at_each_risk_tier(self) -> None:
+    def test_catalog_rated_tasks_route_at_each_eligible_risk_tier(self) -> None:
+        # These implement rows have tier M at the listed effort.
+        below_high_risk_minimum = {
+            ("claude-fable-5-2", "high"),
+            ("claude-opus-5-5", "high"),
+            ("composer-2.5", "high"),
+            ("gemini-4-carbon", "medium"),
+        }
         for entry in validate_model_info_catalog(CATALOG_PATH):
             model, effort, family = entry["model"], entry["effort"], entry["family"]
             source = f"catalog/model-info.json#{model}/{effort}"
@@ -351,15 +358,20 @@ class TestModelInfoCatalog(unittest.TestCase):
                 [account("acct-a1", lane=agent, family=family, group=family)],
             )
             writer = verified_writer("google" if family == "openai" else "openai")
-            # A scalar routing effort applies to every risk tier for the rated task.
+            # A scalar routing effort applies wherever the model meets the complexity minimum.
             for task_type in entry["best_for"]:
                 for risk in sorted(ALLOWED_RISKS):
                     with self.subTest(model=model, effort=effort, task_type=task_type, risk=risk):
                         node = {
                             "id": "node-a", "type": task_type, "risk": risk, "stage": "work",
                             "repo": "org-a/repo-open", "writer": writer, "data": node_data(),
+                            "owned_files": ["src/app.py"], "est_lines": 100,
                         }
                         result = route(node, config, snapshot, ROUTE_NOW, required_reviewer_families=1)
+                        if task_type == "implement" and risk == "high" and (model, effort) in below_high_risk_minimum:
+                            self.assertEqual(result["reason"], "no_legal_candidate", result)
+                            self.assertIn({"cand": f"local-a/{model}", "reason": "below_min_tier"}, result["excluded"])
+                            continue
                         self.assertEqual((result["model"], result["effort"]), (model, effort), result)
                         self.assertEqual(result["decided_by"]["source"], source)
 

@@ -106,9 +106,19 @@ def _build_fixture(ratings=None, lanes=None, accounts=None, local_only=False, st
         "stages": [{"name": "implement"}],
         "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
     }
+    catalog_tiers = route_mod._load_catalog_model_tiers() or {}
+    synthetic_tiers = {
+        r["model"]: "L"
+        for r in ratings
+        if isinstance(r, dict)
+        and isinstance(r.get("model"), str)
+        and r["model"].strip()
+        and r["model"] not in catalog_tiers
+    }
     config = {
         "routing": {
             "ratings": ratings,
+            **({"model_tiers": synthetic_tiers} if synthetic_tiers else {}),
             "groups": {
                 "openai": ["openai"],
                 "xai": ["xai"],
@@ -241,7 +251,7 @@ class WorkKindsRoutingTest(unittest.TestCase):
         res_plain = route(node_a, cfg_a, snap_a, NOW)
         res_tagged = route(node_b, cfg_b, snap_b, NOW)
         self.assertEqual(res_tagged, res_plain)
-        self.assertEqual(res_tagged["agent"], "codex")
+        self.assertEqual(res_tagged["agent"], "agy")
         self.assertEqual(res_tagged["excluded"], [])
 
     def test_host_verify_routes_only_to_local_placement(self):
@@ -320,7 +330,7 @@ class WorkKindsRoutingTest(unittest.TestCase):
         ]
         node, config, snapshot = _build_fixture(ratings=ratings, lanes=lanes, local_only=False)
         node["work_kinds"] = ["frontend"]
-        result = route(node, config, snapshot, NOW)
+        result = route(node, config, snapshot, NOW, inflight_by_lane={"agy-local": 1})
         self.assertEqual(result["placement"], "remote-a")
         self.assertEqual(result["lane_id"], "agy-remote")
 
@@ -406,7 +416,7 @@ class WorkKindsRoutingTest(unittest.TestCase):
         first = route(node, config, snapshot, NOW)
         second = route(node, config, snapshot, NOW)
         self.assertEqual(first, second)
-        self.assertEqual(first["agent"], "grok")
+        self.assertEqual(first["agent"], "agy")
         self.assertEqual(node, node_before)
         self.assertEqual(config, config_before)
         self.assertEqual(snapshot, snapshot_before)
@@ -488,6 +498,7 @@ class WorkKindsRoutingTest(unittest.TestCase):
         self.assertIs(schema_mod.RATING["optional"].get("work_kinds"), schema_mod.WORK_KINDS)
 
         node, config, _ = _build_fixture()
+        config["routing"].pop("model_tiers", None)
         config["routing"]["paid_accounts"] = {"openai": ["acct-paid"]}
 
         # Valid work_kinds pass schema.NODE / schema.ROUTING and parse_* helpers.

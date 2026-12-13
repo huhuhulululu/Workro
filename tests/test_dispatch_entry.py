@@ -275,6 +275,7 @@ class DispatchEntryTests(CliFlowMixin, unittest.TestCase):
     def test_g3_dispatch_uses_routing_config_models_not_hardcoded_list(self) -> None:
         routing = json.loads((self.config_dir / "routing.json").read_text(encoding="utf-8"))
         routing["ratings"][0]["model"] = "gpt-99-synth"
+        routing.setdefault("model_tiers", {})["gpt-99-synth"] = "L"
         (self.config_dir / "routing.json").write_text(json.dumps(routing), encoding="utf-8")
 
         self._prepare_routed_node()
@@ -292,6 +293,7 @@ class DispatchEntryTests(CliFlowMixin, unittest.TestCase):
         self.setUp()
         routing = json.loads((self.config_dir / "routing.json").read_text(encoding="utf-8"))
         routing["ratings"][0]["model"] = "gpt-99-synth"
+        routing.setdefault("model_tiers", {})["gpt-99-synth"] = "L"
         (self.config_dir / "routing.json").write_text(json.dumps(routing), encoding="utf-8")
         self.intake_plan_claim(item_ref="impl-1", owned_files=["src/app.py"])
         Ledger(self.state).append({

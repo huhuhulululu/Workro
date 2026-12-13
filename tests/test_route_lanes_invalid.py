@@ -140,7 +140,7 @@ class InactiveLaneNullFieldsTests(unittest.TestCase):
                     )
 
                     # Knock-out: failing schema.LANE on inactive_same/other turns lane-remote local_only.
-                    res = route(node, config, snapshot, NOW)
+                    res = route(node, config, snapshot, NOW, inflight_by_lane={"lane-local": 1})
                     self.assertEqual((res["lane_id"], res["placement"]), ("lane-remote", "remote-x"))
                     self.assertIn({"cand": f"lane-{status}-same/model-m1", "reason": expected_reason}, res["excluded"])
 

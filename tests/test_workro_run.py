@@ -1469,7 +1469,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         tip_sha, diff_sha, bare = self._init_remote_commit(branch)
         routing = {
             "ratings": [
-                {"id": "impl-codex", "source": "catalog/model-info.json#gpt-6.2-astra/high", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-astra", "effort": "high", "priority": 0},
+                {"id": "impl-codex", "source": "catalog/model-info.json#gpt-6.2-astra/xhigh", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-astra", "effort": "xhigh", "priority": 0},
                 {"id": "rev-claude", "source": "catalog/model-info.json#claude-fable-5-2/high", "task_type": "review", "agent": "claude", "family": "anthropic", "group": "anthropic", "model": "claude-fable-5-2", "effort": "high", "priority": 0},
             ],
             "groups": {"openai": ["openai"], "anthropic": ["anthropic"]},
@@ -2094,7 +2094,7 @@ raise SystemExit(cli.main(args))
         first_label = next(iter(branches))
         routing = {
             "ratings": [
-                {"id": "impl-codex", "source": "catalog/model-info.json#gpt-6.2-astra/high", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-astra", "effort": "high", "priority": 0},
+                {"id": "impl-codex", "source": "catalog/model-info.json#gpt-6.2-astra/xhigh", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-astra", "effort": "xhigh", "priority": 0},
                 {"id": "impl-agy", "source": "catalog/model-info.json#gemini-4-neon/high", "task_type": "implement", "agent": "agy", "family": "google", "group": "Gemini Models", "model": "gemini-4-neon", "effort": "high", "priority": 1},
                 {"id": "rev-claude", "source": "catalog/model-info.json#claude-fable-5-2/high", "task_type": "review", "agent": "claude", "family": "anthropic", "group": "anthropic", "model": "claude-fable-5-2", "effort": "high", "priority": 0},
             ],
@@ -2128,8 +2128,8 @@ raise SystemExit(cli.main(args))
         )
         return tips, diffs
 
-    def test_implement_placement_cli_overrides_priority_without_modifying_global_config(self) -> None:
-        # 1. Without --implement-placement: highest-priority agy-cloud-codex (priority 0) wins.
+    def test_implement_placement_cli_overrides_writer_ranking_without_modifying_global_config(self) -> None:
+        # 1. Without --implement-placement the writer ranking selects agy-remote.
         branch_def = "workro/pldef-impl"
         tips_def, _ = self._setup_multi_lane_stack(branches={"def": branch_def})
         lanes_path = self.cfg_dir / "lanes.json"
@@ -2138,23 +2138,22 @@ raise SystemExit(cli.main(args))
         self.assertEqual(proc_def.returncode, 0, f"stderr={proc_def.stderr}\nstdout={proc_def.stdout}")
         ev_def = ledger.Ledger(str(self.state_dir)).read_events()
         by_nt_def = {(e.get("node"), e.get("type")): e for e in ev_def}
-        self.assertEqual((by_nt_def[("pldef-impl", "route")]["placement"], by_nt_def[("pldef-impl", "route")]["lane"]), ("agy_cloud", "agy-cloud-codex"))
+        self.assertEqual((by_nt_def[("pldef-impl", "route")]["placement"], by_nt_def[("pldef-impl", "route")]["lane"]), ("remote-a", "agy-remote"))
         self.assertEqual(by_nt_def[("pldef-rev", "route")]["placement"], "local")
         self.assertEqual(lanes_path.read_bytes(), lanes_before)
 
-        # 2. With --implement-placement agy@remote-a: implement routes to agy-remote (remote-a, priority 2),
-        #    while review still routes normally on local non-writer family, and lanes.json is untouched.
+        # 2. The explicit cloud constraint changes the writer, and an independent review still runs locally.
         self.tearDown()
         self.setUp()
         branch_pin = "workro/plpin-impl"
         tips_pin, _ = self._setup_multi_lane_stack(branches={"pin": branch_pin})
         lanes_path = self.cfg_dir / "lanes.json"
         lanes_before = lanes_path.read_bytes()
-        proc_pin = self._run_real_driver("plpin", fake_dispatch_env("term_00000000-0000-4000-8000-00000000p002", FAKE_BRANCH=branch_pin, FAKE_WAIT_RC="0", FAKE_WAIT_COMMIT=tips_pin["pin"]), ["--implement-placement", "agy@remote-a"])
+        proc_pin = self._run_real_driver("plpin", fake_dispatch_env("term_00000000-0000-4000-8000-00000000p002", FAKE_BRANCH=branch_pin, FAKE_WAIT_RC="0", FAKE_WAIT_COMMIT=tips_pin["pin"]), ["--implement-placement", "agy-cloud-codex"])
         self.assertEqual(proc_pin.returncode, 0, f"stderr={proc_pin.stderr}\nstdout={proc_pin.stdout}")
         ev_pin = ledger.Ledger(str(self.state_dir)).read_events()
         by_nt_pin = {(e.get("node"), e.get("type")): e for e in ev_pin}
-        self.assertEqual((by_nt_pin[("plpin-impl", "route")]["placement"], by_nt_pin[("plpin-impl", "route")]["lane"], by_nt_pin[("plpin-impl", "route")]["family"]), ("remote-a", "agy-remote", "google"))
+        self.assertEqual((by_nt_pin[("plpin-impl", "route")]["placement"], by_nt_pin[("plpin-impl", "route")]["lane"], by_nt_pin[("plpin-impl", "route")]["family"]), ("agy_cloud", "agy-cloud-codex", "openai"))
         self.assertEqual((by_nt_pin[("plpin-rev", "route")]["placement"], by_nt_pin[("plpin-rev", "route")]["family"]), ("local", "anthropic"))
         self.assertEqual(lanes_path.read_bytes(), lanes_before)
 
@@ -2238,8 +2237,8 @@ raise SystemExit(cli.main(args))
             "if p.returncode == 0 and 'route' in args and '--placement' in args and not marker.exists():\n"
             "    marker.write_text('1', encoding='utf-8')\n"
             "    idx = args.index('--placement')\n"
-            "    unconstrained = args[:idx] + args[idx + 2:]\n"
-            "    subprocess.run([real, *unconstrained], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "    args[idx + 1] = 'agy-cloud-codex'\n"
+            "    subprocess.run([real, *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "raise SystemExit(p.returncode)\n"
         ))
         proc = self._run_real_driver("race", fake_dispatch_env("term_00000000-0000-4000-8000-00000000f001", FAKE_BRANCH=branch, FAKE_WAIT_RC="0", FAKE_WAIT_COMMIT=tips["race"]), ["--implement-placement", "remote-a"])
@@ -2344,15 +2343,15 @@ raise SystemExit(cli.main(args))
             "task_file": "task.txt",
             "allowed_files": ["note.txt"],
             "verify": ["true"],
-            "title": "Pinned remote-a task",
-            "placement_constraint": "lane:agy-remote",
+            "title": "Pinned cloud task",
+            "placement_constraint": "lane:agy-cloud-codex",
         }), encoding="utf-8")
         spec_def = self.tmp / "spec-def.json"
         spec_def.write_text(json.dumps({
             "task_file": "task.txt",
             "allowed_files": ["other.txt"],
             "verify": ["true"],
-            "title": "Default priority task",
+            "title": "Default writer routing task",
         }), encoding="utf-8")
 
         # Update orca template handler so review verdict uses exact diff_sha256 per tip.
@@ -2378,8 +2377,8 @@ raise SystemExit(cli.main(args))
         self.assertEqual(proc_batch.returncode, 0, f"stderr={proc_batch.stderr}\nstdout={proc_batch.stdout}")
         ev_b = ledger.Ledger(str(self.state_dir)).read_events()
         by_nt_b = {(e.get("node"), e.get("type")): e for e in ev_b}
-        self.assertEqual((by_nt_b[("bpl-1-impl", "route")]["placement"], by_nt_b[("bpl-1-impl", "route")]["lane"]), ("remote-a", "agy-remote"))
-        self.assertEqual((by_nt_b[("bpl-2-impl", "route")]["placement"], by_nt_b[("bpl-2-impl", "route")]["lane"]), ("agy_cloud", "agy-cloud-codex"))
+        self.assertEqual((by_nt_b[("bpl-1-impl", "route")]["placement"], by_nt_b[("bpl-1-impl", "route")]["lane"]), ("agy_cloud", "agy-cloud-codex"))
+        self.assertEqual((by_nt_b[("bpl-2-impl", "route")]["placement"], by_nt_b[("bpl-2-impl", "route")]["lane"]), ("remote-a", "agy-remote"))
         self.assertEqual(by_nt_b[("bpl-1-rev", "route")]["placement"], "local")
         self.assertEqual(by_nt_b[("bpl-2-rev", "route")]["placement"], "local")
         self.assertEqual(lanes_path.read_bytes(), lanes_before)

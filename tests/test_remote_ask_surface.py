@@ -109,7 +109,8 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
 
     def _prepare_and_dispatch(self, item_ref: str = "impl-ask", branch: str = "workro/impl-ask") -> exec_local.ExecutionResult:
         self.intake_plan_claim(item_ref=item_ref, owned_files=[f"src/{item_ref}.py"])
-        rcode, rrows, _ = self.route_node(item_ref)
+        with patch("workro.cli.readings.snapshot", return_value=self.fresh_snapshot()):
+            rcode, rrows, _ = self.invoke("route", item_ref, "--placement", "codex-vm")
         self.assertEqual(rcode, 0, rrows)
         env_patch = {
             "FAKE_LOG": str(self.fake_log),
@@ -387,13 +388,13 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
                     "ratings": [
                         {
                             "id": "impl-codex",
-                            "source": "catalog/model-info.json#gpt-6.2-astra/high",
+                            "source": "catalog/model-info.json#gpt-6.2-astra/xhigh",
                             "task_type": "implement",
                             "agent": "codex",
                             "family": "openai",
                             "group": "openai",
                             "model": "gpt-6.2-astra",
-                            "effort": "high",
+                            "effort": "xhigh",
                             "priority": 0,
                         },
                     ],
@@ -551,13 +552,13 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
                 json.dumps({
                     "ratings": [{
                         "id": "impl-codex",
-                        "source": "catalog/model-info.json#gpt-6.2-astra/high",
+                        "source": "catalog/model-info.json#gpt-6.2-astra/xhigh",
                         "task_type": "implement",
                         "agent": "codex",
                         "family": "openai",
                         "group": "openai",
                         "model": "gpt-6.2-astra",
-                        "effort": "high",
+                        "effort": "xhigh",
                         "priority": 0,
                     }],
                     "groups": {"openai": ["openai"]},

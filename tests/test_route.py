@@ -18,10 +18,17 @@ from tests._helpers_route import (
 from workro.policy import merge_repo_policies, policy_digest
 from workro.route import (
     ALLOWED_RATING_SOURCES,
+    classify_complexity,
     is_allowed_rating_source,
     load_config,
+    may_egress,
+    model_tier_from_catalog,
+    parse_node_egress,
+    parse_repo_policy,
     parse_run_placement_constraint,
+    parse_stage_register,
     route,
+    update_writer_stickiness,
 )
 
 
@@ -887,6 +894,10 @@ class RouteBoundaryTest(unittest.TestCase):
                 "priority": 0,
             },
         )
+        per_pair["config"]["routing"].setdefault("model_tiers", {})["gpt-5.4-alt"] = "L"
+        for acct in per_pair["snapshot"]["accounts"]:
+            if acct["account"] == "acct-a5":
+                acct["windows"] = {"5h": 95, "7d": 95}
         per_pair["snapshot"]["key_allow"].append(
             {"key": "key-vm", "account": "acct-a5", "model": "gpt-5.4-alt", "allowed": True}
         )
@@ -1492,16 +1503,15 @@ class RouteBoundaryTest(unittest.TestCase):
             lane.update(id=f"{lane['agent']}-remote", placement="remote-a")
         config["lanes"]["lanes"].append(dict(config["lanes"]["lanes"][0], id="cursor-remote", agent="cursor", account_lane="cursor", placement="remote-a"))
 
-        # With valid orca config for codex & grok (and agy lower priority):
+        # With valid orca config for codex & grok:
         config["orca_remote"] = valid_orca
-        for lane in config["lanes"]["lanes"]:
-            if lane["agent"] == "codex":
-                lane["priority"] = 0
-            elif lane["agent"] == "grok":
-                lane["priority"] = 1
-            elif lane["agent"] == "agy":
-                lane["priority"] = 2
-        res_codex = route(node, config, self.x["snapshot"], self.x["now"])
+        snap_remote = copy.deepcopy(self.x["snapshot"])
+        for acct in snap_remote["accounts"]:
+            if acct["account"] == "acct-a5":
+                acct["windows"] = {"5h": 95, "7d": 95}
+            elif acct["account"] == "acct-b1":
+                acct["windows"] = {"5h": 90, "7d": 90}
+        res_codex = route(node, config, snap_remote, self.x["now"])
         self.assertEqual((res_codex["lane_id"], res_codex["agent"], res_codex["placement"]), ("codex-remote", "codex", "remote-a"))
         self.assertTrue(any(e["cand"].startswith("claude-remote/") and e["reason"] == "agent_placement_banned" for e in res_codex["excluded"]))
         self.assertIn({"cand": "cursor-remote/composer-1", "reason": "agent_placement_banned"}, res_codex["excluded"])
@@ -1509,7 +1519,7 @@ class RouteBoundaryTest(unittest.TestCase):
         # Grok routes on remote-a when codex is omitted from orca agents
         config_grok = copy.deepcopy(config)
         config_grok["orca_remote"] = dict(valid_orca, agents=["grok"])
-        res_grok = route(node, config_grok, self.x["snapshot"], self.x["now"])
+        res_grok = route(node, config_grok, snap_remote, self.x["now"])
         self.assertEqual((res_grok["lane_id"], res_grok["agent"], res_grok["placement"]), ("grok-remote", "grok", "remote-a"))
         self.assertIn({"cand": "codex-remote/gpt-5.4", "reason": "remote_a_orca_unconfigured"}, res_grok["excluded"])
 
@@ -2067,6 +2077,7 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
             "ratings": ratings,
             "groups": groups,
             "group_members": group_members,
+            "model_tiers": {"gpt-5.4": "L", "grok-4": "L", "composer-1": "L"},
         }
         if bundle_assign:
             routing["tier_table"] = [{"task_type": node_type, "tier": "high"}]
@@ -2912,7 +2923,7 @@ class TestKeyAllowWhyRouting(unittest.TestCase):
                 "family": "openai",
                 "group": "openai",
                 "model": "gpt-6.2-astra",
-                "effort": "high",
+                "effort": "xhigh",
                 "priority": 1,
             },
             {
@@ -2928,6 +2939,7 @@ class TestKeyAllowWhyRouting(unittest.TestCase):
             },
         ]
         x["config"]["routing"]["group_members"] = {"openai": ["acct-a1"]}
+        x["config"]["routing"]["model_tiers"] = {"gpt-5.4": "L"}
         x["snapshot"]["accounts"] = [
             {
                 "lane": "codex",
@@ -3148,6 +3160,7 @@ class RunPlacementConstraintTests(unittest.TestCase):
                     ],
                     "groups": {"openai": ["openai"], "xai": ["xai"], "anthropic": ["anthropic"]},
                     "group_members": {"openai": ["acct-o1"], "xai": ["acct-x1"], "anthropic": ["acct-c1"]},
+                    "model_tiers": {"gpt-5.4": "L", "grok-4": "L", "claude-sonnet-4-6": "L"},
                 },
                 "lanes": {
                     "stages": [
@@ -3206,9 +3219,9 @@ class RunPlacementConstraintTests(unittest.TestCase):
 
     def test_constraint_takes_effect_and_default_unchanged(self):
         fx = self._fixture()
-        # Without constraint: off-machine codex-remote beats higher-priority local codex-local.
+        # Without constraint: tied lanes break deterministically by lane_id (codex-local < codex-remote).
         default_res = route(fx["node"], fx["config"], fx["snapshot"], fx["now"])
-        self.assertEqual((default_res["placement"], default_res["lane_id"]), ("remote-a", "codex-remote"))
+        self.assertEqual((default_res["placement"], default_res["lane_id"]), ("local", "codex-local"))
 
         # Placement constraint selects highest-priority lane on remote-a (codex-remote).
         for spec in ("remote-a", "host:remote-a"):
@@ -3226,7 +3239,7 @@ class RunPlacementConstraintTests(unittest.TestCase):
 
         # "any" preserves default routing.
         any_res = route(fx["node"], fx["config"], fx["snapshot"], fx["now"], placement_constraint="any")
-        self.assertEqual((any_res["placement"], any_res["lane_id"]), ("remote-a", "codex-remote"))
+        self.assertEqual((any_res["placement"], any_res["lane_id"]), ("local", "codex-local"))
 
     def test_illegal_lane_and_policy_constraints_fail_closed(self):
         # 1. Forbidden lane (unrated or rated) -> lane_forbidden.
@@ -3347,7 +3360,6 @@ class UnconstrainedRemoteACandidateTests(unittest.TestCase):
         repo_policy = digested_policy(
             {"example/repo": {"local_only": False, "repo_class": "normal"}}, legacy=legacy,
         )
-        effort = {"small": "medium", "normal": "high", "high": "xhigh"}
         allow = []
         if key_allow:
             allow.append({
@@ -3362,7 +3374,9 @@ class UnconstrainedRemoteACandidateTests(unittest.TestCase):
             "node": {
                 "id": "impl-1",
                 "type": "implement",
-                "risk": "normal",
+                "risk": "small",
+                "est_lines": 50,
+                "owned_files": ["src/app.py"],
                 "repo": "example/repo",
                 "data_level": "normal",
                 "stages": [{"name": "build"}],
@@ -3387,8 +3401,8 @@ class UnconstrainedRemoteACandidateTests(unittest.TestCase):
                     "ratings": [
                         {"id": "implement-agy", "source": "owner line", "task_type": "implement", "agent": "agy", "family": "google", "group": "google", "model": "gemini-4-neon", "effort": "high", "priority": 0},
                         {"id": "implement-cursor", "source": "owner line", "task_type": "implement", "agent": "cursor", "family": "cursor", "group": "cursor", "model": "composer-2.5", "effort": "high", "priority": 1},
-                        {"id": "implement-grok", "source": "catalog/model-info.json#grok-4.7/high", "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4.7", "effort": effort, "priority": 0},
-                        {"id": "implement-codex", "source": "catalog/model-info.json#gpt-6.2-sol/high", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-sol", "effort": effort, "priority": 1},
+                        {"id": "implement-grok", "source": "catalog/model-info.json#grok-4.7/high", "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4.7", "effort": "high", "priority": 0},
+                        {"id": "implement-codex", "source": "catalog/model-info.json#gpt-6.2-sol/high", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-sol", "effort": "high", "priority": 1},
                     ],
                     "groups": {"google": ["google"], "cursor": ["cursor"], "xai": ["xai"], "openai": ["openai"]},
                 },
@@ -3513,7 +3527,12 @@ def _spread_env(lanes, accounts, lane_caps=None):
     config = {
         "repo_policy": repo_policy, "legacy_repo_policy": legacy, "readings_map": REPLAY_READINGS_MAP,
         "limits": limits,
-        "routing": {"ratings": ratings, "groups": groups, "group_members": members},
+        "routing": {
+            "ratings": ratings,
+            "groups": groups,
+            "group_members": members,
+            "model_tiers": {model: "L" for model in _SPREAD_MODEL.values()},
+        },
         "lanes": {"stages": [{"name": "build", "placement_constraint": "any"}], "lanes": lanes},
     }
     snapshot = {
@@ -3609,11 +3628,12 @@ class RouteSpreadTests(unittest.TestCase):
             _spread_lane("local_orca_worker", "codex", "local", 0),
         ]
         node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 80, "acct-a1")])
+        # Equal load (0/3 == 0/6): lane_id tie-break chooses codex-vm; loaded vm (2/3) spills to idle local (0/6).
         idle = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={})
         loaded = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"codex-vm": 2}, inflight_by_plane={"vm": 2})
         self.assertEqual(idle["lane_id"], "codex-vm")
-        self.assertEqual(loaded["lane_id"], "codex-vm")
-        self.assertEqual(loaded["placement"], "vm_pro")
+        self.assertEqual(loaded["lane_id"], "local_orca_worker")
+        self.assertEqual(loaded["placement"], "local")
 
     def test_low_quota_peers_keep_lane_priority(self):
         lanes = [
@@ -3625,9 +3645,17 @@ class RouteSpreadTests(unittest.TestCase):
             _spread_account("grok", 15, "acct-grok"),
         ]
         node, config, snapshot = _spread_env(lanes, accounts)
+        # Among low-quota peers (<20%), higher -remaining_pct (15% > 10%) wins; equal remaining breaks by lane_id.
         res = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={})
-        self.assertEqual(res["lane_id"], "better")
+        self.assertEqual(res["lane_id"], "worse")
         self.assertFalse(res["excluded"])
+        accounts_tied = [
+            _spread_account("codex", 15, "acct-codex"),
+            _spread_account("grok", 15, "acct-grok"),
+        ]
+        node2, config2, snapshot2 = _spread_env(lanes, accounts_tied)
+        res2 = route(node2, config2, snapshot2, _SPREAD_NOW, inflight_by_lane={})
+        self.assertEqual(res2["lane_id"], "better")
 
     def test_tie_break_is_deterministic(self):
         lanes = [
@@ -3685,8 +3713,734 @@ class RouteSpreadTests(unittest.TestCase):
         config["routing"]["group_members"]["xai"] = ["acct-sub"]
         config["routing"]["paid_accounts"] = {"xai": ["acct-paid"]}
         res = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"free-cloud": 2})
-        self.assertEqual(res["lane_id"], "free-cloud")
+        self.assertEqual(res["lane_id"], "free-local")
         self.assertFalse(any(item["cand"].endswith("/acct-paid") for item in res["excluded"]))
+        # Even with only the loaded free-cloud lane vs idle paid-vm (unknown weekly), free still beats paid.
+        cfg_no_local = dict(config, lanes=dict(
+            config["lanes"],
+            lanes=[l for l in config["lanes"]["lanes"] if l["id"] != "free-local"],
+        ))
+        res_cloud = route(node, cfg_no_local, snapshot, _SPREAD_NOW, inflight_by_lane={"free-cloud": 2})
+        self.assertEqual(res_cloud["lane_id"], "free-cloud")
+
+
+class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
+    """Tests for S/M/L classification, catalog tier filtering, quota sort key, stickiness, and cross-family pairs."""
+
+    NOW = "2026-12-12T12:00:00Z"
+
+    def _base_env(
+        self,
+        *,
+        ratings=None,
+        lanes=None,
+        accounts=None,
+        state_machine_paths=None,
+        lane_caps=None,
+        plane_caps=None,
+        paid_accounts=None,
+        group_members=None,
+        readings_map_lanes=None,
+    ):
+        legacy = {"repos": {"example/repo": {"local_only": False, "repo_class": "normal"}}}
+        repo_policy = digested_policy(
+            {"example/repo": {"local_only": False, "repo_class": "normal"}}, legacy=legacy,
+        )
+        eff_ratings = ratings if ratings is not None else [
+            {
+                "id": "impl-grok", "source": "catalog/model-info.json#grok-4.7/high",
+                "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai",
+                "model": "grok-4.7", "effort": "high", "priority": 2,
+            },
+            {
+                "id": "impl-codex-sol", "source": "catalog/model-info.json#gpt-6.2-sol/high",
+                "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai",
+                "model": "gpt-6.2-sol", "effort": "high", "priority": 1,
+            },
+            {
+                "id": "impl-agy", "source": "catalog/model-info.json#gemini-4-neon/high",
+                "task_type": "implement", "agent": "agy", "family": "google", "group": "google",
+                "model": "gemini-4-neon", "effort": "high", "priority": 0,
+            },
+        ]
+        eff_lanes = lanes if lanes is not None else [
+            route_lane("grok-local", agent="grok", account_lane="grok", placement="local", priority=3, key="direct"),
+            route_lane("codex-local", agent="codex", account_lane="codex", placement="local", priority=2, key="direct"),
+            route_lane("agy-local", agent="agy", account_lane="agy", placement="local", priority=1, key="direct"),
+        ]
+        eff_accounts = accounts if accounts is not None else [
+            account_row("acct-grok", lane="grok", family="xai", group="xai", windows={"5h": 80, "7d": 80}, cooldown_until=None, reset_at=None),
+            account_row("acct-codex", lane="codex", family="openai", group="openai", windows={"5h": 80, "7d": 80}, cooldown_until=None, reset_at=None),
+            account_row("acct-agy", lane="agy", family="google", group="google", windows={"5h": 80, "7d": 80}, cooldown_until=None, reset_at=None),
+        ]
+        eff_groups = {
+            "xai": ["xai"],
+            "openai": ["openai"],
+            "google": ["google"],
+            "anthropic": ["anthropic"],
+            "cursor": ["cursor"],
+        }
+        eff_members = group_members if group_members is not None else {
+            "xai": ["acct-grok"],
+            "openai": ["acct-codex"],
+            "google": ["acct-agy"],
+        }
+        routing = {
+            "ratings": eff_ratings,
+            "groups": eff_groups,
+            "group_members": eff_members,
+        }
+        if state_machine_paths is not None:
+            routing["state_machine_paths"] = list(state_machine_paths)
+        if paid_accounts is not None:
+            routing["paid_accounts"] = paid_accounts
+        eff_limits = limits(
+            external_procs=12,
+            plane_caps=plane_caps or {"cloud": 4, "remote": 4, "vm": 4, "local": 6},
+            local_workers=[2, (plane_caps or {}).get("local", 6)],
+        )
+        if lane_caps is not None:
+            eff_limits["max_inflight_dispatches_by_lane"] = lane_caps
+        rmap_lanes = readings_map_lanes if readings_map_lanes is not None else {
+            "grok": {"group": "xai", "required_windows": ["5h", "7d"]},
+            "codex": {"group": "openai", "required_windows": ["5h", "7d"]},
+            "agy": {"group": "google", "required_windows": ["5h", "7d"]},
+            "claude": {"group": "anthropic", "required_windows": ["5h", "7d"]},
+            "cursor": {"group": "cursor", "required_windows": ["5h", "7d"]},
+        }
+        config = {
+            "routing": routing,
+            "lanes": {
+                "stages": [
+                    {"name": "build", "placement_constraint": "any"},
+                    {"name": "review", "placement_constraint": "any"},
+                ],
+                "lanes": eff_lanes,
+            },
+            "limits": eff_limits,
+            "repo_policy": repo_policy,
+            "legacy_repo_policy": legacy,
+            "readings_map": {"lanes": rmap_lanes, "providers": {}, "valid": True},
+        }
+        snapshot = {
+            "taken_at": self.NOW,
+            "accounts": eff_accounts,
+            "key_allow": [],
+            "local": {"active_workers": 0, "external_procs": 0, "state": "enough"},
+        }
+        return config, snapshot
+
+    def _impl_node(self, **overrides):
+        node = {
+            "id": "impl-tier-1",
+            "type": "implement",
+            "risk": "small",
+            "est_lines": 50,
+            "owned_files": ["src/app.py"],
+            "repo": "example/repo",
+            "stage": "build",
+            "data": node_data(),
+        }
+        node.update(overrides)
+        return node
+
+    def test_classifier_all_s_m_l_boundaries_and_missing_inputs_fail_closed(self):
+        sm_cfg = {"routing": {"state_machine_paths": ["src/workro/route.py", "src/workro/scheduler*.py", "src/workro/accept/**"]}}
+        base = {"risk": "small", "est_lines": 100, "owned_files": ["src/app.py"]}
+        # S boundaries
+        self.assertEqual(classify_complexity(base, sm_cfg), "S")
+        self.assertEqual(classify_complexity({**base, "risk": "low", "est_lines": 0}, sm_cfg), "S")
+        self.assertEqual(classify_complexity({**base, "risk": "normal", "est_lines": 100}, sm_cfg), "S")
+        self.assertEqual(
+            classify_complexity({"risk": "small", "size": {"estimate_lines": 100}, "owned_files": ["src/app.py"]}, sm_cfg),
+            "S",
+        )
+
+        # M boundaries: risk == medium, exactly 2 owned files, est_lines > 100 (up to 350)
+        self.assertEqual(classify_complexity({**base, "risk": "medium", "est_lines": 10}, sm_cfg), "M")
+        self.assertEqual(classify_complexity({**base, "est_lines": 10, "owned_files": ["src/a.py", "src/b.py"]}, sm_cfg), "M")
+        self.assertEqual(classify_complexity({**base, "est_lines": 101}, sm_cfg), "M")
+        self.assertEqual(classify_complexity({**base, "est_lines": 350}, sm_cfg), "M")
+        self.assertEqual(
+            classify_complexity({"risk": "small", "size": {"estimate_lines": 101}, "owned_files": ["src/app.py"]}, sm_cfg),
+            "M",
+        )
+
+        # L boundaries: risk == high, est_lines > 350, kind == multi_file, >= 3 owned files, state-machine path match
+        self.assertEqual(classify_complexity({**base, "risk": "high", "est_lines": 10}, sm_cfg), "L")
+        self.assertEqual(classify_complexity({**base, "est_lines": 351}, sm_cfg), "L")
+        self.assertEqual(
+            classify_complexity({"risk": "small", "size": {"estimate_lines": 351}, "owned_files": ["src/app.py"]}, sm_cfg),
+            "L",
+        )
+        self.assertEqual(classify_complexity({**base, "kind": "multi_file", "est_lines": 10}, sm_cfg), "L")
+        self.assertEqual(classify_complexity({**base, "work_kinds": ["multi_file"], "est_lines": 10}, sm_cfg), "L")
+        self.assertEqual(
+            classify_complexity({**base, "est_lines": 10, "owned_files": ["src/a.py", "src/b.py", "src/c.py"]}, sm_cfg),
+            "L",
+        )
+        for sm_path in (
+            "src/workro/route.py",
+            "./src/workro/route.py",
+            "src/workro/scheduler_graph.py",
+            "src/workro/accept/core.py",
+            "src/workro/**",
+        ):
+            with self.subTest(sm_path=sm_path):
+                self.assertEqual(classify_complexity({**base, "est_lines": 10, "owned_files": [sm_path]}, sm_cfg), "L")
+
+        # Closed fail-to-L on missing or malformed inputs
+        for missing_or_bad in (
+            None,
+            "not-a-dict",
+            {"est_lines": 10, "owned_files": ["src/a.py"]},  # missing risk
+            {"risk": "small", "owned_files": ["src/a.py"]},  # missing est_lines
+            {"risk": "small", "est_lines": 10},  # missing owned_files
+            {"risk": "small", "est_lines": 10, "owned_files": []},  # empty owned_files
+            {"risk": "small", "est_lines": -1, "owned_files": ["src/a.py"]},
+            {"risk": "small", "est_lines": True, "owned_files": ["src/a.py"]},
+            {"risk": "small", "est_lines": 10, "size": {"estimate_lines": 20}, "owned_files": ["src/a.py"]},
+            {"risk": "unknown", "est_lines": 10, "owned_files": ["src/a.py"]},
+            {"risk": "small", "est_lines": 10, "owned_files": ["src/a.py"], "kind": None},
+            {"risk": "small", "est_lines": 10, "owned_files": [""]},
+        ):
+            with self.subTest(missing_or_bad=missing_or_bad):
+                self.assertEqual(classify_complexity(missing_or_bad, sm_cfg), "L")
+        self.assertEqual(classify_complexity(base, {"routing": {"state_machine_paths": "bad"}}), "L")
+
+    def test_catalog_tier_helper_resolves_effort_and_task_type(self):
+        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", effort="medium"), "S")
+        self.assertIsNone(model_tier_from_catalog("gpt-6.2-sol", effort="medium", task_type="implement"))
+        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", effort="high", task_type="implement"), "M")
+        self.assertIsNone(model_tier_from_catalog("gpt-6.2-sol", effort="xhigh"))
+        self.assertIsNone(model_tier_from_catalog("gpt-6.2-sol"))
+
+    def test_catalog_avoid_for_disqualifies_matching_effort_even_at_class_s(self):
+        config, snapshot = self._base_env()
+        rating = dict(config["routing"]["ratings"][1], tier="L", effort="medium", source="owner line")
+        config["routing"]["ratings"] = [rating]
+        config["routing"]["model_tiers"] = {"gpt-6.2-sol": "L"}
+        config["catalog"] = [
+            {"model": "gpt-6.2-sol", "effort": "medium", "tier": "L", "avoid_for": ["implement"]},
+            {"model": "gpt-6.2-sol", "effort": "high", "tier": "L", "avoid_for": []},
+        ]
+        result = route(self._impl_node(), config, snapshot, self.NOW)
+        self.assertEqual(result.get("reason"), "no_legal_candidate", result)
+        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, result["excluded"])
+        rating["effort"] = "high"
+        self.assertEqual(route(self._impl_node(), config, snapshot, self.NOW)["effort"], "high")
+
+    def test_catalog_tier_requires_matching_effort_above_class_s(self):
+        config, snapshot = self._base_env()
+        rating = dict(config["routing"]["ratings"][1], tier="L", effort="xhigh", source="owner line")
+        config["routing"]["ratings"] = [rating]
+        config["routing"]["model_tiers"] = {rating["model"]: "L"}
+        node = self._impl_node(est_lines=101)
+        result = route(node, config, snapshot, self.NOW)
+        self.assertEqual(result.get("reason"), "no_legal_candidate", result)
+        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, result["excluded"])
+        rating["effort"] = "high"
+        self.assertEqual(route(node, config, snapshot, self.NOW)["effort"], "high")
+
+    def test_catalog_tiers_filter_and_tier_excess_routing_for_s_m_l(self):
+        # Catalog tier derivation
+        self.assertEqual(model_tier_from_catalog("grok-4.7"), "S")
+        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", effort="high"), "M")
+        self.assertEqual(model_tier_from_catalog("composer-2.5"), "M")
+        self.assertEqual(model_tier_from_catalog("gemini-4-neon"), "L")
+        self.assertEqual(model_tier_from_catalog("gpt-6.3-astra", effort="xhigh"), "L")
+        self.assertEqual(model_tier_from_catalog("claude-fable-5-2", effort="xhigh"), "L")
+
+        config, snapshot = self._base_env(state_machine_paths=["src/workro/route.py"])
+
+        # Class S -> grok-4.7 (S, tier_excess=0) beats gpt-6.2-sol (M, 1) and gemini-4-neon (L, 2).
+        res_s = route(self._impl_node(risk="small", est_lines=100, owned_files=["src/app.py"]), config, snapshot, self.NOW)
+        self.assertEqual((res_s["agent"], res_s["model"]), ("grok", "grok-4.7"))
+
+        # Class M (risk="medium", 2 files, or est_lines=101) -> grok-4.7 excluded (below_min_tier), gpt-6.2-sol (M, tier_excess=0) wins.
+        for m_overrides in (
+            {"risk": "medium", "est_lines": 10, "owned_files": ["src/app.py"]},
+            {"risk": "small", "est_lines": 10, "owned_files": ["src/a.py", "src/b.py"]},
+            {"risk": "small", "est_lines": 101, "owned_files": ["src/app.py"]},
+        ):
+            with self.subTest(m_case=m_overrides):
+                res_m = route(self._impl_node(**m_overrides), config, snapshot, self.NOW)
+                self.assertEqual((res_m["agent"], res_m["model"]), ("codex", "gpt-6.2-sol"))
+                self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_m["excluded"])
+
+        # Class L (high risk, >350 lines, multi_file, 3 files, state-machine path, or missing inputs) -> only L-tier eligible.
+        missing_node = self._impl_node()
+        del missing_node["est_lines"]
+        for l_node in (
+            self._impl_node(risk="high", est_lines=10, owned_files=["src/app.py"]),
+            self._impl_node(est_lines=351),
+            self._impl_node(kind="multi_file"),
+            self._impl_node(owned_files=["src/a.py", "src/b.py", "src/c.py"]),
+            self._impl_node(owned_files=["src/workro/route.py"]),
+            missing_node,
+        ):
+            with self.subTest(l_node=l_node):
+                res_l = route(l_node, config, snapshot, self.NOW)
+                self.assertEqual((res_l["agent"], res_l["model"]), ("agy", "gemini-4-neon"))
+                self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_l["excluded"])
+                self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, res_l["excluded"])
+
+        # New node fields do not break egress check.
+        egress_node = self._impl_node(
+            est_lines=80, owned_files=["src/app.py"], kind="single_file",
+            excluded_writer_families=["xai"], min_tier="M", spec_revision="rev-1",
+        )
+        self.assertTrue(may_egress(
+            parse_node_egress(egress_node, config["lanes"]),
+            parse_repo_policy(config["repo_policy"]),
+            parse_stage_register(config["lanes"]),
+        ))
+
+    def test_sort_key_order_unknown_quota_and_no_40pct_floor(self):
+        # 1. weekly_remaining < 20% or unknown dominates paid, tier_excess, inflight/cap, -remaining_pct, lane_id.
+        config, snapshot = self._base_env(
+            accounts=[
+                account_row("acct-grok", lane="grok", family="xai", group="xai", windows={"5h": 95, "7d": 19}, cooldown_until=None, reset_at=None),
+                account_row("acct-codex", lane="codex", family="openai", group="openai", windows={"5h": 95}, cooldown_until=None, reset_at=None),
+                account_row("acct-agy", lane="agy", family="google", group="google", windows={"5h": 25, "7d": 20}, cooldown_until=None, reset_at=None),
+            ],
+            readings_map_lanes={
+                "grok": {"group": "xai", "required_windows": ["5h", "7d"]},
+                "codex": {"group": "openai", "required_windows": ["5h"]},
+                "agy": {"group": "google", "required_windows": ["5h", "7d"]},
+            },
+            lane_caps={"grok-local": 4, "codex-local": 4, "agy-local": 4},
+        )
+        # agy has weekly=20 (>=20, healthy), tier_excess=2, inflight=3/4, 5h=25 -> beats grok (7d=19) and codex (7d unknown).
+        res1 = route(self._impl_node(), config, snapshot, self.NOW, inflight_by_lane={"agy-local": 3})
+        self.assertEqual(res1["lane_id"], "agy-local")
+
+        # 2. Unknown quota sorted LAST inside its band (weekly < 20% or unknown):
+        # Both grok-a (7d=15), grok-b (7d=5), and codex-unk (7d unknown, 5h=95) are free, same tier S, idle ->
+        # order must be grok-a (15%) < grok-b (5%) < codex-unk (unknown, even with 5h=95!).
+        unk_ratings = [
+            {"id": "r-g1", "source": "catalog/model-info.json#grok-4.7/high", "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4.7", "effort": "high", "priority": 0},
+            {"id": "r-c1", "source": "owner line", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-5.4", "effort": "high", "priority": 0, "tier": "S"},
+        ]
+        unk_lanes = [
+            route_lane("lane-z-low", agent="grok", account_lane="grok", placement="local", priority=0, key="direct"),
+            route_lane("lane-a-unk", agent="codex", account_lane="codex", placement="local", priority=0, key="direct"),
+        ]
+        unk_accts = [
+            account_row("acct-low-5", lane="grok", family="xai", group="xai", windows={"5h": 5, "7d": 5}, cooldown_until=None, reset_at=None),
+            account_row("acct-unk-95", lane="codex", family="openai", group="openai", windows={"5h": 95}, cooldown_until=None, reset_at=None),
+        ]
+        cfg_unk, snap_unk = self._base_env(
+            ratings=unk_ratings, lanes=unk_lanes, accounts=unk_accts,
+            readings_map_lanes={
+                "grok": {"group": "xai", "required_windows": ["5h", "7d"]},
+                "codex": {"group": "openai", "required_windows": ["5h"]},
+            },
+        )
+        cfg_unk["routing"]["model_tiers"] = {"gpt-5.4": "S"}
+        # Even though lane-a-unk has alphabetically smaller lane_id and 5h=95%, known 7d=5% MUST beat unknown weekly!
+        res_unk = route(self._impl_node(), cfg_unk, snap_unk, self.NOW)
+        self.assertEqual((res_unk["lane_id"], res_unk["account"]), ("lane-z-low", "acct-low-5"))
+        # Once known-low is exhausted, unknown-weekly lane is still eligible and picked.
+        snap_unk["accounts"][0]["state"] = "exhausted"
+        snap_unk["accounts"][0]["windows"] = {"5h": 0, "7d": 0}
+        res_unk2 = route(self._impl_node(), cfg_unk, snap_unk, self.NOW)
+        self.assertEqual((res_unk2["lane_id"], res_unk2["account"]), ("lane-a-unk", "acct-unk-95"))
+
+        # 3. paid dominates tier_excess, inflight/cap, -remaining_pct:
+        # Free L-tier agy (tier_excess=2, loaded 2/4, 30% remaining) beats paid S-tier grok (tier_excess=0, idle, 99% remaining).
+        paid_accts = [
+            account_row("acct-grok-sub", lane="grok", family="xai", group="xai", state="exhausted", paid=False, windows={"5h": 0, "7d": 0}, cooldown_until=None, reset_at=None),
+            account_row("acct-grok-paid", lane="grok", family="xai", group="xai", state="enough", paid=True, windows={"5h": 99, "7d": 99}, cooldown_until=None, reset_at=None),
+            account_row("acct-agy", lane="agy", family="google", group="google", state="enough", paid=False, windows={"5h": 30, "7d": 30}, cooldown_until=None, reset_at=None),
+        ]
+        cfg_paid, snap_paid = self._base_env(
+            accounts=paid_accts,
+            paid_accounts={"xai": ["acct-grok-paid"]},
+            group_members={"xai": ["acct-grok-sub"], "google": ["acct-agy"]},
+            lane_caps={"agy-local": 4, "grok-local": 4},
+        )
+        res_paid = route(self._impl_node(), cfg_paid, snap_paid, self.NOW, inflight_by_lane={"agy-local": 2})
+        self.assertEqual((res_paid["lane_id"], res_paid["account"]), ("agy-local", "acct-agy"))
+
+        # 4. tier_excess dominates inflight/cap and -remaining_pct:
+        # S-tier grok (tier_excess=0, 3/4 load, 25% remaining) beats M-tier codex (tier_excess=1, idle, 95% remaining).
+        cfg_te, snap_te = self._base_env(
+            accounts=[
+                account_row("acct-grok", lane="grok", family="xai", group="xai", windows={"5h": 25, "7d": 25}, cooldown_until=None, reset_at=None),
+                account_row("acct-codex", lane="codex", family="openai", group="openai", windows={"5h": 95, "7d": 95}, cooldown_until=None, reset_at=None),
+                account_row("acct-agy", lane="agy", family="google", group="google", windows={"5h": 99, "7d": 99}, cooldown_until=None, reset_at=None),
+            ],
+            lane_caps={"grok-local": 4, "codex-local": 4, "agy-local": 4},
+        )
+        res_te = route(self._impl_node(), cfg_te, snap_te, self.NOW, inflight_by_lane={"grok-local": 3})
+        self.assertEqual(res_te["lane_id"], "grok-local")
+
+        # 5. inflight/cap dominates -remaining_pct and lane_id:
+        # Two M-tier lanes for M task: lane-z (1/4 = 0.25, 25% remaining) beats lane-a (1/2 = 0.50, 95% remaining).
+        ratio_ratings = [
+            {"id": "r-a", "source": "owner line", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "m-a", "effort": "high", "priority": 0, "tier": "M"},
+            {"id": "r-z", "source": "owner line", "task_type": "implement", "agent": "agy", "family": "google", "group": "google", "model": "m-z", "effort": "high", "priority": 5, "tier": "M"},
+        ]
+        ratio_lanes = [
+            route_lane("lane-a", agent="codex", account_lane="codex", placement="local", priority=0, key="direct"),
+            route_lane("lane-z", agent="agy", account_lane="agy", placement="local", priority=5, key="direct"),
+        ]
+        ratio_accts = [
+            account_row("acct-codex", lane="codex", family="openai", group="openai", windows={"5h": 95, "7d": 95}, cooldown_until=None, reset_at=None),
+            account_row("acct-agy", lane="agy", family="google", group="google", windows={"5h": 25, "7d": 25}, cooldown_until=None, reset_at=None),
+        ]
+        cfg_rat, snap_rat = self._base_env(
+            ratings=ratio_ratings, lanes=ratio_lanes, accounts=ratio_accts,
+            lane_caps={"lane-a": 2, "lane-z": 4},
+        )
+        cfg_rat["routing"]["model_tiers"] = {"m-a": "M", "m-z": "M"}
+        m_node = self._impl_node(risk="medium", est_lines=150)
+        res_rat = route(m_node, cfg_rat, snap_rat, self.NOW, inflight_by_lane={"lane-a": 1, "lane-z": 1})
+        self.assertEqual(res_rat["lane_id"], "lane-z")
+
+        # 6. -remaining_pct dominates lane_id, and lane_id breaks full ties:
+        res_rem = route(m_node, cfg_rat, snap_rat, self.NOW, inflight_by_lane={"lane-a": 1, "lane-z": 2})
+        self.assertEqual(res_rem["lane_id"], "lane-a")  # both 0.5 -> 95% beats 25%
+        snap_rat["accounts"][1]["windows"] = {"5h": 95, "7d": 95}
+        res_tie = route(m_node, cfg_rat, snap_rat, self.NOW, inflight_by_lane={"lane-a": 1, "lane-z": 2})
+        self.assertEqual(res_tie["lane_id"], "lane-a")  # full tie -> lane-a < lane-z
+
+        # 7. No fixed 40% quota floor: low-quota lane (15% and 35%) stays eligible for S/M work and for reviews.
+        low_cfg, low_snap = self._base_env(
+            ratings=[
+                {"id": "impl-grok", "source": "catalog/model-info.json#grok-4.7/high", "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4.7", "effort": "high", "priority": 0},
+                {"id": "impl-codex", "source": "catalog/model-info.json#gpt-6.2-sol/high", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-sol", "effort": "high", "priority": 0},
+                {"id": "rev-grok", "source": "catalog/model-info.json#grok-4.7/high", "task_type": "review", "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4.7", "effort": "high", "priority": 0},
+            ],
+            lanes=[
+                route_lane("grok-local", agent="grok", account_lane="grok", placement="local", priority=0, key="direct"),
+                route_lane("codex-local", agent="codex", account_lane="codex", placement="local", priority=0, key="direct"),
+            ],
+            accounts=[
+                account_row("acct-grok", lane="grok", family="xai", group="xai", windows={"5h": 15, "7d": 15}, cooldown_until=None, reset_at=None),
+                account_row("acct-codex", lane="codex", family="openai", group="openai", windows={"5h": 35, "7d": 35}, cooldown_until=None, reset_at=None),
+            ],
+        )
+        # S work with 15% grok (only S lane) and 35% codex: 35% >= 20% beats 15%, and when codex is exhausted 15% grok routes cleanly!
+        self.assertEqual(route(self._impl_node(risk="medium", est_lines=150), low_cfg, low_snap, self.NOW)["lane_id"], "codex-local")
+        low_snap["accounts"][1]["state"] = "exhausted"
+        low_snap["accounts"][1]["windows"] = {"5h": 0, "7d": 0}
+        self.assertEqual(route(self._impl_node(risk="small", est_lines=40), low_cfg, low_snap, self.NOW)["lane_id"], "grok-local")
+        rev_node = {
+            "id": "rev-low", "type": "review", "risk": "normal", "repo": "example/repo",
+            "stage": "review", "data": node_data(), "writer": verified_writer("openai"),
+        }
+        self.assertEqual(route(rev_node, low_cfg, low_snap, self.NOW)["lane_id"], "grok-local")
+
+    def test_writer_family_stickiness_exclusions_raised_tier_and_monotonicity(self):
+        config, snapshot = self._base_env()
+
+        # 1. Node exclusion list excludes xai as writer -> falls back from grok (S) to codex (M).
+        node_excl = self._impl_node(excluded_writer_families=["xai"])
+        res_excl = route(node_excl, config, snapshot, self.NOW)
+        self.assertEqual((res_excl["agent"], res_excl["family"]), ("codex", "openai"))
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "excluded_writer_family"}, res_excl["excluded"])
+
+        # Excluding all writer families blocks with excluded_writer_family reasons.
+        node_all_excl = self._impl_node(excluded_writer_families=["xai", "openai", "google"])
+        res_all_excl = route(node_all_excl, config, snapshot, self.NOW)
+        self.assertEqual(res_all_excl["reason"], "no_legal_candidate")
+        self.assertEqual(
+            {row["reason"] for row in res_all_excl["excluded"]},
+            {"excluded_writer_family"},
+        )
+
+        # 2. Raised min_tier on an S node escalates from S -> M or L; min_tier="S" never relaxes an M/L node.
+        res_raise_m = route(self._impl_node(min_tier="M"), config, snapshot, self.NOW)
+        self.assertEqual((res_raise_m["agent"], res_raise_m["model"]), ("codex", "gpt-6.2-sol"))
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_raise_m["excluded"])
+
+        res_raise_l = route(self._impl_node(min_tier="L"), config, snapshot, self.NOW)
+        self.assertEqual((res_raise_l["agent"], res_raise_l["model"]), ("agy", "gemini-4-neon"))
+        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, res_raise_l["excluded"])
+
+        # Attempting to relax an L node (est_lines=400) with min_tier="S" stays L!
+        res_no_relax = route(self._impl_node(est_lines=400, min_tier="S"), config, snapshot, self.NOW)
+        self.assertEqual((res_no_relax["agent"], res_no_relax["model"]), ("agy", "gemini-4-neon"))
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_no_relax["excluded"])
+        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, res_no_relax["excluded"])
+
+        # 3. Monotonicity across updates within the same spec_revision via update_writer_stickiness and route().
+        s0 = update_writer_stickiness(None, spec_revision="rev-1", block_family="xai", substantive_block=False)
+        self.assertEqual(s0, {"spec_revision": "rev-1", "excluded_writer_families": []})
+
+        s1 = update_writer_stickiness(s0, spec_revision="rev-1", block_family="xai", substantive_block=True, raised_min_tier="M")
+        self.assertEqual(s1, {"spec_revision": "rev-1", "excluded_writer_families": ["xai"], "min_tier": "M"})
+
+        # Trying to relax exclusions to [] or lower min_tier to "S" in same rev-1 MUST keep xai excluded and tier >= M.
+        s2 = update_writer_stickiness(s1, spec_revision="rev-1", excluded_writer_families=[], raised_min_tier="S")
+        self.assertEqual(s2, {"spec_revision": "rev-1", "excluded_writer_families": ["xai"], "min_tier": "M"})
+
+        # Accumulating another substantive block and raising tier to L is monotone.
+        s3 = update_writer_stickiness(s2, spec_revision="rev-1", block_family="openai", substantive_block=True, raised_min_tier="L")
+        self.assertEqual(s3, {"spec_revision": "rev-1", "excluded_writer_families": ["openai", "xai"], "min_tier": "L"})
+
+        # Passing a node in rev-1 that tries to relax to excluded=[] and min_tier="S" still enforces prior stickiness s3.
+        relaxed_attempt = self._impl_node(
+            spec_revision="rev-1", excluded_writer_families=[], min_tier="S", prior_writer_stickiness=s3,
+        )
+        res_mono = route(relaxed_attempt, config, snapshot, self.NOW)
+        self.assertEqual((res_mono["agent"], res_mono["family"]), ("agy", "google"))
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "excluded_writer_family"}, res_mono["excluded"])
+        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "excluded_writer_family"}, res_mono["excluded"])
+
+        # New spec_revision rev-2 clears rev-1 stickiness.
+        s_new_rev = update_writer_stickiness(s3, spec_revision="rev-2")
+        self.assertEqual(s_new_rev, {"spec_revision": "rev-2", "excluded_writer_families": []})
+        fresh_rev_node = self._impl_node(spec_revision="rev-2", prior_writer_stickiness=s3)
+        res_rev2 = route(fresh_rev_node, config, snapshot, self.NOW)
+        self.assertEqual((res_rev2["agent"], res_rev2["family"]), ("grok", "xai"))
+
+        # Invalid stickiness fields fail closed.
+        self.assertEqual(route(self._impl_node(excluded_writer_families=["bogus"]), config, snapshot, self.NOW)["reason"], "invalid_excluded_writer_families")
+        self.assertEqual(route(self._impl_node(min_tier="XL"), config, snapshot, self.NOW)["reason"], "invalid_min_tier")
+        self.assertEqual(route(self._impl_node(writer_stickiness={"bad": 1}), config, snapshot, self.NOW)["reason"], "invalid_writer_stickiness")
+
+    def test_bidirectional_codex_and_grok_implement_and_cross_family_review(self):
+        ratings = [
+            {"id": "impl-grok", "source": "catalog/model-info.json#grok-4.7/high", "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4.7", "effort": "high", "priority": 1},
+            {"id": "impl-codex", "source": "catalog/model-info.json#gpt-6.3-astra/xhigh", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.3-astra", "effort": "xhigh", "priority": 0},
+            {"id": "rev-codex", "source": "catalog/model-info.json#gpt-6.2-sol/high", "task_type": "review", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-sol", "effort": "high", "priority": 0},
+            {"id": "rev-grok", "source": "catalog/model-info.json#grok-4.7/high", "task_type": "review", "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4.7", "effort": "high", "priority": 1},
+        ]
+        lanes = [
+            route_lane("codex-local", agent="codex", account_lane="codex", placement="local", priority=1, key="direct"),
+            route_lane("grok-local", agent="grok", account_lane="grok", placement="local", priority=1, key="direct"),
+        ]
+        accounts = [
+            account_row("acct-codex", lane="codex", family="openai", group="openai", windows={"5h": 15, "7d": 15}, cooldown_until=None, reset_at=None),
+            account_row("acct-grok", lane="grok", family="xai", group="xai", windows={"5h": 15, "7d": 15}, cooldown_until=None, reset_at=None),
+        ]
+        config, snapshot = self._base_env(
+            ratings=ratings, lanes=lanes, accounts=accounts,
+            group_members={"openai": ["acct-codex"], "xai": ["acct-grok"]},
+        )
+
+        # Direction 1: Codex implements L task -> Grok reviews (even with 15% low quota).
+        impl_l = route(self._impl_node(risk="high", est_lines=400), config, snapshot, self.NOW)
+        self.assertEqual((impl_l["agent"], impl_l["family"], impl_l["model"]), ("codex", "openai", "gpt-6.3-astra"))
+
+        rev_of_codex = {
+            "id": "rev-after-codex", "type": "review", "risk": "normal", "repo": "example/repo",
+            "stage": "review", "data": node_data(), "writer": verified_writer("openai"),
+        }
+        rev_res_1 = route(rev_of_codex, config, snapshot, self.NOW)
+        self.assertEqual((rev_res_1["agent"], rev_res_1["family"], rev_res_1["model"]), ("grok", "xai", "grok-4.7"))
+        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "writer_family"}, rev_res_1["excluded"])
+
+        # Direction 2: Grok implements S task -> Codex reviews (even with 15% low quota).
+        impl_s = route(self._impl_node(risk="small", est_lines=40), config, snapshot, self.NOW)
+        self.assertEqual((impl_s["agent"], impl_s["family"], impl_s["model"]), ("grok", "xai", "grok-4.7"))
+
+        rev_of_grok = {
+            "id": "rev-after-grok", "type": "review", "risk": "normal", "repo": "example/repo",
+            "stage": "review", "data": node_data(), "writer": verified_writer("xai"),
+        }
+        rev_res_2 = route(rev_of_grok, config, snapshot, self.NOW)
+        self.assertEqual((rev_res_2["agent"], rev_res_2["family"], rev_res_2["model"]), ("codex", "openai", "gpt-6.2-sol"))
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "writer_family"}, rev_res_2["excluded"])
+
+        # Same-family review is rejected in both directions when only writer's own family is available.
+        cfg_codex_only = dict(config, lanes=dict(config["lanes"], lanes=[lanes[0]]))
+        blocked_self_codex = route(rev_of_codex, cfg_codex_only, snapshot, self.NOW)
+        self.assertEqual(blocked_self_codex["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "writer_family"}, blocked_self_codex["excluded"])
+
+        cfg_grok_only = dict(config, lanes=dict(config["lanes"], lanes=[lanes[1]]))
+        blocked_self_grok = route(rev_of_grok, cfg_grok_only, snapshot, self.NOW)
+        self.assertEqual(blocked_self_grok["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "writer_family"}, blocked_self_grok["excluded"])
+
+        # High-risk dual review of a google-written change pairs codex + grok as two distinct non-writer families.
+        rev_high = {
+            "id": "rev-dual-codex-grok", "type": "review", "risk": "high", "repo": "example/repo",
+            "stage": "review", "data": node_data(), "writer": verified_writer("google"),
+        }
+        dual_res = route(rev_high, config, snapshot, self.NOW)
+        self.assertEqual(
+            {dual_res["family"], dual_res["second_reviewer"]["family"]},
+            {"openai", "xai"},
+        )
+        self.assertEqual(
+            {dual_res["agent"], dual_res["second_reviewer"]["agent"]},
+            {"codex", "grok"},
+        )
+
+    def test_unreadable_or_invalid_catalog_fails_closed(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+        from workro import route as route_mod
+
+        config, snapshot = self._base_env()
+        # Keep only S (grok-4.7) and M (gpt-6.2-sol) ratings; with valid catalog both are below_min_tier for L.
+        config["routing"]["ratings"] = [
+            r for r in config["routing"]["ratings"] if r["model"] in ("grok-4.7", "gpt-6.2-sol")
+        ]
+        l_node = self._impl_node(risk="high", est_lines=400)
+
+        # Positive control: with real catalog, both S and M are excluded below_min_tier.
+        res_ok = route(l_node, config, snapshot, self.NOW)
+        self.assertIsNone(res_ok["placement"], res_ok)
+        self.assertEqual(res_ok["reason"], "no_legal_candidate")
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_ok["excluded"])
+        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, res_ok["excluded"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            missing = tmp / "missing.json"
+            bad_json = tmp / "corrupt.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            empty_list = tmp / "empty.json"
+            empty_list.write_text("[]", encoding="utf-8")
+            bad_entry = tmp / "bad-entry.json"
+            bad_entry.write_text(json.dumps([{"model": ""}]), encoding="utf-8")
+            duplicate_effort = tmp / "duplicate-effort.json"
+            catalog_row = {"model": "gpt-6.2-sol", "effort": "high", "tier": "M"}
+            duplicate_effort.write_text(json.dumps([catalog_row, dict(catalog_row, tier="L")]), encoding="utf-8")
+            good_target = tmp / "good.json"
+            good_target.write_text(
+                json.dumps([{"model": "grok-4.7", "effort": "high", "best_for": [], "avoid_for": ["implement"]}]),
+                encoding="utf-8",
+            )
+            symlink_cat = tmp / "link.json"
+            os.symlink(good_target, symlink_cat)
+
+            for label, bad_path in (
+                ("missing", missing),
+                ("corrupt_json", bad_json),
+                ("empty_list", empty_list),
+                ("bad_entry", bad_entry),
+                ("duplicate_effort", duplicate_effort),
+                ("symlink", symlink_cat),
+            ):
+                with self.subTest(case=label):
+                    route_mod._CATALOG_TIER_CACHE.clear()
+                    with patch.object(route_mod, "default_catalog_path", return_value=bad_path):
+                        res = route(l_node, config, snapshot, self.NOW)
+                    self.assertIsNone(res["placement"], res)
+                    self.assertEqual(res["reason"], "invalid_routing_config", res)
+
+    def test_unknown_model_tier_fails_closed_above_s(self):
+        # Catalog present, NO routing.model_tiers key; rating uses a model absent from the catalog.
+        ratings = [
+            {
+                "id": "impl-grok", "source": "catalog/model-info.json#grok-4.7/high",
+                "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai",
+                "model": "grok-4.7", "effort": "high", "priority": 2,
+            },
+            {
+                "id": "impl-unlisted", "source": "owner line",
+                "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai",
+                "model": "gpt-unlisted-9.9", "effort": "high", "priority": 0,
+            },
+            {
+                "id": "impl-agy", "source": "catalog/model-info.json#gemini-4-neon/high",
+                "task_type": "implement", "agent": "agy", "family": "google", "group": "google",
+                "model": "gemini-4-neon", "effort": "high", "priority": 1,
+            },
+        ]
+        config, snapshot = self._base_env(ratings=ratings)
+        self.assertNotIn("model_tiers", config["routing"])
+
+        # Class L node: unlisted model MUST NOT be selected; both grok-4.7 and unlisted model excluded below_min_tier.
+        res_l = route(self._impl_node(risk="high", est_lines=400), config, snapshot, self.NOW)
+        self.assertEqual((res_l["agent"], res_l["model"]), ("agy", "gemini-4-neon"), res_l)
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_l["excluded"])
+        self.assertIn({"cand": "codex-local/gpt-unlisted-9.9", "reason": "below_min_tier"}, res_l["excluded"])
+
+        # Class M node: unlisted model also fails closed below_min_tier (minimum above S).
+        res_m = route(self._impl_node(risk="medium", est_lines=150), config, snapshot, self.NOW)
+        self.assertEqual((res_m["agent"], res_m["model"]), ("agy", "gemini-4-neon"), res_m)
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_m["excluded"])
+        self.assertIn({"cand": "codex-local/gpt-unlisted-9.9", "reason": "below_min_tier"}, res_m["excluded"])
+
+        # Without any L-tier fallback, class L blocks with no_legal_candidate and records both below_min_tier.
+        cfg_no_l = dict(config, routing=dict(config["routing"], ratings=ratings[:2]))
+        res_blocked = route(self._impl_node(risk="high", est_lines=400), cfg_no_l, snapshot, self.NOW)
+        self.assertIsNone(res_blocked["placement"], res_blocked)
+        self.assertEqual(res_blocked["reason"], "no_legal_candidate", res_blocked)
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_blocked["excluded"])
+        self.assertIn({"cand": "codex-local/gpt-unlisted-9.9", "reason": "below_min_tier"}, res_blocked["excluded"])
+
+    def test_rating_tier_may_only_lower_never_raise_catalog_tier(self):
+        # Attempting to raise grok-4.7 (catalog S) via rating.tier=L or gpt-6.2-sol (catalog M) via model_tier=L must fail.
+        ratings_raise = [
+            {
+                "id": "impl-grok-forged", "source": "catalog/model-info.json#grok-4.7/high",
+                "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai",
+                "model": "grok-4.7", "effort": "high", "priority": 0, "tier": "L",
+            },
+            {
+                "id": "impl-sol-forged", "source": "catalog/model-info.json#gpt-6.2-sol/high",
+                "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai",
+                "model": "gpt-6.2-sol", "effort": "high", "priority": 0, "model_tier": "L",
+            },
+        ]
+        config, snapshot = self._base_env(ratings=ratings_raise)
+        l_node = self._impl_node(risk="high", est_lines=400)
+        res_blocked = route(l_node, config, snapshot, self.NOW)
+        self.assertIsNone(res_blocked["placement"], res_blocked)
+        self.assertEqual(res_blocked["reason"], "no_legal_candidate", res_blocked)
+        self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_blocked["excluded"])
+        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, res_blocked["excluded"])
+
+        # Same for model_tier_from_catalog helper.
+        self.assertEqual(model_tier_from_catalog("grok-4.7", rating={"tier": "L"}), "S")
+        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", rating={"effort": "high", "model_tier": "L"}), "M")
+        self.assertEqual(model_tier_from_catalog("gemini-4-neon", rating={"tier": "M"}), "M")
+        self.assertEqual(model_tier_from_catalog("gemini-4-neon", rating={"tier": "L", "model_tier": "S"}), "S")
+        self.assertIsNone(model_tier_from_catalog("gpt-unlisted-9.9", rating={"tier": "L"}))
+
+        # Unlisted model claiming rating.tier=L also cannot satisfy a class L node.
+        ratings_unlisted_forged = [
+            {
+                "id": "impl-unlisted-forged", "source": "owner line",
+                "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai",
+                "model": "gpt-unlisted-9.9", "effort": "high", "priority": 0, "tier": "L",
+            },
+        ]
+        cfg_uf, snap_uf = self._base_env(ratings=ratings_unlisted_forged)
+        res_uf = route(l_node, cfg_uf, snap_uf, self.NOW)
+        self.assertIsNone(res_uf["placement"], res_uf)
+        self.assertEqual(res_uf["reason"], "no_legal_candidate", res_uf)
+        self.assertIn({"cand": "codex-local/gpt-unlisted-9.9", "reason": "below_min_tier"}, res_uf["excluded"])
+
+        # Positive control: rating MAY lower a catalog L model (gemini-4-neon) down to M or S.
+        ratings_lower = [
+            {
+                "id": "impl-agy-capped-m", "source": "catalog/model-info.json#gemini-4-neon/high",
+                "task_type": "implement", "agent": "agy", "family": "google", "group": "google",
+                "model": "gemini-4-neon", "effort": "high", "priority": 0, "tier": "M",
+            },
+        ]
+        cfg_low, snap_low = self._base_env(ratings=ratings_lower)
+        res_low_l = route(l_node, cfg_low, snap_low, self.NOW)
+        self.assertIsNone(res_low_l["placement"], res_low_l)
+        self.assertIn({"cand": "agy-local/gemini-4-neon", "reason": "below_min_tier"}, res_low_l["excluded"])
+        res_low_m = route(self._impl_node(risk="medium", est_lines=150), cfg_low, snap_low, self.NOW)
+        self.assertEqual((res_low_m["agent"], res_low_m["model"]), ("agy", "gemini-4-neon"), res_low_m)
+
+        # When both tier and model_tier are present on a rating, the stricter (lower) one wins.
+        ratings_both = [
+            {
+                "id": "impl-agy-both", "source": "catalog/model-info.json#gemini-4-neon/high",
+                "task_type": "implement", "agent": "agy", "family": "google", "group": "google",
+                "model": "gemini-4-neon", "effort": "high", "priority": 0, "tier": "S", "model_tier": "L",
+            },
+        ]
+        cfg_both, snap_both = self._base_env(ratings=ratings_both)
+        res_both_m = route(self._impl_node(risk="medium", est_lines=150), cfg_both, snap_both, self.NOW)
+        self.assertIsNone(res_both_m["placement"], res_both_m)
+        self.assertIn({"cand": "agy-local/gemini-4-neon", "reason": "below_min_tier"}, res_both_m["excluded"])
+
+
 
 
 

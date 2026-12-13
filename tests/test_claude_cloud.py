@@ -99,7 +99,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 {
                     "id": "impl-claude", "source": "owner line", "task_type": "implement",
                     "agent": "claude", "family": "anthropic", "group": "anthropic",
-                    "model": model, "effort": "high", "priority": 0,
+                    "model": model, "effort": "xhigh", "priority": 0,
                 },
             ],
             "groups": {"anthropic": ["anthropic"]},

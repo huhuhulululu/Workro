@@ -842,6 +842,8 @@ def main(argv=None, runner=None, gateway_runner=None):
                     return _route_excluded(config["reason"])
                 route_input = _project_node_for_route(node, handover_record, target_handover, config, inherited_data_level=inherited_data_level)
                 if route_input is None: return _route_excluded("invalid_node")
+                if route_input.get("type") == "implement" and "owned_files" in node:
+                    route_input["owned_files"] = node["owned_files"]
                 gateway_exec = gateway_runner if gateway_runner is not None else runner
                 try:
                     provider = keyallow.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"], runner=gateway_exec, settings=config.get("settings"))

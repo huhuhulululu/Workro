@@ -300,13 +300,23 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
         code, rows, _ = self._route_with_base(impl_rem, _r2_base(allow_vm_enough=True, with_implement=True))
         self.assertEqual(code, 0, rows)
         decision = rows[0]["decision"]
+        self.assertEqual((decision["lane_id"], decision["placement"], decision["account"]), ("grok-local", "local", "acct-b1"))
+
+        impl_vm = self._prepare_split_handover("r2-impl-vm", [self._sample_split_impl("impl-r2-vm")])
+        code, rows, _ = self._route_with_base(
+            impl_vm, _r2_base(allow_vm_enough=True, remote_only=True, with_implement=True)
+        )
+        self.assertEqual(code, 0, rows)
+        decision = rows[0]["decision"]
         self.assertEqual((decision["agent"], decision["lane_id"], decision["placement"], decision["account"]), ("codex", "codex-vm", "vm_pro", "acct-a5"))
         events = Ledger(self.state).read_events()
         self.assertEqual((events[-1]["type"], events[-1]["placement"], events[-1]["lane"]), ("route", "vm_pro", "codex-vm"))
 
     def test_cli_route_remote_via_real_on_disk_repo_policy_and_draft_split(self) -> None:
-        # Review handovers stay local with review_placement_not_deliverable (not local_only); implement draft_split still routes to vm_pro.
-        base = _r2_base(allow_vm_enough=True)
+        # Give the VM account the most remaining quota for eligible writers.
+        base = _r2_base(allow_vm_enough=True, with_implement=True)
+        vm_account = next(row for row in base["snapshot"]["accounts"] if row["account"] == "acct-a5")
+        vm_account["windows"] = {"5h": 95, "7d": 95}
         self._configure_disk_policy(
             base["config"],
             repos={"example/repo": {"local_only": False, "repo_class": "normal"}},
@@ -326,7 +336,8 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
             data={"repo_class": "normal", "task_local_only": False, "no_model_read": []},
         )
         node_id = self._prepare_split_handover("split-remote", [split_node])
-        code, rows, _ = self._route_with_base(node_id, _r2_base(allow_vm_enough=True, with_implement=True))
+        with patch("workro.cli.readings.snapshot", return_value=base["snapshot"]):
+            code, rows, _ = self.invoke("route", node_id)
         self.assertEqual(code, 0, rows)
         self.assertEqual((rows[0]["decision"]["lane_id"], rows[0]["decision"]["placement"]), ("codex-vm", "vm_pro"))
 
@@ -357,13 +368,32 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
                 code, rows, _ = self._route_with_base(nid, _r2_base(allow_vm_enough=True, remote_only=True))
                 self.assertEqual((code, rows[0]["reason"]), (1, "data_level_local_only"))
 
+    def test_cli_route_uses_estimate_and_owned_files_for_writer_tier(self) -> None:
+        base = _r2_base(allow_vm_enough=True, remote_only=True, with_implement=True)
+        base["config"]["routing"]["model_tiers"] = {"gpt-5.4": "M"}
+        for label, fields, expected_code in (
+            ("sized-and-scoped", {"size": {"estimate_lines": 50, "reuses": ["src/app.py patterns"]}}, 0),
+            ("missing-estimate", {}, 1),
+        ):
+            with self.subTest(case=label):
+                node_id = self._prepare_split_handover(label, [self._sample_split_impl(**fields)])
+                code, rows, _ = self._route_with_base(node_id, base)
+                self.assertEqual(code, expected_code, rows)
+                if expected_code == 0:
+                    self.assertEqual(rows[0]["decision"]["lane_id"], "codex-vm")
+                else:
+                    self.assertEqual(rows[0]["reason"], "no_legal_candidate")
+                    self.assertIn({"cand": "codex-vm/gpt-5.4", "reason": "below_min_tier"}, rows[0]["excluded"])
+
     def test_cli_route_split_non_normal_data_level_never_routes_to_vm_pro(self) -> None:
         """Direct CLI test: draft_split with phi/local_only and permissive self-reported data never picks vm_pro."""
         permissive = {"repo_class": "normal", "task_local_only": False, "no_model_read": []}
         ctrl_nid = self._prepare_split_handover(
             "split-dl-ctrl", [self._sample_split_impl("impl-dl-ctrl", data=permissive)], data_level="normal"
         )
-        code, rows, _ = self._route_with_base(ctrl_nid, _r2_base(allow_vm_enough=True, with_implement=True))
+        code, rows, _ = self._route_with_base(
+            ctrl_nid, _r2_base(allow_vm_enough=True, remote_only=True, with_implement=True)
+        )
         self.assertEqual((code, rows[0]["decision"]["placement"]), (0, "vm_pro"))
 
         for level in ("phi", "local_only"):
@@ -483,7 +513,9 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
             "split-ok",
             [self._sample_split_impl(data={"repo_class": "normal", "task_local_only": False, "no_model_read": []})],
         )
-        code, rows, _ = self._route_with_base(ok_nid, _r2_base(allow_vm_enough=True, with_implement=True))
+        code, rows, _ = self._route_with_base(
+            ok_nid, _r2_base(allow_vm_enough=True, remote_only=True, with_implement=True)
+        )
         self.assertEqual((code, rows[0]["decision"]["placement"]), (0, "vm_pro"))
 
         for label, node_data in (
@@ -510,7 +542,9 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
     def test_cli_route_retried_and_rejected_implement_nodes_not_blocked_by_actual(self) -> None:
         """Real retry/re-dispatch loops must not fail route with invalid_node due to scheduler `actual`."""
         impl_base = _r2_base(allow_vm_enough=True, with_implement=True)
-        # 1. Failed receipt on attempt 1 -> next claims attempt 2 -> route succeeds remotely to vm_pro.
+        vm_account = next(row for row in impl_base["snapshot"]["accounts"] if row["account"] == "acct-a5")
+        vm_account["windows"] = {"5h": 95, "7d": 95}
+        # 1. Failed VM receipt on attempt 1 -> next claims attempt 2 -> route succeeds locally.
         with self.subTest(case="failed_receipt_retry"):
             self._fresh_state("retry-failed")
             claim1 = self.intake_plan_claim(item_ref="impl-retry-1")

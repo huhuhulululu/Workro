@@ -2698,6 +2698,7 @@ class CliRoutePlacementConstraintTests(CliFlowMixin, unittest.TestCase):
             ],
             "groups": {"openai": ["openai"], "xai": ["xai"], "anthropic": ["anthropic"]},
             "group_members": {"openai": ["acct-a1"], "xai": ["acct-x1"], "anthropic": ["acct-d1"]},
+            "model_tiers": {"gpt-5.4": "L", "grok-4": "L"},
         }
         lanes = {
             "stages": [
@@ -2749,13 +2750,13 @@ class CliRoutePlacementConstraintTests(CliFlowMixin, unittest.TestCase):
         ):
             return self.invoke("route", node_id, *extra)
 
-    def test_route_placement_flag_takes_effect_and_default_unchanged(self):
+    def test_route_placement_flag_overrides_default_writer_ranking(self):
         self._configure_multi_lane()
         self.intake_plan_claim()
-        # Without --placement: off-machine grok-remote beats higher-priority local codex-local.
+        # With quota and load tied, the writer sort key prefers codex-local by lane ID.
         code_def, rows_def, _ = self._route_with("impl-1")
         self.assertEqual(code_def, 0, rows_def)
-        self.assertEqual((rows_def[0]["decision"]["placement"], rows_def[0]["decision"]["lane_id"]), ("remote-a", "grok-remote"))
+        self.assertEqual((rows_def[0]["decision"]["placement"], rows_def[0]["decision"]["lane_id"]), ("local", "codex-local"))
 
         code_local, rows_local, _ = self._route_with("impl-1", "--placement", "codex-local")
         self.assertEqual(code_local, 0, rows_local)
@@ -2818,13 +2819,13 @@ class CliRoutePlacementConstraintTests(CliFlowMixin, unittest.TestCase):
     def test_dispatch_refuses_intervening_route_outside_placement_constraint(self):
         self._configure_multi_lane()
         self.intake_plan_claim()
-        # 1. Constrained route lands on codex-local, which is not the off-machine default.
+        # 1. The initial route honors the local placement constraint.
         code_r1, rows_r1, _ = self._route_with("impl-1", "--placement", "codex-local")
         self.assertEqual(code_r1, 0, rows_r1)
         self.assertEqual((rows_r1[0]["decision"]["placement"], rows_r1[0]["decision"]["lane_id"]), ("local", "codex-local"))
 
-        # 2. Intervening unconstrained route replaces the latest route with grok-remote.
-        code_r2, rows_r2, _ = self._route_with("impl-1")
+        # 2. An intervening route with a remote constraint supersedes the local route.
+        code_r2, rows_r2, _ = self._route_with("impl-1", "--placement", "grok-remote")
         self.assertEqual(code_r2, 0, rows_r2)
         self.assertEqual((rows_r2[0]["decision"]["placement"], rows_r2[0]["decision"]["lane_id"]), ("remote-a", "grok-remote"))
 
