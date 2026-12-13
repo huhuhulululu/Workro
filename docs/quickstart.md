@@ -65,7 +65,7 @@
   "group_members": {"Gemini Models": ["acct-a1"], "openai": ["acct-o1"]},
   "ratings": [
     {"id": "impl-agy", "source": "catalog/model-info.json#gemini-4-neon/high", "task_type": "implement", "agent": "agy", "family": "google", "group": "Gemini Models", "model": "gemini-4-neon", "effort": "high", "priority": 0},
-    {"id": "rev-codex", "source": "catalog/model-info.json#gpt-6.2-astra/high", "task_type": "review", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-astra", "effort": "high", "priority": 0}
+    {"id": "rev-codex", "source": "catalog/model-info.json#gpt-6.3-astra/high", "task_type": "review", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.3-astra", "effort": "high", "priority": 0}
   ]
 }
 ```
