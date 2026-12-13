@@ -8,6 +8,7 @@ still loads this tree.
 import os
 import sys
 import unittest
+from collections import UserString
 
 _SRC = os.path.realpath(
     os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "src")
@@ -217,6 +218,25 @@ class ReceiptContractTests(unittest.TestCase):
         self.assertIsNone(parsed)
         self.assertEqual(error, "malformed_receipt")
 
+    def test_write_mapping_with_explicit_other_kind_is_rejected(self):
+        raw = _write(kind="other")
+        parsed, error = lane.validate_receipt(raw, deadline=200)
+        self.assertIsNone(parsed)
+        self.assertEqual(error, "invalid_receipt")
+        self.assertEqual(lane.bind_receipt(_attempt(), raw)[1], "invalid_receipt")
+        self.assertEqual(lane.reconcile([_attempt()], [], [raw], 160), ((TOKEN, "orphaned"),))
+        mismatched, mismatch_error = lane.validate_receipt(_write(kind="review"), deadline=200)
+        self.assertIsNone(mismatched)
+        self.assertEqual(mismatch_error, "invalid_receipt")
+        accepted, accept_error = lane.validate_receipt(_write(kind="write"), deadline=200)
+        self.assertIsNone(accept_error)
+        self.assertEqual(accepted.kind, "write")
+        smuggled = _write(kind=UserString("write"))
+        smuggled_receipt, smuggled_error = lane.validate_receipt(smuggled, deadline=200)
+        self.assertIsNone(smuggled_receipt)
+        self.assertEqual(smuggled_error, "invalid_receipt")
+        self.assertEqual(lane.reconcile([_attempt()], [], [smuggled], 160), ((TOKEN, "orphaned"),))
+
 
 class FenceTests(unittest.TestCase):
     def test_stale_attempt_token_is_rejected(self):
@@ -366,6 +386,10 @@ class LaneLiveTests(unittest.TestCase):
 
     def test_bad_lane_doc_does_not_raise(self):
         self.assertEqual(lane.lane_may_go_live(_Boom()), (False, "malformed_lane"))
+
+    def test_cleanup_signal_must_be_an_exact_str(self):
+        doc = {"deadline_s": 5400, "cleanup_signal": UserString("SIGTERM")}
+        self.assertEqual(lane.lane_may_go_live(doc), (False, "invalid_cleanup_signal"))
 
 
 class InstanceValidationTests(unittest.TestCase):

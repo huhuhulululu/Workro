@@ -81,6 +81,8 @@ def validate_receipt(raw, deadline=None):
         if finished > limit: return None, "deadline_overrun"
         write, review = ("base_sha" in raw or "head_sha" in raw), ("verdict" in raw or "diff_sha256" in raw)
         if write == review: return None, "invalid_receipt"
+        if "kind" in raw and (type(raw.get("kind")) is not str or raw.get("kind") != ("write" if write else "review")):
+            return None, "invalid_receipt"
         if write:
             base, head = raw.get("base_sha"), raw.get("head_sha")
             if not (_text(base, _SHA40) and _text(head, _SHA40)): return None, "invalid_receipt"
@@ -141,7 +143,7 @@ def lane_may_go_live(doc):
         if "deadline_s" not in doc: return False, "missing_deadline_s"
         if not _num(doc.get("deadline_s"), 1): return False, "invalid_deadline_s"
         if "cleanup_signal" not in doc: return False, "missing_cleanup_signal"
-        if doc.get("cleanup_signal") != "SIGTERM": return False, "invalid_cleanup_signal"
+        if type(doc.get("cleanup_signal")) is not str or doc.get("cleanup_signal") != "SIGTERM": return False, "invalid_cleanup_signal"
         return True, "ok"
     except Exception:
         return False, "malformed_lane"
