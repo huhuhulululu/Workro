@@ -247,7 +247,16 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         return snap
 
     def _prepare_cursor_routed_node(self, item_ref: str = "impl-1", owned_files: Optional[List[str]] = None) -> None:
-        self.intake_plan_claim(item_ref=item_ref, owned_files=owned_files or ["src/app.py"])
+        self.intake_plan_claim(
+            item_ref=f"{item_ref}-handover",
+            draft_split=[{
+                "id": item_ref,
+                "type": "implement",
+                "owned_files": owned_files or ["src/app.py"],
+                "size": {"estimate_lines": 50, "reuses": ["src/app.py patterns"]},
+                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"},
+            }],
+        )
         with patch("workro.cli.readings.snapshot", return_value=self._cursor_snapshot()):
             code, rows, _ = self.invoke("route", item_ref)
         self.assertEqual(code, 0, rows)

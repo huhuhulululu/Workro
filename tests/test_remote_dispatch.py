@@ -225,7 +225,8 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self, item_ref: str = "impl-1", owned_files: Optional[List[str]] = None
     ) -> None:
         self.intake_plan_claim(item_ref=item_ref, owned_files=owned_files or ["src/app.py"])
-        code, rows, _ = self.route_node(item_ref)
+        with patch("workro.cli.readings.snapshot", return_value=self.fresh_snapshot()):
+            code, rows, _ = self.invoke("route", item_ref, "--placement", "codex-vm")
         self.assertEqual(code, 0, rows)
         self.assertEqual(rows[0]["decision"]["placement"], "vm_pro")
         self.assertEqual(rows[0]["decision"]["lane_id"], "codex-vm")
@@ -5521,7 +5522,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         fake_orca.chmod(0o755)
         lanes_doc = codex_remote_lanes(failover=True)
         self._write_orca_local_exec(orca_overrides={"command": str(fake_orca), "poll_interval_s": 0.1}, lanes=lanes_doc)
-        set_routing_ratings(self.config_dir, [IMPL_CODEX_SOL_RATING])
+        set_routing_ratings(self.config_dir, [dict(IMPL_CODEX_SOL_RATING, model_tier="L")])
         env, verify_cmd = self._hermetic_driver_env(
             state_dir=Path(self.state), repo_root=repo_root, fake_orca=fake_orca, name="rw1h2"
         )
@@ -5910,7 +5911,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         )
         fake_orca.chmod(0o755)
         self._write_orca_local_exec(orca_overrides={"command": str(fake_orca), "poll_interval_s": 0.1}, lanes=lanes_doc)
-        set_routing_ratings(self.config_dir, [IMPL_CODEX_SOL_RATING])
+        set_routing_ratings(self.config_dir, [dict(IMPL_CODEX_SOL_RATING, model_tier="L")])
         env, verify_cmd = self._hermetic_driver_env(
             state_dir=state_c, repo_root=repo_root, fake_orca=fake_orca, name="rw2i2c"
         )
