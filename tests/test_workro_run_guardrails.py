@@ -409,7 +409,7 @@ class BatchGuardrailTests(unittest.TestCase):
     def test_track_c_review_no_legal_candidate_waits_on_plane_cap_rows(self):
         evidence = (
             '{"routed":false,"reason":"no_legal_candidate","excluded":['
-            '{"cand":"cursor-local/composer-2.5/aeef7c","reason":"capacity_exhausted"},'
+            '{"cand":"cursor-local/composer-2.5/000000","reason":"capacity_exhausted"},'
             '{"cand":"cursor-cloud/composer-2.5","reason":"lane_not_live"},'
             '{"cand":"grok-local/grok-4.7","reason":"writer_family"},'
             '{"cand":"grok-remote/grok-4.7","reason":"writer_family"},'
