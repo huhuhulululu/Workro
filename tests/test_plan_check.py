@@ -564,10 +564,12 @@ class DependencyBatchTests(unittest.TestCase):
         submitted = {}
         worker, history = Mock(), Mock()
 
-        def submit(callback, entry):
+        def submit(callback, entry, *bases):
             self.assertIs(callback, worker)
+            node = entry[2]["id"]
+            self.assertEqual(bases, ("b" * 40,) if node.startswith("child-") else ())
             future = Future()
-            submitted[entry[2]["id"]] = future
+            submitted[node] = future
             return future
 
         def finish_one(futures, *, return_when):
@@ -578,7 +580,7 @@ class DependencyBatchTests(unittest.TestCase):
             else:
                 self.assertEqual(list(submitted), ["slow", "fast", "child-a", "child-b"])
                 finished = next(iter(futures))
-            finished.set_result(True)
+            finished.set_result("b" * 40)
             return {finished}, set(futures) - {finished}
 
         with patch("workro.plan_check.wait", side_effect=finish_one):

@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import runpy
 import shlex
+import signal
 import shutil
 import subprocess
 import sys
@@ -169,7 +170,7 @@ raise SystemExit(0)
 
 
 FAKE_WORKRO_TEMPLATE = '''#!{python}
-import fcntl, json, os, sys
+import fcntl, hashlib, json, os, sys, time
 from pathlib import Path
 
 sys.path.insert(0, {src_dir!r})
@@ -340,6 +341,27 @@ elif cmd == "report":
     print(json.dumps({{"reported": True, "status": "completed", "node_id": nid}}))
 elif cmd == "accept":
     nid = args[1]
+    if capture := os.environ.get("FIXTURE_POLICY_CAPTURE"):
+        fcntl.flock(db_lock, fcntl.LOCK_UN)
+        config = Path(os.environ["WORKRO_CONFIG_DIR"])
+        ap_path = config / "accept-policy.json"
+        content = ap_path.read_bytes()
+        target = Path(capture) / nid
+        ready = target.with_suffix(".ready")
+        ready.write_text(json.dumps({{"path": str(ap_path), "content": content.decode(),
+                                     "mode": ap_path.stat().st_mode & 0o777,
+                                     "digest": hashlib.sha256(content).hexdigest(),
+                                     "pin": os.environ.get("WORKRO_RUN_ACCEPT_POLICY_SHA256")}}))
+        ready.replace(target)
+        if nid.endswith("-rev"):
+            deadline = time.monotonic() + 15
+            while not (Path(capture) / "continue").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            target.with_suffix(".after").write_bytes(ap_path.read_bytes())
+    if nid.endswith("-rev") and os.environ.get("FIXTURE_POLICY_TAMPER"):
+        ap_path = Path(os.environ["WORKRO_CONFIG_DIR"]) / "accept-policy.json"
+        ap_path.chmod(0o600)
+        ap_path.write_text('{{"verify_commands":["false"]}}')
     print(json.dumps({{"accepted": True, "ok": True, "node": nid}}))
 elif cmd == "open-pr":
     nid = args[1]
@@ -518,6 +540,133 @@ class WorkroRunDriverTests(unittest.TestCase):
                    cmd[0], str(review_budget), *cmd[1:]]
         return subprocess.run(cmd, env=env, text=True, capture_output=True, check=False, timeout=process_timeout)
 
+    def _batch_cmd(self, *changes, run_id="planner", state=None):
+        cmd = [str(DRIVER), "--repo", REPO_KEY, "--data-level", "normal",
+               "--config-dir", str(self.cfg_dir), "--state-dir", str(state or self.state_dir),
+               "--run-id", run_id, "--base-sha", self.base_sha,
+               "--poll-interval", "0.01", "--timeout", "10", "--scope-check-off"]
+        for index, change in enumerate(changes):
+            spec = self.tmp / f"{run_id}-{index}.json"
+            spec.write_text(json.dumps({"id": f"task-{index}", "task_file": self.task_file.name,
+                                        "title": f"task {index}", "allowed_files": [f"file-{index}.txt"],
+                                        "verify": ["true"], **change}))
+            cmd.extend(("--task-spec", str(spec)))
+        return cmd
+
+    def _fixture_env(self, **extra):
+        return {**self._git_env(), "PATH": f"{self.stub_bin}{os.pathsep}{os.environ['PATH']}",
+                "WORKRO_CONFIG_DIR": str(self.cfg_dir), **extra}
+
+    def _assert_batch_refused(self, diagnostic, *changes):
+        proc = subprocess.run(self._batch_cmd(*changes), env=self._fixture_env(),
+                              capture_output=True, text=True, timeout=20)
+        self.assertIn(diagnostic, proc.stderr)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(self.workro_log.exists())
+
+    def test_live_planner_refuses_symlink_outside_registered_checkout(self):
+        (self.repo_dir / "escape").symlink_to(self.other_repo, target_is_directory=True)
+        self._assert_batch_refused("outside the repo checkout",
+                                   {"depends_on": [], "allowed_files": ["escape/file.py"]})
+
+    def test_live_planner_requires_nonempty_verify_even_with_global_default(self):
+        (self.cfg_dir / "accept-policy.json").write_text('{"verify_commands":["true"]}')
+        self._assert_batch_refused("verify must be a non-empty list", {"depends_on": [], "verify": []})
+
+    def test_live_planner_detects_ast_companion_test_overlap(self):
+        tests = self.repo_dir / "tests"
+        tests.mkdir()
+        (tests / "test_contract.py").write_text("from planner_example import contract\n")
+        self._assert_batch_refused("file_overlap", {"depends_on": [], "allowed_files": ["planner_example.py"]},
+                                   {"allowed_files": ["tests/test_contract.py"]})
+
+    def test_live_planner_rejects_bare_hard_deps(self):
+        self._assert_batch_refused("missing_dependency_evidence", {}, {"hard_deps": ["task-0"]})
+
+    def test_live_planner_persists_manifest_node_map(self):
+        lock = "lockfile:fixture.lock"
+        child = {"id": "outputs", "shared_resources": [lock], "depends_on": [
+            {"id": "inputs", "evidence": {"kind": "resource", "ref": lock}},
+        ]}
+        parent = {"id": "inputs", "shared_resources": [lock]}
+        proc = subprocess.run(self._batch_cmd(child, parent), env=self._fixture_env(),
+                              capture_output=True, text=True, timeout=25)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        db = json.loads((self.state_dir / "stub-db.json").read_text())
+        metadata = json.loads((self.state_dir / "runs" / "planner" / "metadata.json").read_text())
+        self.assertEqual(metadata["manifest_node_map"], {"outputs": "planner-1-impl", "inputs": "planner-2-impl"})
+        for runtime_node in metadata["manifest_node_map"].values():
+            self.assertEqual(db["handovers"][runtime_node]["base_sha"], self.base_sha)
+
+    def test_accept_rechecks_policy_digest_before_each_invocation(self):
+        proc = subprocess.run(self._batch_cmd({}), env=self._fixture_env(FIXTURE_POLICY_TAMPER="1"),
+                              capture_output=True, text=True, timeout=20)
+        self.assertIn("accept policy digest mismatch", proc.stderr)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual([args[1] for args in self._read_log(self.workro_log) if args[0] == "accept"],
+                         ["planner-1-rev"])
+
+    def test_concurrent_accept_policies_survive_an_aborted_run(self):
+        for a_batch in (False, True):
+            with self.subTest(aborted_batch=a_batch):
+                self._check_concurrent_accept_policies(a_batch)
+
+    def _check_concurrent_accept_policies(self, a_batch):
+        global_path = self.cfg_dir / "accept-policy.json"
+        original = b'{  "verify_commands" : ["true global"] }\n'
+        global_path.write_bytes(original)
+        global_stat = global_path.stat()
+        modes = (("a", a_batch, "true alpha"), ("b", not a_batch, "true beta"))
+        processes, captures = [], []
+        try:
+            for label, batch, verify in modes:
+                run_id = f"concurrent-{a_batch}-{label}"
+                state, capture = self.tmp / f"{run_id}-state", self.tmp / f"{run_id}-capture"
+                capture.mkdir()
+                if batch:
+                    cmd = self._batch_cmd({"verify": [verify]}, run_id=run_id, state=state)
+                else:
+                    cmd = [str(DRIVER), "--task-file", str(self.task_file), "--repo", REPO_KEY,
+                           "--allowed-file", "note.txt", "--verify", verify, "--data-level", "normal",
+                           "--title", label, "--state-dir", str(state), "--run-id", run_id,
+                           "--poll-interval", "0.01", "--timeout", "10"]
+                process = subprocess.Popen(cmd, env=self._fixture_env(FIXTURE_POLICY_CAPTURE=str(capture)),
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                           start_new_session=True)
+                processes.append(process)
+                review = capture / f"{run_id}{'-1' if batch else ''}-rev"
+                deadline = time.monotonic() + 12
+                while not review.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(review.exists(), process.communicate()[1] if process.poll() is not None else run_id)
+                captures.append((capture, review, json.loads(review.read_text()), global_path.read_bytes()))
+            os.killpg(processes[0].pid, signal.SIGKILL)
+            processes[0].communicate(timeout=10)
+            shared_after_abort = global_path.read_bytes()
+            captures[1][0].joinpath("continue").touch()
+            _, stderr = processes[1].communicate(timeout=15)
+            self.assertEqual(processes[1].returncode, 0, stderr)
+            self.assertEqual(processes[0].returncode, -signal.SIGKILL)
+            self.assertEqual([shared for _, _, _, shared in captures], [original, original])
+            self.assertEqual(shared_after_abort, original)
+            self.assertEqual(global_path.read_bytes(), original)
+            self.assertEqual((global_path.stat().st_ino, global_path.stat().st_mtime_ns),
+                             (global_stat.st_ino, global_stat.st_mtime_ns))
+            for (_, _, snapshot, _), (_, _, verify) in zip(captures, modes):
+                self.assertEqual(json.loads(snapshot["content"])["repos"][REPO_KEY]["verify_commands"], [verify])
+                self.assertEqual(snapshot["mode"], 0o400)
+                self.assertEqual(snapshot["digest"], snapshot["pin"])
+            self.assertNotEqual(captures[0][2]["path"], captures[1][2]["path"])
+            capture, review, snapshot, _ = captures[1]
+            self.assertEqual(review.with_suffix(".after").read_bytes(), snapshot["content"].encode())
+            writer = json.loads(capture.joinpath(review.name.replace("-rev", "-impl")).read_text())
+            self.assertEqual(writer, snapshot)
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.communicate(timeout=10)
+
     def _read_log(self, path: Path) -> list[list[str]]:
         if not path.exists():
             return []
@@ -664,7 +813,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         )
         # Accept order matches e2e3: review first, then writer; local path never calls gh directly.
         self.assertEqual(workro_calls[12], ["accept", "t1-rev"])
-        self.assertEqual(workro_calls[13], ["accept", "t1-impl"])
+        self.assertEqual(workro_calls[13], ["accept", "t1-impl", "--expected-tip", TIP_SHA])
         self.assertEqual(self._read_log(self.gh_log), [])
 
         # Preflight ran probe_orca.py (worker-start --help) and polled worker-show >1x.
@@ -673,9 +822,9 @@ class WorkroRunDriverTests(unittest.TestCase):
         impl_polls = [c for c in orca_calls if c[:2] == ["orchestration", "worker-show"] and "ctx_synth_impl_1" in c]
         self.assertEqual(len(impl_polls), 2)
 
-        # Verify accept-policy.json synced with verify_commands.
-        ap = json.loads((self.cfg_dir / "accept-policy.json").read_text(encoding="utf-8"))
+        ap = json.loads((self.state_dir / "runs" / "t1" / "accept" / "accept-policy.json").read_text(encoding="utf-8"))
         self.assertEqual(ap["repos"][REPO_KEY]["verify_commands"], ["python3 -c 'print(1)'"])
+        self.assertFalse((self.cfg_dir / "accept-policy.json").exists())
 
         # Verify impl handover computed base_sha and plan_sha256 automatically.
         db = json.loads((self.state_dir / "stub-db.json").read_text(encoding="utf-8"))
@@ -1257,7 +1406,7 @@ if args[:2] == ["orchestration", "worker-start"]:
     vp.parent.mkdir(parents=True, exist_ok=True)
     m_bt = re.search(r"base main \\(([0-9a-f]+)\\) branch \\S+ commit ([0-9a-f]+)", spec_text) if os.environ.get("FAKE_BATCH_PER_WRITER") else None
     vp.write_text(json.dumps({{
-        "repo": cfg["repo"], "base": cfg["base_sha"], "tip": m_bt.group(2) if m_bt else cfg["tip_sha"],
+        "repo": cfg["repo"], "base": m_bt.group(1) if m_bt else cfg["base_sha"], "tip": m_bt.group(2) if m_bt else cfg["tip_sha"],
         "diff_sha256": cfg["diff_sha256"], "verdict": cfg.get("verdict", "approve"),
     }}), encoding="utf-8")
     if "decisions" in cfg:
@@ -1336,6 +1485,7 @@ class WorkroRunDagTests(unittest.TestCase):
         self.state = self.root / "state"
         self.driver = runpy.run_path(str(DRIVER))["main"].__globals__
         (self.root / "limits.json").write_text(json.dumps({"local_workers": {"value": [1, 2]}}))
+        (self.root / "local-exec.json").write_text(json.dumps({"repos": {REPO_KEY: str(self.root)}}))
 
     def run_batch(self, tasks, execute, expected):
         args = ["--repo", REPO_KEY, "--data-level", "normal", "--config-dir", str(self.root),
@@ -1344,7 +1494,7 @@ class WorkroRunDagTests(unittest.TestCase):
             spec = self.root / f"spec-{task}.json"
             spec.write_text(json.dumps({"id": task, "task_file": "task.txt", "title": task,
                                         "allowed_files": [f"src/{task}.py"],
-                                        "owned_interfaces": [f"api.{task}"], **fields}))
+                                        "owned_interfaces": [f"api.{task}"], "verify": ["true"], **fields}))
             args.extend(("--task-spec", str(spec)))
         errors = io.StringIO()
         with patch.dict(self.driver, {"run_task": execute}), redirect_stdout(io.StringIO()), redirect_stderr(errors):
@@ -1365,6 +1515,7 @@ class WorkroRunDagTests(unittest.TestCase):
             elif task == "d":
                 self.assertTrue(ready["b"].is_set() and ready["c"].is_set())
             ready[task].set()
+            return TIP_SHA
 
         self.run_batch({"d": _depends_on("b", "c"), "b": _depends_on("a"),
                         "c": _depends_on("a"), "a": {}}, execute, 0)
@@ -1387,6 +1538,7 @@ class WorkroRunDagTests(unittest.TestCase):
                 self.assertTrue(child_started.wait(timeout=5))
             if args.title == "c":
                 child_started.set()
+            return TIP_SHA
 
         self.run_batch({"a": {"depends_on": []}, "b": {}, "c": _depends_on("a")}, execute, 0)
 
@@ -1394,6 +1546,7 @@ class WorkroRunDagTests(unittest.TestCase):
         def execute(args, *_argv, **_kwargs):
             if args.title == "a":
                 raise SystemExit(7)
+            return TIP_SHA
 
         fake = Mock(side_effect=execute)
         errors = self.run_batch({"a": {}, "b": _depends_on("a"), "c": _depends_on("a"),
@@ -1440,6 +1593,7 @@ class WorkroRunDagTests(unittest.TestCase):
 
         def execute(args, *_argv, **_kwargs):
             seen.append(args.title)
+            return TIP_SHA
 
         self.run_batch({"a": {"depends_on": []}, "b": {"allowed_files": ["src/shared.py"]},
                         "c": {**_depends_on("b"), "allowed_files": ["src/shared.py"]}}, execute, 0)
@@ -1448,7 +1602,11 @@ class WorkroRunDagTests(unittest.TestCase):
 
     def test_flat_batch_remains_concurrent_and_records_no_dependency_events(self):
         workers = Barrier(2, timeout=5)
-        fake = Mock(side_effect=lambda *_args, **_kwargs: workers.wait())
+        def execute(*_args, **_kwargs):
+            workers.wait()
+            return TIP_SHA
+
+        fake = Mock(side_effect=execute)
         self.run_batch({"a": {}, "b": {}}, fake, 0)
         self.assertEqual(fake.call_count, 2)
         self.assertFalse(self.state.exists())
@@ -1561,14 +1719,17 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         ]
         return subprocess.run([*cmd, *extra_args], env=self._e2e_env(extra_env), text=True, capture_output=True, check=False)
 
-    def _run_batch(self, invalid=False, mixed=False, dag=False):
+    def _run_batch(self, invalid=False, mixed=False, dag=False, stacked_edge=None):
         branch, wrapper = "workro/batch-impl", self.tmp / "batch-dispatch.sh"
         tip, _ = self._setup_real_stack(branch=branch, dispatch_script=wrapper)
         # Publish a task branch only when its writer actually goes to the remote lane.
         cases = []
+        parent = self.base_sha
         for n in (1, 2):
             task = f"batch-{n}-impl"
-            sha = self._push_child(self.base_sha, f"fixture/{task}", f"file-{n - 1}.txt")
+            sha = self._push_child(parent, f"fixture/{task}", f"file-{n - 1}.txt")
+            if n == 1 and (dag or stacked_edge):
+                self.accepted_parent_tip = parent = sha
             cases.append(f"*{task}*) export FAKE_BRANCH=workro/{task} FAKE_WAIT_COMMIT={sha} ;;\n")
         bare = shlex.quote(str(self.tmp / "remote.git"))
         _write_exec(wrapper, '#!/bin/sh\nset -eu\ncase "$*" in\n' + "".join(cases) + "esac\n" +
@@ -1591,11 +1752,13 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             path = self.tmp / f"spec-{index}.json"
             spec = {"task_file": "task.txt", "allowed_files": [f"file-{index}.txt"],
                     "verify": ["true"], "title": f"batch task {index}"}
-            if dag:
+            if dag or stacked_edge:
                 spec.update(id=f"task-{index}", depends_on=[])
                 if index:
                     spec["reads"] = ["file-0.txt"]
                     spec["depends_on"] = [{"id": "task-0", "evidence": {"kind": "file", "ref": "file-0.txt"}}]
+                if stacked_edge == "interface":
+                    spec.update(_depends_on("task-0") if index else {"owned_interfaces": ["api.task-0"]})
             path.write_text(json.dumps(spec))
             if index == 0 and invalid:
                 path.write_text("{}")
@@ -1605,7 +1768,26 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
                              "FAKE_TERMINAL": "term_00000000-0000-4000-8000-0000000000e7"})
         return subprocess.run([str(DRIVER), *specs, "--repo", REPO_KEY, "--data-level", "normal",
                                "--state-dir", str(self.state_dir), "--run-id", "batch", "--poll-interval", "0.03",
-                               "--timeout", "15"], env=env, capture_output=True, text=True, timeout=60)
+                               "--timeout", "15", "--base-sha", self.base_sha], env=env, capture_output=True, text=True, timeout=60)
+
+    def _assert_child_runs_on_accepted_tip(self, kind):
+        proc = self._run_batch(stacked_edge=kind)
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        submit = next((event for event in events if event.get("type") == "submit" and event.get("node") == "batch-2-impl"), None)
+        self.assertIsNotNone(submit, proc.stderr)
+        self.assertEqual(submit.get("sha"), self.accepted_parent_tip, proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        parent_accept = next(event for event in events if event.get("type") == "accept" and event.get("node") == "batch-1-impl")
+        self.assertEqual(submit["sha"], parent_accept["sha"])
+        self.assertLess(events.index(parent_accept), events.index(submit))
+        self.assertEqual(subprocess.check_output(["git", "-C", str(self.repo_dir), "rev-parse", "HEAD"], text=True).strip(),
+                         self.base_sha)
+
+    def test_file_edge_uses_accepted_parent_tip(self):
+        self._assert_child_runs_on_accepted_tip("file")
+
+    def test_interface_edge_uses_accepted_parent_tip(self):
+        self._assert_child_runs_on_accepted_tip("interface")
 
     def test_batch_opens_prs_each_and_in_dependency_order(self):
         for label, dag, compare in (("each", False, self.assertCountEqual), ("dependency_order", True, self.assertEqual)):
@@ -1682,6 +1864,33 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             prompt = Path(args[args.index("--prompt-file")+1]).read_text()
             self.assertIn(decisions[index], prompt)
         return proc
+
+    def test_rework_dispatch_receives_the_pinned_run_policy(self):
+        captured = self.tmp / "rework-policy.json"
+        _write_exec(self.stub_bin / "workro", f'''#!{sys.executable}
+import hashlib, json, os, sys
+from pathlib import Path
+from workro import cli
+
+args = sys.argv[1:]
+if args[2:4] == ["dispatch", "r-impl"] and "--branch" in args:
+    policy_path = os.environ.get("WORKRO_RUN_ACCEPT_POLICY_PATH")
+    record = {{"path": policy_path, "pin": os.environ.get("WORKRO_RUN_ACCEPT_POLICY_SHA256")}}
+    if policy_path:
+        path = Path(policy_path)
+        content = path.read_bytes()
+        record.update(digest=hashlib.sha256(content).hexdigest(), mode=path.stat().st_mode & 0o777,
+                      verify=json.loads(content)["repos"][{REPO_KEY!r}]["verify_commands"])
+    Path({str(captured)!r}).write_text(json.dumps(record))
+raise SystemExit(cli.main(args))
+''')
+        proc = self._rework_run(["reject: preserve whitespace", "approve"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        observed = json.loads(captured.read_text())
+        self.assertTrue(observed["path"])
+        self.assertEqual(observed["digest"], observed["pin"])
+        self.assertEqual(observed["mode"], 0o400)
+        self.assertEqual(observed["verify"], ["python3 -c 'print(1)'"])
 
     def test_rework_opens_latest_reviewed_branch(self):
         proc = self._rework_run(["reject: preserve whitespace in note.txt", "approve"])

@@ -12,13 +12,21 @@ from __future__ import annotations
 import argparse
 import ast
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, wait
+from contextlib import contextmanager
 import graphlib
+import hashlib
+from datetime import datetime, timezone
 from itertools import combinations
 import json
+import os
 from pathlib import Path, PureWindowsPath
+import shlex
+import stat
 import sys
+import tempfile
+import time
 import tokenize
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -362,14 +370,16 @@ def prepare_dependency_batch(
     validate_wave: Any,
     parse_placement: Any,
     *,
-    checkout: Optional[str | Path] = None,
+    checkout: Optional[str | Path | Callable[[], str | Path]] = None,
 ) -> Optional[Tuple[Dict[str, Tuple[int, str, Mapping[str, Any]]], Dict[str, Tuple[str, ...]]]]:
-    """Return ``(entries, deps)`` when any spec declares ``depends_on``, else None.
+    """Return ``(entries, deps)`` when a spec declares dependencies, else None.
 
     Cycles, missing dependencies, and overlaps between tasks that are not ordered
     by a transitive dependency raise ``ValueError`` before launch. Unreadable JSON
     returns None so the flat loader can emit its usual per-file diagnostic. An
     explicit checkout enables verify, symlink containment and companion-test checks.
+    A checkout callback defers operator configuration lookup until a dependency
+    manifest has been parsed and its edges validated.
     """
     from workro.accept import path_within_owned_files
 
@@ -380,10 +390,16 @@ def prepare_dependency_batch(
         ]
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    if not any(isinstance(spec, dict) and "depends_on" in spec for _, _, spec in specs):
+    if not any(isinstance(spec, dict) and (
+        "depends_on" in spec or ("hard_deps" in spec and spec["hard_deps"] != [])
+    ) for _, _, spec in specs):
         return None
     entries: Dict[str, Tuple[int, str, Mapping[str, Any]]] = {}
     for idx, path, spec in specs:
+        if isinstance(spec, dict) and isinstance(spec.get("hard_deps"), list) and any(
+            isinstance(dep, str) for dep in spec["hard_deps"]
+        ):
+            raise GraphError(f"{path}: hard_deps entries require an id and evidence", code="missing_dependency_evidence")
         if not isinstance(spec, dict) or any(not isinstance(spec.get(key), str) or not spec[key].strip() for key in ("id", "task_file", "title")):
             raise ValueError(f"{path}: expected non-empty id, task_file and title")
         if "placement_constraint" in spec and parse_placement(spec["placement_constraint"])[0] is not None:
@@ -402,7 +418,7 @@ def prepare_dependency_batch(
     root = None
     if checkout is not None:
         try:
-            root = Path(checkout).resolve(strict=True)
+            root = Path(checkout() if callable(checkout) else checkout).resolve(strict=True)
         except (OSError, RuntimeError) as exc:
             raise ValueError(f"batch checkout cannot be resolved: {exc}") from exc
         if not root.is_dir():
@@ -454,7 +470,7 @@ def prepare_dependency_batch(
 
 
 def drive_dependency_batch(pool: Any, worker: Any, entries: Mapping[str, Any], deps: Mapping[str, Sequence[str]], cap: int, history: Any, batch: str) -> bool:
-    """Launch ready specs up to ``cap`` and skip dependents of a failed upstream."""
+    """Launch ready specs whose workers return an accepted tip or signal failure."""
     if cap < 1:
         raise ValueError("dependency batch worker cap must be positive")
     sorter = graphlib.TopologicalSorter(deps)
@@ -464,17 +480,34 @@ def drive_dependency_batch(pool: Any, worker: Any, entries: Mapping[str, Any], d
     ready: deque[str] = deque(sorter.get_ready())
     active: Dict[Any, str] = {}
     failed: Dict[str, str] = {}
+    accepted: Dict[str, str] = {}
+    inherited: Dict[str, Set[str]] = {}
     while ready or active:
         while ready and len(active) < cap:
             node = ready.popleft()
             upstream = next((failed[dep] for dep in deps[node] if dep in failed), None)
             if upstream is None:
-                active[pool.submit(worker, entries[node])] = node
-                continue
-            reason = f"upstream task {upstream!r} failed"
+                spec = entries[node][2]
+                parents = {
+                    edge["id"].strip() for key in _DEP_KEYS for edge in spec.get(key, ())
+                    if edge["evidence"]["kind"] in ("file", "interface")
+                }
+                # One base commit must contain every producer revision. A parent
+                # can cover another via its own inherited base or the same tip.
+                base_parent = next((parent for parent in sorted(parents)
+                                    if all(dep in inherited[parent] or accepted[dep] == accepted[parent]
+                                           for dep in parents)), None)
+                if not parents or base_parent is not None:
+                    inherited[node] = parents | set().union(*(inherited[dep] for dep in parents))
+                    args = (accepted[base_parent],) if base_parent is not None else ()
+                    active[pool.submit(worker, entries[node], *args)] = node
+                    continue
+                reason = f"file/interface predecessors {', '.join(sorted(parents))} lack a common accepted base tip"
+            else:
+                reason = f"upstream task {upstream!r} failed"
             history.append({**events[node], "status": "skipped", "reason": reason})
             print(f"[{batch}] skipped {node!r}: {reason}", file=sys.stderr)
-            failed[node] = upstream
+            failed[node] = upstream or node
             sorter.done(node)
             ready.extend(sorter.get_ready())
         if not active:
@@ -482,13 +515,244 @@ def drive_dependency_batch(pool: Any, worker: Any, entries: Mapping[str, Any], d
         done, _pending = wait(active, return_when=FIRST_COMPLETED)
         for future in done:
             node = active.pop(future)
-            ok = future.result()
-            history.append({**events[node], "status": "succeeded" if ok else "failed"})
-            if not ok:
+            tip = future.result()
+            history.append({**events[node], "status": "succeeded" if tip else "failed"})
+            if tip:
+                accepted[node] = tip
+            else:
                 failed[node] = node
             sorter.done(node)
         ready.extend(sorter.get_ready())
     return not failed
+
+
+def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory):
+    """Validate and run the batch requested by the workro-run CLI."""
+    from workro import accept, dispatch, exec_local, ledger, policy, route
+
+    batch = a.run_id or f"run-{time.time_ns()}-{os.getpid()}"
+    cfg_dir = policy.resolve_config_dir(a.config_dir).resolve()
+    sd = state_dir(cfg_dir, a.state_dir)
+    checkout = None
+
+    def fixed_checkout():
+        nonlocal checkout
+        cfg = exec_local.load_local_exec_config(config_dir=cfg_dir)
+        if not (path := cfg.repos.get(a.repo)):
+            raise ValueError(f"batch: local-exec.json missing repos[{a.repo!r}]")
+        checkout = Path(path).resolve(strict=True)
+        return checkout
+
+    dag = prepare_dependency_batch(a.task_spec, a.repo, dispatch.validate_batch_specs,
+                                   route.parse_run_placement_constraint, checkout=fixed_checkout)
+    example_dir = driver.parent.parent / "config"
+    if dag:
+        entries, deps = dag
+        specs = list(entries.values())
+        worker_cap = dispatch.batch_worker_cap(a.config_dir, example_dir=example_dir)
+    else:
+        specs, worker_cap = dispatch.prepare_batch(a.task_spec, a.repo, levels, a.config_dir, example_dir=example_dir)
+    for _, filename, spec in specs:
+        if "est_lines" in spec and (type(spec["est_lines"]) is not int or spec["est_lines"] < 0):
+            raise ValueError(f"{filename}: invalid est_lines")
+    batch_resume = [str(driver), *accept.driver_resume_args(raw_argv, batch, sd)]
+    if dag:
+        history = ledger.Ledger(sd)
+        record_manifest_nodes(history, batch, entries)
+
+    def worker(entry, upstream_tip=None):
+        index, filename, spec = entry
+        rid = f"{batch}-{index}"
+        cmd = batch_resume
+        try:
+            args = argparse.Namespace(**vars(a))
+            args.task_file = str(Path(filename).parent / spec["task_file"])
+            args.allowed_file, args.verify, args.title = spec["allowed_files"], spec.get("verify", []), spec["title"]
+            args.run_id, args.checkout, args.upstream_tip = rid, checkout, upstream_tip
+            args.base_sha = upstream_tip if upstream_tip is not None else a.base_sha
+            args.data_level = spec.get("data_level", a.data_level)
+            args.implement_placement = spec.get("placement_constraint", a.implement_placement)
+            args.est_lines = spec.get("est_lines")
+            cmd = [str(driver), "--repo", a.repo, "--data-level", args.data_level,
+                   "--task-file", args.task_file, "--title", args.title, "--run-id", rid]
+            for flag in ("allowed_file", "verify", "config_dir", "state_dir", "risk", "base_branch", "base_sha", "plan_file", "poll_interval", "timeout", "implement_placement", "est_lines"):
+                value = getattr(args, flag)
+                for item in (value if isinstance(value, list) else [value]):
+                    if item is not None:
+                        cmd.extend(("--" + flag.replace("_", "-"), str(item)))
+            if a.no_rework:
+                cmd.append("--no-rework")
+            if a.scope_check_off:
+                cmd.append("--scope-check-off")
+            tip = run_task(args, cmd[1:], batch=True)
+            print(f"[{rid}] Next command: gh pr list --repo {shlex.quote(a.repo)}")
+            return tip
+        except (Exception, SystemExit) as exc:
+            print(f"[{rid}] {filename}: {exc}\n[{rid}] Next command: {shlex.join(batch_resume if dag else cmd)}", file=sys.stderr)
+            return False
+    with pool_factory(max_workers=min(worker_cap, len(specs))) as pool:
+        if dag is None:
+            return all(list(pool.map(worker, specs)))
+        return drive_dependency_batch(pool, worker, entries, deps, worker_cap, history, batch)
+
+
+def preflight_checkout(cfg_dir: str, repo: str, env: dict[str, str], retry_failed=False, placement=None, data_level=None, risk="normal", estimate=None, owned_files=None, *, run_ok, fail) -> tuple[str, str, str, str, object]:
+    from workro import accept, cli, dispatch, exec_local, orca_probe, route
+
+    try:
+        cfg = exec_local.load_local_exec_config(config_dir=cfg_dir)
+    except exec_local.ExecLocalError as exc:
+        fail(f"preflight: invalid config in {cfg_dir}: {exc}")
+    if (lanes_err := route.preflight_lanes_config(cfg_dir, repo=repo if placement is not None else None, placement_constraint=placement, data_level=data_level)) and not (retry_failed and lanes_err.startswith("rated_lane_not_live (")):
+        fail(f"preflight: {lanes_err}")
+    if placement is not None:
+        routing_cfg = route.load_config(config_dir=cfg_dir)
+        if "reason" in routing_cfg: fail(f"preflight: {routing_cfg['reason']}")
+        node = {"type": "implement", "stage": "build", "repo": repo, "data_level": data_level, "risk": risk, "data": cli._derive_node_data(repo, data_level, routing_cfg)}
+        if estimate is not None: node.update(est_lines=estimate, owned_files=owned_files)
+        decision = route.route(node, routing_cfg, {}, datetime.now(timezone.utc).isoformat(), placement_constraint=placement)
+        # With no readings, these exclusions identify lanes that passed the static routing checks.
+        if decision.get("reason") and not any(item["reason"] == "account_reading_missing" or item["reason"].endswith(":reading_stale") for item in decision.get("excluded", ())):
+            fail(f"preflight: {dispatch.format_failure_detail(decision, None)}")
+    cfg_repo, sel = cfg.repos.get(repo), cfg.repo_selectors.get(repo)
+    if not cfg_repo or not os.path.isdir(cfg_repo):
+        fail(f"preflight: local-exec.json missing valid repos[{repo!r}]: {cfg_repo!r}")
+    if not (pid := orca_probe.extract_repo_project_id(sel)): fail(f"preflight: local-exec.json missing valid repo_selectors[{repo!r}] (expected id:<project_id>)")
+    list_cmd = orca_probe.build_repo_list_argv(cfg.orca_cmd)
+    repos = (accept.parse_driver_response(run_ok(list_cmd, env, "preflight: orca repo list", shlex.join(list_cmd))).get("result") or {}).get("repos") or []
+    match = next((r for r in repos if isinstance(r, dict) and r.get("id") == pid), None)
+    if not match or not isinstance(match.get("path"), str) or not match["path"].strip():
+        fail(f"preflight: Orca repo {sel} for {repo} not found in orca repo list", shlex.join(list_cmd))
+    real_cfg, real_orca = os.path.realpath(cfg_repo), os.path.realpath(match["path"])
+    if real_cfg != real_orca: fail(f"preflight: local-exec.json repos[{repo!r}] ({real_cfg}) != Orca registered path ({real_orca})")
+    if not cfg.repo_push_urls.get(repo): fail(f"preflight: local-exec.json missing repo_push_urls[{repo!r}]")
+    probe_cmd = [sys.executable, str(Path(__file__).resolve().parents[2] / "scripts" / "probe_orca.py"), "--config-dir", cfg_dir]
+    run_ok(probe_cmd, env, "preflight: probe_orca.py", f"WORKRO_CONFIG_DIR={shlex.quote(cfg_dir)} {shlex.join(probe_cmd)}")
+    return cfg.orca_cmd, cfg.git_cmd, real_cfg, cfg.repo_push_urls[repo], cfg.push_credential
+
+
+def state_dir(config_dir, explicit):
+    return os.path.realpath(os.path.expanduser(explicit or os.environ.get("WORKRO_STATE_DIR") or str(Path(config_dir, "state"))))
+
+
+def record_manifest_nodes(history, batch, entries):
+    from workro import accept, dispatch, exec_local
+
+    exec_local._validate_identifier(batch, "run_id")
+    path = Path(history.state_dir, "runs", batch, "metadata.json")
+    if accept._has_symlink_component(path):
+        raise ValueError("batch metadata path contains a symlink")
+    node_map = {manifest_id: f"{batch}-{entry[0]}-impl" for manifest_id, entry in entries.items()}
+    for runtime_node in node_map.values():
+        exec_local._validate_identifier(runtime_node, "node_id")
+    with history.exclusive_lock():
+        metadata = json.loads(dispatch.read_regular_text(str(path))) if path.exists() else {}
+        if not isinstance(metadata, dict) or metadata.get("manifest_node_map", node_map) != node_map:
+            raise ValueError("manifest_node_map disagrees with the existing batch metadata")
+        if "manifest_node_map" not in metadata:
+            accept.write_json(path, {**metadata, "manifest_node_map": node_map})
+
+
+def git_remote_opts(push_url: str, push_cred, env, tmp_dir: str, forbidden: tuple[str, ...]) -> tuple[list[str], dict[str, str], str | None]:
+    from workro import accept
+
+    ceiling = str(Path(tmp_dir).parent)
+    if push_cred is None:
+        return [], {**accept._clean_git_env(), "GIT_CEILING_DIRECTORIES": ceiling}, None
+    cred, err = accept.parse_push_credential(push_cred, forbidden_roots=forbidden, push_url=push_url)
+    git_env, env_err = (None, err or "invalid_push_credential") if (err or cred is None) else accept._push_git_env(tmp_dir, cred)
+    return (["-c", f"credential.https://{cred.host}.helper=", "-c", f"credential.https://{cred.host}.helper={cred.helper}"], dict(git_env, GIT_CEILING_DIRECTORIES=ceiling), None) if (cred and git_env and not env_err) else ([], env, env_err or "invalid_push_credential")
+
+
+def import_dependency_base(git_cmd, repo_path, push_url, push_cred, tip, resume, *, run_ok, sh, fail):
+    from workro import accept
+
+    if accept._normalize_git_sha(tip) != tip or not accept._is_valid_push_url(push_url):
+        fail("invalid accepted dependency revision or repository push URL", resume)
+    git = [git_cmd, "-c", "protocol.ext.allow=never", "-c", f"core.hooksPath={os.devnull}"]
+    local_git = [*git, "-C", repo_path]
+    local_env = accept._clean_git_env()
+    if sh([*local_git, "cat-file", "-e", f"{tip}^{{commit}}"], local_env, timeout=15).returncode == 0:
+        return
+    with tempfile.TemporaryDirectory(prefix="workro-dependency-") as scratch:
+        options, remote_env, error = git_remote_opts(push_url, push_cred, {}, scratch, (repo_path, scratch))
+        if error:
+            fail(f"dependency base fetch: {error}", resume)
+        # Fetch from the push URL in a clean repository and import only the
+        # accepted object. Leave the configured checkout's branch and HEAD alone.
+        run_ok([*git, "init", "-q", "--bare"], remote_env, "dependency base init", resume, cwd=scratch, timeout=15)
+        fetch = ["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", "--"]
+        run_ok([*git, *options, *fetch, push_url, tip], remote_env, "dependency base fetch", resume, cwd=scratch, timeout=30)
+        run_ok([*local_git, *fetch, scratch, tip], local_env, "dependency base import", resume, timeout=30)
+
+
+def resolve_remote_tip(git_cmd: str, push_url: str, push_cred, branch: str, repo_path: str, *, sh, fail) -> str:
+    from workro import accept
+
+    next_ls = accept._redact_error_text(shlex.join([git_cmd, "ls-remote", push_url, f"refs/heads/{branch}"]))
+    fail(f"invalid repo_push_urls entry: {push_url!r}", next_ls) if not accept._is_valid_push_url(push_url) else None
+    with tempfile.TemporaryDirectory(prefix="workro-lsr-") as tmp_dir:
+        cred_args, git_env, cred_err = git_remote_opts(push_url, push_cred, {}, tmp_dir, (repo_path, tmp_dir))
+        fail(f"invalid push_credential: {cred_err}", next_ls) if cred_err else None
+        ls_to = float(t) if (t := os.environ.get("WORKRO_LS_REMOTE_TIMEOUT_S")) else accept.DEFAULT_CMD_TIMEOUT_S
+        p = sh([git_cmd, "-c", "protocol.ext.allow=never", *cred_args, "ls-remote", "--heads", "--", push_url, f"refs/heads/{branch}"], git_env, cwd=tmp_dir, timeout=ls_to)
+        if p.returncode != 0:
+            fail(f"git ls-remote {branch} failed: {accept._redact_error_text(p.stderr.strip() or p.stdout.strip() or f'rc={p.returncode}')}", next_ls, p.returncode)
+        sha, err, det = accept._parse_ls_remote_heads_strict(p.stdout, branch)
+    return sha if (not err and sha) else fail(f"git ls-remote {branch} failed: {accept._redact_error_text(str(det or err))}", next_ls)
+
+
+def check_policy_pin(path, digest):
+    from workro import accept
+
+    if accept._has_symlink_component(path):
+        raise ValueError("accept policy path contains a symlink")
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+        mode = os.fstat(stream.fileno()).st_mode
+        if not stat.S_ISREG(mode):
+            raise ValueError("accept policy must be a regular file")
+        payload = stream.read()
+    if hashlib.sha256(payload).hexdigest() != digest:
+        raise ValueError("accept policy digest mismatch")
+    if stat.S_IMODE(mode) != 0o400:
+        raise ValueError("accept policy must be read-only")
+    return json.loads(payload)
+
+
+@contextmanager
+def accept_config(cfg_dir, policy_path, resume, fail, *, include_repo_policy):
+    """Expose the pinned policy to the accept CLI's normal config loader."""
+    from workro import accept, policy
+
+    with tempfile.TemporaryDirectory(prefix=".accept-config-", dir=policy_path.parent) as scoped:
+        try:
+            os.link(policy_path, Path(scoped, policy_path.name))
+            local_exec = policy.read_config_object(Path(cfg_dir, "local-exec.json"))
+            accept.write_json(Path(scoped, "local-exec.json"), local_exec)
+            repo_path = Path(cfg_dir, "repo-policy.json")
+            if include_repo_policy and os.path.lexists(repo_path):
+                repo_doc = policy.read_config_object(repo_path)
+                settings = policy.read_optional_config_object(Path(cfg_dir, "config.json"))
+                if policy.load_repo_policy(config_dir=cfg_dir, settings=settings) is None:
+                    raise ValueError("invalid_repo_policy")
+                legacy_name = (repo_doc.get("legacy_policy_path") or settings["legacy_repo_policy_path"]).strip()
+                if legacy_name not in ("config.json", "local-exec.json", "repo-policy.json"):
+                    legacy_doc = policy.read_config_object(Path(cfg_dir, legacy_name))
+                    # The global accept policy can also be configured as the
+                    # legacy repo policy. Keep the two snapshots distinct.
+                    if legacy_name == policy_path.name:
+                        legacy_name = ".legacy-repo-policy.json"
+                        if "legacy_policy_path" in repo_doc:
+                            repo_doc["legacy_policy_path"] = legacy_name
+                            repo_doc["sha256"] = policy.policy_digest(repo_doc)
+                        if "legacy_repo_policy_path" in settings:
+                            settings["legacy_repo_policy_path"] = legacy_name
+                    accept.write_json(Path(scoped, legacy_name), legacy_doc)
+                accept.write_json(Path(scoped, "repo-policy.json"), repo_doc)
+                accept.write_json(Path(scoped, "config.json"), settings)
+        except (OSError, ValueError) as exc:
+            fail(str(exc), resume)
+        yield scoped
 
 
 def _canonical_cycle(nodes: Sequence[str]) -> List[str]:
