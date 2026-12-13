@@ -1218,6 +1218,20 @@ class KeylessEntryTests(unittest.TestCase):
             # 2. Remote wrapper preserves signal termination (Finding 8) AND extracts via tarfile data filter + env -i.
             cfg["exec_json"] = {"run_wrapper_locally": True}
             cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            rc_env, doc_env, _ = _run_shim_cli(
+                ["run", handle, "--tarball", str(tarball), "--suite-cmd",
+                 'test -z "${VM_STATE-}${PROVIDER_REPO-}${PROVIDER_CMD-}${SSH_AUTH_SOCK-}" && test -d "$HOME"',
+                 "--timeout", "30"], env=env,
+            )
+            self.assertEqual((rc_env, doc_env["status"], doc_env["exit_code"]), (0, "exited", 0))
+            vm_task = _make_tarball(root / "verify.tar", {"task.json": json.dumps({
+                "url": "file:///fixture", "sha": "a" * 40, "commands": ["true"],
+            }).encode()})
+            rc_verify, doc_verify, _ = _run_shim_cli(
+                ["run", handle, "--tarball", str(vm_task), "--vm-accept", "--timeout", "30"], env=env,
+            )
+            self.assertEqual((rc_verify, doc_verify["status"], doc_verify["exit_code"]), (0, "exited", 1))
+            self.assertIn("invalid checkout target", doc_verify["stderr"])
             rc_sig, doc_sig, _ = _run_shim_cli(
                 ["run", handle, "--tarball", str(tarball), "--suite-cmd", "kill -9 $$", "--timeout", "30"],
                 env=env,

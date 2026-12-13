@@ -5,12 +5,16 @@ import math
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
+from scripts.vm.keyless_entry import _REMOTE_VM_ACCEPT_SUITE
 from tests import config_test_dir
 from workro import keyallow, vm_adapter
 from workro.policy import ConfigFileError
@@ -28,6 +32,55 @@ from workro.vm_adapter import (
 )
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "config"
+
+
+class VMAcceptSuiteTests(unittest.TestCase):
+    def test_program_fetches_only_the_exact_sha_and_refuses_checkout_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = root / "git"
+            fake.write_text('''#!/bin/sh
+set -eu
+test "$GIT_TERMINAL_PROMPT" = 0
+test "$GIT_CONFIG_NOSYSTEM" = 1
+test "$GIT_CONFIG_GLOBAL" = /dev/null
+test "$GIT_ALLOW_PROTOCOL" = https
+test "$2" = credential.helper=
+test "$4" = http.followRedirects=false
+shift 4
+case "$1" in
+  init) test "$3" = --template= ;;
+  fetch) test "$6" = -- && test "$7" = https://github.com/example/repo.git && test "$8" = "$EXPECTED_SHA" ;;
+  checkout) test "$3" = --detach && test "$4" = FETCH_HEAD ;;
+  rev-parse) printf '%s\\n' "$FETCHED_SHA" ;;
+  *) exit 2 ;;
+esac
+''')
+            fake.chmod(0o700)
+            sha = "a" * 40
+            archive = vm_adapter.prepare_vm_accept(root, "example/repo", sha,
+                ["test -z \"${SSH_AUTH_SOCK-}\" && printf 'first result\\n'", "printf 'second result\\n' >&2; exit 9"])
+            with tarfile.open(archive) as tar:
+                (root / "task.json").write_bytes(tar.extractfile("task.json").read())
+            env = {"PATH": f"{tmp}{os.pathsep}{os.defpath}", "EXPECTED_SHA": sha, "FETCHED_SHA": sha}
+            argv = [sys.executable, "-c", _REMOTE_VM_ACCEPT_SUITE]
+            result = subprocess.run(argv, cwd=root, env=env, capture_output=True, text=True, check=True)
+            receipt = json.loads(result.stdout)
+            self.assertEqual(receipt["sha"], sha)
+            self.assertEqual([(row["exit_code"], row["output_tail"].strip()) for row in receipt["results"]],
+                             [(0, "first result"), (9, "second result")])
+            (root / "repo").rmdir()
+            mismatch = subprocess.run(argv, cwd=root, env=dict(env, FETCHED_SHA="b" * 40), capture_output=True, text=True)
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertEqual(mismatch.stdout, "")
+            self.assertIn("checkout SHA mismatch", mismatch.stderr)
+
+    def test_archive_rejects_branch_refs_and_untrusted_remote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for repo, sha in (("example/repo", "refs/pull/1/head"), ("example/repo", "a" * 39),
+                              ("example/repo", "0" * 40), ("https://example.invalid/repo", "a" * 40)):
+                with self.subTest(repo=repo, sha=sha), self.assertRaises(ValueError):
+                    vm_adapter.prepare_vm_accept(tmp, repo, sha, ["true"])
 
 
 def _write_fake_entry(root: Path, responses, name: str = "fake-lease-entry", dump_env: bool = False):

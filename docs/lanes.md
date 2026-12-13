@@ -13,6 +13,8 @@
 
 构建和审阅允许策略选择位置，验证阶段限本机。部署统一使用[主干门禁](deploy.md)，无需配置部署通道。
 
+`vm_accept` 是独立的免密钥验证节点。它在 `instabox-vm` 上匿名检出公开 GitHub 仓库的指定提交，并把验证结果写入账本。`vm_pro` 仅接收该节点。配置和批次依赖用法见[免密钥 VM 入口说明](specs/keyless-vm-entry.md)。
+
 ## Claude 云端派发
 
 在 `WORKRO_CONFIG_DIR/local-exec.json` 中，将 `claude_cloud.dispatch_script` 设为 `scripts/cloud/claude-cloud-dispatch.sh` 的绝对路径，将 `repos["<owner>/<repo>"]` 设为对应本地检出的绝对路径，并在 `repo_push_urls["<owner>/<repo>"]` 配置收集端使用的远端地址。适配器会将当前使用的 `WORKRO_CONFIG_DIR` 传给派发脚本；缺少对应本地检出时，脚本会以提交前退出码失败且不输出回执。
