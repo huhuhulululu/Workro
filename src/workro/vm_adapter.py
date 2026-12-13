@@ -1663,7 +1663,7 @@ def prepare_vm_accept(directory, repo, sha, commands):
         raise ValueError("invalid_vm_sha")
     if not valid_vm_verify_commands(commands):
         raise ValueError("invalid_verify_commands")
-    archive = Path(directory) / "task.tar"
+    archive = Path(os.path.realpath(directory)) / "task.tar"
     data = json.dumps({"url": f"https://github.com/{repo}.git", "sha": sha.lower(), "commands": commands}).encode("utf-8")
     with tarfile.open(archive, "w") as package:
         info = tarfile.TarInfo("task.json")
@@ -1672,8 +1672,23 @@ def prepare_vm_accept(directory, repo, sha, commands):
     return str(archive)
 
 
+VM_ACCEPT_DETAIL_MAX = 256
+_VM_ACCEPT_DETAIL_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def _vm_accept_detail_text(value):
+    """Bound a provider diagnostic to one printable line; callers still redact before persisting."""
+    if not isinstance(value, str):
+        return ""
+    return " ".join(_VM_ACCEPT_DETAIL_CTRL_RE.sub(" ", value).split())[:VM_ACCEPT_DETAIL_MAX]
+
+
 def run_vm_accept(lease_adapter, task_id, archive, budget, on_submit, *, image=None):
-    """Lease and run the fixed verification program, releasing on every exit path."""
+    """Lease and run the fixed verification program, releasing on every exit path.
+
+    Returns ``(run, reason, released, detail)`` where ``detail`` keeps the bounded
+    lease ``reason`` and run ``error`` diagnostics when present.
+    """
     deadline = time.monotonic() + budget
     install_signal = threading.current_thread() is threading.main_thread()
 
@@ -1713,7 +1728,12 @@ def run_vm_accept(lease_adapter, task_id, archive, budget, on_submit, *, image=N
                 signal.signal(signal.SIGTERM, previous)
     if lease is not None and lease.status == "leased" and not released:
         reason = "vm_release_unconfirmed"
-    return run, reason, released
+    detail = {}
+    if lease is not None and lease.status != "leased" and (text := _vm_accept_detail_text(lease.reason)):
+        detail["reason"] = text
+    if run is not None and (text := _vm_accept_detail_text(run.error)):
+        detail["error"] = text
+    return run, reason, released, detail
 
 
 class VMWriterAdapter:

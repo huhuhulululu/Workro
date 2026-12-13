@@ -75,6 +75,44 @@ esac
             self.assertEqual(mismatch.stdout, "")
             self.assertIn("checkout SHA mismatch", mismatch.stderr)
 
+    def test_archive_path_is_canonical_when_temp_dir_is_symlinked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp, "real")
+            real.mkdir()
+            link = Path(tmp, "link")
+            link.symlink_to(real, target_is_directory=True)
+            archive = vm_adapter.prepare_vm_accept(str(link), "example/repo", "a" * 40, ["true"])
+            self.assertEqual(archive, os.path.join(os.path.realpath(real), "task.tar"))
+            self.assertEqual(os.path.realpath(archive), archive)
+
+    def test_run_vm_accept_keeps_lease_reason_and_run_error(self):
+        class Adapter:
+            acquire_timeout = 30
+
+            def __init__(self, lease, run=None):
+                self.lease, self.result = lease, run
+
+            def acquire(self, *_args, **_kwargs):
+                return self.lease
+
+            def run(self, *_args, **_kwargs):
+                return self.result
+
+            def release(self, *_args, **_kwargs):
+                return vm_adapter.LeaseResult("released", handle="h")
+
+        denied = Adapter(vm_adapter.LeaseResult("denied", reason="quota_closed"))
+        run, reason, released, detail = vm_adapter.run_vm_accept(denied, "t", "a.tar", 600, lambda: None)
+        self.assertEqual((run, reason, released, detail), (None, "denied", False, {"reason": "quota_closed"}))
+        failed = Adapter(vm_adapter.LeaseResult("leased", handle="h"),
+                         vm_adapter.RunResult("error", error="invalid_tarball\x00" + "e" * 2000))
+        run, reason, released, detail = vm_adapter.run_vm_accept(failed, "t", "a.tar", 600, lambda: None)
+        self.assertEqual((reason, released), ("vm_run_failed", True))
+        self.assertTrue(detail["error"].startswith("invalid_tarball"))
+        self.assertNotIn("\x00", detail["error"])
+        self.assertLessEqual(len(detail["error"]), vm_adapter.VM_ACCEPT_DETAIL_MAX)
+        self.assertNotIn("reason", detail)
+
     def test_archive_rejects_branch_refs_and_untrusted_remote(self):
         with tempfile.TemporaryDirectory() as tmp:
             for repo, sha in (("example/repo", "refs/pull/1/head"), ("example/repo", "a" * 39),
