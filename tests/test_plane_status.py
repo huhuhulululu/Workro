@@ -74,18 +74,18 @@ class PlaneStatusTests(unittest.TestCase):
 
     def _open_mix(self):
         Ledger(self.state).append_many([
-            _event("submit", "loc-1", 1, node_type="implement", placement="local", lane="lane-w", status="submitted"),
+            _event("submit", "loc-1", 1, node_type="implement", placement="local", lane="lane-w", status="submitted", state="submitted", sample_ref="loc-1"),
             _event("route", "loc-2", 2, node_type="implement", placement="local", lane="agy-local", reason="routed"),
-            _event("submit", "loc-2", 3, node_type="implement", placement="agy-local", status="submitted"),
-            _event("submit", "re-1", 4, node_type="implement", placement="local", lane="lane-w", status="submitted"),
-            _event("receipt", "re-1", 5, node_type="implement", status="completed", exit_code=0),
-            _event("submit", "re-1", 6, attempt=2, fence=2, node_type="implement", placement="local", lane="lane-w", status="submitted"),
-            _event("submit", "cloud-1", 7, node_type="implement", placement="cursor_cloud", lane="paid", status="submitted"),
-            _event("receipt", "cloud-1", 8, node_type="implement", status="completed", exit_code=0),
-            _event("submit", "rem-1", 9, node_type="implement", placement="remote-a", lane="remote-lane", status="submitted"),
-            _event("receipt", "rem-1", 10, node_type="implement", status="backpressure", exit_code=20),
-            _event("submit", "rem-open", 11, node_type="implement", placement="remote-a", lane="remote-lane", status="submitted"),
-            _event("submit", "vm-1", 12, node_type="implement", placement="vm-host", lane="vm-lane", status="submitted"),
+            _event("submit", "loc-2", 3, node_type="implement", placement="agy-local", status="submitted", state="submitted", sample_ref="loc-2"),
+            _event("submit", "re-1", 4, node_type="implement", placement="local", lane="lane-w", status="submitted", state="submitted", sample_ref="re-1"),
+            _event("receipt", "re-1", 5, node_type="implement", status="completed", state="completed", exit_code=0, sample_ref="re-1"),
+            _event("submit", "re-1", 6, attempt=2, fence=2, node_type="implement", placement="local", lane="lane-w", status="submitted", state="submitted", sample_ref="re-1b"),
+            _event("submit", "cloud-1", 7, node_type="implement", placement="cursor_cloud", lane="paid", status="submitted", state="submitted", sample_ref="cloud-1"),
+            _event("receipt", "cloud-1", 8, node_type="implement", status="completed", state="completed", exit_code=0, sample_ref="cloud-1"),
+            _event("submit", "rem-1", 9, node_type="implement", placement="remote-a", lane="remote-lane", status="submitted", state="submitted", sample_ref="rem-1"),
+            _event("receipt", "rem-1", 10, node_type="implement", status="backpressure", state="retryable_failed", exit_code=20, sample_ref="rem-1"),
+            _event("submit", "rem-open", 11, node_type="implement", placement="remote-a", lane="remote-lane", status="submitted", state="submitted", sample_ref="rem-open"),
+            _event("submit", "vm-1", 12, node_type="implement", placement="vm-host", lane="vm-lane", status="submitted", state="submitted", sample_ref="vm-1"),
         ])
 
     def test_counts_open_submits_and_reads_caps(self):
@@ -98,10 +98,10 @@ class PlaneStatusTests(unittest.TestCase):
         self.assertEqual(_snapshot(self.state), before)
         self.assertEqual(report, payload)
         self.assertEqual(report["planes"]["local"], {"inflight": 3, "cap": 2})
-        self.assertEqual(report["planes"]["remote"], {"inflight": 1, "cap": 5})
+        self.assertEqual(report["planes"]["remote"], {"inflight": 2, "cap": 5})
         self.assertEqual(report["planes"]["vm"], {"inflight": 1, "cap": 1})
         self.assertEqual(report["planes"]["cloud"], {"inflight": 0, "cap": 4})
-        self.assertEqual(report["lanes"], {"agy-local": 1, "lane-w": 2, "remote-lane": 1, "vm-lane": 1})
+        self.assertEqual(report["lanes"], {"agy-local": 1, "lane-w": 2, "remote-lane": 2, "vm-lane": 1})
         self.assertIn("local: inflight=3 cap=2\n", text)
         self.assertIn("cloud: inflight=0 cap=4\n", text)
         self.assertIn("lane: agy-local inflight=1\n", text)
@@ -128,7 +128,7 @@ class PlaneStatusTests(unittest.TestCase):
         os.symlink(self.config, link)
         report = plane_status(self.state, link)
         self.assertTrue(all(row["cap"] == "unknown" for row in report["planes"].values()))
-        self.assertEqual(report["planes"]["remote"]["inflight"], 1)
+        self.assertEqual(report["planes"]["remote"]["inflight"], 2)
 
     def test_missing_state_dir_is_empty_and_creates_nothing(self):
         self._limits()
@@ -179,6 +179,68 @@ class PlaneStatusTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(json.loads(proc.stdout), plane_status(self.state, self.config))
+
+    def test_matches_dispatch_when_release_fails_or_receipt_is_stale(self):
+        from workro.bench_report import _load
+        from workro.dispatch import count_inflight_dispatches_by_lane, count_inflight_dispatches_by_plane
+
+        self._limits()
+        Ledger(self.state).append_many([
+            _event("route", "keep-local", 1, placement="local", lane="lane-keep", reason="routed"),
+            _event("submit", "keep-local", 2, placement="local", lane="lane-keep", status="submitted", state="submitted", sample_ref="keep-1"),
+            _event("receipt", "keep-local", 3, status="failed", state="failed", exit_code=1, sample_ref="keep-1"),
+            _event("worker_release", "keep-local", 4, status="release_failed", state="release_pending", reason="worker_release_after_stop", sample_ref="keep-1"),
+            _event("unknown_submitted", "keep-local", 5, status="unknown_submitted", state="unknown_submitted", reason="worker_release_after_stop", sample_ref="keep-1"),
+            _event("route", "stay-cloud", 6, placement="agy_cloud", lane="agy-cloud", reason="routed"),
+            _event("submit", "stay-cloud", 7, placement="agy_cloud", lane="agy-cloud", status="submitted", state="submitted", sample_ref="cloud-1"),
+            _event("route", "stay-cloud", 8, placement="local", lane="local_orca_worker", reason="routed"),
+            _event("route", "rogue-cloud", 9, placement="agy_cloud", lane="agy-cloud", reason="routed"),
+            _event("submit", "rogue-cloud", 10, placement="agy_cloud", lane="agy-cloud", status="submitted", state="submitted", sample_ref="cloud-2"),
+            _event("route", "rogue-cloud", 11, placement="local", lane="local_orca_worker", reason="routed"),
+            _event("unknown_submitted", "rogue-cloud", 12, status="needs_you", state="unknown_submitted", reason="collect_timeout"),
+            _event("route", "stale-fence", 13, placement="local", lane="lane-stale", reason="routed"),
+            _event("submit", "stale-fence", 14, placement="local", lane="lane-stale", status="submitted", state="submitted", sample_ref="stale-1"),
+            _event("receipt", "stale-fence", 15, fence=9, status="completed", state="completed", exit_code=0, sample_ref="stale-1"),
+            _event("submit", "closed", 16, placement="local", lane="lane-closed", status="submitted", state="submitted", sample_ref="closed-1"),
+            _event("receipt", "closed", 17, status="completed", state="completed", exit_code=0, sample_ref="closed-1"),
+        ])
+        events, _skipped = _load(os.path.join(self.state, "ledger.jsonl"))
+        by_plane = count_inflight_dispatches_by_plane(events)
+        by_lane = count_inflight_dispatches_by_lane(events)
+        report = plane_status(self.state, self.config)
+        self.assertEqual(
+            {plane: report["planes"][plane]["inflight"] for plane in report["planes"]},
+            {plane: by_plane.get(plane, 0) for plane in report["planes"]},
+        )
+        self.assertEqual(report["lanes"], {lane: by_lane[lane] for lane in sorted(by_lane)})
+        self.assertEqual(report["planes"]["local"]["inflight"], 2)
+        self.assertEqual(report["planes"]["cloud"]["inflight"], 2)
+        self.assertEqual(report["lanes"]["lane-keep"], 1)
+        self.assertEqual(report["lanes"]["agy-cloud"], 2)
+        self.assertEqual(report["lanes"]["lane-stale"], 1)
+        self.assertNotIn("local_orca_worker", report["lanes"])
+        self.assertNotIn("lane-closed", report["lanes"])
+
+    def test_list_attempt_does_not_abort(self):
+        self._limits()
+        path = os.path.join(self.state, "ledger.jsonl")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "type": "submit",
+                "node": "bad-attempt",
+                "timestamp": 1,
+                "attempt": [],
+                "fence": 1,
+                "state": "submitted",
+                "status": "submitted",
+                "placement": "local",
+                "lane": "lane-bad",
+            }) + "\n")
+        report = plane_status(self.state, self.config)
+        self.assertEqual(report["planes"]["local"]["inflight"], 1)
+        self.assertEqual(report["lanes"], {"lane-bad": 1})
+        text = render_plane_status(self.state, self.config)
+        self.assertIn("local: inflight=1 cap=2\n", text)
 
 
 if __name__ == "__main__":

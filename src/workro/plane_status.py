@@ -6,60 +6,24 @@ import argparse
 import json
 import os
 import sys
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 from .bench_report import _load
+from .dispatch import count_inflight_dispatches_by_lane, count_inflight_dispatches_by_plane
 from .export import _ReadOnlyLedger
 from .ledger import LedgerError
 from .policy import ConfigFileError, load_json_config
-from .route import _parse_plane_caps, _plane_of
+from .route import _parse_plane_caps
 
 _PLANES = ("local", "remote", "vm", "cloud")
 
 
-def _token(event: Optional[Mapping[str, Any]], key: str) -> Optional[str]:
-    raw = event.get(key) if event else None
-    return raw.strip() if isinstance(raw, str) and raw.strip() else None
-
-
-def _matching_route(events: Sequence[Mapping[str, Any]], submit: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
-    found = None
-    node, attempt, fence = submit.get("node"), submit.get("attempt"), submit.get("fence")
-    for event in events:
-        same = event.get("type") == "route" and event.get("node") == node
-        if same and event.get("attempt") == attempt and event.get("fence") == fence:
-            found = event
-    return found
-
-
-def _open_submits(events: Sequence[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
-    """One slot per node and attempt. A later receipt closes that submit."""
-    open_slots: Dict[Tuple[str, Any], Mapping[str, Any]] = {}
-    for event in events:
-        node = event.get("node")
-        if not isinstance(node, str) or not node:
-            continue
-        key = (node, event.get("attempt"))
-        kind = event.get("type")
-        if kind == "submit":
-            open_slots[key] = event
-        elif kind == "receipt":
-            open_slots.pop(key, None)
-    return list(open_slots.values())
-
-
 def _counts(events: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, int], Dict[str, int]]:
-    planes = {plane: 0 for plane in _PLANES}
-    lanes: Dict[str, int] = {}
-    for submit in _open_submits(events):
-        route = _matching_route(events, submit)
-        lane = _token(route, "lane") or _token(submit, "lane")
-        place = _token(route, "placement") or _token(submit, "placement")
-        plane = _plane_of(place) if place else ""
-        if plane in planes:
-            planes[plane] += 1
-        if lane:
-            lanes[lane] = lanes.get(lane, 0) + 1
+    """Occupied slots from the dispatch in-flight counters, folded into planes."""
+    by_plane = count_inflight_dispatches_by_plane(events)
+    by_lane = count_inflight_dispatches_by_lane(events)
+    planes = {plane: by_plane.get(plane, 0) for plane in _PLANES}
+    lanes = {lane: count for lane, count in by_lane.items() if count}
     return planes, lanes
 
 

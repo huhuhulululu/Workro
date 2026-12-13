@@ -793,6 +793,39 @@ class BenchReportTests(unittest.TestCase):
         self.assertNotIn("merged: 0", text)
         self.assertNotIn(0, life.values())
 
+    def test_check_sample_ref_marks_deploy_and_list_verdict_does_not_abort(self):
+        self._mkdir("ship")
+        Ledger(self.state).append_many([
+            _event("handover", "ship", 10),
+            _event("product_check", "ship-impl", 40, status="failed", exit_code=1, sample_ref="check:deploy"),
+            _event("product_check", "ship-impl", 50, status="passed", exit_code=0, sample_ref="check:ci"),
+            _event("product_check", "ship-impl", 60, status="passed", exit_code=0, sample_ref="check:deploy"),
+        ])
+        line = json.dumps({
+            "type": "receipt",
+            "node": "ship-rev",
+            "timestamp": 70,
+            "attempt": 1,
+            "fence": 1,
+            "node_type": "review",
+            "status": "failed",
+            "exit_code": 1,
+            "review_verdict": [],
+        })
+        with open(os.path.join(self.state, "ledger.jsonl"), "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+        text = render_bench_report(self.state)
+        life = json.loads(render_bench_report(self.state, as_json=True))["runs"][0]["lifecycle"]
+        self.assertEqual(life["ci_finished"], 50)
+        self.assertEqual(life["deployed"], 60)
+        self.assertEqual(life["verdict"], "unknown")
+        self.assertEqual(life["intake"], 10)
+        self.assertIn("ci_finished: 50\n", text)
+        self.assertIn("deployed: 60\n", text)
+        self.assertIn("verdict: unknown\n", text)
+        self.assertNotIn("deployed: unknown", text)
+        self.assertNotIn("ci_finished: 60", text)
+
 
 if __name__ == "__main__":
     unittest.main()

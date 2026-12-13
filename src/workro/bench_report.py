@@ -280,11 +280,12 @@ def _check_passed(event: Mapping[str, Any]) -> bool:
     status = event.get("status")
     return isinstance(status, str) and status.strip().lower() in _CHECK_OK and _exit_clean(event)
 
+def _names_check(event: Mapping[str, Any], name: str) -> bool:
+    """Same check identity the delivery gate uses: feature or ``check:<name>``."""
+    return event.get("feature") == name or event.get("sample_ref") == f"check:{name}"
+
 def _deploy_check(event: Mapping[str, Any]) -> bool:
-    feature, sample = event.get("feature"), event.get("sample_ref")
-    if feature == "deploy":
-        return True
-    return isinstance(sample, str) and (sample == "deploy" or sample.startswith("deploy:"))
+    return _names_check(event, "deploy")
 
 def _is_merged(event: Mapping[str, Any]) -> bool:
     if event.get("type") not in ("merge", "receipt"):
@@ -295,7 +296,8 @@ def _is_merged(event: Mapping[str, Any]) -> bool:
 def _is_verdict(event: Mapping[str, Any]) -> bool:
     node = event.get("node") if isinstance(event.get("node"), str) else ""
     if event.get("type") == "receipt" and _role(node, event) == "reviewer":
-        if event.get("review_verdict") in _VERDICTS:
+        verdict = event.get("review_verdict")
+        if isinstance(verdict, str) and verdict in _VERDICTS:
             return True
         return event.get("status") == "completed" and _exit_clean(event)
     return event.get("type") == "accept" and _role(node, event) == "reviewer"
