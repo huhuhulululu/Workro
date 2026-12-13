@@ -1,0 +1,23 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "a7b5c39a3942d2d48b46ea415d446c433026909b",
+  "tip": "d8828b25985d89ac97e4aefc4166f5e54f6b0549",
+  "diff_sha256": "e341575b8230a13bb367f8374741658912466646a66e0817d1a537a7a7620248",
+  "verdict": "approve",
+  "findings": [
+    {
+      "severity": "low",
+      "blocking": false,
+      "file": "bin/workro-run",
+      "line": 294,
+      "summary": "Defense-in-depth: loop continuation checks `batch_writer and reason == \"workro_inflight_cap\"` without repeating `disp.get(\"dispatch_outcome\") == \"refused\"`. Currently safe because `run_json` only returns a failed `workro_inflight_cap` when `dispatch_outcome == \"refused\"` and `dispatch_node` never returns rc=0 with `reason == \"workro_inflight_cap\"`."
+    },
+    {
+      "severity": "low",
+      "blocking": false,
+      "file": "bin/workro-run",
+      "line": 54,
+      "summary": "Ledger route-event churn on dispatch-only caps: when a cap is enforced by `dispatch` but not `route` (e.g. `plane_caps[\"local\"]` when readings still report local capacity or `max_inflight_dispatches < sum(plane_caps)`), a waiting batch writer appends one `route` event per >=0.25s cycle until a slot frees or `a.timeout` expires. Retry remains strictly bounded by `deadline = time.monotonic() + a.timeout` and preserves all cap invariants."
+    }
+  ]
+}
