@@ -585,6 +585,45 @@ class W4VerifyTests(unittest.TestCase):
         report = self._verify(manifest, path, ci, deploy)
         self.assertEqual(report["invariants"]["I2"]["reason"], "invalid_manifest_node_map")
 
+    def test_batch_presubmit_fallback_requires_explicit_exhausted_quota_reason(self) -> None:
+        manifest = _load_example_manifest()
+        for reason in ("zero_quota", "quota_exhausted", "key_allows_only_exhausted"):
+            with self.subTest(valid_reason=reason):
+                events, ci, deploy = self._build_run(manifest, batch_nodes=True)
+                failed = next(ev for ev in events if ev["type"] == "dispatch_failed")
+                failed["reason"] = reason
+                for ev in events:
+                    workro_ledger.validate_event(ev)
+                report = self._verify(manifest, self._write_ledger("ledger.jsonl", events), ci, deploy)
+                self.assertEqual(report["summary"]["passed_count"], 6, report)
+                fallbacks = report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"]
+                self.assertEqual([fb["reason"] for fb in fallbacks], [reason])
+
+        for reason in (None, "exhausted", "before_submit_point:exhausted", "quota", "", 0):
+            with self.subTest(invalid_reason=reason):
+                events, ci, deploy = self._build_run(manifest, batch_nodes=True)
+                failed = next(ev for ev in events if ev["type"] == "dispatch_failed")
+                if reason is None:
+                    failed.pop("reason")
+                else:
+                    failed["reason"] = reason
+                self.assertEqual(failed["readings_state"], "exhausted")
+                report = self._verify(manifest, self._write_ledger("ledger.jsonl", events), ci, deploy)
+                self.assertLess(report["summary"]["passed_count"], 6, report)
+                self.assertFalse(report["invariants"]["I5"]["passed"], report["invariants"]["I5"])
+                self.assertEqual(report["invariants"]["I5"]["reason"], "missing_zero_quota_fallback")
+                self.assertEqual(report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"], [])
+
+        # Same shape recorded as a before_submit_point receipt with no reason.
+        events, ci, deploy = self._build_run(manifest, batch_nodes=True)
+        failed = next(ev for ev in events if ev["type"] == "dispatch_failed")
+        failed.update({"type": "receipt", "state": "before_submit_point"})
+        failed.pop("status")
+        failed.pop("reason")
+        report = self._verify(manifest, self._write_ledger("ledger.jsonl", events), ci, deploy)
+        self.assertLess(report["summary"]["passed_count"], 6, report)
+        self.assertEqual(report["invariants"]["I5"]["reason"], "missing_zero_quota_fallback")
+
     def test_batch_evidence_rejects_bad_verdict_binding_and_missing_explicit_accept(self) -> None:
         manifest = _load_example_manifest()
         events, ci, deploy = self._build_run(manifest, batch_nodes=True)

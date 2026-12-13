@@ -1250,8 +1250,8 @@ def _is_presubmit_quota_failure(ev: Mapping[str, Any]) -> bool:
     reason = ev.get("reason")
     if isinstance(reason, str) and ev.get("type") == "receipt":
         reason = reason.removeprefix("before_submit_point:")
-    # Local capacity can also emit readings_state=exhausted. Prefer a recorded reason.
-    return _is_quota_reason(reason) or (reason is None and ev.get("readings_state") == "exhausted")
+    # readings_state alone is not proof: local capacity can also report "exhausted".
+    return _is_quota_reason(reason)
 
 
 def _next_same_node_submit(
@@ -1383,7 +1383,7 @@ def _find_zero_quota_fallbacks(
                         "kind": "pre_submit_quota_fallback",
                         "failed_lane": failed_lane,
                         "failed_placement": failed_place,
-                        "reason": ev.get("reason") or ev.get("readings_state"),
+                        "reason": ev.get("reason"),
                         "fallback_lane": sub_lane,
                         "fallback_placement": sub_place,
                     }
