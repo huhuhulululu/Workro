@@ -34,6 +34,7 @@ from tests._helpers_cli_run import (  # noqa: E402
     workro_remote,
     write_exec as _write_exec,
 )
+import workro  # noqa: E402
 from workro import accept, cli, exec_local, ledger, orca_probe, schema  # noqa: E402
 
 REPO_KEY = "org-x/repo-y"
@@ -1544,9 +1545,13 @@ class WorkroRunDagTests(unittest.TestCase):
                                                         repo=REPO_KEY, sha=sha))
             seen.append("writer")
             return sha
+        engine_src = str(Path(workro.__file__).resolve().parents[1])
         def operator(cmd, env, *_args, **_kwargs):
             verb = cmd[3]
             seen.append(verb)
+            self.assertEqual(env["PYTHONPATH"].split(os.pathsep), [engine_src, "/existing/path"])
+            self.assertEqual({k: v for k, v in env.items() if k not in ("PYTHONPATH", "WORKRO_CONFIG_DIR", "WORKRO_NEXT_NODE")},
+                             {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "WORKRO_CONFIG_DIR")})
             if verb == "intake-handover":
                 handover = json.loads(Path(cmd[4]).read_text())
                 self.assertEqual((handover["kind"], handover["base_sha"], handover["acceptance"]),
@@ -1556,7 +1561,7 @@ class WorkroRunDagTests(unittest.TestCase):
             if verb in ("route", "dispatch"):
                 self.assertEqual(cmd[cmd.index("--placement") + 1], "vm_pro")
             return {"status": "completed"}
-        with patch.dict(self.driver, {"run_json": operator}):
+        with patch.dict(self.driver, {"run_json": operator}), patch.dict(os.environ, {"PYTHONPATH": "/existing/path"}):
             self.run_batch({"verify": {**_depends_on("writer"), "type": "vm_accept", "allowed_files": [],
                                        "verify": ["make test"]}, "writer": {}}, writer, 0)
         self.assertEqual(seen, ["writer", "intake-handover", "plan", "next", "route", "dispatch"])

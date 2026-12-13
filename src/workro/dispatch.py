@@ -779,6 +779,31 @@ def _verification_results(run, sha, count):
     return results
 
 
+_VM_ACCEPT_ERROR_LIMIT = 200
+
+
+def _vm_accept_error(detail):
+    """Redact and bound the provider lease reason / run error kept on a vm_accept receipt."""
+    parts = []
+    for key in ("reason", "error"):
+        value = detail.get(key) if isinstance(detail, Mapping) else None
+        if not isinstance(value, str) or not value.strip():
+            continue
+        text = remote_dispatch._scrub_stderr_tail(value, limit=_VM_ACCEPT_ERROR_LIMIT)
+        text = remote_dispatch._truncate_utf8_bytes(text, _VM_ACCEPT_ERROR_LIMIT)
+        try:
+            _ledger._validate_scalar("reason", text, "str", None)
+        except _ledger.LedgerError:
+            text = "[redacted]"
+        if text not in parts:
+            parts.append(text)
+    return "; ".join(parts)
+
+
+def _vm_accept_reason(reason, error):
+    return f"{reason}: {error}" if error and error != reason else reason
+
+
 def _vm_handover_binding(ctx, state_dir, spec_file, load_record):
     """Bind the supplied handover to the admitted ledger record before staging commands."""
     from . import cli
@@ -890,6 +915,7 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
 
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="workro-vm-accept-") as directory:
+        directory = os.path.realpath(directory)
         try:
             archive = vm_adapter.prepare_vm_accept(directory, repo, sha, commands)
             task_id = vm_adapter.build_vm_task_id(node["id"], attempt=state["attempt"], fence=state["fence"])
@@ -901,7 +927,9 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
         if error := _vm_accept_egress(ctx, record, lane):
             return _refuse_dispatch(error)
         ledger.append(event("claim", state="write_ahead", status="write_ahead", reason="vm_acquire"))
-        run, reason, _ = vm_adapter.run_vm_accept(lease, task_id, archive, budget, on_submit, image=image)
+        run, reason, _, detail = vm_adapter.run_vm_accept(lease, task_id, archive, budget, on_submit, image=image)
+    error = _vm_accept_error(detail)
+    extra = {"error": error} if error else {}
     with ledger.exclusive_lock():
         snap = ctx["scheduler"]._replay_locked()
         current = snap["states"][node["id"]]
@@ -913,23 +941,27 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
             if not bound or _pick(bound, _SUBMIT_PROJECTION) != _pick(dict(identity, sample_ref=task_id), _SUBMIT_PROJECTION):
                 return _refuse_dispatch("stale_fence_at_receipt")
         if reason in ("vm_acquire_unconfirmed", "vm_release_unconfirmed"):
-            row = event("unknown_submitted", state="unknown_submitted", status="needs_you", reason=reason, sample_ref=task_id)
+            row = event("unknown_submitted", state="unknown_submitted", status="needs_you",
+                        reason=_vm_accept_reason(reason, error), sample_ref=task_id)
             ledger.append(row)
-            return _refuse_dispatch(reason, status="unknown_submitted", receipt=row)
+            return _refuse_dispatch(reason, status="unknown_submitted", receipt=row, **extra)
         if not submitted:
-            row = event("receipt", state="before_submit_point", status="submit_not_started", reason=reason)
+            row = event("receipt", state="before_submit_point", status="submit_not_started", reason=_vm_accept_reason(reason, error))
             ledger.append(row)
-            return _refuse_dispatch(reason, status="before_submit_point", receipt=row)
+            return _refuse_dispatch(reason, status="before_submit_point", receipt=row, **extra)
         results = _verification_results(run, sha, len(commands))
         passed = bool(results) and all(result["exit_code"] == 0 for result in results)
         status = "completed" if passed else "failed"
         reason = "ok" if passed else "verify_failed" if results else reason
-        row = event("receipt", state=status, status=status, reason=reason, sample_ref=task_id,
+        if passed or results:
+            extra = {}
+        row = event("receipt", state=status, status=status, reason=_vm_accept_reason(reason, extra.get("error")), sample_ref=task_id,
                     exit_code=0 if passed else 1, verification_results=results,
                     usage={"duration_s": time.monotonic() - started})
         ledger.append_terminal_receipt(row)
     return (0 if passed else 1), {"dispatched": passed, "submitted": True, "status": status, "reason": reason,
-                                 "dispatch_outcome": "dispatched" if passed else "dispatch_failed", "receipt": row, "route": consumed}
+                                 "dispatch_outcome": "dispatched" if passed else "dispatch_failed", "receipt": row, "route": consumed,
+                                 **extra}
 
 
 def dispatch_node(
@@ -1316,7 +1348,9 @@ def drive_vm_accept(spec_entry, dag, batch, a, history, run_json):
     node = f"{rid}-vm-accept"
     base = [shutil.which("workro") or str(Path(__file__).resolve().parents[2] / "bin" / "workro"), "--state-dir", sd]
     status = [*base, "status"]
-    env = dict(os.environ, WORKRO_CONFIG_DIR=cfg_dir)
+    engine_src = str(Path(__file__).resolve().parents[1])
+    pythonpath = os.pathsep.join(p for p in (engine_src, os.environ.get("PYTHONPATH", "")) if p)
+    env = dict(os.environ, WORKRO_CONFIG_DIR=cfg_dir, PYTHONPATH=pythonpath)
     handover = {"item_ref": node, "repo": a.repo, "acceptance": spec["verify"], "risk_tier": a.risk,
                 "kind": "vm_accept", "data_level": "normal", "base_sha": sha}
     path = Path(sd, "runs", rid, f"{node}-handover.json")
