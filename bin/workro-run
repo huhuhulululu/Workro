@@ -355,7 +355,7 @@ def _run_task(a, raw_argv, batch):
         else:
             for nid in (*(review for review, _ in reviews), impl_id):
                 node_ref[0] = nid
-                options = ["--expected-tip", tip] if nid == impl_id else []
+                options = ["--expected-tip", tip] if nid == impl_id and batch else []
                 if feedback and nid == impl_id: options.extend(("--base-sha", wbase))
                 run_json([*base, "accept", nid, *options], dict(pinned_env(scoped_path), WORKRO_CONFIG_DIR=scoped),
                          cfg_dir, f"accept {nid}", st_cmd, resume=resume_cmd)

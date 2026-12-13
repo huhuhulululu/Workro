@@ -813,7 +813,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         )
         # Accept order matches e2e3: review first, then writer; local path never calls gh directly.
         self.assertEqual(workro_calls[12], ["accept", "t1-rev"])
-        self.assertEqual(workro_calls[13], ["accept", "t1-impl", "--expected-tip", TIP_SHA])
+        self.assertEqual(workro_calls[13], ["accept", "t1-impl"])
         self.assertEqual(self._read_log(self.gh_log), [])
 
         # Preflight ran probe_orca.py (worker-start --help) and polled worker-show >1x.
