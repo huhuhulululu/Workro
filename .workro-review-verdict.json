@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "f1a87bbc0e33633e76d128bf424e8f35ad97362b",
+  "tip": "9fe6045ea75daacb1dac26047e26b48f5e98f0ef",
+  "diff_sha256": "3c367a80980dfc6fa0a06b248d60d741b2fa6b95170cfe5184107c55fd0fa42f",
+  "verdict": "Reject. src/workro/bench_report.py:321 labels every passing non-deploy product check as ci_finished. A valid check:smoke at timestamp 52 followed by pr_opened at 53 reports ci_finished=52 even though no CI event exists. Workro uses that smoke check as a prerequisite to opening the PR (tests/test_delivery_entry.py:116). Match CI by check identity and leave the stage unknown when CI evidence is absent. src/workro/plane_status.py:33 passes every decoded JSON object to the dispatch counters. A route row with a valid node and placement and fence=[] raises an uncaught TypeError in the module CLI, suppressing counts from the rest of the ledger. Guard malformed event fields before invoking the counters and test this alongside valid events."
+}
