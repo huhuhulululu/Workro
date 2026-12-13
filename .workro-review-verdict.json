@@ -1,0 +1,15 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "334d994ec51a325135d5333607e539b8015550c0",
+  "tip": "2a8c6bb0bb005ca19cc7130948ebb0d785de06d7",
+  "diff_sha256": "cf1ca5af604e6653f8104418f1f1e6f93f5d4c0d03aa1cba626b2d6a691b62c5",
+  "verdict": "reject",
+  "findings": [
+    {
+      "id": "A03",
+      "severity": "high",
+      "path": "src/workro/w4_verify.py:1740",
+      "summary": "manifest_node_map is written to state_dir/run-metadata.json but the Wave 4 scorer never reads it. w4_verify.verify loads only the manifest and ledger.jsonl. _event_task_id (w4_verify.py:740) keeps an event only when graph or feature equals the manifest task id, or when node starts with '{task_id}-'. A dependency batch records runtime nodes as '{run_id}-{index}-impl' (test expectation outputs -> planner-1-impl) and ledger submit/receipt events set graph and feature to that runtime task id, not the manifest id. I2-I6 then drop the reviewed events for manifest id outputs and report missing evidence, even though plan_check.record_manifest_nodes stored the 1-to-1 map beside the ledger."
+    }
+  ]
+}
