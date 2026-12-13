@@ -6551,15 +6551,18 @@ class AgyCloudPrefetchAndZeroOrphansTests(CliFlowMixin, unittest.TestCase):
         task_dir = self.root / "driver-task"
         task_dir.mkdir()
         pid_file = task_dir / "fixture-pids"
+        pending_pid_file = shlex.quote(str(pid_file.with_suffix(".tmp")))
         run_script = task_dir / "run_trap_term.sh"
         run_script.write_text(
             "#!/bin/bash\n"
             "trap '' TERM\n"
             "(\n"
             "  trap '' TERM\n"
-            f"  printf '%s %s\\n' \"$$\" \"$BASHPID\" > {shlex.quote(str(pid_file))}\n"
             "  while true; do sleep 1; done\n"
             ") &\n"
+            # macOS Bash 3.2 supports $! but does not define BASHPID.
+            f"printf '%s %s\\n' \"$$\" \"$!\" > {pending_pid_file}\n"
+            f"mv {pending_pid_file} {shlex.quote(str(pid_file))}\n"
             "echo 'esc to cancel'\n"
             "while true; do sleep 1; done\n",
             encoding="utf-8",
@@ -6613,7 +6616,7 @@ class AgyCloudPrefetchAndZeroOrphansTests(CliFlowMixin, unittest.TestCase):
                 try:
                     deadline = time.monotonic() + 5
                     while time.monotonic() < deadline:
-                        if pid_file.is_file() and pid_file.stat().st_size:
+                        if pid_file.is_file():
                             break
                         time.sleep(0.01)
                     leader_pid, child_pid = map(int, pid_file.read_text(encoding="utf-8").split())
