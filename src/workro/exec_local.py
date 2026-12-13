@@ -203,6 +203,8 @@ def _execute_local_locked(
         ).encode("utf-8")
     ).hexdigest()[:24]
     attempt_token = f"local:{tok_digest}"
+    receipt_fields = None
+
     def _run_reserved(launch_fd: int) -> ExecutionResult:
         nonlocal dispatch
         # Keep the slot occupied if the dispatcher dies while a launch subprocess is running.
@@ -277,9 +279,20 @@ def _execute_local_locked(
                 return _result_from_dispatch(dispatch, status=out, submitted=True, retryable=rr.retryable, slot_kept=False,
                     worktree_path=None if scratch_root is not None else cwd, verdict_file=rr.verdict_path, submit_point=lane_cfg.submit_point, saturation=sat,
                     exit_code=rec_exit, reason=rr.reason if out == "failed" else None)
+            def _capture_worker_start(argv, **kwargs):
+                nonlocal receipt_fields
+                try:
+                    reply = _invoke_runner(launch_runner, argv, **kwargs)
+                except subprocess.TimeoutExpired as exc:
+                    output = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else exc.stdout
+                    receipt_fields = orca_probe.parse_receipt_line(output)
+                    raise
+                receipt_fields = orca_probe.parse_receipt_line(reply.stdout)
+                return reply
+
             return _execute_local_orca_worker(
                 dispatch=dispatch, lane_cfg=lane_cfg, cfg=cfg, target_repo_path=target_repo_path, state_dir=effective_state_dir,
-                ledger=ledger, runner=active_runner, launch_runner=launch_runner, saturation=sat, ts=ts,
+                ledger=ledger, runner=active_runner, launch_runner=_capture_worker_start, saturation=sat, ts=ts,
                 timeout_s=eff_timeout_s, item=item, pre_submit_check=pre_submit_check,
             )
         return _execute_local_non_repo(
@@ -296,7 +309,6 @@ def _execute_local_locked(
         )
 
     deadline_utc = datetime.fromtimestamp(ts + eff_timeout_s, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-    pgid = os.getpgrp()
     result: Optional[ExecutionResult] = None
     launch_id = None
     try:
@@ -305,20 +317,21 @@ def _execute_local_locked(
                 "local", "local", attempt_token, res_fence, ledger.state_dir, config_dir=eff_config_dir,
                 limits_path=eff_limits_path, now=ts, node_id=dispatch.node_id, task_id=dispatch.task_id,
                 attempt_id=dispatch.attempt_id, launch_id=launch_id,
-                deadline_utc=deadline_utc, pgid=pgid, runner=active_runner,
+                deadline_utc=deadline_utc, runner=active_runner,
             )
             if not ok:
                 return _reservation_blocked(reason or "pool_cap_reached")
             result = _run_reserved(launch_fd)
-            if result is not None and result.slot_kept and result.dispatch_id:
-                host_reservations.reserve(
-                    "local", "local", attempt_token, res_fence, ledger.state_dir, config_dir=eff_config_dir,
-                    limits_path=eff_limits_path, now=ts, node_id=dispatch.node_id, task_id=dispatch.task_id,
-                    attempt_id=dispatch.attempt_id, dispatch_id=result.dispatch_id, launch_id=launch_id,
-                    terminal_handle=result.dispatch_id, deadline_utc=deadline_utc, pgid=pgid, runner=active_runner,
-                )
+            if result.slot_kept and result.dispatch_id and receipt_fields:
+                terminal = receipt_fields.get("terminal")
+                if receipt_fields["dispatchId"] == result.dispatch_id and host_reservations.is_valid_terminal_handle(terminal):
+                    host_reservations.bind_local_worker(
+                        attempt_token, res_fence, launch_id, result.dispatch_id, terminal, config_dir=eff_config_dir,
+                    )
             return result
     except host_reservations.HostReservationError as exc:
+        if result is not None and result.slot_kept:
+            return replace(result, reason=exc.code)
         return _reservation_blocked(exc.code)
     finally:
         if result is not None and not result.slot_kept:

@@ -25,6 +25,7 @@ import time
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .ledger import EVENT_TYPES
+from .orca_probe import is_valid_dispatch_id
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .readings import _parse_local_workers
 from .route import (
@@ -117,7 +118,7 @@ def _is_pgid_dead(pgid: Any) -> bool:
         return exc.errno == errno.ESRCH
 
 
-def _is_valid_terminal_handle(val: Any) -> bool:
+def is_valid_terminal_handle(val: Any) -> bool:
     return (
         _is_canonical_token(val)
         and ".." not in val
@@ -166,9 +167,10 @@ def _close_reservation_terminal(
     runner: Optional[Callable[..., Any]] = None,
     terminal_closer: Optional[Callable[[str, str], bool]] = None,
     timeout_s: float = DEFAULT_TERMINAL_CLOSE_TIMEOUT_S,
+    worker_exited: bool = False,
 ) -> bool:
     """Close an Orca terminal before releasing its reservation fence; fail closed on any error."""
-    if not _is_valid_terminal_handle(terminal_handle) or not _is_canonical_token(host):
+    if not is_valid_terminal_handle(terminal_handle) or not _is_canonical_token(host):
         return False
     if terminal_closer is not None:
         try:
@@ -177,18 +179,28 @@ def _close_reservation_terminal(
             return False
     base_argv = ["orca", "terminal", "close", "--terminal", terminal_handle, "--tab", "--json"]
     if host == "local":
-        argv = base_argv
+        argv = [*base_argv, "--environment", "local"]
     else:
         if _SSH_HOST_ALIAS_RE.fullmatch(host) is None:
             return False
         remote_cmd = 'PATH="$PATH:$HOME/.local/bin" ' + shlex.join(base_argv)
         argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, remote_cmd]
     env = _scrubbed_orca_env()
+    result = _run_orca_json(argv, runner=runner, env=env, timeout_s=timeout_s)
+    close = result.get("close") if isinstance(result, dict) else None
+    return isinstance(close, dict) and close.get("handle") == terminal_handle and (
+        close.get("ptyKilled") is True
+        or (worker_exited and close.get("closeMode") == "tab" and close.get("ptyKilled") is False
+            and close.get("ptyStopVerdict") is None)
+    )
+
+
+def _run_orca_json(argv, *, runner, env, timeout_s):
     try:
         if runner is not None:
             raw = runner(argv, cwd=None, env=env, timeout=timeout_s)
             if isinstance(raw, tuple) and len(raw) in (2, 3):
-                rc, stdout = raw[0], raw[1]
+                rc, stdout = raw[:2]
             else:
                 rc, stdout = getattr(raw, "returncode", None), getattr(raw, "stdout", "")
         else:
@@ -197,27 +209,43 @@ def _close_reservation_terminal(
                 env=env, timeout=timeout_s, check=False,
             )
             rc, stdout = proc.returncode, proc.stdout.decode("utf-8", "replace")
+        if not _is_strict_int(rc) or rc != 0 or not isinstance(stdout, str):
+            return None
+        doc = json.loads(stdout, object_pairs_hook=unique_object)
     except Exception:
-        return False
-    if rc != 0 or not isinstance(stdout, str):
-        return False
-    try:
-        doc = json.loads(stdout.strip())
-    except ValueError:
-        return False
-    if not isinstance(doc, dict) or doc.get("ok") is not True:
-        return False
-    result = doc.get("result")
-    close = result.get("close") if isinstance(result, dict) else None
-    return isinstance(close, dict) and close.get("handle") == terminal_handle and close.get("ptyKilled") is True
+        return None
+    return doc.get("result") if isinstance(doc, dict) and doc.get("ok") is True else None
 
 
-def _entry_is_expired_or_dead(entry: Mapping[str, Any], *, now: float, state: str) -> bool:
+def _uses_local_worker_liveness(entry: Mapping[str, Any]) -> bool:
+    return (
+        entry["host"] == "local" and entry.get("launch_id") is not None and entry.get("owner_pid") is None
+        and is_valid_dispatch_id(entry.get("dispatch_id")) and entry.get("terminal_handle") is not None
+    )
+
+
+def _local_worker_exited(entry: Mapping[str, Any], *, runner: Optional[Callable[..., Any]]) -> bool:
+    dispatch_id = entry["dispatch_id"]
+    result = _run_orca_json(
+        ["orca", "orchestration", "worker-show", "--dispatch", dispatch_id, "--environment", "local", "--json"],
+        runner=runner, env=_scrubbed_orca_env(), timeout_s=5.0,
+    )
+    return (
+        isinstance(result, dict) and result.get("dispatchId") == dispatch_id
+        and result.get("terminal") == entry["terminal_handle"] and result.get("liveness") == "exited"
+    )
+
+
+def _entry_is_expired_or_dead(
+    entry: Mapping[str, Any], *, now: float, state: str, worker_exited: bool,
+) -> bool:
     deadline_ts = _parse_deadline_utc(entry.get("deadline_utc")) if entry.get("deadline_utc") is not None else None
     past_deadline = (
         (deadline_ts is not None and now >= deadline_ts)
         or (state == "reserved" and now >= entry.get("expires_at", float("inf")))
     )
+    if _uses_local_worker_liveness(entry):
+        return past_deadline or worker_exited
     proc_dead = _is_pgid_dead(entry.get("pgid")) or _is_pid_dead(entry.get("owner_pid"))
     return past_deadline or proc_dead
 
@@ -475,7 +503,7 @@ def _validate_entry_dict(token_key: Any, raw: Any) -> Dict[str, Any]:
         entry["launch_id"] = launch_id
     if "terminal_handle" in raw and raw["terminal_handle"] is not None:
         th = raw["terminal_handle"]
-        if not _is_valid_terminal_handle(th):
+        if not is_valid_terminal_handle(th):
             raise HostReservationError("invalid terminal_handle in reservation entry", code="registry_unreadable")
         entry["terminal_handle"] = th
     if "deadline_utc" in raw and raw["deadline_utc"] is not None:
@@ -987,9 +1015,10 @@ def _evaluate_entry_against_events(
             return None, False
 
     terminal_handle = entry.get("terminal_handle")
-    if terminal_handle is not None and _entry_is_expired_or_dead(entry, now=now, state=state):
+    worker_exited = _uses_local_worker_liveness(entry) and _local_worker_exited(entry, runner=runner)
+    if terminal_handle is not None and _entry_is_expired_or_dead(entry, now=now, state=state, worker_exited=worker_exited):
         closed = _close_reservation_terminal(
-            entry["host"], terminal_handle, runner=runner, terminal_closer=terminal_closer,
+            entry["host"], terminal_handle, runner=runner, terminal_closer=terminal_closer, worker_exited=worker_exited,
         )
         info = {"attempt_token": entry["attempt_token"], "fence": entry["fence"], "host": entry["host"], "terminal_handle": terminal_handle}
         if not closed:
@@ -999,6 +1028,9 @@ def _evaluate_entry_against_events(
         if reap_report is not None:
             reap_report["closed"].append(info)
         return None, state in ("live", "unknown")
+
+    if _uses_local_worker_liveness(entry):
+        return dict(entry, state=state), False
 
     if state == "reserved" and (
         entry.get("launch_id") is not None or _is_pid_dead(entry.get("owner_pid")) or _is_pgid_dead(entry.get("pgid"))
@@ -1216,7 +1248,7 @@ def reserve(
             return False, "invalid_reservation_input"
         if launch_id is not None and (not isinstance(launch_id, str) or not _LAUNCH_ID_RE.fullmatch(launch_id)):
             return False, "invalid_reservation_input"
-        if terminal_handle is not None and not _is_valid_terminal_handle(terminal_handle):
+        if terminal_handle is not None and not is_valid_terminal_handle(terminal_handle):
             return False, "invalid_reservation_input"
         norm_deadline_utc: Optional[str] = None
         if deadline_utc is not None:
@@ -1355,6 +1387,27 @@ def reserve(
         return False, exc.code
 
 
+def bind_local_worker(
+    attempt_token: str, fence: int, launch_id: str, dispatch_id: str, terminal_handle: str,
+    *, config_dir: Union[str, Path],
+) -> None:
+    """Replace dispatcher ownership with the receipt's Orca worker identity."""
+    if not is_valid_dispatch_id(dispatch_id) or not is_valid_terminal_handle(terminal_handle):
+        raise HostReservationError("invalid worker identity", code="invalid_reservation_input")
+    cfg_dir = _resolve_validated_config_dir(config_dir, create=False)
+    with _host_lock(cfg_dir, DEFAULT_LOCK_TIMEOUT_S):
+        doc = _read_registry_locked(cfg_dir)
+        entry = doc["entries"].get(attempt_token)
+        if (entry is None or entry["host"] != "local" or entry["fence"] != fence
+                or entry.get("launch_id") != launch_id or not _launch_lock_held(cfg_dir, launch_id)):
+            raise HostReservationError("local launch does not own the reservation", code="attempt_token_conflict")
+        entry.update(dispatch_id=dispatch_id, terminal_handle=terminal_handle)
+        entry.pop("owner_pid", None)
+        entry.pop("pgid", None)
+        entry.pop("expires_at", None)
+        _atomic_write_registry_locked(cfg_dir, doc)
+
+
 def release(
     attempt_token: str,
     fence: int,
@@ -1397,9 +1450,13 @@ def release(
             if _launch_lock_held(cfg_dir, existing.get("launch_id")):
                 return False, "reservation_live"
             terminal_handle = existing.get("terminal_handle")
-            if terminal_handle is not None and (close_terminal or _entry_is_expired_or_dead(existing, now=ts, state=existing["state"])):
+            worker_exited = _uses_local_worker_liveness(existing) and _local_worker_exited(existing, runner=runner)
+            if terminal_handle is not None and (close_terminal or _entry_is_expired_or_dead(
+                existing, now=ts, state=existing["state"], worker_exited=worker_exited,
+            )):
                 if not _close_reservation_terminal(
                     existing["host"], terminal_handle, runner=runner, terminal_closer=terminal_closer,
+                    worker_exited=worker_exited,
                 ):
                     return False, "terminal_close_failed"
             released_entry = entries.pop(attempt_token)
