@@ -1,0 +1,7 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "f1a87bbc0e33633e76d128bf424e8f35ad97362b",
+  "tip": "f59e8c92edd866487b2108b196d7ea5c4ade93ff",
+  "diff_sha256": "22731bae2e76d59c10c54625a0cb589518d667c8072cde8465879960f587e7b6",
+  "verdict": "docs/model-info.md:22 and :58 publish CodeReviewBench F2 61.3, precision 74.2%, and recall 58.8% in the xhigh evidence and high review rationale, even though line 3 confines these effort-unspecified scores to gaps. Keep the table entries to the effort-specific Artificial Analysis evidence and cross-reference the gap where the model-level numbers are explained."
+}
