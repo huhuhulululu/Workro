@@ -81,6 +81,49 @@ class TestPRSelection(unittest.TestCase):
         selected = self.select(PR_178_CHANGED, fixed=FIXED, runner_os="macOS")
         self.assertIn("tests/test_claude_cloud_dispatch_script.py", selected)
 
+    def test_macos_includes_repo_tests_using_helpers_or_positional_timeouts(self):
+        modules = [
+            "tests/test_cli_route_egress.py",
+            "tests/test_exec_local_config.py",
+            "tests/test_handover_examples.py",
+            "tests/test_harness_guard.py",
+            "tests/test_launch_model.py",
+            "tests/test_split_validation_scenarios.py",
+            "tests/test_vm_lease_scenarios.py",
+        ]
+        selected = self.select(modules, runner_os="macOS")
+        for module in modules:
+            with self.subTest(module=module):
+                self.assertIn(module, selected)
+
+    def test_macos_follows_transitive_test_helpers_without_looping_on_cycles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                "tests/test_helper_only.py": "from tests import _first\n",
+                "tests/_first.py": "from .nested import second\n",
+                "tests/nested/second.py": "import subprocess\n",
+                "tests/test_bare_import.py": "import _first\n",
+                "tests/test_pure_cycle.py": "from tests import _cycle_a\n",
+                "tests/_cycle_a.py": "from . import _cycle_b\n",
+                "tests/_cycle_b.py": "from . import _cycle_a\n",
+            }
+            for name, content in files.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            selected = self.select(list(files), root=root, runner_os="macOS")
+            self.assertEqual(selected, {"tests/test_helper_only.py", "tests/test_bare_import.py"})
+
+    def test_macos_treats_a_positional_wait_argument_as_a_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            test = "tests/test_positional_wait.py"
+            path = root / test
+            path.parent.mkdir()
+            path.write_text("from threading import Event\nEvent().wait(5)\n", encoding="utf-8")
+            self.assertEqual(self.select([test], root=root, runner_os="macOS"), {test})
+
     def test_macos_filters_changed_modules_and_fixed_node_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

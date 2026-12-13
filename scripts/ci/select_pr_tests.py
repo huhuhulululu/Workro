@@ -37,13 +37,17 @@ def changed_paths(data):
             yield path
 
 
-def import_names(tree):
+def import_names(tree, package=()):
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             yield from (alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.level == 0:
-            yield node.module
-            yield from (f"{node.module}.{alias.name}" for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level <= len(package):
+            module = node.module or ""
+            if node.level:
+                prefix = ".".join(package[:len(package) - node.level + 1])
+                module = f"{prefix}.{module}" if module else prefix
+            yield module
+            yield from (f"{module}.{alias.name}" for alias in node.names if alias.name != "*")
 
 
 def read_test(test):
@@ -77,12 +81,7 @@ def qualified_name(node, aliases):
     return ""
 
 
-def platform_sensitive(target):
-    _, tree = read_test(Path(target.split("::", 1)[0]))
-    if any(name.partition(".")[0] in PLATFORM_MODULES or name in PLATFORM_NAMES
-           for name in import_names(tree)):
-        return True
-
+def sensitive_usage(tree):
     aliases = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -94,13 +93,51 @@ def platform_sensitive(target):
         if isinstance(node, ast.Attribute) and qualified_name(node, aliases) in PLATFORM_NAMES:
             return True
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "wait":
-            if any(keyword.arg == "timeout" for keyword in node.keywords):
+            # A positional argument or unpacked keywords can carry a timeout.
+            if node.args or any(keyword.arg in ("timeout", None) for keyword in node.keywords):
                 return True
         if isinstance(node, (ast.BinOp, ast.Compare)) and any(
             isinstance(part, ast.Call) and qualified_name(part.func, aliases) in DATETIME_CLOCKS
             for part in ast.walk(node)
         ):
             return True
+    return False
+
+
+def test_import_paths(test, imports):
+    for package in test.parents:
+        # Importing a module can execute its package initializers.
+        if package.parts and (package / "__init__.py").is_file():
+            yield package / "__init__.py"
+
+    for name in imports:
+        path = Path(*name.split("."))
+        if path == Path("tests"):
+            continue  # The package initializer is already included above.
+        candidates = (path,) if path.parts[0] == "tests" else (test.parent / path, Path("tests") / path)
+        for candidate in candidates:
+            for module in (candidate.with_suffix(".py"), candidate / "__init__.py"):
+                if module.is_file():
+                    yield module
+
+
+def platform_sensitive(target):
+    pending = [Path(target.split("::", 1)[0])]
+    seen = set()
+    while pending:
+        test = pending.pop()
+        if test in seen:
+            continue
+        seen.add(test)
+        _, tree = read_test(test)
+        package = test.parent.parts if test.parts[0] == "tests" else ()
+        imports = list(import_names(tree, package))
+        if any(name.partition(".")[0] in PLATFORM_MODULES or name in PLATFORM_NAMES for name in imports):
+            return True
+        if sensitive_usage(tree):
+            return True
+        if package:
+            pending.extend(test_import_paths(test, imports))
     return False
 
 
