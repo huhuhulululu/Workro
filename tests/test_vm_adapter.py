@@ -1248,6 +1248,56 @@ def _init_test_git_repos(root: Path):
 
 
 class VMWriterLaneRequirementsTests(unittest.TestCase):
+    def test_acquire_budget_and_image_forwarding(self):
+        from workro.lane_contract import Attempt
+
+        with config_test_dir() as tmp:
+            cfg_dir, _, _ = _write_fake_entry(Path(tmp), [])
+            writer = vm_adapter.VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir))
+            for image, deadline, expected_timeout in ((None, 300.0, 90.0), ("template:base", 145.0, 45.0)):
+                with self.subTest(image=image), patch.object(vm_adapter, "_run_capped", return_value=(2, b'{"status":"denied"}')) as run:
+                    result = writer.execute(Attempt("instabox-vm", "task", 1, "a" * 40, deadline, 100.0, "attempt"),
+                        task={}, branch_out="workro/task", base_repo=tmp, push_url="https://example.invalid/owner/repo.git",
+                        now_fn=lambda: 100.0, image=image)
+                    self.assertEqual(result.status, "denied")
+                    argv, timeout, _, _ = run.call_args.args
+                    self.assertEqual(timeout, expected_timeout)
+                    extra = argv[argv.index("--image"):] if "--image" in argv else []
+                    self.assertEqual(extra, [] if image is None else ["--image", image])
+            with patch.object(vm_adapter, "_run_capped", return_value=(2, b'{"status":"denied"}')) as run:
+                writer.lease_adapter.acquire(timeout=200.0)
+                self.assertEqual(run.call_args.args[1], 120.0)
+
+    def test_vm_push_uses_host_bound_credential_only_for_push(self):
+        with config_test_dir() as tmp:
+            _, base, base_sha = _init_test_git_repos(Path(tmp))
+            (base / "src" / "app.py").write_text("def greet():\n    return 'updated'\n", encoding="utf-8")
+            patch_text = _git(base, "diff") + "\n"
+            push_url = "https://example.invalid/owner/repo.git"
+            credential = {"host": "example.invalid", "helper": "synthetic-helper", "env_passthrough": ["WORKRO_TEST_PLACEHOLDER"]}
+            pushes = []
+            local_git = vm_adapter._run_git
+
+            def run(argv, **kwargs):
+                if "push" in argv:
+                    pushes.append((argv, kwargs["env"]))
+                    return 0, b"", b"", None
+                self.assertNotIn("WORKRO_TEST_PLACEHOLDER", kwargs["env"])
+                return local_git(argv, **kwargs)
+
+            with patch.object(vm_adapter, "_run_git", side_effect=run), patch.dict(os.environ, {"WORKRO_TEST_PLACEHOLDER": "synthetic"}):
+                options = dict(base_repo=base, base_sha=base_sha, branch_out="workro/task", push_url=push_url,
+                               patch_text=patch_text, owned_files=["src/app.py"])
+                denied = vm_adapter.export_and_push_vm_commit(**options, push_credential=dict(credential, host="other.invalid"))
+                self.assertEqual(denied.reason, "push_credential_host_mismatch")
+                self.assertFalse(pushes)
+                result = vm_adapter.export_and_push_vm_commit(**options, push_credential=credential)
+            self.assertTrue(result.ok, result)
+            [(argv, env)] = pushes
+            self.assertIn("credential.https://example.invalid.helper=synthetic-helper", argv)
+            self.assertEqual(env["WORKRO_TEST_PLACEHOLDER"], "synthetic")
+            self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+
     def test_submit_recheck_releases_lease_without_running(self):
         with config_test_dir() as tmp:
             root = Path(os.path.realpath(tmp))

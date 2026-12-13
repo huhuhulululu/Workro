@@ -752,6 +752,7 @@ def _dispatch_outcome(result: Any) -> str:
 
 
 def _vm_lane(consumed, handover, node, events):
+    if node["type"] == "implement": return None, route.VM_IMPLEMENT_EXCLUSION
     if node.get("data_level", "normal") != "normal" or remote_dispatch._is_restricted(handover, node, events, node["id"]):
         return None, "data_level_local_only"
     doc, error = _policy_doc("lanes.json")
@@ -765,7 +766,7 @@ def _vm_lane(consumed, handover, node, events):
         return None, "invalid_agent"
     row = next(item for item in doc["lanes"] if item["id"] == lane.lane_id)
     if node["type"] == "review" and row.get("allow_review") is not True: return None, "vm_review_not_routed"
-    if node["type"] not in ("implement", "review"): return None, "unsupported_vm_node_type"
+    if node["type"] != "review": return None, "unsupported_vm_node_type"
     return row, None
 
 
@@ -780,6 +781,9 @@ def _execute_vm(record, *, cfg, lane, ledger, node, now, timeout_s, recheck, unl
     url = cfg.repo_push_urls.get(record.target_repo_key)
     if not repo: return result("rejected", "missing_repo", retryable=False)
     if not accept._is_valid_push_url(url): return result("rejected", "missing_push_url", retryable=False)
+    image = lane.get("image")
+    if "image" in lane and not vm_adapter.valid_vm_image(image):
+        return result("rejected", "invalid_vm_image", retryable=False)
     suite = lane.get("suite_cmd", "workro-vm-writer task.json")
     if not exec_local._is_canonical_str(suite) or "\x00" in suite or exec_local._contains_secret_shape(suite):
         return result("rejected", "invalid_suite_cmd", retryable=False)
@@ -824,6 +828,8 @@ def _execute_vm(record, *, cfg, lane, ledger, node, now, timeout_s, recheck, unl
             if error := recheck(): return result("rejected", error, retryable=False)
             outcome = writer.execute(attempt, task=dict(node, spec_text=record.spec_text), branch_out=record.branch,
                 base_repo=repo, push_url=url, fence=record.fence, owned_files=record.owned_files, git_cmd=cfg.git_cmd,
+                image=image, provider="instabox" if route._provider_gated_vm_lane(lane) else None,
+                push_credential=cfg.push_credential, credential_repo_roots=tuple(cfg.repos.values()),
                 extra_run_args=["--tarball", archive, "--suite-cmd", suite], now_fn=clock, on_submit=on_submit)
     except (OSError, ValueError) as exc:
         reason = "vm_archive_failed" if str(exc) == "vm_archive_failed" else "vm_entry_failed"
@@ -904,6 +910,8 @@ def dispatch_node(
         node_type = node.get("type")
         if node_type not in _LOCAL_NODE_TYPES: return _refuse_dispatch("unsupported_local_node_type")
         exec_lane, target_placement = consumed["lane"], consumed["placement"]
+        if target_placement == "vm_pro" and node_type == "implement":
+            return _refuse_dispatch(route.VM_IMPLEMENT_EXCLUSION)
         initial_fence, initial_attempt, initial_events = state["fence"], state["attempt"], ctx["events"]
         if exec_lane in failed_lanes(initial_events, node_id, initial_attempt, fence=initial_fence): return _refuse_dispatch("lane_already_failed", failure_class="pre_submit_failure")
         if target_placement in ("local", "vm_pro") and node_type in ("implement", "review"):
