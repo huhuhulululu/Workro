@@ -1,0 +1,27 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "3b02648ac276f07c6501d2f8e65e53aee71f8fb6",
+  "tip": "b95a49d24cd9e9e57ec4c617c5ac6a8eb75d4998",
+  "diff_sha256": "6a75cca9e347335f37e9183e1048a1587ac9177e62fb7b4cc7699e597ea8d697",
+  "verdict": "reject",
+  "findings": [
+    {
+      "id": "F1",
+      "severity": "high",
+      "path": "scripts/cloud/claude-cloud-dispatch.sh:187",
+      "summary": "session_receipt_path() validates sid with r'[a-z0-9][a-z0-9._-]{0,127}' (lowercase only, no A-Z and no re.I), whereas session extraction on lines 78-79 uses re.I and _claude_session_phase() in src/workro/cursor_cloud.py:431 accepts [A-Za-z0-9]. Real Anthropic Claude cloud session IDs contain uppercase characters; for any mixed-case sid, session_receipt_path() returns None, arm_session() is skipped, no receipt is written, stop_group() kills the CLI immediately, and collect_cursor_cloud() falls back to the unfixed two-poll rule (still reproducing both issue #177 bugs)."
+    },
+    {
+      "id": "F2",
+      "severity": "high",
+      "path": "scripts/cloud/claude-cloud-dispatch.sh:210-253,305-309",
+      "summary": "arm_session() is called on line 305 before master is closed on line 308, so the double-forked watcher (grandchild) inherits the open PTY master FD (O_CLOEXEC does not close FDs across os.fork()) and never reads from or closes it. Because proc's stdout/stderr remain attached to the PTY slave, any Claude CLI session that emits more than the kernel PTY buffer (~4 KiB on Linux) after printing its session URL blocks indefinitely in write(), never exits, leaves the session receipt stuck at status='running', and causes collect_cursor_cloud() to hang until claude_cloud_collect_timeout. (Simply closing master without draining it can also trigger EIO on slave writes; the watcher should drain master until EOF/EIO while waiting for proc to exit.)"
+    },
+    {
+      "id": "F3",
+      "severity": "high",
+      "path": "scripts/cloud/claude-cloud-dispatch.sh:150-159,200-203",
+      "summary": "proc_start() relies exclusively on Linux /proc/{pid}/stat and ignores zombie state (fields[0] == 'Z'/'X'). On macOS (the documented claude-cloud operator host using macOS Keychain), /proc does not exist, so proc_start() unconditionally returns None, arm_session() returns False, no receipt is ever created, and collect reverts to the unfixed two-poll path. On Linux, if proc exits before arm_session() runs or under a non-reaping PID 1/subreaper, /proc/{pid}/stat stays present in state Z with the same starttime, leaving status='running' stuck until deadline. Having a detached helper spawn and wait() on proc directly (while draining the PTY master) avoids /proc, zombie, and macOS failures."
+    }
+  ]
+}
