@@ -82,6 +82,191 @@ def _scrubbed_worker_env() -> Dict[str, str]:
 # ---------- Concurrency / Local Saturation (readings.py) ----------
 
 
+def _is_local_ledger_event(ev: Mapping[str, Any], route_placement: Optional[str]) -> bool:
+    """Return True iff a ledger event belongs to local execution (fail closed if ambiguous)."""
+    if isinstance(route_placement, str) and route_placement.strip():
+        rp = route_placement.strip()
+        return rp == "local" or rp in LOCAL_LANES or rp.startswith("local_")
+    raw_pl = ev.get("placement")
+    raw_ln = ev.get("lane")
+    if isinstance(raw_pl, str) and raw_pl.strip():
+        pl = raw_pl.strip()
+        if pl == "local" or pl in LOCAL_LANES or pl.startswith("local_"):
+            return True
+        if isinstance(raw_ln, str) and raw_ln.strip():
+            return False
+        low = pl.lower()
+        return not any(tok in low for tok in ("cloud", "vm", "remote"))
+    if isinstance(raw_ln, str) and raw_ln.strip():
+        ln = raw_ln.strip()
+        if ln == "local" or ln in LOCAL_LANES or ln.startswith("local_"):
+            return True
+        low = ln.lower()
+        return not any(tok in low for tok in ("cloud", "vm", "remote"))
+    return True
+
+
+def _is_unknown_receipt(ev: Mapping[str, Any]) -> bool:
+    if ev.get("type") != "receipt":
+        return False
+    return ev.get("status") == "unknown" or ev.get("state") in ("unknown", "unknown_submitted")
+
+
+def _count_local_submitted_unsettled(ledger: Ledger) -> Optional[int]:
+    """Count distinct unsettled local attempts (submits + unknown) without double-counting."""
+    try:
+        events = ledger.read_events()
+    except (LedgerError, OSError):
+        return None
+
+    routes_by_fence: Dict[Tuple[str, Any], str] = {}
+    latest_route_by_node: Dict[str, Tuple[Any, str]] = {}
+    pending_submits: List[Dict[str, Any]] = []
+    local_unknown_keys: set = set()
+    remote_unknown_keys: set = set()
+
+    def _route_pl(node: Any, fence: Any) -> Optional[str]:
+        if not isinstance(node, str) or not node:
+            return None
+        if fence is not None and (node, fence) in routes_by_fence:
+            return routes_by_fence[(node, fence)]
+        latest = latest_route_by_node.get(node)
+        if latest is not None and (fence is None or latest[0] is None or latest[0] == fence):
+            return latest[1]
+        return None
+
+    def _match_pending(node: Any, task_id: Optional[str], attempt: Any, fence: Any) -> Optional[int]:
+        if not isinstance(node, str) or not node:
+            return None
+        for idx, sub in enumerate(pending_submits):
+            if sub["node"] != node:
+                continue
+            if task_id is not None and sub["task_id"] is not None and sub["task_id"] != task_id:
+                continue
+            if attempt is not None and sub["attempt"] is not None and sub["attempt"] != attempt:
+                continue
+            if fence is not None and sub["fence"] is not None and sub["fence"] != fence:
+                continue
+            return idx
+        return None
+
+    def _match_unknown_key(keys: set, node: Any, task_id: Optional[str], attempt: Any, fence: Any) -> Optional[Tuple[Any, ...]]:
+        if not isinstance(node, str) or not node:
+            return None
+        for k in keys:
+            if len(k) != 4:
+                continue
+            k_task, k_node, k_att, k_fence = k
+            if k_node != node:
+                continue
+            if task_id is not None and k_task is not None and k_task != task_id:
+                continue
+            if attempt is not None and k_att is not None and k_att != attempt:
+                continue
+            if fence is not None and k_fence is not None and k_fence != fence:
+                continue
+            return k
+        return None
+
+    def _record_unknown(ev_obj: Mapping[str, Any], idx_val: int, node_val: Any, task_val: Optional[str], att_val: Any, fence_val: Any, prefix: str) -> None:
+        matched_idx = _match_pending(node_val, task_val, att_val, fence_val)
+        if matched_idx is not None:
+            sub = pending_submits.pop(matched_idx)
+            target_set = local_unknown_keys if sub["is_local"] else remote_unknown_keys
+            target_set.add(sub["attempt_key"])
+            return
+        for existing_set in (local_unknown_keys, remote_unknown_keys):
+            existing_k = _match_unknown_key(existing_set, node_val, task_val, att_val, fence_val)
+            if existing_k is not None:
+                if existing_k[0] is None and task_val is not None:
+                    existing_set.discard(existing_k)
+                    existing_set.add((task_val, existing_k[1], existing_k[2], existing_k[3]))
+                return
+        is_local = _is_local_ledger_event(ev_obj, _route_pl(node_val, fence_val))
+        key = (task_val, node_val, att_val, fence_val) if isinstance(node_val, str) and node_val else (prefix, idx_val)
+        target_set = local_unknown_keys if is_local else remote_unknown_keys
+        target_set.add(key)
+
+    for idx, ev in enumerate(events):
+        if not isinstance(ev, Mapping):
+            return None
+        ev_type = ev.get("type")
+        if not isinstance(ev_type, str) or ev_type not in EVENT_TYPES:
+            return None
+
+        node = ev.get("node")
+        fence = ev.get("fence")
+        attempt = ev.get("attempt")
+        task_id = ev.get("graph") if isinstance(ev.get("graph"), str) else (
+            ev.get("feature") if isinstance(ev.get("feature"), str) else None
+        )
+
+        if ev_type == "route":
+            pl = ev.get("placement")
+            if isinstance(node, str) and node and isinstance(pl, str) and pl.strip():
+                if fence is not None:
+                    routes_by_fence[(node, fence)] = pl.strip()
+                latest_route_by_node[node] = (fence, pl.strip())
+            continue
+
+        if ev_type in ("unknown_submitted", "dispatch_unknown"):
+            _record_unknown(ev, idx, node, task_id, attempt, fence, "__unk__")
+            continue
+
+        if ev_type == "submit":
+            if ev.get("status") not in (None, "submitted") or ev.get("state") not in (None, "submitted"):
+                continue
+            key = (task_id, node, attempt, fence) if isinstance(node, str) and node else ("__sub__", idx)
+            if (
+                _match_unknown_key(local_unknown_keys, node, task_id, attempt, fence) is not None
+                or _match_unknown_key(remote_unknown_keys, node, task_id, attempt, fence) is not None
+            ):
+                continue
+            if any(sub["attempt_key"] == key for sub in pending_submits):
+                continue
+            pending_submits.append({
+                "attempt_key": key,
+                "is_local": _is_local_ledger_event(ev, _route_pl(node, fence)),
+                "node": node,
+                "attempt": attempt,
+                "lane": ev.get("placement"),
+                "dispatch_id": ev.get("sample_ref"),
+                "node_type": ev.get("node_type"),
+                "fence": fence,
+                "repo": ev.get("repo"),
+                "sha": ev.get("sha"),
+                "task_id": task_id,
+                "failed_receipt_seen": False,
+            })
+            continue
+
+        if ev_type == "worker_release":
+            for sidx, sub in enumerate(pending_submits):
+                if _is_bound_worker_release(ev, sub):
+                    pending_submits.pop(sidx)
+                    break
+            continue
+
+        if ev_type != "receipt":
+            continue
+
+        if _is_unknown_receipt(ev):
+            _record_unknown(ev, idx, node, task_id, attempt, fence, "__unk_rec__")
+            continue
+
+        if not isinstance(task_id, str):
+            continue
+        for sidx, sub in enumerate(pending_submits):
+            if sub["task_id"] == task_id and _is_bound_terminal_receipt(ev, sub, task_id):
+                pending_submits.pop(sidx)
+                break
+            if sub["task_id"] == task_id and _is_bound_failed_receipt_for_release(ev, sub):
+                sub["failed_receipt_seen"] = True
+                break
+
+    return len(local_unknown_keys) + sum(1 for sub in pending_submits if sub["is_local"])
+
+
 def check_local_saturation(
     runner: RunnerFn,
     *,
@@ -132,7 +317,7 @@ def check_local_saturation(
     if ep >= proc_cap:
         return _sat(False, "external_procs_saturated", "exhausted", aw, ep)
     if ledger is not None and isinstance(soft_workers, int):
-        unsettled = _count_ledger_submitted_unsettled(ledger)
+        unsettled = _count_local_submitted_unsettled(ledger)
         if unsettled is None:
             return _sat(False, "ledger_unreadable", "unknown", aw, ep)
         if unsettled >= soft_workers:
