@@ -1,11 +1,11 @@
 #!/bin/sh
 exec python3 -I - "$@" <<'PY'
-import contextlib, errno, fcntl, json, os, pty, re, select, signal, subprocess, sys, time
+import contextlib, errno, fcntl, json, os, pty, re, select, signal, socket, subprocess, sys, time
 from pathlib import Path
 
 
 # 16: refused before the Claude CLI started (nothing submitted).
-# 17: the CLI started, so a cloud submit may exist, but no unique session ID was read.
+# 17: the CLI started, but dispatch could not confirm the session handoff.
 PRE_LAUNCH, AMBIGUOUS_SUBMIT = 16, 17
 
 
@@ -92,7 +92,7 @@ secret_shape = re.compile(
     r"|[A-Za-z0-9_+/-]{32,}={0,2}"
 )
 proc, master, ids, output = None, None, set(), b""
-interrupted = output_truncated = handed_off = False
+interrupted = output_truncated = preserve_cli = False
 
 
 def print_cli_tail(raw, truncated):
@@ -179,9 +179,11 @@ def _ps_identity(pid):
         )
     except (OSError, subprocess.TimeoutExpired, TypeError, ValueError):
         return False, None
+    if done.stderr:
+        return False, None
     lines = [line.strip() for line in done.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
     if not lines:
-        return True, None
+        return done.returncode == 1, None
     if done.returncode != 0:
         return False, None
     state, _, started = lines[-1].partition(" ")
@@ -232,12 +234,10 @@ def _drain_pty(fd):
         try:
             chunk = os.read(fd, 65536)
         except OSError as exc:
-            # EAGAIN: nothing buffered. EIO: the slave is gone. Neither leaves the CLI blocked on a full PTY.
-            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EIO):
-                return
-            return
+            # EAGAIN means the slave is still open with no buffered output. EIO means it closed.
+            return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
         if not chunk:
-            return
+            return False
 
 
 def write_receipt(path, payload):
@@ -256,7 +256,6 @@ def write_receipt(path, payload):
             os.close(fd)
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
-        os.chmod(path, 0o600)
         return True
     except OSError:
         return False
@@ -276,18 +275,16 @@ def session_receipt_path(raw, sid):
     return dest
 
 
-def _watch_cli(read_fd, write_fd, master_fd, cli_pid, started, receipt, sid, branch):
-    """Hold the PTY master open and drain it so CLI output cannot block or take EIO.
-    Close that master, and every fd except the handshake pipe, once the CLI has ended."""
+def _watch_cli(handshake, master_fd, cli_pid, started, receipt, sid, branch):
+    """Drain CLI output and update the receipt after the parent accepts the handoff."""
     try:
-        os.close(read_fd)
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
         signal.signal(signal.SIGINT, signal.SIG_DFL)
-        if write_fd < 3:
-            moved = os.dup(write_fd)
-            os.close(write_fd)
-            write_fd = moved
+        if handshake is not None and handshake.fileno() < 3:
+            moved = handshake.dup()
+            handshake.close()
+            handshake = moved
         held = master_fd
         if isinstance(held, int) and 0 <= held < 3:
             moved = os.dup(held)
@@ -299,73 +296,93 @@ def _watch_cli(read_fd, write_fd, master_fd, cli_pid, started, receipt, sid, bra
         os.dup2(devnull, 2)
         if devnull > 2:
             os.close(devnull)
-        keep = [write_fd, held] if isinstance(held, int) else [write_fd]
+        keep = [held]
+        if handshake is not None:
+            keep.append(handshake.fileno())
         _close_other_fds(keep)
         if isinstance(held, int):
-            # O_NONBLOCK is per open-file description. Set it only after fork so the parent's read stays blocking.
+            # The parent has finished reading. Both descriptors share the nonblocking flag.
             flags = fcntl.fcntl(held, fcntl.F_GETFL)
             fcntl.fcntl(held, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-        os.write(write_fd, b"1")
-        os.close(write_fd)
+        accepted = False
+        if handshake is not None:
+            with handshake, contextlib.suppress(OSError):
+                handshake.sendall(b"1")
+                accepted = handshake.recv(1) == b"1"
         while True:
-            if isinstance(held, int):
-                _drain_pty(held)
-            if not proc_still(cli_pid, started):
+            pty_open = isinstance(held, int) and _drain_pty(held)
+            if not (proc_still(cli_pid, started) if accepted else pty_open):
                 break
             time.sleep(0.2)
         if isinstance(held, int):
             _drain_pty(held)
             os.close(held)
-        write_receipt(receipt, {"status": "ended", "dispatch_id": sid, "branch": branch})
+        if accepted:
+            write_receipt(receipt, {"status": "ended", "dispatch_id": sid, "branch": branch})
     finally:
         os._exit(0)
 
 
-def arm_session(child, receipt, sid, branch, master_fd):
-    """Leave the CLI running and flip the receipt to ended when that process is gone."""
-    started = proc_start(child.pid)
-    payload = {"status": "running", "dispatch_id": sid, "branch": branch}
-    if started is None or not write_receipt(receipt, payload):
-        return False
-    try:
-        read_fd, write_fd = os.pipe()
-    except OSError:
-        receipt.unlink(missing_ok=True)
-        return False
+def _detach_watcher(parent_socket, watcher_socket, master_fd, cli_pid, started, receipt, sid, branch):
     try:
         intermediate = os.fork()
     except OSError:
-        os.close(read_fd)
-        os.close(write_fd)
-        receipt.unlink(missing_ok=True)
         return False
     if intermediate == 0:
         try:
+            if parent_socket is not None:
+                parent_socket.close()
             os.setsid()
             grandchild = os.fork()
         except OSError:
-            os.close(write_fd)
             os._exit(1)
         if grandchild > 0:
-            os.close(write_fd)
-            try:
-                ready = bool(select.select([read_fd], [], [], 1.0)[0])
-                got = os.read(read_fd, 1) if ready else b""
-            except OSError:
-                got = b""
-            os._exit(0 if got == b"1" else 1)
-        _watch_cli(read_fd, write_fd, master_fd, child.pid, started, receipt, sid, branch)
-    os.close(write_fd)
-    os.close(read_fd)
+            os._exit(0)
+        _watch_cli(watcher_socket, master_fd, cli_pid, started, receipt, sid, branch)
     try:
         _done, status = os.waitpid(intermediate, 0)
     except OSError:
-        receipt.unlink(missing_ok=True)
         return False
-    if status != 0:
-        receipt.unlink(missing_ok=True)
+    return status == 0
+
+
+def arm_session(child, receipt, sid, branch, master_fd):
+    """Arm the receipt and hand over the PTY, or try to drain it without a receipt."""
+    watcher_started = False
+    try:
+        started = proc_start(child.pid)
+        payload = {"status": "running", "dispatch_id": sid, "branch": branch}
+        if started is None:
+            if child.poll() is None:
+                return False
+            payload["status"] = "ended"
+            return write_receipt(receipt, payload)
+        if not write_receipt(receipt, payload):
+            return False
+        accepted = False
+        try:
+            parent_socket, watcher_socket = socket.socketpair()
+            with parent_socket, watcher_socket:
+                watcher_started = _detach_watcher(
+                    parent_socket, watcher_socket, master_fd, child.pid, started, receipt, sid, branch,
+                )
+                watcher_socket.close()
+                if not watcher_started or not select.select([parent_socket], [], [], 1.0)[0]:
+                    return False
+                if parent_socket.recv(1) != b"1":
+                    return False
+                # A late watcher cannot update the receipt without this acknowledgement.
+                parent_socket.sendall(b"1")
+                accepted = True
+                return True
+        finally:
+            if not accepted:
+                receipt.unlink(missing_ok=True)
+    except OSError:
         return False
-    return True
+    finally:
+        if not watcher_started and child.poll() is None:
+            _detach_watcher(None, None, master_fd, child.pid, None, None, sid, branch)
 
 
 def stop(*_):
@@ -406,11 +423,10 @@ try:
     if len(ids) == 1:
         sid = next(iter(ids)).decode()
         receipt = session_receipt_path(os.environ.get("WORKRO_STATE_DIR"), sid)
-        if receipt is not None and proc is not None and arm_session(proc, receipt, sid, branch, master):
-            handed_off = True
-            if master is not None:
-                os.close(master)
-                master = None
+        if receipt is not None:
+            preserve_cli = True
+            if not arm_session(proc, receipt, sid, branch, master):
+                fail(AMBIGUOUS_SUBMIT, "could not arm Claude session receipt; submit outcome unknown")
             print(json.dumps(dict(ok=True, lane="claude-cloud", dispatch_id=sid, branch=branch, url=None)))
             sys.exit(0)
 except OSError:
@@ -421,7 +437,7 @@ finally:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if master is not None:
         os.close(master)
-    if not handed_off and not stop_group(proc):
+    if not preserve_cli and not stop_group(proc):
         fail(1, "could not stop Claude CLI process group")
 if len(ids) != 1:
     print_cli_tail(output, output_truncated)

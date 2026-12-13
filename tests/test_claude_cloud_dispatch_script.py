@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 
@@ -408,6 +409,120 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
+
+    def _dispatch_with_watcher_fixture(self, setup):
+        root = self.spec_path.parent
+        state = root / "state"
+        state.mkdir()
+        shim_bin = root / "watcher-shim"
+        shim_bin.mkdir()
+        shim = shim_bin / "python3"
+        shim.write_text(
+            f"#!{sys.executable}\n"
+            "import os, select, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] != ['-I', '-']:\n"
+            f"    os.execv({sys.executable!r}, [{sys.executable!r}, *args])\n"
+            + textwrap.dedent(setup)
+            + "sys.argv = ['-'] + args[2:]\n"
+            "exec(compile(sys.stdin.read(), '<dispatch>', 'exec'), {'__name__': '__main__'})\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o700)
+        self.addCleanup(self._stop_recorded_cli)
+        result = self.dispatch(
+            PATH=os.pathsep.join((str(shim_bin), self.env["PATH"])),
+            FAKE_MODE="ignore-hup-hang", WORKRO_STATE_DIR=str(state),
+        )
+        return result, state / "claude_sessions/session-fixture.json"
+
+    def test_receipt_arm_failure_after_unique_id_leaves_cli_running_and_submit_ambiguous(self):
+        result, receipt = self._dispatch_with_watcher_fixture('''
+            real_mkdir = Path.mkdir
+            def fail_receipt_mkdir(path, *args, **kwargs):
+                if path.name == 'claude_sessions':
+                    raise PermissionError('fixture receipt write failure')
+                return real_mkdir(path, *args, **kwargs)
+            Path.mkdir = fail_receipt_mkdir
+        ''')
+        pid = json.loads(self.record.read_text(encoding="utf-8"))["pid"]
+        with self.subTest(check="CLI remains alive"):
+            os.kill(pid, 0)
+        with self.subTest(check="ambiguous submit"):
+            self.assertEqual(result.returncode, cursor_cloud.CLAUDE_AMBIGUOUS_SUBMIT_CODE, result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertFalse(receipt.exists())
+
+    def test_watcher_cannot_publish_after_handshake_times_out(self):
+        marker = self.spec_path.parent / "watcher-exited"
+        result, receipt = self._dispatch_with_watcher_fixture(f'''
+            real_select = select.select
+            def late_handshake(readers, writers, errors, timeout):
+                if timeout == 1.0:
+                    # Model a ready byte arriving after select timed out, before the reader closes.
+                    ready = real_select(readers, writers, errors, 5.0)[0]
+                    if not ready:
+                        raise AssertionError('watcher did not send its ready byte')
+                    return [], [], []
+                return real_select(readers, writers, errors, timeout)
+            select.select = late_handshake
+
+            real_fork = os.fork
+            real_exit = os._exit
+            forks = 0
+            def track_watcher():
+                global forks
+                forks += 1
+                pid = real_fork()
+                if forks == 2 and pid == 0:
+                    os._exit = record_exit
+                return pid
+            def record_exit(status):
+                Path({str(marker)!r}).touch()
+                real_exit(status)
+            os.fork = track_watcher
+        ''')
+        self._stop_recorded_cli()
+        deadline = time.monotonic() + 5
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(marker.exists(), "fixture watcher did not exit")
+        self.assertFalse(receipt.exists(), "watcher recreated the abandoned receipt")
+        self.assertEqual(result.returncode, cursor_cloud.CLAUDE_AMBIGUOUS_SUBMIT_CODE, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_ps_error_is_unknown_even_with_empty_stdout(self):
+        marker = self.spec_path.parent / "ps-resumed"
+        result, receipt = self._dispatch_with_watcher_fixture(f'''
+            import signal, subprocess
+            real_run = subprocess.run
+            failures = iter(((2, b''), (-signal.SIGTERM, b''), (1, b'fixture ps error'),
+                             (0, b'fixture ps error')))
+            first_ps = True
+            def run_with_ps_failures(argv, *args, **kwargs):
+                global first_ps
+                if Path(argv[0]).name == 'ps':
+                    if first_ps:
+                        first_ps = False
+                    else:
+                        failure = next(failures, None)
+                        if failure is not None:
+                            code, stderr = failure
+                            return subprocess.CompletedProcess(argv, code, stdout=b'', stderr=stderr)
+                        Path({str(marker)!r}).touch()
+                return real_run(argv, *args, **kwargs)
+            subprocess.run = run_with_ps_failures
+        ''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deadline = time.monotonic() + 5
+        while True:
+            status = json.loads(receipt.read_text(encoding="utf-8"))["status"]
+            self.assertEqual(status, "running", "a ps error marked a live CLI as ended")
+            if marker.exists():
+                break
+            self.assertLess(time.monotonic(), deadline, "watcher did not retry after ps errors")
+            time.sleep(0.05)
 
     def test_mixed_case_session_id_still_writes_a_running_receipt(self):
         state = self.spec_path.parent / "state"
