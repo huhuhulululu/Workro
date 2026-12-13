@@ -559,15 +559,35 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["dispatch_id"], "session-fixture")
         receipt = state / "claude_sessions" / "session-fixture.json"
         self.assertTrue(receipt.is_file(), result.stderr)
-        deadline = time.monotonic() + 5
+        pid = json.loads(self.record.read_text(encoding="utf-8"))["pid"]
+        # Wait on the CLI itself, not a wall-clock guess: a slow runner drains the PTY slowly,
+        # but the watcher must keep draining until the CLI finishes its oversized write and exits.
+        deadline = time.monotonic() + 120
         status = ""
-        while time.monotonic() < deadline:
+        while True:
             status = json.loads(receipt.read_text(encoding="utf-8"))["status"]
-            if status == "ended" and marker.is_file():
+            running = self._cli_running(pid)
+            if running:
+                self.assertEqual(status, "running", "receipt ended while the CLI was still running")
+            elif status == "ended":
                 break
+            self.assertLess(time.monotonic(), deadline, f"CLI running={running}, receipt status={status}")
             time.sleep(0.1)
         self.assertEqual(marker.read_text(encoding="utf-8") if marker.is_file() else "", "ok")
         self.assertEqual(status, "ended")
+
+    @staticmethod
+    def _cli_running(pid):
+        """True while pid is a live process; a zombie or a missing pid has exited."""
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        done = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+        state = done.stdout.strip()
+        return bool(state) and not state.startswith(("Z", "X"))
 
     def test_receipt_arms_when_proc_stat_is_unavailable(self):
         root = self.spec_path.parent
