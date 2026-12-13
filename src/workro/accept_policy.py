@@ -70,8 +70,41 @@ def _is_verdict_text(val: Any) -> bool:
         return False
     return all(ch in "\t\n\r" or unicodedata.category(ch) not in ("Cc", "Cf") for ch in val)
 
+
+def review_verdict_template(repo: str, base: str, tip: str) -> str:
+    template = json.dumps({"repo": repo, "base": base, "tip": tip, "diff_sha256": "<computed SHA-256>", "verdict": "approve"})
+    note_example = json.dumps(json.dumps({"findings": [{"summary": "Prefer a shorter name"}]}))
+    return (
+        f"Copy this exact five-key JSON template, preserving repo, base and tip: {template}\n"
+        f"Hash the output of `git -c core.quotepath=off diff --no-color --no-ext-diff {base}..{tip}` with SHA-256.\n"
+        "Keep verdict a plain JSON string. Use approve when there are no findings. To report findings, encode "
+        f"a JSON object as the verdict string, with one key, findings. Example verdict string: {note_example}.\n"
+        "A finding is a BLOCK only when it demonstrates a violation caused by this revision. In each BLOCK include "
+        "location (file and line or symbol), invariant (the violated acceptance item or correctness, security, data integrity, "
+        "or compatibility guarantee, including downstream regressions), and reproducer (steps or a concrete counterexample).\n"
+        "Use summary for a NOTE. Preferences, speculation about unsupported inputs, and unrelated baseline defects are notes. "
+        "An unsupported input is relevant when the revision demonstrably violates a stated guarantee for it. "
+        "A structured verdict with only notes passes.\n"
+    )
+
+
+def _structured_review_decision(text: str) -> tuple[Optional[str], Optional[str]]:
+    """Resolve a structured verdict from its evidence fields, regardless of labels or prose."""
+    doc, err = _loads_json_strict(text)
+    if err or doc is None or set(doc) != {"findings"} or not isinstance(doc["findings"], list):
+        return None, "verdict findings must be a JSON object containing a findings array"
+    blockers = {}
+    for finding in doc["findings"]:
+        if not isinstance(finding, dict) or any(value != "" and not _is_verdict_text(value) for value in finding.values()):
+            return None, "verdict findings must contain objects with clean string fields"
+        evidence = tuple(finding.get(field) for field in ("location", "invariant", "reproducer"))
+        if all(evidence):
+            blockers.setdefault(evidence, json.dumps(finding, ensure_ascii=True, sort_keys=True))
+    return ("reject: " + "\n".join(blockers.values()) if blockers else "approve"), None
+
+
 def _validate_strict_verdict(
-    doc: Any,
+    doc: Any, *, expected_binding: Optional[Tuple[str, str, str]] = None,
 ) -> Tuple[Optional[Dict[str, str]], Optional[str], Optional[str]]:
     """Validate strict 5-key verdict schema {repo, base, tip, diff_sha256, verdict}."""
     key_err = _check_exact_keys(doc, VERDICT_EXACT_KEYS, "verdict")
@@ -85,6 +118,8 @@ def _validate_strict_verdict(
     diff_sha = doc["diff_sha256"]
     verdict_val = doc["verdict"]
 
+    if expected_binding is not None and isinstance(repo, str) and repo != expected_binding[0]:
+        return None, "invalid_binding", f"verdict repo does not match expected key {expected_binding[0]!r}"
     if not _is_clean_str(repo) or not _is_valid_repo_name(repo):
         return None, "invalid_verdict_schema", "verdict repo must be canonical owner/name"
     if not _is_clean_str(base):
@@ -97,6 +132,10 @@ def _validate_strict_verdict(
     norm_tip = _normalize_git_sha(tip)
     if norm_tip is None:
         return None, "invalid_verdict_schema", "verdict tip must be a valid commit SHA"
+    if expected_binding is not None:
+        for field, actual, expected in zip(("base", "tip"), (norm_base, norm_tip), expected_binding[1:]):
+            if actual != _normalize_git_sha(expected):
+                return None, "invalid_binding", f"verdict {field} does not match expected commit {expected!r}"
     if not _is_clean_str(diff_sha):
         return None, "invalid_verdict_schema", "verdict diff_sha256 must be a clean 64-hex SHA-256"
     norm_diff = _normalize_sha256(diff_sha)
@@ -104,6 +143,10 @@ def _validate_strict_verdict(
         return None, "invalid_verdict_schema", "verdict diff_sha256 must be a valid 64-hex SHA-256"
     if not _is_verdict_text(verdict_val):
         return None, "invalid_verdict_schema", "verdict decision must be a clean non-empty string"
+    if verdict_val.startswith("{"):
+        verdict_val, detail = _structured_review_decision(verdict_val)
+        if detail:
+            return None, "invalid_verdict_schema", detail
 
     clean = {
         "repo": repo,
@@ -113,6 +156,31 @@ def _validate_strict_verdict(
         "verdict": verdict_val,
     }
     return clean, None, None
+
+
+def read_bound_review(state_dir: str, report_path: Any, binding: Tuple[str, str, str]):
+    """Read a recorded review artifact and distinguish invalid input from invalid binding."""
+    from .accept_fs import _read_regular_bytes_nofollow
+
+    if report_path is None or report_path == "":
+        return None, None, "missing_verdict_file", "review receipt is missing its verdict path"
+    if not isinstance(report_path, str) or os.path.isabs(report_path) or report_path.startswith("~"):
+        return None, None, "invalid_report_file", "verdict path must be relative to the state directory"
+    path, _, err, detail = _validate_verdict_path(os.path.join(state_dir, report_path), state_dir=state_dir)
+    if err:
+        return None, None, err, detail
+    raw, err = _read_regular_bytes_nofollow(Path(path), anchor_dir=Path(state_dir), max_bytes=1048576, reject_dir_symlinks=True)
+    if err:
+        reason = "missing_verdict_file" if err == "unreadable" and not os.path.lexists(path) else "invalid_report_file"
+        return None, path, reason, f"verdict file could not be read ({err})"
+    try:
+        doc, detail = _loads_json_strict(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        return None, path, "invalid_verdict_file", "verdict file must be UTF-8"
+    if doc is None:
+        return None, path, "invalid_verdict_file", detail
+    verdict, err, detail = _validate_strict_verdict(doc, expected_binding=binding)
+    return verdict, path, err, detail
 
 def _validate_strict_model_identity(
     identity: Any,

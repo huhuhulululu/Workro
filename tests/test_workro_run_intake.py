@@ -195,7 +195,7 @@ elif cmd == "report":
             print(json.dumps({{"reported": False, "reason": "unexpected_writer_report_path"}}))
             raise SystemExit(1)
         ev["commit"] = cfg["tip_sha"]
-    else:
+    elif "dispatch_id" not in rep:
         rp = rep.get("reportPath")
         if not isinstance(rp, str) or not rp:
             print(json.dumps({{"reported": False, "reason": "invalid_report_file"}}))
@@ -268,9 +268,9 @@ if args[:2] == ["orchestration", "worker-start"]:
         raise SystemExit(2)
     doc = {{"repo": cfg["repo"], "base": cfg["base_sha"], "tip": tip, "diff_sha256": diff_sha, "verdict": "approve"}}
     mode = cfg.get("verdict_mode", "write")
-    if mode == "write":
+    if mode in ("write", "empty"):
         vp.parent.mkdir(parents=True, exist_ok=True)
-        vp.write_text(json.dumps(doc), encoding="utf-8")
+        vp.write_text(json.dumps(doc) if mode == "write" else "", encoding="utf-8")
     elif mode == "symlink":
         vp.parent.mkdir(parents=True, exist_ok=True)
         ext = Path(cfg["external_verdict"])
@@ -651,6 +651,8 @@ class WorkroRunIntakeScopeAndFallbackStubTests(unittest.TestCase):
         ])
         self.assertNotEqual(proc_stale.returncode, 0)
         self.assertIn("invalid_report_file", proc_stale.stderr)
+        self.assertEqual(proc_stale.returncode, 20, proc_stale.stderr)
+        self.assertIn("malformed verdict retry exhausted", proc_stale.stderr)
 
         # Attempt 2 with attempt-2.verdict.json on disk succeeds and fills reportPath to attempt-2.verdict.json.
         self._write_stubs(workro_extra={
@@ -963,9 +965,23 @@ class WorkroRunReviewFallbackRealStackTests(unittest.TestCase):
     def test_real_stack_missing_report_path_without_verdict_file_fails_invalid_report_file(self) -> None:
         self._setup_real_stack(verdict_mode="missing", include_report_path=False)
         proc = self._run_real_driver(run_id="c2-miss")
-        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(proc.returncode, 20, proc.stderr)
         self.assertIn("invalid_report_file", proc.stderr)
+        self.assertIn("malformed verdict retry exhausted", proc.stderr)
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        self.assertCountEqual([e["node"] for e in events if e["type"] == "receipt" and e.get("node_type") == "review"],
+                              ["c2-miss-rev", "c2-miss-rev-verdict-retry"])
         self.assertFalse(self.gh_log.exists(), "must not open PR when verdict file is absent")
+
+    def test_real_stack_empty_verdict_releases_review_workers_and_stops_after_retry(self) -> None:
+        self._setup_real_stack(verdict_mode="empty", include_report_path=True)
+        proc = self._run_real_driver(run_id="c2-empty")
+        self.assertEqual(proc.returncode, 20, proc.stderr)
+        self.assertIn("malformed verdict retry exhausted", proc.stderr)
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        self.assertCountEqual([e["node"] for e in events if e["type"] == "worker_release" and e.get("node_type") == "review"],
+                              ["c2-empty-rev", "c2-empty-rev-verdict-retry"])
+        self.assertFalse(self.gh_log.exists())
 
     def test_real_stack_missing_report_path_symlink_verdict_is_rejected(self) -> None:
         # Both an escaping symlink (outside state_dir) and an internal symlink (inside state_dir) must be rejected cleanly.
