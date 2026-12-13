@@ -619,14 +619,15 @@ class SubprocessSandboxTests(unittest.TestCase):
             self.assertEqual(adapter.acquire().status, "unknown")
             self.assertEqual(adapter.acquire().status, "unknown")
 
-    def test_env_allowlist_rejects_forbidden_home_ssh_and_legacy_key_vars(self):
+    def test_env_allowlist_rejects_ssh_and_legacy_key_vars(self):
         self.assertEqual(
-            KEYLESS_ENV_ALLOWLIST,
-            ("PROVIDER_REPO", "VM_STATE", "TMPDIR", "LANG", "LC_ALL"),
+            set(KEYLESS_ENV_ALLOWLIST),
+            {"WORKRO_VM_STATE_BASE", "VM_STATE", "WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX",
+             "WORKRO_REPO_POLICY", "WORKRO_CLOUD_LANE_FILE", "WORKRO_INSTABOX_BIN", "PROVIDER_REPO", "HOME"},
         )
         with config_test_dir() as tmp:
             cfg_dir, _, _ = _write_fake_entry(Path(tmp), [])
-            for forbidden in ("HOME", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "WORKRO_VM_SSH_KEY", "VM_SSH_KEY"):
+            for forbidden in ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_AGENT_EXTRA", "WORKRO_VM_SSH_KEY", "VM_SSH_KEY"):
                 with self.subTest(forbidden=forbidden):
                     with self.assertRaises(ValueError):
                         VMLeaseAdapter(config_dir=cfg_dir, env_allowlist=(forbidden,))
@@ -1247,6 +1248,17 @@ def _init_test_git_repos(root: Path):
 
 
 class VMWriterLaneRequirementsTests(unittest.TestCase):
+    def test_truncation_preserves_full_digest_and_precheck_rejects_nested_git_file(self):
+        prefix = "task" * 20
+        self.assertNotEqual(vm_adapter.build_vm_task_id(prefix + "x", attempt=1),
+                            vm_adapter.build_vm_task_id(prefix + "y", attempt=1))
+        with self.assertRaises(ValueError):
+            vm_adapter.build_vm_task_id(prefix, attempt=10**39)
+        with patch.object(vm_adapter, "_run_git", return_value=(0, b"A\0nested/.git\0", b"", None)):
+            result = vm_adapter._precheck_commit_in_repo(
+                ".", base_sha="base", head_sha="head", owned_files=None, env={}, timeout=1, git_cmd="git")
+        self.assertEqual(result.reason, "forbidden_git_path")
+
     def test_vm_suitability_filter_refuses_shell_and_test_heavy_tasks_with_typed_reason(self):
         from workro.lane_contract import Attempt
         from workro.vm_adapter import (

@@ -23,6 +23,7 @@ from tests.test_keyless_entry import (
     _default_provider_cfg,
     _make_tarball,
     _read_provider_calls,
+    _repo_env,
     _write_adapter_config,
     _write_fake_provider,
 )
@@ -363,7 +364,7 @@ class VmLeaseScenarioTableTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "WORKRO_CONFIG_DIR": str(cfg_dir),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(root / "vm-state"),
             }
             adapter = VMLeaseAdapter(env=env, env_allowlist=KEYLESS_ENV_ALLOWLIST)
@@ -391,7 +392,7 @@ class VmLeaseScenarioTableTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "WORKRO_CONFIG_DIR": str(cfg_dir),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(root / "vm-state"),
             }
             adapter = VMLeaseAdapter(env=env, env_allowlist=KEYLESS_ENV_ALLOWLIST)
@@ -419,7 +420,7 @@ class VmLeaseScenarioTableTests(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "WORKRO_CONFIG_DIR": str(cfg_dir),
-                "PROVIDER_REPO": "example/repo",
+                **_repo_env(root),
                 "VM_STATE": str(root / "vm-state"),
                 "WORKRO_VM_SSH_KEY": "/tmp/forbid-me",
             }

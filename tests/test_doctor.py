@@ -856,6 +856,29 @@ class DoctorTest(unittest.TestCase):
             (0, "", "capacity_source_not_executable", "warn"),
         )
 
+    def test_grok_vm_keychain_checks_only_service_existence(self):
+        self._write_clean_base()
+        self._write_grok_vm_lane()
+        self._write_json("config.json", {"vm_provider_cmd": str(self._provider_script())})
+        (self.cap_dir / "console").mkdir()
+        (self.cap_dir / "console/shared.json").write_text(json.dumps({"instabox": {"accounts": [
+            {"id": "paid", "tier": "pro"}, {"id": "synthetic", "tier": "free", "key_source": "keychain"}
+        ]}}))
+        env = self._plug_env(WORKRO_VM_STATE_BASE=str(self.cap_dir), WORKRO_CLOUD_LANE_FILE=str(self._cloud_list()),
+                             WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX="test.service")
+        with patch("subprocess.run") as lookup:
+            lookup.return_value.returncode = 0
+            report = doctor.run_doctor(config_dir=self.cfg_dir, env=env)
+            self.assertEqual(report["findings"], [])
+            self.assertEqual(lookup.call_args.args[0], ["/usr/bin/security", "find-generic-password", "-s", "test.service.synthetic"])
+            self.assertEqual(lookup.call_args.kwargs["stdout"], subprocess.DEVNULL)
+            lookup.return_value.returncode = 1
+            self.assertFalse(doctor._instabox_key_ready(env))
+            lookup.reset_mock()
+            env["WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX"] = "bad/ prefix"
+            self.assertFalse(doctor._instabox_key_ready(env))
+            lookup.assert_not_called()
+
     def test_grok_vm_prerequisites_pass_only_when_plug_in_is_complete(self) -> None:
         self._write_clean_base()
         self._write_grok_vm_lane()

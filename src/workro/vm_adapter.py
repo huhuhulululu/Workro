@@ -53,10 +53,13 @@ DEFAULT_MAX_OUTPUT_BYTES = 65536
 MAX_OUTPUT_LIMIT = 1048576
 QUIET_HTTP_CODES = frozenset({401, 403, 429})
 DENY_HTTP_CODES = frozenset({400, 404, 422})
-KEYLESS_ENV_ALLOWLIST = ("PROVIDER_REPO", "VM_STATE", "TMPDIR", "LANG", "LC_ALL")
+KEYLESS_ENV_ALLOWLIST = (
+    "WORKRO_VM_STATE_BASE", "VM_STATE", "WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX",
+    "WORKRO_REPO_POLICY", "WORKRO_CLOUD_LANE_FILE", "WORKRO_INSTABOX_BIN", "PROVIDER_REPO", "HOME",
+)
 FORBIDDEN_LEGACY_KEY_VARS = frozenset({"WORKRO_VM_SSH_KEY", "VM_SSH_KEY"})
 FORBIDDEN_ENV_ALLOWLIST_VARS = frozenset({
-    "HOME", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "WORKRO_VM_SSH_KEY", "VM_SSH_KEY",
+    "SSH_AUTH_SOCK", "SSH_AGENT_PID", "WORKRO_VM_SSH_KEY", "VM_SSH_KEY",
 })
 _VALID_STATUSES = frozenset({"leased", "denied", "cooling_down", "unknown", "released"})
 _VALID_RUN_STATUSES = frozenset({"exited", "timeout", "killed", "error"})
@@ -206,7 +209,7 @@ def _build_env(source_env, allowlist):
     if (not isinstance(allowlist, (list, tuple, set, frozenset))
             or any(not _clean_token(k, True) or "=" in k for k in allowlist)):
         raise ValueError("env_allowlist must be a collection of clean variable names")
-    if any(k in FORBIDDEN_ENV_ALLOWLIST_VARS for k in allowlist):
+    if any(k in FORBIDDEN_ENV_ALLOWLIST_VARS or k.startswith("SSH_") for k in allowlist):
         raise ValueError("env_allowlist contains forbidden variable")
     src = os.environ if source_env is None else source_env
     raw_path = src.get("PATH") or os.environ.get("PATH") or os.defpath
@@ -852,6 +855,32 @@ def _validate_state_base(path: Union[str, Path]) -> str:
     return clean
 
 
+def instabox_free_accounts(env: Mapping[str, str]) -> Dict[str, str]:
+    """Return unique free account names and key sources from the provider registry."""
+    try:
+        base = _validate_state_base(env.get("WORKRO_VM_STATE_BASE", ""))
+        if ".." in base or ".ssh" in Path(base).parts or base.startswith("/etc/ssh"):
+            return {}
+        registry = read_config_object(Path(base) / "console" / "shared.json")
+    except (OSError, TypeError, ValueError):
+        return {}
+    provider = registry.get("instabox")
+    accounts = provider.get("accounts") if isinstance(provider, dict) else None
+    if not isinstance(accounts, list):
+        return {}
+    seen = set()
+    free = {}
+    for entry in accounts:
+        name = entry.get("id") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name) or name in seen:
+            return {}
+        seen.add(name)
+        source = entry.get("key_source", "keychain")
+        if entry.get("tier") == "free" and source in ("file", "keychain"):
+            free[name] = source
+    return free
+
+
 def resolve_writer_turn_budget(tier: str = "M", *, requested_turns: Optional[int] = None) -> int:
     """Resolve turn budget for a writer complexity tier (Tier M budget is 40 turns)."""
     if type(tier) is not str or tier not in VM_WRITER_TURN_BUDGETS:
@@ -883,7 +912,9 @@ def build_vm_task_id(task_id: str, *, attempt: int, fence: int = 1) -> str:
     if head_budget >= 1:
         head = task_id[:head_budget].rstrip("._:-") or "t"
         return f"{head}-{digest}{suffix}"
-    return f"{digest[: MAX_VM_TASK_ID_LEN - len(suffix)]}{suffix}"
+    if len(digest) + len(suffix) > MAX_VM_TASK_ID_LEN:
+        raise ValueError("attempt/fence suffix leaves insufficient room for task digest")
+    return f"{digest}{suffix}"
 
 
 def _extract_verify_commands(task: Optional[Mapping[str, Any]], explicit: Any) -> Tuple[Optional[List[str]], bool]:
@@ -1272,7 +1303,7 @@ def _precheck_commit_in_repo(
         status_tok, rel = tokens[idx], tokens[idx + 1]
         if not rel or rel.startswith(("/", '"')) or "\\" in rel or ".." in Path(rel).parts:
             return VMPrecheckResult(False, "invalid_path", (f"unsafe path: {rel}",))
-        if rel == ".git" or rel.startswith(".git/") or "/.git/" in rel:
+        if ".git" in Path(rel).parts:
             return VMPrecheckResult(False, "forbidden_git_path", (f"forbidden path: {rel}",))
         changed.append((status_tok, rel))
 

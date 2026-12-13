@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import os
+import re
 import stat
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -250,7 +252,24 @@ def _acct_file_name(name: str) -> bool:
 
 
 def _instabox_key_ready(env: Mapping[str, str]) -> bool:
-    """Match instabox-api.sh path rules. Stat only; never open the key file."""
+    """Check Keychain item metadata or file permissions without reading key values."""
+    from .vm_adapter import instabox_free_accounts
+
+    prefix = _nonempty_str(env, "WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX")
+    if prefix and re.fullmatch(r"[A-Za-z0-9._-]+", prefix):
+        for name, source in instabox_free_accounts(env).items():
+            if source != "keychain":
+                continue
+            try:
+                lookup = subprocess.run(
+                    ["/usr/bin/security", "find-generic-password", "-s", f"{prefix}.{name}"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=3, env={"HOME": env["HOME"]} if env.get("HOME") else {},
+                )
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                break
+            if lookup.returncode == 0:
+                return True
     raw = _nonempty_str(env, "WORKRO_INSTABOX_KEY_DIR")
     if raw is None or raw != raw.strip() or not os.path.isabs(raw) or ".." in Path(raw).parts:
         return False
