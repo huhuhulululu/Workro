@@ -1,0 +1,21 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "3b02648ac276f07c6501d2f8e65e53aee71f8fb6",
+  "tip": "23417f0678dcf5e01e8340b7b142204b70631d22",
+  "diff_sha256": "6ae12bf6766668abc1c1c4462ba1fe725b9e908d2d0f28b94bc45fbe553881b6",
+  "verdict": "reject",
+  "findings": [
+    {
+      "id": "F4",
+      "severity": "high",
+      "path": "scripts/cloud/claude-cloud-dispatch.sh:324-368,406-429",
+      "summary": "A failed arm_session() kills a live Claude CLI that already submitted. When WORKRO_STATE_DIR is set (receipt is not None) and the CLI has already emitted its unique session ID (len(ids) == 1), any failure inside arm_session() (e.g., proc_start() returning None on a ps timeout/error, write_receipt() OSError, os.pipe()/os.fork() OSError, or intermediate hitting the 1.0s select handshake timeout) leaves handed_off=False. Control then enters finally: line 424 and calls stop_group(proc), sending SIGKILL to the live CLI process group, and if stop_group succeeds still falls through to line 429 and emits ok=true (or fails with exit 1 if killpg is denied). In the 1.0s handshake timeout case, a delayed grandchild can also subsequently write status='ended' after arm_session() unlinked the receipt and finally: killed the CLI. Once a unique session ID has been received under WORKRO_STATE_DIR, a failed arm must not kill the already-submitted CLI (degrade cleanly to no-receipt two-poll collect while keeping the CLI alive and detaching/draining the PTY when possible)."
+    },
+    {
+      "id": "F5",
+      "severity": "medium",
+      "path": "scripts/cloud/claude-cloud-dispatch.sh:182-186",
+      "summary": "_ps_identity() checks 'if not lines: return True, None' before checking done.returncode or stderr. When ps exits with an error (e.g., non-1 exit code, signal termination, or error message on stderr with empty stdout), _ps_identity() returns (True, None) instead of (False, None), misclassifying a ps error as 'process ended' even though _signalable(pid) returned True; in proc_still() this prematurely flips a live session receipt to status='ended' (and in proc_start() fails arm_session()). Only a clean missing-PID result (returncode == 1 with empty stdout and empty stderr) should return (True, None); other non-zero exits or stderr output should return (False, None)."
+    }
+  ]
+}
