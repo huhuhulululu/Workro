@@ -202,7 +202,7 @@
     "vendor": "OpenAI",
     "model": "gpt-6.3-astra",
     "effort": "xhigh",
-    "positioning": "Hard logical verification and high-reasoning audit tier backed by AA (62) and ARC-AGI-2/3; code-review precision is extrapolated from high effort",
+    "positioning": "High-reasoning audit tier backed by the AA Intelligence Index at xhigh (62); code-review precision and ARC-AGI scores are not published for this model",
     "best_for": [
       "review",
       "diagnose",
@@ -218,32 +218,18 @@
         "metric": "intelligence_index_xhigh",
         "value": 62,
         "url": "https://artificialanalysis.ai/models/gpt-6-3-astra",
-        "checked": "2026-12-10"
-      },
-      {
-        "benchmark": "ARC-AGI-2",
-        "metric": "accuracy_pct",
-        "value": 95.8,
-        "url": "https://arcprize.org/leaderboard",
-        "checked": "2026-12-10"
-      },
-      {
-        "benchmark": "ARC-AGI-3",
-        "metric": "standard_score_pct",
-        "value": 70.3,
-        "url": "https://arcprize.org/leaderboard",
-        "checked": "2026-12-10"
+        "checked": "2026-12-13"
       }
     ],
     "gaps": [
-      "ARC-AGI-2 and ARC-AGI-3: page does not state the effort level",
-      "ARC-AGI-3 Provider adapter column lists 100.0% for gpt-6.3-astra; catalogue records Standard column 70.3%",
-      "DesignArena Full-Stack (1429) and Mobile Dev (1303) removed: designarena.ai redirected to intelligence.ai without Elo on the main leaderboard or xhigh rows on the mobile board",
-      "MacroscopeBench publishes high effort for gpt-6.3-astra (83.2 overall, 90.0% precision), not xhigh separately",
-      "Terminal-Bench 4.1 publishes max effort only for gpt-6.3-astra (62.1% +/- 2.3% under Codex), not xhigh separately",
-      "CodeReviewBench and Vectara Hallucination Leaderboard do not list gpt-6.3-astra",
-      "AA-Omniscience exact per-effort non-hallucination percentage for xhigh not directly verified on public text",
-      "Using xhigh for review and block_impl is an extrapolation from high-effort MacroscopeBench and max-effort Terminal-Bench"
+      "ARC-AGI-2 95.8% and ARC-AGI-3 Standard 70.3% are not published for gpt-6.3-astra; the leaderboard links those scores to /results/openai-gpt-6-2-astra and does not state an effort",
+      "ARC-AGI-3 Provider adapter 100.0% is the openai-gpt-6-2-astra row, not gpt-6.3-astra",
+      "MacroscopeBench does not list gpt-6.3-astra; 83.2 overall, 90.0% precision and 77.4% recall are GPT-6.2 Astra high effort",
+      "AA Intelligence Index 64 is max and 63 is persistent; the xhigh row records 62 only",
+      "Terminal-Bench 4.1 publishes max effort only for gpt-6.3-astra (68.2% +/- 2.1% under Codex), not xhigh separately",
+      "CodeReviewBench leaderboard and Vectara Hallucination Leaderboard do not list gpt-6.3-astra",
+      "AA-Omniscience v1.1 on the model page is given for persistent (accuracy 66.23%, non-hallucination 33.66%), not xhigh",
+      "Using xhigh for review and block_impl is an extrapolation from the xhigh AA Intelligence Index; MacroscopeBench and ARC-AGI are unavailable for this model"
     ],
     "status": "current"
   },
@@ -252,7 +238,7 @@
     "vendor": "OpenAI",
     "model": "gpt-6.3-astra",
     "effort": "high",
-    "positioning": "Low-noise code-review gate and adversarial design verification",
+    "positioning": "Review and diagnosis tier backed by the AA Intelligence Index at high (61); public code-review precision and recall are not published for this model",
     "best_for": [
       "review",
       "review_std",
@@ -266,36 +252,19 @@
       {
         "benchmark": "Artificial Analysis Intelligence Index",
         "metric": "intelligence_index_high",
-        "value": 60,
+        "value": 61,
         "url": "https://artificialanalysis.ai/models/gpt-6-3-astra",
-        "checked": "2026-12-10"
-      },
-      {
-        "benchmark": "MacroscopeBench",
-        "metric": "overall_high",
-        "value": 83.2,
-        "url": "https://macroscope.com/benchmark",
-        "checked": "2026-12-10"
-      },
-      {
-        "benchmark": "MacroscopeBench",
-        "metric": "precision_pct_high",
-        "value": 90.0,
-        "url": "https://macroscope.com/benchmark",
-        "checked": "2026-12-10"
-      },
-      {
-        "benchmark": "MacroscopeBench",
-        "metric": "recall_pct_high",
-        "value": 77.4,
-        "url": "https://macroscope.com/benchmark",
-        "checked": "2026-12-10"
+        "checked": "2026-12-13"
       }
     ],
     "gaps": [
-      "Terminal-Bench 4.1 publishes max effort only for gpt-6.3-astra, not high",
-      "CodeReviewBench and Vectara Hallucination Leaderboard do not list gpt-6.3-astra",
-      "METR Time Horizon v1.1 does not cover gpt-6.3-astra"
+      "MacroscopeBench does not list gpt-6.3-astra; 83.2 overall, 90.0% precision and 77.4% recall are GPT-6.2 Astra high effort",
+      "ARC-AGI-2 95.8% and ARC-AGI-3 Standard 70.3% are not published for gpt-6.3-astra; the leaderboard links those scores to /results/openai-gpt-6-2-astra",
+      "AA Intelligence Index 64 is max and 62 is xhigh; the high row records 61 only",
+      "Terminal-Bench 4.1 publishes max effort only for gpt-6.3-astra (68.2% +/- 2.1% under Codex), not high",
+      "CodeReviewBench leaderboard and Vectara Hallucination Leaderboard do not list gpt-6.3-astra",
+      "METR Time Horizon v1.1 does not cover gpt-6.3-astra",
+      "AA-Omniscience v1.1 on the model page is given for persistent, not high"
     ],
     "status": "current"
   },

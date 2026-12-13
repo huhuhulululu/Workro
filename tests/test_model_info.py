@@ -453,6 +453,42 @@ class TestModelInfoCatalog(unittest.TestCase):
             ),
         )
 
+    def test_gpt_6_3_astra_evidence_is_not_copied_from_gpt_6_2(self) -> None:
+        entries = validate_model_info_catalog(CATALOG_PATH)
+        stolen = {
+            ("ARC-AGI-2", 95.8),
+            ("ARC-AGI-3", 70.3),
+            ("MacroscopeBench", 83.2),
+            ("MacroscopeBench", 90.0),
+            ("MacroscopeBench", 77.4),
+        }
+        by_effort = {
+            entry["effort"]: entry
+            for entry in entries
+            if entry.get("model") == "gpt-6.3-astra"
+        }
+        self.assertEqual(set(by_effort), {"high", "xhigh"})
+        expected = {
+            "xhigh": ("intelligence_index_xhigh", 62),
+            "high": ("intelligence_index_high", 61),
+        }
+        for effort, (metric, value) in expected.items():
+            evidence = by_effort[effort]["evidence"]
+            self.assertEqual(
+                [(item["benchmark"], item["metric"], item["value"]) for item in evidence],
+                [("Artificial Analysis Intelligence Index", metric, value)],
+            )
+            self.assertFalse(stolen & {(item["benchmark"], item["value"]) for item in evidence})
+            gap_text = "\n".join(by_effort[effort]["gaps"])
+            self.assertIn("openai-gpt-6-2-astra", gap_text)
+            self.assertIn("GPT-6.2 Astra high effort", gap_text)
+            self.assertIn("not published for gpt-6.3-astra", gap_text)
+        docs = DOCS_PATH.read_text(encoding="utf-8")
+        for borrowed in ("95.8", "70.3", "83.2", "90.0", "77.4"):
+            self.assertNotIn(borrowed, docs)
+        self.assertIn("智能 62", docs)
+        self.assertIn("智能 61", docs)
+
     def test_docs_switch_astra_mentions_to_gpt_6_3(self) -> None:
         for rel in ("docs/model-info.md", "docs/quickstart.md"):
             text = (REPO_ROOT / rel).read_text(encoding="utf-8")

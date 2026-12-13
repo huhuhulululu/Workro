@@ -1,6 +1,6 @@
 # 模型能力公开目录
 
-> 结构化目录见 `catalog/model-info.json`；本表公开数值均于 **2026-12-10** 逐站核验，仅保留公开页面当前直接可见且对应明确型号与思考档的数值（其余一律归入 JSON 的 `gaps`）。可路由思考档与 Workro 路由配置一致（`low` / `medium` / `high` / `xhigh`）；不含私有订阅额度、内部通道或自测胜率。
+> 结构化目录见 `catalog/model-info.json`；本表公开数值均于 **2026-12-10** 逐站核验，仅保留公开页面当前直接可见且对应明确型号与思考档的数值（其余一律归入 JSON 的 `gaps`）。`gpt-6.3-astra` 两条于 **2026-12-13** 按型号页与榜单复核，缺榜指标只写入 `gaps`，不沿用其他型号的分数。可路由思考档与 Workro 路由配置一致（`low` / `medium` / `high` / `xhigh`）；不含私有订阅额度、内部通道或自测胜率。
 >
 > **配置对齐说明**：路由示例配置（`config/routing.json`）中的模型名与思考档已与 `catalog/model-info.json` 统一（各条 `ratings[].source` 直接引用对应目录条目 `catalog/model-info.json#<model>/<effort>`），策略校验（`policy.validate_routing_catalog`）与启动只读预检（`route.preflight_lanes_config`）会以 `ratings[].model` 核对 `catalog/model-info.json` 并拒绝不在目录中的已评级模型（`rated_model_not_in_catalog`）。若底层工作进程 CLI 需要额外后缀或分组参数（如 `example-model-high`、`group/example`），请在评级中使用可选 `launch_model` 而不要改动目录 `model`；形态约束、全链路拒派规则与目录预检排障见 [operator-guide.md](operator-guide.md)。
 
@@ -19,8 +19,8 @@
 
 | 型号与思考档 | 状态 | 一句话定位 | 适合任务 | 避免任务 | 公开依据（2026-12-10） |
 |---|---|---|---|---|---|
-| `gpt-6.3-astra` / `xhigh` | `current` | 高难逻辑校验与高推理审计档，由 AA 62 与 ARC-AGI-2/3 支撑；代码审查精度从 `high` 外推 | `review`, `diagnose`, `block_impl` | `bounded_fix`, `replay` | [AA 型号页](https://artificialanalysis.ai/models/gpt-6-3-astra) 智能 62；[ARC-AGI-2](https://arcprize.org/leaderboard) 95.8% / [ARC-AGI-3 Standard](https://arcprize.org/leaderboard) 70.3%（页未标思考档） |
-| `gpt-6.3-astra` / `high` | `current` | 低噪音代码审查门与对抗方案复核 | `review`, `review_std`, `diagnose` | `bounded_fix`, `replay` | [AA 型号页](https://artificialanalysis.ai/models/gpt-6-3-astra) 智能 60；[MacroscopeBench](https://macroscope.com/benchmark) 83.2（P 90.0%/R 77.4%） |
+| `gpt-6.3-astra` / `xhigh` | `current` | 高推理审计档，由该档 AA 智能指数 62 支撑；代码审查精度与 ARC-AGI 尚未公布，审查与成块实现属外推 | `review`, `diagnose`, `block_impl` | `bounded_fix`, `replay` | [AA 型号页](https://artificialanalysis.ai/models/gpt-6-3-astra) 智能 62（xhigh，2026-12-13）；ARC-AGI 与 MacroscopeBench 未见该型号（见 `gaps`） |
+| `gpt-6.3-astra` / `high` | `current` | 审查与诊断档，由该档 AA 智能指数 61 支撑；公开代码审查精确率与召回率尚未公布 | `review`, `review_std`, `diagnose` | `bounded_fix`, `replay` | [AA 型号页](https://artificialanalysis.ai/models/gpt-6-3-astra) 智能 61（high，2026-12-13）；MacroscopeBench 未见该型号（见 `gaps`） |
 | `gpt-6.2-sol` / `high` | `current` | 主力低误报 PR 审查门，精度与开销均衡 | `review`, `review_std`, `diagnose` | `block_impl`, `replay` | [AA 型号页](https://artificialanalysis.ai/models/gpt-6-2-sol) 智能 55；[MacroscopeBench](https://macroscope.com/benchmark) 81.7（P 91.6%/R 73.8%/信噪比 3.2） |
 | `gpt-6.2-sol` / `medium` | `current` | 较低思考深度的常规审查档，由 AA 智能 52 支撑；审查精度从 `high` 外推 | `review_std`, `review`, `diagnose` | `block_impl`, `implement` | [AA 型号页](https://artificialanalysis.ai/models/gpt-6-2-sol) 智能 52（MacroscopeBench 仅列 `high` 档） |
 | `gpt-6.1-sol` / `high` | `deprecated` | 被 `gpt-6.2-sol` 取代的前代低误报审查型号 | `review`, `review_std` | `block_impl`, `implement` | [CodeReviewBench](https://codereviewbench.com/leaderboard) F2 37.5 / P 92.8% / R 32.6%（AA 已标废弃） |
@@ -55,16 +55,16 @@
 | `block_impl`（>350 行成块实现） | `gemini-4-carbon` / `high` | `gemini-4-neon` / `xhigh` | [TB 4.1](https://www.tbench.ai/) 64.5% / 61.2%、AA 智能 60 / 62、ARC-AGI-3 Standard 65.1% |
 | `implement`（一般实现） | `gemini-4-neon` / `high` | `gemini-4-carbon` / `high` | AA 智能 60 / 60、MacroscopeBench 80.2、TB 4.1 64.5% |
 | `bounded_fix`（≤350 行有界修改） | `gemini-4-carbon` / `medium` | `grok-4.7` / `xhigh` | `gemini-4-carbon/medium` AA 智能 58（适配从 `high` 外推）；`grok-4.7/xhigh`（AA 35）与 `composer-2.5/high`（无保留证据）作低优先级外推备选 |
-| `review`（高风险 / 独立审查） | `gpt-6.3-astra` / `high` | `claude-fable-5-2` / `xhigh` | MacroscopeBench `gpt-6.3-astra` 83.2（P 90.0%/R 77.4%）低误报；`claude-fable-5-2` 78.5（P 88.8%/R 70.4%）作异族双审，`claude-opus-5-5` 离线 F2 35.1 / P 75.3% 作次选 |
+| `review`（高风险 / 独立审查） | `gpt-6.3-astra` / `high` | `claude-fable-5-2` / `xhigh` | `gpt-6.3-astra/high` 仅有 AA 智能 61；MacroscopeBench 尚未公布该型号的精确率与召回率（见 `gaps`）。`claude-fable-5-2` 78.5（P 88.8%/R 70.4%）作异族双审，`claude-opus-5-5` 离线 F2 35.1 / P 75.3% 作次选 |
 | `review_std`（常规标准审查） | `gpt-6.2-sol` / `high` | `gemini-4-neon` / `high` | MacroscopeBench `gpt-6.2-sol` 81.7（P 91.6%/信噪比 3.2）低噪音；`gemini-4-neon` 80.2（P 86.0%/R 75.2%）作异族备选 |
-| `diagnose`（只读诊断与排障） | `gpt-6.3-astra` / `xhigh` | `claude-fable-5-2` / `xhigh` | `gpt-6.3-astra` AA 62 / ARC-AGI-2 95.8% / ARC-AGI-3 Standard 70.3%；`claude-fable-5-2` AA 62 / ARC-AGI-3 Standard 81.2% |
+| `diagnose`（只读诊断与排障） | `gpt-6.3-astra` / `xhigh` | `claude-fable-5-2` / `xhigh` | `gpt-6.3-astra/xhigh` 仅有 AA 智能 62；ARC-AGI-2/3 尚未公布该型号（见 `gaps`）。`claude-fable-5-2` AA 62 / ARC-AGI-2 93.8% / ARC-AGI-3 Standard 81.2% |
 | `host_accept` / `merge` / `replay` | 确定性命令 / 宿主验证 | — | 依赖机器验收与回放脚本，不按前沿模型能力榜分派 |
 
 ## 三、暂无公开证据或未覆盖的维度清单
 
 1. **仅存在于脚本渲染图表的榜单已移出 `evidence`**：Artificial Analysis Coding Agent Index、AA-Omniscience 指数与子项及 `composer-2.5` 的 CAI v2 / Terminal-Bench v2 均仅存于前端脚本图表中，未在静态公开页面文本列出，已全部移入对应条目的 `gaps`。`grok-4.7/high` 与 `composer-2.5/high` 当前无保留公开榜数值。
 2. **DesignArena 迁移与失配**：`designarena.ai` 已重定向至 `intelligence.ai`，主榜不再展示 Elo，移动端榜单数值与旧录不符且未拆分思考档，`data-viz` 路径跳至 Website HTML 榜无数据可视化排名，原全部 Elo 已移入 `gaps`。
-3. **ARC-AGI 思考档与评测列说明**：[ARC-AGI 榜单](https://arcprize.org/leaderboard)未标注思考档（每个型号仅记于一条目并在 `gaps` 注明）；ARC-AGI-3 仅录官方 **Standard** 列（81.2% / 70.3% / 65.1% / 1.8%），Provider adapter 列（97.7% / 100.0% / 99.1% / 10.0%）仅在 `gaps` 说明。
+3. **ARC-AGI 思考档与评测列说明**：[ARC-AGI 榜单](https://arcprize.org/leaderboard)未标注思考档（每个已上榜型号仅记于一条目并在 `gaps` 注明）。`gpt-6.3-astra` 不在榜，不录分数。文档表内仍录 Standard 列的型号为 claude-fable-5-2 81.2%、gemini-4-carbon 65.1%、grok-4.7 1.8%；其 Provider adapter 列（97.7% / 99.1% / 10.0%）仅在 `gaps` 说明。
 4. **CodeReviewBench 实盘榜与思考档缺口**：`/leaderboard` 静态页仅展示离线 harness 榜（未拆分思考档）；实盘采纳率（`applied`）由前端脚本从 `/api/live.json` 加载且无思考档拆分，已移入 `gaps`。
 5. **Vectara 单档与 METR 停更**：[Vectara](https://github.com/vectara/hallucination-leaderboard) 仅录单档 `claude-opus-5-5`（9.9%，仅记于 `xhigh`）；[METR Time Horizon v1.1](https://metr.org/time-horizons/) 已停更，未覆盖现役型号。
 
