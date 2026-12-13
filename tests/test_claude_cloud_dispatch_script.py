@@ -22,7 +22,14 @@ with record.open('w', encoding='utf-8') as stream:
     json.dump({'args': sys.argv[1:], 'cwd': os.getcwd(), 'env': sorted(os.environ), 'pid': os.getpid(),
                'shell': os.environ.get('SHELL')}, stream)
 if mode == 'no-id':
-    print('synthetic diagnostic', file=sys.stderr)
+    for number in range(25):
+        print(f'fixture line {number:02d}', file=sys.stderr)
+    print('\\x1b[31msynthetic diagnostic\\x1b[0m', file=sys.stderr)
+    print('API key ' + 'sk' + '-ant-fixture-stand-in', file=sys.stderr)
+    print('request failed with Bearer fixture-bearer-value', file=sys.stderr)
+    print('USER=fixture-environment-user', file=sys.stderr)
+    field = 'password'
+    print('response ' + json.dumps({field: 'fixture-quoted-value'}), file=sys.stderr)
     sys.exit(1)
 if mode in ('hang', 'trailing-csi', 'trailing-csi-text', 'ignore-hup-hang'):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -136,7 +143,9 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         fake_cli.write_text(
             f"#!{sys.executable}\n"
             "import json, os, sys\n"
-            f"open({str(baked_record)!r}, 'w', encoding='utf-8').write(json.dumps({{'cwd': os.getcwd()}}))\n"
+            f"open({str(baked_record)!r}, 'w', encoding='utf-8').write(json.dumps("
+            "{'cwd': os.getcwd(), 'user': os.environ.get('USER'), "
+            "'anthropic': [key for key in os.environ if key.startswith('ANTHROPIC_')]}))\n"
             "sys.stderr.write('\\x1b[32mhttps://claude.' + 'ai/code/session-fixture\\x1b[0m')\n"
             "sys.stderr.flush()\n",
             encoding="utf-8",
@@ -146,6 +155,7 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         parent_env = {
             "PATH": os.pathsep.join((str(bin_dir), str(Path(sys.executable).parent), os.defpath)),
             "HOME": str(root),
+            "USER": "fixture-user",
             "WORKRO_CONFIG_DIR": str(operator_cfg),
             anthropic_key: "synthetic-placeholder",
         }
@@ -157,7 +167,9 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
             cwd=root, env=child_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(baked_record.read_text(encoding="utf-8"))["cwd"], str(checkout_a))
+        self.assertEqual(json.loads(baked_record.read_text(encoding="utf-8")), {
+            "cwd": str(checkout_a), "user": "fixture-user", "anthropic": [],
+        })
         self.assertEqual(
             json.loads(result.stdout),
             {"ok": True, "lane": "claude-cloud", "dispatch_id": "session-fixture",
@@ -171,11 +183,19 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertFalse(self.record.exists())
 
-    def test_no_session_id_is_before_submit_exit(self):
+    def test_no_session_id_is_before_submit_exit_with_redacted_stderr_tail(self):
         result = self.dispatch(FAKE_MODE="no-id")
         self.assertEqual(result.returncode, 16)
         self.assertEqual(result.stdout, "")
-        self.assertNotIn("synthetic diagnostic", result.stderr)
+        self.assertIn("no unique session ID", result.stderr)
+        self.assertIn("synthetic diagnostic", result.stderr)
+        self.assertIn("fixture line 10", result.stderr)
+        self.assertNotIn("fixture line 09", result.stderr)
+        self.assertEqual(len(result.stderr.splitlines()), 22)
+        self.assertEqual(result.stderr.count("[redacted]"), 4)
+        for hidden in ("\x1b", "ant-fixture-stand-in", "fixture-bearer-value",
+                       "fixture-environment-user", "fixture-quoted-value"):
+            self.assertNotIn(hidden, result.stderr)
 
     def test_captures_ansi_terminated_id_without_newline_while_cli_runs(self):
         start = time.monotonic()

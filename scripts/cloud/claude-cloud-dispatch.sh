@@ -73,8 +73,36 @@ if model.removesuffix("[1m]") in {"sonnet", "opus", "haiku", "opusplan"}:
 session = re.compile(rb"(?:https://claude\.ai/code/|\bsession[ _-]?id[\"']?\s*[:=]\s*[\"']?)"
                      rb"([a-z0-9][a-z0-9._-]{0,127})(?=[^a-z0-9._-])", re.I)
 ansi = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+terminal_escape = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)|" + ansi.pattern)
+pem_block = re.compile(r"-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)", re.S)
+credential_line = re.compile(
+    r'''\b[A-Z_][A-Z0-9_]*\s*=|["'][A-Z_][A-Z0-9_]*["']\s*:'''
+    r'''|(?i:\b(?:token|secret|password|passwd|private[ _-]?key|api[ _-]?key|access[ _-]?key|'''
+    r'''auth(?:orization)?|credential|cookie|session[ _-]?id)["']?\s*[:=])'''
+)
+secret_shape = re.compile(
+    r"(?i:\b(?:https?|ssh|git|ftp|sftp|file)://\S+|\b(?:bearer|basic|token)\s+[\w.+/=-]+)"
+    r"|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|AIza)[\w-]+"
+    r"|\beyJ[\w-]+\.[\w-]+(?:\.[\w-]*)?"
+    r"|[A-Za-z0-9_+/-]{32,}={0,2}"
+)
 proc, master, ids, output = None, None, set(), b""
-interrupted = False
+interrupted = output_truncated = False
+
+
+def print_cli_tail(raw, truncated):
+    if truncated:
+        # The buffer may start inside a credential or terminal escape.
+        raw = raw.partition(b"\n")[2]
+    text = terminal_escape.sub(b"", raw).decode("utf-8", errors="replace")
+    text = pem_block.sub("[redacted]", text)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if lines:
+        print("claude-cloud: recent Claude CLI output", file=sys.stderr)
+    for line in lines[-20:]:
+        line = "".join(char for char in line if char.isprintable() or char == "\t")
+        safe = "[redacted]" if credential_line.search(line) else secret_shape.sub("[redacted]", line)
+        print(f"  {safe[:240]}", file=sys.stderr)
 
 
 def stop_group(child):
@@ -140,6 +168,7 @@ try:
             if exc.errno != errno.EIO:
                 raise
             chunk = b""
+        output_truncated |= len(output) > 8192
         output = output[-8192:] + chunk
         visible = ansi.sub(b" ", output)
         if not chunk:
@@ -157,6 +186,7 @@ finally:
     if not stop_group(proc):
         fail(1, "could not stop Claude CLI process group")
 if len(ids) != 1:
+    print_cli_tail(output, output_truncated)
     fail(16, "no unique session ID")
 print(json.dumps(dict(ok=True, lane="claude-cloud", dispatch_id=ids.pop().decode(), branch=branch, url=None)))
 PY
