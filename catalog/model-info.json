@@ -200,6 +200,65 @@
   {
     "family": "openai",
     "vendor": "OpenAI",
+    "model": "gpt-6.3-astra",
+    "effort": "xhigh",
+    "positioning": "Hard logical verification and high-reasoning audit tier backed by the Artificial Analysis Intelligence Index",
+    "best_for": [
+      "review",
+      "diagnose",
+      "block_impl"
+    ],
+    "avoid_for": [
+      "bounded_fix",
+      "replay"
+    ],
+    "evidence": [
+      {
+        "benchmark": "Artificial Analysis Intelligence Index",
+        "metric": "intelligence_index_xhigh",
+        "value": 62,
+        "url": "https://artificialanalysis.ai/models/gpt-6-3-astra",
+        "checked": "2026-12-13"
+      }
+    ],
+    "gaps": [
+      "The gpt-6.3-astra CodeReviewBench model-level result is recorded in the high entry's gaps and has no published effort tier.",
+      "Review and block_impl are routing choices without tier-specific public review or terminal benchmark evidence recorded here."
+    ],
+    "status": "current"
+  },
+  {
+    "family": "openai",
+    "vendor": "OpenAI",
+    "model": "gpt-6.3-astra",
+    "effort": "high",
+    "positioning": "Independent code review and adversarial design review tier backed by the Artificial Analysis Intelligence Index",
+    "best_for": [
+      "review",
+      "review_std",
+      "diagnose"
+    ],
+    "avoid_for": [
+      "bounded_fix",
+      "replay"
+    ],
+    "evidence": [
+      {
+        "benchmark": "Artificial Analysis Intelligence Index",
+        "metric": "intelligence_index_high",
+        "value": 61,
+        "url": "https://artificialanalysis.ai/models/gpt-6-3-astra",
+        "checked": "2026-12-13"
+      }
+    ],
+    "gaps": [
+      "CodeReviewBench (https://codereviewbench.com/leaderboard, checked 2026-12-13) lists a gpt-6.3-astra model-level result of F2 61.3, precision 74.2%, and recall 58.8% without an effort tier."
+    ],
+    "status": "current"
+  },
+  {
+    "family": "openai",
+    "vendor": "OpenAI",
     "model": "gpt-6.2-astra",
     "effort": "xhigh",
     "positioning": "Hard logical verification and high-reasoning audit tier backed by AA (62) and ARC-AGI-2/3; code-review precision is extrapolated from high effort",
@@ -245,7 +304,7 @@
       "AA-Omniscience exact per-effort non-hallucination percentage for xhigh not directly verified on public text",
       "Using xhigh for review and block_impl is an extrapolation from high-effort MacroscopeBench and max-effort Terminal-Bench"
     ],
-    "status": "current"
+    "status": "deprecated"
   },
   {
     "family": "openai",
@@ -297,7 +356,7 @@
       "CodeReviewBench and Vectara Hallucination Leaderboard do not list gpt-6.2-astra",
       "METR Time Horizon v1.1 does not cover gpt-6.2-astra"
     ],
-    "status": "current"
+    "status": "deprecated"
   },
   {
     "family": "openai",

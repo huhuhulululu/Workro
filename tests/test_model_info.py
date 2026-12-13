@@ -6,6 +6,7 @@ import copy
 from datetime import date, datetime, timedelta, timezone
 import json
 import math
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -13,6 +14,9 @@ import unittest
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
+from tests._helpers_route import ROUTE_NOW, account, build_env, lane, node_data, rating, verified_writer
+from workro.policy import load_catalog_models
+from workro.route import ALLOWED_RISKS, route
 from workro.schema import unique_object
 
 
@@ -329,6 +333,49 @@ class TestModelInfoCatalog(unittest.TestCase):
             observed_kinds.update(entry["avoid_for"])
         self.assertEqual(observed_kinds, ALLOWED_TASK_KINDS)
 
+    def test_catalog_rated_tasks_have_coverage_at_each_risk_tier(self) -> None:
+        for entry in validate_model_info_catalog(CATALOG_PATH):
+            model, effort, family = entry["model"], entry["effort"], entry["family"]
+            source = f"catalog/model-info.json#{model}/{effort}"
+            agent = "codex" if family == "openai" else "agent-a"
+            ratings = [
+                rating(
+                    f"rating-{task_type}", task_type=task_type, agent=agent,
+                    family=family, group=family, model=model, effort=effort, source=source,
+                )
+                for task_type in entry["best_for"]
+            ]
+            config, snapshot = build_env(
+                ratings,
+                [lane("local-a", agent=agent)],
+                [account("acct-a1", lane=agent, family=family, group=family)],
+            )
+            writer = verified_writer("google" if family == "openai" else "openai")
+            # A scalar routing effort applies to every risk tier for the rated task.
+            for task_type in entry["best_for"]:
+                for risk in sorted(ALLOWED_RISKS):
+                    with self.subTest(model=model, effort=effort, task_type=task_type, risk=risk):
+                        node = {
+                            "id": "node-a", "type": task_type, "risk": risk, "stage": "work",
+                            "repo": "org-a/repo-open", "writer": writer, "data": node_data(),
+                        }
+                        result = route(node, config, snapshot, ROUTE_NOW, required_reviewer_families=1)
+                        self.assertEqual((result["model"], result["effort"]), (model, effort), result)
+                        self.assertEqual(result["decided_by"]["source"], source)
+
+    def test_gpt_6_3_astra_is_rated(self) -> None:
+        model = "gpt-6.3-astra"
+        self.assertIn(model, load_catalog_models(CATALOG_PATH) or ())
+        task_types_by_effort = {
+            entry["effort"]: set(entry["best_for"])
+            for entry in validate_model_info_catalog(CATALOG_PATH)
+            if entry["model"] == model and entry["status"] == "current"
+        }
+        self.assertEqual(task_types_by_effort, {
+            "high": {"review", "review_std", "diagnose"},
+            "xhigh": {"review", "diagnose", "block_impl"},
+        })
+
     def test_docs_mentions_catalog_path_and_not_config_path(self) -> None:
         text = validate_model_info_docs(DOCS_PATH)
         self.assertIn("catalog/model-info.json", text)
@@ -342,7 +389,7 @@ class TestModelInfoCatalogNegative(unittest.TestCase):
         return copy.deepcopy(validate_model_info_catalog(CATALOG_PATH))
 
     def _write_temp_catalog(self, tmpdir: str, payload: Any) -> Path:
-        target = Path(tmpdir) / "catalog" / "model-info.json"
+        target = Path(os.path.realpath(tmpdir)) / "catalog" / "model-info.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return target
@@ -458,7 +505,7 @@ class TestModelInfoCatalogNegative(unittest.TestCase):
 
     def test_rejects_docs_with_legacy_config_path_or_missing_catalog_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            docs_file = Path(tmpdir) / "model-info.md"
+            docs_file = Path(os.path.realpath(tmpdir)) / "model-info.md"
             docs_file.write_text("See config/model-info.json and catalog/model-info.json\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "legacy config/model-info.json"):
                 validate_model_info_docs(docs_file)
