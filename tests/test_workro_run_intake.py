@@ -962,6 +962,22 @@ class WorkroRunReviewFallbackRealStackTests(unittest.TestCase):
         pr_out = json.loads(proc.stdout)
         self.assertTrue(pr_out.get("opened") or pr_out.get("ok") or pr_out.get("pr_url"))
 
+    def test_real_stack_accepts_review_with_private_writer_worktree(self) -> None:
+        # Exercise macOS-style worktree paths without creating anything outside the fixture.
+        self.writer_wt = self.tmp / "private" / "writer-wt"
+        self.writer_wt.parent.mkdir()
+        self._setup_real_stack()
+
+        proc = self._run_real_driver(run_id="c2-private")
+
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+        self.assertTrue(self.gh_log.exists())
+        run_dir = self.state_dir / "runs" / "c2-private"
+        handover = (run_dir / "c2-private-rev-handover.json").read_text(encoding="utf-8")
+        spec = (run_dir / "c2-private-rev-spec.md").read_text(encoding="utf-8")
+        self.assertNotIn(str(self.writer_wt), handover)
+        self.assertIn(str(self.writer_wt), spec)
+
     def test_real_stack_missing_report_path_without_verdict_file_fails_invalid_report_file(self) -> None:
         self._setup_real_stack(verdict_mode="missing", include_report_path=False)
         proc = self._run_real_driver(run_id="c2-miss")

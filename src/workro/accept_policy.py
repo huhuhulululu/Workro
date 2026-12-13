@@ -460,7 +460,8 @@ def _reject_review(history, review, reason):
                             **{key: submit[key] for key in ("attempt", "fence") if key in submit}})
 
 
-def review_revision(history, state_path, state, stem, binding, target, *, writer, handed_at, data_level,
+def review_revision(history, state_path, state, stem, binding, target, *, writer, writer_worktree,
+                    handed_at, data_level,
                     goal, allowed_files, verify_commands, drive, deadline, task_context, time_left, budget):
     """Drive and evaluate the current revision's review slots against a shared binding."""
     from . import dispatch, exec_local
@@ -490,7 +491,8 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
 
         def spec(attempt, placement):
             path = exec_local.verdict_path_for(state_dir, review, review, attempt)
-            return (f"Goal: Review {target} and write 5-key verdict json to {path}.\n{rubric}"
+            spec_target = f"{target} in {writer_worktree}" if writer_worktree else target
+            return (f"Goal: Review {spec_target} and write 5-key verdict json to {path}.\n{rubric}"
                     f"Allowed files: {', '.join(allowed_files)}\nDeadline: {budget(placement)}\n"
                     f"Task acceptance instructions:\n{goal}\nVerification commands:\n" + "\n".join(verify_commands) + "\n")
 
