@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat
@@ -6537,55 +6538,124 @@ class AgyCloudPrefetchAndZeroOrphansTests(CliFlowMixin, unittest.TestCase):
         self.assertTrue(child_path_dirty.is_dir())
 
     def test_agy_key_driver_finite_max_wall_s_kills_trap_term_pgroup(self) -> None:
+        import signal
+
         repo_root = Path(__file__).resolve().parent.parent
         driver = repo_root / "vendor" / "legacy" / "scripts" / "cloud" / "agy-key-driver.exp"
         manifest = repo_root / "vendor" / "legacy" / "manifest.d" / "scripts__cloud__agy-key-driver.exp.md"
         driver_text = driver.read_text(encoding="utf-8")
-        self.assertNotIn("set timeout -1", driver_text)
+        self.assertNotRegex(driver_text, r"(?m)^\s*set\s+timeout\s+-1\b")
         manifest_text = manifest.read_text(encoding="utf-8")
         self.assertIn("共 4 处", manifest_text)
         self.assertIn("max-wall-s", manifest_text)
 
         task_dir = self.root / "driver-task"
         task_dir.mkdir()
-        pid_file = task_dir / "grandchild.pid"
+        pid_file = task_dir / "fixture-pids"
+        pending_pid_file = shlex.quote(str(pid_file.with_suffix(".tmp")))
         run_script = task_dir / "run_trap_term.sh"
         run_script.write_text(
             "#!/bin/bash\n"
             "trap '' TERM\n"
             "(\n"
             "  trap '' TERM\n"
-            f"  printf '%s\\n' \"$$\" > {pid_file}\n"
             "  while true; do sleep 1; done\n"
             ") &\n"
+            # macOS Bash 3.2 supports $! but does not define BASHPID.
+            f"printf '%s %s\\n' \"$$\" \"$!\" > {pending_pid_file}\n"
+            f"mv {pending_pid_file} {shlex.quote(str(pid_file))}\n"
             "echo 'esc to cancel'\n"
             "while true; do sleep 1; done\n",
             encoding="utf-8",
         )
         run_script.chmod(0o700)
 
-        # Invalid max_wall_s rejected with exit 64.
-        for bad_wall in ("0", "-1", "abc"):
-            with self.subTest(bad_wall=bad_wall):
-                bad_p = subprocess.run(
-                    ["expect", "-f", str(driver), "--", str(task_dir), str(run_script), "", "READY", "1", "1", bad_wall],
-                    capture_output=True, text=True, timeout=10, check=False,
-                )
-                self.assertEqual(bad_p.returncode, 64, bad_p.stderr)
+        expect = shutil.which("expect")
+        if expect:
+            argv = [expect, "-f", str(driver), "--", str(task_dir), str(run_script), "", "READY", "1", "1"]
+            for bad_wall in ("0", "-1", "abc"):
+                with self.subTest(bad_wall=bad_wall):
+                    bad_p = subprocess.run([*argv, bad_wall], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(bad_p.returncode, 64, bad_p.stderr)
 
-        # Finite max_wall_s=2 kills the entire trap-TERM process group and exits 124.
-        proc = subprocess.Popen(
-            ["expect", "-f", str(driver), "--", str(task_dir), str(run_script), "", "READY", "1", "1", "2"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
-        )
-        self._spawned_pgids.append(proc.pid)
-        out, err = proc.communicate(timeout=15)
-        self.assertEqual(proc.returncode, 124, f"stdout={out!r} stderr={err!r}")
+            proc = subprocess.Popen(
+                [*argv, "2"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+            )
+            self._spawned_pgids.append(proc.pid)
+            out, err = proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 124, f"stdout={out!r} stderr={err!r}")
+        else:
+            import pty
+
+            self.assertIn("set max_wall_s 5400", driver_text)
+            self.assertRegex(
+                driver_text,
+                r"if \{!\[regexp \{\^\[1-9\]\[0-9\]\*\$\} \$max_wall_s\] \|\| \$max_wall_s > 86400\} \{[^}]*exit 64",
+            )
+            self.assertIn("set deadline [expr {$start_epoch + $max_wall_s}]", driver_text)
+            self.assertIn("set child_pid [exp_pid]", driver_text)
+            self.assertIn("set timeout [expr {$enter_wait < $rem ? $enter_wait : $rem}]", driver_text)
+            self.assertRegex(
+                driver_text,
+                r"while \{1\} \{\s*set rem \[enforce_wall_deadline \$deadline \$max_wall_s \$child_pid\]\s*set timeout \$rem",
+            )
+            self.assertRegex(
+                driver_text,
+                r'if \{\$rem <= 0\} \{\s*kill_child_pgroup \$pgid\s*send_error [^\n]+\n\s*exit 124',
+            )
+            term = "catch {exec -- /bin/kill -TERM -- -$pgid}"
+            kill = "catch {exec -- /bin/kill -KILL -- -$pgid}"
+            self.assertRegex(driver_text, rf"(?s)proc kill_child_pgroup \{{pgid\}} .*{re.escape(term)}.*{re.escape(kill)}")
+
+            master, slave = pty.openpty()
+            try:
+                try:
+                    # start_new_session calls setsid before exec, as a PTY spawn does.
+                    proc = subprocess.Popen([str(run_script)], stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+                finally:
+                    os.close(slave)
+                try:
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        if pid_file.is_file():
+                            break
+                        time.sleep(0.01)
+                    leader_pid, child_pid = map(int, pid_file.read_text(encoding="utf-8").split())
+                    self.assertEqual(leader_pid, proc.pid)
+                    self.assertNotEqual(child_pid, leader_pid)
+                    self.assertEqual(os.getpgid(child_pid), proc.pid)
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        proc.wait(timeout=0.2)
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        proc.wait(timeout=0.2)
+                    self.assertEqual(os.getpgid(child_pid), proc.pid)
+                finally:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=5)
+                self.assertEqual(proc.returncode, -signal.SIGKILL)
+            finally:
+                os.close(master)
+
         self.assertTrue(pid_file.is_file(), "trap-TERM grandchild should have started")
-        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
-        self._spawned_pids.append(grandchild_pid)
+        leader_pid, child_pid = map(int, pid_file.read_text(encoding="utf-8").split())
+        self.assertNotEqual(leader_pid, child_pid)
         with self.assertRaises(ProcessLookupError):
-            os.kill(grandchild_pid, 0)
+            os.kill(leader_pid, 0)
+        # An orphaned child may remain a zombie until the host's init reaps it.
+        deadline = time.monotonic() + 2
+        while True:
+            child_status = subprocess.run(["ps", "-o", "stat=", "-p", str(child_pid)], capture_output=True, text=True)
+            self.assertIn(child_status.returncode, (0, 1), child_status.stderr)
+            state = child_status.stdout.strip()
+            if not state or state.startswith("Z"):
+                break
+            if time.monotonic() >= deadline:
+                self.fail(f"trap-TERM child {child_pid} survived cleanup in state {state!r}")
+            time.sleep(0.01)
 
 
 if __name__ == "__main__":
