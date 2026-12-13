@@ -1601,10 +1601,8 @@ class RouteBoundaryTest(unittest.TestCase):
 
         lanes = json.loads(Path("config/lanes.json").read_text())["lanes"]
         by_id = {lane["id"]: lane for lane in lanes}
-        self.assertIn("agy-claude", by_id)
-        self.assertEqual(by_id["agy-claude"]["agent"], "claude")
-        self.assertEqual(by_id["agy-claude"]["account_lane"], "agy")
-        self.assertEqual(by_id["agy-claude"]["status"], "entry_present_unprobed")
+        for retired in ("codex-local", "agy-claude", "claude-local", "cursor-cloud"):
+            self.assertNotIn(retired, by_id)
         self.assertIn("claude-cloud", by_id)
         self.assertEqual(by_id["claude-cloud"]["status"], "stopped")
         self.assertIn("gemini-app", by_id)

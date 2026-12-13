@@ -69,8 +69,14 @@ REQUIRED_MANIFEST_ENV_VARS = (
     "WORKRO_CURSOR_API_KEY_FILE",
 )
 _SHARD_HEADING_RE = re.compile(r"^#{1,6}\s+")
-_SHARD_PATH_HEADING_RE = re.compile(r"^#{1,6}\s+`(vendor/legacy/[^`]+)`\s*$")
-_SHARD_VENDOR_PATH_RE = re.compile(r"`(vendor/legacy/[^`]+)`")
+DEPLOY_SOURCES = {
+    "scripts/deploy-main.sh": "scripts/deploy-main.sh",
+    "scripts/drift-check.sh": "scripts/drift-check.sh",
+    "scripts/lib/deploy-gate.sh": "scripts/lib/deploy-gate.sh",
+    "scripts/lib/deploy_gate.py": "scripts/lib/deploy-gate.py",
+}
+_SHARD_PATH_HEADING_RE = re.compile(r"^#{1,6}\s+`((?:vendor/legacy|scripts)/[^`]+)`\s*$")
+_SHARD_VENDOR_PATH_RE = re.compile(r"`((?:vendor/legacy|scripts)/[^`]+)`")
 _SHARD_SOURCE_PATH_RE = re.compile(r"^\s*-\s*来源路径[：:]\s*\S", re.MULTILINE)
 _SHARD_SOURCE_COMMIT_RE = re.compile(r"^\s*-\s*来源提交[：:]\s*`[0-9a-f]{40}`\s*$", re.MULTILINE)
 _SHARD_REPO_ORIGINATED_RE = re.compile(r"^\s*-\s*来源路径[：:].*本仓新增", re.MULTILINE)
@@ -79,6 +85,8 @@ _SHARD_REPO_ORIGINATED_RE = re.compile(r"^\s*-\s*来源路径[：:].*本仓新�
 def _mangle_vendor_relpath(vendored_path):
     """Map 'vendor/legacy/a/b/c' to 'a__b__c.md'."""
     prefix = "vendor/legacy/"
+    if vendored_path in DEPLOY_SOURCES:
+        return DEPLOY_SOURCES[vendored_path].replace("/", "__") + ".md"
     if not vendored_path.startswith(prefix):
         raise ValueError(f"vendored path must start with {prefix!r}: {vendored_path!r}")
     rel = vendored_path[len(prefix) :]
@@ -120,7 +128,11 @@ def _collect_manifest_errors(repo_root):
         return errors
 
     # Walk vendor/legacy without following symlinks; reject any symlink anywhere inside.
-    actual = set()
+    actual = set(DEPLOY_SOURCES)
+    for parent in (repo_root / "scripts", repo_root / "scripts/lib"):
+        if parent.is_symlink():
+            errors.append(("symlink", f"deployment directory must not be a symlink: {parent.name}"))
+            return errors
     for dirpath, dirnames, filenames in os.walk(vendor_root, followlinks=False):
         current = Path(dirpath)
         kept_dirs = []
@@ -186,6 +198,11 @@ def _collect_manifest_errors(repo_root):
                 )
             else:
                 rel_path = info["paths"][0]
+                if rel_path in DEPLOY_SOURCES:
+                    lines = shard_text.splitlines()
+                    if (f"- 来源路径：`{DEPLOY_SOURCES[rel_path]}`" not in lines or
+                            "- 来源提交：`3e4fe0b1cb58a6d442e97342179974238cdd1738`" not in lines):
+                        errors.append(("invalid_deploy_source", f"unexpected deployment source for {rel_path}"))
                 if info["first_line_path"] != rel_path:
                     errors.append(
                         (
@@ -347,7 +364,7 @@ def _expected_full_prompt(where, task_body=_SAMPLE_TASK_BODY, task="t1", repo="o
 class VendorLegacySmokeTests(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory(prefix="workro-vendor-smoke-")
-        self.tmp_root = Path(self._td.name)
+        self.tmp_root = Path(os.path.realpath(self._td.name))
         self.fake_home = self.tmp_root / "home"
         self.fake_tmpdir = self.tmp_root / "tmp"
         self.fake_bin = self.tmp_root / "bin"
@@ -1521,8 +1538,19 @@ class VendorLegacySmokeTests(unittest.TestCase):
         tmp_repo = self.tmp_root / f"manifest-case-{name}"
         tmp_vendor = tmp_repo / "vendor" / "legacy"
         shutil.copytree(VENDOR_ROOT, tmp_vendor, symlinks=True)
+        for path in DEPLOY_SOURCES:
+            (tmp_repo / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO_ROOT / path, tmp_repo / path)
         _assert_vendor_manifest_valid(tmp_repo)
         return tmp_repo, tmp_vendor
+
+    def test_d_manifest_deploy_source_mapping(self):
+        repo, vendor = self._copy_vendor_tree_for_manifest_test("deploy-mapping")
+        shard = vendor / "manifest.d/scripts__lib__deploy-gate.py.md"
+        shard.write_text(shard.read_text(encoding="utf-8").replace("deploy-gate.py", "wrong.py"), encoding="utf-8")
+        self.assertIn("invalid_deploy_source", [code for code, _ in _collect_manifest_errors(repo)])
+        (repo / "scripts/deploy-main.sh").unlink()
+        self.assertIn("extra_shard", [code for code, _ in _collect_manifest_errors(repo)])
 
     def test_d_manifest_negative_missing_shard(self):
         tmp_repo, tmp_vendor = self._copy_vendor_tree_for_manifest_test("missing-shard")

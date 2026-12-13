@@ -1,7 +1,7 @@
 {
   "algorithm": "sha256",
   "files": {
-    "vendor/legacy/MANIFEST.md": "9b953ca02d93203f570198fce3cec820226de3601e9a981b677be9dfd50b835c",
+    "vendor/legacy/MANIFEST.md": "6bebed993abb8c074c410a095ef41e6a462719df3756376c4534525327cfb7b0",
     "vendor/legacy/manifest.d/scripts__ci__decide-scope.sh.md": "31b781927df6bdde87a7082422c9c0a09889c1041ab0f9de2f55d9b052589e44",
     "vendor/legacy/manifest.d/scripts__ci__high-risk-paths.txt.md": "445b43a342c878110ac6ed3846abf99f1291c311dc6a2b85d7305a52c69f60d2",
     "vendor/legacy/manifest.d/scripts__cloud__agy-dispatch.sh.md": "07463b8ea46c1cfe3175e91c1209a25918187d4b923ceac00a8193bd50e6a106",
@@ -15,6 +15,8 @@
     "vendor/legacy/manifest.d/scripts__codex-cli__stall-watch.sh.md": "5b8e0ee1d9e1ff79ce4eb515f5a823844d7bbfdc89c47edeeb61a61cdd239b10",
     "vendor/legacy/manifest.d/scripts__codex-utils.sh.md": "ba76e807e7727bbee6025d402a7c756544bb1d2812c1ca9384b74a5e78ef5025",
     "vendor/legacy/manifest.d/scripts__console__instabox-tiers.json.md": "c7ac1decab6c2776c345cafc090019c528adec4ff1fe73cd77e077bfb94880e2",
+    "vendor/legacy/manifest.d/scripts__deploy-main.sh.md": "decb5bc31e002e43dcf29348924b5a1fbeec74ab38eaabdea223a532079c0b3d",
+    "vendor/legacy/manifest.d/scripts__drift-check.sh.md": "340d01b02210ec7c3d5827ead72c20bf56ec4227989790f25c3597cb76ccd8da",
     "vendor/legacy/manifest.d/scripts__grok-cli__audit.sh.md": "0fa5e4036c09bc74cd06446eae77187adcafb69af531cc4d6b527f990200be66",
     "vendor/legacy/manifest.d/scripts__grok-cli__grok-home.sh.md": "fb2a54b18f5de5f57f751b291aa0451b53804431ee9c1c3343233205f6338434",
     "vendor/legacy/manifest.d/scripts__grok-cli__install-sandbox.sh.md": "e9cf051ee942d62fc43cc9751c3e75d6c3aba08769dc7a6bc53ce7bb75093af1",
@@ -23,6 +25,8 @@
     "vendor/legacy/manifest.d/scripts__grok-cli__runner.sh.md": "d2f81725cfcd5d0dda00ee07bf01e4dcd76ccacd9cb34635b2f5c670c0abef55",
     "vendor/legacy/manifest.d/scripts__grok-cli__sandbox.toml.template.md": "b1cc1f8375c4aeaa43f577767459deb43793ad468b1b6c2c2e10962c36ca50ae",
     "vendor/legacy/manifest.d/scripts__legion__policy.sh.md": "ee2fae61639882d7a1dab166866a8107edce27a6989c2f0852cbcd52cd4e2cfe",
+    "vendor/legacy/manifest.d/scripts__lib__deploy-gate.py.md": "7e7ad05a441fc7c81d41c077e5a861dd39fdbe9389519b8f25cd0e0b2cb3e561",
+    "vendor/legacy/manifest.d/scripts__lib__deploy-gate.sh.md": "1cac563c91757449bfb6d9397bf0e98c5e2108e81d0dc8127134684a9b89ab85",
     "vendor/legacy/manifest.d/scripts__lib__egress-gate.sh.md": "95e06d159dd3349b2cc780b36e079effbf22dc479a530c995a0389076b9904a7",
     "vendor/legacy/manifest.d/scripts__lib__guard-claude-subscription.sh.md": "ac24b280a1d2e958d8b752c9713d033bc7e29ce7fcbcb2658fef7747228da31f",
     "vendor/legacy/manifest.d/scripts__lib__with-timeout.sh.md": "d7dbc6f5b5af749971c199c6728d1eb29b97b088696326890d4f37dd4764e2a8",
