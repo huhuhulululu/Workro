@@ -1,4 +1,14 @@
+import contextlib
+import os
+import tempfile
 import unittest
+
+
+@contextlib.contextmanager
+def _state_dir():
+    """Yield a symlink-free temp dir; activation state reads refuse symlinked paths (O_NOFOLLOW)."""
+    with tempfile.TemporaryDirectory() as path:
+        yield os.path.realpath(path)
 
 
 class LaneTrialTests(unittest.TestCase):
@@ -16,3 +26,72 @@ class LaneTrialTests(unittest.TestCase):
         lanes[0]["paused_until"] = "1970-01-03T00:00:01Z"
         self.assertEqual(lane_limits(events, lanes, 172800)["first"], 0)
         self.assertEqual(lane_limits(events, lanes, 172801)["first"], 1)
+
+
+class ActivationStateTests(unittest.TestCase):
+    def _write_state(self, state_dir, text):
+        from pathlib import Path
+
+        Path(state_dir, "lane-activation.json").write_text(text, encoding="utf-8")
+
+    def test_out_of_range_activation_timestamps_raise_value_error(self):
+        import json
+
+        from workro.plane_status import _activation_times
+
+        lanes = [{"id": "first", "status": "live"}]
+        for value in (10**400, -10**400):
+            with self.subTest(value=value), _state_dir() as state_dir:
+                self._write_state(state_dir, json.dumps({"enabled": {"first": value}}))
+                with self.assertRaises(ValueError) as caught:
+                    _activation_times(state_dir, lanes, 100)
+                self.assertNotIsInstance(caught.exception, OverflowError)
+                self.assertEqual(str(caught.exception), "invalid lane activation state")
+
+    def test_invalid_activation_types_still_rejected(self):
+        from workro.plane_status import _activation_times
+
+        lanes = [{"id": "first", "status": "live"}]
+        for text in ('{"enabled": {"first": true}}', '{"enabled": {"first": "5"}}',
+                     '{"enabled": {"first": -1}}', '{"enabled": {"first": NaN}}',
+                     '{"enabled": {"first": Infinity}}', '{"enabled": []}'):
+            with self.subTest(text=text), _state_dir() as state_dir:
+                self._write_state(state_dir, text)
+                with self.assertRaisesRegex(ValueError, "^invalid lane activation state$"):
+                    _activation_times(state_dir, lanes, 100)
+
+    def test_valid_activation_state_preserves_prior_times_and_limits(self):
+        import json
+        from pathlib import Path
+
+        from workro.plane_status import _activation_times, lane_limits
+
+        lanes = [{"id": "first", "status": "live"}, {"id": "second", "status": "live"},
+                 {"id": "idle", "status": "disabled"}]
+        with _state_dir() as state_dir:
+            enabled = _activation_times(state_dir, lanes, 500)
+            self.assertEqual(enabled, {"first": 0, "second": 0})
+            self._write_state(state_dir, json.dumps({"enabled": {"first": 10, "second": 20.5}}))
+            enabled = _activation_times(state_dir, lanes, 500)
+            self.assertEqual(enabled, {"first": 10, "second": 20.5})
+            self.assertEqual(json.loads(Path(state_dir, "lane-activation.json").read_text()),
+                             {"enabled": {"first": 10, "second": 20.5}})
+            lanes.append({"id": "third", "status": "live"})
+            enabled = _activation_times(state_dir, lanes, 500)
+            self.assertEqual(enabled, {"first": 10, "second": 20.5, "third": 500})
+            self.assertEqual(lane_limits([], lanes, 600, enabled=enabled),
+                             {"first": 1, "second": 1, "third": 1, "idle": 1})
+            self.assertEqual(lane_limits([], lanes, 86421, enabled=enabled), {"third": 1, "idle": 1})
+
+    def test_missing_activation_state_starts_at_zero(self):
+        from workro.plane_status import _activation_times
+
+        with _state_dir() as state_dir:
+            self.assertEqual(_activation_times(state_dir, [{"id": "first", "status": "live"}], 100), {"first": 0})
+
+    def test_out_of_range_event_and_pause_timestamps_are_ignored(self):
+        from workro.plane_status import lane_limits
+
+        events = [{"node": "writer", "lane": "first", "type": "submit", "status": "submitted", "timestamp": 10**400}]
+        lanes = [{"id": "first", "paused_until": -10**400}]
+        self.assertEqual(lane_limits(events, lanes, 100), {"first": 0})
