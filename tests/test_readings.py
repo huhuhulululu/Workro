@@ -1921,5 +1921,65 @@ class TestCapacitySourceConfig(ReadingsFixtureTest):
             self.assertEqual(snap_bad["local"]["state"], "unknown")
 
 
+class TestClaudeWeeklyTotalVsSubBucket(unittest.TestCase):
+    """Issue #198: only account-total weekly lines feed the 7d window (synthetic text only)."""
+
+    NOW = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)
+
+    def _by_acct(self, fixture_name):
+        return {a["account"]: a for a in _parse_cap(_fixture_text(fixture_name), now=self.NOW)}
+
+    def test_subbucket_only_is_unknown_7d_never_subbucket_value(self):
+        by_acct = self._by_acct("claude_usage_subbucket_only.txt")
+        for handle in ("acct-s1", "acct-s2"):
+            row = by_acct[handle]
+            self.assertIsNone(row["windows"]["7d"], handle)
+            self.assertEqual(row["windows"]["5h"], 70, handle)
+            self.assertEqual(row["state"], "unknown", handle)
+            self.assertEqual(row["capacity_unavailable"], "unknown", handle)
+
+    def test_total_plus_subbucket_uses_total_in_either_order(self):
+        by_acct = self._by_acct("claude_usage_mixed.txt")
+        for handle in ("acct-u1", "acct-u2"):
+            row = by_acct[handle]
+            self.assertEqual(row["windows"]["7d"], 81, handle)
+            self.assertEqual(row["windows"]["5h"], 70, handle)
+            self.assertEqual(row["state"], "enough", handle)
+        self.assertEqual(by_acct["acct-u3"]["windows"]["7d"], 19)
+        self.assertEqual(by_acct["acct-u3"]["state"], "enough")
+
+    def test_current_week_all_models_with_middle_segment(self):
+        by_acct = self._by_acct("claude_usage_total_only.txt")
+        self.assertEqual(by_acct["acct-t1"]["windows"]["7d"], 19)
+        self.assertEqual(by_acct["acct-t1"]["windows"]["5h"], 70)
+        self.assertEqual(by_acct["acct-t1"]["state"], "enough")
+        self.assertEqual(by_acct["acct-t2"]["windows"]["7d"], 64)
+        self.assertEqual(by_acct["acct-t2"]["state"], "enough")
+
+    def test_inline_window_parsing_labels(self):
+        parse = readings._parse_standard_windows
+        self.assertIsNone(parse("weekly (Fable) 100%")["7d"])
+        self.assertIsNone(parse("weekly (Sonnet) 40% · 5h 50%")["7d"])
+        self.assertEqual(parse("weekly 81% · weekly (Fable) 100%")["7d"], 81)
+        self.assertEqual(parse("weekly (Fable) 100% · weekly 81%")["7d"], 81)
+        self.assertEqual(parse("weekly (all models) 33%")["7d"], 33)
+        self.assertEqual(parse("7 days 23%")["7d"], 23)
+        self.assertEqual(parse("7d 12%")["7d"], 12)
+        self.assertEqual(
+            parse("Current week (all models): 19% used · day 3 of 7 · resets Dec 12")["7d"], 19,
+        )
+        self.assertEqual(parse("5 hours 70% · weekly (Fable) 100%")["5h"], 70)
+
+    def test_zero_subbucket_never_becomes_7d_but_stays_exhausted(self):
+        raw = (
+            "实时余量（阈值 10%，生成于 2026-12-09T17:47:29Z）\n"
+            "通道       账户      关键窗口剩余                       状态     重置/恢复      来源\n"
+            "claude   acct-v1   5 hours 70% · weekly 81% · weekly (Fable) 0%   可用     -            实测/claude\n"
+        )
+        row = _parse_cap(raw, now=self.NOW)[0]
+        self.assertEqual(row["windows"]["7d"], 81)
+        self.assertEqual(row["state"], "exhausted")
+
+
 if __name__ == "__main__":
     unittest.main()
