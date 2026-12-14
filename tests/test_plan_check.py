@@ -619,6 +619,47 @@ class ManifestCiTests(unittest.TestCase):
             self.assertCountEqual(metadata["runs"], expected)
             self.assertEqual(metadata["manifest_node_map"], {"first": "batch-1-impl", "second": "batch-2-impl"})
 
+    def test_manifest_records_runtime_dependency_edges_and_rejects_drift(self):
+        with tempfile.TemporaryDirectory() as state:
+            history = Ledger(state)
+            entries = {"t02": (2, "t02.json", {}), "t08": (8, "t08.json", {})}
+            plan_check.record_manifest_nodes(history, "w4live", entries, {"t02": (), "t08": ("t02",)})
+            metadata = json.loads(Path(state, "run-metadata.json").read_text())
+            self.assertEqual(metadata["node_dependency_edges"], {"w4live-8-impl": ["w4live-2-impl"]})
+            edges, terminal = plan_check.declared_node_order(state, [])
+            self.assertEqual((edges, terminal), ({"w4live-8-impl": ("w4live-2-impl",)}, frozenset()))
+            plan_check.record_manifest_nodes(history, "w4live", entries, {"t02": (), "t08": ("t02",)})
+            with self.assertRaisesRegex(ValueError, "node_dependency_edges disagrees"):
+                plan_check.record_manifest_nodes(history, "w4live", entries, {"t02": (), "t08": ()})
+            failed = {"type": "supervisor_message", "graph": "w4live", "feature": "t08", "sample_ref": "w4live-8"}
+            self.assertEqual(plan_check.declared_node_order(state, [{**failed, "status": "failed"}])[1],
+                             frozenset({"w4live-8-impl"}))
+            self.assertEqual(plan_check.declared_node_order(
+                state, [{**failed, "status": "failed"}, {**failed, "status": "planned"}])[1], frozenset())
+            Path(state, "run-metadata.json").write_text("{not json")
+            with self.assertRaises(ValueError):
+                plan_check.declared_node_order(state, [{**failed, "status": "failed"}])
+
+    def test_declared_node_order_reads_edges_through_symlinked_state_dir(self):
+        # macOS tempdirs live under /var -> /private/var; reproduce that shape on any OS.
+        with tempfile.TemporaryDirectory() as root:
+            real = Path(root, "real-state")
+            real.mkdir()
+            link = Path(root, "linked-state")
+            link.symlink_to(real, target_is_directory=True)
+            entries = {"t02": (2, "t02.json", {}), "t08": (8, "t08.json", {})}
+            plan_check.record_manifest_nodes(Ledger(str(link)), "w4live", entries, {"t02": (), "t08": ("t02",)})
+            expected = ({"w4live-8-impl": ("w4live-2-impl",)}, frozenset())
+            self.assertEqual(plan_check.declared_node_order(str(link), []), expected)
+            self.assertEqual(plan_check.declared_node_order(link, []), expected)
+            self.assertEqual(plan_check.declared_node_order(str(real), []), expected)
+            # A refused metadata file (symlink inside the resolved state dir) is an error, never "no edges".
+            moved = Path(root, "elsewhere.json")
+            Path(real, "run-metadata.json").rename(moved)
+            Path(real, "run-metadata.json").symlink_to(moved)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                plan_check.declared_node_order(str(link), [])
+
 
 class PlanCheckCliTests(unittest.TestCase):
     def setUp(self) -> None:
