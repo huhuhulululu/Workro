@@ -528,6 +528,77 @@ class TestRemoteSuite(unittest.TestCase):
         self.assertEqual([], calls)
         self.assertEqual([], self._scratch_leftovers())
 
+    def test_unrepresentable_timeouts_refused_without_overflow(self) -> None:
+        repo, tree_sha = _make_synthetic_repo(
+            self.root,
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+        )
+        calls: list[list[str]] = []
+
+        def fake_runner(argv, *, cwd=None, env=None, timeout=None):
+            calls.append(list(argv))
+            return (0, "", "")
+
+        refused = ("refused", None, "", "suite_entry_invalid")
+        cfg_bad = (10**400, -(10**400), True, False, -1, 86401)
+        for bad_t in cfg_bad:
+            with self.subTest(source="config", timeout_s=type(bad_t).__name__):
+                _write_cfg(
+                    self.cfg_dir,
+                    {"remote_suite": {"script": str(FAKE_ENTRY), "timeout_s": bad_t, "log_limit_bytes": 1024}},
+                )
+                self.assertEqual(
+                    rs.run_remote_suite(tree_sha, repo_path=repo, config_dir=self.cfg_dir, runner=fake_runner),
+                    refused,
+                )
+        _write_cfg(self.cfg_dir, {"remote_suite": {"script": str(FAKE_ENTRY), "timeout_s": 30, "log_limit_bytes": 1024}})
+        arg_bad = (10**400, -(10**400), True, False, -1, -0.5, 86401, 86400.0001, float("-inf"), "30")
+        for bad_t in arg_bad:
+            with self.subTest(source="arg", timeout_s=type(bad_t).__name__):
+                self.assertEqual(
+                    rs.run_remote_suite(
+                        tree_sha, repo_path=repo, config_dir=self.cfg_dir, runner=fake_runner, timeout_s=bad_t
+                    ),
+                    refused,
+                )
+        self.assertEqual([], calls, "git/entry must not run for refused timeouts")
+        self.assertEqual([], self._scratch_leftovers())
+
+    def test_valid_timeouts_up_to_boundary_accepted(self) -> None:
+        repo, tree_sha = _make_synthetic_repo(
+            self.root,
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+        )
+        seen: list[float] = []
+
+        def fake_runner(argv, *, cwd=None, env=None, timeout=None):
+            seen.append(timeout)
+            return (0, "ok", "")
+
+        for good_t in (86400, 86400.0, 1, 0.5, 30):
+            with self.subTest(source="config", timeout_s=good_t):
+                seen.clear()
+                _write_cfg(
+                    self.cfg_dir,
+                    {"remote_suite": {"script": str(FAKE_ENTRY), "timeout_s": good_t, "log_limit_bytes": 1024}},
+                )
+                status, rc, _out, reason = rs.run_remote_suite(
+                    tree_sha, repo_path=repo, config_dir=self.cfg_dir, runner=fake_runner
+                )
+                self.assertEqual((status, rc, reason), ("passed", 0, "suite_passed"))
+                self.assertEqual([float(good_t)] * 2, seen)
+                self.assertTrue(all(type(t) is float for t in seen))
+        _write_cfg(self.cfg_dir, {"remote_suite": {"script": str(FAKE_ENTRY), "timeout_s": 30, "log_limit_bytes": 1024}})
+        for good_t in (86400, 86400.0, 1, 0.25):
+            with self.subTest(source="arg", timeout_s=good_t):
+                seen.clear()
+                status, rc, _out, reason = rs.run_remote_suite(
+                    tree_sha, repo_path=repo, config_dir=self.cfg_dir, runner=fake_runner, timeout_s=good_t
+                )
+                self.assertEqual((status, rc, reason), ("passed", 0, "suite_passed"))
+                self.assertEqual([float(good_t)] * 2, seen)
+        self.assertEqual([], self._scratch_leftovers())
+
     def test_all_zero_tree_sha_rejected_before_exec(self) -> None:
         repo, _tree_sha = _make_synthetic_repo(
             self.root,

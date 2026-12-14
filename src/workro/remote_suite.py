@@ -1,7 +1,7 @@
 """Run the pre-merge full test suite via an operator-configured remote entry."""
 from __future__ import annotations
 
-import contextlib, math, os, selectors, shutil, signal, stat, subprocess, tempfile, time
+import contextlib, os, selectors, shutil, signal, stat, subprocess, tempfile, time
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, Union
 from uuid import uuid4
@@ -11,7 +11,13 @@ SUITE_CMD = "PYTHONPATH=src python3 -m unittest discover -s tests"
 DEFAULT_TIMEOUT_S, DEFAULT_LOG_LIMIT_BYTES = 600.0, 65536
 _SYS_SYMLINKS = frozenset({"/tmp", "/var", "/etc"})
 _ALLOWED_KEYS = frozenset({"script", "timeout_s", "log_limit_bytes"})
-_valid_timeout = lambda v: type(v) in (int, float) and math.isfinite(v) and 0 < v <= 86400.0
+MAX_TIMEOUT_S = 86400.0
+
+
+def _checked_timeout(value: Any) -> Optional[float]:
+    """Return ``value`` as a float in (0, MAX_TIMEOUT_S], or None (bool, NaN/inf, huge ints, out of range)."""
+    try: return remote_adapter.validate_timeout(value, max_timeout_s=MAX_TIMEOUT_S)
+    except ValueError: return None
 
 
 def _bound_log(raw: Union[bytes, str], limit: int) -> str:
@@ -44,8 +50,9 @@ def _load_suite_config(config_dir: Optional[Union[str, Path]]) -> Tuple[Optional
         return None, "suite_entry_invalid"
     raw_t = rs["timeout_s"] if "timeout_s" in rs else DEFAULT_TIMEOUT_S
     raw_l = rs["log_limit_bytes"] if "log_limit_bytes" in rs else DEFAULT_LOG_LIMIT_BYTES
-    if not _valid_timeout(raw_t) or type(raw_l) is not int or raw_l <= 0: return None, "suite_entry_invalid"
-    return {"script": script, "timeout_s": float(raw_t), "log_limit_bytes": raw_l}, None
+    timeout = _checked_timeout(raw_t)
+    if timeout is None or type(raw_l) is not int or raw_l <= 0: return None, "suite_entry_invalid"
+    return {"script": script, "timeout_s": timeout, "log_limit_bytes": raw_l}, None
 def _exec_cmd(
     argv: Sequence[str], cwd: str, env: Mapping[str, str], timeout: float, log_limit: int, runner: Any
 ) -> Tuple[Optional[int], str, bool, Optional[str]]:
@@ -90,7 +97,7 @@ def run_remote_suite(
     """Run the suite on an archived tree and report each executed entry at completion."""
     cfg, cfg_err = _load_suite_config(config_dir)
     if cfg_err or cfg is None: return "refused", None, "", cfg_err or "suite_entry_invalid"
-    eff_t = cfg["timeout_s"] if timeout_s is None else (float(timeout_s) if _valid_timeout(timeout_s) else None)
+    eff_t = cfg["timeout_s"] if timeout_s is None else _checked_timeout(timeout_s)
     if eff_t is None: return "refused", None, "", "suite_entry_invalid"
     sha = accept._normalize_git_sha(tree_sha)
     if not sha or not sha.strip("0") or not isinstance(repo_path, (str, Path)) or not str(repo_path) or "\x00" in str(repo_path):
