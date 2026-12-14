@@ -815,7 +815,13 @@ raise SystemExit(1)
         calls = self._read_log(self.workro_log)
         self.assertEqual([c[1] for c in calls if c[0] == "dispatch"], ["t1-impl", "t1-rev"])
         self.assertFalse(any(c[0] in ("accept", "open-pr") for c in calls))
-        self.assertIn({"type": "reject", "node": "t1-rev", "reason": "invalid_binding"}, ledger.Ledger(str(self.state_dir)).read_events())
+        rejects = [
+            ev for ev in ledger.Ledger(str(self.state_dir)).read_events()
+            if ev.get("type") == "reject" and ev.get("node") == "t1-rev" and ev.get("reason") == "invalid_binding"
+        ]
+        self.assertEqual(len(rejects), 1)
+        self.assertIsInstance(rejects[0].get("timestamp"), (int, float))
+        self.assertNotIsInstance(rejects[0].get("timestamp"), bool)
 
     def test_malformed_verdict_gets_one_retry_without_another_writer(self):
         self._write_stubs(workro_overrides={"review_verdict": "{", "retry_verdict": "approve"})
