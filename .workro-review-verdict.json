@@ -1,0 +1,21 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "67094e3afd766634ffeafd462a355c0235fda1e9",
+  "tip": "e07225de3c6235d879b52c32fda4e59a5ff1feeb",
+  "diff_sha256": "72365690cf4899a42b324c22825e569d7aaf031a055b016a535102507c19933e",
+  "verdict": "reject",
+  "findings": [
+    {
+      "severity": "high",
+      "file": "src/workro/remote_dispatch.py",
+      "line": 2089,
+      "summary": "execute_remote still passes '--base', eff_base instead of '--base', wt_base when building argv for agy-dispatch.sh. In --where cloud mode (forced for agy-cloud), agy-dispatch.sh (lines 4053, 4100-4107) prepends a higher-priority preamble ('优先于下文') instructing the cloud reviewer to run 'git checkout -b workro/<task> <BASE>' and forbidding starting from any newer commit, directly contradicting _agy_review_checkout_instructions and reproducing the w4live2 review_verdict_wrong_parent failure; in --where local mode, agy-dispatch.sh (lines 4378-4404, 2760-2804) checks out eff_base and rejects pushing a tip-parented verdict commit with exit 20 because writer files appear in rev-list eff_base..HEAD."
+    },
+    {
+      "severity": "medium",
+      "file": "tests/test_cloud_review_delivery.py",
+      "line": 888,
+      "summary": "test_agy_cloud_review_dispatch_carries_writer_tip_not_base inspects the launch argv for --worktree but does not assert that argv[argv.index('--base') + 1] equals tip (and not self.base_sha), allowing the '--base', eff_base defect at src/workro/remote_dispatch.py:2089 to pass undetected."
+    }
+  ]
+}
