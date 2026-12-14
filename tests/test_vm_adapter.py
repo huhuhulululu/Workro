@@ -1403,6 +1403,40 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
             self.assertEqual((outcome.status, outcome.reason, outcome.released), ("rejected", "stale_fence_at_submit", True))
             self.assertEqual([line.split("]")[0] for line in _read_calls(state)], ["[acquire", "[release"])
 
+    def test_build_vm_task_id_rejects_huge_attempt_and_fence_before_formatting(self):
+        huge = 10**5000
+        for kwargs in ({"attempt": huge, "fence": 1}, {"attempt": 1, "fence": huge}, {"attempt": huge, "fence": huge}):
+            with self.assertRaises(ValueError) as ctx:
+                vm_adapter.build_vm_task_id("task", **kwargs)
+            self.assertEqual(str(ctx.exception), "attempt/fence suffix exceeds MAX_VM_TASK_ID_LEN")
+        # Just over the per-field digit ceiling still uses the same bound error.
+        max_digits = vm_adapter.MAX_VM_TASK_ID_LEN - 6
+        for kwargs in ({"attempt": 10**max_digits, "fence": 1}, {"attempt": 1, "fence": 10**max_digits}):
+            with self.assertRaises(ValueError) as ctx:
+                vm_adapter.build_vm_task_id("task", **kwargs)
+            self.assertEqual(str(ctx.exception), "attempt/fence suffix exceeds MAX_VM_TASK_ID_LEN")
+        # Combined digits that individually pass but jointly overflow keep the same error.
+        half = 10**21
+        with self.assertRaises(ValueError) as ctx:
+            vm_adapter.build_vm_task_id("task", attempt=half, fence=half)
+        self.assertEqual(str(ctx.exception), "attempt/fence suffix exceeds MAX_VM_TASK_ID_LEN")
+
+    def test_build_vm_task_id_formats_values_at_exact_fitting_boundary(self):
+        max_digits = vm_adapter.MAX_VM_TASK_ID_LEN - 6
+        largest = 10**max_digits - 1
+        for attempt, fence in ((largest, 1), (1, largest)):
+            suffix = f"-a{attempt}-f{fence}"
+            self.assertEqual(len(suffix), vm_adapter.MAX_VM_TASK_ID_LEN - 1)
+            out = vm_adapter.build_vm_task_id("t", attempt=attempt, fence=fence)
+            self.assertEqual(out, vm_adapter.build_vm_task_id("t", attempt=attempt, fence=fence))
+            self.assertEqual(out, f"t{suffix}")
+            self.assertEqual(len(out), vm_adapter.MAX_VM_TASK_ID_LEN)
+        split = 10**21 - 1  # 21 + 21 digits -> suffix of MAX_VM_TASK_ID_LEN - 2 chars
+        out = vm_adapter.build_vm_task_id("t", attempt=split, fence=split)
+        self.assertEqual(out, f"t-a{split}-f{split}")
+        self.assertEqual(len(out), vm_adapter.MAX_VM_TASK_ID_LEN - 1)
+        self.assertEqual(vm_adapter.build_vm_task_id("task", attempt=3, fence=7), "task-a3-f7")
+
     def test_truncation_preserves_full_digest_and_precheck_rejects_nested_git_file(self):
         prefix = "task" * 20
         self.assertNotEqual(vm_adapter.build_vm_task_id(prefix + "x", attempt=1),

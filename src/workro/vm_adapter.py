@@ -916,6 +916,15 @@ def build_vm_task_id(task_id: str, *, attempt: int, fence: int = 1) -> str:
         raise ValueError("attempt must be an int >= 1")
     if type(fence) is not int or fence < 1:
         raise ValueError("fence must be an int >= 1")
+    # Bound magnitude numerically before decimal conversion: the suffix
+    # "-a{attempt}-f{fence}" has 4 fixed chars and each field >= 1 digit, so
+    # a field with more than MAX_VM_TASK_ID_LEN - 6 digits can never fit.
+    max_field_digits = MAX_VM_TASK_ID_LEN - 6
+    if max_field_digits < 1:
+        raise ValueError("attempt/fence suffix exceeds MAX_VM_TASK_ID_LEN")
+    field_limit = 10**max_field_digits
+    if attempt >= field_limit or fence >= field_limit:
+        raise ValueError("attempt/fence suffix exceeds MAX_VM_TASK_ID_LEN")
     suffix = f"-a{attempt}-f{fence}"
     if len(suffix) >= MAX_VM_TASK_ID_LEN:
         raise ValueError("attempt/fence suffix exceeds MAX_VM_TASK_ID_LEN")
