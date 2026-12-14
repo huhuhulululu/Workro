@@ -210,10 +210,11 @@ def _snapshot_covers(snapshot: Any, bounds: Optional[Tuple[Any, Any]]) -> bool:
         return False
     try:
         span = timedelta(seconds=int(window[:-1]) * _USAGE_WINDOW_SECONDS[window[-1]])
-    except OverflowError:
+        window_start = read_at - span
+    except (OverflowError, ValueError):
         return False
     start, end = bounds
-    return read_at - span <= start and end <= read_at
+    return window_start <= start and end <= read_at
 
 def _usage_row_malformed(row: Mapping[str, Any]) -> bool:
     if getattr(row, "cost_known", True) is False:

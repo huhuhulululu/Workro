@@ -710,6 +710,39 @@ class BenchReportTests(unittest.TestCase):
         row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
         self.assertEqual(row["paid_spend"], "unknown")
 
+    def test_datetime_underflow_usage_window_is_unknown(self):
+        self._paid_run()
+        snapshot = self._usage_snapshot([
+            {"p": "api-provider", "c": 1.5, "ok": True, "t": "2026-12-09T10:02:00Z"},
+        ])
+        snapshot["window"] = "99999999d"
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+
+    def test_excessive_digit_usage_window_is_unknown(self):
+        self._paid_run()
+        snapshot = self._usage_snapshot([
+            {"p": "api-provider", "c": 1.5, "ok": True, "t": "2026-12-09T10:02:00Z"},
+        ])
+        snapshot["window"] = ("9" * 5000) + "s"
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+
+    def test_valid_covering_window_computes_exact_paid_spend(self):
+        self._paid_run()
+        snapshot = self._usage_snapshot([
+            {"p": "sub-provider", "c": 4.0, "ok": True, "t": "2026-12-09T10:01:00Z"},
+            {"p": "api-provider", "c": 1.25, "ok": True, "t": "2026-12-09T10:02:00Z"},
+            {"p": "api-provider", "c": 0.75, "ok": True, "t": "2026-12-09T10:04:00Z"},
+            {"p": "api-provider", "c": 5.0, "ok": True, "t": "2026-12-09T11:30:00Z"},
+        ])
+        snapshot["window"] = "2h"
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], 2.0)
+        snapshot["window"] = "1h"
+        uncovered = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(uncovered["paid_spend"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()
