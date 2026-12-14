@@ -312,6 +312,60 @@ exec "$REAL_GIT" "$@"
         self.deploy("--repo", REPO, expected=3)
         self.assertEqual(self.calls.read_text(), "")
 
+    def test_uninspectable_config_refuses_instead_of_default(self):
+        """deploy.json 无法检查（ENOTDIR/ELOOP/EACCES）不得被当作缺失而回退到 88/review。"""
+        self.install()
+        self.statuses(("88/review", "success", "reviewer", "User"))
+        merge = ("--repo", REPO, "--merge-pr", "7", "--match-head-commit", SHA)
+        not_a_dir = self.root / "config-file"
+        not_a_dir.write_text(json.dumps({"repo": REPO, "review_contexts": ["workro/review"]}))
+        loop = self.root / "config-loop"
+        loop.symlink_to(loop)
+        cases = [("enotdir", not_a_dir), ("eloop", loop)]
+        locked = self.root / "config-locked"
+        locked.mkdir()
+        (locked / "deploy.json").write_text(
+            json.dumps({"repo": REPO, "review_contexts": ["workro/review"]}))
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        if not os.access(locked / "deploy.json", os.R_OK):  # root 可绕过目录权限
+            cases.append(("eacces", locked))
+        for name, config_dir in cases:
+            with self.subTest(name=name):
+                self.env["WORKRO_CONFIG_DIR"] = str(config_dir)
+                self.deploy("--repo", REPO, expected=3)
+                self.env["MERGED"] = "no"
+                self.deploy(*merge, expected=3)
+                self.env["MERGED"] = "yes"
+                self.assertEqual(self.calls.read_text(), "")
+                self.assertFalse(self.cursor.exists())
+        self.env["WORKRO_CONFIG_DIR"] = str(self.root / "no-such-config")
+        self.deploy("--repo", REPO)
+        self.assertEqual(self.cursor.read_text().strip(), self.env["TARGET"])
+
+    def test_dash_prefixed_context_forwarded_intact(self):
+        self.install()
+        self.configure(review_contexts=["-review"])
+        self.statuses(("88/review", "success", "reviewer", "User"))
+        self.deploy(expected=3)
+        self.env["MERGED"] = "no"
+        args = ("--merge-pr", "7", "--match-head-commit", SHA)
+        self.deploy(*args, expected=3)
+        self.statuses(("-review", "success", "reviewer", "User"))
+        self.deploy(*args)
+        self.env["MERGED"] = "yes"
+        self.deploy()
+        self.assertEqual(self.cursor.read_text().strip(), self.env["TARGET"])
+        self.configure(review_contexts=["--dest-root", "-review"])
+        self.statuses(("--dest-root", "failure", "reviewer", "User"),
+                      ("-review", "success", "stranger", "User"))
+        self.env["MERGED"] = "no"
+        self.deploy(*args, expected=3)
+        self.statuses(("--dest-root", "success", "reviewer", "User"))
+        self.deploy(*args)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual(len([call for call in calls if call[0] == "pr"]), 2)
+
     def test_installed_gate_rejects_invalid_context_arguments(self):
         self.install()
         gate = self.dest / "scripts/lib/deploy_gate.py"

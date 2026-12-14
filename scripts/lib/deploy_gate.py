@@ -2,7 +2,7 @@
 """Workro deploy gate. Verify first-parent PRs and the latest trusted review status.
 
 Required review contexts default to 88/review and can be overridden by repeated
---review-context arguments (from WORKRO_CONFIG_DIR/deploy.json "review_contexts").
+--review-context=CTX arguments (from WORKRO_CONFIG_DIR/deploy.json "review_contexts").
 With several contexts, one satisfied context (latest status success, created by a
 trusted non-bot User) is enough.
 """

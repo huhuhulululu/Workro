@@ -52,12 +52,19 @@ with open(sys.argv[1], encoding="utf-8") as config:
 PY
   )" || refuse "deploy.json 无效"
 fi
-# 审阅 context：deploy.json 存在即须为合法 JSON 对象；无 review_contexts 键沿用门禁默认 88/review。
+# 审阅 context：仅 lstat 明确返回 ENOENT 才视为无 deploy.json；EACCES/ENOTDIR/ELOOP 等无法检查一律拒绝。
+# deploy.json 存在即须为合法 JSON 对象；无 review_contexts 键沿用门禁默认 88/review。
 review_args=()
-if [ -n "${WORKRO_CONFIG_DIR:-}" ] && { [ -e "$WORKRO_CONFIG_DIR/deploy.json" ] || [ -L "$WORKRO_CONFIG_DIR/deploy.json" ]; }; then
+if [ -n "${WORKRO_CONFIG_DIR:-}" ]; then
   review_contexts="$(python3 -I -B - "$WORKRO_CONFIG_DIR/deploy.json" <<'PY'
+import errno
 import json
+import os
 import sys
+try:
+    os.lstat(sys.argv[1])
+except OSError as exc:
+    sys.exit(0 if exc.errno == errno.ENOENT else 3)
 try:
     with open(sys.argv[1], encoding="utf-8") as config:
         data = json.load(config)
@@ -77,7 +84,7 @@ if "review_contexts" in data:
 PY
   )" || refuse "deploy.json 无效或 review_contexts 非法"
   while IFS= read -r review_context; do
-    [ -n "$review_context" ] && review_args+=(--review-context "$review_context")
+    [ -n "$review_context" ] && review_args+=("--review-context=$review_context")
   done <<EOF
 $review_contexts
 EOF

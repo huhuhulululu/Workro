@@ -2,7 +2,7 @@
 # deploy-gate.sh — scripts/deploy-main.sh 审阅门禁壳库（bash 3.2 兼容）
 #
 # 提供（被 scripts/deploy-main.sh source）：
-#   deploy_gate_verify <repo_dir> <target_sha> <dest_root> --repo owner/name [--review-context CTX]...
+#   deploy_gate_verify <repo_dir> <target_sha> <dest_root> --repo owner/name [--review-context=CTX]...
 #   deploy_gate_record_last_deployed <dest_root> <sha>
 #
 # 信任根与零生产测试缝隙：
@@ -75,7 +75,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
       exit $?
       ;;
     *)
-      echo "用法: deploy-gate.sh verify <repo_dir> <target_sha> <dest_root> --repo owner/name [--review-context CTX]... | record <dest_root> <sha>" >&2
+      echo "用法: deploy-gate.sh verify <repo_dir> <target_sha> <dest_root> --repo owner/name [--review-context=CTX]... | record <dest_root> <sha>" >&2
       exit 2
       ;;
   esac
