@@ -3506,6 +3506,133 @@ class StatusAccelTests(unittest.TestCase):
         self.assertIn("ready_roots=3", err)
         self.assertEqual(ledger_path.read_bytes(), before_bytes)
 
+    def test_status_accel_ignores_nonpositive_timestamps_and_reports_null_idle_for_inactive_planes(self):
+        now = datetime.now(timezone.utc).timestamp()
+        self._write_config(
+            lanes=[
+                {"id": "agy-local", "placement": "local", "status": "live"},
+                {"id": "codex-remote", "placement": "remote-a", "status": "live"},
+                {"id": "agy-cloud", "placement": "agy_cloud", "status": "live"},
+            ],
+            limits=self._default_limits(cloud_cap=3),
+        )
+        (self.state_dir / "run-metadata.json").write_text(json.dumps({
+            "manifest_node_map": {"t1": "n-1-impl", "t2": "n-2-impl"},
+            "plane_quota": {"agy-cloud": 80},
+        }), encoding="utf-8")
+        events = [
+            {"type": "claim", "node": "n-1-impl", "attempt": 1, "fence": 1, "timestamp": 0.0},
+            {"type": "route", "node": "n-1-impl", "placement": "remote-a", "lane": "codex-remote",
+             "attempt": 1, "fence": 1, "timestamp": 0.0},
+            {"type": "supervisor_message", "graph": "n", "feature": "t1", "status": "planned",
+             "timestamp": now - 600},
+        ]
+        (self.state_dir / "ledger.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in events),
+            encoding="utf-8",
+        )
+        with patch("subprocess.run", side_effect=AssertionError("status --accel must not spawn subprocesses")):
+            code, rows, err = self._invoke_accel()
+        self.assertEqual(code, 0, (rows, err))
+        planes = {p["name"]: p for p in rows[0]["snapshot"]["planes"]}
+        self.assertIsNone(planes["codex-remote"]["idle_seconds"])
+        self.assertIsNone(planes["agy-cloud"]["idle_seconds"])
+        self.assertIsNone(planes["agy-local"]["idle_seconds"])
+        self.assertEqual(rows[0]["findings"], [])
+
+    def test_status_accel_cloud_quota_from_readings_snapshot_without_network(self):
+        now = datetime.now(timezone.utc).timestamp()
+        self._write_config(
+            lanes=[
+                {"id": "agy-local", "agent": "agy", "account_lane": "agy", "placement": "local", "status": "live"},
+                {"id": "agy-cloud", "agent": "agy", "account_lane": "agy", "placement": "agy_cloud", "status": "live"},
+                {"id": "claude-cloud", "agent": "claude", "account_lane": "claude", "placement": "claude_cloud", "status": "live"},
+            ],
+            limits=self._default_limits(cloud_cap=4, lane_caps={"agy-cloud": 2, "claude-cloud": 0}),
+        )
+        (self.state_dir / "run-metadata.json").write_text(json.dumps({
+            "manifest_node_map": {"r1": "w-1-impl", "r2": "w-2-impl", "r3": "w-3-impl"},
+            "readings_snapshot": {
+                "taken_at": "2026-12-14T10:00:00Z",
+                "capacity_fresh": True,
+                "accounts": [
+                    {
+                        "lane": "agy",
+                        "account": "acct-a",
+                        "family": "google",
+                        "group": "Gemini Models",
+                        "paid": False,
+                        "state": "enough",
+                        "windows": {"5h": 82, "7d": 68},
+                    },
+                    {
+                        "lane": "agy",
+                        "account": "acct-b",
+                        "family": "google",
+                        "group": "Gemini Models",
+                        "paid": False,
+                        "state": "enough",
+                        "windows": {"5h": 30, "7d": 25},
+                    },
+                ],
+            },
+        }), encoding="utf-8")
+        (self.state_dir / "ledger.jsonl").write_text(
+            json.dumps({"type": "supervisor_message", "graph": "w", "feature": "r1", "status": "planned", "timestamp": now - 5}) + "\n",
+            encoding="utf-8",
+        )
+        with patch("subprocess.run", side_effect=AssertionError("status --accel must not spawn subprocesses")):
+            code, rows, err = self._invoke_accel()
+        self.assertEqual(code, 3, (rows, err))
+        planes = {p["name"]: p for p in rows[0]["snapshot"]["planes"]}
+        self.assertEqual(planes["agy-cloud"]["quota_remaining_pct"], 68.0)
+        self.assertIsNone(planes["claude-cloud"]["quota_remaining_pct"])
+
+        # Direct readings_snapshot injection into _build_accel_snapshot also works and prefers fresh snapshot.
+        injected = {
+            "taken_at": "2026-12-14T10:05:00Z",
+            "capacity_fresh": True,
+            "accounts": [
+                {"lane": "agy", "account": "acct-a", "state": "enough", "windows": {"5h": 91, "7d": 77}},
+                {"lane": "claude", "account": "acct-c", "state": "enough", "windows": {"5h": 55, "7d": 55}},
+            ],
+        }
+        snap, _, _ = cli._build_accel_snapshot(
+            str(self.state_dir), config_dir=self.cfg_dir, now=now, readings_snapshot=injected,
+        )
+        by_name = {p["name"]: p for p in snap["planes"]}
+        self.assertEqual(by_name["agy-cloud"]["quota_remaining_pct"], 77.0)
+        self.assertEqual(by_name["claude-cloud"]["quota_remaining_pct"], 55.0)
+
+        # Stale readings snapshot or balance-only window does not fabricate quota_remaining_pct.
+        stale = {
+            "taken_at": "2026-12-14T10:05:00Z",
+            "capacity_fresh": False,
+            "accounts": [
+                {"lane": "agy", "account": "acct-a", "state": "enough", "windows": {"5h": 95}},
+            ],
+        }
+        snap_stale, _, _ = cli._build_accel_snapshot(
+            str(self.state_dir), config_dir=self.cfg_dir, now=now, readings_snapshot=stale,
+        )
+        by_name_stale = {p["name"]: p for p in snap_stale["planes"]}
+        self.assertIsNone(by_name_stale["agy-cloud"]["quota_remaining_pct"])
+
+        balance_only = {
+            "taken_at": "2026-12-14T10:05:00Z",
+            "capacity_fresh": True,
+            "accounts": [
+                {"lane": "agy", "account": "acct-a", "state": "enough", "windows": {"balance": 42.5}},
+                {"lane": "claude", "account": "acct-c", "state": "exhausted", "windows": {"5h": 0}},
+            ],
+        }
+        snap_bal, _, _ = cli._build_accel_snapshot(
+            str(self.state_dir), config_dir=self.cfg_dir, now=now, readings_snapshot=balance_only,
+        )
+        by_name_bal = {p["name"]: p for p in snap_bal["planes"]}
+        self.assertIsNone(by_name_bal["agy-cloud"]["quota_remaining_pct"])
+        self.assertEqual(by_name_bal["claude-cloud"]["quota_remaining_pct"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

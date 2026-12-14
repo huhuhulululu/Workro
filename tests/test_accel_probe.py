@@ -407,6 +407,14 @@ class AccelProbeTests(unittest.TestCase):
         snap["planes"][0]["idle_seconds"] = 999
         self.assertEqual(accel_probe.probe(snap), [])
 
+    def test_signal_d_treats_explicit_null_idle_seconds_as_not_idle(self) -> None:
+        for plane_idx in (1, 2):
+            with self.subTest(plane_idx=plane_idx):
+                snap = _healthy_snapshot()
+                snap["tasks"]["ready_tasks"] = 3
+                snap["planes"][plane_idx]["idle_seconds"] = None
+                self.assertEqual(accel_probe.probe(snap), [])
+
     def test_signal_d_malformed_or_missing_gives_unknown(self) -> None:
         for bad_ready in (-1, True, "2", None):
             with self.subTest(ready_tasks=bad_ready):

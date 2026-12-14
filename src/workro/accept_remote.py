@@ -21,6 +21,15 @@ REMOTE_ACCEPT_DECISION_KEYS = (
 )
 
 REMOTE_VERIFY_OUTPUT_CAP_BYTES = 256 * 1024
+REMOTE_VERIFY_FAILURE_MAX_LINES = 20
+REMOTE_VERIFY_FAILURE_MAX_BYTES = 4096
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_VERIFY_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_VERIFY_FAILURE_LINE_RE = re.compile(r"^(?:---\s+)?(?:FAIL|ERROR|FAILED)(?:\b|:)")
+_VERIFY_FAILURE_SECRET_RE = re.compile(
+    r"(?i)((?:^|[\s,;(\[{])(?:[A-Za-z0-9_-]*?(?:password|passwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key))\s*[=:]\s*['\"]?)(?!\[REDACTED\])[^\s\"',;)}\]]+"
+)
 
 # Command-prefix env overrides are allowed as on the local verify path, except keys that redirect HOME,
 # shell startup, the dynamic loader, git, or credentials.
@@ -145,6 +154,49 @@ class RemoteAcceptResult:
     reason: str
     decision: Dict[str, Any]
     verify_output: bytes = b""
+
+def _scrub_verify_failure_line(line: str) -> str:
+    cleaned = _VERIFY_CTRL_RE.sub(" ", _ANSI_ESCAPE_RE.sub("", line)).strip()
+    scrubbed = _redact_error_text(cleaned)
+    return _VERIFY_FAILURE_SECRET_RE.sub(r"\1[REDACTED]", scrubbed)
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8", "replace")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", "ignore")
+
+
+def _summarize_verify_failure(command_index: int, output: bytes) -> Dict[str, Any]:
+    """Extract a bounded, secret-scrubbed summary of failing test lines from one failing command's output."""
+    text = output.decode("utf-8", "replace")
+    matched: List[str] = []
+    for raw_line in text.splitlines():
+        cleaned = _VERIFY_CTRL_RE.sub(" ", _ANSI_ESCAPE_RE.sub("", raw_line)).strip()
+        if not cleaned or not _VERIFY_FAILURE_LINE_RE.match(cleaned):
+            continue
+        matched.append(_scrub_verify_failure_line(cleaned))
+
+    tail = matched[-REMOTE_VERIFY_FAILURE_MAX_LINES:]
+    kept: List[str] = []
+    used_bytes = 0
+    for line in reversed(tail):
+        sep = 1 if kept else 0
+        line_bytes = len(line.encode("utf-8"))
+        if used_bytes + sep + line_bytes <= REMOTE_VERIFY_FAILURE_MAX_BYTES:
+            kept.append(line)
+            used_bytes += sep + line_bytes
+        elif not kept:
+            kept.append(_truncate_utf8(line, REMOTE_VERIFY_FAILURE_MAX_BYTES))
+            break
+        else:
+            break
+    kept.reverse()
+    return {"command_index": command_index, "lines": kept}
+
 
 def _remote_decision(reason: str, **fields: Any) -> RemoteAcceptResult:
     assert reason in REMOTE_ACCEPT_REASONS
@@ -301,7 +353,14 @@ def guard_remote_snapshot(
         if rc is None:
             return _remote_decision("verify_launch_failed", verify_commands_run=idx, verify_output=out, **fields)
         if rc != 0:
-            return _remote_decision("verify_failed", verify_commands_run=idx, verify_exit_code=rc, verify_output=out, **fields)
+            return _remote_decision(
+                "verify_failed",
+                verify_commands_run=idx,
+                verify_exit_code=rc,
+                verify_output=out,
+                verify_failure_summary=_summarize_verify_failure(idx, chunk),
+                **fields,
+            )
     return _remote_decision("ok", verify_commands_run=len(parsed), verify_exit_code=0, verify_output=out, **fields)
 
 def record_remote_accept_decision(
