@@ -1,0 +1,22 @@
+{
+  "id": "w4-t05",
+  "task_file": "w4-t05.md",
+  "title": "Reject invalid lane activation timestamps cleanly",
+  "allowed_files": [
+    "src/workro/plane_status.py",
+    "tests/test_plane_status.py"
+  ],
+  "verify": [
+    "PYTHONPATH=src python3 -B -m unittest tests.test_plane_status"
+  ],
+  "data_level": "normal",
+  "est_lines": 40,
+  "depends_on": [],
+  "owned_interfaces": [],
+  "reads": [],
+  "expected_plane": "claude_cloud",
+  "fallback_planes": [
+    "agy_cloud"
+  ],
+  "placement_constraint": "lane:claude-cloud"
+}

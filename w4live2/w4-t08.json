@@ -1,0 +1,32 @@
+{
+  "id": "w4-t08",
+  "task_file": "w4-t08.md",
+  "title": "Refuse unrepresentable remote suite timeouts via remote_adapter.validate_timeout",
+  "allowed_files": [
+    "src/workro/remote_suite.py",
+    "tests/test_remote_suite.py"
+  ],
+  "verify": [
+    "PYTHONPATH=src python3 -B -m unittest tests.test_remote_suite"
+  ],
+  "data_level": "normal",
+  "est_lines": 45,
+  "depends_on": [
+    {
+      "id": "w4-t02",
+      "evidence": {
+        "kind": "interface",
+        "ref": "workro.remote_adapter.validate_timeout"
+      }
+    }
+  ],
+  "owned_interfaces": [],
+  "reads": [
+    "workro.remote_adapter.validate_timeout"
+  ],
+  "expected_plane": "claude_cloud",
+  "fallback_planes": [
+    "agy_cloud"
+  ],
+  "placement_constraint": "lane:claude-cloud"
+}

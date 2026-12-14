@@ -1,0 +1,273 @@
+{
+  "schema_version": "w4-manifest-v1",
+  "manifest_id": "workro-wave4-live2",
+  "description": "Wave 4 live2 manifest validated against main 8d6b30f674f05e9f83c9da7f99dc6a7f555754ce; w4-t02/w4-t08 replaced after PR #188 closed issue #132 item 3 end-to-end (new interface edge workro.remote_adapter.validate_timeout -> src/workro/remote_suite.py). Caps raised to max_inflight=6 (claude_cloud=4, agy_cloud=2); vm is a model-free test/accept plane only.",
+  "tasks": [
+    {
+      "id": "w4-t01",
+      "title": "Handle unrepresentable paid usage windows",
+      "allowed_files": [
+        "src/workro/bench_report.py",
+        "tests/test_bench_report.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src:. python3 -B tests/test_bench_report.py"
+      ],
+      "est_lines": 40,
+      "depends_on": [],
+      "data_level": "normal",
+      "task_file": "w4-t01.md",
+      "goal": "Close issue #130 item 1: report unknown paid spend when a gateway usage window cannot be represented, rather than crashing.",
+      "expected_plane": "agy_cloud",
+      "fallback_planes": [
+        "claude_cloud"
+      ]
+    },
+    {
+      "id": "w4-t02",
+      "title": "Validate and bound remote adapter timeouts safely",
+      "allowed_files": [
+        "src/workro/remote_adapter.py",
+        "tests/test_remote_adapter.py",
+        "tests/test_remote_scenarios.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_remote_adapter tests.test_remote_scenarios"
+      ],
+      "est_lines": 50,
+      "depends_on": [],
+      "owned_interfaces": [
+        "workro.remote_adapter.validate_timeout"
+      ],
+      "data_level": "normal",
+      "task_file": "w4-t02.md",
+      "goal": "Add public workro.remote_adapter.validate_timeout(value, *, max_timeout_s=MAX_TIMEOUT_S) -> float and wire remote_adapter._check_call/submit/watch to it so huge integer timeouts (e.g. 10**400) and unbounded huge floats (e.g. 1e300) raise ValueError before spawning any external entry instead of leaking OverflowError.",
+      "expected_plane": "claude_cloud",
+      "fallback_planes": [
+        "agy_cloud"
+      ]
+    },
+    {
+      "id": "w4-t03",
+      "title": "Select tests that reach a changed module through re-export facades and shared helpers",
+      "allowed_files": [
+        "scripts/ci/select_pr_tests.py",
+        "tests/test_ci_select.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_ci_select"
+      ],
+      "est_lines": 70,
+      "depends_on": [],
+      "owned_interfaces": [
+        "scripts.ci.select_pr_tests.module_dependents"
+      ],
+      "data_level": "normal",
+      "task_file": "w4-t03.md",
+      "goal": "Close the medium finding from the PR #181 review: scripts/ci/select_pr_tests.py selects a test module only when it imports or names a changed src/workro, scripts or bin file directly, so a change to a submodule re-exported through a facade (e.g. accept_*.py behind accept_policy, exec_local_*.py behind exec_local, run_index_*.py, scheduler_runtime.py) or used only via a shared test helper (tests/cli_harness.py, tests/_helpers_*.py) selects nothing. Add a public function module_dependents(changed_paths, repo_root) -> sorted list of test paths that computes the transitive import closure over src/workro and tests helpers (stdlib ast only, cycle-safe) and make the existing selection use it. Red-first tests with synthetic fixture trees: facade re-export, helper-only use, import cycle terminates, unrelated module not selected.",
+      "expected_plane": "agy_cloud",
+      "fallback_planes": [
+        "claude_cloud"
+      ]
+    },
+    {
+      "id": "w4-t04",
+      "title": "Reject cross-task duplicate dispatch IDs in I4",
+      "allowed_files": [
+        "src/workro/w4_verify.py",
+        "tests/test_w4_regate.py",
+        "tests/test_w4_verify.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_w4_verify"
+      ],
+      "est_lines": 45,
+      "depends_on": [],
+      "data_level": "normal",
+      "task_file": "w4-t04.md",
+      "goal": "Replacement (I4 verifier gap in src/workro/w4_verify.py): enforce unique non-null worker sample_ref dispatch IDs across all tasks in _extract_verified_worker_intervals rather than per task so one dispatch cannot be replayed across tasks to inflate concurrency, while preserving local_audit null refs.",
+      "expected_plane": "claude_cloud",
+      "fallback_planes": [
+        "agy_cloud"
+      ]
+    },
+    {
+      "id": "w4-t05",
+      "title": "Reject invalid lane activation timestamps cleanly",
+      "allowed_files": [
+        "src/workro/plane_status.py",
+        "tests/test_plane_status.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_plane_status"
+      ],
+      "est_lines": 40,
+      "depends_on": [],
+      "data_level": "normal",
+      "task_file": "w4-t05.md",
+      "goal": "Close a lane circuit-breaker state gap: reject activation records with out-of-range numeric timestamps using the existing invalid-state error rather than leaking an OverflowError.",
+      "expected_plane": "claude_cloud",
+      "fallback_planes": [
+        "agy_cloud"
+      ]
+    },
+    {
+      "id": "w4-t06",
+      "title": "Refuse unsupported VM task identifier magnitude",
+      "allowed_files": [
+        "src/workro/vm_adapter.py",
+        "tests/test_keyless_entry.py",
+        "tests/test_vm_adapter.py",
+        "tests/test_vm_lease_scenarios.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src:. python3 -B tests/test_vm_adapter.py"
+      ],
+      "est_lines": 40,
+      "depends_on": [],
+      "data_level": "normal",
+      "task_file": "w4-t06.md",
+      "goal": "Close a VM dispatch validation gap: reject attempt and fence values that cannot fit the VM task identifier before formatting unbounded decimal integers.",
+      "expected_plane": "claude_cloud",
+      "fallback_planes": [
+        "agy_cloud"
+      ]
+    },
+    {
+      "id": "w4-t07",
+      "title": "Separate rejected gateway configuration from no source",
+      "allowed_files": [
+        "src/workro/bench_report.py",
+        "tests/test_bench_report.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_bench_report"
+      ],
+      "est_lines": 55,
+      "depends_on": [
+        {
+          "id": "w4-t01",
+          "evidence": {
+            "kind": "file",
+            "ref": "src/workro/bench_report.py"
+          }
+        }
+      ],
+      "reads": [
+        "src/workro/bench_report.py"
+      ],
+      "data_level": "normal",
+      "task_file": "w4-t07.md",
+      "goal": "Close issue #130 item 2: an explicitly selected gateway configuration that cannot be read must not make paid spend silently fall back to receipt totals.",
+      "expected_plane": "agy_cloud",
+      "fallback_planes": [
+        "claude_cloud"
+      ]
+    },
+    {
+      "id": "w4-t08",
+      "title": "Refuse unrepresentable remote suite timeouts via remote_adapter.validate_timeout",
+      "allowed_files": [
+        "src/workro/remote_suite.py",
+        "tests/test_remote_suite.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_remote_suite"
+      ],
+      "est_lines": 45,
+      "depends_on": [
+        {
+          "id": "w4-t02",
+          "evidence": {
+            "kind": "interface",
+            "ref": "workro.remote_adapter.validate_timeout"
+          }
+        }
+      ],
+      "reads": [
+        "workro.remote_adapter.validate_timeout"
+      ],
+      "data_level": "normal",
+      "task_file": "w4-t08.md",
+      "goal": "Wire src/workro/remote_suite.py to validate configured and call-site timeouts through workro.remote_adapter.validate_timeout (created in w4-t02) so out-of-range integer timeouts such as 10**400 cleanly refuse with suite_entry_invalid rather than leaking OverflowError.",
+      "expected_plane": "claude_cloud",
+      "fallback_planes": [
+        "agy_cloud"
+      ]
+    },
+    {
+      "id": "w4-t09",
+      "title": "Select tests for deleted and renamed source paths",
+      "allowed_files": [
+        "scripts/ci/changed_paths.py",
+        "tests/test_ci_changed_paths.py",
+        ".github/workflows/ci.yml"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_ci_changed_paths"
+      ],
+      "est_lines": 60,
+      "depends_on": [
+        {
+          "id": "w4-t03",
+          "evidence": {
+            "kind": "interface",
+            "ref": "scripts.ci.select_pr_tests.module_dependents"
+          }
+        }
+      ],
+      "reads": [
+        "scripts.ci.select_pr_tests.module_dependents"
+      ],
+      "data_level": "normal",
+      "task_file": "w4-t09.md",
+      "goal": "Close the low finding from the PR #181 review: the PR job feeds only surviving changed paths (git diff --diff-filter=d) to the selector, so deleting or renaming a src/workro, scripts or bin file selects no test that still references the old name. Add scripts/ci/changed_paths.py that parses git diff --name-status -M base...head (NUL-delimited) into the set of paths to select for, including the old side of renames and deleted paths, and passes them to select_pr_tests.module_dependents; wire the pull_request job in .github/workflows/ci.yml to use it, keeping the Bash 3.2 NUL-safe loading and failing the job on any error. Red-first tests: rename selects tests importing the old module; delete selects tests importing the deleted module; malformed status line fails.",
+      "expected_plane": "agy_cloud",
+      "fallback_planes": [
+        "claude_cloud"
+      ]
+    },
+    {
+      "id": "w4-t10",
+      "title": "Reject same-plane pre-submit quota retries as fallback",
+      "allowed_files": [
+        "src/workro/w4_verify.py",
+        "tests/test_w4_regate.py",
+        "tests/test_w4_verify.py"
+      ],
+      "verify": [
+        "PYTHONPATH=src python3 -B -m unittest tests.test_w4_verify"
+      ],
+      "est_lines": 45,
+      "depends_on": [
+        {
+          "id": "w4-t04",
+          "evidence": {
+            "kind": "file",
+            "ref": "src/workro/w4_verify.py"
+          }
+        }
+      ],
+      "reads": [
+        "src/workro/w4_verify.py"
+      ],
+      "data_level": "normal",
+      "task_file": "w4-t10.md",
+      "goal": "Close the remaining I5 cross-plane evidence gap for pre-submit quota failure in src/workro/w4_verify.py: when the failed placement resolves to a canonical plane, require an identified different canonical plane even if the lane ID changed, while preserving legacy different-lane fallback when no canonical failed placement exists.",
+      "expected_plane": "claude_cloud",
+      "fallback_planes": [
+        "agy_cloud"
+      ]
+    }
+  ],
+  "caps": {
+    "max_inflight": 6,
+    "per_plane": {
+      "claude_cloud": 4,
+      "agy_cloud": 2
+    }
+  },
+  "test_accept_planes": [
+    "vm"
+  ]
+}

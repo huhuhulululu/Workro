@@ -1,0 +1,33 @@
+{
+  "id": "w4-t10",
+  "task_file": "w4-t10.md",
+  "title": "Reject same-plane pre-submit quota retries as fallback",
+  "allowed_files": [
+    "src/workro/w4_verify.py",
+    "tests/test_w4_regate.py",
+    "tests/test_w4_verify.py"
+  ],
+  "verify": [
+    "PYTHONPATH=src python3 -B -m unittest tests.test_w4_verify"
+  ],
+  "data_level": "normal",
+  "est_lines": 45,
+  "depends_on": [
+    {
+      "id": "w4-t04",
+      "evidence": {
+        "kind": "file",
+        "ref": "src/workro/w4_verify.py"
+      }
+    }
+  ],
+  "owned_interfaces": [],
+  "reads": [
+    "src/workro/w4_verify.py"
+  ],
+  "expected_plane": "claude_cloud",
+  "fallback_planes": [
+    "agy_cloud"
+  ],
+  "placement_constraint": "lane:claude-cloud"
+}

@@ -1,0 +1,24 @@
+{
+  "id": "w4-t03",
+  "task_file": "w4-t03.md",
+  "title": "Select tests that reach a changed module through re-export facades and shared helpers",
+  "allowed_files": [
+    "scripts/ci/select_pr_tests.py",
+    "tests/test_ci_select.py"
+  ],
+  "verify": [
+    "PYTHONPATH=src python3 -B -m unittest tests.test_ci_select"
+  ],
+  "data_level": "normal",
+  "est_lines": 70,
+  "depends_on": [],
+  "owned_interfaces": [
+    "scripts.ci.select_pr_tests.module_dependents"
+  ],
+  "reads": [],
+  "expected_plane": "agy_cloud",
+  "fallback_planes": [
+    "claude_cloud"
+  ],
+  "placement_constraint": "lane:agy-cloud"
+}

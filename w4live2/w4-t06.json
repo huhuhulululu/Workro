@@ -1,0 +1,24 @@
+{
+  "id": "w4-t06",
+  "task_file": "w4-t06.md",
+  "title": "Refuse unsupported VM task identifier magnitude",
+  "allowed_files": [
+    "src/workro/vm_adapter.py",
+    "tests/test_keyless_entry.py",
+    "tests/test_vm_adapter.py",
+    "tests/test_vm_lease_scenarios.py"
+  ],
+  "verify": [
+    "PYTHONPATH=src:. python3 -B tests/test_vm_adapter.py"
+  ],
+  "data_level": "normal",
+  "est_lines": 40,
+  "depends_on": [],
+  "owned_interfaces": [],
+  "reads": [],
+  "expected_plane": "claude_cloud",
+  "fallback_planes": [
+    "agy_cloud"
+  ],
+  "placement_constraint": "lane:claude-cloud"
+}

@@ -1,0 +1,22 @@
+{
+  "id": "w4-t01",
+  "task_file": "w4-t01.md",
+  "title": "Handle unrepresentable paid usage windows",
+  "allowed_files": [
+    "src/workro/bench_report.py",
+    "tests/test_bench_report.py"
+  ],
+  "verify": [
+    "PYTHONPATH=src:. python3 -B tests/test_bench_report.py"
+  ],
+  "data_level": "normal",
+  "est_lines": 40,
+  "depends_on": [],
+  "owned_interfaces": [],
+  "reads": [],
+  "expected_plane": "agy_cloud",
+  "fallback_planes": [
+    "claude_cloud"
+  ],
+  "placement_constraint": "lane:agy-cloud"
+}

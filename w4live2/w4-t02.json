@@ -1,0 +1,25 @@
+{
+  "id": "w4-t02",
+  "task_file": "w4-t02.md",
+  "title": "Validate and bound remote adapter timeouts safely",
+  "allowed_files": [
+    "src/workro/remote_adapter.py",
+    "tests/test_remote_adapter.py",
+    "tests/test_remote_scenarios.py"
+  ],
+  "verify": [
+    "PYTHONPATH=src python3 -B -m unittest tests.test_remote_adapter tests.test_remote_scenarios"
+  ],
+  "data_level": "normal",
+  "est_lines": 50,
+  "depends_on": [],
+  "owned_interfaces": [
+    "workro.remote_adapter.validate_timeout"
+  ],
+  "reads": [],
+  "expected_plane": "claude_cloud",
+  "fallback_planes": [
+    "agy_cloud"
+  ],
+  "placement_constraint": "lane:claude-cloud"
+}

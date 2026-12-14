@@ -1,0 +1,32 @@
+{
+  "id": "w4-t07",
+  "task_file": "w4-t07.md",
+  "title": "Separate rejected gateway configuration from no source",
+  "allowed_files": [
+    "src/workro/bench_report.py",
+    "tests/test_bench_report.py"
+  ],
+  "verify": [
+    "PYTHONPATH=src python3 -B -m unittest tests.test_bench_report"
+  ],
+  "data_level": "normal",
+  "est_lines": 55,
+  "depends_on": [
+    {
+      "id": "w4-t01",
+      "evidence": {
+        "kind": "file",
+        "ref": "src/workro/bench_report.py"
+      }
+    }
+  ],
+  "owned_interfaces": [],
+  "reads": [
+    "src/workro/bench_report.py"
+  ],
+  "expected_plane": "agy_cloud",
+  "fallback_planes": [
+    "claude_cloud"
+  ],
+  "placement_constraint": "lane:agy-cloud"
+}
