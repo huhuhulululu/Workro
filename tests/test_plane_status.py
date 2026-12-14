@@ -26,11 +26,11 @@ class LaneActivationStateTests(unittest.TestCase):
         Path(state_dir, "lane-activation.json").write_text(json.dumps({"enabled": enabled}), encoding="utf-8")
 
     def test_out_of_range_activation_timestamps_raise_value_error(self):
-        import tempfile
+        from tests import config_test_dir
         from workro.plane_status import _activation_times
 
         for value in (10**400, -10**400):
-            with self.subTest(value=value), tempfile.TemporaryDirectory() as state_dir:
+            with self.subTest(value=value), config_test_dir() as state_dir:
                 self._write_state(state_dir, {"first": value})
                 with self.assertRaises(ValueError) as caught:
                     _activation_times(state_dir, [{"id": "first", "status": "live"}], 100)
@@ -38,21 +38,21 @@ class LaneActivationStateTests(unittest.TestCase):
                 self.assertEqual(str(caught.exception), "invalid lane activation state")
 
     def test_invalid_activation_types_still_rejected(self):
-        import tempfile
+        from tests import config_test_dir
         from workro.plane_status import _activation_times
 
         for value in (True, "10", -1, float("nan"), float("inf")):
-            with self.subTest(value=value), tempfile.TemporaryDirectory() as state_dir:
+            with self.subTest(value=value), config_test_dir() as state_dir:
                 self._write_state(state_dir, {"first": value})
                 with self.assertRaisesRegex(ValueError, "^invalid lane activation state$"):
                     _activation_times(state_dir, [{"id": "first", "status": "live"}], 100)
 
     def test_valid_activation_state_preserves_prior_timestamps(self):
-        import tempfile
+        from tests import config_test_dir
         from workro.plane_status import _activation_times, lane_limits
 
         lanes = [{"id": "first", "status": "live"}, {"id": "second", "status": "live"}]
-        with tempfile.TemporaryDirectory() as state_dir:
+        with config_test_dir() as state_dir:
             self.assertEqual(_activation_times(state_dir, lanes, 500), {"first": 0, "second": 0})
             self._write_state(state_dir, {"first": 50, "second": 10.5})
             enabled = _activation_times(state_dir, lanes + [{"id": "third", "status": "live"}], 500)
