@@ -3634,5 +3634,81 @@ class StatusAccelTests(unittest.TestCase):
         self.assertEqual(by_name_bal["claude-cloud"]["quota_remaining_pct"], 0.0)
 
 
+class RouteReadingsSnapshotPersistTests(CliFlowMixin, unittest.TestCase):
+    """route persists its live readings snapshot for status --accel (synthetic data only)."""
+
+    REPO = "example/repo"
+
+    def _snapshot(self):
+        snap = self.fresh_snapshot()
+        snap["capacity_fresh"] = True
+        snap["accounts"].append({
+            "lane": "agy", "account": "acct-g1", "family": "google", "group": "google",
+            "paid": False, "state": "enough", "windows": {"5h": 88, "7d": 72},
+            "cooldown_until": None, "reset_at": None,
+        })
+        return snap
+
+    def _route(self, snapshot):
+        with patch("workro.cli.readings.snapshot", return_value=snapshot) as collect:
+            code, rows, err = self.invoke("route", "impl-1")
+        collect.assert_called_once()
+        return code, rows, err
+
+    def _snapshot_path(self):
+        return Path(self.state) / "readings-snapshot.json"
+
+    def test_route_persists_live_snapshot_atomically_with_mode_0600(self):
+        self.intake_plan_claim()
+        snapshot = self._snapshot()
+        code, rows, err = self._route(snapshot)
+        self.assertEqual(code, 0, (rows, err))
+        self.assertTrue(rows[0]["routed"])
+        path = self._snapshot_path()
+        self.assertTrue(path.is_file())
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), snapshot)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        leftovers = [p.name for p in Path(self.state).iterdir() if p.name.startswith(".readings-snapshot")]
+        self.assertEqual(leftovers, [])
+
+    def test_status_accel_reads_quota_from_snapshot_persisted_by_route(self):
+        self.intake_plan_claim()
+        self.assertEqual(self._route(self._snapshot())[0], 0)
+        lanes_path = self.config_dir / "lanes.json"
+        lanes = json.loads(lanes_path.read_text(encoding="utf-8"))
+        lanes["lanes"].append({
+            "id": "agy-cloud", "agent": "agy", "account_lane": "agy", "placement": "agy_cloud",
+            "priority": 5, "key": "direct", "status": "live", "entry": "fixture",
+            "submit_point": "fixture", "reject_codes": [17], "probe": "fixture",
+        })
+        lanes_path.write_text(json.dumps(lanes), encoding="utf-8")
+        with patch("subprocess.run", side_effect=AssertionError("status --accel must not spawn subprocesses")):
+            code, rows, err = self.invoke("status", "--accel")
+        planes = {p["name"]: p for p in rows[0]["snapshot"]["planes"]}
+        self.assertEqual(planes["agy-cloud"]["quota_remaining_pct"], 72.0, (code, rows, err))
+        signals = " ".join(str(f) for f in rows[0]["findings"])
+        self.assertNotIn("missing quota_remaining_pct", signals)
+
+    def test_route_does_not_persist_failed_snapshot_with_reason(self):
+        self.intake_plan_claim()
+        code, rows, _ = self._route({"reason": "readings_unavailable"})
+        self.assertNotEqual(code, 0)
+        self.assertFalse(os.path.lexists(self._snapshot_path()))
+
+    def test_snapshot_write_failure_leaves_routing_unaffected(self):
+        self.intake_plan_claim()
+        # A directory squatting on the destination makes the atomic rename fail.
+        self._snapshot_path().mkdir()
+        code, rows, err = self._route(self._snapshot())
+        self.assertEqual(code, 0, (rows, err))
+        self.assertTrue(rows[0]["routed"])
+        events = Ledger(self.state).read_events()
+        self.assertEqual(events[-1]["type"], "route")
+        self.assertEqual(events[-1]["node"], "impl-1")
+        self.assertTrue(self._snapshot_path().is_dir())
+        leftovers = [p.name for p in Path(self.state).iterdir() if p.name.startswith(".readings-snapshot")]
+        self.assertEqual(leftovers, [])
+
+
 if __name__ == "__main__":
     unittest.main()

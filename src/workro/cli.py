@@ -899,6 +899,36 @@ def _read_local_readings_snapshot(resolved_sd, metadata, injected):
     return None
 
 
+def _persist_readings_snapshot(state_dir, snapshot):
+    """Best-effort atomic 0600 write of route's live readings snapshot for status --accel.
+
+    Failed readings (carrying a reason) are never written; any write error is
+    swallowed so persistence can never change the routing result.
+    """
+    if not isinstance(snapshot, dict) or "reason" in snapshot:
+        return False
+    temporary_path = None
+    try:
+        payload = json.dumps(snapshot, sort_keys=True).encode("utf-8")
+        fd, temporary_path = tempfile.mkstemp(prefix=".readings-snapshot-", suffix=".tmp", dir=state_dir)
+        with os.fdopen(fd, "wb") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temporary_path, os.path.join(state_dir, "readings-snapshot.json"))
+        temporary_path = None
+        return True
+    except Exception:
+        return False
+    finally:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                pass
+
+
 def _build_accel_snapshot(state_dir, *, config_dir=None, now=None, readings_snapshot=None):
     from pathlib import Path
 
@@ -1526,6 +1556,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                     snapshot = readings.snapshot(**snapshot_kwargs)
                     if isinstance(snapshot, dict) and "reason" in snapshot: return _route_excluded(snapshot["reason"])
                     if not isinstance(snapshot, dict) or not isinstance(snapshot.get("taken_at"), str) or not snapshot["taken_at"]: raise ValueError("fresh snapshot required")
+                    _persist_readings_snapshot(ledger.state_dir, snapshot)
                 instant = datetime.now(timezone.utc)
                 now = instant.isoformat()
                 config = plane_status.routing_config(config, events, instant.timestamp(), ledger.state_dir)
