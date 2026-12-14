@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import copy
 from pathlib import Path
+from types import MappingProxyType
 import unittest
 
 from workro import accel_probe
@@ -92,6 +93,36 @@ class AccelProbeTests(unittest.TestCase):
         before = copy.deepcopy(snap)
         self.assertEqual(accel_probe.probe(snap), [])
         self.assertEqual(snap, before)
+
+        frozen = MappingProxyType(
+            {
+                "suite": MappingProxyType(snap["suite"]),
+                "merge_queue": [MappingProxyType(item) for item in snap["merge_queue"]],
+                "tasks": MappingProxyType(snap["tasks"]),
+                "planes": [MappingProxyType(item) for item in snap["planes"]],
+            }
+        )
+        self.assertEqual(accel_probe.probe(frozen), [])
+
+    def test_signal_c_fires_when_one_of_multiple_cloud_planes_qualifies(self) -> None:
+        snap = _healthy_snapshot()
+        snap["tasks"].update({"ready_roots": 5, "active_cloud_cap": 2, "safe_cloud_cap": 4})
+        snap["planes"].append(
+            {
+                "name": "cloud-b",
+                "plane": "cloud",
+                "healthy": True,
+                "zero_host_cpu": True,
+                "quota_remaining_pct": 65,
+                "idle_seconds": 10,
+            }
+        )
+        snap["planes"][1]["quota_remaining_pct"] = 20
+        findings = accel_probe.probe(snap)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["signal"], accel_probe.SIGNAL_CLOUD_CAP_UNDERUTILIZED)
+        self.assertIn("cloud-b", findings[0]["detail"])
+        self.assertNotIn("cloud-a", findings[0]["detail"])
 
     # --- Signal (a): full suite single-process while cpu_count >= 2 ---
 

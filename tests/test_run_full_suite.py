@@ -366,6 +366,20 @@ class RunFullSuiteTests(unittest.TestCase):
         self.assertEqual(records[0]["bin"], "python3")
         self.assertEqual(records[1]["bin"], "python3")
 
+    def test_symlinked_tmpdir_and_trailing_slash_cleanup(self) -> None:
+        sym_tmp = self.tmp_root / "tmp-link"
+        os.symlink(self.run_tmp, sym_tmp)
+        proc, records = self._run_script(
+            extra_env={
+                "WORKRO_SUITE_JOBS": "2",
+                "TMPDIR": f"{sym_tmp}/",
+            }
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(len(records), 4)
+        self.assertEqual(records[0]["cwd"], str(REPO_ROOT))
+        self.assertEqual(list(self.run_tmp.iterdir()), [])
+
     def test_script_portability_and_ci_parity(self) -> None:
         syntax = subprocess.run(
             ["bash", "-n", str(SCRIPT_PATH)],
