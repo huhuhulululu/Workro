@@ -585,6 +585,18 @@ def _review_target(dispatch, events, state_dir, review_branch, config_dir, git_r
     return tip, writer_branch, (None if ref_err == "remote_commit_not_found" else "remote_review_branch_unavailable")
 
 
+def _agy_review_checkout_instructions(writer_branch: str, tip: str, base: Optional[str]) -> str:
+    """Pin the agy-cloud reviewer to the writer tip; the verdict commit's only parent must be the tip."""
+    return "\n".join((
+        f"- Review commit (writer tip): `{tip}`. Start from this commit, not from the base `{base}`.",
+        f"- Before reviewing: `git fetch origin refs/heads/{writer_branch}`, then `git checkout --detach {tip}`, "
+        f"then confirm `git rev-parse HEAD` prints exactly `{tip}`. If HEAD is not `{tip}`, stop and report the "
+        "failure without committing or pushing anything.",
+        f"- The verdict commit must have exactly one parent, `{tip}`. A verdict committed on any other commit "
+        "(including the base) is rejected.",
+    ))
+
+
 def _bind_agy_cloud_review(dispatch, events, ledger, config_dir, git_runner):
     """Point an agy-cloud review at the #70 verdict branch with pinned diff_sha256, or return a fail-closed reason."""
     task = _agy_review_task(dispatch.node_id, dispatch.attempt_id)
@@ -603,7 +615,7 @@ def _bind_agy_cloud_review(dispatch, events, ledger, config_dir, git_runner):
         return None, "", (diff_err or "review_diff_compute_failed")
     push = (f"- Push ONLY branch `{branch}` to `origin` (`git push origin HEAD:refs/heads/{branch}`). " "Never push any other branch or tag.")
     extra = (
-        "\n\n" + push + "\n"
+        "\n\n" + _agy_review_checkout_instructions(writer_branch, tip, dispatch.base_sha) + "\n" + push + "\n"
         + orca_remote.review_verdict_instructions(
             dispatch.target_repo_key, writer_branch, tip, dispatch.base_sha,
             diff_sha256=diff_sha256, verdict_branch=branch,
@@ -2048,17 +2060,26 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
             expected_branch = f"workro/{task}"
         worktree = cfg["worktree"]
         created_child_worktree = False
+        # An agy-cloud reviewer starts on the writer tip so its verdict commit's parent is the tip.
+        review_tip = dispatch.tip_sha if (dispatch.node_type == "review" and placement == "agy_cloud") else None
+        wt_base = review_tip or eff_base
         if dispatch.agent == "agy":
-            worktree, child_err = _create_agy_worktree(cfg, eff_base, remote_digest, eff_timeout, runner, rework_url=rework_url)
+            import_url = rework_url
+            if review_tip:
+                push_config, push_err = _load_remote_push(dispatch, ledger, config_dir)
+                if push_err or push_config is None:
+                    return _done(dispatch, "before_submit_point", push_err or "missing_push_url", spec_file=spec_file)
+                import_url = push_config[2]
+            worktree, child_err = _create_agy_worktree(cfg, wt_base, remote_digest, eff_timeout, runner, rework_url=import_url)
             if child_err:
                 return _done(dispatch, "before_submit_point", child_err, spec_file=spec_file)
             created_child_worktree = True
             _save_remote_worktree_record(
                 ledger.state_dir, dispatch.task_id, dispatch.node_id, dispatch.attempt_id,
-                worktree=worktree, parent=cfg["worktree"], host=cfg["host"], branch=expected_branch, base_sha=eff_base,
+                worktree=worktree, parent=cfg["worktree"], host=cfg["host"], branch=expected_branch, base_sha=wt_base,
             )
             if pre_submit_check and (err := pre_submit_check()):
-                reap_remote_worktree(cfg["host"], worktree, cfg["worktree"], base_sha=eff_base, allow_unpushed_if_at_base=True, timeout=min(30.0, float(eff_timeout)), runner=runner)
+                reap_remote_worktree(cfg["host"], worktree, cfg["worktree"], base_sha=wt_base, allow_unpushed_if_at_base=True, timeout=min(30.0, float(eff_timeout)), runner=runner)
                 return _done(dispatch, "rejected", err, spec_file=spec_file)
         binding = _host_binding(cfg["host"])
         if dispatch.attempt_id > 1:
@@ -2071,7 +2092,7 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         rc, stdout, stderr, run_err = _run_wait(argv, float(eff_timeout), runner, require_complete_stderr=True)
         if run_err == "entry_exec_failed":
             if created_child_worktree:
-                reap_remote_worktree(cfg["host"], worktree, cfg["worktree"], base_sha=eff_base, allow_unpushed_if_at_base=True, timeout=min(30.0, float(eff_timeout)), runner=runner)
+                reap_remote_worktree(cfg["host"], worktree, cfg["worktree"], base_sha=wt_base, allow_unpushed_if_at_base=True, timeout=min(30.0, float(eff_timeout)), runner=runner)
             ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason="before_submit_point:remote_dispatch_exec_failed"))
             return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False, retryable=True, slot_kept=False, spec_file=spec_file, submit_point=SUBMIT_POINT, reason="remote_dispatch_exec_failed")
         term, br, parse_err = _parse_dispatch_stdout(stdout)

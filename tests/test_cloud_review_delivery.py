@@ -852,5 +852,51 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
             self.assertEqual((no_exp.outcome, no_exp.approved, no_exp.verdict, no_exp.reason, no_exp.ledger_recorded), ("late", False, "late", "review_verdict_late", True))
 
 
+class AgyCloudReviewStartsAtWriterTipTests(CliFlowMixin, unittest.TestCase):
+    """The agy-cloud reviewer is started on the writer tip, never on the base (synthetic fixtures)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        from tests import test_remote_review
+        from tests._helpers_remote_dispatch import install_agy_orca_stub
+        helper = test_remote_review.RemoteReviewTest
+        for name in ("_write_orca_local_exec", "_set_repo_policy", "_make_record", "_push_branch_commit",
+                     "_prepare_agy_review_repo", "_agy_review_record", "_submit_agy_review"):
+            setattr(self, name, getattr(helper, name).__get__(self))
+        install_agy_orca_stub(self)
+
+    def test_agy_cloud_review_dispatch_carries_writer_tip_not_base(self) -> None:
+        from tests._helpers_remote_dispatch import parse_fake_log
+        from workro import orca_remote, remote_dispatch
+
+        ledger, tip, _digest, _worker, now = self._prepare_agy_review_repo()
+        self.assertNotEqual(tip, self.base_sha)
+        log = self.root / "agy-review-tip.log"
+        with patch.dict(os.environ, {"FAKE_LOG": str(log)}):
+            execution = self._submit_agy_review(ledger, "rev-tip", now)
+        self.assertEqual(execution.status, "submitted", execution)
+
+        spec = Path(execution.spec_file).read_text(encoding="utf-8")
+        self.assertIn(f"git checkout --detach {tip}", spec)
+        self.assertIn("git fetch origin refs/heads/workro/writer", spec)
+        self.assertIn(f"`git rev-parse HEAD` prints exactly `{tip}`", spec)
+        self.assertIn(f"exactly one parent, `{tip}`", spec)
+        self.assertIn("without committing or pushing anything", spec)
+        self.assertNotIn(f"git checkout --detach {self.base_sha}", spec)
+        self.assertIn(orca_remote.REVIEW_VERDICT_FILE, spec)
+
+        launches = [c["argv"] for c in parse_fake_log(log) if c["argv"] and c["argv"][0] != "wait"]
+        self.assertEqual(len(launches), 1, launches)
+        argv = launches[0]
+        child = argv[argv.index("--worktree") + 1].split("::", 1)[-1]
+        head = subprocess.check_output(["git", "-C", child, "rev-parse", "HEAD"], text=True).strip()
+        self.assertEqual(head, tip)
+        self.assertNotEqual(head, self.base_sha)
+        record = json.loads(Path(remote_dispatch._remote_worktree_record_path(
+            ledger.state_dir, execution.task_id, execution.node_id, execution.attempt_id,
+        )).read_text(encoding="utf-8"))
+        self.assertEqual(record["base_sha"], tip)
+
+
 if __name__ == "__main__":
     unittest.main()
