@@ -137,6 +137,23 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         for command in self.spec["acceptance"]:
             self.assertIn(f"- {command}", prompt)
 
+    def test_prompt_gives_exact_base_checkout_commands_for_non_main_base(self):
+        base = "0123456789abcdef0123456789abcdef01234567"
+        self.spec["base"], self.spec["branch_out"] = base, "workro/fixture-dep-2"
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        prompt = json.loads(self.record.read_text(encoding="utf-8"))["args"][1]
+        fetch = f"git fetch origin {base}"
+        fallback = "git fetch origin 'refs/heads/workro/*:refs/remotes/origin/workro/*'"
+        checkout = f"git checkout -B workro/fixture-dep-2 {base}"
+        verify = "git rev-parse HEAD"
+        for part in (fetch, fallback, checkout, verify, "before any edit", "stop without pushing"):
+            self.assertIn(part, prompt)
+        self.assertLess(prompt.index(fetch), prompt.index(checkout))
+        self.assertLess(prompt.index(checkout), prompt.index(verify))
+        self.assertIn(f'test "$(git rev-parse HEAD)" = {base}', prompt)
+        self.assertNotIn("main", prompt.split("Write only these files")[0].replace("never push main", ""))
+
     def test_catalog_model_is_not_forwarded(self):
         self.spec["model"] = "claude-sonnet-4-6"
         result = self.dispatch()
