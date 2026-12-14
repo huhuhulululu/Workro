@@ -528,6 +528,100 @@ class TestRemoteSuite(unittest.TestCase):
         self.assertEqual([], calls)
         self.assertEqual([], self._scratch_leftovers())
 
+    def test_huge_int_bool_and_out_of_range_timeouts_refused_without_exec(self) -> None:
+        repo, tree_sha = _make_synthetic_repo(
+            self.root,
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+        )
+        calls: list[list[str]] = []
+
+        def fake_runner(argv, *, cwd=None, env=None, timeout=None):
+            calls.append(list(argv))
+            return (0, "", "")
+
+        refused = ("refused", None, "", "suite_entry_invalid")
+        bad_timeouts = (10**400, -(10**400), True, False, -1, -0.5, 86401, 86400.0001, float("-inf"))
+        for bad_t in bad_timeouts:
+            with self.subTest(source="config", timeout_s=bad_t):
+                _write_cfg(
+                    self.cfg_dir,
+                    {"remote_suite": {"script": str(FAKE_ENTRY), "timeout_s": bad_t, "log_limit_bytes": 1024}},
+                )
+                self.assertEqual(rs._load_suite_config(self.cfg_dir), (None, "suite_entry_invalid"))
+                self.assertEqual(
+                    rs.run_remote_suite(tree_sha, repo_path=repo, config_dir=self.cfg_dir, runner=fake_runner), refused
+                )
+                # No runner: refusal must happen before git or the entry script is spawned.
+                with patch.object(rs.subprocess, "Popen", side_effect=AssertionError("must not exec")):
+                    self.assertEqual(rs.run_remote_suite(tree_sha, repo_path=repo, config_dir=self.cfg_dir), refused)
+        _write_cfg(self.cfg_dir, {"remote_suite": {"script": str(FAKE_ENTRY), "timeout_s": 30, "log_limit_bytes": 1024}})
+        for bad_t in bad_timeouts:
+            with self.subTest(source="arg", timeout_s=bad_t):
+                self.assertEqual(
+                    rs.run_remote_suite(
+                        tree_sha, repo_path=repo, config_dir=self.cfg_dir, runner=fake_runner, timeout_s=bad_t
+                    ),
+                    refused,
+                )
+                with patch.object(rs.subprocess, "Popen", side_effect=AssertionError("must not exec")):
+                    self.assertEqual(
+                        rs.run_remote_suite(tree_sha, repo_path=repo, config_dir=self.cfg_dir, timeout_s=bad_t), refused
+                    )
+        self.assertEqual([], calls)
+        self.assertEqual([], self._scratch_leftovers())
+
+    def test_valid_timeouts_up_to_max_accepted(self) -> None:
+        repo, tree_sha = _make_synthetic_repo(
+            self.root,
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+        )
+        seen: list[float] = []
+
+        def fake_runner(argv, *, cwd=None, env=None, timeout=None):
+            seen.append(timeout)
+            return (0, "ok", "")
+
+        for good_t in (86400, 86400.0, 1, 0.5, 30):
+            with self.subTest(source="config", timeout_s=good_t):
+                _write_cfg(
+                    self.cfg_dir,
+                    {"remote_suite": {"script": str(FAKE_ENTRY), "timeout_s": good_t, "log_limit_bytes": 1024}},
+                )
+                cfg, err = rs._load_suite_config(self.cfg_dir)
+                self.assertIsNone(err)
+                self.assertEqual(cfg["timeout_s"], float(good_t))
+                self.assertIs(type(cfg["timeout_s"]), float)
+                seen.clear()
+                status, rc, _out, reason = rs.run_remote_suite(
+                    tree_sha, repo_path=repo, config_dir=self.cfg_dir, runner=fake_runner
+                )
+                self.assertEqual((status, rc, reason), ("passed", 0, "suite_passed"))
+                self.assertEqual(seen, [float(good_t), float(good_t)])
+        _write_cfg(self.cfg_dir, {"remote_suite": {"script": str(FAKE_ENTRY), "timeout_s": 30, "log_limit_bytes": 1024}})
+        for good_t in (86400, 86400.0, 1, 0.25):
+            with self.subTest(source="arg", timeout_s=good_t):
+                seen.clear()
+                status, rc, _out, reason = rs.run_remote_suite(
+                    tree_sha, repo_path=repo, config_dir=self.cfg_dir, runner=fake_runner, timeout_s=good_t
+                )
+                self.assertEqual((status, rc, reason), ("passed", 0, "suite_passed"))
+                self.assertEqual(seen, [float(good_t), float(good_t)])
+        self.assertEqual([], self._scratch_leftovers())
+
+    def test_timeout_validation_delegates_to_remote_adapter_validate_timeout(self) -> None:
+        received: list[tuple] = []
+
+        def fake_validate(value, *, max_timeout_s):
+            received.append((value, max_timeout_s))
+            if value == 7:
+                raise ValueError("refused by adapter")
+            return float(value)
+
+        with patch.object(rs.remote_adapter, "validate_timeout", fake_validate, create=True):
+            self.assertEqual(rs._validated_timeout(5), 5.0)
+            self.assertIsNone(rs._validated_timeout(7))
+        self.assertEqual(received, [(5, 86400.0), (7, 86400.0)])
+
     def test_all_zero_tree_sha_rejected_before_exec(self) -> None:
         repo, _tree_sha = _make_synthetic_repo(
             self.root,
