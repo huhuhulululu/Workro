@@ -1026,6 +1026,15 @@ def _probe_claude_usage_7d(
     return _parse_claude_usage_probe(out)
 
 
+def _probe_supplied_required_windows(
+    req_windows: Sequence[str],
+    probed_keys: AbstractSet[str],
+) -> bool:
+    return bool(req_windows) and bool(probed_keys) and all(
+        _std_window_key(req) in probed_keys for req in req_windows
+    )
+
+
 def _capacity_lane_row(
     meta,
     account,
@@ -1053,9 +1062,14 @@ def _capacity_lane_row(
         req_windows = ()
     balance = _parse_balance_value(detail) if (paid and "balance" in req_windows) else None
     zero = _has_zero_key_window(lane, detail, windows) or (balance is not None and balance <= 0)
-    if zero or status in ("暂停", "余量低"):
+    eff_status = (
+        "可用"
+        if lane == "claude" and status == "未知" and _probe_supplied_required_windows(req_windows, probed_keys)
+        else status
+    )
+    if zero or eff_status in ("暂停", "余量低"):
         state = "exhausted"
-    elif status == "可用":
+    elif eff_status == "可用":
         state = "enough" if _required_windows_satisfied(req_windows, detail, windows, probed_keys=probed_keys) else "unknown"
     else:
         state = "unknown"
@@ -1063,7 +1077,7 @@ def _capacity_lane_row(
         lane=lane, account=account, state=state, family=meta["family"], group=meta["group"],
         paid=paid, windows=windows, reset_at=reset_at,
     )
-    _mark_capacity_availability(row, status, threshold, req_windows, detail)
+    _mark_capacity_availability(row, eff_status, threshold, req_windows, detail)
     return row
 
 
@@ -1555,45 +1569,110 @@ def _gateway_source_ok(sources: Any, name: str) -> bool:
     return isinstance(state, dict) and state.get("status") == "ok"
 
 
+def _claude_gateway_probe_meta(readings_map: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(readings_map, dict) or not readings_map.get("valid"):
+        return None
+    req_windows = _lookup_lane_required_windows("claude", readings_map)
+    if not req_windows or not _probe_supplied_required_windows(req_windows, frozenset({"7d"})):
+        return None
+    return _resolve_channel_meta("claude", readings_map)
+
+
+def _claude_gateway_account(
+    config_dir: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    from .policy import read_optional_config_object
+
+    cfg_dir = resolve_config_dir(config_dir=config_dir, env=env)
+    try:
+        doc = read_optional_config_object(cfg_dir / "lanes.json")
+    except ConfigFileError:
+        return "claude"
+    lanes = doc.get("lanes") if isinstance(doc, dict) else None
+    found: List[str] = []
+    for lane in lanes if isinstance(lanes, list) else ():
+        if not isinstance(lane, dict):
+            continue
+        kind = lane.get("account_lane")
+        if kind is None and lane.get("agent") == "claude":
+            kind = "claude"
+        if kind != "claude" or "account_ref" not in lane:
+            continue
+        ref = lane.get("account_ref")
+        if type(ref) is not str or ref == "unknown" or not strict_reading_token(ref):
+            return "claude"
+        if ref not in found:
+            found.append(ref)
+    return found[0] if len(found) == 1 else "claude"
+
+
+def _gateway_claude_row(
+    meta: Dict[str, Any],
+    account: str,
+    probed_7d: Optional[Any],
+) -> Dict[str, Any]:
+    if probed_7d is None:
+        state, windows, unavail = "unknown", {}, "unknown"
+    elif probed_7d <= 0:
+        state, windows, unavail = "exhausted", {"7d": probed_7d}, "low_headroom"
+    else:
+        state, windows, unavail = "enough", {"7d": probed_7d}, None
+    row = _make_account(
+        lane="claude",
+        account=account,
+        state=state,
+        family=meta["family"],
+        group=meta["group"],
+        paid=False,
+        windows=windows,
+        reset_at=None,
+    )
+    if unavail is not None:
+        row["capacity_unavailable"] = unavail
+    return row
+
+
 def _accounts_from_gateway_snapshot(
     snap: Dict[str, Any], readings_map: Optional[Dict[str, Any]], now_dt: datetime, freshness_s: int,
+    claude_7d_probe: Optional[Callable[[], Optional[Any]]] = None,
+    claude_account: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[datetime], bool]:
     from . import gateway_snapshot
 
     sources = snap.get("sources") if isinstance(snap, dict) else None
     rows = snap.get("quota") if isinstance(snap, dict) else None
-    if not isinstance(rows, list) or not (_gateway_source_ok(sources, "quota") or _gateway_source_ok(sources, "agy")):
-        return [], None, False
     grouped: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     read_times: List[datetime] = []
-    for row in rows:
-        if not isinstance(row, dict) or row.get("source") != "measured":
-            continue
-        meta = _resolve_channel_meta(str(row.get("channel") or ""), readings_map)
-        account = None if meta is None else _normalize_account_handle(str(row.get("account") or ""))
-        if meta is None or account is None:
-            continue
-        read_at = gateway_snapshot.parse_time(row.get("read_at"))
-        if read_at is not None:
-            read_times.append(read_at)
-        key, gname = _gateway_key("balance" if row.get("kind") == "balance" else row.get("window"))
-        group = gname or meta["group"]
-        bucket = grouped.setdefault((meta["lane"], account, group), {
-            "meta": meta, "windows": {}, "held": False, "until": False, "resets": [], "reads": {}, "blocked": False,
-            "family": _infer_agy_family(group) if gname and meta["lane"] == "agy" else meta["family"],
-        })
-        if row.get("unhealthy") is True or (row.get("kind") != "balance" and row.get("window") is None):
-            bucket["blocked"] = True
-        bucket["held"] = bucket["held"] or row.get("held") is True
-        bucket["until"] = bucket["until"] or row.get("held_why") == "until"
-        reset = gateway_snapshot.parse_time(row.get("resets_at"))
-        if reset is not None:
-            bucket["resets"].append(reset)
-        number = _gateway_number(row, key)
-        if number is None:
-            continue
-        _note_min(bucket["windows"], key, number)
-        _note_read(bucket["reads"], key, read_at)
+    if isinstance(rows, list) and (_gateway_source_ok(sources, "quota") or _gateway_source_ok(sources, "agy")):
+        for row in rows:
+            if not isinstance(row, dict) or row.get("source") != "measured":
+                continue
+            meta = _resolve_channel_meta(str(row.get("channel") or ""), readings_map)
+            account = None if meta is None else _normalize_account_handle(str(row.get("account") or ""))
+            if meta is None or account is None:
+                continue
+            read_at = gateway_snapshot.parse_time(row.get("read_at"))
+            if read_at is not None:
+                read_times.append(read_at)
+            key, gname = _gateway_key("balance" if row.get("kind") == "balance" else row.get("window"))
+            group = gname or meta["group"]
+            bucket = grouped.setdefault((meta["lane"], account, group), {
+                "meta": meta, "windows": {}, "held": False, "until": False, "resets": [], "reads": {}, "blocked": False,
+                "family": _infer_agy_family(group) if gname and meta["lane"] == "agy" else meta["family"],
+            })
+            if row.get("unhealthy") is True or (row.get("kind") != "balance" and row.get("window") is None):
+                bucket["blocked"] = True
+            bucket["held"] = bucket["held"] or row.get("held") is True
+            bucket["until"] = bucket["until"] or row.get("held_why") == "until"
+            reset = gateway_snapshot.parse_time(row.get("resets_at"))
+            if reset is not None:
+                bucket["resets"].append(reset)
+            number = _gateway_number(row, key)
+            if number is None:
+                continue
+            _note_min(bucket["windows"], key, number)
+            _note_read(bucket["reads"], key, read_at)
     accounts: List[Dict[str, Any]] = []
     for (lane, account, group), bucket in grouped.items():
         windows, req = bucket["windows"], bucket["meta"].get("required_windows") or ()
@@ -1618,6 +1697,21 @@ def _accounts_from_gateway_snapshot(
         if state != "enough":
             built["capacity_unavailable"] = ("paused" if bucket["until"] else "low_headroom") if state == "exhausted" else "unknown"
         accounts.append(built)
+    claude_meta = (
+        _claude_gateway_probe_meta(readings_map)
+        if claude_7d_probe is not None and freshness_s > 0 and not any(a.get("lane") == "claude" for a in accounts)
+        else None
+    )
+    if claude_meta is not None:
+        probed_7d = claude_7d_probe()
+        acct_handle = (
+            claude_account
+            if claude_account and claude_account != "unknown" and strict_reading_token(claude_account)
+            else "claude"
+        )
+        accounts.append(_gateway_claude_row(claude_meta, acct_handle, probed_7d))
+        if probed_7d is not None:
+            read_times.append(now_dt)
     generated = min(read_times) if read_times else None
     fresh = _is_fresh_at(generated, now_dt, freshness_s)
     if not fresh:
@@ -1661,8 +1755,17 @@ def snapshot(
         fresh_s = eff_freshness if limits_valid else 0
         if source_kind == "gateway":
             from . import gateway_snapshot
+            probe_fn = (
+                (lambda: _probe_claude_usage_7d(runner=claude_usage_runner))
+                if limits_valid and _load_claude_usage_argv() is not None
+                else None
+            )
+            claude_acct = _claude_gateway_account() if probe_fn is not None else None
             accounts, generated_at, cap_fresh = _accounts_from_gateway_snapshot(
-                gateway_snapshot.fetch_snapshot(now=now_dt, runner=gateway_runner), readings_map, now_dt, fresh_s,
+                gateway_snapshot.fetch_snapshot(now=now_dt, runner=gateway_runner),
+                readings_map, now_dt, fresh_s,
+                claude_7d_probe=probe_fn,
+                claude_account=claude_acct,
             )
         else:
             accounts, generated_at, cap_fresh = _collect_accounts(
