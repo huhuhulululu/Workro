@@ -1,0 +1,33 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "406a53bc4dbe66df6192eae6124b6d13b7bcfca0",
+  "tip": "2f5d95b4be84561d255146b423566dd9bc363af4",
+  "diff_sha256": "48209610deebae39dfea5af1e65e3b71adc4af77b2a38993a250f7ab7d074fb6",
+  "verdict": "reject",
+  "findings": [
+    {
+      "severity": "severe",
+      "file": "tests/test_remote_dispatch.py",
+      "line": 2094,
+      "summary": "Required test suite fails (1 failure in 232 tests): RemoteDispatchAdapterTests.test_lane_override_without_host_omits_host_for_dispatch_and_wait_while_other_lane_unchanged fails because load_remote_config (src/workro/remote_dispatch.py:42) now always returns 'stall_timeout_s': 900.0, breaking the existing exact-dict assertEqual at lines 2094-2104."
+    },
+    {
+      "severity": "medium",
+      "file": "src/workro/remote_dispatch.py",
+      "line": 695,
+      "summary": "_run_wait resets last_progress only on child stdout/stderr bytes, but vendor/legacy/scripts/cloud/agy-dispatch.sh wait emits no output while polling an actively working agent until its first commit is pushed; healthy agy-cloud runs taking >15 minutes before first push will be falsely killed and failed with remote_stall_no_progress under default stall_timeout_s=900.0."
+    },
+    {
+      "severity": "low",
+      "file": "src/workro/remote_dispatch.py",
+      "line": 2219,
+      "summary": "When run_err == 'stall', collect_remote returns early from _record_remote_stall before reaching _reap_tracked_remote_worktree (line 2265), leaving the tracked remote child worktree and its state record uncleaned even after terminal close is confirmed."
+    },
+    {
+      "severity": "low",
+      "file": "src/workro/remote_dispatch.py",
+      "line": 2051,
+      "summary": "execute_remote unconditionally overrides cfg['where'] to 'cloud' for any placement == 'agy_cloud' dispatch (including non-agy lanes in fixtures such as codex-vm), silently ignoring operator-configured where='local' while load_remote_config still requires where to be set."
+    }
+  ]
+}
