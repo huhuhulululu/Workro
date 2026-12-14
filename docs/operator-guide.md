@@ -344,6 +344,43 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 }
 ```
 
+按目标仓选择远端 worktree（`worktree_by_repo`）：
+
+`remote_dispatch.load_remote_config` 按派发目标仓（`repo`，`owner/name` 形式）选取远端 `worktree`，优先级从高到低为：
+
+1. `remote_dispatch_by_lane.<lane>.worktree_by_repo["owner/name"]`（仅当前 `lane` 的条目生效）；
+2. `remote_dispatch.worktree_by_repo["owner/name"]`（或其顶层别名 `remote_worktree_by_repo`；两者同时设置时必须完全相等，否则报 `invalid_remote_worktree`）；
+3. 单一 `worktree`（即 `remote_dispatch_by_lane.<lane>.worktree`，未覆盖时继承 `remote_dispatch.worktree` / `remote_worktree`）。
+
+- 键必须是合法的 `owner/name` 仓库键（否则报 `invalid_exec_config`）；值沿用上文与 8.4 已说明的绝对路径选择器形式（绝对路径、`path:<绝对路径>` 或 `id:<project-id>::<绝对路径>`），畸形值或映射本身非 JSON 对象报 `invalid_remote_worktree`。
+- `worktree_by_repo` 是 `remote_dispatch_by_lane.<lane>` 中除上表 6 键之外唯一允许的键；与其他字段一样，每次加载都会预先校验所有通道的 `worktree_by_repo`（不仅限于当前 `lane`）。
+- 未在任何映射中列出的目标仓回退到单一 `worktree`；该值仍须遵守 8.4 的专用 Orca worktree 约束。
+
+占位示例（`example-org/demo` 在 `example-lane` 上使用通道级映射，`example-org/tools` 使用全局映射，其他仓回退到单一 `worktree`）：
+
+```json
+{
+  "remote_dispatch": {
+    "script": "/path/to/agy-dispatch.sh",
+    "host": "host-x",
+    "where": "local",
+    "worktree": "id:<project-id>::/path/to/default-worktree",
+    "worktree_by_repo": {
+      "example-org/demo": "path:/path/to/demo-worktree",
+      "example-org/tools": "id:<project-id>::/path/to/tools-worktree"
+    }
+  },
+  "remote_dispatch_by_lane": {
+    "example-lane": {
+      "where": "cloud",
+      "worktree_by_repo": {
+        "example-org/demo": "id:<project-id>::/path/to/demo-cloud-worktree"
+      }
+    }
+  }
+}
+```
+
 ### 8.2 无 `host` 派发 / 回收与双向主机绑定校验（`remote_dispatch._host_binding`、`remote_dispatch.execute_remote`、`remote_dispatch.collect_remote`）
 
 - **省略 `--host`**：当 `remote_dispatch.load_remote_config` 解析出 `cfg["host"] is None` 时：
