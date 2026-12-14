@@ -303,7 +303,7 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 
 ### 8.1 `local-exec.json` 的 `remote_dispatch_by_lane`（`remote_dispatch.load_remote_config`）
 
-`WORKRO_CONFIG_DIR/local-exec.json` 支持可选顶层对象 `remote_dispatch_by_lane`，以 `lanes.json` 中的通道 `id` 为键，按通道覆盖 `remote_dispatch`（或其顶层扁平别名 `remote_dispatch_script`/`remote_host`/`remote_worktree`/`remote_where`/`remote_base`/`remote_wait_timeout_s`）的字段：
+`WORKRO_CONFIG_DIR/local-exec.json` 支持可选顶层对象 `remote_dispatch_by_lane`，以 `lanes.json` 中的通道 `id` 为键，按通道覆盖 `remote_dispatch`（或其顶层扁平别名 `remote_dispatch_script`/`remote_host`/`remote_worktree`/`remote_where`/`remote_base`/`remote_wait_timeout_s`/`remote_stall_timeout_s`）的字段：
 
 | 覆盖键 | 在覆盖对象中是否必填 | 未声明时是否继承 `remote_dispatch` | 校验规则与拒绝码 |
 |---|---|---|---|
@@ -312,11 +312,12 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 | `worktree` | 否（但覆盖或默认至少一侧须提供） | 继承 | 合法非空标识符（无空白、无 `..`、不以 `-` 开头、不含密钥形态），否则报 `missing_remote_worktree` / `invalid_remote_worktree` |
 | `base` | 否 | 继承 | 可选基线分支/提交标识；畸形报 `invalid_remote_base`。在 `agy_cloud` 与 `remote-a` 通道派发给 `agy-dispatch.sh` 时，非返工的可变分支名会被固定为引擎记录的不可变 40 位 `dispatch.base_sha`（缺失报 `missing_base_sha`，显式冲突 SHA 报 `base_mismatch`） |
 | `wait_timeout_s` | 否（默认 `5400.0`） | 继承 | 数值且 `0 < v <= 86400.0`（拒绝布尔值）；畸形报 `invalid_wait_timeout_s` |
+| `stall_timeout_s` | 否（未配置时由 `remote_dispatch.stall_timeout_s` 回退为 `DEFAULT_STALL_TIMEOUT_S = 900.0`） | 继承 | 与 `wait_timeout_s` 相同：数值且 `0 < v <= 86400.0`（拒绝布尔值）；畸形报 `invalid_stall_timeout_s` |
 | `host` | **可选** | **不继承** | `remote_dispatch.load_remote_config` 对命中 `remote_dispatch_by_lane.<lane>` 的通道只读取覆盖对象自身的 `host`：省略或为 `null` 时解析为无 `host`（`None`），**不会**回退继承顶层 `remote_dispatch.host`；显式给定非空串时经 `remote_adapter.validate_handle` 校验，空串 `""` 或非法句柄报 `invalid_remote_host`。未列入 `remote_dispatch_by_lane` 的其他通道仍按顶层 `remote_dispatch` 加载，且 `host` 仍为必填（缺省报 `missing_remote_host`） |
 
 失败关闭规则：
 
-- `remote_dispatch.load_remote_config` 在每次加载时都会**预先校验 `remote_dispatch_by_lane` 的全部条目**（不仅限于当前 `lane`）：若 `remote_dispatch_by_lane` 非 JSON 对象、任一通道键非法或含密钥形态、条目非对象、包含上述 6 键之外的未知键、或任一字段值畸形，均直接失败关闭（`invalid_exec_config` 或对应 `missing_*`/`invalid_*`），绝不静默回退到顶层 `remote_dispatch` 默认主机。
+- `remote_dispatch.load_remote_config` 在每次加载时都会**预先校验 `remote_dispatch_by_lane` 的全部条目**（不仅限于当前 `lane`）：若 `remote_dispatch_by_lane` 非 JSON 对象、任一通道键非法或含密钥形态、条目非对象、包含上述 7 键与 `worktree_by_repo` 之外的未知键、或任一字段值畸形，均直接失败关闭（`invalid_exec_config` 或对应 `missing_*`/`invalid_*`），绝不静默回退到顶层 `remote_dispatch` 默认主机。
 
 通用配置占位示例（`example-lane` 走宿主机原生无 `host` 云端派发；未覆盖的 `example-vm-lane` 继续沿用顶层 `remote_dispatch` 的 `host-x`）：
 
@@ -353,7 +354,7 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 3. 单一 `worktree`（即 `remote_dispatch_by_lane.<lane>.worktree`，未覆盖时继承 `remote_dispatch.worktree` / `remote_worktree`）。
 
 - 键必须是合法的 `owner/name` 仓库键（否则报 `invalid_exec_config`）；值沿用上文与 8.4 已说明的绝对路径选择器形式（绝对路径、`path:<绝对路径>` 或 `id:<project-id>::<绝对路径>`），畸形值或映射本身非 JSON 对象报 `invalid_remote_worktree`。
-- `worktree_by_repo` 是 `remote_dispatch_by_lane.<lane>` 中除上表 6 键之外唯一允许的键；与其他字段一样，每次加载都会预先校验所有通道的 `worktree_by_repo`（不仅限于当前 `lane`）。
+- `worktree_by_repo` 是 `remote_dispatch_by_lane.<lane>` 中除上表 7 键（`script`/`where`/`worktree`/`base`/`wait_timeout_s`/`stall_timeout_s`/`host`）之外唯一允许的额外键；与其他字段一样，每次加载都会预先校验所有通道的 `worktree_by_repo`（不仅限于当前 `lane`）。
 - 未在任何映射中列出的目标仓回退到单一 `worktree`；该值仍须遵守 8.4 的专用 Orca worktree 约束。
 
 占位示例（`example-org/demo` 在 `example-lane` 上使用通道级映射，`example-org/tools` 使用全局映射，其他仓回退到单一 `worktree`）：
