@@ -1,0 +1,15 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "7b2b46bca803a43dd5d0ca29f4957b73acdf267e",
+  "tip": "b8eb9fc21fd3657195c0a9dbebf81ec3249d04e3",
+  "diff_sha256": "7a04fb9f611c4d2bd852d3ea09da5881301184a2d19879f7ab989c26c11cda23",
+  "verdict": "approve",
+  "findings": [
+    {
+      "severity": "low",
+      "file": "src/workro/remote_dispatch.py",
+      "line": 632,
+      "summary": "_LOCAL_VERDICT_PATH_RE matches [^\\s`'\"]* before verdicts/, so a state directory containing spaces would leave its leading prefix before the space unstripped, and backtick-wrapped local paths would produce doubled backticks."
+    }
+  ]
+}
