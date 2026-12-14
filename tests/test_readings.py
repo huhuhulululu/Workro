@@ -2222,6 +2222,353 @@ class TestClaudeUsageDirectProbe(ReadingsFixtureTest):
         self.assertEqual(snap["accounts"][0]["windows"], {"5h": 70, "7d": 77})
         self.assertEqual(snap["accounts"][0]["state"], "exhausted")
 
+    def _write_readings_map(self, doc):
+        (self.limits_path.parent / "readings-map.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    def _claude_7d_map(self):
+        return {
+            "lanes": {
+                "codex": {"group": "group-a", "required_windows": ["5h", "7d"]},
+                "grok": {"group": "group-b", "required_windows": ["7d"]},
+                "claude": {"group": "group-d", "required_windows": ["7d"]},
+            },
+            "providers": {},
+        }
+
+    def _gateway_snap(self, quota_json, probe_runner, *, config_extra=None, lanes_doc=None, now=None):
+        cfg = self.limits_path.parent
+        gateway = cfg / "gw-bin"
+        gateway.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        gateway.chmod(0o755)
+        cfg_doc = {"gateway_cmd": str(gateway)}
+        if config_extra is not None:
+            cfg_doc.update(config_extra)
+        self._write_config(cfg_doc)
+        lanes_path = cfg / "lanes.json"
+        if lanes_doc is not None:
+            lanes_path.write_text(json.dumps(lanes_doc), encoding="utf-8")
+        elif lanes_path.exists():
+            lanes_path.unlink()
+
+        def gw_runner(argv, timeout_s, max_output_bytes, env):
+            return (0, quota_json, None) if "quota" in argv else (1, "", "unused")
+
+        cleaned = dict(os.environ)
+        cleaned.pop("WORKRO_CAPACITY_SCRIPT", None)
+        local = forbid_bash(ps_runner(), "capacity script must not run in gateway path")
+        with patch.dict(os.environ, cleaned, clear=True):
+            return readings.snapshot(
+                limits_path=self.limits_path,
+                now=self.NOW if now is None else now,
+                run_cmd=local,
+                gateway_runner=gw_runner,
+                claude_usage_runner=probe_runner,
+            )
+
+    def _route_claude(self, snap, account_ref):
+        from tests._helpers_route import build_env, make_lane, make_node, make_rating
+        from workro.route import route
+
+        rating = make_rating("impl-claude", task_type="implement", agent="claude", family="anthropic", group="group-d", model="claude-synth-1")
+        lane = dict(
+            make_lane("claude-cloud", agent="claude", placement="claude_cloud", key="direct"),
+            account_lane="claude", account_ref=account_ref,
+        )
+        cfg_env, _ = build_env(
+            [rating], [lane], snap["accounts"],
+            groups={"group-d": ["anthropic"]},
+            group_members={"group-d": [account_ref]},
+            readings_map=readings.load_readings_map(),
+        )
+        return route(make_node(task_type="implement"), cfg_env, snap, "2026-12-09T17:48:00Z")
+
+    def test_unknown_claude_summary_row_recovers_when_probe_supplies_all_required_windows(self):
+        self._write_config({"claude_usage_argv": self.CLAUDE_ARGV})
+        self._write_readings_map(self._claude_7d_map())
+        probe_out = _fixture_text("claude_usage_probe.json")
+        calls = []
+
+        def fake_probe(argv, timeout_s, max_output_bytes, env):
+            calls.append(list(argv))
+            return 0, probe_out, None
+
+        live_summary = (
+            "实时余量（阈值 10%，生成于 2026-12-09T17:47:29Z）\n"
+            "通道       账户      关键窗口剩余                                         状态     重置/恢复      来源\n"
+            "claude   acct-c1   weekly (Fable) 100% · 缺5 hours、weekly 未知           未知     -            实测/claude\n"
+            "grok     acct-g1   7 days 未知                                            未知     -            实测/remote\n"
+        )
+        snap = self._snap(live_summary, fake_probe)
+        self.assertEqual(calls, [self.CLAUDE_ARGV])
+
+        by_acct = {row["account"]: row for row in snap["accounts"]}
+        claude_row = by_acct["acct-c1"]
+        self.assertEqual(claude_row["windows"], {"5h": None, "7d": 77})
+        self.assertEqual(claude_row["state"], "enough")
+        self.assertNotIn("capacity_unavailable", claude_row)
+
+        bound, err = readings.restrict_lane_accounts(
+            {"id": "claude-cloud", "account_ref": "acct-c1"},
+            snap["accounts"],
+            fresh=True,
+            now_dt=self.NOW,
+            capacity_fresh=snap["capacity_fresh"],
+        )
+        self.assertIsNone(err)
+        self.assertEqual(len(bound), 1)
+        self.assertEqual(bound[0]["windows"]["7d"], 77)
+        routed = self._route_claude(snap, "acct-c1")
+        self.assertEqual((routed.get("lane_id"), routed.get("account")), ("claude-cloud", "acct-c1"), routed)
+
+        # Non-claude unknown rows must remain fail-closed unknown.
+        grok_row = by_acct["acct-g1"]
+        self.assertEqual(grok_row["state"], "unknown")
+        self.assertEqual(grok_row.get("capacity_unavailable"), "unknown")
+
+        # When readings-map requires both 5h and 7d, probing 7d alone cannot upgrade an 未知 row.
+        self._write_readings_map({
+            "lanes": {"claude": {"group": "group-d", "required_windows": ["5h", "7d"]}},
+            "providers": {},
+        })
+        summary_with_5h = (
+            "实时余量（阈值 10%，生成于 2026-12-09T17:47:29Z）\n"
+            "通道       账户      关键窗口剩余                                   状态     重置/恢复      来源\n"
+            "claude   acct-c2   5 hours 70% · weekly (Fable) 100%              未知     -            实测/claude\n"
+        )
+        snap_5h = self._snap(summary_with_5h, lambda *a: (0, probe_out, None))
+        row_5h = snap_5h["accounts"][0]
+        self.assertEqual(row_5h["state"], "unknown")
+        self.assertEqual(row_5h.get("capacity_unavailable"), "unknown")
+
+    def test_unknown_claude_summary_threshold_boundary_and_probe_failure(self):
+        self._write_config({"claude_usage_argv": self.CLAUDE_ARGV})
+        self._write_readings_map(self._claude_7d_map())
+        unknown_summary = (
+            "实时余量（阈值 10%，生成于 2026-12-09T17:47:29Z）\n"
+            "通道       账户      关键窗口剩余                                         状态     重置/恢复      来源\n"
+            "claude   acct-c1   weekly (Fable) 100% · 缺5 hours、weekly 未知           未知     -            实测/claude\n"
+        )
+        cases = (
+            ("above_threshold", "Current week (all models): 89% used · resets Dec 15", 11, "enough", None),
+            ("at_threshold", "Current week (all models): 90% used · resets Dec 15", 10, "enough", None),
+            ("below_threshold", "Current week (all models): 91% used · resets Dec 15", 9, "enough", "low_headroom"),
+            ("exhausted_zero", "Current week (all models): 100% used · resets Dec 15", 0, "exhausted", "low_headroom"),
+        )
+        for label, result_text, exp_7d, exp_state, exp_unavail in cases:
+            with self.subTest(case=label):
+                payload = json.dumps({"type": "result", "is_error": False, "result": result_text})
+                snap = self._snap(unknown_summary, lambda *a, p=payload: (0, p, None))
+                row = snap["accounts"][0]
+                self.assertEqual(row["windows"]["7d"], exp_7d)
+                self.assertEqual(row["state"], exp_state)
+                self.assertEqual(row.get("capacity_unavailable"), exp_unavail)
+
+        # Custom header threshold (20%) is respected identically to a 可用 row.
+        summary_20 = unknown_summary.replace("阈值 10%", "阈值 20%")
+        for label, used, exp_7d, exp_unavail in (("at_20", 80, 20, None), ("below_20", 81, 19, "low_headroom")):
+            with self.subTest(case=label):
+                payload = json.dumps({"type": "result", "is_error": False, "result": f"Current week (all models): {used}% used"})
+                snap = self._snap(summary_20, lambda *a, p=payload: (0, p, None))
+                row = snap["accounts"][0]
+                self.assertEqual(row["windows"]["7d"], exp_7d)
+                self.assertEqual(row["state"], "enough")
+                self.assertEqual(row.get("capacity_unavailable"), exp_unavail)
+
+        # Probe failure or sub-bucket-only output keeps fail-closed unknown.
+        fail_cases = (
+            ("timeout", lambda *a: (None, "", "timeout")),
+            ("nonzero", lambda *a: (1, _fixture_text("claude_usage_probe.json"), None)),
+            ("subbucket_only", lambda *a: (0, json.dumps({"result": "Current week (Fable): 10% used\n"}), None)),
+        )
+        for label, runner in fail_cases:
+            with self.subTest(fail=label):
+                snap = self._snap(unknown_summary, runner)
+                row = snap["accounts"][0]
+                self.assertIsNone(row["windows"]["7d"])
+                self.assertEqual(row["state"], "unknown")
+                self.assertEqual(row.get("capacity_unavailable"), "unknown")
+
+        # Explicit 0% sub-bucket on an 未知 row stays exhausted even when probe returns 77%.
+        zero_sub_unknown = unknown_summary.replace("weekly (Fable) 100%", "weekly (Fable) 0%")
+        snap_zero_sub = self._snap(zero_sub_unknown, lambda *a: (0, _fixture_text("claude_usage_probe.json"), None))
+        row_zero_sub = snap_zero_sub["accounts"][0]
+        self.assertEqual(row_zero_sub["windows"]["7d"], 77)
+        self.assertEqual(row_zero_sub["state"], "exhausted")
+        self.assertEqual(row_zero_sub.get("capacity_unavailable"), "low_headroom")
+
+    def test_paused_and_low_headroom_claude_summary_rows_stay_unchanged(self):
+        self._write_config({"claude_usage_argv": self.CLAUDE_ARGV})
+        self._write_readings_map(self._claude_7d_map())
+        calls = []
+
+        def probe_runner(argv, timeout_s, max_output_bytes, env):
+            calls.append(list(argv))
+            return 0, _fixture_text("claude_usage_probe.json"), None
+
+        summary = (
+            "实时余量（阈值 10%，生成于 2026-12-09T17:47:29Z）\n"
+            "通道       账户      关键窗口剩余                                         状态     重置/恢复      来源\n"
+            "claude   acct-p1   weekly (Fable) 100% · 缺5 hours、weekly 未知           暂停     12-12T00:00Z  实测/claude\n"
+            "claude   acct-l1   weekly (Fable) 100% · 缺5 hours、weekly 未知           余量低   12-12T00:00Z  实测/claude\n"
+        )
+        snap = self._snap(summary, probe_runner)
+        self.assertEqual(calls, [])
+        by_acct = {row["account"]: row for row in snap["accounts"]}
+        self.assertEqual(by_acct["acct-p1"]["state"], "exhausted")
+        self.assertEqual(by_acct["acct-p1"].get("capacity_unavailable"), "paused")
+        self.assertIsNone(by_acct["acct-p1"]["windows"]["7d"])
+        self.assertEqual(by_acct["acct-l1"]["state"], "exhausted")
+        self.assertEqual(by_acct["acct-l1"].get("capacity_unavailable"), "low_headroom")
+        self.assertIsNone(by_acct["acct-l1"]["windows"]["7d"])
+
+    def test_gateway_snapshot_probes_claude_when_absent_and_emits_subscription_row(self):
+        from workro.schema import ACCOUNT, validate
+
+        self._write_readings_map(self._claude_7d_map())
+        codex_quota = json.dumps([{
+            "provider": "codex", "user": "acct-env1", "readAt": "2026-12-09T17:47:29Z",
+            "kind": "subscription",
+            "windows": [
+                {"name": "5 hours", "remaining": 90, "resetsAt": "2026-12-09T22:47:00Z"},
+                {"name": "7 days", "remaining": 70, "resetsAt": "2026-12-16T17:47:00Z"},
+            ],
+        }])
+        probe_out = _fixture_text("claude_usage_probe.json")
+        calls = []
+
+        def fake_probe(argv, timeout_s, max_output_bytes, env):
+            calls.append({
+                "argv": list(argv),
+                "timeout_s": timeout_s,
+                "max_output_bytes": max_output_bytes,
+                "env": dict(env) if env is not None else None,
+            })
+            return 0, probe_out, None
+
+        with patch.dict(os.environ, {"WORKRO_AMBIENT_SECRET_TEST": "should-not-leak"}):
+            snap = self._gateway_snap(
+                codex_quota, fake_probe, config_extra={"claude_usage_argv": self.CLAUDE_ARGV},
+            )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["argv"], self.CLAUDE_ARGV)
+        self.assertLessEqual(calls[0]["timeout_s"], 30.0)
+        self.assertNotIn("WORKRO_AMBIENT_SECRET_TEST", calls[0]["env"])
+        self.assertTrue(snap["capacity_fresh"])
+
+        claude_rows = [row for row in snap["accounts"] if row["lane"] == "claude"]
+        self.assertEqual(len(claude_rows), 1)
+        claude_row = claude_rows[0]
+        self.assertTrue(validate(claude_row, ACCOUNT), claude_row)
+        self.assertEqual(claude_row["family"], "anthropic")
+        self.assertEqual(claude_row["group"], "group-d")
+        self.assertIs(claude_row["paid"], False)
+        self.assertEqual(claude_row["state"], "enough")
+        self.assertEqual(claude_row["windows"], {"7d": 77})
+        self.assertNotIn("capacity_unavailable", claude_row)
+        self.assertIn(claude_row["account"], {row["account"] for row in snap["key_allow"]})
+
+        # Bound claude lane account_ref from lanes.json is reused and passes restrict_lane_accounts.
+        bound_snap = self._gateway_snap(
+            "[]",
+            lambda *a: (0, probe_out, None),
+            config_extra={"claude_usage_argv": self.CLAUDE_ARGV},
+            lanes_doc={"lanes": [{"id": "claude-cloud", "agent": "claude", "account_lane": "claude", "account_ref": "acct-c1"}]},
+        )
+        self.assertTrue(bound_snap["capacity_fresh"])
+        self.assertEqual(bound_snap["taken_at"], "2026-12-09T17:48:00Z")
+        bound_row = bound_snap["accounts"][0]
+        self.assertEqual((bound_row["lane"], bound_row["account"], bound_row["state"]), ("claude", "acct-c1", "enough"))
+        bound, err = readings.restrict_lane_accounts(
+            {"id": "claude-cloud", "account_ref": "acct-c1"},
+            bound_snap["accounts"],
+            fresh=True,
+            now_dt=self.NOW,
+            capacity_fresh=bound_snap["capacity_fresh"],
+        )
+        self.assertIsNone(err)
+        self.assertEqual(len(bound), 1)
+
+        # End-to-end route() check: claude lane routes on the emitted gateway probe row.
+        routed = self._route_claude(bound_snap, "acct-c1")
+        self.assertEqual((routed.get("lane_id"), routed.get("account")), ("claude-cloud", "acct-c1"), routed)
+
+    def test_gateway_snapshot_claude_probe_exhausted_failure_and_subbucket_only(self):
+        self._write_readings_map(self._claude_7d_map())
+        codex_quota = json.dumps([{
+            "provider": "codex", "user": "acct-env1", "readAt": "2026-12-09T17:47:29Z",
+            "kind": "subscription",
+            "windows": [
+                {"name": "5 hours", "remaining": 90, "resetsAt": "2026-12-09T22:47:00Z"},
+                {"name": "7 days", "remaining": 70, "resetsAt": "2026-12-16T17:47:00Z"},
+            ],
+        }])
+        cases = (
+            ("full_used_exhausted", (0, json.dumps({"result": "Current week (all models): 100% used"}), None),
+             "exhausted", "low_headroom", {"7d": 0}),
+            ("probe_timeout", (None, "", "timeout"), "unknown", "unknown", {}),
+            ("probe_nonzero", (1, _fixture_text("claude_usage_probe.json"), None), "unknown", "unknown", {}),
+            ("subbucket_only", (0, json.dumps({"result": "Current week (Fable): 10% used\nCurrent week (Sonnet): 5% used\n"}), None),
+             "unknown", "unknown", {}),
+        )
+        for label, result, exp_state, exp_unavail, exp_windows in cases:
+            with self.subTest(case=label):
+                snap = self._gateway_snap(
+                    codex_quota,
+                    lambda *a, r=result: r,
+                    config_extra={"claude_usage_argv": self.CLAUDE_ARGV},
+                )
+                self.assertTrue(snap["capacity_fresh"])
+                by_lane = {row["lane"]: row for row in snap["accounts"]}
+                self.assertEqual(by_lane["codex"]["state"], "enough")
+                claude_row = by_lane["claude"]
+                self.assertEqual(claude_row["state"], exp_state)
+                self.assertEqual(claude_row.get("capacity_unavailable"), exp_unavail)
+                self.assertEqual(claude_row["windows"], exp_windows)
+
+    def test_gateway_snapshot_skips_claude_probe_when_unconfigured_wrong_windows_or_present(self):
+        calls = []
+
+        def forbid_probe(*args):
+            calls.append(args)
+            raise AssertionError("claude probe must not run: %r" % (args,))
+
+        codex_only = json.dumps([{
+            "provider": "codex", "user": "acct-env1", "readAt": "2026-12-09T17:47:29Z",
+            "kind": "subscription",
+            "windows": [
+                {"name": "5 hours", "remaining": 90, "resetsAt": "2026-12-09T22:47:00Z"},
+                {"name": "7 days", "remaining": 70, "resetsAt": "2026-12-16T17:47:00Z"},
+            ],
+        }])
+        with_claude = json.dumps([
+            json.loads(codex_only)[0],
+            {
+                "provider": "claude", "user": "acct-c1", "readAt": "2026-12-09T17:47:29Z",
+                "kind": "subscription",
+                "windows": [{"name": "7 days", "remaining": 65, "resetsAt": "2026-12-16T17:47:00Z"}],
+            },
+        ])
+        cases = (
+            ("no_claude_argv", self._claude_7d_map(), {}, codex_only, 0),
+            ("invalid_shell_argv", self._claude_7d_map(),
+             {"claude_usage_argv": ["/bin/sh", "-c", "claude -p /usage"]}, codex_only, 0),
+            ("claude_not_in_map", {"lanes": {"codex": {"group": "group-a", "required_windows": ["5h", "7d"]}}, "providers": {}},
+             {"claude_usage_argv": self.CLAUDE_ARGV}, codex_only, 0),
+            ("claude_requires_5h_and_7d",
+             {"lanes": {"codex": {"group": "group-a", "required_windows": ["5h", "7d"]},
+                        "claude": {"group": "group-d", "required_windows": ["5h", "7d"]}}, "providers": {}},
+             {"claude_usage_argv": self.CLAUDE_ARGV}, codex_only, 0),
+            ("gateway_already_has_claude", self._claude_7d_map(),
+             {"claude_usage_argv": self.CLAUDE_ARGV}, with_claude, 1),
+        )
+        for label, rmap, cfg_extra, quota_json, exp_claude_count in cases:
+            with self.subTest(case=label):
+                calls.clear()
+                self._write_readings_map(rmap)
+                snap = self._gateway_snap(quota_json, forbid_probe, config_extra=cfg_extra)
+                self.assertEqual(calls, [])
+                self.assertEqual(sum(1 for r in snap["accounts"] if r["lane"] == "claude"), exp_claude_count)
+
 
 if __name__ == "__main__":
     unittest.main()
