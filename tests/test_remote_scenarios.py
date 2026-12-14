@@ -219,5 +219,30 @@ class ScenarioWatchTimeoutReconcile(unittest.TestCase):
             self.assertEqual(rec["watch_state"], "needs_human")
 
 
+class ScenarioOversizedTimeoutRejectedBeforeDispatch(unittest.TestCase):
+    """Out-of-range timeouts fail cleanly before any external entry or handle state is touched."""
+
+    def test_scenario_oversized_timeout_leaves_no_dispatch_or_task_state(self) -> None:
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            log = root / "ran.log"
+            hdir = root / "handles"
+            hdir.mkdir()
+            ra.register_handle(hdir, "rem-big-ttl")
+            spec = _write_spec(root)
+            entry = _write_script(root, "dispatch", f'echo ran >> "{log}"\nprintf "handle=rem-big\\n"')
+            for value in (10**400, 1e300, ra.MAX_TIMEOUT_S + 1):
+                with self.subTest(value=value):
+                    with self.assertRaises(ValueError):
+                        ra.submit(entry, spec, hdir, task_id="task-big", timeout=value)
+                    with self.assertRaises(ValueError):
+                        ra.watch(entry, "rem-big-ttl", hdir, timeout=value)
+            self.assertFalse(log.exists())
+            recs = ra.list_handles(hdir)
+            self.assertEqual(recs, [{"handle": "rem-big-ttl", "state": "accepted"}])
+            ok = ra.submit(entry, spec, hdir, task_id="task-big", timeout=ra.MAX_TIMEOUT_S)
+            self.assertEqual((ok.state, ok.handle), ("accepted", "rem-big"))
+
+
 if __name__ == "__main__":
     unittest.main()

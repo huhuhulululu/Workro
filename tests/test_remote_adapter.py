@@ -168,6 +168,75 @@ class TestEntryValidationAndConfig(unittest.TestCase):
             self.assertFalse(log.exists())
 
 
+class TestTimeoutValidationBounds(unittest.TestCase):
+    OVERSIZED = (10**400, -10**400, 1e300, ra.MAX_TIMEOUT_S + 1, float(10**18), -1e300)
+
+    def test_max_timeout_constant(self) -> None:
+        self.assertEqual(ra.MAX_TIMEOUT_S, 86400.0)
+
+    def test_validate_timeout_rejects_huge_and_out_of_range_with_value_error(self) -> None:
+        bad = self.OVERSIZED + (0, 0.0, -1, -0.5, True, False, float("nan"), float("inf"), float("-inf"), "5", None, [5], 1j)
+        for value in bad:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as ctx:
+                    ra.validate_timeout(value)
+                self.assertNotIsInstance(ctx.exception, OverflowError)
+                self.assertEqual(str(ctx.exception), "timeout must be a positive finite number")
+
+    def test_validate_timeout_returns_float_for_valid_values_including_boundary(self) -> None:
+        for value, expected in ((1, 1.0), (0.15, 0.15), (60, 60.0), (ra.MAX_TIMEOUT_S, 86400.0), (86400, 86400.0), (1e-9, 1e-9)):
+            with self.subTest(value=value):
+                out = ra.validate_timeout(value)
+                self.assertIs(type(out), float)
+                self.assertEqual(out, expected)
+
+    def test_validate_timeout_custom_max(self) -> None:
+        self.assertEqual(ra.validate_timeout(5, max_timeout_s=5), 5.0)
+        self.assertEqual(ra.validate_timeout(2.5, max_timeout_s=10.0), 2.5)
+        self.assertEqual(ra.validate_timeout(100000, max_timeout_s=1e6), 100000.0)
+        for value in (5.0001, 6, 10**400):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    ra.validate_timeout(value, max_timeout_s=5)
+        for bad_max in (0, -1, True, False, float("nan"), float("inf"), 10**400, -10**400, "10", None):
+            with self.subTest(bad_max=bad_max):
+                with self.assertRaises(ValueError) as ctx:
+                    ra.validate_timeout(1, max_timeout_s=bad_max)
+                self.assertNotIsInstance(ctx.exception, OverflowError)
+
+    def test_submit_and_watch_reject_oversized_timeouts_without_invoking_entry(self) -> None:
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            log = root / "ran.log"
+            entry = _write_script(root, "entry", f'echo ran >> "{log}"\necho handle=rem-never')
+            spec = _write_spec(root)
+            hdir = root / "handles"
+            for value in self.OVERSIZED:
+                with self.subTest(value=value):
+                    with self.assertRaises(ValueError) as ctx:
+                        ra.submit(entry, spec, hdir, timeout=value, task_id="task-big")
+                    self.assertNotIsInstance(ctx.exception, OverflowError)
+                    with self.assertRaises(ValueError) as ctx:
+                        ra.watch(entry, "rem-1", hdir, timeout=value)
+                    self.assertNotIsInstance(ctx.exception, OverflowError)
+            self.assertFalse(log.exists())
+            self.assertEqual(ra.list_handles(hdir), [])
+
+    def test_submit_and_watch_accept_boundary_and_valid_int_float_timeouts(self) -> None:
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            spec = _write_spec(root)
+            hdir = root / "handles"
+            sub_entry = _write_script(root, "sub", 'printf "handle=rem-tmo-%s\\n" "$2"')
+            watch_entry = _write_script(root, "w", 'printf "status=done\\n"')
+            for idx, value in enumerate((ra.MAX_TIMEOUT_S, 86400, 30, 12.5)):
+                with self.subTest(value=value):
+                    res = ra.submit(sub_entry, spec, hdir, args=[str(idx)], timeout=value)
+                    self.assertEqual((res.state, res.handle), ("accepted", f"rem-tmo-{idx}"))
+                    w = ra.watch(watch_entry, res.handle, hdir, timeout=value)
+                    self.assertEqual((w.state, w.reason), ("done", "done"))
+
+
 class TestNoShellEnvAllowlistAndOutputCap(unittest.TestCase):
     def test_args_passed_as_list_without_shell_expansion(self) -> None:
         with config_test_dir() as tmp:
