@@ -374,7 +374,9 @@ elif cmd == "open-pr":
     nid = args[1]
     title = args[args.index("--title") + 1]
     base_b = args[args.index("--base") + 1] if "--base" in args else "main"
-    print(json.dumps({{"opened": True, "ok": True, "node": nid, "title": title, "base_branch": base_b, "branch": "workro/" + nid}}))
+    pr_num = (cfg.get("pr_numbers") or {{}}).get(nid)
+    extra = {{"pr_number": pr_num, "pr_url": f"https://github.com/org-x/repo-y/pull/{{pr_num}}"}} if pr_num else {{}}
+    print(json.dumps({{"opened": True, "ok": True, "node": nid, "title": title, "base_branch": base_b, "branch": "workro/" + nid, **extra}}))
 else:
     print(json.dumps({{"error": "unknown cmd " + cmd}}))
     raise SystemExit(2)
@@ -606,6 +608,66 @@ class WorkroRunDriverTests(unittest.TestCase):
         self.assertNotIn("runs", metadata)
         for runtime_node in metadata["manifest_node_map"].values():
             self.assertEqual(db["handovers"][runtime_node]["base_sha"], self.base_sha)
+
+    def test_batch_auto_merge_off_records_pr_ci_run_via_fake_gh(self):
+        from workro import w4_verify
+
+        self._write_stubs(workro_overrides={"pr_numbers": {"planner-1-impl": 101}})
+        _write_exec(
+            self.stub_bin / "gh",
+            f"""#!{sys.executable}
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["run", "list"]:
+    sha = args[args.index("--commit") + 1]
+    print(json.dumps([{{
+        "databaseId": 88421,
+        "headSha": sha,
+        "status": "completed",
+        "conclusion": "success",
+        "startedAt": "2026-12-14T10:00:00Z",
+        "createdAt": "2026-12-14T09:59:55Z",
+        "updatedAt": "2026-12-14T10:02:15Z",
+    }}]))
+    raise SystemExit(0)
+print("unexpected gh call", args, file=sys.stderr)
+raise SystemExit(2)
+""",
+        )
+        spec = {"id": "solo", "depends_on": []}
+        proc = subprocess.run(self._batch_cmd(spec), env=self._fixture_env(),
+                              capture_output=True, text=True, timeout=25)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        metadata, err = w4_verify._load_run_metadata(self.state_dir, ["solo"])
+        self.assertIsNone(err)
+        self.assertEqual(metadata["ci_run_map"], {"solo": 88421})
+        self.assertEqual(len(metadata["runs"]), 1)
+        row = metadata["runs"][0]
+        self.assertEqual(row["task_id"], "solo")
+        self.assertEqual(row["run_id"], 88421)
+        self.assertEqual(row["pr_number"], 101)
+        self.assertEqual(row["repo"], REPO_KEY)
+        self.assertEqual(row["conclusion"], "success")
+        self.assertEqual(row["started_at"], "2026-12-14T10:00:00Z")
+        self.assertEqual(row["completed_at"], "2026-12-14T10:02:15Z")
+
+    def test_batch_auto_merge_off_gh_failure_records_nothing_and_prints_reason(self):
+        self._write_stubs(workro_overrides={"pr_numbers": {"planner-1-impl": 102}})
+        _write_exec(
+            self.stub_bin / "gh",
+            f"""#!{sys.executable}
+import sys
+print("gh auth token missing", file=sys.stderr)
+raise SystemExit(1)
+""",
+        )
+        proc = subprocess.run(self._batch_cmd({"id": "solo", "depends_on": []}), env=self._fixture_env(),
+                              capture_output=True, text=True, timeout=25)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        metadata = json.loads((self.state_dir / "run-metadata.json").read_text(encoding="utf-8"))
+        self.assertNotIn("ci_run_map", metadata)
+        self.assertNotIn("runs", metadata)
+        self.assertIn("ci_run_map not recorded", proc.stderr)
 
     def test_accept_rechecks_policy_digest_before_each_invocation(self):
         proc = subprocess.run(self._batch_cmd({}), env=self._fixture_env(FIXTURE_POLICY_TAMPER="1"),

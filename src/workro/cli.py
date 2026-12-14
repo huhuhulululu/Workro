@@ -9,10 +9,12 @@ import tempfile
 import sys
 from datetime import datetime, timezone
 
-from . import delivery, plane_status
+from . import accel_probe, delivery, plane_status
 from . import dispatch as workro_dispatch
 from . import doctor as workro_doctor
 from . import export as workro_export
+from . import plan_check as workro_plan_check
+from . import route as workro_route
 from .bench_report import render_bench_report
 from . import keyallow
 from . import readings
@@ -728,7 +730,9 @@ def _build_parser():
         "--title", "--body", "--body-file", (("--remote",), {"default": "origin"}),
         (("--require-check",), {"action": "append", "dest": "required_checks", "default": None}),
     ))
-    sub.add_parser("status").add_argument("--planes", action="store_true")
+    status_cmd = sub.add_parser("status")
+    status_cmd.add_argument("--planes", action="store_true")
+    status_cmd.add_argument("--accel", action="store_true")
     sub.add_parser("reconcile")
     _add_args(sub.add_parser("init"), ("--config-dir",))
     _add_args(sub.add_parser("doctor"), ((("--gateway",), {"action": "store_true", "default": False}),))
@@ -754,6 +758,407 @@ def _timed_out_local_worker(events, ledger, node_id, find_context):
     return workro_dispatch.exec_local.timed_out_worker_start(
         events, node_id, workro_dispatch.node_task_id(node), state,
     )
+
+
+_ACCEL_EXHAUSTED_REASONS = frozenset({
+    "zero_quota", "quota_exhausted", "key_allows_only_exhausted", "capacity_exhausted",
+})
+
+
+def _read_ledger_events_readonly(state_dir):
+    resolved = os.path.realpath(os.path.expanduser(str(state_dir)))
+    path = os.path.join(resolved, "ledger.jsonl")
+    if not os.path.lexists(path):
+        return resolved, []
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise LedgerError("ledger path must be a regular file")
+    events = []
+    with open(path, "r", encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, start=1):
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise LedgerError(f"corrupt JSONL at line {lineno}: {exc}") from exc
+            if not isinstance(obj, dict):
+                raise LedgerError(f"non-dict ledger line at {lineno}")
+            events.append(obj)
+    return resolved, events
+
+
+def _accel_event_ts(event):
+    ts = plane_status._timestamp(event.get("timestamp"))
+    return ts.timestamp() if ts is not None else None
+
+
+def _build_accel_snapshot(state_dir, *, config_dir=None, now=None):
+    from pathlib import Path
+    import math
+
+    now_ts = float(now) if now is not None else datetime.now(timezone.utc).timestamp()
+    resolved_sd, events = _read_ledger_events_readonly(state_dir)
+
+    meta_path = Path(resolved_sd, "run-metadata.json")
+    metadata = {}
+    if os.path.lexists(meta_path):
+        try:
+            metadata = workro_plan_check._read_run_metadata(meta_path)
+        except (OSError, ValueError):
+            metadata = {}
+
+    # 1. Suite telemetry (use explicit metadata if provided, else no full suite recorded).
+    raw_suite = metadata.get("suite")
+    if isinstance(raw_suite, dict):
+        suite_snap = dict(raw_suite)
+    else:
+        suite_snap = {
+            "full_suite": False,
+            "workers": 1,
+            "cpu_count": max(1, os.cpu_count() or 1),
+        }
+
+    # 2. Merge queue and node acceptance/merge state from ledger.
+    accepted_nodes = {}
+    merged_nodes = set()
+    open_prs = {}
+    pr_key_by_node = {}
+    for ev in events:
+        etype = ev.get("type")
+        node = ev.get("node")
+        if etype == "accept" and ev.get("status") == "accepted" and isinstance(node, str) and node:
+            if ev.get("node_type") != "review":
+                accepted_nodes[node] = ev.get("sha")
+        elif etype in ("reject", "submit") and isinstance(node, str) and node:
+            if etype == "reject" or workro_dispatch._is_open_submit(ev, etype):
+                accepted_nodes.pop(node, None)
+        elif etype == "pr_opened" and ev.get("status") == "opened" and ev.get("node_type") != "review":
+            raw_pr = ev.get("pr_number", ev.get("pr"))
+            pr_id = raw_pr if type(raw_pr) is int and raw_pr >= 1 else (node if isinstance(node, str) and node.strip() else None)
+            if pr_id is None:
+                continue
+            pr_sha = ev.get("sha")
+            acc_sha = accepted_nodes.get(node) if isinstance(node, str) else None
+            approved = isinstance(node, str) and node in accepted_nodes and (not pr_sha or not acc_sha or pr_sha == acc_sha)
+            key = f"#{pr_id}" if type(pr_id) is int else str(pr_id).strip()
+            open_prs[key] = {"id": pr_id, "node": node, "approved": approved, "conflict_free": True, "waiting_to_merge": True}
+            if isinstance(node, str) and node:
+                pr_key_by_node[node] = key
+        elif etype == "merge":
+            raw_pr = ev.get("pr_number", ev.get("pr"))
+            key = f"#{raw_pr}" if type(raw_pr) is int and raw_pr >= 1 else (pr_key_by_node.get(node) if isinstance(node, str) else None)
+            if ev.get("status") == "merged":
+                if isinstance(node, str) and node:
+                    merged_nodes.add(node)
+                if key is not None:
+                    open_prs.pop(key, None)
+            elif ev.get("status") == "stopped" and "conflict" in str(ev.get("reason") or "").lower():
+                if key is not None and key in open_prs:
+                    open_prs[key]["conflict_free"] = False
+
+    merge_queue = [
+        {
+            "id": item["id"],
+            "approved": item["approved"],
+            "conflict_free": item["conflict_free"],
+            "waiting_to_merge": item["waiting_to_merge"],
+        }
+        for _, item in sorted(open_prs.items())
+    ]
+
+    # 3. Ready roots and ready tasks from run-metadata.json + accepted handovers.
+    deps_by_node = {}
+    type_by_node = {}
+    node_map = metadata.get("manifest_node_map")
+    if isinstance(node_map, dict):
+        for runtime_node in node_map.values():
+            if isinstance(runtime_node, str) and runtime_node.strip():
+                deps_by_node.setdefault(runtime_node, set())
+                type_by_node.setdefault(runtime_node, "vm_accept" if runtime_node.endswith("-vm-accept") else "implement")
+    raw_edges = metadata.get("node_dependency_edges")
+    if isinstance(raw_edges, dict):
+        for child, parents in raw_edges.items():
+            if isinstance(child, str) and child.strip() and isinstance(parents, list):
+                deps_by_node.setdefault(child, set()).update(
+                    p for p in parents if isinstance(p, str) and p.strip()
+                )
+
+    bindings = {ev["node"]: ev for ev in events if ev.get("type") == "graph_accepted" and isinstance(ev.get("node"), str)}
+    for handover in _accepted_handovers(events):
+        try:
+            ho_nodes = _nodes_from_handover(handover, resolved_sd)
+        except (OSError, ValueError, KeyError, TypeError, GraphError):
+            continue
+        binding = bindings.get(handover.get("node")) or {}
+        for item in ho_nodes:
+            nid = item.get("id")
+            if not isinstance(nid, str) or not nid.strip():
+                continue
+            ntype = item.get("type") or "implement"
+            type_by_node[nid] = ntype
+            deps = deps_by_node.setdefault(nid, set())
+            for dep in item.get("hard_deps") or ():
+                if isinstance(dep, str) and dep.strip():
+                    deps.add(dep)
+            if ntype == "review":
+                wid = binding.get("writer_node_id")
+                if isinstance(wid, str) and wid.strip():
+                    deps.add(wid)
+
+    replayed = workro_dispatch.replay_ledger_nodes(events)
+    inflight_entries, unknown_nodes = workro_dispatch._resolve_inflight_entries(events)
+    inflight_nodes = {entry["node"] for entry in inflight_entries} | set(unknown_nodes)
+
+    supervisor_status = {}
+    if isinstance(node_map, dict):
+        for ev in events:
+            if ev.get("type") == "supervisor_message":
+                feat, st = ev.get("feature"), ev.get("status")
+                if isinstance(feat, str) and isinstance(st, str) and isinstance(node_map.get(feat), str):
+                    supervisor_status[node_map[feat]] = st
+
+    done_nodes = set(accepted_nodes) | set(merged_nodes)
+    for nid, st in replayed.items():
+        if st.get("state") == "done":
+            done_nodes.add(nid)
+    for nid, st in supervisor_status.items():
+        if st == "succeeded":
+            done_nodes.add(nid)
+
+    stopped_nodes = set()
+    for nid, st in replayed.items():
+        if nid not in done_nodes and st.get("state") in ("released", "failed", "needs_human"):
+            stopped_nodes.add(nid)
+    for nid, st in supervisor_status.items():
+        if nid not in done_nodes and st in ("failed", "skipped"):
+            stopped_nodes.add(nid)
+
+    ready_nodes = [
+        nid for nid, deps in deps_by_node.items()
+        if nid not in done_nodes and nid not in stopped_nodes and nid not in inflight_nodes
+        and deps.issubset(done_nodes)
+    ]
+    ready_tasks = len(ready_nodes)
+    ready_roots = sum(
+        1 for nid in ready_nodes
+        if not deps_by_node[nid] and type_by_node.get(nid) != "review"
+    )
+
+    # 4. Config lanes, caps, and read-only lane health/idle/quota projection.
+    cfg_dir = resolve_config_dir(config_dir)
+    lanes_doc = None
+    limits_doc = None
+    try:
+        lanes_path = cfg_dir / "lanes.json"
+        if os.path.lexists(lanes_path):
+            lanes_doc = read_optional_config_object(lanes_path)
+    except ConfigFileError:
+        lanes_doc = None
+    try:
+        limits_path = cfg_dir / "limits.json"
+        if os.path.lexists(limits_path):
+            limits_doc = read_optional_config_object(limits_path)
+    except ConfigFileError:
+        limits_doc = None
+
+    raw_lanes = lanes_doc.get("lanes") if isinstance(lanes_doc, dict) and isinstance(lanes_doc.get("lanes"), list) else None
+    valid_lanes = None
+    if raw_lanes is not None:
+        if all(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip() for row in raw_lanes):
+            valid_lanes = raw_lanes
+
+    plane_caps, _ = workro_route._parse_plane_caps(limits_doc) if isinstance(limits_doc, dict) else (None, "missing")
+    lane_caps, lane_caps_ok = workro_route._parse_inflight_cap_map(limits_doc, workro_route.LANE_INFLIGHT_CAP_KEY, min_val=0) if isinstance(limits_doc, dict) else ({}, False)
+    placement_caps, placement_caps_ok = workro_route._parse_inflight_cap_map(limits_doc, workro_dispatch.PLACEMENT_INFLIGHT_CAP_KEY, min_val=0) if isinstance(limits_doc, dict) else ({}, False)
+
+    enabled_map = {}
+    trial_limits = {}
+    if valid_lanes is not None:
+        act_path = Path(resolved_sd, "lane-activation.json")
+        prior = {}
+        if os.path.lexists(act_path):
+            try:
+                prior = read_optional_config_object(act_path)
+            except ConfigFileError:
+                prior = {}
+        previous = prior.get("enabled", {}) if isinstance(prior, dict) and isinstance(prior.get("enabled"), dict) else {}
+        for row in valid_lanes:
+            if row.get("status") != "live" or row.get("paused"):
+                continue
+            lid = row["id"]
+            pause = plane_status._timestamp(row.get("paused_until"))
+            prev_ts = previous.get(lid)
+            start = float(prev_ts) if type(prev_ts) in (int, float) and math.isfinite(prev_ts) else (now_ts if prior else 0.0)
+            enabled_map[lid] = max(start, pause.timestamp()) if pause else start
+        trial_limits = plane_status.lane_limits(events, valid_lanes, now_ts, enabled=enabled_map)
+
+    if plane_caps is not None and lane_caps_ok and placement_caps_ok and valid_lanes is not None:
+        safe_cloud_cap = plane_caps["cloud"]
+        live_cloud_sum = 0
+        for row in valid_lanes:
+            placement = row.get("placement")
+            if workro_route._plane_of(placement) != "cloud" or row.get("status") != "live":
+                continue
+            lid = row["id"]
+            if row.get("paused") or trial_limits.get(lid) == 0:
+                continue
+            cap = safe_cloud_cap
+            if lid in lane_caps:
+                cap = min(cap, lane_caps[lid])
+            if isinstance(placement, str) and placement in placement_caps:
+                cap = min(cap, placement_caps[placement])
+            if lid in trial_limits and trial_limits[lid] is not None:
+                cap = min(cap, trial_limits[lid])
+            live_cloud_sum += max(0, cap)
+        active_cloud_cap = min(safe_cloud_cap, live_cloud_sum)
+    else:
+        safe_cloud_cap = None
+        active_cloud_cap = None
+
+    # Compute per-lane activity timestamps, inflight state, and ledger quota exhaustion.
+    inflight_lanes = set()
+    inflight_placements = set()
+    for entry in inflight_entries:
+        if entry.get("resolved_lane"):
+            inflight_lanes.add(entry["resolved_lane"])
+        elif entry.get("resolved_placement"):
+            inflight_placements.add(entry["resolved_placement"])
+    for pl, ln in unknown_nodes.values():
+        if ln:
+            inflight_lanes.add(ln)
+        elif pl:
+            inflight_placements.add(pl)
+
+    earliest_ts = None
+    last_activity_by_lane = {}
+    last_activity_by_placement = {}
+    exhausted_by_lane = {}
+    exhausted_by_placement = {}
+    for ev in events:
+        ts = _accel_event_ts(ev)
+        if ts is not None and (earliest_ts is None or ts < earliest_ts):
+            earliest_ts = ts
+        etype = ev.get("type")
+        ev_lane = ev.get("lane") if isinstance(ev.get("lane"), str) and ev.get("lane").strip() else None
+        ev_place = ev.get("placement") if isinstance(ev.get("placement"), str) and ev.get("placement").strip() else None
+        if ts is not None and etype in ("route", "submit", "receipt", "worker_release", "unknown_submitted"):
+            if ev_lane:
+                last_activity_by_lane[ev_lane] = max(last_activity_by_lane.get(ev_lane, 0.0), ts)
+            if ev_place:
+                last_activity_by_placement[ev_place] = max(last_activity_by_placement.get(ev_place, 0.0), ts)
+        if etype == "route":
+            if ev_lane:
+                exhausted_by_lane[ev_lane] = False
+            if ev_place:
+                exhausted_by_placement[ev_place] = False
+            for item in ev.get("excluded") or ():
+                if isinstance(item, dict) and item.get("reason") in _ACCEL_EXHAUSTED_REASONS:
+                    cand = item.get("cand")
+                    if isinstance(cand, str) and cand.strip():
+                        cand_lane = cand.strip().split("/", 1)[0]
+                        exhausted_by_lane[cand_lane] = True
+        elif etype in ("submit", "receipt", "dispatch_failed"):
+            reason = str(ev.get("reason") or "")
+            if reason.startswith("before_submit_point:"):
+                reason = reason[len("before_submit_point:"):]
+            if ev.get("readings_state") == "exhausted" or reason in _ACCEL_EXHAUSTED_REASONS:
+                if ev_lane:
+                    exhausted_by_lane[ev_lane] = True
+                if ev_place:
+                    exhausted_by_placement[ev_place] = True
+            elif etype == "submit" and workro_dispatch._is_open_submit(ev, etype):
+                if ev_lane:
+                    exhausted_by_lane[ev_lane] = False
+                if ev_place:
+                    exhausted_by_placement[ev_place] = False
+
+    meta_quota = metadata.get("plane_quota") if isinstance(metadata.get("plane_quota"), dict) else {}
+    planes_snap = None
+    if valid_lanes is not None:
+        planes_snap = []
+        seen_names = set()
+        for row in valid_lanes:
+            lid = row["id"].strip()
+            if lid in seen_names:
+                continue
+            placement = row.get("placement")
+            plane = workro_route._plane_of(placement)
+            if plane not in accel_probe.VALID_PLANES:
+                continue
+            seen_names.add(lid)
+            healthy = (row.get("status") == "live") and not bool(row.get("paused")) and (trial_limits.get(lid) != 0)
+            zero_host_cpu = (plane == "cloud")
+            if lid in inflight_lanes or (isinstance(placement, str) and placement in inflight_placements):
+                idle_s = 0.0
+            else:
+                last_ts = last_activity_by_lane.get(lid)
+                if last_ts is None and isinstance(placement, str):
+                    last_ts = last_activity_by_placement.get(placement)
+                if last_ts is not None:
+                    idle_s = max(0.0, now_ts - last_ts)
+                elif earliest_ts is not None:
+                    idle_s = max(0.0, now_ts - earliest_ts)
+                else:
+                    idle_s = 0.0
+            quota_pct = None
+            if plane == "cloud":
+                if exhausted_by_lane.get(lid) or (isinstance(placement, str) and exhausted_by_placement.get(placement)):
+                    quota_pct = 0.0
+                else:
+                    raw_q = meta_quota.get(lid, meta_quota.get("cloud"))
+                    if type(raw_q) in (int, float) and math.isfinite(raw_q) and 0 <= raw_q <= 100:
+                        quota_pct = float(raw_q)
+            entry = {
+                "name": lid,
+                "plane": plane,
+                "healthy": healthy,
+                "zero_host_cpu": zero_host_cpu,
+                "idle_seconds": idle_s,
+            }
+            if plane == "cloud":
+                entry["quota_remaining_pct"] = quota_pct
+            planes_snap.append(entry)
+
+    snapshot = {
+        "suite": suite_snap,
+        "merge_queue": merge_queue,
+        "tasks": {
+            "ready_roots": ready_roots,
+            "ready_tasks": ready_tasks,
+            "active_cloud_cap": active_cloud_cap,
+            "safe_cloud_cap": safe_cloud_cap,
+        },
+        "planes": planes_snap,
+    }
+
+    advisory = None
+    if type(ready_roots) is int and type(active_cloud_cap) is int and ready_roots > active_cloud_cap:
+        if type(safe_cloud_cap) is int and safe_cloud_cap > active_cloud_cap:
+            suggested = min(ready_roots, safe_cloud_cap)
+            advisory = (
+                f"root-wave cap advisory: ready_roots={ready_roots} exceeds active_cloud_cap={active_cloud_cap} "
+                f"(safe_cloud_cap={safe_cloud_cap}; consider raising active cloud cap to {suggested})"
+            )
+        else:
+            advisory = (
+                f"root-wave cap advisory: ready_roots={ready_roots} exceeds active_cloud_cap={active_cloud_cap} "
+                f"(active cloud cap limits root-wave concurrency)"
+            )
+    return snapshot, events, advisory
+
+
+def _run_status_accel(state_dir, *, include_planes=False, config_dir=None, now=None):
+    snapshot, events, advisory = _build_accel_snapshot(state_dir, config_dir=config_dir, now=now)
+    findings = accel_probe.probe(snapshot)
+    payload = {"findings": findings, "snapshot": snapshot}
+    if advisory is not None:
+        payload["advisory"] = advisory
+        print(advisory, file=sys.stderr)
+    if include_planes:
+        payload["planes"] = plane_status.plane_counts(events)
+    _emit(payload)
+    return 3 if findings else 0
 
 
 def main(argv=None, runner=None, gateway_runner=None):
@@ -802,6 +1207,8 @@ def main(argv=None, runner=None, gateway_runner=None):
                 args.state_dir or _state_dir(), as_json=args.json, config_dir=explicit_cfg,
             ))
             return 0
+        if args.command == "status" and args.accel:
+            return _run_status_accel(args.state_dir or _state_dir(), include_planes=args.planes)
         ledger = Ledger(args.state_dir or _state_dir())
         if args.command != "collect":
             remote_dispatch.reconcile_released_orca_failures(ledger)
@@ -906,7 +1313,7 @@ def main(argv=None, runner=None, gateway_runner=None):
                 Scheduler(nodes, ledger, enforce_high_risk_topology="draft_split" in record)
             except (GraphError, ValueError, KeyError, TypeError) as exc:
                 reason = getattr(exc, "code", None) or str(exc)
-                ledger.append({"type": "graph_rejected", "node": args.handover_id, "reason": reason})
+                ledger.append({"type": "graph_rejected", "node": args.handover_id, "reason": reason, "timestamp": datetime.now(timezone.utc).timestamp()})
                 raise
             accepted_event = {"type": "graph_accepted", "node": args.handover_id, "graph": args.handover_id}
             if handover.get("split_sha256"): accepted_event["plan_digest"] = _plan_content_digest(handover, nodes, record)

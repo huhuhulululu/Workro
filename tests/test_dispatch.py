@@ -920,5 +920,80 @@ class RemotePlaneCapScopeTests(unittest.TestCase):
         self.assertFalse(self._exceeded(events[:-1], "claude_cloud"))
 
 
+class RejectTimestampTests(unittest.TestCase):
+    def _seed_completed_writer(self, history, node="impl-1", attempt=1, fence=1):
+        submit = {
+            "type": "submit",
+            "node": node,
+            "attempt": attempt,
+            "fence": fence,
+            "state": "submitted",
+            "status": "submitted",
+            "sample_ref": f"disp-{node}-{attempt}",
+            "placement": "local",
+            "family": "openai",
+            "model": "gpt-6.2-sol",
+            "timestamp": 1700000010.0,
+        }
+        history.append_many([
+            {"type": "claim", "node": node, "attempt": attempt, "fence": fence, "timestamp": 1700000005.0},
+            submit,
+            {
+                "type": "receipt",
+                "node": node,
+                "attempt": attempt,
+                "fence": fence,
+                "state": "completed",
+                "status": "completed",
+                "exit_code": 0,
+                "commit": "a" * 40,
+                "sample_ref": submit["sample_ref"],
+                "placement": "local",
+                "timestamp": 1700000020.0,
+            },
+        ])
+        return submit
+
+    def test_reject_for_rework_writes_numeric_timestamp_default_and_injected_clock(self):
+        import time
+        from workro import w4_verify
+        from workro.ledger import Ledger
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            sd = os.path.realpath(raw_tmp)
+            history = Ledger(sd)
+            verdict_path = os.path.join(sd, "verdict-1.json")
+            with open(verdict_path, "w", encoding="utf-8") as fh:
+                fh.write("{}\n")
+
+            sub1 = self._seed_completed_writer(history, node="impl-default", attempt=1, fence=1)
+            before = time.time()
+            workro_dispatch.reject_for_rework(history, "impl-default", sub1, "a" * 40, verdict_path, "rev-1")
+            after = time.time()
+
+            rej_default = [
+                ev for ev in history.read_events()
+                if ev.get("node") == "impl-default" and ev.get("type") == "reject"
+            ][-1]
+            ts_default = rej_default.get("timestamp")
+            self.assertIsInstance(ts_default, (int, float))
+            self.assertNotIsInstance(ts_default, bool)
+            self.assertGreaterEqual(ts_default, before - 1.0)
+            self.assertLessEqual(ts_default, after + 1.0)
+            self.assertEqual(w4_verify._parse_ts_seconds(ts_default), float(ts_default))
+
+            sub2 = self._seed_completed_writer(history, node="impl-clock", attempt=1, fence=2)
+            injected_now = 1700000123.5
+            workro_dispatch.reject_for_rework(
+                history, "impl-clock", sub2, "a" * 40, verdict_path, "rev-2", now=injected_now
+            )
+            rej_clock = [
+                ev for ev in history.read_events()
+                if ev.get("node") == "impl-clock" and ev.get("type") == "reject"
+            ][-1]
+            self.assertEqual(rej_clock.get("timestamp"), injected_now)
+            self.assertEqual(w4_verify._parse_ts_seconds(rej_clock.get("timestamp")), injected_now)
+
+
 if __name__ == "__main__":
     unittest.main()

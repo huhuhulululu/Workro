@@ -3284,5 +3284,228 @@ class SingleLaneReviewPreSubmitRetryTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((rows[0].get("status"), rows[0].get("reason")), ("needs_human", "needs_human: no_eligible_review_lane"), rows)
 
 
+class GraphRejectedTimestampTests(CliFlowMixin, unittest.TestCase):
+    def test_plan_graph_rejected_writes_numeric_timestamp(self):
+        from workro import w4_verify
+
+        # Review handover referencing a writer not in ledger triggers graph_rejected in cli.py.
+        bad_review = {
+            "item_ref": "rev-missing-writer",
+            "repo": self.REPO,
+            "acceptance": ["review passes"],
+            "data_level": "normal",
+            "risk_tier": "small",
+            "handed_at": "2026-12-10T01:00:00Z",
+            "kind": "review",
+            "base_sha": self.base_sha,
+            "writer_node": {
+                "id": "writer-never-ran",
+                "type": "implement",
+                "risk": "small",
+                "actual_family": "openai",
+                "mainline": "writer-never-ran",
+            },
+        }
+        self.handover_file.write_text(json.dumps(bad_review), encoding="utf-8")
+        self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+        code, _, _ = self.invoke("plan", "rev-missing-writer")
+        self.assertEqual(code, 2)
+        rej = [ev for ev in Ledger(self.state).read_events() if ev.get("type") == "graph_rejected"][-1]
+        ts = rej.get("timestamp")
+        self.assertIsInstance(ts, (int, float))
+        self.assertNotIsInstance(ts, bool)
+        self.assertIsNotNone(w4_verify._parse_ts_seconds(ts))
+
+
+class StatusAccelTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(os.path.realpath(self._tmp.name))
+        self.cfg_dir = self.root / "cfg"
+        self.cfg_dir.mkdir()
+        self.state_dir = self.root / "state"
+        self.state_dir.mkdir()
+
+    def _write_config(self, *, lanes, limits):
+        (self.cfg_dir / "lanes.json").write_text(json.dumps({"lanes": lanes}), encoding="utf-8")
+        (self.cfg_dir / "limits.json").write_text(json.dumps(limits), encoding="utf-8")
+
+    def _default_limits(self, *, cloud_cap=3, lane_caps=None):
+        doc = {
+            "freshness_s": {"value": 600},
+            "local_workers": {"value": [2, 3]},
+            "plane_caps": {"value": {"cloud": cloud_cap, "remote": 3, "vm": 3, "local": 3}},
+        }
+        if lane_caps is not None:
+            doc["max_inflight_dispatches_by_lane"] = lane_caps
+        return doc
+
+    def _invoke_accel(self, *extra_args, state_dir=None):
+        from io import StringIO
+        sd = str(state_dir if state_dir is not None else self.state_dir)
+        out, err = StringIO(), StringIO()
+        with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.cfg_dir)}), \
+                patch("sys.stdout", out), patch("sys.stderr", err):
+            code = cli.main(["--state-dir", sd, "status", "--accel", *extra_args])
+        rows = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+        return code, rows, err.getvalue()
+
+    def test_status_accel_healthy_state_exits_0_and_is_read_only(self):
+        now = datetime.now(timezone.utc).timestamp()
+        self._write_config(
+            lanes=[
+                {"id": "agy-local", "placement": "local", "status": "live"},
+                {"id": "codex-remote", "placement": "remote-a", "status": "live"},
+                {"id": "agy-cloud", "placement": "agy_cloud", "status": "stopped"},
+            ],
+            limits=self._default_limits(cloud_cap=3),
+        )
+        ledger_path = self.state_dir / "ledger.jsonl"
+        events = [
+            {"type": "submit", "node": "n1", "attempt": 1, "fence": 1, "placement": "remote-a",
+             "lane": "codex-remote", "status": "submitted", "state": "submitted", "sample_ref": "d1", "timestamp": now - 10},
+        ]
+        raw_before = "".join(json.dumps(e) + "\n" for e in events)
+        ledger_path.write_text(raw_before, encoding="utf-8")
+        files_before = sorted(p.name for p in self.state_dir.iterdir())
+
+        with patch("subprocess.run", side_effect=AssertionError("status --accel must not spawn subprocesses")):
+            code, rows, err = self._invoke_accel()
+
+        self.assertEqual(code, 0, (rows, err))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["findings"], [])
+        self.assertNotIn("advisory", rows[0])
+        self.assertEqual(err, "")
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), raw_before)
+        self.assertEqual(sorted(p.name for p in self.state_dir.iterdir()), files_before)
+
+    def test_status_accel_detects_merge_queue_and_idle_off_host_exits_3(self):
+        now = datetime.now(timezone.utc).timestamp()
+        self._write_config(
+            lanes=[
+                {"id": "agy-local", "placement": "local", "status": "live"},
+                {"id": "codex-remote", "placement": "remote-a", "status": "live"},
+                {"id": "agy-cloud", "placement": "agy_cloud", "status": "stopped"},
+            ],
+            limits=self._default_limits(cloud_cap=3),
+        )
+        (self.state_dir / "run-metadata.json").write_text(json.dumps({
+            "manifest_node_map": {"t1": "b-1-impl", "t2": "b-2-impl", "t3": "b-3-impl"},
+            "node_dependency_edges": {"b-3-impl": ["b-1-impl"]},
+        }), encoding="utf-8")
+        events = [
+            {"type": "submit", "node": "b-1-impl", "attempt": 1, "fence": 1, "placement": "remote-a",
+             "lane": "codex-remote", "status": "submitted", "state": "submitted", "sample_ref": "d1", "timestamp": now - 300},
+            {"type": "receipt", "node": "b-1-impl", "attempt": 1, "fence": 1, "placement": "remote-a",
+             "lane": "codex-remote", "status": "completed", "state": "completed", "exit_code": 0, "sample_ref": "d1", "timestamp": now - 180},
+            {"type": "accept", "node": "b-1-impl", "status": "accepted", "sha": "a" * 40, "timestamp": now - 170},
+            {"type": "pr_opened", "node": "b-1-impl", "status": "opened", "pr_number": 101, "sha": "a" * 40, "timestamp": now - 160},
+            {"type": "accept", "node": "b-2-impl", "status": "accepted", "sha": "b" * 40, "timestamp": now - 150},
+            {"type": "pr_opened", "node": "b-2-impl", "status": "opened", "pr_number": 102, "sha": "b" * 40, "timestamp": now - 140},
+        ]
+        (self.state_dir / "ledger.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+
+        code, rows, _ = self._invoke_accel()
+        self.assertEqual(code, 3, rows)
+        by_signal = {f["signal"]: f for f in rows[0]["findings"]}
+        self.assertEqual(by_signal["merge_queue_batchable"]["severity"], "warn")
+        self.assertEqual(by_signal["idle_off_host_plane"]["severity"], "warn")
+        self.assertEqual(rows[0]["snapshot"]["tasks"]["ready_tasks"], 1)
+        self.assertEqual(rows[0]["snapshot"]["tasks"]["ready_roots"], 0)
+
+    def test_status_accel_root_wave_cap_advisory_and_cloud_cap_finding(self):
+        now = datetime.now(timezone.utc).timestamp()
+        self._write_config(
+            lanes=[
+                {"id": "agy-local", "placement": "local", "status": "live"},
+                {"id": "agy-cloud", "placement": "agy_cloud", "status": "live"},
+            ],
+            limits=self._default_limits(cloud_cap=4, lane_caps={"agy-cloud": 2}),
+        )
+        (self.state_dir / "run-metadata.json").write_text(json.dumps({
+            "manifest_node_map": {
+                "r1": "w-1-impl", "r2": "w-2-impl", "r3": "w-3-impl",
+                "r4": "w-4-impl", "r5": "w-5-impl", "c1": "w-6-impl",
+            },
+            "node_dependency_edges": {"w-6-impl": ["w-1-impl"]},
+            "plane_quota": {"agy-cloud": 85},
+        }), encoding="utf-8")
+        (self.state_dir / "ledger.jsonl").write_text(
+            json.dumps({"type": "supervisor_message", "graph": "w", "feature": "r1", "status": "planned", "timestamp": now - 5}) + "\n",
+            encoding="utf-8",
+        )
+        code, rows, err = self._invoke_accel()
+        self.assertEqual(code, 3, (rows, err))
+        snap_tasks = rows[0]["snapshot"]["tasks"]
+        self.assertEqual(snap_tasks["ready_roots"], 5)
+        self.assertEqual(snap_tasks["active_cloud_cap"], 2)
+        self.assertEqual(snap_tasks["safe_cloud_cap"], 4)
+        by_signal = {f["signal"]: f for f in rows[0]["findings"]}
+        self.assertEqual(by_signal["cloud_cap_below_ready_roots"]["severity"], "warn")
+        self.assertIn("ready_roots=5", rows[0]["advisory"])
+        self.assertIn("active_cloud_cap=2", rows[0]["advisory"])
+        self.assertIn("ready_roots=5", err)
+
+    def test_status_accel_missing_state_dir_is_not_created(self):
+        self._write_config(
+            lanes=[{"id": "agy-local", "placement": "local", "status": "live"}],
+            limits=self._default_limits(cloud_cap=3),
+        )
+        missing_sd = self.root / "never-created-state"
+        code, rows, err = self._invoke_accel(state_dir=missing_sd)
+        self.assertEqual(code, 0, (rows, err))
+        self.assertEqual(rows[0]["findings"], [])
+        self.assertFalse(missing_sd.exists())
+
+    def test_status_accel_draft_split_ready_roots_and_no_ledger_reconcile_write(self):
+        self._write_config(
+            lanes=[
+                {"id": "agy-local", "placement": "local", "status": "live"},
+                {"id": "agy-cloud", "placement": "agy_cloud", "status": "live"},
+            ],
+            limits=self._default_limits(cloud_cap=2),
+        )
+        plan_sha = "1" * 64
+        handover_path = self.root / "split-handover.json"
+        handover = {
+            "item_ref": "split-plan",
+            "repo": "org-x/repo-y",
+            "acceptance": ["pytest"],
+            "handed_at": "2026-12-14T10:00:00Z",
+            "kind": "implement",
+            "data_level": "normal",
+            "risk_tier": "small",
+            "source": {"plan_sha256": plan_sha, "approval": "ok"},
+            "draft_split": [
+                impl_node("root-a", ["src/a.py"], plan_sha=plan_sha),
+                impl_node("root-b", ["src/b.py"], plan_sha=plan_sha),
+                impl_node("root-c", ["src/c.py"], plan_sha=plan_sha),
+                impl_node("child-d", ["src/d.py"], hard_deps=["root-a"], plan_sha=plan_sha),
+            ],
+        }
+        handover_path.write_text(json.dumps(handover), encoding="utf-8")
+        with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.cfg_dir)}):
+            from io import StringIO
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                self.assertEqual(cli.main(["--state-dir", str(self.state_dir), "intake-handover", str(handover_path)]), 0)
+                self.assertEqual(cli.main(["--state-dir", str(self.state_dir), "plan", "split-plan"]), 0)
+
+        ledger_path = self.state_dir / "ledger.jsonl"
+        before_bytes = ledger_path.read_bytes()
+        code, rows, err = self._invoke_accel()
+        # Live cloud lane has no quota reading on disk -> accel_probe reports unknown (exit 3),
+        # AND ready_roots=3 > active_cloud_cap=2 prints the root-wave cap advisory.
+        self.assertEqual(code, 3, (rows, err))
+        self.assertEqual(rows[0]["snapshot"]["tasks"]["ready_roots"], 3)
+        self.assertEqual(rows[0]["snapshot"]["tasks"]["ready_tasks"], 3)
+        self.assertEqual(rows[0]["snapshot"]["tasks"]["active_cloud_cap"], 2)
+        self.assertIn("ready_roots=3", rows[0]["advisory"])
+        self.assertIn("ready_roots=3", err)
+        self.assertEqual(ledger_path.read_bytes(), before_bytes)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -850,5 +850,216 @@ class PlanCheckCliTests(unittest.TestCase):
         self.assertIn("unrecognized", diag_flag["error"])
 
 
+class PrCiObservationTests(unittest.TestCase):
+    def _write_fake_gh(self, bin_dir: Path, script_body: str) -> Path:
+        gh_path = bin_dir / "gh"
+        gh_path.write_text(f"#!{sys.executable}\n{script_body}\n", encoding="utf-8")
+        gh_path.chmod(0o755)
+        return gh_path
+
+    def test_observe_pr_ci_run_polls_fake_gh_and_records_w4_verify_shape(self) -> None:
+        from functools import partial
+        from workro import w4_verify
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(os.path.realpath(raw_tmp))
+            state = tmp / "state"
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            calls_file = tmp / "calls.txt"
+            head_sha = "a" * 40
+            self._write_fake_gh(
+                bin_dir,
+                f"""
+import json, sys
+from pathlib import Path
+calls = Path({str(calls_file)!r})
+n = len(calls.read_text().splitlines()) if calls.exists() else 0
+with calls.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+if n == 0:
+    rows = [{{
+        "databaseId": 55101,
+        "headSha": {head_sha!r},
+        "status": "in_progress",
+        "conclusion": None,
+        "startedAt": "2026-12-14T10:00:00Z",
+        "createdAt": "2026-12-14T09:59:58Z",
+        "updatedAt": "2026-12-14T10:00:10Z",
+    }}]
+else:
+    rows = [{{
+        "databaseId": 55101,
+        "headSha": {head_sha!r},
+        "status": "completed",
+        "conclusion": "success",
+        "startedAt": "2026-12-14T10:00:00Z",
+        "createdAt": "2026-12-14T09:59:58Z",
+        "updatedAt": "2026-12-14T10:01:30Z",
+    }}]
+print(json.dumps(rows))
+""",
+            )
+            history = Ledger(str(state))
+            plan_check.record_manifest_nodes(history, "batch", {"t01": (1, "t01.json", {})})
+            now = [100.0]
+            sleeps = []
+
+            def fake_sleep(dt: float) -> None:
+                sleeps.append(dt)
+                now[0] += max(dt, 0.1)
+
+            err_buf = io.StringIO()
+            env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            record = plan_check.observe_pr_ci_run(
+                repo="owner/repo",
+                head_sha=head_sha,
+                pr_url="https://github.com/owner/repo/pull/42",
+                on_ci_complete=partial(plan_check.record_ci_run, history, "t01", "batch-1-impl"),
+                env=env,
+                timeout_s=30.0,
+                poll_interval_s=2.0,
+                sleep_fn=fake_sleep,
+                monotonic_fn=lambda: now[0],
+                err_stream=err_buf,
+            )
+            self.assertIsNotNone(record, err_buf.getvalue())
+            self.assertEqual(len(sleeps), 1)
+            metadata, err = w4_verify._load_run_metadata(state, ["t01"])
+            self.assertIsNone(err)
+            self.assertEqual(metadata["ci_run_map"], {"t01": 55101})
+            self.assertEqual(len(metadata["runs"]), 1)
+            row = metadata["runs"][0]
+            self.assertEqual(row["task_id"], "t01")
+            self.assertEqual(row["run_id"], 55101)
+            self.assertEqual(row["head_sha"], head_sha)
+            self.assertEqual(row["pr_number"], 42)
+            self.assertEqual(row["conclusion"], "success")
+            self.assertEqual(row["started_at"], "2026-12-14T10:00:00Z")
+            self.assertEqual(row["completed_at"], "2026-12-14T10:01:30Z")
+
+            events_by_task = {
+                "t01": [
+                    {
+                        "type": "route", "node": "batch-1-impl", "attempt": 1, "fence": 1,
+                        "placement": "remote-a", "lane": "codex-remote", "timestamp": 100.0,
+                        "excluded": [{"cand": "agy-cloud", "reason": "quota_exhausted"}],
+                    },
+                    {
+                        "type": "submit", "node": "batch-1-impl", "attempt": 1, "fence": 1,
+                        "placement": "remote-a", "lane": "codex-remote", "status": "submitted",
+                        "sample_ref": "disp-1", "timestamp": 101.0,
+                    },
+                    {
+                        "type": "receipt", "node": "batch-1-impl", "attempt": 1, "fence": 1,
+                        "placement": "remote-a", "status": "completed", "exit_code": 0,
+                        "sample_ref": "disp-1", "timestamp": 110.0,
+                    },
+                ]
+            }
+            prs = {"t01": {"pr_number": 42, "sha": head_sha, "repo": "owner/repo"}}
+            i5, ci_ts = w4_verify._check_i5(
+                ["t01"], events_by_task, state / "run-metadata.json", prs, metadata["ci_run_map"], set()
+            )
+            self.assertTrue(i5["passed"], i5)
+            self.assertIn("t01", ci_ts)
+
+    def test_observe_pr_ci_run_records_nothing_when_gh_unavailable_or_timed_out(self) -> None:
+        from functools import partial
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(os.path.realpath(raw_tmp))
+            state = tmp / "state"
+            empty_bin = tmp / "empty-bin"
+            empty_bin.mkdir()
+            history = Ledger(str(state))
+            plan_check.record_manifest_nodes(history, "batch", {"t01": (1, "t01.json", {})})
+
+            # 1. gh binary unavailable on PATH -> records nothing, prints why.
+            err_unavail = io.StringIO()
+            res_unavail = plan_check.observe_pr_ci_run(
+                repo="owner/repo",
+                head_sha="b" * 40,
+                pr_number=7,
+                on_ci_complete=partial(plan_check.record_ci_run, history, "t01", "batch-1-impl"),
+                env={"PATH": str(empty_bin)},
+                timeout_s=5.0,
+                poll_interval_s=1.0,
+                err_stream=err_unavail,
+            )
+            self.assertIsNone(res_unavail)
+            self.assertTrue(err_unavail.getvalue().strip())
+            meta = json.loads((state / "run-metadata.json").read_text(encoding="utf-8"))
+            self.assertNotIn("ci_run_map", meta)
+            self.assertNotIn("runs", meta)
+
+            # 2. gh reports only in_progress until timeout budget expires -> records nothing, prints why.
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            self._write_fake_gh(
+                bin_dir,
+                f"""
+import json
+print(json.dumps([{{
+    "databaseId": 77001,
+    "headSha": {"b" * 40!r},
+    "status": "in_progress",
+    "conclusion": None,
+    "startedAt": "2026-12-14T10:00:00Z",
+    "updatedAt": "2026-12-14T10:00:05Z",
+}}]))
+""",
+            )
+            now = [0.0]
+
+            def advance(dt: float) -> None:
+                now[0] += max(dt, 1.0)
+
+            err_timeout = io.StringIO()
+            res_timeout = plan_check.observe_pr_ci_run(
+                repo="owner/repo",
+                head_sha="b" * 40,
+                pr_number=7,
+                on_ci_complete=partial(plan_check.record_ci_run, history, "t01", "batch-1-impl"),
+                env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"},
+                timeout_s=3.0,
+                poll_interval_s=1.0,
+                sleep_fn=advance,
+                monotonic_fn=lambda: now[0],
+                err_stream=err_timeout,
+            )
+            self.assertIsNone(res_timeout)
+            self.assertIn("timed out", err_timeout.getvalue().lower())
+            meta = json.loads((state / "run-metadata.json").read_text(encoding="utf-8"))
+            self.assertNotIn("ci_run_map", meta)
+            self.assertNotIn("runs", meta)
+
+            # 3. gh fails with non-zero exit code -> records nothing, prints why.
+            self._write_fake_gh(
+                bin_dir,
+                """
+import sys
+print("gh auth required", file=sys.stderr)
+raise SystemExit(1)
+""",
+            )
+            err_fail = io.StringIO()
+            res_fail = plan_check.observe_pr_ci_run(
+                repo="owner/repo",
+                head_sha="b" * 40,
+                pr_number=7,
+                on_ci_complete=partial(plan_check.record_ci_run, history, "t01", "batch-1-impl"),
+                env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"},
+                timeout_s=5.0,
+                poll_interval_s=1.0,
+                err_stream=err_fail,
+            )
+            self.assertIsNone(res_fail)
+            self.assertIn("gh", err_fail.getvalue().lower())
+            meta = json.loads((state / "run-metadata.json").read_text(encoding="utf-8"))
+            self.assertNotIn("ci_run_map", meta)
+            self.assertNotIn("runs", meta)
+
+
 if __name__ == "__main__":
     unittest.main()
