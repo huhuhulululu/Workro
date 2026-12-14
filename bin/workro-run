@@ -59,6 +59,7 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         fail(f"{step} failed (rc={p.returncode}): {detail}", fmt_cmd(nxt, cfg_dir), p.returncode)
     return doc if doc else fail(f"{step} returned invalid JSON", fmt_cmd(cmd, cfg_dir))
 def preflight(cfg_dir, repo, verify, env, **kwargs):
+    if orca_env_err := cli.orca_session_env_error(cfg_dir, env): fail(f"preflight: {orca_env_err}")
     orca_cmd, git_cmd, checkout, push_url, credential = plan_check.preflight_checkout(
         cfg_dir, repo, env, **kwargs, run_ok=run_ok, fail=fail)
     return orca_cmd, git_cmd, checkout, push_url, verify, credential, None
@@ -134,7 +135,6 @@ def main(argv: list[str] | None = None) -> None:
     if a.est_lines is not None and (a.est_lines < 0 or a.task_spec): p.error("--est-lines requires single-task mode and a non-negative integer")
     if a.implement_placement is not None and route.parse_run_placement_constraint(a.implement_placement)[0] is not None:
         fail(f"invalid --implement-placement: {a.implement_placement!r}")
-    if orca_env_err := cli.orca_session_env_error(a.config_dir, os.environ): fail(f"preflight: {orca_env_err}")
     if not a.task_spec:
         if not (a.task_file and a.allowed_file and a.title):
             p.error("single-task mode requires --task-file, --allowed-file and --title")

@@ -3155,6 +3155,48 @@ class CliDriverHelperTests(unittest.TestCase):
                         self.assertEqual(err, f"orca_session_env_missing ({missing} unset; live Orca worker-start lanes: l1)")
                         self.assertNotIn("synthetic", err)
 
+    def test_orca_session_env_error_skips_synthetic_orca_stubs_but_fails_closed_for_real_commands(self):
+        import stat
+        import tempfile
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(os.path.realpath(raw_tmp))
+            cfg = tmp / "cfg"
+            cfg.mkdir()
+            stub_bin = tmp / "bin"
+            stub_bin.mkdir()
+            local_lane = {"id": "local_audit", "placement": "local", "status": "live", "entry": "orca orchestration worker-start"}
+            remote_lane = {"id": "codex-remote", "placement": "remote-a", "status": "live", "entry": "orca orchestration worker-start"}
+            orca_doc = {"enabled": True, "command": "orca", "environment": "remote-a-env", "agents": ["codex"],
+                        "repo_selectors": {"example/repo": "id:proj-1"}, "worker_identity": {"name": "Workro", "email": "workro@localhost"}}
+            (cfg / "lanes.json").write_text(json.dumps({"lanes": [local_lane, remote_lane]}), encoding="utf-8")
+            (cfg / "local-exec.json").write_text(json.dumps({"entries": {"orca_cmd": "orca"}, "orca": orca_doc}), encoding="utf-8")
+            orca_bin = stub_bin / "orca"
+            env = {"PATH": str(stub_bin)}
+            for label, body, expect_error in (
+                ("orca_probe_stub", f"#!{sys.executable}\nfrom workro import orca_probe\n", False),
+                ("tests_module_stub", f"#!{sys.executable}\nfrom tests import test_w4_regate as mod\n", False),
+                ("shell_wrapper", "#!/bin/sh\nexit 0\n", True),
+                ("non_stub_python", f"#!{sys.executable}\nimport sys\nsys.exit(0)\n", True),
+                ("binary_bytes", None, True),
+            ):
+                with self.subTest(case=label):
+                    if body is None:
+                        orca_bin.write_bytes(b"\x7fELF\x00\x00\x00\x00")
+                    else:
+                        orca_bin.write_text(body, encoding="utf-8")
+                    orca_bin.chmod(orca_bin.stat().st_mode | stat.S_IXUSR)
+                    err = cli.orca_session_env_error(cfg, env)
+                    if expect_error:
+                        self.assertEqual(
+                            err,
+                            "orca_session_env_missing (ORCA_AGENT_SESSION_ID, ORCA_AGENT_SPAWN_TOKEN unset; "
+                            "live Orca worker-start lanes: local_audit, codex-remote)",
+                        )
+                    else:
+                        self.assertIsNone(err)
+            orca_bin.unlink()
+            self.assertIsNotNone(cli.orca_session_env_error(cfg, env))
+
     def test_reusable_collected_receipt_requires_bound_verified_completion(self):
         submit = {"type": "submit", "node": "n1", "status": "submitted", "state": "submitted", "attempt": 1, "fence": 1, "sample_ref": "term-1"}
         done = {"type": "receipt", "node": "n1", "status": "completed", "state": "completed", "reason": "pushed",

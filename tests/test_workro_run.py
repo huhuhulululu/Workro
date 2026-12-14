@@ -1396,6 +1396,33 @@ class WorkroRunDriverTests(unittest.TestCase):
         self.assertFalse((self.state_dir / "ledger.jsonl").exists())
         self.assertFalse(self.orca_log.exists())
 
+    def test_preflight_runs_after_task_spec_validation_and_checks_local_worker_start_lane(self) -> None:
+        lane = {"id": "local_audit", "agent": "claude", "account_lane": "claude", "placement": "local", "priority": 1,
+                "key": "direct", "status": "live", "entry": "orca orchestration worker-start",
+                "submit_point": "dispatch accepted", "reject_codes": [17], "probe": "entry connectivity and identity"}
+        (self.cfg_dir / "lanes.json").write_text(json.dumps({"stages": [{"name": "build", "placement_constraint": "any"}, {"name": "review", "placement_constraint": "any"}], "lanes": [lane]}), encoding="utf-8")
+        _write_exec(self.stub_bin / "orca", "#!/bin/sh\nexit 0\n")
+        env = {k: v for k, v in self._fixture_env().items() if k not in ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SPAWN_TOKEN")}
+
+        proc_bad_spec = subprocess.run(
+            self._batch_cmd({"data_level": "secret"}, run_id="badspec"),
+            env=env, text=True, capture_output=True, check=False, timeout=20,
+        )
+        self.assertNotEqual(proc_bad_spec.returncode, 0)
+        self.assertIn("data_level", proc_bad_spec.stderr)
+        self.assertNotIn("orca_session_env_missing", proc_bad_spec.stderr)
+        self.assertFalse((self.state_dir / "ledger.jsonl").exists())
+
+        saved = {k: os.environ.pop(k) for k in ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SPAWN_TOKEN") if k in os.environ}
+        self.addCleanup(os.environ.update, saved)
+        proc_local = self._run_driver()
+        self.assertNotEqual(proc_local.returncode, 0)
+        self.assertIn("preflight: orca_session_env_missing (ORCA_AGENT_SESSION_ID, ORCA_AGENT_SPAWN_TOKEN unset", proc_local.stderr)
+        self.assertIn("local_audit", proc_local.stderr)
+        self.assertFalse(self.workro_log.exists())
+        self.assertFalse((self.state_dir / "ledger.jsonl").exists())
+        self.assertFalse(self.orca_log.exists())
+
     def test_driver_within_380_line_hard_budget(self) -> None:
         lines = DRIVER.read_text(encoding="utf-8").splitlines()
         self.assertLessEqual(len(lines), 380, f"bin/workro-run exceeded the 380-line budget: {len(lines)}")

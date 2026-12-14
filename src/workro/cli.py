@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 import sys
 from datetime import datetime, timezone
@@ -108,12 +109,47 @@ ORCA_SESSION_ENV = ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SPAWN_TOKEN")
 _ORCA_WORKER_START_ENTRY = "orca orchestration worker-start"
 
 
+def _resolve_local_orca_cmd(config_dir, environ):
+    try:
+        doc = read_optional_config_object(resolve_config_dir(config_dir) / "local-exec.json")
+    except ConfigFileError:
+        doc = {}
+    entries = doc.get("entries") if isinstance(doc, dict) and isinstance(doc.get("entries"), dict) else {}
+    cmd = entries.get("orca_cmd")
+    if isinstance(cmd, str) and cmd.strip():
+        return cmd.strip()
+    return str(environ.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
+
+
+def _is_synthetic_orca_stub(command, environ):
+    """True only when command resolves to a Python stub importing Workro's test helpers; fail closed otherwise."""
+    if not isinstance(command, str) or not command.strip():
+        return False
+    cmd = command.strip()
+    path_env = environ.get("PATH")
+    if not os.path.isabs(cmd) and (not isinstance(path_env, str) or not path_env):
+        return False
+    resolved = shutil.which(cmd, path=path_env if isinstance(path_env, str) else "")
+    if not resolved:
+        return False
+    try:
+        with open(resolved, "rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return False
+    first_line = head.splitlines()[0].lower() if head else b""
+    if not first_line.startswith(b"#!") or b"python" not in first_line:
+        return False
+    return b"orca_probe" in head or b"from tests import " in head
+
+
 def orca_session_env_error(config_dir, environ):
     """Name the Orca session variables a live worker-start lane needs but the environment lacks; never echo values.
 
     Only lanes the run would really dispatch through ``orca orchestration worker-start`` count: local lanes with that
     entry, and remote-a lanes while the ``orca`` block in local-exec.json is enabled (otherwise remote-a refuses
-    before worker-start with ``remote_a_orca_unconfigured``).
+    before worker-start with ``remote_a_orca_unconfigured``). Hermetic Python stubs that import Workro's test helpers
+    do not need an Orca session; real binaries, shell/node wrappers, and unresolved commands fail closed.
     """
     try:
         doc = read_optional_config_object(resolve_config_dir(config_dir) / "lanes.json")
@@ -122,10 +158,12 @@ def orca_session_env_error(config_dir, environ):
     lanes = [lane for lane in (doc.get("lanes") if isinstance(doc, dict) and isinstance(doc.get("lanes"), list) else ())
              if isinstance(lane, dict) and lane.get("status") == "live"]
     remote_a_live = any(lane.get("placement") == orca_remote.PLACEMENT for lane in lanes)
-    remote_a_orca = remote_a_live and orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=False)[0] is not None
+    remote_orca_cfg = orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=False)[0] if remote_a_live else None
+    remote_a_orca = remote_orca_cfg is not None and not _is_synthetic_orca_stub(remote_orca_cfg.command, environ)
+    local_orca_needs_session = not _is_synthetic_orca_stub(_resolve_local_orca_cmd(config_dir, environ), environ)
     orca_lanes = [str(lane.get("id")) for lane in lanes
                   if (lane.get("placement") == orca_remote.PLACEMENT and remote_a_orca)
-                  or (lane.get("placement") == "local" and " ".join(str(lane.get("entry") or "").split()) == _ORCA_WORKER_START_ENTRY)]
+                  or (lane.get("placement") == "local" and local_orca_needs_session and " ".join(str(lane.get("entry") or "").split()) == _ORCA_WORKER_START_ENTRY)]
     missing = [name for name in ORCA_SESSION_ENV if not str(environ.get(name) or "").strip()]
     if not orca_lanes or not missing: return None
     return f"orca_session_env_missing ({', '.join(missing)} unset; live Orca worker-start lanes: {', '.join(orca_lanes)})"
