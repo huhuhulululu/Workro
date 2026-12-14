@@ -1131,5 +1131,148 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
             self.assertEqual(excl2["reason"], "unknown_writer_family_and_gateway_group")
 
 
+
+class DeclaredBatchOrderTests(unittest.TestCase):
+    """w4live: batch-validated depends_on edges must also order nodes at node level."""
+
+    SHARED = "tests/test_claude_cloud_dispatch_script.py"
+
+    def setUp(self):
+        from tests import config_test_dir
+        from unittest.mock import patch
+        self.tmp = config_test_dir()
+        self.addCleanup(self.tmp.cleanup)
+        env = patch.dict(os.environ, {"WORKRO_CONFIG_DIR": self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("WORKRO_NEXT_NODE", None)
+        self.state = os.path.join(self.tmp.name, "state")
+        self.handover = os.path.join(self.tmp.name, "handover.json")
+
+    def invoke(self, *args, next_node=None):
+        import io
+        from unittest.mock import patch
+        from workro import cli
+        out, err = io.StringIO(), io.StringIO()
+        extra = {"WORKRO_NEXT_NODE": next_node} if next_node else {}
+        with patch("sys.stdout", out), patch("sys.stderr", err), patch.dict(os.environ, extra):
+            code = cli.main(["--state-dir", self.state, *args])
+        return code, [json.loads(line) for line in out.getvalue().splitlines()], err.getvalue()
+
+    def intake(self, item_ref, **changes):
+        record = {
+            "item_ref": item_ref, "repo": "example/repo", "acceptance": ["checks pass"],
+            "data_level": "normal", "risk_tier": "normal", "handed_at": "2026-12-09T10:00:00Z",
+            "kind": "implement", "source": {"plan_sha256": VALID_SHA, "approval": "approval-1"},
+        }
+        record.update(changes)
+        record = {key: value for key, value in record.items() if value is not None}
+        Path(self.handover).write_text(json.dumps(record), encoding="utf-8")
+        code, _rows, err = self.invoke("intake-handover", self.handover)
+        self.assertEqual(code, 0, err)
+
+    def plan(self, item_ref):
+        return self.invoke("plan", item_ref)
+
+    def run_writer(self, node, family="openai"):
+        code, rows, err = self.invoke("next", next_node=node)
+        self.assertEqual((code, rows[0].get("node")), (0, node), err)
+        common = {"node": node, "model": "gpt-5.4", "family": family, "sample_ref": f"ctx_{node}",
+                  "attempt": rows[0]["attempt"], "fence": rows[0]["fence"]}
+        Ledger(self.state).append_many([
+            {"type": "route", **common}, {"type": "submit", "status": "submitted", **common},
+            {"type": "receipt", "status": "completed", "exit_code": 0, **common},
+        ])
+
+    def manifest(self, *, ordered=True):
+        from workro import plan_check
+        t02 = {"id": "w4-t02", "task_file": "t02.md", "title": "t02",
+               "allowed_files": [self.SHARED, "scripts/claude_cloud_dispatch.sh"],
+               "owned_interfaces": ["claude_cloud_dispatch.dispatch"]}
+        t04 = {"id": "w4-t04", "task_file": "t04.md", "title": "t04", "allowed_files": ["src/w4_four.py"]}
+        t08 = {"id": "w4-t08", "task_file": "t08.md", "title": "t08",
+               "allowed_files": [self.SHARED, "src/w4_eight.py"], "imports": ["claude_cloud_dispatch.dispatch"]}
+        if ordered:
+            t08["depends_on"] = [{"id": "w4-t02", "evidence": {"kind": "interface", "ref": "claude_cloud_dispatch.dispatch"}}]
+        specs = [t02, t04, t08]
+        if ordered:
+            self.assertEqual(plan_check.check_parallel(specs, plan=True), [])
+        entries = {spec["id"]: (int(spec["id"][-2:]), f"{spec['id']}.json", spec) for spec in specs}
+        node_map = plan_check.record_manifest_nodes(Ledger(self.state), "w4live", entries,
+                                                     plan_check.dependency_graph(specs))
+        self.assertEqual(node_map["w4-t08"], "w4live-8-impl")
+
+    def seed_parent_and_unrelated_writer(self):
+        self.intake("w4live-2-impl", owned_files=[self.SHARED, "scripts/claude_cloud_dispatch.sh"])
+        self.assertEqual(self.plan("w4live-2-impl")[0], 0)
+        self.run_writer("w4live-2-impl")
+        self.intake("w4live-4-impl", owned_files=["src/w4_four.py"])
+        self.assertEqual(self.plan("w4live-4-impl")[0], 0)
+        self.run_writer("w4live-4-impl")
+
+    def plan_unrelated_review(self):
+        self.intake("w4live-4-rev", kind="review", writer_node={"id": "w4live-4-impl", "type": "implement", "risk": "normal",
+                                                              "actual_family": "openai", "mainline": "w4live-4-impl"},
+                    source=None)
+        return self.plan("w4live-4-rev")
+
+    def test_declared_t02_t08_edge_orders_overlap_and_review_plan_still_succeeds(self):
+        self.manifest(ordered=True)
+        self.seed_parent_and_unrelated_writer()
+        self.intake("w4live-8-impl", owned_files=[self.SHARED, "src/w4_eight.py"])
+        self.assertEqual(self.plan("w4live-8-impl")[0], 0)
+        code, rows, err = self.invoke("next", next_node="w4live-8-impl")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(rows[0].get("node"), "w4live-8-impl")
+        code, rows, err = self.plan_unrelated_review()
+        self.assertEqual((code, rows), (0, [{"accepted": True, "nodes": ["w4live-4-rev"]}]), err)
+        # Ordering lives in the scheduler; the handover node itself keeps no injected hard_deps.
+        from workro import cli
+        events = Ledger(self.state).read_events()
+        self.assertEqual(cli._scheduler_for(events, Ledger(self.state)).nodes["w4live-8-impl"]["hard_deps"], [])
+
+    def test_declared_edge_waits_for_parent_acceptance(self):
+        self.manifest(ordered=True)
+        self.intake("w4live-2-impl", owned_files=[self.SHARED])
+        self.intake("w4live-8-impl", owned_files=[self.SHARED, "src/w4_eight.py"])
+        for node in ("w4live-2-impl", "w4live-8-impl"):
+            self.assertEqual(self.plan(node)[0], 0)
+        code, rows, _ = self.invoke("next", next_node="w4live-8-impl")
+        self.assertEqual((code, rows[0].get("claimable")), (0, False))
+        self.run_writer("w4live-2-impl")
+        self.assertEqual(self.invoke("next", next_node="w4live-8-impl")[1][0].get("node"), "w4live-8-impl")
+
+    def test_undeclared_overlap_still_rejected_and_terminal_failure_stops_poisoning(self):
+        self.manifest(ordered=False)
+        self.seed_parent_and_unrelated_writer()
+        self.intake("w4live-8-impl", owned_files=[self.SHARED, "src/w4_eight.py"])
+        self.assertEqual(self.plan("w4live-8-impl")[0], 0)
+        code, _rows, err = self.invoke("next", next_node="w4live-8-impl")
+        self.assertNotEqual(code, 0)
+        self.assertIn("overlapping_owned_files", err)
+        # The batch driver records the rejected task as terminally failed.
+        Ledger(self.state).append({"type": "supervisor_message", "graph": "w4live", "feature": "w4-t08",
+                                   "sample_ref": "w4live-8", "status": "failed"})
+        code, rows, err = self.plan_unrelated_review()
+        self.assertEqual((code, rows), (0, [{"accepted": True, "nodes": ["w4live-4-rev"]}]), err)
+        # A terminal node is still never claimable over the live owner.
+        code, rows, _ = self.invoke("next", next_node="w4live-8-impl")
+        self.assertEqual((code, rows[0].get("claimable")), (0, False))
+
+    def test_resumed_batch_task_overlap_is_checked_again(self):
+        self.manifest(ordered=False)
+        self.seed_parent_and_unrelated_writer()
+        self.intake("w4live-8-impl", owned_files=[self.SHARED])
+        self.assertEqual(self.plan("w4live-8-impl")[0], 0)
+        history = Ledger(self.state)
+        base = {"type": "supervisor_message", "graph": "w4live", "feature": "w4-t08", "sample_ref": "w4live-8"}
+        history.append_many([{**base, "status": "skipped"}, {**base, "status": "planned"}])
+        with self.assertRaises(GraphError) as ctx:
+            Scheduler([{"id": nid, "type": "implement", "repo": "example/repo", "owned_files": [self.SHARED],
+                        "source": {"plan_sha256": VALID_SHA, "approval": "approval-1"}}
+                       for nid in ("w4live-2-impl", "w4live-8-impl")], history)
+        self.assertEqual(ctx.exception.code, "overlapping_owned_files")
+
+
 if __name__ == "__main__":
     unittest.main()
