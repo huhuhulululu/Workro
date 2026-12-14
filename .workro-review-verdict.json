@@ -1,0 +1,39 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "406a53bc4dbe66df6192eae6124b6d13b7bcfca0",
+  "tip": "2d85b38f453f4ad6f8c2bf481a669b4df15cdd80",
+  "diff_sha256": "8529604d5aae44d57affae4f94259d6e1736d7beb391d76603ef1daf2fa1e502",
+  "verdict": "reject",
+  "findings": [
+    {
+      "severity": "severe",
+      "file": "tests/test_workro_run.py",
+      "line": 1790,
+      "summary": "The new Orca session env preflight in bin/workro-run:137 breaks 35 existing tests in WorkroRunRealEndToEndTests (PYTHONPATH=src python3 -B -m unittest tests.test_workro_run tests.test_workro_run_guardrails tests.test_cli fails 35/219 tests) whenever ORCA_AGENT_SESSION_ID and ORCA_AGENT_SPAWN_TOKEN are unset in the environment (as in CI .github/workflows/ci.yml:92 and non-Orca shells). _setup_real_stack enables live lane local_audit with entry 'orca orchestration worker-start', while _e2e_env() does not supply synthetic Orca session env vars, causing all 35 tests/subtests to fail fast with 'workro-run: preflight: orca_session_env_missing' (other hermetic bin/workro-run fixtures such as tests/test_remote_dispatch.py:5515 have the same omission)."
+    },
+    {
+      "severity": "medium",
+      "file": "src/workro/cli.py",
+      "line": 137,
+      "summary": "_pre_submit_attempt_keys treats any receipt with state='before_submit_point' and status='submit_not_started' as strictly pre-submit even if sample_ref (verdict.dispatch_id) is set. In src/workro/remote_dispatch.py:1639, orca_submit_unknown emits that receipt pair with sample_ref=verdict.dispatch_id even when a dispatch ID was observed (ambiguous submit); requiring sample_ref is None would avoid treating ambiguous-ID failures as strictly pre-submit."
+    },
+    {
+      "severity": "low",
+      "file": "src/workro/cli.py",
+      "line": 118,
+      "summary": "orca_session_env_error checks only lane.get('status') == 'live' and does not skip paused lanes (paused: true), whereas route.py:_lane_paused and plane_status.py treat paused live lanes as disabled."
+    },
+    {
+      "severity": "low",
+      "file": "tests/test_remote_dispatch.py",
+      "line": 2519,
+      "summary": "The defect (b) regression test exercises a two-lane implement node on an active claim rather than a single-lane review node retrying after orca_submit_unknown, so the cli.py:952-963 unknown_submitted ('needs_human: no_eligible_review_lane') guard is not directly exercised end-to-end."
+    },
+    {
+      "severity": "low",
+      "file": "src/workro/cli.py",
+      "line": 162,
+      "summary": "_pre_submit_failures_keep_lane mutates module-global workro_dispatch.failed_lanes in place; while bin/workro-run invokes workro in subprocesses, concurrent in-process callers of cli.main() could race on restoring the global."
+    }
+  ]
+}
