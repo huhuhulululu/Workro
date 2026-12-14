@@ -1392,6 +1392,68 @@ class W4VerifyTests(unittest.TestCase):
         self.assertEqual(report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"], [])
         self.assertFalse(report["ok"])
 
+    def _presubmit_fallback_report(
+        self,
+        name: str,
+        failed_lane: Any,
+        failed_placement: Any,
+        sub_lane: Any,
+        sub_placement: Any,
+    ) -> Dict[str, Any]:
+        manifest = _load_example_manifest()
+        events, ci_records, deploy_records = self._build_run(manifest, quota_fallback_kind="pre_submit")
+        failed = next(ev for ev in events if ev["type"] == "dispatch_failed")
+        submit = next(
+            ev for ev in events
+            if ev.get("graph") == "w4-t02" and ev["type"] == "submit" and ev.get("node_type") == "implement"
+        )
+        for ev, lane, placement in ((failed, failed_lane, failed_placement), (submit, sub_lane, sub_placement)):
+            for key, value in (("lane", lane), ("placement", placement)):
+                if value is None:
+                    ev.pop(key, None)
+                else:
+                    ev[key] = value
+        return self._verify(manifest, self._write_ledger(name, events), ci_records, deploy_records)
+
+    def test_i5_presubmit_rejects_different_lane_on_same_canonical_plane(self) -> None:
+        report = self._presubmit_fallback_report(
+            "i5-presubmit-same-plane.jsonl", "claude-a", "claude_cloud", "claude-b", "claude-cloud"
+        )
+        self.assertFalse(report["invariants"]["I5"]["passed"], report["invariants"]["I5"])
+        self.assertEqual(report["invariants"]["I5"]["reason"], "missing_zero_quota_fallback")
+        self.assertEqual(report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"], [])
+        self.assertFalse(report["ok"])
+
+    def test_i5_presubmit_rejects_uncanonical_or_missing_fallback_placement(self) -> None:
+        for placement in ("mystery-plane", None):
+            with self.subTest(placement=placement):
+                report = self._presubmit_fallback_report(
+                    "i5-presubmit-uncanonical.jsonl", "claude-a", "claude_cloud", "other-lane", placement
+                )
+                self.assertFalse(report["invariants"]["I5"]["passed"], report["invariants"]["I5"])
+                self.assertEqual(report["invariants"]["I5"]["reason"], "missing_zero_quota_fallback")
+                self.assertEqual(report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"], [])
+
+    def test_i5_presubmit_accepts_different_canonical_plane(self) -> None:
+        report = self._presubmit_fallback_report(
+            "i5-presubmit-cross-plane.jsonl", "claude-a", "claude_cloud", "agy-a", "agy_cloud"
+        )
+        self.assertTrue(report["invariants"]["I5"]["passed"], report["invariants"]["I5"])
+        fallbacks = report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"]
+        self.assertEqual(len(fallbacks), 1, fallbacks)
+        self.assertEqual(fallbacks[0]["failed_placement"], "claude_cloud")
+        self.assertEqual(fallbacks[0]["fallback_placement"], "agy_cloud")
+
+    def test_i5_presubmit_legacy_without_canonical_failed_placement_accepts_different_lane(self) -> None:
+        for placement in (None, "legacy-pool"):
+            with self.subTest(placement=placement):
+                report = self._presubmit_fallback_report(
+                    "i5-presubmit-legacy.jsonl", "claude-a", placement, "agy-a", "agy_cloud"
+                )
+                self.assertTrue(report["invariants"]["I5"]["passed"], report["invariants"]["I5"])
+                fallbacks = report["invariants"]["I5"]["evidence"]["zero_quota_fallbacks"]
+                self.assertEqual([fb["fallback_lane"] for fb in fallbacks], ["agy-a"])
+
     def test_i5_fails_on_same_lane_retry_followed_by_review_submit(self) -> None:
         manifest = _load_example_manifest()
         events, ci_records, deploy_records = self._build_run(manifest, include_quota_fallback=False)

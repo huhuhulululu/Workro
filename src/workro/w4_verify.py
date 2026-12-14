@@ -1405,16 +1405,26 @@ def _find_zero_quota_fallbacks(
             if not before_submit or not _is_presubmit_quota_failure(ev):
                 continue
             failed_lane = _clean_str(ev.get("lane"))
-            failed_place = _canonical_plane(ev.get("placement")) or _clean_str(ev.get("placement"))
+            failed_canon = _canonical_plane(ev.get("placement"))
+            failed_place = failed_canon or _clean_str(ev.get("placement"))
             later = _next_same_node_submit(ev, evs[idx + 1 :])
             if later is None:
                 continue
             sub_lane = _clean_str(later.get("lane"))
-            sub_place = _canonical_plane(later.get("placement")) or _clean_str(later.get("placement"))
+            sub_canon = _canonical_plane(later.get("placement"))
+            sub_place = sub_canon or _clean_str(later.get("placement"))
             same_lane = failed_lane is not None and sub_lane is not None and sub_lane == failed_lane
             diff_lane = failed_lane is not None and sub_lane is not None and sub_lane != failed_lane
             diff_place = failed_place is not None and sub_place is not None and sub_place != failed_place
-            if not same_lane and (diff_lane or diff_place):
+            if same_lane:
+                continue
+            if failed_canon is not None:
+                # A canonical failed plane needs an identified different canonical plane;
+                # a lane-ID change on the same (or an unknown) plane is not cross-plane evidence.
+                qualifies = sub_canon is not None and sub_canon != failed_canon
+            else:
+                qualifies = diff_lane or diff_place
+            if qualifies:
                 fallbacks.append(
                     {
                         "task_id": tid,
