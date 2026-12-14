@@ -6,6 +6,7 @@ import tempfile
 import textwrap
 import unittest
 
+from scripts.ci import select_pr_tests
 from tests.test_boundary import (
     _collect_balanced_flow,
     _parse_matrix_block,
@@ -178,7 +179,8 @@ python() {
     def test_source_module_only_selects_referencing_tests(self):
         selected = self.select(["src/workro/cursor_cloud.py"])
         self.assertTrue({"tests/test_cursor_cloud.py", "tests/test_claude_cloud.py"} <= selected)
-        self.assertNotIn("tests/test_docs_cli.py", selected)
+        self.assertIn("tests/test_docs_cli.py", selected)
+        self.assertNotIn("tests/test_readme_paths.py", selected)
 
     def test_script_path_and_basename_in_nested_tests(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -217,3 +219,132 @@ python() {
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"invalid changed path", result.stderr)
         self.assertEqual(result.stdout, b"")
+
+    def _write_fixture_tree(self, root, files):
+        for name, content in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+
+    def test_module_dependents_follows_facade_reexport_and_wires_select_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            self._write_fixture_tree(root, {
+                "src/workro/__init__.py": "",
+                "src/workro/facade.py": (
+                    "from .mid_facade import *\n"
+                    "raise RuntimeError('must not execute facade')\n"
+                ),
+                "src/workro/mid_facade.py": (
+                    "from .sub_leaf import leaf_fn\n"
+                    "raise RuntimeError('must not execute mid_facade')\n"
+                ),
+                "src/workro/sub_leaf.py": (
+                    "def leaf_fn():\n    return 1\n"
+                    "raise RuntimeError('must not execute sub_leaf')\n"
+                ),
+                "src/workro/pkg/__init__.py": "from .impl import pkg_fn\n",
+                "src/workro/pkg/impl.py": "def pkg_fn():\n    return 2\n",
+                "src/workro/other.py": "VALUE = 2\n",
+                "tests/__init__.py": "",
+                "tests/test_via_facade.py": (
+                    "from workro import facade\n"
+                    "raise RuntimeError('must not execute test')\n"
+                ),
+                "tests/nested/test_facade_attr.py": "from workro.facade import leaf_fn\n",
+                "tests/test_pkg_facade.py": "from workro.pkg import pkg_fn\n",
+                "tests/test_unrelated.py": "from workro import other\n",
+            })
+            deps = select_pr_tests.module_dependents(["src/workro/sub_leaf.py"], root)
+            self.assertEqual(deps, ["tests/nested/test_facade_attr.py", "tests/test_via_facade.py"])
+            selected = self.select(["src/workro/sub_leaf.py"], root=root)
+            self.assertEqual(selected, {"tests/nested/test_facade_attr.py", "tests/test_via_facade.py"})
+
+            pkg_deps = select_pr_tests.module_dependents(["src/workro/pkg/impl.py"], root)
+            self.assertEqual(pkg_deps, ["tests/test_pkg_facade.py"])
+            self.assertEqual(self.select(["src/workro/pkg/impl.py"], root=root), {"tests/test_pkg_facade.py"})
+
+    def test_module_dependents_follows_shared_test_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            self._write_fixture_tree(root, {
+                "src/workro/__init__.py": "",
+                "src/workro/target.py": "VALUE = 1\n",
+                "src/workro/unrelated.py": "VALUE = 2\n",
+                "scripts/lib/tool_core.py": "FLAG = True\n",
+                "scripts/lib/tool_facade.py": "from .tool_core import FLAG\n",
+                "tests/__init__.py": "",
+                "tests/_helpers_shared.py": "from workro import target\n",
+                "tests/_helpers_script.py": "from scripts.lib import tool_facade\n",
+                "tests/test_uses_helper.py": "from tests import _helpers_shared\n",
+                "tests/test_uses_bare_helper.py": "import _helpers_shared\n",
+                "tests/test_uses_script_helper.py": "from tests._helpers_script import tool_facade\n",
+                "tests/test_unrelated.py": "from workro import unrelated\n",
+            })
+            expected_workro = ["tests/test_uses_bare_helper.py", "tests/test_uses_helper.py"]
+            self.assertEqual(select_pr_tests.module_dependents(["src/workro/target.py"], root), expected_workro)
+            self.assertEqual(self.select(["src/workro/target.py"], root=root), set(expected_workro))
+
+            # Changing the test helper itself selects all tests depending on it.
+            self.assertEqual(select_pr_tests.module_dependents(["tests/_helpers_shared.py"], root), expected_workro)
+            self.assertEqual(self.select(["tests/_helpers_shared.py"], root=root), set(expected_workro))
+
+            # Changing a scripts/ submodule imported via facade + helper selects its test.
+            self.assertEqual(
+                select_pr_tests.module_dependents(["scripts/lib/tool_core.py"], root),
+                ["tests/test_uses_script_helper.py"],
+            )
+            self.assertEqual(
+                self.select(["scripts/lib/tool_core.py"], root=root),
+                {"tests/test_uses_script_helper.py"},
+            )
+
+    def test_module_dependents_handles_import_cycles_without_infinite_recursion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            self._write_fixture_tree(root, {
+                "src/workro/__init__.py": "",
+                "src/workro/cycle_a.py": "from . import cycle_b\n",
+                "src/workro/cycle_b.py": "from . import cycle_a\n",
+                "tests/__init__.py": "",
+                "tests/_helper_a.py": "from . import _helper_b\nfrom workro import cycle_a\n",
+                "tests/_helper_b.py": "from . import _helper_a\n",
+                "tests/test_cycle_entry.py": "from tests import _helper_b\n",
+                "tests/test_unrelated.py": "import os\n",
+            })
+            self.assertEqual(
+                select_pr_tests.module_dependents(["src/workro/cycle_b.py"], root),
+                ["tests/test_cycle_entry.py"],
+            )
+            self.assertEqual(
+                self.select(["src/workro/cycle_b.py"], root=root),
+                {"tests/test_cycle_entry.py"},
+            )
+
+    def test_module_dependents_excludes_unrelated_modules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            self._write_fixture_tree(root, {
+                "src/workro/__init__.py": "",
+                "src/workro/changed_mod.py": "A = 1\n",
+                "src/workro/isolated_mod.py": "B = 2\n",
+                "tests/__init__.py": "",
+                "tests/_helper_isolated.py": "from workro import isolated_mod\n",
+                "tests/test_changed.py": "from workro import changed_mod\n",
+                "tests/test_isolated.py": "from tests import _helper_isolated\n",
+                "tests/test_pure.py": "assert 1 + 1 == 2\n",
+            })
+            self.assertEqual(
+                select_pr_tests.module_dependents(["src/workro/changed_mod.py"], root),
+                ["tests/test_changed.py"],
+            )
+            self.assertEqual(
+                self.select(["src/workro/changed_mod.py"], root=root),
+                {"tests/test_changed.py"},
+            )
+            self.assertEqual(
+                select_pr_tests.module_dependents(["README.md", "src/workro/missing.py", "tests/test_pure.py"], root),
+                [],
+            )
+            with self.assertRaises(ValueError):
+                select_pr_tests.module_dependents(["../outside.py"], root)
