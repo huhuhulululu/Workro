@@ -710,6 +710,42 @@ class BenchReportTests(unittest.TestCase):
         row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
         self.assertEqual(row["paid_spend"], "unknown")
 
+    def test_usage_window_datetime_underflow_is_unknown(self):
+        self._paid_run()
+        snapshot = self._usage_snapshot([
+            {"p": "api-provider", "c": 1.5, "ok": True, "t": "2026-12-09T10:02:00Z"},
+        ])
+        snapshot["window"] = "99999999d"
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+
+    def test_usage_window_excessive_digit_count_is_unknown(self):
+        self._paid_run()
+        snapshot = self._usage_snapshot([
+            {"p": "api-provider", "c": 1.5, "ok": True, "t": "2026-12-09T10:02:00Z"},
+        ])
+        snapshot["window"] = ("9" * 5000) + "s"
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=snapshot))["runs"][0]
+        self.assertEqual(row["paid_spend"], "unknown")
+
+    def test_valid_covering_usage_window_computes_exact_paid_spend(self):
+        self._paid_run()
+        rows = [
+            {"p": "sub-provider", "c": 4.0, "ok": True, "t": "2026-12-09T10:01:00Z"},
+            {"p": "api-provider", "c": 1.5, "ok": True, "t": "2026-12-09T10:02:00Z"},
+            {"p": "api-provider", "c": 0.25, "ok": True, "t": "2026-12-09T10:04:00Z"},
+            {"p": "api-provider", "c": 9.0, "ok": True, "t": "2026-12-09T11:30:00Z"},
+        ]
+        covering = self._usage_snapshot(rows)
+        covering["window"] = "24h"
+        row = json.loads(render_bench_report(self.state, as_json=True, snapshot=covering))["runs"][0]
+        self.assertEqual(row["paid_spend"], 1.75)
+
+        narrow = self._usage_snapshot(rows)
+        narrow["window"] = "1h"
+        narrow_row = json.loads(render_bench_report(self.state, as_json=True, snapshot=narrow))["runs"][0]
+        self.assertEqual(narrow_row["paid_spend"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()
