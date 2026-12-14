@@ -856,5 +856,69 @@ class FailoverCapWaitTests(unittest.TestCase):
         self.assertEqual(with_other.get("excluded"), [other, burned])
 
 
+class RemotePlaneCapScopeTests(unittest.TestCase):
+    """plane_caps.remote counts only remote-plane placements, never cloud ones."""
+
+    _LIMITS = {
+        "freshness_s": {"value": 600},
+        "local_workers": {"value": [2, 3]},
+        "plane_caps": {"value": {"cloud": 5, "remote": 3, "vm": 3, "local": 3}},
+        "max_inflight_dispatches": 8,
+        workro_dispatch.PLACEMENT_INFLIGHT_CAP_KEY: {"claude_cloud": 3},
+    }
+
+    @staticmethod
+    def _submit(node, placement):
+        return {"type": "submit", "node": node, "attempt": 1, "fence": 1, "state": "submitted",
+                "status": "submitted", "sample_ref": f"ref-{node}", "placement": placement}
+
+    def _caps(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            cfg_dir = os.path.realpath(raw_tmp)
+            with open(os.path.join(cfg_dir, "limits.json"), "w", encoding="utf-8") as fh:
+                json.dump(self._LIMITS, fh)
+            with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": cfg_dir}):
+                total, caps, lane_caps, err = workro_dispatch._load_all_inflight_caps()
+        self.assertIsNone(err)
+        self.assertEqual(total, 8)
+        self.assertEqual(caps["remote"], 3)
+        self.assertEqual(caps["cloud"], 5)
+        self.assertEqual(caps["claude_cloud"], 3)
+        return total, caps, lane_caps
+
+    def _exceeded(self, events, placement):
+        total, caps, lane_caps = self._caps()
+        return workro_dispatch._inflight_cap_exceeded(events, placement, total, caps, None, lane_caps)
+
+    def test_claude_cloud_admitted_with_two_agy_cloud_and_one_remote_a(self):
+        events = [self._submit("a1", "agy_cloud"), self._submit("a2", "agy_cloud"), self._submit("r1", "remote-a")]
+        self.assertFalse(self._exceeded(events, "claude_cloud"))
+
+    def test_cloud_plane_cap_refuses_sixth_cloud_submit(self):
+        events = [self._submit(f"c{i}", "claude_cloud") for i in range(3)]
+        events += [self._submit(f"a{i}", "agy_cloud") for i in range(2)]
+        for placement in ("agy_cloud", "claude_cloud", "cursor_cloud"):
+            with self.subTest(placement=placement):
+                self.assertTrue(self._exceeded(events, placement))
+        # Four cloud in flight: claude_cloud still refused by its own per-placement cap of 3.
+        self.assertTrue(self._exceeded(events[:3] + events[3:4], "claude_cloud"))
+        self.assertFalse(self._exceeded(events[:3] + events[3:4], "agy_cloud"))
+
+    def test_remote_plane_cap_still_refuses_fourth_remote_a(self):
+        events = [self._submit(f"r{i}", "remote-a") for i in range(3)]
+        self.assertTrue(self._exceeded(events, "remote-a"))
+        self.assertFalse(self._exceeded(events[:2], "remote-a"))
+        # Remote saturation does not block the cloud plane.
+        self.assertFalse(self._exceeded(events, "claude_cloud"))
+
+    def test_total_max_inflight_still_enforced_across_planes(self):
+        events = [self._submit(f"r{i}", "remote-a") for i in range(3)]
+        events += [self._submit(f"a{i}", "agy_cloud") for i in range(2)]
+        events += [self._submit(f"c{i}", "claude_cloud") for i in range(2)]
+        events += [self._submit("v1", "vm_pro")]
+        self.assertTrue(self._exceeded(events, "claude_cloud"))
+        self.assertFalse(self._exceeded(events[:-1], "claude_cloud"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -512,9 +512,7 @@ def _inflight_cap_exceeded(
         pl_cap = placement_caps.get(placement)
         if pl_cap is None and target != placement: pl_cap = placement_caps.get(target)
         if pl_cap is not None and counts.get(target, 0) >= pl_cap: return True
-        if target != "local":
-            remote_cap = placement_caps.get("remote")
-            if remote_cap is not None and sum(cnt for pl, cnt in counts.items() if pl != "local") >= remote_cap: return True
+        # Plane caps (incl. plane_caps.remote) only fold placements on the target's own plane.
         plane = route._plane_of(target)
         if plane:
             folded = sum(n for pl, n in counts.items() if route._plane_of(pl) == plane and type(n) is int and n > 0)
