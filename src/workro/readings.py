@@ -13,13 +13,14 @@ from .types import VALID_FAMILIES, strict_reading_token
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import stat
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import AbstractSet, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 SUPPORTED_LANES = ("codex", "grok", "cursor", "agy", "claude", "gemini", "openai", "anthropic")
 SUPPORTED_LANE_SET = frozenset(SUPPORTED_LANES)
@@ -47,10 +48,14 @@ DEFAULT_FRESHNESS_S = 600
 DEFAULT_MAX_EXTERNAL_PROCS = 12
 DEFAULT_MAX_ACTIVE_WORKERS = 3
 DEFAULT_CAPACITY_TIMEOUT_S = 65
+DEFAULT_CLAUDE_USAGE_TIMEOUT_S = 30.0
+MAX_CLAUDE_USAGE_TIMEOUT_S = 30.0
+DEFAULT_CLAUDE_USAGE_MAX_OUTPUT_BYTES = 256 * 1024
 DEFAULT_ORCA_TIMEOUT_S = 10
 DEFAULT_PS_TIMEOUT_S = 5
 MAX_ORCA_PAGES = 10
 MAX_FUTURE_SKEW_S = 60
+_CLAUDE_PROBE_ENV_KEYS = ("PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
 
 _TERMINAL_WORKER_STATES = frozenset({
     "succeeded", "failed", "stopped", "abandoned", "canceled", "cancelled", "closed",
@@ -81,6 +86,15 @@ _WIN_7D_RE = re.compile(r"(?:^|·)\s*" + _WIN_7D_LABEL + r"(\d+(?:\.\d+)?)%", re
 _WIN_WEEKLY_SUBBUCKET_RE = re.compile(r"(?:^|·)\s*weekly\s*\([^)]*\)\s*:?\s+(\d+(?:\.\d+)?)%", re.I)
 _WIN_5H_SEG_RE = re.compile(r"^(?:5\s*hours?|5h)\s+(\S+)$", re.I)
 _WIN_7D_SEG_RE = re.compile(r"^" + _WIN_7D_LABEL + r"(\S+)(?:\s+used)?$", re.I)
+_CLAUDE_PROBE_WEEK_ALL_HEAD_RE = re.compile(
+    r"^Current\s+week\s*\(\s*all\s+models\s*\)\s*:\s*(?P<rest>.+)$",
+    re.IGNORECASE,
+)
+_CLAUDE_PROBE_USED_RE = re.compile(
+    r"^(?P<pct>\d+(?:\.\d+)?)%\s+used"
+    r"(?:$|\s*(?:·|•|-|\||,|\(|resets\b).*)$",
+    re.IGNORECASE,
+)
 _CURSOR_MODELS_RE = re.compile(r"(?:^|·)\s*Cursor\s+Models\s+(\S+)", re.I)
 _CURSOR_TOTAL_ZERO_RE = re.compile(r"(?:^|·)\s*Total\s+0(?:\.0+)?%(?:\s|$|·)", re.I)
 _BALANCE_RE = re.compile(r"余额\s*[≈=~:]?\s*([+-]?\$?\s*[+-]?\d+(?:,\d{3})*(?:\.\d+)?)")
@@ -773,10 +787,15 @@ def _parse_agy_named_window_pct(detail: str, named_window: str) -> Optional[Any]
     return min(vals) if vals else None
 
 
-def _configured_window_ok(req: str, detail: str, windows: Mapping[str, Any]) -> bool:
+def _configured_window_ok(
+    req: str,
+    detail: str,
+    windows: Mapping[str, Any],
+    probed_keys: AbstractSet[str] = frozenset(),
+) -> bool:
     key = _std_window_key(req)
     if key:
-        return windows.get(key) is not None and not _has_unparsable_window_segment(detail, key)
+        return windows.get(key) is not None and (key in probed_keys or not _has_unparsable_window_segment(detail, key))
     if req == "cursor_models":
         cursor = windows.get("cursor_models")
         cursor = _parse_cursor_models_pct(detail) if cursor is None else cursor
@@ -794,8 +813,9 @@ def _required_windows_satisfied(
     req_windows: Sequence[str],
     detail: str,
     windows: Dict[str, Optional[Any]],
+    probed_keys: AbstractSet[str] = frozenset(),
 ) -> bool:
-    return bool(req_windows) and all(_configured_window_ok(req, detail, windows) for req in req_windows)
+    return bool(req_windows) and all(_configured_window_ok(req, detail, windows, probed_keys) for req in req_windows)
 
 
 def _extract_capacity_generated_at(text: str) -> Optional[datetime]:
@@ -913,10 +933,117 @@ def _resolve_channel_meta(
     )
 
 
-def _capacity_lane_row(meta, account, detail, status, reset_at, threshold):
+def _summary_7d_missing_or_unknown(detail: str, windows: Mapping[str, Any]) -> bool:
+    return windows.get("7d") is None or _has_unparsable_window_segment(detail, "7d")
+
+
+def _load_claude_usage_argv(
+    config_dir: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[Tuple[str, ...]]:
+    from . import gateway_snapshot
+
+    cfg_path = resolve_config_dir(config_dir=config_dir, env=env) / "config.json"
+    try:
+        doc = read_config_object(cfg_path)
+    except ConfigFileError:
+        return None
+    if "claude_usage_argv" not in doc:
+        return None
+    argv, err = gateway_snapshot.validate_gateway_argv(doc["claude_usage_argv"])
+    if err is not None or not argv:
+        return None
+    return argv
+
+
+def _claude_probe_env(base_env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    src = os.environ if base_env is None else base_env
+    child_env: Dict[str, str] = {}
+    for key in _CLAUDE_PROBE_ENV_KEYS:
+        val = src.get(key)
+        if isinstance(val, str) and val and "\x00" not in val:
+            child_env[key] = val
+    if "PATH" not in child_env:
+        child_env["PATH"] = os.defpath
+    return child_env
+
+
+def _parse_claude_usage_probe(raw_stdout: str) -> Optional[Any]:
+    if not isinstance(raw_stdout, str) or not raw_stdout.strip():
+        return None
+    try:
+        doc = json.loads(raw_stdout)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(doc, dict) or doc.get("is_error") is True:
+        return None
+    result = doc.get("result")
+    if type(result) is not str or not result.strip():
+        return None
+    found: Optional[Any] = None
+    for raw_line in result.splitlines():
+        head = _CLAUDE_PROBE_WEEK_ALL_HEAD_RE.match(raw_line.strip())
+        if head is None:
+            continue
+        used_match = _CLAUDE_PROBE_USED_RE.match(head.group("rest").strip())
+        if used_match is None:
+            return None
+        used = _parse_pct_number(used_match.group("pct"))
+        if used is None:
+            return None
+        rem = round(100.0 - float(used), 6)
+        remaining: Any = int(rem) if rem.is_integer() else rem
+        if found is not None and found != remaining:
+            return None
+        found = remaining
+    return found
+
+
+def _probe_claude_usage_7d(
+    *,
+    config_dir: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+    runner: Optional[Callable[..., Any]] = None,
+    timeout_s: float = DEFAULT_CLAUDE_USAGE_TIMEOUT_S,
+    max_output_bytes: int = DEFAULT_CLAUDE_USAGE_MAX_OUTPUT_BYTES,
+) -> Optional[Any]:
+    from . import gateway_snapshot
+
+    argv = _load_claude_usage_argv(config_dir=config_dir, env=env)
+    if not argv:
+        return None
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s <= 0:
+        return None
+    eff_timeout = min(float(timeout_s), MAX_CLAUDE_USAGE_TIMEOUT_S)
+    if type(max_output_bytes) is not int or max_output_bytes <= 0:
+        return None
+    eff_max_bytes = min(max_output_bytes, DEFAULT_CLAUDE_USAGE_MAX_OUTPUT_BYTES)
+    exec_fn = runner if runner is not None else gateway_snapshot._run_bounded
+    child_env = _claude_probe_env(env)
+    out, err = gateway_snapshot._invoke_source(exec_fn, list(argv), eff_timeout, eff_max_bytes, child_env)
+    if err is not None or out is None:
+        return None
+    return _parse_claude_usage_probe(out)
+
+
+def _capacity_lane_row(
+    meta,
+    account,
+    detail,
+    status,
+    reset_at,
+    threshold,
+    claude_7d_probe: Optional[Callable[[], Optional[Any]]] = None,
+):
     lane = meta["lane"]
     paid = False if lane in SUBSCRIPTION_LANES else meta["paid"]
     windows = _parse_standard_windows(detail)
+    probed_keys: AbstractSet[str] = frozenset()
+    if lane == "claude" and claude_7d_probe is not None and _summary_7d_missing_or_unknown(detail, windows):
+        probed_7d = claude_7d_probe()
+        if probed_7d is not None:
+            windows["7d"] = probed_7d
+            probed_keys = frozenset({"7d"})
     req_windows = meta["required_windows"]
     if "cursor_models" in req_windows:
         cursor_models = _parse_cursor_models_pct(detail)
@@ -929,7 +1056,7 @@ def _capacity_lane_row(meta, account, detail, status, reset_at, threshold):
     if zero or status in ("暂停", "余量低"):
         state = "exhausted"
     elif status == "可用":
-        state = "enough" if _required_windows_satisfied(req_windows, detail, windows) else "unknown"
+        state = "enough" if _required_windows_satisfied(req_windows, detail, windows, probed_keys=probed_keys) else "unknown"
     else:
         state = "unknown"
     row = _make_account(
@@ -943,6 +1070,7 @@ def _capacity_lane_row(meta, account, detail, status, reset_at, threshold):
 def _parse_capacity_summary_with_meta(
     text: str, now: Optional[datetime] = None, freshness_s: int = DEFAULT_FRESHNESS_S,
     readings_map: Optional[Dict[str, Any]] = None,
+    claude_7d_probe: Optional[Callable[[], Optional[Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[datetime], bool]:
     now_dt = _now_utc(now)
     map_invalid = isinstance(readings_map, dict) and readings_map.get("valid") is False
@@ -958,6 +1086,17 @@ def _parse_capacity_summary_with_meta(
     )
     if table_start is None:
         return [], generated_at, False
+    probe_ran = False
+    probed_claude_7d: Optional[Any] = None
+
+    def get_probed_claude_7d() -> Optional[Any]:
+        nonlocal probe_ran, probed_claude_7d
+        if not probe_ran:
+            probe_ran = True
+            if is_fresh and not map_invalid and claude_7d_probe is not None:
+                probed_claude_7d = claude_7d_probe()
+        return probed_claude_7d
+
     accounts: List[Dict[str, Any]] = []
     ref_dt = generated_at or now_dt
     for line in lines[table_start:]:
@@ -984,7 +1123,10 @@ def _parse_capacity_summary_with_meta(
                 _mark_capacity_availability(row, status, threshold, meta["required_windows"], detail)
             accounts.extend(rows)
             continue
-        accounts.append(_capacity_lane_row(meta, account, detail, status, reset_at, threshold))
+        accounts.append(_capacity_lane_row(
+            meta, account, detail, status, reset_at, threshold,
+            claude_7d_probe=get_probed_claude_7d if (is_fresh and not map_invalid and claude_7d_probe is not None) else None,
+        ))
     if not is_fresh or map_invalid:
         _force_unknown(accounts)
     return accounts, generated_at, (is_fresh and not map_invalid)
@@ -1195,6 +1337,7 @@ def _default_run_cmd(
 def _collect_accounts(
     run_cmd: RunCmdFn, now_dt: datetime, freshness_s: int, capacity_script: Optional[str] = None,
     readings_map: Optional[Dict[str, Any]] = None,
+    claude_usage_runner: Optional[Callable[..., Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[datetime], bool]:
     script, err = _validate_capacity_script(capacity_script)
     if err is not None or script is None:
@@ -1207,8 +1350,10 @@ def _collect_accounts(
         return [], None, False
     if not isinstance(out, str):
         return [], None, False
+    probe_fn = (lambda: _probe_claude_usage_7d(runner=claude_usage_runner)) if rc == 0 else None
     accounts, generated_at, is_fresh = _parse_capacity_summary_with_meta(
         out, now=now_dt, freshness_s=freshness_s, readings_map=readings_map,
+        claude_7d_probe=probe_fn,
     )
     if rc != 0:
         _force_unknown(accounts)
@@ -1495,6 +1640,7 @@ def snapshot(
     run_cmd: Optional[RunCmdFn] = None, readings_map_path: Optional[Path] = None, *,
     parsed_limits: Optional[Dict[str, Any]] = None, include_accounts: bool = True,
     gateway_runner: Optional[Callable[..., Any]] = None,
+    claude_usage_runner: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     now_dt = _now_utc(now)
     limits = load_limits(limits_path) if parsed_limits is None else parsed_limits
@@ -1522,6 +1668,7 @@ def snapshot(
             accounts, generated_at, cap_fresh = _collect_accounts(
                 runner, now_dt=now_dt, freshness_s=fresh_s,
                 capacity_script=resolved_script, readings_map=readings_map,
+                claude_usage_runner=claude_usage_runner,
             )
         if not limits_valid:
             cap_fresh = False
