@@ -3,11 +3,19 @@
 from pathlib import Path
 
 from . import accept, dispatch, policy, route
-from .export import _parse_timestamp
+from .export import _parse_timestamp as _parse_export_timestamp
 
 
 TRIAL_SECONDS = 24 * 60 * 60
 COOLDOWN_SECONDS = 60 * 60
+
+
+def _parse_timestamp(value):
+    """Parse like export._parse_timestamp, treating out-of-range numbers as unparseable."""
+    try:
+        return _parse_export_timestamp(value)
+    except OverflowError:
+        return None
 
 
 def plane_counts(events):
