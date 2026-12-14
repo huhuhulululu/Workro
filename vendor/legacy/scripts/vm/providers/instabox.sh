@@ -124,7 +124,7 @@ case "$act" in
     if [ -z "$sp" ] || [ ! -f "$sp" ]; then
       okj="false"
     else
-      parsed=$(jq -r 'if (.instabox|type)!="object" then "bad" elif (.instabox|has("quota_route")|not) then "none" elif (.instabox.quota_route|type)!="array" then "bad" elif ([.instabox.quota_route[]|type=="string" and test("^[A-Za-z0-9_-]{1,32}$")]|all)|not then "bad" else "ok" end' "$sp" 2>/dev/null) || parsed="bad"
+      parsed=$(jq -r 'if (.instabox|type)!="object" then "bad" elif (.instabox|has("quota_route")|not) or .instabox.quota_route == null then "none" elif (.instabox.quota_route|type)!="array" then "bad" elif ([.instabox.quota_route[]|type=="string" and test("^[A-Za-z0-9_-]{1,32}$")]|all)|not then "bad" else "ok" end' "$sp" 2>/dev/null) || parsed="bad"
       case "$parsed" in
         ok)
           rank=$(jq -r --arg id "$acct" '[.instabox.quota_route|to_entries[]|select(.value==$id)|.key]|.[0]//empty' "$sp" 2>/dev/null)

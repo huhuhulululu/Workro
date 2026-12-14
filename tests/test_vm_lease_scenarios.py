@@ -13,7 +13,9 @@ import json
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 
@@ -578,6 +580,81 @@ class VmLeaseScenarioTableTests(unittest.TestCase):
             self.assertFalse(breaker.can_route_plane("vm", now=1335))
             self.assertTrue(breaker.can_route_plane("cloud", now=1335))
             self.assertEqual(len(_read_calls(run_state)), 3)
+
+
+INSTABOX_PROVIDER = REPO_ROOT / "vendor" / "legacy" / "scripts" / "vm" / "providers" / "instabox.sh"
+
+
+class InstaboxCapsRouteOrderTests(unittest.TestCase):
+    """`instabox.sh caps` route_rank / route_order_ok against a synthetic shared registry."""
+
+    ACCT = "acct-synth"
+
+    def _caps(self, instabox_section) -> dict:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "state").mkdir()
+            section = dict(instabox_section) if isinstance(instabox_section, dict) else instabox_section
+            if isinstance(section, dict):
+                section.setdefault("accounts", [{"id": self.ACCT, "tier": "pro", "manual_cap": 1}])
+            shared = root / "shared.json"
+            shared.write_text(json.dumps({"instabox": section}), encoding="utf-8")
+            env = {
+                "PATH": os.environ.get("PATH") or "/usr/bin:/bin",
+                "HOME": str(root),
+                "TMPDIR": str(root),
+                "LANG": "C",
+                "VM_TEST_API": "http://127.0.0.1:9",
+                "VM_STATE": str(root / "state"),
+                "VM_SHARED": str(shared),
+            }
+            proc = subprocess.run(
+                ["bash", str(INSTABOX_PROVIDER), "caps", self.ACCT],
+                cwd=str(root), env=env, capture_output=True, text=True, timeout=30,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_null_quota_route_is_treated_as_missing(self) -> None:
+        caps = self._caps({"quota_route": None})
+        self.assertIsNone(caps["route_rank"])
+        self.assertIs(caps["route_order_ok"], True)
+
+    def test_missing_quota_route_is_ok_without_rank(self) -> None:
+        caps = self._caps({})
+        self.assertIsNone(caps["route_rank"])
+        self.assertIs(caps["route_order_ok"], True)
+
+    def test_valid_quota_route_reports_rank(self) -> None:
+        caps = self._caps({"quota_route": ["acct-other", self.ACCT]})
+        self.assertEqual(caps["route_rank"], 1)
+        self.assertIs(caps["route_order_ok"], True)
+        caps = self._caps({"quota_route": ["acct-other"]})
+        self.assertIsNone(caps["route_rank"])
+        self.assertIs(caps["route_order_ok"], True)
+
+    def test_malformed_quota_route_stays_not_ok(self) -> None:
+        cases = {
+            "string": {"quota_route": self.ACCT},
+            "number": {"quota_route": 3},
+            "object": {"quota_route": {"0": self.ACCT}},
+            "false": {"quota_route": False},
+            "null_entry": {"quota_route": [None]},
+            "bad_entry": {"quota_route": ["bad id!"]},
+            "numeric_entry": {"quota_route": [self.ACCT, 7]},
+        }
+        for name, section in cases.items():
+            with self.subTest(case=name):
+                caps = self._caps(section)
+                self.assertIsNone(caps["route_rank"])
+                self.assertIs(caps["route_order_ok"], False)
+
+    def test_non_object_instabox_stays_not_ok(self) -> None:
+        for section in (None, [], "x"):
+            with self.subTest(instabox=section):
+                caps = self._caps(section)
+                self.assertIsNone(caps["route_rank"])
+                self.assertIs(caps["route_order_ok"], False)
 
 
 if __name__ == "__main__":
