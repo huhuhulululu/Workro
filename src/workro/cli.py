@@ -105,7 +105,7 @@ def _collect_row(node_id, status, outcome, collected, reason, source=None, retry
     return {"retryable": retryable, **row} if retryable is not None else row
 
 
-ORCA_SESSION_ENV = ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SPAWN_TOKEN")
+ORCA_SESSION_ENV = ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN")
 _ORCA_WORKER_START_ENTRY = "orca orchestration worker-start"
 
 
@@ -167,6 +167,40 @@ def orca_session_env_error(config_dir, environ):
     missing = [name for name in ORCA_SESSION_ENV if not str(environ.get(name) or "").strip()]
     if not orca_lanes or not missing: return None
     return f"orca_session_env_missing ({', '.join(missing)} unset; live Orca worker-start lanes: {', '.join(orca_lanes)})"
+
+
+def run_task_specs_preflighted(a, raw_argv, levels, driver, run_task, pool_factory, run_json, environ):
+    """Validate batch task specs and refuse missing Orca session env before any state-dir or ledger write."""
+    from pathlib import Path
+    from . import exec_local, plan_check
+
+    cfg_dir = os.path.realpath(str(resolve_config_dir(a.config_dir, env=environ)))
+    env = dict(environ, WORKRO_CONFIG_DIR=cfg_dir)
+    orca_env_err = orca_session_env_error(cfg_dir, env)
+    if orca_env_err:
+        # Validate specs read-only first so invalid task-spec diagnostics still precede preflight.
+        def fixed_checkout():
+            cfg = exec_local.load_local_exec_config(config_dir=cfg_dir)
+            if not (path := cfg.repos.get(a.repo)):
+                raise ValueError(f"batch: local-exec.json missing repos[{a.repo!r}]")
+            return Path(path).resolve(strict=True)
+
+        dag = plan_check.prepare_dependency_batch(
+            a.task_spec, a.repo, workro_dispatch.validate_batch_specs,
+            parse_run_placement_constraint, checkout=fixed_checkout,
+            data_level=a.data_level,
+        )
+        example_dir = driver.parent.parent / "config"
+        if dag:
+            specs = list(dag[0].values())
+            workro_dispatch.batch_worker_cap(cfg_dir, example_dir=example_dir)
+        else:
+            specs, _ = workro_dispatch.prepare_batch(a.task_spec, a.repo, levels, cfg_dir, example_dir=example_dir)
+        for _, filename, spec in specs:
+            if "est_lines" in spec and (type(spec["est_lines"]) is not int or spec["est_lines"] < 0):
+                raise ValueError(f"{filename}: invalid est_lines")
+        raise ValueError(f"preflight: {orca_env_err}")
+    return plan_check.run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json)
 
 
 def reusable_collected_receipt(events, node_id, dispatch_id=None):

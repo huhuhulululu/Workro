@@ -1381,7 +1381,7 @@ class WorkroRunDriverTests(unittest.TestCase):
                 "submit_point": "dispatch accepted", "reject_codes": [17], "probe": "entry connectivity and identity"}
         (self.cfg_dir / "lanes.json").write_text(json.dumps({"stages": [{"name": "build", "placement_constraint": "any"}, {"name": "review", "placement_constraint": "any"}], "lanes": [lane]}), encoding="utf-8")
         self._write_local_exec(extra={"orca": {"enabled": True, "command": "orca", "environment": "remote-a-env", "agents": ["grok"], "repo_selectors": {REPO_KEY: f"id:{PROJ_ID}"}, "worker_identity": {"name": "Workro", "email": "workro@localhost"}}})
-        saved = {k: os.environ.pop(k) for k in ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SPAWN_TOKEN") if k in os.environ}
+        saved = {k: os.environ.pop(k) for k in ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN") if k in os.environ}
         self.addCleanup(os.environ.update, saved)
         os.environ["ORCA_AGENT_SESSION_ID"] = "synthetic-session"
         try:
@@ -1389,9 +1389,10 @@ class WorkroRunDriverTests(unittest.TestCase):
         finally:
             os.environ.pop("ORCA_AGENT_SESSION_ID", None)
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("preflight: orca_session_env_missing (ORCA_AGENT_SPAWN_TOKEN unset", proc.stderr)
+        self.assertIn("preflight: orca_session_env_missing (ORCA_AGENT_SESSION_SPAWN_TOKEN unset", proc.stderr)
         self.assertIn("agy-remote", proc.stderr)
         self.assertNotIn("synthetic-session", proc.stderr)
+        self.assertFalse(self.state_dir.exists())
         self.assertFalse(self.workro_log.exists())
         self.assertFalse((self.state_dir / "ledger.jsonl").exists())
         self.assertFalse(self.orca_log.exists())
@@ -1402,7 +1403,7 @@ class WorkroRunDriverTests(unittest.TestCase):
                 "submit_point": "dispatch accepted", "reject_codes": [17], "probe": "entry connectivity and identity"}
         (self.cfg_dir / "lanes.json").write_text(json.dumps({"stages": [{"name": "build", "placement_constraint": "any"}, {"name": "review", "placement_constraint": "any"}], "lanes": [lane]}), encoding="utf-8")
         _write_exec(self.stub_bin / "orca", "#!/bin/sh\nexit 0\n")
-        env = {k: v for k, v in self._fixture_env().items() if k not in ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SPAWN_TOKEN")}
+        env = {k: v for k, v in self._fixture_env().items() if k not in ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN")}
 
         proc_bad_spec = subprocess.run(
             self._batch_cmd({"data_level": "secret"}, run_id="badspec"),
@@ -1413,14 +1414,63 @@ class WorkroRunDriverTests(unittest.TestCase):
         self.assertNotIn("orca_session_env_missing", proc_bad_spec.stderr)
         self.assertFalse((self.state_dir / "ledger.jsonl").exists())
 
-        saved = {k: os.environ.pop(k) for k in ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SPAWN_TOKEN") if k in os.environ}
+        saved = {k: os.environ.pop(k) for k in ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN") if k in os.environ}
         self.addCleanup(os.environ.update, saved)
         proc_local = self._run_driver()
         self.assertNotEqual(proc_local.returncode, 0)
-        self.assertIn("preflight: orca_session_env_missing (ORCA_AGENT_SESSION_ID, ORCA_AGENT_SPAWN_TOKEN unset", proc_local.stderr)
+        self.assertIn("preflight: orca_session_env_missing (ORCA_AGENT_SESSION_ID, ORCA_AGENT_SESSION_SPAWN_TOKEN unset", proc_local.stderr)
         self.assertIn("local_audit", proc_local.stderr)
         self.assertFalse(self.workro_log.exists())
         self.assertFalse((self.state_dir / "ledger.jsonl").exists())
+        self.assertFalse(self.orca_log.exists())
+
+    def test_preflight_passes_with_exact_orca_session_env_vars(self) -> None:
+        lane = {"id": "agy-remote", "agent": "agy", "account_lane": "agy", "placement": "remote-a", "priority": 2,
+                "key": "gateway", "status": "live", "entry": "orca orchestration worker-start",
+                "submit_point": "dispatch accepted", "reject_codes": [17], "probe": "entry connectivity and identity"}
+        (self.cfg_dir / "lanes.json").write_text(json.dumps({"stages": [{"name": "build", "placement_constraint": "any"}, {"name": "review", "placement_constraint": "any"}], "lanes": [lane]}), encoding="utf-8")
+        self._write_local_exec(extra={"orca": {"enabled": True, "command": "orca", "environment": "remote-a-env", "agents": ["grok"], "repo_selectors": {REPO_KEY: f"id:{PROJ_ID}"}, "worker_identity": {"name": "Workro", "email": "workro@localhost"}}})
+        saved = {k: os.environ.pop(k) for k in ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN") if k in os.environ}
+        self.addCleanup(os.environ.update, saved)
+        os.environ["ORCA_AGENT_SESSION_ID"] = "synthetic-session"
+        os.environ["ORCA_AGENT_SESSION_SPAWN_TOKEN"] = "synthetic-spawn-token"
+        try:
+            proc = self._run_driver()
+        finally:
+            os.environ.pop("ORCA_AGENT_SESSION_ID", None)
+            os.environ.pop("ORCA_AGENT_SESSION_SPAWN_TOKEN", None)
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+        self.assertNotIn("orca_session_env_missing", proc.stderr)
+        self.assertTrue(self.orca_log.exists())
+
+    def test_depends_on_batch_refuses_missing_orca_session_without_creating_state_or_ledger(self) -> None:
+        lane = {"id": "agy-remote", "agent": "agy", "account_lane": "agy", "placement": "remote-a", "priority": 2,
+                "key": "gateway", "status": "live", "entry": "orca orchestration worker-start",
+                "submit_point": "dispatch accepted", "reject_codes": [17], "probe": "entry connectivity and identity"}
+        (self.cfg_dir / "lanes.json").write_text(json.dumps({"stages": [{"name": "build", "placement_constraint": "any"}, {"name": "review", "placement_constraint": "any"}], "lanes": [lane]}), encoding="utf-8")
+        self._write_local_exec(extra={"orca": {"enabled": True, "command": "orca", "environment": "remote-a-env", "agents": ["grok"], "repo_selectors": {REPO_KEY: f"id:{PROJ_ID}"}, "worker_identity": {"name": "Workro", "email": "workro@localhost"}}})
+        lock = "lockfile:fixture.lock"
+        child = {"id": "outputs", "shared_resources": [lock], "depends_on": [
+            {"id": "inputs", "evidence": {"kind": "resource", "ref": lock}},
+        ]}
+        parent = {"id": "inputs", "shared_resources": [lock]}
+        env = {
+            k: v for k, v in self._fixture_env().items()
+            if k not in ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN")
+        }
+        self.assertFalse(self.state_dir.exists())
+        proc = subprocess.run(
+            self._batch_cmd(child, parent, run_id="depnosess"),
+            env=env, text=True, capture_output=True, check=False, timeout=20,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("orca_session_env_missing", proc.stderr)
+        self.assertIn("ORCA_AGENT_SESSION_ID, ORCA_AGENT_SESSION_SPAWN_TOKEN unset", proc.stderr)
+        self.assertIn("agy-remote", proc.stderr)
+        self.assertFalse(self.state_dir.exists(), f"state_dir was created: {list(self.state_dir.iterdir()) if self.state_dir.exists() else []}")
+        self.assertFalse((self.state_dir / "ledger.jsonl").exists())
+        self.assertFalse((self.state_dir / "run-metadata.json").exists())
+        self.assertFalse(self.workro_log.exists())
         self.assertFalse(self.orca_log.exists())
 
     def test_driver_within_380_line_hard_budget(self) -> None:
@@ -1823,7 +1873,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         env["PYTHONPATH"] = str(SRC_DIR)
         env["FAKE_LOG"] = str(self.fake_dispatch_log)
         # The local_audit lane dispatches through Orca worker-start, so the driver preflight needs a (synthetic) Orca session.
-        env.update(ORCA_AGENT_SESSION_ID="synthetic-e2e-session", ORCA_AGENT_SPAWN_TOKEN="synthetic-e2e-token")
+        env.update(ORCA_AGENT_SESSION_ID="synthetic-e2e-session", ORCA_AGENT_SESSION_SPAWN_TOKEN="synthetic-e2e-token")
         if extra_env:
             env.update(extra_env)
         return env

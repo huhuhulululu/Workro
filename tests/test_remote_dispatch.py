@@ -5524,7 +5524,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
             "GIT_CONFIG_NOSYSTEM": "1",
             # remote-a lanes dispatch through (fake) Orca worker-start, so the driver preflight needs a synthetic Orca session.
             "ORCA_AGENT_SESSION_ID": "synthetic-orca-session",
-            "ORCA_AGENT_SPAWN_TOKEN": "synthetic-orca-token",
+            "ORCA_AGENT_SESSION_SPAWN_TOKEN": "synthetic-orca-token",
         }
         return env, "true"
 
