@@ -690,10 +690,14 @@ class W4RealEntrypointTests(unittest.TestCase):
             raise AssertionError(f"rc={proc.returncode}\n{detail}\n--- orca ---\n{_tail(orca_log)}")
         _git(repo, "fetch", "-q", bare.as_uri(), "main", env=env)
         _git(repo, "merge", "--ff-only", "FETCH_HEAD", env=env)
-        metadata_path = state_dir / "run-metadata.json"
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        # Score the real run on its recorded schedule, not on how fast this runner spawned processes.
+        cls.wall_state = state_dir
+        replay_state = _retime(state_dir, tmp / "replay-state", _schedule_clock)
+        ledger_path = replay_state / "ledger.jsonl"
+        metadata = json.loads((replay_state / "run-metadata.json").read_text(encoding="utf-8"))
         deploy = _deploy_evidence(ledger_path, metadata, repo, env)
         cls.repo = repo
+        cls.env = env
         cls.ledger_path = ledger_path
         cls.metadata = metadata
         cls.deploy = deploy
@@ -752,6 +756,43 @@ class W4RealEntrypointTests(unittest.TestCase):
         )
         self.assertEqual(report["summary"]["passed_count"], 6, _brief(report))
         self.assertTrue(report["ok"], _brief(report))
+
+    def test_runner_latency_does_not_change_replay_score(self) -> None:
+        wall_rows = _events(self.wall_state / "ledger.jsonl")
+        replay_rows = _events(self.ledger_path)
+        wall_order = _time_values(wall_rows, [])
+        replay_order = _time_values(replay_rows, [])
+        self.assertEqual(len(wall_order), len(replay_order))
+        rank = {value: index for index, value in enumerate(replay_order)}
+        wall_rank = {value: index for index, value in enumerate(wall_order)}
+        for wall, replay in zip(wall_rows, replay_rows):
+            before, after = (w4_verify._parse_ts_seconds(row.get("timestamp")) for row in (wall, replay))
+            self.assertEqual(before is None, after is None)
+            if before is not None:
+                self.assertEqual(wall_rank[before], rank[after], wall)
+
+        parent = Path(self.scorer_state).parent
+        slow_wall = _retime(self.wall_state, parent / "slow-wall", _latency_clock(RUNNER_LAG_S))
+        # Red baseline: scoring wall-clock time on a slow runner reproduces the macOS I4 failure.
+        raw = w4_verify.verify(
+            _manifest(), slow_wall / "ledger.jsonl", slow_wall / "run-metadata.json",
+            _deploy_evidence(slow_wall / "ledger.jsonl", self.metadata, self.repo, self.env),
+            repo_root=self.repo,
+        )
+        self.assertLess(raw["summary"]["passed_count"], 6, _brief(raw))
+        self.assertEqual(raw["invariants"]["I4"]["reason"], "excessive_idle_slot_seconds", _brief(raw))
+
+        slow_replay = _retime(slow_wall, parent / "slow-replay", _schedule_clock)
+        self.assertEqual(_events(slow_replay / "ledger.jsonl"), replay_rows)
+        self.assertEqual(
+            json.loads((slow_replay / "run-metadata.json").read_text(encoding="utf-8")),
+            json.loads(self.ledger_path.with_name("run-metadata.json").read_text(encoding="utf-8")),
+        )
+        report = w4_verify.verify(
+            _manifest(), slow_replay / "ledger.jsonl", slow_replay / "run-metadata.json",
+            self.deploy, repo_root=self.repo,
+        )
+        self.assertEqual(report["summary"]["passed_count"], 6, _brief(report))
 
     def test_tampered_replays_score_below_six(self) -> None:
         self._tampers(_manifest(), self.scorer_state, self.metadata, self.ci, self.deploy, self.repo)
@@ -868,6 +909,94 @@ def _deploy_evidence(ledger_path: Path, metadata: dict, repo: Path, env: dict) -
         "included_tasks": included,
         "included_commits": commits,
     }]
+
+
+_RUN_TIME_KEYS = ("started_at", "completed_at")
+_SCHEDULE_EPOCH_US = 1_800_000_000 * 1_000_000
+_SCHEDULE_TICK_US = 10_000
+# Per-step dispatch latency of a slow runner; above the observed macOS gap, so wall-clock scoring fails.
+RUNNER_LAG_S = 1.5
+
+
+def _time_values(rows: list[dict], runs: list[dict]) -> list[float]:
+    values = {w4_verify._parse_ts_seconds(row.get("timestamp")) for row in rows}
+    values.update(w4_verify._parse_ts_seconds(run.get(key)) for run in runs for key in _RUN_TIME_KEYS)
+    values.discard(None)
+    return sorted(values)
+
+
+def _iso(micros: int) -> str:
+    seconds, fraction = divmod(micros, 1_000_000)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds))
+    return f"{stamp}.{fraction:06d}Z"
+
+
+def _retime(source: Path, destination: Path, clock) -> Path:
+    """Copy a state dir and map every scored timestamp through clock(rows, metadata, values) -> microseconds."""
+    shutil.copytree(source, destination)
+    ledger = destination / "ledger.jsonl"
+    meta_path = destination / "run-metadata.json"
+    rows = _events(ledger)
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    runs = metadata.get("runs") or []
+    values = _time_values(rows, runs)
+    micros = clock(rows, metadata, values)
+    mapped = [micros[value] for value in values]
+    if any(b <= a for a, b in zip(mapped, mapped[1:])):
+        raise AssertionError("retimed clock must keep the recorded event order")
+
+    def stamp(raw):
+        seconds = w4_verify._parse_ts_seconds(raw)
+        if seconds is None:
+            return raw
+        return _iso(micros[seconds]) if isinstance(raw, str) else micros[seconds] / 1_000_000
+
+    for row in rows:
+        if "timestamp" in row:
+            row["timestamp"] = stamp(row["timestamp"])
+    for run in runs:
+        for key in _RUN_TIME_KEYS:
+            if key in run:
+                run[key] = stamp(run[key])
+    _write_events(ledger, rows)
+    _write_json(str(meta_path), metadata)
+    return destination
+
+
+def _schedule_clock(rows: list[dict], metadata: dict, values: list[float]) -> dict[float, int]:
+    """Logical clock: one tick per recorded instant, and each writer receipt lands its scheduled sleep after submit.
+
+    It depends only on the recorded event order and the fixture schedule, so runner speed cannot move it."""
+    task_by_node = {node: tid for tid, node in metadata["manifest_node_map"].items()}
+    sleep_us = {task["id"]: int(task.get("sleep", 0) * 1_000_000) for task in _TASKS}
+    anchors: dict[float, list[tuple[float, int]]] = {}
+    submitted: dict[str, float] = {}
+    for row in rows:
+        seconds = w4_verify._parse_ts_seconds(row.get("timestamp"))
+        node = row.get("node")
+        if row.get("node_type") != "implement" or seconds is None:
+            continue
+        if row.get("type") == "submit":
+            submitted[node] = seconds
+        elif row.get("type") == "receipt" and node in submitted:
+            if not submitted[node] < seconds:
+                raise AssertionError(f"{node} receipt {seconds} is not after submit {submitted[node]}")
+            anchors.setdefault(seconds, []).append((submitted[node], sleep_us.get(task_by_node.get(node), 0)))
+    clock: dict[float, int] = {}
+    now = _SCHEDULE_EPOCH_US - _SCHEDULE_TICK_US
+    for value in values:
+        now += _SCHEDULE_TICK_US
+        for submit, duration in anchors.get(value, ()):
+            now = max(now, clock[submit] + duration)
+        clock[value] = now
+    return clock
+
+
+def _latency_clock(lag_s: float):
+    """Simulate a slow runner: every recorded step lands lag_s later than the one before it did."""
+    def clock(rows: list[dict], metadata: dict, values: list[float]) -> dict[float, int]:
+        return {value: round((value + index * lag_s) * 1_000_000) for index, value in enumerate(values)}
+    return clock
 
 
 def _tail(path: Path, limit: int = 2000) -> str:
