@@ -788,7 +788,7 @@ class BenchReportTests(unittest.TestCase):
             self.assertEqual(fetch.call_count, 0)
             self.assertEqual(row["paid_spend"], "unknown")
 
-        # Symlinked config.json is rejected and must not fall back.
+        # Symlinked config.json (valid and dangling) is rejected and must not fall back.
         target = root / "real-config.json"
         target.write_text(json.dumps({"gateway_argv": ["/opt/workro-example/bin/gw"]}), encoding="utf-8")
         sym_file_cfg = root / "cfg-sym-file"
@@ -799,6 +799,35 @@ class BenchReportTests(unittest.TestCase):
                 row = json.loads(render_bench_report(self.state, as_json=True, config_dir=str(sym_file_cfg)))["runs"][0]
             self.assertEqual(fetch.call_count, 0)
             self.assertEqual(row["paid_spend"], "unknown")
+
+        dangling_cfg = root / "cfg-dangling-sym"
+        dangling_cfg.mkdir()
+        (dangling_cfg / "config.json").symlink_to(root / "does-not-exist.json")
+        with self.subTest(case="dangling_symlink_config_json"):
+            with patch("workro.bench_report.fetch_snapshot") as fetch:
+                row = json.loads(render_bench_report(self.state, as_json=True, config_dir=str(dangling_cfg)))["runs"][0]
+            self.assertEqual(fetch.call_count, 0)
+            self.assertEqual(row["paid_spend"], "unknown")
+
+        # Unreadable config.json (permission denied) is rejected and must not fall back.
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            unreadable_cfg = root / "cfg-unreadable"
+            unreadable_cfg.mkdir()
+            unreadable_file = unreadable_cfg / "config.json"
+            unreadable_file.write_text(
+                json.dumps({"gateway_argv": ["/opt/workro-example/bin/gw"]}), encoding="utf-8",
+            )
+            unreadable_file.chmod(0o000)
+            try:
+                with self.subTest(case="unreadable_config_json"):
+                    with patch("workro.bench_report.fetch_snapshot") as fetch:
+                        row = json.loads(
+                            render_bench_report(self.state, as_json=True, config_dir=str(unreadable_cfg)),
+                        )["runs"][0]
+                    self.assertEqual(fetch.call_count, 0)
+                    self.assertEqual(row["paid_spend"], "unknown")
+            finally:
+                unreadable_file.chmod(0o644)
 
         # Existing config.json behind a symlinked config_dir is rejected and must not fall back.
         real_dir = root / "cfg-real-dir"
