@@ -1,5 +1,6 @@
 """Workro command line entry point."""
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -14,10 +15,10 @@ from . import export as workro_export
 from .bench_report import render_bench_report
 from . import keyallow
 from . import readings
-from . import cursor_cloud, remote_dispatch
+from . import cursor_cloud, orca_remote, remote_dispatch
 from . import vm_adapter
 from .ledger import Ledger, LedgerError
-from .policy import ConfigFileError
+from .policy import ConfigFileError, read_optional_config_object, resolve_config_dir
 from .route import _valid_family, load_config, parse_repo_policy, parse_run_placement_constraint, route as route_node
 from .model_lineage import infer_family_from_model
 from .scheduler import HIGH_RISK_REVIEW_ROLES, GraphError, Scheduler, replay_lineage
@@ -101,6 +102,77 @@ def _collect_row(node_id, status, outcome, collected, reason, source=None, retry
     else: vals = (source.task_id, source.terminal, source.branch, source.commit, source.exit_code, source.reason)
     row = {"collected": collected, "status": status, "outcome": outcome, "node_id": node_id, **dict(zip(keys, vals))}
     return {"retryable": retryable, **row} if retryable is not None else row
+
+
+ORCA_SESSION_ENV = ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SPAWN_TOKEN")
+_ORCA_WORKER_START_ENTRY = "orca orchestration worker-start"
+
+
+def orca_session_env_error(config_dir, environ):
+    """Name the Orca session variables a live worker-start lane needs but the environment lacks; never echo values."""
+    try:
+        doc = read_optional_config_object(resolve_config_dir(config_dir) / "lanes.json")
+    except ConfigFileError:
+        return None  # Malformed lanes are reported by the lanes preflight.
+    lanes = doc.get("lanes") if isinstance(doc, dict) else None
+    orca_lanes = [str(lane.get("id")) for lane in (lanes if isinstance(lanes, list) else ())
+                  if isinstance(lane, dict) and lane.get("status") == "live"
+                  and (lane.get("placement") == orca_remote.PLACEMENT
+                       or " ".join(str(lane.get("entry") or "").split()) == _ORCA_WORKER_START_ENTRY)]
+    missing = [name for name in ORCA_SESSION_ENV if not str(environ.get(name) or "").strip()]
+    if not orca_lanes or not missing: return None
+    return f"orca_session_env_missing ({', '.join(missing)} unset; live Orca worker-start lanes: {', '.join(orca_lanes)})"
+
+
+def reusable_collected_receipt(events, node_id, dispatch_id=None):
+    """Return the verified completed receipt already bound to node_id's latest submit, or None."""
+    sub, rec, bad = workro_dispatch.latest_node(list(events), node_id)
+    if not sub or not rec or bad or (dispatch_id is not None and sub.get("sample_ref") != dispatch_id): return None
+    if any(rec.get(key) != sub.get(key) for key in ("attempt", "sample_ref", "fence")): return None
+    commit = rec.get("commit")
+    if rec.get("state") != "completed" or rec.get("reason") != "pushed" or not isinstance(commit, str) or not commit.strip(): return None
+    return rec if workro_dispatch.remote_writer_ok(rec, bad) else None
+
+
+def _pre_submit_attempt_keys(events, node_id):
+    """(attempt, fence) pairs of node_id that ended strictly before the submit point."""
+    submitted = {(ev.get("attempt"), ev.get("fence")) for ev in events
+                 if ev.get("node") == node_id and ev.get("type") == "submit" and ev.get("status") == "submitted"}
+    return {(ev.get("attempt"), ev.get("fence")) for ev in events
+            if ev.get("node") == node_id and ev.get("type") == "receipt" and ev.get("state") == "before_submit_point"
+            and ev.get("status") == "submit_not_started" and (ev.get("attempt"), ev.get("fence")) not in submitted}
+
+
+def without_pre_submit_receipts(events, node_id):
+    """Drop node_id receipts of attempts that never reached the submit point, so they do not burn the lane."""
+    keys = _pre_submit_attempt_keys(events, node_id)
+    if not keys: return list(events)
+    return [ev for ev in events if not (ev.get("node") == node_id and ev.get("type") == "receipt" and (ev.get("attempt"), ev.get("fence")) in keys)]
+
+
+_lanes_burned_by_events = workro_dispatch.failed_lanes
+
+
+def failed_lanes_after_submit(events, node_id, attempt, *, fence=None):
+    """dispatch.failed_lanes, except that attempts which never reached the submit point leave the lane retryable."""
+    return _lanes_burned_by_events(without_pre_submit_receipts(events, node_id), node_id, attempt, fence=fence)
+
+
+@contextlib.contextmanager
+def _pre_submit_failures_keep_lane():
+    """Apply failed_lanes_after_submit to dispatch's own lane-burn checks for one CLI command."""
+    saved, workro_dispatch.failed_lanes = workro_dispatch.failed_lanes, failed_lanes_after_submit
+    try:
+        yield
+    finally:
+        workro_dispatch.failed_lanes = saved
+
+
+def _same_route_event(previous, event):
+    """True when previous is the node's latest event and records the same routing decision."""
+    if not isinstance(previous, dict) or previous.get("type") != "route": return False
+    strip = lambda ev: {key: value for key, value in ev.items() if key != "timestamp"}
+    return strip(previous) == strip(event)
 
 
 def _nothing_claimable():
@@ -872,14 +944,17 @@ def main(argv=None, runner=None, gateway_runner=None):
                 now = instant.isoformat()
                 config = plane_status.routing_config(config, events, instant.timestamp(), ledger.state_dir)
                 route_extra = {"placement_constraint": args.placement} if args.placement is not None else {}
-                result = workro_dispatch.route_after_dispatch_failures(
-                    route_node, route_input, config, snapshot, now, events=events, fence=state["fence"], attempt=state["attempt"],
-                    node_id=args.node_id, review_excluded_families=review_excluded_families, required_reviewer_families=required_reviewer_families, **route_extra,
-                )
+                with _pre_submit_failures_keep_lane():
+                    result = workro_dispatch.route_after_dispatch_failures(
+                        route_node, route_input, config, snapshot, now, events=events, fence=state["fence"], attempt=state["attempt"],
+                        node_id=args.node_id, review_excluded_families=review_excluded_families, required_reviewer_families=required_reviewer_families, **route_extra,
+                    )
                 if not result.get("placement"):
                     excluded = result.get("excluded") if isinstance(result.get("excluded"), list) else None
-                    burned = workro_dispatch.failed_lanes(events, args.node_id, state["attempt"], fence=state["fence"]) if node.get("type") == "review" and result.get("reason") == "all_lanes_failed" else ()
-                    if any(ev.get("type") == "receipt" and ev.get("node") == args.node_id and ev.get("node_type") == "review" and ev.get("status") == "failed" and ev.get("state") == "failed" and ev.get("lane") in burned for ev in events):
+                    # Receipts of attempts that failed strictly before the submit point never burn the lane.
+                    post_submit = without_pre_submit_receipts(events, args.node_id)
+                    burned = failed_lanes_after_submit(events, args.node_id, state["attempt"], fence=state["fence"]) if node.get("type") == "review" and result.get("reason") == "all_lanes_failed" else ()
+                    if any(ev.get("type") == "receipt" and ev.get("node") == args.node_id and ev.get("node_type") == "review" and ev.get("status") == "failed" and ev.get("state") == "failed" and ev.get("lane") in burned for ev in post_submit):
                         reason = "needs_human: no_eligible_review_lane"
                         ev = {"type": "unknown_submitted", "node": args.node_id, "node_type": "review", "state": "unknown_submitted", "status": "needs_you", "reason": reason, "attempt": state["attempt"], "fence": state["fence"], "timestamp": datetime.now(timezone.utc).timestamp()}
                         if node.get("graph"): ev["graph"] = node["graph"]
@@ -903,16 +978,19 @@ def main(argv=None, runner=None, gateway_runner=None):
                 review_plan = _review_plan_from_route_result(result)
                 if review_plan is not None: event["review_plan"] = review_plan
                 if isinstance(result.get("excluded"), list): event["excluded"] = result["excluded"]
-                ledger.append(event)
+                # A cap-wait poll that reaches the same decision must not append another identical route event.
+                if not _same_route_event(next((ev for ev in reversed(events) if ev.get("node") == args.node_id), None), event):
+                    ledger.append(event)
                 _emit({"routed": True, "decision": result})
                 return 0
         if args.command == "dispatch":
             extra = {"placement_constraint": args.placement} if args.placement is not None else {}
-            return _call_json(
-                workro_dispatch.dispatch_node, ledger, node_id=args.node_id, spec_file=args.spec_file, handover_record_loader=_handover_record,
-                base_sha=args.base_sha, tip_sha=args.tip_sha, diff_sha256=args.diff_sha256, branch=args.branch, lane_override=args.lane,
-                agent_override=args.agent, account_override=args.account, model_override=args.model, timeout_s=args.timeout_s, runner=runner, **extra,
-            )
+            with _pre_submit_failures_keep_lane():
+                return _call_json(
+                    workro_dispatch.dispatch_node, ledger, node_id=args.node_id, spec_file=args.spec_file, handover_record_loader=_handover_record,
+                    base_sha=args.base_sha, tip_sha=args.tip_sha, diff_sha256=args.diff_sha256, branch=args.branch, lane_override=args.lane,
+                    agent_override=args.agent, account_override=args.account, model_override=args.model, timeout_s=args.timeout_s, runner=runner, **extra,
+                )
         if args.command == "report":
             with ledger.exclusive_lock():
                 code, payload = workro_dispatch.report_node(

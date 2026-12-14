@@ -2516,6 +2516,52 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertIn({"cand": "codex-vm", "reason": "lane_excluded:codex-vm:dispatch_failed"}, rows2[0]["excluded"])
         self.assertIn({"cand": "local_orca_worker", "reason": "lane_excluded:local_orca_worker:dispatch_failed"}, rows2[0]["excluded"])
 
+    def test_cli_route_keeps_lane_after_pre_submit_orca_failure_and_burns_it_after_submit(self):
+        from workro import cli
+        self._prepare_remote_routed_node()
+        ledger = Ledger(self.state)
+        route_ev = [ev for ev in ledger.read_events() if ev["type"] == "route"][-1]
+        common = {"node": "impl-1", "node_type": "implement", "attempt": 1, "fence": 1, "lane": "codex-vm",
+                  "placement": route_ev["placement"], "reason": "orca_submit_unknown:env=synthetic", "exit_code": 1}
+        # Orca worker-start refused before any model ran: the receipt pair proves no submit happened.
+        ledger.append_many([
+            {**common, "type": "receipt", "state": "before_submit_point", "status": "submit_not_started"},
+            {**common, "type": "receipt", "state": "failed", "status": "failed"},
+        ])
+        code, rows, _ = self.route_node("impl-1")
+        self.assertEqual(code, 0, rows)
+        self.assertEqual(rows[0]["decision"]["lane_id"], "codex-vm")
+        self.assertNotIn({"cand": "codex-vm", "reason": "lane_excluded:codex-vm:dispatch_failed"}, rows[0]["decision"].get("excluded") or [])
+        events = ledger.read_events()
+        self.assertEqual(cli.failed_lanes_after_submit(events, "impl-1", 2, fence=2), set())
+        with cli._pre_submit_failures_keep_lane():  # dispatch's own submit-time lane check uses the same rule
+            self.assertEqual(cli.workro_dispatch.failed_lanes(events, "impl-1", 2, fence=2), set())
+        self.assertEqual(cli.workro_dispatch.failed_lanes(events, "impl-1", 2, fence=2), {"codex-vm"})
+
+        # A failure after the submit point still burns the lane.
+        submit = {**{k: common[k] for k in ("node", "node_type", "attempt", "fence", "lane", "placement")},
+                  "type": "submit", "state": "submitted", "status": "submitted", "sample_ref": "term-synth-post", "exit_code": 0}
+        ledger.append_many([submit, {**submit, "type": "receipt", "state": "failed", "status": "failed", "reason": "worker_failed", "exit_code": 1}])
+        self.assertEqual(cli.failed_lanes_after_submit(ledger.read_events(), "impl-1", 1, fence=1), {"codex-vm"})
+
+    def test_cli_route_appends_route_event_only_when_decision_changes(self):
+        self._prepare_remote_routed_node()
+        ledger = Ledger(self.state)
+        count = lambda: sum(1 for ev in ledger.read_events() if ev["type"] == "route" and ev["node"] == "impl-1")
+        self.assertEqual(count(), 1)
+        for _ in range(3):  # cap-wait polls reaching the same decision
+            with patch("workro.cli.readings.snapshot", return_value=self.fresh_snapshot()):
+                code, rows, _ = self.invoke("route", "impl-1", "--placement", "codex-vm")
+            self.assertEqual((code, rows[0]["decision"]["lane_id"]), (0, "codex-vm"))
+        self.assertEqual(count(), 1)
+        # A changed decision is recorded.
+        ledger.append({"type": "dispatch_failed", "status": "pre_submit_failure", "node": "impl-1", "lane": "codex-vm", "attempt": 1, "fence": 1, "reason": "rc7"})
+        code, rows, _ = self.route_node("impl-1")
+        self.assertEqual((code, rows[0]["decision"]["lane_id"]), (0, "local_orca_worker"))
+        self.assertEqual(count(), 2)
+        self.assertEqual(self.route_node("impl-1")[0], 0)
+        self.assertEqual(count(), 2)
+
     def test_collect_refuses_host_to_no_host_and_no_host_to_host_binding_mismatch(self) -> None:
         # Direction A: host-bound submission collected under no-host config is refused as remote_host_changed.
         self._prepare_remote_routed_node(item_ref="impl-h2n")

@@ -3123,5 +3123,48 @@ class PlanCheckAliasTests(unittest.TestCase):
         self.assertEqual(rows[0]["error"], "the following arguments are required: handover_id")
 
 
+class CliDriverHelperTests(unittest.TestCase):
+    def test_orca_session_env_error_only_for_live_worker_start_lanes(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(cli.orca_session_env_error(tmp, {}))  # no lanes.json
+            lane = {"id": "l1", "placement": "local", "status": "live", "entry": "orca orchestration worker-start"}
+            full = {"ORCA_AGENT_SESSION_ID": "synthetic-id", "ORCA_AGENT_SPAWN_TOKEN": "synthetic-token"}
+            for lanes, env, missing in (
+                ([lane], {}, "ORCA_AGENT_SESSION_ID, ORCA_AGENT_SPAWN_TOKEN"),
+                ([lane], {**full, "ORCA_AGENT_SPAWN_TOKEN": "  "}, "ORCA_AGENT_SPAWN_TOKEN"),
+                ([{**lane, "entry": "remote-dispatch.sh", "placement": "remote-a"}], {"ORCA_AGENT_SPAWN_TOKEN": "x"}, "ORCA_AGENT_SESSION_ID"),
+                ([lane], full, None),
+                ([{**lane, "status": "stopped"}], {}, None),
+                ([{**lane, "entry": "claude --cloud", "placement": "claude_cloud"}], {}, None),
+            ):
+                with self.subTest(lanes=lanes, env=sorted(env)):
+                    Path(tmp, "lanes.json").write_text(json.dumps({"lanes": lanes}), encoding="utf-8")
+                    err = cli.orca_session_env_error(tmp, env)
+                    if missing is None:
+                        self.assertIsNone(err)
+                    else:
+                        self.assertEqual(err, f"orca_session_env_missing ({missing} unset; live Orca worker-start lanes: l1)")
+                        self.assertNotIn("synthetic", err)
+
+    def test_reusable_collected_receipt_requires_bound_verified_completion(self):
+        submit = {"type": "submit", "node": "n1", "status": "submitted", "state": "submitted", "attempt": 1, "fence": 1, "sample_ref": "term-1"}
+        done = {"type": "receipt", "node": "n1", "status": "completed", "state": "completed", "reason": "pushed",
+                "exit_code": 0, "attempt": 1, "fence": 1, "sample_ref": "term-1", "commit": "c" * 40}
+        self.assertEqual(cli.reusable_collected_receipt([submit, done], "n1", "term-1"), done)
+        self.assertEqual(cli.reusable_collected_receipt([submit, done], "n1"), done)
+        for label, events, dispatch_id in (
+            ("other_dispatch", [submit, done], "term-2"),
+            ("no_receipt", [submit], "term-1"),
+            ("failed", [submit, {**done, "status": "failed", "state": "failed", "exit_code": 1}], "term-1"),
+            ("unbound_attempt", [submit, {**done, "attempt": 2}], "term-1"),
+            ("no_commit", [submit, {k: v for k, v in done.items() if k != "commit"}], "term-1"),
+            ("rejected", [submit, done, {"type": "reject", "node": "n1", "attempt": 1, "fence": 1}], "term-1"),
+            ("unknown", [submit, done, {"type": "unknown_submitted", "node": "n1"}], "term-1"),
+        ):
+            with self.subTest(label):
+                self.assertIsNone(cli.reusable_collected_receipt(events, "n1", dispatch_id))
+
+
 if __name__ == "__main__":
     unittest.main()
