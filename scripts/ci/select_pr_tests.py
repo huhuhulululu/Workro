@@ -51,7 +51,7 @@ def import_names(tree, package=()):
 
 
 def read_test(test):
-    if not test.resolve().is_relative_to(Path.cwd()):
+    if not test.resolve().is_relative_to(Path.cwd().resolve()):
         raise ValueError(f"test path escapes the repository: {str(test)!r}")
     with tokenize.open(test) as source:
         text = source.read()
@@ -145,7 +145,129 @@ def alternatives(names):
     return "|".join(re.escape(name) for name in sorted(names)) if names else r"(?!)"
 
 
+def _module_name(rel_path):
+    module = rel_path.with_suffix("")
+    if module.name == "__init__":
+        module = module.parent
+    return ".".join(module.parts[1:] if rel_path.parts[0] == "src" else module.parts)
+
+
+def _package_parts(rel_path):
+    parts = rel_path.parent.parts
+    return parts[1:] if rel_path.parts[0] == "src" else parts
+
+
+def _is_module_seed(rel_path):
+    if rel_path.suffix != ".py":
+        return False
+    parts = rel_path.parts
+    if parts[:2] == ("src", "workro"):
+        return True
+    if parts[0] == "scripts":
+        return True
+    return parts[0] == "tests" and not is_test(rel_path)
+
+
+def _read_ast(path, root):
+    if not path.resolve().is_relative_to(root):
+        raise ValueError(f"module path escapes the repository: {str(path)!r}")
+    with tokenize.open(path) as source:
+        text = source.read()
+    return ast.parse(text, filename=str(path))
+
+
+def _resolve_import_targets(name, importer_rel, by_module):
+    targets = set()
+    if not name:
+        return targets
+
+    candidates = [(name, 0)]
+    top = name.partition(".")[0]
+    if importer_rel.parts[0] == "tests" and top not in {"workro", "scripts", "tests"}:
+        parent_parts = importer_rel.parent.parts
+        candidates.append((".".join((*parent_parts, name)), len(parent_parts)))
+        if importer_rel.parent != Path("tests"):
+            candidates.append((f"tests.{name}", 1))
+    elif importer_rel.parts[0] == "scripts" and top not in {"workro", "scripts", "tests"}:
+        parent_parts = importer_rel.parent.parts
+        candidates.append((".".join((*parent_parts, name)), len(parent_parts)))
+
+    for candidate, min_len in candidates:
+        parts = candidate.split(".")
+        for end in range(len(parts), min_len, -1):
+            target = by_module.get(".".join(parts[:end]))
+            if target is not None:
+                targets.add(target)
+    return targets
+
+
+def module_dependents(changed_paths, repo_root):
+    root = Path(os.path.realpath(os.fspath(repo_root)))
+    seeds = set()
+    for item in changed_paths:
+        raw = os.fspath(item)
+        rel = Path(raw)
+        if not raw or rel.is_absolute() or ".." in rel.parts or rel.as_posix() != raw:
+            raise ValueError(f"invalid changed path: {raw!r}")
+        if not _is_module_seed(rel):
+            continue
+        candidate = root / rel
+        if candidate.is_file():
+            if not candidate.resolve().is_relative_to(root):
+                raise ValueError(f"changed path escapes the repository: {raw!r}")
+            seeds.add(rel)
+
+    if not seeds:
+        return []
+
+    modules = []
+    by_module = {}
+    for base in (root / "src" / "workro", root / "scripts", root / "tests"):
+        if not base.is_dir():
+            continue
+        for path in base.rglob("*.py"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root)
+            modules.append((rel, path))
+            by_module[_module_name(rel)] = rel
+
+    module_set = {rel for rel, _ in modules}
+    dependents = {}
+    for rel, path in modules:
+        # Importing a module executes its enclosing package initializers.
+        for parent in rel.parents:
+            if not parent.parts:
+                continue
+            init_rel = parent / "__init__.py"
+            if init_rel != rel and init_rel in module_set:
+                dependents.setdefault(init_rel, set()).add(rel)
+
+        tree = _read_ast(path, root)
+        package = _package_parts(rel)
+        for name in import_names(tree, package):
+            for target in _resolve_import_targets(name, rel, by_module):
+                if target != rel:
+                    dependents.setdefault(target, set()).add(rel)
+
+    visited = set(seeds)
+    pending = list(seeds)
+    while pending:
+        current = pending.pop()
+        for dep in dependents.get(current, ()):
+            if dep not in visited:
+                visited.add(dep)
+                pending.append(dep)
+
+    return sorted(
+        rel.as_posix()
+        for rel in visited
+        if rel.parts[0] == "tests" and is_test(rel)
+    )
+
+
 def select_tests(paths):
+    paths = list(paths)
     selected = set()
     files = set()
     modules = set()
@@ -156,10 +278,9 @@ def select_tests(paths):
         elif parts[:2] == ("src", "workro") or parts[0] in {"scripts", "bin"}:
             files.update((path.as_posix(), path.name))
             if path.suffix == ".py":
-                module = path.with_suffix("")
-                if module.name == "__init__":
-                    module = module.parent
-                modules.add(".".join(module.parts[1:] if parts[0] == "src" else module.parts))
+                modules.add(_module_name(path))
+
+    selected.update(Path(dep) for dep in module_dependents(paths, Path.cwd()))
 
     if files:
         module_refs = re.compile(rf"(?<![\w.])(?:{alternatives(modules)})(?![\w-])")
