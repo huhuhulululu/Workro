@@ -1048,12 +1048,7 @@ def _capacity_lane_row(
     paid = False if lane in SUBSCRIPTION_LANES else meta["paid"]
     windows = _parse_standard_windows(detail)
     probed_keys: AbstractSet[str] = frozenset()
-    if (
-        lane == "claude"
-        and status in ("可用", "未知")
-        and claude_7d_probe is not None
-        and _summary_7d_missing_or_unknown(detail, windows)
-    ):
+    if lane == "claude" and claude_7d_probe is not None and _summary_7d_missing_or_unknown(detail, windows):
         probed_7d = claude_7d_probe()
         if probed_7d is not None:
             windows["7d"] = probed_7d

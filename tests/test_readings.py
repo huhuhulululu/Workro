@@ -2412,14 +2412,33 @@ class TestClaudeUsageDirectProbe(ReadingsFixtureTest):
             "claude   acct-l1   weekly (Fable) 100% · 缺5 hours、weekly 未知           余量低   12-12T00:00Z  实测/claude\n"
         )
         snap = self._snap(summary, probe_runner)
-        self.assertEqual(calls, [])
+        self.assertEqual(calls, [self.CLAUDE_ARGV])
         by_acct = {row["account"]: row for row in snap["accounts"]}
         self.assertEqual(by_acct["acct-p1"]["state"], "exhausted")
         self.assertEqual(by_acct["acct-p1"].get("capacity_unavailable"), "paused")
-        self.assertIsNone(by_acct["acct-p1"]["windows"]["7d"])
+        self.assertEqual(by_acct["acct-p1"]["windows"], {"5h": None, "7d": 77})
         self.assertEqual(by_acct["acct-l1"]["state"], "exhausted")
         self.assertEqual(by_acct["acct-l1"].get("capacity_unavailable"), "low_headroom")
-        self.assertIsNone(by_acct["acct-l1"]["windows"]["7d"])
+        self.assertEqual(by_acct["acct-l1"]["windows"], {"5h": None, "7d": 77})
+
+        direct_calls = []
+
+        def direct_probe():
+            direct_calls.append(1)
+            return 77
+
+        direct_accounts, _gen, direct_fresh = readings._parse_capacity_summary_with_meta(
+            summary, now=self.NOW, freshness_s=600, readings_map=None, claude_7d_probe=direct_probe,
+        )
+        self.assertTrue(direct_fresh)
+        self.assertEqual(direct_calls, [1])
+        direct_by_acct = {row["account"]: row for row in direct_accounts}
+        self.assertEqual(direct_by_acct["acct-p1"]["state"], "exhausted")
+        self.assertEqual(direct_by_acct["acct-p1"].get("capacity_unavailable"), "paused")
+        self.assertEqual(direct_by_acct["acct-p1"]["windows"], {"5h": None, "7d": 77})
+        self.assertEqual(direct_by_acct["acct-l1"]["state"], "exhausted")
+        self.assertEqual(direct_by_acct["acct-l1"].get("capacity_unavailable"), "low_headroom")
+        self.assertEqual(direct_by_acct["acct-l1"]["windows"], {"5h": None, "7d": 77})
 
     def test_gateway_snapshot_probes_claude_when_absent_and_emits_subscription_row(self):
         from workro.schema import ACCOUNT, validate
