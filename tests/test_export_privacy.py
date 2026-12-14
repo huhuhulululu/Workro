@@ -1166,6 +1166,108 @@ class ExportPrivacyTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 self._assert_output_clean(leaked_text, leaked_doc, state_dir=state_dir)
 
+    def test_receipt_reason_suffixes_never_leak(self) -> None:
+        """L1: raw receipt reason suffixes (digests, probe flags, unknown tails) stay out of export."""
+        reasons = (
+            "write_ahead_entry:0123456789abcdef",
+            "before_submit_point:orca_probe_failed:flag:--worktree",
+            "UNKNOWN_REASON_SUFFIX",
+        )
+        forbidden = ("0123456789abcdef", "orca_probe_failed", "flag:--worktree", "UNKNOWN_REASON_SUFFIX")
+        with tempfile.TemporaryDirectory() as raw_dir:
+            state_dir = os.path.realpath(raw_dir)
+            events: List[Dict[str, Any]] = [
+                {
+                    "type": "handover",
+                    "node": "p2c-l1-node",
+                    "repo": "example-org/example-repo",
+                    "node_type": "implement",
+                    "risk": "normal",
+                    "data_level": "normal",
+                    "timestamp": "2026-12-10T13:00:00Z",
+                }
+            ]
+            for idx, reason in enumerate(reasons, start=1):
+                events.append(
+                    {
+                        "type": "receipt",
+                        "node": "p2c-l1-node",
+                        "repo": "example-org/example-repo",
+                        "node_type": "implement",
+                        "attempt": idx,
+                        "fence": idx,
+                        "state": "retryable_failed",
+                        "status": "failed",
+                        "reason": reason,
+                        "exit_code": 1,
+                        "timestamp": f"2026-12-10T13:0{idx}:00Z",
+                    }
+                )
+            Ledger(state_dir).append_many(events)
+
+            # Non-vacuous: the raw ledger really holds every forbidden suffix.
+            raw_serialized = json.dumps(Ledger(state_dir).read_events(), sort_keys=True)
+            for token in forbidden:
+                self.assertIn(token, raw_serialized)
+
+            exported_doc = export(state_dir)
+            exported_text = export_json(state_dir)
+            self.assertEqual(exported_doc["summary"]["total"], 1)
+            for text in (exported_text, json.dumps(exported_doc, sort_keys=True)):
+                for token in forbidden:
+                    self.assertNotIn(token, text)
+            self._assert_output_clean(
+                exported_text, exported_doc, state_dir=state_dir, extra_forbidden=forbidden
+            )
+
+    def test_route_excluded_candidate_paths_never_leak(self) -> None:
+        """L2: route ``excluded`` candidate file paths stay out of export."""
+        forbidden = ("private_module.py", "src/private")
+        with tempfile.TemporaryDirectory() as raw_dir:
+            state_dir = os.path.realpath(raw_dir)
+            events: List[Dict[str, Any]] = [
+                {
+                    "type": "handover",
+                    "node": "p2c-l2-node",
+                    "repo": "example-org/example-repo",
+                    "node_type": "implement",
+                    "risk": "normal",
+                    "data_level": "normal",
+                    "timestamp": "2026-12-10T14:00:00Z",
+                },
+                {
+                    "type": "route",
+                    "node": "p2c-l2-node",
+                    "placement": "agy_cloud",
+                    "lane": "agy-cloud",
+                    "agent": "agy",
+                    "family": "google",
+                    "model": "gemini-4-neon",
+                    "effort": "high",
+                    "single_legal_candidate": False,
+                    "reason": "routed",
+                    "excluded": [{"cand": "src/private_module.py", "reason": "writer_family"}],
+                    "attempt": 1,
+                    "fence": 1,
+                    "timestamp": "2026-12-10T14:01:00Z",
+                },
+            ]
+            Ledger(state_dir).append_many(events)
+
+            raw_serialized = json.dumps(Ledger(state_dir).read_events(), sort_keys=True)
+            for token in forbidden:
+                self.assertIn(token, raw_serialized)
+
+            exported_doc = export(state_dir)
+            exported_text = export_json(state_dir)
+            self.assertEqual(exported_doc["summary"]["total"], 1)
+            for text in (exported_text, json.dumps(exported_doc, sort_keys=True)):
+                for token in forbidden:
+                    self.assertNotIn(token, text)
+            self._assert_output_clean(
+                exported_text, exported_doc, state_dir=state_dir, extra_forbidden=forbidden
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
