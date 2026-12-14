@@ -398,3 +398,105 @@ class TestRemoteAcceptFailureSummary(unittest.TestCase):
         ledger_blob = json.dumps(history.read_events())
         self.assertNotIn("test_guard_json", ledger_blob)
         self.assertNotIn("topsecret99", ledger_blob)
+
+
+class TestReviewPromptSpec(unittest.TestCase):
+    def temp_root(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        return Path(os.path.realpath(temp_dir.name))
+
+    def test_review_prompt_discourages_full_rerun_while_listing_commands_and_preserving_headers(self):
+        from workro import exec_local, ledger
+
+        root = self.temp_root()
+        sd = root / "state"
+        sd.mkdir()
+        writer_wt = root / "writer-wt"
+        writer_wt.mkdir()
+        history = ledger.Ledger(str(sd))
+        state_path = sd / "review-state.json"
+        captured = {}
+
+        def drive(review, _handover, spec, _on_routed):
+            captured["remote"] = spec(1, "remote")
+            captured["local"] = spec(1, "local")
+            verdict_abs = Path(exec_local.verdict_path_for(str(sd), review, review, 1))
+            verdict_abs.parent.mkdir(parents=True, exist_ok=True)
+            verdict_abs.write_text(json.dumps(verdict("approve")), encoding="utf-8")
+            report_rel = os.path.relpath(verdict_abs, sd)
+            history.append({
+                "type": "submit",
+                "node": review,
+                "node_type": "review",
+                "attempt": 1,
+                "fence": 1,
+                "status": "submitted",
+                "state": "submitted",
+                "timestamp": 1700000010.0,
+            })
+            history.append({
+                "type": "receipt",
+                "node": review,
+                "node_type": "review",
+                "attempt": 1,
+                "fence": 1,
+                "status": "completed",
+                "state": "completed",
+                "exit_code": 0,
+                "report_path": report_rel,
+                "timestamp": 1700000020.0,
+            })
+
+        verify_cmds = [
+            "PYTHONPATH=src python3 -B -m unittest tests.test_accept_policy",
+            "python3 scripts/leak_scan.py",
+        ]
+        passed, rejected = accept.review_revision(
+            history,
+            state_path,
+            {},
+            "rev-prompt",
+            BINDING,
+            "branch workro/u-fixture",
+            writer=("impl-1", "normal", "openai"),
+            writer_worktree=str(writer_wt),
+            handed_at="2026-12-14T10:00:00Z",
+            data_level="normal",
+            goal="Verify synthetic acceptance instructions.",
+            allowed_files=["src/workro/accept_policy.py", "tests/test_accept_policy.py"],
+            verify_commands=verify_cmds,
+            drive=drive,
+            budget=lambda pl: "300s" if pl == "remote" else "180s",
+        )
+        self.assertEqual(len(passed), 1)
+        self.assertEqual(rejected, [])
+
+        expected_rubric = accept.review_verdict_template(*BINDING)
+        expected_verdict_path = exec_local.verdict_path_for(str(sd), "rev-prompt", "rev-prompt", 1)
+        expected_tail = (
+            "Task acceptance instructions:\n"
+            "Verify synthetic acceptance instructions.\n"
+            "Verification commands:\n"
+            "The harness runs these automatically after approval. "
+            "Do not rerun the full suite; run only targeted commands needed to reproduce or rule out a specific finding.\n"
+            + "\n".join(verify_cmds)
+            + "\n"
+        )
+
+        for placement, expected_target, expected_deadline in (
+            ("remote", "branch workro/u-fixture", "300s"),
+            ("local", f"branch workro/u-fixture in {writer_wt}", "180s"),
+        ):
+            with self.subTest(placement=placement):
+                prompt = captured[placement]
+                expected_head = (
+                    f"Goal: Review {expected_target} and write 5-key verdict json to {expected_verdict_path}.\n"
+                    f"{expected_rubric}"
+                    "Allowed files: src/workro/accept_policy.py, tests/test_accept_policy.py\n"
+                    f"Deadline: {expected_deadline}\n"
+                )
+                self.assertTrue(prompt.startswith(expected_head))
+                self.assertEqual(prompt[len(expected_head):], expected_tail)
+                for cmd in verify_cmds:
+                    self.assertIn(cmd, prompt)
