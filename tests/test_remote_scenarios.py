@@ -219,5 +219,28 @@ class ScenarioWatchTimeoutReconcile(unittest.TestCase):
             self.assertEqual(rec["watch_state"], "needs_human")
 
 
+class ScenarioTimeoutBoundsFailClosed(unittest.TestCase):
+    """Out-of-range timeouts fail with ValueError before any external entry runs."""
+
+    def test_scenario_overflowing_and_unbounded_timeouts_never_spawn_entry(self) -> None:
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            log = root / "ran.log"
+            entry = _write_script(root, "entry", f'echo ran >> "{log}"\necho handle=rem-scn-1')
+            spec = _write_spec(root)
+            hdir = root / "handles"
+            for label, bad in (("huge_int", 10**400), ("neg_huge_int", -(10**400)),
+                               ("huge_float", 1e300), ("over_max", ra.MAX_TIMEOUT_S + 1)):
+                with self.subTest(timeout=label):
+                    with self.assertRaises(ValueError):
+                        ra.submit(entry, spec, hdir, timeout=bad)
+                    with self.assertRaises(ValueError):
+                        ra.watch(entry, "rem-scn-1", hdir, timeout=bad)
+            self.assertFalse(log.exists())
+            res = ra.submit(entry, spec, hdir, timeout=ra.MAX_TIMEOUT_S)
+            self.assertEqual(res.state, "accepted")
+            self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["ran"])
+
+
 if __name__ == "__main__":
     unittest.main()

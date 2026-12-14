@@ -720,5 +720,69 @@ class TestWatchMappingAndAcceptedThenTimedOut(unittest.TestCase):
             self.assertEqual(len(dispatch_log.read_text(encoding="utf-8").splitlines()), 1)
 
 
+class TestTimeoutValidationAndBounds(unittest.TestCase):
+    def test_validate_timeout_accepts_bounded_values_and_returns_float(self) -> None:
+        self.assertEqual(ra.MAX_TIMEOUT_S, 86400.0)
+        for good, expected in ((1, 1.0), (0.5, 0.5), (60, 60.0), (86400, 86400.0), (ra.MAX_TIMEOUT_S, 86400.0)):
+            with self.subTest(good=good):
+                out = ra.validate_timeout(good)
+                self.assertIs(type(out), float)
+                self.assertEqual(out, expected)
+
+    def test_validate_timeout_rejects_overflow_unbounded_and_invalid_with_value_error(self) -> None:
+        bad_values = (10**400, -(10**400), 1e300, ra.MAX_TIMEOUT_S + 1, 86401, 0, 0.0, -1, -0.5,
+                      True, False, None, "5", b"5", [5], float("nan"), float("inf"), float("-inf"))
+        for bad in bad_values:
+            with self.subTest(bad=bad if not isinstance(bad, int) or abs(bad) < 10**20 else "huge"):
+                with self.assertRaises(ValueError) as ctx:
+                    ra.validate_timeout(bad)
+                self.assertEqual(str(ctx.exception), "timeout must be a positive finite number")
+
+    def test_validate_timeout_custom_max_timeout_s(self) -> None:
+        self.assertEqual(ra.validate_timeout(5, max_timeout_s=5), 5.0)
+        self.assertEqual(ra.validate_timeout(2.5, max_timeout_s=10.0), 2.5)
+        self.assertEqual(ra.validate_timeout(100000, max_timeout_s=1e6), 100000.0)
+        for bad in (5.0001, 6, 10**400):
+            with self.subTest(bad=bad if bad != 10**400 else "huge"):
+                with self.assertRaises(ValueError):
+                    ra.validate_timeout(bad, max_timeout_s=5)
+        for bad_max in (True, False, 0, -1, float("nan"), float("inf"), 10**400, "10", None):
+            with self.subTest(bad_max=bad_max if bad_max != 10**400 else "huge"):
+                with self.assertRaises(ValueError):
+                    ra.validate_timeout(1, max_timeout_s=bad_max)
+
+    def test_submit_and_watch_reject_huge_or_unbounded_timeouts_without_invoking(self) -> None:
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            log = root / "ran.log"
+            entry = _write_script(root, "entry", f'echo ran >> "{log}"\necho handle=rem-never')
+            spec = _write_spec(root)
+            hdir = root / "handles"
+            for bad in (10**400, -(10**400), 1e300, ra.MAX_TIMEOUT_S + 1):
+                with self.subTest(bad=bad if abs(bad) < 1e20 else repr(type(bad))):
+                    with self.assertRaises(ValueError):
+                        ra.submit(entry, spec, hdir, task_id="task-huge", timeout=bad)
+                    with self.assertRaises(ValueError):
+                        ra.watch(entry, "rem-1", hdir, timeout=bad)
+            self.assertFalse(log.exists())
+            self.assertFalse(hdir.exists())
+
+    def test_submit_and_watch_work_at_boundary_and_with_int_or_float_timeouts(self) -> None:
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            spec = _write_spec(root)
+            hdir = root / "handles"
+            dispatcher = _write_script(root, "dispatch", "echo handle=rem-bound-1")
+            watcher = _write_script(root, "watch", "echo status=done")
+            for i, timeout in enumerate((ra.MAX_TIMEOUT_S, 86400, 30, 12.5)):
+                with self.subTest(timeout=timeout):
+                    sub = ra.submit(dispatcher, spec, hdir, task_id=f"task-b{i}", timeout=timeout)
+                    self.assertEqual(sub.state, "accepted")
+                    self.assertEqual(sub.handle, "rem-bound-1")
+                    w = ra.watch(watcher, "rem-bound-1", hdir, timeout=timeout)
+                    self.assertEqual(w.state, "done")
+                    self.assertFalse(w.can_redispatch)
+
+
 if __name__ == "__main__":
     unittest.main()
