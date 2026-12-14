@@ -10,6 +10,14 @@ TRIAL_SECONDS = 24 * 60 * 60
 COOLDOWN_SECONDS = 60 * 60
 
 
+def _timestamp(value):
+    """Parse a timestamp, treating out-of-range numbers as invalid instead of raising OverflowError."""
+    try:
+        return _parse_timestamp(value)
+    except OverflowError:
+        return None
+
+
 def plane_counts(events):
     counts = dispatch.count_inflight_dispatches_by_plane(events)
     return {plane: counts.get(plane, 0) for plane in ("local", "remote", "vm", "cloud")}
@@ -20,14 +28,14 @@ def _activation_times(state_dir, lanes, now):
     path = Path(state_dir, "lane-activation.json")
     prior = policy.read_optional_config_object(path)
     previous = prior.get("enabled", {})
-    if not isinstance(previous, dict) or any(type(value) not in (int, float) or _parse_timestamp(value) is None for value in previous.values()):
+    if not isinstance(previous, dict) or any(type(value) not in (int, float) or _timestamp(value) is None for value in previous.values()):
         raise ValueError("invalid lane activation state")
     enabled = {}
     for row in lanes:
         if row.get("status") != "live" or row.get("paused"):
             continue
         lane = row["id"]
-        pause = _parse_timestamp(row.get("paused_until"))
+        pause = _timestamp(row.get("paused_until"))
         start = previous.get(lane, now if prior else 0)
         enabled[lane] = max(start, pause.timestamp()) if pause else start
     if prior != {"enabled": enabled}:
@@ -39,7 +47,7 @@ def lane_limits(events, lanes, now, *, enabled=None):
     """Restart the 24-hour trial on breaker expiry or after a trial failure."""
     starts, bindings = dict(enabled or {}), {}
     for row in lanes:
-        pause = _parse_timestamp(row.get("paused_until"))
+        pause = _timestamp(row.get("paused_until"))
         if pause:
             starts[row["id"]] = max(starts.get(row["id"], 0), pause.timestamp())
     for event in events:
@@ -52,7 +60,7 @@ def lane_limits(events, lanes, now, *, enabled=None):
             bindings[key] = lane
         if kind not in ("receipt", "submit", "unknown_submitted"):
             continue
-        stamp = _parse_timestamp(event.get("timestamp"))
+        stamp = _timestamp(event.get("timestamp"))
         if stamp is None:
             continue
         instant = stamp.timestamp()
@@ -66,7 +74,7 @@ def lane_limits(events, lanes, now, *, enabled=None):
     for row in lanes:
         lane = row["id"]
         start = starts.get(lane, now)
-        if row.get("paused") or start > now or (row.get("paused_until") is not None and not _parse_timestamp(row["paused_until"])):
+        if row.get("paused") or start > now or (row.get("paused_until") is not None and not _timestamp(row["paused_until"])):
             limits[lane] = 0
         elif now < start + TRIAL_SECONDS:
             limits[lane] = 1
