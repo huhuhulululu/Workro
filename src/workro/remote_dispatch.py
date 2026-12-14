@@ -624,17 +624,52 @@ def _bind_agy_cloud_review(dispatch, events, ledger, config_dir, git_runner):
         + "\n"
     )
     files = dispatch.owned_files if orca_remote.REVIEW_VERDICT_FILE in dispatch.owned_files else (*dispatch.owned_files, orca_remote.REVIEW_VERDICT_FILE)
-    spec_text = _agy_review_spec_text(dispatch.spec_text)
+    spec_text = _agy_review_spec_text(
+        dispatch.spec_text,
+        local_verdict_paths=_agy_local_verdict_paths(ledger.state_dir, dispatch),
+        state_dir=ledger.state_dir,
+    )
     return dataclasses.replace(dispatch, tip_sha=tip, branch=branch, diff_sha256=diff_sha256, owned_files=files, spec_text=spec_text), extra, None
+
+
+def _agy_local_verdict_paths(state_dir: str, dispatch: exec_local.DispatchRecord) -> Tuple[str, ...]:
+    """Return exact local verdict path(s) the engine writes for this review attempt."""
+    paths: List[str] = []
+    for task_id in (dispatch.task_id, dispatch.node_id):
+        if not isinstance(task_id, str) or not task_id:
+            continue
+        try:
+            path = exec_local.verdict_path_for(state_dir, task_id, dispatch.node_id, dispatch.attempt_id)
+        except exec_local.ExecLocalError:
+            continue
+        if path not in paths:
+            paths.append(path)
+    return tuple(paths)
 
 
 # A local Workro state verdict path (<state>/verdicts/<task>/<node>/attempt-N.verdict.json) in a review spec.
 _LOCAL_VERDICT_PATH_RE = re.compile(r"[^\s`'\"]*verdicts/[^\s`'\"]+/attempt-\d+\.verdict\.json")
 
 
-def _agy_review_spec_text(spec_text: str) -> str:
+def _agy_review_spec_text(
+    spec_text: str,
+    *,
+    local_verdict_paths: Sequence[str] = (),
+    state_dir: Optional[str] = None,
+) -> str:
     """An agy-cloud reviewer delivers its verdict only via the repo-root file, never a local state path."""
-    return _LOCAL_VERDICT_PATH_RE.sub(f"`{orca_remote.REVIEW_VERDICT_FILE}` at the repository root", spec_text)
+    replacement = f"`{orca_remote.REVIEW_VERDICT_FILE}` at the repository root"
+    text = spec_text
+    for path in sorted({p for p in local_verdict_paths if p}, key=len, reverse=True):
+        text = text.replace(path, replacement)
+    if state_dir:
+        verdicts_prefix = os.path.join(state_dir, "verdicts") + os.sep
+        text = re.sub(
+            re.escape(verdicts_prefix) + r"[^\s`'\"]+/attempt-\d+\.verdict\.json",
+            replacement,
+            text,
+        )
+    return _LOCAL_VERDICT_PATH_RE.sub(replacement, text)
 
 
 def _agy_review_final_steps(branch: str) -> str:

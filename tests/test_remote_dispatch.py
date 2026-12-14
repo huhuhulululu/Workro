@@ -6985,6 +6985,80 @@ class AgyCloudPermissionAndStallTests(CliFlowMixin, unittest.TestCase):
                 runner = lambda argv, **_kw: exec_local.CommandResult(rc, out, "")
                 self.assertIs(remote_dispatch._stop_agy_review(None, term, 5.0, runner), want)
 
+    def test_agy_cloud_review_spec_rewrites_whole_verdict_path_when_state_dir_has_spaces(self) -> None:
+        from workro import orca_remote
+
+        bare_remote = self.root / "origin-space.git"
+        subprocess.run(["git", "clone", "--bare", "-q", str(self.repo_dir), str(bare_remote)], check=True)
+        worker = self.root / "writer-space"
+        subprocess.run(["git", "clone", "-q", str(bare_remote), str(worker)], check=True)
+        self.git(worker, "config", "user.name", "Workro Bot")
+        self.git(worker, "config", "user.email", mail_address("workro-bot", "example.invalid"))
+        self.git(worker, "checkout", "-q", "-b", "workro/writer")
+        (worker / "src" / "app.py").write_text("print('space-state-review')\n", encoding="utf-8")
+        self.git(worker, "add", "src/app.py")
+        self.git(worker, "commit", "-qm", "Writer change for space state review")
+        tip = self.git(worker, "rev-parse", "HEAD")
+        self.git(worker, "push", "-q", "origin", "HEAD:refs/heads/workro/writer")
+
+        doc = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
+        doc["repo_push_urls"] = {self.REPO: bare_remote.as_uri()}
+        doc["remote_dispatch_by_lane"] = {
+            "agy-cloud": {
+                "script": str(FAKE_SCRIPT), "host": None, "worktree": str(self.repo_dir),
+                "where": "cloud", "wait_timeout_s": 60,
+            },
+        }
+        (self.config_dir / "local-exec.json").write_text(json.dumps(doc), encoding="utf-8")
+
+        spaced_dir = self.root / "workro state with spaces"
+        spaced_dir.mkdir(parents=True, exist_ok=True)
+        ledger = Ledger(os.path.realpath(str(spaced_dir)))
+        now = 1700000000
+        writer = dict(
+            node="writer", graph="writer", feature="writer", node_type="implement", attempt=1, fence=1,
+            placement="agy_cloud", sample_ref="ctx_writerxai", repo=self.REPO, sha=self.base_sha,
+            branch="workro/writer", agent="grok", model="grok-4", effort="high", account="acct-b1",
+            family="xai", timestamp=now,
+        )
+        ledger.append_many([
+            dict(writer, type="submit", state="submitted", status="submitted"),
+            dict(writer, type="receipt", state="completed", status="completed", exit_code=0, commit=tip),
+        ])
+
+        cases = (
+            ("task_matches_node", "rev-space", "rev-space", 1, "rev-space"),
+            ("task_differs_from_node_driver_path", "review-task-2", "rev-space-2", 2, "rev-space-2"),
+            ("task_differs_from_node_dispatch_path", "review-task-3", "rev-space-3", 1, "review-task-3"),
+        )
+        for label, task_id, node_id, attempt_id, path_task in cases:
+            with self.subTest(case=label):
+                local_path = exec_local.verdict_path_for(ledger.state_dir, path_task, node_id, attempt_id)
+                self.assertIn(" ", local_path)
+                ledger.append({"type": "graph_accepted", "node": node_id, "writer_node_id": "writer"})
+                record = exec_local.DispatchRecord(
+                    node_id=node_id, task_id=task_id, attempt_id=attempt_id, lane="agy-cloud",
+                    agent="agy", model="gemini-2.5-pro", effort="high", account_handle="acct-a1",
+                    target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=(),
+                    spec_text=f"Goal: Review {self.REPO} and write 5-key verdict json to {local_path}.\nAllowed files: src/app.py",
+                    node_type="review", family="google", fence=1,
+                )
+                with patch.dict(os.environ, {"FAKE_LOG": str(self.root / f"agy-review-{node_id}.log")}):
+                    execution = remote_dispatch.execute_remote(
+                        record, placement="agy_cloud", ledger=ledger, config_dir=self.config_dir, now=now,
+                    )
+                self.assertEqual(execution.status, "submitted", execution)
+                spec = Path(execution.spec_file).read_text(encoding="utf-8")
+                self.assertIn(
+                    f"Goal: Review {self.REPO} and write 5-key verdict json to `{orca_remote.REVIEW_VERDICT_FILE}` at the repository root.",
+                    spec,
+                )
+                self.assertNotIn(local_path, spec)
+                self.assertNotIn(ledger.state_dir, spec)
+                self.assertNotIn("workro state", spec)
+                self.assertNotIn("verdicts/", spec)
+                self.assertNotIn(".verdict.json", spec)
+
 
 if __name__ == "__main__":
     unittest.main()
