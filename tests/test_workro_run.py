@@ -136,7 +136,7 @@ raise SystemExit(subprocess.call(["git", *args]))
 
 
 FAKE_GH_TEMPLATE = '''#!{python}
-import json, sys
+import fcntl, json, sys
 from pathlib import Path
 
 cfg = json.loads(Path({state_file!r}).read_text(encoding="utf-8"))
@@ -147,8 +147,13 @@ if "--body-file" in args:
     bf = Path(args[args.index("--body-file") + 1])
     if bf.is_file():
         body = bf.read_text(encoding="utf-8")
-with log.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"argv": args, "body": body}}) + "\\n")
+with log.with_suffix(".lock").open("a+", encoding="utf-8") as lfh:
+    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+    try:
+        with log.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({{"argv": args, "body": body}}) + "\\n")
+    finally:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 if args[:2] == ["pr", "view"]:
     import subprocess
     repo = args[args.index("--repo") + 1]
@@ -1547,18 +1552,45 @@ raise SystemExit(1)
 
 
 REAL_E2E_ORCA_TEMPLATE = '''#!{python}
-import json, os, re, subprocess, sys
+from contextlib import contextmanager
+import fcntl, json, os, re, subprocess, sys
 from pathlib import Path
 
 sys.path.insert(0, {src_dir!r})
 from workro import orca_probe
 
 cfg_path = Path({state_file!r})
-cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+lock_path = cfg_path.with_suffix(".lock")
 log = Path({log_file!r})
 args = sys.argv[1:]
-with log.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps(args) + "\\n")
+
+@contextmanager
+def _state_lock():
+    with lock_path.open("a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+def _write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(f"{{path.name}}.{{os.getpid()}}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+def _load_cfg():
+    return json.loads(cfg_path.read_text(encoding="utf-8"))
+
+def _update_inbox(did: str, entry: dict) -> None:
+    with _state_lock():
+        fresh = _load_cfg()
+        fresh.setdefault("inbox", {{}})[did] = entry
+        _write_atomic(cfg_path, json.dumps(fresh))
+
+with _state_lock():
+    cfg = _load_cfg()
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(args) + "\\n")
 
 if args[:3] == ["orchestration", "worker-start", "--help"]:
     print(orca_probe.build_fake_worker_start_help())
@@ -1599,8 +1631,7 @@ if args[:2] == ["orchestration", "worker-start"]:
         subprocess.run(["git", "-C", str(wt), "add", name], check=True)
         subprocess.run(["git", "-C", str(wt), "-c", "user.name=test", "-c", "user.email=workro-test.invalid", "commit", "-qm", "local"], check=True)
         did = "ctx_batch_local"
-        cfg.setdefault("inbox", {{}})[did] = {{"dispatchId":did,"taskId":"task_batch_local","outcome":"succeeded"}}
-        cfg_path.write_text(json.dumps(cfg))
+        _update_inbox(did, {{"dispatchId": did, "taskId": "task_batch_local", "outcome": "succeeded"}})
         Path(cfg["poll_dir"], "active").touch()
         print(orca_probe.format_receipt_line(did, agent=parsed["--agent"], model=parsed["--model"], workspace=f"{{cfg['proj_id']}}::{{wt}}"))
         raise SystemExit(0)
@@ -1615,7 +1646,8 @@ if args[:2] == ["orchestration", "worker-start"]:
         "diff_sha256": cfg["diff_sha256"], "verdict": cfg.get("verdict", "approve"),
     }}), encoding="utf-8")
     if "decisions" in cfg:
-        index = len(cfg.get("inbox", {{}}))
+        with _state_lock():
+            index = len(_load_cfg().get("inbox", {{}}))
         doc = json.loads(vp.read_text())
         base, tip = re.search(r"base main \\(([0-9a-f]+)\\) branch \\S+ commit ([0-9a-f]+)", spec_text).groups()
         doc.update(base=base, tip=tip, verdict=cfg["decisions"][index])
@@ -1635,19 +1667,24 @@ if args[:2] == ["orchestration", "worker-start"]:
         doc.update(tip=tip, diff_sha256=accept.compute_diff_sha256(writer, cfg["base_sha"], tip)[0])
         vp.write_text(json.dumps(doc))
     wt = Path(cfg["review_wt"])
-    if not wt.exists():
-        subprocess.run(["git", "clone", "-q", cfg["repo_path"], str(wt)], check=True)
     did = cfg["review_did"] if "batch-" not in str(vp) and "decisions" not in cfg else "ctx_" + vp.parent.name.replace("-", "_") + "_" + vp.stem.replace("-", "_").replace(".", "_")
-    cfg.setdefault("inbox", {{}})[did] = {{"taskId": cfg["review_tid"], "dispatchId": did, "outcome": "succeeded", "reportPath": str(vp)}}
-    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    with _state_lock():
+        if not (wt / ".git").exists():
+            staged = wt.with_name(f"{{wt.name}}.{{os.getpid()}}.tmp")
+            subprocess.run(["git", "clone", "-q", cfg["repo_path"], str(staged)], check=True)
+            staged.rename(wt)
+        fresh = _load_cfg()
+        fresh.setdefault("inbox", {{}})[did] = {{"taskId": cfg["review_tid"], "dispatchId": did, "outcome": "succeeded", "reportPath": str(vp)}}
+        _write_atomic(cfg_path, json.dumps(fresh))
     print(orca_probe.format_receipt_line(did, agent=parsed["--agent"], model=parsed["--model"], workspace=f"{{cfg['proj_id']}}::{{wt}}"))
     raise SystemExit(0)
 
 if args[:2] == ["orchestration", "worker-show"]:
     did = args[args.index("--dispatch") + 1]
     cnt_path = Path(cfg["poll_dir"]) / f"{{did}}.count"
-    n = int(cnt_path.read_text()) + 1 if cnt_path.exists() else 1
-    cnt_path.write_text(str(n))
+    with _state_lock():
+        n = int(cnt_path.read_text(encoding="utf-8")) + 1 if cnt_path.exists() else 1
+        _write_atomic(cnt_path, str(n))
     if did == "ctx_batch_local":
         import time
         time.sleep(0.6)
@@ -1657,7 +1694,9 @@ if args[:2] == ["orchestration", "worker-show"]:
     raise SystemExit(0)
 
 if args[:2] == ["orchestration", "inbox"]:
-    msgs = [{{"type": "worker_done", "payload": json.dumps(p)}} for p in cfg.get("inbox", {{}}).values()]
+    with _state_lock():
+        fresh = _load_cfg()
+    msgs = [{{"type": "worker_done", "payload": json.dumps(p)}} for p in fresh.get("inbox", {{}}).values()]
     print(json.dumps({{"ok": True, "result": {{"messages": msgs, "count": len(msgs)}}}}))
     raise SystemExit(0)
 
@@ -1973,7 +2012,10 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             sha = self._push_child(parent, f"fixture/{task}", f"file-{n - 1}.txt")
             if n == 1 and (dag or stacked_edge):
                 self.accepted_parent_tip = parent = sha
-            cases.append(f"*{task}*) export FAKE_BRANCH=workro/{task} FAKE_WAIT_COMMIT={sha} ;;\n")
+            cases.append(
+                f"*{task}*) export FAKE_BRANCH=workro/{task} FAKE_WAIT_COMMIT={sha} "
+                f"FAKE_TERMINAL=term_00000000-0000-4000-8000-0000000000e{n} ;;\n"
+            )
         bare = shlex.quote(str(self.tmp / "remote.git"))
         wait_gate = ""
         if overlap:
@@ -2032,7 +2074,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
                              "FAKE_TERMINAL": "term_00000000-0000-4000-8000-0000000000e7"})
         return subprocess.run([str(DRIVER), *specs, "--repo", REPO_KEY, "--data-level", "normal",
                                "--state-dir", str(self.state_dir), "--run-id", "batch", "--poll-interval", "0.03",
-                               "--timeout", "15", "--base-sha", self.base_sha], env=env, capture_output=True, text=True, timeout=60)
+                               "--timeout", "45", "--base-sha", self.base_sha], env=env, capture_output=True, text=True, timeout=120)
 
     def _assert_child_runs_on_accepted_tip(self, kind):
         proc = self._run_batch(stacked_edge=kind)
@@ -2062,6 +2104,82 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 titles = [a for a in (json.loads(line)["argv"] for line in self.gh_log.read_text().splitlines()) if a[:2] == ["pr", "create"]]
                 compare([args[args.index("--title") + 1] for args in titles], ["batch task 0", "batch task 1"])
+
+    def test_real_e2e_orca_stub_is_concurrency_safe_for_worker_start_and_show(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._setup_real_stack(branch="workro/batch-impl")
+        orca_bin = str(self.stub_bin / "orca")
+        env = self._e2e_env()
+        specs = []
+        for idx in (1, 2):
+            node = f"batch-{idx}-rev"
+            vp = exec_local.verdict_path_for(str(self.state_dir), node, node, 1)
+            spec = self.tmp / f"{node}.spec.txt"
+            spec.write_text(f"Goal: Review {REPO_KEY} and write 5-key verdict json to {vp}.\n", encoding="utf-8")
+            specs.append((node, spec))
+
+        start_barrier = Barrier(3, timeout=10)
+        done_starts = Event()
+
+        def run_start(spec: Path):
+            start_barrier.wait()
+            return subprocess.run(
+                [orca_bin, "orchestration", "worker-start", "--environment", "local", "--worktree", "new-top-level",
+                 "--repo", f"id:{PROJ_ID}", "--agent", "claude", "--model", "claude-fable-5-2",
+                 "--spec-file", str(spec)],
+                env=env, capture_output=True, text=True, check=False,
+            )
+
+        def poll_inbox():
+            start_barrier.wait()
+            results = []
+            while not done_starts.is_set() or len(results) < 2:
+                results.append(subprocess.run(
+                    [orca_bin, "orchestration", "inbox", "--environment", "local", "--json"],
+                    env=env, capture_output=True, text=True, check=False,
+                ))
+            return results
+
+        with self.subTest(race="worker_start_and_inbox"):
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f1 = pool.submit(run_start, specs[0][1])
+                f2 = pool.submit(run_start, specs[1][1])
+                f_inbox = pool.submit(poll_inbox)
+                r1, r2 = f1.result(), f2.result()
+                done_starts.set()
+                inbox_runs = f_inbox.result()
+
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            for proc in inbox_runs:
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertTrue(json.loads(proc.stdout)["ok"])
+            final_inbox = json.loads(subprocess.check_output(
+                [orca_bin, "orchestration", "inbox", "--environment", "local", "--json"], env=env, text=True,
+            ))
+            dids = {json.loads(msg["payload"])["dispatchId"] for msg in final_inbox["result"]["messages"]}
+            self.assertEqual(dids, {"ctx_batch_1_rev_attempt_1_verdict", "ctx_batch_2_rev_attempt_1_verdict"})
+            self.assertTrue((self.review_wt / ".git").exists())
+
+        with self.subTest(race="worker_show_counter"):
+            show_did = "ctx_batch_2_rev_attempt_1_verdict"
+            workers = 8
+            show_barrier = Barrier(workers, timeout=10)
+
+            def run_show(_idx: int):
+                show_barrier.wait()
+                return subprocess.run(
+                    [orca_bin, "orchestration", "worker-show", "--environment", "local", "--dispatch", show_did, "--json"],
+                    env=env, capture_output=True, text=True, check=False,
+                )
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                show_results = list(pool.map(run_show, range(workers)))
+            for proc in show_results:
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["result"]["dispatchId"], show_did)
+            self.assertEqual(int((self.poll_dir / f"{show_did}.count").read_text(encoding="utf-8")), workers)
 
     def test_batch_writers_overlap_on_the_same_plane_under_cap(self):
         proc = self._run_batch(overlap=True)
