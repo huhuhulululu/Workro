@@ -219,5 +219,28 @@ class ScenarioWatchTimeoutReconcile(unittest.TestCase):
             self.assertEqual(rec["watch_state"], "needs_human")
 
 
+
+class ScenarioTimeoutBound(unittest.TestCase):
+    """Operator-supplied timeouts outside the remote suite bound fail closed before dispatch."""
+
+    def test_scenario_unbounded_timeout_never_dispatches_and_never_claims_task(self) -> None:
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            log = root / "ran.log"
+            entry = _write_script(root, "dispatch", f'echo ran >> "{log}"\necho handle=rem-scn-bound')
+            spec = _write_spec(root)
+            hdir = root / "handles"
+            hdir.mkdir()
+            for bad in (10**400, 1e300, ra.MAX_TIMEOUT_S + 1):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        ra.submit(entry, spec, hdir, task_id="task-scn-bound", timeout=bad)
+            self.assertFalse(log.exists())
+            self.assertEqual(ra.list_handles(hdir), [])
+            res = ra.submit(entry, spec, hdir, task_id="task-scn-bound", timeout=ra.MAX_TIMEOUT_S)
+            self.assertEqual((res.state, res.handle), ("accepted", "rem-scn-bound"))
+            self.assertTrue(log.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -13,7 +14,7 @@ import tempfile
 import time
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
-from .keyallow import _is_strict_command, _is_valid_timeout
+from .keyallow import _is_strict_command
 from .policy import read_config_object, resolve_config_dir
 from .schema import unique_object
 
@@ -21,6 +22,7 @@ DEFAULT_FAILED_RCS: FrozenSet[int] = frozenset({2, 3, 4, 8, 10, 17, 64, 65, 66, 
 DEFAULT_STILL_RUNNING_RCS: FrozenSet[int] = frozenset({75})
 NEEDS_HUMAN_RCS: FrozenSet[int] = frozenset({1, 2, 11, 13, 20, 21, 22, 23, 24, 124})
 DEFAULT_TIMEOUT_S: float = 60.0
+MAX_TIMEOUT_S: float = 86400.0
 DEFAULT_MAX_OUTPUT_BYTES: int = 65536
 DEFAULT_ENV_ALLOWLIST: FrozenSet[str] = frozenset({"PATH"})
 
@@ -64,6 +66,33 @@ def validate_entry_path(entry: Any) -> str:
     if os.path.lexists(entry) and bad(Path(os.path.realpath(entry)).name):
         raise ValueError("external entry resolves to blocked launcher")
     return entry
+
+
+def _finite_positive_float(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        out = float(value)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    if math.isnan(out) or math.isinf(out) or out <= 0:
+        return None
+    return out
+
+
+def validate_timeout(value: Any, *, max_timeout_s: Any = MAX_TIMEOUT_S) -> float:
+    """Return ``value`` as a bounded positive finite float or raise ValueError.
+
+    Rejects bool, non-numeric values, ints too large for float, NaN, inf, ``<= 0``
+    and anything above ``max_timeout_s`` (itself validated the same way).
+    """
+    bound = _finite_positive_float(max_timeout_s)
+    if bound is None:
+        raise ValueError("max_timeout_s must be a positive finite number")
+    out = _finite_positive_float(value)
+    if out is None or out > bound:
+        raise ValueError("timeout must be a positive finite number")
+    return out
 
 
 def validate_handle(value: Any) -> str:
@@ -128,12 +157,11 @@ def _check_codes(codes: Iterable[int], forbidden: FrozenSet[int]) -> FrozenSet[i
     return frozenset(items)
 
 
-def _check_call(entry: Any, args: Any, timeout: Any, max_output_bytes: Any, env: Any, env_allowlist: Any) -> Tuple[str, List[str], Dict[str, str]]:
+def _check_call(entry: Any, args: Any, timeout: Any, max_output_bytes: Any, env: Any, env_allowlist: Any) -> Tuple[str, List[str], Dict[str, str], float]:
     valid = validate_entry_path(entry)
     if isinstance(args, (str, bytes)) or not isinstance(args, (list, tuple)) or any(type(a) is not str or "\x00" in a for a in args):
         raise ValueError("args must be a list or tuple of NUL-free strings")
-    if not _is_valid_timeout(timeout):
-        raise ValueError("timeout must be a positive finite number")
+    bounded_timeout = validate_timeout(timeout)
     if type(max_output_bytes) is not int or max_output_bytes <= 0:
         raise ValueError("max_output_bytes must be a positive int")
     allowed = DEFAULT_ENV_ALLOWLIST | _check_env_allowlist(env_allowlist)
@@ -147,7 +175,7 @@ def _check_call(entry: Any, args: Any, timeout: Any, max_output_bytes: Any, env:
             if type(val) is not str or "\x00" in val:
                 raise ValueError(f"invalid env value for {key!r}")
             child_env[key] = val
-    return valid, list(args), child_env
+    return valid, list(args), child_env, bounded_timeout
 
 
 def _open_hdir(handle_dir: Any, *, create: bool = True) -> Optional[Path]:
@@ -314,7 +342,7 @@ def submit(
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
 ) -> SubmitResult:
     """Invoke external dispatch entry and map to accepted / failed / unknown."""
-    entry, extra, child_env = _check_call(lane_entry, args, timeout, max_output_bytes, env, env_allowlist)
+    entry, extra, child_env, timeout = _check_call(lane_entry, args, timeout, max_output_bytes, env, env_allowlist)
     if not isinstance(spec_path, (str, Path)) or not str(spec_path) or "\x00" in str(spec_path):
         raise ValueError("invalid spec_path")
     try:
@@ -424,7 +452,7 @@ def watch(
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
 ) -> WatchResult:
     """Invoke an external watcher for an accepted handle and map its outcome."""
-    entry, extra, child_env = _check_call(watch_entry, args, timeout, max_output_bytes, env, env_allowlist)
+    entry, extra, child_env, timeout = _check_call(watch_entry, args, timeout, max_output_bytes, env, env_allowlist)
     validate_handle(handle)
     running_set = _check_codes(still_running_codes, NEEDS_HUMAN_RCS | {0, 124})
     hdir = _open_hdir(handle_dir, create=False) if handle_dir is not None else None
