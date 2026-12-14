@@ -62,7 +62,9 @@ from tests._helpers_remote_dispatch import (
     set_routing_ratings,
     signed_policy as _signed_policy,
     submit_ok,
+    trigger_timeout_after_stdout_marker,
     write_executable,
+    write_launch_then_sleep_dispatch_script,
     write_repo_policy,
 )
 from workro import exec_local, orca_probe, remote_dispatch
@@ -818,19 +820,32 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
             ("bad_branch", {"FAKE_DISPATCH_MODE": "bad_branch"}, None, "invalid_remote_branch", "dispatch_failed"),
             ("prose_only", {"FAKE_DISPATCH_MODE": "prose_only"}, None, "missing_remote_terminal", "dispatch_failed"),
             ("crash_after_launch", {"FAKE_DISPATCH_MODE": "crash", "FAKE_DISPATCH_RC": "7"}, None, "remote_dispatch_orca_terminal", "dispatch_failed"),
-            ("timeout_after_launch", {"FAKE_DISPATCH_MODE": "ok", "FAKE_SLEEP": "5"}, "0.2", "remote_dispatch_timeout", "timed_out"),
+            ("timeout_after_launch", {"FAKE_DISPATCH_MODE": "ok", "FAKE_SLEEP": "30"}, "30", "remote_dispatch_timeout", "timed_out"),
         )
         for label, extra_env, timeout_arg, expected_reason, expected_outcome in cases:
             with self.subTest(case=label):
                 self.tearDown()
                 self.setUp()
+                launch_marker: Optional[bytes] = None
+                if label == "timeout_after_launch":
+                    timeout_script = write_launch_then_sleep_dispatch_script(
+                        Path(os.path.realpath(self.root)) / "fake_launch_then_sleep.sh"
+                    )
+                    self._configure_remote_env(script=str(timeout_script))
+                    launch_marker = b"terminal=term_00000000-0000-4000-8000-000000000001 branch=workro/impl-1\n"
                 self._prepare_remote_routed_node()
                 env_patch = {"FAKE_LOG": str(self.fake_log), **extra_env}
                 cmd = ["dispatch", "impl-1", "--spec-file", str(self.spec_file)]
                 if timeout_arg is not None:
                     cmd.extend(["--timeout-s", timeout_arg])
-                with patch.dict(os.environ, env_patch, clear=False):
-                    code, rows, _ = self.invoke(*cmd)
+                if launch_marker is not None:
+                    with patch.dict(os.environ, env_patch, clear=False), \
+                            trigger_timeout_after_stdout_marker(launch_marker, jump_s=60.0) as launch_state:
+                        code, rows, _ = self.invoke(*cmd)
+                    self.assertTrue(launch_state["observed"])
+                else:
+                    with patch.dict(os.environ, env_patch, clear=False):
+                        code, rows, _ = self.invoke(*cmd)
                 self.assertEqual(code, 1, rows)
                 self.assertFalse(rows[0]["dispatched"])
                 self.assertEqual(rows[0]["status"], "unknown_submitted")
@@ -852,6 +867,62 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual((code2, rows2[0]["reason"]), (1, "unknown_submitted"))
                 self.assertEqual(self.ledger_bytes(), before_bytes)
                 self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
+
+    def test_timeout_after_launch_survives_slow_preflight_and_slow_script_startup(self) -> None:
+        with self.subTest(case="slow_preflight_and_slow_script_startup"):
+            self.tearDown()
+            self.setUp()
+            write_executable(
+                self.ssh_bin / "ssh",
+                "#!/bin/sh\nsleep 0.25\nfor arg do command=$arg; done\nexec /bin/sh -c \"$command\"\n",
+            )
+            timeout_script = write_launch_then_sleep_dispatch_script(
+                Path(os.path.realpath(self.root)) / "fake_slow_launch_then_sleep.sh"
+            )
+            self._configure_remote_env(script=str(timeout_script))
+            self._prepare_remote_routed_node()
+            launch_marker = b"terminal=term_00000000-0000-4000-8000-000000000001 branch=workro/impl-1\n"
+            env_patch = {
+                "FAKE_LOG": str(self.fake_log),
+                "FAKE_STARTUP_DELAY": "0.25",
+                "FAKE_SLEEP": "30",
+            }
+            with patch.dict(os.environ, env_patch, clear=False), \
+                    trigger_timeout_after_stdout_marker(launch_marker, jump_s=60.0) as launch_state:
+                code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), "--timeout-s", "30")
+            self.assertTrue(launch_state["observed"])
+            self.assertEqual(code, 1, rows)
+            self.assertFalse(rows[0]["dispatched"])
+            self.assertEqual(rows[0]["status"], "unknown_submitted")
+            self.assertEqual(rows[0]["reason"], "remote_dispatch_timeout")
+            self.assertEqual(rows[0]["dispatch_outcome"], "timed_out")
+            self.assertEqual(rows[0]["terminal_reason"], "submission_unknown")
+            self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
+
+            before_bytes = self.ledger_bytes()
+            with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok"}, clear=False):
+                code2, rows2, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+            self.assertEqual((code2, rows2[0]["reason"]), (1, "unknown_submitted"))
+            self.assertEqual(self.ledger_bytes(), before_bytes)
+            self.assertEqual(len(_parse_fake_log(self.fake_log)), 1)
+
+        with self.subTest(case="preflight_timeout_rejects_before_launch"):
+            self.tearDown()
+            self.setUp()
+            write_executable(
+                self.ssh_bin / "ssh",
+                "#!/bin/sh\nprintf 'preflight_started\\n'\nexec sleep 30\n",
+            )
+            self._prepare_remote_routed_node()
+            with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok"}, clear=False), \
+                    trigger_timeout_after_stdout_marker(b"preflight_started\n", jump_s=60.0) as preflight_state:
+                code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), "--timeout-s", "30")
+            self.assertTrue(preflight_state["observed"])
+            self.assertEqual(code, 1, rows)
+            self.assertFalse(rows[0]["dispatched"])
+            self.assertEqual(rows[0]["status"], "rejected")
+            self.assertEqual(rows[0]["reason"], "remote_worktree_preflight_timeout")
+            self.assertFalse(self.fake_log.exists())
 
     def test_collect_wait_maps_exit_0_20_other_and_timeout_to_ledger(self) -> None:
         cases = (

@@ -5,12 +5,13 @@ No test_* functions and no TestCase with test methods, so discovery skips it.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 from unittest.mock import patch
 
 from workro import exec_local, remote_dispatch
@@ -73,6 +74,90 @@ def write_executable(path: Path, text: str, mode: int = 0o700) -> Path:
     path.write_text(text, encoding="utf-8")
     path.chmod(mode)
     return path
+
+
+_LAUNCH_THEN_SLEEP_DISPATCH_SCRIPT = """#!/bin/sh
+set -eu
+if [ -n "${FAKE_STARTUP_DELAY:-}" ]; then
+    sleep "$FAKE_STARTUP_DELAY"
+fi
+if [ -n "${FAKE_LOG:-}" ]; then
+    {
+        printf 'CALL\\n'
+        printf 'ARGC=%s\\n' "$#"
+        for arg in "$@"; do
+            printf 'ARG=%s\\n' "$arg"
+        done
+        if [ -t 0 ]; then
+            printf 'STDIN_TTY=1\\n'
+        else
+            bytes=$(dd bs=1 count=1 2>/dev/null | wc -c | tr -d ' ')
+            printf 'STDIN_BYTES=%s\\n' "$bytes"
+        fi
+    } >> "$FAKE_LOG"
+fi
+host_out="synth-remote-host"
+task_val=""
+prev=""
+for arg in "$@"; do
+    case "$prev" in
+        --host) host_out="$arg"; prev="" ;;
+        --task) task_val="$arg"; prev="" ;;
+        *)
+            case "$arg" in
+                --host|--task) prev="$arg" ;;
+            esac
+            ;;
+    esac
+done
+term_out="${FAKE_TERMINAL:-term_00000000-0000-4000-8000-000000000001}"
+branch_out="${FAKE_BRANCH:-workro/${task_val:-synth-task-1}}"
+printf 'agy-dispatch --host：转发到 %s 执行（用对方的 orca、agy 与额度）\\n' "$host_out"
+printf 'terminal=%s branch=%s\\n' "$term_out" "$branch_out"
+exec sleep "${FAKE_SLEEP:-30}"
+"""
+
+
+def write_launch_then_sleep_dispatch_script(path: Path) -> Path:
+    real_path = Path(os.path.realpath(path.parent)) / path.name
+    return write_executable(real_path, _LAUNCH_THEN_SLEEP_DISPATCH_SCRIPT)
+
+
+@contextmanager
+def trigger_timeout_after_stdout_marker(marker: bytes, *, jump_s: float = 60.0) -> Iterator[Dict[str, Any]]:
+    """Advance remote_dispatch's monotonic clock past its timeout once ``marker`` is read from a child pipe."""
+    state: Dict[str, Any] = {"observed": False, "offset": 0.0}
+    real_os = remote_dispatch.os
+    real_time = remote_dispatch.time
+    real_read = real_os.read
+    real_monotonic = real_time.monotonic
+    buffers: Dict[int, bytearray] = {}
+
+    class _OsProxy:
+        def read(self, fd: int, n: int) -> bytes:
+            chunk = real_read(fd, n)
+            if chunk:
+                buf = buffers.setdefault(fd, bytearray())
+                buf.extend(chunk)
+                if not state["observed"] and marker in buf:
+                    state["observed"] = True
+                    state["offset"] = float(jump_s)
+            else:
+                buffers.pop(fd, None)
+            return chunk
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_os, name)
+
+    class _TimeProxy:
+        def monotonic(self) -> float:
+            return real_monotonic() + state["offset"]
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_time, name)
+
+    with patch.object(remote_dispatch, "os", _OsProxy()), patch.object(remote_dispatch, "time", _TimeProxy()):
+        yield state
 
 
 def install_agy_orca_stub(test) -> None:
