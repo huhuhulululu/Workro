@@ -1307,13 +1307,15 @@ def resume_rework(state_dir, rejection):
     return rejection["commit"], f"\nReview findings:\n{findings}"
 
 
-def reject_for_rework(history, writer, submit, tip, path, review, *, other_reviews=()):
+def reject_for_rework(history, writer, submit, tip, path, review, *, other_reviews=(), now: Optional[float] = None):
     with history.exclusive_lock():
         events = history.read_events()
         state = replay_ledger_nodes(events)[writer]
         if state["completed_fence"] != submit["fence"]: raise ValueError(f"{writer} changed during review")
+        ts = exec_local._resolve_now(now)
         history.append({"type": "reject", "node": writer, "attempt": submit["attempt"],
                         "fence": submit["fence"], "reason": "review_rework", "commit": tip,
+                        "timestamp": ts,
                         "report_path": os.path.relpath(path, history.state_dir), "sample_ref": review,
                         **({"review_rework_paths": [os.path.relpath(other_path, history.state_dir) for _, other_path, _ in other_reviews]} if other_reviews else {})})
 

@@ -356,6 +356,7 @@ def _run_task(a, raw_argv, batch):
     _task.review_deadline = None
     with plan_check.accept_config(cfg_dir, policy_path, fmt_cmd(resume_cmd, cfg_dir), fail, include_repo_policy=not remote_writer) as scoped:
         scoped_path = Path(scoped, policy_path.name)
+        pr_number = None
         if remote_writer:
             remote_policy = checked_policy(scoped_path)
             if not (g := exec_local.accept_remote_writer(state_dir=sd, config_dir=scoped, repo_key=a.repo, branch=branch, expected_base=wbase, tip_sha=tip, allowed_files=list(a.allowed_file), verify_commands=policy_commands(remote_policy, a.repo), timeout_s=a.timeout, ledger=history, node=impl_id, decision_path=run_dir / f"{impl_id}-accept-guard.json")).accepted:
@@ -371,10 +372,27 @@ def _run_task(a, raw_argv, batch):
             pr_doc = run_json([*base, "open-pr", impl_id, "--title", a.title, "--base", a.base_branch],
                               dict(pinned_env(scoped_path), WORKRO_CONFIG_DIR=scoped), cfg_dir, f"open-pr {impl_id}", st_cmd, resume=resume_cmd)
             print(json.dumps(pr_doc, separators=(",", ":")))
-            pr_url, branch = pr_doc.get("pr_url", ""), pr_doc.get("branch")
+            pr_url, branch, pr_number = pr_doc.get("pr_url", ""), pr_doc.get("branch"), pr_doc.get("pr_number")
         checked_policy()
+        on_ci_complete = getattr(a, "on_ci_complete", None)
+        ci_recorded = False
+        def _record_ci(record):
+            nonlocal ci_recorded
+            on_ci_complete(record)
+            ci_recorded = True
         if reason := automerge.merge_if_enabled(str(scoped_path), a.repo, a.base_branch, branch, wbase, tip, pr_url, wrisk, git_cmd, push_url, env,
                 lambda tmp: plan_check.git_remote_opts(push_url, push_cred, env, tmp, (repo_path, tmp)), _merge_stop, ledger=history, node=impl_id,
-                on_ci_complete=getattr(a, "on_ci_complete", None)): fail(f"auto-merge {impl_id}: {reason}")
+                on_ci_complete=_record_ci if on_ci_complete is not None else None): fail(f"auto-merge {impl_id}: {reason}")
+        if on_ci_complete is not None and not ci_recorded:
+            plan_check.observe_pr_ci_run(
+                repo=a.repo,
+                head_sha=tip,
+                pr_number=pr_number,
+                pr_url=pr_url,
+                on_ci_complete=_record_ci,
+                env=env,
+                timeout_s=min(plan_check.DEFAULT_PR_CI_WAIT_S, a.timeout),
+                poll_interval_s=min(plan_check.DEFAULT_PR_CI_POLL_S, a.poll_interval),
+            )
     return tip
 if __name__ == "__main__": main()
