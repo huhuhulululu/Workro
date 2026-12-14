@@ -1141,6 +1141,53 @@ class W4VerifyTests(unittest.TestCase):
         self.assertEqual(report["invariants"]["I4"]["evidence"]["peak_inflight"], 6)
         self.assertEqual(report["invariants"]["I4"]["evidence"]["verified_worker_intervals"], 22)
 
+    def test_i4_rejects_dispatch_id_replayed_across_tasks(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci_records, deploy_records = self._build_run(manifest)
+        replayed = "disp-w4-t01-1"
+        target = next(
+            ev for ev in events
+            if ev.get("graph") == "w4-t02" and ev.get("type") == "submit" and ev.get("node_type") == "implement"
+        )
+        for ev in events:
+            if ev.get("graph") == "w4-t02" and ev.get("node") == target["node"] and ev.get("sample_ref") == target["sample_ref"]:
+                ev["sample_ref"] = replayed
+        self.assertTrue(any(ev.get("graph") == "w4-t01" and ev.get("sample_ref") == replayed for ev in events))
+        for ev in events:
+            workro_ledger.validate_event(ev)
+        ledger_path = self._write_ledger("i4-cross-task-replay.jsonl", events)
+
+        report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["invariants"]["I4"]["passed"])
+        self.assertEqual(report["invariants"]["I4"]["reason"], "invalid_worker_submit_binding")
+        self.assertEqual(report["invariants"]["I4"]["evidence"]["task_id"], "w4-t02")
+
+    def test_i4_accepts_distinct_dispatch_ids_across_tasks(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci_records, deploy_records = self._build_run(manifest)
+        refs = [ev["sample_ref"] for ev in events if ev.get("type") == "submit" and ev.get("sample_ref") is not None]
+        self.assertEqual(len(refs), len(set(refs)))
+        self.assertGreater(len({ev["graph"] for ev in events if ev.get("type") == "submit"}), 1)
+        ledger_path = self._write_ledger("i4-distinct-dispatch.jsonl", events)
+
+        report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        self.assertTrue(report["invariants"]["I4"]["passed"], report["invariants"]["I4"])
+
+    def test_i4_accepts_null_local_audit_refs_across_tasks(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci, deploy = self._build_run(manifest, batch_nodes=True)
+        audits = [
+            ev for ev in events
+            if ev.get("type") == "submit" and ev.get("placement") == "local_audit" and "sample_ref" not in ev
+        ]
+        self.assertGreater(len({ev["graph"] for ev in audits}), 1, "fixture needs local_audit submits on several tasks")
+        for ev in events:
+            if ev.get("placement") == "local_audit" and ev.get("type") in ("submit", "receipt"):
+                ev["sample_ref"] = None
+        report = self._verify(manifest, self._write_ledger("i4-null-local-audit.jsonl", events), ci, deploy)
+        self.assertTrue(report["invariants"]["I4"]["passed"], report["invariants"]["I4"])
+
     # --- I5 failing and route-fallback cases ---
 
     def _run_without_ci_or_deploy_for_t06(self):
