@@ -11,7 +11,7 @@
 | 云端 | `claude-cloud` | `stopped` |
 | 本机 | `gemini-app` | `forbidden` |
 
-构建和审阅允许策略选择位置，验证阶段限本机。部署统一使用[主干门禁](deploy.md)，无需配置部署通道。
+构建和审阅允许策略选择位置，验证阶段限本机。部署统一使用[主干门禁](deploy.md)，无需配置部署通道。审阅通道须选自与编写者不同的模型家族，且在 Wave 4 配置中审阅不使用本机位置（agy-cloud 审阅冒烟，基于 7b2b46b）。
 
 `vm_accept` 是独立的免密钥验证节点。它在 `instabox-vm` 上匿名检出公开 GitHub 仓库的指定提交，并把验证结果写入账本。`vm_pro` 仅接收该节点。配置和批次依赖用法见[免密钥 VM 入口说明](specs/keyless-vm-entry.md)。
 
