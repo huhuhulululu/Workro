@@ -294,6 +294,9 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(spec["branch_out"], "workro/impl-1")
         self.assertEqual(spec["agent"], "claude")
         self.assertEqual(spec["model"], _MODEL)
+        self.assertEqual(spec["acceptance"], ["checks pass"])
+        self.assertIn("Acceptance commands (run each from the repository root before pushing; all must pass):\n- checks pass", spec["goal"])
+        self.assertLess(spec["goal"].index("- checks pass"), spec["goal"].index(cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY))
         self.assertEqual(stat.S_IMODE(spec_path.stat().st_mode), 0o600)
         env_text = self.fake_env_log.read_text(encoding="utf-8")
         for name in _ANTHROPIC:
@@ -313,6 +316,55 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertGreaterEqual(len(ls_cmds), 2)
         self.assertIn("refs/heads/workro/impl-1", ls_cmds[0])
         self.assertNotIn(_SHA_A, self.fake_log.read_text(encoding="utf-8"))
+
+    def _capture_spec_dispatch(self, name: str, *, handover=None, node=None):
+        captured: List[Dict[str, Any]] = []
+
+        def runner(argv, cwd=None, env=None, timeout=None):
+            spec = json.loads(Path(argv[argv.index("--spec-file") + 1]).read_text(encoding="utf-8"))
+            captured.append(spec)
+            body = json.dumps({"dispatch_id": "sess_synth_01", "branch": spec["branch_out"], "url": None})
+            return exec_local.CommandResult(0, body + "\n")
+
+        result = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id=name, task_id=name), placement="claude_cloud", handover=handover, node=node,
+            ledger=Ledger(str(self.root / f"state_{name}")), config_dir=self.config_dir, now=1700000000.0, runner=runner,
+        )
+        return result, captured
+
+    def test_writer_spec_carries_handover_acceptance_commands(self) -> None:
+        handover = {"data_level": "normal", "acceptance": ["  python -m pytest -q tests/test_app.py  ", "", "python -m compileall -q src"]}
+        result, captured = self._capture_spec_dispatch("acc-1", handover=handover)
+        self.assertEqual(result.status, "submitted")
+        spec = captured[0]
+        self.assertEqual(spec["acceptance"], ["python -m pytest -q tests/test_app.py", "python -m compileall -q src"])
+        self.assertTrue(spec["goal"].startswith(f"{cursor_cloud.DEFAULT_SAMPLE_LINE}\n\nGoal: implement feature\n\nAcceptance commands"))
+        self.assertIn("\n- python -m pytest -q tests/test_app.py\n- python -m compileall -q src\n\n", spec["goal"])
+        self.assertTrue(spec["goal"].endswith(f"{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {spec['attempt_uuid']}"))
+
+    def test_writer_spec_prefers_node_verify_commands(self) -> None:
+        handover = {"data_level": "normal", "acceptance": ["handover check"], "verify_commands": ["handover verify"]}
+        _, captured = self._capture_spec_dispatch("acc-2", handover=handover, node={"verify_commands": ["node verify"]})
+        self.assertEqual(captured[0]["acceptance"], ["node verify"])
+        _, captured = self._capture_spec_dispatch("acc-3", handover=handover)
+        self.assertEqual(captured[0]["acceptance"], ["handover verify"])
+
+    def test_writer_spec_without_acceptance_is_unchanged(self) -> None:
+        for name, handover in (("acc-4", None), ("acc-5", {"data_level": "normal", "acceptance": ["  ", ""]})):
+            with self.subTest(name=name):
+                result, captured = self._capture_spec_dispatch(name, handover=handover)
+                self.assertEqual(result.status, "submitted")
+                self.assertNotIn("acceptance", captured[0])
+                self.assertNotIn("Acceptance commands", captured[0]["goal"])
+
+    def test_writer_spec_refuses_unsafe_acceptance_before_submit(self) -> None:
+        for name, cmds in (("acc-6", "pytest -q"), ("acc-7", ["pytest -q", 7]), ("acc-8", ["pytest\nrm -rf ."]),
+                           ("acc-9", ["curl -H 'Authorization: Bearer ghp_" + "A" * 36 + "' example.invalid"])):
+            with self.subTest(name=name):
+                result, captured = self._capture_spec_dispatch(name, handover={"data_level": "normal", "acceptance": cmds})
+                self.assertEqual((result.status, result.reason, result.submitted), ("rejected", "invalid_verify_commands", False))
+                self.assertEqual(captured, [])
+                self.assertEqual(Ledger(str(self.root / f"state_{name}")).read_events(), [])
 
     def test_collect_timeout_uses_same_poll_and_claude_reason(self) -> None:
         def runner(argv, cwd=None, env=None, timeout=None):
