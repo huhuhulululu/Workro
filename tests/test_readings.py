@@ -2087,6 +2087,7 @@ class TestClaudeUsageDirectProbe(ReadingsFixtureTest):
             ("session_only", "Current session: 30% used · resets 5pm\n"),
             ("empty_result", ""),
             ("remaining_not_used", "Current week (all models): 23% remaining · resets Dec 15\n"),
+            ("missing_sep_after_used", "Current week (all models): 23% usedresets Dec 15\n"),
             ("conflicting_lines", "Current week (all models): 23% used\nCurrent week (all models): 40% used\n"),
         )
         for label, result_text in cases:
@@ -2193,6 +2194,33 @@ class TestClaudeUsageDirectProbe(ReadingsFixtureTest):
         snap_rc = self._snap(_fixture_text("claude_usage_subbucket_only.txt"), forbid_probe, capacity_rc=1)
         self.assertEqual(calls, [])
         self.assertTrue(all(row["state"] == "unknown" for row in snap_rc["accounts"]))
+
+    def test_default_probe_runner_uses_bounded_no_shell_runner_and_zero_subbucket_stays_exhausted(self):
+        self._write_config({"claude_usage_argv": self.CLAUDE_ARGV})
+        probe_out = _fixture_text("claude_usage_probe.json")
+        seen = []
+
+        def fake_bounded(argv, timeout_s, max_output_bytes, env=None):
+            seen.append((list(argv), timeout_s, max_output_bytes, dict(env or {})))
+            return 0, probe_out, None
+
+        zero_subbucket = (
+            "实时余量（阈值 10%，生成于 2026-12-09T17:47:29Z）\n"
+            "通道       账户      关键窗口剩余                                   状态     重置/恢复             来源\n"
+            "claude   acct-z0   5 hours 70% · weekly (Fable) 0%             可用     12-12T00:00Z      实测/claude\n"
+        )
+        with patch("workro.gateway_snapshot._run_bounded", side_effect=fake_bounded):
+            snap = readings.snapshot(
+                limits_path=self.limits_path,
+                now=self.NOW,
+                run_cmd=ps_runner(capacity_out=zero_subbucket),
+            )
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], self.CLAUDE_ARGV)
+        self.assertLessEqual(seen[0][1], 30.0)
+        self.assertEqual(seen[0][2], readings.DEFAULT_CLAUDE_USAGE_MAX_OUTPUT_BYTES)
+        self.assertEqual(snap["accounts"][0]["windows"], {"5h": 70, "7d": 77})
+        self.assertEqual(snap["accounts"][0]["state"], "exhausted")
 
 
 if __name__ == "__main__":

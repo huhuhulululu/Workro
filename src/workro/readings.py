@@ -92,7 +92,7 @@ _CLAUDE_PROBE_WEEK_ALL_HEAD_RE = re.compile(
 )
 _CLAUDE_PROBE_USED_RE = re.compile(
     r"^(?P<pct>\d+(?:\.\d+)?)%\s+used"
-    r"(?:$|\s*(?:·|•|-|\||,|\(|resets\b).*)$",
+    r"(?:$|\s+(?:resets\b.*|day\s+\d+\s+of\s+\d+.*)|\s*(?:·|•|—|–|-|\||,|;|\().*)$",
     re.IGNORECASE,
 )
 _CURSOR_MODELS_RE = re.compile(r"(?:^|·)\s*Cursor\s+Models\s+(\S+)", re.I)
