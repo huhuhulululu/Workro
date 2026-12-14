@@ -78,9 +78,13 @@ jobs:
           PYTHONPATH: src
           PYTHONUNBUFFERED: "1"
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CHANGED_PATH_TESTS_FILE: ${{ runner.temp }}/changed-path-tests
+          # Step-scoped name: read once below and unset so pytest and its
+          # subprocesses (workflow fixtures in tests) never inherit it.
+          CI_CHANGED_PATH_TESTS_LIST: ${{ runner.temp }}/changed-path-tests
         run: |
           set -euo pipefail
+          changed_path_tests_file="${CI_CHANGED_PATH_TESTS_LIST:-}"
+          unset CI_CHANGED_PATH_TESTS_LIST CHANGED_PATH_TESTS_FILE
           reports="$(mktemp -d)"
           trap 'rm -rf "$reports"' EXIT
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
@@ -91,12 +95,12 @@ jobs:
                 tests/test_policy.py tests/test_accept_policy.py tests/test_route.py \
                 tests/test_route_lanes_invalid.py tests/test_lane_caps.py \
                 tests/test_readme_paths.py tests/test_docs_cli.py tests/test_cli.py > "$reports/pr-tests"
-            if [[ -n "${CHANGED_PATH_TESTS_FILE:-}" ]]; then
-              if [[ ! -f "$CHANGED_PATH_TESTS_FILE" ]]; then
-                echo "CI FAIL: missing changed-path test list: $CHANGED_PATH_TESTS_FILE" >&2
+            if [[ -n "$changed_path_tests_file" ]]; then
+              if [[ ! -f "$changed_path_tests_file" ]]; then
+                echo "CI FAIL: missing changed-path test list: $changed_path_tests_file" >&2
                 exit 1
               fi
-              cat "$CHANGED_PATH_TESTS_FILE" >> "$reports/pr-tests"
+              cat "$changed_path_tests_file" >> "$reports/pr-tests"
             fi
             if [[ "$RUNNER_OS" == macOS && ! -s "$reports/pr-tests" ]]; then
               echo 'No selected PR tests require macOS.'

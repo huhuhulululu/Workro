@@ -70,6 +70,20 @@ def _extract_step_run(workflow_text, step_name):
     return textwrap.dedent(run_block)
 
 
+def _extract_step_env(workflow_text, step_name):
+    marker = f"      - name: {step_name}\n"
+    step = workflow_text.split(marker, 1)[1].split("\n      - name:", 1)[0]
+    env_block = step.split("        env:\n", 1)[1].split("        run: |\n", 1)[0]
+    env = {}
+    for line in env_block.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, value = stripped.split(":", 1)
+        env[key.strip()] = value.strip().strip('"')
+    return env
+
+
 class TestCIChangedPaths(unittest.TestCase):
     def test_rename_source_module_selects_old_and_new_importers_and_transitive_dependents(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -350,7 +364,7 @@ XML
                 GITHUB_EVENT_NAME="pull_request",
                 RUNNER_OS="Linux",
                 RUNNER_TEMP=str(runner_temp),
-                CHANGED_PATH_TESTS_FILE=str(runner_temp / "changed-path-tests"),
+                CI_CHANGED_PATH_TESTS_LIST=str(runner_temp / "changed-path-tests"),
                 PR_BASE_SHA=base_sha,
                 TEST_PYTHON=sys.executable,
                 TEST_CHANGED_PATHS=str(CHANGED_PATHS_SCRIPT),
@@ -413,12 +427,12 @@ XML
             self.assertIn("tests/test_beta_user.py", targets_after_delete)
             self.assertIn("tests/test_alpha_user.py", targets_after_delete)
 
-            # 3) Fail closed when CHANGED_PATH_TESTS_FILE is missing
+            # 3) Fail closed when the changed-path list is missing
             missing_env = dict(
                 env,
                 GITHUB_EVENT_NAME="pull_request",
                 RUNNER_OS="Linux",
-                CHANGED_PATH_TESTS_FILE=str(runner_temp / "does-not-exist"),
+                CI_CHANGED_PATH_TESTS_LIST=str(runner_temp / "does-not-exist"),
                 PR_BASE_SHA=base_sha,
                 TEST_PYTHON=sys.executable,
                 TEST_SELECTOR=str(SELECT_PR_TESTS_SCRIPT),
@@ -442,10 +456,10 @@ XML
             self.assertNotEqual(missing_res.returncode, 0)
             self.assertIn("missing changed-path test list", missing_res.stderr)
 
-            # 4) Fail closed when CHANGED_PATH_TESTS_FILE has an unterminated record
+            # 4) Fail closed when the changed-path list has an unterminated record
             corrupt_file = runner_temp / "corrupt-tests"
             corrupt_file.write_bytes(b"tests/test_alpha_user.py")
-            corrupt_env = dict(missing_env, CHANGED_PATH_TESTS_FILE=str(corrupt_file))
+            corrupt_env = dict(missing_env, CI_CHANGED_PATH_TESTS_LIST=str(corrupt_file))
             corrupt_res = subprocess.run(
                 ["bash", "-c", stub_python + "\n" + pytest_step_run],
                 cwd=repo,
@@ -481,6 +495,102 @@ XML
             self.assertNotEqual(bad_step1.returncode, 0)
             self.assertIn("truncated", bad_step1.stderr)
 
+
+    def test_workflow_pytest_step_does_not_leak_changed_path_list_env(self):
+        workflow_text = WORKFLOW.read_text(encoding="utf-8")
+        step_name = "Run pytest suite (fail on skip)"
+        pytest_step_run = _extract_step_run(workflow_text, step_name)
+        declared_env = _extract_step_env(workflow_text, step_name)
+        recorder = textwrap.dedent("""
+            git() { printf 'tests/test_fixed.py\\0'; }
+            python() {
+                {
+                    printf 'CALL %s\\n' "$*"
+                    env
+                } >> "$TEST_PYTHON_ENV_LOG"
+                if [[ "$1" == "scripts/ci/select_pr_tests.py" ]]; then
+                    printf 'tests/test_fixed.py\\0'
+                elif [[ "$1" == "-m" && "$2" == "pytest" ]]; then
+                    shift 2
+                    for arg in "$@"; do
+                        case "$arg" in
+                            --junitxml=*) junit="${arg#--junitxml=}" ;;
+                            -*) ;;
+                            *) printf '%s\\n' "$arg" >> "$TEST_PYTEST_ARGS" ;;
+                        esac
+                    done
+                    cat > "$junit" <<'XML'
+<testsuite><testcase classname="stub" name="test_ok"/></testsuite>
+XML
+                else
+                    "$TEST_PYTHON" "$@"
+                fi
+            }
+        """)
+
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as tmp:
+                base = Path(os.path.realpath(tmp))
+                runner_temp = base / "runner_temp"
+                runner_temp.mkdir()
+                repo = base / "repo"
+                repo.mkdir()
+                list_path = runner_temp / "changed-path-tests"
+                list_path.write_bytes(b"tests/test_changed.py\0")
+                env_log = base / "python-env.log"
+                pytest_args = base / "pytest-args.txt"
+
+                # Mirror the step's declared `env:` as GitHub Actions would set it.
+                step_env = {}
+                for key, value in declared_env.items():
+                    value = value.replace("${{ runner.temp }}", str(runner_temp))
+                    if "${{" not in value:
+                        step_env[key] = value
+                list_vars = [k for k, v in step_env.items() if v == str(list_path)]
+                self.assertTrue(list_vars, "pytest step must receive the changed-path list path")
+                # Simulate a leak from an outer environment as well.
+                step_env.setdefault("CHANGED_PATH_TESTS_FILE", str(list_path))
+
+                env = dict(
+                    _isolated_env(base),
+                    **step_env,
+                    GITHUB_EVENT_NAME=event,
+                    RUNNER_OS="Linux",
+                    PR_BASE_SHA="fixture",
+                    TEST_PYTHON=sys.executable,
+                    TEST_PYTHON_ENV_LOG=str(env_log),
+                    TEST_PYTEST_ARGS=str(pytest_args),
+                )
+                res = subprocess.run(
+                    ["bash", "-c", recorder + "\n" + pytest_step_run],
+                    cwd=repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+                calls = env_log.read_text(encoding="utf-8").split("CALL ")[1:]
+                pytest_calls = [c for c in calls if c.startswith("-m pytest")]
+                self.assertTrue(pytest_calls, "pytest was never invoked")
+                for call in calls:
+                    header, _, env_dump = call.partition("\n")
+                    exported = dict(
+                        line.split("=", 1) for line in env_dump.splitlines() if "=" in line
+                    )
+                    for name in ["CHANGED_PATH_TESTS_FILE", *list_vars]:
+                        self.assertFalse(name in exported, f"{name} leaked into: python {header}")
+                    self.assertFalse(
+                        str(list_path) in exported.values(),
+                        f"changed-path list path leaked into: python {header}",
+                    )
+
+                if event == "pull_request":
+                    # The list is still consumed even though it is no longer exported.
+                    self.assertEqual(
+                        pytest_args.read_text(encoding="utf-8").splitlines(),
+                        ["tests/test_fixed.py", "tests/test_changed.py"],
+                    )
 
 if __name__ == "__main__":
     unittest.main()
