@@ -111,3 +111,290 @@ class TestReviewBinding(unittest.TestCase):
             accept.ReviewBindingError, "verdict repo does not match expected key 'example/synthetic'"
         ):
             accept.check_remote_review_binding(history, "review-fixture", "invalid_review_verdict", str(config), lambda: None)
+
+
+class TestRejectReviewTimestamp(unittest.TestCase):
+    def temp_root(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        return Path(os.path.realpath(temp_dir.name))
+
+    def _seed_review_submit(self, history, node, attempt=1, fence=1):
+        history.append({
+            "type": "submit",
+            "node": node,
+            "node_type": "review",
+            "attempt": attempt,
+            "fence": fence,
+            "status": "submitted",
+            "state": "submitted",
+            "timestamp": 1700000010.0,
+        })
+
+    def test_reject_review_writes_numeric_timestamp_from_default_and_injected_clock(self):
+        import time
+        from workro import ledger, w4_verify
+
+        sd = self.temp_root()
+        history = ledger.Ledger(str(sd))
+
+        self._seed_review_submit(history, "rev-default", attempt=1, fence=1)
+        before = time.time()
+        accept._reject_review(history, "rev-default", "invalid_verdict")
+        after = time.time()
+        rej_default = [
+            ev for ev in history.read_events()
+            if ev.get("node") == "rev-default" and ev.get("type") == "reject"
+        ][-1]
+        ts_default = rej_default.get("timestamp")
+        self.assertIsInstance(ts_default, (int, float))
+        self.assertNotIsInstance(ts_default, bool)
+        self.assertGreaterEqual(ts_default, before - 1.0)
+        self.assertLessEqual(ts_default, after + 1.0)
+        self.assertEqual(w4_verify._parse_ts_seconds(ts_default), float(ts_default))
+
+        self._seed_review_submit(history, "rev-now", attempt=1, fence=2)
+        injected_now = 1700000456.25
+        accept._reject_review(history, "rev-now", "invalid_binding", now=injected_now)
+        rej_now = [
+            ev for ev in history.read_events()
+            if ev.get("node") == "rev-now" and ev.get("type") == "reject"
+        ][-1]
+        self.assertEqual(rej_now.get("timestamp"), injected_now)
+        self.assertEqual(w4_verify._parse_ts_seconds(rej_now.get("timestamp")), injected_now)
+
+        self._seed_review_submit(history, "rev-clock", attempt=1, fence=3)
+        injected_clock_ts = 1700000789.5
+        accept._reject_review(history, "rev-clock", "invalid_binding", clock=lambda: injected_clock_ts)
+        rej_clock = [
+            ev for ev in history.read_events()
+            if ev.get("node") == "rev-clock" and ev.get("type") == "reject"
+        ][-1]
+        self.assertEqual(rej_clock.get("timestamp"), injected_clock_ts)
+
+    def test_review_revision_forwards_injected_clock_to_reject_review(self):
+        from workro import ledger
+
+        sd = self.temp_root()
+        history = ledger.Ledger(str(sd))
+        state_path = sd / "review-state.json"
+        self._seed_review_submit(history, "rev-1", attempt=1, fence=1)
+        report_rel = "reports/rev-1.json"
+        report_path = sd / report_rel
+        report_path.parent.mkdir()
+        report_path.write_text(
+            json.dumps({**verdict("approve"), "repo": "example/wrong-repo"}),
+            encoding="utf-8",
+        )
+        history.append({
+            "type": "receipt",
+            "node": "rev-1",
+            "node_type": "review",
+            "attempt": 1,
+            "fence": 1,
+            "status": "completed",
+            "state": "completed",
+            "exit_code": 0,
+            "report_path": report_rel,
+            "timestamp": 1700000020.0,
+        })
+        injected_ts = 1700000999.75
+        with self.assertRaises(accept.ReviewRejected):
+            accept.review_revision(
+                history,
+                state_path,
+                {},
+                "rev-1",
+                BINDING,
+                "target",
+                writer=("impl-1", "normal", "openai"),
+                writer_worktree=None,
+                handed_at="2026-12-14T10:00:00Z",
+                data_level="normal",
+                goal="goal",
+                allowed_files=["app.py"],
+                verify_commands=["pytest"],
+                drive=lambda *_a, **_kw: None,
+                budget=lambda _pl: "300s",
+                now=injected_ts,
+            )
+        rej = [
+            ev for ev in history.read_events()
+            if ev.get("node") == "rev-1" and ev.get("type") == "reject"
+        ][-1]
+        self.assertEqual(rej.get("reason"), "invalid_binding")
+        self.assertEqual(rej.get("timestamp"), injected_ts)
+
+
+class TestRemoteAcceptFailureSummary(unittest.TestCase):
+    def _make_repo(self):
+        import sys
+        from tests._helpers_cli_run import git_identity_env
+
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        root = Path(os.path.realpath(temp_dir.name))
+        repo = root / "repo"
+        repo.mkdir()
+        env = git_identity_env(root)
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=repo, env=env, text=True).strip()
+
+        git("init", "-q")
+        (repo / "app.txt").write_text("base\n", encoding="utf-8")
+        git("add", "app.txt")
+        git("commit", "-qm", "base")
+        base = git("rev-parse", "HEAD")
+        (repo / "app.txt").write_text("changed\n", encoding="utf-8")
+        git("commit", "-qam", "tip")
+        tip = git("rev-parse", "HEAD")
+        return root, repo, base, tip, env, sys.executable
+
+    def test_verify_failure_summary_bounded_scrubbed_and_only_on_nonzero_exit(self):
+        root, repo, base, tip, env, py = self._make_repo()
+
+        # Passing run: no failure summary, existing keys unchanged.
+        ok_res = accept.guard_remote_snapshot(
+            str(repo),
+            base_sha=base,
+            tip_sha=tip,
+            allowed_files=["app.txt"],
+            verify_commands=[[py, "-c", "print('FAIL: ignored on exit 0')"]],
+            env=env,
+            timeout_s=30.0,
+        )
+        self.assertTrue(ok_res.accepted, ok_res.decision)
+        self.assertEqual(set(ok_res.decision), set(accept.REMOTE_ACCEPT_DECISION_KEYS))
+        self.assertNotIn("verify_failure_summary", ok_res.decision)
+
+        # Second command fails with >20 failing lines plus secrets: summary keeps failing command index (2),
+        # only the last <=20 failing-test lines within <=4 KB, and scrubs secrets.
+        gh_tok = "ghp_" + "a" * 36
+        sk_tok = "sk-" + "b" * 32
+        cred_url = "https://u:p" + "@" + "example.invalid/x"
+        script = (
+            "import sys\n"
+            "print('noise line should not appear')\n"
+            "for i in range(1, 26):\n"
+            f"    print(f'FAIL: test_case_{{i:02d}} (tests.test_mod.Case) token=plain_secret_{{i}} {gh_tok} {sk_tok} Bearer bearerval_{{i}} {cred_url}')\n"
+            "print('ERROR: test_err (tests.test_mod.Case) API_KEY=my_api_key_val')\n"
+            "print('FAILED (failures=25, errors=1)')\n"
+            "sys.exit(2)\n"
+        )
+        fail_res = accept.guard_remote_snapshot(
+            str(repo),
+            base_sha=base,
+            tip_sha=tip,
+            allowed_files=["app.txt"],
+            verify_commands=[
+                [py, "-c", "print('FAIL: from passing cmd 1')"],
+                [py, "-c", script],
+            ],
+            env=env,
+            timeout_s=30.0,
+        )
+        self.assertFalse(fail_res.accepted)
+        self.assertEqual(fail_res.reason, "verify_failed")
+        self.assertEqual(fail_res.decision["verify_commands_run"], 2)
+        self.assertEqual(fail_res.decision["verify_exit_code"], 2)
+        self.assertEqual(fail_res.decision["verify_output_bytes"], len(fail_res.verify_output))
+        for key in accept.REMOTE_ACCEPT_DECISION_KEYS:
+            self.assertIn(key, fail_res.decision)
+
+        summary = fail_res.decision.get("verify_failure_summary")
+        self.assertIsInstance(summary, dict)
+        self.assertEqual(summary["command_index"], 2)
+        lines = summary["lines"]
+        self.assertIsInstance(lines, list)
+        self.assertLessEqual(len(lines), 20)
+        self.assertGreaterEqual(len(lines), 1)
+        joined = "\n".join(lines)
+        self.assertLessEqual(len(joined.encode("utf-8")), 4096)
+        self.assertEqual(lines[-1], "FAILED (failures=25, errors=1)")
+        self.assertTrue(any("ERROR: test_err" in ln for ln in lines))
+        self.assertTrue(any("FAIL: test_case_25" in ln for ln in lines))
+        self.assertNotIn("from passing cmd 1", joined)
+        self.assertNotIn("noise line", joined)
+        for secret in (gh_tok, sk_tok, "plain_secret_", "bearerval_", "u:p@", "my_api_key_val"):
+            self.assertNotIn(secret, joined)
+
+        # Single very long failing lines are bounded to <= 4 KB total.
+        long_script = (
+            "import sys\n"
+            "for i in range(1, 15):\n"
+            "    print(f'FAILED tests/test_long.py::test_{i:02d} ' + ('x' * 600))\n"
+            "sys.exit(1)\n"
+        )
+        long_res = accept.guard_remote_snapshot(
+            str(repo),
+            base_sha=base,
+            tip_sha=tip,
+            allowed_files=["app.txt"],
+            verify_commands=[[py, "-c", long_script]],
+            env=env,
+            timeout_s=30.0,
+        )
+        long_summary = long_res.decision["verify_failure_summary"]
+        self.assertEqual(long_summary["command_index"], 1)
+        self.assertLessEqual(len(long_summary["lines"]), 20)
+        self.assertLessEqual(len("\n".join(long_summary["lines"]).encode("utf-8")), 4096)
+        self.assertIn("test_14", long_summary["lines"][-1])
+
+        # Verify summary is written to accept-guard.json via accept_remote_writer but never to the ledger.
+        from workro import exec_local, ledger
+
+        remote = root / "remote.git"
+        subprocess.check_call(["git", "init", "--bare", "-q", str(remote)], env=env)
+        subprocess.check_call(["git", "push", "-q", remote.as_uri(), "HEAD:refs/heads/workro/fail-branch"], cwd=repo, env=env)
+        cfg_dir = root / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "local-exec.json").write_text(json.dumps({
+            "entries": {"git_cmd": "git"},
+            "repos": {BINDING[0]: str(repo)},
+            "repo_push_urls": {BINDING[0]: remote.as_uri()},
+            "repo_selectors": {},
+            "worktree_selectors": {},
+            "agents": {},
+        }), encoding="utf-8")
+        sd = root / "state"
+        history = ledger.Ledger(str(sd))
+        history.append({
+            "type": "submit",
+            "node": "t1-impl",
+            "node_type": "implement",
+            "attempt": 1,
+            "fence": 1,
+            "status": "submitted",
+            "state": "submitted",
+            "sha": base,
+            "timestamp": 1700000010.0,
+        })
+        guard_path = sd / "runs" / "t1" / "t1-impl-accept-guard.json"
+        guard_path.parent.mkdir(parents=True)
+        scratch_tmp = root / "scratch-tmp"
+        scratch_tmp.mkdir(mode=0o700)
+        with patch.dict(os.environ, {"TMPDIR": str(scratch_tmp)}):
+            writer_res = exec_local.accept_remote_writer(
+                state_dir=str(sd),
+                config_dir=cfg_dir,
+                repo_key=BINDING[0],
+                branch="workro/fail-branch",
+                expected_base=base,
+                tip_sha=tip,
+                allowed_files=["app.txt"],
+                verify_commands=[[py, "-c", "import sys; print('FAIL: test_guard_json (tests.test_x.C) secret=topsecret99'); sys.exit(1)"]],
+                timeout_s=30.0,
+                ledger=history,
+                node="t1-impl",
+                now=1700000100.0,
+                decision_path=guard_path,
+            )
+        self.assertFalse(writer_res.accepted)
+        written = json.loads(guard_path.read_text(encoding="utf-8"))
+        self.assertEqual(written["verify_exit_code"], 1)
+        self.assertEqual(written["verify_failure_summary"]["command_index"], 1)
+        self.assertEqual(written["verify_failure_summary"]["lines"], ["FAIL: test_guard_json (tests.test_x.C) secret=[REDACTED]"])
+        ledger_blob = json.dumps(history.read_events())
+        self.assertNotIn("test_guard_json", ledger_blob)
+        self.assertNotIn("topsecret99", ledger_blob)

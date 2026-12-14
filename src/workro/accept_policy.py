@@ -481,19 +481,23 @@ def check_remote_review_binding(history, review, reason, config_dir, time_left):
         raise ReviewBindingError(detail)
 
 
-def _reject_review(history, review, reason):
+def _reject_review(history, review, reason, *, now: Optional[float] = None, clock: Optional[Callable[[], float]] = None):
     from . import dispatch
 
+    ts, err = _resolve_now_safe(clock() if clock is not None else now)
+    if err is not None:
+        raise ValueError(err)
     with history.exclusive_lock():
         submit, _, retired = dispatch.latest_node(history.read_events(), review)
         if not retired:
-            history.append({"type": "reject", "node": review, "reason": reason,
+            history.append({"type": "reject", "node": review, "reason": reason, "timestamp": ts,
                             **{key: submit[key] for key in ("attempt", "fence") if key in submit}})
 
 
 def review_revision(history, state_path, state, stem, binding, target, *, writer, writer_worktree,
                     handed_at, data_level,
-                    goal, allowed_files, verify_commands, drive, budget):
+                    goal, allowed_files, verify_commands, drive, budget,
+                    now: Optional[float] = None, clock: Optional[Callable[[], float]] = None):
     """Drive and evaluate the current revision's review slots against a shared binding."""
     from . import dispatch, exec_local
 
@@ -504,7 +508,7 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
     slots = [(f"{stem}-{role}" if role else stem, role) for role in roles]
     retry_slot = state.get("retry_slot")
     if any(review == retry_slot for review, _ in slots):
-        _reject_review(history, retry_slot, "invalid_verdict")
+        _reject_review(history, retry_slot, "invalid_verdict", now=now, clock=clock)
         slots = [(f"{review}-verdict-retry" if review == retry_slot else review, role) for review, role in slots]
     rubric = review_verdict_template(repo, base, tip)
     primary_routed = Event()
@@ -569,7 +573,7 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
         elif error:
             reason = _redact_error_text(f"review {review} invalid/mismatched verdict: {error}: {detail}")
             if error == "invalid_binding":
-                _reject_review(history, review, error)
+                _reject_review(history, review, error, now=now, clock=clock)
                 write_json(state_path, {**state, "status": "rejected", "reason": reason})
             raise ReviewRejected(reason)
         elif verdict["verdict"].lower() in PASSING_VERDICTS:

@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -790,12 +791,116 @@ def _read_ledger_events_readonly(state_dir):
 
 def _accel_event_ts(event):
     ts = plane_status._timestamp(event.get("timestamp"))
-    return ts.timestamp() if ts is not None else None
+    if ts is None:
+        return None
+    val = ts.timestamp()
+    return val if math.isfinite(val) and val > 0.0 else None
 
 
-def _build_accel_snapshot(state_dir, *, config_dir=None, now=None):
+def _valid_quota_pct(value):
+    if type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 100:
+        return float(value)
+    return None
+
+
+def _lane_account_name(row):
+    for key in ("account_lane", "agent"):
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _quota_pct_from_readings(readings_snap, row, lid):
+    if not isinstance(readings_snap, dict) or readings_snap.get("capacity_fresh") is False:
+        return None
+    accounts = readings_snap.get("accounts")
+    if not isinstance(accounts, list):
+        return None
+    acct_lane = _lane_account_name(row)
+    matched = [
+        acct for acct in accounts
+        if isinstance(acct, dict) and acct_lane is not None and acct.get("lane") == acct_lane
+    ]
+    if not matched:
+        matched = [acct for acct in accounts if isinstance(acct, dict) and acct.get("lane") == lid]
+    acct_ref = row.get("account_ref")
+    if isinstance(acct_ref, str) and acct_ref.strip():
+        ref = acct_ref.strip()
+        matched = [acct for acct in matched if acct.get("account") == ref]
+    acct_pcts = []
+    for acct in matched:
+        state = acct.get("state")
+        if state == "unknown":
+            continue
+        if state == "exhausted":
+            acct_pcts.append(0.0)
+            continue
+        windows = acct.get("windows")
+        if not isinstance(windows, dict):
+            continue
+        win_pcts = []
+        for k, v in windows.items():
+            if not isinstance(k, str):
+                continue
+            low = k.strip().lower()
+            if low == "balance" or low.endswith("/balance"):
+                continue
+            pct = _valid_quota_pct(v)
+            if pct is not None:
+                win_pcts.append(pct)
+        if win_pcts:
+            acct_pcts.append(min(win_pcts))
+    return max(acct_pcts) if acct_pcts else None
+
+
+def _quota_pct_from_metadata(meta_quota, row, lid, placement):
+    if not isinstance(meta_quota, dict):
+        return None
+    acct_lane = _lane_account_name(row)
+    candidates = [lid]
+    if isinstance(placement, str) and placement.strip():
+        candidates.append(placement.strip())
+    if acct_lane:
+        candidates.append(acct_lane)
+    candidates.append("cloud")
+    for key in candidates:
+        if key not in meta_quota:
+            continue
+        raw = meta_quota[key]
+        if isinstance(raw, dict):
+            raw = raw.get("quota_remaining_pct", raw.get("remaining_pct"))
+        pct = _valid_quota_pct(raw)
+        if pct is not None:
+            return pct
+        if key == lid and raw is None:
+            return None
+    return None
+
+
+def _read_local_readings_snapshot(resolved_sd, metadata, injected):
     from pathlib import Path
-    import math
+
+    if isinstance(injected, dict):
+        return injected
+    for name in ("readings-snapshot.json", "readings.json"):
+        path = Path(resolved_sd, name)
+        if os.path.lexists(path):
+            try:
+                doc = workro_plan_check._read_run_metadata(path)
+                if isinstance(doc, dict):
+                    return doc
+            except (OSError, ValueError):
+                continue
+    for key in ("readings_snapshot", "readings"):
+        doc = metadata.get(key)
+        if isinstance(doc, dict):
+            return doc
+    return None
+
+
+def _build_accel_snapshot(state_dir, *, config_dir=None, now=None, readings_snapshot=None):
+    from pathlib import Path
 
     now_ts = float(now) if now is not None else datetime.now(timezone.utc).timestamp()
     resolved_sd, events = _read_ledger_events_readonly(state_dir)
@@ -1030,15 +1135,12 @@ def _build_accel_snapshot(state_dir, *, config_dir=None, now=None):
         elif pl:
             inflight_placements.add(pl)
 
-    earliest_ts = None
     last_activity_by_lane = {}
     last_activity_by_placement = {}
     exhausted_by_lane = {}
     exhausted_by_placement = {}
     for ev in events:
         ts = _accel_event_ts(ev)
-        if ts is not None and (earliest_ts is None or ts < earliest_ts):
-            earliest_ts = ts
         etype = ev.get("type")
         ev_lane = ev.get("lane") if isinstance(ev.get("lane"), str) and ev.get("lane").strip() else None
         ev_place = ev.get("placement") if isinstance(ev.get("placement"), str) and ev.get("placement").strip() else None
@@ -1074,6 +1176,7 @@ def _build_accel_snapshot(state_dir, *, config_dir=None, now=None):
                     exhausted_by_placement[ev_place] = False
 
     meta_quota = metadata.get("plane_quota") if isinstance(metadata.get("plane_quota"), dict) else {}
+    readings_snap = _read_local_readings_snapshot(resolved_sd, metadata, readings_snapshot)
     planes_snap = None
     if valid_lanes is not None:
         planes_snap = []
@@ -1095,20 +1198,15 @@ def _build_accel_snapshot(state_dir, *, config_dir=None, now=None):
                 last_ts = last_activity_by_lane.get(lid)
                 if last_ts is None and isinstance(placement, str):
                     last_ts = last_activity_by_placement.get(placement)
-                if last_ts is not None:
-                    idle_s = max(0.0, now_ts - last_ts)
-                elif earliest_ts is not None:
-                    idle_s = max(0.0, now_ts - earliest_ts)
-                else:
-                    idle_s = 0.0
+                idle_s = max(0.0, now_ts - last_ts) if last_ts is not None else None
             quota_pct = None
             if plane == "cloud":
                 if exhausted_by_lane.get(lid) or (isinstance(placement, str) and exhausted_by_placement.get(placement)):
                     quota_pct = 0.0
                 else:
-                    raw_q = meta_quota.get(lid, meta_quota.get("cloud"))
-                    if type(raw_q) in (int, float) and math.isfinite(raw_q) and 0 <= raw_q <= 100:
-                        quota_pct = float(raw_q)
+                    quota_pct = _quota_pct_from_readings(readings_snap, row, lid)
+                    if quota_pct is None:
+                        quota_pct = _quota_pct_from_metadata(meta_quota, row, lid, placement)
             entry = {
                 "name": lid,
                 "plane": plane,
@@ -1148,8 +1246,10 @@ def _build_accel_snapshot(state_dir, *, config_dir=None, now=None):
     return snapshot, events, advisory
 
 
-def _run_status_accel(state_dir, *, include_planes=False, config_dir=None, now=None):
-    snapshot, events, advisory = _build_accel_snapshot(state_dir, config_dir=config_dir, now=now)
+def _run_status_accel(state_dir, *, include_planes=False, config_dir=None, now=None, readings_snapshot=None):
+    snapshot, events, advisory = _build_accel_snapshot(
+        state_dir, config_dir=config_dir, now=now, readings_snapshot=readings_snapshot,
+    )
     findings = accel_probe.probe(snapshot)
     payload = {"findings": findings, "snapshot": snapshot}
     if advisory is not None:

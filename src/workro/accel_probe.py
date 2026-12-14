@@ -226,6 +226,7 @@ def _parse_planes(snapshot: Mapping[str, Any]) -> Tuple[Optional[List[Dict[str, 
             if not _is_finite_number(quota) or quota < 0 or quota > 100:
                 return None, f"malformed planes[{idx}].quota_remaining_pct for {norm_name!r}"
 
+        idle_present = "idle_seconds" in entry
         idle_seconds = entry.get("idle_seconds")
         if idle_seconds is not None:
             if not _is_finite_number(idle_seconds) or idle_seconds < 0:
@@ -239,6 +240,7 @@ def _parse_planes(snapshot: Mapping[str, Any]) -> Tuple[Optional[List[Dict[str, 
                 "zero_host_cpu": zero_host_cpu,
                 "quota_remaining_pct": float(quota) if quota is not None else None,
                 "idle_seconds": float(idle_seconds) if idle_seconds is not None else None,
+                "idle_seconds_present": idle_present,
             }
         )
     return parsed, None
@@ -357,12 +359,14 @@ def _probe_idle_off_host(
             continue
         if not entry["healthy"]:
             continue
-        if entry["idle_seconds"] is None:
+        if not entry["idle_seconds_present"]:
             return _unknown(
                 SIGNAL_IDLE_OFF_HOST_PLANE,
                 f"missing idle_seconds on healthy off-host plane {entry['name']!r}",
                 "provide non-negative idle_seconds for every healthy off-host plane",
             )
+        if entry["idle_seconds"] is None:
+            continue
         if entry["idle_seconds"] > OFF_HOST_IDLE_THRESHOLD_S:
             idle_planes.append((entry["name"], entry["idle_seconds"]))
 
