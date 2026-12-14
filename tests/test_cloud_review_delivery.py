@@ -867,6 +867,7 @@ class AgyCloudReviewStartsAtWriterTipTests(CliFlowMixin, unittest.TestCase):
 
     def test_agy_cloud_review_dispatch_carries_writer_tip_not_base(self) -> None:
         from tests._helpers_remote_dispatch import parse_fake_log
+        import dataclasses
         from workro import orca_remote, remote_dispatch
 
         ledger, tip, _digest, _worker, now = self._prepare_agy_review_repo()
@@ -896,6 +897,27 @@ class AgyCloudReviewStartsAtWriterTipTests(CliFlowMixin, unittest.TestCase):
             ledger.state_dir, execution.task_id, execution.node_id, execution.attempt_id,
         )).read_text(encoding="utf-8"))
         self.assertEqual(record["base_sha"], tip)
+        # The launch argv hands the writer tip to agy-dispatch.sh as --base, never the run base.
+        self.assertEqual(argv[argv.index("--base") + 1], tip)
+        self.assertNotIn(self.base_sha, argv)
+
+        # A writer dispatch on the same lane still launches with the run base as --base.
+        writer_log = self.root / "agy-writer-base.log"
+        writer_rec = dataclasses.replace(
+            self._make_record(agent="agy", model="gemini-2.5-pro", family="google", node_id="impl-base", task_id="impl-base"),
+            lane="agy-cloud",
+        )
+        with patch.dict(os.environ, {"FAKE_LOG": str(writer_log)}):
+            writer_exec = remote_dispatch.execute_remote(
+                writer_rec, placement="agy_cloud", ledger=Ledger(str(self.root / "state-writer-base")),
+                config_dir=self.config_dir, now=now,
+            )
+        self.assertEqual(writer_exec.status, "submitted", writer_exec)
+        writer_launches = [c["argv"] for c in parse_fake_log(writer_log) if c["argv"] and c["argv"][0] != "wait"]
+        self.assertEqual(len(writer_launches), 1, writer_launches)
+        writer_argv = writer_launches[0]
+        self.assertEqual(writer_argv[writer_argv.index("--base") + 1], self.base_sha)
+        self.assertNotEqual(writer_argv[writer_argv.index("--base") + 1], tip)
 
 
 if __name__ == "__main__":

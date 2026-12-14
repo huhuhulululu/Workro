@@ -2086,7 +2086,7 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
             binding += ":attempt_task"
         host_args = ["--host", cfg["host"]] if cfg["host"] is not None else []
         eff_where = _agy_cloud_where(dispatch, placement, cfg)
-        argv = [cfg["script"], *host_args, "--where", eff_where, "--worktree", worktree, "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.launch_model or dispatch.model, "--base", eff_base, "--purpose", eff_purpose]
+        argv = [cfg["script"], *host_args, "--where", eff_where, "--worktree", worktree, "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.launch_model or dispatch.model, "--base", wt_base, "--purpose", eff_purpose]
         before_load = load_telemetry.sample_local_load()
         ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg["script"])))
         rc, stdout, stderr, run_err = _run_wait(argv, float(eff_timeout), runner, require_complete_stderr=True)
