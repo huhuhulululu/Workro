@@ -61,14 +61,25 @@ PUSH_AND_FALLBACK_LINE = (
     "推送失败按交回兜底，回复里直接贴出 git format-patch origin/<base>..HEAD --stdout 的完整内容及 sha256，"
     "超过 60000 字节按提交逐条分开贴。"
 )
-GENERAL_REQUIREMENTS_PARAGRAPH = (
+KEPT_SCOPE_SENTENCE = (
     "通用要求：只改可写清单里的文件；不加任何任务书没要求的新功能、新子命令、新开关；"
     "事实与任务书不符时停下说明（写 `CLOUD_ASK.md`，其余能做的照做）。"
+)
+KEPT_NEG_SAMPLE_SENTENCE = (
     "每项配「去掉修复就红」的负样本；既有用例保持通过，不得删改既有断言（确需修改的逐条说明）。"
+)
+KEPT_ISOLATION_SENTENCE = (
     "测试不联网、不建真机、HOME 与状态目录与临时目录都指到测试自建的目录、不用 `nohup` 启动被测脚本、"
-    "不靠 sleep 碰运气（用测试钩子控制时序）。命令前台跑完再继续，不要放后台等通知。"
+    "不靠 sleep 碰运气（用测试钩子控制时序）。"
+)
+KEPT_COMMIT_RULE_SENTENCE = (
     "提交信息用中文，不带任何署名行（提交后用 `git log -1 --format=%B` 自查，出现 `Co-authored-by` 就改掉再提交）。"
-    "先交付再打磨：修复与新用例通过一遍即提交，随后在前台跑完全量自测，后续修复可追加提交，勿等全量跑完才首次提交。"
+)
+GENERAL_REQUIREMENTS_PARAGRAPH = (
+    f"{KEPT_SCOPE_SENTENCE}"
+    f"{KEPT_NEG_SAMPLE_SENTENCE}"
+    f"{KEPT_ISOLATION_SENTENCE}"
+    f"{KEPT_COMMIT_RULE_SENTENCE}"
 )
 MACOS_COMPAT_FACTS = (
     "验收在 macOS（自带 bash 3.2、BSD 工具、python 3.9）上运行，代码在 Linux 上也要能运行："
@@ -80,8 +91,18 @@ MACOS_COMPAT_FACTS = (
 )
 KEPT_SAFETY_UNCERTAIN = "删除或销账类操作在结果不确定时保留记录、返回未确认"
 KEPT_SAFETY_EXACT_ID = "按唯一标识全字相等并核对归属来删除资源"
+KEPT_SAFETY_SENTENCE = f"{KEPT_SAFETY_UNCERTAIN}；{KEPT_SAFETY_EXACT_ID}。"
+DELETED_FOREGROUND_SENTENCE = "命令前台跑完再继续，不要放后台等通知。"
+DELETED_DELIVER_FIRST_SENTENCE = (
+    "先交付再打磨：修复与新用例通过一遍即提交，随后在前台跑完全量自测，后续修复可追加提交，勿等全量跑完才首次提交。"
+)
 FINAL_TABLE_INSTRUCTION = (
     "最终汇报给一张表：各项的实现位置、测试用例名、「去掉修复后变红」的一行证据；另列被修改的既有断言。"
+)
+DELETED_SENTENCES = (
+    DELETED_FOREGROUND_SENTENCE,
+    DELETED_DELIVER_FIRST_SENTENCE,
+    FINAL_TABLE_INSTRUCTION,
 )
 
 REMOVED_PHRASES = (
@@ -90,6 +111,10 @@ REMOVED_PHRASES = (
     "一个 PR 一个 PR 来",
     "判定规则以真机采集的原样数据为准",
     "改时间预算时先把每一层扣了什么列成表",
+    "命令前台跑完再继续",
+    "先交付再打磨：",
+    "最终汇报给一张表：",
+    *DELETED_SENTENCES,
 )
 
 FINAL_TABLE_EQUIVALENT_MARKERS = (
@@ -117,12 +142,15 @@ def _preamble_has_final_table_instruction(preamble_text):
     return any(marker in preamble_text for marker in FINAL_TABLE_EQUIVALENT_MARKERS)
 
 
-def _validate_tail_content(tail_text, *, preambles_have_final_table):
+def _validate_tail_content(tail_text):
     """Return a list of policy violations for a prompt-tail.md candidate."""
     violations = []
     for forbidden in REMOVED_PHRASES:
         if forbidden in tail_text:
             violations.append(f"forbidden phrase present: {forbidden}")
+    for marker in FINAL_TABLE_EQUIVALENT_MARKERS:
+        if marker in tail_text:
+            violations.append(f"final_table marker present: {marker}")
 
     required_anchors = (
         ("push_preflight", PUSH_PREFLIGHT_LINE),
@@ -135,13 +163,6 @@ def _validate_tail_content(tail_text, *, preambles_have_final_table):
     for label, anchor in required_anchors:
         if anchor not in tail_text:
             violations.append(f"missing required anchor: {label}")
-
-    if preambles_have_final_table:
-        if FINAL_TABLE_INSTRUCTION in tail_text:
-            violations.append("duplicate final_table instruction present")
-    else:
-        if FINAL_TABLE_INSTRUCTION not in tail_text:
-            violations.append("missing final_table instruction when preambles lack equivalent")
 
     return violations
 
@@ -167,16 +188,48 @@ class PromptTailContentTests(unittest.TestCase):
         self.assertIn(KEPT_SAFETY_UNCERTAIN, self.tail_text)
         self.assertIn(KEPT_SAFETY_EXACT_ID, self.tail_text)
 
-        # Last paragraph keeps macOS/BSD facts verbatim, the two universal writer rules,
-        # and the final-table instruction (since preambles do not include an equivalent).
-        expected_last_line = (
-            f"{MACOS_COMPAT_FACTS}"
-            f"{KEPT_SAFETY_UNCERTAIN}；{KEPT_SAFETY_EXACT_ID}。"
-            f"{FINAL_TABLE_INSTRUCTION}"
-        )
+        # Last paragraph keeps macOS/BSD facts verbatim and the two universal writer rules.
+        expected_last_line = f"{MACOS_COMPAT_FACTS}{KEPT_SAFETY_SENTENCE}"
         self.assertEqual(lines[-1], expected_last_line)
+        self.assertEqual(
+            lines,
+            [
+                PUSH_PREFLIGHT_LINE,
+                PUSH_AND_FALLBACK_LINE,
+                "",
+                GENERAL_REQUIREMENTS_PARAGRAPH,
+                "",
+                expected_last_line,
+            ],
+        )
 
-    def test_final_table_kept_because_preambles_lack_equivalent(self):
+    def test_three_deleted_sentences_absent_and_kept_boundary_sentences_present(self):
+        for sentence in DELETED_SENTENCES:
+            self.assertNotIn(sentence, self.tail_text)
+        for marker in ("命令前台跑完再继续", "先交付再打磨：", "最终汇报给一张表：", *FINAL_TABLE_EQUIVALENT_MARKERS):
+            self.assertNotIn(marker, self.tail_text)
+
+        for kept in (
+            PUSH_PREFLIGHT_LINE,
+            PUSH_AND_FALLBACK_LINE,
+            KEPT_SCOPE_SENTENCE,
+            KEPT_NEG_SAMPLE_SENTENCE,
+            KEPT_ISOLATION_SENTENCE,
+            KEPT_COMMIT_RULE_SENTENCE,
+            MACOS_COMPAT_FACTS,
+            KEPT_SAFETY_SENTENCE,
+        ):
+            self.assertIn(kept, self.tail_text)
+
+        # Deletion boundaries join cleanly without leftover fragments or extra spacing.
+        self.assertIn(f"{KEPT_ISOLATION_SENTENCE}{KEPT_COMMIT_RULE_SENTENCE}", self.tail_text)
+        lines = self.tail_text.splitlines()
+        self.assertTrue(lines[3].endswith(KEPT_COMMIT_RULE_SENTENCE))
+        self.assertTrue(lines[-1].endswith(KEPT_SAFETY_SENTENCE))
+        self.assertTrue(self.tail_text.endswith(KEPT_SAFETY_SENTENCE))
+        self.assertEqual(_validate_tail_content(self.tail_text), [])
+
+    def test_preambles_only_specify_done_marker_and_tail_omits_final_table(self):
         cloud_preamble = _extract_preamble(self.dispatch_text, "PREAMBLE")
         local_preamble = _extract_preamble(self.dispatch_text, "PREAMBLE_LOCAL")
 
@@ -186,11 +239,8 @@ class PromptTailContentTests(unittest.TestCase):
         self.assertFalse(_preamble_has_final_table_instruction(cloud_preamble))
         self.assertFalse(_preamble_has_final_table_instruction(local_preamble))
 
-        self.assertIn(FINAL_TABLE_INSTRUCTION, self.tail_text)
-        self.assertEqual(
-            _validate_tail_content(self.tail_text, preambles_have_final_table=False),
-            [],
-        )
+        self.assertNotIn(FINAL_TABLE_INSTRUCTION, self.tail_text)
+        self.assertEqual(_validate_tail_content(self.tail_text), [])
 
     def test_negative_reverted_or_corrupted_tail_fails_validation(self):
         # 1. Re-introducing line 3 (orchestrator gh pr update-branch) must fail.
@@ -200,7 +250,7 @@ class PromptTailContentTests(unittest.TestCase):
             + "\n批量更新分支（gh pr update-branch）或变基，要一个 PR 一个 PR 来，前一个 CI 排上队之后再动下一个，不要一次性全推。",
             1,
         )
-        self.assertTrue(_validate_tail_content(with_line3, preambles_have_final_table=False))
+        self.assertTrue(_validate_tail_content(with_line3))
 
         # 2. Re-introducing dropped incident-history lessons must fail.
         with_real_device_lesson = self.tail_text.replace(
@@ -208,20 +258,34 @@ class PromptTailContentTests(unittest.TestCase):
             "判定规则以真机采集的原样数据为准；" + KEPT_SAFETY_UNCERTAIN,
             1,
         )
-        self.assertTrue(
-            _validate_tail_content(with_real_device_lesson, preambles_have_final_table=False)
-        )
+        self.assertTrue(_validate_tail_content(with_real_device_lesson))
 
         with_budget_lesson = self.tail_text.replace(
             f"{KEPT_SAFETY_EXACT_ID}。",
             f"{KEPT_SAFETY_EXACT_ID}；改时间预算时先把每一层扣了什么列成表。",
             1,
         )
-        self.assertTrue(
-            _validate_tail_content(with_budget_lesson, preambles_have_final_table=False)
-        )
+        self.assertTrue(_validate_tail_content(with_budget_lesson))
 
-        # 3. Dropping any kept anchor or universal writer safety rule must fail.
+        # 3. Re-introducing any of the three newly deleted sentences must fail.
+        with_foreground = self.tail_text.replace(
+            KEPT_COMMIT_RULE_SENTENCE,
+            f"{DELETED_FOREGROUND_SENTENCE}{KEPT_COMMIT_RULE_SENTENCE}",
+            1,
+        )
+        self.assertTrue(_validate_tail_content(with_foreground))
+
+        with_deliver_first = self.tail_text.replace(
+            KEPT_COMMIT_RULE_SENTENCE,
+            f"{KEPT_COMMIT_RULE_SENTENCE}{DELETED_DELIVER_FIRST_SENTENCE}",
+            1,
+        )
+        self.assertTrue(_validate_tail_content(with_deliver_first))
+
+        with_final_table = self.tail_text + FINAL_TABLE_INSTRUCTION
+        self.assertTrue(_validate_tail_content(with_final_table))
+
+        # 4. Dropping any kept anchor or universal writer safety rule must fail.
         for anchor in (
             PUSH_PREFLIGHT_LINE,
             PUSH_AND_FALLBACK_LINE,
@@ -229,10 +293,9 @@ class PromptTailContentTests(unittest.TestCase):
             MACOS_COMPAT_FACTS,
             KEPT_SAFETY_UNCERTAIN,
             KEPT_SAFETY_EXACT_ID,
-            FINAL_TABLE_INSTRUCTION,
         ):
             dropped = self.tail_text.replace(anchor, "", 1)
-            violations = _validate_tail_content(dropped, preambles_have_final_table=False)
+            violations = _validate_tail_content(dropped)
             self.assertTrue(violations, f"dropping anchor was not caught: {anchor[:30]!r}")
 
 
@@ -336,7 +399,6 @@ class PromptTailDispatchIntegrationTests(unittest.TestCase):
                 MACOS_COMPAT_FACTS,
                 KEPT_SAFETY_UNCERTAIN,
                 KEPT_SAFETY_EXACT_ID,
-                FINAL_TABLE_INSTRUCTION,
             ):
                 self.assertIn(required, blob, f"{label} prompt missing {required[:30]!r}")
 
@@ -351,13 +413,21 @@ class PromptTailDispatchIntegrationTests(unittest.TestCase):
         tail_copy = scripts_copy / "cloud" / "prompt-tail.md"
         dispatch_copy = scripts_copy / "cloud" / "agy-dispatch.sh"
 
-        # Restore line 3 and dropped clauses in the copied tail and confirm dispatch emits them
-        # so our assertions would fail if the fix were removed.
+        # Restore line 3, dropped clauses, and the three newly deleted sentences in the copied
+        # tail and confirm dispatch emits them so our assertions would fail if the fix were removed.
+        reverted_general = (
+            f"{KEPT_SCOPE_SENTENCE}"
+            f"{KEPT_NEG_SAMPLE_SENTENCE}"
+            f"{KEPT_ISOLATION_SENTENCE}"
+            f"{DELETED_FOREGROUND_SENTENCE}"
+            f"{KEPT_COMMIT_RULE_SENTENCE}"
+            f"{DELETED_DELIVER_FIRST_SENTENCE}"
+        )
         reverted = (
             f"{PUSH_PREFLIGHT_LINE}\n"
             f"{PUSH_AND_FALLBACK_LINE}\n"
             "批量更新分支（gh pr update-branch）或变基，要一个 PR 一个 PR 来，前一个 CI 排上队之后再动下一个，不要一次性全推。\n\n"
-            f"{GENERAL_REQUIREMENTS_PARAGRAPH}\n\n"
+            f"{reverted_general}\n\n"
             f"{MACOS_COMPAT_FACTS}"
             "判定规则以真机采集的原样数据为准；"
             f"{KEPT_SAFETY_UNCERTAIN}；{KEPT_SAFETY_EXACT_ID}；"
@@ -371,7 +441,10 @@ class PromptTailDispatchIntegrationTests(unittest.TestCase):
         self.assertIn("gh pr update-branch", cloud_prompt)
         self.assertIn("判定规则以真机采集的原样数据为准", local_prompt)
         self.assertIn("改时间预算时先把每一层扣了什么列成表", local_prompt)
-        self.assertTrue(_validate_tail_content(reverted, preambles_have_final_table=False))
+        for deleted in DELETED_SENTENCES:
+            self.assertIn(deleted, cloud_prompt)
+            self.assertIn(deleted, local_prompt)
+        self.assertTrue(_validate_tail_content(reverted))
 
 
 if __name__ == "__main__":
