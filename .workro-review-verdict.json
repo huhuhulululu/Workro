@@ -1,0 +1,39 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "9e49adb1fe10431ce7e6b9fa30a2a76c656719b2",
+  "tip": "aedf4ebb9317d34002d8657b5c50351ebdd83fdf",
+  "diff_sha256": "a13f45d1850a265f92f39b0db3421e0b11faa097d164c3abefa51d77fbde60bf",
+  "verdict": "approve",
+  "findings": [
+    {
+      "severity": "medium",
+      "file": "tests/test_remote_dispatch.py",
+      "line": 4066,
+      "summary": "The only changed existing assertion (codex-remote-2 -> codex-remote) flips failover for an orca_submit_unknown worker-start timeout, which dispatch itself classifies as not pre_submit_failure (line 4041). remote_dispatch.py:1721 writes a before_submit_point receipt with no sample_ref, so _pre_submit_attempt_keys now treats this ambiguous submission as pre-submit and sends the next attempt back to the same lane. If worker-start keeps hanging on that lane, every attempt retries it until attempts run out, where the base would fail over. This follows the literal 'no dispatch id' rule, so it does not block."
+    },
+    {
+      "severity": "medium",
+      "file": "src/workro/cli.py",
+      "line": 124,
+      "summary": "Production preflight has a test-only exemption: _is_synthetic_orca_stub skips the session check when the orca command is a Python script containing 'orca_probe' or 'from tests import '. Any wrapper matching that text skips orca_session_env_missing (the check fails open), and hermetic fixtures can rely on this exemption instead of setting synthetic session values."
+    },
+    {
+      "severity": "medium",
+      "file": "src/workro/cli.py",
+      "line": 146,
+      "summary": "orca_session_env_error refuses when any live lane in config uses worker-start (local or remote-a), not just the lanes this run could pick. A run limited to non-Orca placements (for example --implement-placement claude_cloud) can still be refused with orca_session_env_missing."
+    },
+    {
+      "severity": "low",
+      "file": "src/workro/dispatch.py",
+      "line": 1105,
+      "summary": "dispatch_failed/pre_submit_failure events (pre-submit, no dispatch id) still burn the lane in failed_lanes, and the new route test codifies this. Point 2 only covers before_submit_point receipts. This is unchanged from base, but the rule is applied to only some pre-submit failures."
+    },
+    {
+      "severity": "low",
+      "file": "src/workro/cli.py",
+      "line": 241,
+      "summary": "_pre_submit_failures_keep_lane works by temporarily replacing the module global workro_dispatch.failed_lanes. That is not thread-safe if cli.main ever runs in-process from several threads at once. The driver runs commands as subprocesses today, so the risk is latent."
+    }
+  ]
+}
