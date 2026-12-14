@@ -3126,7 +3126,8 @@ class PlanCheckAliasTests(unittest.TestCase):
 class CliDriverHelperTests(unittest.TestCase):
     def test_orca_session_env_error_only_for_live_worker_start_lanes(self):
         import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = os.path.realpath(raw_tmp)
             self.assertIsNone(cli.orca_session_env_error(tmp, {}))  # no lanes.json
             lane = {"id": "l1", "placement": "local", "status": "live", "entry": "orca orchestration worker-start"}
             full = {"ORCA_AGENT_SESSION_ID": "synthetic-id", "ORCA_AGENT_SESSION_SPAWN_TOKEN": "synthetic-token"}
