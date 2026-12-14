@@ -1068,9 +1068,11 @@ def _extract_verified_worker_intervals(
 ) -> Tuple[Optional[List[_WorkerInterval]], Optional[str], Dict[str, Any]]:
     """Pair worker submit and terminal receipt events into verified intervals."""
     intervals: List[_WorkerInterval] = []
+    # Dispatch IDs are global: a non-null sample_ref replayed in another task
+    # must not inflate verified in-flight concurrency.
+    seen_dispatches: Set[str] = set()
     for tid in task_ids:
         pending: Dict[Tuple[str, str, int, int], Tuple[Mapping[str, Any], float, str]] = {}
-        seen_dispatches: Set[str] = set()
         evs = events_by_task.get(tid, ())
         for ev_idx, ev in enumerate(evs):
             etype = ev.get("type")
