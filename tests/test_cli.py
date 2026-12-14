@@ -3129,14 +3129,14 @@ class CliDriverHelperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIsNone(cli.orca_session_env_error(tmp, {}))  # no lanes.json
             lane = {"id": "l1", "placement": "local", "status": "live", "entry": "orca orchestration worker-start"}
-            full = {"ORCA_AGENT_SESSION_ID": "synthetic-id", "ORCA_AGENT_SPAWN_TOKEN": "synthetic-token"}
+            full = {"ORCA_AGENT_SESSION_ID": "synthetic-id", "ORCA_AGENT_SESSION_SPAWN_TOKEN": "synthetic-token"}
             orca = {"command": "orca", "environment": "remote-a-env", "agents": ["grok"],
                     "repo_selectors": {"example/repo": "id:proj-1"}, "worker_identity": {"name": "Workro", "email": "workro@localhost"}}
             remote = {**lane, "entry": "remote-dispatch.sh", "placement": "remote-a"}
             for lanes, env, missing, orca_enabled in (
-                ([lane], {}, "ORCA_AGENT_SESSION_ID, ORCA_AGENT_SPAWN_TOKEN", None),
-                ([lane], {**full, "ORCA_AGENT_SPAWN_TOKEN": "  "}, "ORCA_AGENT_SPAWN_TOKEN", None),
-                ([remote], {"ORCA_AGENT_SPAWN_TOKEN": "x"}, "ORCA_AGENT_SESSION_ID", True),
+                ([lane], {}, "ORCA_AGENT_SESSION_ID, ORCA_AGENT_SESSION_SPAWN_TOKEN", None),
+                ([lane], {**full, "ORCA_AGENT_SESSION_SPAWN_TOKEN": "  "}, "ORCA_AGENT_SESSION_SPAWN_TOKEN", None),
+                ([remote], {"ORCA_AGENT_SESSION_SPAWN_TOKEN": "x"}, "ORCA_AGENT_SESSION_ID", True),
                 ([remote], {}, None, False),  # remote-a refuses before worker-start while Orca is disabled
                 ([remote], {}, None, None),
                 ([lane], full, None, None),
@@ -3189,13 +3189,28 @@ class CliDriverHelperTests(unittest.TestCase):
                     if expect_error:
                         self.assertEqual(
                             err,
-                            "orca_session_env_missing (ORCA_AGENT_SESSION_ID, ORCA_AGENT_SPAWN_TOKEN unset; "
+                            "orca_session_env_missing (ORCA_AGENT_SESSION_ID, ORCA_AGENT_SESSION_SPAWN_TOKEN unset; "
                             "live Orca worker-start lanes: local_audit, codex-remote)",
                         )
                     else:
                         self.assertIsNone(err)
             orca_bin.unlink()
             self.assertIsNotNone(cli.orca_session_env_error(cfg, env))
+
+    def test_orca_session_env_required_names_exact_and_passes_with_both_set(self):
+        import tempfile
+        self.assertEqual(cli.ORCA_SESSION_ENV, ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN"))
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(os.path.realpath(raw_tmp))
+            lane = {"id": "l1", "placement": "local", "status": "live", "entry": "orca orchestration worker-start"}
+            (tmp / "lanes.json").write_text(json.dumps({"lanes": [lane]}), encoding="utf-8")
+            missing_token = {"ORCA_AGENT_SESSION_ID": "synthetic-id"}
+            self.assertEqual(
+                cli.orca_session_env_error(tmp, missing_token),
+                "orca_session_env_missing (ORCA_AGENT_SESSION_SPAWN_TOKEN unset; live Orca worker-start lanes: l1)",
+            )
+            valid = {"ORCA_AGENT_SESSION_ID": "synthetic-id", "ORCA_AGENT_SESSION_SPAWN_TOKEN": "synthetic-token"}
+            self.assertIsNone(cli.orca_session_env_error(tmp, valid))
 
     def test_reusable_collected_receipt_requires_bound_verified_completion(self):
         submit = {"type": "submit", "node": "n1", "status": "submitted", "state": "submitted", "attempt": 1, "fence": 1, "sample_ref": "term-1"}

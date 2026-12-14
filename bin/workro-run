@@ -142,7 +142,7 @@ def main(argv: list[str] | None = None) -> None:
     if a.task_file or a.allowed_file or a.title or a.verify:
         p.error("--task-spec cannot be combined with single-task input flags")
     try:
-        result = plan_check.run_task_specs(a, raw_argv, levels, Path(__file__).resolve(), run_task, ThreadPoolExecutor, run_json)
+        result = cli.run_task_specs_preflighted(a, raw_argv, levels, Path(__file__).resolve(), run_task, ThreadPoolExecutor, run_json, os.environ)
     except (OSError, ValueError, exec_local.ExecLocalError) as exc:
         fail(str(exc))
     raise SystemExit(0 if result else 1)
