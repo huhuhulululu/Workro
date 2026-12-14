@@ -307,6 +307,12 @@ elif cmd == "collect":
     ho = db["handovers"][nid]
     rt = db["routed"][nid]
     br = cfg.get("remote_branch", "workro/t1-impl")
+    if prior := cfg.get("collect_already_collected"):
+        # The killed driver's collect already recorded this receipt; a second collect refuses without a ledger write.
+        prior_ok = prior == "completed"
+        append_ledger({{"type": "receipt", "node": nid, "attempt": 1, "fence": 1, "sample_ref": cfg.get("remote_terminal", "term_synth_01"), "status": prior, "state": prior, "reason": "pushed" if prior_ok else "failed", "exit_code": 0 if prior_ok else 1, "placement": rt["placement"], "lane": "l1", "branch": br, "sha": ho["base_sha"], "family": rt["family"], **({{"commit": cfg["tip_sha"]}} if prior_ok else {{}})}})
+        print(json.dumps({{"collected": False, "status": "failed", "outcome": "refused", "reason": "already_collected"}}))
+        raise SystemExit(1)
     st = cfg.get("collect_status", "completed")
     ec = cfg.get("collect_exit_code", 0 if st == "completed" else (20 if st == "needs_human" else 1))
     reason = cfg.get("collect_reason", "pushed" if st == "completed" else ("out_of_scope_or_manual" if st == "needs_human" else "failed"))
@@ -1339,6 +1345,57 @@ class WorkroRunDriverTests(unittest.TestCase):
                 self.assertEqual(workro_calls[-1], ["collect", "t1-impl"])
                 self.assertFalse(any("t1-rev" in c for c in workro_calls))
 
+    def test_relaunched_driver_reuses_already_collected_completed_writer_receipt(self) -> None:
+        self._write_local_exec(extra={"remote_dispatch": {"wait_timeout_s": 5400}})
+        self._write_stubs(
+            workro_overrides=workro_remote(
+                placement="claude_cloud", supported=None, remote_async=True, remote_branch="workro/t1-cloud",
+                tip_sha=self._init_remote_branch("workro/t1-cloud"), collect_already_collected="completed",
+            ),
+            gh_overrides={"pr_url": f"https://github.com/{REPO_KEY}/pull/92"},
+        )
+        proc = self._run_driver()
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+        self.assertNotIn("already_collected", proc.stderr)
+        self.assertEqual(proc.stdout.strip(), f"https://github.com/{REPO_KEY}/pull/92")
+        calls = [c[0] for c in self._read_log(self.workro_log)]
+        self.assertEqual(calls.count("collect"), 1)
+        self.assertIn("report", calls[calls.index("collect"):])  # review continued
+
+    def test_already_collected_without_completed_receipt_still_stops(self) -> None:
+        self._write_stubs(
+            workro_overrides=workro_remote(
+                placement="claude_cloud", supported=None, remote_async=True, remote_branch="workro/t1-cloud",
+                collect_already_collected="failed",
+            ),
+        )
+        proc = self._run_driver()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("collect t1-impl did not complete", proc.stderr)
+        self.assertIn("already_collected", proc.stderr)
+        self.assertFalse(any("t1-rev" in c for c in self._read_log(self.workro_log)))
+
+    def test_preflight_requires_orca_session_env_for_live_worker_start_lanes(self) -> None:
+        lane = {"id": "agy-remote", "agent": "agy", "account_lane": "agy", "placement": "remote-a", "priority": 2,
+                "key": "gateway", "status": "live", "entry": "orca orchestration worker-start",
+                "submit_point": "dispatch accepted", "reject_codes": [17], "probe": "entry connectivity and identity"}
+        (self.cfg_dir / "lanes.json").write_text(json.dumps({"stages": [{"name": "build", "placement_constraint": "any"}, {"name": "review", "placement_constraint": "any"}], "lanes": [lane]}), encoding="utf-8")
+        self._write_local_exec(extra={"orca": {"enabled": True, "command": "orca", "environment": "remote-a-env", "agents": ["grok"], "repo_selectors": {REPO_KEY: f"id:{PROJ_ID}"}, "worker_identity": {"name": "Workro", "email": "workro@localhost"}}})
+        saved = {k: os.environ.pop(k) for k in ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SPAWN_TOKEN") if k in os.environ}
+        self.addCleanup(os.environ.update, saved)
+        os.environ["ORCA_AGENT_SESSION_ID"] = "synthetic-session"
+        try:
+            proc = self._run_driver()
+        finally:
+            os.environ.pop("ORCA_AGENT_SESSION_ID", None)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("preflight: orca_session_env_missing (ORCA_AGENT_SPAWN_TOKEN unset", proc.stderr)
+        self.assertIn("agy-remote", proc.stderr)
+        self.assertNotIn("synthetic-session", proc.stderr)
+        self.assertFalse(self.workro_log.exists())
+        self.assertFalse((self.state_dir / "ledger.jsonl").exists())
+        self.assertFalse(self.orca_log.exists())
+
     def test_driver_within_380_line_hard_budget(self) -> None:
         lines = DRIVER.read_text(encoding="utf-8").splitlines()
         self.assertLessEqual(len(lines), 380, f"bin/workro-run exceeded the 380-line budget: {len(lines)}")
@@ -1738,6 +1795,8 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         env["WORKRO_CAPACITY_SCRIPT"] = str(self.cap_script)
         env["PYTHONPATH"] = str(SRC_DIR)
         env["FAKE_LOG"] = str(self.fake_dispatch_log)
+        # The local_audit lane dispatches through Orca worker-start, so the driver preflight needs a (synthetic) Orca session.
+        env.update(ORCA_AGENT_SESSION_ID="synthetic-e2e-session", ORCA_AGENT_SPAWN_TOKEN="synthetic-e2e-token")
         if extra_env:
             env.update(extra_env)
         return env
