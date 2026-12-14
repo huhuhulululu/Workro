@@ -1405,16 +1405,28 @@ def _find_zero_quota_fallbacks(
             if not before_submit or not _is_presubmit_quota_failure(ev):
                 continue
             failed_lane = _clean_str(ev.get("lane"))
-            failed_place = _canonical_plane(ev.get("placement")) or _clean_str(ev.get("placement"))
+            failed_canon = _canonical_plane(ev.get("placement"))
+            failed_place = failed_canon or _clean_str(ev.get("placement"))
             later = _next_same_node_submit(ev, evs[idx + 1 :])
             if later is None:
                 continue
             sub_lane = _clean_str(later.get("lane"))
-            sub_place = _canonical_plane(later.get("placement")) or _clean_str(later.get("placement"))
+            sub_canon = _canonical_plane(later.get("placement"))
+            sub_place = sub_canon or _clean_str(later.get("placement"))
             same_lane = failed_lane is not None and sub_lane is not None and sub_lane == failed_lane
             diff_lane = failed_lane is not None and sub_lane is not None and sub_lane != failed_lane
             diff_place = failed_place is not None and sub_place is not None and sub_place != failed_place
-            if not same_lane and (diff_lane or diff_place):
+            if same_lane:
+                continue
+            if failed_canon is not None:
+                # A failure on an identified plane only counts as I5 cross-plane evidence when the
+                # fallback lands on a different identified plane; a new lane ID on the same plane
+                # (or an unidentified placement) is a same-plane retry, not a fallback.
+                is_fallback = sub_canon is not None and sub_canon != failed_canon
+            else:
+                # Legacy events without a canonical failed placement keep the different-lane rule.
+                is_fallback = diff_lane or diff_place
+            if is_fallback:
                 fallbacks.append(
                     {
                         "task_id": tid,

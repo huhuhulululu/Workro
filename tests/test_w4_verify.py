@@ -1315,6 +1315,96 @@ class W4VerifyTests(unittest.TestCase):
             "route_quota_exclusion",
         )
 
+    def _presubmit_quota_i5(
+        self,
+        name: str,
+        *,
+        failed_lane: Optional[str] = "claude-cloud",
+        failed_placement: Optional[str] = "claude_cloud",
+        submit_lane: Optional[str] = None,
+        submit_placement: Optional[str] = None,
+        drop_submit_placement: bool = False,
+    ) -> Dict[str, Any]:
+        manifest = _load_example_manifest()
+        events, ci_records, deploy_records = self._build_run(manifest, quota_fallback_kind="pre_submit")
+        failed = next(
+            ev for ev in events if ev.get("graph") == "w4-t02" and ev.get("type") == "dispatch_failed"
+        )
+        for key, value in (("lane", failed_lane), ("placement", failed_placement)):
+            if value is None:
+                failed.pop(key, None)
+            else:
+                failed[key] = value
+        submit = next(
+            ev
+            for ev in events
+            if ev.get("graph") == "w4-t02" and ev.get("type") == "submit" and ev.get("node") == failed["node"]
+        )
+        if submit_lane is not None:
+            submit["lane"] = submit_lane
+        if drop_submit_placement:
+            submit.pop("placement", None)
+        elif submit_placement is not None:
+            submit["placement"] = submit_placement
+        ledger_path = self._write_ledger(name, events)
+        report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        return report["invariants"]["I5"]
+
+    def test_i5_rejects_presubmit_quota_retry_on_same_canonical_plane_other_lane(self) -> None:
+        i5 = self._presubmit_quota_i5(
+            "i5-presubmit-same-plane-other-lane.jsonl",
+            failed_lane="claude-a",
+            failed_placement="claude_cloud",
+            submit_lane="claude-b",
+            submit_placement="claude-cloud",
+        )
+        self.assertFalse(i5["passed"], i5)
+        self.assertEqual(i5["reason"], "missing_zero_quota_fallback")
+        self.assertEqual(i5["evidence"]["zero_quota_fallbacks"], [])
+
+    def test_i5_rejects_presubmit_quota_retry_on_uncanonical_or_missing_placement(self) -> None:
+        for label, kwargs in (
+            ("uncanonical", {"submit_placement": "mystery-host"}),
+            ("missing", {"drop_submit_placement": True}),
+        ):
+            with self.subTest(submit_placement=label):
+                i5 = self._presubmit_quota_i5(
+                    f"i5-presubmit-{label}-placement.jsonl",
+                    submit_lane="lane-other",
+                    **kwargs,
+                )
+                self.assertFalse(i5["passed"], i5)
+                self.assertEqual(i5["reason"], "missing_zero_quota_fallback")
+                self.assertEqual(i5["evidence"]["zero_quota_fallbacks"], [])
+
+    def test_i5_accepts_presubmit_quota_retry_on_other_canonical_plane(self) -> None:
+        i5 = self._presubmit_quota_i5(
+            "i5-presubmit-other-plane.jsonl",
+            failed_lane="claude-a",
+            failed_placement="claude_cloud",
+            submit_lane="agy-a",
+            submit_placement="agy_cloud",
+        )
+        self.assertTrue(i5["passed"], i5)
+        fallback = i5["evidence"]["zero_quota_fallbacks"][0]
+        self.assertEqual(fallback["kind"], "pre_submit_quota_fallback")
+        self.assertEqual(fallback["failed_placement"], "claude_cloud")
+        self.assertEqual(fallback["fallback_placement"], "agy_cloud")
+
+    def test_i5_accepts_legacy_presubmit_quota_retry_on_other_lane_without_placement(self) -> None:
+        i5 = self._presubmit_quota_i5(
+            "i5-presubmit-legacy-other-lane.jsonl",
+            failed_lane="claude-a",
+            failed_placement=None,
+            submit_lane="claude-b",
+            submit_placement="claude_cloud",
+        )
+        self.assertTrue(i5["passed"], i5)
+        fallback = i5["evidence"]["zero_quota_fallbacks"][0]
+        self.assertEqual(fallback["kind"], "pre_submit_quota_fallback")
+        self.assertIsNone(fallback["failed_placement"])
+        self.assertEqual(fallback["fallback_lane"], "claude-b")
+
     def test_i5_fails_on_route_exclusion_without_timestamp(self) -> None:
         manifest = _load_example_manifest()
         events, ci, deploy = self._build_run(manifest, quota_fallback_kind="route_excluded")
