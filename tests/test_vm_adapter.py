@@ -1414,6 +1414,50 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
                 ".", base_sha="base", head_sha="head", owned_files=None, env={}, timeout=1, git_cmd="git")
         self.assertEqual(result.reason, "forbidden_git_path")
 
+    def test_build_vm_task_id_rejects_huge_attempt_and_fence_before_formatting(self):
+        expected = "attempt/fence suffix exceeds MAX_VM_TASK_ID_LEN"
+        huge = 10**5000
+        cases = (
+            {"attempt": huge, "fence": 1},
+            {"attempt": 1, "fence": huge},
+            {"attempt": huge, "fence": huge},
+        )
+        for kwargs in cases:
+            with self.subTest(kwargs={k: ("huge" if v is huge else v) for k, v in kwargs.items()}):
+                # Fail red if the int is ever decimal-formatted: any str(int) call
+                # beyond this tiny limit raises a different ValueError message.
+                original_limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else None
+                if original_limit is not None:
+                    sys.set_int_max_str_digits(640)
+                try:
+                    with self.assertRaises(ValueError) as ctx:
+                        vm_adapter.build_vm_task_id("task", **kwargs)
+                finally:
+                    if original_limit is not None:
+                        sys.set_int_max_str_digits(original_limit)
+                self.assertEqual(str(ctx.exception), expected)
+
+    def test_build_vm_task_id_boundary_values_format_deterministically(self):
+        limit = vm_adapter.MAX_VM_TASK_ID_LEN
+        max_digits = limit - 6  # "-a" + "-f" + at least one digit for the other field
+        largest = 10**max_digits - 1
+        for kwargs in ({"attempt": largest, "fence": 1}, {"attempt": 1, "fence": largest}):
+            with self.subTest(kwargs=kwargs):
+                first = vm_adapter.build_vm_task_id("t", **kwargs)
+                self.assertEqual(first, vm_adapter.build_vm_task_id("t", **kwargs))
+                self.assertLessEqual(len(first), limit)
+                self.assertTrue(first.endswith(f"-a{kwargs['attempt']}-f{kwargs['fence']}"))
+        # Smallest values that no longer fit keep the existing error semantics.
+        for kwargs in ({"attempt": largest + 1, "fence": 1}, {"attempt": 1, "fence": largest + 1},
+                       {"attempt": 10**20, "fence": 10**22}):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, "attempt/fence suffix exceeds MAX_VM_TASK_ID_LEN"):
+                    vm_adapter.build_vm_task_id("t", **kwargs)
+        # A suffix that fits but squeezes the task digest keeps its distinct error.
+        with self.assertRaisesRegex(ValueError, "insufficient room for task digest"):
+            vm_adapter.build_vm_task_id("x" * 60, attempt=10**20, fence=10**11)
+        self.assertEqual(vm_adapter.build_vm_task_id("task", attempt=3, fence=7), "task-a3-f7")
+
     def test_vm_suitability_filter_refuses_shell_and_test_heavy_tasks_with_typed_reason(self):
         from workro.lane_contract import Attempt
         from workro.vm_adapter import (
