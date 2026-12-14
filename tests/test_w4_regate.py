@@ -679,6 +679,9 @@ class W4RealEntrypointTests(unittest.TestCase):
         driver_env["PYTHONPATH"] = str(SRC_DIR)
         driver_env["FAKE_DISPATCH_MODE"] = "ok"
         driver_env["FAKE_LOG"] = str(tmp / "fake-dispatch.log")
+        # Hermetic fake-Orca harness sets synthetic Orca session values consistently with other driver e2e suites.
+        driver_env["ORCA_AGENT_SESSION_ID"] = "synthetic-w4-session"
+        driver_env["ORCA_AGENT_SESSION_SPAWN_TOKEN"] = "synthetic-w4-token"
         proc = subprocess.run(
             [str(DRIVER), *specs, "--repo", REPO_KEY, "--data-level", "normal", "--state-dir", str(state_dir),
              "--run-id", RUN_ID, "--poll-interval", "0.03", "--timeout", "240", "--base-sha", base, "--risk", "small"],

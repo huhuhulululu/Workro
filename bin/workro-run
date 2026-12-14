@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 from workro.accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, write_json  # noqa: E402
-from workro import accept, automerge, dispatch, exec_local, ledger, plan_check, policy, remote_dispatch, route, scheduler, scopecheck  # noqa: E402
+from workro import accept, automerge, cli, dispatch, exec_local, ledger, plan_check, policy, remote_dispatch, route, scheduler, scopecheck  # noqa: E402
 _task = local()
 _merge_stop = Event()
 REVIEW_BUDGET_S = 12 * 60
@@ -59,6 +59,7 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         fail(f"{step} failed (rc={p.returncode}): {detail}", fmt_cmd(nxt, cfg_dir), p.returncode)
     return doc if doc else fail(f"{step} returned invalid JSON", fmt_cmd(cmd, cfg_dir))
 def preflight(cfg_dir, repo, verify, env, **kwargs):
+    if orca_env_err := cli.orca_session_env_error(cfg_dir, env): fail(f"preflight: {orca_env_err}")
     orca_cmd, git_cmd, checkout, push_url, credential = plan_check.preflight_checkout(
         cfg_dir, repo, env, **kwargs, run_ok=run_ok, fail=fail)
     return orca_cmd, git_cmd, checkout, push_url, verify, credential, None
@@ -73,7 +74,6 @@ def run_policy_document(cfg_dir, repo, verify):
             fail("preflight: invalid accept-policy.json repository mapping")
         entry.update(repo=repo, verify_commands=verify)
     return ap
-
 
 def policy_commands(doc, repo):
     _, error, _ = accept._extract_trusted_verify_commands(doc, expected_repo=repo)
@@ -142,7 +142,7 @@ def main(argv: list[str] | None = None) -> None:
     if a.task_file or a.allowed_file or a.title or a.verify:
         p.error("--task-spec cannot be combined with single-task input flags")
     try:
-        result = plan_check.run_task_specs(a, raw_argv, levels, Path(__file__).resolve(), run_task, ThreadPoolExecutor, run_json)
+        result = cli.run_task_specs_preflighted(a, raw_argv, levels, Path(__file__).resolve(), run_task, ThreadPoolExecutor, run_json, os.environ)
     except (OSError, ValueError, exec_local.ExecLocalError) as exc:
         fail(str(exc))
     raise SystemExit(0 if result else 1)
@@ -266,7 +266,7 @@ def _run_task(a, raw_argv, batch):
                 if not nxt.get("claimable") or nxt.get("node") != nid:
                     fail(f"next did not claim {nid}: {nxt}", fmt_cmd(st_cmd, cfg_dir))
                 attempt, rt_ev = int(nxt.get("attempt") or 1), {}
-            failed_set, impl_pl = (dispatch.failed_lanes(evs, nid, attempt, fence=int(evs[ci].get("fence") or 0)) if active_claim else set()), (getattr(a, "implement_placement", None) if nid == impl_id else None)
+            failed_set, impl_pl = (cli.failed_lanes_after_submit(evs, nid, attempt, fence=int(evs[ci].get("fence") or 0)) if active_claim else set()), (getattr(a, "implement_placement", None) if nid == impl_id else None)
             decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
             overrides = [*(["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if feedback and nid == impl_id else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
             batch_writer = batch and not is_review
@@ -299,7 +299,7 @@ def _run_task(a, raw_argv, batch):
             if disp.get("status") != "submitted":
                 fail(f"non-local placement {placement!r} did not complete during dispatch", fmt_cmd(st_cmd, cfg_dir))
             p = sh([*base, "collect", nid], env); col = parse_json(p.stdout)
-            if p.returncode == 0 and col.get("status") == "completed": return placement
+            if (p.returncode == 0 and col.get("status") == "completed") or (not is_review and col.get("reason") == "already_collected" and cli.reusable_collected_receipt(ledger.Ledger(sd).read_events(), nid, disp.get("dispatch_id"))): return placement
             collected_reason = col.get("reason")
             if is_review and col.get("status") == "failed" and isinstance(collected_reason, str):
                 accept.check_remote_review_binding(history, nid, collected_reason, cfg_dir, review_time_left)

@@ -3123,5 +3123,165 @@ class PlanCheckAliasTests(unittest.TestCase):
         self.assertEqual(rows[0]["error"], "the following arguments are required: handover_id")
 
 
+class CliDriverHelperTests(unittest.TestCase):
+    def test_orca_session_env_error_only_for_live_worker_start_lanes(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(cli.orca_session_env_error(tmp, {}))  # no lanes.json
+            lane = {"id": "l1", "placement": "local", "status": "live", "entry": "orca orchestration worker-start"}
+            full = {"ORCA_AGENT_SESSION_ID": "synthetic-id", "ORCA_AGENT_SESSION_SPAWN_TOKEN": "synthetic-token"}
+            orca = {"command": "orca", "environment": "remote-a-env", "agents": ["grok"],
+                    "repo_selectors": {"example/repo": "id:proj-1"}, "worker_identity": {"name": "Workro", "email": "workro@localhost"}}
+            remote = {**lane, "entry": "remote-dispatch.sh", "placement": "remote-a"}
+            for lanes, env, missing, orca_enabled in (
+                ([lane], {}, "ORCA_AGENT_SESSION_ID, ORCA_AGENT_SESSION_SPAWN_TOKEN", None),
+                ([lane], {**full, "ORCA_AGENT_SESSION_SPAWN_TOKEN": "  "}, "ORCA_AGENT_SESSION_SPAWN_TOKEN", None),
+                ([remote], {"ORCA_AGENT_SESSION_SPAWN_TOKEN": "x"}, "ORCA_AGENT_SESSION_ID", True),
+                ([remote], {}, None, False),  # remote-a refuses before worker-start while Orca is disabled
+                ([remote], {}, None, None),
+                ([lane], full, None, None),
+                ([{**lane, "status": "stopped"}], {}, None, None),
+                ([{**lane, "entry": "claude --cloud", "placement": "claude_cloud"}], {}, None, None),
+            ):
+                with self.subTest(lanes=lanes, env=sorted(env), orca_enabled=orca_enabled):
+                    Path(tmp, "lanes.json").write_text(json.dumps({"lanes": lanes}), encoding="utf-8")
+                    Path(tmp, "local-exec.json").unlink(missing_ok=True)
+                    if orca_enabled is not None:
+                        Path(tmp, "local-exec.json").write_text(json.dumps({"orca": {**orca, "enabled": orca_enabled}}), encoding="utf-8")
+                    err = cli.orca_session_env_error(tmp, env)
+                    if missing is None:
+                        self.assertIsNone(err)
+                    else:
+                        self.assertEqual(err, f"orca_session_env_missing ({missing} unset; live Orca worker-start lanes: l1)")
+                        self.assertNotIn("synthetic", err)
+
+    def test_orca_session_env_error_skips_synthetic_orca_stubs_but_fails_closed_for_real_commands(self):
+        import stat
+        import tempfile
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(os.path.realpath(raw_tmp))
+            cfg = tmp / "cfg"
+            cfg.mkdir()
+            stub_bin = tmp / "bin"
+            stub_bin.mkdir()
+            local_lane = {"id": "local_audit", "placement": "local", "status": "live", "entry": "orca orchestration worker-start"}
+            remote_lane = {"id": "codex-remote", "placement": "remote-a", "status": "live", "entry": "orca orchestration worker-start"}
+            orca_doc = {"enabled": True, "command": "orca", "environment": "remote-a-env", "agents": ["codex"],
+                        "repo_selectors": {"example/repo": "id:proj-1"}, "worker_identity": {"name": "Workro", "email": "workro@localhost"}}
+            (cfg / "lanes.json").write_text(json.dumps({"lanes": [local_lane, remote_lane]}), encoding="utf-8")
+            (cfg / "local-exec.json").write_text(json.dumps({"entries": {"orca_cmd": "orca"}, "orca": orca_doc}), encoding="utf-8")
+            orca_bin = stub_bin / "orca"
+            env = {"PATH": str(stub_bin)}
+            for label, body, expect_error in (
+                ("orca_probe_stub", f"#!{sys.executable}\nfrom workro import orca_probe\n", False),
+                ("tests_module_stub", f"#!{sys.executable}\nfrom tests import test_w4_regate as mod\n", False),
+                ("shell_wrapper", "#!/bin/sh\nexit 0\n", True),
+                ("non_stub_python", f"#!{sys.executable}\nimport sys\nsys.exit(0)\n", True),
+                ("binary_bytes", None, True),
+            ):
+                with self.subTest(case=label):
+                    if body is None:
+                        orca_bin.write_bytes(b"\x7fELF\x00\x00\x00\x00")
+                    else:
+                        orca_bin.write_text(body, encoding="utf-8")
+                    orca_bin.chmod(orca_bin.stat().st_mode | stat.S_IXUSR)
+                    err = cli.orca_session_env_error(cfg, env)
+                    if expect_error:
+                        self.assertEqual(
+                            err,
+                            "orca_session_env_missing (ORCA_AGENT_SESSION_ID, ORCA_AGENT_SESSION_SPAWN_TOKEN unset; "
+                            "live Orca worker-start lanes: local_audit, codex-remote)",
+                        )
+                    else:
+                        self.assertIsNone(err)
+            orca_bin.unlink()
+            self.assertIsNotNone(cli.orca_session_env_error(cfg, env))
+
+    def test_orca_session_env_required_names_exact_and_passes_with_both_set(self):
+        import tempfile
+        self.assertEqual(cli.ORCA_SESSION_ENV, ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN"))
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(os.path.realpath(raw_tmp))
+            lane = {"id": "l1", "placement": "local", "status": "live", "entry": "orca orchestration worker-start"}
+            (tmp / "lanes.json").write_text(json.dumps({"lanes": [lane]}), encoding="utf-8")
+            missing_token = {"ORCA_AGENT_SESSION_ID": "synthetic-id"}
+            self.assertEqual(
+                cli.orca_session_env_error(tmp, missing_token),
+                "orca_session_env_missing (ORCA_AGENT_SESSION_SPAWN_TOKEN unset; live Orca worker-start lanes: l1)",
+            )
+            valid = {"ORCA_AGENT_SESSION_ID": "synthetic-id", "ORCA_AGENT_SESSION_SPAWN_TOKEN": "synthetic-token"}
+            self.assertIsNone(cli.orca_session_env_error(tmp, valid))
+
+    def test_reusable_collected_receipt_requires_bound_verified_completion(self):
+        submit = {"type": "submit", "node": "n1", "status": "submitted", "state": "submitted", "attempt": 1, "fence": 1, "sample_ref": "term-1"}
+        done = {"type": "receipt", "node": "n1", "status": "completed", "state": "completed", "reason": "pushed",
+                "exit_code": 0, "attempt": 1, "fence": 1, "sample_ref": "term-1", "commit": "c" * 40}
+        self.assertEqual(cli.reusable_collected_receipt([submit, done], "n1", "term-1"), done)
+        self.assertEqual(cli.reusable_collected_receipt([submit, done], "n1"), done)
+        for label, events, dispatch_id in (
+            ("other_dispatch", [submit, done], "term-2"),
+            ("no_receipt", [submit], "term-1"),
+            ("failed", [submit, {**done, "status": "failed", "state": "failed", "exit_code": 1}], "term-1"),
+            ("unbound_attempt", [submit, {**done, "attempt": 2}], "term-1"),
+            ("no_commit", [submit, {k: v for k, v in done.items() if k != "commit"}], "term-1"),
+            ("rejected", [submit, done, {"type": "reject", "node": "n1", "attempt": 1, "fence": 1}], "term-1"),
+            ("unknown", [submit, done, {"type": "unknown_submitted", "node": "n1"}], "term-1"),
+        ):
+            with self.subTest(label):
+                self.assertIsNone(cli.reusable_collected_receipt(events, "n1", dispatch_id))
+
+
+class SingleLaneReviewPreSubmitRetryTests(CliFlowMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        from tests._helpers_remote_dispatch import install_agy_orca_stub
+        install_agy_orca_stub(self)
+
+    def _claimed_review(self):
+        self.intake_plan_claim(item_ref="writer-1", owned_files=["src/app.py"])
+        history = Ledger(self.state)
+        claim = next(ev for ev in reversed(history.read_events()) if ev.get("type") == "claim" and ev.get("node") == "writer-1")
+        common = {"node": "writer-1", "attempt": claim["attempt"], "fence": claim["fence"], "timestamp": 10, "placement": "local", "family": "openai", "model": "gpt-5.4", "sample_ref": "ctx_writer1", "node_type": "implement"}
+        history.append_many([
+            {"type": "submit", "status": "submitted", "state": "submitted", **common},
+            {"type": "receipt", "status": "completed", "state": "completed", "exit_code": 0, "commit": self.base_sha, **common},
+        ])
+        review = {
+            "item_ref": "rev-1", "repo": self.REPO, "acceptance": ["review passes"], "data_level": "normal",
+            "risk_tier": "small", "handed_at": "2026-12-10T01:00:00Z", "kind": "review", "base_sha": self.base_sha,
+            "writer_node": {"id": "writer-1", "type": "implement", "risk": "small", "actual_family": "openai", "mainline": "writer-1"},
+        }
+        self.handover_file.write_text(json.dumps(review), encoding="utf-8")
+        self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+        self.assertEqual(self.invoke("plan", "rev-1")[0], 0)
+        nxt = self.invoke("next")[1][0]
+        self.assertEqual((nxt.get("claimable"), nxt.get("node")), (True, "rev-1"), nxt)
+        return history, nxt
+
+    def _fail_and_reroute(self, history, nxt, *, sample_ref):
+        bound = {"node": "rev-1", "attempt": nxt["attempt"], "fence": nxt["fence"], "timestamp": 20, "lane": "local_audit", "placement": "local",
+                 "family": "anthropic", "model": "claude-sonnet-4-6", "node_type": "review", "reason": "orca_submit_unknown", "exit_code": 1,
+                 **({"sample_ref": sample_ref} if sample_ref else {})}
+        # Orca worker-start refused: the attempt ends with a submit_not_started receipt and a failed receipt.
+        history.append_many([
+            {"type": "receipt", "status": "submit_not_started", "state": "before_submit_point", **bound},
+            {"type": "receipt", "status": "failed", "state": "failed", **bound},
+        ])
+        return self.route_node("rev-1")
+
+    def test_single_lane_review_pre_submit_failure_retries_same_lane(self):
+        history, nxt = self._claimed_review()
+        code, rows, _ = self._fail_and_reroute(history, nxt, sample_ref=None)
+        self.assertEqual(code, 0, rows)
+        self.assertEqual(rows[0]["decision"]["lane_id"], "local_audit", rows)
+        self.assertFalse(any(ev.get("type") == "unknown_submitted" and ev.get("node") == "rev-1" for ev in history.read_events()))
+
+    def test_single_lane_review_failure_with_dispatch_id_still_burns_lane(self):
+        history, nxt = self._claimed_review()
+        code, rows, _ = self._fail_and_reroute(history, nxt, sample_ref="ctx_revdead")
+        self.assertEqual(code, 1, rows)
+        self.assertEqual((rows[0].get("status"), rows[0].get("reason")), ("needs_human", "needs_human: no_eligible_review_lane"), rows)
+
+
 if __name__ == "__main__":
     unittest.main()
