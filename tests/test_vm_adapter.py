@@ -1414,6 +1414,45 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
                 ".", base_sha="base", head_sha="head", owned_files=None, env={}, timeout=1, git_cmd="git")
         self.assertEqual(result.reason, "forbidden_git_path")
 
+    def test_build_vm_task_id_refuses_huge_attempt_and_fence_before_formatting(self):
+        huge = 10**5000
+        for kwargs in ({"attempt": huge}, {"attempt": 1, "fence": huge}, {"attempt": huge, "fence": huge}):
+            with self.subTest(kwargs=sorted(kwargs)):
+                # Must be the deterministic bound error, not CPython's int-to-str digit limit.
+                with self.assertRaisesRegex(ValueError, "^attempt/fence suffix exceeds MAX_VM_TASK_ID_LEN$"):
+                    vm_adapter.build_vm_task_id("task", **kwargs)
+        # First value whose digit count can never fit, regardless of the other value.
+        max_digits = vm_adapter.MAX_VM_TASK_ID_LEN - 6
+        with self.assertRaisesRegex(ValueError, "exceeds MAX_VM_TASK_ID_LEN"):
+            vm_adapter.build_vm_task_id("task", attempt=10**max_digits, fence=1)
+        with self.assertRaisesRegex(ValueError, "exceeds MAX_VM_TASK_ID_LEN"):
+            vm_adapter.build_vm_task_id("task", attempt=1, fence=10**max_digits)
+
+    def test_build_vm_task_id_near_fitting_boundary_formats_deterministically(self):
+        max_len = vm_adapter.MAX_VM_TASK_ID_LEN
+        max_digits = max_len - 6
+        largest = 10**max_digits - 1
+        # Largest single value under the bound still reaches the pre-existing length checks.
+        with self.assertRaisesRegex(ValueError, "exceeds MAX_VM_TASK_ID_LEN"):
+            vm_adapter.build_vm_task_id("t", attempt=largest, fence=10)
+        with self.assertRaisesRegex(ValueError, "insufficient room for task digest"):
+            vm_adapter.build_vm_task_id("tt", attempt=largest, fence=9)
+        with self.assertRaisesRegex(ValueError, "insufficient room for task digest"):
+            vm_adapter.build_vm_task_id("tt", attempt=10**(max_digits - 1), fence=9)
+        # Largest combined values that still fit alongside a 12-char digest.
+        digit_budget = max_len - 4 - 12
+        attempt = 10**(digit_budget - 1) - 1
+        out = vm_adapter.build_vm_task_id("task", attempt=attempt, fence=9)
+        self.assertEqual(out, vm_adapter.build_vm_task_id("task", attempt=attempt, fence=9))
+        self.assertLessEqual(len(out), max_len)
+        self.assertTrue(out.endswith(f"-a{attempt}-f9"))
+        # A short task id with small values is returned verbatim with the suffix.
+        self.assertEqual(vm_adapter.build_vm_task_id("task", attempt=3, fence=7), "task-a3-f7")
+        a = 10**(max_len - len("task") - len("-a-f9")) - 1
+        exact = vm_adapter.build_vm_task_id("task", attempt=a, fence=9)
+        self.assertEqual(exact, f"task-a{a}-f9")
+        self.assertEqual(len(exact), max_len)
+
     def test_vm_suitability_filter_refuses_shell_and_test_heavy_tasks_with_typed_reason(self):
         from workro.lane_contract import Attempt
         from workro.vm_adapter import (
