@@ -1027,6 +1027,59 @@ def observe_pr_ci_run(
         sleeper(min(float(poll_interval_s), remaining))
 
 
+def merge_and_record_ci(
+    automerge_mod: Any,
+    config_path: str,
+    repo: str,
+    base_branch: str,
+    branch: Any,
+    base_sha: str,
+    tip: str,
+    pr_url: str,
+    pr_number: Optional[int],
+    risk: str,
+    git_cmd: str,
+    push_url: str,
+    env: Mapping[str, str],
+    remote_options: Any,
+    stop: Any,
+    *,
+    ledger: Any,
+    node: str,
+    on_ci_complete: Optional[Callable[[Dict[str, Any]], None]] = None,
+    timeout_s: float = DEFAULT_PR_CI_WAIT_S,
+    poll_interval_s: float = DEFAULT_PR_CI_POLL_S,
+) -> Optional[str]:
+    """Run auto-merge when enabled, or observe GitHub Actions CI when auto-merge is off."""
+    ci_recorded = False
+
+    def _record(record: Dict[str, Any]) -> None:
+        nonlocal ci_recorded
+        assert on_ci_complete is not None
+        on_ci_complete(record)
+        ci_recorded = True
+
+    reason = automerge_mod.merge_if_enabled(
+        config_path, repo, base_branch, branch, base_sha, tip, pr_url, risk,
+        git_cmd, push_url, env, remote_options, stop,
+        ledger=ledger, node=node, on_ci_complete=_record if on_ci_complete is not None else None,
+    )
+    if reason:
+        return reason
+    if on_ci_complete is not None and not ci_recorded:
+        observe_pr_ci_run(
+            repo=repo,
+            head_sha=tip,
+            pr_number=pr_number,
+            pr_url=pr_url,
+            on_ci_complete=_record,
+            env=env,
+            timeout_s=min(DEFAULT_PR_CI_WAIT_S, float(timeout_s)),
+            poll_interval_s=min(DEFAULT_PR_CI_POLL_S, float(poll_interval_s)),
+        )
+    return None
+
+
 def git_remote_opts(push_url: str, push_cred, env, tmp_dir: str, forbidden: tuple[str, ...]) -> tuple[list[str], dict[str, str], str | None]:
     from workro import accept
 
