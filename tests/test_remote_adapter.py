@@ -275,6 +275,73 @@ class TestNoShellEnvAllowlistAndOutputCap(unittest.TestCase):
             self.assertFalse(w_res.can_redispatch)
 
 
+class TestTimeoutValidation(unittest.TestCase):
+    def test_validate_timeout_accepts_bounded_values_and_returns_float(self) -> None:
+        self.assertEqual(ra.MAX_TIMEOUT_S, 86400.0)
+        for value, want in ((1, 1.0), (0.5, 0.5), (60, 60.0), (ra.MAX_TIMEOUT_S, 86400.0), (86400, 86400.0)):
+            with self.subTest(value=value):
+                got = ra.validate_timeout(value)
+                self.assertIs(type(got), float)
+                self.assertEqual(got, want)
+
+    def test_validate_timeout_rejects_unsafe_values_with_value_error(self) -> None:
+        bad = (
+            True, False, None, "5", b"5", [5], 0, 0.0, -1, -0.5,
+            float("nan"), float("inf"), float("-inf"),
+            10**400, -10**400, 1e300, ra.MAX_TIMEOUT_S + 1, 86401,
+        )
+        for value in bad:
+            with self.subTest(value=repr(value)[:40]):
+                with self.assertRaises(ValueError) as cm:
+                    ra.validate_timeout(value)
+                self.assertEqual(str(cm.exception), "timeout must be a positive finite number")
+
+    def test_validate_timeout_custom_max_timeout_s(self) -> None:
+        self.assertEqual(ra.validate_timeout(5, max_timeout_s=5), 5.0)
+        self.assertEqual(ra.validate_timeout(2.5, max_timeout_s=10.0), 2.5)
+        self.assertEqual(ra.validate_timeout(1e300, max_timeout_s=1e301), 1e300)
+        for value, bound in ((5.01, 5), (6, 5.0), (10**400, 10.0), (ra.MAX_TIMEOUT_S, 60.0)):
+            with self.subTest(value=repr(value)[:40], bound=bound):
+                with self.assertRaises(ValueError):
+                    ra.validate_timeout(value, max_timeout_s=bound)
+        for bound in (True, None, "10", 0, -1, float("nan"), float("inf"), 10**400):
+            with self.subTest(bound=repr(bound)[:40]):
+                with self.assertRaises(ValueError):
+                    ra.validate_timeout(1, max_timeout_s=bound)
+
+    def test_out_of_range_timeouts_fail_before_invoking_submit_or_watch_entry(self) -> None:
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            spec = _write_spec(root)
+            hdir = root / "handles"
+            calls = root / "calls.log"
+            entry = _write_script(root, "count-entry", f'echo 1 >> "{calls}"\nprintf \'{{"handle":"rem-t-1","status":"done"}}\\n\'')
+            for value in (10**400, -10**400, 1e300, ra.MAX_TIMEOUT_S + 1, float("nan"), True):
+                with self.subTest(value=repr(value)[:40]):
+                    with self.assertRaises(ValueError) as cm:
+                        ra.submit(entry, spec, hdir, task_id="task-timeout", timeout=value)
+                    self.assertEqual(str(cm.exception), "timeout must be a positive finite number")
+                    with self.assertRaises(ValueError):
+                        ra.watch(entry, "rem-t-1", hdir, timeout=value)
+            self.assertFalse(calls.exists())
+            self.assertFalse(hdir.exists())
+
+    def test_boundary_and_valid_timeouts_still_run_submit_and_watch(self) -> None:
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            spec = _write_spec(root)
+            hdir = root / "handles"
+            sub = _write_script(root, "ok-dispatch", 'printf \'{"handle":"%s"}\\n\' "$2"')
+            wat = _write_script(root, "ok-watch", 'printf \'{"status":"done"}\\n\'')
+            for i, value in enumerate((ra.MAX_TIMEOUT_S, 86400, 30, 12.5)):
+                with self.subTest(value=value):
+                    handle = f"rem-ok-{i}"
+                    res = ra.submit(sub, spec, hdir, args=[handle], task_id=f"task-ok-{i}", timeout=value)
+                    self.assertEqual((res.state, res.handle), ("accepted", handle))
+                    w = ra.watch(wat, handle, hdir, timeout=value)
+                    self.assertEqual(w.state, "done")
+
+
 class TestSubmitThreeStateMapping(unittest.TestCase):
     def test_accepted_strict_json_and_kv_outputs(self) -> None:
         with config_test_dir() as tmp:

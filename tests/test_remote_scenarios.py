@@ -219,5 +219,26 @@ class ScenarioWatchTimeoutReconcile(unittest.TestCase):
             self.assertEqual(rec["watch_state"], "needs_human")
 
 
+
+class ScenarioTimeoutBounds(unittest.TestCase):
+    """Overflowing or unbounded timeouts are rejected before any external entry runs."""
+
+    def test_scenario_overflowing_timeout_never_spawns_entry_and_leaves_retry_slot(self) -> None:
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            spec = _write_spec(root)
+            hdir = root / "handles"
+            calls = root / "calls.log"
+            entry = _write_script(root, "dispatch-cnt", f'echo 1 >> "{calls}"\nprintf \'{{"handle":"rem-sc-1"}}\\n\'')
+            for value in (10**400, 1e300, ra.MAX_TIMEOUT_S + 1):
+                with self.subTest(value=repr(value)[:40]):
+                    with self.assertRaises(ValueError):
+                        ra.submit(entry, spec, hdir, task_id="task-sc-timeout", timeout=value)
+            self.assertFalse(calls.exists())
+            res = ra.submit(entry, spec, hdir, task_id="task-sc-timeout", timeout=ra.MAX_TIMEOUT_S)
+            self.assertEqual((res.state, res.handle, res.invoked), ("accepted", "rem-sc-1", True))
+            self.assertEqual(len(calls.read_text(encoding="utf-8").splitlines()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
