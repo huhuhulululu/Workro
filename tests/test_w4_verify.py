@@ -1001,6 +1001,55 @@ class W4VerifyTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertEqual(report["invariants"]["I4"]["reason"], "unverified_inflight_worker")
 
+    def test_i4_rejects_dispatch_id_replayed_across_tasks(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci_records, deploy_records = self._build_run(manifest)
+        replayed = next(
+            ev["sample_ref"] for ev in events
+            if ev.get("graph") == "w4-t01" and ev.get("type") == "submit" and ev.get("node_type") == "implement"
+        )
+        for ev in events:
+            if (
+                ev.get("graph") == "w4-t02" and ev.get("node_type") == "implement"
+                and ev.get("type") in ("submit", "receipt") and ev.get("sample_ref") == "disp-w4-t02-1"
+            ):
+                ev["sample_ref"] = replayed
+        ledger_path = self._write_ledger("i4-cross-task-dispatch-replay.jsonl", events)
+
+        report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["invariants"]["I4"]["passed"])
+        self.assertEqual(report["invariants"]["I4"]["reason"], "invalid_worker_submit_binding")
+        self.assertEqual(report["invariants"]["I4"]["evidence"]["task_id"], "w4-t02")
+
+    def test_worker_intervals_enforce_global_dispatch_ids_but_allow_null_local_audit_refs(self) -> None:
+        def worker(tid: str, node: str, role: str, ref: Optional[str], plane: str, t0: float) -> List[Dict[str, Any]]:
+            base: Dict[str, Any] = {"graph": tid, "node": node, "node_type": role, "attempt": 1, "fence": 1,
+                                    "placement": plane}
+            if ref is not None:
+                base["sample_ref"] = ref
+            return [
+                {**base, "type": "submit", "status": "submitted", "timestamp": t0},
+                {**base, "type": "receipt", "status": "completed", "exit_code": 0, "timestamp": t0 + 5.0},
+            ]
+
+        def run(refs: Dict[str, Optional[str]]) -> Tuple[Any, Any, Any]:
+            events_by_task = {
+                tid: worker(tid, f"{tid}-impl", "implement", ref, "remote_a", 100.0)
+                + worker(tid, f"{tid}-review", "review", None, "local_audit", 110.0)
+                for tid, ref in refs.items()
+            }
+            return w4_verify._extract_verified_worker_intervals(list(refs), events_by_task)
+
+        intervals, err, detail = run({"t-a": "disp-a", "t-b": "disp-b"})
+        self.assertIsNone(err, detail)
+        self.assertEqual(len(intervals), 4)
+
+        intervals, err, detail = run({"t-a": "disp-shared", "t-b": "disp-shared"})
+        self.assertIsNone(intervals)
+        self.assertEqual(err, "invalid_worker_submit_binding")
+        self.assertEqual(detail, {"task_id": "t-b", "node": "t-b-impl"})
+
     def test_i4_fails_on_missing_declared_caps(self) -> None:
         manifest = _load_example_manifest()
         manifest.pop("caps")
