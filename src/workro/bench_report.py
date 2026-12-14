@@ -118,17 +118,24 @@ def _spend(events: Sequence[Mapping[str, Any]]) -> Any:
         return "unknown"
     return round(total, 6)
 
-def _configured_usage_snapshot(config_dir: Any) -> Optional[Mapping[str, Any]]:
-    """Gateway usage for an explicit config dir. None when that dir has no gateway source."""
+_NO_GATEWAY_CONFIG_ERRORS = frozenset({"missing_gateway_config", "missing_gateway_cmd"})
+
+def _configured_usage_snapshot(config_dir: Any) -> Any:
+    """Gateway usage for an explicit config dir. None when absent, 'unknown' when rejected or fetch fails."""
     try:
         loaded, err = load_gateway_snapshot_config(config_dir=config_dir)
-        if err or not loaded:
-            return None
+    except Exception:
+        return "unknown"
+    if loaded is None and isinstance(err, str) and err in _NO_GATEWAY_CONFIG_ERRORS:
+        return None
+    if err or not isinstance(loaded, Mapping) or not loaded:
+        return "unknown"
+    try:
         snap = fetch_snapshot(config_dir=config_dir)
     except Exception:
-        return None
+        return "unknown"
     if not isinstance(snap, dict):
-        return None
+        return "unknown"
     body = dict(snap)
     providers = loaded.get("subscription_providers")
     if isinstance(providers, (list, tuple)):
