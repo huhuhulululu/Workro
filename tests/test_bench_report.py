@@ -815,11 +815,13 @@ class BenchReportTests(unittest.TestCase):
                     json.dumps({"gateway_argv": ["/opt/workro-example/bin/gw"]}), encoding="utf-8",
                 )
                 unreadable_file.chmod(0o000)
-                self.addCleanup(lambda p=unreadable_file: p.chmod(0o600) if p.exists() else None)
-                unreadable_row = json.loads(
-                    render_bench_report(self.state, as_json=True, config_dir=str(unreadable_cfg)),
-                )["runs"][0]
-                self.assertEqual(unreadable_row["paid_spend"], "unknown")
+                try:
+                    unreadable_row = json.loads(
+                        render_bench_report(self.state, as_json=True, config_dir=str(unreadable_cfg)),
+                    )["runs"][0]
+                    self.assertEqual(unreadable_row["paid_spend"], "unknown")
+                finally:
+                    unreadable_file.chmod(0o600)
 
             # Unexpected loader error -> unknown.
             with patch("workro.bench_report.load_gateway_snapshot_config", side_effect=RuntimeError("boom")):
@@ -860,6 +862,18 @@ class BenchReportTests(unittest.TestCase):
             with patch("workro.bench_report.fetch_snapshot", return_value=bad_payload):
                 row = json.loads(render_bench_report(self.state, as_json=True, config_dir=str(cfg)))["runs"][0]
                 self.assertEqual(row["paid_spend"], "unknown", f"payload={bad_payload!r}")
+
+        # Real fetch_snapshot failing to execute a missing gateway binary also reports unknown.
+        missing_bin_cfg = Path(os.path.realpath(self.state)) / "missing-bin-gateway-cfg"
+        missing_bin_cfg.mkdir()
+        (missing_bin_cfg / "config.json").write_text(json.dumps({
+            "gateway_argv": [str(missing_bin_cfg / "nonexistent-gw")],
+            "gateway_subscription_providers": ["codex"],
+        }), encoding="utf-8")
+        missing_bin_row = json.loads(
+            render_bench_report(self.state, as_json=True, config_dir=str(missing_bin_cfg)),
+        )["runs"][0]
+        self.assertEqual(missing_bin_row["paid_spend"], "unknown")
 
     def test_explicit_config_dir_without_gateway_falls_back_to_receipts(self):
         self._paid_run()
