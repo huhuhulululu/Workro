@@ -122,7 +122,14 @@ elif args[:2] == ["terminal", "close"]:
     if path := os.environ.get("FAKE_ORCA_CLOSE_LOG"):
         with open(path, "a", encoding="utf-8") as log:
             log.write(f"{handle}\\n")
-    result = {"close": {"handle": handle, "ptyKilled": os.environ.get("FAKE_ORCA_STOP_UNCONFIRMED") != "1"}}
+    mode = os.environ.get("FAKE_ORCA_STOP_MODE", "")
+    if os.environ.get("FAKE_ORCA_STOP_UNCONFIRMED") == "1" or mode == "close_failed":
+        print(json.dumps({"ok": False, "error": {"code": "terminal_close_failed"}}))
+        sys.exit(1)
+    if mode == "stale":
+        print(json.dumps({"ok": False, "error": {"code": "terminal_handle_stale"}}))
+        sys.exit(1)
+    result = {"close": {"handle": handle, "ptyKilled": mode != "already_exited"}}
 else:
     sys.exit(2)
 print(json.dumps({"ok": True, "result": result}))

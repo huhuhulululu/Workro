@@ -919,6 +919,74 @@ class AgyCloudReviewStartsAtWriterTipTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(writer_argv[writer_argv.index("--base") + 1], self.base_sha)
         self.assertNotEqual(writer_argv[writer_argv.index("--base") + 1], tip)
 
+    def test_agy_cloud_review_spec_names_only_repo_root_verdict_and_final_steps(self) -> None:
+        import dataclasses
+        from workro import orca_remote, remote_dispatch
+
+        ledger, tip, _digest, _worker, now = self._prepare_agy_review_repo()
+        node = "rev-spec"
+        local_path = exec_local.verdict_path_for(ledger.state_dir, node, node, 1)
+        record = dataclasses.replace(
+            self._agy_review_record(node, task_id=node),
+            spec_text=f"Goal: Review synth/repo and write 5-key verdict json to {local_path}.\nAllowed files: src/app.py",
+        )
+        ledger.append({"type": "graph_accepted", "node": node, "writer_node_id": "writer"})
+        with patch.dict(os.environ, {"FAKE_LOG": str(self.root / "agy-review-spec.log")}):
+            execution = remote_dispatch.execute_remote(record, placement="agy_cloud", ledger=ledger,
+                                                       config_dir=self.config_dir, now=now)
+        self.assertEqual(execution.status, "submitted", execution)
+        spec = Path(execution.spec_file).read_text(encoding="utf-8")
+        self.assertNotIn(local_path, spec)
+        self.assertNotIn("verdicts/", spec)
+        self.assertNotIn(".verdict.json", spec)
+        self.assertIn(f"`{orca_remote.REVIEW_VERDICT_FILE}` at the repository root", spec)
+        self.assertGreater(spec.index("Final steps"), spec.index("Trusted verdict wrapper"))
+        final = spec[spec.index("Final steps"):spec.index("\n---\nmode: read-only")]
+        steps = (
+            f"Write only `{orca_remote.REVIEW_VERDICT_FILE}`",
+            f'`git add {orca_remote.REVIEW_VERDICT_FILE} && git commit -m "review verdict"`',
+            "Workro identity",
+            "`git status --short`",
+            "Push",
+            "done marker",
+        )
+        positions = [final.find(step) for step in steps]
+        self.assertTrue(all(p >= 0 for p in positions), (positions, final))
+        self.assertEqual(positions, sorted(positions), final)
+        self.assertTrue(final.rstrip().endswith("done marker."), final)
+
+    def test_agy_cloud_review_collect_confirms_stale_or_exited_terminal_and_releases(self) -> None:
+        from workro import dispatch, remote_dispatch, scheduler
+
+        ledger, _tip, _digest, _worker, now = self._prepare_agy_review_repo()
+        for mode, confirmed in (("stale", True), ("already_exited", True), ("close_failed", False)):
+            with self.subTest(mode=mode):
+                node = f"rev-stop-{mode.replace('_', '-')}"
+                close_log = self.root / f"{node}-close"
+                env = {"FAKE_LOG": str(self.root / f"{node}.log"), "FAKE_TERMINAL": f"term-{node}",
+                       "FAKE_WAIT_RC": "20", "FAKE_WAIT_STDOUT": "", "FAKE_ORCA_CLOSE_LOG": str(close_log),
+                       "FAKE_ORCA_STOP_MODE": mode}
+                with patch.dict(os.environ, env):
+                    execution = self._submit_agy_review(ledger, node, now)
+                    before = len(ledger.read_events())
+                    res = remote_dispatch.collect_remote(execution, ledger=ledger, config_dir=self.config_dir)
+                events = ledger.read_events()
+                appended = [(e["type"], e.get("state"), e.get("status"), e.get("reason")) for e in events[before:]]
+                self.assertEqual(close_log.read_text(encoding="utf-8").split(), [execution.dispatch_id])
+                if confirmed:
+                    self.assertEqual((res.outcome, res.reason), ("failed", "orca_worker_stopped"))
+                    self.assertEqual(appended, [
+                        ("receipt", "failed", "failed", "orca_worker_stopped"),
+                        ("worker_release", "released", "stopped_and_released", "orca_worker_stopped"),
+                        ("release", None, "attempt_failed", "orca_worker_stopped"),
+                    ])
+                    submit, receipt, _ = dispatch.latest_node(events, node)
+                    self.assertTrue(scheduler.is_confirmed_released_failed_writer(
+                        receipt, submit, [e for e in events if e.get("node") == node]))
+                else:
+                    self.assertEqual((res.outcome, res.reason), ("failed", "agy_review_stop_unconfirmed"))
+                    self.assertEqual(appended, [("receipt", "retryable_failed", "backpressure", "agy_review_stop_unconfirmed")])
+
 
 if __name__ == "__main__":
     unittest.main()
