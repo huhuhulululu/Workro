@@ -71,9 +71,16 @@ _AGY_REPORT_RE = re.compile(r"够用的组：(?P<ok>[^（\n]+?)(?:（(?P<breakdo
 _AGY_BREAKDOWN_ITEM_RE = re.compile(r"^(?P<group>.+?)\s+(?P<word>确认够用|确认不够|未知)$")
 _AGY_WIN_RE = re.compile(r"^(?P<group>.+?)/(?P<win>5h|5 hours|weekly|7d|7 days)\s+(?P<val>\S+)$", re.I)
 _WIN_5H_RE = re.compile(r"(?:^|·)\s*(?:5\s*hours?|5h)\s+(\d+(?:\.\d+)?)%", re.I)
-_WIN_7D_RE = re.compile(r"(?:^|·)\s*(?:7\s*days?|weekly(?:\s*\([^)]*\))?|7d)\s+(\d+(?:\.\d+)?)%", re.I)
+# Only account-total 7d labels count; per-model sub-buckets such as `weekly (Fable)` never do.
+_WIN_7D_LABEL = (
+    r"(?:7\s*days?|7d|weekly(?:\s*\(\s*all\s+models\s*\))?"
+    r"|current\s+week\s*\(\s*all\s+models\s*\))\s*:?\s+"
+)
+_WIN_7D_RE = re.compile(r"(?:^|·)\s*" + _WIN_7D_LABEL + r"(\d+(?:\.\d+)?)%", re.I)
+# A per-model weekly sub-bucket is never the 7d reading, but an explicit 0% still fails closed as exhausted.
+_WIN_WEEKLY_SUBBUCKET_RE = re.compile(r"(?:^|·)\s*weekly\s*\([^)]*\)\s*:?\s+(\d+(?:\.\d+)?)%", re.I)
 _WIN_5H_SEG_RE = re.compile(r"^(?:5\s*hours?|5h)\s+(\S+)$", re.I)
-_WIN_7D_SEG_RE = re.compile(r"^(?:7\s*days?|weekly(?:\s*\([^)]*\))?|7d)\s+(\S+)$", re.I)
+_WIN_7D_SEG_RE = re.compile(r"^" + _WIN_7D_LABEL + r"(\S+)(?:\s+used)?$", re.I)
 _CURSOR_MODELS_RE = re.compile(r"(?:^|·)\s*Cursor\s+Models\s+(\S+)", re.I)
 _CURSOR_TOTAL_ZERO_RE = re.compile(r"(?:^|·)\s*Total\s+0(?:\.0+)?%(?:\s|$|·)", re.I)
 _BALANCE_RE = re.compile(r"余额\s*[≈=~:]?\s*([+-]?\$?\s*[+-]?\d+(?:,\d{3})*(?:\.\d+)?)")
@@ -724,6 +731,8 @@ def _has_zero_key_window(lane: str, detail: str, windows: Dict[str, Optional[Any
     if windows.get("5h") == 0 or windows.get("7d") == 0 or windows.get("cursor_models") == 0:
         return True
     if lane == "cursor" and _CURSOR_TOTAL_ZERO_RE.search(detail):
+        return True
+    if _min_pct(_WIN_WEEKLY_SUBBUCKET_RE, detail) == 0:
         return True
     cm = windows.get("cursor_models")
     if cm is None:

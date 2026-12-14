@@ -1,0 +1,4 @@
+实时余量（阈值 10%，生成于 2026-12-09T17:47:29Z）
+通道       账户      关键窗口剩余                                   状态     重置/恢复             来源
+claude   acct-s1   5 hours 70% · weekly (Fable) 100%          可用     12-12T00:00Z      实测/claude
+claude   acct-s2   5 hours 70% · weekly (Sonnet) 90% · weekly (Fable) 100% 可用     12-12T00:00Z      实测/claude
