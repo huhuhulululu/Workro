@@ -620,10 +620,33 @@ def _bind_agy_cloud_review(dispatch, events, ledger, config_dir, git_runner):
             dispatch.target_repo_key, writer_branch, tip, dispatch.base_sha,
             diff_sha256=diff_sha256, verdict_branch=branch,
         )
+        + "\n\n" + _agy_review_final_steps(branch)
         + "\n"
     )
     files = dispatch.owned_files if orca_remote.REVIEW_VERDICT_FILE in dispatch.owned_files else (*dispatch.owned_files, orca_remote.REVIEW_VERDICT_FILE)
-    return dataclasses.replace(dispatch, tip_sha=tip, branch=branch, diff_sha256=diff_sha256, owned_files=files), extra, None
+    spec_text = _agy_review_spec_text(dispatch.spec_text)
+    return dataclasses.replace(dispatch, tip_sha=tip, branch=branch, diff_sha256=diff_sha256, owned_files=files, spec_text=spec_text), extra, None
+
+
+# A local Workro state verdict path (<state>/verdicts/<task>/<node>/attempt-N.verdict.json) in a review spec.
+_LOCAL_VERDICT_PATH_RE = re.compile(r"[^\s`'\"]*verdicts/[^\s`'\"]+/attempt-\d+\.verdict\.json")
+
+
+def _agy_review_spec_text(spec_text: str) -> str:
+    """An agy-cloud reviewer delivers its verdict only via the repo-root file, never a local state path."""
+    return _LOCAL_VERDICT_PATH_RE.sub(f"`{orca_remote.REVIEW_VERDICT_FILE}` at the repository root", spec_text)
+
+
+def _agy_review_final_steps(branch: str) -> str:
+    vf = orca_remote.REVIEW_VERDICT_FILE
+    return "\n".join((
+        "Final steps (do these last, in this order):",
+        f"1. Write only `{vf}` at the repository root; do not create or change any other file.",
+        f'2. Run `git add {vf} && git commit -m "review verdict"` using the Workro identity already required above.',
+        "3. Confirm `git status --short` prints nothing; the verdict file must not be left untracked or uncommitted.",
+        f"4. Push as already instructed (`git push origin HEAD:refs/heads/{branch}`).",
+        "5. Then print the done marker.",
+    ))
 
 
 def _review_record_reason(execution, sub_ev, branch) -> Optional[str]:
@@ -898,10 +921,22 @@ def _create_agy_worktree(cfg, base, expected_digest, timeout, runner, *, rework_
 
 
 def _stop_agy_review(host, terminal, timeout, runner):
+    """True only when Orca positively reports the terminal gone.
+
+    Confirmed: ok=false with error.code terminal_handle_stale (already closed), or ok=true with
+    close.handle == terminal (ptyKilled true, or false for a pty that had already exited).
+    Every other reply, including other errors, stays unconfirmed.
+    """
     argv = ["orca", "terminal", "close", "--terminal", terminal, "--tab", "--json"]
     rc, stdout, _, err = _run_on_dispatch_host(host, argv, timeout, runner)
-    close = _orca_result(stdout).get("close") if rc == 0 and err is None else None
-    return isinstance(close, dict) and close.get("handle") == terminal and close.get("ptyKilled") is True
+    if err is not None:
+        return False
+    doc = exec_local._try_parse_json_obj(stdout or "")
+    if doc and doc.get("ok") is False:
+        error = doc.get("error")
+        return isinstance(error, dict) and error.get("code") == "terminal_handle_stale"
+    close = _orca_result(stdout).get("close") if rc == 0 else None
+    return isinstance(close, dict) and close.get("handle") == terminal
 
 
 def _remote_worktree_record_path(state_dir: str, task_id: str, node_id: str, attempt_id: int) -> str:
@@ -2211,8 +2246,10 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
                              == (execution.node_id, execution.attempt_id, term, execution.fence)
                              and ev.get("reason") == _AGY_REVIEW_STOP_UNCONFIRMED), None)
     host_args = ["--host", cfg["host"]] if cfg["host"] is not None else []
+    # Only an operator-configured stall window is forwarded; otherwise the script keeps its own default.
+    stall_args = ["--stall", str(max(1, int(cfg["stall_timeout_s"])))] if cfg.get("stall_timeout_s") is not None else []
     argv = [cfg["script"], "wait", *host_args, "--terminal", term, "--task", task, "--branch", br,
-            "--timeout", str(max(1, math.ceil(eff_t)))]
+            "--timeout", str(max(1, math.ceil(eff_t))), *stall_args]
     if any("\x00" in arg or exec_local._contains_secret_shape(arg) for arg in argv):
         return refuse("secret_in_argv")
     if pending_stop:

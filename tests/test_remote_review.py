@@ -342,6 +342,41 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
                 )
                 self.assertEqual(decision.get("lane_id"), "codex-local", decision)
 
+    def test_agy_review_stale_terminal_stop_lets_retry_start_attempt_two(self):
+        self.intake_plan_claim(item_ref="writer")
+        ledger, _tip, _digest, _worker, now = self._prepare_agy_review_repo()
+        node = "review-stale-terminal"
+        review = {
+            "item_ref": node, "repo": self.REPO, "acceptance": ["review passes"], "data_level": "normal",
+            "risk_tier": "small", "handed_at": "2026-12-10T01:00:00Z", "kind": "review", "base_sha": self.base_sha,
+            "writer_node": {"id": "writer", "type": "implement", "risk": "small", "actual_family": "xai", "mainline": "writer"},
+        }
+        self.handover_file.write_text(json.dumps(review), encoding="utf-8")
+        self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+        self.assertEqual(self.invoke("plan", node)[0], 0)
+        with patch.dict(os.environ, {"WORKRO_NEXT_NODE": node}):
+            first = self.invoke("next")[1][0]
+        self.assertEqual((first["node"], first["attempt"]), (node, 1))
+        close_log = self.root / f"{node}-close"
+        env = {"FAKE_LOG": str(self.root / f"{node}-dispatch"), "FAKE_WAIT_RC": "20", "FAKE_WAIT_STDOUT": "",
+               "FAKE_ORCA_CLOSE_LOG": str(close_log), "FAKE_TERMINAL": f"term-{node}", "FAKE_ORCA_STOP_MODE": "stale"}
+        with patch.dict(os.environ, env):
+            execution = remote_dispatch.execute_remote(
+                dataclasses.replace(self._agy_review_record(node), fence=first["fence"]),
+                placement="agy_cloud", ledger=ledger, config_dir=self.config_dir, now=now,
+            )
+            self.assertEqual(execution.status, "submitted", execution)
+            code, (result,), _ = self.invoke("collect", node)
+        self.assertEqual((code, result["status"], result["reason"]), (1, "failed", "orca_worker_stopped"), result)
+        self.assertEqual(close_log.read_text().splitlines(), [execution.dispatch_id])
+        events = ledger.read_events()
+        self.assertFalse(any(e.get("reason") == "agy_review_stop_unconfirmed" for e in events))
+        self.assertTrue(any(e["type"] == "worker_release" and e.get("node") == node and e["status"] == "stopped_and_released" for e in events))
+        self.assertTrue(any(e["type"] == "release" and e.get("node") == node and e["status"] == "attempt_failed" for e in events))
+        with patch.dict(os.environ, {"WORKRO_NEXT_NODE": node}):
+            retry = self.invoke("next")[1][0]
+        self.assertEqual((retry["node"], retry["attempt"]), (node, 2))
+
     def test_agy_review_refuses_when_submit_is_missing(self):
         self.bare_remote = self.root / "origin.git"
         self.worker_email = mail_address("workro-bot", "example.invalid")

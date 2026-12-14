@@ -6822,6 +6822,48 @@ class AgyCloudPermissionAndStallTests(CliFlowMixin, unittest.TestCase):
         # The terminal may still be running, so its worktree is kept with the slot.
         self.assertEqual(self.reap_mock.call_count, 0)
 
+    def _collect_wait_argv(self, **fields: Any) -> List[str]:
+        execution = self._dispatch()
+        if fields:
+            self._set_remote_dispatch(**fields)
+        env = {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": _SYNTH_COMMIT}
+        with patch.dict(os.environ, env, clear=False):
+            res = remote_dispatch.collect_remote(execution, ledger=Ledger(self.state))
+        self.assertEqual(res.outcome, "pushed", res)
+        waits = [c["argv"] for c in _parse_fake_log(self.fake_log) if c["argv"][:1] == ["wait"]]
+        self.assertEqual(len(waits), 1, waits)
+        return waits[0]
+
+    def test_wait_argv_passes_configured_stall_window_to_dispatch_script(self) -> None:
+        argv = self._collect_wait_argv(stall_timeout_s=120.7)
+        self.assertEqual(argv.count("--stall"), 1)
+        self.assertEqual(argv[argv.index("--stall") + 1], "120")
+
+    def test_wait_argv_omits_stall_when_not_configured(self) -> None:
+        argv = self._collect_wait_argv()
+        self.assertNotIn("--stall", argv)
+
+    def test_stop_agy_review_confirms_stale_handle_and_exited_pty_only(self) -> None:
+        term = "term-stop-1"
+        cases = (
+            (1, {"ok": False, "error": {"code": "terminal_handle_stale"}}, True),
+            (0, {"ok": False, "error": {"code": "terminal_handle_stale"}}, True),
+            (0, {"ok": True, "result": {"close": {"handle": term, "ptyKilled": True}}}, True),
+            (0, {"ok": True, "result": {"close": {"handle": term, "ptyKilled": False}}}, True),
+            (0, {"ok": True, "result": {"close": {"handle": "term-other", "ptyKilled": True}}}, False),
+            (0, {"ok": True, "result": {"close": "closed"}}, False),
+            (1, {"ok": True, "result": {"close": {"handle": term, "ptyKilled": True}}}, False),
+            (1, {"ok": False, "error": {"code": "terminal_close_failed"}}, False),
+            (1, {"ok": False, "error": "terminal_handle_stale"}, False),
+            (1, {"ok": False}, False),
+            (0, None, False),
+        )
+        for rc, doc, want in cases:
+            with self.subTest(rc=rc, doc=doc):
+                out = "" if doc is None else json.dumps(doc)
+                runner = lambda argv, **_kw: exec_local.CommandResult(rc, out, "")
+                self.assertIs(remote_dispatch._stop_agy_review(None, term, 5.0, runner), want)
+
 
 if __name__ == "__main__":
     unittest.main()
