@@ -1981,5 +1981,247 @@ class TestClaudeWeeklyTotalVsSubBucket(unittest.TestCase):
         self.assertEqual(row["state"], "exhausted")
 
 
+class TestClaudeUsageDirectProbe(ReadingsFixtureTest):
+    """Direct bounded Claude /usage probe fallback when summary leaves total 7d missing or unknown."""
+
+    NOW = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)
+    CLAUDE_ARGV = ["/opt/workro-example/bin/claude", "-p", "/usage", "--output-format", "json"]
+
+    def _write_config(self, doc):
+        (self.limits_path.parent / "config.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    def _remove_config(self):
+        cfg = self.limits_path.parent / "config.json"
+        if cfg.exists():
+            cfg.unlink()
+
+    def _snap(self, capacity_out, probe_runner, *, capacity_rc=0, now=None):
+        return readings.snapshot(
+            limits_path=self.limits_path,
+            now=self.NOW if now is None else now,
+            run_cmd=ps_runner(capacity_out=capacity_out, capacity_rc=capacity_rc),
+            claude_usage_runner=probe_runner,
+        )
+
+    def test_subbucket_only_summary_runs_one_probe_and_converts_used_to_remaining(self):
+        self._write_config({"claude_usage_argv": self.CLAUDE_ARGV})
+        probe_out = _fixture_text("claude_usage_probe.json")
+        calls = []
+
+        def fake_probe(argv, timeout_s, max_output_bytes, env):
+            calls.append({
+                "argv": list(argv),
+                "timeout_s": timeout_s,
+                "max_output_bytes": max_output_bytes,
+                "env": dict(env) if env is not None else None,
+            })
+            return 0, probe_out, None
+
+        with patch.dict(os.environ, {"WORKRO_AMBIENT_SECRET_TEST": "should-not-leak"}):
+            snap = self._snap(_fixture_text("claude_usage_subbucket_only.txt"), fake_probe)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["argv"], self.CLAUDE_ARGV)
+        self.assertGreater(calls[0]["timeout_s"], 0)
+        self.assertLessEqual(calls[0]["timeout_s"], 30.0)
+        self.assertGreater(calls[0]["max_output_bytes"], 0)
+        self.assertIsInstance(calls[0]["env"], dict)
+        self.assertIn("PATH", calls[0]["env"])
+        self.assertNotIn("WORKRO_AMBIENT_SECRET_TEST", calls[0]["env"])
+
+        by_acct = {row["account"]: row for row in snap["accounts"]}
+        for handle in ("acct-s1", "acct-s2"):
+            row = by_acct[handle]
+            self.assertEqual(row["windows"], {"5h": 70, "7d": 77}, handle)
+            self.assertEqual(row["state"], "enough", handle)
+            self.assertNotIn("capacity_unavailable", row, handle)
+
+        bound, err = readings.restrict_lane_accounts(
+            {"id": "claude-cloud", "account_ref": "acct-s1"},
+            snap["accounts"],
+            fresh=True,
+            now_dt=self.NOW,
+            capacity_fresh=snap["capacity_fresh"],
+        )
+        self.assertIsNone(err)
+        self.assertEqual(len(bound), 1)
+        self.assertEqual(bound[0]["windows"]["7d"], 77)
+
+    def test_probe_result_formats_boundary_values_and_unknown_summary_segment(self):
+        self._write_config({"claude_usage_argv": self.CLAUDE_ARGV})
+        subbucket_summary = _fixture_text("claude_usage_subbucket_only.txt")
+        cases = (
+            ("plain_line", "Current week (all models): 23% used", 77, "enough", None),
+            ("resets_only", "Current week (all models): 23% used · resets Dec 15, 3am (UTC)", 77, "enough", None),
+            ("zero_used", "Current week (all models): 0% used · day 1 of 7 · resets Dec 15", 100, "enough", None),
+            ("full_used", "Current week (all models): 100% used · day 7 of 7 · resets Dec 15", 0, "exhausted", "low_headroom"),
+            ("decimal_used", "Current week (all models): 23.5% used · resets Dec 15", 76.5, "enough", None),
+            ("low_headroom", "Current week (all models): 95% used · resets Dec 15", 5, "enough", "low_headroom"),
+        )
+        for label, result_text, exp_7d, exp_state, exp_unavail in cases:
+            with self.subTest(case=label):
+                payload = json.dumps({"type": "result", "is_error": False, "result": result_text})
+                snap = self._snap(subbucket_summary, lambda *a: (0, payload, None))
+                row = next(r for r in snap["accounts"] if r["account"] == "acct-s1")
+                self.assertEqual(row["windows"]["7d"], exp_7d)
+                self.assertEqual(row["state"], exp_state)
+                self.assertEqual(row.get("capacity_unavailable"), exp_unavail)
+
+        # Summary with explicit unknown 7d (`weekly -`) also recovers via probe.
+        dash_summary = (
+            "实时余量（阈值 10%，生成于 2026-12-09T17:47:29Z）\n"
+            "通道       账户      关键窗口剩余                状态     重置/恢复             来源\n"
+            "claude   acct-d1   5 hours 70% · weekly -      可用     12-12T00:00Z      实测/claude\n"
+        )
+        snap_dash = self._snap(dash_summary, lambda *a: (0, _fixture_text("claude_usage_probe.json"), None))
+        row_dash = snap_dash["accounts"][0]
+        self.assertEqual(row_dash["windows"], {"5h": 70, "7d": 77})
+        self.assertEqual(row_dash["state"], "enough")
+        self.assertNotIn("capacity_unavailable", row_dash)
+
+    def test_probe_without_all_models_line_keeps_7d_unknown(self):
+        self._write_config({"claude_usage_argv": self.CLAUDE_ARGV})
+        subbucket_summary = _fixture_text("claude_usage_subbucket_only.txt")
+        cases = (
+            ("subbuckets_only", "Current session: 30% used\nCurrent week (Fable): 10% used\nCurrent week (Sonnet): 5% used\n"),
+            ("session_only", "Current session: 30% used · resets 5pm\n"),
+            ("empty_result", ""),
+            ("remaining_not_used", "Current week (all models): 23% remaining · resets Dec 15\n"),
+            ("missing_sep_after_used", "Current week (all models): 23% usedresets Dec 15\n"),
+            ("conflicting_lines", "Current week (all models): 23% used\nCurrent week (all models): 40% used\n"),
+        )
+        for label, result_text in cases:
+            with self.subTest(case=label):
+                payload = json.dumps({"type": "result", "is_error": False, "result": result_text})
+                snap = self._snap(subbucket_summary, lambda *a: (0, payload, None))
+                for row in snap["accounts"]:
+                    self.assertIsNone(row["windows"]["7d"])
+                    self.assertEqual(row["state"], "unknown")
+                    self.assertEqual(row.get("capacity_unavailable"), "unknown")
+
+    def test_probe_timeout_nonzero_bad_json_out_of_range_and_oversized_keep_7d_unknown(self):
+        self._write_config({"claude_usage_argv": self.CLAUDE_ARGV})
+        subbucket_summary = _fixture_text("claude_usage_subbucket_only.txt")
+        valid_probe = _fixture_text("claude_usage_probe.json")
+
+        def raise_timeout(*_args):
+            raise subprocess.TimeoutExpired(cmd=self.CLAUDE_ARGV, timeout=30)
+
+        cases = (
+            ("timeout_err", lambda *a: (None, "", "timeout")),
+            ("timeout_exc", raise_timeout),
+            ("nonzero_rc", lambda *a: (1, valid_probe, None)),
+            ("bad_json", lambda *a: (0, "{not-json", None)),
+            ("non_dict_json", lambda *a: (0, "[]", None)),
+            ("missing_result", lambda *a: (0, '{"type":"result"}', None)),
+            ("non_str_result", lambda *a: (0, '{"result": ["Current week (all models): 23% used"]}', None)),
+            ("is_error_true", lambda *a: (0, json.dumps({"is_error": True, "result": "Current week (all models): 23% used"}), None)),
+            ("out_of_range_neg", lambda *a: (0, json.dumps({"result": "Current week (all models): -1% used"}), None)),
+            ("out_of_range_over", lambda *a: (0, json.dumps({"result": "Current week (all models): 101% used"}), None)),
+            ("oversized", lambda *a: (0, "x" * (readings.DEFAULT_CLAUDE_USAGE_MAX_OUTPUT_BYTES + 1), None)),
+        )
+        for label, runner in cases:
+            with self.subTest(case=label):
+                snap = self._snap(subbucket_summary, runner)
+                for row in snap["accounts"]:
+                    self.assertIsNone(row["windows"]["7d"])
+                    self.assertEqual(row["state"], "unknown")
+                    self.assertEqual(row.get("capacity_unavailable"), "unknown")
+
+    def test_absent_or_invalid_claude_usage_argv_never_invokes_probe(self):
+        subbucket_summary = _fixture_text("claude_usage_subbucket_only.txt")
+        calls = []
+
+        def forbid_probe(*args):
+            calls.append(args)
+            raise AssertionError("probe runner must not be invoked: %r" % (args,))
+
+        cases = (
+            ("no_config_file", None),
+            ("absent_key", {"gateway_cmd": "/opt/workro-example/bin/gw"}),
+            ("null_argv", {"claude_usage_argv": None}),
+            ("empty_list", {"claude_usage_argv": []}),
+            ("relative_cmd", {"claude_usage_argv": ["claude", "-p", "/usage"]}),
+            ("shell_cmd", {"claude_usage_argv": ["/bin/sh", "-c", "claude -p /usage"]}),
+            ("env_wrapper", {"claude_usage_argv": ["/usr/bin/env", "claude", "-p", "/usage"]}),
+            ("python_interp", {"claude_usage_argv": ["/usr/bin/python3", "-c", "print(1)"]}),
+            ("dotdot_path", {"claude_usage_argv": ["/opt/bin/../bin/claude", "-p", "/usage"]}),
+            ("empty_arg", {"claude_usage_argv": ["/opt/workro-example/bin/claude", ""]}),
+            ("control_char_arg", {"claude_usage_argv": ["/opt/workro-example/bin/claude", "-p", "/usage\n"]}),
+        )
+        for label, cfg_doc in cases:
+            with self.subTest(case=label):
+                calls.clear()
+                if cfg_doc is None:
+                    self._remove_config()
+                else:
+                    self._write_config(cfg_doc)
+                snap = self._snap(subbucket_summary, forbid_probe)
+                self.assertEqual(calls, [])
+                for row in snap["accounts"]:
+                    self.assertIsNone(row["windows"]["7d"])
+                    self.assertEqual(row["state"], "unknown")
+
+    def test_summary_with_total_line_or_stale_or_failed_never_invokes_probe(self):
+        self._write_config({"claude_usage_argv": self.CLAUDE_ARGV})
+        calls = []
+
+        def forbid_probe(*args):
+            calls.append(args)
+            raise AssertionError("probe runner must not be invoked when total already present or summary invalid")
+
+        for fixture_name, expected in (
+            ("claude_usage_total_only.txt", {"acct-t1": 19, "acct-t2": 64}),
+            ("claude_usage_mixed.txt", {"acct-u1": 81, "acct-u2": 81, "acct-u3": 19}),
+            ("capacity_summary_normal.txt", {"acct-q": 42}),
+        ):
+            with self.subTest(fixture=fixture_name):
+                calls.clear()
+                snap = self._snap(_fixture_text(fixture_name), forbid_probe)
+                self.assertEqual(calls, [])
+                by_acct = {row["account"]: row for row in snap["accounts"] if row["lane"] == "claude"}
+                for handle, exp_7d in expected.items():
+                    self.assertEqual(by_acct[handle]["windows"]["7d"], exp_7d)
+
+        # Stale summary (>600s) and non-zero capacity script rc never invoke probe.
+        calls.clear()
+        stale_now = datetime(2026, 12, 9, 17, 58, 0, tzinfo=timezone.utc)
+        snap_stale = self._snap(_fixture_text("claude_usage_subbucket_only.txt"), forbid_probe, now=stale_now)
+        self.assertEqual(calls, [])
+        self.assertTrue(all(row["state"] == "unknown" for row in snap_stale["accounts"]))
+
+        calls.clear()
+        snap_rc = self._snap(_fixture_text("claude_usage_subbucket_only.txt"), forbid_probe, capacity_rc=1)
+        self.assertEqual(calls, [])
+        self.assertTrue(all(row["state"] == "unknown" for row in snap_rc["accounts"]))
+
+    def test_default_probe_runner_uses_bounded_no_shell_runner_and_zero_subbucket_stays_exhausted(self):
+        self._write_config({"claude_usage_argv": self.CLAUDE_ARGV})
+        probe_out = _fixture_text("claude_usage_probe.json")
+        seen = []
+
+        def fake_bounded(argv, timeout_s, max_output_bytes, env=None):
+            seen.append((list(argv), timeout_s, max_output_bytes, dict(env or {})))
+            return 0, probe_out, None
+
+        zero_subbucket = (
+            "实时余量（阈值 10%，生成于 2026-12-09T17:47:29Z）\n"
+            "通道       账户      关键窗口剩余                                   状态     重置/恢复             来源\n"
+            "claude   acct-z0   5 hours 70% · weekly (Fable) 0%             可用     12-12T00:00Z      实测/claude\n"
+        )
+        with patch("workro.gateway_snapshot._run_bounded", side_effect=fake_bounded):
+            snap = readings.snapshot(
+                limits_path=self.limits_path,
+                now=self.NOW,
+                run_cmd=ps_runner(capacity_out=zero_subbucket),
+            )
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], self.CLAUDE_ARGV)
+        self.assertLessEqual(seen[0][1], 30.0)
+        self.assertEqual(seen[0][2], readings.DEFAULT_CLAUDE_USAGE_MAX_OUTPUT_BYTES)
+        self.assertEqual(snap["accounts"][0]["windows"], {"5h": 70, "7d": 77})
+        self.assertEqual(snap["accounts"][0]["state"], "exhausted")
+
+
 if __name__ == "__main__":
     unittest.main()
