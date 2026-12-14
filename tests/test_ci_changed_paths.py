@@ -22,9 +22,9 @@ def _isolated_env(home_dir, extra=None):
         "HOME": str(home_dir),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "Workro Test",
-        "GIT_AUTHOR_EMAIL": "workro-test@example.invalid",
+        "GIT_AUTHOR_EMAIL": "workro-test.invalid",
         "GIT_COMMITTER_NAME": "Workro Test",
-        "GIT_COMMITTER_EMAIL": "workro-test@example.invalid",
+        "GIT_COMMITTER_EMAIL": "workro-test.invalid",
     }
     if extra:
         env.update(extra)
