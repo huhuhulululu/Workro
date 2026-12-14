@@ -168,6 +168,71 @@ class TestEntryValidationAndConfig(unittest.TestCase):
             self.assertFalse(log.exists())
 
 
+class TestTimeoutValidationAndBound(unittest.TestCase):
+    def test_validate_timeout_rejects_bad_values_with_value_error(self) -> None:
+        self.assertEqual(ra.MAX_TIMEOUT_S, 86400.0)
+        bad_values = (
+            10**400, -10**400, 1e300, ra.MAX_TIMEOUT_S + 1, 0, 0.0, -1, -0.5,
+            True, False, float("nan"), float("inf"), float("-inf"), "5", None, [5], b"5",
+        )
+        for bad in bad_values:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError) as ctx:
+                    ra.validate_timeout(bad)
+                self.assertEqual(str(ctx.exception), "timeout must be a positive finite number")
+
+    def test_validate_timeout_returns_float_for_valid_and_boundary_values(self) -> None:
+        for good, expected in ((1, 1.0), (0.25, 0.25), (60, 60.0), (ra.MAX_TIMEOUT_S, 86400.0), (86400, 86400.0)):
+            with self.subTest(good=good):
+                out = ra.validate_timeout(good)
+                self.assertIs(type(out), float)
+                self.assertEqual(out, expected)
+
+    def test_validate_timeout_custom_max_timeout_s(self) -> None:
+        self.assertEqual(ra.validate_timeout(5, max_timeout_s=5), 5.0)
+        self.assertEqual(ra.validate_timeout(2.5, max_timeout_s=10.0), 2.5)
+        self.assertEqual(ra.validate_timeout(1e300, max_timeout_s=1e308), 1e300)
+        for bad in (5.0001, 6, 10**400, ra.MAX_TIMEOUT_S):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    ra.validate_timeout(bad, max_timeout_s=5)
+        for bad_max in (0, -1, True, False, float("nan"), float("inf"), 10**400, "5", None):
+            with self.subTest(bad_max=bad_max):
+                with self.assertRaises(ValueError):
+                    ra.validate_timeout(1, max_timeout_s=bad_max)
+
+    def test_out_of_range_timeouts_fail_before_invoking_submit_or_watch_entry(self) -> None:
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            log = root / "ran.log"
+            entry = _write_script(root, "entry", f'echo ran >> "{log}"\necho handle=rem-never')
+            spec = _write_spec(root)
+            hdir = root / "handles"
+            for bad in (10**400, -10**400, 1e300, ra.MAX_TIMEOUT_S + 1):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        ra.submit(entry, spec, hdir, timeout=bad, task_id="task-big")
+                    with self.assertRaises(ValueError):
+                        ra.watch(entry, "rem-1", hdir, timeout=bad)
+            self.assertFalse(log.exists())
+            self.assertFalse(hdir.exists())
+
+    def test_boundary_and_valid_timeouts_still_work_for_submit_and_watch(self) -> None:
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            spec = _write_spec(root)
+            hdir = root / "handles"
+            dispatch = _write_script(root, "dispatch", 'printf \'{"handle":"%s"}\\n\' "$2"')
+            watcher = _write_script(root, "watcher", "echo status=done")
+            for i, good in enumerate((ra.MAX_TIMEOUT_S, 86400, 30, 5.5)):
+                with self.subTest(good=good):
+                    handle = f"rem-ok-{i}"
+                    sub = ra.submit(dispatch, spec, hdir, args=[handle], timeout=good)
+                    self.assertEqual((sub.state, sub.handle), ("accepted", handle))
+                    w = ra.watch(watcher, handle, hdir, timeout=good)
+                    self.assertEqual((w.state, w.reason), ("done", "done"))
+
+
 class TestNoShellEnvAllowlistAndOutputCap(unittest.TestCase):
     def test_args_passed_as_list_without_shell_expansion(self) -> None:
         with config_test_dir() as tmp:
