@@ -1414,6 +1414,40 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
                 ".", base_sha="base", head_sha="head", owned_files=None, env={}, timeout=1, git_cmd="git")
         self.assertEqual(result.reason, "forbidden_git_path")
 
+    def test_build_vm_task_id_rejects_huge_attempt_and_fence_before_decimal_conversion(self):
+        huge = 10**5000
+        cases = ({"attempt": huge, "fence": 1}, {"attempt": 1, "fence": huge},
+                 {"attempt": huge, "fence": huge})
+        for kwargs in cases:
+            with self.subTest(kwargs={k: ("10**5000" if v == huge else v) for k, v in kwargs.items()}):
+                with self.assertRaises(ValueError) as ctx:
+                    vm_adapter.build_vm_task_id("task", **kwargs)
+                self.assertEqual(str(ctx.exception), "attempt/fence suffix exceeds MAX_VM_TASK_ID_LEN")
+        # Smallest values that cannot fit keep the same deterministic error.
+        bound = 10 ** (vm_adapter.MAX_VM_TASK_ID_LEN - 6)
+        for kwargs in ({"attempt": bound, "fence": 1}, {"attempt": 1, "fence": bound}):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, "^attempt/fence suffix exceeds MAX_VM_TASK_ID_LEN$"):
+                    vm_adapter.build_vm_task_id("task", **kwargs)
+
+    def test_build_vm_task_id_formats_deterministically_near_fit_boundary(self):
+        max_len = vm_adapter.MAX_VM_TASK_ID_LEN
+        largest = 10 ** (max_len - 6) - 1
+        self.assertEqual(vm_adapter.build_vm_task_id("t", attempt=largest, fence=1),
+                         f"t-a{largest}-f1")
+        self.assertEqual(len(vm_adapter.build_vm_task_id("t", attempt=largest, fence=1)), max_len)
+        self.assertEqual(vm_adapter.build_vm_task_id("t", attempt=1, fence=largest),
+                         f"t-a1-f{largest}")
+        # Combined digits exactly at the suffix limit still format deterministically.
+        split_a, split_f = 10 ** 22 - 1, 10 ** 21 - 1
+        exact = vm_adapter.build_vm_task_id("t", attempt=split_a, fence=split_f)
+        self.assertEqual(exact, f"t-a{split_a}-f{split_f}")
+        self.assertEqual(exact, vm_adapter.build_vm_task_id("t", attempt=split_a, fence=split_f))
+        self.assertEqual(len(exact), max_len)
+        # Combined digits one past the suffix limit raise the existing error.
+        with self.assertRaisesRegex(ValueError, "^attempt/fence suffix exceeds MAX_VM_TASK_ID_LEN$"):
+            vm_adapter.build_vm_task_id("t", attempt=10 ** 22, fence=split_f)
+
     def test_vm_suitability_filter_refuses_shell_and_test_heavy_tasks_with_typed_reason(self):
         from workro.lane_contract import Attempt
         from workro.vm_adapter import (
