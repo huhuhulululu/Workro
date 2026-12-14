@@ -59,6 +59,18 @@ jobs:
         if: steps.scope.outputs.docs_only != 'true'
         run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0
 
+      - name: Select PR tests for changed, deleted, and renamed paths
+        if: github.event_name == 'pull_request' && steps.scope.outputs.docs_only != 'true'
+        shell: bash
+        env:
+          PYTHONPATH: src
+          PYTHONUNBUFFERED: "1"
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git diff --name-status -z -M "${PR_BASE_SHA:?missing PR base SHA}...HEAD" -- |
+            python scripts/ci/changed_paths.py --runner-os "$RUNNER_OS" > "${RUNNER_TEMP:?missing RUNNER_TEMP}/changed-path-tests"
+
       - name: Run pytest suite (fail on skip)
         if: steps.scope.outputs.docs_only != 'true'
         shell: bash
@@ -66,6 +78,7 @@ jobs:
           PYTHONPATH: src
           PYTHONUNBUFFERED: "1"
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CHANGED_PATH_TESTS_FILE: ${{ runner.temp }}/changed-path-tests
         run: |
           set -euo pipefail
           reports="$(mktemp -d)"
@@ -78,14 +91,45 @@ jobs:
                 tests/test_policy.py tests/test_accept_policy.py tests/test_route.py \
                 tests/test_route_lanes_invalid.py tests/test_lane_caps.py \
                 tests/test_readme_paths.py tests/test_docs_cli.py tests/test_cli.py > "$reports/pr-tests"
+            if [[ -n "${CHANGED_PATH_TESTS_FILE:-}" ]]; then
+              if [[ ! -f "$CHANGED_PATH_TESTS_FILE" ]]; then
+                echo "CI FAIL: missing changed-path test list: $CHANGED_PATH_TESTS_FILE" >&2
+                exit 1
+              fi
+              cat "$CHANGED_PATH_TESTS_FILE" >> "$reports/pr-tests"
+            fi
             if [[ "$RUNNER_OS" == macOS && ! -s "$reports/pr-tests" ]]; then
               echo 'No selected PR tests require macOS.'
               exit 0
             fi
             pr_tests=()
+            target=""
             while IFS= read -r -d '' target; do
-              pr_tests+=("$target")
+              if [[ -z "$target" ]]; then
+                echo "CI FAIL: empty target record in PR test list" >&2
+                exit 1
+              fi
+              seen=0
+              if [[ ${#pr_tests[@]} -gt 0 ]]; then
+                for existing in "${pr_tests[@]}"; do
+                  if [[ "$existing" == "$target" ]]; then
+                    seen=1
+                    break
+                  fi
+                done
+              fi
+              if [[ "$seen" -eq 0 ]]; then
+                pr_tests+=("$target")
+              fi
             done < "$reports/pr-tests"
+            if [[ -n "${target:-}" ]]; then
+              echo "CI FAIL: unterminated target record in PR test list" >&2
+              exit 1
+            fi
+            if [[ ${#pr_tests[@]} -eq 0 ]]; then
+              echo "CI FAIL: no PR tests selected" >&2
+              exit 1
+            fi
             python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" "${pr_tests[@]}"
           else
             python -m pytest -n auto --dist loadfile -q tests --ignore=tests/test_workro_run.py --junitxml="$reports/parallel.xml"
