@@ -402,7 +402,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         )
         return path
 
-    def _session_git(self, *, branch: str, trailer: str, current: Dict[str, str], clock: Optional[Dict[str, float]] = None, step: float = 0.0):
+    def _session_git(self, *, branch: str, trailer: str, current: Dict[str, str], clock: Optional[Dict[str, float]] = None, step: float = 0.0, descends: bool = True):
         def runner(cmd, cwd=None, env=None, timeout=None):
             if clock is not None and step:
                 clock["now"] += step
@@ -426,13 +426,91 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 )
                 return exec_local.CommandResult(0, raw, "")
             if "merge-base" in argv:
-                return exec_local.CommandResult(0, "", "")
+                return exec_local.CommandResult(0 if descends else 1, "", "")
             if "diff" in argv:
                 row = f":100644 100644 {'a' * 40} {'b' * 40} M\x00src/app.py\x00"
                 return exec_local.CommandResult(0, row, "")
             return exec_local.CommandResult(1, "", "unexpected git")
 
         return runner
+
+    def test_run_base_sha_outranks_configured_base_branch(self) -> None:
+        # The configured base is "main"; main moves past the run's --base-sha before dispatch.
+        (self.repo_dir / "src" / "app.py").write_text("print('main moved')\n", encoding="utf-8")
+        self.git(self.repo_dir, "add", "src/app.py")
+        self.git(self.repo_dir, "commit", "-qm", "advance main")
+        moved = self.git(self.repo_dir, "rev-parse", "HEAD").strip()
+        self.git(self.repo_dir, "push", "-q", str(self.bare_remote), "HEAD:refs/heads/main")
+        self.assertNotEqual(moved, self.base_sha)
+        captured: List[Dict[str, Any]] = []
+        res = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="base-1", task_id="base-1"), placement="claude_cloud",
+            ledger=Ledger(str(self.root / "state_base_prec")), config_dir=self.config_dir,
+            now=1700000000.0, runner=self._spec_capturing_runner(captured, dispatch_id="sess_base_01"),
+        )
+        self.assertEqual(res.status, "submitted", res.reason)
+        self.assertEqual(captured[0]["base"], self.base_sha)
+        # An explicit node base still wins over both.
+        captured.clear()
+        res = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id="base-2", task_id="base-2"), placement="claude_cloud", node={"base": moved},
+            ledger=Ledger(str(self.root / "state_base_node")), config_dir=self.config_dir,
+            now=1700000000.0, runner=self._spec_capturing_runner(captured, dispatch_id="sess_base_02"),
+        )
+        self.assertEqual(res.status, "submitted", res.reason)
+        self.assertEqual(captured[0]["base"], moved)
+
+    def _collect_off_base(self, name: str, session: Optional[str]):
+        captured: List[Dict[str, Any]] = []
+        ledger = Ledger(str(self.root / f"state_{name}"))
+        res = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id=name, task_id=name), placement="claude_cloud", ledger=ledger,
+            config_dir=self.config_dir, now=1700000000.0,
+            runner=self._spec_capturing_runner(captured, dispatch_id=f"sess_{name.replace('-', '_')}"),
+        )
+        self.assertEqual(res.status, "submitted", res.reason)
+        if session is not None:
+            self._write_session(ledger.state_dir, res.dispatch_id, session)
+        mono, slp = self._clock(100.0)
+        cres = cursor_cloud.collect_cursor_cloud(
+            res, ledger=ledger, placement="claude_cloud", config_dir=self.config_dir,
+            timeout_s=30.0, poll_s=1.0,
+            git_runner=self._session_git(
+                branch=captured[0]["branch_out"], trailer=captured[0]["attempt_uuid"], current={"sha": _SHA_A}, descends=False,
+            ),
+            now=1700000010.0, sleep_fn=slp, monotonic_fn=mono,
+        )
+        events = [ev for ev in ledger.read_events() if ev.get("node") == name]
+        si = max(i for i, ev in enumerate(events) if ev.get("type") == "submit")
+        return cres, events[si], events[si + 1:]
+
+    def test_off_base_push_from_terminal_session_settles_for_retry(self) -> None:
+        from workro import scheduler
+
+        for status in ("ended", "finished", "stopped"):
+            with self.subTest(session=status):
+                cres, sub, after = self._collect_off_base(f"ob-{status}", status)
+                self.assertEqual((cres.outcome, cres.reason, cres.commit), ("failed", "cursor_head_not_descendant", None))
+                self.assertEqual([ev["type"] for ev in after], ["receipt", "worker_release", "release"])
+                rec, wrel, rel = after
+                self.assertEqual((rec["state"], rec["status"], rec["exit_code"]), ("failed", "failed", 1))
+                self.assertEqual((wrel["status"], rel["status"]), ("released", "attempt_failed"))
+                for ev in after:
+                    self.assertEqual((ev["attempt"], ev["fence"], ev["sample_ref"]), (sub["attempt"], sub["fence"], sub["sample_ref"]))
+                self.assertFalse(scheduler.is_unconfirmed_writer_receipt(rec, sub, following_events=after))
+
+    def test_off_base_push_without_terminal_session_stays_unconfirmed(self) -> None:
+        from workro import scheduler
+
+        cres, sub, after = self._collect_off_base("ob-unknown", None)
+        self.assertEqual((cres.outcome, cres.reason), ("failed", "cursor_head_not_descendant"))
+        self.assertEqual([ev["type"] for ev in after], ["receipt"])
+        self.assertEqual(after[0]["state"], "writer_unconfirmed")
+        self.assertTrue(scheduler.is_unconfirmed_writer_receipt(after[0], sub, following_events=after))
+        # A session still running never locks the push, so collect waits instead of settling.
+        cres, sub, after = self._collect_off_base("ob-running", "running")
+        self.assertEqual(cres.outcome, "timeout")
+        self.assertFalse(any(ev["type"] in ("worker_release", "release") for ev in after))
 
     def test_running_session_does_not_lock_first_push_before_the_second(self) -> None:
         captured: List[Dict[str, Any]] = []

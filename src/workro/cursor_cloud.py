@@ -441,6 +441,7 @@ def _poll_until_stable(git_cmd: str, url: str, br: str, git_runner, timeout_s: f
         if sha is not None and sha == prev_sha: return sha, None
         if (rem := deadline - mono()) <= 0: return None, None
         prev_sha = sha; slp(min(poll_s, rem))
+_CLAUDE_SESSION_TERMINAL = frozenset({"ended", "finished", "stopped"})
 def _claude_session_phase(state_dir: str, dispatch_id: Optional[str]) -> Optional[str]:
     """Return running or ended from the session receipt. Missing or unreadable keeps the two-poll rule."""
     if not isinstance(dispatch_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", dispatch_id) or ".." in dispatch_id:
@@ -455,7 +456,7 @@ def _claude_session_phase(state_dir: str, dispatch_id: Optional[str]) -> Optiona
     if not isinstance(doc, Mapping) or doc.get("dispatch_id") != dispatch_id:
         return None
     status = doc.get("status")
-    return status if status in ("running", "ended") else None
+    return "running" if status == "running" else "ended" if status in _CLAUDE_SESSION_TERMINAL else None
 def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, stale_shas: Sequence[str], state_dir: str, git_runner, timeout_s: float, poll_s: float, repo_roots: Sequence[str], mono: Callable[[], float], slp: Callable[[float], None], *, push_credential=None, session_phase: Optional[Callable[[], Optional[str]]] = None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Poll expected branch and claude/* branches; adopt the unique commit whose UUID trailer matches this attempt.
 
@@ -725,14 +726,23 @@ def _verify_remote_rules_digest(git_cmd: str, url: str, base_ref: Optional[str],
         )
         if rerr or not digest: return None, None, (rerr or rule_bundle.RULES_UNREADABLE_REASON)
         return start_sha, digest, None
-def _record_collect_receipt(ledger: _ledger.Ledger, execution: exec_local.ExecutionResult, eff_pl: str, submit_ts: Any, rec_ts: float, start_m: float, mono: Callable[[], float], ev_kw: Dict[str, Any], *, sub_ev: Optional[Mapping[str, Any]] = None) -> Optional[str]:
+def _record_collect_receipt(ledger: _ledger.Ledger, execution: exec_local.ExecutionResult, eff_pl: str, submit_ts: Any, rec_ts: float, start_m: float, mono: Callable[[], float], ev_kw: Dict[str, Any], *, sub_ev: Optional[Mapping[str, Any]] = None, release_reason: Optional[str] = None) -> Optional[str]:
     usage = exec_local._build_usage(None, duration_s=(dur if (dur := exec_local._compute_duration_s(submit_ts, rec_ts)) is not None else round(max(0.0, mono() - start_m), 6)))
     load_delta = load_telemetry.delta_from_before(sub_ev.get("local_load_before") if sub_ev else None)
     raw_rd = execution.rules_digest or (sub_ev.get("rules_digest") if sub_ev else None)
     eff_rd = raw_rd if (isinstance(raw_rd, str) and exec_local._HEX64_RE.match(raw_rd)) else None
     with ledger.exclusive_lock():
         if (re_err := remote_dispatch._submit_state(ledger.read_events(), execution)[1]): return re_err
-        ledger.append(remote_dispatch._event(execution, eff_pl, rec_ts, "receipt", usage=usage, rules_digest=eff_rd, local_load_delta=load_delta, **ev_kw))
+        rec_ev = remote_dispatch._event(execution, eff_pl, rec_ts, "receipt", usage=usage, rules_digest=eff_rd, local_load_delta=load_delta, **ev_kw)
+        if release_reason is None:
+            ledger.append(rec_ev)
+        else:
+            # The writer is provably stopped: pair the failed receipt with its confirmed releases so a retry can start.
+            ledger.append_many([
+                rec_ev,
+                remote_dispatch._event(execution, eff_pl, rec_ts, "worker_release", status="released", reason=release_reason),
+                remote_dispatch._event(execution, eff_pl, rec_ts, "release", status="attempt_failed", reason=release_reason),
+            ])
     return None
 def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, eff_p: str, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, review_spec: Optional[Dict[str, Any]] = None) -> Tuple[exec_local.ExecutionResult, Dict[str, Any]]:
     eff_t, out_info = (exec_local.DEFAULT_EXEC_TIMEOUT_S if timeout_s is None else timeout_s), {}
@@ -757,7 +767,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
                     block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
             except (ValueError, OSError, _ledger.LedgerError):
                 pass
-        events, eff_b = ([] if block == "ledger_unreadable" else ledger.read_events()), ((node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None) or (cfg["base"] if cfg else None) or dispatch.base_sha)
+        events, eff_b = ([] if block == "ledger_unreadable" else ledger.read_events()), ((node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None) or dispatch.base_sha or (cfg["base"] if cfg else None))
         prior_n, url, repo_roots = _prior_retries(events, dispatch.node_id), (lcfg.repo_push_urls.get(dispatch.target_repo_key) if (lcfg and dispatch.target_repo_key) else None), (tuple(lcfg.repos.values()) if lcfg else ())
         rv_err, extra_sec, eff_wait_t = None, (), (cfg["wait_timeout_s"] if cfg else DEFAULT_WAIT_TIMEOUT_S)
         if review_spec is not None:
@@ -984,8 +994,10 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
         # A held attempt is settled late by design; its contract receipt stays inside the attempt window.
         fin_ts = min(max(rec_ts, attempt_rec.started_at), attempt_rec.deadline) if held else rec_ts
         contract_receipt: Optional[lane_contract.Receipt] = None
+        # Off-base head from a session the dispatch script reports as terminal cannot push again; anything else stays fail-closed.
+        writer_stopped = bool(fail_reason == "cursor_head_not_descendant" and commit_sha is not None and _claude_session_phase(state_dir, execution.dispatch_id) == "ended")
         if fail_reason:
-            outcome, ev_kw, out_sha = "failed", dict(state="writer_unconfirmed", status="failed", reason=fail_reason, exit_code=1), None
+            outcome, ev_kw, out_sha = "failed", dict(state=("failed" if writer_stopped else "writer_unconfirmed"), status="failed", reason=fail_reason, exit_code=1), None
             if attempt_rec.started_at <= fin_ts <= attempt_rec.deadline:
                 contract_receipt = lane_contract.Receipt(attempt_token=tok, kind="write", outcome="failed", finished_at=fin_ts, base_sha=attempt_rec.base_sha, head_sha=(commit_sha or attempt_rec.base_sha))
         elif commit_sha:
@@ -1001,7 +1013,7 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
         with ledger.exclusive_lock():
             if outcome == "pushed" and _check_claude_attempt_fenced(state_dir, execution):
                 return refuse("claude_cloud_stale_attempt")
-            if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev)): return refuse(re_err)
+            if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev, release_reason=(fail_reason if writer_stopped else None))): return refuse(re_err)
             if contract_receipt is not None:
                 _save_claude_receipt(state_dir, contract_receipt, attempt_rec)
         return remote_dispatch.CollectResult(outcome, aid, tid, adopted_br, ev_kw["exit_code"], ev_kw["reason"], out_sha)

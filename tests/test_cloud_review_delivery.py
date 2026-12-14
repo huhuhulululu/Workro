@@ -571,7 +571,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((sub["branch"], sub["review_nonce"], sub["receipt_sha"], sub["dispatched_agent_id"], sub["sample_ref"], sub["review_verdict_file"], sub["expires_at"]), (expected_branch, res.nonce, self.receipt_sha, "bc_rev_001", "bc_rev_001", res.verdict_file, 1700000030.0))
 
         sent_prompt = self.fake_prompt_copy.read_text(encoding="utf-8")
-        self.assertEqual(sent_prompt, cursor_cloud.compose_cloud_review_prompt(repo=self.REPO, base="main", branch_to_review=self.writer_branch, receipt_sha=self.receipt_sha, nonce=res.nonce, verdict_file=res.verdict_file))
+        self.assertEqual(sent_prompt, cursor_cloud.compose_cloud_review_prompt(repo=self.REPO, base=self.base_sha, branch_to_review=self.writer_branch, receipt_sha=self.receipt_sha, nonce=res.nonce, verdict_file=res.verdict_file))
         for forbidden in ("FREE_TEXT_SHOULD_NEVER_APPEAR", "HANDOVER_FREE_TEXT_SENTINEL", "NODE_FREE_TEXT_SENTINEL", "def run():", "return 42"):
             self.assertNotIn(forbidden, sent_prompt)
 
