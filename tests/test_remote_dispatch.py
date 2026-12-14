@@ -2100,6 +2100,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 "where": "cloud",
                 "base": "release/v2",
                 "wait_timeout_s": 5400.0,
+                "stall_timeout_s": remote_dispatch.DEFAULT_STALL_TIMEOUT_S,
             },
         )
         cfg_vm, err_vm = remote_dispatch.load_remote_config(config_dir=self.config_dir, check_exec=True, lane="codex-vm")
