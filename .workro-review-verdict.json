@@ -1,0 +1,33 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "8d6b30f674f05e9f83c9da7f99dc6a7f555754ce",
+  "tip": "e1545f4ae3ca9a3238100481d1dc949e0c9ff166",
+  "diff_sha256": "af73eaa9dda67b60c1f3e5941381a22ecc0fbff7d657f2b17634502eed7c1b15",
+  "verdict": "approve",
+  "findings": [
+    {
+      "severity": "medium",
+      "file": "src/workro/scheduler.py",
+      "line": 50,
+      "summary": "Un-poisoning relies on batch supervisor_message failed/skipped status mapped via run-metadata.json manifest_node_map; a node rejected at workro next outside a dependency batch (or before drive_dependency_batch appends supervisor_message status=failed) still poisons subsequent workro plan/next calls for unrelated nodes until released or marked failed."
+    },
+    {
+      "severity": "low",
+      "file": "src/workro/scheduler.py",
+      "line": 26,
+      "summary": "_declared_deps filters out declared parents not yet present in nodes, so _compute_ready_and_blocked would not gate a child manually planned and invoked via workro next before its declared parent is planned into the ledger (unreachable under drive_dependency_batch, which launches children only after parents finish)."
+    },
+    {
+      "severity": "low",
+      "file": "src/workro/scheduler.py",
+      "line": 25,
+      "summary": "Constructing ids = {node.get('id') ...} without guarding isinstance(node.get('id'), str) raises TypeError instead of GraphError('invalid_node_id') if a malformed node supplies an unhashable id while node_dependency_edges is non-empty."
+    },
+    {
+      "severity": "low",
+      "file": "src/workro/plan_check.py",
+      "line": 702,
+      "summary": "While _read_run_metadata now always raises on symlink, unreadable, non-regular, invalid JSON, or non-object metadata files, declared_node_order still silently ignores a non-dict node_dependency_edges field or entries whose parent list is malformed if written outside record_manifest_nodes."
+    }
+  ]
+}
