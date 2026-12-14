@@ -51,7 +51,7 @@ def import_names(tree, package=()):
 
 
 def read_test(test):
-    if not test.resolve().is_relative_to(Path.cwd()):
+    if not test.resolve().is_relative_to(Path.cwd().resolve()):
         raise ValueError(f"test path escapes the repository: {str(test)!r}")
     with tokenize.open(test) as source:
         text = source.read()
@@ -145,11 +145,132 @@ def alternatives(names):
     return "|".join(re.escape(name) for name in sorted(names)) if names else r"(?!)"
 
 
+def _normalize_repo_path(raw_path):
+    name = os.fsdecode(os.fspath(raw_path))
+    path = Path(name)
+    if not name or path.is_absolute() or ".." in path.parts or path.as_posix() != name:
+        raise ValueError(f"invalid changed path: {name!r}")
+    return path
+
+
+def _is_dependency_seed(path):
+    if path.suffix != ".py" or not path.parts:
+        return False
+    parts = path.parts
+    if parts[:2] == ("src", "workro") or parts[0] == "scripts":
+        return True
+    return parts[0] == "tests" and not is_test(path)
+
+
+def _read_python_ast(path, root):
+    resolved = Path(os.path.realpath(path))
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"module path escapes the repository: {str(path)!r}")
+    with tokenize.open(path) as source:
+        text = source.read()
+    return ast.parse(text, filename=str(path))
+
+
+def _module_package(rel):
+    parts = rel.parts
+    if parts[:2] == ("src", "workro"):
+        return parts[1:-1]
+    return parts[:-1]
+
+
+def _resolve_import_targets(importer, imports, repo_modules):
+    importer_posix = importer.as_posix()
+    for parent in importer.parents:
+        if not parent.parts or parent == Path("src"):
+            continue
+        init_rel = (parent / "__init__.py").as_posix()
+        if init_rel in repo_modules and init_rel != importer_posix:
+            yield init_rel
+
+    importer_top = importer.parts[0]
+    for name in imports:
+        if not name:
+            continue
+        parts = tuple(name.split("."))
+        if parts[0] == "workro":
+            candidates = (Path("src", *parts),)
+        elif parts[0] in ("scripts", "tests"):
+            candidates = (Path(*parts),)
+        elif importer_top == "tests":
+            candidates = (importer.parent.joinpath(*parts), Path("tests", *parts))
+        elif importer_top == "scripts":
+            candidates = (importer.parent.joinpath(*parts),)
+        else:
+            candidates = ()
+
+        for candidate in candidates:
+            for mod in (candidate.with_suffix(".py"), candidate / "__init__.py"):
+                mod_rel = mod.as_posix()
+                if mod_rel in repo_modules and mod_rel != importer_posix:
+                    yield mod_rel
+
+
+def module_dependents(changed_paths, repo_root):
+    """Return sorted repo-relative POSIX test paths transitively depending on changed Python modules."""
+    root = Path(os.path.realpath(os.fspath(repo_root)))
+    seeds = set()
+    for raw_path in changed_paths:
+        rel = _normalize_repo_path(raw_path)
+        if not _is_dependency_seed(rel):
+            continue
+        full = root / rel
+        if not full.is_file():
+            continue
+        if not Path(os.path.realpath(full)).is_relative_to(root):
+            raise ValueError(f"changed path escapes the repository: {rel.as_posix()!r}")
+        seeds.add(rel.as_posix())
+
+    if not seeds:
+        return []
+
+    repo_modules = {}
+    for base in (Path("src/workro"), Path("scripts"), Path("tests")):
+        base_dir = root / base
+        if not base_dir.is_dir():
+            continue
+        for file_path in sorted(base_dir.rglob("*.py")):
+            if not file_path.is_file():
+                continue
+            resolved = Path(os.path.realpath(file_path))
+            if not resolved.is_relative_to(root):
+                raise ValueError(f"module path escapes the repository: {str(file_path)!r}")
+            rel = file_path.relative_to(root)
+            repo_modules[rel.as_posix()] = rel
+
+    reverse_deps = {mod: set() for mod in repo_modules}
+    for rel_posix, rel in repo_modules.items():
+        tree = _read_python_ast(root / rel, root)
+        imports = import_names(tree, _module_package(rel))
+        for dep in _resolve_import_targets(rel, imports, repo_modules):
+            reverse_deps[dep].add(rel_posix)
+
+    seen = set()
+    pending = [seed for seed in seeds if seed in repo_modules]
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        pending.extend(reverse_deps.get(current, ()))
+
+    return sorted(
+        mod
+        for mod in seen
+        if mod.startswith("tests/") and is_test(Path(mod))
+    )
+
+
 def select_tests(paths):
+    changed = [Path(path) for path in paths]
     selected = set()
     files = set()
     modules = set()
-    for path in paths:
+    for path in changed:
         parts = path.parts
         if parts[0] == "tests" and is_test(path):
             selected.add(path)
@@ -160,6 +281,8 @@ def select_tests(paths):
                 if module.name == "__init__":
                     module = module.parent
                 modules.add(".".join(module.parts[1:] if parts[0] == "src" else module.parts))
+
+    selected.update(Path(test) for test in module_dependents(changed, Path.cwd()))
 
     if files:
         module_refs = re.compile(rf"(?<![\w.])(?:{alternatives(modules)})(?![\w-])")
