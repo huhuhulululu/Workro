@@ -529,7 +529,11 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
             spec_target = f"{target} in {writer_worktree}" if writer_worktree and placement == "local" else target
             return (f"Goal: Review {spec_target} and write 5-key verdict json to {path}.\n{rubric}"
                     f"Allowed files: {', '.join(allowed_files)}\nDeadline: {budget(placement)}\n"
-                    f"Task acceptance instructions:\n{goal}\nVerification commands:\n" + "\n".join(verify_commands) + "\n")
+                    f"Task acceptance instructions:\n{goal}\n"
+                    "Verification commands:\n"
+                    "The harness runs these automatically after approval. "
+                    "Do not rerun the full suite; run only targeted commands needed to reproduce or rule out a specific finding.\n"
+                    + "\n".join(verify_commands) + "\n")
 
         try:
             # The route reserves the primary family before the secondary chooses its own.
