@@ -1001,6 +1001,72 @@ class W4VerifyTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertEqual(report["invariants"]["I4"]["reason"], "unverified_inflight_worker")
 
+    @staticmethod
+    def _worker_pair(tid: str, node_type: str, ref: Any, placement: str, t_sub: float) -> List[Dict[str, Any]]:
+        key = {"graph": tid, "node": f"{tid}-{node_type}", "node_type": node_type,
+               "attempt": 1, "fence": 1, "placement": placement, "sample_ref": ref}
+        return [
+            {**key, "type": "submit", "status": "submitted", "state": "submitted", "timestamp": t_sub},
+            {**key, "type": "receipt", "status": "completed", "state": "completed", "exit_code": 0,
+             "timestamp": t_sub + 10.0},
+        ]
+
+    def test_i4_rejects_dispatch_id_replayed_across_tasks(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci_records, deploy_records = self._build_run(manifest)
+        replayed = "disp-w4-t01-1"
+        for ev in events:
+            if ev.get("graph") == "w4-t02" and ev.get("node_type") == "implement" and "sample_ref" in ev:
+                ev["sample_ref"] = replayed
+        ledger_path = self._write_ledger("i4-cross-task-replay.jsonl", events)
+
+        report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        self.assertFalse(report["ok"])
+        i4 = report["invariants"]["I4"]
+        self.assertFalse(i4["passed"])
+        self.assertEqual(i4["reason"], "invalid_worker_submit_binding", i4)
+        self.assertEqual(i4["evidence"]["task_id"], "w4-t02", i4)
+
+    def test_extract_intervals_rejects_cross_task_duplicate_dispatch(self) -> None:
+        events_by_task = {
+            "a": self._worker_pair("a", "implement", "disp-shared", "local", 100.0),
+            "b": self._worker_pair("b", "implement", "disp-shared", "remote-a", 101.0),
+        }
+        intervals, err, detail = w4_verify._extract_verified_worker_intervals(["a", "b"], events_by_task)
+        self.assertIsNone(intervals)
+        self.assertEqual(err, "invalid_worker_submit_binding")
+        self.assertEqual(detail["task_id"], "b")
+
+    def test_extract_intervals_accepts_distinct_dispatches_across_tasks(self) -> None:
+        events_by_task = {
+            "a": self._worker_pair("a", "implement", "disp-a", "local", 100.0),
+            "b": self._worker_pair("b", "implement", "disp-b", "remote-a", 101.0),
+        }
+        intervals, err, _ = w4_verify._extract_verified_worker_intervals(["a", "b"], events_by_task)
+        self.assertIsNone(err)
+        self.assertEqual(len(intervals or []), 2)
+
+    def test_extract_intervals_accepts_null_local_audit_refs_across_tasks(self) -> None:
+        events_by_task = {
+            tid: (self._worker_pair(tid, "implement", f"disp-{tid}", "local", 100.0)
+                  + self._worker_pair(tid, "review", None, "local_audit", 120.0))
+            for tid in ("a", "b", "c")
+        }
+        intervals, err, _ = w4_verify._extract_verified_worker_intervals(["a", "b", "c"], events_by_task)
+        self.assertIsNone(err)
+        self.assertEqual(len(intervals or []), 6)
+
+    def test_i4_passes_with_null_local_audit_refs_across_tasks(self) -> None:
+        manifest = _load_example_manifest()
+        events, ci_records, deploy_records = self._build_run(manifest, batch_nodes=True)
+        audits = {ev["graph"] for ev in events
+                  if ev.get("type") == "submit" and ev.get("placement") == "local_audit" and ev.get("sample_ref") is None}
+        self.assertGreaterEqual(len(audits), 2)
+        ledger_path = self._write_ledger("i4-local-audit-null-refs.jsonl", events)
+
+        report = self._verify(manifest, ledger_path, ci_records, deploy_records)
+        self.assertTrue(report["invariants"]["I4"]["passed"], report["invariants"]["I4"])
+
     def test_i4_fails_on_missing_declared_caps(self) -> None:
         manifest = _load_example_manifest()
         manifest.pop("caps")
