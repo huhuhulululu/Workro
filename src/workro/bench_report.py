@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from .exec_local import _KNOWN_REMOTE_PLACEMENTS
 from .export import _ReadOnlyLedger, _open_regular_readonly, _parse_timestamp
 from .gateway_snapshot import fetch_snapshot, load_gateway_snapshot_config, parse_time, summarize_usage
+from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .route import BASE_AGENT_ALLOWED_PLACEMENTS
 from .scheduler import is_needs_human_receipt
 
@@ -118,17 +119,35 @@ def _spend(events: Sequence[Mapping[str, Any]]) -> Any:
         return "unknown"
     return round(total, 6)
 
-def _configured_usage_snapshot(config_dir: Any) -> Optional[Mapping[str, Any]]:
-    """Gateway usage for an explicit config dir. None when that dir has no gateway source."""
+def _config_has_gateway_source(config_dir: Any) -> Any:
+    """Return False when config.json has no gateway keys, True if present, or 'unknown' on read error."""
+    try:
+        cfg_path = resolve_config_dir(config_dir=config_dir) / "config.json"
+        doc = read_config_object(cfg_path)
+    except ConfigFileError as exc:
+        return False if exc.kind == "missing" else "unknown"
+    except Exception:
+        return "unknown"
+    return any(isinstance(key, str) and key.startswith("gateway_") for key in doc)
+
+def _configured_usage_snapshot(config_dir: Any) -> Any:
+    """Gateway usage for an explicit config dir. None when absent; 'unknown' when rejected or failing."""
     try:
         loaded, err = load_gateway_snapshot_config(config_dir=config_dir)
-        if err or not loaded:
-            return None
+    except Exception:
+        return "unknown"
+    if err == "missing_gateway_config":
+        return None
+    if err == "missing_gateway_cmd":
+        return None if _config_has_gateway_source(config_dir) is False else "unknown"
+    if err or not isinstance(loaded, Mapping) or not loaded:
+        return "unknown"
+    try:
         snap = fetch_snapshot(config_dir=config_dir)
     except Exception:
-        return None
+        return "unknown"
     if not isinstance(snap, dict):
-        return None
+        return "unknown"
     body = dict(snap)
     providers = loaded.get("subscription_providers")
     if isinstance(providers, (list, tuple)):

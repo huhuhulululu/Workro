@@ -744,6 +744,155 @@ class BenchReportTests(unittest.TestCase):
         missed_row = json.loads(render_bench_report(self.state, as_json=True, snapshot=short))["runs"][0]
         self.assertEqual(missed_row["paid_spend"], "unknown")
 
+    def test_rejected_or_malformed_gateway_config_is_unknown(self):
+        self._paid_run()
+        root = Path(os.path.realpath(self.state))
+        cases = [
+            ("malformed-json", "{bad json"),
+            ("non-object-json", "[]"),
+            ("forbidden-launcher", json.dumps({"gateway_argv": ["/bin/sh"]})),
+            ("relative-cmd", json.dumps({"gateway_cmd": "relative/gw"})),
+            ("bad-window", json.dumps({
+                "gateway_argv": ["/opt/workro-example/bin/gw"],
+                "gateway_usage_window": "bogus",
+            })),
+            ("null-argv", json.dumps({"gateway_argv": None})),
+            ("partial-gateway-only", json.dumps({"gateway_subscription_providers": ["codex"]})),
+        ]
+        with patch("workro.bench_report.fetch_snapshot") as fetch:
+            for name, content in cases:
+                cfg = root / f"cfg-{name}"
+                cfg.mkdir()
+                (cfg / "config.json").write_text(content, encoding="utf-8")
+                row = json.loads(render_bench_report(self.state, as_json=True, config_dir=str(cfg)))["runs"][0]
+                self.assertEqual(row["paid_spend"], "unknown", f"case={name}")
+                self.assertIn("paid_spend: unknown\n", render_bench_report(self.state, config_dir=str(cfg)))
+
+            # CLI --config-dir with malformed config also reports unknown.
+            bad_cfg = root / "cfg-malformed-json"
+            code, stdout, stderr = self._invoke([
+                "bench-report", "--state-dir", self.state, "--config-dir", str(bad_cfg), "--json",
+            ])
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(json.loads(stdout)["runs"][0]["paid_spend"], "unknown")
+
+            # Symlinked config.json is rejected -> unknown.
+            sym_file_cfg = root / "cfg-sym-file"
+            sym_file_cfg.mkdir()
+            target = root / "real-config.json"
+            target.write_text(json.dumps({"gateway_argv": ["/opt/workro-example/bin/gw"]}), encoding="utf-8")
+            (sym_file_cfg / "config.json").symlink_to(target)
+            sym_file_row = json.loads(
+                render_bench_report(self.state, as_json=True, config_dir=str(sym_file_cfg)),
+            )["runs"][0]
+            self.assertEqual(sym_file_row["paid_spend"], "unknown")
+
+            # Existing config.json behind a symlinked config_dir is rejected -> unknown.
+            real_cfg = root / "cfg-real-parent"
+            real_cfg.mkdir()
+            (real_cfg / "config.json").write_text(
+                json.dumps({"gateway_argv": ["/opt/workro-example/bin/gw"]}), encoding="utf-8",
+            )
+            sym_dir_cfg = root / "cfg-sym-parent"
+            sym_dir_cfg.symlink_to(real_cfg)
+            sym_dir_row = json.loads(
+                render_bench_report(self.state, as_json=True, config_dir=str(sym_dir_cfg)),
+            )["runs"][0]
+            self.assertEqual(sym_dir_row["paid_spend"], "unknown")
+
+            # Directory named config.json is unreadable/not regular -> unknown.
+            dir_cfg = root / "cfg-dir-as-file"
+            (dir_cfg / "config.json").mkdir(parents=True)
+            dir_row = json.loads(render_bench_report(self.state, as_json=True, config_dir=str(dir_cfg)))["runs"][0]
+            self.assertEqual(dir_row["paid_spend"], "unknown")
+
+            # Unreadable regular config.json (chmod 000) when not running as root -> unknown.
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                unreadable_cfg = root / "cfg-unreadable"
+                unreadable_cfg.mkdir()
+                unreadable_file = unreadable_cfg / "config.json"
+                unreadable_file.write_text(
+                    json.dumps({"gateway_argv": ["/opt/workro-example/bin/gw"]}), encoding="utf-8",
+                )
+                unreadable_file.chmod(0o000)
+                self.addCleanup(lambda p=unreadable_file: p.chmod(0o600) if p.exists() else None)
+                unreadable_row = json.loads(
+                    render_bench_report(self.state, as_json=True, config_dir=str(unreadable_cfg)),
+                )["runs"][0]
+                self.assertEqual(unreadable_row["paid_spend"], "unknown")
+
+            # Unexpected loader error -> unknown.
+            with patch("workro.bench_report.load_gateway_snapshot_config", side_effect=RuntimeError("boom")):
+                err_row = json.loads(
+                    render_bench_report(self.state, as_json=True, config_dir=str(bad_cfg)),
+                )["runs"][0]
+                self.assertEqual(err_row["paid_spend"], "unknown")
+
+            self.assertEqual(fetch.call_count, 0)
+
+    def test_failed_or_invalid_snapshot_fetch_is_unknown(self):
+        self._paid_run()
+        cfg = Path(os.path.realpath(self.state)) / "valid-gateway-cfg"
+        cfg.mkdir()
+        (cfg / "config.json").write_text(json.dumps({
+            "gateway_argv": ["/opt/workro-example/bin/gw"],
+            "gateway_subscription_providers": ["codex"],
+        }), encoding="utf-8")
+
+        with patch("workro.bench_report.fetch_snapshot", side_effect=RuntimeError("fetch failed")):
+            raised = json.loads(render_bench_report(self.state, as_json=True, config_dir=str(cfg)))["runs"][0]
+            self.assertEqual(raised["paid_spend"], "unknown")
+            code, stdout, stderr = self._invoke([
+                "bench-report", "--state-dir", self.state, "--config-dir", str(cfg), "--json",
+            ])
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(json.loads(stdout)["runs"][0]["paid_spend"], "unknown")
+
+        for bad_payload in (
+            None,
+            [],
+            "not-a-dict",
+            123,
+            {},
+            {"read_at": "2026-12-09T12:00:00Z", "window": "7d", "sources": {"usage": {"status": "unknown", "error": "exit_code_1"}}, "usage": None},
+            {"read_at": "2026-12-09T12:00:00Z", "window": "7d", "sources": {"usage": {"status": "ok"}}, "usage": "not-a-list"},
+        ):
+            with patch("workro.bench_report.fetch_snapshot", return_value=bad_payload):
+                row = json.loads(render_bench_report(self.state, as_json=True, config_dir=str(cfg)))["runs"][0]
+                self.assertEqual(row["paid_spend"], "unknown", f"payload={bad_payload!r}")
+
+    def test_explicit_config_dir_without_gateway_falls_back_to_receipts(self):
+        self._paid_run()
+        root = Path(os.path.realpath(self.state))
+        missing_cfg = root / "no-such-config-dir"
+        empty_cfg = root / "empty-config-dir"
+        empty_cfg.mkdir()
+        non_gw_cfg = root / "non-gateway-config-dir"
+        non_gw_cfg.mkdir()
+        (non_gw_cfg / "config.json").write_text(
+            json.dumps({"legacy_repo_policy_path": "legacy-policy.json"}), encoding="utf-8",
+        )
+        empty_obj_cfg = root / "empty-obj-config-dir"
+        empty_obj_cfg.mkdir()
+        (empty_obj_cfg / "config.json").write_text("{}", encoding="utf-8")
+        sym_empty_cfg = root / "sym-empty-config-dir"
+        sym_empty_cfg.symlink_to(empty_cfg)
+
+        with patch("workro.bench_report.fetch_snapshot") as fetch:
+            for cfg in (missing_cfg, empty_cfg, non_gw_cfg, empty_obj_cfg, sym_empty_cfg):
+                row = json.loads(render_bench_report(self.state, as_json=True, config_dir=str(cfg)))["runs"][0]
+                self.assertEqual(row["paid_spend"], 9, f"cfg={cfg.name}")
+
+            code, stdout, stderr = self._invoke([
+                "bench-report", "--state-dir", self.state, "--config-dir", str(empty_cfg), "--json",
+            ])
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(json.loads(stdout)["runs"][0]["paid_spend"], 9)
+
+            no_cfg_row = json.loads(render_bench_report(self.state, as_json=True))["runs"][0]
+            self.assertEqual(no_cfg_row["paid_spend"], 9)
+            self.assertEqual(fetch.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
