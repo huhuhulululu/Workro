@@ -2373,6 +2373,18 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             f"cat-file argv missing {hooks_pair!r}: {blob_argvs[0]!r}",
         )
 
+    def test_run_base_sha_outranks_configured_base_branch(self) -> None:
+        self._configure_cursor_env(base="main", wait_timeout_s=60, poll_s=1)
+        moved = self._make_clone_and_push("main", files={"src/app.py": "print('main moved')\n"}, parent_ref=self.base_sha, tag="base_prec")
+        self.assertNotEqual(moved, self.base_sha)
+        res = cursor_cloud.execute_cursor_cloud(
+            self._make_record(), placement="cursor_cloud", ledger=Ledger(self.state),
+            handover={"node": "impl-1", "data_level": "normal"}, config_dir=self.config_dir, now=1700000900.0,
+        )
+        self.assertEqual(res.status, "submitted", res.reason)
+        argv = _parse_call_log(self.fake_log)[-1]["argv"]
+        self.assertEqual(argv[argv.index("--base") + 1], self.base_sha)
+
     def test_cursor_cloud_rules_binding_refuses_missing_agents_md_and_mismatch_zero_launches(self) -> None:
         import hashlib
         from workro import rule_bundle
@@ -2393,10 +2405,11 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
 
         # 2. Divergent remote main vs local checkout (include_repos=True): local AGENTS.md matches expected_digest,
         #    but remote main has different AGENTS.md -> refuses with rules_digest_mismatch and zero launches.
+        #    The run's base SHA wins over the configured base branch, so the dispatch names the divergent tip.
         self._configure_cursor_env(include_repos=True, wait_timeout_s=100, poll_s=10)
-        self._make_clone_and_push("main", files={"AGENTS.md": "# Divergent remote main rules\n"}, parent_ref=self.base_sha, tag="div_main")
+        div_sha = self._make_clone_and_push("main", files={"AGENTS.md": "# Divergent remote main rules\n"}, parent_ref=self.base_sha, tag="div_main")
         res_div = cursor_cloud.execute_cursor_cloud(
-            self._make_record(rules_digest=local_digest), placement="cursor_cloud", ledger=ledger,
+            self._make_record(rules_digest=local_digest, base_sha=div_sha), placement="cursor_cloud", ledger=ledger,
             handover={"node": "impl-1", "data_level": "normal"},
             config_dir=self.config_dir, now=1700000900.0,
         )
@@ -2412,11 +2425,12 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.git(sym_clone, "add", "AGENTS.md")
         self.git(sym_clone, "commit", "-q", "-m", "symlink agents on remote main")
         self.git(sym_clone, "push", "-q", "origin", "HEAD:refs/heads/main")
+        sym_sha = self.git(sym_clone, "rev-parse", "HEAD").strip()
         for inc_repos in (True, False):
             with self.subTest(symlink_include_repos=inc_repos):
                 self._configure_cursor_env(include_repos=inc_repos, wait_timeout_s=100, poll_s=10)
                 res_sym = cursor_cloud.execute_cursor_cloud(
-                    self._make_record(), placement="cursor_cloud", ledger=ledger,
+                    self._make_record(base_sha=sym_sha), placement="cursor_cloud", ledger=ledger,
                     handover={"node": "impl-1", "data_level": "normal"},
                     config_dir=self.config_dir, now=1700000900.0,
                 )
@@ -2428,10 +2442,11 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.git(sym_clone, "rm", "-q", "AGENTS.md")
         self.git(sym_clone, "commit", "-q", "-m", "drop agents on remote main")
         self.git(sym_clone, "push", "-q", "origin", "HEAD:refs/heads/main")
+        miss_sha = self.git(sym_clone, "rev-parse", "HEAD").strip()
         self._configure_cursor_env(include_repos=True, wait_timeout_s=100, poll_s=10)
         self.assertTrue((self.repo_dir / "AGENTS.md").is_file())
         res_miss = cursor_cloud.execute_cursor_cloud(
-            self._make_record(), placement="cursor_cloud", ledger=ledger,
+            self._make_record(base_sha=miss_sha), placement="cursor_cloud", ledger=ledger,
             handover={"node": "impl-1", "data_level": "normal"},
             config_dir=self.config_dir, now=1700000900.0,
         )
@@ -2489,8 +2504,9 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                     return exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/main\n", "")
             return res
 
+        # Only a branch-name base is mutable; the run's base SHA outranks the config branch, so the node names it.
         res_race = cursor_cloud.execute_cursor_cloud(
-            self._make_record(), placement="cursor_cloud", ledger=race_ledger,
+            self._make_record(), placement="cursor_cloud", ledger=race_ledger, node={"base": "main"},
             handover={"node": "impl-1", "data_level": "normal"},
             config_dir=self.config_dir, git_runner=racing_git, now=1700000960.0,
         )

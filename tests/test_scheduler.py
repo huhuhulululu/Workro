@@ -437,6 +437,33 @@ class SchedulerDurabilityLeaseAndFencingTests(unittest.TestCase):
                 with self.assertRaises(GraphError):
                     scheduler.claim("first", now=103)
 
+    def test_cloud_writer_failed_receipt_with_confirmed_releases_allows_retry(self):
+        from workro.scheduler import is_unconfirmed_writer_receipt
+
+        for settled in (True, False):
+            with self.subTest(settled=settled), tempfile.TemporaryDirectory() as directory:
+                ledger = Ledger(directory)
+                node = make_node("writer", ["src/app.py"])
+                claim = Scheduler([node], ledger).claim("writer", now=100)
+                binding = {"node": "writer", "graph": "g-1", "node_type": "implement", "placement": "claude_cloud",
+                           "attempt": claim["attempt"], "fence": claim["fence"], "sample_ref": "sess_off_base"}
+                sub = dict(binding, type="submit", state="submitted", status="submitted")
+                rec = dict(binding, type="receipt", state="failed" if settled else "writer_unconfirmed", status="failed",
+                           exit_code=1, reason="cursor_head_not_descendant")
+                after = [rec]
+                if settled:
+                    after += [dict(binding, type="worker_release", status="released", reason="cursor_head_not_descendant"),
+                              dict(binding, type="release", status="attempt_failed", reason="cursor_head_not_descendant")]
+                ledger.append_many([sub, *after])
+                self.assertEqual(is_unconfirmed_writer_receipt(rec, sub, following_events=after), not settled)
+                scheduler = Scheduler([node], ledger)
+                if settled:
+                    self.assertEqual(scheduler.claim("writer", now=101)["attempt"], 2)
+                else:
+                    self.assertEqual(scheduler.ready(), [])
+                    with self.assertRaises(GraphError):
+                        scheduler.claim("writer", now=101)
+
     def test_check_overlaps_default_enforces_and_opt_out_allows_state_replay(self):
         with tempfile.TemporaryDirectory() as directory:
             ledger = Ledger(directory)
