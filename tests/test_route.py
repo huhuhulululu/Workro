@@ -4482,3 +4482,53 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
 
 
 
+
+
+class LiveReviewLaneRedundancyTests(unittest.TestCase):
+    """w4live: grok-remote must not be the only live review lane; agy-cloud (google) also reviews."""
+
+    NOW = "2026-12-09T17:49:36+00:00"
+
+    def _env(self, writer_family, *, risk="normal", codex_low_headroom=True):
+        remote = dict(entry="orca orchestration worker-start", submit_point="dispatch accepted", probe="fixture probe", priority=2)
+        extra = [
+            route_lane("grok-remote", agent="grok", account_lane="grok", placement="remote-a", account_ref="acct-b1", **remote),
+            route_lane("codex-remote", agent="codex", account_lane="codex", placement="remote-a", account_ref="acct-a1", **remote),
+        ]
+        node, config, snapshot = review_delivery_env(
+            now=self.NOW, writer_family=writer_family, risk=risk,
+            include_local_review_lanes=False, extra_non_local_lanes=extra,
+        )
+        config["lanes"]["lanes"][0]["account_ref"] = "acct-c1"
+        config["orca_remote"] = orca_remote(agents=["codex", "grok"])
+        snapshot["capacity_fresh"] = True
+        if codex_low_headroom:
+            for acct in snapshot["accounts"]:
+                if acct["lane"] == "codex":
+                    acct["windows"] = {"5h": 80, "7d": 3}
+                    acct["capacity_unavailable"] = "low_headroom"
+        return node, config, snapshot
+
+    def test_agy_cloud_reviews_when_codex_is_below_its_weekly_threshold(self):
+        for writer in ("anthropic", "xai"):
+            with self.subTest(writer=writer):
+                res = route(*self._env(writer), self.NOW)
+                self.assertEqual((res["lane_id"], res["placement"], res["family"]), ("agy-cloud", "agy_cloud", "google"), res)
+                self.assertNotEqual(res["family"], writer)
+                self.assertIn({"cand": "codex-remote/gpt-5.4", "reason": "lane_unavailable:codex-remote:low_headroom"}, res["excluded"])
+                # The existing subscription account; no paid route is involved.
+                self.assertEqual(res["account"], "acct-c1")
+
+    def test_reviewer_family_never_matches_writer_family(self):
+        res = route(*self._env("google"), self.NOW)
+        self.assertEqual((res["lane_id"], res["family"]), ("grok-remote", "xai"), res)
+        self.assertIn({"cand": "agy-cloud/gemini-2.5-pro", "reason": "writer_family"}, res["excluded"])
+        res = route(*self._env("openai", codex_low_headroom=False), self.NOW)
+        self.assertEqual(res["lane_id"], "agy-cloud", res)
+        self.assertIn({"cand": "codex-remote/gpt-5.4", "reason": "writer_family"}, res["excluded"])
+
+    def test_high_risk_review_pairs_agy_cloud_with_grok_remote(self):
+        res = route(*self._env("anthropic", risk="high"), self.NOW)
+        families = {res["family"], res["second_reviewer"]["family"]}
+        self.assertEqual(families, {"google", "xai"}, res)
+        self.assertEqual({res["lane_id"], res["second_reviewer"]["lane_id"]}, {"agy-cloud", "grok-remote"})

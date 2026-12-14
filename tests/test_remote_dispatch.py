@@ -6658,5 +6658,170 @@ class AgyCloudPrefetchAndZeroOrphansTests(CliFlowMixin, unittest.TestCase):
             time.sleep(0.01)
 
 
+
+class AgyCloudPermissionAndStallTests(CliFlowMixin, unittest.TestCase):
+    """w4live: agy-cloud writers sat at a permission prompt and the wait hung with no receipt."""
+
+    _configure_remote_env = RemoteDispatchAdapterTests._configure_remote_env
+    _prepare_remote_routed_node = RemoteDispatchAdapterTests._prepare_remote_routed_node
+    _execution_from_dispatch_row = RemoteDispatchAdapterTests._execution_from_dispatch_row
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.fake_log = self.root / "fake_calls.log"
+        self.close_log = self.root / "orca_close.log"
+        ssh_bin = self.root / "fake_ssh_bin"
+        ssh_bin.mkdir(exist_ok=True)
+        write_executable(ssh_bin / "ssh", FAKE_SSH)
+        path_patch = patch.dict(os.environ, {"PATH": f"{ssh_bin}{os.pathsep}{os.environ.get('PATH', '')}"})
+        path_patch.start()
+        self.addCleanup(path_patch.stop)
+        install_agy_orca_stub(self)
+        self.default_worktree = f"id:wt-1::{self.repo_dir}"
+        self._configure_remote_env()
+
+    def _set_remote_dispatch(self, **fields: Any) -> None:
+        path = self.config_dir / "local-exec.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["remote_dispatch"].update(fields)
+        path.write_text(json.dumps(doc), encoding="utf-8")
+
+    def _dispatch(self) -> exec_local.ExecutionResult:
+        self._prepare_remote_routed_node()
+        env = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-stall-1", "FAKE_BRANCH": "workro/impl-1"}
+        with patch.dict(os.environ, env, clear=False):
+            code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+        self.assertEqual(code, 0, rows)
+        return self._execution_from_dispatch_row(rows[0])
+
+    def _dispatch_lane(self, item_ref: str, term: str) -> List[str]:
+        self.intake_plan_claim(item_ref=item_ref, owned_files=["src/app.py"])
+        code, rows, _ = self.route_node(item_ref)
+        self.assertEqual(code, 0, rows)
+        env = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": term, "FAKE_BRANCH": f"workro/{item_ref}"}
+        with patch.dict(os.environ, env, clear=False):
+            code, rows, _ = self.invoke("dispatch", item_ref, "--spec-file", str(self.spec_file))
+        self.assertEqual((code, rows[0]["status"]), (0, "submitted"), rows)
+        return _parse_fake_log(self.fake_log)[-1]["argv"]
+
+    def test_agy_cloud_lane_without_host_launches_preapproved_even_when_configured_local(self) -> None:
+        self.assertEqual(remote_dispatch.AGY_CLOUD_PREAPPROVED_WHERE, "cloud")
+        add_lane = RemoteDispatchAdapterTests._add_cloud_lane_and_overrides
+        add_lane(self, {"agy-cloud": {"script": str(FAKE_SCRIPT), "where": "local"}}, cloud_priority=0, vm_priority=1)
+        argv = self._dispatch_lane("impl-cloud", "term-cloud-pre-1")
+        self.assertNotIn("--host", argv)
+        self.assertEqual(argv[argv.index("--where") + 1], "cloud")
+
+    def test_lanes_with_explicit_host_keep_configured_where(self) -> None:
+        add_lane = RemoteDispatchAdapterTests._add_cloud_lane_and_overrides
+        # agy-cloud lane with its own host: unchanged.
+        add_lane(self, {"agy-cloud": {"script": str(FAKE_SCRIPT), "host": "synth-cloud-host", "where": "local"}},
+                 cloud_priority=0, vm_priority=1)
+        argv = self._dispatch_lane("impl-cloud", "term-cloud-host-1")
+        self.assertEqual(argv[:4], ["--host", "synth-cloud-host", "--where", "local"])
+
+    def test_other_agy_cloud_placement_lane_keeps_configured_where(self) -> None:
+        # codex-vm is an agy_cloud placement with the inherited default host; it is not the agy-cloud lane.
+        self._configure_remote_env(where="local")
+        self._dispatch()
+        argv = _parse_fake_log(self.fake_log)[-1]["argv"]
+        self.assertEqual(argv[:4], ["--host", "synth-remote-host", "--where", "local"])
+
+    def test_stall_timeout_comes_from_config_with_15_minute_default(self) -> None:
+        cfg, err = remote_dispatch.load_remote_config(config_dir=self.config_dir)
+        self.assertIsNone(err)
+        self.assertNotIn("stall_timeout_s", cfg)
+        self.assertEqual(remote_dispatch.stall_timeout_s(cfg), 900.0)
+        self.assertEqual(remote_dispatch.DEFAULT_STALL_TIMEOUT_S, 900.0)
+        self._set_remote_dispatch(stall_timeout_s=120)
+        self.assertEqual(remote_dispatch.stall_timeout_s(remote_dispatch.load_remote_config(config_dir=self.config_dir)[0]), 120.0)
+        path = self.config_dir / "local-exec.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["remote_dispatch_by_lane"] = {"agy-cloud": {"stall_timeout_s": 60}}
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertEqual(remote_dispatch.stall_timeout_s(remote_dispatch.load_remote_config(config_dir=self.config_dir, lane="agy-cloud")[0]), 60.0)
+        self.assertEqual(remote_dispatch.stall_timeout_s(remote_dispatch.load_remote_config(config_dir=self.config_dir, lane="other")[0]), 120.0)
+        for bad in (0, -1, "900", True, 86401):
+            with self.subTest(bad=bad):
+                doc["remote_dispatch_by_lane"] = {}
+                doc["remote_dispatch"]["stall_timeout_s"] = bad
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                self.assertEqual(remote_dispatch.load_remote_config(config_dir=self.config_dir), (None, "invalid_stall_timeout_s"))
+
+    def test_run_wait_silent_healthy_wait_is_not_killed_before_the_timeout(self) -> None:
+        # agy-dispatch.sh wait prints nothing until the first push: silence longer than the stall window is healthy.
+        rc, out, _, err = remote_dispatch._run_wait(["sh", "-c", "sleep 1; echo done"], 30.0, None, stall_s=0.2)
+        self.assertEqual((rc, err, out.split()), (0, None, ["done"]))
+
+    def test_run_wait_stall_is_bounded_by_the_timeout(self) -> None:
+        start = time.monotonic()
+        self.assertEqual(remote_dispatch._run_wait(["sh", "-c", "sleep 5"], 0.4, None, stall_s=0.2), (None, "", "", "stall"))
+        self.assertLess(time.monotonic() - start, 4.0)
+        # Silent for less than the stall window when the timeout hits: an ordinary timeout.
+        self.assertEqual(remote_dispatch._run_wait(["sh", "-c", "sleep 5"], 0.2, None, stall_s=30.0)[3], "timeout")
+        # Recent output when the timeout hits: an ordinary timeout, not a stall.
+        self.assertEqual(remote_dispatch._run_wait(["sh", "-c", "while :; do echo tick; sleep 0.05; done"], 0.5, None, stall_s=0.3)[3], "timeout")
+        self.assertEqual(remote_dispatch._run_wait(["sh", "-c", "sleep 5"], 0.2, None)[3], "timeout")
+
+    def _collect_stalled(self, extra_env: Dict[str, str]) -> Tuple[Any, List[Dict[str, Any]], float]:
+        execution = self._dispatch()
+        self._set_remote_dispatch(stall_timeout_s=0.3, wait_timeout_s=0.5)
+        env = {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0", "FAKE_SLEEP": "5", "FAKE_ORCA_CLOSE_LOG": str(self.close_log), **extra_env}
+        ledger = Ledger(self.state)
+        start = time.monotonic()
+        reap = patch.object(remote_dispatch, "_reap_tracked_remote_worktree", wraps=remote_dispatch._reap_tracked_remote_worktree)
+        with patch.dict(os.environ, env, clear=False), reap as self.reap_mock:
+            res = remote_dispatch.collect_remote(execution, ledger=ledger)
+        elapsed = time.monotonic() - start
+        events = ledger.read_events()
+        for ev in events:
+            self.assertEqual(validate_event(ev), ev)
+        return res, events, elapsed
+
+    def test_stalled_wait_ends_with_terminal_failed_receipt_and_releases_after_confirmed_close(self) -> None:
+        res, events, elapsed = self._collect_stalled({})
+        self.assertLess(elapsed, 4.5)
+        self.assertEqual((res.outcome, res.reason, res.exit_code, res.commit), ("failed", remote_dispatch.REMOTE_STALL_REASON, 1, None))
+        receipts = [ev for ev in events if ev["type"] == "receipt"]
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual((receipts[0]["state"], receipts[0]["status"], receipts[0]["reason"], receipts[0]["exit_code"]),
+                         ("failed", "failed", "remote_stall_no_progress", 1))
+        self.assertNotIn(receipts[0]["status"], ("completed", "pushed"))
+        self.assertTrue(any(ev["type"] == "worker_release" and ev["status"] == "stopped_and_released" for ev in events))
+        self.assertTrue(any(ev["type"] == "release" and ev["status"] == "attempt_failed" for ev in events))
+        self.assertFalse(any(ev["type"] == "unknown_submitted" for ev in events))
+        self.assertEqual(self.close_log.read_text(encoding="utf-8").split(), ["term-stall-1"])
+        node = self.invoke("status")[1][0]["nodes"]["impl-1"]
+        self.assertNotEqual(node["state"], "done")
+        # The stall path reaps the remote worktree like the other terminal failed paths (nothing was pushed).
+        self.assertEqual(self.reap_mock.call_count, 1)
+        self.assertIsNone(self.reap_mock.call_args.kwargs["expected_commit"])
+        self.assertEqual(self.reap_mock.call_args.args[1].task_id, "impl-1")
+
+    def test_silent_but_healthy_wait_longer_than_stall_window_is_collected(self) -> None:
+        execution = self._dispatch()
+        self._set_remote_dispatch(stall_timeout_s=0.3)
+        env = {"FAKE_LOG": str(self.fake_log), "FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": _SYNTH_COMMIT, "FAKE_SLEEP": "1.5",
+               "FAKE_ORCA_CLOSE_LOG": str(self.close_log)}
+        ledger = Ledger(self.state)
+        with patch.dict(os.environ, env, clear=False):
+            res = remote_dispatch.collect_remote(execution, ledger=ledger)
+        self.assertEqual((res.outcome, res.commit), ("pushed", _SYNTH_COMMIT))
+        events = ledger.read_events()
+        self.assertFalse(any(ev.get("reason", "").startswith(remote_dispatch.REMOTE_STALL_REASON) for ev in events))
+        self.assertEqual([ev["status"] for ev in events if ev["type"] == "receipt"], ["completed"])
+        self.assertFalse(self.close_log.exists())
+
+    def test_stall_with_unconfirmed_close_still_fails_and_keeps_the_slot(self) -> None:
+        res, events, _ = self._collect_stalled({"FAKE_ORCA_STOP_UNCONFIRMED": "1"})
+        self.assertEqual((res.outcome, res.reason), ("failed", "remote_stall_no_progress:stop_unconfirmed"))
+        receipts = [ev for ev in events if ev["type"] == "receipt"]
+        self.assertEqual([(r["state"], r["status"]) for r in receipts], [("failed", "failed")])
+        self.assertFalse(any(ev["type"] in ("release", "worker_release") for ev in events))
+        self.assertNotEqual(self.invoke("status")[1][0]["nodes"]["impl-1"]["state"], "done")
+        # The terminal may still be running, so its worktree is kept with the slot.
+        self.assertEqual(self.reap_mock.call_count, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
