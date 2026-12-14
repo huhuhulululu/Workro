@@ -584,7 +584,7 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
     batch_resume = [str(driver), *accept.driver_resume_args(raw_argv, batch, sd)]
     if dag:
         history = ledger.Ledger(sd)
-        manifest_nodes = record_manifest_nodes(history, batch, entries)
+        manifest_nodes = record_manifest_nodes(history, batch, entries, deps)
 
     def worker(entry, upstream_tip=None):
         index, filename, spec = entry
@@ -677,7 +677,49 @@ def _read_run_metadata(path):
     return metadata
 
 
-def record_manifest_nodes(history, batch, entries):
+def _manifest_metadata(state_dir):
+    # Resolve the state dir exactly as Ledger and the driver do, so a symlinked
+    # path component (for example macOS /var -> /private/var) reads the same file
+    # that record_manifest_nodes wrote. Any refusal to read the metadata raises:
+    # silently returning no edges would drop declared ordering (fail open).
+    from workro import ledger
+
+    resolved = ledger.resolve_state_dir(os.fspath(state_dir))
+    return _read_run_metadata(Path(resolved, "run-metadata.json"))
+
+
+def declared_node_order(state_dir, events):
+    """Return ``(edges, terminal)`` recorded by a dependency batch in ``state_dir``.
+
+    ``edges`` maps a runtime child node to the runtime parents of its validated
+    depends_on edges. ``terminal`` holds runtime nodes whose latest batch status
+    is failed or skipped. A missing metadata file means no batch recorded edges;
+    unreadable, refused or malformed metadata raises instead of yielding no edges.
+    """
+    metadata = _manifest_metadata(state_dir)
+    raw_edges = metadata.get("node_dependency_edges")
+    edges: Dict[str, Tuple[str, ...]] = {}
+    if isinstance(raw_edges, dict):
+        for child, parents in raw_edges.items():
+            if isinstance(parents, list) and all(type(parent) is str and parent for parent in parents):
+                edges[child] = tuple(parents)
+    node_map = metadata.get("manifest_node_map")
+    latest: Dict[str, Tuple[str, str]] = {}
+    for event in events if isinstance(node_map, dict) else ():
+        graph, ref, feature, status = (event.get(key) for key in ("graph", "sample_ref", "feature", "status"))
+        if (event.get("type") == "supervisor_message" and type(graph) is str and graph
+                and type(ref) is str and ref.startswith(f"{graph}-") and type(feature) is str
+                and type(status) is str):
+            latest[ref] = (feature, status)
+    terminal = {
+        node_map[feature] for ref, (feature, status) in latest.items()
+        if status in ("failed", "skipped") and type(node_map.get(feature)) is str
+        and node_map[feature].startswith(f"{ref}-")
+    }
+    return edges, frozenset(terminal)
+
+
+def record_manifest_nodes(history, batch, entries, deps=None):
     from workro import accept, exec_local
 
     exec_local._validate_identifier(batch, "run_id")
@@ -690,12 +732,23 @@ def record_manifest_nodes(history, batch, entries):
         runtime_node = f"{batch}-{entry[0]}-{suffix}"
         exec_local._validate_identifier(runtime_node, "node_id")
         node_map[manifest_id] = runtime_node
+    # Validated depends_on edges, keyed by runtime node, so node-level scheduling
+    # orders the same pairs that the batch check accepted.
+    edges = None if deps is None else {
+        node_map[child]: sorted(node_map[parent] for parent in parents)
+        for child, parents in deps.items() if parents
+    }
     with history.exclusive_lock():
         metadata = _read_run_metadata(path)
         if metadata.get("manifest_node_map", node_map) != node_map:
             raise ValueError("manifest_node_map disagrees with the existing batch metadata")
-        if "manifest_node_map" not in metadata:
-            accept.write_json(path, {**metadata, "manifest_node_map": node_map})
+        if edges is not None and metadata.get("node_dependency_edges", edges) != edges:
+            raise ValueError("node_dependency_edges disagrees with the existing batch metadata")
+        updates = {"manifest_node_map": node_map}
+        if edges is not None:
+            updates["node_dependency_edges"] = edges
+        if any(key not in metadata for key in updates):
+            accept.write_json(path, {**metadata, **updates})
     return node_map
 
 
