@@ -1,4 +1,14 @@
+import contextlib
+import os
+import tempfile
 import unittest
+
+
+@contextlib.contextmanager
+def _state_dir():
+    """Yield a symlink-free temp dir; activation state reads refuse symlinked paths (O_NOFOLLOW)."""
+    with tempfile.TemporaryDirectory() as path:
+        yield os.path.realpath(path)
 
 
 class LaneTrialTests(unittest.TestCase):
@@ -26,13 +36,12 @@ class ActivationStateTests(unittest.TestCase):
 
     def test_out_of_range_activation_timestamps_raise_value_error(self):
         import json
-        import tempfile
 
         from workro.plane_status import _activation_times
 
         lanes = [{"id": "first", "status": "live"}]
         for value in (10**400, -10**400):
-            with self.subTest(value=value), tempfile.TemporaryDirectory() as state_dir:
+            with self.subTest(value=value), _state_dir() as state_dir:
                 self._write_state(state_dir, json.dumps({"enabled": {"first": value}}))
                 with self.assertRaises(ValueError) as caught:
                     _activation_times(state_dir, lanes, 100)
@@ -40,29 +49,26 @@ class ActivationStateTests(unittest.TestCase):
                 self.assertEqual(str(caught.exception), "invalid lane activation state")
 
     def test_invalid_activation_types_still_rejected(self):
-        import tempfile
-
         from workro.plane_status import _activation_times
 
         lanes = [{"id": "first", "status": "live"}]
         for text in ('{"enabled": {"first": true}}', '{"enabled": {"first": "5"}}',
                      '{"enabled": {"first": -1}}', '{"enabled": {"first": NaN}}',
                      '{"enabled": {"first": Infinity}}', '{"enabled": []}'):
-            with self.subTest(text=text), tempfile.TemporaryDirectory() as state_dir:
+            with self.subTest(text=text), _state_dir() as state_dir:
                 self._write_state(state_dir, text)
                 with self.assertRaisesRegex(ValueError, "^invalid lane activation state$"):
                     _activation_times(state_dir, lanes, 100)
 
     def test_valid_activation_state_preserves_prior_times_and_limits(self):
         import json
-        import tempfile
         from pathlib import Path
 
         from workro.plane_status import _activation_times, lane_limits
 
         lanes = [{"id": "first", "status": "live"}, {"id": "second", "status": "live"},
                  {"id": "idle", "status": "disabled"}]
-        with tempfile.TemporaryDirectory() as state_dir:
+        with _state_dir() as state_dir:
             enabled = _activation_times(state_dir, lanes, 500)
             self.assertEqual(enabled, {"first": 0, "second": 0})
             self._write_state(state_dir, json.dumps({"enabled": {"first": 10, "second": 20.5}}))
@@ -78,11 +84,9 @@ class ActivationStateTests(unittest.TestCase):
             self.assertEqual(lane_limits([], lanes, 86421, enabled=enabled), {"third": 1, "idle": 1})
 
     def test_missing_activation_state_starts_at_zero(self):
-        import tempfile
-
         from workro.plane_status import _activation_times
 
-        with tempfile.TemporaryDirectory() as state_dir:
+        with _state_dir() as state_dir:
             self.assertEqual(_activation_times(state_dir, [{"id": "first", "status": "live"}], 100), {"first": 0})
 
     def test_out_of_range_event_and_pause_timestamps_are_ignored(self):
