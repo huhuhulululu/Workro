@@ -1,0 +1,15 @@
+{
+  "repo": "huhuhulululu/Workro",
+  "base": "67094e3afd766634ffeafd462a355c0235fda1e9",
+  "tip": "dc8151e27d35307f134d03755556d67e0743d180",
+  "diff_sha256": "78f811bd4a312f48a094861a5aa46ca1b5ff187b269244c4984d46fbaef6268b",
+  "verdict": "approve",
+  "findings": [
+    {
+      "severity": "low",
+      "file": "scripts/cloud/claude-cloud-dispatch.sh",
+      "line": 74,
+      "summary": "Spec validation at line 33 allows uppercase hex in base ([a-fA-F0-9]{40}), while `test \"$(git rev-parse HEAD)\" = {base}` compares case-sensitively against lowercase git rev-parse output; normalizing base to lowercase would prevent a false mismatch if an uppercase SHA is ever supplied."
+    }
+  ]
+}
