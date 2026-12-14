@@ -37,6 +37,8 @@ else:
         print(json.dumps(pr))
     elif endpoint.endswith("/pulls"):
         print(json.dumps([pr]))
+    elif endpoint.endswith("/statuses?per_page=100") and os.getenv("STATUSES"):
+        print(os.environ["STATUSES"])
     elif endpoint.endswith("/" + "a" * 40 + "/statuses?per_page=100"):
         print(json.dumps([{"context": "88/review", "creator": reviewer, "state": state}
                           for state in [os.getenv("STATE", "success"), "success"]]))
@@ -213,6 +215,190 @@ exec "$REAL_GIT" "$@"
         self.assertEqual(sample.read_text(), "new")
         self.assertEqual(self.cursor.read_text().strip(), self.env["TARGET"])
         self.assertIn("drift=0", subprocess.check_output(check, env=env, text=True))
+
+    def configure(self, **extra):
+        (self.root / "deploy.json").write_text(json.dumps(dict(repo=REPO, **extra)))
+
+    def statuses(self, *entries):
+        """entries: (context, state, login, type) 按 GitHub 倒序（首条最新）。"""
+        self.env["STATUSES"] = json.dumps([
+            {"context": c, "state": st, "creator": {"login": lg, "type": tp}}
+            for c, st, lg, tp in entries])
+
+    def test_configured_review_context_publish(self):
+        self.install()
+        self.configure(review_contexts=["workro/review"])
+        ok = ("workro/review", "success", "reviewer", "User")
+        refusals = {
+            "missing": [("88/review", "success", "reviewer", "User")],
+            "latest_failure": [("workro/review", "failure", "reviewer", "User"), ok],
+            "latest_pending": [("workro/review", "pending", "reviewer", "User"), ok],
+            "untrusted": [("workro/review", "success", "stranger", "User")],
+            "bot_type": [("workro/review", "success", "reviewer", "Bot")],
+            "bot_login": [("workro/review", "success", "reviewer[bot]", "User")],
+            "org_type": [("workro/review", "success", "reviewer", "Organization")],
+            "case": [("Workro/Review", "success", "reviewer", "User")],
+            "leading_space": [(" workro/review", "success", "reviewer", "User")],
+            "trailing_space": [("workro/review ", "success", "reviewer", "User")],
+            "trailing_newline": [("workro/review\n", "success", "reviewer", "User")],
+        }
+        for name, entries in refusals.items():
+            with self.subTest(name=name):
+                self.statuses(*entries)
+                self.deploy(expected=3)
+                self.assertFalse(self.cursor.exists())
+        self.statuses(("workro/review", "success", "reviewer", "User"),
+                      ("workro/review", "failure", "stranger", "Bot"))
+        self.deploy()
+        self.assertEqual(self.cursor.read_text().strip(), self.env["TARGET"])
+        self.assertIn("/statuses?per_page=100", self.calls.read_text())
+
+    def test_configured_review_context_merge(self):
+        self.install()
+        self.env["MERGED"] = "no"
+        self.configure(review_contexts=["workro/review"])
+        args = ("--merge-pr", "7", "--match-head-commit", SHA)
+        self.deploy(*args, expected=3)  # 默认 fake 仅提供 88/review
+        self.statuses(("workro/review", "success", "stranger", "User"))
+        self.deploy(*args, expected=3)
+        self.statuses(("workro/review", "success", "reviewer", "User"))
+        self.deploy(*args)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual(len([call for call in calls if call[0] == "pr"]), 1)
+
+    def test_absent_key_still_requires_88_review(self):
+        self.install()
+        self.statuses(("workro/review", "success", "reviewer", "User"))
+        self.deploy(expected=3)
+        self.assertFalse(self.cursor.exists())
+        self.statuses(("88/review", "failure", "reviewer", "User"),
+                      ("88/review", "success", "reviewer", "User"))
+        self.deploy(expected=3)
+        self.statuses(("88/review", "success", "reviewer", "User"))
+        self.deploy()
+        self.assertEqual(self.cursor.read_text().strip(), self.env["TARGET"])
+
+    def test_malformed_config_refuses_before_gate(self):
+        self.install()
+        path = self.root / "deploy.json"
+        bad = ["{not json", json.dumps([REPO]), "",
+               json.dumps({"repo": REPO, "review_contexts": []}),
+               json.dumps({"repo": REPO, "review_contexts": "workro/review"}),
+               json.dumps({"repo": REPO, "review_contexts": None}),
+               json.dumps({"repo": REPO, "review_contexts": [1]}),
+               json.dumps({"repo": REPO, "review_contexts": [""]}),
+               json.dumps({"repo": REPO, "review_contexts": [" workro/review"]}),
+               json.dumps({"repo": REPO, "review_contexts": ["workro/review\n"]}),
+               json.dumps({"repo": REPO, "review_contexts": ["workro/review", "workro/review"]}),
+               json.dumps({"repo": REPO, "review_contexts": [["workro/review"]]})]
+        self.statuses(("workro/review", "success", "reviewer", "User"),
+                      ("88/review", "success", "reviewer", "User"))
+        for text in bad:
+            with self.subTest(config=text):
+                path.write_text(text)
+                self.deploy(expected=3)
+                self.deploy("--repo", REPO, expected=3)
+                self.deploy("--repo", REPO, "--merge-pr", "7", "--match-head-commit", SHA, expected=3)
+        self.assertEqual(self.calls.read_text(), "")
+        self.assertFalse(self.cursor.exists())
+        self.configure(review_contexts=["workro/review"])
+        path.chmod(0)
+        if not os.access(path, os.R_OK):  # root 可绕过文件权限，此时跳过不可读场景
+            self.deploy("--repo", REPO, expected=3)
+            self.assertEqual(self.calls.read_text(), "")
+        bad_link = self.root / "deploy.json"
+        bad_link.unlink()
+        bad_link.symlink_to(self.root / "missing.json")
+        self.deploy("--repo", REPO, expected=3)
+        self.assertEqual(self.calls.read_text(), "")
+
+    def test_uninspectable_config_refuses_instead_of_default(self):
+        """deploy.json 无法检查（ENOTDIR/ELOOP/EACCES）不得被当作缺失而回退到 88/review。"""
+        self.install()
+        self.statuses(("88/review", "success", "reviewer", "User"))
+        merge = ("--repo", REPO, "--merge-pr", "7", "--match-head-commit", SHA)
+        not_a_dir = self.root / "config-file"
+        not_a_dir.write_text(json.dumps({"repo": REPO, "review_contexts": ["workro/review"]}))
+        loop = self.root / "config-loop"
+        loop.symlink_to(loop)
+        cases = [("enotdir", not_a_dir), ("eloop", loop)]
+        locked = self.root / "config-locked"
+        locked.mkdir()
+        (locked / "deploy.json").write_text(
+            json.dumps({"repo": REPO, "review_contexts": ["workro/review"]}))
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        if not os.access(locked / "deploy.json", os.R_OK):  # root 可绕过目录权限
+            cases.append(("eacces", locked))
+        for name, config_dir in cases:
+            with self.subTest(name=name):
+                self.env["WORKRO_CONFIG_DIR"] = str(config_dir)
+                self.deploy("--repo", REPO, expected=3)
+                self.env["MERGED"] = "no"
+                self.deploy(*merge, expected=3)
+                self.env["MERGED"] = "yes"
+                self.assertEqual(self.calls.read_text(), "")
+                self.assertFalse(self.cursor.exists())
+        self.env["WORKRO_CONFIG_DIR"] = str(self.root / "no-such-config")
+        self.deploy("--repo", REPO)
+        self.assertEqual(self.cursor.read_text().strip(), self.env["TARGET"])
+
+    def test_dash_prefixed_context_forwarded_intact(self):
+        self.install()
+        self.configure(review_contexts=["-review"])
+        self.statuses(("88/review", "success", "reviewer", "User"))
+        self.deploy(expected=3)
+        self.env["MERGED"] = "no"
+        args = ("--merge-pr", "7", "--match-head-commit", SHA)
+        self.deploy(*args, expected=3)
+        self.statuses(("-review", "success", "reviewer", "User"))
+        self.deploy(*args)
+        self.env["MERGED"] = "yes"
+        self.deploy()
+        self.assertEqual(self.cursor.read_text().strip(), self.env["TARGET"])
+        self.configure(review_contexts=["--dest-root", "-review"])
+        self.statuses(("--dest-root", "failure", "reviewer", "User"),
+                      ("-review", "success", "stranger", "User"))
+        self.env["MERGED"] = "no"
+        self.deploy(*args, expected=3)
+        self.statuses(("--dest-root", "success", "reviewer", "User"))
+        self.deploy(*args)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual(len([call for call in calls if call[0] == "pr"]), 2)
+
+    def test_installed_gate_rejects_invalid_context_arguments(self):
+        self.install()
+        gate = self.dest / "scripts/lib/deploy_gate.py"
+        base = ["python3", "-I", "-B", str(gate), "verify", "--repo", REPO, "--repo-dir",
+                str(self.src), "--target", self.env["TARGET"], "--dest-root", str(self.dest)]
+        for extra in (["--review-context", ""], ["--review-context", " workro/review"],
+                      ["--review-context", "a", "--review-context", "a"],
+                      ["--review-context", "workro/review\t"]):
+            with self.subTest(extra=extra):
+                result = subprocess.run(base + extra, env=self.env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(self.calls.read_text(), "")
+
+    def test_multiple_contexts_any_one_trusted_success(self):
+        self.install()
+        self.configure(review_contexts=["88/review", "workro/review"])
+        refusals = {
+            "none": [("other/review", "success", "reviewer", "User")],
+            "both_failed": [("workro/review", "failure", "reviewer", "User"),
+                            ("88/review", "error", "reviewer", "User"),
+                            ("workro/review", "success", "reviewer", "User")],
+            "untrusted_and_bot": [("workro/review", "success", "stranger", "User"),
+                                  ("88/review", "success", "reviewer", "Bot")],
+        }
+        for name, entries in refusals.items():
+            with self.subTest(name=name):
+                self.statuses(*entries)
+                self.deploy(expected=3)
+                self.assertFalse(self.cursor.exists())
+        self.statuses(("88/review", "failure", "reviewer", "User"),
+                      ("workro/review", "success", "reviewer", "User"))
+        self.deploy()
+        self.assertEqual(self.cursor.read_text().strip(), self.env["TARGET"])
 
 
 if __name__ == "__main__":

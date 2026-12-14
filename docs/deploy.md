@@ -20,7 +20,9 @@ bash "$gate" --repo example-org/demo "$source_tree"
 SRC_ROOT="$source_tree" bash "$DEST_ROOT/scripts/drift-check.sh"
 ```
 
-合并和发布分两次调用。合并要求完整 40 位 PR 头 SHA、目标 main、受信任的操作用户及最新 `88/review` 成功状态的受信任创建者，两者均须为非机器人 `User`。只执行 `gh pr merge` 的 `--squash --match-head-commit` 形式。等待远端合并完成后再快进主干。
+合并和发布分两次调用。合并要求完整 40 位 PR 头 SHA、目标 main、受信任的操作用户及最新审阅状态成功的受信任创建者，两者均须为非机器人 `User`。
+
+审阅状态 context 默认为 `88/review`。可在 `$WORKRO_CONFIG_DIR/deploy.json` 中用 `"review_contexts": ["workro/review"]` 改为其他 context，由 `deploy-main.sh` 读取后以单个 `--review-context=<context>` 参数原样传给（以 `-` 开头的 context 也不会被误解析为选项） `DEST_ROOT` 中已安装的门禁，合并与发布均适用。没有该键或 `deploy.json` 确实不存在（`ENOENT`）时仍只认 `88/review`。只要 `deploy.json` 存在，就必须是可读的合法 JSON 对象；配置目录或文件无法检查（如无权限、路径中有非目录、符号链接环路或悬空链接）一律视为无效而非缺失；`review_contexts` 必须是 1 到 16 项、互不重复的非空可打印 ASCII 字符串，不得含首尾空白，否则以退出码 3 拒绝。context 名称按原样精确匹配，大小写或空白不同的状态不计入。每个 context 只看 GitHub 返回的最新一条状态，它必须为 `success`，创建者必须在 `trusted-actors` 中且为非机器人 `User`，更早的成功状态不能抵消最新的失败。配置多个 context 时，任意一个满足上述条件即通过；全部不满足才拒绝。只执行 `gh pr merge` 的 `--squash --match-head-commit` 形式。等待远端合并完成后再快进主干。
 
 发布要求干净 HEAD 等于刚抓取的 origin/main。首次验证目标提交，此后验证自 `state/deploy-main/last-deployed` 以来的每个第一父链提交、对应合并 PR、合并者与审阅状态。只从 Git 提交提取 `bin catalog config scripts skills src vendor` 的普通文件。发布到 `DEST_ROOT/release`，切换目录期间可能短暂不可用。独立漂移检查以源仓库 HEAD 为准。只有输出 `drift=0` 且检查成功才记录游标；检查或记录失败会尝试恢复上一版。意外中断后先核实进程已退出，核对 `.stage.*` 中的 `previous`、当前版本和游标，再清理遗留的 `.deploy-lock`。退出码 1 表示漂移，2 表示环境或写入错误，3 表示门禁拒绝。
 

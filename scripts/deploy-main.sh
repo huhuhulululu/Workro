@@ -52,6 +52,43 @@ with open(sys.argv[1], encoding="utf-8") as config:
 PY
   )" || refuse "deploy.json 无效"
 fi
+# 审阅 context：仅 lstat 明确返回 ENOENT 才视为无 deploy.json；EACCES/ENOTDIR/ELOOP 等无法检查一律拒绝。
+# deploy.json 存在即须为合法 JSON 对象；无 review_contexts 键沿用门禁默认 88/review。
+review_args=()
+if [ -n "${WORKRO_CONFIG_DIR:-}" ]; then
+  review_contexts="$(python3 -I -B - "$WORKRO_CONFIG_DIR/deploy.json" <<'PY'
+import errno
+import json
+import os
+import sys
+try:
+    os.lstat(sys.argv[1])
+except OSError as exc:
+    sys.exit(0 if exc.errno == errno.ENOENT else 3)
+try:
+    with open(sys.argv[1], encoding="utf-8") as config:
+        data = json.load(config)
+except (OSError, ValueError):
+    sys.exit(3)
+if not isinstance(data, dict):
+    sys.exit(3)
+if "review_contexts" in data:
+    contexts = data["review_contexts"]
+    if not isinstance(contexts, list) or not 1 <= len(contexts) <= 16:
+        sys.exit(3)
+    for ctx in contexts:
+        if (not isinstance(ctx, str) or not ctx or ctx != ctx.strip() or not ctx.isascii()
+                or not ctx.isprintable() or len(ctx) > 255 or contexts.count(ctx) != 1):
+            sys.exit(3)
+    print("\n".join(contexts))
+PY
+  )" || refuse "deploy.json 无效或 review_contexts 非法"
+  while IFS= read -r review_context; do
+    [ -n "$review_context" ] && review_args+=("--review-context=$review_context")
+  done <<EOF
+$review_contexts
+EOF
+fi
 [[ "$repo" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_][a-zA-Z0-9._-]{0,99}$ && "$repo" != *..* ]] || refuse "--repo 无效"
 repo="$(printf '%s' "$repo" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
 case "$remote" in ''|-*) refuse "远端名无效" ;; esac
@@ -246,10 +283,10 @@ PY
 # shellcheck source=lib/deploy-gate.sh
 . "$installed_gate_sh" || refuse "加载已安装部署审阅门禁库失败（${installed_gate_sh}）"
 if [ -n "$pr" ]; then
-  python3 -I -B "$installed_gate_py" merge --repo "$repo" --dest-root "$dest_root" --pr "$pr" --match-head-commit "$reviewed"
+  python3 -I -B "$installed_gate_py" merge --repo "$repo" --dest-root "$dest_root" --pr "$pr" --match-head-commit "$reviewed" ${review_args[@]+"${review_args[@]}"}
   exit $?
 fi
-gate_err="$(deploy_gate_verify "$src" "$head" "$dest_root" --repo "$repo" 2>&1)" || refuse "${gate_err:-审阅门禁校验未通过}"
+gate_err="$(deploy_gate_verify "$src" "$head" "$dest_root" --repo "$repo" ${review_args[@]+"${review_args[@]}"} 2>&1)" || refuse "${gate_err:-审阅门禁校验未通过}"
 # TOCTOU 防护：门禁通过后、drift-check --apply 执行前立即复检 HEAD 与工作树状态
 head_after="$(g rev-parse --verify -q 'HEAD^{commit}')" || head_after=""
 head_after="$(printf '%s' "$head_after" | tr '[:upper:]' '[:lower:]')"

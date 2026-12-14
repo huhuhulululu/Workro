@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Workro deploy gate. Verify first-parent PRs and the latest trusted 88/review status."""
+"""Workro deploy gate. Verify first-parent PRs and the latest trusted review status.
+
+Required review contexts default to 88/review and can be overridden by repeated
+--review-context=CTX arguments (from WORKRO_CONFIG_DIR/deploy.json "review_contexts").
+With several contexts, one satisfied context (latest status success, created by a
+trusted non-bot User) is enough.
+"""
 
 import argparse
 import errno
@@ -15,7 +21,10 @@ sys.dont_write_bytecode = True
 
 REPO = None
 BASE_BRANCH = "main"
-REVIEW_CONTEXT = "88/review"
+DEFAULT_REVIEW_CONTEXT = "88/review"
+REVIEW_CONTEXTS = (DEFAULT_REVIEW_CONTEXT,)
+MAX_REVIEW_CONTEXTS = 16
+MAX_REVIEW_CONTEXT_LEN = 255
 PRODUCTION_GH_PATHS = (
     "/opt/homebrew/bin/gh",
     "/usr/local/bin/gh",
@@ -241,7 +250,7 @@ def resolve_production_gh() -> str:
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
     fail(
-        f"未在固定系统路径找到 gh（{', '.join(PRODUCTION_GH_PATHS)}），无法向 GitHub 核验 PR 与 88/review 状态"
+        f"未在固定系统路径找到 gh（{', '.join(PRODUCTION_GH_PATHS)}），无法向 GitHub 核验 PR 与审阅状态"
     )
     return ""
 
@@ -383,37 +392,63 @@ def verify_commit(gh_bin: str, sha: str, allowlist: frozenset) -> None:
         verify_review(gh_bin, head_sha, allowlist, pr_num)
         return
 
-    fail(last_reason or f"提交 {sha} 未通过 {REVIEW_CONTEXT} 审阅与身份核验")
+    fail(last_reason or f"提交 {sha} 未通过 {review_label()} 审阅与身份核验")
+
+
+def review_label() -> str:
+    return " / ".join(REVIEW_CONTEXTS)
+
+
+def validate_review_contexts(contexts) -> tuple:
+    """校验审阅 context 列表：非空、字符串、无首尾空白、可打印 ASCII、不重复。"""
+    if contexts is None:
+        return (DEFAULT_REVIEW_CONTEXT,)
+    if not isinstance(contexts, list) or not contexts or len(contexts) > MAX_REVIEW_CONTEXTS:
+        fail("审阅 context 列表必须为 1..16 项")
+    seen = []
+    for ctx in contexts:
+        if (not isinstance(ctx, str) or not ctx or ctx != ctx.strip() or not ctx.isascii()
+                or not ctx.isprintable() or len(ctx) > MAX_REVIEW_CONTEXT_LEN or ctx in seen):
+            fail(f"审阅 context 非法：{ctx!r}")
+        seen.append(ctx)
+    return tuple(seen)
+
+
+def check_review_context(statuses, context, allowlist, head_sha, pr_num):
+    """单个 context：最新一条（精确匹配，区分大小写与空白）须为 success 且创建者受信任。"""
+    entries = [s for s in statuses if isinstance(s, dict) and s.get("context") == context]
+    if not entries:
+        return False, f"PR #{pr_num} head {head_sha} 缺少 {context} 状态"
+    # GitHub REST API 按时间倒序返回 statuses，首条即最新状态
+    latest = entries[0]
+    latest_state = latest.get("state")
+    if latest_state != "success":
+        return False, (
+            f"PR #{pr_num} head {head_sha} 的最新 {context} 状态为 "
+            f"{latest_state or '未知'}（要求 success）"
+        )
+    return validate_actor(
+        latest.get("creator"),
+        allowlist,
+        f"PR #{pr_num} head {head_sha} 的 {context} 创建者 creator",
+        head_sha,
+    )
 
 
 def verify_review(gh_bin, head_sha, allowlist, pr_num):
     statuses_ep = f"repos/{REPO}/commits/{head_sha}/statuses?per_page=100"
     statuses = gh_api_json(
-        gh_bin, statuses_ep, head_sha, f"PR #{pr_num} 头提交 {head_sha} 的 88/review statuses"
+        gh_bin, statuses_ep, head_sha, f"PR #{pr_num} 头提交 {head_sha} 的 {review_label()} statuses"
     )
     if not isinstance(statuses, list):
         fail(f"PR #{pr_num} head {head_sha} 的 statuses 接口未返回 JSON 数组")
-    review_entries = [
-        s for s in statuses if isinstance(s, dict) and s.get("context") == REVIEW_CONTEXT
-    ]
-    if not review_entries:
-        fail(f"PR #{pr_num} head {head_sha} 缺少 {REVIEW_CONTEXT} 状态")
-    # GitHub REST API 按时间倒序返回 statuses，首条即最新状态
-    latest = review_entries[0]
-    latest_state = latest.get("state")
-    if latest_state != "success":
-        fail(
-            f"PR #{pr_num} head {head_sha} 的最新 {REVIEW_CONTEXT} 状态为 "
-            f"{latest_state or '未知'}（要求 success）"
-        )
-    ok_cr, cr_info = validate_actor(
-        latest.get("creator"),
-        allowlist,
-        f"PR #{pr_num} head {head_sha} 的 {REVIEW_CONTEXT} 创建者 creator",
-        head_sha,
-    )
-    if not ok_cr:
-        fail(cr_info)
+    reasons = []
+    for context in REVIEW_CONTEXTS:
+        ok, info = check_review_context(statuses, context, allowlist, head_sha, pr_num)
+        if ok:
+            return
+        reasons.append(info)
+    fail("；".join(reasons))
 
 
 def cmd_merge(args):
@@ -553,7 +588,7 @@ def cmd_record(args) -> None:
 
 
 def main():
-    global REPO
+    global REPO, REVIEW_CONTEXTS
     parser = argparse.ArgumentParser(description="deploy-main 审阅门禁")
     sub = parser.add_subparsers(dest="cmd", required=True)
     verify = sub.add_parser("verify", allow_abbrev=False)
@@ -569,12 +604,14 @@ def main():
         command.add_argument("--dest-root", required=True)
     for command in (verify, merge):
         command.add_argument("--repo", required=True)
+        command.add_argument("--review-context", action="append", dest="review_contexts")
     args = parser.parse_args()
     if args.cmd == "record":
         return cmd_record(args)
     REPO = args.repo
     if not REPO_RE.fullmatch(REPO) or ".." in REPO:
         fail("仓库名非法")
+    REVIEW_CONTEXTS = validate_review_contexts(args.review_contexts)
     if args.cmd == "merge":
         return cmd_merge(args)
     cmd_verify(args)
