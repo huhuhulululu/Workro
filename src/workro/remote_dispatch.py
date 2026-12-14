@@ -13,12 +13,15 @@ CollectResult = collections.namedtuple("CollectResult", "outcome terminal task_i
 _valid_tok = lambda v: exec_local._is_canonical_str(v) and ".." not in v and not v.startswith("-") and not any(c.isspace() for c in v) and not exec_local._contains_secret_shape(v)
 _valid_wait_timeout = lambda v: type(v) in (int, float) and 0 < v <= 86400.0
 HOST_BINDING_NONE = "remote_host_none"
-# A wait with no stdout/stderr progress for this long is a stall, not a slow success (live run w4live).
+# Stall window for a remote wait (live run w4live), overridable as stall_timeout_s in config.
+# agy-dispatch.sh wait prints nothing until the first push, so output silence is not a reliable
+# progress signal: the window never fires before the wait timeout (see _run_wait).
 DEFAULT_STALL_TIMEOUT_S = 900.0
 REMOTE_STALL_REASON = "remote_stall_no_progress"
 # Only the cloud launch mode of agy-dispatch.sh starts Agy with pre-approved tool permissions
 # (--dangerously-skip-permissions); the local mode can stop at an interactive permission prompt.
 AGY_CLOUD_PREAPPROVED_WHERE = "cloud"
+AGY_CLOUD_LANE = "agy-cloud"
 _IMMUTABLE_BASE_PLACEMENTS = frozenset({"agy_cloud", "remote-a"})
 def _validate_remote_field(fn: Callable[[Any], Any], raw: Any) -> Any:
     try:
@@ -39,7 +42,7 @@ def load_remote_config(config_dir=None, *, check_exec: bool = False, lane: Optio
         return None, "invalid_exec_config"
     if (by_lane := doc.get("remote_dispatch_by_lane")) is not None and type(by_lane) is not dict:
         return None, "invalid_exec_config"
-    rd, cfg, tok = (rd or {}), {"host": None, "base": None, "wait_timeout_s": DEFAULT_COLLECT_TIMEOUT_S, "stall_timeout_s": DEFAULT_STALL_TIMEOUT_S}, (lambda v: v if _valid_tok(v) else None)
+    rd, cfg, tok = (rd or {}), {"host": None, "base": None, "wait_timeout_s": DEFAULT_COLLECT_TIMEOUT_S}, (lambda v: v if _valid_tok(v) else None)
     fields = (("remote_dispatch_script", "script", True, remote_adapter.validate_entry_path, "remote_dispatch_script"), ("remote_host", "host", True, remote_adapter.validate_handle, "remote_host"), ("remote_worktree", "worktree", True, tok, "remote_worktree"), ("remote_where", "where", True, lambda v: v if v in VALID_WHERES else None, "remote_where"), ("remote_base", "base", False, tok, "remote_base"), ("remote_wait_timeout_s", "wait_timeout_s", False, lambda v: float(v) if _valid_wait_timeout(v) else None, "wait_timeout_s"), ("remote_stall_timeout_s", "stall_timeout_s", False, lambda v: float(v) if _valid_wait_timeout(v) else None, "stall_timeout_s"))
     by_sub = {sub: (req, fn, ek) for _, sub, req, fn, ek in fields}
     top_map = doc.get("remote_worktree_by_repo")
@@ -91,6 +94,18 @@ def load_remote_config(config_dir=None, *, check_exec: bool = False, lane: Optio
                 return None, f"invalid_{ek}"
             cfg[sub] = val
     return (None, "remote_dispatch_script_not_executable") if (check_exec and (not os.path.isfile(cfg["script"]) or not os.access(cfg["script"], os.X_OK))) else (cfg, None)
+def stall_timeout_s(cfg: Optional[Mapping[str, Any]]) -> Optional[float]:
+    """Configured stall window (stall_timeout_s), else DEFAULT_STALL_TIMEOUT_S; None without config."""
+    return None if not cfg else cfg.get("stall_timeout_s", DEFAULT_STALL_TIMEOUT_S)
+
+
+def _agy_cloud_where(dispatch: exec_local.DispatchRecord, placement: str, cfg: Mapping[str, Any]) -> str:
+    """The agy-cloud lane without an explicit host launches pre-approved; other lanes keep their where."""
+    if placement == "agy_cloud" and dispatch.lane == AGY_CLOUD_LANE and cfg["host"] is None:
+        return AGY_CLOUD_PREAPPROVED_WHERE
+    return cfg["where"]
+
+
 def _parse_dispatch_stdout(stdout: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     kv: Dict[str, str] = {}
     for raw in stdout.splitlines():
@@ -658,8 +673,10 @@ def _decode_wait_stdout(raw: bytes) -> str:
 def _run_wait(argv, timeout, runner, *, require_complete_stderr=False, env=None, stall_s=None):
     """Keep stdout bounded and drain only a rolling tail of untrusted stderr.
 
-    With stall_s, a child that writes nothing to stdout or stderr for stall_s seconds is
-    killed and reported as "stall" (distinct from the overall "timeout").
+    With stall_s, a child that is still silent on stdout and stderr when the overall timeout
+    expires, and has been silent for at least stall_s, is reported as "stall" instead of
+    "timeout". Silence alone never ends a wait early: agy-dispatch.sh wait prints nothing
+    until the first push, so a healthy run can be silent for longer than stall_s.
     """
     eff_env = exec_local._scrubbed_worker_env() if env is None else env
     try:
@@ -683,12 +700,11 @@ def _run_wait(argv, timeout, runner, *, require_complete_stderr=False, env=None,
                     while sel.get_map():
                         now_m = time.monotonic()
                         remaining = deadline - now_m
-                        stall_left = (last_progress + stall_s - now_m) if stall_s is not None else math.inf
                         if remaining <= 0:
+                            if stall_s is not None and now_m - last_progress >= stall_s:
+                                return None, "", "", "stall"
                             raise subprocess.TimeoutExpired(argv, timeout)
-                        if stall_left <= 0:
-                            return None, "", "", "stall"
-                        if not (ready := sel.select(min(remaining, stall_left))):
+                        if not (ready := sel.select(remaining)):
                             continue
                         for key, _ in ready:
                             chunk = os.read(key.fd, 8192)
@@ -2048,7 +2064,7 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         if dispatch.attempt_id > 1:
             binding += ":attempt_task"
         host_args = ["--host", cfg["host"]] if cfg["host"] is not None else []
-        eff_where = AGY_CLOUD_PREAPPROVED_WHERE if placement == "agy_cloud" else cfg["where"]
+        eff_where = _agy_cloud_where(dispatch, placement, cfg)
         argv = [cfg["script"], *host_args, "--where", eff_where, "--worktree", worktree, "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.launch_model or dispatch.model, "--base", eff_base, "--purpose", eff_purpose]
         before_load = load_telemetry.sample_local_load()
         ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg["script"])))
@@ -2138,7 +2154,7 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
     except (ValueError, exec_local.ExecLocalError):
         ts, ids_ok = None, False
     eff_t = (cfg["wait_timeout_s"] if cfg else None) if timeout_s is None else timeout_s
-    eff_stall = cfg["stall_timeout_s"] if cfg else None
+    eff_stall = stall_timeout_s(cfg)
     if (err := ("not_submitted" if (execution.status != "submitted" or execution.submitted is not True or not (term and tid and br)) else "invalid_timeout" if (timeout_s is not None and not _valid_wait_timeout(timeout_s)) else "invalid_collect_args" if (not ids_ok or ts is None) else (cfg_err or "invalid_exec_config") if (cfg_err or not cfg) else None)):
         return refuse(err)
     with ledger.exclusive_lock():
@@ -2212,13 +2228,22 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
     raw_ask = _split_wait_stdout(stdout)[1] if (run_err is None and rc == 20) else None
     if (run_err is not None or rc != 0 or commit_err is not None) and raw_ask is None:
         _print_cloud_ask(wt_path)
+    if run_err == "stall":
+        with ledger.exclusive_lock():
+            if (re_err := _submit_state(ledger.read_events(), execution)[1]):
+                return refuse(re_err)
+            result = _record_remote_stall(execution, ledger, cfg["host"], term, tid, br, eff_placement=eff_placement,
+                                          rec_ts=rec_ts, timeout=float(eff_t), runner=runner,
+                                          rules_digest=eff_rules_digest, load_delta=load_delta)
+        # Reap as the other terminal failed paths do once the remote close is confirmed; an
+        # unconfirmed close keeps the slot (and the worktree) like the review stop-unconfirmed path.
+        if result.reason == REMOTE_STALL_REASON:
+            _reap_tracked_remote_worktree(ledger.state_dir, execution, cfg["host"], expected_commit=None,
+                                          timeout=float(eff_t), runner=runner)
+        return result
     with ledger.exclusive_lock():
         if (re_err := _submit_state(ledger.read_events(), execution)[1]):
             return refuse(re_err)
-        if run_err == "stall":
-            return _record_remote_stall(execution, ledger, cfg["host"], term, tid, br, eff_placement=eff_placement,
-                                        rec_ts=rec_ts, timeout=float(eff_t), runner=runner,
-                                        rules_digest=eff_rules_digest, load_delta=load_delta)
         if agy_review and run_err is None and (rc in _AGY_REVIEW_STOP_EXIT_CODES or (rc == 0 and commit_err == "remote_commit_not_found")):
             # The cloud wait success path already confirms termination. Early
             # exit codes keep the terminal open and need a positive Orca reply.
