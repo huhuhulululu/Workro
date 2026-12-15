@@ -7133,6 +7133,55 @@ class RunWaitProcessGroupTests(unittest.TestCase):
         self.assertEqual((rc, err, out.split()), (0, None, ["done"]))
         self._assert_group_gone(*self._group_of())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc to inspect the process group")
+    def test_interrupt_during_grace_period_still_escalates_to_sigkill(self) -> None:
+        # The grandchild survives SIGTERM: its handler touches a marker and keeps sleeping.
+        # One SIGINT sent as soon as the marker appears lands in the reap grace period; the
+        # resulting KeyboardInterrupt must not skip the SIGKILL of the surviving group members.
+        if threading.current_thread() is not threading.main_thread():
+            self.skipTest("SIGINT is delivered to the main thread only")
+        ready, marker = self.tmp / "ready", self.tmp / "term-seen"
+        grandchild_py = (
+            "import pathlib, signal, sys, time\n"
+            "def on_term(*_):\n"
+            "    pathlib.Path(sys.argv[2]).touch(); time.sleep(10)\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            "pathlib.Path(sys.argv[1]).touch()\n"
+            "time.sleep(30)\n"
+        )
+        grandchild = (f"{shlex.quote(sys.executable)} -c {shlex.quote(grandchild_py)} "
+                      f"{shlex.quote(str(ready))} {shlex.quote(str(marker))} </dev/null >/dev/null 2>&1")
+        then = f"while [ ! -e {shlex.quote(str(ready))} ]; do sleep 0.01; done; exit 0"
+        stop = threading.Event()
+
+        def interrupt_on_marker() -> None:
+            deadline = time.monotonic() + 10
+            while not stop.is_set() and time.monotonic() < deadline:
+                if marker.exists():
+                    os.kill(os.getpid(), signal.SIGINT)
+                    return
+                time.sleep(0.002)
+
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        watcher = threading.Thread(target=interrupt_on_marker, daemon=True)
+        watcher.start()
+        interrupted = False
+        try:
+            remote_dispatch._run_wait(self._script(grandchild, then), 10.0, None)
+            # The interrupt may still be in flight if the reap finished first; absorb it here.
+            watcher.join(timeout=10)
+            time.sleep(0.2)
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            stop.set()
+            watcher.join(timeout=10)
+        self.assertTrue(marker.exists(), "grandchild should have received SIGTERM")
+        self.assertTrue(interrupted, "SIGINT should have interrupted the reap")
+        time.sleep(0.7)
+        self._assert_group_gone(*self._group_of())
+
 
 if __name__ == "__main__":
     unittest.main()

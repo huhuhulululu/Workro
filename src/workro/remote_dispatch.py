@@ -754,27 +754,33 @@ def _reap_wait_pgrp(proc, pgid, grace_s=_WAIT_PGRP_GRACE_S):
 
     Runs even when the group leader has already exited: liveness is judged by
     os.killpg(pgid, 0), as automerge._kill_pgrp does, not by the leader alone.
+    The SIGKILL escalation sits in finally blocks so an interruption during the
+    grace period (KeyboardInterrupt, another BaseException) cannot skip it.
     """
     try:
-        os.killpg(pgid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        pass
-    else:
-        deadline = time.monotonic() + grace_s
-        while time.monotonic() < deadline:
-            proc.poll()  # reap the leader so a zombie does not keep the group "alive"
-            try:
-                os.killpg(pgid, 0)
-            except (ProcessLookupError, PermissionError):
-                break
-            time.sleep(0.01)
-    if proc.poll() is None:
-        proc.kill()
         try:
-            proc.wait(timeout=1)
-        except subprocess.TimeoutExpired:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
             pass
-    automerge._kill_pgrp(pgid)
+        else:
+            deadline = time.monotonic() + grace_s
+            while time.monotonic() < deadline:
+                proc.poll()  # reap the leader so a zombie does not keep the group "alive"
+                try:
+                    os.killpg(pgid, 0)
+                except (ProcessLookupError, PermissionError):
+                    break
+                time.sleep(0.01)
+    finally:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            automerge._kill_pgrp(pgid)
 
 
 def _run_wait(argv, timeout, runner, *, require_complete_stderr=False, env=None, stall_s=None):
