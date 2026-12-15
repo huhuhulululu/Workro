@@ -1,9 +1,9 @@
 """Thin non-local dispatch and wait adapter over operator-configured agy-dispatch.sh."""
 from __future__ import annotations
-import collections, dataclasses, datetime, hashlib, json, math, os, pathlib, re, selectors, shlex, subprocess, sys, tempfile, time, uuid
+import collections, dataclasses, datetime, hashlib, json, math, os, pathlib, re, selectors, shlex, signal, subprocess, sys, tempfile, time, uuid
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
-from . import accept, exec_local, exec_local_config, ledger as _ledger, load_telemetry, orca_probe, orca_remote, policy, remote_adapter, rule_bundle, vm_adapter
+from . import accept, automerge, exec_local, exec_local_config, ledger as _ledger, load_telemetry, orca_probe, orca_remote, policy, remote_adapter, rule_bundle, vm_adapter
 from .route import remote_dispatch_exclusion
 from .scheduler import is_needs_human_receipt
 DEFAULT_COLLECT_TIMEOUT_S, SUBMIT_POINT, VALID_WHERES, NO_REAL_SAMPLES_LINE, ALLOWED_FILES_PREFIX = 5400.0, "remote_dispatch_invoked", ("cloud", "local"), "真实样本：无（仅合成夹具与桩，不含任何真实数据与凭据）", "允许写入的文件："
@@ -746,6 +746,37 @@ def _decode_wait_stdout(raw: bytes) -> str:
     return "\n".join(out)
 
 
+_WAIT_PGRP_GRACE_S = 0.5
+
+
+def _reap_wait_pgrp(proc, pgid, grace_s=_WAIT_PGRP_GRACE_S):
+    """SIGTERM the owned process group, wait a short grace period, then SIGKILL it.
+
+    Runs even when the group leader has already exited: liveness is judged by
+    os.killpg(pgid, 0), as automerge._kill_pgrp does, not by the leader alone.
+    """
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    else:
+        deadline = time.monotonic() + grace_s
+        while time.monotonic() < deadline:
+            proc.poll()  # reap the leader so a zombie does not keep the group "alive"
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError):
+                break
+            time.sleep(0.01)
+    if proc.poll() is None:
+        proc.kill()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+    automerge._kill_pgrp(pgid)
+
+
 def _run_wait(argv, timeout, runner, *, require_complete_stderr=False, env=None, stall_s=None):
     """Keep stdout bounded and drain only a rolling tail of untrusted stderr.
 
@@ -768,7 +799,7 @@ def _run_wait(argv, timeout, runner, *, require_complete_stderr=False, env=None,
         last_progress = time.monotonic()
         stdout, stderr, stderr_trimmed = bytearray(), bytearray(), False
         with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, env=eff_env) as proc:
+                              stderr=subprocess.PIPE, env=eff_env, start_new_session=True) as proc:
             try:
                 with selectors.DefaultSelector() as sel:
                     for stream in (proc.stdout, proc.stderr):
@@ -803,8 +834,8 @@ def _run_wait(argv, timeout, runner, *, require_complete_stderr=False, env=None,
                     err_text = err_text.split("\n", 1)[1] if "\n" in err_text else (err_text.split(None, 1)[1] if any(c.isspace() for c in err_text) else "[redacted]")
                 return rc, _decode_wait_stdout(bytes(stdout)), err_text, "stderr_incomplete" if stderr_trimmed and require_complete_stderr else None
             finally:
-                if proc.poll() is None:
-                    proc.kill()
+                # The child leads its own session: clean up every descendant, not just the child.
+                _reap_wait_pgrp(proc, proc.pid)
     except UnicodeDecodeError:
         return None, "", "", "invalid_utf8"
     except subprocess.TimeoutExpired:
