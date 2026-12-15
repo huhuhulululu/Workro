@@ -165,13 +165,17 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
             ("same-family", digest, "approve", True, "same_family_reviewer"),
             ("absent", digest, "approve", False, "orca_worker_stopped"),
             ("retry-approve", digest, "approve", False, "pushed"),
+            ("s2b2-1-rev-blind_primary", digest, "approve", False, "pushed"),
+            # Hyphenated sibling of an already-published underscored node must still get its own branch.
+            ("s2b2-1-rev-blind-primary", digest, "approve", False, "pushed"),
+            ("retry-s2b2-1-rev-blind_secondary", digest, "approve", False, "pushed"),
         )
         log = self.root / "agy-review.log"
         with patch.dict(os.environ, {"FAKE_LOG": str(log), "FAKE_WAIT_STDOUT": "", "FAKE_WAIT_RC": "0"}):
             for name, verdict_digest, decision, same_family, expected in cases:
                 with self.subTest(name=name):
                     node = f"rev-{name}"
-                    attempt = 2 if name == "retry-approve" else 1
+                    attempt = 2 if name.startswith("retry-") else 1
                     ledger.append({"type": "graph_accepted", "node": node, "writer_node_id": "writer"})
                     record = dataclasses.replace(
                         self._make_record(
@@ -225,6 +229,37 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
                         self.assertEqual(receipt.get("status"), "failed")
                         self.assertNotIn("report_path", receipt)
                         self.assertNotEqual(result["status"], "completed")
+
+    def test_agy_review_task_names_for_underscored_blind_roles(self):
+        pattern = r"^[a-z0-9][a-z0-9-]{0,47}$"
+        nodes = ("s2b2-1-rev-blind_primary", "s2b2-1-rev-blind_secondary")
+        names = {}
+        for node in nodes:
+            for attempt in (1, 2, 3):
+                with self.subTest(node=node, attempt=attempt):
+                    task = remote_dispatch._agy_review_task(node, attempt)
+                    self.assertIsNotNone(task)
+                    self.assertRegex(task, pattern)
+                    self.assertEqual(task, remote_dispatch._agy_review_task(node, attempt))
+                    names[(node, attempt)] = task
+        self.assertEqual(names[(nodes[0], 1)], "revu-s2b2-1-rev-blind-primary-655067924f")
+        self.assertEqual(names[(nodes[1], 1)], "revu-s2b2-1-rev-blind-secondary-d56852e93c")
+        self.assertEqual(len(set(names.values())), len(names), names)
+        # Underscored ids must not collide with their hyphenated spelling or with each other.
+        others = ("s2b2-1-rev-blind-primary", "s2b2-1-rev-blind-secondary", "s2b2-1-rev-blind_primary-x",
+                  "s2b2-1_rev-blind-primary", "s2b2_1-rev-blind_primary", "x" * 42 + "_y", "x" * 42 + "-y")
+        self.assertEqual(remote_dispatch._agy_review_task(others[0], 1), "rev-s2b2-1-rev-blind-primary")
+        every = set(names.values())
+        for node in others:
+            for attempt in (1, 2):
+                task = remote_dispatch._agy_review_task(node, attempt)
+                self.assertRegex(task, pattern)
+                self.assertNotIn(task, every, (node, attempt))
+                every.add(task)
+        for node in ("Rev_Upper", "a:b_c", "x" * 45 + "_y"):
+            with self.subTest(rejected=node):
+                self.assertIsNone(remote_dispatch._agy_review_task(node, 1))
+                self.assertIsNone(remote_dispatch._agy_review_task(node, 2))
 
     def _prepare_agy_review_repo(self):
         self.bare_remote = self.root / "origin.git"
