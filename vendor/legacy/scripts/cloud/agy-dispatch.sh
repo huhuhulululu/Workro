@@ -3903,7 +3903,15 @@ def write_runtime():
         f.write("cd %s || exit 2\n" % shlex.quote(real_cwd))
         if local:
             # 本机执行：不带 --remote-agent、不跳过权限确认；会话级设置信任克隆目录（不写信任配置）
-            sess = json.dumps({"trustedWorkspaces": [real_cwd]}, ensure_ascii=False, separators=(",", ":"))
+            # 会话级放行本地 git 前缀命令（Agy command(<前缀>) 语法），不放行 push、不用通配
+            sess = json.dumps({
+                "trustedWorkspaces": [real_cwd],
+                "permissions": {"allow": [
+                    "command(git add)", "command(git commit)", "command(git status)",
+                    "command(git diff)", "command(git log)", "command(git rev-parse)",
+                    "command(git checkout)",
+                ]},
+            }, ensure_ascii=False, separators=(",", ":"))
             f.write("exec %s --model %s --mode %s --settings %s -i \"$(cat %s)\"\n" % (
                 shlex.quote(E["_AD_AGY"]),
                 shlex.quote(E["_AD_MODEL"]),
@@ -4399,8 +4407,10 @@ if [ "${WHERE}" = "local" ]; then
     "${C_GIT}" -C "${CLONE_DIR}" checkout -q -b "${BRANCH}" "origin/${_base_ref}" > /dev/null 2>&1 \
       || die 2 "无法从 origin/${_base_ref} 建任务分支 ${BRANCH}"
   fi
-  "${C_GIT}" -C "${CLONE_DIR}" config user.name Workro && \
-    "${C_GIT}" -C "${CLONE_DIR}" config user.email "noreply@${C_GIT_NOREPLY_DOMAIN}" || die 2 "无法设置克隆的提交身份"
+  "${C_GIT}" -C "${CLONE_DIR}" config --local --get user.name > /dev/null 2>&1 || \
+    "${C_GIT}" -C "${CLONE_DIR}" config --local user.name Workro || die 2 "无法设置克隆的提交身份"
+  "${C_GIT}" -C "${CLONE_DIR}" config --local --get user.email > /dev/null 2>&1 || \
+    "${C_GIT}" -C "${CLONE_DIR}" config --local user.email "noreply@${C_GIT_NOREPLY_DOMAIN}" || die 2 "无法设置克隆的提交身份"
   BASE_SHA=$("${C_GIT}" -C "${CLONE_DIR}" rev-parse HEAD) || die 2 "读不到基线提交"
   [ -z "${BEFORE_BRANCH_SHA}" ] || printf 'WARN: 远端已有 %s，推送时可能因历史不同被拒（退出 23）\n' "${BRANCH}" >&2
 fi
