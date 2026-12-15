@@ -1272,7 +1272,7 @@ class VendorLegacySmokeTests(unittest.TestCase):
         self.assertEqual(allow, [
             "command(git add)", "command(git commit)", "command(git status)",
             "command(git diff)", "command(git log)", "command(git rev-parse)",
-            "command(git checkout)",
+            "command(git checkout)", "tool:manage_task",
         ])
         self.assertFalse([e for e in allow if "push" in e])
         self.assertFalse([e for e in allow if "*" in e])
