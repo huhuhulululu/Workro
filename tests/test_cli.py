@@ -3893,7 +3893,7 @@ class ReleaseVerifyStoppedTests(CliFlowMixin, unittest.TestCase):
         local_exec["orca"] = {
             "enabled": True, "command": "orca", "environment": "remote-a-env",
             "repo_selector": "name:synth-repo", "agents": ["codex"],
-            "worker_identity": {"name": "Workro Bot", "email": "bot@example.invalid"},
+            "worker_identity": {"name": "Workro", "email": "workro@localhost"},
         }
         local_exec_path.write_text(json.dumps(local_exec), encoding="utf-8")
         did = "ctx_remstop1"
