@@ -15,6 +15,9 @@
 #   local  在运行脚本的这台机器上用本机 agy 账户执行（不带 --remote-agent）：脚本在
 #          <状态目录>/agy-work/ 下 mktemp 一个独占目录，克隆仓库并从 origin/<基线> 建任务分支，agy 在其中启动
 #          （--mode auto、会话级 --settings 信任该目录，不写信任配置）；不送任何密钥，代理只提交不推送。
+#          agy 以官方无头模式运行（agy -p … --output-format json --print-timeout <秒>，不起 expect 驱动），结束后把结果
+#          JSON 的 status 与退出码写入任务目录 headless-status.json；wait 只认该摘要：SUCCESS 且退出 0 才收尾推送，
+#          WAITING 以 20、ERROR 或其他状态以 22 立即退出且不推送。
 #          任务书须有一行「允许写入的文件：」（顿号、逗号或空白分隔；以 / 结尾表示目录；可用 * 通配）。
 #          不接受 --cwd。--key-file 在本机模式下表示「克隆与推送用的部署密钥」（经 GIT_SSH_COMMAND，走
 #          GitHub SSH 地址前缀），不给则用本机现有 git 凭据（https）。wait 的完成判定改看克隆里任务分支相对基线的新提交；
@@ -173,6 +176,8 @@ _C_SSH_GIT_HOST="github.com"
 C_SSH_REMOTE_PREFIX="${WORKRO_SSH_REMOTE_PREFIX:-${_C_SSH_GIT_USER}@${_C_SSH_GIT_HOST}:}"
 # 本机执行模式的 agy 权限参数：auto 模式自动批准工作区内的编辑、命令按 agy 自己的规则审查（不跳过权限确认）。
 C_LOCAL_AGY_MODE="auto"
+# 本机执行模式走 agy 官方无头模式（agy -p … --output-format json）：单轮有界秒数，到时 agy 自行以结构化状态结束。
+C_LOCAL_PRINT_TIMEOUT="3600"
 C_GIT_NOREPLY_DOMAIN="users.noreply.github.com"
 # 历史常量（云端模式改用 Antigravity GitHub 插件凭据后不再读取或发送任何部署密钥；由运维环境提供，不内置默认路径）
 C_KEY_FILE="${WORKRO_DEPLOY_KEY_FILE:-}"
@@ -2802,7 +2807,7 @@ for raw_path in p.stdout.split(b"\x00"):
     if [ -n "${bad}" ]; then
       leave_for_human 20 "需要人工介入" "改动越界，未推送：允许写入清单之外的文件 $(printf '%s' "${bad}" | tr '\n' ' ')；终端与克隆目录 ${CLONE_DIR} 保留"
     fi
-    if ! local_git push -q origin "refs/heads/${BRANCH}:refs/heads/${BRANCH}" >/dev/null 2>&1; then
+    if ! local_git push -q origin "${CUR_SHA}:refs/heads/${BRANCH}" >/dev/null 2>&1; then
       leave_for_human 23 "推送失败" "推送 ${BRANCH} 失败；终端与克隆目录 ${CLONE_DIR} 保留"
     fi
     lsr=$(local_git ls-remote origin "refs/heads/${BRANCH}" 2>/dev/null | head -n 1) || lsr=""
@@ -2845,6 +2850,11 @@ for raw_path in p.stdout.split(b"\x00"):
   local IDLE_STREAK=0 STALL_STREAK=0 STALL_SINCE="" NEED=0 ALERT_STREAK=0 LAST_ALERT="none" SHELL_STREAK=0
   local FRAME="-" LAST_FRAME="" FRAME_SINCE=""
   local SCREEN_FILE="${TMP_W}/last.txt"
+  # 本机无头派发的任务目录里有 run-headless.py：只认结构化状态摘要；没有它的本机任务目录照旧读终端画面（含提问文件判定）。
+  local HL_LOCAL=0 HL_FAIL_RC="" HL_FAIL_LABEL="" HL_FAIL_WHY=""
+  if [ "${WHERE}" = "local" ] && [ -n "${TASK_DIR}" ] && [ -f "${TASK_DIR}/run-headless.py" ]; then
+    HL_LOCAL=1
+  fi
   case "${C_IDLE_POLLS}" in ''|*[!0-9]*|0) die 2 "C_IDLE_POLLS 须为正整数" ;; esac
   case "${C_IDLE_POLLS_HINT}" in ''|*[!0-9]*|0) die 2 "C_IDLE_POLLS_HINT 须为正整数" ;; esac
   case "${C_FROZEN_SECS}" in ''|*[!0-9]*|0) die 2 "C_FROZEN_SECS 须为正整数" ;; esac
@@ -2856,8 +2866,9 @@ for raw_path in p.stdout.split(b"\x00"):
     READ_STATE="running"
     ACT="unknown"; RESIDUE="0"; ALERT="none"; SHELL="0"; FRAME="-"
     # 1. 有会话 id 时先读 orca agent read（只做严格判定与信任弹窗：它没有「这一轮是否结束」的字段可依）
+    # 本机无头模式不读终端画面与会话记录，只认任务目录里的结构化状态摘要（见 3a）。
     local used_agent=0
-    if [ -z "${SESSION_ID}" ]; then
+    if [ -z "${SESSION_ID}" ] && [ "${HL_LOCAL}" != 1 ]; then
       local alist=""
       if alist=$("${C_ORCA}" agent list --json 2>/dev/null); then
         local sid=""
@@ -2869,7 +2880,7 @@ for raw_path in p.stdout.split(b"\x00"):
       fi
     fi
 
-    if [ -n "${SESSION_ID}" ]; then
+    if [ -n "${SESSION_ID}" ] && [ "${HL_LOCAL}" != 1 ]; then
       local aread=""
       if aread=$("${C_ORCA}" agent read "${SESSION_ID}" --json 2>/dev/null); then
         local astate=""
@@ -2882,7 +2893,7 @@ for raw_path in p.stdout.split(b"\x00"):
 
     # 2. 会话读取未判出结果时一律读当前画面：严格判定（无会话时）、这一轮是否结束、标记残留、早退字样。
     #    会话读取走通时画面另存一份，输出文件仍取会话记录。
-    if [ "${READ_STATE}" = "running" ]; then
+    if [ "${READ_STATE}" = "running" ] && [ "${HL_LOCAL}" != 1 ]; then
       SCREEN_FILE="${TMP_W}/last.txt"
       [ "${used_agent}" = 0 ] || SCREEN_FILE="${TMP_W}/screen.txt"
       local tread="" tout=""
@@ -2899,6 +2910,43 @@ EOF_T
       fi
     fi
 
+    # 3a. 本机无头模式：agy 结束后包装器写 headless-status.json（结果 JSON 的 status 与退出码）。
+    #     SUCCESS 且退出 0 才进入既有收尾（提问文件、允许写入清单、推送）；WAITING / ERROR / 其他一律不推送、立即失败。
+    #     先读摘要再取分支尖（摘要出现时 agy 已退出），收尾只推这一个已核对的提交；结果 JSON 的 result 字段作为 --out 回复。
+    if [ "${HL_LOCAL}" = 1 ] && [ -f "${TASK_DIR}/headless-status.json" ]; then
+      local hl_status="" hl_rc=""
+      read -r hl_status hl_rc <<EOF_HL
+$(_AW_SECRET_RE="${WAIT_SECRET_RE}" "${C_PY}" -I -B -c '
+import json, os, re, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    st, rc = d["status"], d["exit_code"]
+    assert isinstance(st, str) and re.fullmatch(r"[A-Z_]{1,32}", st) and isinstance(rc, int)
+except Exception:
+    st, rc = "UNREADABLE", -1
+try:
+    res = json.load(open(sys.argv[2], encoding="utf-8")).get("result")
+except Exception:
+    res = None
+if isinstance(res, str):
+    ns = {}
+    exec(sys.argv[4], ns)
+    os.umask(0o077)
+    with open(sys.argv[3], "w", encoding="utf-8") as f:
+        f.write(ns["scrub_cloud_secrets"](ns["ANSI"].sub("", res)).rstrip("\n") + "\n")
+print(st, rc)
+' "${TASK_DIR}/headless-status.json" "${TASK_DIR}/headless-result.json" "${TMP_W}/last.txt" "${PY_WAIT}" 2>/dev/null)
+EOF_HL
+      printf 'headless status=%s exit=%s\n' "${hl_status:-UNREADABLE}" "${hl_rc:--1}" >&2
+      case "${hl_status}:${hl_rc}" in
+        SUCCESS:0) READ_STATE="done" ;;
+        WAITING:*) HL_FAIL_RC=20; HL_FAIL_LABEL="需要人工介入"
+          HL_FAIL_WHY="Agy 无头模式停在 status=WAITING（exit=${hl_rc}），代理在等待确认或输入，未推送；克隆目录 ${CLONE_DIR} 保留" ;;
+        *) HL_FAIL_RC=22; HL_FAIL_LABEL="致命报错"
+          HL_FAIL_WHY="Agy 无头模式结束 status=${hl_status:-UNREADABLE}（exit=${hl_rc:--1}），未推送；克隆目录 ${CLONE_DIR} 保留" ;;
+      esac
+    fi
+
     # 3. 相对此次派发快照的远端新提交
     query_branch_sha
     SHORT_SHA="-"
@@ -2910,6 +2958,16 @@ EOF_T
         printf '远端候选提交 %s（等待代理停下或收尾标记）\n' "${SHORT_SHA}" >&2
         LAST_CANDIDATE="${CUR_SHA}"
       fi
+    fi
+
+    # 3b. 无头非 SUCCESS：不推送、立即失败；代理留下提问文件时先按既有提问判定输出并以 20 退出。
+    if [ -n "${HL_FAIL_RC}" ]; then
+      check_ask
+      if [ "${ASK}" = "yes" ]; then
+        emit_ask_file
+        leave_for_human 20 "需要人工介入" "代理在提问，等待回答：克隆目录 ${CLONE_DIR} 里有 ${C_ASK_FILE}（${HL_FAIL_WHY}）"
+      fi
+      leave_for_human "${HL_FAIL_RC}" "${HL_FAIL_LABEL}" "${HL_FAIL_WHY}"
     fi
 
     if [ "${READ_STATE}" = "trust" ]; then
@@ -3881,6 +3939,75 @@ def check_quota():
         sys.stderr.write("WARN: Agy %s 组缺少 %s 窗口读数（已有 %s），照常派发\n" % (label, ",".join(miss), "，".join(all_parts)))
 
 
+# 本机无头包装器（写入任务目录 run-headless.py）：agy 在独立会话（自成进程组）里跑，收到 TERM/INT/HUP 时对该进程组先 TERM、宽限后 KILL；
+# 结束后只按结果 JSON 顶层 status 与退出码写 headless-status.json（不扫描 agy 的文本输出）。
+HEADLESS_RUNNER = r'''import json, os, re, signal, subprocess, sys, time
+tdir, prompt_path, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]
+status_path = os.path.join(tdir, "headless-status.json")
+result_path = os.path.join(tdir, "headless-result.json")
+got = []
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(s, lambda n, f: got.append(n))
+
+
+def write_status(status, rc):
+    doc = {"status": status, "exit_code": rc, "ok": status == "SUCCESS" and rc == 0}
+    with open(status_path + ".tmp", "w", encoding="utf-8") as f:
+        f.write(json.dumps(doc, separators=(",", ":")) + "\n")
+    os.replace(status_path + ".tmp", status_path)
+
+
+def stop_group(p):
+    # 只回收 agy 自己的进程组（PGID 同 agy、macOS 与 Linux 通用的 killpg(-pgid)）：先 TERM、宽限 5 秒、再 KILL。
+    # 经 setpgrp / setsid 离开该组的进程不在此范围，归 OS cgroup 或终端拆除处理。
+    for sig, grace in ((signal.SIGTERM, 5), (signal.SIGKILL, 0)):
+        try:
+            os.killpg(p.pid, sig)
+        except OSError:
+            break
+        end = time.time() + grace
+        while time.time() < end:
+            p.poll()
+            try:
+                os.killpg(p.pid, 0)
+            except OSError:
+                break
+            time.sleep(0.05)
+    p.wait()
+
+
+for stale in (status_path, result_path):
+    if os.path.lexists(stale):
+        os.unlink(stale)
+with open(prompt_path, encoding="utf-8") as f:
+    cmd.insert(cmd.index("-p") + 1, f.read())
+rc = None
+if not got:
+    with open(result_path, "wb") as out, open(os.path.join(tdir, "headless-stderr.log"), "wb") as err:
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+        while rc is None and not got:
+            try:
+                rc = p.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                pass
+        if got:
+            stop_group(p)
+if got:
+    write_status("TERMINATED", 128 + got[0])
+    sys.exit(128 + got[0])
+status = "UNKNOWN"
+try:
+    with open(result_path, encoding="utf-8") as f:
+        doc = json.load(f)
+    if isinstance(doc, dict) and isinstance(doc.get("status"), str) and re.fullmatch(r"[A-Za-z_]{1,32}", doc["status"].strip()):
+        status = doc["status"].strip().upper()
+except (OSError, ValueError):
+    pass
+write_status(status, rc)
+sys.exit(rc if 0 <= rc < 256 else 1)
+'''
+
+
 def write_runtime():
     tdir = E["_AD_TASK_DIR"]
     with open(os.path.join(tmp, "cwd.txt"), encoding="utf-8") as f:
@@ -3896,28 +4023,35 @@ def write_runtime():
 
     run_agy = os.path.join(tdir, "run-agy.sh")
     local = E.get("_AD_WHERE") == "local"
+    runner = os.path.join(tdir, "run-headless.py")
     if local:
         real_cwd = E["_AD_CLONE_DIR"]
+        with open(runner, "w", encoding="utf-8") as f:
+            f.write(HEADLESS_RUNNER)
+        os.chmod(runner, 0o600)
     with open(run_agy, "w", encoding="utf-8") as f:
         f.write("#!/bin/bash\n")
         f.write("cd %s || exit 2\n" % shlex.quote(real_cwd))
         if local:
-            # 本机执行：不带 --remote-agent、不跳过权限确认；会话级设置信任克隆目录（不写信任配置）
+            # 本机执行：无头 agy -p（不带 --remote-agent、不跳过权限确认）；会话级设置信任克隆目录（不写信任配置）
             # 会话级放行本地 git 前缀命令（Agy command(<前缀>) 语法），不放行 push、不用通配
             sess = json.dumps({
                 "trustedWorkspaces": [real_cwd],
                 "permissions": {"allow": [
                     "command(git add)", "command(git commit)", "command(git status)",
                     "command(git diff)", "command(git log)", "command(git rev-parse)",
-                    "command(git checkout)", "tool:manage_task",
+                    "command(git checkout)",
                 ]},
             }, ensure_ascii=False, separators=(",", ":"))
-            f.write("exec %s --model %s --mode %s --settings %s -i \"$(cat %s)\"\n" % (
-                shlex.quote(E["_AD_AGY"]),
+            # 包装器在 -p 后补入任务书全文，单独进程组运行 agy，转发 SIGTERM，按结果 JSON 写状态摘要
+            f.write("exec %s -I -B %s %s %s %s -p --model %s --mode %s --settings %s"
+                    " --output-format json --print-timeout %s\n" % (
+                shlex.quote(sys.executable), shlex.quote(runner), shlex.quote(tdir),
+                shlex.quote(prompt_dst), shlex.quote(E["_AD_AGY"]),
                 shlex.quote(E["_AD_MODEL"]),
                 shlex.quote(E["_AD_LOCAL_MODE"]),
                 shlex.quote(sess),
-                shlex.quote(prompt_dst),
+                shlex.quote(E["_AD_PRINT_TIMEOUT"]),
             ))
         else:
             f.write("exec %s --remote-agent --model %s --dangerously-skip-permissions -i \"$(cat %s)\"\n" % (
@@ -3933,16 +4067,21 @@ def write_runtime():
         f.write("#!/bin/bash\numask 077\n")
         f.write("cd %s || exit 2\n" % shlex.quote(real_cwd))
         f.write("printf '%%s\\n' \"$$\" > %s\n" % shlex.quote(pid_file))
-        f.write("exec %s -f %s -- %s %s %s %s %s %s\n" % (
-            shlex.quote(E["_AD_EXPECT"]),
-            shlex.quote(E["_AD_KEY_DRIVER"]),
-            shlex.quote(tdir),
-            shlex.quote(run_agy),
-            shlex.quote(""),
-            shlex.quote(E["_AD_READY_MARKER"]),
-            shlex.quote(E["_AD_MAX_ENTERS"]),
-            shlex.quote(E["_AD_ENTER_WAIT"]),
-        ))
+        if local:
+            # 无 expect：启动回执由 launch.sh 自己写，随后直接 exec 无头包装器（PID 不变，wait 仍按 driver.pid 收尾）
+            f.write(": > %s\n" % shlex.quote(os.path.join(tdir, "driver.ready")))
+            f.write("exec /bin/bash %s\n" % shlex.quote(run_agy))
+        else:
+            f.write("exec %s -f %s -- %s %s %s %s %s %s\n" % (
+                shlex.quote(E["_AD_EXPECT"]),
+                shlex.quote(E["_AD_KEY_DRIVER"]),
+                shlex.quote(tdir),
+                shlex.quote(run_agy),
+                shlex.quote(""),
+                shlex.quote(E["_AD_READY_MARKER"]),
+                shlex.quote(E["_AD_MAX_ENTERS"]),
+                shlex.quote(E["_AD_ENTER_WAIT"]),
+            ))
     os.chmod(launch_sh, 0o700)
     sys.stdout.write("exec /bin/bash " + shlex.quote(launch_sh))
 
@@ -4117,7 +4256,7 @@ PREAMBLE="${PREAMBLE//@BASE@/${_preamble_base}}"
 pyrun() {
   _AD_MODE="$1" _AD_TMP="${TMP}" _AD_WHERE="${WHERE}" _AD_CLONE_DIR="${CLONE_DIR}" _AD_BASE_SHA="${BASE_SHA}" \
     _AD_HAVE_HOST="${HAVE_HOST}" _AD_HOST="${HOST_NAME}" \
-    _AD_LOCAL_MODE="${C_LOCAL_AGY_MODE}" _AD_REPO="${REPO}" _AD_TASK="${TASK}" _AD_BASE="${BASE}" _AD_MODEL="${MODEL}" \
+    _AD_LOCAL_MODE="${C_LOCAL_AGY_MODE}" _AD_PRINT_TIMEOUT="${C_LOCAL_PRINT_TIMEOUT}" _AD_REPO="${REPO}" _AD_TASK="${TASK}" _AD_BASE="${BASE}" _AD_MODEL="${MODEL}" \
     _AD_KEY_FILE="${KEY_FILE}" _AD_PROMPT_FILE="${PROMPT_FILE}" _AD_PURPOSE="${PURPOSE}" \
     _AD_MAXBYTES="${MAX_PROMPT_BYTES}" _AD_STRICT="${AD_STRICT}" _AD_DRY="${DRY}" \
     _AD_PREAMBLE="${PREAMBLE}" _AD_TAIL_FILE="${TAIL_FILE}" _AD_NO_TAIL="${NO_TAIL}" \
@@ -4224,9 +4363,12 @@ resolve_tools() {
 resolve_tools
 command -v "${C_ORCA}" >/dev/null 2>&1 || die 2 "缺 orca 命令：${C_ORCA}（PATH 与 ${C_LOCAL_BIN} 里都没有）"
 command -v "${C_AGY}" >/dev/null 2>&1 || die 2 "缺 agy 命令：${C_AGY}（PATH 与 ${C_LOCAL_BIN} 里都没有）"
-command -v "${C_EXPECT}" >/dev/null 2>&1 \
-  || die 2 "缺 expect 命令：${C_EXPECT}（送密钥驱动依赖 expect；Debian/Ubuntu 安装：sudo apt-get install -y expect；macOS 自带）"
-[ -f "${C_KEY_DRIVER}" ] || die 2 "缺密钥送达驱动脚本：${C_KEY_DRIVER}"
+# 本机执行模式走无头 agy -p，不启动 expect 驱动；只有云端模式需要 expect 与驱动脚本。
+if [ "${WHERE}" != "local" ]; then
+  command -v "${C_EXPECT}" >/dev/null 2>&1 \
+    || die 2 "缺 expect 命令：${C_EXPECT}（送密钥驱动依赖 expect；Debian/Ubuntu 安装：sudo apt-get install -y expect；macOS 自带）"
+  [ -f "${C_KEY_DRIVER}" ] || die 2 "缺密钥送达驱动脚本：${C_KEY_DRIVER}"
+fi
 
 # ---- 4.4 模型核对：agy 遇到账户里没有的模型会静默换成缺省模型，派发前先用 agy models 核对 ----
 [ -f "${C_WITH_TIMEOUT}" ] || die 2 "缺超时包装脚本：${C_WITH_TIMEOUT}"
@@ -4421,7 +4563,7 @@ IFS= read -r STAMP < "${TMP}/stamp"
 TASK_DIR="${C_STATE_DIR}/agy-tasks/${TASK}-${STAMP}"
 LAUNCH_CMD=$(pyrun write_runtime) || exit $?
 
-# ---- 7 经 Orca 打开终端启动 expect 驱动与 agy ----
+# ---- 7 经 Orca 打开终端启动 agy（云端经 expect 驱动；本机直接跑无头包装器）----
 if [ -n "${ORCA_WT}" ]; then
   TERM_OUT=$("${C_ORCA}" terminal create --worktree "${ORCA_WT}" --title "agy-${TASK}" --command "${LAUNCH_CMD}" --json 2>/dev/null)
 else

@@ -1,10 +1,10 @@
 {
   "algorithm": "sha256",
   "files": {
-    "vendor/legacy/MANIFEST.md": "31533a1d3c0d97342f04c3e699d6ad065e9c3430a8ec697c90d1bdf43bce4431",
+    "vendor/legacy/MANIFEST.md": "103bca72d62b62d9736cd4a5367a57214670eb7547e4170cae490880dac8bdd1",
     "vendor/legacy/manifest.d/scripts__ci__decide-scope.sh.md": "31b781927df6bdde87a7082422c9c0a09889c1041ab0f9de2f55d9b052589e44",
     "vendor/legacy/manifest.d/scripts__ci__high-risk-paths.txt.md": "445b43a342c878110ac6ed3846abf99f1291c311dc6a2b85d7305a52c69f60d2",
-    "vendor/legacy/manifest.d/scripts__cloud__agy-dispatch.sh.md": "6124056407f241f1a338ede5ef1a9daf9b49d56655f78af5177b4f0af59c0cbd",
+    "vendor/legacy/manifest.d/scripts__cloud__agy-dispatch.sh.md": "1f9402336984c24f0bdfd71d9a5214e3ba01286875be867d3f27be70d1bafcec",
     "vendor/legacy/manifest.d/scripts__cloud__agy-key-driver.exp.md": "61fa3bdf6e509ce0a6c18eb171a819ceedb958df3548714a3c61a88ae4ee187d",
     "vendor/legacy/manifest.d/scripts__cloud__cloud_return.py.md": "540d0ca02462954937f75afa82f475784605f54ba30c9d0b6e3e205599269813",
     "vendor/legacy/manifest.d/scripts__cloud__cursor-dispatch.sh.md": "fc4a78cf57a579a6663e83711d2d722d73df2a04e45a47a5e029a3cc76360456",
@@ -39,7 +39,7 @@
     "vendor/legacy/manifest.d/scripts__vm__writer-setup.sh.md": "3e1cdd29cbe91b46bc5d6ebb84c43318fe3dafacae9521b3bcdb6383701cb0dc",
     "vendor/legacy/scripts/ci/decide-scope.sh": "61cb73565c1e844cab7599083183afb6f17c66dc23225e4121d1f861983c7c02",
     "vendor/legacy/scripts/ci/high-risk-paths.txt": "ab6427f82f949da9efda0e41def476badf5a22dc1ea1f4facba0a85281299fe0",
-    "vendor/legacy/scripts/cloud/agy-dispatch.sh": "ac3c1411f171a01305111890a3887e4ba04d2928ee013c839948a0e716df11a6",
+    "vendor/legacy/scripts/cloud/agy-dispatch.sh": "44041b4bc93dd7309636b60812d560994e30f098c97ceb6fbf515aee2e31ac69",
     "vendor/legacy/scripts/cloud/agy-key-driver.exp": "e82d8bc593c3b3b95ebba5bee0de163d81dd2ee3c565ca1c413b40430c1e9166",
     "vendor/legacy/scripts/cloud/cloud_return.py": "a1160790d6284259f62581f9a2338b6d201bfadfb18952154228990e367a4544",
     "vendor/legacy/scripts/cloud/cursor-dispatch.sh": "b054f840cc343e5a06b9c5aa70f819886e258595279e65d2ec607733512add25",
