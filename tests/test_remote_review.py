@@ -377,6 +377,42 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
             retry = self.invoke("next")[1][0]
         self.assertEqual((retry["node"], retry["attempt"]), (node, 2))
 
+    def test_agy_review_task_maps_blind_review_underscores_to_valid_distinct_names(self):
+        names = {}
+        for suffix in ("blind_primary", "blind_secondary"):
+            node = f"s2b2-1-rev-{suffix}"
+            for attempt in (1, 2, 3):
+                task = remote_dispatch._agy_review_task(node, attempt)
+                self.assertIsNotNone(task, (node, attempt))
+                self.assertRegex(task, r"^[a-z0-9][a-z0-9-]{0,47}$")
+                self.assertTrue(accept._is_valid_branch_name(f"workro/{task}"), task)
+                self.assertEqual(task, remote_dispatch._agy_review_task(node, attempt))
+                names[(node, attempt)] = task
+        self.assertEqual(names[("s2b2-1-rev-blind_primary", 1)], "rev-s2b2-1-rev-blind-primary")
+        self.assertEqual(names[("s2b2-1-rev-blind_secondary", 1)], "rev-s2b2-1-rev-blind-secondary")
+        self.assertEqual(len(set(names.values())), len(names), names)
+        # Names that still cannot form a valid token remain rejected, including the 48-character limit.
+        for bad in ("Rev_Upper", "bad.dot", "a/b", "x" * 45, "has space"):
+            self.assertIsNone(remote_dispatch._agy_review_task(bad, 1), bad)
+        self.assertIsNotNone(remote_dispatch._agy_review_task("x" * 44, 1))
+
+    def test_agy_review_blind_node_dispatch_and_collect_agree_on_branch(self):
+        self.intake_plan_claim(item_ref="writer")
+        ledger, tip, digest, worker, now = self._prepare_agy_review_repo()
+        log = self.root / "agy-blind.log"
+        with patch.dict(os.environ, {"FAKE_LOG": str(log), "FAKE_WAIT_STDOUT": "", "FAKE_WAIT_RC": "0"}):
+            for node, attempt in (("s2b2-1-rev-blind_primary", 1), ("s2b2-1-rev-blind_secondary", 2)):
+                with self.subTest(node=node, attempt=attempt):
+                    task = remote_dispatch._agy_review_task(node, attempt)
+                    execution = self._submit_agy_review(ledger, node, now, attempt_id=attempt)
+                    self.assertEqual(execution.branch, f"workro/{task}")
+                    self.assertIn(f"--task\n{task}\n", log.read_text(encoding="utf-8").replace("ARG=", ""))
+                    self._push_review_verdict(worker, tip, execution, digest=digest)
+                    code, (result,), _ = self.invoke("collect", node)
+                    self.assertEqual((code, result["reason"]), (0, "pushed"), result)
+                    _, receipt, _ = dispatch.latest_node(ledger.read_events(), node)
+                    self.assertEqual(receipt.get("branch"), execution.branch, receipt)
+
     def test_agy_review_refuses_when_submit_is_missing(self):
         self.bare_remote = self.root / "origin.git"
         self.worker_email = mail_address("workro-bot", "example.invalid")
