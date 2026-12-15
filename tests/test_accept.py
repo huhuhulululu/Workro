@@ -12,6 +12,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -1110,6 +1112,289 @@ class TestMachineRerunAndRedClassification(AcceptTmpCase):
         self.assertFalse(res_to.ok)
         self.assertEqual(res_to.red_class, "infra_red")
 
+    def test_verify_groups_concurrent_faster_than_serial_and_isolated_clean_home(self) -> None:
+        base_runner = FakeRunner(worker_dir=self.worker)
+        lock = threading.Lock()
+        recorded: List[Tuple[List[str], Optional[str], Optional[Dict[str, str]]]] = []
+
+        def hybrid_runner(argv, *, cwd=None, env=None, timeout=None):
+            if argv[0] == "git":
+                return base_runner(argv, cwd=cwd, env=env, timeout=timeout)
+            with lock:
+                recorded.append((list(argv), cwd, dict(env) if env is not None else None))
+            return default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+
+        sleep_s = 0.3
+        num_groups = 4
+        groups = [
+            [
+                [
+                    sys.executable, "-I", "-B", "-c",
+                    (
+                        f"import os, pathlib, time; "
+                        f"p = pathlib.Path(os.path.realpath(os.environ['HOME'])) / 'marker.txt'; "
+                        f"assert not p.exists(), 'HOME leaked across groups'; "
+                        f"p.write_text('group-{idx}', encoding='utf-8'); "
+                        f"time.sleep({sleep_s})"
+                    ),
+                ],
+                [
+                    sys.executable, "-I", "-B", "-c",
+                    (
+                        f"import os, pathlib; "
+                        f"p = pathlib.Path(os.path.realpath(os.environ['HOME'])) / 'marker.txt'; "
+                        f"assert p.read_text(encoding='utf-8') == 'group-{idx}'"
+                    ),
+                ],
+            ]
+            for idx in range(num_groups)
+        ]
+        policy = {"repo": REPO_NAME, "verify_groups": groups}
+
+        t0 = time.monotonic()
+        res = run_verify_commands(self.worker, TIP_SHA, policy, expected_repo=REPO_NAME, runner=hybrid_runner)
+        elapsed = time.monotonic() - t0
+
+        self.assertTrue(res.ok, res.detail)
+        self.assertEqual(len(res.commands_run), num_groups * 2)
+        self.assertLess(
+            elapsed,
+            sleep_s * (num_groups - 1),
+            f"expected concurrent groups to finish faster than serial ({elapsed:.3f}s vs serial >= {sleep_s * num_groups:.2f}s)",
+        )
+
+        # Verify each group ran with its own distinct isolated clean_home and both steps in a group shared it.
+        homes_by_group: Dict[str, List[str]] = {}
+        for argv, _cwd, env in recorded:
+            assert env is not None
+            home_real = os.path.realpath(env["HOME"])
+            for idx in range(num_groups):
+                tag = f"group-{idx}"
+                if tag in argv[-1]:
+                    homes_by_group.setdefault(tag, []).append(home_real)
+        self.assertEqual(len(homes_by_group), num_groups)
+        distinct_homes = set()
+        for tag, homes in homes_by_group.items():
+            self.assertEqual(len(homes), 2, f"expected 2 commands in {tag}")
+            self.assertEqual(homes[0], homes[1], f"commands in {tag} must share group clean_home")
+            distinct_homes.add(homes[0])
+        self.assertEqual(len(distinct_homes), num_groups, "distinct groups must receive distinct isolated clean_home dirs")
+
+    def test_verify_groups_intra_group_order_holds_and_stops_on_failure(self) -> None:
+        base_runner = FakeRunner(worker_dir=self.worker)
+
+        def hybrid_runner(argv, *, cwd=None, env=None, timeout=None):
+            if argv[0] == "git":
+                return base_runner(argv, cwd=cwd, env=env, timeout=timeout)
+            return default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+
+        # Chain within group 0 (junitxml -> assert_counts -> check_contract) + independent chain in group 1.
+        policy = {
+            "repos": {
+                REPO_NAME: {
+                    "repo": REPO_NAME,
+                    "verify_groups": [
+                        [
+                            [sys.executable, "-I", "-B", "-c", "import pathlib; pathlib.Path('junit.xml').write_text('suite:3', encoding='utf-8')"],
+                            [sys.executable, "-I", "-B", "-c", "import pathlib; assert pathlib.Path('junit.xml').read_text(encoding='utf-8') == 'suite:3'; pathlib.Path('counts.txt').write_text('ok:3', encoding='utf-8')"],
+                            [sys.executable, "-I", "-B", "-c", "import pathlib; assert pathlib.Path('counts.txt').read_text(encoding='utf-8') == 'ok:3'"],
+                        ],
+                        [
+                            [sys.executable, "-I", "-B", "-c", "import pathlib; pathlib.Path('other1.txt').write_text('a', encoding='utf-8')"],
+                            [sys.executable, "-I", "-B", "-c", "import pathlib; assert pathlib.Path('other1.txt').read_text(encoding='utf-8') == 'a'"],
+                        ],
+                    ],
+                }
+            }
+        }
+        res = run_verify_commands(self.worker, TIP_SHA, policy, expected_repo=REPO_NAME, runner=hybrid_runner)
+        self.assertTrue(res.ok, res.detail)
+        self.assertEqual(len(res.commands_run), 5)
+
+        # When step 2 inside group 0 fails, step 3 in group 0 must NOT execute.
+        lock = threading.Lock()
+        executed: List[str] = []
+
+        def stop_runner(argv, *, cwd=None, env=None, timeout=None):
+            if argv[0] == "git":
+                return base_runner(argv, cwd=cwd, env=env, timeout=timeout)
+            label = argv[0]
+            with lock:
+                executed.append(label)
+            if label == "g0-step2-fail":
+                return CommandResult(1, "", "AssertionError: count mismatch\n")
+            return CommandResult(0, "ok\n", "")
+
+        fail_policy = {
+            "repo": REPO_NAME,
+            "verify_groups": [
+                ["g0-step1", "g0-step2-fail", "g0-step3-must-not-run"],
+                ["g1-step1", "g1-step2"],
+            ],
+        }
+        res_fail = run_verify_commands(self.worker, TIP_SHA, fail_policy, expected_repo=REPO_NAME, runner=stop_runner)
+        self.assertFalse(res_fail.ok)
+        self.assertEqual(res_fail.failed_command, "g0-step2-fail")
+        self.assertEqual(res_fail.red_class, "test_red")
+        self.assertEqual(res_fail.exit_code, 1)
+        self.assertNotIn("g0-step3-must-not-run", executed)
+        self.assertEqual(res_fail.commands_run, ("g0-step1", "g0-step2-fail", "g1-step1", "g1-step2"))
+
+    def test_verify_groups_reports_first_failing_group_deterministically(self) -> None:
+        base_runner = FakeRunner(worker_dir=self.worker)
+        group1_finished = threading.Event()
+        lock = threading.Lock()
+        finish_order: List[str] = []
+
+        def ordered_fail_runner(argv, *, cwd=None, env=None, timeout=None):
+            if argv[0] == "git":
+                return base_runner(argv, cwd=cwd, env=env, timeout=timeout)
+            label = argv[0]
+            if label == "g0-slow-fail":
+                self.assertTrue(group1_finished.wait(timeout=5.0), "group 1 must run concurrently and finish first")
+                with lock:
+                    finish_order.append(label)
+                return CommandResult(1, "", "AssertionError: group 0 failed\n")
+            if label == "g1-fast-fail":
+                with lock:
+                    finish_order.append(label)
+                group1_finished.set()
+                return CommandResult(100, "", "E: Failed to fetch package index 404 Not Found via apt-get\n")
+            with lock:
+                finish_order.append(label)
+            return CommandResult(0, "ok\n", "")
+
+        policy = {
+            "repo": REPO_NAME,
+            "verify_groups": [
+                ["g0-slow-fail"],
+                ["g1-fast-fail"],
+                ["g2-pass"],
+            ],
+        }
+        res = run_verify_commands(self.worker, TIP_SHA, policy, expected_repo=REPO_NAME, runner=ordered_fail_runner)
+        self.assertFalse(res.ok)
+        self.assertLess(finish_order.index("g1-fast-fail"), finish_order.index("g0-slow-fail"))
+        self.assertEqual(res.failed_command, "g0-slow-fail")
+        self.assertEqual(res.exit_code, 1)
+        self.assertEqual(res.red_class, "test_red")
+        self.assertEqual(res.reason, "test_red")
+        self.assertEqual(res.commands_run, ("g0-slow-fail", "g1-fast-fail", "g2-pass"))
+
+        # Case 2: group 0 passes, group 1 fails slower (infra_red) than group 2 (test_red) -> report group 1.
+        group2_finished = threading.Event()
+        finish_order_2: List[str] = []
+
+        def ordered_fail_runner_2(argv, *, cwd=None, env=None, timeout=None):
+            if argv[0] == "git":
+                return base_runner(argv, cwd=cwd, env=env, timeout=timeout)
+            label = argv[0]
+            if label == "g1-slow-infra":
+                self.assertTrue(group2_finished.wait(timeout=5.0), "group 2 must run concurrently and finish first")
+                with lock:
+                    finish_order_2.append(label)
+                return CommandResult(100, "", "E: Failed to fetch package index 404 Not Found via apt-get\n")
+            if label == "g2-fast-test":
+                with lock:
+                    finish_order_2.append(label)
+                group2_finished.set()
+                return CommandResult(2, "", "AssertionError: group 2 failed\n")
+            with lock:
+                finish_order_2.append(label)
+            return CommandResult(0, "ok\n", "")
+
+        policy2 = {
+            "repo": REPO_NAME,
+            "verify_groups": [
+                ["g0-pass"],
+                ["g1-slow-infra"],
+                ["g2-fast-test"],
+            ],
+        }
+        res2 = run_verify_commands(self.worker, TIP_SHA, policy2, expected_repo=REPO_NAME, runner=ordered_fail_runner_2)
+        self.assertFalse(res2.ok)
+        self.assertLess(finish_order_2.index("g2-fast-test"), finish_order_2.index("g1-slow-infra"))
+        self.assertEqual(res2.failed_command, "g1-slow-infra")
+        self.assertEqual(res2.exit_code, 100)
+        self.assertEqual(res2.red_class, "infra_red")
+        self.assertEqual(res2.reason, "infra_red")
+        self.assertEqual(res2.commands_run, ("g0-pass", "g1-slow-infra", "g2-fast-test"))
+
+    def test_verify_groups_validation_and_flat_verify_commands_unchanged(self) -> None:
+        base_runner = FakeRunner(worker_dir=self.worker)
+
+        # Flat verify_commands keeps exact extraction shape and serial stop-on-first-failure behavior.
+        flat_policy = {
+            "repo": REPO_NAME,
+            "verify_commands": ["PYTHONPATH=src cmd-one", "cmd-two-fail", "cmd-three-unreached"],
+        }
+        parsed_flat, pol_err, _ = workro_accept._extract_trusted_verify_commands(flat_policy, expected_repo=REPO_NAME)
+        self.assertIsNone(pol_err)
+        assert parsed_flat is not None
+        self.assertEqual(len(parsed_flat), 3)
+        self.assertEqual(parsed_flat[0], (["cmd-one"], {"PYTHONPATH": "src"}, "PYTHONPATH=src cmd-one"))
+
+        seen_flat: List[Tuple[str, str]] = []
+
+        def flat_runner(argv, *, cwd=None, env=None, timeout=None):
+            if argv[0] == "git":
+                return base_runner(argv, cwd=cwd, env=env, timeout=timeout)
+            assert env is not None
+            seen_flat.append((argv[0], os.path.realpath(env["HOME"])))
+            if argv[0] == "cmd-two-fail":
+                return CommandResult(1, "", "AssertionError: flat failure\n")
+            return CommandResult(0, "ok\n", "")
+
+        res_flat = run_verify_commands(self.worker, TIP_SHA, flat_policy, expected_repo=REPO_NAME, runner=flat_runner)
+        self.assertFalse(res_flat.ok)
+        self.assertEqual(res_flat.failed_command, "cmd-two-fail")
+        self.assertEqual(res_flat.commands_run, ("PYTHONPATH=src cmd-one", "cmd-two-fail"))
+        self.assertEqual([c for c, _ in seen_flat], ["cmd-one", "cmd-two-fail"])
+        self.assertEqual(seen_flat[0][1], seen_flat[1][1])
+        self.assertEqual(os.path.basename(seen_flat[0][1]), "home")
+
+        # Explicit verify_groups=None keeps flat verify_commands; non-None verify_groups takes precedence.
+        parsed_none, err_none, _ = workro_accept._extract_trusted_verify_commands(
+            {"repo": REPO_NAME, "verify_commands": ["cmd-flat"], "verify_groups": None},
+            expected_repo=REPO_NAME,
+        )
+        self.assertIsNone(err_none)
+        self.assertEqual(parsed_none, [(["cmd-flat"], {}, "cmd-flat")])
+
+        parsed_both, err_both, _ = workro_accept._extract_trusted_verify_commands(
+            {"repo": REPO_NAME, "verify_commands": ["cmd-flat"], "verify_groups": [["cmd-g0"], ["cmd-g1"]]},
+            expected_repo=REPO_NAME,
+        )
+        self.assertIsNone(err_both)
+        self.assertEqual(parsed_both, [[(["cmd-g0"], {}, "cmd-g0")], [(["cmd-g1"], {}, "cmd-g1")]])
+
+        # Isolated group home directories are cleaned up after _execute_verify_commands_in_checkout returns.
+        direct_home = Path(os.path.realpath(str(self.tmp))) / "direct-clean-home"
+        direct_home.mkdir()
+        direct_res = workro_accept._execute_verify_commands_in_checkout(
+            os.path.realpath(str(self.worker)),
+            str(direct_home),
+            [[(["cmd-g0"], {}, "cmd-g0")], [(["cmd-g1"], {}, "cmd-g1")]],
+            runner=base_runner,
+            timeout_s=30.0,
+        )
+        self.assertTrue(direct_res.ok, direct_res.detail)
+        self.assertEqual(list(direct_home.iterdir()), [])
+
+        # Malformed verify_groups policies are rejected fail-closed.
+        for label, bad_policy, expected_reason in (
+            ("empty_groups", {"repo": REPO_NAME, "verify_groups": []}, "missing_verify_commands"),
+            ("non_seq_groups", {"repo": REPO_NAME, "verify_groups": "python3 -m unittest"}, "invalid_verify_command"),
+            ("empty_inner_group", {"repo": REPO_NAME, "verify_groups": [[]]}, "invalid_verify_command"),
+            ("flat_str_group", {"repo": REPO_NAME, "verify_groups": ["python3 -m unittest"]}, "invalid_verify_command"),
+            ("shell_meta_in_group", {"repo": REPO_NAME, "verify_groups": [["python3 -m unittest; echo pwned"]]}, "invalid_verify_command"),
+            ("repo_mismatch", {"repo": "other-org/other-repo", "verify_groups": [["python3 -m unittest"]]}, "policy_repo_mismatch"),
+        ):
+            with self.subTest(case=label):
+                res_bad = run_verify_commands(self.worker, TIP_SHA, bad_policy, expected_repo=REPO_NAME, runner=base_runner)
+                self.assertFalse(res_bad.ok)
+                self.assertEqual(res_bad.reason, expected_reason)
+
 
 class TestAcceptWorkerResultAndTrustedStore(AcceptTmpCase):
     """End-to-end zero-trust acceptance backed by Workro's own evidence store + ledger."""
@@ -1165,6 +1450,75 @@ class TestAcceptWorkerResultAndTrustedStore(AcceptTmpCase):
         self.assertNotIn("unwhitelisted_debug", ev)
         self.assertTrue(set(ev.keys()).issubset(ALLOWED_KEYS))
         validate_event(ev)
+
+    def test_accept_write_node_with_verify_groups_passes_and_rejects_deterministically(self) -> None:
+        vsha = _capture_and_accept_review(self.ledger, self.tmp, review_node="n-rev-vg")
+        base_runner = FakeRunner(worker_dir=self.worker, main_dir=self.main)
+        policy_ok = {
+            "repo": REPO_NAME,
+            "verify_groups": [
+                ["g0-step1", "g0-step2"],
+                ["g1-step1"],
+            ],
+        }
+        res_ok = awr(
+            self.ledger,
+            self.worker,
+            base_runner,
+            main_repo_path=self.main,
+            owned_files=["src/workro/accept.py"],
+            node="n-vg-ok",
+            graph="g-vg",
+            feature="feat-vg",
+            repo_policy=policy_ok,
+            review_nodes=["n-rev-vg"],
+            expected_verdict_digests={"n-rev-vg": vsha},
+            writer_actual=self.writer_actual,
+            now=1005.0,
+        )
+        self.assertTrue(res_ok.ok, res_ok.detail)
+        self.assertIsNotNone(res_ok.verify)
+        assert res_ok.verify is not None
+        self.assertEqual(res_ok.verify.commands_run, ("g0-step1", "g0-step2", "g1-step1"))
+
+        g1_done = threading.Event()
+
+        def failing_groups_runner(argv, *, cwd=None, env=None, timeout=None):
+            if argv[0] in ("git", "gh", "workro-local-audit"):
+                return base_runner(argv, cwd=cwd, env=env, timeout=timeout)
+            if argv[0] == "g0-slow-fail":
+                self.assertTrue(g1_done.wait(timeout=5.0))
+                return CommandResult(1, "", "AssertionError: group 0 failed\n")
+            if argv[0] == "g1-fast-fail":
+                g1_done.set()
+                return CommandResult(100, "", "E: Failed to fetch package index 404 Not Found via apt-get\n")
+            return CommandResult(0, "ok\n", "")
+
+        policy_fail = {
+            "repo": REPO_NAME,
+            "verify_groups": [["g0-slow-fail"], ["g1-fast-fail"]],
+        }
+        res_fail = awr(
+            self.ledger,
+            self.worker,
+            failing_groups_runner,
+            main_repo_path=self.main,
+            owned_files=["src/workro/accept.py"],
+            node="n-vg-fail",
+            graph="g-vg",
+            feature="feat-vg",
+            repo_policy=policy_fail,
+            review_nodes=["n-rev-vg"],
+            expected_verdict_digests={"n-rev-vg": vsha},
+            writer_actual=self.writer_actual,
+            now=1006.0,
+        )
+        self.assertFalse(res_fail.ok)
+        self.assertEqual(res_fail.reason, "test_red")
+        self.assertIsNotNone(res_fail.verify)
+        assert res_fail.verify is not None
+        self.assertEqual(res_fail.verify.failed_command, "g0-slow-fail")
+        self.assertEqual(res_fail.verify.exit_code, 1)
 
     def test_negative_r2_p1_different_verdict_at_implement_accept_and_store_tampering_rejected(self) -> None:
         """R2-P1 exact inputs: inline verdict at implement accept, tampered stored verdict, tampered digest."""

@@ -1,6 +1,8 @@
 """Worktree intake, review evidence, and pinned verify commands."""
 from __future__ import annotations
 
+import concurrent.futures
+
 from .accept_core import *
 from .accept_paths import *
 from .accept_policy import *
@@ -452,15 +454,39 @@ def _parse_policy_command(cmd: Any) -> Tuple[Optional[List[str]], Dict[str, str]
         return None, {}, "verify command missing executable after env assignments"
     return argv, env_overrides, None
 
+_ParsedVerifyCmd = Tuple[List[str], Dict[str, str], str]
+_ParsedVerifyPlan = Union[List[_ParsedVerifyCmd], List[List[_ParsedVerifyCmd]]]
+
+def _parse_command_sequence(
+    raw_cmds: Sequence[Any],
+) -> Tuple[Optional[List[_ParsedVerifyCmd]], Optional[str]]:
+    parsed: List[_ParsedVerifyCmd] = []
+    for raw_cmd in raw_cmds:
+        argv, env_ov, err = _parse_policy_command(raw_cmd)
+        if err is not None or argv is None:
+            return None, err
+        display = raw_cmd.strip() if isinstance(raw_cmd, str) else " ".join(argv)
+        parsed.append((argv, env_ov, display))
+    return parsed, None
+
+def _is_parsed_verify_command(item: Any) -> bool:
+    return (
+        isinstance(item, tuple)
+        and len(item) == 3
+        and isinstance(item[0], list)
+        and isinstance(item[1], dict)
+        and isinstance(item[2], str)
+    )
+
 def _extract_trusted_verify_commands(
     repo_policy: Any,
     expected_repo: Optional[str] = None,
-) -> Tuple[Optional[List[Tuple[List[str], Dict[str, str], str]]], Optional[str], Optional[str]]:
+) -> Tuple[Optional[_ParsedVerifyPlan], Optional[str], Optional[str]]:
     if not isinstance(repo_policy, Mapping):
         return None, "missing_repo_policy", "trusted repo_policy mapping is required"
 
     entry: Mapping[str, Any] = repo_policy
-    if "verify_commands" not in repo_policy and isinstance(repo_policy.get("repos"), Mapping):
+    if "verify_commands" not in repo_policy and "verify_groups" not in repo_policy and isinstance(repo_policy.get("repos"), Mapping):
         if expected_repo is None or expected_repo not in repo_policy["repos"]:
             return None, "missing_repo_policy", "repo not found in trusted repo_policy"
         sub = repo_policy["repos"][expected_repo]
@@ -473,17 +499,29 @@ def _extract_trusted_verify_commands(
         if not isinstance(policy_repo, str) or policy_repo.strip() != expected_repo.strip():
             return None, "policy_repo_mismatch", f"repo_policy targets {policy_repo!r}, not {expected_repo!r}"
 
+    raw_groups = entry.get("verify_groups")
+    if raw_groups is not None:
+        if _not_str_sequence(raw_groups):
+            return None, "invalid_verify_command", "verify_groups must be a non-empty sequence of command sequences"
+        if len(raw_groups) == 0:
+            return None, "missing_verify_commands", "trusted repo_policy must declare non-empty verify_groups"
+        parsed_groups: List[List[_ParsedVerifyCmd]] = []
+        for raw_group in raw_groups:
+            if _not_str_sequence(raw_group) or len(raw_group) == 0:
+                return None, "invalid_verify_command", "each verify_groups entry must be a non-empty command sequence"
+            parsed_group, err = _parse_command_sequence(raw_group)
+            if err is not None or parsed_group is None:
+                return None, "invalid_verify_command", err
+            parsed_groups.append(parsed_group)
+        return parsed_groups, None, None
+
     raw_cmds = entry.get("verify_commands")
     if not isinstance(raw_cmds, Sequence) or isinstance(raw_cmds, (str, bytes)) or len(raw_cmds) == 0:
         return None, "missing_verify_commands", "trusted repo_policy must declare non-empty verify_commands"
 
-    parsed: List[Tuple[List[str], Dict[str, str], str]] = []
-    for raw_cmd in raw_cmds:
-        argv, env_ov, err = _parse_policy_command(raw_cmd)
-        if err is not None or argv is None:
-            return None, "invalid_verify_command", err
-        display = raw_cmd.strip() if isinstance(raw_cmd, str) else " ".join(argv)
-        parsed.append((argv, env_ov, display))
+    parsed, err = _parse_command_sequence(raw_cmds)
+    if err is not None or parsed is None:
+        return None, "invalid_verify_command", err
     return parsed, None, None
 
 def _create_pinned_snapshot(
@@ -539,10 +577,10 @@ def _create_pinned_snapshot(
 
     return tmp_root, checkout_dir, clean_home, None
 
-def _execute_verify_commands_in_checkout(
+def _run_verify_sequence(
     checkout_dir: str,
     clean_home: str,
-    parsed_cmds: Sequence[Tuple[List[str], Dict[str, str], str]],
+    parsed_cmds: Sequence[_ParsedVerifyCmd],
     *,
     runner: Optional[RunnerFn],
     timeout_s: float,
@@ -568,6 +606,65 @@ def _execute_verify_commands_in_checkout(
             red = "test_red"
         return _stop(red, f"verify command exited {res.returncode}", res.returncode)
     return VerifyResult(ok=True, commands_run=tuple(ran))
+
+def _execute_verify_commands_in_checkout(
+    checkout_dir: str,
+    clean_home: str,
+    parsed_cmds: Union[Sequence[_ParsedVerifyCmd], Sequence[Sequence[_ParsedVerifyCmd]]],
+    *,
+    runner: Optional[RunnerFn],
+    timeout_s: float,
+) -> VerifyResult:
+    if not parsed_cmds:
+        return VerifyResult(ok=True, commands_run=())
+    if _is_parsed_verify_command(parsed_cmds[0]):
+        return _run_verify_sequence(checkout_dir, clean_home, parsed_cmds, runner=runner, timeout_s=timeout_s)  # type: ignore[arg-type]
+
+    groups: List[Sequence[_ParsedVerifyCmd]] = list(parsed_cmds)  # type: ignore[arg-type]
+    group_homes: List[str] = []
+    try:
+        try:
+            os.makedirs(clean_home, exist_ok=True, mode=0o700)
+            base_home = os.path.realpath(clean_home)
+            for idx in range(len(groups)):
+                group_homes.append(os.path.realpath(tempfile.mkdtemp(prefix=f"group-{idx}-", dir=base_home)))
+        except OSError as exc:
+            return VerifyResult(
+                ok=False,
+                reason="infra_red",
+                detail=f"failed to prepare isolated group home: {exc}",
+                red_class="infra_red",
+                exit_code=-1,
+            )
+
+        def _run_group(idx: int) -> VerifyResult:
+            return _run_verify_sequence(
+                checkout_dir,
+                group_homes[idx],
+                groups[idx],
+                runner=runner,
+                timeout_s=timeout_s,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(len(groups), 32))) as pool:
+            futures = [pool.submit(_run_group, idx) for idx in range(len(groups))]
+            results = [fut.result() for fut in futures]
+
+        all_ran = tuple(cmd for res in results for cmd in res.commands_run)
+        for res in results:
+            if not res.ok:
+                return VerifyResult(
+                    ok=False,
+                    reason=res.reason,
+                    detail=res.detail,
+                    red_class=res.red_class,
+                    failed_command=res.failed_command,
+                    exit_code=res.exit_code,
+                    commands_run=all_ran,
+                )
+        return VerifyResult(ok=True, commands_run=all_ran)
+    finally:
+        _purge_roots(group_homes)
 
 def run_verify_commands(
     source_repo_path: Union[str, Path],
