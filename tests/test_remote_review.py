@@ -124,6 +124,28 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
                 else:
                     self.assertNotIn("report_path", receipt)
 
+    def test_agy_review_task_accepts_blind_reviewer_node_ids(self):
+        pattern = r"^[a-z0-9][a-z0-9-]{0,47}$"
+        for attempt in (1, 2, 3):
+            with self.subTest(attempt=attempt):
+                primary = remote_dispatch._agy_review_task("s2b2-1-rev-blind_primary", attempt)
+                secondary = remote_dispatch._agy_review_task("s2b2-1-rev-blind_secondary", attempt)
+                self.assertIsNotNone(primary)
+                self.assertIsNotNone(secondary)
+                self.assertRegex(primary, pattern)
+                self.assertRegex(secondary, pattern)
+                self.assertNotEqual(primary, secondary)
+                self.assertEqual(primary, remote_dispatch._agy_review_task("s2b2-1-rev-blind_primary", attempt))
+        self.assertEqual(remote_dispatch._agy_review_task("s2b2-1-rev-blind_primary", 1), "rev-s2b2-1-rev-blind-primary")
+        self.assertEqual(remote_dispatch._agy_review_task("s2b2-1-rev-blind_secondary", 1), "rev-s2b2-1-rev-blind-secondary")
+        self.assertNotEqual(remote_dispatch._agy_review_task("s2b2-1-rev-blind_primary", 2),
+                            remote_dispatch._agy_review_task("s2b2-1-rev-blind_primary", 3))
+        # Names that still cannot form a valid task token stay rejected.
+        self.assertIsNone(remote_dispatch._agy_review_task("Blind_Primary", 1))
+        self.assertIsNone(remote_dispatch._agy_review_task("blind.primary", 1))
+        self.assertIsNone(remote_dispatch._agy_review_task("x" * 45, 1))
+        self.assertIsNone(remote_dispatch._agy_review_task("x" * 45, 2))
+
     def test_agy_cloud_review_collects_branch_return_verdict(self):
         self.bare_remote = self.root / "origin.git"
         self.worker_email = mail_address("workro-bot", "example.invalid")
@@ -165,13 +187,18 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
             ("same-family", digest, "approve", True, "same_family_reviewer"),
             ("absent", digest, "approve", False, "orca_worker_stopped"),
             ("retry-approve", digest, "approve", False, "pushed"),
+            ("s2b2-1-rev-blind_primary", digest, "approve", False, "pushed"),
+            ("s2b2-1-rev-blind_secondary", digest, "approve", False, "pushed"),
+            ("s2b2-2-rev-blind_primary", digest, "approve", False, "pushed"),
+            ("s2b2-2-rev-blind_secondary", digest, "approve", False, "pushed"),
         )
+        retry_nodes = {"retry-approve", "s2b2-2-rev-blind_primary", "s2b2-2-rev-blind_secondary"}
         log = self.root / "agy-review.log"
         with patch.dict(os.environ, {"FAKE_LOG": str(log), "FAKE_WAIT_STDOUT": "", "FAKE_WAIT_RC": "0"}):
             for name, verdict_digest, decision, same_family, expected in cases:
                 with self.subTest(name=name):
-                    node = f"rev-{name}"
-                    attempt = 2 if name == "retry-approve" else 1
+                    node = name if "_" in name else f"rev-{name}"
+                    attempt = 2 if name in retry_nodes else 1
                     ledger.append({"type": "graph_accepted", "node": node, "writer_node_id": "writer"})
                     record = dataclasses.replace(
                         self._make_record(
