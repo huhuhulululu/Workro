@@ -427,7 +427,8 @@ _AGY_REVIEW_TASK_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 
 def _agy_review_task(node_id: str, attempt: int) -> Optional[str]:
     """agy-dispatch.sh only pushes refs/heads/workro/<task> and rejects other task tokens."""
-    task = f"rev-{node_id}"
+    # High-risk review nodes carry roles like blind_primary; agy task tokens only allow hyphens.
+    task = f"rev-{node_id.replace('_', '-')}"
     if _AGY_REVIEW_TASK_RE.fullmatch(task) is None:
         return None
     if attempt == 1:
