@@ -7,6 +7,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      force_macos:
+        description: Run the macOS test job even when no changed path needs macOS
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,18 +21,95 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Fast Ubuntu planner: decides whether this run needs a macOS runner at all, so
+  # docs, pure-Python, and Linux-only changes never queue macos-latest.
+  plan:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      need_macos: ${{ steps.macos.outputs.need_macos }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check for documentation-only changes
+        id: scope
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+        run: bash vendor/legacy/scripts/ci/decide-scope.sh --docs-only
+
+      - name: Decide whether macOS tests are needed
+        id: macos
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
+          FORCE_MACOS: ${{ inputs.force_macos }}
+        run: |
+          set -uo pipefail
+          selected="$(mktemp)"
+          trap 'rm -f "$selected"' EXIT
+          select_macos_tests() {
+            set -o pipefail
+            if [[ "$EVENT" == pull_request ]]; then
+              # The PR merge commit's first parent is the base used for this check.
+              git rev-parse -q --verify 'HEAD^2' >/dev/null || return 1
+              git diff --name-only -z --no-renames --diff-filter=d 'HEAD^1' HEAD -- |
+                python3 scripts/ci/select_pr_tests.py --runner-os macOS > "$selected" || return 1
+              git diff --name-status -z -M 'HEAD^1' HEAD -- |
+                python3 scripts/ci/changed_paths.py --runner-os macOS >> "$selected" || return 1
+            else
+              base='HEAD^1'
+              case "$BEFORE" in
+                ''|0000000000000000000000000000000000000000) ;;
+                *)
+                  if git cat-file -e "${BEFORE}^{commit}" 2>/dev/null ||
+                    git fetch -q --depth=1 origin "$BEFORE"; then
+                    base="$BEFORE"
+                  fi
+                  ;;
+              esac
+              git diff --name-status -z -M "$base" HEAD -- |
+                python3 scripts/ci/changed_paths.py --runner-os macOS > "$selected" || return 1
+            fi
+          }
+          if [[ "$FORCE_MACOS" == true ]]; then
+            need_macos=true
+            echo 'macOS tests forced by workflow_dispatch input force_macos.'
+          elif [[ "$DOCS_ONLY" == true ]]; then
+            need_macos=false
+            echo 'Documentation-only change: macOS tests not needed.'
+          elif select_macos_tests; then
+            if [[ -s "$selected" ]]; then
+              need_macos=true
+              echo 'Changed paths select macOS platform-sensitive tests.'
+            else
+              need_macos=false
+              echo 'No changed path selects macOS platform-sensitive tests.'
+            fi
+          else
+            # Fail closed: run the macOS job when the selection cannot be computed.
+            need_macos=true
+            echo '::warning::macOS test selection failed; running the macOS job.'
+          fi
+          printf 'need_macos=%s\n' "$need_macos" >> "${GITHUB_OUTPUT:?missing GITHUB_OUTPUT}"
+
   test:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     # Public repo: GitHub-hosted runners only.
+    # These two check names are required by branch protection: keep them ungated.
     name: test (${{ matrix.label }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest]
-        label: [macos-latest]
-        python-version: ["3.12"]
         include:
           - os: ubuntu-24.04
             label: ubuntu-latest
@@ -36,7 +118,7 @@ jobs:
             label: ubuntu-latest
             python-version: "3.12"
 
-    steps:
+    steps: &test-steps  # shared with test-macos below
       - uses: actions/checkout@v4
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '2' }}
@@ -158,3 +240,17 @@ jobs:
 
       - name: Scan tracked files for leak shapes
         run: python scripts/leak_scan.py
+
+  test-macos:
+    needs: plan
+    if: needs.plan.outputs.need_macos == 'true'
+    name: test (${{ matrix.label }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+        label: [macos-latest]
+        python-version: ["3.12"]
+    steps: *test-steps

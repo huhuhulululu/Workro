@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -40,19 +41,193 @@ def run_selector(changed, *, root=ROOT, fixed=(), runner_os="Linux"):
     )
 
 
+def workflow_jobs(workflow):
+    body = workflow.split("\njobs:\n", 1)[1]
+    parts = re.split(r"(?m)^  ([A-Za-z0-9_-]+):\n", body)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def plan_step_run(workflow):
+    step = workflow_jobs(workflow)["plan"].split("      - name: Decide whether macOS tests are needed\n", 1)[1]
+    lines = step.split("        run: |\n", 1)[1].splitlines()
+    block = []
+    for line in lines:
+        if line.strip() and not line.startswith("          "):
+            break
+        block.append(line)
+    return textwrap.dedent("\n".join(block)) + "\n"
+
+
+# Fixture repo: one pure-Python module and one module whose test drives a subprocess.
+PLAN_FIXTURE = {
+    "README.md": "# fixture\n",
+    "docs/guide.md": "guide\n",
+    "src/workro/__init__.py": "",
+    "src/workro/pure_mod.py": "def add(a, b):\n    return a + b\n",
+    "src/workro/proc_mod.py": "def argv():\n    return ['true']\n",
+    "tests/__init__.py": "",
+    "tests/test_pure.py": "from workro import pure_mod\nassert pure_mod.add(1, 2) == 3\n",
+    "tests/test_proc.py": "import subprocess\nfrom workro import proc_mod\nsubprocess.run(proc_mod.argv())\n",
+    "vendor/linux/setup.sh": "echo linux\n",
+}
+
+
+def git(root, *args):
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(root),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "Workro Test",
+        "GIT_AUTHOR_EMAIL": "workro-test.invalid",
+        "GIT_COMMITTER_NAME": "Workro Test",
+        "GIT_COMMITTER_EMAIL": "workro-test.invalid",
+        "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+        "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+    }
+    result = subprocess.run(["git", "-C", str(root), *args], env=env, capture_output=True, text=True, check=True)
+    return result.stdout.strip()
+
+
+class TestPlanMacOSNeed(unittest.TestCase):
+    """Run the workflow's real plan step against fixture repos for each event type."""
+
+    def make_repo(self, tmp, changes):
+        root = Path(tmp) / "repo"
+        for name, content in PLAN_FIXTURE.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        git(root, "init", "-q", "-b", "main")
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", "base")
+        base = git(root, "rev-parse", "HEAD")
+        git(root, "checkout", "-q", "-b", "feature")
+        for name, content in changes.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "--allow-empty", "-m", "change")
+        return root, base
+
+    def run_plan(self, root, *, event, before="", docs_only="false", force=""):
+        output = root.parent / "github-output"
+        output.write_text("", encoding="utf-8")
+        shim = textwrap.dedent("""
+            python3() {
+                local script="$1"
+                shift
+                "$TEST_PYTHON" -B "$TEST_REPO_ROOT/$script" "$@"
+            }
+        """)
+        env = dict(
+            os.environ, EVENT=event, BEFORE=before, DOCS_ONLY=docs_only, FORCE_MACOS=force,
+            GITHUB_OUTPUT=str(output), TEST_PYTHON=sys.executable, TEST_REPO_ROOT=str(ROOT),
+            GIT_CONFIG_NOSYSTEM="1", HOME=str(root.parent),
+        )
+        result = subprocess.run(
+            ["bash", "-c", shim + plan_step_run(WORKFLOW.read_text(encoding="utf-8"))],
+            cwd=root, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+        return outputs["need_macos"], result.stdout
+
+    def run_pr(self, changes, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _ = self.make_repo(tmp, changes)
+            git(root, "checkout", "-q", "main")
+            git(root, "merge", "-q", "--no-ff", "-m", "merge", "feature")
+            return self.checked(self.run_plan(root, event="pull_request", **kwargs))
+
+    def checked(self, result):
+        self.assertNotIn("::warning::", result[1], "selection must not fall back to fail-closed")
+        return result
+
+    def run_push(self, changes, *, use_before=True, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, base = self.make_repo(tmp, changes)
+            return self.checked(self.run_plan(root, event="push", before=base if use_before else "", **kwargs))
+
+    def test_pr_docs_only_does_not_need_macos(self):
+        need, out = self.run_pr({"docs/guide.md": "changed\n"}, docs_only="true")
+        self.assertEqual(need, "false")
+        self.assertIn("Documentation-only change", out)
+
+    def test_pr_docs_paths_select_no_macos_tests_even_without_scope_flag(self):
+        need, _ = self.run_pr({"README.md": "changed\n", "docs/new.md": "new\n"})
+        self.assertEqual(need, "false")
+
+    def test_pr_pure_python_and_linux_changes_do_not_need_macos(self):
+        need, _ = self.run_pr({
+            "src/workro/pure_mod.py": "def add(a, b):\n    return b + a\n",
+            "tests/test_pure.py": "from workro import pure_mod\nassert pure_mod.add(2, 2) == 4\n",
+            "vendor/linux/setup.sh": "echo changed\n",
+        })
+        self.assertEqual(need, "false")
+
+    def test_pr_macos_relevant_change_needs_macos(self):
+        need, _ = self.run_pr({"src/workro/proc_mod.py": "def argv():\n    return ['true', '-x']\n"})
+        self.assertEqual(need, "true")
+
+    def test_pr_rename_of_macos_relevant_module_needs_macos(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _ = self.make_repo(tmp, {})
+            git(root, "mv", "src/workro/proc_mod.py", "src/workro/proc_mod2.py")
+            git(root, "commit", "-q", "-m", "rename")
+            git(root, "checkout", "-q", "main")
+            git(root, "merge", "-q", "--no-ff", "-m", "merge", "feature")
+            need, _ = self.checked(self.run_plan(root, event="pull_request"))
+        self.assertEqual(need, "true")
+
+    def test_pr_selection_failure_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _ = self.make_repo(tmp, {"README.md": "changed\n"})
+            # No PR merge commit: the base cannot be determined.
+            need, out = self.run_plan(root, event="pull_request")
+        self.assertEqual(need, "true")
+        self.assertIn("::warning::macOS test selection failed", out)
+
+    def test_push_pure_python_change_does_not_need_macos(self):
+        need, _ = self.run_push({"src/workro/pure_mod.py": "def add(a, b):\n    return b + a\n"})
+        self.assertEqual(need, "false")
+
+    def test_push_docs_change_does_not_need_macos(self):
+        need, _ = self.run_push({"docs/guide.md": "changed\n"})
+        self.assertEqual(need, "false")
+
+    def test_push_macos_relevant_change_needs_macos(self):
+        need, _ = self.run_push({"src/workro/proc_mod.py": "def argv():\n    return ['true', '-x']\n"})
+        self.assertEqual(need, "true")
+
+    def test_push_without_before_falls_back_to_parent_commit(self):
+        need, _ = self.run_push({"tests/test_proc.py": "import subprocess\n"}, use_before=False)
+        self.assertEqual(need, "true")
+        need, _ = self.run_push({"src/workro/pure_mod.py": "X = 1\n"}, use_before=False)
+        self.assertEqual(need, "false")
+
+    def test_force_macos_overrides_docs_only_and_pure_changes(self):
+        need, out = self.run_push({"docs/guide.md": "changed\n"}, docs_only="true", force="true")
+        self.assertEqual(need, "true")
+        self.assertIn("forced", out)
+        need, _ = self.run_push({"src/workro/pure_mod.py": "X = 1\n"}, force="false")
+        self.assertEqual(need, "false")
+
+
 class TestPRSelection(unittest.TestCase):
     def test_pr_matrix_keeps_macos_py312(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         lines = _prepare_yaml_lines(workflow)
         for index, (_, line) in enumerate(lines):
             key, value = _split_yaml_key_value(line) or (None, None)
-            if key == "matrix":
+            if key != "matrix":
+                continue
+            base, _, end = _parse_matrix_block(lines, index, value)
+            if "macos-latest" in base.get("os", []):
                 break
         else:
-            self.fail("CI test matrix is missing")
+            self.fail("CI macOS test matrix is missing")
 
-        base, _, end = _parse_matrix_block(lines, index, value)
-        self.assertIn("macos-latest", base.get("os", []))
         self.assertIn("3.12", base.get("python-version", []))
         if value.startswith("{"):
             flow, _ = _collect_balanced_flow(lines, index, value)
@@ -64,6 +239,39 @@ class TestPRSelection(unittest.TestCase):
                 if indent == child_indent and (entry := _split_yaml_key_value(line))
             }
         self.assertNotIn("exclude", keys, "CI must run the macOS matrix entry on pull requests")
+
+    def test_macos_job_is_gated_on_plan_and_ubuntu_checks_are_not(self):
+        jobs = workflow_jobs(WORKFLOW.read_text(encoding="utf-8"))
+        name = "    name: test (${{ matrix.label }}, py${{ matrix.python-version }})\n"
+
+        plan = jobs["plan"]
+        self.assertIn("    runs-on: ubuntu-latest\n", plan)
+        self.assertIn("      docs_only: ${{ steps.scope.outputs.docs_only }}\n", plan)
+        self.assertIn("      need_macos: ${{ steps.macos.outputs.need_macos }}\n", plan)
+        self.assertIn("python3 scripts/ci/select_pr_tests.py --runner-os macOS", plan)
+        self.assertIn("python3 scripts/ci/changed_paths.py --runner-os macOS", plan)
+        self.assertNotIn("macos-latest", plan)
+
+        macos = jobs["test-macos"]
+        self.assertIn("    needs: plan\n", macos)
+        self.assertIn("    if: needs.plan.outputs.need_macos == 'true'\n", macos)
+        self.assertIn(name, macos)
+
+        ubuntu = jobs["test"]
+        self.assertIn(name, ubuntu)
+        self.assertNotIn("needs:", ubuntu)
+        self.assertNotIn("macos", ubuntu.split("    steps:", 1)[0])
+        self.assertNotIn("need_macos", ubuntu)
+        labels = re.findall(r"(?m)^\s+label: (\S+)\n\s+python-version: \"([0-9.]+)\"$", ubuntu)
+        self.assertEqual(labels, [("ubuntu-latest", "3.9"), ("ubuntu-latest", "3.12")])
+
+    def test_workflow_dispatch_force_macos_defaults_false(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        trigger = workflow.split("  workflow_dispatch:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("      force_macos:\n", trigger)
+        self.assertIn("        type: boolean\n", trigger)
+        self.assertIn("        default: false", trigger)
+        self.assertIn("FORCE_MACOS: ${{ inputs.force_macos }}", workflow_jobs(workflow)["plan"])
 
     def select(self, changed, **kwargs):
         result = run_selector(changed, **kwargs)
@@ -168,6 +376,22 @@ python() {
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("No selected PR tests require macOS.", result.stdout)
+
+    def test_macos_selection_is_empty_for_docs_and_pure_linux_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, content in PLAN_FIXTURE.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            docs = ["README.md", "docs/guide.md"]
+            pure = ["src/workro/pure_mod.py", "tests/test_pure.py", "vendor/linux/setup.sh"]
+            macos = ["src/workro/proc_mod.py"]
+            self.assertEqual(self.select(docs, root=root, runner_os="macOS"), set())
+            self.assertEqual(self.select(pure, root=root, runner_os="macOS"), set())
+            self.assertEqual(self.select(pure, root=root), {"tests/test_pure.py"})
+            self.assertEqual(self.select(macos, root=root, runner_os="macOS"), {"tests/test_proc.py"})
+            self.assertEqual(self.select(docs + pure + macos, root=root, runner_os="macOS"), {"tests/test_proc.py"})
 
     def test_changed_test_omission_is_detected(self):
         changed = {"tests/test_claude_cloud.py"}
