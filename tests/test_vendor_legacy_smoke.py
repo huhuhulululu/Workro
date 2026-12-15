@@ -1272,10 +1272,21 @@ class VendorLegacySmokeTests(unittest.TestCase):
         self.assertEqual(allow, [
             "command(git add)", "command(git commit)", "command(git status)",
             "command(git diff)", "command(git log)", "command(git rev-parse)",
-            "command(git checkout)", "tool:manage_task",
+            "command(git checkout)",
         ])
         self.assertFalse([e for e in allow if "push" in e])
         self.assertFalse([e for e in allow if "*" in e])
+        agy_argv = argv[[os.path.basename(a) for a in argv].index("agy"):]
+        self.assertEqual(agy_argv[1:4], ["-p", "--model", "m1"])
+        self.assertEqual(agy_argv[agy_argv.index("--mode") + 1], "auto")
+        self.assertEqual(agy_argv[agy_argv.index("--output-format") + 1], "json")
+        self.assertRegex(agy_argv[agy_argv.index("--print-timeout") + 1], r"^[1-9][0-9]*$")
+        for banned in ("-i", "--dangerously-skip-permissions", "--remote-agent"):
+            self.assertNotIn(banned, argv)
+        self.assertNotIn("always-proceed", run_agy)
+        launch = (meta_file.parent / "launch.sh").read_text(encoding="utf-8")
+        self.assertNotIn("expect", launch)
+        self.assertNotIn("agy-key-driver", launch)
 
     def test_agy_local_dispatch_supports_branch_and_sha40_base(self):
         prompt, base_env = self._agy_dry_run_setup()
@@ -1371,6 +1382,183 @@ class VendorLegacySmokeTests(unittest.TestCase):
         proc_bad, _, _ = run_case("sha-missing", "t-sha-missing", missing_sha)
         self.assertEqual(proc_bad.returncode, 2, proc_bad.stderr)
         self.assertFalse(orca_log.exists(), "orca terminal create must not run when SHA base is missing")
+
+    def _headless_local_run(self, mode):
+        """Dispatch --where local against a file:// origin with a fake headless agy, then return state."""
+        prompt, env = self._agy_dry_run_setup()
+        agy_pids = self.tmp_root / "agy-pids.txt"
+        expect_log = self.tmp_root / "expect-calls.log"
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="file", FAKE_AGY_MODE=mode,
+                   FAKE_AGY_PIDS=str(agy_pids))
+        for tool in ("git", "chmod", "perl", "ps", "sleep", "id"):
+            if not (self.fake_bin / tool).exists():
+                (self.fake_bin / tool).symlink_to(shutil.which(tool))
+
+        def git(*args):
+            result = self._run(["git", *args], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        origin = self.tmp_root / "origin-headless.git"
+        work = self.tmp_root / "work-headless"
+        git("init", "--bare", "-q", str(origin))
+        git("-C", str(origin), "symbolic-ref", "HEAD", "refs/heads/main")
+        git("clone", "-q", str(origin), str(work))
+        git("-C", str(work), "checkout", "-q", "-b", "main")
+        (work / "README.md").write_text("base\n", encoding="utf-8")
+        git("-C", str(work), "add", "README.md")
+        git("-C", str(work), "-c", "user.name=fixture", "-c", "user.email=fixture.invalid",
+            "commit", "-q", "-m", "base")
+        git("-C", str(work), "push", "-q", "origin", "main")
+        git("config", "--global", f"url.file://{origin}.insteadOf", "https://github.com/owner/name.git")
+        stubs = {
+            "agy": (
+                'case "$1" in models) printf "m1\\tfixture model\\n"; exit 0 ;; esac\n'
+                '[ "$1 $2" != "-p /usage" ] || { printf "{}\\n"; exit 0; }\n'
+                '[ "$1" = "-p" ] || exit 64\n'
+                'if [ "$FAKE_AGY_MODE" = hang ]; then\n'
+                '  sleep 300 & a=$!; sleep 300 & b=$!; printf "%s %s %s\\n" "$$" "$a" "$b" > "$FAKE_AGY_PIDS"; wait; exit 0\n'
+                'fi\n'
+                'mkdir -p src && printf "x\\n" > src/foo.py && git add src/foo.py && git commit -q -m fixture || exit 3\n'
+                'case "$FAKE_AGY_MODE" in\n'
+                '  success) printf \'{"status":"SUCCESS","result":"AGY-SHIP-OK workro/t1"}\\n\'; exit 0 ;;\n'
+                '  waiting) printf \'{"status":"WAITING"}\\n\'; exit 0 ;;\n'
+                '  *) printf \'{"status":"ERROR"}\\n\'; exit 1 ;;\n'
+                'esac'
+            ),
+            "expect": f"printf 'expect\\n' >> '{expect_log}'; exit 1",
+            "orca": (
+                'case "$1 $2" in\n'
+                '  "terminal create")\n'
+                '    shift 2; cmd=""\n'
+                '    while [ $# -gt 0 ]; do case "$1" in --command) cmd="$2"; shift 2 ;; *) shift ;; esac; done\n'
+                '    /bin/bash -c "$cmd" </dev/null >/dev/null 2>&1 &\n'
+                "    printf '%s\\n' '{\"terminal\":\"term-t1\"}' ;;\n"
+                '  "terminal close") exit 0 ;;\n'
+                '  *) exit 1 ;;\n'
+                'esac'
+            ),
+        }
+        for tool, body in stubs.items():
+            stub = self.fake_bin / tool
+            stub.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+            stub.chmod(0o755)
+        proc = self._run([self.bash_bin, str(AGY_DISPATCH), "--where", "local", "--repo", "owner/name",
+                          "--task", "t1", "--model", "m1", "--prompt-file", str(prompt)], env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        task_dir, = (Path(env["WORKRO_CLOUD_STATE_DIR"]) / "agy-tasks").glob("t1-*")
+        return env, task_dir, origin, agy_pids, expect_log
+
+    def _headless_wait(self, env, *extra):
+        return subprocess.run(
+            [self.bash_bin, str(AGY_DISPATCH), "wait", "--terminal", "term-t1", "--task", "t1",
+             "--poll", "1", "--timeout", "60", *extra],
+            cwd=str(self.tmp_root), env=self._isolated_env(env), capture_output=True, text=True, timeout=90,
+        )
+
+    @staticmethod
+    def _origin_task_ref(env, origin):
+        out = subprocess.run(["git", "--git-dir", str(origin), "for-each-ref", "refs/heads/workro/"],
+                             env=env | {"PATH": os.environ["PATH"]}, capture_output=True, text=True, check=True)
+        return out.stdout.strip()
+
+    def test_agy_local_headless_success_pushes_and_completes(self):
+        env, task_dir, origin, _, expect_log = self._headless_local_run("success")
+        out_file = self.tmp_root / "response.txt"
+        proc = self._headless_wait(env, "--out", str(out_file))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("status=done terminal=term-t1 branch=workro/t1", proc.stdout)
+        self.assertIn("AGY-SHIP-OK workro/t1", out_file.read_text(encoding="utf-8"))
+        self.assertIn("headless status=SUCCESS exit=0", proc.stderr)
+        summary = json.loads((task_dir / "headless-status.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary, {"status": "SUCCESS", "exit_code": 0, "ok": True})
+        self.assertIn("refs/heads/workro/t1", self._origin_task_ref(env, origin))
+        self.assertFalse(expect_log.exists(), "expect must not run in --where local")
+
+    def test_agy_local_headless_pushes_only_the_validated_commit(self):
+        env, task_dir, origin, _, _ = self._headless_local_run("success")
+        real_git = os.path.realpath(self.fake_bin / "git")
+        mark = self.tmp_root / "late-commit.mark"
+        wrapper = self.fake_bin / "git"
+        wrapper.unlink()
+        # After the allowed_writes check reads the diff, a late writer commits README.md on the task branch.
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f'"{real_git}" "$@"; rc=$?\n'
+            'case " $* " in *" diff-tree "*)\n'
+            f'  if [ ! -e "{mark}" ]; then : > "{mark}"; printf "late\\n" > "$2/README.md"\n'
+            f'    "{real_git}" -C "$2" commit -q -a -m late </dev/null >/dev/null 2>&1; fi ;;\n'
+            "esac\nexit $rc\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        proc = self._headless_wait(env)
+        self.assertTrue(mark.exists(), "late commit hook did not run")
+        self.assertEqual(proc.returncode, 20, proc.stderr)
+        self.assertNotIn("status=done", proc.stdout)
+
+        def origin_git(*args):
+            return subprocess.run(["git", "--git-dir", str(origin), *args], env=env | {"PATH": os.environ["PATH"]},
+                                  capture_output=True, text=True, check=True).stdout
+        self.assertEqual(origin_git("show", "refs/heads/workro/t1:README.md"), "base\n")
+        self.assertEqual(origin_git("diff", "--name-only", "refs/heads/main", "refs/heads/workro/t1").split(),
+                         ["src/foo.py"])
+
+    def test_agy_local_headless_error_and_waiting_fail_fast_without_push(self):
+        for mode, status, agy_rc, wait_rc in (("error", "ERROR", 1, 22), ("waiting", "WAITING", 0, 20)):
+            with self.subTest(mode=mode):
+                self.tearDown()
+                self.setUp()
+                env, task_dir, origin, _, expect_log = self._headless_local_run(mode)
+                proc = self._headless_wait(env)
+                self.assertEqual(proc.returncode, wait_rc, proc.stderr)
+                self.assertIn(f"status={status}", proc.stderr)
+                self.assertNotIn("status=done", proc.stdout)
+                summary = json.loads((task_dir / "headless-status.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary, {"status": status, "exit_code": agy_rc, "ok": False})
+                self.assertEqual(self._origin_task_ref(env, origin), "", "non-SUCCESS must never push")
+                self.assertFalse(expect_log.exists(), "expect must not run in --where local")
+
+    def test_agy_local_headless_sigterm_leaves_no_child_processes(self):
+        """SIGTERM negative sample: zero surviving descendants in agy's own process group.
+
+        Teardown covers agy's own process group (same-PGID descendants) only; processes that
+        leave that group via setpgrp or setsid belong to OS cgroup or terminal teardown and are
+        out of scope.
+        """
+        import signal
+        import time
+
+        env, task_dir, origin, agy_pids, expect_log = self._headless_local_run("hang")
+        deadline = time.time() + 20
+        while not (agy_pids.exists() and agy_pids.read_text(encoding="utf-8").strip()) and time.time() < deadline:
+            time.sleep(0.1)
+        pids = [int(x) for x in agy_pids.read_text(encoding="utf-8").split()]
+        driver_pid = int((task_dir / "driver.pid").read_text(encoding="utf-8").strip())
+        self.assertEqual(len(pids), 3)
+
+        def alive(pid):
+            out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+            return out.returncode == 0 and out.stdout.strip() != "" and not out.stdout.strip().startswith("Z")
+
+        self.assertTrue(all(alive(p) for p in [driver_pid, *pids]))
+        os.kill(driver_pid, signal.SIGTERM)
+        status_file = task_dir / "headless-status.json"
+        while not status_file.exists() and time.time() < deadline + 20:
+            time.sleep(0.1)
+        while alive(driver_pid) and time.time() < deadline + 25:
+            time.sleep(0.1)
+        try:
+            self.assertEqual([p for p in [driver_pid, *pids] if alive(p)], [], "SIGTERM left child processes")
+            self.assertEqual(json.loads(status_file.read_text(encoding="utf-8"))["status"], "TERMINATED")
+        finally:
+            for p in pids:
+                try:
+                    os.kill(p, signal.SIGKILL)
+                except OSError:
+                    pass
+        self.assertEqual(self._origin_task_ref(env, origin), "")
+        self.assertFalse(expect_log.exists(), "expect must not run in --where local")
 
     def test_agy_cloud_and_local_preamble_sha40_base_uses_commit_checkout(self):
         prompt_file, common_env = self._agy_dry_run_setup()

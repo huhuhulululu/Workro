@@ -76,10 +76,11 @@ The CI scope script and high-risk path list have their own source commit recorde
 
 ## 行为变更（相对来源基线）
 
-相对来源提交的原样逻辑，下列五处是行为修正：
+相对来源提交的原样逻辑，下列六处是行为修正：
 
 1. `cursor-dispatch.sh`：HTTP 200 的任一成功字段（含 `id`、`target.url`）若含本机密钥原文或其 Basic 编码，在写入结果文件、进入 shell 变量、打到标准输出或交给登记器之前，按畸形响应退出 `7`。比对只在已经读到密钥的 Python 步骤内完成，密钥不进 argv、不进 shell 变量。
 2. `cursor-dispatch.sh`：先按 HTTP 状态决定退出码（`401`/`403` 为 `4`，`429` 为 `8`），额度关键字只用于其余状态。因此 `429` 且正文为 `rate_limit_exceeded` 退出 `8`，`401` 且正文含 `usage` 退出 `4`；其余状态上的额度拒绝仍退出 `3`。
 3. `cursor-dispatch.sh`：HTTP 非 2xx 失败只输出 HTTP 状态码与去首尾空白后的服务端错误码（仅当其完全匹配 `[A-Za-z0-9_.-]{1,64}` 且不含本机密钥时原样输出，否则固定输出 `unknown`），不再输出任何 `message`/`detail`/`details`/`error_description` 正文；额度/计费分类只依据 HTTP 状态码与去首尾空白后的错误码（不扫描消息正文，消息含 `usage` 的 400 仍退出 `5`）；收到 HTTP 状态前的网络/套接字异常（退出 `9`）只输出固定诊断文本，不输出异常正文。
 4. `agy-dispatch.sh`：`--where local` 克隆建分支路径当 `--base` 为完整 40 位十六进制提交 SHA 时，不再按 `origin/<base>` 检出，改为确认提交存在（缺失时经 `dgit fetch --no-tags --depth=1 origin <sha>` 拉取并核验提交对象）后分离头指针检出并核对 `HEAD` 一致，再创建任务分支 `workro/<task>`；固定前言在 `--base` 为 40 位十六进制提交 SHA 时同样改用基线提交 `<sha>`（`--where cloud` 明确指示拉取并从 `<sha>` 建分支且严禁从 `origin/main` 开工，不再拼出无效的 `origin/<sha>`）；分支名基线保持 `origin/<base>` 行为不变。
 5. `providers/instabox.sh`：`caps` 遇共享账户表 `instabox.quota_route` 显式为 `null` 时与缺键同样处理（`route_rank` 为 `null`、`route_order_ok` 为 `true`），不再把免费档健康账户报成路由顺序配置错误；非数组、含非法条目或 `instabox` 非对象等其余畸形形状仍报 `route_order_ok=false`。
+6. `agy-dispatch.sh`：`--where local` 不再以 `agy -i` 加 expect 按键驱动交互界面（权限提示会挂住会话），改走 Agy 官方无头模式 `agy -p … --mode auto --settings <会话级 JSON> --output-format json --print-timeout <有界秒数>`，会话级放行清单去掉 `tool:manage_task`；包装器把结果 JSON 的 `status` 与退出码写入任务目录 `headless-status.json` 并把 SIGTERM 转发到 agy 自己的进程组（先 TERM、宽限后 KILL；经 setpgrp / setsid 离组的进程归 OS cgroup 或终端拆除，不在范围内）；`wait` 只认该摘要（先读摘要再取分支尖），`SUCCESS` 才按既有允许写入清单核对后只推送那一个已核对提交，`--out` 取结果 JSON 的 `result` 字段，`WAITING`（20）与 `ERROR` 等（22）立即失败且不推送。`--where cloud` 不变。
