@@ -780,4 +780,117 @@ def _remote_writer_branch(sub_ev: Optional[Mapping[str, Any]], rec_ev: Optional[
         branch = rec_b if rec_b is not None else sub_b
     return branch if (_is_valid_branch_name(branch) and not _contains_sensitive_ledger_value(branch)) else None
 
+
+_STOPPED_WORKER_STATES: FrozenSet[str] = frozenset({
+    "stopped", "dead", "failed", "errored", "cancelled", "canceled", "abandoned", "exited", "killed", "terminated",
+})
+_DEAD_WORKER_LIVENESS: FrozenSet[str] = frozenset({
+    "exited", "dead", "stopped", "terminated", "not_running",
+})
+
+
+def _resolve_orca_worker_show_argv(
+    submit_event: Mapping[str, Any],
+    *,
+    resolved_placement: Optional[str] = None,
+    config_dir: Optional[Union[str, Path]] = None,
+) -> Optional[List[str]]:
+    """Build ``orca orchestration worker-show`` argv for a local or remote-a Orca submit, else None."""
+    dispatch_id = submit_event.get("sample_ref")
+    if not _is_valid_dispatch_id(dispatch_id):
+        return None
+    from workro import orca_remote
+
+    if orca_remote.is_orca_submit_event(submit_event):
+        orca_cfg, orca_err = orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=False)
+        if orca_err or orca_cfg is None or not orca_cfg.enabled:
+            return None
+        recorded_env, _ = orca_remote.parse_environment_binding(submit_event.get("reason"))
+        eff_cfg = replace(orca_cfg, environment=recorded_env) if (recorded_env and recorded_env != orca_cfg.environment) else orca_cfg
+        try:
+            return orca_remote.build_worker_show_argv(eff_cfg, dispatch_id)
+        except ValueError:
+            return None
+
+    if submit_event.get("placement") == "local_non_repo" or resolved_placement not in (None, "local"):
+        return None
+    try:
+        orca_cmd = load_local_exec_config(config_dir=config_dir).orca_cmd
+    except ExecLocalError:
+        orca_cmd = (os.environ.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
+    return [
+        orca_cmd,
+        "orchestration",
+        "worker-show",
+        "--environment",
+        orca_probe.LOCAL_ENVIRONMENT,
+        "--dispatch",
+        dispatch_id,
+        "--json",
+    ]
+
+
+def verify_orca_worker_stopped(
+    submit_event: Mapping[str, Any],
+    *,
+    resolved_placement: Optional[str] = None,
+    runner: Optional[RunnerFn] = None,
+    config_dir: Optional[Union[str, Path]] = None,
+    timeout_s: float = 15.0,
+) -> Tuple[bool, str]:
+    """Return ``(True, state)`` only when Orca positively confirms the worker is stopped or dead."""
+    dispatch_id = submit_event.get("sample_ref")
+    argv = _resolve_orca_worker_show_argv(submit_event, resolved_placement=resolved_placement, config_dir=config_dir)
+    if argv is None or not isinstance(dispatch_id, str):
+        return False, "worker_status_unreadable"
+    active_runner = runner or default_runner
+    try:
+        res = _invoke_runner(active_runner, argv, cwd=None, env=_scrubbed_worker_env(), timeout=timeout_s)
+    except Exception:
+        return False, "worker_status_unreadable"
+    if res.returncode != 0:
+        return False, "worker_status_unreadable"
+    doc = _try_parse_json_obj(res.stdout)
+    if doc is None or doc.get("ok") is not True:
+        return False, "worker_status_unreadable"
+    result = doc.get("result")
+    if not isinstance(result, dict):
+        return False, "worker_status_unreadable"
+    raw_did = result.get("dispatchId")
+    if raw_did is None and isinstance(result.get("dispatch"), Mapping):
+        raw_did = result["dispatch"].get("id")
+    if raw_did is None and isinstance(result.get("worker"), Mapping):
+        raw_did = result["worker"].get("dispatchId")
+    if raw_did != dispatch_id:
+        return False, "worker_status_dispatch_id_mismatch"
+    stage = result.get("stage")
+    if isinstance(stage, str) and stage.strip().lower() == "server_record":
+        return False, "worker_status_unverified"
+    if result.get("waitingOnHuman") is True:
+        return False, "worker_still_live"
+    raw_liveness = result.get("liveness")
+    if raw_liveness is None and isinstance(result.get("worker"), Mapping):
+        raw_liveness = result["worker"].get("liveness")
+    liveness: Optional[str] = None
+    if raw_liveness is not None:
+        if not _is_canonical_str(raw_liveness):
+            return False, "worker_status_unreadable"
+        liveness = raw_liveness.lower()
+        if liveness not in _DEAD_WORKER_LIVENESS:
+            return False, "worker_still_live"
+    raw_state = result.get("state")
+    if raw_state is None and isinstance(result.get("worker"), Mapping):
+        raw_state = result["worker"].get("state")
+    if raw_state is not None:
+        if not _is_canonical_str(raw_state):
+            return False, "worker_status_unreadable"
+        norm_state = raw_state.lower()
+        if norm_state in _STOPPED_WORKER_STATES:
+            return True, norm_state
+        return False, "worker_still_live"
+    if liveness is not None:
+        return True, liveness
+    return False, "worker_status_unreadable"
+
+
 __all__ = [n for n in globals() if not n.startswith("__")]

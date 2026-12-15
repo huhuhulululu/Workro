@@ -712,7 +712,7 @@ def _build_parser():
     _add_args(sub.add_parser("intake-handover"), ("file",))
     _add_args(sub.add_parser("plan"), (check_parallel, (("handover_id",), {"nargs": "?"})))
     sub.add_parser("next")
-    _add_args(sub.add_parser("release", parents=[node]), ((("--reason",), {"required": True}),))
+    _add_args(sub.add_parser("release", parents=[node]), ((("--reason",), {"required": True}), (("--verify-stopped",), {"action": "store_true"})))
     _add_args(sub.add_parser("route", parents=[node]), ("--placement", (("--codex-rewrite",), {"action": "store_true"})))
     _add_args(sub.add_parser("dispatch", parents=[node]), (
         (("--spec-file",), {"required": True}),
@@ -759,6 +759,77 @@ def _timed_out_local_worker(events, ledger, node_id, find_context):
     return workro_dispatch.exec_local.timed_out_worker_start(
         events, node_id, workro_dispatch.node_task_id(node), state,
     )
+
+
+_STOPPED_RELEASE_FIELDS = (
+    "node", "graph", "feature", "node_type", "placement", "lane", "agent", "model",
+    "launch_model", "effort", "account", "family", "attempt", "fence", "sample_ref",
+    "branch", "repo", "sha", "rules_digest",
+)
+
+
+def _already_operator_stopped(events, node_id, state):
+    attempt, fence = state["attempt"], state["fence"]
+    if attempt < 1 or fence < 1 or state["active"] or state["done"]:
+        return False
+    return any(
+        ev.get("type") == "receipt"
+        and ev.get("node") == node_id
+        and ev.get("attempt") == attempt
+        and ev.get("fence") == fence
+        and ev.get("status") == "failed"
+        and ev.get("reason") == "operator_stopped"
+        for ev in reversed(events)
+    )
+
+
+def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *, runner=None):
+    state, node, task_id = ctx["state"], ctx["node"], ctx["task_id"]
+    node_id = node["id"]
+    if len(node_inflight) != 1 or not state["active"] or state["fence"] < 1 or state["attempt"] < 1:
+        return 1, {"released": False, "reason": "submission_live"}
+    entry = node_inflight[0]
+    if entry.get("attempt") != state["attempt"] or entry.get("fence") != state["fence"]:
+        return 1, {"released": False, "reason": "submission_live"}
+    if workro_dispatch.unresolved_write_ahead(fresh, node_id) or cursor_cloud.has_inflight_claim(ledger.state_dir, task_id, node_id):
+        return 1, {"released": False, "reason": "submission_live"}
+    sub_ev = next(
+        (
+            ev for ev in reversed(fresh)
+            if workro_dispatch._is_open_submit(ev)
+            and ev.get("node") == node_id
+            and ev.get("attempt") == entry["attempt"]
+            and ev.get("fence") == entry["fence"]
+            and ev.get("sample_ref") == entry.get("sample_ref")
+        ),
+        None,
+    )
+    if sub_ev is None:
+        return 1, {"released": False, "reason": "submission_live"}
+    stopped, _ = workro_dispatch.exec_local.verify_orca_worker_stopped(
+        sub_ev,
+        resolved_placement=entry.get("resolved_placement"),
+        runner=workro_dispatch.adapt_command_runner(runner),
+    )
+    if not stopped:
+        return 1, {"released": False, "reason": "submission_live"}
+    if not reason_text:
+        return 2, {"released": False, "reason": "release_reason_required"}
+    ts = datetime.now(timezone.utc).timestamp()
+    base_fields = {k: sub_ev[k] for k in _STOPPED_RELEASE_FIELDS if k in sub_ev and sub_ev[k] is not None}
+    base_fields.setdefault("node", node_id)
+    base_fields.setdefault("node_type", node["type"])
+    base_fields.setdefault("graph", task_id)
+    base_fields.setdefault("feature", task_id)
+    base_fields["attempt"] = entry["attempt"]
+    base_fields["fence"] = entry["fence"]
+    base_fields["sample_ref"] = sub_ev["sample_ref"]
+    ledger.append_many([
+        {**base_fields, "type": "receipt", "state": "failed", "status": "failed", "reason": "operator_stopped", "exit_code": 1, "timestamp": ts},
+        {**base_fields, "type": "worker_release", "state": "stopped_and_released", "status": "stopped_and_released", "reason": reason_text, "timestamp": ts},
+        {**base_fields, "type": "release", "status": "attempt_failed", "reason": reason_text, "timestamp": ts},
+    ])
+    return 0, {"released": True, "node": node_id, "dispatch_id": sub_ev["sample_ref"], "reason": "operator_stopped"}
 
 
 _ACCEL_EXHAUSTED_REASONS = frozenset({
@@ -1477,13 +1548,21 @@ def main(argv=None, runner=None, gateway_runner=None):
                         return _emit_result(0, {"released": True, "node": args.node_id, "slot_released": True})
                 if ctx is None: return _emit_result(1, {"released": False, "reason": reason})
                 inflight, unknown = workro_dispatch._resolve_inflight_entries(fresh)
-                if args.node_id in unknown or any(entry["node"] == args.node_id for entry in inflight):
-                    reason = "unknown_submitted" if args.node_id in unknown else "submission_live"
-                    return _emit_result(1, {"released": False, "reason": reason})
+                node_inflight = [entry for entry in inflight if entry["node"] == args.node_id]
+                if args.node_id in unknown:
+                    return _emit_result(1, {"released": False, "reason": "unknown_submitted"})
+                if node_inflight:
+                    if not args.verify_stopped:
+                        return _emit_result(1, {"released": False, "reason": "submission_live"})
+                    return _emit_result(*_release_verified_stopped(ledger, fresh, ctx, node_inflight, args.reason.strip(), runner=runner))
                 state, node = ctx["state"], ctx["node"]
                 if workro_dispatch.unresolved_write_ahead(fresh, args.node_id) or cursor_cloud.has_inflight_claim(ledger.state_dir, workro_dispatch.node_task_id(node), args.node_id):
                     return _emit_result(1, {"released": False, "reason": "submission_unknown"})
                 if not args.reason.strip(): return _emit_result(2, {"released": False, "reason": "release_reason_required"})
+                if args.verify_stopped:
+                    if _already_operator_stopped(fresh, args.node_id, state):
+                        return _emit_result(0, {"released": True, "node": args.node_id, "reason": "operator_stopped"})
+                    return _emit_result(1, {"released": False, "reason": "not_submitted"})
                 if state["status"] != "released":
                     event = {"type": "release", "status": "released", "node": args.node_id, "node_type": node["type"], "reason": args.reason.strip(), "graph": workro_dispatch.node_task_id(node)}
                     if state["fence"]: event.update(fence=state["fence"], attempt=state["attempt"])
