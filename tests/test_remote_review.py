@@ -166,6 +166,8 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
             ("absent", digest, "approve", False, "orca_worker_stopped"),
             ("retry-approve", digest, "approve", False, "pushed"),
             ("s2b2-1-rev-blind_primary", digest, "approve", False, "pushed"),
+            # Hyphenated sibling of an already-published underscored node must still get its own branch.
+            ("s2b2-1-rev-blind-primary", digest, "approve", False, "pushed"),
             ("retry-s2b2-1-rev-blind_secondary", digest, "approve", False, "pushed"),
         )
         log = self.root / "agy-review.log"
@@ -240,9 +242,20 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
                     self.assertRegex(task, pattern)
                     self.assertEqual(task, remote_dispatch._agy_review_task(node, attempt))
                     names[(node, attempt)] = task
-        self.assertEqual(names[(nodes[0], 1)], "rev-s2b2-1-rev-blind-primary")
-        self.assertEqual(names[(nodes[1], 1)], "rev-s2b2-1-rev-blind-secondary")
+        self.assertEqual(names[(nodes[0], 1)], "revu-s2b2-1-rev-blind-primary-655067924f")
+        self.assertEqual(names[(nodes[1], 1)], "revu-s2b2-1-rev-blind-secondary-d56852e93c")
         self.assertEqual(len(set(names.values())), len(names), names)
+        # Underscored ids must not collide with their hyphenated spelling or with each other.
+        others = ("s2b2-1-rev-blind-primary", "s2b2-1-rev-blind-secondary", "s2b2-1-rev-blind_primary-x",
+                  "s2b2-1_rev-blind-primary", "s2b2_1-rev-blind_primary", "x" * 42 + "_y", "x" * 42 + "-y")
+        self.assertEqual(remote_dispatch._agy_review_task(others[0], 1), "rev-s2b2-1-rev-blind-primary")
+        every = set(names.values())
+        for node in others:
+            for attempt in (1, 2):
+                task = remote_dispatch._agy_review_task(node, attempt)
+                self.assertRegex(task, pattern)
+                self.assertNotIn(task, every, (node, attempt))
+                every.add(task)
         for node in ("Rev_Upper", "a:b_c", "x" * 45 + "_y"):
             with self.subTest(rejected=node):
                 self.assertIsNone(remote_dispatch._agy_review_task(node, 1))
