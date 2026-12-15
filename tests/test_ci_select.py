@@ -329,7 +329,6 @@ class TestPRSelection(unittest.TestCase):
             "tests/test_cli_route_egress.py",
             "tests/test_exec_local_config.py",
             "tests/test_handover_examples.py",
-            "tests/test_harness_guard.py",
             "tests/test_launch_model.py",
             "tests/test_split_validation_scenarios.py",
             "tests/test_vm_lease_scenarios.py",
