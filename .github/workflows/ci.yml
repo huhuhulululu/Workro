@@ -65,13 +65,20 @@ jobs:
               git diff --name-status -z -M 'HEAD^1' HEAD -- |
                 python3 scripts/ci/changed_paths.py --runner-os macOS >> "$selected" || return 1
             else
-              base='HEAD^1'
+              # Diff the whole pushed range BEFORE..HEAD. Only a run without a
+              # BEFORE SHA (workflow_dispatch) falls back to the parent commit;
+              # an all-zero or unreachable BEFORE means the pushed range is
+              # unknown, so fail closed instead of diffing a narrower range.
               case "$BEFORE" in
-                ''|0000000000000000000000000000000000000000) ;;
+                '') base='HEAD^1' ;;
+                0000000000000000000000000000000000000000) return 1 ;;
                 *)
                   if git cat-file -e "${BEFORE}^{commit}" 2>/dev/null ||
-                    git fetch -q --depth=1 origin "$BEFORE"; then
+                    { git fetch -q --depth=1 origin "$BEFORE" &&
+                      git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; }; then
                     base="$BEFORE"
+                  else
+                    return 1
                   fi
                   ;;
               esac

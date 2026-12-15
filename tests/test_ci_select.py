@@ -206,6 +206,40 @@ class TestPlanMacOSNeed(unittest.TestCase):
         need, _ = self.run_push({"src/workro/pure_mod.py": "X = 1\n"}, use_before=False)
         self.assertEqual(need, "false")
 
+    def make_multi_commit_push(self, tmp):
+        """Base A, then B (macOS-relevant proc_mod.py) and C (docs only) on main."""
+        root, base = self.make_repo(tmp, {"src/workro/proc_mod.py": "def argv():\n    return ['true', '-x']\n"})
+        (root / "docs/guide.md").write_text("changed\n", encoding="utf-8")
+        git(root, "commit", "-q", "-am", "docs")
+        return root, base
+
+    def test_push_range_includes_earlier_macos_relevant_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, base = self.make_multi_commit_push(tmp)
+            need, _ = self.checked(self.run_plan(root, event="push", before=base))
+        self.assertEqual(need, "true")
+
+    def test_push_unreachable_before_fails_closed_instead_of_diffing_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, base = self.make_multi_commit_push(tmp)
+            clone = Path(tmp) / "clone"
+            git(Path(tmp), "clone", "-q", "--depth=2", "--branch", "feature", f"file://{origin}", str(clone))
+            with self.assertRaises(subprocess.CalledProcessError):
+                git(clone, "cat-file", "-e", f"{base}^{{commit}}")
+            git(clone, "remote", "set-url", "origin", str(Path(tmp) / "missing-origin"))
+            # Sanity: the parent-only range is docs-only and would select nothing.
+            self.assertEqual(git(clone, "diff", "--name-only", "HEAD^1", "HEAD"), "docs/guide.md")
+            need, out = self.run_plan(clone, event="push", before=base)
+        self.assertEqual(need, "true")
+        self.assertIn("::warning::macOS test selection failed", out)
+
+    def test_push_zero_before_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _ = self.make_repo(tmp, {"docs/guide.md": "changed\n"})
+            need, out = self.run_plan(root, event="push", before="0" * 40)
+        self.assertEqual(need, "true")
+        self.assertIn("::warning::macOS test selection failed", out)
+
     def test_force_macos_overrides_docs_only_and_pure_changes(self):
         need, out = self.run_push({"docs/guide.md": "changed\n"}, docs_only="true", force="true")
         self.assertEqual(need, "true")
