@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1258,6 +1259,23 @@ class VendorLegacySmokeTests(unittest.TestCase):
         git("-C", clone, "commit", "-q", "--allow-empty", "-m", "writer")
         self.assertEqual(git("-C", clone, "show", "-s", "--format=%an <%ae>"),
                          f"Workro <{mail_address('noreply', 'users.noreply.github.com')}>")
+        self.assertEqual(git("-C", clone, "config", "--local", "--get", "user.name"), "Workro")
+        self.assertEqual(git("-C", clone, "config", "--local", "--get", "user.email"),
+                         mail_address("noreply", "users.noreply.github.com"))
+
+        run_agy = (meta_file.parent / "run-agy.sh").read_text(encoding="utf-8")
+        exec_line, = [ln for ln in run_agy.splitlines() if ln.startswith("exec ")]
+        argv = shlex.split(exec_line)
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual(settings["trustedWorkspaces"], [clone])
+        allow = settings["permissions"]["allow"]
+        self.assertEqual(allow, [
+            "command(git add)", "command(git commit)", "command(git status)",
+            "command(git diff)", "command(git log)", "command(git rev-parse)",
+            "command(git checkout)",
+        ])
+        self.assertFalse([e for e in allow if "push" in e])
+        self.assertFalse([e for e in allow if "*" in e])
 
     def test_agy_local_dispatch_supports_branch_and_sha40_base(self):
         prompt, base_env = self._agy_dry_run_setup()
