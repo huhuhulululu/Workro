@@ -3909,7 +3909,7 @@ def write_runtime():
                 "permissions": {"allow": [
                     "command(git add)", "command(git commit)", "command(git status)",
                     "command(git diff)", "command(git log)", "command(git rev-parse)",
-                    "command(git checkout)",
+                    "command(git checkout)", "tool:manage_task",
                 ]},
             }, ensure_ascii=False, separators=(",", ":"))
             f.write("exec %s --model %s --mode %s --settings %s -i \"$(cat %s)\"\n" % (
