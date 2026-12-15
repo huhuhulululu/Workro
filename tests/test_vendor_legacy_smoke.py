@@ -1280,7 +1280,7 @@ class VendorLegacySmokeTests(unittest.TestCase):
         self.assertEqual(agy_argv[1:4], ["-p", "--model", "m1"])
         self.assertEqual(agy_argv[agy_argv.index("--mode") + 1], "auto")
         self.assertEqual(agy_argv[agy_argv.index("--output-format") + 1], "json")
-        self.assertRegex(agy_argv[agy_argv.index("--print-timeout") + 1], r"^[1-9][0-9]*$")
+        self.assertRegex(agy_argv[agy_argv.index("--print-timeout") + 1], r"^[1-9][0-9]*s$")
         for banned in ("-i", "--dangerously-skip-permissions", "--remote-agent"):
             self.assertNotIn(banned, argv)
         self.assertNotIn("always-proceed", run_agy)
@@ -1416,6 +1416,10 @@ class VendorLegacySmokeTests(unittest.TestCase):
                 'case "$1" in models) printf "m1\\tfixture model\\n"; exit 0 ;; esac\n'
                 '[ "$1 $2" != "-p /usage" ] || { printf "{}\\n"; exit 0; }\n'
                 '[ "$1" = "-p" ] || exit 64\n'
+                'prev=""; for a in "$@"; do\n'
+                '  [ "$prev" = --print-timeout ] && case "$a" in *[0-9][a-z]*) ;; *) exit 2 ;; esac\n'
+                '  prev="$a"\n'
+                'done\n'
                 'if [ "$FAKE_AGY_MODE" = hang ]; then\n'
                 '  sleep 300 & a=$!; sleep 300 & b=$!; printf "%s %s %s\\n" "$$" "$a" "$b" > "$FAKE_AGY_PIDS"; wait; exit 0\n'
                 'fi\n'

@@ -177,7 +177,8 @@ C_SSH_REMOTE_PREFIX="${WORKRO_SSH_REMOTE_PREFIX:-${_C_SSH_GIT_USER}@${_C_SSH_GIT
 # 本机执行模式的 agy 权限参数：auto 模式自动批准工作区内的编辑、命令按 agy 自己的规则审查（不跳过权限确认）。
 C_LOCAL_AGY_MODE="auto"
 # 本机执行模式走 agy 官方无头模式（agy -p … --output-format json）：单轮有界秒数，到时 agy 自行以结构化状态结束。
-C_LOCAL_PRINT_TIMEOUT="3600"
+# agy 按 Go duration 解析 --print-timeout，裸数字会被拒（missing unit），必须带单位。
+C_LOCAL_PRINT_TIMEOUT="3600s"
 C_GIT_NOREPLY_DOMAIN="users.noreply.github.com"
 # 历史常量（云端模式改用 Antigravity GitHub 插件凭据后不再读取或发送任何部署密钥；由运维环境提供，不内置默认路径）
 C_KEY_FILE="${WORKRO_DEPLOY_KEY_FILE:-}"
