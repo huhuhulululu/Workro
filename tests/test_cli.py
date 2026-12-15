@@ -3710,5 +3710,237 @@ class RouteReadingsSnapshotPersistTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(leftovers, [])
 
 
+class ReleaseVerifyStoppedTests(CliFlowMixin, unittest.TestCase):
+    """Red-first tests for `workro release --verify-stopped` recovery of operator-stopped Orca workers."""
+
+    def _dispatch_local_node(self, node_id: str = "impl-1", *, dispatch_id: str = None, owned_files=None):
+        did = dispatch_id or self.DISPATCH_ID
+        self.intake_plan_claim(item_ref=node_id, owned_files=owned_files or [f"src/{node_id}.py"])
+        rcode, rrows, rerr = self.route_node(node_id)
+        self.assertEqual(rcode, 0, (rrows, rerr))
+        runner, _ = self.make_runner(dispatch_id=did)
+        code, rows, err = self.invoke("dispatch", node_id, "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(code, 0, (rows, err))
+        self.assertEqual(rows[0]["dispatch_id"], did)
+        return did, rrows[0]["decision"]["lane_id"]
+
+    def _add_fallback_lane_and_rating(self):
+        lanes_path = self.config_dir / "lanes.json"
+        lanes = json.loads(lanes_path.read_text(encoding="utf-8"))
+        lanes["lanes"].append({
+            "id": "codex-local-fallback", "agent": "codex", "account_lane": "codex",
+            "placement": "local", "priority": 2, "key": "direct", "status": "live",
+            "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked",
+            "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7",
+        })
+        lanes_path.write_text(json.dumps(lanes), encoding="utf-8")
+
+    def test_release_verify_stopped_dead_or_stopped_worker_succeeds_and_reroutes_only_that_node(self):
+        from workro import dispatch as workro_dispatch
+        from workro.host_reservations import counts
+
+        cases = (
+            ("stopped", {"ok": True, "result": {
+                "dispatchId": self.DISPATCH_ID, "state": "stopped", "stage": "process_stopped",
+                "liveness": "exited", "terminalState": "released", "waitingOnHuman": "unknown",
+            }}),
+            ("dead", {"ok": True, "result": {"dispatchId": self.DISPATCH_ID, "state": "dead"}}),
+            ("liveness_exited", {"ok": True, "result": {"dispatchId": self.DISPATCH_ID, "liveness": "exited"}}),
+        )
+        for label, show_doc in cases:
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                self._add_fallback_lane_and_rating()
+                did1, lane1 = self._dispatch_local_node("impl-1", dispatch_id=self.DISPATCH_ID, owned_files=["src/app.py"])
+                did2, _ = self._dispatch_local_node("impl-2", dispatch_id="ctx_synth_0002", owned_files=["src/other.py"])
+                self.assertEqual(counts("local", config_dir=self.config_dir), {"local": {"local": 2}})
+
+                show_calls = []
+
+                def show_runner(argv, **kwargs):
+                    show_calls.append(list(argv))
+                    return exec_local.CommandResult(0, json.dumps(show_doc), "")
+
+                code, rows, err = self.invoke(
+                    "release", "impl-1", "--reason", "operator stopped worker", "--verify-stopped", runner=show_runner,
+                )
+                self.assertEqual(code, 0, (rows, err))
+                self.assertTrue(rows[0]["released"])
+                self.assertEqual(rows[0]["node"], "impl-1")
+                self.assertEqual(rows[0]["reason"], "operator_stopped")
+                self.assertEqual(
+                    show_calls,
+                    [["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", did1, "--json"]],
+                )
+
+                events = Ledger(self.state).read_events()
+                impl1_receipts = [ev for ev in events if ev.get("node") == "impl-1" and ev.get("type") == "receipt"]
+                impl1_releases = [ev for ev in events if ev.get("node") == "impl-1" and ev.get("type") == "release"]
+                impl1_wrels = [ev for ev in events if ev.get("node") == "impl-1" and ev.get("type") == "worker_release"]
+                self.assertEqual(len(impl1_receipts), 1)
+                rec = impl1_receipts[0]
+                self.assertEqual((rec["state"], rec["status"], rec["reason"], rec["exit_code"], rec["sample_ref"]),
+                                 ("failed", "failed", "operator_stopped", 1, did1))
+                self.assertEqual((rec["attempt"], rec["fence"]), (1, 1))
+                self.assertEqual(len(impl1_releases), 1)
+                self.assertEqual((impl1_releases[0]["status"], impl1_releases[0]["reason"], impl1_releases[0]["attempt"], impl1_releases[0]["fence"]),
+                                 ("attempt_failed", "operator stopped worker", 1, 1))
+                self.assertFalse(any(ev.get("status") == "released" for ev in impl1_releases))
+                self.assertEqual(len(impl1_wrels), 1)
+                self.assertEqual((impl1_wrels[0]["status"], impl1_wrels[0]["sample_ref"]), ("stopped_and_released", did1))
+
+                # Slot for impl-1 is freed while impl-2 remains live and untouched.
+                self.assertEqual(counts("local", config_dir=self.config_dir), {"local": {"local": 1}})
+                self.assertEqual([ev for ev in events if ev.get("node") == "impl-2" and ev.get("type") in ("receipt", "release")], [])
+                self.assertEqual(workro_dispatch.count_inflight_dispatches(events), 1)
+
+                # Idempotent re-run must not mark impl-1 permanently `status="released"`.
+                before_repeat = self.ledger_bytes()
+                rep_code, rep_rows, _ = self.invoke(
+                    "release", "impl-1", "--reason", "operator stopped worker", "--verify-stopped", runner=show_runner,
+                )
+                self.assertEqual((rep_code, rep_rows[0]["released"], self.ledger_bytes()), (0, True, before_repeat))
+
+                # Only impl-1 becomes claimable and re-routes to the fallback lane; impl-2 stays untouched.
+                next_code, next_rows, _ = self.invoke("next")
+                self.assertEqual((next_code, next_rows[0]["claimable"], next_rows[0]["node"], next_rows[0]["attempt"]),
+                                 (0, True, "impl-1", 2))
+                route_code, route_rows, route_err = self.route_node("impl-1")
+                self.assertEqual(route_code, 0, (route_rows, route_err))
+                self.assertEqual(route_rows[0]["decision"]["placement"], "local")
+                lane2 = route_rows[0]["decision"]["lane_id"]
+                self.assertNotEqual(lane2, lane1)
+                self.assertIn(lane2, {"local_orca_worker", "codex-local-fallback"})
+                # Re-dispatching attempt 2 succeeds cleanly without leftover slot or ledger conflicts.
+                retry_runner, _ = self.make_runner(dispatch_id="ctx_synth_retry2")
+                disp2_code, disp2_rows, disp2_err = self.invoke(
+                    "dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=retry_runner,
+                )
+                self.assertEqual(disp2_code, 0, (disp2_rows, disp2_err))
+                self.assertEqual(disp2_rows[0]["dispatch_id"], "ctx_synth_retry2")
+                # Attempting to release impl-2 without --verify-stopped still refuses with submission_live.
+                self.assertEqual(self.invoke("release", "impl-2", "--reason", "check")[1][0]["reason"], "submission_live")
+                self.assertTrue(any(ev.get("sample_ref") == did2 for ev in events if ev.get("node") == "impl-2"))
+
+    def test_release_verify_stopped_live_worker_fails_closed(self):
+        live_payloads = (
+            ("running", {"ok": True, "result": {"dispatchId": self.DISPATCH_ID, "state": "running", "liveness": "live"}}),
+            ("working", {"ok": True, "result": {"dispatchId": self.DISPATCH_ID, "state": "working"}}),
+            ("contradictory_liveness", {"ok": True, "result": {"dispatchId": self.DISPATCH_ID, "state": "stopped", "liveness": "live"}}),
+            ("succeeded_exited", {"ok": True, "result": {"dispatchId": self.DISPATCH_ID, "state": "succeeded", "liveness": "exited"}}),
+            ("waiting_on_human", {"ok": True, "result": {"dispatchId": self.DISPATCH_ID, "state": "stopped", "waitingOnHuman": True}}),
+        )
+        self._dispatch_local_node("impl-1")
+        before = self.ledger_bytes()
+        for label, payload in live_payloads:
+            with self.subTest(case=label):
+                runner = lambda argv, payload=payload, **kw: exec_local.CommandResult(0, json.dumps(payload), "")
+                code, rows, _ = self.invoke(
+                    "release", "impl-1", "--reason", "operator stopped worker", "--verify-stopped", runner=runner,
+                )
+                self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+                self.assertEqual(self.ledger_bytes(), before)
+
+    def test_release_verify_stopped_unreadable_status_fails_closed(self):
+        self._dispatch_local_node("impl-1")
+        before = self.ledger_bytes()
+
+        def _raise_os(argv, **kw):
+            raise OSError("orca unavailable")
+
+        def _raise_timeout(argv, **kw):
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=5)
+
+        unreadable_cases = (
+            ("nonzero_exit", lambda argv, **kw: exec_local.CommandResult(1, "", "daemon down")),
+            ("invalid_json", lambda argv, **kw: exec_local.CommandResult(0, "{not-json", "")),
+            ("ok_false", lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": False, "error": {"code": "not_found"}}), "")),
+            ("wrong_dispatch_id", lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_other_9999", "state": "stopped"}}), "")),
+            ("server_record_stage", lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": self.DISPATCH_ID, "state": "stopped", "stage": "server_record"}}), "")),
+            ("missing_state_and_liveness", lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": self.DISPATCH_ID}}), "")),
+            ("os_error", _raise_os),
+            ("timeout", _raise_timeout),
+        )
+        for label, runner in unreadable_cases:
+            with self.subTest(case=label):
+                code, rows, _ = self.invoke(
+                    "release", "impl-1", "--reason", "operator stopped worker", "--verify-stopped", runner=runner,
+                )
+                self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+                self.assertEqual(self.ledger_bytes(), before)
+
+    def test_release_without_verify_stopped_flag_is_unchanged(self):
+        self._dispatch_local_node("impl-1")
+        before = self.ledger_bytes()
+        called = []
+
+        def forbid_runner(argv, **kw):
+            called.append(argv)
+            return exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": self.DISPATCH_ID, "state": "stopped"}}), "")
+
+        code, rows, _ = self.invoke("release", "impl-1", "--reason", "operator stopped worker", runner=forbid_runner)
+        self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+        self.assertEqual(self.ledger_bytes(), before)
+        self.assertEqual(called, [])
+
+    def test_release_verify_stopped_remote_orca_and_non_orca_refusal(self):
+        from workro import scheduler as workro_scheduler
+
+        self.intake_plan_claim(item_ref="remote-1", owned_files=["src/app.py"])
+        local_exec_path = self.config_dir / "local-exec.json"
+        local_exec = json.loads(local_exec_path.read_text(encoding="utf-8"))
+        local_exec["orca"] = {
+            "enabled": True, "command": "orca", "environment": "remote-a-env",
+            "repo_selector": "name:synth-repo", "agents": ["codex"],
+            "worker_identity": {"name": "Workro Bot", "email": "bot@example.invalid"},
+        }
+        local_exec_path.write_text(json.dumps(local_exec), encoding="utf-8")
+        did = "ctx_remstop1"
+        Ledger(self.state).append({
+            "type": "submit", "status": "submitted", "state": "submitted",
+            "node": "remote-1", "graph": "remote-1", "feature": "remote-1", "node_type": "implement",
+            "placement": "remote-a", "lane": "codex-remote", "agent": "codex", "model": "gpt-5.4",
+            "effort": "high", "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1,
+            "sample_ref": did, "branch": "workro/remote-1", "repo": self.REPO, "sha": self.base_sha,
+            "reason": "orca_env:remote-a-env", "timestamp": 1700000000.0,
+        })
+        show_calls = []
+
+        def remote_runner(argv, **kw):
+            show_calls.append(list(argv))
+            return exec_local.CommandResult(0, json.dumps({"ok": True, "result": {
+                "dispatchId": did, "state": "stopped", "liveness": "exited", "waitingOnHuman": "unknown",
+            }}), "")
+
+        code, rows, err = self.invoke("release", "remote-1", "--reason", "stopped remote", "--verify-stopped", runner=remote_runner)
+        self.assertEqual(code, 0, (rows, err))
+        self.assertEqual(show_calls, [["orca", "orchestration", "worker-show", "--environment", "remote-a-env", "--dispatch", did, "--json"]])
+        events = Ledger(self.state).read_events()
+        sub_ev = next(ev for ev in events if ev.get("type") == "submit" and ev.get("node") == "remote-1")
+        post_sub = [ev for ev in events[events.index(sub_ev) + 1:] if ev.get("node") == "remote-1"]
+        rec_ev = next(ev for ev in post_sub if ev.get("type") == "receipt")
+        self.assertFalse(workro_scheduler.is_unconfirmed_writer_receipt(rec_ev, sub_ev, following_events=post_sub))
+        self.assertEqual(self.invoke("next")[1][0]["node"], "remote-1")
+
+        # Non-Orca placement (vm_pro) must fail closed without invoking Orca.
+        self.intake_plan_claim(item_ref="vm-1", owned_files=["src/other.py"])
+        Ledger(self.state).append({
+            "type": "submit", "status": "submitted", "state": "submitted",
+            "node": "vm-1", "graph": "vm-1", "feature": "vm-1", "node_type": "implement",
+            "placement": "vm_pro", "lane": "instabox-vm", "agent": "codex", "model": "gpt-5.4",
+            "effort": "high", "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 3,
+            "sample_ref": "ctx_vm1", "timestamp": 1700000001.0,
+        })
+        before_vm = self.ledger_bytes()
+        vm_calls = []
+        code_vm, rows_vm, _ = self.invoke(
+            "release", "vm-1", "--reason", "stopped", "--verify-stopped",
+            runner=lambda argv, **kw: (vm_calls.append(argv), exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_vm1", "state": "stopped"}}), ""))[1],
+        )
+        self.assertEqual((code_vm, rows_vm[0], self.ledger_bytes(), vm_calls),
+                         (1, {"released": False, "reason": "submission_live"}, before_vm, []))
+
+
 if __name__ == "__main__":
     unittest.main()
