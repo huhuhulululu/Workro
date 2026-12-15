@@ -12,9 +12,11 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -7058,6 +7060,127 @@ class AgyCloudPermissionAndStallTests(CliFlowMixin, unittest.TestCase):
                 self.assertNotIn("workro state", spec)
                 self.assertNotIn("verdicts/", spec)
                 self.assertNotIn(".verdict.json", spec)
+
+
+class RunWaitProcessGroupTests(unittest.TestCase):
+    """_run_wait must leave no process from the child's group behind on any exit path."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.pids = self.tmp / "pids"
+
+    def _group_of(self) -> Tuple[int, int]:
+        # The child writes "<own pid> <grandchild pid>"; wait for both to be recorded.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            parts = self.pids.read_text().split() if self.pids.exists() else []
+            if len(parts) == 2:
+                leader, grandchild = int(parts[0]), int(parts[1])
+                self.addCleanup(self._force_kill, leader, grandchild)
+                return leader, grandchild
+            time.sleep(0.01)
+        self.fail("child did not record its pids")
+
+    @staticmethod
+    def _force_kill(leader: int, grandchild: int) -> None:
+        for kill, target in ((os.killpg, leader), (os.kill, grandchild)):
+            try:
+                kill(target, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    @staticmethod
+    def _stat(pid: int) -> Optional[List[str]]:
+        try:
+            return Path("/proc", str(pid), "stat").read_text().rsplit(")", 1)[1].split()
+        except OSError:
+            return None
+
+    def _live_members(self, pgid: int) -> List[int]:
+        # Zombies awaiting their reaper are not running processes; count only the living.
+        return [int(e) for e in os.listdir("/proc") if e.isdigit()
+                and (f := self._stat(int(e))) is not None and f[0] != "Z" and int(f[2]) == pgid]
+
+    def _script(self, grandchild: str, then: str) -> List[str]:
+        return ["sh", "-c", f'{grandchild} & echo "$$ $!" > "$1"; {then}', "sh", str(self.pids)]
+
+    def _assert_group_gone(self, pgid: int, grandchild: int) -> None:
+        # Check the grandchild by pid too: it must be gone whichever group it ended up in.
+        fields = self._stat(grandchild)
+        self.assertTrue(fields is None or fields[0] == "Z", f"grandchild {grandchild} still running")
+        self.assertEqual(self._live_members(pgid), [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc to inspect the process group")
+    def test_timeout_kills_the_whole_group_even_a_sigterm_ignoring_grandchild(self) -> None:
+        # The grandchild ignores SIGTERM, so only the SIGKILL escalation can end it.
+        argv = self._script("sh -c 'trap \"\" TERM; sleep 30'", "sleep 30")
+        result = remote_dispatch._run_wait(argv, 0.5, None)
+        self.assertEqual(result, (None, "", "", "timeout"))
+        self._assert_group_gone(*self._group_of())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc to inspect the process group")
+    def test_stall_kills_the_whole_group(self) -> None:
+        result = remote_dispatch._run_wait(self._script("sleep 30", "sleep 30"), 0.5, None, stall_s=0.2)
+        self.assertEqual(result, (None, "", "", "stall"))
+        self._assert_group_gone(*self._group_of())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc to inspect the process group")
+    def test_child_exit_kills_a_grandchild_that_keeps_running(self) -> None:
+        # The grandchild detaches from the pipes, so the wait ends when the child exits.
+        argv = self._script("sleep 30 </dev/null >/dev/null 2>&1", "echo done; exit 0")
+        rc, out, _, err = remote_dispatch._run_wait(argv, 10.0, None)
+        self.assertEqual((rc, err, out.split()), (0, None, ["done"]))
+        self._assert_group_gone(*self._group_of())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc to inspect the process group")
+    def test_interrupt_during_grace_period_still_escalates_to_sigkill(self) -> None:
+        # The grandchild survives SIGTERM: its handler touches a marker and keeps sleeping.
+        # One SIGINT sent as soon as the marker appears lands in the reap grace period; the
+        # resulting KeyboardInterrupt must not skip the SIGKILL of the surviving group members.
+        if threading.current_thread() is not threading.main_thread():
+            self.skipTest("SIGINT is delivered to the main thread only")
+        ready, marker = self.tmp / "ready", self.tmp / "term-seen"
+        grandchild_py = (
+            "import pathlib, signal, sys, time\n"
+            "def on_term(*_):\n"
+            "    pathlib.Path(sys.argv[2]).touch(); time.sleep(10)\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            "pathlib.Path(sys.argv[1]).touch()\n"
+            "time.sleep(30)\n"
+        )
+        grandchild = (f"{shlex.quote(sys.executable)} -c {shlex.quote(grandchild_py)} "
+                      f"{shlex.quote(str(ready))} {shlex.quote(str(marker))} </dev/null >/dev/null 2>&1")
+        then = f"while [ ! -e {shlex.quote(str(ready))} ]; do sleep 0.01; done; exit 0"
+        stop = threading.Event()
+
+        def interrupt_on_marker() -> None:
+            deadline = time.monotonic() + 10
+            while not stop.is_set() and time.monotonic() < deadline:
+                if marker.exists():
+                    os.kill(os.getpid(), signal.SIGINT)
+                    return
+                time.sleep(0.002)
+
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        watcher = threading.Thread(target=interrupt_on_marker, daemon=True)
+        watcher.start()
+        interrupted = False
+        try:
+            remote_dispatch._run_wait(self._script(grandchild, then), 10.0, None)
+            # The interrupt may still be in flight if the reap finished first; absorb it here.
+            watcher.join(timeout=10)
+            time.sleep(0.2)
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            stop.set()
+            watcher.join(timeout=10)
+        self.assertTrue(marker.exists(), "grandchild should have received SIGTERM")
+        self.assertTrue(interrupted, "SIGINT should have interrupted the reap")
+        time.sleep(0.7)
+        self._assert_group_gone(*self._group_of())
 
 
 if __name__ == "__main__":
