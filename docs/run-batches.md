@@ -35,6 +35,16 @@
 
 这一进程里的全部任务共用同一个 `--state-dir`。未给出时依次使用环境变量 `WORKRO_STATE_DIR`，否则使用配置目录下的 `state`。配置目录来自 `--config-dir` 或 `WORKRO_CONFIG_DIR`，两者都未设置时为 `~/.config/workro`。驱动先做 expanduser 与 abspath，再用 realpath 得到真实路径。共享账本是 `<state-dir>/ledger.jsonl`。各任务的交接、规格与报告在 `<state-dir>/runs/<run-id>/`。账本拒绝位于 git 工作树之内的状态目录。
 
+## 批次内按序选路
+
+同一个批量 `bin/workro-run` 进程里的实现节点（写者）共用一把进程内锁（`_batch_route_lock`），把选路到派发的区间串行化，避免多条任务同时读到旧的在途计数而选进同一通道。
+
+- 持有区间：写者在调用 `workro route` 前加锁，一直持有到 `workro dispatch` 返回后释放。下一条写者因此要等上一条派发返回、并在共享账本记为 `submitted` 后才会开始选路。
+- 执行并发不变：派发返回并释放锁之后，等待执行与收集回执都在锁外进行，批次内各任务仍由线程池并发推进。
+- 容量等待期释放：若 `route` 或 `dispatch` 因在途上限或容量不足进入退避休眠，驱动会在休眠前临时释放锁、休眠结束后再重新加锁重试，避免持锁空等而阻塞同批其他写者。
+- 失败与异常释放：无论 `dispatch` 失败、返回需重选路的拒收（如 `pre_submit_failure` 或 `workro_inflight_cap`），还是选路与派发过程中抛出异常或退出，`finally` 都会释放锁；需要重选路时会在下一轮循环重新加锁。
+- 不加锁的范围：审查节点（`review`）与单任务运行模式（未传入 `--task-spec`）都不获取该锁；该锁仅作用于当前单个批处理进程内，不跨进程共享。
+
 ## 示例
 
 ```sh
