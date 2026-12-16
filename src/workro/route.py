@@ -513,7 +513,7 @@ def _tiers_from_catalog_entries(entries):
         by_effort = tiers.setdefault(model, {})
         if tier is None or effort in by_effort:
             return None
-        by_effort[effort] = (tier, avoided_kinds)
+        by_effort[effort] = (tier, avoided_kinds, frozenset(entry.get("best_for") or ()))
     return tiers
 
 def _load_catalog_model_tiers(catalog_path=None):
@@ -580,8 +580,44 @@ def _catalog_effort_tier(by_effort, effort, task_type, configured_tier):
     # A model-wide configuration supplies a tier for unlisted models and caps known catalog rows.
     if by_effort is None:
         return configured_tier, False
-    tier, avoided_kinds = by_effort.get(effort, (None, ()))
+    tier, avoided_kinds = by_effort.get(effort, (None, ()))[:2]
     return _effective_rating_tier(tier, configured_tier), task_type in avoided_kinds
+
+_SMALL_FIX_KIND = "bounded_fix"
+_SMALL_FIX_MAX_LINES = 300
+_SMALL_FIX_MAX_FILES = 2
+_SMALL_FIX_MIN_WINDOW = 20
+# Only the literal small/normal risks qualify; aliases such as "low" or "medium" do not.
+_SMALL_FIX_RISKS = frozenset({"small", "normal"})
+_SMALL_FIX_HEALTH_WINDOWS = ("7d", "cursor_models")
+
+def _small_fix_account_healthy(account):
+    """True when the weekly (7d) window or the model window (cursor_models) is at or above 20%."""
+    windows = account.get("windows")
+    if not isinstance(windows, dict):
+        return False
+    return any(
+        _is_nonneg_finite_number(val := _window_value(account, windows, key)) and val >= _SMALL_FIX_MIN_WINDOW
+        for key in _SMALL_FIX_HEALTH_WINDOWS
+    )
+
+def _catalog_bounded_fix_fit(by_effort, effort):
+    """True when the catalog lists bounded_fix in best_for and not in avoid_for for this model/effort.
+
+    An effort missing from the catalog falls back to the model's listed efforts, which must all agree."""
+    if not by_effort:
+        return False
+    rows = [by_effort[effort]] if effort in by_effort else list(by_effort.values())
+    return all(len(row) > 2 and _SMALL_FIX_KIND in row[2] and _SMALL_FIX_KIND not in row[1] for row in rows)
+
+def _small_fix_task(node, risk, base_class):
+    """Task-side gate for the implement small-fix preference (bounded size, not high risk, S/M class)."""
+    if risk not in _SMALL_FIX_RISKS or base_class not in ("S", "M"):
+        return False
+    est_lines, est_ok = _extract_est_lines(node)
+    files = node.get("owned_files")
+    return (est_ok and est_lines is not None and est_lines <= _SMALL_FIX_MAX_LINES
+            and isinstance(files, (list, tuple)) and 0 < len(files) <= _SMALL_FIX_MAX_FILES)
 
 def model_tier_from_catalog(model, config=None, *, effort=None, task_type=None, rating=None, catalog_path=None):
     """Return the tier for an effort, or the common tier if the model's efforts agree."""
@@ -1960,6 +1996,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     stick_err, writer_excluded, stickiness_min_tier = _resolve_node_writer_stickiness(node, writer_stickiness)
     if stick_err is not None:
         return stop(stick_err)
+    base_class = None
     if node_type == "implement":
         base_class = classify_complexity(node, config)
         base_min_tier = COMPLEXITY_ORDER[base_class]
@@ -2245,6 +2282,31 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 if permitted and all(a.get("state") == "exhausted" and not _reading_reset_stale(a, now_dt) for a in permitted):
                     excluded.append(_row(label, "key_allows_only_exhausted"))
 
+    # Small-fix preference gate (implement only): off for restricted/local_only data and when an
+    # explicit stage or run placement constraint forces the task off-machine.
+    forced_off_machine = (
+        (constraint.startswith("host:") and constraint != "host:local")
+        or (matched_lanes is not None and any(_plane_of(l.get("placement")) != "local" for l in matched_lanes))
+    )
+    small_fix_active = (
+        node_type == "implement" and not restricted and not data_level_local_only
+        and not forced_off_machine and _small_fix_task(node, risk, base_class)
+    )
+
+    def _small_fix_eligible(lane, account, remaining, cand_model, cand_effort, cand_tier_excess):
+        if not small_fix_active or cand_tier_excess != 0 or lane.get("status") != "live":
+            return False
+        if not _catalog_bounded_fix_fit(model_tiers_map.get(cand_model), cand_effort):
+            return False
+        if not _is_finite_number(remaining) or not _small_fix_account_healthy(account):
+            return False
+        lid = lane.get("id", "")
+        if lid in lane_caps and _positive_count(lane_inflight, lid) >= lane_caps[lid]:
+            return False
+        plane = _plane_of(lane.get("placement"))
+        plane_cap = plane_caps.get(plane) if isinstance(plane_caps, Mapping) else None
+        return not (type(plane_cap) is int and _positive_count(plane_loads, plane) >= plane_cap)
+
     def _plane_ratio(plane):
         if not plane or not isinstance(plane_loads, Mapping):
             return math.inf
@@ -2282,16 +2344,31 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
         if node_type == "implement":
             # Implement rank key order (owner rule: subscription first, pay-per-use only as fallback):
             # 1. account paid is True ranks last
-            # 2. plane == "local" ranks after off-machine within the same payment tier
-            # 3. weekly_low_or_unk
-            # 4. cand_tier_excess
-            # 5. work-kind rank
-            # 6. lane load ratio
-            # 7. rating priority
-            # 8. rating priority of the lane
+            # 2. small-fix preference: within a payment tier that holds an eligible exact-fit fast lane,
+            #    every candidate that is not itself eligible ranks after the eligible ones. Eligibility is
+            #    judged per candidate, so an ineligible exact fit (avoid_for bounded_fix, unhealthy,
+            #    capped, not live) is never promoted over an over-provisioned lane; between ineligible
+            #    candidates today's order below decides.
+            #    Active only for implement, risk small/normal, classify_complexity S or M,
+            #    est_lines <= 300, <= 2 owned_files, repo not restricted/local_only, and no placement
+            #    constraint forcing off-machine. Eligible fast lane: catalog best_for has bounded_fix
+            #    (not in avoid_for), cand_tier_excess == 0, live lane, weekly (7d) or model
+            #    (cursor_models) window >= 20%,
+            #    below its lane and plane cap. So an eligible fast lane beats every over-provisioned
+            #    candidate; with no eligible fast lane (capped, not live, unhealthy) this level is
+            #    constant and today's order applies, which spills off-machine.
+            # 3. plane == "local" ranks after off-machine within the same payment tier
+            # 4. weekly_low_or_unk
+            # 5. cand_tier_excess
+            # 6. work-kind rank
+            # 7. lane load ratio
+            # 8. rating priority
+            # 9. rating priority of the lane
             # then the existing tiebreakers: unknown_in_band, neg_rem, lane id, account, rating id
             return (
                 account.get("paid") is True,
+                ((account.get("paid") is True) in small_fix_paid_tiers
+                 and not _small_fix_eligible(lane, account, remaining, _norm_model, _norm_effort, cand_tier_excess)),
                 plane == "local",
                 weekly_low_or_unk,
                 cand_tier_excess,
@@ -2321,6 +2398,10 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             rating.get("id", ""),
         )
 
+    # Payment tiers (paid True/False) that hold an eligible fast lane; level 2 compares within a tier.
+    small_fix_paid_tiers = frozenset(
+        c[2].get("paid") is True for c in candidates
+        if small_fix_active and _small_fix_eligible(c[1], c[2], c[3], c[4], c[5], c[6]))
     candidates.sort(key=_rank_key)
 
     if not candidates and matched_lanes:
