@@ -42,6 +42,14 @@ PROJ_ID = "proj_synth_0001"
 TIP_SHA = "b" * 40
 
 
+def _process_alive(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
 def _init_git_repo(repo_dir: Path) -> str:
     repo_dir.mkdir(parents=True, exist_ok=True)
     (repo_dir / "note.txt").write_text("hello\n", encoding="utf-8")
@@ -80,13 +88,16 @@ if args[:2] == ["orchestration", "worker-show"]:
         if cfg["primary_wait"] == "slow":
             import time
             state = Path(cfg["review_state"])
+            secondary = Path(cfg["poll_dir"], "ctx_synth_blind_secondary.count")
             until = time.monotonic() + 8
-            while "started" not in json.loads(state.read_text()):
+            while not secondary.exists() or int(secondary.read_text()) < cfg.get("polls_until_done", 2):
                 if time.monotonic() >= until:
-                    raise SystemExit("secondary did not start the review clock")
+                    raise SystemExit("secondary review did not finish first")
                 time.sleep(0.02)
-            Path(cfg["poll_dir"], "primary-waiting").write_text(str(json.loads(state.read_text())["started"]))
-            time.sleep(0.2)
+            time.sleep(0.3)  # reviewer skew: the primary returns well after the secondary
+            if "started" in json.loads(state.read_text()):
+                raise SystemExit("coordination clock started before the review round joined")
+            Path(cfg["poll_dir"], "primary-waiting").write_text(repr(time.time()))
         else:
             secondary = Path(cfg["poll_dir"], "ctx_synth_blind_secondary.count")
             print(json.dumps({{"result": {{"state": "succeeded" if secondary.exists() else "running"}}}}))
@@ -839,14 +850,15 @@ raise SystemExit(1)
         self.assertIn("Rejected records leave the existing snapshot intact", result.stderr)
         self.assertFalse(any(c[0] == "open-pr" for c in self._read_log(self.workro_log)))
 
-    def test_stop_loss_starts_at_verdict_and_allows_in_flight_blind_review(self):
+    def test_stop_loss_starts_at_joined_verdicts_after_reviewer_skew(self):
         state_path = self.state_dir / "runs" / "t1" / "review-state.json"
         self._write_stubs(orca_overrides={"primary_wait": "slow", "review_state": str(state_path)})
         result = self._run_driver(["--risk", "high"], review_budget=0.1, process_timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         state = json.loads(state_path.read_text())
-        self.assertEqual(state["started"], float((self.poll_dir / "primary-waiting").read_text()))
-        self.assertGreaterEqual(state["started"], (self.poll_dir / "ctx_synth_blind_secondary.count").stat().st_mtime)
+        self.assertGreaterEqual(state["started"], float((self.poll_dir / "primary-waiting").read_text()))
+        self.assertGreater(state["started"], (self.poll_dir / "ctx_synth_blind_secondary.count").stat().st_mtime)
+        self.assertNotIn("spent", state)
         self.assertEqual(state["approved_tip"], TIP_SHA)
         calls = self._read_log(self.workro_log)
         self.assertIn(["report", "t1-rev-blind_secondary"], [c[:2] for c in calls])
@@ -859,7 +871,27 @@ raise SystemExit(1)
         review_state.write_text(json.dumps({"started": time.time() - 721}), encoding="utf-8")
         result = self._run_driver(["--retry-failed"])
         self.assertEqual(result.returncode, 20, result.stderr)
-        self.assertIn("12 minutes from first review", result.stderr)
+        self.assertIn("12-minute coordination budget from joined review verdicts", result.stderr)
+        self.assertEqual(self._read_log(self.workro_log), [])
+
+    def test_resume_keeps_coordination_time_spent_before_the_writer_pause(self):
+        review_state = self.state_dir / "runs" / "t1" / "review-state.json"
+        review_state.parent.mkdir(parents=True)
+        # Only 10s since the writer finished, but 715s were already spent before it.
+        review_state.write_text(json.dumps({"started": time.time() - 10, "spent": 715.0, "writer_expiry_attempt": 2}), encoding="utf-8")
+        result = self._run_driver(["--retry-failed"])
+        self.assertEqual(result.returncode, 20, result.stderr)
+        self.assertIn("12-minute coordination budget", result.stderr)
+        self.assertEqual(self._read_log(self.workro_log), [])
+
+    def test_resume_keeps_the_persisted_rework_writer_expiry(self):
+        review_state = self.state_dir / "runs" / "t1" / "review-state.json"
+        review_state.parent.mkdir(parents=True)
+        # The coordination clock is paused (plenty left), but the writer's absolute expiry has passed.
+        review_state.write_text(json.dumps({"spent": 5.0, "writer_expires": time.time() - 1, "writer_expiry_attempt": 2}), encoding="utf-8")
+        result = self._run_driver(["--retry-failed"])
+        self.assertEqual(result.returncode, 20, result.stderr)
+        self.assertIn("rework writer expiry elapsed", result.stderr)
         self.assertEqual(self._read_log(self.workro_log), [])
 
     def test_repo_typo_is_a_binding_rejection_without_retry(self):
@@ -2035,7 +2067,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             env.update(extra_env)
         return env
 
-    def _run_real_driver(self, run_id: str, extra_env: dict[str, str] | None = None, extra_args=()) -> subprocess.CompletedProcess[str]:
+    def _run_real_driver(self, run_id: str, extra_env: dict[str, str] | None = None, extra_args=(), review_budget=None) -> subprocess.CompletedProcess[str]:
         cmd = [
             str(DRIVER),
             "--task-file", str(self.task_file),
@@ -2049,7 +2081,12 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             "--poll-interval", "0.01",
             "--timeout", "10",
         ]
-        return subprocess.run([*cmd, *extra_args], env=self._e2e_env(extra_env), text=True, capture_output=True, check=False)
+        if review_budget is not None:
+            cmd = [sys.executable, "-c", "import runpy, sys\n"
+                   "main = runpy.run_path(sys.argv.pop(1))['main']\n"
+                   "main.__globals__['REVIEW_BUDGET_S'] = float(sys.argv.pop(1))\nmain()",
+                   cmd[0], str(review_budget), *cmd[1:]]
+        return subprocess.run([*cmd, *extra_args], env=self._e2e_env(extra_env), text=True, capture_output=True, check=False, timeout=120)
 
     def _run_batch(self, invalid=False, mixed=False, dag=False, stacked_edge=None, overlap=False):
         branch, wrapper = "workro/batch-impl", self.tmp / "batch-dispatch.sh"
@@ -2287,18 +2324,20 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(work), "push", "-q", bare.as_uri(), f"HEAD:refs/heads/{branch}"], env=env, check=True)
         return subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], env=env, text=True).strip()
 
-    def _rework_run(self, decisions):
+    def _rework_run(self, decisions, *, rework_wait="", extra_args=(), review_budget=None):
         # Each script invocation reports the tip for its own attempt-numbered branch (real pushed commits).
         wrapper = self.tmp / "dispatch.sh"
         tip, _ = self._setup_real_stack(branch="workro/r-impl", dispatch_script=wrapper)
         self.attempt_tips = {2: self._push_child(tip, "workro/r-impl-attempt-2")}
         self.attempt_tips[3] = self._push_child(self.attempt_tips[2], "workro/r-impl-attempt-3")
-        _write_exec(wrapper, "#!/bin/sh\ncase \"$*\" in\n" +
+        # rework_wait runs only in the attempt-2 `wait`, i.e. after the rework writer was confirmed submitted.
+        hook = f'if [ "$1" = wait ]; then case "$*" in *attempt-2*) {rework_wait} ;; esac; fi\n' if rework_wait else ""
+        _write_exec(wrapper, "#!/bin/sh\n" + hook + "case \"$*\" in\n" +
                     "".join(f"*attempt-{n}*) export FAKE_WAIT_COMMIT={self.attempt_tips[n]} ;;\n" for n in (2, 3)) +
                     f"esac\nexec {shlex.quote(str(FAKE_AGY_DISPATCH))} \"$@\"\n")
         cfg = json.loads(self.orca_state.read_text())
         self.orca_state.write_text(json.dumps(dict(cfg, decisions=decisions)))
-        proc = self._run_real_driver("r", {"FAKE_WAIT_COMMIT": tip})
+        proc = self._run_real_driver("r", {"FAKE_WAIT_COMMIT": tip}, extra_args, review_budget)
         calls = [args for args in self._parse_dispatch_calls() if args[0] != "wait"]
         tasks = [args[args.index("--task") + 1] for args in calls]
         self.assertEqual(tasks, ["r-impl", *[f"r-impl-attempt-{i}" for i in range(2, len(decisions)+1)]], proc.stderr)
@@ -2359,6 +2398,34 @@ raise SystemExit(cli.main(args))
         events = ledger.Ledger(str(self.state_dir)).read_events()
         receipts = [ev["status"] for ev in events if ev["node"] == "r-impl" and ev["type"] == "receipt"]
         self.assertEqual(receipts, ["submit_not_started", "completed", "completed"])
+
+    def test_slow_rework_writer_pauses_the_coordination_clock(self):
+        # Scaled: a 7s writer against a 5s coordination budget stands in for a >12-minute rework.
+        started = time.monotonic()
+        proc = self._rework_run(["reject: preserve whitespace in note.txt", "approve"], rework_wait="sleep 7", review_budget=5)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertGreaterEqual(time.monotonic() - started, 7)
+        self.assertNotIn("stop-loss", proc.stderr)
+        state = json.loads((self.state_dir / "runs" / "r" / "review-state.json").read_text())
+        self.assertEqual(state["writer_expiry_attempt"], 2)
+        self.assertEqual(state["approved_tip"], self.attempt_tips[2])
+
+    def test_hung_rework_writer_hits_writer_expiry_and_reaps_the_wait_group(self):
+        pids = self.tmp / "wait-pids"
+        started = time.monotonic()
+        proc = self._rework_run(["reject: preserve whitespace in note.txt", "approve"],
+                                rework_wait=f"sleep 300 & echo \"$$ $!\" > {shlex.quote(str(pids))}; wait",
+                                extra_args=("--timeout", "3"))
+        self.assertEqual(proc.returncode, 20, proc.stderr)
+        self.assertIn("needs_human: rework writer expiry elapsed", proc.stderr)
+        self.assertNotIn("stop-loss", proc.stderr)
+        self.assertLess(time.monotonic() - started, 60)
+        leader, sleeper = map(int, pids.read_text().split())
+        for pid in (leader, sleeper):
+            self.assertFalse(_process_alive(pid), f"orphaned wait process {pid}")
+        state = json.loads((self.state_dir / "runs" / "r" / "review-state.json").read_text())
+        self.assertEqual(state["status"], "needs_human")
+        self.assertEqual(state["writer_expiry_attempt"], 2)
 
     def test_rework_stops_after_third_verdict(self):
         proc = self._rework_run(["reject: first finding", "reject: second finding", "reject: third finding"])

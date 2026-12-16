@@ -293,8 +293,8 @@ def _run_task(a, raw_argv, batch):
                 pre_submit_failure = disp.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"
                 if not (pre_submit_failure or (batch_writer and reason == "workro_inflight_cap")): break
                 decision = {}
-        if disp.get("status") == "completed":
-            return placement
+        if disp.get("status") == "completed": return placement
+        if feedback and nid == impl_id and disp.get("status") == "submitted": _task.review_deadline = accept.pause_review_clock(review_state_path, review_state, attempt, a.timeout)
         if placement != "local":
             if disp.get("status") != "submitted":
                 fail(f"non-local placement {placement!r} did not complete during dispatch", fmt_cmd(st_cmd, cfg_dir))
@@ -325,7 +325,7 @@ def _run_task(a, raw_argv, batch):
         base_sha, feedback = accept.resume_review_rework(sd, rejection)
     while True:
         impl_placement = drive(impl_id, {"item_ref": impl_id, "repo": a.repo, "acceptance": verify_cmds, "risk_tier": a.risk, "handed_at": now_iso, "kind": "implement", "data_level": a.data_level, "source": {"plan_sha256": plan_sha, "approval": f"workro-run:{rid}"}, "owned_files": list(a.allowed_file), "base_sha": base_sha}, lambda _att, pl: f"Goal: {goal}\nBase: {base_sha}{feedback}\n" + (f"Allowed files: {', '.join(a.allowed_file)}\nVerify commands: {'; '.join(verify_cmds)}\nDeadline: {accept.review_budget_text(cfg_dir, pl, a.timeout, cap=review_time_left())}\n" if pl in ("local", "cursor_cloud") else ""))
-        remote_writer = impl_placement != "local"
+        remote_writer, _task.review_deadline = impl_placement != "local", accept.resume_review_clock(review_state_path, review_state, REVIEW_BUDGET_S)
         sub, rec, wbad = dispatch.latest_node(ledger.Ledger(sd).read_events(), impl_id)
         tip, wbase, wt, branch, fam, wrisk = accept.writer_revision(
             impl_id, sub, rec, wbad, remote_writer, a.repo, a.base_branch, a.risk,

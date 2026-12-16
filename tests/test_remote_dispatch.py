@@ -7182,6 +7182,36 @@ class RunWaitProcessGroupTests(unittest.TestCase):
         time.sleep(0.7)
         self._assert_group_gone(*self._group_of())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc to inspect the process group")
+    def test_sigterm_becomes_a_clean_exit_that_reaps_the_separate_session_group(self) -> None:
+        # A bounded caller cancels collect with SIGTERM; the finally block must still reap the wait group.
+        if threading.current_thread() is not threading.main_thread():
+            self.skipTest("signal handlers are installed from the main thread only")
+        previous = signal.getsignal(signal.SIGTERM)
+
+        def terminate_when_recorded() -> None:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if self.pids.exists() and len(self.pids.read_text().split()) == 2:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return
+                time.sleep(0.01)
+
+        watcher = threading.Thread(target=terminate_when_recorded, daemon=True)
+        watcher.start()
+        with self.assertRaises(remote_dispatch.WaitTerminated) as caught:
+            remote_dispatch._run_wait(self._script("sleep 30", "sleep 30"), 20.0, None)
+        watcher.join(timeout=10)
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+        self._assert_group_gone(*self._group_of())
+
+    def test_sigterm_handler_is_restored_after_a_normal_wait(self) -> None:
+        previous = signal.getsignal(signal.SIGTERM)
+        rc, out, _, err = remote_dispatch._run_wait(["sh", "-c", "echo ok"], 10.0, None)
+        self.assertEqual((rc, out.strip(), err), (0, "ok", None))
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+
 
 if __name__ == "__main__":
     unittest.main()

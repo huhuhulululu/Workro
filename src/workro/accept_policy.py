@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import math
 import signal
-from threading import Event, Lock
+from threading import Event
 import unicodedata
 
 from .accept_core import *
@@ -191,7 +191,8 @@ def read_bound_review(state_dir: str, report_path: Any, binding: Tuple[str, str,
     verdict, err, detail = _validate_strict_verdict(doc, expected_binding=binding)
     return verdict, path, err, detail
 
-REVIEW_STOP_LOSS = "review stop-loss elapsed (12 minutes from first review verdict)"
+REVIEW_STOP_LOSS = "review stop-loss elapsed (12-minute coordination budget from joined review verdicts)"
+REWORK_WRITER_EXPIRED = "rework writer expiry elapsed (persisted writer budget exhausted)"
 MAX_REVIEW_ROUNDS = 3
 MALFORMED_VERDICT = frozenset({"invalid_verdict_file", "invalid_verdict_schema", "missing_verdict_file",
                                "invalid_review_verdict", "invalid_review_verdict_size", "review_no_valid_verdict",
@@ -207,11 +208,13 @@ class MalformedVerdict(Exception):
 
 
 def review_time_remaining(deadline):
+    """Seconds left before a monotonic deadline; a (deadline, reason) pair names its own stop."""
     if deadline is None:
         return None
+    deadline, reason = deadline if isinstance(deadline, tuple) else (deadline, REVIEW_STOP_LOSS)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise ReviewNeedsHuman(REVIEW_STOP_LOSS)
+        raise ReviewNeedsHuman(reason)
     return remaining
 
 
@@ -304,6 +307,25 @@ def parse_driver_response(text: str) -> dict:
     return obj if isinstance(obj, dict) else {}
 
 
+REVIEW_TERM_GRACE_S = 5.0
+
+
+def _terminate_review_group(proc, grace_s=None) -> None:
+    """SIGTERM the bounded CLI's group, give its finally blocks a grace window, then SIGKILL.
+
+    The CLI may own separate-session children (a remote wait) that only its own
+    finally block can reap, so an immediate SIGKILL would orphan them.
+    """
+    try:
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        with suppress(subprocess.TimeoutExpired, OSError, ValueError):
+            proc.communicate(timeout=REVIEW_TERM_GRACE_S if grace_s is None else grace_s)
+    finally:
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+
+
 def run_review_bounded(cmd, env, cwd, timeout, review_time_left) -> subprocess.CompletedProcess[str]:
     remaining = review_time_left()
     try:
@@ -314,8 +336,7 @@ def run_review_bounded(cmd, env, cwd, timeout, review_time_left) -> subprocess.C
             try:
                 out, err = proc.communicate(timeout=min(value for value in (remaining, timeout) if value is not None))
             except subprocess.TimeoutExpired:
-                with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
+                _terminate_review_group(proc)
                 raise
         review_time_left()
         return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
@@ -393,7 +414,11 @@ def load_review_state(path: Path) -> dict:
     if (not isinstance(state, dict) or type(state.get("writer_attempt", 1)) is not int or state.get("writer_attempt", 1) < 1
             or type(state.get("reviewing", False)) is not bool
             or state.get("escalation", "same_writer") not in ("same_writer", "escalated", "needs_human")
-            or ("started" in state and (type(state["started"]) not in (int, float) or not 0 < state["started"] < math.inf))):
+            or any(key in state and (type(state[key]) not in (int, float) or not 0 < state[key] < math.inf)
+                   for key in ("started", "writer_expires"))
+            or ("spent" in state and (type(state["spent"]) not in (int, float) or not 0 <= state["spent"] < math.inf))
+            or ("writer_expiry_attempt" in state and (type(state["writer_expiry_attempt"]) is not int
+                                                      or state["writer_expiry_attempt"] < 1))):
         raise ReviewRejected("invalid review state")
     return state
 
@@ -407,9 +432,48 @@ def resume_review(state: dict, budget: float) -> float | None:
         raise ReviewNeedsHuman(state.get("reason") or "review stopped")
     if state.get("status") == "rejected":
         raise ReviewRejected(state.get("reason") or "review rejected")
-    if "started" in state and "approved_tip" not in state and not state.get("reviewing"):
-        return time.monotonic() + min(budget, state["started"] + budget - time.time())
+    if "approved_tip" in state or state.get("reviewing"):
+        return None
+    if "started" not in state and "writer_expires" in state:
+        # Coordination is paused for a confirmed rework writer; only its absolute expiry runs.
+        return time.monotonic() + state["writer_expires"] - time.time(), REWORK_WRITER_EXPIRED
+    if "started" in state:
+        left = budget - state.get("spent", 0.0)
+        return time.monotonic() + min(left, state["started"] + left - time.time())
     return None
+
+
+def join_review_clock(state: dict) -> None:
+    """Start a fresh coordination budget once every required review of the round has returned."""
+    for key in ("spent", "writer_expires"):
+        state.pop(key, None)
+    state["started"] = time.time()
+
+
+def pause_review_clock(path: Path, state: dict, attempt: int, writer_budget: float):
+    """Pause coordination while a confirmed, submitted rework writer runs.
+
+    The writer's absolute expiry is armed once per writer attempt and persisted, so a
+    driver resume cannot extend it and a hung writer still fails closed.
+    """
+    now = time.time()
+    if "started" in state:
+        state["spent"] = state.get("spent", 0.0) + max(0.0, now - state.pop("started"))
+    if state.get("writer_expiry_attempt") != attempt:
+        state.update(writer_expires=now + writer_budget, writer_expiry_attempt=attempt)
+    elif "writer_expires" not in state:
+        state["writer_expires"] = now  # a finished attempt never gets a second budget
+    write_json(path, state)
+    return resume_review(state, 0)
+
+
+def resume_review_clock(path: Path, state: dict, budget: float):
+    """Resume coordination after the rework writer finished, keeping the time already spent."""
+    if "started" not in state and "writer_expires" in state:
+        state.pop("writer_expires")
+        state["started"] = time.time()
+        write_json(path, state)
+    return resume_review(state, budget)
 
 
 def start_review(path: Path, state: dict, tip: str, *, submit, events) -> None:
@@ -425,6 +489,7 @@ def start_review(path: Path, state: dict, tip: str, *, submit, events) -> None:
     if state.get("approved_tip", tip) != tip:
         raise ReviewNeedsHuman("writer tip changed after the review phase completed")
     state["reviewing"] = True
+    state.pop("writer_expires", None)
     write_json(path, state)
 
 
@@ -512,7 +577,6 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
         slots = [(f"{review}-verdict-retry" if review == retry_slot else review, role) for review, role in slots]
     rubric = review_verdict_template(repo, base, tip)
     primary_routed = Event()
-    verdict_lock = Lock()
 
     def review_one(slot):
         review, role = slot
@@ -552,11 +616,6 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
                 raise MalformedVerdict(_redact_error_text(f"review {review}: invalid_report_file ({error}): {detail}"))
             if verdict and receipt.get("reason") == "review_no_go" and verdict["verdict"].lower() in PASSING_VERDICTS:
                 raise ReviewRejected(f"review {review} conflicts with ledger")
-            if verdict and not error:
-                with verdict_lock:
-                    if "started" not in state:
-                        state["started"] = time.time()
-                        write_json(state_path, state)
             return verdict, path, error, detail
         except MalformedVerdict as exc:
             return None, None, "malformed_verdict", str(exc)
@@ -570,6 +629,10 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
     else:
         outcomes = [review_one(slots[0])]
     state.pop("reviewing", None)
+    if any(verdict and not error for verdict, _, error, _ in outcomes):
+        # The coordination budget starts at the join, not at the first of two skewed slots.
+        join_review_clock(state)
+        write_json(state_path, state)
     passed, rejected, malformed = [], [], []
     for (review, _), (verdict, path, error, detail) in zip(slots, outcomes):
         if error == "malformed_verdict":

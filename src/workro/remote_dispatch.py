@@ -1,6 +1,7 @@
 """Thin non-local dispatch and wait adapter over operator-configured agy-dispatch.sh."""
 from __future__ import annotations
-import collections, dataclasses, datetime, hashlib, json, math, os, pathlib, re, selectors, shlex, signal, subprocess, sys, tempfile, time, uuid
+import collections, dataclasses, datetime, hashlib, json, math, os, pathlib, re, selectors, shlex, signal, subprocess, sys, tempfile, threading, time, uuid
+from contextlib import contextmanager
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 from . import accept, automerge, exec_local, exec_local_config, ledger as _ledger, load_telemetry, orca_probe, orca_remote, policy, remote_adapter, rule_bundle, vm_adapter
@@ -783,6 +784,32 @@ def _reap_wait_pgrp(proc, pgid, grace_s=_WAIT_PGRP_GRACE_S):
             automerge._kill_pgrp(pgid)
 
 
+class WaitTerminated(SystemExit):
+    """SIGTERM converted into an exit so the wait's finally block reaps its process group."""
+
+
+@contextmanager
+def _sigterm_as_exit():
+    """Raise WaitTerminated on the first SIGTERM; later ones are ignored while reaping."""
+    previous = None
+    if threading.current_thread() is threading.main_thread():
+        current = signal.getsignal(signal.SIGTERM)
+        if current is not signal.SIG_IGN:
+            fired = []
+
+            def handler(signum, _frame):
+                if not fired:
+                    fired.append(signum)
+                    raise WaitTerminated(128 + signum)
+
+            previous = signal.signal(signal.SIGTERM, handler)
+    try:
+        yield
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
 def _run_wait(argv, timeout, runner, *, require_complete_stderr=False, env=None, stall_s=None):
     """Keep stdout bounded and drain only a rolling tail of untrusted stderr.
 
@@ -804,8 +831,9 @@ def _run_wait(argv, timeout, runner, *, require_complete_stderr=False, env=None,
         deadline = time.monotonic() + timeout
         last_progress = time.monotonic()
         stdout, stderr, stderr_trimmed = bytearray(), bytearray(), False
-        with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, env=eff_env, start_new_session=True) as proc:
+        # A SIGTERM from a bounded caller must still run the reaping finally block below.
+        with _sigterm_as_exit(), subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                                  stderr=subprocess.PIPE, env=eff_env, start_new_session=True) as proc:
             try:
                 with selectors.DefaultSelector() as sel:
                     for stream in (proc.stdout, proc.stderr):
