@@ -577,9 +577,19 @@ class LaneCapCliFlowTests(CliFlowMixin, unittest.TestCase):
             for nid in node_ids
         ]
 
+    def _commit_worktree_change(self, worktree_path: str, rel_path: str, content: str) -> str:
+        wt = Path(worktree_path).resolve()
+        target = wt / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        self.git(wt, "add", rel_path)
+        self.git(wt, "commit", "--no-gpg-sign", "-m", f"synthetic change for {rel_path}")
+        return self.git(wt, "rev-parse", "HEAD")
+
     def test_cli_equal_priority_lanes_alternate_and_release_on_report(self) -> None:
         self.intake_plan_claim(item_ref="item-alt", draft_split=self._make_split(["n-1", "n-2", "n-3", "n-4", "n-5"]))
         picked = []
+        worktrees = {}
         for idx, nid in enumerate(("n-1", "n-2", "n-3", "n-4"), 1):
             if idx > 1:
                 ncode, nrows, _ = self.invoke("next")
@@ -590,9 +600,11 @@ class LaneCapCliFlowTests(CliFlowMixin, unittest.TestCase):
             runner, _ = self.make_runner(dispatch_id=f"ctx_alt_{idx}")
             dcode, drows, _ = self.invoke("dispatch", nid, "--spec-file", str(self.spec_file), runner=runner)
             self.assertEqual(dcode, 0, drows)
+            worktrees[nid] = drows[0]["worktree_path"]
         self.assertEqual(picked, ["lane-a", "lane-b", "lane-a", "lane-b"])
 
         # Complete n-2 (on lane-b) so lane-b drops from 2 to 1 while lane-a stays at 2 -> n-5 picks lane-b.
+        self._commit_worktree_change(worktrees["n-2"], "src/n-2.py", "VALUE = 'n-2'\n")
         self.report_file.write_text(json.dumps({"dispatch_id": "ctx_alt_2", "exit_code": 0}), encoding="utf-8")
         self.assertEqual(self.invoke("report", "n-2", "--file", str(self.report_file))[0], 0)
         ncode, nrows, _ = self.invoke("next")
@@ -610,7 +622,8 @@ class LaneCapCliFlowTests(CliFlowMixin, unittest.TestCase):
         r1, rows1, _ = self.route_node("n-1")
         self.assertEqual((r1, rows1[0]["decision"]["lane_id"]), (0, "lane-a"))
         runner1, _ = self.make_runner(dispatch_id="ctx_cap_1")
-        self.assertEqual(self.invoke("dispatch", "n-1", "--spec-file", str(self.spec_file), runner=runner1)[0], 0)
+        d1, drows1, _ = self.invoke("dispatch", "n-1", "--spec-file", str(self.spec_file), runner=runner1)
+        self.assertEqual(d1, 0, drows1)
 
         # n-2 skips lane-a (lane_inflight_cap) and falls through to lane-b.
         self.assertEqual(self.invoke("next")[0], 0)
@@ -620,6 +633,7 @@ class LaneCapCliFlowTests(CliFlowMixin, unittest.TestCase):
         self.assertIn({"cand": "lane-a/gpt-5.4", "reason": "lane_inflight_cap"}, rows2[0]["decision"]["excluded"])
 
         # Complete n-1 -> frees lane-a slot -> n-3 routes back to lane-a.
+        self._commit_worktree_change(drows1[0]["worktree_path"], "src/n-1.py", "VALUE = 'n-1'\n")
         self.report_file.write_text(json.dumps({"dispatch_id": "ctx_cap_1", "exit_code": 0}), encoding="utf-8")
         self.assertEqual(self.invoke("report", "n-1", "--file", str(self.report_file))[0], 0)
         self.assertEqual(self.invoke("next")[0], 0)

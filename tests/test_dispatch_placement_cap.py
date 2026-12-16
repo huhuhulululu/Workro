@@ -321,6 +321,15 @@ class PlacementCapDispatchFlowTests(CliFlowMixin, unittest.TestCase):
 
         return runner, calls
 
+    def _commit_worktree_change(self, worktree_path: str, rel_path: str, content: str) -> str:
+        wt = Path(worktree_path).resolve()
+        target = wt / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        self.git(wt, "add", rel_path)
+        self.git(wt, "commit", "--no-gpg-sign", "-m", f"synthetic change for {rel_path}")
+        return self.git(wt, "rev-parse", "HEAD")
+
     def test_placement_cap_blocks_same_placement_allows_other_and_total_still_enforced(self) -> None:
         # Total cap 3, local cap 1, agy_cloud cap 2.
         self._set_limits(total=3, by_placement={"local": 1, "agy_cloud": 2})
@@ -339,6 +348,7 @@ class PlacementCapDispatchFlowTests(CliFlowMixin, unittest.TestCase):
         r_l1, _ = self._make_dual_runner(dispatch_id="ctx_loc_1")
         code, rows, _ = self.invoke("dispatch", "loc-1", "--spec-file", str(self.spec_file), runner=r_l1)
         self.assertEqual(code, 0, rows)
+        loc1_wt = rows[0]["worktree_path"]
 
         # 2. Dispatch loc-2 -> refused with workro_inflight_cap (local=1>=1 even though total=1<3), zero writes.
         before = self.ledger_bytes()
@@ -367,6 +377,7 @@ class PlacementCapDispatchFlowTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(calls, [])
 
         # 6. Complete loc-1 -> frees local slot and drops total to 2/3.
+        self._commit_worktree_change(loc1_wt, "src/loc-1.py", "VALUE = 'loc-1'\n")
         self.report_file.write_text(json.dumps({"dispatch_id": "ctx_loc_1", "exit_code": 0}), encoding="utf-8")
         self.assertEqual(self.invoke("report", "loc-1", "--file", str(self.report_file))[0], 0)
 

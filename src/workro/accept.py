@@ -316,6 +316,8 @@ def accept_worker_result(
                 "inline_verdict_forbidden",
                 "writer accept must read already-accepted review verdicts from Workro's store via review_nodes, never inline verdicts",
             )
+        if pinned_tip == norm_base:
+            return _reject("empty_diff", "writer tip commit equals base_sha")
 
         # Write node Gate 2b: Resolve trusted writer actual identity (strict schema + receipt family/model consistency).
         eff_writer_family, eff_writer_model, wf_reason, wf_detail = _resolve_trusted_writer_actual_family(

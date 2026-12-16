@@ -199,6 +199,15 @@ class _IsolatedM2FixtureMixin(CliFlowMixin):
         path.write_text(json.dumps(doc), encoding="utf-8")
         return doc
 
+    def _commit_worktree_change(self, worktree_path: str, rel_path: str, content: str) -> str:
+        wt = Path(os.path.realpath(str(worktree_path)))
+        target = wt / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        self.git(wt, "add", rel_path)
+        self.git(wt, "commit", "--no-gpg-sign", "-m", f"synthetic change for {rel_path}")
+        return self.git(wt, "rev-parse", "HEAD")
+
     def _write_egress_policy(self, repos: dict) -> None:
         legacy = {"repos": {name: dict(entry) for name, entry in repos.items()}}
         (self.config_dir / "legacy-policy.json").write_text(json.dumps(legacy), encoding="utf-8")
@@ -770,6 +779,7 @@ class ConcurrencyCapOneSimultaneousClaimsFixtureTests(_IsolatedM2FixtureMixin, u
 
         # Completing the winner releases the single slot so the waiter routes and dispatches.
         winner_did = "ctx_wait_1" if winner == "w-1" else "ctx_wait_2"
+        self._commit_worktree_change(race[winner][1]["worktree_path"], f"src/{winner}.py", f"VALUE = {winner!r}\n")
         self.report_file.write_text(json.dumps({"dispatch_id": winner_did, "exit_code": 0}), encoding="utf-8")
         self.assertEqual(self.invoke("report", winner, "--file", str(self.report_file))[0], 0)
 
@@ -969,7 +979,9 @@ class HighRiskReviewIndependentSecondFamilyFixtureTests(_IsolatedM2FixtureMixin,
         self.assertEqual(self.invoke("next")[0], 0)
         self.assertEqual(self._route_with_snapshot("impl-1")[0], 0)
         writer_runner, _ = self.make_runner(dispatch_id="ctx_hr_writer")
-        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=writer_runner)[0], 0)
+        wd_code, wd_rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=writer_runner)
+        self.assertEqual(wd_code, 0, wd_rows)
+        self._commit_worktree_change(wd_rows[0]["worktree_path"], "src/app.py", "def answer():\n    return 42\n")
         self.report_file.write_text(json.dumps({"dispatch_id": "ctx_hr_writer", "exit_code": 0}), encoding="utf-8")
         self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
 

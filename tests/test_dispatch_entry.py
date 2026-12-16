@@ -33,6 +33,20 @@ class DispatchEntryTests(CliFlowMixin, unittest.TestCase):
         with patch("workro.cli.readings.snapshot", return_value=self._snapshot_for(account)):
             self.assertEqual(self.invoke("route", "impl-1")[0], 0)
 
+    def _commit_worktree_change(
+        self,
+        worktree_path: str,
+        rel_path: str = "src/app.py",
+        content: str = "def answer():\n    return 42\n",
+    ) -> str:
+        wt = Path(worktree_path).resolve()
+        target = wt / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        self.git(wt, "add", rel_path)
+        self.git(wt, "commit", "--no-gpg-sign", "-m", f"synthetic change for {rel_path}")
+        return self.git(wt, "rev-parse", "HEAD")
+
     def test_dispatch_writes_wal_before_runner_and_emits_one_submit(self) -> None:
         self._prepare_routed_node()
         observed_before_runner = []
@@ -507,6 +521,7 @@ class DispatchEntryTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(calls2, [])
 
         # After impl-1 receives a bound terminal receipt -> slot freed -> impl-2 allowed.
+        self._commit_worktree_change(rows1[0]["worktree_path"])
         self.report_file.write_text(json.dumps({"dispatch_id": "ctx_cap_0001", "exit_code": 0}), encoding="utf-8")
         self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
         code3, rows3, _ = self.invoke("dispatch", "impl-2", "--spec-file", str(self.spec_file), runner=runner2)
@@ -602,6 +617,7 @@ class DispatchEntryTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(self.ledger_bytes(), before_bytes)
 
         # Valid succeeded worker_done payload writes standard completed receipt, copies reportPath, and echoes taskId/reportPath.
+        self._commit_worktree_change(drows[0]["worktree_path"])
         ok_doc = {
             "taskId": "task_synth_1",
             "dispatchId": self.DISPATCH_ID,
@@ -675,7 +691,9 @@ class DispatchEntryTests(CliFlowMixin, unittest.TestCase):
         self.intake_plan_claim(item_ref="item-rev", draft_split=split)
         self.assertEqual(self.route_node("impl-1")[0], 0)
         impl_runner, _ = self.make_runner(dispatch_id="ctx_impl_rev_1")
-        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=impl_runner)[0], 0)
+        id_code, id_rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=impl_runner)
+        self.assertEqual(id_code, 0, id_rows)
+        self._commit_worktree_change(id_rows[0]["worktree_path"])
         self.report_file.write_text(json.dumps({"dispatch_id": "ctx_impl_rev_1", "exit_code": 0}), encoding="utf-8")
         self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
         self.assertEqual(self.invoke("next")[1][0]["node"], "rev-1")
@@ -722,7 +740,9 @@ class DispatchEntryTests(CliFlowMixin, unittest.TestCase):
                 self.setUp()
                 self._prepare_routed_node()
                 runner, _ = self.make_runner()
-                self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+                dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+                self.assertEqual(dcode, 0, drows)
+                self._commit_worktree_change(drows[0]["worktree_path"])
                 doc = {"taskId": "task_impl_b4", "dispatchId": self.DISPATCH_ID, "outcome": "succeeded", **payload_extra}
                 self.report_file.write_text(json.dumps(doc), encoding="utf-8")
                 code, rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
@@ -752,6 +772,7 @@ class DispatchEntryTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(dcode, 0, drows)
         recorded_wt = drows[0]["worktree_path"]
         self.assertNotEqual(recorded_wt, workro_dispatch.worktree_path_for(self.state, "impl-1", "impl-1", 1))
+        self._commit_worktree_change(recorded_wt)
         self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
         rcode, rrows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
         self.assertEqual(rcode, 0, rrows)
@@ -760,7 +781,8 @@ class DispatchEntryTests(CliFlowMixin, unittest.TestCase):
     def test_report_refuses_worker_family_different_from_routed_family(self) -> None:
         self._prepare_routed_node()
         runner, _ = self.make_runner()
-        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+        dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(dcode, 0, drows)
         before_bytes = self.ledger_bytes()
 
         # Worker self-reporting a family different from the submit record's family ("openai") must be refused
@@ -798,6 +820,7 @@ class DispatchEntryTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(self.ledger_bytes(), before_bytes)
 
         # Matching routed family ("openai") is accepted and recorded cleanly.
+        self._commit_worktree_change(drows[0]["worktree_path"])
         self.report_file.write_text(
             json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0, "family": "openai"}),
             encoding="utf-8",
