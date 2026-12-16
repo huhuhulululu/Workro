@@ -382,12 +382,73 @@ class VMPlaneBreakerDispatchTests(_VMFreeMixin, unittest.TestCase):
         t0 = 1_700_020_000.0
         VMPlaneBreaker(state_base=self.state).record_provider_rc(5, now=int(t0))
         _, hpath = self._claim_vm_accept("verify-open-1", placement="vm_free")
+        before = len(self.ledger.read_events())
         code, doc = self._dispatch_vm_accept("verify-open-1", hpath, now=t0 + 15)
-        self.assertEqual((code, doc["dispatched"], doc["status"], doc["reason"]), (1, False, "before_submit_point", "vm_plane_breaker_open"), doc)
+        self.assertEqual((code, doc["dispatched"], doc["dispatch_outcome"], doc["reason"]), (1, False, "refused", "vm_plane_breaker_open"), doc)
         self.assertFalse(self.calls.exists())
         events = self.ledger.read_events()
-        self.assertFalse(any(ev.get("type") == "submit" and ev.get("node") == "verify-open-1" for ev in events))
+        # Refused before any claim: no write_ahead, receipt or submit is written for the node.
+        self.assertEqual(events[before:], [])
         self.assertFalse(workro_dispatch.unresolved_write_ahead(events, "verify-open-1"))
+
+    def _activate_lane(self, at: float) -> None:
+        (Path(self.state) / "lane-activation.json").write_text(json.dumps({"enabled": {"instabox-vm": at}}), encoding="utf-8")
+
+    def _lane_cap(self, at: float):
+        from workro import plane_status
+
+        lanes = json.loads((self.config_dir / "lanes.json").read_text(encoding="utf-8"))["lanes"]
+        enabled = json.loads((Path(self.state) / "lane-activation.json").read_text(encoding="utf-8"))["enabled"]
+        return plane_status.lane_limits(self.ledger.read_events(), lanes, at, enabled=enabled).get("instabox-vm")
+
+    def _close_breaker(self) -> None:
+        breaker = VMPlaneBreaker(state_base=self.state)
+        breaker.state_file.write_text("0\n\n", encoding="utf-8")
+        self.assertTrue(breaker.check(VM_PLANE, dry_run=True).allow_routing)
+
+    def test_open_breaker_refusal_leaves_lane_trial_cooldown_unchanged(self) -> None:
+        t0 = 1_700_025_000.0
+        self._activate_lane(t0 - 60)
+        VMPlaneBreaker(state_base=self.state).record_provider_rc(5, now=int(t0))
+        _, hpath1 = self._claim_vm_accept("verify-trial-1", placement="vm_free")
+        code1, doc1 = self._dispatch_vm_accept("verify-trial-1", hpath1, now=t0 + 15)
+        self.assertEqual((code1, doc1["reason"]), (1, "vm_plane_breaker_open"), doc1)
+        self.assertFalse(self.calls.exists())
+        self.assertEqual(self._lane_cap(t0 + 20), 1)
+
+        self._close_breaker()
+        _, hpath2 = self._claim_vm_accept("verify-trial-2", placement="vm_free")
+        code2, doc2 = self._dispatch_vm_accept("verify-trial-2", hpath2, now=t0 + 30)
+        self.assertEqual((code2, doc2["dispatched"], doc2["status"]), (0, True, "completed"), doc2)
+        self.assertEqual(self.calls.read_text(encoding="utf-8").splitlines(), ["acquire", "run", "release"])
+
+    def test_breaker_opening_after_claim_resolves_claim_without_lane_cooldown(self) -> None:
+        # The breaker trips between the pre-claim check and run_vm_accept's own check.
+        t0 = 1_700_026_000.0
+        self._activate_lane(t0 - 60)
+        VMPlaneBreaker(state_base=self.state).record_provider_rc(5, now=int(t0))
+        original_check = VMPlaneBreaker.check
+
+        def racy_check(breaker, plane=VM_PLANE, *, now=None, dry_run=False):
+            if dry_run:
+                return original_check(breaker, plane, now=int(t0) + 10_000, dry_run=True)
+            return original_check(breaker, plane, now=now, dry_run=dry_run)
+
+        _, hpath1 = self._claim_vm_accept("verify-race-1", placement="vm_free")
+        with patch.object(VMPlaneBreaker, "check", racy_check):
+            code1, doc1 = self._dispatch_vm_accept("verify-race-1", hpath1, now=t0 + 15)
+        self.assertEqual((code1, doc1["status"], doc1["reason"]), (1, "before_submit_point", "vm_plane_breaker_open"), doc1)
+        self.assertFalse(self.calls.exists())
+        events = self.ledger.read_events()
+        receipts = [ev for ev in events if ev.get("node") == "verify-race-1" and ev.get("type") == "receipt"]
+        self.assertEqual([(ev["status"], ev["placement"]) for ev in receipts], [("submit_not_started", "vm_free")])
+        self.assertFalse(workro_dispatch.unresolved_write_ahead(events, "verify-race-1"))
+        self.assertEqual(self._lane_cap(t0 + 20), 1)
+
+        self._close_breaker()
+        _, hpath2 = self._claim_vm_accept("verify-race-2", placement="vm_free")
+        code2, doc2 = self._dispatch_vm_accept("verify-race-2", hpath2, now=t0 + 30)
+        self.assertEqual((code2, doc2["dispatched"], doc2["status"]), (0, True, "completed"), doc2)
 
     def test_clean_dispatch_resets_breaker_window(self) -> None:
         t0 = 1_700_030_000.0
