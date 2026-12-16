@@ -550,6 +550,88 @@ def worker_done_from_inbox(doc: Mapping[str, Any], dispatch_id: str, limit: int)
     raise ValueError(f"worker_done for {dispatch_id} not found{suffix}")
 
 
+DEFAULT_PENDING_ROUTE_WINDOW_S = 600
+# Events after a node's own route that end the route's pending reservation.
+_PENDING_ROUTE_CLEARING_TYPES = frozenset({
+    "submit", "receipt", "worker_release", "unknown_submitted", "done", "release", "reject", "cancel",
+    "accept", "merge", "dispatch_failed", "dispatch_unknown",
+})
+
+
+def _pending_route_window(config: Mapping[str, Any]) -> float:
+    window = route._limit_number(config, "freshness_s")
+    return float(DEFAULT_PENDING_ROUTE_WINDOW_S if window is None else window)
+
+
+def _pending_route_of(node_events: Sequence[Mapping[str, Any]], now_ts: float, window: float) -> Optional[Tuple[str, str]]:
+    """Return (lane, placement) of a node's routed but not yet claimed-for-submit pick, else None."""
+    ridx = _rfind(node_events, lambda ev: ev.get("type") == "route")
+    if ridx < 0: return None
+    rev = node_events[ridx]
+    fence, attempt = rev.get("fence"), rev.get("attempt")
+    if rev.get("reason") != "routed" or not exec_local._is_strict_int(fence) or not exec_local._is_strict_int(attempt) or fence < 1 or attempt < 1: return None
+    lane, placement = _strip_token(rev.get("lane")), _normalize_event_placement(rev.get("placement"))
+    if lane is None or placement is None or not exec_local._is_canonical_str(rev.get("lane")) or not exec_local._is_canonical_str(rev.get("placement")): return None
+    ts = rev.get("timestamp")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)): return None
+    age = now_ts - float(ts)
+    if not (-readings.MAX_FUTURE_SKEW_S <= age < window): return None
+    claim_idx = latest_scheduler_claim_index(node_events[:ridx], rev.get("node"))
+    if claim_idx < 0: return None
+    claim = node_events[claim_idx]
+    if claim.get("fence") != fence or claim.get("attempt") != attempt: return None
+    for idx, ev in enumerate(node_events[claim_idx + 1:], start=claim_idx + 1):
+        if idx == ridx: continue
+        etype = ev.get("type")
+        if etype == "claim":
+            heartbeat = ev.get("status") == "heartbeat" or ev.get("state") == "heartbeat"
+            if not heartbeat or ev.get("fence") != fence or ev.get("attempt") != attempt: return None
+        elif idx > ridx:
+            return None
+        elif etype in _PENDING_ROUTE_CLEARING_TYPES and not (etype == "receipt" and is_before_submit_receipt(ev)) and etype != "dispatch_failed":
+            return None
+    return lane, placement
+
+
+def count_pending_routes(
+    events: Sequence[Mapping[str, Any]], now: Any, *, exclude_node: Optional[str] = None, window_s: float = DEFAULT_PENDING_ROUTE_WINDOW_S,
+) -> Tuple[Dict[str, int], Dict[str, int]]:
+    """Count fresh routed picks not yet backed by a write_ahead or submit, by lane and by plane."""
+    now_dt = route._time(now) if isinstance(now, str) else None
+    if now_dt is None: return {}, {}
+    by_node: Dict[str, List[Mapping[str, Any]]] = {}
+    for ev in events:
+        node = ev.get("node")
+        if isinstance(node, str) and node and node != exclude_node: by_node.setdefault(node, []).append(ev)
+    lanes: Dict[str, int] = {}
+    planes: Dict[str, int] = {}
+    for node_events in by_node.values():
+        pending = _pending_route_of(node_events, now_dt.timestamp(), window_s)
+        if pending is None: continue
+        lane, placement = pending
+        lanes[lane] = lanes.get(lane, 0) + 1
+        plane = route._plane_of(placement)
+        planes[plane] = planes.get(plane, 0) + 1
+    return lanes, planes
+
+
+def _with_pending(submitted: Mapping[str, int], pending: Mapping[str, int], caps: Optional[Mapping[str, Any]]) -> Dict[str, int]:
+    """Add pending routes to submitted counts for load ranking, never letting pending alone reach a cap.
+
+    route() reads one map for both ranking and cap exclusion. Hard cap admission stays with the
+    submit-time check, so a pending pick only raises a capped key up to cap - 1.
+    """
+    out = dict(submitted)
+    for key, n in pending.items():
+        have = out.get(key, 0)
+        have = have if type(have) is int and have > 0 else 0
+        total = have + n
+        cap = caps.get(key) if isinstance(caps, Mapping) else None
+        if type(cap) is int and not isinstance(cap, bool) and have < cap: total = min(total, cap - 1)
+        if total > have: out[key] = total
+    return out
+
+
 def _refuse_dispatch(reason: str, **extra: Any) -> Tuple[int, Dict[str, Any]]:
     return 1, {"dispatched": False, "dispatch_outcome": "refused", "reason": reason, **extra}
 
@@ -572,10 +654,18 @@ def route_after_dispatch_failures(
     target_id = node_id if isinstance(node_id, str) and node_id else node.get("id")
     excluded = failed_lanes(events, target_id, attempt, fence=fence) if isinstance(target_id, str) and target_id else set()
     extra = {"placement_constraint": placement_constraint} if placement_constraint is not None else {}
+    # Picks routed but not yet write_ahead-claimed reserve their lane/plane, so back-to-back routes spread.
+    limits = config.get("limits") if isinstance(config, Mapping) else None
+    pending_lanes, pending_planes = count_pending_routes(
+        events, now, exclude_node=target_id if isinstance(target_id, str) else None,
+        window_s=_pending_route_window(config if isinstance(config, Mapping) else {}),
+    )
+    lane_caps, _ = route._parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)
+    plane_caps, _ = route._parse_plane_caps(limits)
     result = router(
         node, config, snapshot, now,
-        inflight_by_lane=count_inflight_dispatches_by_lane(events),
-        inflight_by_plane=count_inflight_dispatches_by_plane(events),
+        inflight_by_lane=_with_pending(count_inflight_dispatches_by_lane(events), pending_lanes, lane_caps),
+        inflight_by_plane=_with_pending(count_inflight_dispatches_by_plane(events), pending_planes, plane_caps),
         review_excluded_families=review_excluded_families,
         excluded_lanes=excluded,
         required_reviewer_families=required_reviewer_families,
