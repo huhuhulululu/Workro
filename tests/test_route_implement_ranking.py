@@ -306,7 +306,8 @@ class ImplementRankingAndVmFreeTests(unittest.TestCase):
         self.assertNotIn("vm_pro", DELIVERABLE_REVIEW_PLACEMENTS)
         self.assertIsNone(vm_placement_refusal("vm_free", "implement"))
         self.assertIsNone(vm_placement_refusal("vm_free", "review"))
-        self.assertEqual(vm_placement_refusal("vm_free", "vm_accept"), "vm_accept_requires_vm_pro")
+        # vm_accept is now permitted on vm_free as well as vm_pro VM lanes.
+        self.assertIsNone(vm_placement_refusal("vm_free", "vm_accept"))
         self.assertEqual(vm_placement_refusal("vm_pro", "implement"), "vm_implement_not_supported")
         self.assertEqual(vm_placement_refusal("vm_pro", "review"), "vm_review_not_routed")
         self.assertIsNone(vm_placement_refusal("vm_pro", "vm_accept"))
@@ -428,8 +429,9 @@ class ImplementRankingAndVmFreeTests(unittest.TestCase):
                          ("vm_pro", "vm", "instabox-vm"), accept_res)
         accept_on_free = route(accept_node, vm_pro_cfg, {}, NOW, placement_constraint="lane:grok-vm-free")
         self.assertEqual(accept_on_free["reason"], "no_legal_candidate")
+        # grok-vm-free is a grok agent lane rather than a VM lane, so vm_accept rejects it on lane identity.
         self.assertEqual(accept_on_free["excluded"],
-                         [{"cand": "grok-vm-free", "reason": "vm_accept_requires_vm_pro"}])
+                         [{"cand": "grok-vm-free", "reason": "invalid_vm_accept_lane"}])
 
     def test_implement_rank_key_hierarchy_levels(self):
         """Assert every level of the implement rank-key hierarchy independently.

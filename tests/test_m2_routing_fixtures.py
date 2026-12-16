@@ -539,6 +539,132 @@ class RestrictedRepoZeroStartsFixtureTests(_IsolatedM2FixtureMixin, unittest.Tes
         self.assertEqual((dcode_ok, drows_ok[0]["dispatched"], drows_ok[0]["status"]), (0, True, "completed"), drows_ok)
         self.assertEqual(len(_read_call_lines(calls_log)), 3)
 
+    def test_restricted_repo_with_vm_free_lane_yields_zero_starts(self) -> None:
+        vm_free_lane = dict(_vm_accept_lane("instabox-vm"), placement="vm_free")
+        grok_free_lane = _make_lane("grok-vm-free", agent="grok", placement="vm_free", priority=1)
+        ratings = [
+            _make_rating("impl-grok", task_type="implement", agent="grok", family="xai", group="xai", model="grok-4", priority=0),
+        ]
+        accounts = [
+            _make_account("acct-x1", lane="grok", family="xai", group="xai"),
+        ]
+        config, snapshot = _build_env(
+            ratings,
+            [vm_free_lane, grok_free_lane],
+            accounts,
+            repos={
+                "org-a/repo-restricted": {"local_only": True},
+                "org-a/repo-open": {"local_only": False},
+            },
+        )
+
+        # Pure routing API: restricted / unlisted / non-normal data_level repos cannot route to vm_free (vm_accept or implement).
+        for label, vm_node in (
+            ("policy_local_only", _make_node(node_id="vmf-1", task_type="vm_accept", repo="org-a/repo-restricted")),
+            ("unlisted_repo", _make_node(node_id="vmf-2", task_type="vm_accept", repo="org-a/repo-unlisted")),
+            ("data_level_local_only", _make_node(node_id="vmf-3", task_type="vm_accept", repo="org-a/repo-open", data_level="local_only")),
+            ("data_level_phi", _make_node(node_id="vmf-4", task_type="vm_accept", repo="org-a/repo-open", data_level="phi")),
+        ):
+            with self.subTest(vm_accept_free_case=label):
+                res = route(vm_node, config, snapshot, ROUTE_NOW, placement_constraint="vm_free")
+                self.assertIsNone(res["placement"], res)
+                self.assertIsNone(res["lane_id"], res)
+                self.assertEqual(res["reason"], "data_level_local_only", res)
+
+        for label, impl_node in (
+            ("policy_local_only", _make_node(node_id="implf-1", repo="org-a/repo-restricted")),
+            ("unlisted_repo", _make_node(node_id="implf-2", repo="org-a/repo-unlisted")),
+            ("data_level_local_only", _make_node(node_id="implf-3", repo="org-a/repo-open", data_level="local_only")),
+            ("data_level_phi", _make_node(node_id="implf-4", repo="org-a/repo-open", data_level="phi")),
+        ):
+            with self.subTest(impl_free_case=label):
+                res = route(impl_node, config, snapshot, ROUTE_NOW, placement_constraint="vm_free")
+                self.assertIsNone(res["placement"], res)
+                self.assertIsNone(res["lane_id"], res)
+                self.assertIn(res["reason"], ("no_legal_candidate", "data_level_local_only"), res)
+
+        # Preflight also blocks restricted repo pinned to vm_free.
+        self._update_config("lanes.json", stages=[{"name": "work", "placement_constraint": "any"}], lanes=[vm_free_lane, grok_free_lane])
+        self._write_egress_policy({"org-a/repo-restricted": {"local_only": True}})
+        err = preflight_lanes_config(
+            self.config_dir,
+            repo="org-a/repo-restricted",
+            placement_constraint="vm_free",
+        )
+        self.assertIsNotNone(err)
+        self.assertIn("local_only", err)
+
+        # CLI route and dispatch with a vm_free lane yield zero VM starts for restricted repos.
+        entry, calls_log = _write_vm_stub_script(
+            self.root,
+            [
+                (0, {"status": "leased", "handle": "lease-free-should-not-start"}),
+                (0, {"status": "exited", "exit_code": 0, "stdout": json.dumps({"sha": _SYNTH_SHA, "results": [{"exit_code": 0, "duration_ms": 5, "output_tail": ""}]})}),
+                (0, {"status": "released"}),
+            ],
+            name="vm-free-restricted-stub",
+        )
+        self._update_config("config.json", vm_lease_entry=str(entry))
+        self._update_config(
+            "lanes.json",
+            stages=[{"name": "build", "placement_constraint": "any"}],
+            lanes=[vm_free_lane],
+        )
+        self._write_egress_policy({self.REPO: {"local_only": True, "repo_class": "normal"}})
+
+        handover = {
+            "item_ref": "verify-free-restricted",
+            "repo": self.REPO,
+            "kind": "vm_accept",
+            "base_sha": _SYNTH_SHA,
+            "acceptance": ["true"],
+            "data_level": "normal",
+            "risk_tier": "small",
+            "handed_at": "2026-12-09T10:00:00Z",
+        }
+        self.handover_file.write_text(json.dumps(handover), encoding="utf-8")
+        self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+        self.assertEqual(self.invoke("plan", "verify-free-restricted")[0], 0)
+        ncode, nrows, _ = self.invoke("next")
+        self.assertEqual((ncode, nrows[0]["node"]), (0, "verify-free-restricted"))
+        claim = nrows[0]
+
+        rcode, rrows, _ = self.invoke("route", "verify-free-restricted", "--placement", "vm_free")
+        self.assertEqual((rcode, rrows[0]["routed"], rrows[0]["reason"]), (1, False, "data_level_local_only"))
+
+        dcode, drows, _ = self.invoke("dispatch", "verify-free-restricted", "--spec-file", str(self.handover_file))
+        self.assertEqual((dcode, drows[0]["dispatched"], drows[0]["reason"]), (1, False, "missing_route"))
+        self.assertEqual(_read_call_lines(calls_log), [])
+
+        # Defense-in-depth: even with a pre-existing vm_free route event, dispatch rechecks policy and yields zero starts.
+        self.ledger.append({
+            "type": "route",
+            "node": "verify-free-restricted",
+            "attempt": claim["attempt"],
+            "fence": claim["fence"],
+            "lane": "instabox-vm",
+            "placement": "vm_free",
+            "agent": "vm",
+            "reason": "routed",
+        })
+        dcode2, drows2, _ = self.invoke("dispatch", "verify-free-restricted", "--spec-file", str(self.handover_file))
+        self.assertEqual((dcode2, drows2[0]["dispatched"], drows2[0]["reason"]), (1, False, "data_level_local_only"))
+        self.assertEqual(_read_call_lines(calls_log), [])
+
+        # Knock-out control: an unrestricted normal repo DOES route vm_accept to vm_free.
+        open_vm_free = route(
+            _make_node(node_id="vm-open-free", task_type="vm_accept", repo="org-a/repo-open"),
+            config,
+            snapshot,
+            ROUTE_NOW,
+            placement_constraint="vm_free",
+        )
+        self.assertEqual((open_vm_free["placement"], open_vm_free["lane_id"]), ("vm_free", "instabox-vm"))
+        self._write_egress_policy({self.REPO: {"local_only": False, "repo_class": "normal"}})
+        rcode_ok, rrows_ok, _ = self.invoke("route", "verify-free-restricted", "--placement", "vm_free")
+        self.assertEqual((rcode_ok, rrows_ok[0]["routed"], rrows_ok[0]["decision"]["placement"], rrows_ok[0]["decision"]["lane_id"]),
+                         (0, True, "vm_free", "instabox-vm"), rrows_ok)
+
 
 class ConcurrencyCapOneSimultaneousClaimsFixtureTests(_IsolatedM2FixtureMixin, unittest.TestCase):
     """Expectation 2: cap of 1 with two simultaneous claims admits one; the other reroutes or waits."""
