@@ -264,6 +264,15 @@ class DispatchPlacementCapE2ETests(CliFlowMixin, unittest.TestCase):
             self.assertEqual(validate_event(ev), ev)
         return events
 
+    def _commit_worktree_change(self, worktree_path: str, rel_path: str, content: str) -> str:
+        wt = Path(os.path.realpath(str(worktree_path)))
+        target = wt / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        self.git(wt, "add", rel_path)
+        self.git(wt, "commit", "--no-gpg-sign", "-m", f"synthetic change for {rel_path}")
+        return self.git(wt, "rev-parse", "HEAD")
+
     def test_local_cap_refuses_second_local_allows_other_placement_and_releases_via_report(self) -> None:
         """limits.json {total: 5, local: 1}: second local refused, other placement proceeds, report releases slot."""
         self.assertEqual(os.environ["HOME"], os.path.realpath(str(self.home_dir)))
@@ -318,6 +327,7 @@ class DispatchPlacementCapE2ETests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(calls_l2, [])
 
         # 4. Release the first local slot via report (writes bound terminal receipt + worker_release).
+        self._commit_worktree_change(rows1[0]["worktree_path"], "src/loc-1.py", "VALUE = 'loc-1'\n")
         self.report_file.write_text(json.dumps({"dispatch_id": "ctx_e2e_loc_1", "exit_code": 0}), encoding="utf-8")
         rep_code, rep_rows, _ = self.invoke("report", "loc-1", "--file", str(self.report_file))
         self.assertEqual(rep_code, 0, rep_rows)
@@ -367,7 +377,8 @@ class DispatchPlacementCapE2ETests(CliFlowMixin, unittest.TestCase):
 
         # Fill total=5 across three placements: 1 local + 2 agy_cloud + 2 cursor_cloud.
         r_l1, _ = self._make_dual_runner(dispatch_id="ctx_tot_l1")
-        self.assertEqual(self.invoke("dispatch", "loc-1", "--spec-file", str(self.spec_file), runner=r_l1)[0], 0)
+        rc_l1, rows_l1, _ = self.invoke("dispatch", "loc-1", "--spec-file", str(self.spec_file), runner=r_l1)
+        self.assertEqual(rc_l1, 0, rows_l1)
 
         for idx, nid in enumerate(("cld-1", "cld-2"), 1):
             r_c, _ = self._make_dual_runner(remote_term=f"term_tot_c{idx}", remote_branch=f"workro/{nid}")
@@ -415,6 +426,7 @@ class DispatchPlacementCapE2ETests(CliFlowMixin, unittest.TestCase):
         self.assertTrue(rows_c3[0]["dispatched"])
 
         # Releasing loc-1 frees both the local slot (0/1) and one total slot (4/5), letting loc-2 proceed.
+        self._commit_worktree_change(rows_l1[0]["worktree_path"], "src/loc-1.py", "VALUE = 'loc-1'\n")
         self.report_file.write_text(json.dumps({"dispatch_id": "ctx_tot_l1", "exit_code": 0}), encoding="utf-8")
         self.assertEqual(self.invoke("report", "loc-1", "--file", str(self.report_file))[0], 0)
         rc_l2_ok, rows_l2_ok, _ = self.invoke("dispatch", "loc-2", "--spec-file", str(self.spec_file), runner=r_l2)
