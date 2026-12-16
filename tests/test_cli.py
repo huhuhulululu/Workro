@@ -1686,6 +1686,20 @@ class CliTests(unittest.TestCase):
 class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
     REPO = "example/repo"
 
+    def _commit_worktree_change(
+        self,
+        worktree_path: str,
+        rel_path: str = "src/app.py",
+        content: str = "def answer():\n    return 42\n",
+    ) -> str:
+        wt = Path(worktree_path).resolve()
+        target = wt / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        self.git(wt, "add", rel_path)
+        self.git(wt, "commit", "--no-gpg-sign", "-m", f"synthetic change for {rel_path}")
+        return self.git(wt, "rev-parse", "HEAD")
+
     def _assert_codex_rewrite(self, estimate, expected_class):
         from workro.route import classify_complexity
 
@@ -1996,7 +2010,8 @@ class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
         self.intake_plan_claim()
         self.assertEqual(self.route_node("impl-1")[0], 0)
         runner, _ = self.make_runner()
-        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+        dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(dcode, 0, drows)
         before_bytes = self.ledger_bytes()
 
         bad_reports = (
@@ -2021,6 +2036,7 @@ class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(self.ledger_bytes(), before_bytes)
 
         # Later legitimate report still succeeds on the same attempt.
+        self._commit_worktree_change(drows[0]["worktree_path"])
         self.report_file.write_text(
             json.dumps({
                 "dispatch_id": self.DISPATCH_ID, "node_id": "impl-1", "task_id": "impl-1",
@@ -2232,7 +2248,9 @@ class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
         self.intake_plan_claim()
         self.assertEqual(self.route_node("impl-1")[0], 0)
         runner, _ = self.make_runner()
-        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+        dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(dcode, 0, drows)
+        self._commit_worktree_change(drows[0]["worktree_path"])
         self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
         self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
         before_bytes = self.ledger_bytes()
@@ -2583,7 +2601,9 @@ class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(self.invoke("next")[1][0]["claimable"], False)
         self.assertEqual(self.route_node("impl-1")[0], 0)
         runner, _ = self.make_runner()
-        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+        dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(dcode, 0, drows)
+        self._commit_worktree_change(drows[0]["worktree_path"])
         self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
         self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
 
@@ -2641,7 +2661,9 @@ class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
         self.intake_plan_claim(item_ref="impl-1", owned_files=["src/app.py"])
         self.assertEqual(self.route_node("impl-1")[0], 0)
         runner, _ = self.make_runner()
-        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+        dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(dcode, 0, drows)
+        self._commit_worktree_change(drows[0]["worktree_path"])
         self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
         self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
 

@@ -17,6 +17,16 @@ from workro.types import valid_launch_model
 
 
 class LaunchModelTests(CliFlowMixin, unittest.TestCase):
+    def _commit_worktree_change(self, worktree_path: str, rel_path: str = "src/app.py", content: str = "def answer():\n    return 42\n") -> str:
+        wt = os.path.realpath(str(worktree_path))
+        target = os.path.join(wt, rel_path)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        self.git(wt, "add", rel_path)
+        self.git(wt, "commit", "--no-gpg-sign", "-m", f"synthetic change for {rel_path}")
+        return self.git(wt, "rev-parse", "HEAD")
+
     def test_invalid_suffix_and_group_shapes(self):
         for value in ("gpt-5.4-", "gpt-5.4--x", "gpt-5.4-..", "gpt-5.4-fast", "gpt-5.4-high ", "gpt-5.4-high\n", "group/-", "group/--", "group/a-", "group/" + "a" * 65, "group/a ", "group/a\n"):
             with self.subTest(value=value):
@@ -334,6 +344,7 @@ class LaunchModelTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(code, 0, rows)
                 argv = next(cmd for cmd, _ in calls if cmd[:3] == ["orca", "orchestration", "worker-start"])
                 self.assertEqual(argv[argv.index("--model") + 1], value or "gpt-5.4")
+                self._commit_worktree_change(rows[0]["worktree_path"])
                 self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
                 code, rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
                 self.assertEqual(code, 0, rows)
@@ -724,6 +735,7 @@ class LaunchModelTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(code, 0, rows)
                 argv = next(cmd for cmd, _ in calls if cmd[:3] == ["orca", "orchestration", "worker-start"])
                 self.assertEqual(argv[argv.index("--model") + 1], value)
+                self._commit_worktree_change(rows[0]["worktree_path"])
                 self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
                 code, rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file))
                 self.assertEqual(code, 0, rows)
@@ -772,7 +784,9 @@ class LaunchModelTests(CliFlowMixin, unittest.TestCase):
         self.intake_plan_claim(item_ref="item-bare-impl", draft_split=split)
         self.assertEqual(self.route_node("impl-1")[0], 0)
         runner, _ = self.make_runner()
-        self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)[0], 0)
+        dcode, drows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(dcode, 0, drows)
+        self._commit_worktree_change(drows[0]["worktree_path"])
         self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
         self.assertEqual(self.invoke("report", "impl-1", "--file", str(self.report_file))[0], 0)
         next_code, next_rows, _ = self.invoke("next")

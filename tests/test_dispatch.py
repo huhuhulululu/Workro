@@ -19,6 +19,16 @@ _FAKE_REMOTE_SCRIPT = os.path.join(_REPO_ROOT, "tests", "fixtures", "remote_disp
 
 
 class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
+    def _commit_worktree_change(self, worktree_path: str, rel_path: str = "src/app.py", content: str = "def answer():\n    return 42\n") -> str:
+        wt = os.path.realpath(str(worktree_path))
+        target = os.path.join(wt, rel_path)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        self.git(wt, "add", rel_path)
+        self.git(wt, "commit", "--no-gpg-sign", "-m", f"synthetic change for {rel_path}")
+        return self.git(wt, "rev-parse", "HEAD")
+
     def test_failed_lanes_survive_empty_attempt_and_pre_submit_refusal(self):
         from workro.dispatch import failed_lanes
         binding = {"node": "writer", "attempt": 1, "fence": 1, "sample_ref": "ctx_first"}
@@ -383,6 +393,7 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         r_l1, _ = make_runner(dispatch_id="ctx_pl_l1")
         code, rows, _ = self.invoke("dispatch", "loc-1", "--spec-file", str(self.spec_file), runner=r_l1)
         self.assertEqual(code, 0, rows)
+        loc1_wt = rows[0]["worktree_path"]
 
         # 2. Second local dispatch is refused below the total cap.
         before = self.ledger_bytes()
@@ -399,6 +410,7 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
                                        lane="codex-vm", status="submitted", state="submitted", sample_ref="term_pl_v1"))
 
         # 4. Complete loc-1 -> frees local slot (total=2/5, local=0/1, remote=2/2).
+        self._commit_worktree_change(loc1_wt, "src/loc-1.py", "VALUE = 'loc-1'\n")
         self.report_file.write_text(json.dumps({"dispatch_id": "ctx_pl_l1", "exit_code": 0}), encoding="utf-8")
         self.assertEqual(self.invoke("report", "loc-1", "--file", str(self.report_file))[0], 0)
 
