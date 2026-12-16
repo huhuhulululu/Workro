@@ -76,7 +76,7 @@ The CI scope script and high-risk path list have their own source commit recorde
 
 ## 行为变更（相对来源基线）
 
-相对来源提交的原样逻辑，下列七处是行为修正：
+相对来源提交的原样逻辑，下列八处是行为修正：
 
 1. `cursor-dispatch.sh`：HTTP 200 的任一成功字段（含 `id`、`target.url`）若含本机密钥原文或其 Basic 编码，在写入结果文件、进入 shell 变量、打到标准输出或交给登记器之前，按畸形响应退出 `7`。比对只在已经读到密钥的 Python 步骤内完成，密钥不进 argv、不进 shell 变量。
 2. `cursor-dispatch.sh`：先按 HTTP 状态决定退出码（`401`/`403` 为 `4`，`429` 为 `8`），额度关键字只用于其余状态。因此 `429` 且正文为 `rate_limit_exceeded` 退出 `8`，`401` 且正文含 `usage` 退出 `4`；其余状态上的额度拒绝仍退出 `3`。
@@ -85,3 +85,4 @@ The CI scope script and high-risk path list have their own source commit recorde
 5. `providers/instabox.sh`：`caps` 遇共享账户表 `instabox.quota_route` 显式为 `null` 时与缺键同样处理（`route_rank` 为 `null`、`route_order_ok` 为 `true`），不再把免费档健康账户报成路由顺序配置错误；非数组、含非法条目或 `instabox` 非对象等其余畸形形状仍报 `route_order_ok=false`。
 6. `agy-dispatch.sh`：`--where local` 不再以 `agy -i` 加 expect 按键驱动交互界面（权限提示会挂住会话），改走 Agy 官方无头模式 `agy -p … --mode auto --settings <会话级 JSON> --output-format json --print-timeout <有界秒数>`，会话级放行清单去掉 `tool:manage_task`；包装器把结果 JSON 的 `status` 与退出码写入任务目录 `headless-status.json` 并把 SIGTERM 转发到 agy 自己的进程组（先 TERM、宽限后 KILL；经 setpgrp / setsid 离组的进程归 OS cgroup 或终端拆除，不在范围内）；`wait` 只认该摘要（先读摘要再取分支尖），`SUCCESS` 才按既有允许写入清单核对后只推送那一个已核对提交，`--out` 取结果 JSON 的 `result` 字段，`WAITING`（20）与 `ERROR` 等（22）立即失败且不推送。`--where cloud` 不变。
 7. `agy-dispatch.sh`：`--where local` 无头模式下 agy 1.5.31 会自动拒绝需要自定义权限的内置工具调用（如 `update_steps`）并以 `status=SUCCESS`、退出 0、空回复、非空 `denied_actions` 结束本轮。包装器与 `wait` 现把非空 `denied_actions` 列表（即使 `SUCCESS` 且退出 0）判为 `DENIED`：`headless-status.json` 记 `status=DENIED` 与 `denied_actions` 名称，`wait` 以 22 立即失败、标准输出 `status=DENIED`、标准错误列出被拒动作，不推送、不转人工；本机固定前言新增一条：无头模式禁止调用 `update_steps`、`manage_task`、`ask_question`、`schedule`、`invoke_subagent`，长命令直接等它跑完。会话级 `permissions.allow` 不变。
+8. `agy-dispatch.sh`：`wait` 增加有界看门狗（`python3 -I -B` 按子进程树限时，`SIGTERM` 宽限后 `SIGKILL`，子进程保持与 `wait` 同进程组以便外层整组 `SIGKILL` 一并回收，且子进程自身非零/被信号结束归为 `1` 不与 `124`/`129`/`130`/`143` 混淆），覆盖 `orca agent list`/`agent read`/`terminal read`、轮询休眠与超时后的 `orca terminal close`，避免读终端卡死越过截止时间；经 `--host` 远端转发时在 `--timeout` 前预留短余量以在调用方本机截止前完成清理退出，保持 `ssh -n` 非 PTY 流、绝不用 `ssh -tt`；看门狗到期返回 `124` 前若任务目录已有本机 `headless-status.json`，非 `SUCCESS` 状态（如 `ERROR`、`WAITING`、`DENIED`）按既有立即失败口径退出并报告真实状态，`SUCCESS` 且退出 `0` 仍按既有完成与推送路径收尾，均不以 `124` 掩盖。不新增文本/正则扫描，`agy -p`、推送规则、提问文件处理与 `--where cloud` 均不变。

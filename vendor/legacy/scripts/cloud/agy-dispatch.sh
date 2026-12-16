@@ -180,6 +180,10 @@ C_LOCAL_AGY_MODE="auto"
 # 本机执行模式走 agy 官方无头模式（agy -p … --output-format json）：单轮有界秒数，到时 agy 自行以结构化状态结束。
 # agy 按 Go duration 解析 --print-timeout，裸数字会被拒（missing unit），必须带单位。
 C_LOCAL_PRINT_TIMEOUT="3600s"
+# wait 看门狗宽限（秒）：单次读终端/会话或超时关终端卡住时对子进程树先 TERM、宽限后 KILL（保持同进程组，外层整组 SIGKILL 可一并回收）；
+# 经 --host 远端 wait 时在 --timeout 前预留短余量，确保在调用方本机截止前完成清理退出（保持非 PTY 流，绝不用 ssh -tt）。
+C_WAIT_WATCHDOG_GRACE="3"
+C_WAIT_REMOTE_MARGIN="5"
 C_GIT_NOREPLY_DOMAIN="users.noreply.github.com"
 # 历史常量（云端模式改用 Antigravity GitHub 插件凭据后不再读取或发送任何部署密钥；由运维环境提供，不内置默认路径）
 C_KEY_FILE="${WORKRO_DEPLOY_KEY_FILE:-}"
@@ -2061,8 +2065,14 @@ PY
 
   local CLOSE_OK=0 CLOSED_ALREADY=0
   close_and_cleanup() {
+    local bounded="${1:-0}" close_rc=0
     CLOSE_OK=0
-    if "${C_ORCA}" terminal close --terminal "${HANDLE}" >/dev/null 2>&1; then
+    if [ "${bounded}" = 1 ]; then
+      wait_run_bounded "${CLOSE_DEADLINE_F}" "${CLOSE_KILL_GRACE}" "${C_ORCA}" terminal close --terminal "${HANDLE}" >/dev/null 2>&1 || close_rc=$?
+    else
+      "${C_ORCA}" terminal close --terminal "${HANDLE}" >/dev/null 2>&1 || close_rc=$?
+    fi
+    if [ "${close_rc}" = 0 ]; then
       CLOSE_OK=1
       CLOSED_ALREADY=1
     else
@@ -2862,6 +2872,100 @@ for raw_path in p.stdout.split(b"\x00"):
   case "${C_IDLE_POLLS}" in ''|*[!0-9]*|0) die 2 "C_IDLE_POLLS 须为正整数" ;; esac
   case "${C_IDLE_POLLS_HINT}" in ''|*[!0-9]*|0) die 2 "C_IDLE_POLLS_HINT 须为正整数" ;; esac
   case "${C_FROZEN_SECS}" in ''|*[!0-9]*|0) die 2 "C_FROZEN_SECS 须为正整数" ;; esac
+  case "${C_WAIT_WATCHDOG_GRACE}" in ''|*[!0-9]*|0) die 2 "C_WAIT_WATCHDOG_GRACE 须为正整数" ;; esac
+  case "${C_WAIT_REMOTE_MARGIN}" in ''|*[!0-9]*|0) die 2 "C_WAIT_REMOTE_MARGIN 须为正整数" ;; esac
+
+  local WAIT_CUTOFF_S="${TIMEOUT_S}" WAIT_GRACE_S="${C_WAIT_WATCHDOG_GRACE}" WD_EXPIRED=0
+  if [ -n "${AGY_DISPATCH_VIA_HOST:-}" ]; then
+    if [ "${TIMEOUT_S}" -gt "${C_WAIT_REMOTE_MARGIN}" ]; then
+      WAIT_CUTOFF_S=$(( TIMEOUT_S - C_WAIT_REMOTE_MARGIN ))
+    elif [ "${TIMEOUT_S}" -gt 1 ]; then
+      WAIT_CUTOFF_S=$(( TIMEOUT_S - 1 )); WAIT_GRACE_S="1"
+    else
+      WAIT_GRACE_S="1"
+    fi
+  fi
+  local DEADLINE_F="" CLOSE_DEADLINE_F="" LOOP_KILL_GRACE="" CLOSE_KILL_GRACE=""
+  read -r DEADLINE_F CLOSE_DEADLINE_F LOOP_KILL_GRACE CLOSE_KILL_GRACE <<EOF_DL
+$("${C_PY}" -I -B -c 'import sys, time; cut, gr = int(sys.argv[1]), max(1, int(sys.argv[2])); now, cg = time.time(), (0.5 if gr >= 2 else 0.2); print("%.6f %.6f %.2f %.2f" % (now + cut, now + cut + gr - cg, max(0.5, gr / 2.0), cg))' "${WAIT_CUTOFF_S}" "${WAIT_GRACE_S}")
+EOF_DL
+  [ -n "${DEADLINE_F}" ] || die 2 "无法初始化等待截止时间"
+
+  read -r -d '' PY_WD <<'EOT'
+import os, shutil, signal, subprocess, sys, time
+dl, grace, cmd = float(sys.argv[1]), max(0.1, float(sys.argv[2])), sys.argv[3:]
+got = []
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(s, lambda n, f: got.append(n))
+rem = dl - time.time()
+if rem <= 0: sys.exit(124)
+if cmd[:1] == ["--sleep"]:
+    end = time.monotonic() + min(max(0.0, float(cmd[1]) if len(cmd) > 1 else 0.0), rem)
+    while not got and time.monotonic() < end:
+        time.sleep(min(0.2, max(0.0, end - time.monotonic())))
+    sys.exit(128 + got[0] if got else (124 if dl - time.time() <= 0.01 else 0))
+# 保持与 wait 同进程组（不 start_new_session），避免外层整组 SIGKILL 遗留卡住的 orca 孙进程
+try: p = subprocess.Popen(cmd)
+except OSError: sys.exit(1)
+ps_bin = shutil.which("ps") or ("/bin/ps" if os.path.exists("/bin/ps") else "/usr/bin/ps")
+me = os.getpid()
+def scan(roots):
+    kids, live = {}, set()
+    try: out = subprocess.check_output([ps_bin, "-eo", "pid=,ppid=,stat="], text=True, stderr=subprocess.DEVNULL)
+    except Exception: return ({p.pid} if p.poll() is None else set()) - {me}
+    for ln in out.splitlines():
+        sp = ln.split()
+        if len(sp) >= 3 and sp[0].isdigit() and sp[1].isdigit():
+            pid, ppid = int(sp[0]), int(sp[1])
+            kids.setdefault(ppid, []).append(pid)
+            if not sp[2].startswith("Z"): live.add(pid)
+    res, st = set(roots) - {me}, list(roots)
+    while st:
+        cur = st.pop()
+        for ch in kids.get(cur, ()):
+            if ch not in res and ch != me:
+                res.add(ch); st.append(ch)
+    return res & live
+def kill_tree():
+    tracked = scan({p.pid})
+    for pid in tracked:
+        try: os.kill(pid, signal.SIGTERM)
+        except OSError: pass
+    end = time.monotonic() + grace
+    while tracked and time.monotonic() < end:
+        time.sleep(0.05)
+        p.poll()
+        tracked = scan(tracked)
+    p.poll()
+    tracked = scan(tracked)
+    if tracked:
+        stopped = set()
+        for _ in range(5):
+            for pid in tracked - stopped:
+                try: os.kill(pid, signal.SIGSTOP); stopped.add(pid)
+                except OSError: pass
+            nxt = scan(tracked)
+            if nxt <= tracked: break
+            tracked = nxt
+        for pid in tracked | stopped:
+            try: os.kill(pid, signal.SIGKILL)
+            except OSError: pass
+    try: p.wait(timeout=1)
+    except subprocess.TimeoutExpired: pass
+end_m, rc = time.monotonic() + rem, None
+while rc is None and not got:
+    left = end_m - time.monotonic()
+    if left <= 0:
+        kill_tree(); sys.exit(124)
+    try: rc = p.wait(timeout=min(0.2, left))
+    except subprocess.TimeoutExpired: pass
+if got:
+    kill_tree(); sys.exit(128 + got[0])
+# 子进程自身非零或被信号结束一律归为 1，绝不与看门狗超时（124）或看门狗收到信号（129/130/143）混淆
+sys.exit(0 if rc == 0 else 1)
+EOT
+  wait_run_bounded() { local dl="$1" gr="$2"; shift 2; "${C_PY}" -I -B -c "${PY_WD}" "${dl}" "${gr}" "$@"; }
+
   if [ "${HAS_SNAPSHOT}" != 1 ] || [ -z "${REMOTE}" ]; then
     printf 'NOTE: 缺少快照，只能等严格标记或超时（远端已有同名分支不算完成）\n' >&2
   fi
@@ -2871,10 +2975,13 @@ for raw_path in p.stdout.split(b"\x00"):
     ACT="unknown"; RESIDUE="0"; ALERT="none"; SHELL="0"; FRAME="-"
     # 1. 有会话 id 时先读 orca agent read（只做严格判定与信任弹窗：它没有「这一轮是否结束」的字段可依）
     # 本机无头模式不读终端画面与会话记录，只认任务目录里的结构化状态摘要（见 3a）。
-    local used_agent=0
-    if [ -z "${SESSION_ID}" ] && [ "${HL_LOCAL}" != 1 ]; then
+    local used_agent=0 orc_rc=0
+    if [ -z "${SESSION_ID}" ] && [ "${HL_LOCAL}" != 1 ] && [ "${WD_EXPIRED}" != 1 ]; then
       local alist=""
-      if alist=$("${C_ORCA}" agent list --json 2>/dev/null); then
+      orc_rc=0
+      alist=$(wait_run_bounded "${DEADLINE_F}" "${LOOP_KILL_GRACE}" "${C_ORCA}" agent list --json 2>/dev/null) || orc_rc=$?
+      case "${orc_rc}" in 124) WD_EXPIRED=1 ;; 129|130|143) exit "${orc_rc}" ;; esac
+      if [ "${orc_rc}" = 0 ]; then
         local sid=""
         if sid=$(printf '%s' "${alist}" | "${C_PY}" -I -B -c "${PY_WAIT}" find_session "${HANDLE}" "${TASK}" 2>/dev/null); then
           if [ -n "${sid}" ]; then
@@ -2884,9 +2991,12 @@ for raw_path in p.stdout.split(b"\x00"):
       fi
     fi
 
-    if [ -n "${SESSION_ID}" ] && [ "${HL_LOCAL}" != 1 ]; then
+    if [ -n "${SESSION_ID}" ] && [ "${HL_LOCAL}" != 1 ] && [ "${WD_EXPIRED}" != 1 ]; then
       local aread=""
-      if aread=$("${C_ORCA}" agent read "${SESSION_ID}" --json 2>/dev/null); then
+      orc_rc=0
+      aread=$(wait_run_bounded "${DEADLINE_F}" "${LOOP_KILL_GRACE}" "${C_ORCA}" agent read "${SESSION_ID}" --json 2>/dev/null) || orc_rc=$?
+      case "${orc_rc}" in 124) WD_EXPIRED=1 ;; 129|130|143) exit "${orc_rc}" ;; esac
+      if [ "${orc_rc}" = 0 ]; then
         local astate=""
         if astate=$(printf '%s' "${aread}" | _AW_KEY_SENT="${WAIT_KEY_SENT}" _AW_SECRET_RE="${WAIT_SECRET_RE}" "${C_PY}" -I -B -c "${PY_WAIT}" parse_agent_read "${DONE_MARKER}" "${TMP_W}/last.txt" "${BRANCH}" "" "" 2>/dev/null); then
           READ_STATE="${astate}"
@@ -2897,11 +3007,14 @@ for raw_path in p.stdout.split(b"\x00"):
 
     # 2. 会话读取未判出结果时一律读当前画面：严格判定（无会话时）、这一轮是否结束、标记残留、早退字样。
     #    会话读取走通时画面另存一份，输出文件仍取会话记录。
-    if [ "${READ_STATE}" = "running" ] && [ "${HL_LOCAL}" != 1 ]; then
+    if [ "${READ_STATE}" = "running" ] && [ "${HL_LOCAL}" != 1 ] && [ "${WD_EXPIRED}" != 1 ]; then
       SCREEN_FILE="${TMP_W}/last.txt"
       [ "${used_agent}" = 0 ] || SCREEN_FILE="${TMP_W}/screen.txt"
       local tread="" tout=""
-      if tread=$("${C_ORCA}" terminal read --terminal "${HANDLE}" --screen --limit 40 --json 2>/dev/null); then
+      orc_rc=0
+      tread=$(wait_run_bounded "${DEADLINE_F}" "${LOOP_KILL_GRACE}" "${C_ORCA}" terminal read --terminal "${HANDLE}" --screen --limit 40 --json 2>/dev/null) || orc_rc=$?
+      case "${orc_rc}" in 124) WD_EXPIRED=1 ;; 129|130|143) exit "${orc_rc}" ;; esac
+      if [ "${orc_rc}" = 0 ]; then
         tout=$(printf '%s' "${tread}" | _AW_KEY_SENT="${WAIT_KEY_SENT}" _AW_SECRET_RE="${WAIT_SECRET_RE}" "${C_PY}" -I -B -c "${PY_WAIT}" parse_term_read "${DONE_MARKER}" "${SCREEN_FILE}" "${BRANCH}" "" "" "${C_LIMIT_PHRASES}" "${C_FATAL_PHRASES}" 2>/dev/null) || tout=""
         local t_state="running"
         read -r t_state ACT RESIDUE ALERT SHELL FRAME <<EOF_T
@@ -2918,7 +3031,7 @@ EOF_T
     #     SUCCESS 且退出 0 才进入既有收尾（提问文件、允许写入清单、推送）；WAITING / ERROR / 其他一律不推送、立即失败。
     #     结果 JSON 的 denied_actions 为非空列表时（即使 SUCCESS 且退出 0）按 DENIED 立即失败（退出码 22），不推送、不转人工。
     #     先读摘要再取分支尖（摘要出现时 agy 已退出），收尾只推这一个已核对的提交；结果 JSON 的 result 字段作为 --out 回复。
-    if [ "${HL_LOCAL}" = 1 ] && [ -f "${TASK_DIR}/headless-status.json" ]; then
+    if [ "${WHERE}" = "local" ] && [ -n "${TASK_DIR}" ] && [ -f "${TASK_DIR}/headless-status.json" ] && [ ! -L "${TASK_DIR}/headless-status.json" ]; then
       local hl_status="" hl_rc="" hl_denied=""
       read -r hl_status hl_rc hl_denied <<EOF_HL
 $(_AW_SECRET_RE="${WAIT_SECRET_RE}" "${C_PY}" -I -B -c '
@@ -2962,6 +3075,7 @@ if isinstance(res, str):
 print(st, rc, ",".join(den) or "-")
 ' "${TASK_DIR}/headless-status.json" "${TASK_DIR}/headless-result.json" "${TMP_W}/last.txt" "${PY_WAIT}" 2>/dev/null)
 EOF_HL
+      SCREEN_FILE="${TMP_W}/last.txt"
       [ -n "${hl_denied}" ] || hl_denied="-"
       if [ "${hl_denied}" != "-" ]; then
         printf 'headless status=%s exit=%s denied_actions=%s\n' "${hl_status:-UNREADABLE}" "${hl_rc:--1}" "${hl_denied}" >&2
@@ -2980,7 +3094,9 @@ EOF_HL
     fi
 
     # 3. 相对此次派发快照的远端新提交
-    query_branch_sha
+    if [ "${WD_EXPIRED}" != 1 ] || [ "${WHERE}" = "local" ]; then
+      query_branch_sha
+    fi
     SHORT_SHA="-"
     NEW_COMMIT=0
     if [ -n "${CUR_SHA}" ] && [ "${CUR_SHA}" != "${BEFORE_SHA}" ]; then
@@ -3003,6 +3119,10 @@ EOF_HL
         leave_for_human 20 "需要人工介入" "代理在提问，等待回答：克隆目录 ${CLONE_DIR} 里有 ${C_ASK_FILE}（${HL_FAIL_WHY}）"
       fi
       leave_for_human "${HL_FAIL_RC}" "${HL_FAIL_LABEL}" "${HL_FAIL_WHY}"
+    fi
+    # 看门狗已到期且未命中无头完成/失败摘要：跳出循环走超时清理并返回 124。
+    if [ "${WD_EXPIRED}" = 1 ] && [ "${READ_STATE}" != "done" ]; then
+      break
     fi
 
     if [ "${READ_STATE}" = "trust" ]; then
@@ -3121,6 +3241,9 @@ EOF_HL
         exit 0
       fi
     fi
+    if [ "${WD_EXPIRED}" = 1 ]; then
+      break
+    fi
 
     NOW_TS=$(date +%s)
 
@@ -3175,25 +3298,27 @@ EOF_HL
     fi
 
     ELAPSED=$(( NOW_TS - START_TS ))
-    if [ "${ELAPSED}" -ge "${TIMEOUT_S}" ]; then
-      STATE="timeout"
-      write_final_out
-      close_and_cleanup
-      local v_msg=""
-      if ! v_msg=$(verify_cloud_refs_scope); then
-        fail_ref_scope_violation "${v_msg}"
-      fi
-      wait_cloud_register --event timeout
-      wait_board_sync "卡住" "超时（${TIMEOUT_S}s）" "等待超时（${TIMEOUT_S}s），分支 ${BRANCH}，终端 ${HANDLE}"
-      notify_once "超时" "${SHORT_SHA}"
-      [ "${WHERE}" != "local" ] || printf 'NOTE: 未推送，克隆目录 %s 保留\n' "${CLONE_DIR}" >&2
-      die 124 "等待 Agy 任务 ${TASK} 超时（${TIMEOUT_S}s）"
-    fi
-
-    if [ "${POLL_S}" -gt 0 ]; then
-      sleep "${POLL_S}"
-    fi
+    local sl_rc=0
+    wait_run_bounded "${DEADLINE_F}" "${LOOP_KILL_GRACE}" --sleep "${POLL_S}" || sl_rc=$?
+    case "${sl_rc}" in
+      0) ;;
+      124) WD_EXPIRED=1; continue ;;
+      129|130|143) exit "${sl_rc}" ;;
+    esac
   done
+
+  STATE="timeout"
+  write_final_out
+  close_and_cleanup 1
+  local v_msg=""
+  if ! v_msg=$(verify_cloud_refs_scope); then
+    fail_ref_scope_violation "${v_msg}"
+  fi
+  wait_cloud_register --event timeout
+  wait_board_sync "卡住" "超时（${TIMEOUT_S}s）" "等待超时（${TIMEOUT_S}s），分支 ${BRANCH}，终端 ${HANDLE}"
+  notify_once "超时" "${SHORT_SHA}"
+  [ "${WHERE}" != "local" ] || printf 'NOTE: 未推送，克隆目录 %s 保留\n' "${CLONE_DIR}" >&2
+  die 124 "等待 Agy 任务 ${TASK} 超时（${TIMEOUT_S}s）"
 }
 
 # 若首参为 wait 或 quota，进入子动作（先校验子命令参数，带 --host 时再转发，不涉及任务书）
