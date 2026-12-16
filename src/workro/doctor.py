@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from . import keyallow
+from . import lane_probe
 from . import orca_remote
 from . import readings
 from . import route
@@ -415,6 +416,54 @@ def _check_gateway_catalog(
     return findings
 
 
+def _check_lane_probes(
+    *,
+    config_dir: Optional[Union[str, Path]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    probe_runner: Optional[Any] = None,
+    probe_timeout: float = lane_probe.DEFAULT_PROBE_TIMEOUT_S,
+    probe_key_paths: Optional[Mapping[str, Any]] = None,
+) -> Tuple[List[Dict[str, str]], Dict[str, Any]]:
+    report = lane_probe.probe_lanes(
+        config_dir=config_dir,
+        env=env,
+        apply=False,
+        runner=probe_runner,
+        timeout_s=probe_timeout,
+        key_paths=probe_key_paths,
+    )
+    findings: List[Dict[str, str]] = []
+    for row in report.get("results", ()):
+        if row.get("skipped"):
+            continue
+        lane_id = row.get("lane_id", "")
+        agent = row.get("agent", "")
+        placement = row.get("placement", "")
+        prev = row.get("previous_status", "")
+        reason = row.get("probe_reason", "probe_failed")
+        probed_at = row.get("probed_at", "")
+        if not row.get("ok"):
+            severity = "error" if prev == "live" else "warn"
+            findings.append(
+                _finding(
+                    "lane_probe_failed",
+                    severity,
+                    f"lane {lane_id} ({agent} on {placement}) failed probe: "
+                    f"{reason} (probed_at={probed_at}, current_status={prev})",
+                )
+            )
+        elif prev == "stopped":
+            findings.append(
+                _finding(
+                    "lane_probe_recovered",
+                    "warn",
+                    f"lane {lane_id} ({agent} on {placement}) passed probe and can recover "
+                    f"from stopped to live (probed_at={probed_at})",
+                )
+            )
+    return findings, report
+
+
 def run_doctor(
     *,
     config_dir: Optional[Union[str, Path]] = None,
@@ -422,6 +471,10 @@ def run_doctor(
     check_gateway: bool = False,
     gateway_runner: Optional[readings.RunCmdFn] = None,
     gateway_timeout: float = keyallow.DEFAULT_GATEWAY_TIMEOUT_S,
+    probe: bool = False,
+    probe_runner: Optional[Any] = None,
+    probe_timeout: float = lane_probe.DEFAULT_PROBE_TIMEOUT_S,
+    probe_key_paths: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run read-only config health checks and return `{ok, findings}`."""
     config = load_doctor_config(config_dir=config_dir, env=env)
@@ -448,10 +501,23 @@ def run_doctor(
                 gateway_timeout=gateway_timeout,
             )
         )
+    probe_report: Optional[Dict[str, Any]] = None
+    if probe:
+        probe_findings, probe_report = _check_lane_probes(
+            config_dir=config_dir,
+            env=env,
+            probe_runner=probe_runner,
+            probe_timeout=probe_timeout,
+            probe_key_paths=probe_key_paths,
+        )
+        findings.extend(probe_findings)
 
     sorted_findings = _sort_findings(findings)
     has_error = any(item["severity"] == "error" for item in sorted_findings)
-    return {"ok": not has_error, "findings": sorted_findings}
+    result: Dict[str, Any] = {"ok": not has_error, "findings": sorted_findings}
+    if probe_report is not None:
+        result["probe"] = probe_report
+    return result
 
 
 def _read_regular(path: Path) -> bytes:
