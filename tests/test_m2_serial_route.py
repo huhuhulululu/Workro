@@ -311,7 +311,7 @@ class _GateLock:
             return True
         with self._meta:
             self.contended = True
-        tmp = self._release_flag.with_name(f".{self._release_flag.name}.gate.tmp")
+        tmp = self._release_flag.with_name(f".{self._release_flag.name}.{threading.get_ident()}.gate.tmp")
         tmp.write_text("contended\n", encoding="utf-8")
         os.replace(tmp, self._release_flag)
         acquired = self._inner.acquire(*args, **kwargs)
@@ -742,6 +742,198 @@ class SerialBatchRouteTests(unittest.TestCase):
         self.assertEqual(gate_lock.acquire_count, 2)
         self.assertEqual(gate_lock.release_count, 2)
         self.assertFalse(raw_lock.locked())
+
+    def _run_capacity_refusal_case(
+        self,
+        *,
+        run_id: str,
+        timeout_s: float,
+        refuse_at: float,
+        route_cap_once: bool = False,
+        dispatch_cap_once: bool = True,
+    ) -> tuple[int, str, list[str], list[float], list[bool], list[tuple[str, bool]], bool]:
+        self._write_stubs()
+        driver_ns = self._load_driver()
+        raw_lock = driver_ns.get("_batch_route_lock")
+        self.assertIsNotNone(raw_lock, "expected process-wide _batch_route_lock in bin/workro-run")
+        assert raw_lock is not None
+
+        clock = [0.0]
+        sleeps: list[float] = []
+        lock_held_during_sleep: list[bool] = []
+        lock_held_on_steps: list[tuple[str, bool]] = []
+        steps: list[str] = []
+        route_calls = [0]
+        dispatch_calls = [0]
+
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        def fake_sleep(seconds: float) -> None:
+            lock_held_during_sleep.append(raw_lock.locked())
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        def fake_sh(cmd, env, cwd=None, timeout=None):
+            step = cmd[3]
+            if step in ("intake-handover", "plan"):
+                return subprocess.CompletedProcess(cmd, 0, '{"ok":true}', "")
+            if step == "next":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps({"claimable": True, "node": env["WORKRO_NEXT_NODE"], "attempt": 1}),
+                    "",
+                )
+            if step == "route":
+                steps.append("route")
+                lock_held_on_steps.append(("route", raw_lock.locked()))
+                route_calls[0] += 1
+                if route_cap_once and route_calls[0] == 1:
+                    clock[0] = refuse_at
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        json.dumps({
+                            "routed": False,
+                            "reason": "no_legal_candidate",
+                            "excluded": [{"cand": "lane-a/m1", "reason": "plane_inflight_cap"}],
+                        }),
+                        "",
+                    )
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps({"routed": True, "decision": {"placement": "remote-a", "lane_id": "lane-a"}}),
+                    "",
+                )
+            if step == "dispatch":
+                steps.append("dispatch")
+                lock_held_on_steps.append(("dispatch", raw_lock.locked()))
+                dispatch_calls[0] += 1
+                if dispatch_cap_once and dispatch_calls[0] == 1:
+                    clock[0] = refuse_at
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        json.dumps({
+                            "dispatched": False,
+                            "dispatch_outcome": "refused",
+                            "reason": "workro_inflight_cap",
+                        }),
+                        "",
+                    )
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps({"dispatched": True, "status": "submitted", "dispatch_id": f"ctx_{run_id}"}),
+                    "",
+                )
+            if step == "collect":
+                steps.append("collect")
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    json.dumps({"status": "failed", "reason": "fixture_stop_after_submit"}),
+                    "",
+                )
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        spec = self.tmp / f"{run_id}-spec-0.json"
+        spec.write_text(
+            json.dumps({
+                "task_file": self.task_file.name,
+                "title": f"capacity case {run_id}",
+                "allowed_files": ["file-0.txt"],
+                "verify": ["true"],
+            }),
+            encoding="utf-8",
+        )
+        argv = [
+            "--repo", REPO_KEY,
+            "--data-level", "normal",
+            "--config-dir", str(self.cfg_dir),
+            "--state-dir", str(self.state_dir / run_id),
+            "--run-id", run_id,
+            "--base-sha", self.base_sha,
+            "--poll-interval", "0.01",
+            "--timeout", str(timeout_s),
+            "--scope-check-off",
+            "--task-spec", str(spec),
+        ]
+        preflight = lambda *_a, **_kw: (
+            "orca",
+            "git",
+            str(self.repo_dir),
+            (self.tmp / "remote.git").as_uri(),
+            ["true"],
+            None,
+            None,
+        )
+        with patch.dict(driver_ns, {"sh": fake_sh, "preflight": preflight}):
+            with patch.object(driver_ns["time"], "monotonic", fake_monotonic), patch.object(
+                driver_ns["time"], "sleep", fake_sleep
+            ):
+                rc, _out, err = self._run_in_process(driver_ns, argv)
+        return rc, err, steps, sleeps, lock_held_during_sleep, lock_held_on_steps, raw_lock.locked()
+
+    def test_batch_capacity_refusal_exhausting_deadline_fails_without_reroute(self) -> None:
+        cases = (
+            ("m2capexp1", 2.0, 1.90, 0.10),
+            ("m2capexp2", 0.1, 0.0, 0.10),
+        )
+        for run_id, timeout_s, refuse_at, expected_sleep in cases:
+            with self.subTest(run_id=run_id, timeout_s=timeout_s, refuse_at=refuse_at):
+                rc, err, steps, sleeps, held_during_sleep, held_on_steps, locked_after = (
+                    self._run_capacity_refusal_case(
+                        run_id=run_id,
+                        timeout_s=timeout_s,
+                        refuse_at=refuse_at,
+                    )
+                )
+                self.assertEqual(rc, 1, err)
+                self.assertIn("workro_inflight_cap", err)
+                self.assertEqual(steps, ["route", "dispatch"], err)
+                self.assertEqual(len(sleeps), 1, sleeps)
+                self.assertAlmostEqual(sleeps[0], expected_sleep, places=6)
+                self.assertEqual(held_during_sleep, [False])
+                self.assertEqual(held_on_steps, [("route", True), ("dispatch", True)])
+                self.assertFalse(locked_after)
+
+    def test_batch_capacity_refusal_before_deadline_releases_lock_and_reroutes(self) -> None:
+        rc, err, steps, sleeps, held_during_sleep, held_on_steps, locked_after = self._run_capacity_refusal_case(
+            run_id="m2capok",
+            timeout_s=2.0,
+            refuse_at=0.0,
+        )
+        self.assertEqual(rc, 1, err)
+        self.assertIn("fixture_stop_after_submit", err)
+        self.assertEqual(steps, ["route", "dispatch", "route", "dispatch", "collect"])
+        self.assertEqual(len(sleeps), 1, sleeps)
+        self.assertAlmostEqual(sleeps[0], 0.25, places=6)
+        self.assertEqual(held_during_sleep, [False])
+        self.assertEqual(
+            held_on_steps,
+            [("route", True), ("dispatch", True), ("route", True), ("dispatch", True)],
+        )
+        self.assertFalse(locked_after)
+
+    def test_batch_route_capacity_wait_releases_lock_during_sleep(self) -> None:
+        rc, err, steps, sleeps, held_during_sleep, held_on_steps, locked_after = self._run_capacity_refusal_case(
+            run_id="m2rtcap",
+            timeout_s=2.0,
+            refuse_at=0.0,
+            route_cap_once=True,
+            dispatch_cap_once=False,
+        )
+        self.assertEqual(rc, 1, err)
+        self.assertIn("fixture_stop_after_submit", err)
+        self.assertEqual(steps, ["route", "route", "dispatch", "collect"])
+        self.assertEqual(len(sleeps), 1, sleeps)
+        self.assertAlmostEqual(sleeps[0], 0.25, places=6)
+        self.assertEqual(held_during_sleep, [False])
+        self.assertEqual(held_on_steps, [("route", True), ("route", True), ("dispatch", True)])
+        self.assertFalse(locked_after)
 
 
 if __name__ == "__main__":

@@ -33,7 +33,7 @@ def run_ok(cmd: list[str], env: dict[str, str], step: str, next_cmd: str, cwd: s
     p = sh(cmd, env, cwd=cwd, timeout=timeout)
     if p.returncode != 0: fail(f"{step} failed: {_git_err(p)}", next_cmd, p.returncode)
     return p.stdout
-def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False, reroute_on_cap=False, review=False, resume=None) -> dict:
+def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False, reroute_on_cap=False, review=False, resume=None, wait_lock=None) -> dict:
     deadline, started = time.monotonic() + capacity_wait, False
     cap = lambda r: isinstance(r, str) and r in ("plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap")
     while True:
@@ -49,9 +49,12 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         neutral = any(cap(r) for r in ex)
         waitable = (isinstance(reason, str) and reason in ("ledger_submitted_saturated", "workro_inflight_cap")) or (reason == "no_legal_candidate" and neutral) or (isinstance(reason, str) and reason not in ("no_legal_candidate", "all_lanes_failed") and all(isinstance(r, str) for r in ex) and any(r == "local_capacity" for r in ex))
         if not (p.returncode and capacity_wait and waitable and time.monotonic() < deadline): break
-        if reroute_on_cap and reason == "workro_inflight_cap" and doc.get("dispatch_outcome") == "refused": return doc
         remaining = review_time_left()
-        time.sleep(min(0.25, max(0, deadline - time.monotonic()), remaining if remaining is not None else 0.25))
+        if wait_lock is not None: wait_lock.release()
+        try: time.sleep(min(0.25, max(0, deadline - time.monotonic()), remaining if remaining is not None else 0.25))
+        finally:
+            if wait_lock is not None: wait_lock.acquire()
+        if reroute_on_cap and reason == "workro_inflight_cap" and doc.get("dispatch_outcome") == "refused" and time.monotonic() < deadline: return doc
     if p.returncode != 0:
         detail = dispatch.format_failure_detail(doc, p)
         if "--codex-rewrite" in cmd: raise ReviewNeedsHuman(f"no stronger writer available: {detail}")
@@ -263,13 +266,13 @@ def _run_task(a, raw_argv, batch):
             decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
             overrides = [*(["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if feedback and nid == impl_id else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
             batch_writer = batch and not is_review
-            deadline = time.monotonic() + a.timeout if batch_writer else None
+            lock, deadline = (_batch_route_lock if batch_writer else None), (time.monotonic() + a.timeout if batch_writer else None)
             capacity_left = lambda: max(0, deadline - time.monotonic()) if deadline is not None else (a.timeout if is_review else 0)
             while True:
-                if batch_writer: _batch_route_lock.acquire()
+                if lock is not None: lock.acquire()
                 try:
                     if not decision.get("placement"):
-                        decision = run_json([*base, "route", nid, *(["--placement", impl_pl] if impl_pl is not None else []), *(["--codex-rewrite"] if rewrite else [])], env, cfg_dir, f"route {nid}", st_cmd, capacity_wait=capacity_left()).get("decision") or {}
+                        decision = run_json([*base, "route", nid, *(["--placement", impl_pl] if impl_pl is not None else []), *(["--codex-rewrite"] if rewrite else [])], env, cfg_dir, f"route {nid}", st_cmd, capacity_wait=capacity_left(), wait_lock=lock).get("decision") or {}
                     if rewrite and (accept.normalize_family(decision.get("family")) != "openai" or decision.get("agent") != "codex"): raise ReviewNeedsHuman("no stronger writer available")
                     placement = decision.get("placement")
                     if not isinstance(placement, str) or not placement.strip():
@@ -279,16 +282,13 @@ def _run_task(a, raw_argv, batch):
                         accept.publish_writer_for_review(sub, tip, wbase, wt, repo_path, sd, git_cmd, push_url, push_cred, review_time_left, repo=a.repo, data_level=a.data_level, base_branch=a.base_branch)
                     exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
                     reworking = bool(feedback and nid == impl_id)
-                    disp = run_json([*base, "dispatch", nid, "--spec-file", str(sf), *overrides, *(["--agent", "codex", "--model", decision["model"]] if rewrite else [])], pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd, capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=batch_writer, review=is_review, resume=resume_cmd if reworking else None)
+                    disp = run_json([*base, "dispatch", nid, "--spec-file", str(sf), *overrides, *(["--agent", "codex", "--model", decision["model"]] if rewrite else [])], pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd, capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=batch_writer, review=is_review, resume=resume_cmd if reworking else None, wait_lock=lock)
                 finally:
-                    if batch_writer: _batch_route_lock.release()
+                    if lock is not None: lock.release()
                 # Dispatch atomically checks caps and submits. A capacity refusal lets us read fresh routing state.
                 reason = disp.get("reason")
                 pre_submit_failure = disp.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"
                 if not (pre_submit_failure or (batch_writer and reason == "workro_inflight_cap")): break
-                if not pre_submit_failure:
-                    rem = review_time_left()
-                    time.sleep(min(0.25, capacity_left(), rem if rem is not None else 0.25))
                 decision = {}
         if disp.get("status") == "completed": return placement
         if feedback and nid == impl_id and disp.get("status") == "submitted" and (placement != "local" or (isinstance(disp.get("dispatch_id"), str) and bool(disp["dispatch_id"].strip()))): _task.review_deadline = accept.pause_review_clock(review_state_path, review_state, attempt, a.timeout)
