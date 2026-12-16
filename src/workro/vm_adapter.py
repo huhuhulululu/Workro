@@ -1690,12 +1690,14 @@ def _vm_accept_detail_text(value):
     return " ".join(_VM_ACCEPT_DETAIL_CTRL_RE.sub(" ", value).split())[:VM_ACCEPT_DETAIL_MAX]
 
 
-def run_vm_accept(lease_adapter, task_id, archive, budget, on_submit, *, image=None):
+def run_vm_accept(lease_adapter, task_id, archive, budget, on_submit, *, image=None, breaker=None, now_fn=time.time):
     """Lease and run the fixed verification program, releasing on every exit path.
 
     Returns ``(run, reason, released, detail)`` where ``detail`` keeps the bounded
     lease ``reason`` and run ``error`` diagnostics when present.
     """
+    if breaker is not None and not breaker.check(VM_PLANE, now=int(now_fn())).allow_routing:
+        return None, "vm_plane_breaker_open", False, {}
     deadline = time.monotonic() + budget
     install_signal = threading.current_thread() is threading.main_thread()
 
@@ -1711,6 +1713,9 @@ def run_vm_accept(lease_adapter, task_id, archive, budget, on_submit, *, image=N
             args.extend(["--image", image])
         lease = lease_adapter.acquire(args, timeout=min(lease_adapter.acquire_timeout, budget))
         if lease.status != "leased":
+            raw_rc = getattr(lease, "_raw_rc", None)
+            if breaker is not None and raw_rc is not None:
+                breaker.record_provider_rc(raw_rc, now=int(now_fn()))
             reason = lease.status if lease.status in ("denied", "cooling_down") else reason
         elif not (reason := on_submit()):
             rem = deadline - time.monotonic()
@@ -1733,8 +1738,11 @@ def run_vm_accept(lease_adapter, task_id, archive, budget, on_submit, *, image=N
         finally:
             if install_signal:
                 signal.signal(signal.SIGTERM, previous)
-    if lease is not None and lease.status == "leased" and not released:
-        reason = "vm_release_unconfirmed"
+    if lease is not None and lease.status == "leased":
+        if not released:
+            reason = "vm_release_unconfirmed"
+        elif breaker is not None:
+            breaker.record_provider_rc(0, now=int(now_fn()))
     detail = {}
     if lease is not None and lease.status != "leased" and (text := _vm_accept_detail_text(lease.reason)):
         detail["reason"] = text

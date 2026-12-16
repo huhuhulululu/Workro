@@ -805,6 +805,12 @@ def _vm_accept_error(detail):
 
 
 _VM_UNCONFIRMED_REASONS = ("vm_acquire_unconfirmed", "vm_release_unconfirmed")
+_VM_ACCEPT_PLACEMENTS = frozenset({"vm_pro", "vm_free"})
+
+
+def _is_vm_accept_lane(lane: Mapping[str, Any]) -> bool:
+    return (lane.get("placement") in _VM_ACCEPT_PLACEMENTS
+            and route._vm_accept_lane(dict(lane, placement="vm_pro")))
 
 
 def _vm_accept_reason(reason, error):
@@ -854,10 +860,15 @@ def _vm_accept_egress(ctx, record, lane):
         return "data_level_local_only"
     error, stage = route._resolve_stage_constraint(projected, lanes)
     current_lane = next((row for row in lanes["lanes"] if row["id"] == lane["id"]), {})
-    if not route._vm_accept_lane(current_lane):
+    if not _is_vm_accept_lane(current_lane) or current_lane.get("placement") != lane.get("placement"):
         return "invalid_vm_accept_lane"
-    return error or route._placement_rule_reason(current_lane, restricted=False, constraint=stage,
-                                                  node_type="vm_accept", orca_remote_cfg=None)
+    if error:
+        return error
+    reason = route._placement_rule_reason(current_lane, restricted=False, constraint=stage,
+                                          node_type="vm_accept", orca_remote_cfg=None)
+    if reason == "vm_accept_requires_vm_pro" and current_lane.get("placement") in _VM_ACCEPT_PLACEMENTS:
+        return None
+    return reason
 
 
 def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_record, timeout_s, now, unlock):
@@ -875,14 +886,16 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
     if error or not route._valid_lanes_config(doc):
         return _refuse_dispatch("invalid_lanes_config")
     lane = next((row for row in doc["lanes"] if row["id"] == consumed["lane"]), {})
-    if not route._vm_accept_lane(lane) or route._lane_not_live(lane) or consumed["agent"] != lane["agent"]:
+    if (not _is_vm_accept_lane(lane) or route._lane_not_live(lane)
+            or consumed["agent"] != lane["agent"] or consumed["placement"] != lane["placement"]):
         return _refuse_dispatch("invalid_vm_accept_lane")
+    lane_placement = lane["placement"]
     if error := plane_status.dispatch_block(events, route_ev, exec_local._resolve_now(now), ledger.state_dir):
         return _refuse_dispatch(error)
     total_cap, placement_caps, lane_caps, error = _load_all_inflight_caps()
     if error:
         return _refuse_dispatch(error)
-    if _inflight_cap_exceeded(events, "vm_pro", total_cap, placement_caps, consumed["lane"], lane_caps):
+    if _inflight_cap_exceeded(events, lane_placement, total_cap, placement_caps, consumed["lane"], lane_caps):
         return _refuse_dispatch("workro_inflight_cap")
     inflight, _ = _resolve_inflight_entries(events)
     if unresolved_write_ahead(events, node["id"]) or any(row["node"] == node["id"] for row in inflight):
@@ -901,7 +914,7 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
     if not vm_adapter.valid_vm_verify_commands(commands) or any(exec_local._contains_secret_shape(cmd) for cmd in commands):
         return _refuse_dispatch("invalid_verify_commands")
     state = ctx["state"]
-    identity = dict(node=node["id"], graph=ctx["task_id"], node_type="vm_accept", placement="vm_pro",
+    identity = dict(node=node["id"], graph=ctx["task_id"], node_type="vm_accept", placement=lane_placement,
                     lane=lane["id"], agent=lane["agent"], attempt=state["attempt"], fence=state["fence"], repo=repo, sha=sha,
                     plan_digest=digest)
 
@@ -933,7 +946,7 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
             total_cap, placement_caps, lane_caps, error = _load_all_inflight_caps()
             if error:
                 return error
-            if _inflight_cap_exceeded(fresh, "vm_pro", total_cap, placement_caps, consumed["lane"], lane_caps):
+            if _inflight_cap_exceeded(fresh, lane_placement, total_cap, placement_caps, consumed["lane"], lane_caps):
                 return "workro_inflight_cap"
             if error := _vm_accept_egress(ctx, record, lane):
                 return error
@@ -950,6 +963,7 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
             task_id = vm_adapter.build_vm_task_id(node["id"], attempt=state["attempt"], fence=state["fence"])
             lease = vm_adapter.VMLeaseAdapter(env=dict(os.environ, PROVIDER_REPO=repo_path), env_allowlist=vm_adapter.KEYLESS_ENV_ALLOWLIST)
             lease._validated_entry()
+            breaker = vm_adapter.VMPlaneBreaker(state_base=ledger.state_dir)
         except (ValueError, OSError) as exc:
             reason = str(exc) if str(exc) in {"invalid_vm_repo", "invalid_vm_sha", "invalid_verify_commands"} else "vm_entry_failed"
             return _refuse_dispatch(reason)
@@ -958,7 +972,10 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
         ledger.append(event("claim", state="write_ahead", status="write_ahead", reason="vm_acquire"))
         # Never hold the global ledger lock while a VM is acquired or provisioned.
         unlock()
-        run, reason, _, detail = vm_adapter.run_vm_accept(lease, task_id, archive, budget, on_submit, image=image)
+        run, reason, _, detail = vm_adapter.run_vm_accept(
+            lease, task_id, archive, budget, on_submit, image=image,
+            breaker=breaker, now_fn=lambda: exec_local._resolve_now(now),
+        )
     error = _vm_accept_error(detail)
     extra = {"error": error} if error else {}
     with ledger.exclusive_lock():
@@ -1037,7 +1054,9 @@ def dispatch_node(
         if route_err or consumed is None or route_ev is None: return _refuse_dispatch(route_err or "missing_route")
         if pl_check_err := _check_dispatch_placement(consumed, placement_constraint): return _refuse_dispatch(pl_check_err)
         exec_lane, target_placement = consumed["lane"], consumed["placement"]
-        if reason := route.vm_placement_refusal(target_placement, node_type): return _refuse_dispatch(reason)
+        if reason := (None if model_free and target_placement in _VM_ACCEPT_PLACEMENTS
+                      else route.vm_placement_refusal(target_placement, node_type)):
+            return _refuse_dispatch(reason)
         initial_fence, initial_attempt, initial_events = state["fence"], state["attempt"], ctx["events"]
         if exec_lane in failed_lanes(initial_events, node_id, initial_attempt, fence=initial_fence): return _refuse_dispatch("lane_already_failed", failure_class="pre_submit_failure")
         if model_free:
@@ -1413,7 +1432,8 @@ def drive_vm_accept(spec_entry, dag, batch, a, history, run_json):
     if not any(event.get("node") == node and event["type"] == "claim" for event in events):
         claim = run_json([*base, "next"], dict(env, WORKRO_NEXT_NODE=node), cfg_dir, f"next {node}", status)
         if claim.get("node") != node: raise ValueError(f"next did not claim {node}")
-    placement = ["--placement", spec.get("placement_constraint", "vm_pro")]
+    raw_placement = spec.get("placement_constraint")
+    placement = ["--placement", "vm_pro" if raw_placement is None else raw_placement]
     run_json([*base, "route", node, *placement], env, cfg_dir, f"route {node}", status, capacity_wait=a.timeout)
     run_json([*base, "dispatch", node, "--spec-file", str(path), *placement, "--timeout-s", str(a.timeout)],
              env, cfg_dir, f"dispatch {node}", status, capacity_wait=a.timeout)
