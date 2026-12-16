@@ -74,7 +74,6 @@ def run_policy_document(cfg_dir, repo, verify):
             fail("preflight: invalid accept-policy.json repository mapping")
         entry.update(repo=repo, verify_commands=verify)
     return ap
-
 def policy_commands(doc, repo):
     _, error, _ = accept._extract_trusted_verify_commands(doc, expected_repo=repo)
     if error == "missing_verify_commands" or error == "missing_repo_policy":
@@ -83,8 +82,6 @@ def policy_commands(doc, repo):
         fail(f"preflight: invalid accept policy for {repo}: {error}")
     entry = doc if "verify_commands" in doc else doc["repos"][repo]
     return entry["verify_commands"]
-
-
 def pin_run_policy(history, run_dir, cfg_dir, repo, verify):
     directory = run_dir / "accept"
     path, digest_path = directory / "accept-policy.json", directory / "sha256"
@@ -111,8 +108,6 @@ def pin_run_policy(history, run_dir, cfg_dir, repo, verify):
         if verify and commands != verify:
             raise ValueError("--verify disagrees with the pinned accept policy for this run")
     return path, digest, commands
-
-
 def review_needs_human(reason: str) -> None:
     try: write_json(_task.review_state_path, {**_task.review_state, "status": "needs_human", "escalation": "needs_human", "reason": reason})
     except OSError: print("workro-run: could not persist the review stop", file=sys.stderr)
@@ -176,7 +171,7 @@ def _run_task(a, raw_argv, batch):
     _task.review_status_cmd = fmt_cmd(st_cmd, cfg_dir)
     review_state_path = _task.review_state_path = run_dir / "review-state.json"
     review_state = _task.review_state = accept.load_review_state(review_state_path)
-    _task.review_deadline = accept.resume_review(review_state, REVIEW_BUDGET_S)
+    _task.review_deadline = accept.reconcile_review_clock(review_state_path, review_state, REVIEW_BUDGET_S, sd, impl_id)
     review_time_left()
     orca_cmd, git_cmd, repo_path, push_url, verify, push_cred, _ = preflight(cfg_dir, a.repo, a.verify, env, retry_failed=bool(a.run_id and a.retry_failed), placement=a.implement_placement, data_level=a.data_level, risk=a.risk, estimate=a.est_lines, owned_files=a.allowed_file)
     if getattr(a, "checkout", None) is not None and Path(repo_path) != a.checkout:
@@ -235,6 +230,8 @@ def _run_task(a, raw_argv, batch):
         sub_ev, post_claim, post_sub = (tail[si] if si >= 0 else {}), [e for e in tail if e.get("node") == nid], ([e for e in tail[si + 1:] if e.get("node") == nid] if si >= 0 else [])
         rec_ev = next((e for e in reversed(post_sub) if e.get("type") == "receipt" and (not dispatch.is_before_submit_receipt(e) or scheduler.is_needs_human_receipt(e))), {})
         if rec_ev and scheduler.is_unconfirmed_writer_receipt(rec_ev, sub_ev, following_events=post_sub): fail(f"{nid} writer not confirmed stopped: {rec_ev.get('reason')}", fmt_cmd(st_cmd, cfg_dir))
+        pending_sub = bool(sub_ev) and not rec_ev and not any(e.get("type") in ("release", "reject") for e in post_sub)
+        if nid == impl_id and not pending_sub: _task.review_deadline = accept.resume_review_clock(review_state_path, review_state, REVIEW_BUDGET_S); review_time_left()
         if sub_ev and dispatch.remote_writer_ok(rec_ev, any(e.get("type") == "reject" for e in post_sub)):
             if on_routed: on_routed()
             return dispatch.placement_of(rt_ev, sub_ev)
@@ -244,7 +241,6 @@ def _run_task(a, raw_argv, batch):
             raise MalformedVerdict(f"{nid}: {recorded_reason}")
         if rec_ev and not a.retry_failed and not dispatch.remote_writer_ok(rec_ev, False) and not (is_review and str(rec_ev.get("reason") or "") in dispatch._REVIEW_DEAD_REASONS):
             fail(f"{nid} stopped (exit_code={rec_ev.get('exit_code')}): {rec_ev.get('reason') or rec_ev.get('status')}", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
-        pending_sub = bool(sub_ev) and not rec_ev and not any(e.get("type") in ("release", "reject") for e in post_sub)
         prefailed = any(e.get("type") == "receipt" and e.get("state") == "before_submit_point" for e in post_claim)
         if prefailed and not sub_ev and not a.retry_failed:
             fail(f"{nid} failed before submit", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
@@ -293,8 +289,8 @@ def _run_task(a, raw_argv, batch):
                 pre_submit_failure = disp.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"
                 if not (pre_submit_failure or (batch_writer and reason == "workro_inflight_cap")): break
                 decision = {}
-        if disp.get("status") == "completed":
-            return placement
+        if disp.get("status") == "completed": return placement
+        if feedback and nid == impl_id and disp.get("status") == "submitted" and (placement != "local" or (isinstance(disp.get("dispatch_id"), str) and bool(disp["dispatch_id"].strip()))): _task.review_deadline = accept.pause_review_clock(review_state_path, review_state, attempt, a.timeout)
         if placement != "local":
             if disp.get("status") != "submitted":
                 fail(f"non-local placement {placement!r} did not complete during dispatch", fmt_cmd(st_cmd, cfg_dir))
@@ -309,11 +305,13 @@ def _run_task(a, raw_argv, batch):
             if col.get("status") == "needs_human" and col.get("exit_code") == 20 and (ask := remote_dispatch.latest_ask_lines(ledger.Ledger(sd).read_events(), nid)) is not None:
                 _task.hook = None
                 if any(ln.strip() for ln in ask): detail += "\n" + "\n".join(ask)
+            if feedback and nid == impl_id and accept.paused_writer_finished(ledger.Ledger(sd).read_events(), nid, attempt): _task.review_deadline = accept.resume_review_clock(review_state_path, review_state, REVIEW_BUDGET_S)
             fail(f"collect {nid} did not complete (status={col.get('status')!r}, rc={p.returncode}): {detail}", fmt_cmd(resume_cmd, cfg_dir), p.returncode or 1)
         if not isinstance(disp.get("dispatch_id"), str) or not disp["dispatch_id"].strip():
             fail(f"dispatch {nid} missing dispatch_id", fmt_cmd(st_cmd, cfg_dir))
         did = disp["dispatch_id"]
         collect_local(orca_cmd, did, rf, a.poll_interval, a.timeout, env, (sd, nid, attempt) if is_review else None)
+        if feedback and nid == impl_id: _task.review_deadline = accept.resume_review_clock(review_state_path, review_state, REVIEW_BUDGET_S)
         report_cmd = [*base, "report", nid, "--file", str(rf)]
         if run_json(report_cmd, env, cfg_dir, f"report {nid}", st_cmd, review=is_review).get("reason") == "report_artifact_empty" and is_review:
             write_json(rf, accept.verdictless_report(json.loads(dispatch.read_regular_text(str(rf))), did, fail))
@@ -325,7 +323,7 @@ def _run_task(a, raw_argv, batch):
         base_sha, feedback = accept.resume_review_rework(sd, rejection)
     while True:
         impl_placement = drive(impl_id, {"item_ref": impl_id, "repo": a.repo, "acceptance": verify_cmds, "risk_tier": a.risk, "handed_at": now_iso, "kind": "implement", "data_level": a.data_level, "source": {"plan_sha256": plan_sha, "approval": f"workro-run:{rid}"}, "owned_files": list(a.allowed_file), "base_sha": base_sha}, lambda _att, pl: f"Goal: {goal}\nBase: {base_sha}{feedback}\n" + (f"Allowed files: {', '.join(a.allowed_file)}\nVerify commands: {'; '.join(verify_cmds)}\nDeadline: {accept.review_budget_text(cfg_dir, pl, a.timeout, cap=review_time_left())}\n" if pl in ("local", "cursor_cloud") else ""))
-        remote_writer = impl_placement != "local"
+        remote_writer, _task.review_deadline = impl_placement != "local", accept.resume_review_clock(review_state_path, review_state, REVIEW_BUDGET_S)
         sub, rec, wbad = dispatch.latest_node(ledger.Ledger(sd).read_events(), impl_id)
         tip, wbase, wt, branch, fam, wrisk = accept.writer_revision(
             impl_id, sub, rec, wbad, remote_writer, a.repo, a.base_branch, a.risk,

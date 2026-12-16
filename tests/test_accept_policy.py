@@ -1,8 +1,13 @@
 import json
 import os
 from pathlib import Path
+import shlex
+import signal
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -500,3 +505,316 @@ class TestReviewPromptSpec(unittest.TestCase):
                 self.assertEqual(prompt[len(expected_head):], expected_tail)
                 for cmd in verify_cmds:
                     self.assertIn(cmd, prompt)
+
+
+class FakeClock:
+    """One synthetic clock for both wall and monotonic time, so minutes pass instantly."""
+
+    def __init__(self, now=1_800_000_000.0):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+    def monotonic(self):
+        return self.now
+
+
+class TestReviewCoordinationClock(unittest.TestCase):
+    BUDGET = 12 * 60
+
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.root = Path(os.path.realpath(temp_dir.name))
+        self.state_path = self.root / "review-state.json"
+        self.clock = FakeClock()
+        patcher = patch("workro.accept_policy.time", self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _joined_state(self):
+        state = {"writer_attempt": 1}
+        accept.join_review_clock(state)
+        accept.write_json(self.state_path, state)
+        return state
+
+    def test_reviewer_skew_leaves_the_full_budget_after_the_join(self):
+        from workro import exec_local, ledger
+
+        sd = self.root / "state"
+        sd.mkdir()
+        history = ledger.Ledger(str(sd))
+        primary_done = threading.Event()
+        verdict_times = {}
+
+        def drive(review, _handover, _spec, on_routed):
+            if on_routed:
+                on_routed()
+            if review.endswith("blind_secondary"):
+                self.assertTrue(primary_done.wait(10))
+                self.clock.now += 600  # the secondary returns ten minutes after the primary
+            path = Path(exec_local.verdict_path_for(str(sd), review, review, 1))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(verdict("approve")), encoding="utf-8")
+            for event in ({"type": "submit", "status": "submitted", "state": "submitted"},
+                          {"type": "receipt", "status": "completed", "state": "completed", "exit_code": 0,
+                           "report_path": os.path.relpath(path, sd)}):
+                history.append({**event, "node": review, "node_type": "review", "attempt": 1, "fence": 1,
+                                "timestamp": 1700000010.0})
+            verdict_times[review] = self.clock.now
+            if review.endswith("blind_primary"):
+                primary_done.set()
+
+        state = {"reviewing": True}
+        passed, rejected = accept.review_revision(
+            history, self.state_path, state, "rev", BINDING, "target", writer=("impl", "high", "openai"),
+            writer_worktree=None, handed_at="2026-12-14T10:00:00Z", data_level="normal", goal="goal",
+            allowed_files=["app.py"], verify_commands=["true"], drive=drive, budget=lambda _pl: "300s")
+        self.assertEqual((len(passed), rejected), (2, []))
+        first, joined = verdict_times["rev-blind_primary"], verdict_times["rev-blind_secondary"]
+        self.assertEqual(joined - first, 600)
+        persisted = accept.load_review_state(self.state_path)
+        self.assertEqual(persisted["started"], joined)
+        self.assertNotIn("reviewing", persisted)
+        deadline = accept.resume_review(persisted, self.BUDGET)
+        self.assertEqual(accept.review_time_remaining(deadline), self.BUDGET)
+
+    def test_partial_valid_verdict_with_malformed_slot_does_not_start_coordination_clock(self):
+        from workro import exec_local, ledger
+
+        sd = self.root / "state-partial"
+        sd.mkdir()
+        history = ledger.Ledger(str(sd))
+
+        def drive(review, _handover, _spec, on_routed):
+            if on_routed:
+                on_routed()
+            path = Path(exec_local.verdict_path_for(str(sd), review, review, 1))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            body = "{" if review == "rev-blind_secondary" else json.dumps(verdict("approve"))
+            path.write_text(body, encoding="utf-8")
+            for event in ({"type": "submit", "status": "submitted", "state": "submitted"},
+                          {"type": "receipt", "status": "completed", "state": "completed", "exit_code": 0,
+                           "report_path": os.path.relpath(path, sd)}):
+                history.append({**event, "node": review, "node_type": "review", "attempt": 1, "fence": 1,
+                                "timestamp": 1700000010.0})
+
+        state = {"reviewing": True}
+        passed, rejected = accept.review_revision(
+            history, self.state_path, state, "rev", BINDING, "target", writer=("impl", "high", "openai"),
+            writer_worktree=None, handed_at="2026-12-14T10:00:00Z", data_level="normal", goal="goal",
+            allowed_files=["app.py"], verify_commands=["true"], drive=drive, budget=lambda _pl: "300s")
+        self.assertIsNone(passed)
+        self.assertEqual(rejected, [])
+        persisted = accept.load_review_state(self.state_path)
+        self.assertEqual(persisted["retry_slot"], "rev-blind_secondary")
+        self.assertNotIn("started", persisted)
+        self.assertIsNone(accept.resume_review(persisted, self.BUDGET))
+
+        # After the malformed slot is retried and both required slots return valid verdicts, the clock starts.
+        self.clock.now += 600
+        state["reviewing"] = True
+        passed, rejected = accept.review_revision(
+            history, self.state_path, state, "rev", BINDING, "target", writer=("impl", "high", "openai"),
+            writer_worktree=None, handed_at="2026-12-14T10:00:00Z", data_level="normal", goal="goal",
+            allowed_files=["app.py"], verify_commands=["true"], drive=drive, budget=lambda _pl: "300s",
+            now=1700000610.0)
+        self.assertEqual((len(passed), rejected), (2, []))
+        joined_state = accept.load_review_state(self.state_path)
+        self.assertEqual(joined_state["started"], self.clock.now)
+        self.assertEqual(accept.review_time_remaining(accept.resume_review(joined_state, self.BUDGET)), self.BUDGET)
+
+    def test_slow_rework_writer_over_twelve_minutes_does_not_trip_the_stop_loss(self):
+        state = self._joined_state()
+        self.clock.now += 90  # coordination before the writer is confirmed submitted
+        writer_deadline = accept.pause_review_clock(self.state_path, state, 2, 3600)
+        self.clock.now += 13 * 60  # the writer legitimately works past the 12-minute budget
+        self.assertGreater(accept.review_time_remaining(writer_deadline), 0)
+        deadline = accept.resume_review_clock(self.state_path, state, self.BUDGET)
+        self.assertEqual(accept.review_time_remaining(deadline), self.BUDGET - 90)
+        self.clock.now += self.BUDGET - 90
+        with self.assertRaisesRegex(accept.ReviewNeedsHuman, "coordination budget"):
+            accept.review_time_remaining(deadline)
+
+    def test_hung_rework_writer_hits_its_independent_expiry(self):
+        state = self._joined_state()
+        writer_deadline = accept.pause_review_clock(self.state_path, state, 2, 1800)
+        self.clock.now += 1799
+        self.assertEqual(accept.review_time_remaining(writer_deadline), 1)
+        self.clock.now += 1
+        with self.assertRaises(accept.ReviewNeedsHuman) as caught:
+            accept.review_time_remaining(writer_deadline)
+        self.assertEqual(str(caught.exception), accept.REWORK_WRITER_EXPIRED)
+
+    def test_driver_restart_preserves_the_coordination_budget_and_writer_expiry(self):
+        state = self._joined_state()
+        self.clock.now += 100
+        accept.pause_review_clock(self.state_path, state, 2, 1800)
+        armed = state["writer_expires"]
+        self.clock.now += 1000  # driver dies and restarts while the writer runs
+        resumed = accept.load_review_state(self.state_path)
+        self.assertEqual((resumed["spent"], resumed["writer_expires"]), (100, armed))
+        self.assertEqual(accept.review_time_remaining(accept.resume_review(resumed, self.BUDGET)), 800)
+        # Re-confirming the same submitted attempt after a restart never re-arms the expiry.
+        accept.pause_review_clock(self.state_path, resumed, 2, 1800)
+        self.assertEqual(accept.load_review_state(self.state_path)["writer_expires"], armed)
+        self.clock.now += 200
+        accept.resume_review_clock(self.state_path, resumed, self.BUDGET)
+        self.clock.now += 300  # driver restarts again during coordination after the writer
+        restarted = accept.load_review_state(self.state_path)
+        self.assertNotIn("writer_expires", restarted)
+        self.assertEqual(accept.review_time_remaining(accept.resume_review(restarted, self.BUDGET)), self.BUDGET - 100 - 300)
+        # A new writer attempt gets its own expiry.
+        accept.pause_review_clock(self.state_path, restarted, 3, 1800)
+        self.assertEqual(restarted["writer_expires"], self.clock.now + 1800)
+
+    def test_review_state_rejects_invalid_clock_fields(self):
+        for bad in ({"spent": -1}, {"spent": True}, {"writer_expires": 0}, {"writer_expires": "soon"},
+                    {"writer_expiry_attempt": 0}, {"writer_expiry_attempt": 1.5}):
+            with self.subTest(bad=bad):
+                self.state_path.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaises(accept.ReviewRejected):
+                    accept.load_review_state(self.state_path)
+
+    def test_reconcile_review_clock_resumes_after_confirmed_failed_attempt_and_bounds_next_coordination(self):
+        cases = (
+            ("local_failed_report", [
+                {"type": "claim", "node": "impl-1", "attempt": 2, "fence": 2, "status": "claimed"},
+                {"type": "submit", "node": "impl-1", "node_type": "implement", "attempt": 2, "fence": 2,
+                 "status": "submitted", "placement": "local", "sample_ref": "ctx_2"},
+                {"type": "receipt", "node": "impl-1", "node_type": "implement", "attempt": 2, "fence": 2,
+                 "status": "failed", "state": "failed", "exit_code": 1, "sample_ref": "ctx_2"},
+            ]),
+            ("remote_confirmed_release", [
+                {"type": "claim", "node": "impl-1", "attempt": 2, "fence": 2, "status": "claimed"},
+                {"type": "submit", "node": "impl-1", "node_type": "implement", "attempt": 2, "fence": 2,
+                 "status": "submitted", "placement": "remote_a", "sample_ref": "term_2"},
+                {"type": "receipt", "node": "impl-1", "node_type": "implement", "attempt": 2, "fence": 2,
+                 "status": "failed", "state": "failed", "reason": "remote_push_or_verify_failed",
+                 "exit_code": 23, "sample_ref": "term_2"},
+                {"type": "worker_release", "node": "impl-1", "attempt": 2, "fence": 2,
+                 "status": "released", "sample_ref": "term_2"},
+                {"type": "release", "node": "impl-1", "attempt": 2, "fence": 2,
+                 "status": "attempt_failed", "reason": "remote_push_or_verify_failed"},
+            ]),
+        )
+        for label, events in cases:
+            with self.subTest(case=label):
+                self.clock.now = 1_800_000_000.0
+                state = self._joined_state()
+                self.clock.now += 10
+                accept.pause_review_clock(self.state_path, state, 2, 60)
+                # Advance past attempt 2's writer_expires after attempt 2 already failed cleanly.
+                self.clock.now += 61
+                reloaded = accept.load_review_state(self.state_path)
+                deadline = accept.reconcile_review_clock(self.state_path, reloaded, self.BUDGET, events, "impl-1")
+                self.assertEqual(accept.review_time_remaining(deadline), self.BUDGET - 10)
+                persisted = accept.load_review_state(self.state_path)
+                self.assertIn("started", persisted)
+                self.assertNotIn("writer_expires", persisted)
+                # Pre-submit coordination for attempt 3 counts against spent and trips REVIEW_STOP_LOSS.
+                self.clock.now += 30
+                accept.pause_review_clock(self.state_path, persisted, 3, 1800)
+                after_submit = accept.load_review_state(self.state_path)
+                self.assertEqual(after_submit["spent"], 40)
+                self.assertEqual(after_submit["writer_expiry_attempt"], 3)
+                self.assertEqual(after_submit["writer_expires"], self.clock.now + 1800)
+                # Without submitting attempt 3, exceeding the remaining 710s trips REVIEW_STOP_LOSS.
+                self.clock.now += self.BUDGET - 10
+                with self.assertRaisesRegex(accept.ReviewNeedsHuman, "coordination budget"):
+                    accept.review_time_remaining(deadline)
+
+    def test_reconcile_review_clock_keeps_writer_expiry_while_attempt_is_active_or_unconfirmed(self):
+        cases = (
+            ("empty_ledger", []),
+            ("pending_submit", [
+                {"type": "claim", "node": "impl-1", "attempt": 2, "fence": 2, "status": "claimed"},
+                {"type": "submit", "node": "impl-1", "node_type": "implement", "attempt": 2, "fence": 2,
+                 "status": "submitted", "placement": "remote_a", "sample_ref": "term_2"},
+            ]),
+            ("unconfirmed_remote_failure", [
+                {"type": "claim", "node": "impl-1", "attempt": 2, "fence": 2, "status": "claimed"},
+                {"type": "submit", "node": "impl-1", "node_type": "implement", "attempt": 2, "fence": 2,
+                 "status": "submitted", "placement": "agy_cloud", "sample_ref": "term_2"},
+                {"type": "receipt", "node": "impl-1", "node_type": "implement", "attempt": 2, "fence": 2,
+                 "status": "failed", "state": "writer_unconfirmed", "reason": "remote_push_or_verify_failed",
+                 "exit_code": 23, "sample_ref": "term_2"},
+            ]),
+        )
+        for label, events in cases:
+            with self.subTest(case=label):
+                self.clock.now = 1_800_000_000.0
+                state = self._joined_state()
+                self.clock.now += 10
+                accept.pause_review_clock(self.state_path, state, 2, 60)
+                self.clock.now += 61
+                reloaded = accept.load_review_state(self.state_path)
+                deadline = accept.reconcile_review_clock(self.state_path, reloaded, self.BUDGET, events, "impl-1")
+                with self.assertRaises(accept.ReviewNeedsHuman) as caught:
+                    accept.review_time_remaining(deadline)
+                self.assertEqual(str(caught.exception), accept.REWORK_WRITER_EXPIRED)
+
+
+def _process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    proc = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], text=True, capture_output=True, check=False)
+    state = proc.stdout.strip()
+    return proc.returncode == 0 and bool(state) and not state.startswith("Z")
+
+
+def _cleanup_recorded_pids(pids_path: Path) -> None:
+    if not pids_path.exists():
+        return
+    try:
+        recorded = [int(tok) for tok in pids_path.read_text(encoding="utf-8").split()]
+    except (OSError, ValueError):
+        return
+    if recorded:
+        try:
+            os.killpg(recorded[0], signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    for pid in recorded:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+class TestRunReviewBoundedReaping(unittest.TestCase):
+    def test_outer_timeout_lets_the_inner_collect_reap_its_separate_session_wait(self):
+        self.assertTrue(_process_alive(os.getpid()))
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        root = Path(os.path.realpath(temp_dir.name))
+        pids, ready = root / "pids", root / "ready"
+        self.addCleanup(_cleanup_recorded_pids, pids)
+        # Stand-in for `workro collect`: a remote wait in its own session, owned by _run_wait.
+        wait_argv = ["sh", "-c", f'sleep 300 & echo "$$ $!" > {shlex.quote(str(pids))}; wait']
+        src_root = str(Path(accept.__file__).resolve().parents[1])
+        collect = (f"import pathlib, sys; sys.path.insert(0, {src_root!r})\n"
+                   "from workro import remote_dispatch\n"
+                   f"pathlib.Path({str(ready)!r}).touch()\n"
+                   f"remote_dispatch._run_wait({wait_argv!r}, 120.0, None, env=dict(__import__('os').environ))\n")
+        env = dict(os.environ, PYTHONPATH=src_root)
+        ticks = []
+
+        def time_left():
+            ticks.append(time.monotonic())
+            return None
+
+        started = time.monotonic()
+        result = accept.run_review_bounded([sys.executable, "-I", "-B", "-c", collect], env, None, 3.0, time_left)
+        self.assertTrue(ready.exists())
+        self.assertEqual(result.returncode, 127)
+        self.assertIn("timed out", result.stderr)
+        leader, sleeper = map(int, pids.read_text(encoding="utf-8").split())
+        for pid in (leader, sleeper):
+            self.assertFalse(_process_alive(pid), f"orphaned wait process {pid}")
+        self.assertLess(time.monotonic() - started, 3.0 + accept.REVIEW_TERM_GRACE_S + 2)

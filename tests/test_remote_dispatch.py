@@ -7066,9 +7066,28 @@ class RunWaitProcessGroupTests(unittest.TestCase):
     """_run_wait must leave no process from the child's group behind on any exit path."""
 
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp()))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.pids = self.tmp / "pids"
+        self.addCleanup(self._cleanup_recorded_pids)
+
+    def _cleanup_recorded_pids(self) -> None:
+        if not self.pids.exists():
+            return
+        try:
+            recorded = [int(tok) for tok in self.pids.read_text(encoding="utf-8").split()]
+        except (OSError, ValueError):
+            return
+        if recorded:
+            try:
+                os.killpg(recorded[0], signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        for pid in recorded:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
 
     def _group_of(self) -> Tuple[int, int]:
         # The child writes "<own pid> <grandchild pid>"; wait for both to be recorded.
@@ -7091,24 +7110,43 @@ class RunWaitProcessGroupTests(unittest.TestCase):
                 pass
 
     @staticmethod
-    def _stat(pid: int) -> Optional[List[str]]:
+    def _is_alive(pid: int) -> bool:
         try:
-            return Path("/proc", str(pid), "stat").read_text().rsplit(")", 1)[1].split()
-        except OSError:
-            return None
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        proc = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], text=True, capture_output=True, check=False)
+        state = proc.stdout.strip()
+        return proc.returncode == 0 and bool(state) and not state.startswith("Z")
 
     def _live_members(self, pgid: int) -> List[int]:
         # Zombies awaiting their reaper are not running processes; count only the living.
-        return [int(e) for e in os.listdir("/proc") if e.isdigit()
-                and (f := self._stat(int(e))) is not None and f[0] != "Z" and int(f[2]) == pgid]
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return []
+        except PermissionError:
+            pass
+        proc = subprocess.run(["ps", "-e", "-o", "pid=", "-o", "pgid=", "-o", "stat="], text=True, capture_output=True, check=True)
+        members: List[int] = []
+        for line in proc.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+                pid, p_pgid, stat = int(parts[0]), int(parts[1]), parts[2]
+                if p_pgid == pgid and not stat.startswith("Z"):
+                    members.append(pid)
+        return members
 
     def _script(self, grandchild: str, then: str) -> List[str]:
         return ["sh", "-c", f'{grandchild} & echo "$$ $!" > "$1"; {then}', "sh", str(self.pids)]
 
     def _assert_group_gone(self, pgid: int, grandchild: int) -> None:
         # Check the grandchild by pid too: it must be gone whichever group it ended up in.
-        fields = self._stat(grandchild)
-        self.assertTrue(fields is None or fields[0] == "Z", f"grandchild {grandchild} still running")
+        self.assertTrue(self._is_alive(os.getpid()))
+        self.assertIn(os.getpid(), self._live_members(os.getpgid(0)))
+        self.assertFalse(self._is_alive(grandchild), f"grandchild {grandchild} still running")
         self.assertEqual(self._live_members(pgid), [])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc to inspect the process group")
@@ -7181,6 +7219,35 @@ class RunWaitProcessGroupTests(unittest.TestCase):
         self.assertTrue(interrupted, "SIGINT should have interrupted the reap")
         time.sleep(0.7)
         self._assert_group_gone(*self._group_of())
+
+    def test_sigterm_becomes_a_clean_exit_that_reaps_the_separate_session_group(self) -> None:
+        # A bounded caller cancels collect with SIGTERM; the finally block must still reap the wait group.
+        if threading.current_thread() is not threading.main_thread():
+            self.skipTest("signal handlers are installed from the main thread only")
+        previous = signal.getsignal(signal.SIGTERM)
+
+        def terminate_when_recorded() -> None:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if self.pids.exists() and len(self.pids.read_text().split()) == 2:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return
+                time.sleep(0.01)
+
+        watcher = threading.Thread(target=terminate_when_recorded, daemon=True)
+        watcher.start()
+        with self.assertRaises(remote_dispatch.WaitTerminated) as caught:
+            remote_dispatch._run_wait(self._script("sleep 30", "sleep 30"), 20.0, None)
+        watcher.join(timeout=10)
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+        self._assert_group_gone(*self._group_of())
+
+    def test_sigterm_handler_is_restored_after_a_normal_wait(self) -> None:
+        previous = signal.getsignal(signal.SIGTERM)
+        rc, out, _, err = remote_dispatch._run_wait(["sh", "-c", "echo ok"], 10.0, None)
+        self.assertEqual((rc, out.strip(), err), (0, "ok", None))
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
 
 
 if __name__ == "__main__":
