@@ -1159,8 +1159,17 @@ class ExportPrivacyTests(unittest.TestCase):
             self._assert_output_clean(real_text, real_doc, state_dir=state_dir)
             self.assertEqual(real_doc["summary"]["total"], 0)
 
-            # Without _sanitize_event, export leaks the absolute path as handover_id.
+            # Without _sanitize_event, projection-time redaction still hides the path.
             with patch("workro.export._sanitize_event", side_effect=lambda ev: dict(ev)):
+                guarded_doc = export(state_dir)
+                guarded_text = export_json(state_dir)
+            self._assert_output_clean(guarded_text, guarded_doc, state_dir=state_dir)
+            self.assertTrue(guarded_doc["handovers"][0]["handover_id"].startswith("redacted:"))
+
+            # Without both layers, export leaks the absolute path as handover_id.
+            with patch("workro.export._sanitize_event", side_effect=lambda ev: dict(ev)), patch(
+                "workro.export._project_handover_id", side_effect=lambda hid: hid
+            ):
                 leaked_doc = export(state_dir)
                 leaked_text = export_json(state_dir)
             with self.assertRaises(AssertionError):
@@ -1267,6 +1276,61 @@ class ExportPrivacyTests(unittest.TestCase):
             self._assert_output_clean(
                 exported_text, exported_doc, state_dir=state_dir, extra_forbidden=forbidden
             )
+
+
+_FAKE_SECRET = "s" + "k-" + "synthetic0token0value"
+_FAKE_CRED_URL = "https" + "://bot:pw" + "@" + "localhost/repo"
+
+
+def _expected_redacted(handover_id: str) -> str:
+    return "redacted:" + hashlib.sha256(handover_id.encode("utf-8")).hexdigest()[:16]
+
+
+def _merged_handover_events(hid: str, pr_number: int) -> List[Dict[str, Any]]:
+    repo = "example-org/example-repo"
+    return [
+        {"type": "handover", "node": hid, "repo": repo, "timestamp": "2026-12-10T09:00:00Z"},
+        {"type": "pr_opened", "graph": hid, "repo": repo, "pr_number": pr_number, "timestamp": "2026-12-10T09:10:00Z"},
+        {"type": "merge", "repo": repo, "pr_number": pr_number, "status": "merged", "exit_code": 0, "timestamp": "2026-12-10T09:15:00Z"},
+    ]
+
+
+class SensitiveHandoverIdTests(unittest.TestCase):
+    def _export_raw(self, events: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], str]:
+        with tempfile.TemporaryDirectory() as raw_dir:
+            with open(os.path.join(raw_dir, "ledger.jsonl"), "w", encoding="utf-8") as fh:
+                for ev in events:
+                    fh.write(json.dumps(ev, ensure_ascii=True, separators=(",", ":")) + "\n")
+            return export(raw_dir), export_json(raw_dir)
+
+    def test_sensitive_id_joins_merge_and_is_redacted(self) -> None:
+        sensitive = f"ho-{_FAKE_EMAIL}.{_FAKE_SECRET}"
+        cred = f"ho-{_FAKE_CRED_URL}"
+        clean = "c20-clean-handover"
+        events = _merged_handover_events(sensitive, 301) + _merged_handover_events(cred, 302) + _merged_handover_events(clean, 303)
+        doc, text = self._export_raw(events)
+        rows = {row["handover_id"]: row for row in doc["handovers"]}
+        self.assertEqual(doc["summary"], {"merged": 3, "total": 3, "unverified": 0})
+        for hid in (sensitive, cred):
+            row = rows[_expected_redacted(hid)]
+            self.assertRegex(row["handover_id"], r"^redacted:[0-9a-f]{16}$")
+            self.assertEqual(row["status"], "merged")
+            self.assertEqual(row["elapsed_handover_to_merge_s"], 900.0)
+        self.assertNotEqual(_expected_redacted(sensitive), _expected_redacted(cred))
+        self.assertEqual(rows[clean]["status"], "merged")
+        for token in (_FAKE_EMAIL, _FAKE_SECRET, "bot:pw", sensitive, cred, "@"):
+            self.assertNotIn(token, text)
+            self.assertNotIn(token, json.dumps(doc, sort_keys=True))
+
+    def test_distinct_sensitive_ids_stay_distinct_and_deterministic(self) -> None:
+        first = f"ho-a.{_FAKE_SECRET}"
+        second = f"ho-b.{_FAKE_SECRET}"
+        doc, text = self._export_raw(_merged_handover_events(first, 401) + _merged_handover_events(second, 402))
+        ids = sorted(row["handover_id"] for row in doc["handovers"])
+        self.assertEqual(ids, sorted([_expected_redacted(first), _expected_redacted(second)]))
+        self.assertEqual(len(set(ids)), 2)
+        self.assertEqual(text, self._export_raw(_merged_handover_events(first, 401) + _merged_handover_events(second, 402))[1])
+        self.assertNotIn(_FAKE_SECRET, text)
 
 
 if __name__ == "__main__":

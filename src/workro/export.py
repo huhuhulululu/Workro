@@ -86,6 +86,25 @@ def _is_abs_filesystem_path(value: Any) -> bool:
     return text is not None and (text.startswith(("/", "\\")) or bool(_ABS_PATH_RE.search(text)))
 
 
+def _is_sensitive_export_id(value: str) -> bool:
+    # Lazy imports: exec_local_model imports this module at load time.
+    from .exec_local_model import _LEDGER_SENSITIVE_PATTERNS
+    from .vm_adapter import _EMBEDDED_CRED_URL_RE
+
+    return (
+        _is_abs_filesystem_path(value)
+        or any(pattern.search(value) for _, pattern in _LEDGER_SENSITIVE_PATTERNS)
+        or bool(_EMBEDDED_CRED_URL_RE.search(value))
+    )
+
+
+def _project_handover_id(handover_id: str) -> str:
+    """Return handover_id verbatim, or a deterministic one-way token when it looks sensitive."""
+    if not _is_sensitive_export_id(handover_id):
+        return handover_id
+    return "redacted:" + hashlib.sha256(handover_id.encode("utf-8")).hexdigest()[:16]
+
+
 def _try_parse_json_dict(value: Any) -> Optional[Dict[str, Any]]:
     text = _non_empty_str(value)
     if text is None or not text.startswith("{"):
@@ -416,7 +435,7 @@ class _HandoverRecord:
                 elapsed = round(diff, 6)
         return {
             "elapsed_handover_to_merge_s": elapsed,
-            "handover_id": self.handover_id,
+            "handover_id": _project_handover_id(self.handover_id),
             "handover_time": _format_utc(self.handover_ts),
             "merge_time": _format_utc(self.merge_ts) if verified_merge else None,
             "pr_open_time": _format_utc(self.pr_open_ts),
