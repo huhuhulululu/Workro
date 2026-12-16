@@ -620,6 +620,7 @@ def build_worker_start_argv(
     task_title: str,
     spec_file: str,
     model: Optional[str] = None,
+    base_sha: Optional[str] = None,
 ) -> List[str]:
     """Build exact argv list (no shell) for remote-a ``orca orchestration worker-start``."""
     if not cfg.enabled:
@@ -637,10 +638,15 @@ def build_worker_start_argv(
         raise ValueError("spec_file must be a clean absolute path")
     if model is not None and not _is_valid_token(model):
         raise ValueError(f"invalid model: {model!r}")
+    if base_sha is not None and not orca_probe.is_valid_base_sha(base_sha):
+        raise ValueError(f"invalid base_sha: {base_sha!r}")
     argv = [
         cfg.command, "orchestration", "worker-start", "--on", cfg.environment,
-        "--worktree", "new-child", "--repo", repo_selector, "--agent", agent,
+        "--worktree", "new-child",
     ]
+    if base_sha is not None:
+        argv.extend(("--base-branch", base_sha))
+    argv.extend(("--repo", repo_selector, "--agent", agent))
     if model is not None:
         argv.extend(("--model", model))
     argv.extend(("--task-title", task_title, "--spec-file", spec_file, "--json"))

@@ -10,6 +10,9 @@ from typing import Any, List, Sequence
 from workro import orca_probe
 
 
+_SYNTH_BASE_SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
 class OrcaContractTests(unittest.TestCase):
     def test_build_worker_start_argv_matches_exact_contract(self) -> None:
         argv = orca_probe.build_worker_start_argv(
@@ -18,6 +21,7 @@ class OrcaContractTests(unittest.TestCase):
             agent="antigravity",
             model="synth-model-1",
             spec_file="/tmp/synth.spec.txt",
+            base_sha=_SYNTH_BASE_SHA,
         )
         self.assertEqual(
             argv,
@@ -29,6 +33,8 @@ class OrcaContractTests(unittest.TestCase):
                 "local",
                 "--worktree",
                 "new-top-level",
+                "--base-branch",
+                _SYNTH_BASE_SHA,
                 "--repo",
                 "id:proj_synth_1",
                 "--agent",
@@ -42,6 +48,7 @@ class OrcaContractTests(unittest.TestCase):
         parsed, err = orca_probe.validate_worker_start_argv(argv)
         self.assertIsNone(err)
         assert parsed is not None
+        self.assertEqual(parsed["--base-branch"], _SYNTH_BASE_SHA)
         self.assertEqual(parsed["--repo"], "id:proj_synth_1")
         self.assertEqual(parsed["--agent"], "antigravity")
 
@@ -51,6 +58,7 @@ class OrcaContractTests(unittest.TestCase):
             agent="codex",
             model="synth-model-2",
             spec_file="/tmp/synth.spec.txt",
+            base_sha=_SYNTH_BASE_SHA,
             worktree_mode="new-child",
             item=42,
         )
@@ -58,6 +66,7 @@ class OrcaContractTests(unittest.TestCase):
         parsed2, err2 = orca_probe.validate_worker_start_argv(argv_item)
         self.assertIsNone(err2)
         assert parsed2 is not None
+        self.assertEqual(parsed2["--base-branch"], _SYNTH_BASE_SHA)
         self.assertEqual(parsed2["--item"], "42")
 
     def test_build_worker_start_argv_rejects_uncontracted_inputs(self) -> None:
@@ -71,6 +80,7 @@ class OrcaContractTests(unittest.TestCase):
                         agent="codex",
                         model="synth-m1",
                         spec_file="/tmp/spec.txt",
+                        base_sha=_SYNTH_BASE_SHA,
                     )
         # Internal workro agent name 'agy' is NOT a valid Orca --agent id
         with self.assertRaises(ValueError):
@@ -80,6 +90,7 @@ class OrcaContractTests(unittest.TestCase):
                 agent="agy",
                 model="synth-m1",
                 spec_file="/tmp/spec.txt",
+                base_sha=_SYNTH_BASE_SHA,
             )
         # Invented flag rejected by validate_worker_start_argv
         bad_argv = orca_probe.build_worker_start_argv(
@@ -88,6 +99,7 @@ class OrcaContractTests(unittest.TestCase):
             agent="codex",
             model="synth-m1",
             spec_file="/tmp/spec.txt",
+            base_sha=_SYNTH_BASE_SHA,
         ) + ["--effort", "high"]
         parsed, err = orca_probe.validate_worker_start_argv(bad_argv)
         self.assertIsNone(parsed)

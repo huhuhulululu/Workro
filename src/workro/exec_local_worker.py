@@ -48,7 +48,10 @@ def _execute_local_orca_worker(
 ) -> ExecutionResult:
     is_review = dispatch.node_type == "review"
     assert dispatch.target_repo_key is not None
-    assert dispatch.base_sha is not None
+    if not orca_probe.is_valid_base_sha(dispatch.base_sha):
+        return _reject(dispatch, "invalid_base_sha")
+    base_sha = dispatch.base_sha
+    assert base_sha is not None
     if is_review and dispatch.tip_sha is None:
         bound_tip = _bound_writer_tip_from_ledger(ledger.read_events(), state_dir, dispatch.node_id)
         if bound_tip is not None:
@@ -95,6 +98,7 @@ def _execute_local_orca_worker(
         agent=orca_agent,
         model=dispatch.launch_model or dispatch.model,
         spec_file=spec_file,
+        base_sha=base_sha,
         worktree_mode=worktree_mode,
         item=item,
     )

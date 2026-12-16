@@ -2366,6 +2366,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             start_barrier.wait()
             return subprocess.run(
                 [orca_bin, "orchestration", "worker-start", "--environment", "local", "--worktree", "new-top-level",
+                 "--base-branch", self.base_sha,
                  "--repo", f"id:{PROJ_ID}", "--agent", "claude", "--model", "claude-fable-5-2",
                  "--spec-file", str(spec)],
                 env=env, capture_output=True, text=True, check=False,

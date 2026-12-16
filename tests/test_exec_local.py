@@ -458,6 +458,7 @@ class TestLocalImplementLane(unittest.TestCase):
                     agent="codex",
                     model="gpt-5.4",
                     spec_file=res.spec_file,
+                    base_sha=BASE_SHA,
                     worktree_mode="new-top-level",
                 ),
             )
@@ -2113,6 +2114,7 @@ class TestLocalAuditAndNonRepoLanes(unittest.TestCase):
                     agent="grok",
                     model="grok-4",
                     spec_file=res.spec_file,
+                    base_sha=BASE_SHA,
                     worktree_mode="new-top-level",
                 ),
             )
