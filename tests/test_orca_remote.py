@@ -587,6 +587,65 @@ class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
         )
         self.assertEqual((failed_after.status, failed_after.reason), ("failed", "orca_worker_failed"))
 
+    def test_settled_structured_worker_with_waiting_on_human_unknown_is_collected(self) -> None:
+        """Settled terminal workers that report waitingOnHuman "unknown" are finished, not re-polled."""
+        settled = {
+            "dispatchId": "ctx_set01",
+            "state": "succeeded",
+            "stage": "settled",
+            "liveness": "exited",
+            "activity": "idle",
+            "terminalState": "released",
+            "waitingOnHuman": "unknown",
+        }
+        done = orca_remote.parse_worker_show_response(
+            json.dumps({"ok": True, "result": settled}), expected_dispatch_id="ctx_set01",
+        )
+        self.assertEqual((done.status, done.raw_state, done.waiting_on_human, done.reason), ("done", "succeeded", False, None))
+        self.assertFalse(orca_remote.is_non_terminal_unknown_poll(done))
+
+        for state in ("failed", "cancelled", "abandoned"):
+            with self.subTest(state=state):
+                res = orca_remote.parse_worker_show_response(
+                    json.dumps({"ok": True, "result": dict(settled, state=state)}), expected_dispatch_id="ctx_set01",
+                )
+                self.assertEqual((res.status, res.raw_state, res.reason), ("failed", state, f"orca_worker_{state}"))
+
+        # Any single settled marker suffices.
+        for marker in ({"stage": "settled"}, {"liveness": "exited"}, {"terminalState": "released"}, {"terminalState": "closed"}):
+            with self.subTest(marker=marker):
+                body = {"dispatchId": "ctx_set01", "state": "succeeded", "waitingOnHuman": "unknown", **marker}
+                res = orca_remote.parse_worker_show_response(json.dumps({"ok": True, "result": body}))
+                self.assertEqual(res.status, "done")
+
+        running = orca_remote.parse_worker_show_response(
+            json.dumps({"ok": True, "result": {
+                "dispatchId": "ctx_set01", "state": "running", "stage": "live", "liveness": "alive",
+                "terminalState": "open", "waitingOnHuman": "unknown",
+            }}),
+            expected_dispatch_id="ctx_set01",
+        )
+        self.assertEqual((running.status, running.reason), ("unknown", "waiting_on_human_unknown"))
+        self.assertTrue(orca_remote.is_non_terminal_unknown_poll(running))
+
+        # Settled but non-terminal state still stays unknown.
+        settled_running = orca_remote.parse_worker_show_response(
+            json.dumps({"ok": True, "result": dict(settled, state="running")}), expected_dispatch_id="ctx_set01",
+        )
+        self.assertEqual((settled_running.status, settled_running.reason), ("unknown", "waiting_on_human_unknown"))
+
+        # Invalid non-bool values other than "unknown" are not rescued by settled markers.
+        invalid = orca_remote.parse_worker_show_response(
+            json.dumps({"ok": True, "result": dict(settled, waitingOnHuman="yes")}), expected_dispatch_id="ctx_set01",
+        )
+        self.assertEqual((invalid.status, invalid.reason), ("unknown", "invalid_waiting_on_human"))
+
+        # waitingOnHuman true + succeeded keeps its non-terminal classification even when settled.
+        still_waiting = orca_remote.parse_worker_show_response(
+            json.dumps({"ok": True, "result": dict(settled, waitingOnHuman=True)}), expected_dispatch_id="ctx_set01",
+        )
+        self.assertEqual((still_waiting.status, still_waiting.reason), ("unknown", "succeeded_waiting_on_human"))
+
     def test_environment_binding_format_and_parse(self) -> None:
         self.assertEqual(
             orca_remote.format_environment_binding("remote-a-env", attempt_id=1),
