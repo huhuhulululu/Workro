@@ -1,4 +1,4 @@
-"""Integration tests for bin/workro-run using PATH-injected fake workro/orca stubs."""
+"""Integration tests for bin/workro-run using fake workro/orca stubs in isolated temporary checkouts."""
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
@@ -38,6 +38,22 @@ import workro  # noqa: E402
 from workro import accept, cli, exec_local, ledger, orca_probe, schema  # noqa: E402
 
 REPO_KEY = "org-x/repo-y"
+
+
+def _isolated_checkout(root: Path, workro: Path | None = None) -> Path:
+    """Make root a throwaway checkout: a copy of bin/workro-run, src and config linked in, and an optional bin/workro.
+
+    bin/workro-run always runs its sibling bin/workro, so tests place their workro stub there, not on PATH.
+    """
+    bin_dir = root / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    driver = bin_dir / "workro-run"
+    shutil.copy2(DRIVER, driver)
+    (root / "src").symlink_to(SRC_DIR, target_is_directory=True)
+    shutil.copytree(REPO_ROOT / "config", root / "config")  # example config; a symlink is refused as a config dir
+    if workro is not None:
+        shutil.copy2(workro, bin_dir / "workro")
+    return driver
 PROJ_ID = "proj_synth_0001"
 TIP_SHA = "b" * 40
 
@@ -457,8 +473,8 @@ class WorkroRunDriverTests(unittest.TestCase):
         self.cfg_dir = self.tmp / "cfg"
         self.cfg_dir.mkdir()
         self.state_dir = self.tmp / "state"
+        self.driver = _isolated_checkout(self.tmp)
         self.stub_bin = self.tmp / "bin"
-        self.stub_bin.mkdir()
         self.poll_dir = self.tmp / "polls"
         self.poll_dir.mkdir()
         self.task_file = self.tmp / "task.txt"
@@ -588,7 +604,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         env["PATH"] = f"{self.stub_bin}{os.pathsep}{env.get('PATH', '')}"
         env["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
         cmd = [
-            str(DRIVER),
+            str(self.driver),
             "--task-file", str(self.task_file),
             "--repo", REPO_KEY,
             "--allowed-file", "note.txt",
@@ -609,7 +625,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         return subprocess.run(cmd, env=env, text=True, capture_output=True, check=False, timeout=process_timeout)
 
     def _batch_cmd(self, *changes, run_id="planner", state=None):
-        cmd = [str(DRIVER), "--repo", REPO_KEY, "--data-level", "normal",
+        cmd = [str(self.driver), "--repo", REPO_KEY, "--data-level", "normal",
                "--config-dir", str(self.cfg_dir), "--state-dir", str(state or self.state_dir),
                "--run-id", run_id, "--base-sha", self.base_sha,
                "--poll-interval", "0.01", "--timeout", "10", "--scope-check-off"]
@@ -806,7 +822,7 @@ raise SystemExit(1)
                 if batch:
                     cmd = self._batch_cmd({"verify": [verify]}, run_id=run_id, state=state)
                 else:
-                    cmd = [str(DRIVER), "--task-file", str(self.task_file), "--repo", REPO_KEY,
+                    cmd = [str(self.driver), "--task-file", str(self.task_file), "--repo", REPO_KEY,
                            "--allowed-file", "note.txt", "--verify", verify, "--data-level", "normal",
                            "--title", label, "--state-dir", str(state), "--run-id", run_id,
                            "--poll-interval", "0.01", "--timeout", "10"]
@@ -1262,7 +1278,7 @@ raise SystemExit(1)
             env["PATH"] = f"{self.stub_bin}{os.pathsep}{env.get('PATH', '')}"
             env["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
             cmd = [
-                str(DRIVER),
+                str(self.driver),
                 "--task-spec", str(spec),
                 "--repo", REPO_KEY,
                 "--data-level", "normal",
@@ -2138,8 +2154,8 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         self.cfg_dir = self.tmp / "cfg"
         self.cfg_dir.mkdir()
         self.state_dir = self.tmp / "state"
+        self.driver = _isolated_checkout(self.tmp, REPO_ROOT / "bin" / "workro")
         self.stub_bin = self.tmp / "bin"
-        self.stub_bin.mkdir()
         self.poll_dir = self.tmp / "polls"
         self.poll_dir.mkdir()
         self.review_wt = self.tmp / "review-wt"
@@ -2222,7 +2238,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
 
     def _run_real_driver(self, run_id: str, extra_env: dict[str, str] | None = None, extra_args=(), review_budget=None) -> subprocess.CompletedProcess[str]:
         cmd = [
-            str(DRIVER),
+            str(self.driver),
             "--task-file", str(self.task_file),
             "--repo", REPO_KEY,
             "--allowed-file", "note.txt",
@@ -2312,7 +2328,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         env = self._e2e_env({"FAKE_DISPATCH_MODE": "ok", "FAKE_BATCH_MIXED": "1" if mixed else "", "FAKE_BATCH_PER_WRITER": "1", "FAKE_BRANCH": branch,
                              "FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": tip,
                              "FAKE_TERMINAL": "term_00000000-0000-4000-8000-0000000000e7"})
-        return subprocess.run([str(DRIVER), *specs, "--repo", REPO_KEY, "--data-level", "normal",
+        return subprocess.run([str(self.driver), *specs, "--repo", REPO_KEY, "--data-level", "normal",
                                "--state-dir", str(self.state_dir), "--run-id", "batch", "--poll-interval", "0.03",
                                "--timeout", "45", "--base-sha", self.base_sha], env=env, capture_output=True, text=True, timeout=120)
 
@@ -3143,7 +3159,7 @@ raise SystemExit(cli.main(args))
                     lanes_path.write_text(json.dumps(lanes), encoding="utf-8")
                 lanes_before = lanes_path.read_bytes()
                 cmd = [
-                    str(DRIVER),
+                    str(self.driver),
                     "--task-file", str(self.task_file),
                     "--repo", REPO_KEY,
                     "--allowed-file", "note.txt",
@@ -3231,7 +3247,7 @@ raise SystemExit(cli.main(args))
         le_doc["remote_dispatch"]["script"] = str(strict_dispatch)
         le_path.write_text(json.dumps(le_doc), encoding="utf-8")
         cmd = [
-            str(DRIVER),
+            str(self.driver),
             "--task-file", str(self.task_file),
             "--repo", REPO_KEY,
             "--allowed-file", "note.txt",
@@ -3317,7 +3333,7 @@ raise SystemExit(cli.main(args))
         lanes_path = self.cfg_dir / "lanes.json"
         lanes_before = lanes_path.read_bytes()
         proc_batch = subprocess.run(
-            [str(DRIVER), "--task-spec", str(spec_pin), "--task-spec", str(spec_def),
+            [str(self.driver), "--task-spec", str(spec_pin), "--task-spec", str(spec_def),
              "--repo", REPO_KEY, "--data-level", "normal", "--state-dir", str(self.state_dir),
              "--run-id", "bpl", "--poll-interval", "0.01", "--timeout", "15", "--scope-check-off"],
             env=self._e2e_env({"FAKE_DISPATCH_MODE": "ok", "FAKE_WAIT_RC": "0", "FAKE_BATCH_PER_WRITER": "1"}),
@@ -3343,7 +3359,7 @@ raise SystemExit(cli.main(args))
         }), encoding="utf-8")
         bad_state = self.tmp / "state-bad-batch"
         proc_bad = subprocess.run(
-            [str(DRIVER), "--task-spec", str(spec_pin), "--task-spec", str(bad_spec),
+            [str(self.driver), "--task-spec", str(spec_pin), "--task-spec", str(bad_spec),
              "--repo", REPO_KEY, "--data-level", "normal", "--state-dir", str(bad_state),
              "--run-id", "bplbad", "--poll-interval", "0.01", "--timeout", "15"],
             env=self._e2e_env(), text=True, capture_output=True, check=False, timeout=30,

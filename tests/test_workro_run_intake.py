@@ -16,6 +16,7 @@ DRIVER = REPO_ROOT / "bin" / "workro-run"
 SRC_DIR = REPO_ROOT / "src"
 
 from tests.replay_helpers import REPLAY_READINGS_MAP  # noqa: E402
+from tests.test_workro_run import _isolated_checkout  # noqa: E402
 from workro import accept, exec_local, ledger, orca_probe, policy, scopecheck  # noqa: E402
 
 REPO_KEY = "org-x/repo-y"
@@ -365,8 +366,8 @@ class WorkroRunIntakeScopeAndFallbackStubTests(unittest.TestCase):
         self.cfg_dir = self.tmp / "cfg"
         self.cfg_dir.mkdir()
         self.state_dir = self.tmp / "state"
+        self.driver = _isolated_checkout(self.tmp)
         self.stub_bin = self.tmp / "bin"
-        self.stub_bin.mkdir()
         self.inbox_dir = self.tmp / "inbox"
         self.inbox_dir.mkdir()
         self.orca_log = self.tmp / "orca.log"
@@ -423,7 +424,7 @@ class WorkroRunIntakeScopeAndFallbackStubTests(unittest.TestCase):
         env["PATH"] = f"{self.stub_bin}{os.pathsep}{env.get('PATH', '')}"
         env["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
         return subprocess.run(
-            [sys.executable, "-I", "-B", str(DRIVER), *args],
+            [sys.executable, "-I", "-B", str(self.driver), *args],
             env=env,
             text=True,
             capture_output=True,
