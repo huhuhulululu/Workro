@@ -275,6 +275,12 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
         return node
 
     def test_r2_replay_cli_codex_vm_key_allows_only_exhausted_and_remote_selection(self) -> None:
+        """Review stays on grok-local; implement picks the off-machine codex-cloud lane once its key allows it.
+
+        Cloud-first implement ranking puts off-machine lanes ahead of local ones within the same
+        payment tier, so the r2-impl-rem implement node now routes to codex-cloud on cursor_cloud
+        instead of grok-local. Review routing (codex-vm not deliverable) is unchanged.
+        """
         item_ref = self._prepare_review_handover("r2-base")
         code, rows, _ = self._route_with_base(item_ref, _r2_base(allow_vm_enough=False))
         self.assertEqual(code, 0, rows)
@@ -302,7 +308,8 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
         code, rows, _ = self._route_with_base(impl_rem, _r2_base(allow_vm_enough=True, with_implement=True))
         self.assertEqual(code, 0, rows)
         decision = rows[0]["decision"]
-        self.assertEqual((decision["lane_id"], decision["placement"], decision["account"]), ("grok-local", "local", "acct-b1"))
+        self.assertEqual((decision["lane_id"], decision["placement"], decision["account"]), ("codex-cloud", "cursor_cloud", "acct-a5"))
+        self.assertIn({"cand": "codex-vm/gpt-5.4", "reason": "vm_implement_not_supported"}, decision["excluded"])
 
         impl_vm = self._prepare_split_handover("r2-impl-vm", [self._sample_split_impl("impl-r2-vm")])
         code, rows, _ = self._route_with_base(

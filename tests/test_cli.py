@@ -2905,12 +2905,18 @@ class CliRoutePlacementConstraintTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(event.get("timestamp"), instant.timestamp())
 
     def test_route_placement_flag_overrides_default_writer_ranking(self):
+        """--placement overrides the default writer ranking.
+
+        Cloud-first implement ranking puts off-machine lanes ahead of local ones within the same
+        payment tier, so the default writer is now grok-remote on remote-a; before, quota and load
+        were tied and codex-local won by lane id. Pinning codex-local still overrides that default.
+        """
         self._configure_multi_lane()
         self.intake_plan_claim()
-        # With quota and load tied, the writer sort key prefers codex-local by lane ID.
+        # Off-machine beats local within the same payment tier, so the default is grok-remote.
         code_def, rows_def, _ = self._route_with("impl-1")
         self.assertEqual(code_def, 0, rows_def)
-        self.assertEqual((rows_def[0]["decision"]["placement"], rows_def[0]["decision"]["lane_id"]), ("local", "codex-local"))
+        self.assertEqual((rows_def[0]["decision"]["placement"], rows_def[0]["decision"]["lane_id"]), ("remote-a", "grok-remote"))
 
         code_local, rows_local, _ = self._route_with("impl-1", "--placement", "codex-local")
         self.assertEqual(code_local, 0, rows_local)
