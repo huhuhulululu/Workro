@@ -17,7 +17,8 @@
 #          （--mode auto、会话级 --settings 信任该目录，不写信任配置）；不送任何密钥，代理只提交不推送。
 #          agy 以官方无头模式运行（agy -p … --output-format json --print-timeout <秒>，不起 expect 驱动），结束后把结果
 #          JSON 的 status 与退出码写入任务目录 headless-status.json；wait 只认该摘要：SUCCESS 且退出 0 才收尾推送，
-#          WAITING 以 20、ERROR 或其他状态以 22 立即退出且不推送。
+#          WAITING 以 20、ERROR 或其他状态以 22 立即退出且不推送；结果 JSON 的 denied_actions 为非空列表时
+#          （即使 SUCCESS 且退出 0）以 status=DENIED、22 立即退出且不推送。
 #          任务书须有一行「允许写入的文件：」（顿号、逗号或空白分隔；以 / 结尾表示目录；可用 * 通配）。
 #          不接受 --cwd。--key-file 在本机模式下表示「克隆与推送用的部署密钥」（经 GIT_SSH_COMMAND，走
 #          GitHub SSH 地址前缀），不给则用本机现有 git 凭据（https）。wait 的完成判定改看克隆里任务分支相对基线的新提交；
@@ -2699,6 +2700,8 @@ PYEOF
           22)
             if [ "${label}" = "致命报错" ]; then
               board_outcome="致命报错"
+            elif [ "${label}" = "DENIED" ]; then
+              board_outcome="DENIED：无头模式拒绝了需要自定义权限的动作"
             else
               board_outcome="需要人工介入：代理进程已退出"
             fi
@@ -2913,33 +2916,61 @@ EOF_T
 
     # 3a. 本机无头模式：agy 结束后包装器写 headless-status.json（结果 JSON 的 status 与退出码）。
     #     SUCCESS 且退出 0 才进入既有收尾（提问文件、允许写入清单、推送）；WAITING / ERROR / 其他一律不推送、立即失败。
+    #     结果 JSON 的 denied_actions 为非空列表时（即使 SUCCESS 且退出 0）按 DENIED 立即失败（退出码 22），不推送、不转人工。
     #     先读摘要再取分支尖（摘要出现时 agy 已退出），收尾只推这一个已核对的提交；结果 JSON 的 result 字段作为 --out 回复。
     if [ "${HL_LOCAL}" = 1 ] && [ -f "${TASK_DIR}/headless-status.json" ]; then
-      local hl_status="" hl_rc=""
-      read -r hl_status hl_rc <<EOF_HL
+      local hl_status="" hl_rc="" hl_denied=""
+      read -r hl_status hl_rc hl_denied <<EOF_HL
 $(_AW_SECRET_RE="${WAIT_SECRET_RE}" "${C_PY}" -I -B -c '
 import json, os, re, sys
+def denied_names(v):
+    # 结果 JSON 的 denied_actions：非空列表即视为被拒；名称只取安全字符，最多 16 个。
+    if not isinstance(v, list) or not v:
+        return []
+    out = []
+    for it in v[:16]:
+        n = None
+        if isinstance(it, dict):
+            n = it.get("display_name") or it.get("action")
+        elif isinstance(it, str):
+            n = it
+        n = n.strip() if isinstance(n, str) else ""
+        out.append(n if re.fullmatch(r"[A-Za-z0-9_.:()-]{1,64}", n) else "unnamed")
+    return out
+den = []
 try:
     d = json.load(open(sys.argv[1], encoding="utf-8"))
     st, rc = d["status"], d["exit_code"]
     assert isinstance(st, str) and re.fullmatch(r"[A-Z_]{1,32}", st) and isinstance(rc, int)
+    den = denied_names(d.get("denied_actions"))
 except Exception:
     st, rc = "UNREADABLE", -1
 try:
-    res = json.load(open(sys.argv[2], encoding="utf-8")).get("result")
+    rdoc = json.load(open(sys.argv[2], encoding="utf-8"))
+    res = rdoc.get("result")
+    den = den or denied_names(rdoc.get("denied_actions"))
 except Exception:
     res = None
+if den:
+    st = "DENIED"
 if isinstance(res, str):
     ns = {}
     exec(sys.argv[4], ns)
     os.umask(0o077)
     with open(sys.argv[3], "w", encoding="utf-8") as f:
         f.write(ns["scrub_cloud_secrets"](ns["ANSI"].sub("", res)).rstrip("\n") + "\n")
-print(st, rc)
+print(st, rc, ",".join(den) or "-")
 ' "${TASK_DIR}/headless-status.json" "${TASK_DIR}/headless-result.json" "${TMP_W}/last.txt" "${PY_WAIT}" 2>/dev/null)
 EOF_HL
-      printf 'headless status=%s exit=%s\n' "${hl_status:-UNREADABLE}" "${hl_rc:--1}" >&2
+      [ -n "${hl_denied}" ] || hl_denied="-"
+      if [ "${hl_denied}" != "-" ]; then
+        printf 'headless status=%s exit=%s denied_actions=%s\n' "${hl_status:-UNREADABLE}" "${hl_rc:--1}" "${hl_denied}" >&2
+      else
+        printf 'headless status=%s exit=%s\n' "${hl_status:-UNREADABLE}" "${hl_rc:--1}" >&2
+      fi
       case "${hl_status}:${hl_rc}" in
+        DENIED:*) HL_FAIL_RC=22; HL_FAIL_LABEL="DENIED"
+          HL_FAIL_WHY="Agy 无头模式被拒绝的动作 denied_actions=${hl_denied}（exit=${hl_rc:--1}；无头模式无法授权自定义权限，本轮已中止），未推送；克隆目录 ${CLONE_DIR} 保留" ;;
         SUCCESS:0) READ_STATE="done" ;;
         WAITING:*) HL_FAIL_RC=20; HL_FAIL_LABEL="需要人工介入"
           HL_FAIL_WHY="Agy 无头模式停在 status=WAITING（exit=${hl_rc}），代理在等待确认或输入，未推送；克隆目录 ${CLONE_DIR} 保留" ;;
@@ -2961,8 +2992,11 @@ EOF_HL
       fi
     fi
 
-    # 3b. 无头非 SUCCESS：不推送、立即失败；代理留下提问文件时先按既有提问判定输出并以 20 退出。
+    # 3b. 无头非 SUCCESS：不推送、立即失败；代理留下提问文件时先按既有提问判定输出并以 20 退出（DENIED 除外：直接失败）。
     if [ -n "${HL_FAIL_RC}" ]; then
+      if [ "${HL_FAIL_LABEL}" = "DENIED" ]; then
+        leave_for_human "${HL_FAIL_RC}" "${HL_FAIL_LABEL}" "${HL_FAIL_WHY}"
+      fi
       check_ask
       if [ "${ASK}" = "yes" ]; then
         emit_ask_file
@@ -3951,8 +3985,10 @@ for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(s, lambda n, f: got.append(n))
 
 
-def write_status(status, rc):
+def write_status(status, rc, denied=None):
     doc = {"status": status, "exit_code": rc, "ok": status == "SUCCESS" and rc == 0}
+    if denied:
+        doc["denied_actions"] = denied
     with open(status_path + ".tmp", "w", encoding="utf-8") as f:
         f.write(json.dumps(doc, separators=(",", ":")) + "\n")
     os.replace(status_path + ".tmp", status_path)
@@ -3997,14 +4033,23 @@ if got:
     write_status("TERMINATED", 128 + got[0])
     sys.exit(128 + got[0])
 status = "UNKNOWN"
+denied = []
 try:
     with open(result_path, encoding="utf-8") as f:
         doc = json.load(f)
     if isinstance(doc, dict) and isinstance(doc.get("status"), str) and re.fullmatch(r"[A-Za-z_]{1,32}", doc["status"].strip()):
         status = doc["status"].strip().upper()
+    # 无头模式无法授权自定义权限：denied_actions 非空即本轮被中止，状态记为 DENIED（即使 SUCCESS 且退出 0）。
+    acts = doc.get("denied_actions") if isinstance(doc, dict) else None
+    if isinstance(acts, list) and acts:
+        for it in acts[:16]:
+            n = (it.get("display_name") or it.get("action")) if isinstance(it, dict) else it
+            n = n.strip() if isinstance(n, str) else ""
+            denied.append(n if re.fullmatch(r"[A-Za-z0-9_.:()-]{1,64}", n) else "unnamed")
+        status = "DENIED"
 except (OSError, ValueError):
     pass
-write_status(status, rc)
+write_status(status, rc, denied)
 sys.exit(rc if 0 <= rc < 256 else 1)
 '''
 
@@ -4214,6 +4259,7 @@ read -r -d '' PREAMBLE_LOCAL <<'EOT'
 - 当前目录是脚本为本任务新建的独占克隆，已检出分支 workro/@TASK@（从 origin/@BASE@ 建）。只在当前目录工作，不碰目录外的任何文件（包括家目录、其他仓库与系统目录）。
 - 只提交不推送：改完在 workro/@TASK@ 上提交（提交说明中文，不带署名行）；不要 git push、不开 PR、不切换或新建其他分支、不改 git 远端与配置。推送由脚本在核对改动范围后完成。
 - 不用 sudo；不启动或停止任何服务（systemctl、launchctl、docker、常驻后台进程都不碰）；不安装软件，不新增依赖。
+- 无头模式下禁止调用 update_steps、manage_task、ask_question、schedule、invoke_subagent：它们需要自定义权限，无头模式会直接拒绝并中止本轮；长时间运行的命令直接等它跑完即可。
 - 不改下文任务书「允许写入的文件」清单外的文件（CLOUD_ASK.md 除外，仅用于提问）；越界的改动不会被推送。
 - 验收在 macOS（自带 bash 3.2、BSD 工具、python 3.9）上运行，代码在 Linux 上也要能运行：禁用 GNU 独有选项与 macOS 缺失命令（详情见自动附上的共用结尾 prompt-tail.md）；确需双平台 stat 时先试 -c 再退 -f（顺序不可颠倒）；路径比较两侧都取物理路径（cd "$p" && pwd -P）；python 一律 python3 -I -B。
 - 先跑验收命令记下基线；改完再跑，必须全绿才算完成。
