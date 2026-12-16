@@ -1427,6 +1427,8 @@ class VendorLegacySmokeTests(unittest.TestCase):
                 'case "$FAKE_AGY_MODE" in\n'
                 '  success) printf \'{"status":"SUCCESS","result":"AGY-SHIP-OK workro/t1"}\\n\'; exit 0 ;;\n'
                 '  waiting) printf \'{"status":"WAITING"}\\n\'; exit 0 ;;\n'
+                '  denied) printf \'{"status":"SUCCESS","result":"","denied_actions":'
+                '[{"action":"custom","display_name":"UpdateSteps"}]}\\n\'; exit 0 ;;\n'
                 '  *) printf \'{"status":"ERROR"}\\n\'; exit 1 ;;\n'
                 'esac'
             ),
@@ -1522,6 +1524,36 @@ class VendorLegacySmokeTests(unittest.TestCase):
                 self.assertEqual(summary, {"status": status, "exit_code": agy_rc, "ok": False})
                 self.assertEqual(self._origin_task_ref(env, origin), "", "non-SUCCESS must never push")
                 self.assertFalse(expect_log.exists(), "expect must not run in --where local")
+
+    def test_agy_local_headless_denied_actions_fail_fast_without_push(self):
+        """Negative sample: SUCCESS + exit 0 + non-empty denied_actions is DENIED, never pushed, never needs_human."""
+        env, task_dir, origin, _, expect_log = self._headless_local_run("denied")
+        proc = self._headless_wait(env)
+        self.assertEqual(proc.returncode, 22, proc.stderr)
+        self.assertIn("headless status=DENIED exit=0 denied_actions=UpdateSteps", proc.stderr)
+        self.assertIn("status=DENIED terminal=term-t1 branch=workro/t1", proc.stdout)
+        self.assertNotIn("status=done", proc.stdout)
+        self.assertNotIn("需要人工介入", proc.stdout + proc.stderr)
+        summary = json.loads((task_dir / "headless-status.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary, {"status": "DENIED", "exit_code": 0, "ok": False,
+                                   "denied_actions": ["UpdateSteps"]})
+        self.assertEqual(self._origin_task_ref(env, origin), "", "denied_actions must never push")
+        self.assertFalse(expect_log.exists(), "expect must not run in --where local")
+
+    def test_agy_local_preamble_forbids_custom_permission_tools(self):
+        proc_local = self._agy_dry_run("local")
+        self.assertEqual(proc_local.returncode, 0, proc_local.stderr)
+        local_prompt = json.loads(proc_local.stdout)["prompt"]["text"]
+        head = local_prompt.split("【Agy 本机执行者固定约束", 1)[1].split("\n\n", 1)[0]
+        line = next((ln for ln in head.splitlines() if "update_steps" in ln), "")
+        for tool in ("update_steps", "manage_task", "ask_question", "schedule", "invoke_subagent"):
+            self.assertIn(tool, line)
+        self.assertIn("无头模式", line)
+        self.assertIn("自定义权限", line)
+        self.assertIn("等它跑完", line)
+        proc_cloud = self._agy_dry_run("cloud")
+        self.assertEqual(proc_cloud.returncode, 0, proc_cloud.stderr)
+        self.assertNotIn("update_steps", json.loads(proc_cloud.stdout)["prompt"]["text"])
 
     def test_agy_local_headless_sigterm_leaves_no_child_processes(self):
         """SIGTERM negative sample: zero surviving descendants in agy's own process group.
