@@ -181,16 +181,16 @@ def _run_task(a, raw_argv, batch):
     orca_cmd, git_cmd, repo_path, push_url, verify, push_cred, _ = preflight(cfg_dir, a.repo, a.verify, env, retry_failed=bool(a.run_id and a.retry_failed), placement=a.implement_placement, data_level=a.data_level, risk=a.risk, estimate=a.est_lines, owned_files=a.allowed_file)
     if getattr(a, "checkout", None) is not None and Path(repo_path) != a.checkout:
         fail("preflight: checkout differs from the validated batch checkout")
-    if not a.scope_check_off and (sc := scopecheck.check_intake_scope(raw_task, a.allowed_file, repo_path, git_cmd=git_cmd)):
-        fail(sc[0], fmt_cmd([str(Path(__file__).resolve()), *raw_argv, "--scope-check-off"], cfg_dir) if sc[1] == scopecheck.EXIT_OUTSIDE else None, sc[1])
     base_sha = (a.base_sha or run_ok([git_cmd, "-C", repo_path, "rev-parse", "--verify", "HEAD^{commit}"], env, "git rev-parse HEAD", shlex.join([git_cmd, "-C", repo_path, "rev-parse", "HEAD"]))).strip()
-    plan_src = Path(a.plan_file) if a.plan_file else task_path
-    if not plan_src.is_file():
-        fail(f"plan file missing: {plan_src}")
-    plan_sha, now_iso = hashlib.sha256(plan_src.read_bytes()).hexdigest(), now.strftime("%Y-%m-%dT%H:%M:%SZ")
     resume_cmd = build_resume_cmd(raw_argv, rid, sd)
     if (upstream_tip := getattr(a, "upstream_tip", None)) is not None:
         plan_check.import_dependency_base(git_cmd, repo_path, push_url, push_cred, upstream_tip, fmt_cmd(resume_cmd, cfg_dir), run_ok=run_ok, sh=sh, fail=fail)
+    # Scope-check the verified, pinned base commit (never the mutable working tree); a bad base fails closed.
+    if not a.scope_check_off and (sc := (f"scope check failed: invalid base_sha {base_sha!r}", 1) if not base_sha or base_sha.startswith("-") or sh([git_cmd, "-C", repo_path, "rev-parse", "--verify", "--quiet", f"{base_sha}^{{commit}}"], env, timeout=15).returncode else scopecheck.check_intake_scope(raw_task, a.allowed_file, repo_path, git_cmd=git_cmd, base_sha=base_sha)):
+        fail(sc[0], fmt_cmd([str(Path(__file__).resolve()), *raw_argv, "--scope-check-off"], cfg_dir) if sc[1] == scopecheck.EXIT_OUTSIDE else None, sc[1])
+    plan_src = Path(a.plan_file) if a.plan_file else task_path
+    if not plan_src.is_file(): fail(f"plan file missing: {plan_src}")
+    plan_sha, now_iso = hashlib.sha256(plan_src.read_bytes()).hexdigest(), now.strftime("%Y-%m-%dT%H:%M:%SZ")
     history = ledger.Ledger(sd)
     try:
         policy_path, policy_digest, verify_cmds = pin_run_policy(history, run_dir, cfg_dir, a.repo, verify)
