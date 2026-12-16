@@ -587,6 +587,19 @@ _SMALL_FIX_KIND = "bounded_fix"
 _SMALL_FIX_MAX_LINES = 300
 _SMALL_FIX_MAX_FILES = 2
 _SMALL_FIX_MIN_WINDOW = 20
+# Only the literal small/normal risks qualify; aliases such as "low" or "medium" do not.
+_SMALL_FIX_RISKS = frozenset({"small", "normal"})
+_SMALL_FIX_HEALTH_WINDOWS = ("7d", "cursor_models")
+
+def _small_fix_account_healthy(account):
+    """True when the weekly (7d) window or the model window (cursor_models) is at or above 20%."""
+    windows = account.get("windows")
+    if not isinstance(windows, dict):
+        return False
+    return any(
+        _is_nonneg_finite_number(val := _window_value(account, windows, key)) and val >= _SMALL_FIX_MIN_WINDOW
+        for key in _SMALL_FIX_HEALTH_WINDOWS
+    )
 
 def _catalog_bounded_fix_fit(by_effort, effort):
     """True when the catalog lists bounded_fix in best_for and not in avoid_for for this model/effort.
@@ -599,7 +612,7 @@ def _catalog_bounded_fix_fit(by_effort, effort):
 
 def _small_fix_task(node, risk, base_class):
     """Task-side gate for the implement small-fix preference (bounded size, not high risk, S/M class)."""
-    if _ROUTE_RISK_TO_EFFORT.get(risk) not in ("small", "normal") or base_class not in ("S", "M"):
+    if risk not in _SMALL_FIX_RISKS or base_class not in ("S", "M"):
         return False
     est_lines, est_ok = _extract_est_lines(node)
     files = node.get("owned_files")
@@ -2285,8 +2298,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             return False
         if not _catalog_bounded_fix_fit(model_tiers_map.get(cand_model), cand_effort):
             return False
-        weekly_low, _ = _weekly_band(account)
-        if weekly_low and not (_is_finite_number(remaining) and remaining >= _SMALL_FIX_MIN_WINDOW):
+        if not _is_finite_number(remaining) or not _small_fix_account_healthy(account):
             return False
         lid = lane.get("id", "")
         if lid in lane_caps and _positive_count(lane_inflight, lid) >= lane_caps[lid]:
@@ -2332,12 +2344,16 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
         if node_type == "implement":
             # Implement rank key order (owner rule: subscription first, pay-per-use only as fallback):
             # 1. account paid is True ranks last
-            # 2. small-fix preference: cand_tier_excess > 0 while an eligible exact-fit fast lane exists
-            #    in the same payment tier.
+            # 2. small-fix preference: within a payment tier that holds an eligible exact-fit fast lane,
+            #    every candidate that is not itself eligible ranks after the eligible ones. Eligibility is
+            #    judged per candidate, so an ineligible exact fit (avoid_for bounded_fix, unhealthy,
+            #    capped, not live) is never promoted over an over-provisioned lane; between ineligible
+            #    candidates today's order below decides.
             #    Active only for implement, risk small/normal, classify_complexity S or M,
             #    est_lines <= 300, <= 2 owned_files, repo not restricted/local_only, and no placement
             #    constraint forcing off-machine. Eligible fast lane: catalog best_for has bounded_fix
-            #    (not in avoid_for), cand_tier_excess == 0, live lane, weekly or model window >= 20%,
+            #    (not in avoid_for), cand_tier_excess == 0, live lane, weekly (7d) or model
+            #    (cursor_models) window >= 20%,
             #    below its lane and plane cap. So an eligible fast lane beats every over-provisioned
             #    candidate; with no eligible fast lane (capped, not live, unhealthy) this level is
             #    constant and today's order applies, which spills off-machine.
@@ -2351,7 +2367,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             # then the existing tiebreakers: unknown_in_band, neg_rem, lane id, account, rating id
             return (
                 account.get("paid") is True,
-                cand_tier_excess > 0 and (account.get("paid") is True) in small_fix_paid_tiers,
+                ((account.get("paid") is True) in small_fix_paid_tiers
+                 and not _small_fix_eligible(lane, account, remaining, _norm_model, _norm_effort, cand_tier_excess)),
                 plane == "local",
                 weekly_low_or_unk,
                 cand_tier_excess,

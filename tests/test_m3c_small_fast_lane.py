@@ -21,7 +21,7 @@ from tests.test_route_implement_ranking import (
 from workro.route import route
 
 PLANE_CAPS = {"cloud": 4, "remote": 3, "vm": 3, "local": 3}
-LANE_CAPS = {"agy-cloud": 4, "grok-local": 3, "cursor-local": 3, "agy-local": 3}
+LANE_CAPS = {"agy-cloud": 4, "grok-local": 3, "cursor-local": 3, "agy-local": 3, "grok-vm": 2}
 
 
 def _accounts(*, grok_windows=None, grok_paid=False):
@@ -181,6 +181,53 @@ class SmallFastLaneTests(unittest.TestCase):
         node = _impl_node("example/repo", risk="normal", est_lines=80, owned_files=["src/app.py"])
         res = route(node, config, snapshot, NOW, placement_constraint="agy-cloud")
         self.assertEqual(res.get("lane_id"), "agy-cloud", res)
+
+    def test_medium_or_low_risk_does_not_activate_preference(self):
+        """Only the literal small and normal risks qualify; medium and low aliases keep today's order."""
+        config, snapshot = self._env(("agy-cloud", "cursor-local"))
+        for risk in ("medium", "low"):
+            with self.subTest(risk):
+                node = _impl_node("example/repo", risk=risk, est_lines=80, owned_files=["src/app.py"])
+                res = route(node, config, snapshot, NOW)
+                self.assertEqual(res.get("lane_id"), "agy-cloud", res)
+
+    def test_healthy_model_window_counts_despite_low_weekly(self):
+        """A healthy model window (cursor_models >= 20) qualifies even when 7d is below 20."""
+        accounts = _accounts()
+        for row in accounts:
+            if row["lane"] == "cursor":
+                row["windows"] = {"cursor_models": 90, "7d": 10}
+        config, snapshot = self._env(("agy-cloud", "cursor-local"), accounts=accounts)
+        config["readings_map"]["lanes"]["cursor"]["required_windows"] = ["cursor_models", "7d"]
+        node = _impl_node("example/repo", risk="normal", est_lines=150, owned_files=["src/app.py"])
+        res = route(node, config, snapshot, NOW)
+        self.assertEqual(res.get("lane_id"), "cursor-local", res)
+        # Both the model window and the weekly window below 20: unhealthy, spills off-machine.
+        for row in snapshot["accounts"]:
+            if row["lane"] == "cursor":
+                row["windows"] = {"cursor_models": 10, "7d": 10}
+        res_low = route(node, config, snapshot, NOW)
+        self.assertEqual(res_low.get("lane_id"), "agy-cloud", res_low)
+
+    def test_ineligible_exact_fit_is_not_promoted_over_off_machine_lane(self):
+        """An unhealthy exact fit in the same tier as an eligible fast lane stays behind the healthy
+        off-machine lane and behind the eligible fast lane itself (per-candidate eligibility)."""
+        ratings = copy.deepcopy([r for r in self.docs["routing"]["ratings"] if r["task_type"] == "implement"])
+        # grok-vm (vm_free) reads a separate account lane whose only account is at 5%.
+        accounts = _accounts() + [
+            make_account("acct-grok-vm", lane="grokvm", family="xai", group="xai",
+                         windows={"5h": 5, "7d": 5}),
+        ]
+        config, snapshot = self._env(
+            ("agy-cloud", "grok-local", "grok-vm"), accounts=accounts,
+            lane_overrides={"grok-vm": {"placement": "vm_free", "account_lane": "grokvm"}})
+        config["readings_map"]["lanes"]["grokvm"] = copy.deepcopy(config["readings_map"]["lanes"]["grok"])
+        node = _impl_node("example/repo", risk="normal", est_lines=80, owned_files=["src/app.py"])
+        res = route(node, config, snapshot, NOW)
+        self.assertEqual((res.get("lane_id"), res.get("account")), ("grok-local", "acct-grok"), res)
+        # With the eligible fast lane capped, the healthy off-machine lane wins, not the unhealthy one.
+        res_capped = route(node, config, snapshot, NOW, inflight_by_lane={"grok-local": 3})
+        self.assertEqual(res_capped.get("lane_id"), "agy-cloud", res_capped)
 
 
 if __name__ == "__main__":
