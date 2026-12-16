@@ -43,6 +43,7 @@ from workro import cli
 from workro import dispatch as workro_dispatch
 from workro import exec_local
 from workro import host_reservations
+from workro import load_telemetry
 from workro import plane_status
 from workro.ledger import Ledger
 from workro.policy import policy_digest
@@ -53,6 +54,7 @@ from workro.vm_adapter import LeaseResult, VMLeaseAdapter
 _LANE_CAP_KEY = workro_dispatch.LANE_INFLIGHT_CAP_KEY
 _PLACEMENT_CAP_KEY = workro_dispatch.PLACEMENT_INFLIGHT_CAP_KEY
 _SYNTH_SHA = "a" * 40
+_SYNTH_LOCAL_LOAD = {"loadavg": [0.25, 0.5, 0.75], "writer_processes": 0}
 
 
 def _local_orca_lane(lane_id: str = "local_orca_worker", *, agent: str = "codex", priority: int = 1) -> dict:
@@ -149,6 +151,13 @@ class _IsolatedM2FixtureMixin(CliFlowMixin):
             },
         )
         self._env_patch.start()
+        self._load_telemetry_patch = patch.object(
+            load_telemetry,
+            "sample_local_load",
+            side_effect=lambda: copy.deepcopy(_SYNTH_LOCAL_LOAD),
+        )
+        self._load_telemetry_patch.start()
+        self.addCleanup(self._load_telemetry_patch.stop)
         try:
             super().setUp()
         except BaseException:
@@ -705,9 +714,16 @@ class ConcurrencyCapOneSimultaneousClaimsFixtureTests(_IsolatedM2FixtureMixin, u
             len([c for c, _ in fallback_calls if c[:3] == ["orca", "orchestration", "worker-start"]]),
             1,
         )
+        events = self.ledger.read_events()
         self.assertEqual(
-            workro_dispatch.count_inflight_dispatches_by_lane(self.ledger.read_events()),
+            workro_dispatch.count_inflight_dispatches_by_lane(events),
             {"agy-cloud": 1, "local_orca_worker": 1},
+        )
+        submit_events = [ev for ev in events if ev.get("type") == "submit"]
+        self.assertEqual(len(submit_events), 2, submit_events)
+        self.assertEqual(
+            [ev.get("local_load_before") for ev in submit_events],
+            [_SYNTH_LOCAL_LOAD, _SYNTH_LOCAL_LOAD],
         )
         self.assertNotEqual(winner, loser)
 
@@ -765,6 +781,17 @@ class ConcurrencyCapOneSimultaneousClaimsFixtureTests(_IsolatedM2FixtureMixin, u
         self.assertEqual(
             len([c for c, _ in calls_go if c[:3] == ["orca", "orchestration", "worker-start"]]),
             1,
+        )
+        events = self.ledger.read_events()
+        submit_events = [ev for ev in events if ev.get("type") == "submit"]
+        receipt_events = [ev for ev in events if ev.get("type") == "receipt"]
+        self.assertEqual(
+            [ev.get("local_load_before") for ev in submit_events],
+            [_SYNTH_LOCAL_LOAD, _SYNTH_LOCAL_LOAD],
+        )
+        self.assertEqual(
+            [ev.get("local_load_delta") for ev in receipt_events],
+            [{"loadavg": [0.0, 0.0, 0.0], "writer_processes": 0}],
         )
 
     def test_cap_one_two_simultaneous_host_reservations_under_symlink_admit_exactly_one(self) -> None:
