@@ -139,6 +139,24 @@ def _nested_field(primary: Any, container: Any, key: str) -> Any:
     return primary
 
 
+_TERMINAL_STATES = _FAILED_STATES | {"succeeded"}
+_SETTLED_TERMINAL_STATES = frozenset({"released", "closed"})
+
+
+def _settled_marker(result: Mapping[str, Any], key: str) -> Optional[str]:
+    raw = _nested_field(result.get(key), result.get("worker"), key)
+    return raw.strip().lower() if isinstance(raw, str) else None
+
+
+def _worker_is_settled(result: Mapping[str, Any]) -> bool:
+    """True when the worker reports it has settled: stage settled, liveness exited, or terminal released/closed."""
+    return (
+        _settled_marker(result, "stage") == "settled"
+        or _settled_marker(result, "liveness") == "exited"
+        or _settled_marker(result, "terminalState") in _SETTLED_TERMINAL_STATES
+    )
+
+
 def _poll_row(status: str, *, raw_state: Optional[str] = None, waiting: bool = False,
               dispatch_id: Optional[str] = None, task_title: Optional[str] = None,
               reason: Optional[str] = None) -> WorkerPollResult:
@@ -810,12 +828,14 @@ def parse_worker_show_response(
         return _poll_row("unknown", raw_state=norm_state, dispatch_id=valid_did, task_title=title, reason="server_record")
     raw_waiting = result.get("waitingOnHuman")
     if raw_waiting is not None and not isinstance(raw_waiting, bool):
-        wait_reason = (
-            "waiting_on_human_unknown"
-            if isinstance(raw_waiting, str) and raw_waiting.strip().lower() == "unknown"
-            else "invalid_waiting_on_human"
-        )
-        return _poll_row("unknown", raw_state=norm_state, dispatch_id=valid_did, task_title=title, reason=wait_reason)
+        is_unknown = isinstance(raw_waiting, str) and raw_waiting.strip().lower() == "unknown"
+        # A settled worker in a terminal state cannot still be waiting on a human:
+        # Orca structured workers report waitingOnHuman "unknown" after they exit.
+        if is_unknown and norm_state in _TERMINAL_STATES and _worker_is_settled(result):
+            raw_waiting = False
+        else:
+            wait_reason = "waiting_on_human_unknown" if is_unknown else "invalid_waiting_on_human"
+            return _poll_row("unknown", raw_state=norm_state, dispatch_id=valid_did, task_title=title, reason=wait_reason)
     waiting = raw_waiting is True
     if norm_state is None:
         return _poll_row("unknown", dispatch_id=valid_did, reason="missing_worker_state")
