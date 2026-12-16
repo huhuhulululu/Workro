@@ -12,6 +12,7 @@ import runpy
 import subprocess
 import tempfile
 import threading
+import time
 from typing import Optional
 import unittest
 from unittest.mock import Mock, patch
@@ -406,7 +407,7 @@ class LaneCapUnitTests(unittest.TestCase):
     def test_batch_wave_preserves_lane_cap(self) -> None:
         for mode, interleave in (("submit", False), ("reject", False), ("submit", True), ("reject", True)):
             with self.subTest(mode=mode, interleave=interleave):
-                lanes, trace, events, err, code = _run_cap_wave(mode, interleave=interleave)
+                lanes, trace, events, err, code, returned, overlaps = _run_cap_wave(mode, interleave=interleave)
                 self.assertEqual(code, 1, err)
                 dispatches = [(idx, nid) for idx, (kind, nid, _) in enumerate(trace) if kind == "dispatch"]
                 self.assertGreaterEqual(len(dispatches), 2, trace)
@@ -416,10 +417,22 @@ class LaneCapUnitTests(unittest.TestCase):
                 for end in range(1, len(events) + 1):
                     live = workro_dispatch.count_inflight_dispatches_by_lane(events[:end])
                     self.assertLessEqual(live.get("agy-cloud", 0), 1, events[:end])
+                # The batch lock in bin/workro-run holds a writer from route through dispatch, so no
+                # route ever runs while another writer sits between its route and its dispatch return.
+                self.assertEqual(overlaps, [], trace)
                 if interleave:
-                    self.assertCountEqual(trace[:first_dispatch], [
-                        ("route", first, "agy-cloud"), ("route", second, "agy-cloud"),
-                    ])
+                    # Both writers race for the lock; the old check expected both routes before the first
+                    # dispatch (stacking on agy-cloud). Now only the lock holder routes before it dispatches.
+                    self.assertEqual(trace[:first_dispatch], [("route", first, "agy-cloud")], trace)
+                    first_return = next(at for at, nid in returned if nid == first)
+                    second_route = next(i for i, (kind, nid, _) in enumerate(trace) if kind == "route" and nid == second)
+                    self.assertGreater(first_return, first_dispatch, trace)
+                    self.assertGreaterEqual(second_route, first_return, (trace, returned))
+                    if mode == "submit":
+                        # The second writer sees the first submit and is rerouted off the capped lane at route time.
+                        self.assertEqual(trace[second_route], ("route", second, "lane-b"), trace)
+                    else:
+                        self.assertEqual(trace[second_route], ("route", second, "agy-cloud"), trace)
                 if mode == "submit":
                     self.assertEqual(lanes[second], "lane-b", err)
                     self.assertEqual(workro_dispatch.count_inflight_dispatches_by_lane(events), {"agy-cloud": 1})
@@ -463,8 +476,10 @@ def _run_cap_wave(mode: str, *, interleave: bool):
     lanes: dict = {}
     lock = threading.Lock()
     both_ready = threading.Barrier(2, timeout=5)
-    both_routed = threading.Barrier(2, timeout=5)
     first_dispatched = threading.Event()
+    open_writers: set = set()
+    overlaps: list = []
+    returned: list = []
 
     def fake_sh(cmd, env, cwd=None, timeout=None):
         sub = cmd[3] if len(cmd) > 3 and cmd[1] == "--state-dir" else ""
@@ -480,6 +495,9 @@ def _run_cap_wave(mode: str, *, interleave: bool):
         if sub == "route" and nid.endswith("-impl"):
             with lock:
                 first_route = nid not in lanes
+                if open_writers - {nid}:
+                    overlaps.append((nid, sorted(open_writers - {nid})))
+                open_writers.add(nid)
                 snap = list(events)
             res = _route_node(node, config, snapshot, snap, nid)
             lane = res.get("lane_id")
@@ -487,32 +505,43 @@ def _run_cap_wave(mode: str, *, interleave: bool):
                 events.append(_route_event(nid, lane=lane or "", placement=res.get("placement") or ""))
                 trace.append(("route", nid, lane))
                 lanes[nid] = lane
+                if not res.get("placement"):
+                    open_writers.discard(nid)
             if interleave and first_route:
-                both_routed.wait()
+                # Give the peer writer time to contend for the batch lock; the assertions do not depend on it.
+                time.sleep(0.2)
             decision = {"placement": res.get("placement"), "lane_id": lane, "excluded": res.get("excluded") or []}
             return subprocess.CompletedProcess(cmd, 0 if res.get("placement") else 1, json.dumps({"routed": bool(res.get("placement")), "decision": decision, "reason": res.get("reason")}), "")
         if sub == "dispatch" and nid.endswith("-impl"):
-            with lock:
-                lane = lanes.get(nid)
-                trace.append(("dispatch", nid, lane))
-                placement = "agy_cloud" if lane == "agy-cloud" else "local"
-                if workro_dispatch._inflight_cap_exceeded(events, placement, total_cap, plane_caps, lane, lane_caps):
-                    rc, payload = workro_dispatch._refuse_dispatch("workro_inflight_cap")
-                    trace.append(("refused", nid, payload["reason"]))
-                    return subprocess.CompletedProcess(cmd, rc, json.dumps(payload), "")
-                if mode == "submit" and lane == "agy-cloud":
-                    events.append(_submit_event(nid, sample=f"term-{nid}"))
-                elif mode == "reject":
-                    events.append({"type": "receipt", "node": nid, "attempt": 1, "fence": 1, "state": "before_submit_point", "status": "backpressure", "reason": "before_submit_point:cursor_cloud_exec_failed", "lane": lane})
-                first_dispatched.set()
-            if mode == "reject":
-                return subprocess.CompletedProcess(cmd, 1, json.dumps({"dispatched": False, "status": "backpressure", "submitted": False, "reason": "cursor_cloud_exec_failed"}), "")
-            if lane == "agy-cloud":
-                return subprocess.CompletedProcess(cmd, 0, json.dumps({"dispatched": True, "status": "submitted", "dispatch_id": f"term-{nid}"}), "")
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"dispatched": True, "status": "completed", "dispatch_id": f"ctx-{nid}"}), "")
+            try:
+                return fake_dispatch(cmd, nid)
+            finally:
+                with lock:
+                    open_writers.discard(nid)
+                    returned.append((len(trace), nid))
         if sub == "collect":
             return subprocess.CompletedProcess(cmd, 0, '{"status":"completed"}', "")
         return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+    def fake_dispatch(cmd, nid):
+        with lock:
+            lane = lanes.get(nid)
+            trace.append(("dispatch", nid, lane))
+            placement = "agy_cloud" if lane == "agy-cloud" else "local"
+            if workro_dispatch._inflight_cap_exceeded(events, placement, total_cap, plane_caps, lane, lane_caps):
+                rc, payload = workro_dispatch._refuse_dispatch("workro_inflight_cap")
+                trace.append(("refused", nid, payload["reason"]))
+                return subprocess.CompletedProcess(cmd, rc, json.dumps(payload), "")
+            if mode == "submit" and lane == "agy-cloud":
+                events.append(_submit_event(nid, sample=f"term-{nid}"))
+            elif mode == "reject":
+                events.append({"type": "receipt", "node": nid, "attempt": 1, "fence": 1, "state": "before_submit_point", "status": "backpressure", "reason": "before_submit_point:cursor_cloud_exec_failed", "lane": lane})
+            first_dispatched.set()
+        if mode == "reject":
+            return subprocess.CompletedProcess(cmd, 1, json.dumps({"dispatched": False, "status": "backpressure", "submitted": False, "reason": "cursor_cloud_exec_failed"}), "")
+        if lane == "agy-cloud":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"dispatched": True, "status": "submitted", "dispatch_id": f"term-{nid}"}), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"dispatched": True, "status": "completed", "dispatch_id": f"ctx-{nid}"}), "")
 
     preflight = Mock(return_value=("orca", "git", str(root), "https://example.invalid/repo.git", ["true"], None, None))
     err = io.StringIO()
@@ -524,7 +553,7 @@ def _run_cap_wave(mode: str, *, interleave: bool):
                     code = 0
                 except SystemExit as exc:
                     code = exc.code
-        return lanes, trace, events, err.getvalue(), code
+        return lanes, trace, events, err.getvalue(), code, returned, overlaps
     finally:
         tmp.cleanup()
 
