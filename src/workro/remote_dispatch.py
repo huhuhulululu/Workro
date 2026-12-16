@@ -1748,6 +1748,8 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
         if is_rework:
             if rework_err or not rework_sha:
                 return _done(dispatch, "rejected", rework_err or "rework_base_moved")
+            if not (orca_probe.is_valid_base_sha(rework_sha) and rework_sha.strip("0")):
+                return _done(dispatch, "rejected", "invalid_base_sha")
             remote_digest, rules_fail = _rules_digest_or_reason(rework_sha, override=rework_sha)
             eff_base = rework_sha
         else:
@@ -1778,12 +1780,14 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
         if submit_deadline - mono() <= 0:
             return _done(dispatch, "rejected", "orca_submit_timeout")
         dispatch = dataclasses.replace(dispatch, rules_digest=remote_digest)
+        if not (orca_probe.is_valid_base_sha(eff_base) and eff_base.strip("0")):
+            return _done(dispatch, "rejected", "invalid_base_sha")
         try:
             ts = _resolve_clock_ts(now, clock)
             base_prompt = dispatch.spec_text if review else _compose_remote_prompt(dispatch, handover, node, events, orca_cfg.timeouts.collect_s, now=ts)
             worker_spec = orca_remote.compose_worker_spec(base_prompt, branch=expected_branch, base_ref=eff_base, identity=orca_cfg.worker_identity, review=review)
             spec_file = exec_local._write_spec_file(_ledger.resolve_state_dir(ledger.state_dir), dataclasses.replace(dispatch, spec_text=worker_spec), readonly_review=(dispatch.node_type == "review"))
-            argv = orca_remote.build_worker_start_argv(orca_cfg, repo_key=dispatch.target_repo_key, agent=dispatch.agent, task_title=orca_remote.build_task_title(dispatch.task_id, dispatch.node_id, dispatch.attempt_id), spec_file=spec_file, model=dispatch.launch_model or dispatch.model)
+            argv = orca_remote.build_worker_start_argv(orca_cfg, repo_key=dispatch.target_repo_key, agent=dispatch.agent, task_title=orca_remote.build_task_title(dispatch.task_id, dispatch.node_id, dispatch.attempt_id), spec_file=spec_file, model=dispatch.launch_model or dispatch.model, base_sha=eff_base)
         except (exec_local.ExecLocalError, _ledger.LedgerError, OSError, ValueError) as exc:
             reason = exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else ("secret_in_argv" if isinstance(exc, ValueError) and str(exc) == "secret_in_argv" else "spec_setup_failed"))
             return _done(dispatch, "rejected", reason)
