@@ -832,3 +832,40 @@ for _part in (_em, _ev, _ec, _es, _ew, _er):
     for _name, _value in list(vars(_part).items()):
         if not _name.startswith("__") and globals().get(_name) is _value and isinstance(_value, (_types.FunctionType, _types.BuiltinFunctionType)):
             setattr(_part, _name, _live(_name))
+
+
+class _EmptyDiffLedger(Ledger):
+    def __init__(self, real: Ledger, base: Optional[str], node: Optional[str], did: Optional[str]) -> None:
+        self._real, self.state_dir, self._node, self._did, self.empty_diff = real, real.state_dir, node, did, None
+        self._base = base.lower() if isinstance(base, str) and _HEX40_RE.match(base) else None
+    def __getattr__(self, name: str) -> Any: return getattr(self._real, name)
+    def exclusive_lock(self): return self._real.exclusive_lock()
+    def append_terminal_receipt(self, receipt, *, release_reason=None, following=()):
+        return self._real.append_terminal_receipt(receipt, release_reason=release_reason, following=following)
+    def read_events(self):
+        evs = self._real.read_events()
+        if self._base is None:
+            sub = next((e for e in reversed(evs) if e.get("type") == "submit" and e.get("node") == self._node and e.get("sample_ref") == self._did), None)
+            if sub and isinstance(sub.get("sha"), str) and _HEX40_RE.match(sub["sha"]): self._base = sub["sha"].lower()
+        return evs
+    def append(self, event: Dict[str, Any]) -> None:
+        tip = event.get("commit")
+        if (event.get("type") == "receipt" and event.get("node_type") == "implement" and event.get("status") == "completed"
+                and self._base and isinstance(tip, str) and _HEX40_RE.match(tip) and tip.lower() == self._base):
+            self.empty_diff = {**event, "state": "failed", "status": "failed", "reason": "empty_diff", "exit_code": 1}
+            return
+        self._real.append(event)
+    def append_many(self, events: Sequence[Dict[str, Any]]) -> None:
+        if self.empty_diff is None: return self._real.append_many(events)
+        rel_failed = any(ev.get("type") == "worker_release" and ev.get("status") == "release_failed" for ev in events)
+        self._real.append_terminal_receipt(self.empty_diff, release_reason=(None if rel_failed else "empty_diff"), following=events)
+
+_orig_record_worker_report = getattr(_er, "_orig_record_worker_report", record_worker_report)
+_er._orig_record_worker_report = _orig_record_worker_report
+
+def record_worker_report(execution: ExecutionResult, report: Optional[Mapping[str, Any]], *, ledger: Ledger, **kwargs: Any) -> ExecutionResult:
+    if not isinstance(ledger, Ledger) or not isinstance(execution, ExecutionResult):
+        return _orig_record_worker_report(execution, report, ledger=ledger, **kwargs)
+    proxy = _EmptyDiffLedger(ledger, execution.base_sha, execution.node_id, execution.dispatch_id)
+    res = _orig_record_worker_report(execution, report, ledger=proxy, **kwargs)
+    return replace(res, status="failed", reason="empty_diff", exit_code=1) if proxy.empty_diff is not None else res
