@@ -14,6 +14,7 @@ from . import accel_probe, delivery, plane_status
 from . import dispatch as workro_dispatch
 from . import doctor as workro_doctor
 from . import export as workro_export
+from . import lane_probe as workro_lane_probe
 from . import plan_check as workro_plan_check
 from . import route as workro_route
 from .bench_report import render_bench_report
@@ -736,7 +737,14 @@ def _build_parser():
     status_cmd.add_argument("--accel", action="store_true")
     sub.add_parser("reconcile")
     _add_args(sub.add_parser("init"), ("--config-dir",))
-    _add_args(sub.add_parser("doctor"), ((("--gateway",), {"action": "store_true", "default": False}),))
+    _add_args(sub.add_parser("doctor"), (
+        (("--gateway",), {"action": "store_true", "default": False}),
+        (("--probe",), {"action": "store_true", "default": False}),
+    ))
+    _add_args(sub.add_parser("probe"), (
+        (("--apply",), {"action": "store_true", "default": False}),
+        (("--json",), {"action": "store_true", "default": False}),
+    ))
     _add_args(sub.add_parser("export", parents=[state_again]), ((("-o", "--output"), {"default": None}),))
     _add_args(sub.add_parser("bench-report", parents=[state_again]), ((("--json",), {"action": "store_true"}), "--config-dir"))
     return parser
@@ -1391,7 +1399,16 @@ def main(argv=None, runner=None, gateway_runner=None):
             return _emit_report(workro_doctor.run_doctor(
                 check_gateway=args.gateway,
                 gateway_runner=gateway_runner if gateway_runner is not None else runner,
+                probe=args.probe,
+                probe_runner=runner,
             ))
+        if args.command == "probe":
+            report = workro_lane_probe.probe_lanes(apply=args.apply, runner=runner)
+            if args.json:
+                _emit(report)
+            else:
+                sys.stdout.write(workro_lane_probe.format_probe_report(report))
+            return 0 if report["ok"] else 1
         if args.command == "export":
             payload = workro_export.export_json(args.state_dir or _state_dir())
             if args.output is not None:
