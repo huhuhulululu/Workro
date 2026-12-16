@@ -44,10 +44,33 @@ TIP_SHA = "b" * 40
 
 def _process_alive(pid: int) -> bool:
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
+        os.kill(pid, 0)
+    except ProcessLookupError:
         return False
-    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+    except PermissionError:
+        return True
+    proc = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], text=True, capture_output=True, check=False)
+    state = proc.stdout.strip()
+    return proc.returncode == 0 and bool(state) and not state.startswith("Z")
+
+
+def _cleanup_recorded_pids(pids_path: Path) -> None:
+    if not pids_path.exists():
+        return
+    try:
+        recorded = [int(tok) for tok in pids_path.read_text(encoding="utf-8").split()]
+    except (OSError, ValueError):
+        return
+    if recorded:
+        try:
+            os.killpg(recorded[0], signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    for pid in recorded:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def _init_git_repo(repo_dir: Path) -> str:
@@ -251,14 +274,21 @@ elif cmd == "next":
     if nid in db["planned"]:
         db["planned"].remove(nid)
     db["claimed"] = nid
+    att = cfg.get("next_attempt", 1)
+    if cfg.get("track_attempts"):
+        att = db.setdefault("attempts", {{}}).get(nid, cfg.get("attempt_base", 0)) + 1
+        db["attempts"][nid] = att
+        append_ledger({{"type": "claim", "node": nid, "attempt": att, "fence": att, "status": "claimed"}})
     save_db()
-    print(json.dumps({{"claimable": True, "node": nid, "attempt": 1, "fence": len(db["handovers"])}}))
+    print(json.dumps({{"claimable": True, "node": nid, "attempt": att, "fence": att if cfg.get("track_attempts") else len(db["handovers"])}}))
 elif cmd == "route":
     nid = args[1]
     ho = db["handovers"][nid]
     is_rev = ho["kind"] == "review"
+    if not is_rev and cfg.get("route_delay_s"):
+        time.sleep(float(cfg["route_delay_s"]))
     placement = cfg.get("impl_placement", "local") if not is_rev else cfg.get("review_placement", "local")
-    family = ("google" if ho.get("review_role") == "blind_secondary" else "anthropic") if ho["risk_tier"] == "high" and is_rev else ("fam-b" if is_rev else "fam-a")
+    family = ("google" if ho.get("review_role") == "blind_secondary" else "anthropic") if ho["risk_tier"] == "high" and is_rev else (cfg.get("review_family", "fam-b") if is_rev else cfg.get("impl_family", "fam-a"))
     if is_rev and ho["writer_node"]["actual_family"] == family:
         print(json.dumps({{"routed": False, "reason": "no_legal_candidate"}}))
         raise SystemExit(1)
@@ -272,11 +302,12 @@ elif cmd == "dispatch":
     save_db()
     ho = db["handovers"][nid]
     rt = db["routed"][nid]
+    cur_att = db.get("attempts", {{}}).get(nid, cfg.get("attempt", 1))
     if rt["placement"] != "local":
         if cfg.get("remote_async"):
             br = cfg.get("remote_branch", "workro/t1-impl")
             term = cfg.get("remote_terminal", "term_synth_01")
-            append_ledger({{"type": "submit", "node": nid, "attempt": 1, "fence": 1, "status": "submitted", "state": "submitted", "placement": rt["placement"], "lane": "l1", "sample_ref": term, "branch": br, "sha": ho["base_sha"], "family": rt["family"], "risk": ho["risk_tier"], "exit_code": 0}})
+            append_ledger({{"type": "submit", "node": nid, "node_type": ho["kind"], "attempt": cur_att, "fence": cur_att, "status": "submitted", "state": "submitted", "placement": rt["placement"], "lane": "l1", "sample_ref": term, "branch": br, "sha": ho["base_sha"], "family": rt["family"], "risk": ho["risk_tier"], "exit_code": 0}})
             print(json.dumps({{"dispatched": True, "status": "submitted", "dispatch_outcome": "dispatched", "dispatch_id": term, "branch": br}}))
             raise SystemExit(0)
         if cfg.get("remote_supported"):
@@ -301,7 +332,7 @@ elif cmd == "dispatch":
     if nid.endswith("-verdict-retry"):
         did += "_retry"
     wt = cfg["review_wt"] if is_rev else cfg["writer_wt"]
-    binding = {{}} if is_rev else {{"attempt": cfg.get("attempt", 1), "fence": cfg.get("attempt", 1), "branch": "workro/" + nid}}
+    binding = {{}} if is_rev else {{"attempt": cur_att, "fence": cur_att, "branch": "workro/" + nid}}
     append_ledger({{"type": "submit", "node": nid, **binding, "status": "submitted", "worktree_path": wt, "sha": ho["base_sha"], "family": rt["family"], "risk": ho["risk_tier"], "sample_ref": did}})
     if is_rev:
         vp = exec_local.verdict_path_for(state_dir, nid, nid, 1)
@@ -333,10 +364,15 @@ elif cmd == "collect":
     ec = cfg.get("collect_exit_code", 0 if st == "completed" else (20 if st == "needs_human" else 1))
     reason = cfg.get("collect_reason", "pushed" if st == "completed" else ("out_of_scope_or_manual" if st == "needs_human" else "failed"))
     commit = cfg["tip_sha"] if (st == "completed" and cfg.get("remote_record_commit", True)) else None
-    rec_ev = {{"type": "receipt", "node": nid, "status": st, "state": st, "placement": rt["placement"], "branch": br, "sha": ho["base_sha"], "family": rt["family"], "exit_code": ec, "reason": reason}}
+    cur_att = db.get("attempts", {{}}).get(nid, cfg.get("attempt", 1))
+    term = cfg.get("remote_terminal", "term_synth_01")
+    rec_ev = {{"type": "receipt", "node": nid, "attempt": cur_att, "fence": cur_att, "sample_ref": term, "status": st, "state": st, "placement": rt["placement"], "branch": br, "sha": ho["base_sha"], "family": rt["family"], "exit_code": ec, "reason": reason}}
     if commit:
         rec_ev["commit"] = commit
     append_ledger(rec_ev)
+    if cfg.get("collect_confirmed_release"):
+        append_ledger({{"type": "worker_release", "node": nid, "attempt": cur_att, "fence": cur_att, "sample_ref": term, "status": "released", "state": "released", "reason": reason}})
+        append_ledger({{"type": "release", "node": nid, "attempt": cur_att, "fence": cur_att, "status": "attempt_failed", "reason": reason}})
     if st == "needs_human" or cfg.get("remote_unknown_submitted"):
         append_ledger({{"type": "unknown_submitted", "node": nid, "status": "needs_you", "reason": reason}})
     print(json.dumps({{"collected": st == "completed", "status": st, "branch": br, "commit": commit, "exit_code": ec, "reason": reason}}))
@@ -348,7 +384,14 @@ elif cmd == "report":
     save_db()
     ho = db["handovers"][nid]
     rt = db["routed"][nid]
-    ev = {{"type": "receipt", "node": nid, "status": "completed", "sha": ho["base_sha"], "family": rt["family"], "exit_code": 0}}
+    cur_att = db.get("attempts", {{}}).get(nid, cfg.get("attempt", 1))
+    if ho["kind"] == "implement" and cfg.get("impl_report_fail_attempt") == cur_att:
+        append_ledger({{"type": "receipt", "node": nid, "attempt": cur_att, "fence": cur_att, "sample_ref": rep.get("dispatchId"), "status": "failed", "state": "failed", "sha": ho["base_sha"], "family": rt["family"], "exit_code": 1, "reason": "local_report_failed"}})
+        print(json.dumps({{"reported": False, "status": "failed", "reason": "local_report_failed"}}))
+        raise SystemExit(1)
+    ev = {{"type": "receipt", "node": nid, "attempt": cur_att, "fence": cur_att, "status": "completed", "sha": ho["base_sha"], "family": rt["family"], "exit_code": 0}}
+    if rep.get("dispatchId"):
+        ev["sample_ref"] = rep["dispatchId"]
     if ho["kind"] == "implement":
         ev["commit"] = cfg["tip_sha"]
     else:
@@ -893,6 +936,116 @@ raise SystemExit(1)
         self.assertEqual(result.returncode, 20, result.stderr)
         self.assertIn("rework writer expiry elapsed", result.stderr)
         self.assertEqual(self._read_log(self.workro_log), [])
+
+    def test_failed_rework_writer_resumes_coordination_clock_on_exit_and_retry(self):
+        # 1. Local rework attempt 2 fails at report (fail() at line 59): clock must resume immediately.
+        review_state = self.state_dir / "runs" / "t1" / "review-state.json"
+        self._write_stubs(workro_overrides={
+            "track_attempts": True,
+            "impl_family": "openai",
+            "review_family": "anthropic",
+            "review_verdict": "reject: fix note.txt",
+            "impl_report_fail_attempt": 2,
+        })
+        failed = self._run_driver(["--timeout", "60"])
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("local_report_failed", failed.stderr)
+        state = json.loads(review_state.read_text(encoding="utf-8"))
+        self.assertIn("started", state)
+        self.assertNotIn("writer_expires", state)
+        self.assertEqual(state["writer_expiry_attempt"], 2)
+
+        # Resuming with --retry-failed must bound attempt 3's pre-submit coordination by the
+        # 12-minute coordination budget (not attempt 2's 60s writer_expires).
+        self._write_stubs(workro_overrides={
+            "track_attempts": True,
+            "review_verdict": "approve",
+            "route_delay_s": 0.6,
+        })
+        stopped = self._run_driver(["--retry-failed", "--timeout", "60"], review_budget=0.25)
+        self.assertEqual(stopped.returncode, 20, stopped.stderr)
+        self.assertIn("12-minute coordination budget", stopped.stderr)
+        self.assertNotIn("rework writer expiry", stopped.stderr)
+
+    def test_failed_remote_rework_writer_and_stale_paused_state_resume_coordination_clock(self):
+        # 1. Remote rework attempt 2 exits with a confirmed terminal failure (collect fail() at line 312).
+        review_state = self.state_dir / "runs" / "t1" / "review-state.json"
+        history = ledger.Ledger(str(self.state_dir))
+        verdict_rel = "reports/t1-rev/attempt-1.json"
+        verdict_abs = self.state_dir / verdict_rel
+        verdict_abs.parent.mkdir(parents=True, exist_ok=True)
+        verdict_abs.write_text(json.dumps({
+            "repo": REPO_KEY, "base": self.base_sha, "tip": TIP_SHA, "diff_sha256": "c" * 64, "verdict": "reject: fix note.txt",
+        }), encoding="utf-8")
+        history.append_many([
+            {"type": "claim", "node": "t1-impl", "attempt": 1, "fence": 1, "status": "claimed"},
+            {"type": "submit", "node": "t1-impl", "node_type": "implement", "attempt": 1, "fence": 1,
+             "status": "submitted", "placement": "local", "worktree_path": str(self.writer_wt),
+             "sha": self.base_sha, "family": "fam-a", "risk": "small", "sample_ref": "ctx_1"},
+            {"type": "receipt", "node": "t1-impl", "node_type": "implement", "attempt": 1, "fence": 1,
+             "status": "completed", "commit": TIP_SHA, "sha": self.base_sha, "family": "fam-a", "exit_code": 0,
+             "sample_ref": "ctx_1"},
+            {"type": "reject", "node": "t1-impl", "attempt": 1, "fence": 1, "reason": "review_rework",
+             "commit": TIP_SHA, "sample_ref": "t1-rev", "report_path": verdict_rel},
+        ])
+        review_state.parent.mkdir(parents=True, exist_ok=True)
+        review_state.write_text(json.dumps({"writer_attempt": 1, "started": time.time() - 5.0}), encoding="utf-8")
+        self._write_stubs(workro_overrides={
+            "track_attempts": True,
+            "attempt_base": 1,
+            "impl_placement": "remote_a",
+            "remote_async": True,
+            "collect_status": "failed",
+            "collect_exit_code": 23,
+            "collect_reason": "remote_push_or_verify_failed",
+            "collect_confirmed_release": True,
+        })
+        failed = self._run_driver(["--timeout", "60"])
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("remote_push_or_verify_failed", failed.stderr)
+        after_fail = json.loads(review_state.read_text(encoding="utf-8"))
+        self.assertIn("started", after_fail)
+        self.assertNotIn("writer_expires", after_fail)
+        self.assertEqual(after_fail["writer_expiry_attempt"], 2)
+
+        # 2. Even if the driver had crashed before resuming the clock (leaving started absent and
+        #    attempt 2's writer_expires in the past), --retry-failed must not falsely fail closed
+        #    with REWORK_WRITER_EXPIRED.
+        review_state.write_text(json.dumps({
+            "writer_attempt": 1, "spent": 10.0, "writer_expires": time.time() - 5.0, "writer_expiry_attempt": 2,
+        }), encoding="utf-8")
+        self._write_stubs(workro_overrides={
+            "track_attempts": True,
+            "attempt_base": 2,
+            "impl_placement": "local",
+            "review_verdict": "approve",
+        })
+        resumed = self._run_driver(["--retry-failed", "--timeout", "60"])
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        final_state = json.loads(review_state.read_text(encoding="utf-8"))
+        self.assertEqual(final_state["writer_expiry_attempt"], 3)
+        self.assertEqual(final_state["approved_tip"], TIP_SHA)
+
+        # 3. Conversely, if a crashed driver left a long stale writer_expires after attempt 2 failed,
+        #    pre-submit coordination for attempt 3 must still trip REVIEW_STOP_LOSS (not wait out writer_expires).
+        review_state.write_text(json.dumps({
+            "writer_attempt": 1, "spent": 719.7, "writer_expires": time.time() + 1800.0, "writer_expiry_attempt": 2,
+        }), encoding="utf-8")
+        # Reset ledger to the post-attempt-2 confirmed failure state.
+        lp = self.state_dir / "ledger.jsonl"
+        events = [ev for ev in history.read_events() if ev.get("attempt", 0) <= 2 and ev.get("node") == "t1-impl"]
+        lp.write_text("".join(json.dumps(ev) + "\n" for ev in events), encoding="utf-8")
+        self._write_stubs(workro_overrides={
+            "track_attempts": True,
+            "attempt_base": 2,
+            "impl_placement": "local",
+            "route_delay_s": 0.6,
+            "review_verdict": "approve",
+        })
+        bounded = self._run_driver(["--retry-failed", "--timeout", "1800"])
+        self.assertEqual(bounded.returncode, 20, bounded.stderr)
+        self.assertIn("12-minute coordination budget", bounded.stderr)
+        self.assertNotIn("rework writer expiry", bounded.stderr)
 
     def test_repo_typo_is_a_binding_rejection_without_retry(self):
         self._write_stubs(workro_overrides={"review_repo": "org-x/reop-y"})
@@ -2411,7 +2564,9 @@ raise SystemExit(cli.main(args))
         self.assertEqual(state["approved_tip"], self.attempt_tips[2])
 
     def test_hung_rework_writer_hits_writer_expiry_and_reaps_the_wait_group(self):
+        self.assertTrue(_process_alive(os.getpid()))
         pids = self.tmp / "wait-pids"
+        self.addCleanup(_cleanup_recorded_pids, pids)
         started = time.monotonic()
         proc = self._rework_run(["reject: preserve whitespace in note.txt", "approve"],
                                 rework_wait=f"sleep 300 & echo \"$$ $!\" > {shlex.quote(str(pids))}; wait",

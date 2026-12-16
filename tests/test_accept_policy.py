@@ -632,29 +632,132 @@ class TestReviewCoordinationClock(unittest.TestCase):
                 with self.assertRaises(accept.ReviewRejected):
                     accept.load_review_state(self.state_path)
 
+    def test_reconcile_review_clock_resumes_after_confirmed_failed_attempt_and_bounds_next_coordination(self):
+        cases = (
+            ("local_failed_report", [
+                {"type": "claim", "node": "impl-1", "attempt": 2, "fence": 2, "status": "claimed"},
+                {"type": "submit", "node": "impl-1", "node_type": "implement", "attempt": 2, "fence": 2,
+                 "status": "submitted", "placement": "local", "sample_ref": "ctx_2"},
+                {"type": "receipt", "node": "impl-1", "node_type": "implement", "attempt": 2, "fence": 2,
+                 "status": "failed", "state": "failed", "exit_code": 1, "sample_ref": "ctx_2"},
+            ]),
+            ("remote_confirmed_release", [
+                {"type": "claim", "node": "impl-1", "attempt": 2, "fence": 2, "status": "claimed"},
+                {"type": "submit", "node": "impl-1", "node_type": "implement", "attempt": 2, "fence": 2,
+                 "status": "submitted", "placement": "remote_a", "sample_ref": "term_2"},
+                {"type": "receipt", "node": "impl-1", "node_type": "implement", "attempt": 2, "fence": 2,
+                 "status": "failed", "state": "failed", "reason": "remote_push_or_verify_failed",
+                 "exit_code": 23, "sample_ref": "term_2"},
+                {"type": "worker_release", "node": "impl-1", "attempt": 2, "fence": 2,
+                 "status": "released", "sample_ref": "term_2"},
+                {"type": "release", "node": "impl-1", "attempt": 2, "fence": 2,
+                 "status": "attempt_failed", "reason": "remote_push_or_verify_failed"},
+            ]),
+        )
+        for label, events in cases:
+            with self.subTest(case=label):
+                self.clock.now = 1_800_000_000.0
+                state = self._joined_state()
+                self.clock.now += 10
+                accept.pause_review_clock(self.state_path, state, 2, 60)
+                # Advance past attempt 2's writer_expires after attempt 2 already failed cleanly.
+                self.clock.now += 61
+                reloaded = accept.load_review_state(self.state_path)
+                deadline = accept.reconcile_review_clock(self.state_path, reloaded, self.BUDGET, events, "impl-1")
+                self.assertEqual(accept.review_time_remaining(deadline), self.BUDGET - 10)
+                persisted = accept.load_review_state(self.state_path)
+                self.assertIn("started", persisted)
+                self.assertNotIn("writer_expires", persisted)
+                # Pre-submit coordination for attempt 3 counts against spent and trips REVIEW_STOP_LOSS.
+                self.clock.now += 30
+                accept.pause_review_clock(self.state_path, persisted, 3, 1800)
+                after_submit = accept.load_review_state(self.state_path)
+                self.assertEqual(after_submit["spent"], 40)
+                self.assertEqual(after_submit["writer_expiry_attempt"], 3)
+                self.assertEqual(after_submit["writer_expires"], self.clock.now + 1800)
+                # Without submitting attempt 3, exceeding the remaining 710s trips REVIEW_STOP_LOSS.
+                self.clock.now += self.BUDGET - 10
+                with self.assertRaisesRegex(accept.ReviewNeedsHuman, "coordination budget"):
+                    accept.review_time_remaining(deadline)
 
-def _process_alive(pid):
+    def test_reconcile_review_clock_keeps_writer_expiry_while_attempt_is_active_or_unconfirmed(self):
+        cases = (
+            ("empty_ledger", []),
+            ("pending_submit", [
+                {"type": "claim", "node": "impl-1", "attempt": 2, "fence": 2, "status": "claimed"},
+                {"type": "submit", "node": "impl-1", "node_type": "implement", "attempt": 2, "fence": 2,
+                 "status": "submitted", "placement": "remote_a", "sample_ref": "term_2"},
+            ]),
+            ("unconfirmed_remote_failure", [
+                {"type": "claim", "node": "impl-1", "attempt": 2, "fence": 2, "status": "claimed"},
+                {"type": "submit", "node": "impl-1", "node_type": "implement", "attempt": 2, "fence": 2,
+                 "status": "submitted", "placement": "agy_cloud", "sample_ref": "term_2"},
+                {"type": "receipt", "node": "impl-1", "node_type": "implement", "attempt": 2, "fence": 2,
+                 "status": "failed", "state": "writer_unconfirmed", "reason": "remote_push_or_verify_failed",
+                 "exit_code": 23, "sample_ref": "term_2"},
+            ]),
+        )
+        for label, events in cases:
+            with self.subTest(case=label):
+                self.clock.now = 1_800_000_000.0
+                state = self._joined_state()
+                self.clock.now += 10
+                accept.pause_review_clock(self.state_path, state, 2, 60)
+                self.clock.now += 61
+                reloaded = accept.load_review_state(self.state_path)
+                deadline = accept.reconcile_review_clock(self.state_path, reloaded, self.BUDGET, events, "impl-1")
+                with self.assertRaises(accept.ReviewNeedsHuman) as caught:
+                    accept.review_time_remaining(deadline)
+                self.assertEqual(str(caught.exception), accept.REWORK_WRITER_EXPIRED)
+
+
+def _process_alive(pid: int) -> bool:
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
+        os.kill(pid, 0)
+    except ProcessLookupError:
         return False
-    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+    except PermissionError:
+        return True
+    proc = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], text=True, capture_output=True, check=False)
+    state = proc.stdout.strip()
+    return proc.returncode == 0 and bool(state) and not state.startswith("Z")
+
+
+def _cleanup_recorded_pids(pids_path: Path) -> None:
+    if not pids_path.exists():
+        return
+    try:
+        recorded = [int(tok) for tok in pids_path.read_text(encoding="utf-8").split()]
+    except (OSError, ValueError):
+        return
+    if recorded:
+        try:
+            os.killpg(recorded[0], signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    for pid in recorded:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 class TestRunReviewBoundedReaping(unittest.TestCase):
-    @unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc to inspect processes")
     def test_outer_timeout_lets_the_inner_collect_reap_its_separate_session_wait(self):
+        self.assertTrue(_process_alive(os.getpid()))
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
-        root = Path(temp_dir.name)
+        root = Path(os.path.realpath(temp_dir.name))
         pids, ready = root / "pids", root / "ready"
+        self.addCleanup(_cleanup_recorded_pids, pids)
         # Stand-in for `workro collect`: a remote wait in its own session, owned by _run_wait.
         wait_argv = ["sh", "-c", f'sleep 300 & echo "$$ $!" > {shlex.quote(str(pids))}; wait']
-        collect = ("import pathlib, sys\n"
+        src_root = str(Path(accept.__file__).resolve().parents[1])
+        collect = (f"import pathlib, sys; sys.path.insert(0, {src_root!r})\n"
                    "from workro import remote_dispatch\n"
                    f"pathlib.Path({str(ready)!r}).touch()\n"
                    f"remote_dispatch._run_wait({wait_argv!r}, 120.0, None, env=dict(__import__('os').environ))\n")
-        env = dict(os.environ, PYTHONPATH=str(Path(accept.__file__).resolve().parents[1]))
+        env = dict(os.environ, PYTHONPATH=src_root)
         ticks = []
 
         def time_left():
@@ -662,12 +765,11 @@ class TestRunReviewBoundedReaping(unittest.TestCase):
             return None
 
         started = time.monotonic()
-        result = accept.run_review_bounded([sys.executable, "-c", collect], env, None, 3.0, time_left)
-        self.addCleanup(lambda: [os.kill(pid, signal.SIGKILL) for pid in map(int, pids.read_text().split()) if _process_alive(pid)])
+        result = accept.run_review_bounded([sys.executable, "-I", "-B", "-c", collect], env, None, 3.0, time_left)
         self.assertTrue(ready.exists())
         self.assertEqual(result.returncode, 127)
         self.assertIn("timed out", result.stderr)
-        leader, sleeper = map(int, pids.read_text().split())
+        leader, sleeper = map(int, pids.read_text(encoding="utf-8").split())
         for pid in (leader, sleeper):
             self.assertFalse(_process_alive(pid), f"orphaned wait process {pid}")
         self.assertLess(time.monotonic() - started, 3.0 + accept.REVIEW_TERM_GRACE_S + 2)

@@ -469,10 +469,69 @@ def pause_review_clock(path: Path, state: dict, attempt: int, writer_budget: flo
 
 def resume_review_clock(path: Path, state: dict, budget: float):
     """Resume coordination after the rework writer finished, keeping the time already spent."""
-    if "started" not in state and "writer_expires" in state:
+    if (not (state.get("status") in ("needs_human", "rejected")
+             or "approved_tip" in state or state.get("reviewing"))
+            and "started" not in state and "writer_expires" in state):
         state.pop("writer_expires")
         state["started"] = time.time()
         write_json(path, state)
+    return resume_review(state, budget)
+
+
+def paused_writer_finished(events, writer: str, attempt: int | None) -> bool:
+    """True when the paused rework writer attempt has a confirmed terminal outcome in the ledger."""
+    from . import dispatch, scheduler
+
+    if type(attempt) is not int or attempt < 1:
+        return False
+    ci = next((i for i in range(len(events) - 1, -1, -1)
+               if events[i].get("node") == writer and events[i].get("type") == "claim"
+               and events[i].get("status") not in ("heartbeat", "write_ahead")
+               and events[i].get("state") != "write_ahead"), -1)
+    tail = events[ci + 1:] if ci >= 0 else events
+    si = next((i for i in range(len(tail) - 1, -1, -1)
+               if tail[i].get("node") == writer and tail[i].get("type") == "submit"
+               and tail[i].get("status") == "submitted"), -1)
+    if si < 0:
+        if ci >= 0 and int(events[ci].get("attempt") or 0) > attempt:
+            return True
+        prev_si = next((i for i in range(len(events) - 1, -1, -1)
+                        if events[i].get("node") == writer and events[i].get("type") == "submit"
+                        and events[i].get("status") == "submitted"
+                        and events[i].get("attempt") == attempt), -1)
+        if prev_si < 0:
+            return False
+        sub_ev = events[prev_si]
+        post_sub = [e for e in events[prev_si + 1:] if e.get("node") == writer]
+    else:
+        sub_ev = tail[si]
+        sub_att = int(sub_ev.get("attempt") or (events[ci].get("attempt") if ci >= 0 else 1) or 1)
+        if sub_att < attempt:
+            return False
+        post_sub = [e for e in tail[si + 1:] if e.get("node") == writer]
+    rec_ev = next((e for e in reversed(post_sub)
+                   if e.get("type") == "receipt"
+                   and (not dispatch.is_before_submit_receipt(e) or scheduler.is_needs_human_receipt(e))), {})
+    if rec_ev and scheduler.is_unconfirmed_writer_receipt(rec_ev, sub_ev, following_events=post_sub):
+        return False
+    if rec_ev or any(e.get("type") in ("release", "reject") for e in post_sub):
+        return True
+    return any(e.get("type") == "worker_release"
+               and e.get("status") in scheduler.CONFIRMED_WORKER_RELEASE_STATUSES
+               and (sub_ev.get("sample_ref") is None or e.get("sample_ref") == sub_ev.get("sample_ref"))
+               and (sub_ev.get("attempt") is None or e.get("attempt") == sub_ev.get("attempt"))
+               and (sub_ev.get("fence") is None or e.get("fence") == sub_ev.get("fence"))
+               for e in post_sub)
+
+
+def reconcile_review_clock(path: Path, state: dict, budget: float, events, writer: str):
+    """Resume a persisted writer pause when the ledger confirms that attempt already ended."""
+    if "started" not in state and "writer_expires" in state:
+        if isinstance(events, (str, Path)):
+            from . import ledger
+            events = ledger.Ledger(str(events)).read_events() if os.path.isfile(Path(events, "ledger.jsonl")) else ()
+        if paused_writer_finished(events, writer, state.get("writer_expiry_attempt")):
+            return resume_review_clock(path, state, budget)
     return resume_review(state, budget)
 
 
