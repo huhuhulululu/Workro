@@ -428,7 +428,9 @@ class DispatchLaneCapUnderLockTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((code_ok, rows_ok[0]["dispatched"]), (0, True), rows_ok)
 
 
-class VMDispatchTests(CliFlowMixin, unittest.TestCase):
+class VMAcceptFixtureMixin(CliFlowMixin):
+    """Synthetic VM lease entry, vm_pro lane, and vm_accept claim helpers (no tests here)."""
+
     def setUp(self):
         super().setUp()
         self.entry = self.root / "fake-entry"
@@ -497,26 +499,6 @@ elif command == 'release':
         doc = json.loads(path.read_text()) if path.exists() else {}
         path.write_text(json.dumps(dict(doc, **fields)))
 
-    def _route(self, lane="grok-vm", agent="grok"):
-        claim = self.intake_plan_claim()
-        self.ledger.append(dict(type="route", node="impl-1", attempt=claim["attempt"], fence=claim["fence"],
-            lane=lane, placement="vm_pro", agent=agent, account="acct-a1", family="xai", model="grok-4.7", effort="high"))
-
-    def _dispatch(self):
-        with patch("workro.dispatch.remote_dispatch.execute_remote", side_effect=AssertionError("remote fallback")):
-            code, rows, errors = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
-        self.assertTrue(rows, errors)
-        return code, rows[0]
-
-    def test_vm_dispatch_refuses_existing_implement_route_without_state_changes(self):
-        self._route("instabox-vm", "vm")
-        before = self.ledger.read_events()
-        with patch.object(workro_dispatch.exec_local, "prepare_local_base", side_effect=AssertionError("prepared base")):
-            code, row = self._dispatch()
-        self.assertEqual((code, row["dispatched"], row["reason"]), (1, False, "vm_implement_not_supported"))
-        self.assertEqual(self.ledger.read_events(), before)
-        self.assertFalse(self.calls.exists())
-
     def _claim_accept(self, *, placement="vm_pro", data_level="normal", sha="a" * 40):
         self.handover_file.write_text(json.dumps(dict(item_ref="verify-1", repo=self.REPO, kind="vm_accept",
             base_sha=sha, acceptance=["echo ok", "true"], data_level=data_level, risk_tier="small",
@@ -537,6 +519,28 @@ elif command == 'release':
             code, rows, err = self.invoke("dispatch", "verify-1", "--spec-file", str(self.handover_file), *args)
         self.assertTrue(rows, err)
         return code, rows[0]
+
+
+class VMDispatchTests(VMAcceptFixtureMixin, unittest.TestCase):
+    def _route(self, lane="grok-vm", agent="grok"):
+        claim = self.intake_plan_claim()
+        self.ledger.append(dict(type="route", node="impl-1", attempt=claim["attempt"], fence=claim["fence"],
+            lane=lane, placement="vm_pro", agent=agent, account="acct-a1", family="xai", model="grok-4.7", effort="high"))
+
+    def _dispatch(self):
+        with patch("workro.dispatch.remote_dispatch.execute_remote", side_effect=AssertionError("remote fallback")):
+            code, rows, errors = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+        self.assertTrue(rows, errors)
+        return code, rows[0]
+
+    def test_vm_dispatch_refuses_existing_implement_route_without_state_changes(self):
+        self._route("instabox-vm", "vm")
+        before = self.ledger.read_events()
+        with patch.object(workro_dispatch.exec_local, "prepare_local_base", side_effect=AssertionError("prepared base")):
+            code, row = self._dispatch()
+        self.assertEqual((code, row["dispatched"], row["reason"]), (1, False, "vm_implement_not_supported"))
+        self.assertEqual(self.ledger.read_events(), before)
+        self.assertFalse(self.calls.exists())
 
     def test_vm_review_refused_before_lease(self):
         from workro import cli

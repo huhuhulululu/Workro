@@ -902,14 +902,20 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
     submitted = False
 
     def on_submit():
+        # The ledger lock was released while the VM was acquired; re-take it only for this
+        # short critical section and re-verify the claim before any submit is written.
         nonlocal submitted
-        if error := _vm_accept_egress(ctx, record, lane):
-            return error
-        if not ctx["scheduler"].heartbeat(node["id"], lease_seconds=budget + 30, now=now, fence=state["fence"]):
-            return "stale_fence_at_submit"
-        ledger.append(event("submit", state="submitted", status="submitted", sample_ref=task_id))
-        submitted = True
-        unlock()
+        with ledger.exclusive_lock():
+            current = ctx["scheduler"]._replay_locked()["states"].get(node["id"])
+            if (not current or not current["active"] or current["done"] or current["unknown_submitted"]
+                    or (current["attempt"], current["fence"]) != (state["attempt"], state["fence"])):
+                return "stale_fence_at_submit"
+            if error := _vm_accept_egress(ctx, record, lane):
+                return error
+            if not ctx["scheduler"].heartbeat(node["id"], lease_seconds=budget + 30, now=now, fence=state["fence"]):
+                return "stale_fence_at_submit"
+            ledger.append(event("submit", state="submitted", status="submitted", sample_ref=task_id))
+            submitted = True
 
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="workro-vm-accept-") as directory:
@@ -925,6 +931,8 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
         if error := _vm_accept_egress(ctx, record, lane):
             return _refuse_dispatch(error)
         ledger.append(event("claim", state="write_ahead", status="write_ahead", reason="vm_acquire"))
+        # Never hold the global ledger lock while a VM is acquired or provisioned.
+        unlock()
         run, reason, _, detail = vm_adapter.run_vm_accept(lease, task_id, archive, budget, on_submit, image=image)
     error = _vm_accept_error(detail)
     extra = {"error": error} if error else {}
