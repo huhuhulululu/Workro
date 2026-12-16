@@ -580,12 +580,17 @@ def _pending_route_of(node_events: Sequence[Mapping[str, Any]], now_ts: float, w
     if claim_idx < 0: return None
     claim = node_events[claim_idx]
     if claim.get("fence") != fence or claim.get("attempt") != attempt: return None
+    # A write_ahead rolled back before the submit point (then re-routed) no longer holds the slot.
+    if unresolved_write_ahead(node_events[claim_idx:ridx], rev.get("node")): return None
     for idx, ev in enumerate(node_events[claim_idx + 1:], start=claim_idx + 1):
         if idx == ridx: continue
         etype = ev.get("type")
+        same_claim = ev.get("fence") == fence and ev.get("attempt") == attempt
         if etype == "claim":
             heartbeat = ev.get("status") == "heartbeat" or ev.get("state") == "heartbeat"
-            if not heartbeat or ev.get("fence") != fence or ev.get("attempt") != attempt: return None
+            write_ahead = "write_ahead" in (ev.get("status"), ev.get("state"))
+            # Only heartbeats may follow the route; an earlier same-claim write_ahead was resolved above.
+            if not same_claim or not (heartbeat or (write_ahead and idx < ridx)): return None
         elif idx > ridx:
             return None
         elif etype in _PENDING_ROUTE_CLEARING_TYPES and not (etype == "receipt" and is_before_submit_receipt(ev)) and etype != "dispatch_failed":
@@ -615,21 +620,39 @@ def count_pending_routes(
     return lanes, planes
 
 
-def _with_pending(submitted: Mapping[str, int], pending: Mapping[str, int], caps: Optional[Mapping[str, Any]]) -> Dict[str, int]:
-    """Add pending routes to submitted counts for load ranking, never letting pending alone reach a cap.
+def _split_pending_load(
+    submitted: Mapping[str, int], pending: Mapping[str, int], caps: Optional[Mapping[str, Any]], *, skip: Sequence[str] = (),
+) -> Tuple[Dict[str, int], Dict[str, int]]:
+    """Return (load, raised_caps): full submitted + pending load, and caps lifted where pending alone would cap.
 
-    route() reads one map for both ranking and cap exclusion. Hard cap admission stays with the
-    submit-time check, so a pending pick only raises a capped key up to cap - 1.
+    route() reads one load map for both ranking (_lane_load_ratio/_plane_ratio) and route-time cap exclusion.
+    Ranking keeps every pending pick at full weight. Cap admission stays on submitted dispatches, so for a key
+    with submitted < cap <= submitted + pending the cap passed to route() is lifted to load + 1: the key still
+    ranks as the most loaded below its cap, but is never cap-excluded by pending picks alone.
     """
-    out = dict(submitted)
+    load = dict(submitted)
+    raised: Dict[str, int] = {}
     for key, n in pending.items():
-        have = out.get(key, 0)
+        if type(n) is not int or n <= 0: continue
+        have = load.get(key, 0)
         have = have if type(have) is int and have > 0 else 0
-        total = have + n
+        load[key] = have + n
         cap = caps.get(key) if isinstance(caps, Mapping) else None
-        if type(cap) is int and not isinstance(cap, bool) and have < cap: total = min(total, cap - 1)
-        if total > have: out[key] = total
-    return out
+        if key in skip or type(cap) is not int or isinstance(cap, bool): continue
+        if have < cap <= have + n: raised[key] = have + n + 1
+    return load, raised
+
+
+def _with_raised_caps(config: Mapping[str, Any], lane_raised: Mapping[str, int], plane_raised: Mapping[str, int]) -> Mapping[str, Any]:
+    """Copy config with lane/plane cap values replaced; the original config and wrapper metadata are untouched."""
+    if not lane_raised and not plane_raised: return config
+    limits = dict(config["limits"])
+    for key, raised in ((LANE_INFLIGHT_CAP_KEY, lane_raised), (route.PLANE_CAP_KEY, plane_raised)):
+        if not raised: continue
+        raw = limits[key]
+        if "value" in raw: limits[key] = {**raw, "value": {**raw["value"], **raised}}
+        else: limits[key] = {**raw, **raised}
+    return {**config, "limits": limits}
 
 
 def _refuse_dispatch(reason: str, **extra: Any) -> Tuple[int, Dict[str, Any]]:
@@ -662,10 +685,14 @@ def route_after_dispatch_failures(
     )
     lane_caps, _ = route._parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)
     plane_caps, _ = route._parse_plane_caps(limits)
+    # Ranking load counts pending picks in full; cap count stays on submitted dispatches (see _split_pending_load).
+    lane_load, lane_raised = _split_pending_load(count_inflight_dispatches_by_lane(events), pending_lanes, lane_caps)
+    plane_load, plane_raised = _split_pending_load(
+        count_inflight_dispatches_by_plane(events), pending_planes, plane_caps, skip=("local",))
     result = router(
-        node, config, snapshot, now,
-        inflight_by_lane=_with_pending(count_inflight_dispatches_by_lane(events), pending_lanes, lane_caps),
-        inflight_by_plane=_with_pending(count_inflight_dispatches_by_plane(events), pending_planes, plane_caps),
+        node, _with_raised_caps(config, lane_raised, plane_raised), snapshot, now,
+        inflight_by_lane=lane_load,
+        inflight_by_plane=plane_load,
         review_excluded_families=review_excluded_families,
         excluded_lanes=excluded,
         required_reviewer_families=required_reviewer_families,
