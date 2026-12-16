@@ -20,6 +20,8 @@ def _is_valid_timeout_s(val: Any) -> bool:
     )
 
 
+_VM_PLACEMENTS: Tuple[str, ...] = ("vm_pro", "vm_free")
+
 _AGENT_COMPAT_FAMILIES: Mapping[str, FrozenSet[str]] = {
     "vm": VALID_FAMILIES,
     "codex": frozenset({"openai"}),
@@ -285,7 +287,7 @@ def validate_dispatch(
             raise ExecLocalError(f"lane {lane!r} is not a live local lane in registry", code="invalid_lane")
 
     agent = raw["agent"]
-    vm_agent = agent == "vm" and lane == "instabox-vm" and target_placement == "vm_pro"
+    vm_agent = agent == "vm" and lane == "instabox-vm" and target_placement in _VM_PLACEMENTS
     if not _is_canonical_str(agent) or (agent not in VALID_AGENTS and not vm_agent):
         raise ExecLocalError(f"invalid agent: {agent!r}", code="invalid_agent")
 
@@ -482,7 +484,7 @@ def _parse_lanes_config_doc(doc: Mapping[str, Any]) -> Dict[str, LaneConfig]:
             return raw
 
         lane_agent = _lane_opt("agent", lambda raw: _is_canonical_str(raw) and (
-            raw in VALID_AGENTS or (raw == "vm" and lane_id == "instabox-vm" and placement == "vm_pro")))
+            raw in VALID_AGENTS or (raw == "vm" and lane_id == "instabox-vm" and placement in _VM_PLACEMENTS)))
         lane_account_lane = _lane_opt("account_lane", _is_canonical_str)
         lane_orca_agent = _lane_opt("orca_agent", orca_probe.is_valid_orca_agent)
         raw_timeout_s = _lane_opt("timeout_s", _is_valid_timeout_s)
