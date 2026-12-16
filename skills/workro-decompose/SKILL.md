@@ -1,46 +1,125 @@
 ---
 name: workro-decompose
-description: Split an engineering goal into independently verifiable task specs with disjoint file ownership, dependency waves, and explicit risk tiers.
+description: Split an engineering goal into a single plan JSON and emit validated task specs with disjoint unordered ownership, graphlib dependency scheduling, and explicit risk tiers.
 ---
 
 # Decompose a task
 
 Give each task one reviewable deliverable. Write its scope, acceptance criteria,
-and exclusions in the task prompt. Use exact repository-relative paths for
-`allowed_files`, including companion tests. Use narrow subtree globs only when
-needed. Compare ownership case-insensitively by whole path segments up to the
-first glob segment. `src/a` conflicts with `src/a/test.py`, and `src/*.py`
-conflicts with `src/a.py`. An empty literal prefix conflicts with every path.
+and exclusions in `task_prompt`. Use exact repository-relative paths for
+`allowed_files`, including companion tests when a task will edit them. Use
+narrow subtree globs only when needed. Compare ownership case-insensitively by
+whole path segments up to the first glob segment. `src/a` conflicts with
+`src/a/test.py`, and `src/*.py` conflicts with `src/a.py`. An empty literal
+prefix conflicts with every path. Unlisted companion tests emit a non-blocking
+advisory warning on stderr during plan and scope checks, while a companion test
+shared by two unordered tasks still fails hard as a `file_overlap`.
 
-Group tasks with pairwise disjoint `allowed_files` into a wave. Give planning
-specs unique `id` values and express acyclic prerequisites with `depends_on`.
-Use later waves for shared files, shared generated artifacts, and consumers of
-new interfaces or fixtures. Wait for prerequisites to merge before launching a
-later wave. One `bin/workro-run` invocation runs one wave, subject to its worker
-limit. It treats dependencies as planning metadata and launches the batch
-without dependency ordering.
+## Graphlib dependency scheduling
 
-## Task-spec JSON
+Give every task a unique `id` and declare acyclic prerequisites with
+`depends_on`. Each `depends_on` entry carries typed evidence
+`{"id": "<producer>", "evidence": {"kind": "file"|"interface"|"resource", "ref": "<ref>"}}`:
+
+- `file`: `ref` is a literal repo-relative path covered by the producer's
+  `allowed_files` and listed in the consumer's `reads` or `imports`.
+- `interface`: `ref` is listed in the producer's `owned_interfaces` and in the
+  consumer's `reads` or `imports`.
+- `resource`: `ref` uses `shared_resources` (`kind:name`) declared on both tasks.
+
+`workro.plan_check` and `bin/workro-run` schedule dependency batches directly
+with stdlib `graphlib.TopologicalSorter`. Unordered (incomparable) tasks must
+have pairwise disjoint `allowed_files` and `shared_resources`, even when they
+sit in different display waves; only tasks ordered by a transitive `depends_on`
+path may share files or resources. One `bin/workro-run` invocation accepts all
+emitted `--task-spec` files for a batch: ready tasks launch immediately up to
+the worker cap, downstream tasks unlock as soon as their prerequisites finish
+(without a full-wave barrier), and `file`/`interface` consumers inherit their
+producer's accepted commit as base.
+
+## Direct plan-to-task-spec workflow
+
+Author one plan JSON with a `tasks` list. Each task declares `id`, `title`,
+`task_prompt`, `allowed_files`, `verify`, `risk`, `depends_on`, optional
+`data_level`, and any needed evidence/routing fields (`reads`, `imports`,
+`owned_interfaces`, `shared_resources`, `placement_constraint`, `est_lines`):
 
 ```json
 {
-  "task_file": "lint.md",
-  "allowed_files": ["src/config_lint.py", "tests/test_config_lint.py"],
-  "verify": ["PYTHONPATH=src python3 -m unittest tests.test_config_lint"],
+  "tasks": [
+    {
+      "id": "config-lint",
+      "title": "Add a standalone config linter",
+      "task_prompt": "Implement src/config_lint.py and unit tests in tests/test_config_lint.py.",
+      "allowed_files": ["src/config_lint.py", "tests/test_config_lint.py"],
+      "verify": ["PYTHONPATH=src python3 -B -m unittest tests.test_config_lint"],
+      "risk": "small",
+      "depends_on": [],
+      "data_level": "local_only",
+      "owned_interfaces": ["config_lint.check"]
+    },
+    {
+      "id": "config-lint-doc",
+      "title": "Document the config linter",
+      "task_prompt": "Document config_lint.check usage in docs/config_lint.md.",
+      "allowed_files": ["docs/config_lint.md"],
+      "verify": ["PYTHONPATH=src python3 -B -m unittest tests.test_config_lint"],
+      "risk": "small",
+      "depends_on": [
+        {"id": "config-lint", "evidence": {"kind": "interface", "ref": "config_lint.check"}}
+      ],
+      "imports": ["config_lint.check"]
+    }
+  ]
+}
+```
+
+Convert the plan JSON directly into runnable task specs with
+`workro.plan_check.emit_task_specs(plan_doc, out_dir)`:
+
+```sh
+PYTHONPATH=src python3 -I -B -c '
+import json, sys
+from pathlib import Path
+from workro.plan_check import emit_task_specs
+plan = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+for spec_path in emit_task_specs(plan, sys.argv[2]):
+    print(spec_path)
+' plan.json out_specs/
+```
+
+`emit_task_specs` validates required fields, rejects unordered `allowed_files`
+or `shared_resources` overlaps and `graphlib` dependency cycles before writing
+anything, writes one `<id>.json` task spec plus one `<id>.md` prompt file per
+task with no hand-written per-task glue, and returns the spec paths in
+topological order.
+
+## Task-spec JSON
+
+Each emitted `<id>.json` matches the format accepted by
+`bin/workro-run --task-spec`:
+
+```json
+{
+  "id": "config-lint",
   "title": "Add a standalone config linter",
+  "task_file": "config-lint.md",
+  "allowed_files": ["src/config_lint.py", "tests/test_config_lint.py"],
+  "verify": ["PYTHONPATH=src python3 -B -m unittest tests.test_config_lint"],
+  "risk": "small",
+  "depends_on": [],
   "data_level": "local_only",
   "placement_constraint": "host:local"
 }
 ```
 
-Resolve `task_file` relative to the JSON file. Supply a nonempty title and file
-list. Use deterministic `verify` commands that fail on regressions. An omitted
-`verify` uses the repository's acceptance policy. Set `data_level` to `normal`,
-`local_only`, or `phi`, or inherit the required CLI `--data-level`. The
-`local_only` and `phi` levels keep both implementation and review local.
-Optional `placement_constraint` overrides `--implement-placement` for this task.
-Use a compatible placement, `host:<alias>`, `lane:<id>`, bare ID, or
-`<agent>@<placement>`.
+Resolve `task_file` relative to the JSON file. Supply a nonempty title, file
+list, and deterministic `verify` commands that fail on regressions. Set
+`data_level` to `normal`, `local_only`, or `phi`, or omit it to inherit the
+required CLI `--data-level`. The `local_only` and `phi` levels keep both
+implementation and review local. Optional `placement_constraint` overrides
+`--implement-placement` for this task using a compatible placement,
+`host:<alias>`, `lane:<id>`, bare ID, or `<agent>@<placement>`.
 
 ## Risk and dispatch
 
@@ -52,8 +131,7 @@ distinct reviewer families, both independent of the writer's family. `--risk`
 applies to the whole invocation. Run tasks that need different tiers in
 separate invocations.
 
-Validate dependencies with `PYTHONPATH=src python3 -m workro.plan_check --plan`
-followed by all spec paths. Before dispatch, run the same check without `--plan`
-on each wave's spec paths to enforce zero overlap for the entire wave. Pass each
-spec in that wave as a separate `--task-spec` argument and dispatch only after
-validation succeeds.
+You can re-check emitted specs at any time with
+`PYTHONPATH=src python3 -B -m workro.plan_check --plan <out_dir>/*.json`. Pass
+each emitted spec as a separate `--task-spec` argument to `bin/workro-run` and
+dispatch only after validation succeeds.

@@ -522,12 +522,20 @@ class DependencyBatchTests(unittest.TestCase):
     def test_companion_test_must_be_listed_with_explicit_checkout(self) -> None:
         companion = self.write_companion("import example.module\n")
         spec = _spec("missing-test", ["src/example/module.py"], depends_on=[])
-        with self.assertRaisesRegex(ValueError, f"missing-test.*companion test.*allowed_files.*{companion}"):
-            self.prepare(spec, checkout=self.checkout)
-        self.validate_wave.assert_not_called()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result = self.prepare(spec, checkout=self.checkout)
+        self.assertIsNotNone(result)
+        self.validate_wave.assert_called_once()
+        self.assertIn("advisory", err.getvalue())
+        self.assertIn(f"companion-test missing-test: {companion}", err.getvalue())
 
+        self.validate_wave.reset_mock()
+        err = io.StringIO()
         spec["allowed_files"].append("tests/test_*.py")
-        self.assertIsNotNone(self.prepare(spec, checkout=self.checkout))
+        with contextlib.redirect_stderr(err):
+            self.assertIsNotNone(self.prepare(spec, checkout=self.checkout))
+        self.assertEqual(err.getvalue(), "")
 
     def test_verify_command_is_required_with_explicit_checkout(self) -> None:
         spec = _spec("no-verify", ["docs/fixture.md"], depends_on=[])
