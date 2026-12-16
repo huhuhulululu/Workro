@@ -27,6 +27,25 @@ class LaneTrialTests(unittest.TestCase):
         self.assertEqual(lane_limits(events, lanes, 172800)["first"], 0)
         self.assertEqual(lane_limits(events, lanes, 172801)["first"], 1)
 
+    def test_local_pre_submit_refusals_do_not_start_trial_cooldown(self):
+        from workro.plane_status import lane_limits
+
+        lanes, enabled = [{"id": "first"}], {"first": 10}
+        for reason in ("stale_fence_at_submit", "workro_inflight_cap", "lane_cooldown", "lane_paused",
+                       "workro_inflight_cap: synthetic detail"):
+            events = [{"node": "n", "lane": "first", "attempt": 1, "fence": 1, "type": "receipt",
+                       "state": "before_submit_point", "status": "submit_not_started", "reason": reason, "timestamp": 20}]
+            self.assertEqual(lane_limits(events, lanes, 21, enabled=enabled), {"first": 1}, reason)
+        for reason in ("vm_acquire_failed", "vm_timeout", "failed", "denied"):
+            events = [{"node": "n", "lane": "first", "attempt": 1, "fence": 1, "type": "receipt",
+                       "state": "before_submit_point", "status": "submit_not_started", "reason": reason, "timestamp": 20}]
+            self.assertEqual(lane_limits(events, lanes, 21, enabled=enabled), {"first": 0}, reason)
+        failed = [{"node": "n", "lane": "first", "type": "receipt", "status": "failed", "reason": "stale_fence_at_submit", "timestamp": 20}]
+        self.assertEqual(lane_limits(failed, lanes, 21, enabled=enabled), {"first": 0})
+        unknown = [{"node": "n", "lane": "first", "type": "unknown_submitted", "status": "needs_you",
+                    "reason": "workro_inflight_cap", "timestamp": 20}]
+        self.assertEqual(lane_limits(unknown, lanes, 21, enabled=enabled), {"first": 0})
+
 
 class ActivationStateTests(unittest.TestCase):
     def _write_state(self, state_dir, text):
