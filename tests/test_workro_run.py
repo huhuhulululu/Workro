@@ -578,6 +578,56 @@ class WorkroRunDriverTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertFalse(self.workro_log.exists())
 
+    def _commit_files(self, files: dict[str, str]) -> str:
+        env = git_identity_env(self.tmp)
+        for rel, text in files.items():
+            (self.repo_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo_dir / rel).write_text(text, encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo_dir), "add", "--", *files], env=env, check=True)
+        subprocess.run(["git", "-C", str(self.repo_dir), "commit", "-q", "-m", "newer"], env=env, check=True)
+        return subprocess.check_output(["git", "-C", str(self.repo_dir), "rev-parse", "HEAD"], env=env, text=True).strip()
+
+    def test_intake_scope_check_reads_pinned_base_not_newer_head_or_dirty_tree(self):
+        self.task_file.write_text("Update `pinned_ident` in note.txt.\n", encoding="utf-8")
+        self._commit_files({"other.txt": "pinned_ident\n"})
+        (self.repo_dir / "AGENTS.md").write_text("pinned_ident dirty\n", encoding="utf-8")
+        (self.repo_dir / "untracked.txt").write_text("pinned_ident\n", encoding="utf-8")
+        pinned = self._run_driver(["--base-sha", self.base_sha])
+        self.assertNotIn("scope check refused", pinned.stderr)
+        self.assertEqual(pinned.returncode, 0, pinned.stderr)
+        self.assertTrue(self.workro_log.exists())
+        # Negative control: with no pinned base the newer HEAD commit is checked and refuses.
+        self.workro_log.unlink()
+        refused = self._run_driver(["--run-id", "t-head"])
+        self.assertEqual(refused.returncode, 3, refused.stderr)
+        self.assertIn("ref pinned_ident: other.txt", refused.stderr)
+        self.assertNotIn("AGENTS.md", refused.stderr.split("Next command:", 1)[0])
+        self.assertNotIn("untracked.txt", refused.stderr)
+        self.assertFalse(self.workro_log.exists())
+
+    def test_intake_scope_check_fails_closed_on_flag_like_or_unknown_base_sha(self):
+        for bad in ("-x", "--output=/dev/null", "f" * 40, "HEAD:note.txt"):
+            with self.subTest(base_sha=bad):
+                proc = self._run_driver([f"--base-sha={bad}"])
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("invalid base_sha", proc.stderr)
+                self.assertFalse(self.workro_log.exists())
+
+    def test_intake_unlisted_companion_test_is_advisory_and_outside_ref_still_refuses(self):
+        self._commit_files({"src/workro/pinmod.py": "X = 1\n", "tests/test_pinmod.py": "from workro import pinmod\n",
+                            "other.txt": "pinned_ident\n"})
+        self.task_file.write_text("Update src/workro/pinmod.py.\n", encoding="utf-8")
+        proc = self._run_driver(["--allowed-file", "src/workro/pinmod.py"])
+        self.assertIn("advisory", proc.stderr)
+        self.assertIn("companion-test workro.pinmod: tests/test_pinmod.py", proc.stderr)
+        self.assertNotIn("scope check refused", proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.task_file.write_text("Update `pinned_ident` in src/workro/pinmod.py.\n", encoding="utf-8")
+        refused = self._run_driver(["--allowed-file", "src/workro/pinmod.py", "--run-id", "t-out"])
+        self.assertEqual(refused.returncode, 3, refused.stderr)
+        self.assertIn("ref pinned_ident: other.txt", refused.stderr)
+        self.assertNotIn("tests/test_pinmod.py", refused.stderr.split("scope check refused", 1)[1].split("Next command:", 1)[0])
+
     def test_live_planner_refuses_symlink_outside_registered_checkout(self):
         (self.repo_dir / "escape").symlink_to(self.other_repo, target_is_directory=True)
         self._assert_batch_refused("outside the repo checkout",

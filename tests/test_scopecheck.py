@@ -388,17 +388,17 @@ class ScopeCheckUnitTests(unittest.TestCase):
         )
         allowed = ["src/workro/route.py", "tests/test_route_a.py"]
         result = check_scope("Update routing.", allowed, repo)
-        self.assertFalse(result["ok"])
+        self.assertTrue(result["ok"])
         self.assertEqual(
             result.get("companion_tests"),
             {"workro.route": ["tests/test_route_b.py"]},
         )
-        refused = check_intake_scope("Update routing.", allowed, repo)
-        self.assertIsNotNone(refused)
-        msg, rc = refused
-        self.assertEqual(rc, EXIT_OUTSIDE)
-        self.assertIn("tests/test_route_b.py", msg)
-        self.assertNotIn("tests/test_route_a.py", msg)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(check_intake_scope("Update routing.", allowed, repo))
+        self.assertIn("advisory", err.getvalue())
+        self.assertIn("tests/test_route_b.py", err.getvalue())
+        self.assertNotIn("tests/test_route_a.py", err.getvalue())
 
     def test_companion_test_lists_tracked_non_test_prefix_file_under_tests(self) -> None:
         repo = os.path.join(self.base, "harness_repo")
@@ -412,12 +412,12 @@ class ScopeCheckUnitTests(unittest.TestCase):
             },
         )
         result = check_scope("Update cli module.", ["src/workro/cli.py"], repo)
-        self.assertFalse(result["ok"])
+        self.assertTrue(result["ok"])
         companion = set(result.get("companion_tests", {}).get("workro.cli", []))
         self.assertIn("tests/cli_harness.py", companion)
         self.assertIn("tests/test_cli.py", companion)
 
-    def test_companion_test_refuses_unlisted_route_tests_and_passes_when_listed(self) -> None:
+    def test_companion_test_advises_unlisted_route_tests_and_is_silent_when_listed(self) -> None:
         repo = os.path.join(self.base, "companion_repo")
         _init_git_repo(
             repo,
@@ -449,14 +449,14 @@ class ScopeCheckUnitTests(unittest.TestCase):
             "tests/test_route_import.py",
             "tests/test_route_multi.py",
         ]
-        self.assertFalse(result["ok"])
+        self.assertTrue(result["ok"])
         self.assertEqual(result["outside"], {})
         self.assertEqual(result.get("companion_tests"), {"workro.route": expected_tests})
 
-        refused = check_intake_scope(task, ["src/workro/route.py"], repo)
-        self.assertIsNotNone(refused)
-        msg, rc = refused
-        self.assertEqual(rc, EXIT_OUTSIDE)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(check_intake_scope(task, ["src/workro/route.py"], repo))
+        msg = err.getvalue()
         for test_path in expected_tests:
             self.assertIn(test_path, msg)
         self.assertNotIn("tests/test_unrelated.py", msg)
@@ -464,10 +464,13 @@ class ScopeCheckUnitTests(unittest.TestCase):
         self.assertEqual(len(companion_lines), 1)
         self.assertIn("workro.route", companion_lines[0])
 
-        # Listing every companion test in allowed_files clears the refusal.
+        # Listing every companion test in allowed_files clears the advisory.
         allowed_all = ["src/workro/route.py", *expected_tests]
         self.assertEqual(check_scope(task, allowed_all, repo), {"ok": True, "outside": {}})
-        self.assertIsNone(check_intake_scope(task, allowed_all, repo))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(check_intake_scope(task, allowed_all, repo))
+        self.assertEqual(err.getvalue(), "")
 
     def test_companion_test_distinct_prefix_on_separate_lines_with_identifier_refs(self) -> None:
         repo = os.path.join(self.base, "both_kinds_repo")
@@ -481,14 +484,17 @@ class ScopeCheckUnitTests(unittest.TestCase):
             },
         )
         task = "Update `select_lane` in `src/workro/route.py`."
-        refused = check_intake_scope(task, ["src/workro/route.py"], repo)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            refused = check_intake_scope(task, ["src/workro/route.py"], repo)
         self.assertIsNotNone(refused)
         msg, rc = refused
         self.assertEqual(rc, EXIT_OUTSIDE)
         body_lines = [ln.strip() for ln in msg.splitlines()[1:]]
         ref_lines = [ln for ln in body_lines if ln.startswith("ref ")]
-        comp_lines = [ln for ln in body_lines if ln.startswith("companion-test ")]
+        comp_lines = [ln.strip() for ln in err.getvalue().splitlines() if ln.strip().startswith("companion-test ")]
         self.assertEqual(len(ref_lines), 1)
+        self.assertFalse([ln for ln in body_lines if ln.startswith("companion-test ")])
         self.assertEqual(len(comp_lines), 1)
         self.assertIn("select_lane", ref_lines[0])
         self.assertIn("src/workro/cli.py", ref_lines[0])
@@ -573,7 +579,7 @@ class ScopeCheckUnitTests(unittest.TestCase):
             },
         )
         res_sub = check_scope("Update sub module.", ["src/workro/pkg/sub.py"], repo)
-        self.assertFalse(res_sub["ok"])
+        self.assertTrue(res_sub["ok"])
         self.assertEqual(
             res_sub.get("companion_tests"),
             {
@@ -586,7 +592,7 @@ class ScopeCheckUnitTests(unittest.TestCase):
         )
 
         res_pkg = check_scope("Update pkg init.", ["src/workro/pkg/__init__.py"], repo)
-        self.assertFalse(res_pkg["ok"])
+        self.assertTrue(res_pkg["ok"])
         self.assertEqual(
             res_pkg.get("companion_tests"),
             {
@@ -666,7 +672,7 @@ class ScopeCheckUnitTests(unittest.TestCase):
 
         before_modules = set(sys.modules.keys())
         result = check_scope("Update routing.", [os.path.join(sym_repo, "src/workro/route.py")], sym_repo)
-        self.assertFalse(result["ok"])
+        self.assertTrue(result["ok"])
         self.assertEqual(result["outside"], {})
         self.assertEqual(result.get("companion_tests"), {"workro.route": ["tests/test_real.py"]})
         self.assertFalse(os.path.exists(marker))
@@ -675,7 +681,7 @@ class ScopeCheckUnitTests(unittest.TestCase):
 
     def test_companion_test_against_workro_repo_readonly(self) -> None:
         result = check_scope("Update routing logic.", ["src/workro/route.py"], REPO_ROOT)
-        self.assertFalse(result["ok"])
+        self.assertTrue(result["ok"])
         self.assertEqual(result["outside"], {})
         companion = set(result.get("companion_tests", {}).get("workro.route", []))
         for required in (
@@ -769,7 +775,7 @@ class ScopeCheckUnitTests(unittest.TestCase):
         body = "from\fworkro.route import route\n"
         repo, test_rel = self._route_fixture("tests/test_ff.py", body)
         result = check_scope("Update routing.", ["src/workro/route.py"], repo)
-        self.assertFalse(result["ok"])
+        self.assertTrue(result["ok"])
         self.assertEqual(result.get("companion_tests"), {"workro.route": [test_rel]})
 
     def test_companion_test_ast_spaces_around_dot_import_found(self) -> None:
@@ -927,7 +933,7 @@ class ScopeCheckCliTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("scopecheck:", err_buf.getvalue())
 
-    def test_cli_exit_3_for_unlisted_companion_test_and_0_when_listed(self) -> None:
+    def test_cli_exit_0_for_unlisted_companion_test_advisory(self) -> None:
         repo = os.path.join(self.base, "cli_companion_repo")
         _init_git_repo(
             repo,
@@ -946,10 +952,10 @@ class ScopeCheckCliTests(unittest.TestCase):
             "--allowed-file", "src/workro/route.py",
             "--repo", repo,
         )
-        self.assertEqual(proc.returncode, EXIT_OUTSIDE, proc.stderr)
+        self.assertEqual(proc.returncode, EXIT_OK, proc.stderr)
         self.assertEqual(
             json.loads(proc.stdout),
-            {"ok": False, "outside": {}, "companion_tests": {"workro.route": ["tests/test_route.py"]}},
+            {"ok": True, "outside": {}, "companion_tests": {"workro.route": ["tests/test_route.py"]}},
         )
 
         proc_ok = self._run_cli(
@@ -959,6 +965,93 @@ class ScopeCheckCliTests(unittest.TestCase):
         )
         self.assertEqual(proc_ok.returncode, EXIT_OK, proc_ok.stderr)
         self.assertEqual(json.loads(proc_ok.stdout), {"ok": True, "outside": {}})
+
+
+class PinnedBaseShaTests(unittest.TestCase):
+    """check_scope(base_sha=...) reads only regular blobs of the pinned commit."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = os.path.realpath(self._tmp.name)
+        self.home = os.path.join(self.base, "home")
+        os.makedirs(self.home)
+        self.repo = os.path.join(self.base, "repo")
+        self.env = _clean_git_env(self.home)
+        _init_git_repo(self.repo, self.home, {
+            "src/workro/route.py": "def route():\n    return 1\n",
+            "src/clean.py": "nothing here\n",
+            "src/legacy.py": "pinned_ident = 1\n",
+            "tests/test_route.py": "from workro.route import route\n",
+        })
+        self.base_sha = self._git("rev-parse", "HEAD")
+
+    def _git(self, *args: str) -> str:
+        return subprocess.run(["git", *_GIT_NO_AUTO_ARGS, "-C", self.repo, "-c", "user.name=t", "-c", "user.email=t.invalid", *args],
+                              env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def test_pinned_base_ignores_dirty_untracked_and_newer_head(self) -> None:
+        os.remove(os.path.join(self.repo, "src/legacy.py"))
+        with open(os.path.join(self.repo, "src/clean.py"), "w", encoding="utf-8") as fh:
+            fh.write("newer_ident dirty\n")
+        with open(os.path.join(self.repo, "src/untracked.py"), "w", encoding="utf-8") as fh:
+            fh.write("newer_ident\n")
+        self._git("rm", "-q", "--cached", "src/legacy.py")
+        with open(os.path.join(self.repo, "src/head.py"), "w", encoding="utf-8") as fh:
+            fh.write("newer_ident\n")
+        self._git("add", "src/head.py")
+        self._git("commit", "-qm", "newer")
+        allowed = ["src/workro/route.py", "tests/test_route.py"]
+        self.assertEqual(check_scope("Use `newer_ident`.", allowed, self.repo, base_sha=self.base_sha), {"ok": True, "outside": {}})
+        self.assertFalse(check_scope("Use `newer_ident`.", allowed, self.repo)["ok"])  # legacy working-tree mode
+        # A reference that exists only at the pinned base still refuses with EXIT_OUTSIDE.
+        msg, rc = check_intake_scope("Use `pinned_ident`.", allowed, self.repo, base_sha=self.base_sha)
+        self.assertEqual(rc, EXIT_OUTSIDE)
+        self.assertIn("  ref pinned_ident: src/legacy.py", msg.splitlines())
+        self.assertIsNone(check_intake_scope("Use `pinned_ident`.", allowed, self.repo))
+
+    def test_pinned_base_skips_symlinks_and_gitlinks(self) -> None:
+        os.symlink("pinned_link_ident", os.path.join(self.repo, "src/link.py"))
+        self._git("add", "src/link.py")
+        self._git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendor/pinned_link_ident")
+        self._git("commit", "-qm", "links")
+        head = self._git("rev-parse", "HEAD")
+        modes = self._git("ls-tree", "-r", head)
+        self.assertIn("120000", modes)
+        self.assertIn("160000", modes)
+        result = check_scope("Use `pinned_link_ident`.", ["src/clean.py"], self.repo, base_sha=head)
+        self.assertEqual(result, {"ok": True, "outside": {}})
+
+    def test_invalid_or_flag_like_base_sha_fails_closed(self) -> None:
+        tree = self._git("rev-parse", "HEAD^{tree}")
+        for bad in ("", "   ", "-h", "--output=x", "HEAD\n", "f" * 40, tree, "HEAD:src/clean.py"):
+            with self.subTest(base_sha=bad):
+                with self.assertRaises(ValueError):
+                    check_scope("Use `pinned_ident`.", ["src/clean.py"], self.repo, base_sha=bad)
+                msg, rc = check_intake_scope("Use `pinned_ident`.", ["src/clean.py"], self.repo, base_sha=bad)
+                self.assertEqual(rc, 1)
+                self.assertIn("scope check failed", msg)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(main(["--task-file", os.devnull, "--repo", self.repo, "--base-sha=--version"]), 1)
+        self.assertIn("invalid base_sha", err.getvalue())
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "x")))
+
+    def test_unlisted_companion_test_is_advisory_with_pinned_base(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(check_intake_scope("Update routing.", ["src/workro/route.py"], self.repo, base_sha=self.base_sha))
+        self.assertIn("advisory", err.getvalue())
+        self.assertIn("companion-test workro.route: tests/test_route.py", err.getvalue())
+        result = check_scope("Update routing.", ["src/workro/route.py"], self.repo, base_sha=self.base_sha)
+        self.assertEqual(result, {"ok": True, "outside": {}, "companion_tests": {"workro.route": ["tests/test_route.py"]}})
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            msg, rc = check_intake_scope("Update `pinned_ident`.", ["src/workro/route.py"], self.repo, base_sha=self.base_sha)
+        self.assertEqual(rc, EXIT_OUTSIDE)
+        self.assertIn("src/legacy.py", msg)
+        self.assertNotIn("companion-test", msg)
+        self.assertIn("tests/test_route.py", err.getvalue())
 
 
 if __name__ == "__main__":

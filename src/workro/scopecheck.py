@@ -82,7 +82,7 @@ def extract_identifiers(
     return identifiers
 
 
-def _git_tracked_files(real_repo: str, git_cmd: str = "git") -> List[str]:
+def _git_root_env(real_repo: str, git_cmd: str = "git") -> Dict[str, str]:
     if not os.path.isdir(real_repo):
         raise ValueError(f"repo path is not a directory: {real_repo}")
     env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
@@ -93,13 +93,84 @@ def _git_tracked_files(real_repo: str, git_cmd: str = "git") -> List[str]:
         raise ValueError(f"git rev-parse failed for {real_repo}: {exc}") from exc
     if top.returncode != 0 or os.path.realpath(os.fsdecode(top.stdout).strip()) != real_repo:
         raise ValueError(f"repo path must be git repository root: {real_repo}")
+    return env
+
+
+def _git(real_repo: str, git_cmd: str, env: Dict[str, str], args: List[str], what: str, stdin: Optional[bytes] = None) -> bytes:
     try:
-        listed = subprocess.run([git_cmd, "-C", real_repo, "ls-files", "-z"], env=env, capture_output=True, check=False)
+        proc = subprocess.run([git_cmd, "-C", real_repo, *args], env=env, input=stdin, capture_output=True, check=False)
     except OSError as exc:
-        raise ValueError(f"git ls-files failed for {real_repo}: {exc}") from exc
-    if listed.returncode != 0:
-        raise ValueError(f"git ls-files failed for: {real_repo}")
-    return sorted(posixpath.normpath(p) for p in os.fsdecode(listed.stdout).split("\0") if p)
+        raise ValueError(f"{what} failed for {real_repo}: {exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError(f"{what} failed for: {real_repo}")
+    return proc.stdout
+
+
+def _git_tracked_files(real_repo: str, git_cmd: str = "git") -> List[str]:
+    env = _git_root_env(real_repo, git_cmd)
+    listed = _git(real_repo, git_cmd, env, ["ls-files", "-z"], "git ls-files")
+    return sorted(posixpath.normpath(p) for p in os.fsdecode(listed).split("\0") if p)
+
+
+def _resolve_base_commit(real_repo: str, base_sha: Any, git_cmd: str, env: Dict[str, str]) -> str:
+    """Fail closed unless base_sha names a commit; never let it be parsed as an option."""
+    if not isinstance(base_sha, str) or not base_sha.strip() or base_sha.startswith("-") or any(c.isspace() or ord(c) < 32 for c in base_sha):
+        raise ValueError(f"invalid base_sha: {base_sha!r}")
+    out = _git(real_repo, git_cmd, env, ["rev-parse", "--verify", "--quiet", f"{base_sha}^{{commit}}"], f"base_sha {base_sha!r} is not a commit: git rev-parse")
+    commit = os.fsdecode(out).strip()
+    if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
+        raise ValueError(f"invalid base_sha: {base_sha!r}")
+    return commit
+
+
+def _commit_regular_blobs(real_repo: str, commit: str, git_cmd: str, env: Dict[str, str]) -> Dict[str, str]:
+    """Map path -> blob id for regular files (100644/100755) in commit; skip symlinks and gitlinks."""
+    listed = _git(real_repo, git_cmd, env, ["ls-tree", "-r", "-z", "--full-tree", commit], "git ls-tree")
+    blobs: Dict[str, str] = {}
+    for entry in listed.split(b"\0"):
+        if not entry:
+            continue
+        meta, sep, path = entry.partition(b"\t")
+        fields = meta.split(b" ")
+        if not sep or len(fields) != 3:
+            raise ValueError(f"unexpected git ls-tree output for: {real_repo}")
+        if fields[0] in (b"100644", b"100755") and fields[1] == b"blob":
+            blobs[posixpath.normpath(os.fsdecode(path))] = fields[2].decode("ascii")
+    return blobs
+
+
+def _read_commit_blobs(real_repo: str, entries: List[Tuple[str, str, bool]], git_cmd: str, env: Dict[str, str]) -> Iterable[Tuple[str, bool, bytes]]:
+    """Read blobs from the object store with a single git cat-file --batch process."""
+    if not entries:
+        return
+    out = _git(real_repo, git_cmd, env, ["cat-file", "--batch"], "git cat-file", "".join(f"{oid}\n" for _, oid, _ in entries).encode("ascii"))
+    pos = 0
+    for rel, oid, under_tests in entries:
+        nl = out.find(b"\n", pos)
+        header = out[pos:nl].split(b" ") if nl >= 0 else []
+        if len(header) != 3 or header[0] != oid.encode("ascii") or header[1] != b"blob" or not header[2].isdigit():
+            raise ValueError(f"unexpected git cat-file output for: {real_repo}")
+        size = int(header[2])
+        data, pos = out[nl + 1:nl + 1 + size], nl + 2 + size
+        if len(data) != size:
+            raise ValueError(f"truncated git cat-file output for: {real_repo}")
+        yield rel, under_tests, data
+
+
+def _read_worktree_files(real_repo: str, entries: List[Tuple[str, Any, bool]]) -> Iterable[Tuple[str, bool, bytes]]:
+    prefix = real_repo if real_repo.endswith(os.sep) else real_repo + os.sep
+    for rel, _, under_tests in entries:
+        full = os.path.join(real_repo, rel)
+        if os.path.islink(full) or not os.path.isfile(full):
+            continue
+        real_full = os.path.realpath(full)
+        if not real_full.startswith(prefix):
+            continue
+        try:
+            with open(real_full, "rb") as fh:
+                yield rel, under_tests, fh.read()
+        except OSError:
+            continue
 
 
 def _allowed_workro_modules(allowed: Set[str]) -> List[str]:
@@ -153,36 +224,42 @@ def check_scope(
     repo_root: Union[str, os.PathLike],
     *,
     git_cmd: str = "git",
+    base_sha: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Search tracked files outside allowed_files for task backtick identifiers and companion tests."""
+    """Search files outside allowed_files for task backtick identifiers and companion tests.
+
+    With base_sha, only regular-file blobs of that commit are read, from the git object
+    store; the working tree is never consulted. Without it, git-tracked working-tree
+    files are read (legacy behaviour).
+    """
     real_repo = os.path.realpath(os.fspath(repo_root))
     allowed = _allowed_set(allowed_files, real_repo)
-    tracked = _git_tracked_files(real_repo, git_cmd=git_cmd)
+    if base_sha is None:
+        env: Dict[str, str] = {}
+        tracked: Dict[str, Any] = dict.fromkeys(_git_tracked_files(real_repo, git_cmd=git_cmd))
+    else:
+        env = _git_root_env(real_repo, git_cmd)
+        tracked = _commit_regular_blobs(real_repo, _resolve_base_commit(real_repo, base_sha, git_cmd, env), git_cmd, env)
     identifiers = extract_identifiers(task_text, allowed, repo_root=real_repo)
     modules = _allowed_workro_modules(allowed)
     if not identifiers and not modules:
         return {"ok": True, "outside": {}}
-    prefix = real_repo if real_repo.endswith(os.sep) else real_repo + os.sep
     outside: Dict[str, List[str]] = {}
     companion_tests: Dict[str, List[str]] = {}
     not_parseable_tests: List[str] = []
-    for rel in tracked:
+    candidates: List[Tuple[str, Any, bool]] = []
+    for rel in sorted(tracked):
         if rel in allowed:
             continue
         under_tests = bool(modules) and rel.startswith("tests/")
-        if not identifiers and not under_tests:
-            continue
-        full = os.path.join(real_repo, rel)
-        if os.path.islink(full) or not os.path.isfile(full):
-            continue
-        real_full = os.path.realpath(full)
-        if not real_full.startswith(prefix):
-            continue
-        try:
-            with open(real_full, "rb") as fh:
-                data = fh.read()
-        except OSError:
-            continue
+        if identifiers or under_tests:
+            candidates.append((rel, tracked[rel], under_tests))
+    source = (
+        _read_worktree_files(real_repo, candidates)
+        if base_sha is None
+        else _read_commit_blobs(real_repo, candidates, git_cmd, env)
+    )
+    for rel, under_tests, data in source:
         check_test = under_tests and (
             rel.lower().endswith(".py") or _PYTHON_SHEBANG_RE.match(data) is not None
         )
@@ -212,7 +289,8 @@ def check_scope(
             if mod in imported:
                 companion_tests.setdefault(mod, []).append(rel)
     result: Dict[str, Any] = {
-        "ok": not outside and not companion_tests,
+        # Unlisted companion tests are advisory: only outside references refuse.
+        "ok": not outside,
         "outside": {k: outside[k] for k in sorted(outside)},
     }
     if companion_tests:
@@ -228,25 +306,31 @@ def check_intake_scope(
     repo_root: Union[str, os.PathLike],
     *,
     git_cmd: str = "git",
+    base_sha: Optional[str] = None,
 ) -> Optional[Tuple[str, int]]:
-    """Return (message, exit_code) when intake should refuse a task, or None if in scope."""
+    """Return (message, exit_code) when intake should refuse a task, or None if in scope.
+
+    Unlisted companion tests never refuse; they are printed to stderr as an advisory.
+    """
     try:
-        result = check_scope(task_text, allowed_files, repo_root, git_cmd=git_cmd)
+        result = check_scope(task_text, allowed_files, repo_root, git_cmd=git_cmd, base_sha=base_sha)
     except ValueError as exc:
         return f"scope check failed: {exc}", 1
     not_parseable = [
         f"  not-parseable-test: {path}"
         for path in sorted(result.get("not_parseable_tests", []))
     ]
+    companions = [
+        f"  companion-test {mod}: {', '.join(files)}"
+        for mod, files in sorted(result.get("companion_tests", {}).items())
+    ]
+    if companions:
+        print("scope check advisory; unlisted companion tests (not refused):\n" + "\n".join(companions), file=sys.stderr)
     if result["ok"]:
         if not_parseable:
             print("scope check note; not-parseable tests:\n" + "\n".join(not_parseable), file=sys.stderr)
         return None
     lines = [f"  ref {ident}: {', '.join(files)}" for ident, files in sorted(result["outside"].items())]
-    lines.extend(
-        f"  companion-test {mod}: {', '.join(files)}"
-        for mod, files in sorted(result.get("companion_tests", {}).items())
-    )
     lines.extend(not_parseable)
     return "scope check refused task; outside references:\n" + "\n".join(lines), EXIT_OUTSIDE
 
@@ -256,10 +340,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--task-file", required=True)
     parser.add_argument("--allowed-file", action="extend", nargs="+", default=[], dest="allowed_files")
     parser.add_argument("--repo", required=True)
+    parser.add_argument("--base-sha", default=None, dest="base_sha")
     args = parser.parse_args(argv)
     try:
         with open(args.task_file, "r", encoding="utf-8") as fh:
-            result = check_scope(fh.read(), args.allowed_files, args.repo)
+            result = check_scope(fh.read(), args.allowed_files, args.repo, base_sha=args.base_sha)
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         print(f"scopecheck: {exc}", file=sys.stderr)
         return 1
