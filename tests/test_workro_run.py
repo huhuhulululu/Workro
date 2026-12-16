@@ -3113,7 +3113,8 @@ raise SystemExit(cli.main(args))
         Cloud-first implement ranking puts rating priority (#7) ahead of the remaining-quota
         tiebreaker. Both writer lanes are free and off-machine, so the priority-0 codex rating on
         agy-cloud-codex is now the default writer; before, agy-remote won on remaining 7d quota
-        (85% vs 80%).
+        (85% vs 80%). The pinned run therefore pins the non-default agy-remote lane, so an ignored
+        --implement-placement would fall back to agy-cloud-codex and fail the pinned assertion.
         """
         # 1. Without --implement-placement the writer ranking selects agy-cloud-codex.
         branch_def = "workro/pldef-impl"
@@ -3128,18 +3129,19 @@ raise SystemExit(cli.main(args))
         self.assertEqual(by_nt_def[("pldef-rev", "route")]["placement"], "local")
         self.assertEqual(lanes_path.read_bytes(), lanes_before)
 
-        # 2. The explicit cloud constraint changes the writer, and an independent review still runs locally.
+        # 2. The explicit lane constraint changes the writer away from the default, and an independent review still runs locally.
         self.tearDown()
         self.setUp()
         branch_pin = "workro/plpin-impl"
         tips_pin, _ = self._setup_multi_lane_stack(branches={"pin": branch_pin})
         lanes_path = self.cfg_dir / "lanes.json"
         lanes_before = lanes_path.read_bytes()
-        proc_pin = self._run_real_driver("plpin", fake_dispatch_env("term_00000000-0000-4000-8000-00000000p002", FAKE_BRANCH=branch_pin, FAKE_WAIT_RC="0", FAKE_WAIT_COMMIT=tips_pin["pin"]), ["--implement-placement", "agy-cloud-codex"])
+        proc_pin = self._run_real_driver("plpin", fake_dispatch_env("term_00000000-0000-4000-8000-00000000p002", FAKE_BRANCH=branch_pin, FAKE_WAIT_RC="0", FAKE_WAIT_COMMIT=tips_pin["pin"]), ["--implement-placement", "agy-remote"])
         self.assertEqual(proc_pin.returncode, 0, f"stderr={proc_pin.stderr}\nstdout={proc_pin.stdout}")
         ev_pin = ledger.Ledger(str(self.state_dir)).read_events()
         by_nt_pin = {(e.get("node"), e.get("type")): e for e in ev_pin}
-        self.assertEqual((by_nt_pin[("plpin-impl", "route")]["placement"], by_nt_pin[("plpin-impl", "route")]["lane"], by_nt_pin[("plpin-impl", "route")]["family"]), ("agy_cloud", "agy-cloud-codex", "openai"))
+        self.assertEqual((by_nt_pin[("plpin-impl", "route")]["placement"], by_nt_pin[("plpin-impl", "route")]["lane"], by_nt_pin[("plpin-impl", "route")]["family"]), ("remote-a", "agy-remote", "google"))
+        self.assertNotEqual(by_nt_pin[("plpin-impl", "route")]["lane"], by_nt_def[("pldef-impl", "route")]["lane"])
         self.assertEqual((by_nt_pin[("plpin-rev", "route")]["placement"], by_nt_pin[("plpin-rev", "route")]["family"]), ("local", "anthropic"))
         self.assertEqual(lanes_path.read_bytes(), lanes_before)
 
@@ -3297,7 +3299,10 @@ raise SystemExit(cli.main(args))
 
         Cloud-first implement ranking puts rating priority (#7) ahead of the remaining-quota
         tiebreaker, so the unconstrained bpl-2 task now defaults to the priority-0 codex rating on
-        agy-cloud-codex; before, agy-remote won on remaining 7d quota (85% vs 80%).
+        agy-cloud-codex; before, agy-remote won on remaining 7d quota (85% vs 80%). The constrained
+        bpl-1 task therefore pins the non-default agy-remote lane: an ignored placement_constraint
+        would route bpl-1 to agy-cloud-codex and fail, and since the two tasks land on different
+        lanes, concurrent in-flight load cannot move bpl-2 off agy-cloud-codex.
         """
         # 1. Batch with one constrained task-spec and one unconstrained task-spec.
         b1, b2 = "workro/bpl-1-impl", "workro/bpl-2-impl"
@@ -3335,8 +3340,8 @@ raise SystemExit(cli.main(args))
             "task_file": "task.txt",
             "allowed_files": ["note.txt"],
             "verify": ["true"],
-            "title": "Pinned cloud task",
-            "placement_constraint": "lane:agy-cloud-codex",
+            "title": "Pinned remote task",
+            "placement_constraint": "lane:agy-remote",
         }), encoding="utf-8")
         spec_def = self.tmp / "spec-def.json"
         spec_def.write_text(json.dumps({
@@ -3369,7 +3374,7 @@ raise SystemExit(cli.main(args))
         self.assertEqual(proc_batch.returncode, 0, f"stderr={proc_batch.stderr}\nstdout={proc_batch.stdout}")
         ev_b = ledger.Ledger(str(self.state_dir)).read_events()
         by_nt_b = {(e.get("node"), e.get("type")): e for e in ev_b}
-        self.assertEqual((by_nt_b[("bpl-1-impl", "route")]["placement"], by_nt_b[("bpl-1-impl", "route")]["lane"]), ("agy_cloud", "agy-cloud-codex"))
+        self.assertEqual((by_nt_b[("bpl-1-impl", "route")]["placement"], by_nt_b[("bpl-1-impl", "route")]["lane"], by_nt_b[("bpl-1-impl", "route")]["family"]), ("remote-a", "agy-remote", "google"))
         self.assertEqual((by_nt_b[("bpl-2-impl", "route")]["placement"], by_nt_b[("bpl-2-impl", "route")]["lane"]), ("agy_cloud", "agy-cloud-codex"))
         self.assertEqual(by_nt_b[("bpl-1-rev", "route")]["placement"], "local")
         self.assertEqual(by_nt_b[("bpl-2-rev", "route")]["placement"], "local")
