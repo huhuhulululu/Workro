@@ -3740,6 +3740,14 @@ class RouteSpreadTests(unittest.TestCase):
         self.assertTrue(any(item["reason"] == "plane_inflight_cap" for item in blocked["excluded"]))
 
     def test_free_lane_beats_paid_without_weekly_window(self):
+        """Free (subscription) lanes always beat paid (pay-per-use) lanes, even across plane and weekly band.
+
+        Owner rule: subscription first, pay-per-use only as fallback. Because payment tier
+        (account.get("paid") is True) is the #1 key in the implement rank order—strictly ahead
+        of plane == "local" (#2) and weekly_low_or_unk (#3)—a free local lane beats a paid
+        remote lane both when the paid account lacks a 7d weekly window and when it reports
+        a healthy 7d weekly window.
+        """
         lanes = [
             _spread_lane("free-cloud", "codex", "cursor_cloud", 9),
             _spread_lane("paid-remote", "grok", "remote-a", 0),
@@ -3764,6 +3772,18 @@ class RouteSpreadTests(unittest.TestCase):
         ))
         res_local = route(node, cfg_no_cloud, snapshot, _SPREAD_NOW)
         self.assertEqual(res_local["lane_id"], "free-local")
+        self.assertEqual(res_local["placement"], "local")
+        self.assertFalse(any(item["cand"].endswith("/acct-paid") for item in res_local["excluded"]))
+        # Without the paid windows override (paid remote has a healthy 7d=40% window while free local
+        # is in the low 7d=10% band), free-local still beats paid-remote because payment tier ranks #1.
+        snap_paid_healthy = dict(snapshot, accounts=[
+            dict(acct, windows={"5h": 40, "7d": 40}) if acct["account"] == "acct-paid" else acct
+            for acct in snapshot["accounts"]
+        ])
+        res_local_vs_healthy_paid = route(node, cfg_no_cloud, snap_paid_healthy, _SPREAD_NOW)
+        self.assertEqual(res_local_vs_healthy_paid["lane_id"], "free-local")
+        self.assertEqual(res_local_vs_healthy_paid["placement"], "local")
+        self.assertFalse(any(item["cand"].endswith("/acct-paid") for item in res_local_vs_healthy_paid["excluded"]))
         # Even with only the loaded free-cloud lane vs idle paid-remote (unknown weekly), free still beats paid.
         cfg_no_local = dict(config, lanes=dict(
             config["lanes"],

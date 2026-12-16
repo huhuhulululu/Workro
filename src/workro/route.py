@@ -2280,16 +2280,25 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
         unknown_in_band = weekly_unk or not rem_known
         neg_rem = -remaining if rem_known else math.inf
         if node_type == "implement":
+            # Implement rank key order (owner rule: subscription first, pay-per-use only as fallback):
+            # 1. payment tier: account.get("paid") is True ranks last
+            # 2. plane == "local": within the same payment tier, off-machine (cloud, remote, vm) beats local
+            # 3. weekly_low_or_unk: healthy 7d window beats low/unknown
+            # 4. cand_tier_excess: closer tier fit beats over-provisioned tiers
+            # 5. work-kind rank: matching work_kinds beats generalist/non-matching
+            # 6. lane load ratio: less loaded lane beats more loaded lane
+            # 7. rating priority: lower numeric priority wins
+            # 8. existing tiebreakers: unknown_in_band, neg_rem, lid, account, rating id
             return (
                 account.get("paid") is True,
                 plane == "local",
                 weekly_low_or_unk,
                 cand_tier_excess,
+                _work_kind_rank(rating, node_work_kinds),
                 _lane_load_ratio(lid, plane),
+                _priority(rating),
                 unknown_in_band,
                 neg_rem,
-                _work_kind_rank(rating, node_work_kinds),
-                _priority(rating),
                 lid,
                 account.get("account", ""),
                 rating.get("id", ""),

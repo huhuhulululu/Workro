@@ -42,7 +42,7 @@ def _live_lane(doc_lanes, lane_id, **overrides):
 
 
 def _build_real_env(docs, *, lanes, accounts, ratings=None, repo_local_only=False,
-                    plane_caps=None, lane_caps=None, local_workers=None):
+                    plane_caps=None, lane_caps=None, local_workers=None, paid_accounts=None):
     eff_ratings = copy.deepcopy(docs["routing"]["ratings"] if ratings is None else ratings)
     config, snapshot = build_env(
         eff_ratings,
@@ -54,9 +54,13 @@ def _build_real_env(docs, *, lanes, accounts, ratings=None, repo_local_only=Fals
     config["routing"]["model_family"] = copy.deepcopy(docs["routing"]["model_family"])
     config["routing"]["groups"].update(copy.deepcopy(docs["routing"]["groups"]))
     for acct in snapshot["accounts"]:
+        if acct.get("paid") is True:
+            continue
         config["routing"]["group_members"].setdefault(acct["group"], [])
         if acct["account"] not in config["routing"]["group_members"][acct["group"]]:
             config["routing"]["group_members"][acct["group"]].append(acct["account"])
+    if paid_accounts is not None:
+        config["routing"]["paid_accounts"] = copy.deepcopy(paid_accounts)
     config["limits"] = copy.deepcopy(docs["limits"])
     if plane_caps is not None:
         config["limits"]["plane_caps"]["value"] = dict(plane_caps)
@@ -426,6 +430,304 @@ class ImplementRankingAndVmFreeTests(unittest.TestCase):
         self.assertEqual(accept_on_free["reason"], "no_legal_candidate")
         self.assertEqual(accept_on_free["excluded"],
                          [{"cand": "grok-vm-free", "reason": "vm_accept_requires_vm_pro"}])
+
+    def test_implement_rank_key_hierarchy_levels(self):
+        """Assert every level of the implement rank-key hierarchy independently.
+
+        Rank order:
+        1. payment tier (free beats paid)
+        2. plane == "local" (off-machine beats local within the same payment tier)
+        3. weekly_low_or_unk (healthy 7d beats low/unknown 7d)
+        4. cand_tier_excess (closer tier fit beats over-provisioned tier)
+        5. work-kind rank (matching work_kinds beats generalist)
+        6. lane load ratio (less loaded beats more loaded)
+        7. rating priority (lower numeric priority beats higher, ahead of remaining/tiebreakers)
+        """
+        def _rating(rid, agent, family, group, model, *, tier="S", priority=0, work_kinds=None):
+            row = {
+                "id": rid,
+                "source": "owner line",
+                "task_type": "implement",
+                "agent": agent,
+                "family": family,
+                "group": group,
+                "model": model,
+                "effort": "high",
+                "tier": tier,
+                "priority": priority,
+            }
+            if work_kinds is not None:
+                row["work_kinds"] = list(work_kinds)
+            return row
+
+        node = _impl_node("example/repo", risk="small", est_lines=40, work_kinds=["frontend"])
+        caps = {"cloud": 4, "remote": 4, "vm": 4, "local": 3}
+
+        with self.subTest("1_paid_vs_free"):
+            # Free local loses on plane, weekly band, tier_excess, work_kind, load, priority,
+            # remaining quota, and lane_id, yet must still beat legal paid remote.
+            ratings = [
+                _rating("r-paid", "agy", "google", "Gemini Models", "gemini-4-neon",
+                        tier="S", priority=0, work_kinds=["frontend"]),
+                _rating("r-free", "grok", "xai", "xai", "grok-4.7",
+                        tier="M", priority=5),
+            ]
+            lanes = [
+                make_lane("a-paid-remote", agent="agy", placement="remote-a", priority=0),
+                make_lane("z-free-local", agent="grok", placement="local", priority=9),
+            ]
+            accounts = [
+                make_account("acct-agy-sub", lane="agy", family="google", group="Gemini Models",
+                             state="exhausted", windows={"5h": 0, "7d": 0}),
+                make_account("acct-agy-paid", lane="agy", family="google", group="Gemini Models",
+                             paid=True, windows={"5h": 95, "7d": 95}),
+                make_account("acct-grok-free", lane="grok", family="xai", group="xai",
+                             windows={"5h": 10, "7d": 10}),
+            ]
+            _, cfg, snap = _build_real_env(
+                self.docs, lanes=lanes, accounts=accounts, ratings=ratings,
+                plane_caps=caps, lane_caps={"a-paid-remote": 4, "z-free-local": 3},
+                local_workers=[2, 3],
+                paid_accounts={"Gemini Models": ["acct-agy-paid"]},
+            )
+            res = route(node, cfg, snap, NOW, inflight_by_lane={"a-paid-remote": 0, "z-free-local": 2})
+            self.assertEqual((res["lane_id"], res["placement"]), ("z-free-local", "local"), res)
+            self.assertFalse(any(row["cand"].endswith("/acct-agy-paid") for row in res["excluded"]))
+            # Confirm paid remote really was legal by capping free local and seeing fallback to paid.
+            spilled = route(node, cfg, snap, NOW, inflight_by_lane={"a-paid-remote": 0, "z-free-local": 3})
+            self.assertEqual((spilled["lane_id"], spilled["account"]), ("a-paid-remote", "acct-agy-paid"), spilled)
+
+        with self.subTest("2a_off_machine_vs_local_within_free_tier"):
+            # Free off-machine loses on weekly band, tier_excess, work_kind, load, priority,
+            # remaining quota, and lane_id, yet must beat free local.
+            ratings = [
+                _rating("r-local", "grok", "xai", "xai", "grok-4.7",
+                        tier="S", priority=0, work_kinds=["frontend"]),
+                _rating("r-cloud", "agy", "google", "Gemini Models", "gemini-4-neon",
+                        tier="M", priority=5),
+            ]
+            lanes = [
+                make_lane("a-free-local", agent="grok", placement="local", priority=0),
+                make_lane("z-free-cloud", agent="agy", placement="agy_cloud", priority=9),
+            ]
+            accounts = [
+                make_account("acct-grok", lane="grok", family="xai", group="xai",
+                             windows={"5h": 95, "7d": 95}),
+                make_account("acct-agy", lane="agy", family="google", group="Gemini Models",
+                             windows={"5h": 10, "7d": 10}),
+            ]
+            _, cfg, snap = _build_real_env(
+                self.docs, lanes=lanes, accounts=accounts, ratings=ratings,
+                plane_caps=caps, lane_caps={"a-free-local": 3, "z-free-cloud": 4},
+                local_workers=[2, 3],
+            )
+            res = route(node, cfg, snap, NOW, inflight_by_lane={"a-free-local": 0, "z-free-cloud": 3})
+            self.assertEqual((res["lane_id"], res["placement"]), ("z-free-cloud", "agy_cloud"), res)
+            self.assertEqual(res["excluded"], [])
+
+        with self.subTest("2b_off_machine_vs_local_within_paid_tier"):
+            # Within the paid tier, off-machine (vm_free) still beats paid local even when
+            # paid local wins on every lower level.
+            ratings = [
+                _rating("r-local", "agy", "google", "Gemini Models", "gemini-4-neon",
+                        tier="S", priority=0, work_kinds=["frontend"]),
+                _rating("r-vm", "grok", "xai", "xai", "grok-4.7",
+                        tier="M", priority=5),
+            ]
+            lanes = [
+                make_lane("a-paid-local", agent="agy", placement="local", priority=0),
+                make_lane("z-paid-vm", agent="grok", placement="vm_free", priority=9),
+            ]
+            accounts = [
+                make_account("acct-agy-sub", lane="agy", family="google", group="Gemini Models",
+                             state="exhausted", windows={"5h": 0, "7d": 0}),
+                make_account("acct-agy-paid", lane="agy", family="google", group="Gemini Models",
+                             paid=True, windows={"5h": 95, "7d": 95}),
+                make_account("acct-grok-sub", lane="grok", family="xai", group="xai",
+                             state="exhausted", windows={"5h": 0, "7d": 0}),
+                make_account("acct-grok-paid", lane="grok", family="xai", group="xai",
+                             paid=True, windows={"5h": 10, "7d": 10}),
+            ]
+            _, cfg, snap = _build_real_env(
+                self.docs, lanes=lanes, accounts=accounts, ratings=ratings,
+                plane_caps=caps, lane_caps={"a-paid-local": 3, "z-paid-vm": 4},
+                local_workers=[2, 3],
+                paid_accounts={"Gemini Models": ["acct-agy-paid"], "xai": ["acct-grok-paid"]},
+            )
+            res = route(node, cfg, snap, NOW, inflight_by_lane={"a-paid-local": 0, "z-paid-vm": 3})
+            self.assertEqual((res["lane_id"], res["placement"]), ("z-paid-vm", "vm_free"), res)
+            self.assertFalse(any(row["cand"].endswith("/acct-agy-paid") for row in res["excluded"]))
+
+        with self.subTest("3a_weekly_band_healthy_vs_low"):
+            # Same payment tier (free) and off-machine plane: healthy 7d (>=20%) beats low 7d (<20%)
+            # even while losing on tier_excess, work_kind, load, priority, 5h remaining, and lane_id.
+            ratings = [
+                _rating("r-low", "grok", "xai", "xai", "grok-4.7",
+                        tier="S", priority=0, work_kinds=["frontend"]),
+                _rating("r-healthy", "agy", "google", "Gemini Models", "gemini-4-neon",
+                        tier="M", priority=5),
+            ]
+            lanes = [
+                make_lane("a-low-weekly", agent="grok", placement="vm_free", priority=0),
+                make_lane("z-healthy-weekly", agent="agy", placement="agy_cloud", priority=9),
+            ]
+            accounts = [
+                make_account("acct-grok", lane="grok", family="xai", group="xai",
+                             windows={"5h": 95, "7d": 15}),
+                make_account("acct-agy", lane="agy", family="google", group="Gemini Models",
+                             windows={"5h": 25, "7d": 25}),
+            ]
+            _, cfg, snap = _build_real_env(
+                self.docs, lanes=lanes, accounts=accounts, ratings=ratings,
+                plane_caps=caps, lane_caps={"a-low-weekly": 4, "z-healthy-weekly": 4},
+            )
+            res = route(node, cfg, snap, NOW, inflight_by_lane={"a-low-weekly": 0, "z-healthy-weekly": 3})
+            self.assertEqual(res["lane_id"], "z-healthy-weekly", res)
+            self.assertEqual(res["excluded"], [])
+
+        with self.subTest("3b_weekly_band_healthy_vs_unknown"):
+            # Within the paid tier (where 7d is optional), healthy 7d beats unknown 7d even while
+            # losing on tier_excess, work_kind, load, priority, 5h remaining, and lane_id.
+            ratings = [
+                _rating("r-unk", "agy", "google", "Gemini Models", "gemini-4-neon",
+                        tier="S", priority=0, work_kinds=["frontend"]),
+                _rating("r-healthy", "grok", "xai", "xai", "grok-4.7",
+                        tier="M", priority=5),
+            ]
+            lanes = [
+                make_lane("a-paid-unknown", agent="agy", placement="agy_cloud", priority=0),
+                make_lane("z-paid-healthy", agent="grok", placement="vm_free", priority=9),
+            ]
+            accounts = [
+                make_account("acct-agy-sub", lane="agy", family="google", group="Gemini Models",
+                             state="exhausted", windows={"5h": 0, "7d": 0}),
+                make_account("acct-agy-paid", lane="agy", family="google", group="Gemini Models",
+                             paid=True, windows={"5h": 95}),
+                make_account("acct-grok-sub", lane="grok", family="xai", group="xai",
+                             state="exhausted", windows={"5h": 0, "7d": 0}),
+                make_account("acct-grok-paid", lane="grok", family="xai", group="xai",
+                             paid=True, windows={"5h": 25, "7d": 25}),
+            ]
+            _, cfg, snap = _build_real_env(
+                self.docs, lanes=lanes, accounts=accounts, ratings=ratings,
+                plane_caps=caps, lane_caps={"a-paid-unknown": 4, "z-paid-healthy": 4},
+                paid_accounts={"Gemini Models": ["acct-agy-paid"], "xai": ["acct-grok-paid"]},
+            )
+            res = route(node, cfg, snap, NOW, inflight_by_lane={"a-paid-unknown": 0, "z-paid-healthy": 3})
+            self.assertEqual(res["lane_id"], "z-paid-healthy", res)
+            self.assertFalse(any(row["cand"].endswith("/acct-agy-paid") for row in res["excluded"]))
+
+        with self.subTest("4_tier_excess"):
+            # Same payment tier, off-machine plane, healthy weekly: exact tier fit (tier_excess=0)
+            # beats over-provisioned tier (tier_excess=1) even while losing on work_kind, load,
+            # priority, remaining quota, and lane_id.
+            ratings = [
+                _rating("r-over", "agy", "google", "Gemini Models", "gemini-4-neon",
+                        tier="M", priority=0, work_kinds=["frontend"]),
+                _rating("r-exact", "grok", "xai", "xai", "grok-4.7",
+                        tier="S", priority=5),
+            ]
+            lanes = [
+                make_lane("a-over-tier", agent="agy", placement="agy_cloud", priority=0),
+                make_lane("z-exact-tier", agent="grok", placement="vm_free", priority=9),
+            ]
+            accounts = [
+                make_account("acct-agy", lane="agy", family="google", group="Gemini Models",
+                             windows={"5h": 95, "7d": 95}),
+                make_account("acct-grok", lane="grok", family="xai", group="xai",
+                             windows={"5h": 30, "7d": 80}),
+            ]
+            _, cfg, snap = _build_real_env(
+                self.docs, lanes=lanes, accounts=accounts, ratings=ratings,
+                plane_caps=caps, lane_caps={"a-over-tier": 4, "z-exact-tier": 4},
+            )
+            res = route(node, cfg, snap, NOW, inflight_by_lane={"a-over-tier": 0, "z-exact-tier": 3})
+            self.assertEqual(res["lane_id"], "z-exact-tier", res)
+            self.assertEqual(res["excluded"], [])
+
+        with self.subTest("5_work_kind"):
+            # Same payment tier, off-machine, healthy weekly, exact tier fit: matching work_kinds
+            # beats generalist even while losing on load (3/4 vs 0/4), priority, remaining, lane_id.
+            ratings = [
+                _rating("r-gen", "agy", "google", "Gemini Models", "gemini-4-neon",
+                        tier="S", priority=0),
+                _rating("r-spec", "grok", "xai", "xai", "grok-4.7",
+                        tier="S", priority=5, work_kinds=["frontend"]),
+            ]
+            lanes = [
+                make_lane("a-generalist", agent="agy", placement="agy_cloud", priority=0),
+                make_lane("z-specialist", agent="grok", placement="vm_free", priority=9),
+            ]
+            accounts = [
+                make_account("acct-agy", lane="agy", family="google", group="Gemini Models",
+                             windows={"5h": 95, "7d": 95}),
+                make_account("acct-grok", lane="grok", family="xai", group="xai",
+                             windows={"5h": 30, "7d": 80}),
+            ]
+            _, cfg, snap = _build_real_env(
+                self.docs, lanes=lanes, accounts=accounts, ratings=ratings,
+                plane_caps=caps, lane_caps={"a-generalist": 4, "z-specialist": 4},
+            )
+            res = route(node, cfg, snap, NOW, inflight_by_lane={"a-generalist": 0, "z-specialist": 3})
+            self.assertEqual(res["lane_id"], "z-specialist", res)
+            self.assertEqual(res["excluded"], [])
+
+        with self.subTest("6_load"):
+            # Same payment tier, off-machine, healthy weekly, exact tier, matching work_kinds:
+            # lower load ratio (1/4) beats higher load ratio (2/4) even with worse priority,
+            # lower remaining quota, and larger lane_id.
+            ratings = [
+                _rating("r-heavy", "agy", "google", "Gemini Models", "gemini-4-neon",
+                        tier="S", priority=0, work_kinds=["frontend"]),
+                _rating("r-light", "grok", "xai", "xai", "grok-4.7",
+                        tier="S", priority=5, work_kinds=["frontend"]),
+            ]
+            lanes = [
+                make_lane("a-heavier", agent="agy", placement="agy_cloud", priority=0),
+                make_lane("z-lighter", agent="grok", placement="vm_free", priority=9),
+            ]
+            accounts = [
+                make_account("acct-agy", lane="agy", family="google", group="Gemini Models",
+                             windows={"5h": 95, "7d": 95}),
+                make_account("acct-grok", lane="grok", family="xai", group="xai",
+                             windows={"5h": 30, "7d": 80}),
+            ]
+            _, cfg, snap = _build_real_env(
+                self.docs, lanes=lanes, accounts=accounts, ratings=ratings,
+                plane_caps=caps, lane_caps={"a-heavier": 4, "z-lighter": 4},
+            )
+            res = route(node, cfg, snap, NOW, inflight_by_lane={"a-heavier": 2, "z-lighter": 1})
+            self.assertEqual(res["lane_id"], "z-lighter", res)
+            self.assertEqual(res["excluded"], [])
+
+        with self.subTest("7_priority"):
+            # Same payment tier, off-machine, healthy weekly, exact tier, matching work_kinds,
+            # equal load (1/4): better rating priority (0 < 2) beats worse rating priority
+            # even with lower remaining quota (30% vs 95%) and larger lane_id.
+            ratings = [
+                _rating("r-lower-prio", "agy", "google", "Gemini Models", "gemini-4-neon",
+                        tier="S", priority=2, work_kinds=["frontend"]),
+                _rating("r-higher-prio", "grok", "xai", "xai", "grok-4.7",
+                        tier="S", priority=0, work_kinds=["frontend"]),
+            ]
+            lanes = [
+                make_lane("a-lower-prio", agent="agy", placement="agy_cloud", priority=0),
+                make_lane("z-higher-prio", agent="grok", placement="vm_free", priority=9),
+            ]
+            accounts = [
+                make_account("acct-agy", lane="agy", family="google", group="Gemini Models",
+                             windows={"5h": 95, "7d": 95}),
+                make_account("acct-grok", lane="grok", family="xai", group="xai",
+                             windows={"5h": 30, "7d": 80}),
+            ]
+            _, cfg, snap = _build_real_env(
+                self.docs, lanes=lanes, accounts=accounts, ratings=ratings,
+                plane_caps=caps, lane_caps={"a-lower-prio": 4, "z-higher-prio": 4},
+            )
+            res = route(node, cfg, snap, NOW, inflight_by_lane={"a-lower-prio": 1, "z-higher-prio": 1})
+            self.assertEqual(res["lane_id"], "z-higher-prio", res)
+            self.assertEqual(res["decided_by"]["capability_rating"], "r-higher-prio")
+            self.assertEqual(res["excluded"], [])
 
 
 if __name__ == "__main__":
