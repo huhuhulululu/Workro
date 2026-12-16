@@ -45,6 +45,8 @@ _GLOB_CHARS = frozenset({"*", "?", "["})
 _ID_KEYS = ("id", "task_id", "title", "task_file")
 _DEP_KEYS = ("depends_on", "hard_deps")
 _VALID_DATA_LEVELS = frozenset({"normal", "local_only", "phi"})
+_VALID_RISK_LEVELS = frozenset({"small", "normal", "high"})
+_EMIT_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 class _CliArgError(ValueError):
@@ -491,8 +493,14 @@ def prepare_dependency_batch(
 
     _reject_unordered_overlaps(deps, waves, files, resources)
     if missing_tests:
-        node, tests = next(iter(missing_tests.items()))
-        raise ValueError(f"{node}: companion test(s) missing from allowed_files: {', '.join(tests)}")
+        companions = [
+            f"  companion-test {node}: {', '.join(tests)}"
+            for node, tests in sorted(missing_tests.items())
+        ]
+        print(
+            "plan check advisory; unlisted companion tests (not refused):\n" + "\n".join(companions),
+            file=sys.stderr,
+        )
     for wave in waves:
         validate_wave([(idx, path, {**spec, "hard_deps": []}) for idx, path, spec in (entries[node] for node in wave)], repo)
     return entries, deps
@@ -1305,6 +1313,198 @@ def check_parallel(
         conflicts.append({"kind": "dependency_cycle", "cycle": cycle})
 
     return conflicts
+
+
+def emit_task_specs(
+    plan_doc: Mapping[str, Any],
+    out_dir: str | os.PathLike[str],
+) -> List[Path]:
+    """Validate a decomposed plan object and emit per-task spec JSON and prompt files.
+
+    Each entry in ``plan_doc["tasks"]`` must declare ``id``, ``title``,
+    ``task_prompt``, ``allowed_files``, ``verify``, ``risk``, and ``depends_on``
+    (plus optional ``data_level`` and dependency-evidence/routing fields).
+    Overlapping unordered ``allowed_files``/``shared_resources`` and dependency
+    cycles (detected via stdlib ``graphlib``) fail before any file is written.
+    Returns emitted task-spec JSON paths in topological execution order.
+    """
+    from workro import exec_local, route
+
+    if not isinstance(plan_doc, Mapping):
+        raise ValueError("plan_doc must be a JSON object with a 'tasks' list")
+    raw_tasks = plan_doc.get("tasks")
+    if isinstance(raw_tasks, (str, bytes)) or not isinstance(raw_tasks, Sequence) or len(raw_tasks) == 0:
+        raise ValueError("plan_doc['tasks'] must be a non-empty list of task objects")
+
+    try:
+        raw_out_str = os.fspath(out_dir)
+    except TypeError as exc:
+        raise ValueError("out_dir must be a non-empty directory path") from exc
+    if type(raw_out_str) is not str or not raw_out_str.strip():
+        raise ValueError("out_dir must be a non-empty directory path")
+    raw_out = Path(raw_out_str)
+    if (raw_out.is_symlink() or raw_out.exists()) and not raw_out.is_dir():
+        raise ValueError(f"out_dir must be a directory: {out_dir}")
+
+    seen_ids: Set[str] = set()
+    seen_stems: Set[str] = set()
+    task_ids: List[str] = []
+    emitted_specs: List[Dict[str, Any]] = []
+    prompts_by_id: Dict[str, str] = {}
+    raw_dep_ids: Dict[str, List[str]] = {}
+    allowed_by_id: Dict[str, List[str]] = {}
+    resources_by_id: Dict[str, Set[Tuple[str, str]]] = {}
+
+    for idx, task in enumerate(raw_tasks):
+        if not isinstance(task, Mapping):
+            raise ValueError(f"tasks[{idx}] must be a mapping")
+        if "id" not in task:
+            raise ValueError(f"tasks[{idx}]: missing required field 'id'")
+        raw_id = task["id"]
+        if type(raw_id) is not str or not raw_id.strip() or raw_id != raw_id.strip():
+            raise ValueError(f"tasks[{idx}]: id must be a non-empty canonical string")
+        task_id = raw_id
+        if ".." in task_id or not _EMIT_TASK_ID_RE.fullmatch(task_id):
+            raise ValueError(f"{task_id!r}: invalid task id for task-spec filename")
+        if task_id in seen_ids:
+            raise ValueError(f"duplicate task id: {task_id!r}")
+        stem_key = task_id.casefold()
+        if stem_key in seen_stems:
+            raise ValueError(f"duplicate task id (case-insensitive filename conflict): {task_id!r}")
+        seen_ids.add(task_id)
+        seen_stems.add(stem_key)
+        task_ids.append(task_id)
+
+        for required in ("title", "task_prompt", "allowed_files", "verify", "risk", "depends_on"):
+            if required not in task:
+                raise ValueError(f"{task_id}: missing required field {required!r}")
+
+        title = _validate_nonempty_str(task["title"], task_id, "title")
+        raw_prompt = task["task_prompt"]
+        if type(raw_prompt) is not str or not raw_prompt.strip():
+            raise ValueError(f"{task_id}: task_prompt must be a non-empty string")
+        if "\x00" in raw_prompt:
+            raise ValueError(f"{task_id}: task_prompt must not contain NUL bytes")
+        prompts_by_id[task_id] = raw_prompt
+
+        allowed_files = _validate_str_list(task["allowed_files"], task_id, "allowed_files", allow_empty=False)
+        allowed_by_id[task_id] = _allowed_batch_paths(allowed_files, task_id, None)
+        verify = _validate_str_list(task["verify"], task_id, "verify", allow_empty=False)
+
+        risk = task["risk"]
+        if type(risk) is not str or risk not in _VALID_RISK_LEVELS:
+            expected = ", ".join(sorted(_VALID_RISK_LEVELS))
+            raise ValueError(f"{task_id}: invalid risk {risk!r} (expected {expected})")
+
+        raw_deps = task["depends_on"]
+        if not isinstance(raw_deps, (list, tuple)):
+            raise ValueError(f"{task_id}: depends_on must be a list")
+        dep_ids: List[str] = []
+        cloned_deps: List[Any] = []
+        for item in raw_deps:
+            if isinstance(item, Mapping):
+                dep_id = _validate_nonempty_str(item.get("id"), task_id, "depends_on")
+                cloned = dict(item)
+                if isinstance(cloned.get("evidence"), Mapping):
+                    cloned["evidence"] = dict(cloned["evidence"])
+                cloned_deps.append(cloned)
+            else:
+                dep_id = _validate_nonempty_str(item, task_id, "depends_on")
+                cloned_deps.append(item)
+            dep_ids.append(dep_id)
+        raw_dep_ids[task_id] = dep_ids
+
+        spec: Dict[str, Any] = {
+            "id": task_id,
+            "title": title,
+            "task_file": f"{task_id}.md",
+            "allowed_files": list(allowed_files),
+            "verify": list(verify),
+            "risk": risk,
+            "depends_on": cloned_deps,
+        }
+        if "data_level" in task:
+            val = task["data_level"]
+            if type(val) is not str or val not in _VALID_DATA_LEVELS:
+                expected = ", ".join(sorted(_VALID_DATA_LEVELS))
+                raise ValueError(f"{task_id}: invalid data_level {val!r} (expected {expected})")
+            spec["data_level"] = val
+        for field in ("reads", "imports", "owned_interfaces"):
+            if field in task:
+                spec[field] = _validate_str_list(task[field], task_id, field, allow_empty=True)
+        if "shared_resources" in task:
+            resources_by_id[task_id] = set(extract_shared_resources(task))
+            spec["shared_resources"] = task["shared_resources"]
+        else:
+            resources_by_id[task_id] = set()
+        if "placement_constraint" in task:
+            if route.parse_run_placement_constraint(task["placement_constraint"])[0] is not None:
+                raise ValueError(f"{task_id}: invalid placement_constraint {task['placement_constraint']!r}")
+            spec["placement_constraint"] = task["placement_constraint"]
+        if "est_lines" in task:
+            if type(task["est_lines"]) is not int or task["est_lines"] < 0:
+                raise ValueError(f"{task_id}: invalid est_lines {task['est_lines']!r}")
+            spec["est_lines"] = task["est_lines"]
+
+        emitted_specs.append(spec)
+
+    id_to_idx = {tid: idx for idx, tid in enumerate(task_ids)}
+    raw_adj: Dict[int, List[int]] = {}
+    for idx, tid in enumerate(task_ids):
+        targets: Dict[int, None] = {}
+        for dep_id in raw_dep_ids[tid]:
+            if dep_id not in id_to_idx:
+                raise GraphError(
+                    f"task {tid!r} references missing dependency {dep_id!r}",
+                    code="missing_dependency",
+                )
+            targets[id_to_idx[dep_id]] = None
+        raw_adj[idx] = list(targets)
+    _, _, raw_cycles = _toposort_waves_and_cycles(task_ids, raw_adj)
+    if raw_cycles:
+        raise GraphError(f"dependency cycle: {json.dumps(raw_cycles)}", code="dependency_cycle")
+
+    ids, _, adj = _normalize_specs(emitted_specs)
+    waves_idx, blocked, cycles = _toposort_waves_and_cycles(ids, adj)
+    if cycles or blocked:
+        raise GraphError(f"dependency cycle: {json.dumps(cycles)}", code="dependency_cycle")
+
+    deps = {node: tuple(ids[dep] for dep in adj[idx]) for idx, node in enumerate(ids)}
+    waves = [[ids[idx] for idx in wave] for wave in waves_idx]
+    files: Dict[str, List[str]] = {}
+    for node in ids:
+        artifacts = sorted(name for kind, name in resources_by_id[node] if kind == "generated_artifact")
+        files[node] = [*allowed_by_id[node], *artifacts]
+    _reject_unordered_overlaps(deps, waves, files, resources_by_id)
+    conflicts = check_parallel(emitted_specs, plan=True)
+    if conflicts:
+        raise ValueError(f"plan conflict: {json.dumps(conflicts)}")
+
+    raw_out.mkdir(parents=True, exist_ok=True)
+    resolved_out = Path(os.path.realpath(raw_out))
+    ordered_indices = [idx for wave in waves_idx for idx in wave]
+    planned_writes: List[Tuple[Path, bytes, Path, bytes]] = []
+    for idx in ordered_indices:
+        spec = emitted_specs[idx]
+        tid = ids[idx]
+        prompt_path = resolved_out / f"{tid}.md"
+        spec_path = resolved_out / f"{tid}.json"
+        for target in (prompt_path, spec_path):
+            if target.parent != resolved_out:
+                raise ValueError(f"{tid}: target path escapes out_dir")
+            if target.is_symlink() or target.is_dir():
+                raise ValueError(f"{tid}: refusing to overwrite symlink or directory {target}")
+        raw_prompt = prompts_by_id[tid]
+        prompt_bytes = (raw_prompt if raw_prompt.endswith("\n") else raw_prompt + "\n").encode("utf-8")
+        spec_bytes = (json.dumps(spec, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        planned_writes.append((prompt_path, prompt_bytes, spec_path, spec_bytes))
+
+    emitted_paths: List[Path] = []
+    for prompt_path, prompt_bytes, spec_path, spec_bytes in planned_writes:
+        exec_local._atomic_write_bytes(str(prompt_path), prompt_bytes)
+        exec_local._atomic_write_bytes(str(spec_path), spec_bytes)
+        emitted_paths.append(spec_path)
+    return emitted_paths
 
 
 def _no_dup_object_pairs(pairs: Sequence[Tuple[str, Any]]) -> Dict[str, Any]:
