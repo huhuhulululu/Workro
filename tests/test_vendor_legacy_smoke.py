@@ -1961,6 +1961,173 @@ class VendorLegacySmokeTests(unittest.TestCase):
                 self.assertIn("超时", proc.stderr)
                 self.assertEqual(self._origin_task_ref(env, origin), "")
 
+    def test_agy_wait_watchdog_expiry_still_ships_existing_headless_success(self):
+        """Negative sample: SUCCESS:0 summary read in the final iteration after watchdog expiry must ship, not return 124."""
+        import signal
+        import time
+
+        # 1. Delayed terminal read hits cutoff, then final check reads SUCCESS:0 -> must push and exit 0.
+        read_mark = self.tmp_root / "succ-read-started.mark"
+        read_pids = self.tmp_root / "succ-read-pids.txt"
+        orca_body = (
+            'case "$1 $2" in\n'
+            '  "terminal read")\n'
+            f'    : > "{read_mark}"\n'
+            '    sleep 300 & c=$!\n'
+            f'    printf "%s %s\\n" "$$" "$c" > "{read_pids}"\n'
+            '    wait "$c"; exit 0 ;;\n'
+            '  "terminal close") exit 0 ;;\n'
+            '  *) exit 1 ;;\n'
+            'esac'
+        )
+        env, task_dir, origin = self._local_wait_watchdog_fixture(
+            headless_summary={"status": "SUCCESS", "exit_code": 0, "ok": True},
+            with_runner=False,
+            orca_body=orca_body,
+        )
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            [
+                self.bash_bin, str(AGY_DISPATCH), "wait",
+                "--terminal", "term-t1", "--task", "t1",
+                "--task-dir", str(task_dir), "--poll", "1", "--timeout", "1",
+            ],
+            cwd=str(self.tmp_root), env=self._isolated_env(env),
+            capture_output=True, text=True, timeout=20,
+        )
+        elapsed = time.monotonic() - t0
+        pids = [int(x) for x in read_pids.read_text(encoding="utf-8").split()] if read_pids.exists() else []
+        try:
+            self._assert_no_blocked_calls(proc)
+            self.assertTrue(read_mark.exists(), "terminal read stub did not run")
+            self.assertEqual(proc.returncode, 0, f"rc={proc.returncode} stderr={proc.stderr!r}")
+            self.assertIn("headless status=SUCCESS exit=0", proc.stderr)
+            self.assertIn("status=done", proc.stdout)
+            self.assertNotEqual(self._origin_task_ref(env, origin), "", "SUCCESS:0 must push task branch")
+            self.assertLess(elapsed, 6.0, f"delayed terminal read with SUCCESS overran cutoff+grace: {elapsed:.2f}s")
+            self.assertEqual([p for p in pids if self._pid_alive(p)], [], "stalled terminal read left child pids")
+        finally:
+            for p in pids:
+                try:
+                    os.kill(p, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        # 2. Headless local wait with long poll (30s > timeout 1s) where SUCCESS:0 appears right after
+        #    first poll must wake at cutoff, ship the commit, and exit 0 (not 124).
+        self.tearDown()
+        self.setUp()
+        env2, task_dir2, origin2 = self._local_wait_watchdog_fixture(
+            headless_summary=None,
+            with_runner=True,
+            orca_body='case "$1 $2" in "terminal close") exit 0 ;; *) exit 1 ;; esac',
+        )
+        real_git = os.path.realpath(str(self.fake_bin / "git"))
+        hook_mark = self.tmp_root / "succ-summary-written.mark"
+        git_wrap = self.fake_bin / "git"
+        git_wrap.unlink()
+        git_wrap.write_text(
+            "#!/bin/sh\n"
+            f'"{real_git}" "$@"; rc=$?\n'
+            'case " $* " in *" rev-parse "*)\n'
+            f'  if [ ! -e "{hook_mark}" ]; then : > "{hook_mark}"\n'
+            f'    printf \'{{"status":"SUCCESS","exit_code":0,"ok":true}}\\n\' > "{task_dir2}/headless-status.json"\n'
+            '  fi ;;\n'
+            'esac\nexit $rc\n',
+            encoding="utf-8",
+        )
+        git_wrap.chmod(0o755)
+        t0 = time.monotonic()
+        proc2 = subprocess.run(
+            [
+                self.bash_bin, str(AGY_DISPATCH), "wait",
+                "--terminal", "term-t1", "--task", "t1",
+                "--task-dir", str(task_dir2), "--poll", "30", "--timeout", "1",
+            ],
+            cwd=str(self.tmp_root), env=self._isolated_env(env2),
+            capture_output=True, text=True, timeout=20,
+        )
+        elapsed2 = time.monotonic() - t0
+        self._assert_no_blocked_calls(proc2)
+        self.assertTrue(hook_mark.exists(), "git rev-parse hook did not run")
+        self.assertEqual(proc2.returncode, 0, f"rc={proc2.returncode} stderr={proc2.stderr!r}")
+        self.assertIn("headless status=SUCCESS exit=0", proc2.stderr)
+        self.assertIn("status=done", proc2.stdout)
+        self.assertNotEqual(self._origin_task_ref(env2, origin2), "", "SUCCESS:0 at cutoff must push task branch")
+        self.assertLess(elapsed2, 6.0, f"poll sleep overran cutoff: {elapsed2:.2f}s")
+
+    def test_agy_wait_sigkill_process_group_kills_hung_orca_grandchild(self):
+        """Negative sample: SIGKILL to wait's process group must also kill a hung orca grandchild."""
+        import signal
+        import time
+
+        pids_file = self.tmp_root / "sigkill-orca-pids.txt"
+        orca_body = (
+            'case "$1 $2" in\n'
+            '  "terminal read")\n'
+            '    sleep 300 & c=$!\n'
+            f'    printf "%s %s\\n" "$$" "$c" > "{pids_file}.tmp" && mv "{pids_file}.tmp" "{pids_file}"\n'
+            '    wait "$c"; exit 0 ;;\n'
+            '  "terminal close") exit 0 ;;\n'
+            '  *) exit 1 ;;\n'
+            'esac'
+        )
+        env, task_dir, _origin = self._local_wait_watchdog_fixture(
+            headless_summary=None, with_runner=False, orca_body=orca_body,
+        )
+        proc = subprocess.Popen(
+            [
+                self.bash_bin, str(AGY_DISPATCH), "wait",
+                "--terminal", "term-t1", "--task", "t1",
+                "--task-dir", str(task_dir), "--poll", "1", "--timeout", "30",
+            ],
+            cwd=str(self.tmp_root), env=self._isolated_env(env),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        )
+        pids = []
+        try:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if pids_file.exists():
+                    parts = pids_file.read_text(encoding="utf-8").split()
+                    if len(parts) == 2 and all(x.isdigit() for x in parts):
+                        pids = [int(x) for x in parts]
+                        break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(len(pids), 2, "hung orca grandchild did not start")
+            self.assertTrue(all(self._pid_alive(p) for p in pids), f"expected orca pids alive: {pids}")
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=10)
+            wait_dead = time.monotonic() + 2.0
+            while time.monotonic() < wait_dead and any(self._pid_alive(p) for p in pids):
+                time.sleep(0.05)
+            self.assertEqual(
+                [p for p in pids if self._pid_alive(p)],
+                [],
+                "SIGKILL to wait process group left hung orca grandchild alive",
+            )
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            for p in pids:
+                try:
+                    os.kill(p, signal.SIGKILL)
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
     def test_agy_cloud_and_local_preamble_sha40_base_uses_commit_checkout(self):
         prompt_file, common_env = self._agy_dry_run_setup()
         sha_upper = "9CDAC760123456789ABCDEF0123456789ABCDEF0"

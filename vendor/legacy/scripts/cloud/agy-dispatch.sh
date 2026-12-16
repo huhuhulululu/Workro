@@ -180,7 +180,7 @@ C_LOCAL_AGY_MODE="auto"
 # 本机执行模式走 agy 官方无头模式（agy -p … --output-format json）：单轮有界秒数，到时 agy 自行以结构化状态结束。
 # agy 按 Go duration 解析 --print-timeout，裸数字会被拒（missing unit），必须带单位。
 C_LOCAL_PRINT_TIMEOUT="3600s"
-# wait 看门狗宽限（秒）：单次读终端/会话或超时关终端卡住时对子进程组先 TERM、宽限后 KILL；
+# wait 看门狗宽限（秒）：单次读终端/会话或超时关终端卡住时对子进程树先 TERM、宽限后 KILL（保持同进程组，外层整组 SIGKILL 可一并回收）；
 # 经 --host 远端 wait 时在 --timeout 前预留短余量，确保在调用方本机截止前完成清理退出（保持非 PTY 流，绝不用 ssh -tt）。
 C_WAIT_WATCHDOG_GRACE="3"
 C_WAIT_REMOTE_MARGIN="5"
@@ -2892,7 +2892,7 @@ EOF_DL
   [ -n "${DEADLINE_F}" ] || die 2 "无法初始化等待截止时间"
 
   read -r -d '' PY_WD <<'EOT'
-import os, signal, subprocess, sys, time
+import os, shutil, signal, subprocess, sys, time
 dl, grace, cmd = float(sys.argv[1]), max(0.1, float(sys.argv[2])), sys.argv[3:]
 got = []
 for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -2904,31 +2904,63 @@ if cmd[:1] == ["--sleep"]:
     while not got and time.monotonic() < end:
         time.sleep(min(0.2, max(0.0, end - time.monotonic())))
     sys.exit(128 + got[0] if got else (124 if dl - time.time() <= 0.01 else 0))
-try: p = subprocess.Popen(cmd, start_new_session=True)
+# 保持与 wait 同进程组（不 start_new_session），避免外层整组 SIGKILL 遗留卡住的 orca 孙进程
+try: p = subprocess.Popen(cmd)
 except OSError: sys.exit(1)
-def kill_group():
-    for sig, wait_s in ((signal.SIGTERM, grace), (signal.SIGKILL, 0.0)):
-        try: os.killpg(p.pid, sig)
-        except OSError: break
-        end = time.monotonic() + wait_s
-        while wait_s > 0 and time.monotonic() < end:
-            p.poll()
-            try: os.killpg(p.pid, 0)
-            except OSError: return
-            time.sleep(0.05)
+ps_bin = shutil.which("ps") or ("/bin/ps" if os.path.exists("/bin/ps") else "/usr/bin/ps")
+me = os.getpid()
+def scan(roots):
+    kids, live = {}, set()
+    try: out = subprocess.check_output([ps_bin, "-eo", "pid=,ppid=,stat="], text=True, stderr=subprocess.DEVNULL)
+    except Exception: return ({p.pid} if p.poll() is None else set()) - {me}
+    for ln in out.splitlines():
+        sp = ln.split()
+        if len(sp) >= 3 and sp[0].isdigit() and sp[1].isdigit():
+            pid, ppid = int(sp[0]), int(sp[1])
+            kids.setdefault(ppid, []).append(pid)
+            if not sp[2].startswith("Z"): live.add(pid)
+    res, st = set(roots) - {me}, list(roots)
+    while st:
+        cur = st.pop()
+        for ch in kids.get(cur, ()):
+            if ch not in res and ch != me:
+                res.add(ch); st.append(ch)
+    return res & live
+def kill_tree():
+    tracked = scan({p.pid})
+    for pid in tracked:
+        try: os.kill(pid, signal.SIGTERM)
+        except OSError: pass
+    end = time.monotonic() + grace
+    while tracked and time.monotonic() < end:
+        time.sleep(0.05)
+        p.poll()
+        tracked = scan(tracked)
+    p.poll()
+    tracked = scan(tracked)
+    if tracked:
+        stopped = set()
+        for _ in range(5):
+            for pid in tracked - stopped:
+                try: os.kill(pid, signal.SIGSTOP); stopped.add(pid)
+                except OSError: pass
+            nxt = scan(tracked)
+            if nxt <= tracked: break
+            tracked = nxt
+        for pid in tracked | stopped:
+            try: os.kill(pid, signal.SIGKILL)
+            except OSError: pass
     try: p.wait(timeout=1)
     except subprocess.TimeoutExpired: pass
 end_m, rc = time.monotonic() + rem, None
 while rc is None and not got:
     left = end_m - time.monotonic()
     if left <= 0:
-        kill_group(); sys.exit(124)
+        kill_tree(); sys.exit(124)
     try: rc = p.wait(timeout=min(0.2, left))
     except subprocess.TimeoutExpired: pass
 if got:
-    kill_group(); sys.exit(128 + got[0])
-try: os.killpg(p.pid, signal.SIGKILL)
-except OSError: pass
+    kill_tree(); sys.exit(128 + got[0])
 # 子进程自身非零或被信号结束一律归为 1，绝不与看门狗超时（124）或看门狗收到信号（129/130/143）混淆
 sys.exit(0 if rc == 0 else 1)
 EOT
@@ -3088,8 +3120,8 @@ EOF_HL
       fi
       leave_for_human "${HL_FAIL_RC}" "${HL_FAIL_LABEL}" "${HL_FAIL_WHY}"
     fi
-    # 看门狗已到期且未命中无头非 SUCCESS 摘要：跳出循环走超时清理并返回 124。
-    if [ "${WD_EXPIRED}" = 1 ]; then
+    # 看门狗已到期且未命中无头完成/失败摘要：跳出循环走超时清理并返回 124。
+    if [ "${WD_EXPIRED}" = 1 ] && [ "${READ_STATE}" != "done" ]; then
       break
     fi
 
@@ -3208,6 +3240,9 @@ EOF_HL
         printf 'status=done terminal=%s branch=%s commit=%s\n' "${HANDLE}" "${BRANCH}" "${SHORT_SHA}"
         exit 0
       fi
+    fi
+    if [ "${WD_EXPIRED}" = 1 ]; then
+      break
     fi
 
     NOW_TS=$(date +%s)
