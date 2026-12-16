@@ -715,8 +715,9 @@ elif cmd == "report":
 elif cmd == "accept": print(json.dumps({{"accepted": True, "ok": True, "node": args[1]}}))
 elif cmd == "open-pr": print(json.dumps({{"opened": True, "ok": True, "node": args[1], "branch": "workro/" + args[1], "pr_url": "https://github.com/{REPO_KEY}/pull/7"}}))
 '''
-        (driver.stub_bin / "workro").write_text(rework_workro, encoding="utf-8")
-        (driver.stub_bin / "workro").chmod(0o755)
+        sibling_workro = driver.driver.parent / "workro"  # the isolated checkout's own CLI, not a PATH entry
+        sibling_workro.write_text(rework_workro, encoding="utf-8")
+        sibling_workro.chmod(0o755)
         (driver.cfg_dir / "accept-policy.json").write_text(json.dumps({"repos": {REPO_KEY: {"auto_merge": False, "verify_commands": ["true"]}}}), encoding="utf-8")
         res = driver._run_driver()
         self.assertEqual(res.returncode, 0, msg=res.stderr)

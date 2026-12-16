@@ -18,6 +18,7 @@ SRC_DIR = REPO_ROOT / "src"
 FAKE_AGY_DISPATCH = REPO_ROOT / "tests" / "fixtures" / "remote_dispatch" / "fake_agy_dispatch.sh"
 
 from tests.replay_helpers import REPLAY_READINGS_MAP  # noqa: E402
+from tests.test_workro_run import _isolated_checkout  # noqa: E402
 from workro import accept, ledger, orca_probe, policy  # noqa: E402
 
 REPO_KEY = "org-x/repo-y"
@@ -294,8 +295,8 @@ class WorkroRunTaskSpecDataLevelStubTests(unittest.TestCase):
         self.cfg_dir = self.tmp / "cfg"
         self.cfg_dir.mkdir()
         self.state_dir = self.tmp / "state"
+        self.driver = _isolated_checkout(self.tmp)
         self.stub_bin = self.tmp / "bin"
-        self.stub_bin.mkdir()
         self.inbox_dir = self.tmp / "inbox"
         self.inbox_dir.mkdir()
         self.orca_log = self.tmp / "orca.log"
@@ -362,7 +363,7 @@ class WorkroRunTaskSpecDataLevelStubTests(unittest.TestCase):
         return path
 
     def _run_specs(self, spec_paths: list[Path], *, data_level: str = "normal", run_id: str = "dl") -> subprocess.CompletedProcess[str]:
-        cmd = [str(DRIVER), "--repo", REPO_KEY, "--data-level", data_level, "--state-dir", str(self.state_dir),
+        cmd = [str(self.driver), "--repo", REPO_KEY, "--data-level", data_level, "--state-dir", str(self.state_dir),
                "--run-id", run_id, "--poll-interval", "0.01", "--timeout", "10"]
         for sp in spec_paths:
             cmd.extend(["--task-spec", str(sp)])
