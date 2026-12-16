@@ -1860,6 +1860,107 @@ class VendorLegacySmokeTests(unittest.TestCase):
                 except OSError:
                     pass
 
+    def test_agy_wait_failed_orca_read_signal_exit_does_not_abort_wait(self):
+        """Negative sample: failed orca read exiting 143/130/129/124 or signaled must not mimic wait signal/timeout."""
+        # 1. With existing headless ERROR summary: failed orca read must not exit 143/130/129/124;
+        #    wait must still read headless-status.json and fail fast with ERROR (22).
+        error_cases = (
+            ("exit-143", "exit 143", []),
+            ("exit-130", "exit 130", []),
+            ("exit-129", "exit 129", []),
+            ("exit-124", "exit 124", []),
+            ("sigterm-self", "kill -TERM $$", []),
+            ("agent-read-143", "exit 143", ["--session", "sess-1"]),
+        )
+        for label, fail_cmd, extra_args in error_cases:
+            with self.subTest(phase="error-summary", case=label):
+                self.tearDown()
+                self.setUp()
+                read_log = self.tmp_root / "orca-reads.log"
+                orca_body = (
+                    'case "$1 $2" in\n'
+                    '  "agent list"|"agent read"|"terminal read")\n'
+                    f'    printf "%s %s\\n" "$1" "$2" >> "{read_log}"\n'
+                    f'    {fail_cmd} ;;\n'
+                    '  "terminal close") exit 0 ;;\n'
+                    '  *) exit 1 ;;\n'
+                    'esac'
+                )
+                env, task_dir, origin = self._local_wait_watchdog_fixture(
+                    headless_summary={"status": "ERROR", "exit_code": 1, "ok": False},
+                    with_runner=False,
+                    orca_body=orca_body,
+                )
+                proc = subprocess.run(
+                    [
+                        self.bash_bin, str(AGY_DISPATCH), "wait",
+                        "--terminal", "term-t1", "--task", "t1",
+                        "--task-dir", str(task_dir), "--poll", "1", "--timeout", "2",
+                        *extra_args,
+                    ],
+                    cwd=str(self.tmp_root), env=self._isolated_env(env),
+                    capture_output=True, text=True, timeout=20,
+                )
+                self._assert_no_blocked_calls(proc)
+                self.assertTrue(read_log.exists(), f"{label}: orca read stub did not run")
+                self.assertEqual(proc.returncode, 22, f"{label}: rc={proc.returncode} stderr={proc.stderr!r}")
+                self.assertIn("headless status=ERROR exit=1", proc.stderr)
+                self.assertIn("status=ERROR", proc.stderr)
+                self.assertEqual(self._origin_task_ref(env, origin), "")
+
+        # 2. Without headless summary: failed orca read must keep polling until timeout,
+        #    run terminal close and timeout cleanup, and exit 124 with the timeout message.
+        timeout_cases = (
+            ("exit-143", "exit 143", "1", "2"),
+            ("exit-130", "exit 130", "0", "1"),
+            ("exit-124", "exit 124", "0", "1"),
+            ("sigterm-self", "kill -TERM $$", "0", "1"),
+        )
+        for label, fail_cmd, poll_s, timeout_s in timeout_cases:
+            with self.subTest(phase="timeout-cleanup", case=label):
+                self.tearDown()
+                self.setUp()
+                read_log = self.tmp_root / "orca-term-reads.log"
+                close_mark = self.tmp_root / "orca-close.mark"
+                orca_body = (
+                    'case "$1 $2" in\n'
+                    '  "agent list")\n'
+                    f'    {fail_cmd} ;;\n'
+                    '  "terminal read")\n'
+                    f'    printf "r\\n" >> "{read_log}"\n'
+                    f'    {fail_cmd} ;;\n'
+                    '  "terminal close")\n'
+                    f'    : > "{close_mark}"\n'
+                    '    exit 0 ;;\n'
+                    '  *) exit 1 ;;\n'
+                    'esac'
+                )
+                env, task_dir, origin = self._local_wait_watchdog_fixture(
+                    headless_summary=None,
+                    with_runner=False,
+                    orca_body=orca_body,
+                )
+                proc = subprocess.run(
+                    [
+                        self.bash_bin, str(AGY_DISPATCH), "wait",
+                        "--terminal", "term-t1", "--task", "t1",
+                        "--task-dir", str(task_dir), "--poll", poll_s, "--timeout", timeout_s,
+                    ],
+                    cwd=str(self.tmp_root), env=self._isolated_env(env),
+                    capture_output=True, text=True, timeout=20,
+                )
+                self._assert_no_blocked_calls(proc)
+                self.assertEqual(proc.returncode, 124, f"{label}: rc={proc.returncode} stderr={proc.stderr!r}")
+                self.assertTrue(read_log.exists(), f"{label}: terminal read stub did not run")
+                self.assertGreaterEqual(
+                    len(read_log.read_text(encoding="utf-8").splitlines()),
+                    2,
+                    f"{label}: wait stopped polling after first failed read instead of waiting for timeout",
+                )
+                self.assertTrue(close_mark.exists(), f"{label}: timeout cleanup did not call terminal close")
+                self.assertIn("超时", proc.stderr)
+                self.assertEqual(self._origin_task_ref(env, origin), "")
+
     def test_agy_cloud_and_local_preamble_sha40_base_uses_commit_checkout(self):
         prompt_file, common_env = self._agy_dry_run_setup()
         sha_upper = "9CDAC760123456789ABCDEF0123456789ABCDEF0"

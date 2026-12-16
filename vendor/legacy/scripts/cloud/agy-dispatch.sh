@@ -2905,7 +2905,7 @@ if cmd[:1] == ["--sleep"]:
         time.sleep(min(0.2, max(0.0, end - time.monotonic())))
     sys.exit(128 + got[0] if got else (124 if dl - time.time() <= 0.01 else 0))
 try: p = subprocess.Popen(cmd, start_new_session=True)
-except OSError: sys.exit(127)
+except OSError: sys.exit(1)
 def kill_group():
     for sig, wait_s in ((signal.SIGTERM, grace), (signal.SIGKILL, 0.0)):
         try: os.killpg(p.pid, sig)
@@ -2929,7 +2929,8 @@ if got:
     kill_group(); sys.exit(128 + got[0])
 try: os.killpg(p.pid, signal.SIGKILL)
 except OSError: pass
-sys.exit(rc if rc >= 0 else 128 - rc)
+# 子进程自身非零或被信号结束一律归为 1，绝不与看门狗超时（124）或看门狗收到信号（129/130/143）混淆
+sys.exit(0 if rc == 0 else 1)
 EOT
   wait_run_bounded() { local dl="$1" gr="$2"; shift 2; "${C_PY}" -I -B -c "${PY_WD}" "${dl}" "${gr}" "$@"; }
 
