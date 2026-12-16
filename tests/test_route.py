@@ -2423,7 +2423,7 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
         from workro.route import DELIVERABLE_REVIEW_PLACEMENTS
 
         self.assertIsInstance(DELIVERABLE_REVIEW_PLACEMENTS, frozenset)
-        self.assertEqual(DELIVERABLE_REVIEW_PLACEMENTS, frozenset({"local", "remote-a", "agy_cloud"}))
+        self.assertEqual(DELIVERABLE_REVIEW_PLACEMENTS, frozenset({"local", "remote-a", "agy_cloud", "vm_free"}))
 
     def _pause_agy_cloud(self, config):
         for lane in config["lanes"]["lanes"]:
@@ -3219,11 +3219,13 @@ class RunPlacementConstraintTests(unittest.TestCase):
 
     def test_constraint_takes_effect_and_default_unchanged(self):
         fx = self._fixture()
-        # Without constraint: tied lanes break deterministically by lane_id (codex-local < codex-remote).
+        # Without constraint: off-machine codex-remote beats local codex-local.
         default_res = route(fx["node"], fx["config"], fx["snapshot"], fx["now"])
-        self.assertEqual((default_res["placement"], default_res["lane_id"]), ("local", "codex-local"))
+        self.assertEqual((default_res["placement"], default_res["lane_id"]), ("remote-a", "codex-remote"))
 
-        # Placement constraint selects highest-priority lane on remote-a (codex-remote).
+        # Placement constraint selects local when pinned, and remote-a when constrained to remote-a.
+        local_res = route(fx["node"], fx["config"], fx["snapshot"], fx["now"], placement_constraint="local")
+        self.assertEqual((local_res["placement"], local_res["lane_id"]), ("local", "codex-local"))
         for spec in ("remote-a", "host:remote-a"):
             with self.subTest(spec=spec):
                 res = route(fx["node"], fx["config"], fx["snapshot"], fx["now"], placement_constraint=spec)
@@ -3239,7 +3241,7 @@ class RunPlacementConstraintTests(unittest.TestCase):
 
         # "any" preserves default routing.
         any_res = route(fx["node"], fx["config"], fx["snapshot"], fx["now"], placement_constraint="any")
-        self.assertEqual((any_res["placement"], any_res["lane_id"]), ("local", "codex-local"))
+        self.assertEqual((any_res["placement"], any_res["lane_id"]), ("remote-a", "codex-remote"))
 
     def test_illegal_lane_and_policy_constraints_fail_closed(self):
         # 1. Forbidden lane (unrated or rated) -> lane_forbidden.
@@ -3665,12 +3667,15 @@ class RouteSpreadTests(unittest.TestCase):
             _spread_lane("local_orca_worker", "codex", "local", 0),
         ]
         node, config, snapshot = _spread_env(lanes, [_spread_account("codex", 80, "acct-a1")])
-        # Equal load: lane_id chooses remote; loaded remote spills to idle local.
+        # Off-machine beats local even when loaded below cap; only when capped does it spill to local.
         idle = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={})
         loaded = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"codex-remote": 2}, inflight_by_plane={"remote": 2})
+        capped = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"codex-remote": 3}, inflight_by_plane={"remote": 3})
         self.assertEqual(idle["lane_id"], "codex-remote")
-        self.assertEqual(loaded["lane_id"], "local_orca_worker")
-        self.assertEqual(loaded["placement"], "local")
+        self.assertEqual(loaded["lane_id"], "codex-remote")
+        self.assertEqual(loaded["placement"], "remote-a")
+        self.assertEqual(capped["lane_id"], "local_orca_worker")
+        self.assertEqual(capped["placement"], "local")
 
     def test_low_quota_peers_keep_lane_priority(self):
         lanes = [
@@ -3750,8 +3755,15 @@ class RouteSpreadTests(unittest.TestCase):
         config["routing"]["group_members"]["xai"] = ["acct-sub"]
         config["routing"]["paid_accounts"] = {"xai": ["acct-paid"]}
         res = route(node, config, snapshot, _SPREAD_NOW, inflight_by_lane={"free-cloud": 2})
-        self.assertEqual(res["lane_id"], "free-local")
+        self.assertEqual(res["lane_id"], "free-cloud")
         self.assertFalse(any(item["cand"].endswith("/acct-paid") for item in res["excluded"]))
+        # Even when free-cloud is unavailable, free-local still beats idle paid-remote (unknown weekly).
+        cfg_no_cloud = dict(config, lanes=dict(
+            config["lanes"],
+            lanes=[l for l in config["lanes"]["lanes"] if l["id"] != "free-cloud"],
+        ))
+        res_local = route(node, cfg_no_cloud, snapshot, _SPREAD_NOW)
+        self.assertEqual(res_local["lane_id"], "free-local")
         # Even with only the loaded free-cloud lane vs idle paid-remote (unknown weekly), free still beats paid.
         cfg_no_local = dict(config, lanes=dict(
             config["lanes"],
