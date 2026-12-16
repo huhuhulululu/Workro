@@ -548,7 +548,8 @@ def start_review(path: Path, state: dict, tip: str, *, submit, events) -> None:
     if state.get("approved_tip", tip) != tip:
         raise ReviewNeedsHuman("writer tip changed after the review phase completed")
     state["reviewing"] = True
-    state.pop("writer_expires", None)
+    for key in ("started", "spent", "writer_expires"):
+        state.pop(key, None)
     write_json(path, state)
 
 
@@ -688,7 +689,7 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
     else:
         outcomes = [review_one(slots[0])]
     state.pop("reviewing", None)
-    if any(verdict and not error for verdict, _, error, _ in outcomes):
+    if outcomes and all(verdict and not error for verdict, _, error, _ in outcomes):
         # The coordination budget starts at the join, not at the first of two skewed slots.
         join_review_clock(state)
         write_json(state_path, state)

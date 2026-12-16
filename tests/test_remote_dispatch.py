@@ -7069,6 +7069,25 @@ class RunWaitProcessGroupTests(unittest.TestCase):
         self.tmp = Path(os.path.realpath(tempfile.mkdtemp()))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.pids = self.tmp / "pids"
+        self.addCleanup(self._cleanup_recorded_pids)
+
+    def _cleanup_recorded_pids(self) -> None:
+        if not self.pids.exists():
+            return
+        try:
+            recorded = [int(tok) for tok in self.pids.read_text(encoding="utf-8").split()]
+        except (OSError, ValueError):
+            return
+        if recorded:
+            try:
+                os.killpg(recorded[0], signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        for pid in recorded:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
 
     def _group_of(self) -> Tuple[int, int]:
         # The child writes "<own pid> <grandchild pid>"; wait for both to be recorded.
@@ -7110,7 +7129,7 @@ class RunWaitProcessGroupTests(unittest.TestCase):
             return []
         except PermissionError:
             pass
-        proc = subprocess.run(["ps", "-e", "-o", "pid=,pgid=,stat="], text=True, capture_output=True, check=True)
+        proc = subprocess.run(["ps", "-e", "-o", "pid=", "-o", "pgid=", "-o", "stat="], text=True, capture_output=True, check=True)
         members: List[int] = []
         for line in proc.stdout.splitlines():
             parts = line.split()
@@ -7126,6 +7145,7 @@ class RunWaitProcessGroupTests(unittest.TestCase):
     def _assert_group_gone(self, pgid: int, grandchild: int) -> None:
         # Check the grandchild by pid too: it must be gone whichever group it ended up in.
         self.assertTrue(self._is_alive(os.getpid()))
+        self.assertIn(os.getpid(), self._live_members(os.getpgid(0)))
         self.assertFalse(self._is_alive(grandchild), f"grandchild {grandchild} still running")
         self.assertEqual(self._live_members(pgid), [])
 

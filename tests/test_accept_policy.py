@@ -580,6 +580,51 @@ class TestReviewCoordinationClock(unittest.TestCase):
         deadline = accept.resume_review(persisted, self.BUDGET)
         self.assertEqual(accept.review_time_remaining(deadline), self.BUDGET)
 
+    def test_partial_valid_verdict_with_malformed_slot_does_not_start_coordination_clock(self):
+        from workro import exec_local, ledger
+
+        sd = self.root / "state-partial"
+        sd.mkdir()
+        history = ledger.Ledger(str(sd))
+
+        def drive(review, _handover, _spec, on_routed):
+            if on_routed:
+                on_routed()
+            path = Path(exec_local.verdict_path_for(str(sd), review, review, 1))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            body = "{" if review == "rev-blind_secondary" else json.dumps(verdict("approve"))
+            path.write_text(body, encoding="utf-8")
+            for event in ({"type": "submit", "status": "submitted", "state": "submitted"},
+                          {"type": "receipt", "status": "completed", "state": "completed", "exit_code": 0,
+                           "report_path": os.path.relpath(path, sd)}):
+                history.append({**event, "node": review, "node_type": "review", "attempt": 1, "fence": 1,
+                                "timestamp": 1700000010.0})
+
+        state = {"reviewing": True}
+        passed, rejected = accept.review_revision(
+            history, self.state_path, state, "rev", BINDING, "target", writer=("impl", "high", "openai"),
+            writer_worktree=None, handed_at="2026-12-14T10:00:00Z", data_level="normal", goal="goal",
+            allowed_files=["app.py"], verify_commands=["true"], drive=drive, budget=lambda _pl: "300s")
+        self.assertIsNone(passed)
+        self.assertEqual(rejected, [])
+        persisted = accept.load_review_state(self.state_path)
+        self.assertEqual(persisted["retry_slot"], "rev-blind_secondary")
+        self.assertNotIn("started", persisted)
+        self.assertIsNone(accept.resume_review(persisted, self.BUDGET))
+
+        # After the malformed slot is retried and both required slots return valid verdicts, the clock starts.
+        self.clock.now += 600
+        state["reviewing"] = True
+        passed, rejected = accept.review_revision(
+            history, self.state_path, state, "rev", BINDING, "target", writer=("impl", "high", "openai"),
+            writer_worktree=None, handed_at="2026-12-14T10:00:00Z", data_level="normal", goal="goal",
+            allowed_files=["app.py"], verify_commands=["true"], drive=drive, budget=lambda _pl: "300s",
+            now=1700000610.0)
+        self.assertEqual((len(passed), rejected), (2, []))
+        joined_state = accept.load_review_state(self.state_path)
+        self.assertEqual(joined_state["started"], self.clock.now)
+        self.assertEqual(accept.review_time_remaining(accept.resume_review(joined_state, self.BUDGET)), self.BUDGET)
+
     def test_slow_rework_writer_over_twelve_minutes_does_not_trip_the_stop_loss(self):
         state = self._joined_state()
         self.clock.now += 90  # coordination before the writer is confirmed submitted
