@@ -304,11 +304,11 @@ def vm_placement_refusal(placement, node_type):
         return {"implement": VM_IMPLEMENT_EXCLUSION, "review": "vm_review_not_routed",
                 "vm_accept": None}.get(node_type, "unsupported_vm_node_type")
     if node_type == "vm_accept":
-        return "vm_accept_requires_vm_pro"
+        return None if placement == "vm_free" else "vm_accept_requires_vm_pro"
     return None
 
 def _vm_accept_lane(lane):
-    return (lane.get("placement") == "vm_pro" and lane.get("id") == "instabox-vm"
+    return (lane.get("placement") in ("vm_pro", "vm_free") and lane.get("id") == "instabox-vm"
             and lane.get("agent") == "vm" and lane.get("submit_point") == "lease acquired"
             and lane.get("key") == "none" and lane.get("account_lane") == "instabox" and "account_ref" not in lane)
 
