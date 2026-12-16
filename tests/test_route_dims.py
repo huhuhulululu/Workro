@@ -233,6 +233,12 @@ class WorkKindsRoutingTest(unittest.TestCase):
         self.assertIn({"cand": "grok-local/grok-4", "reason": "work_kind_mismatch"}, result["excluded"])
 
     def test_node_without_work_kinds_behaves_exactly_as_today(self):
+        """A node without work_kinds routes identically whether or not ratings declare work_kinds.
+
+        Cloud-first implement ranking moves rating priority (#7) ahead of the lane-id tiebreaker. All
+        three fixture lanes are local, free, priority 0 and equally loaded, so the priority-0 codex
+        rating now wins; before, lane id ("agy-local" sorts first) chose agy.
+        """
         # Even when ratings declare work_kinds, a node without work_kinds uses existing priority order
         # and never excludes ratings for work_kind_mismatch.
         ratings_plain = [
@@ -251,7 +257,7 @@ class WorkKindsRoutingTest(unittest.TestCase):
         res_plain = route(node_a, cfg_a, snap_a, NOW)
         res_tagged = route(node_b, cfg_b, snap_b, NOW)
         self.assertEqual(res_tagged, res_plain)
-        self.assertEqual(res_tagged["agent"], "agy")
+        self.assertEqual(res_tagged["agent"], "codex")
         self.assertEqual(res_tagged["excluded"], [])
 
     def test_host_verify_routes_only_to_local_placement(self):

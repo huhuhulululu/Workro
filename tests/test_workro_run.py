@@ -2618,8 +2618,22 @@ raise SystemExit(cli.main(args))
         self.assertFalse(self.gh_log.exists())
 
     def test_second_block_escalates_writer_and_rebinds_review(self):
+        """Two evidence-backed blocks escalate a non-openai writer to codex and rebind review.
+
+        Escalation only exists for a non-openai first writer (an openai writer has no stronger
+        rewrite family). Cloud-first implement ranking puts rating priority (#7) ahead of the
+        remaining-quota tiebreaker, so with the shared fixture the priority-0 codex rating would
+        now be the first writer. This test therefore ranks the agy rating ahead of codex so the
+        first writer stays google; the asserted google, google, openai sequence is unchanged.
+        """
         wrapper = self.tmp / "escalate.sh"
         tips, _ = self._setup_multi_lane_stack(branches={"initial": "workro/r-impl"}, dispatch_script=wrapper)
+        routing_path = self.cfg_dir / "routing.json"
+        routing = json.loads(routing_path.read_text())
+        for rating in routing["ratings"]:
+            if rating["id"] == "impl-codex":
+                rating["priority"] = 2
+        routing_path.write_text(json.dumps(routing))
         second = self._push_child(tips["initial"], "workro/r-impl-attempt-2")
         third = self._push_child(second, "workro/r-impl-attempt-3")
         _write_exec(wrapper, "#!/bin/sh\ncase \"$*\" in\n" +
@@ -3094,7 +3108,14 @@ raise SystemExit(cli.main(args))
         return tips, diffs
 
     def test_implement_placement_cli_overrides_writer_ranking_without_modifying_global_config(self) -> None:
-        # 1. Without --implement-placement the writer ranking selects agy-remote.
+        """--implement-placement pins the writer lane without touching the global lanes config.
+
+        Cloud-first implement ranking puts rating priority (#7) ahead of the remaining-quota
+        tiebreaker. Both writer lanes are free and off-machine, so the priority-0 codex rating on
+        agy-cloud-codex is now the default writer; before, agy-remote won on remaining 7d quota
+        (85% vs 80%).
+        """
+        # 1. Without --implement-placement the writer ranking selects agy-cloud-codex.
         branch_def = "workro/pldef-impl"
         tips_def, _ = self._setup_multi_lane_stack(branches={"def": branch_def})
         lanes_path = self.cfg_dir / "lanes.json"
@@ -3103,7 +3124,7 @@ raise SystemExit(cli.main(args))
         self.assertEqual(proc_def.returncode, 0, f"stderr={proc_def.stderr}\nstdout={proc_def.stdout}")
         ev_def = ledger.Ledger(str(self.state_dir)).read_events()
         by_nt_def = {(e.get("node"), e.get("type")): e for e in ev_def}
-        self.assertEqual((by_nt_def[("pldef-impl", "route")]["placement"], by_nt_def[("pldef-impl", "route")]["lane"]), ("remote-a", "agy-remote"))
+        self.assertEqual((by_nt_def[("pldef-impl", "route")]["placement"], by_nt_def[("pldef-impl", "route")]["lane"]), ("agy_cloud", "agy-cloud-codex"))
         self.assertEqual(by_nt_def[("pldef-rev", "route")]["placement"], "local")
         self.assertEqual(lanes_path.read_bytes(), lanes_before)
 
@@ -3272,6 +3293,12 @@ raise SystemExit(cli.main(args))
         self.assertRegex(impl_node, r"^run-[0-9]{8}t[0-9]{6}z-[0-9]+-impl$")
 
     def test_task_spec_placement_constraint_batch_and_invalid_spec_refusal(self) -> None:
+        """A task-spec placement_constraint pins one batch task; an invalid spec refuses the batch.
+
+        Cloud-first implement ranking puts rating priority (#7) ahead of the remaining-quota
+        tiebreaker, so the unconstrained bpl-2 task now defaults to the priority-0 codex rating on
+        agy-cloud-codex; before, agy-remote won on remaining 7d quota (85% vs 80%).
+        """
         # 1. Batch with one constrained task-spec and one unconstrained task-spec.
         b1, b2 = "workro/bpl-1-impl", "workro/bpl-2-impl"
         tips, diffs = self._setup_multi_lane_stack(branches={"b1": b1, "b2": b2})
@@ -3343,7 +3370,7 @@ raise SystemExit(cli.main(args))
         ev_b = ledger.Ledger(str(self.state_dir)).read_events()
         by_nt_b = {(e.get("node"), e.get("type")): e for e in ev_b}
         self.assertEqual((by_nt_b[("bpl-1-impl", "route")]["placement"], by_nt_b[("bpl-1-impl", "route")]["lane"]), ("agy_cloud", "agy-cloud-codex"))
-        self.assertEqual((by_nt_b[("bpl-2-impl", "route")]["placement"], by_nt_b[("bpl-2-impl", "route")]["lane"]), ("remote-a", "agy-remote"))
+        self.assertEqual((by_nt_b[("bpl-2-impl", "route")]["placement"], by_nt_b[("bpl-2-impl", "route")]["lane"]), ("agy_cloud", "agy-cloud-codex"))
         self.assertEqual(by_nt_b[("bpl-1-rev", "route")]["placement"], "local")
         self.assertEqual(by_nt_b[("bpl-2-rev", "route")]["placement"], "local")
         self.assertEqual(lanes_path.read_bytes(), lanes_before)

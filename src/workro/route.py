@@ -118,7 +118,7 @@ TRUSTED_VERIFICATION_SOURCES = frozenset({"gateway_usage", "ledger", "audit"})
 BASE_AGENT_ALLOWED_PLACEMENTS = { "claude": frozenset({"claude_cloud", "agy_cloud", "local"}),
     "agy": frozenset({"agy_cloud", "remote-a", "local"}), "cursor": frozenset({"cursor_cloud", "local"}), }
 # Placements that can deliver a review verdict; A2 lifts non-local lanes here one by one.
-DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local", "remote-a", "agy_cloud"})
+DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local", "remote-a", "agy_cloud", "vm_free"})
 VM_IMPLEMENT_EXCLUSION = "vm_implement_not_supported"
 DEFAULT_ACCOUNT_WINDOWS = { "subscription": {"required": ("5h", "7d"), "optional": ("30d",)},
     "paid": {"required": (), "optional": ("5h", "7d", "30d")}, }
@@ -1199,7 +1199,7 @@ def _review_placement_deliverable(lane, orca_config):
     placement = lane.get("placement")
     if placement not in DELIVERABLE_REVIEW_PLACEMENTS:
         return False
-    if placement in ("local", "agy_cloud"):
+    if placement in ("local", "agy_cloud", "vm_free"):
         return True
     return orca_config is not None and lane.get("agent") in orca_config.agents
 
@@ -2280,14 +2280,27 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
         unknown_in_band = weekly_unk or not rem_known
         neg_rem = -remaining if rem_known else math.inf
         if node_type == "implement":
+            # Implement rank key order (owner rule: subscription first, pay-per-use only as fallback):
+            # 1. account paid is True ranks last
+            # 2. plane == "local" ranks after off-machine within the same payment tier
+            # 3. weekly_low_or_unk
+            # 4. cand_tier_excess
+            # 5. work-kind rank
+            # 6. lane load ratio
+            # 7. rating priority
+            # 8. rating priority of the lane
+            # then the existing tiebreakers: unknown_in_band, neg_rem, lane id, account, rating id
             return (
-                weekly_low_or_unk,
                 account.get("paid") is True,
+                plane == "local",
+                weekly_low_or_unk,
                 cand_tier_excess,
+                _work_kind_rank(rating, node_work_kinds),
                 _lane_load_ratio(lid, plane),
+                _priority(rating),
+                _priority(lane),
                 unknown_in_band,
                 neg_rem,
-                _work_kind_rank(rating, node_work_kinds),
                 lid,
                 account.get("account", ""),
                 rating.get("id", ""),
