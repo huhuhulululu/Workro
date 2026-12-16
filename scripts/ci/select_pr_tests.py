@@ -274,7 +274,7 @@ def select_tests(paths):
         parts = path.parts
         if parts[0] == "tests" and is_test(path):
             selected.add(path)
-        elif parts[:2] == ("src", "workro") or parts[0] in {"scripts", "bin"}:
+        elif parts[:2] == ("src", "workro") or parts[0] in {"scripts", "bin", "vendor"}:
             files.update((path.as_posix(), path.name))
             if path.suffix == ".py":
                 module = path.with_suffix("")

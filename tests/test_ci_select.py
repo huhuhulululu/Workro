@@ -7,7 +7,7 @@ import tempfile
 import textwrap
 import unittest
 
-from scripts.ci import select_pr_tests
+from scripts.ci import changed_paths, select_pr_tests
 from tests.test_boundary import (
     _collect_balanced_flow,
     _parse_matrix_block,
@@ -466,6 +466,58 @@ python() {
             self.assertEqual(selected, {
                 "tests/nested/test_path.py", "tests/nested/test_basename.py", "tests/nested/test_import.py",
             })
+
+    def test_vendor_script_selects_referencing_tests_only(self):
+        agy_dispatch = "vendor/legacy/scripts/cloud/agy-dispatch.sh"
+        unrelated_vendor = "vendor/legacy/scripts/console/instabox-tiers.json"
+        expected = {"tests/test_vendor_legacy_smoke.py", "tests/test_vendor_wait_ask.py"}
+
+        selected_pr = self.select([agy_dispatch])
+        self.assertTrue(expected <= selected_pr)
+        self.assertNotIn("tests/test_readme_paths.py", selected_pr)
+        self.assertTrue(expected.isdisjoint(self.select([unrelated_vendor])))
+
+        selected_changed = set(
+            changed_paths.select_tests_from_diff(f"M\0{agy_dispatch}\0".encode("utf-8"), ROOT)
+        )
+        self.assertTrue(expected <= selected_changed)
+        self.assertNotIn("tests/test_readme_paths.py", selected_changed)
+        self.assertTrue(
+            expected.isdisjoint(
+                changed_paths.select_tests_from_diff(
+                    f"M\0{unrelated_vendor}\0".encode("utf-8"), ROOT
+                )
+            )
+        )
+
+    def test_vendor_path_fixture_selects_matching_basename_and_excludes_unrelated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            self._write_fixture_tree(root, {
+                "vendor/legacy/scripts/cloud/agy-dispatch.sh": "#!/bin/sh\n",
+                "vendor/legacy/scripts/cloud/unrelated-tool.sh": "#!/bin/sh\n",
+                "tests/test_vendor_legacy_smoke.py": 'SCRIPT = "agy-dispatch.sh"\n',
+                "tests/test_vendor_wait_ask.py": 'SCRIPT = "agy-dispatch.sh"\n',
+                "tests/test_other.py": 'SCRIPT = "other-tool.sh"\n',
+            })
+            expected = {"tests/test_vendor_legacy_smoke.py", "tests/test_vendor_wait_ask.py"}
+            agy = "vendor/legacy/scripts/cloud/agy-dispatch.sh"
+            unrelated = "vendor/legacy/scripts/cloud/unrelated-tool.sh"
+
+            self.assertEqual(self.select([agy], root=root), expected)
+            self.assertEqual(self.select([unrelated], root=root), set())
+            self.assertEqual(
+                set(changed_paths.select_tests_from_diff(f"M\0{agy}\0".encode("utf-8"), root)),
+                expected,
+            )
+            self.assertEqual(
+                set(changed_paths.select_tests_from_diff(f"D\0{agy}\0".encode("utf-8"), root)),
+                expected,
+            )
+            self.assertEqual(
+                changed_paths.select_tests_from_diff(f"M\0{unrelated}\0".encode("utf-8"), root),
+                [],
+            )
 
     def test_entire_changed_module_supersedes_fixed_node_id(self):
         changed = ["tests/test_vendor_legacy_smoke.py"]

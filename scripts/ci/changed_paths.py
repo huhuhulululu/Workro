@@ -209,7 +209,7 @@ def select_tests_for_paths(paths, repo_root):
             else:
                 missing_py_seeds.add(rel_posix)
 
-        if parts[:2] == ("src", "workro") or parts[0] in {"scripts", "bin"}:
+        if parts[:2] == ("src", "workro") or parts[0] in {"scripts", "bin", "vendor"}:
             files.update((rel_posix, rel.name))
             if rel.suffix == ".py":
                 module = rel.with_suffix("")
