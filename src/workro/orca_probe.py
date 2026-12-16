@@ -27,6 +27,7 @@ VALID_WORKTREE_MODES: FrozenSet[str] = frozenset({"new-top-level", "new-child"})
 REQUIRED_WORKER_START_FLAGS: Tuple[str, ...] = (
     "--environment",
     "--worktree",
+    "--base-branch",
     "--repo",
     "--agent",
     "--model",
@@ -83,6 +84,7 @@ REPO_SELECTOR_PREFIX = "id:"
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _DISPATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$")
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_BASE_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _KV_START_RE = re.compile(r"(?:^|\s)([A-Za-z][A-Za-z0-9_]*)=")
 
 
@@ -105,6 +107,11 @@ def is_valid_dispatch_id(raw: Any) -> bool:
 
 def is_valid_orca_agent(agent: Any) -> bool:
     return _is_canonical_str(agent) and agent in VALID_ORCA_AGENTS
+
+
+def is_valid_base_sha(raw: Any) -> bool:
+    """Validate a full lowercase 40-hex Git commit SHA for `--base-branch` pinning."""
+    return _is_canonical_str(raw) and bool(_BASE_SHA_RE.fullmatch(raw))
 
 
 def extract_repo_project_id(selector: Any) -> Optional[str]:
@@ -158,6 +165,7 @@ def build_worker_start_argv(
     agent: str,
     model: str,
     spec_file: str,
+    base_sha: str,
     worktree_mode: str = DEFAULT_WORKTREE_MODE,
     item: Optional[int] = None,
 ) -> List[str]:
@@ -166,6 +174,8 @@ def build_worker_start_argv(
         raise ValueError("orca_cmd must be a canonical non-empty string")
     if worktree_mode not in VALID_WORKTREE_MODES:
         raise ValueError(f"invalid worktree mode: {worktree_mode!r}")
+    if not is_valid_base_sha(base_sha):
+        raise ValueError(f"base_sha must be a lowercase 40-hex commit SHA: {base_sha!r}")
     if not is_valid_repo_selector(repo_selector):
         raise ValueError(f"repo_selector must use id:<project_id> format: {repo_selector!r}")
     if not is_valid_orca_agent(agent):
@@ -181,6 +191,8 @@ def build_worker_start_argv(
         LOCAL_ENVIRONMENT,
         "--worktree",
         worktree_mode,
+        "--base-branch",
+        base_sha,
         "--repo",
         repo_selector,
         "--agent",
@@ -333,6 +345,8 @@ def validate_worker_start_argv(
         return None, "invalid_arguments"
     if parsed["--worktree"] not in VALID_WORKTREE_MODES:
         return None, "invalid_worktree"
+    if not is_valid_base_sha(parsed["--base-branch"]):
+        return None, "invalid_arguments"
     if not is_valid_repo_selector(parsed["--repo"]):
         return None, "invalid_selector"
     if not is_valid_orca_agent(parsed["--agent"]):
