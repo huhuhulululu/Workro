@@ -91,7 +91,44 @@ class VMAcceptLedgerLockTests(VMAcceptFixtureMixin, unittest.TestCase):
         self.assertEqual((code, doc["dispatched"], doc["reason"]), (1, False, "stale_fence_at_submit"))
         events = self.ledger.read_events()
         self.assertFalse(any(ev.get("type") == "submit" and ev.get("node") == "verify-1" for ev in events))
-        self.assertFalse(any(ev.get("type") == "receipt" and ev.get("node") == "verify-1" for ev in events))
+        receipts = [ev for ev in events if ev.get("type") == "receipt" and ev.get("node") == "verify-1"]
+        self.assertEqual([(ev["state"], ev["status"], ev["reason"], ev["attempt"], ev["fence"]) for ev in receipts],
+                         [("before_submit_point", "submit_not_started", "stale_fence_at_submit",
+                           claim["attempt"], claim["fence"])])
+        self.assertEqual(self.calls.read_text().splitlines(), ["acquire", "release"])
+        # The confirmed-released stale dispatch must not block the newer claim.
+        self.assertFalse(workro_dispatch.unresolved_write_ahead(events, "verify-1"))
+        self.assertEqual(workro_dispatch.failed_lanes(events, "verify-1", claim["attempt"], fence=claim["fence"] + 1), set())
+        self.ledger.append(dict(type="route", node="verify-1", attempt=claim["attempt"], fence=claim["fence"] + 1,
+                                lane="instabox-vm", placement="vm_pro", agent="vm"))
+        code, doc = self._dispatch_accept()
+        self.assertEqual((code, doc["dispatched"], doc["status"]), (0, True, "completed"), doc)
+        submits = [ev for ev in self.ledger.read_events() if ev.get("type") == "submit" and ev.get("node") == "verify-1"]
+        self.assertEqual([(ev["attempt"], ev["fence"]) for ev in submits], [(claim["attempt"], claim["fence"] + 1)])
+
+    def test_inflight_cap_rechecked_at_submit_after_lock_release(self):
+        claim = self._claim_accept()
+        limits_path = self.config_dir / "limits.json"
+        limits = json.loads(limits_path.read_text(encoding="utf-8"))
+        limits["max_inflight_dispatches"] = 1
+        limits_path.write_text(json.dumps(limits), encoding="utf-8")
+        # Another dispatch submits (and stays open) while this one is acquiring its VM without the lock.
+        other_submit = dict(type="submit", state="submitted", status="submitted", node="other-vm-node",
+                            node_type="vm_accept", placement="vm_pro", lane="instabox-vm", agent="vm",
+                            attempt=1, fence=claim["fence"] + 100, sample_ref="other-sample")
+
+        def hook():
+            thread, finished, errors = self._concurrent_append(lambda _events: dict(other_submit))
+            return dict(thread=thread, finished=finished, errors=errors)
+
+        code, doc, observed = self._dispatch_with_acquire_hook(hook)
+        self.assertTrue(observed["finished"], "concurrent submit could not take the ledger lock during VM acquire")
+        self.assertEqual(observed["errors"], [])
+        self.assertEqual((code, doc["dispatched"], doc["reason"]), (1, False, "workro_inflight_cap"), doc)
+        events = self.ledger.read_events()
+        self.assertFalse(any(ev.get("type") == "submit" and ev.get("node") == "verify-1" for ev in events))
+        self.assertEqual(workro_dispatch.count_inflight_dispatches(events), 1)
+        self.assertFalse(workro_dispatch.unresolved_write_ahead(events, "verify-1"))
         self.assertEqual(self.calls.read_text().splitlines(), ["acquire", "release"])
 
 
