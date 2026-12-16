@@ -351,6 +351,11 @@ def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[s
     return nodes
 
 
+# Pre-submit receipts for refusals that say nothing about the lane itself (the claim moved on, or
+# capacity was taken while the ledger lock was released) must not exclude the lane from a retry.
+_NOT_LANE_FAILURE_REASONS = frozenset({"stale_fence_at_submit", "workro_inflight_cap"})
+
+
 def failed_lanes(events, node_id, attempt, *, fence=None):
     routes, submits, failed = {}, {}, set()
     for event in events:
@@ -364,7 +369,8 @@ def failed_lanes(events, node_id, attempt, *, fence=None):
         elif event.get("type") == "receipt":
             if cursor_cloud.is_rate_limit_receipt(event): continue
             submit = submits.get(number)
-            if (event.get("state") == "before_submit_point" and submit is None) or (
+            if (event.get("state") == "before_submit_point" and submit is None
+                    and event.get("reason") not in _NOT_LANE_FAILURE_REASONS) or (
                 submit and event.get("fence") == submit.get("fence") and (
                     classify_bound_receipt(event, submit) in ("failed", "needs_human")
                     or is_unconfirmed_writer_receipt(event, submit) and event.get("sample_ref") == submit.get("sample_ref")
@@ -798,6 +804,9 @@ def _vm_accept_error(detail):
     return "; ".join(parts)
 
 
+_VM_UNCONFIRMED_REASONS = ("vm_acquire_unconfirmed", "vm_release_unconfirmed")
+
+
 def _vm_accept_reason(reason, error):
     return f"{reason}: {error}" if error and error != reason else reason
 
@@ -902,14 +911,36 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
     submitted = False
 
     def on_submit():
+        # The ledger lock was released while the VM was acquired; re-take it only for this
+        # short critical section and re-verify the claim before any submit is written.
         nonlocal submitted
-        if error := _vm_accept_egress(ctx, record, lane):
-            return error
-        if not ctx["scheduler"].heartbeat(node["id"], lease_seconds=budget + 30, now=now, fence=state["fence"]):
-            return "stale_fence_at_submit"
-        ledger.append(event("submit", state="submitted", status="submitted", sample_ref=task_id))
-        submitted = True
-        unlock()
+        with ledger.exclusive_lock():
+            current = ctx["scheduler"]._replay_locked()["states"].get(node["id"])
+            if (not current or not current["active"] or current["done"] or current["unknown_submitted"]
+                    or (current["attempt"], current["fence"]) != (state["attempt"], state["fence"])):
+                return "stale_fence_at_submit"
+            # Other dispatches could submit, fail or pause the lane while the lock was released;
+            # re-check the lane gates on fresh events before submit.
+            fresh, instant = ledger.read_events(), exec_local._resolve_now(now)
+            lanes_doc, error = _policy_doc("lanes.json")
+            if error or not route._valid_lanes_config(lanes_doc):
+                return "invalid_lanes_config"
+            fresh_lane = next((row for row in lanes_doc["lanes"] if row["id"] == consumed["lane"]), {})
+            if route._lane_paused(fresh_lane, datetime.fromtimestamp(instant, timezone.utc)):
+                return "lane_paused"
+            if error := plane_status.dispatch_block(fresh, route_ev, instant, ledger.state_dir):
+                return error
+            total_cap, placement_caps, lane_caps, error = _load_all_inflight_caps()
+            if error:
+                return error
+            if _inflight_cap_exceeded(fresh, "vm_pro", total_cap, placement_caps, consumed["lane"], lane_caps):
+                return "workro_inflight_cap"
+            if error := _vm_accept_egress(ctx, record, lane):
+                return error
+            if not ctx["scheduler"].heartbeat(node["id"], lease_seconds=budget + 30, now=now, fence=state["fence"]):
+                return "stale_fence_at_submit"
+            ledger.append(event("submit", state="submitted", status="submitted", sample_ref=task_id))
+            submitted = True
 
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="workro-vm-accept-") as directory:
@@ -925,6 +956,8 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
         if error := _vm_accept_egress(ctx, record, lane):
             return _refuse_dispatch(error)
         ledger.append(event("claim", state="write_ahead", status="write_ahead", reason="vm_acquire"))
+        # Never hold the global ledger lock while a VM is acquired or provisioned.
+        unlock()
         run, reason, _, detail = vm_adapter.run_vm_accept(lease, task_id, archive, budget, on_submit, image=image)
     error = _vm_accept_error(detail)
     extra = {"error": error} if error else {}
@@ -933,12 +966,20 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
         current = snap["states"][node["id"]]
         if (not current["active"] or current["done"] or current["unknown_submitted"]
                 or (current["attempt"], current["fence"]) != (state["attempt"], state["fence"])):
-            return _refuse_dispatch("stale_fence_at_receipt" if submitted else reason)
+            if submitted:
+                return _refuse_dispatch("stale_fence_at_receipt")
+            if reason in _VM_UNCONFIRMED_REASONS:
+                return _refuse_dispatch(reason)
+            # No submit was written and no VM is left behind: resolve this attempt's write_ahead claim
+            # so the newer claim is not blocked by prior_attempt_pending_submit.
+            row = event("receipt", state="before_submit_point", status="submit_not_started", reason=_vm_accept_reason(reason, error))
+            ledger.append(row)
+            return _refuse_dispatch(reason, status="before_submit_point", receipt=row, **extra)
         if submitted:
             bound = snap["active_submits"].get(node["id"])
             if not bound or _pick(bound, _SUBMIT_PROJECTION) != _pick(dict(identity, sample_ref=task_id), _SUBMIT_PROJECTION):
                 return _refuse_dispatch("stale_fence_at_receipt")
-        if reason in ("vm_acquire_unconfirmed", "vm_release_unconfirmed"):
+        if reason in _VM_UNCONFIRMED_REASONS:
             row = event("unknown_submitted", state="unknown_submitted", status="needs_you",
                         reason=_vm_accept_reason(reason, error), sample_ref=task_id)
             ledger.append(row)

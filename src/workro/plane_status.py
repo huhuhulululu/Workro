@@ -8,6 +8,9 @@ from .export import _parse_timestamp
 
 TRIAL_SECONDS = 24 * 60 * 60
 COOLDOWN_SECONDS = 60 * 60
+# Pre-submit refusals made locally or by the scheduler before any VM or lane work: they say
+# nothing about the lane's health, so they must not start a trial cooldown.
+_LOCAL_REFUSAL_REASONS = frozenset({"stale_fence_at_submit", "workro_inflight_cap", "lane_cooldown", "lane_paused"})
 
 
 def _timestamp(value):
@@ -43,6 +46,13 @@ def _activation_times(state_dir, lanes, now):
     return enabled
 
 
+def _local_refusal(event):
+    if event.get("type") != "receipt" or event.get("status") != "submit_not_started":
+        return False
+    reason = event.get("reason")
+    return isinstance(reason, str) and reason.split(":", 1)[0] in _LOCAL_REFUSAL_REASONS
+
+
 def lane_limits(events, lanes, now, *, enabled=None):
     """Restart the 24-hour trial on breaker expiry or after a trial failure."""
     starts, bindings = dict(enabled or {}), {}
@@ -66,6 +76,8 @@ def lane_limits(events, lanes, now, *, enabled=None):
         instant = stamp.timestamp()
         if dispatch._is_open_submit(event):
             starts.setdefault(lane, instant)
+        elif _local_refusal(event):
+            continue
         elif kind == "unknown_submitted" or (kind == "receipt" and event.get("status") in ("failed", "before_submit_point", "submit_not_started")):
             start = starts.get(lane, instant)
             if start <= instant < start + TRIAL_SECONDS:
