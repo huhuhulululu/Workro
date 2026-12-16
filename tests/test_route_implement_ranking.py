@@ -438,6 +438,8 @@ class ImplementRankingAndVmFreeTests(unittest.TestCase):
 
         Rank order:
         1. payment tier (free beats paid)
+        1b. small-fix preference (M3C): while an eligible exact-fit bounded_fix fast lane exists,
+            candidates with tier_excess > 0 rank after it
         2. plane == "local" (off-machine beats local within the same payment tier)
         3. weekly_low_or_unk (healthy 7d beats low/unknown 7d)
         4. cand_tier_excess (closer tier fit beats over-provisioned tier)
@@ -445,6 +447,13 @@ class ImplementRankingAndVmFreeTests(unittest.TestCase):
         6. lane load ratio (less loaded beats more loaded)
         7. rating priority (lower numeric priority beats higher)
         8. rating priority of the lane (lower lane priority beats higher, ahead of remaining/tiebreakers)
+
+        Updated for M3C small-fix fast lane: subtests 2a and 4 use a small bounded node whose
+        local lane is an exact-fit bounded_fix model (grok-4.7, tier_excess 0) and whose
+        off-machine lane is over-provisioned (tier_excess 1). That node now intentionally picks
+        the local fast lane, so those subtests assert that first and then re-check the original
+        plane ordering with the fast lane at its local plane cap (ineligible), where today's
+        order still sends the task off-machine.
         """
         def _rating(rid, agent, family, group, model, *, tier="S", priority=0, work_kinds=None):
             row = {
@@ -524,7 +533,14 @@ class ImplementRankingAndVmFreeTests(unittest.TestCase):
                 plane_caps=caps, lane_caps={"a-free-local": 3, "z-free-cloud": 4},
                 local_workers=[2, 3],
             )
-            res = route(node, cfg, snap, NOW, inflight_by_lane={"a-free-local": 0, "z-free-cloud": 3})
+            # M3C: the local lane is an eligible exact-fit fast lane, so it now beats the
+            # over-provisioned (tier_excess 1) cloud lane.
+            res_fast = route(node, cfg, snap, NOW, inflight_by_lane={"a-free-local": 0, "z-free-cloud": 3})
+            self.assertEqual((res_fast["lane_id"], res_fast["placement"]), ("a-free-local", "local"), res_fast)
+            self.assertEqual(res_fast["excluded"], [])
+            # Fast lane at its local plane cap is ineligible: plane level 2 applies as before.
+            res = route(node, cfg, snap, NOW, inflight_by_lane={"a-free-local": 0, "z-free-cloud": 3},
+                        inflight_by_plane={"local": 3, "cloud": 3})
             self.assertEqual((res["lane_id"], res["placement"]), ("z-free-cloud", "agy_cloud"), res)
             self.assertEqual(res["excluded"], [])
 
@@ -663,7 +679,12 @@ class ImplementRankingAndVmFreeTests(unittest.TestCase):
                 self.docs, lanes=local_lanes, accounts=accounts, ratings=ratings,
                 plane_caps=caps, lane_caps={"a-over-tier": 4, "z-exact-tier": 3}, local_workers=[2, 3],
             )
-            res_l = route(node, cfg_l, snap_l, NOW, inflight_by_lane={"a-over-tier": 0, "z-exact-tier": 0})
+            # M3C: with free capacity the local exact-tier lane is an eligible fast lane and wins.
+            res_fast = route(node, cfg_l, snap_l, NOW, inflight_by_lane={"a-over-tier": 0, "z-exact-tier": 0})
+            self.assertEqual((res_fast["lane_id"], res_fast["placement"]), ("z-exact-tier", "local"), res_fast)
+            # At its local plane cap the fast lane is ineligible and the original order holds.
+            res_l = route(node, cfg_l, snap_l, NOW, inflight_by_lane={"a-over-tier": 0, "z-exact-tier": 0},
+                          inflight_by_plane={"local": 3, "cloud": 0})
             self.assertEqual((res_l["lane_id"], res_l["placement"]), ("a-over-tier", "agy_cloud"), res_l)
 
         with self.subTest("5_work_kind"):
