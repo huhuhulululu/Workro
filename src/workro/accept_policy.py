@@ -345,15 +345,30 @@ def run_review_bounded(cmd, env, cwd, timeout, review_time_left) -> subprocess.C
         return subprocess.CompletedProcess(cmd, 127, "", str(exc))
 
 
+def _run_collect_bounded(cmd, env, step, did, deadline, *, run_ok, fail, review_time_left) -> str:
+    """Run one Orca call with the remaining collection budget; fail closed instead of hanging or retrying."""
+    review_left = review_time_left()
+    start = time.monotonic()
+    left = deadline - start if review_left is None else min(deadline - start, review_left)
+    if left <= 0:
+        fail(f"timed out waiting for {did}: no time left to start {step}", shlex.join(cmd))
+    try:
+        return run_ok(cmd, env, step, shlex.join(cmd), timeout=left)
+    except (subprocess.TimeoutExpired, SystemExit):
+        if time.monotonic() - start < left:
+            raise
+        fail(f"timed out waiting for {did}: {step} exceeded its {left:g}s budget", shlex.join(cmd))
+
+
 def collect_local_review_aware(orca_cmd: str, did: str, rfile: Path, poll_s: float, timeout_s: float, env: dict[str, str], verdict_ref: tuple[str, str, int] | None, *, run_ok, fail, review_time_left) -> None:
     from . import dispatch, exec_local
     from .accept_fs import _has_symlink_component
 
     show_cmd = [orca_cmd, "orchestration", "worker-show", "--environment", "local", "--dispatch", did, "--json"]
     deadline = time.monotonic() + timeout_s
+    bounded = lambda cmd, step: _run_collect_bounded(cmd, env, step, did, deadline, run_ok=run_ok, fail=fail, review_time_left=review_time_left)
     while True:
-        limit_s = max(0, deadline - time.monotonic()) if verdict_ref else None
-        res = parse_driver_response(run_ok(show_cmd, env, f"worker-show {did}", shlex.join(show_cmd), timeout=limit_s)).get("result") or {}
+        res = parse_driver_response(bounded(show_cmd, f"worker-show {did}")).get("result") or {}
         state = str(res.get("state") or "")
         if state.startswith(("succeeded", "failed", "stopped", "cancel")):
             break
@@ -363,7 +378,7 @@ def collect_local_review_aware(orca_cmd: str, did: str, rfile: Path, poll_s: flo
         time.sleep(min(poll_s, max(0.0, deadline - time.monotonic()), remaining if remaining is not None else poll_s))
     limit = 50
     inbox = [orca_cmd, "orchestration", "inbox", "--environment", "local", *(("--run", res["runId"]) if res.get("runId") else ()), "--limit", str(limit), "--full", "--json"]
-    doc = parse_driver_response(run_ok(inbox, env, f"inbox {did}", shlex.join(inbox)))
+    doc = parse_driver_response(bounded(inbox, f"inbox {did}"))
     try:
         payload = dispatch.worker_done_from_inbox(doc, did, limit)
     except ValueError as exc:
