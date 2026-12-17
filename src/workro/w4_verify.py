@@ -1952,9 +1952,14 @@ def _check_i6(
 def _task_bases(
     events: Sequence[Mapping[str, Any]], node_map: Mapping[str, str],
 ) -> Tuple[Dict[str, str], List[str]]:
-    """Latest base_pinned ledger record per manifest task from the task's own batch."""
+    """The base_pinned ledger record per manifest task from the task's own batch.
+
+    A task pinned to more than one distinct base (a resume that re-pinned it
+    after its writer may already have started) is reported as invalid.
+    """
     bases: Dict[str, str] = {}
     invalid: List[str] = []
+    conflicting: Set[str] = set()
     for ev in events:
         if ev.get("type") != "supervisor_message" or ev.get("status") != "base_pinned":
             continue
@@ -1967,8 +1972,9 @@ def _task_bases(
         if type(sha) is not str or _GIT_SHA_RE.fullmatch(sha) is None:
             invalid.append(task_id)
             continue
-        bases[task_id] = sha
-    return bases, sorted(set(invalid) - set(bases))
+        if bases.setdefault(task_id, sha) != sha:
+            conflicting.add(task_id)
+    return bases, sorted(set(invalid) | conflicting)
 
 
 def _check_task_bases(

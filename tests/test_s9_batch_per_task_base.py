@@ -119,8 +119,14 @@ class BatchPerTaskBaseTests(unittest.TestCase):
         before = self.metadata_path.read_bytes()
         with self.assertRaisesRegex(ValueError, "repeats task"):
             plan_check.record_manifest_nodes(self.history, BATCH_B, _entries(["w4-t02", "w4-t03"]), {})
-        with self.assertRaisesRegex(ValueError, "conflicts"):
-            plan_check.record_manifest_nodes(self.history, BATCH_A, _entries(["w4-t03"]), {})
+        # A resume of a recorded batch must present exactly its recorded map.
+        for task_ids in (["w4-t03"], FIRST[:1], FIRST[:3]):
+            with self.assertRaisesRegex(ValueError, "manifest_node_map disagrees"):
+                plan_check.record_manifest_nodes(self.history, BATCH_A, _entries(task_ids), {})
+        with self.assertRaisesRegex(ValueError, "manifest_node_map disagrees"):
+            plan_check.record_manifest_nodes(self.history, "run-batch-c", {}, {})
+        with self.assertRaisesRegex(ValueError, "node_dependency_edges disagrees"):
+            plan_check.record_manifest_nodes(self.history, BATCH_A, _entries(FIRST[:2]), {"w4-t02": ("w4-t01",)})
         with self.assertRaisesRegex(ValueError, "outside the recorded batches"):
             plan_check.record_manifest_nodes(self.history, BATCH_B, _entries(["w4-t07"]), {"w4-t07": ("w4-t99",)})
         self.assertEqual(self.metadata_path.read_bytes(), before)
@@ -129,6 +135,15 @@ class BatchPerTaskBaseTests(unittest.TestCase):
         plan_check.record_manifest_nodes(self.history, BATCH_B, _entries(["w4-t03"]), {})
         self.assertEqual(plan_check.record_manifest_nodes(self.history, BATCH_A, _entries(FIRST[:2]), {}),
                          {"w4-t01": f"{BATCH_A}-1-impl", "w4-t02": f"{BATCH_A}-2-impl"})
+        appended = self.metadata_path.read_bytes()
+        # The same checks hold once batches are appended: no partial resume, no empty batch.
+        with self.assertRaisesRegex(ValueError, "manifest_node_map disagrees"):
+            plan_check.record_manifest_nodes(self.history, BATCH_A, _entries(FIRST[:1]), {})
+        with self.assertRaisesRegex(ValueError, "manifest_node_map disagrees"):
+            plan_check.record_manifest_nodes(self.history, BATCH_B, _entries(["w4-t03", "w4-t04"]), {})
+        with self.assertRaisesRegex(ValueError, "manifest_node_map disagrees"):
+            plan_check.record_manifest_nodes(self.history, "run-batch-c", {}, {})
+        self.assertEqual(self.metadata_path.read_bytes(), appended)
         metadata = self._metadata()
         metadata["manifest_batches"][1]["manifest_node_map"]["w4-t01"] = f"{BATCH_A}-1-impl"
         self.metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
@@ -155,8 +170,28 @@ class BatchPerTaskBaseTests(unittest.TestCase):
     def test_task_base_before_dependency_merge_fails_verify(self) -> None:
         manifest = self._admit_two_batches()
         self.assertTrue(self._verify(manifest)["ok"])
-        # t08 depends on t03 (merge_shas[2]); its base moves to main from before that merge.
-        plan_check.record_task_base(self.history, BATCH_A, "w4-t08", self.merge_shas[1])
+        # A resume may not re-pin t08 to another base; the same base is a no-op.
+        with self.assertRaisesRegex(ValueError, "already pinned"):
+            plan_check.record_task_base(self.history, BATCH_A, "w4-t08", self.merge_shas[7])
+        before = Path(self.history.path).read_bytes()
+        plan_check.record_task_base(self.history, BATCH_A, "w4-t08", self.bases["w4-t08"])
+        self.assertEqual(Path(self.history.path).read_bytes(), before)
+        # A second, different pin written past that guard is not trusted by the verifier.
+        self.history.append({"type": "supervisor_message", "graph": BATCH_A, "feature": "w4-t08",
+                             "status": "base_pinned", "sha": self.merge_shas[7], "timestamp": 1.0})
+        report = self._verify(manifest)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["invariants"]["I6"]["reason"], "invalid_task_base")
+        self.assertEqual(report["invariants"]["I6"]["evidence"]["tasks"], ["w4-t08"])
+        Path(self.history.path).write_bytes(before)
+        self.assertTrue(self._verify(manifest)["ok"])
+        # Tamper: t08 depends on t03 (merge_shas[2]); its recorded base becomes main from before that merge.
+        lines = Path(self.history.path).read_text(encoding="utf-8").splitlines(keepends=True)
+        for index, line in enumerate(lines):
+            ev = json.loads(line)
+            if ev.get("status") == "base_pinned" and ev.get("feature") == "w4-t08":
+                lines[index] = json.dumps({**ev, "sha": self.merge_shas[1]}) + "\n"
+        Path(self.history.path).write_text("".join(lines), encoding="utf-8")
         report = self._verify(manifest)
         self.assertFalse(report["ok"])
         self.assertEqual(report["summary"]["failed_invariants"], ["I6"])

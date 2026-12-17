@@ -910,11 +910,10 @@ def record_manifest_nodes(history, batch, entries, deps=None):
         node_map[manifest_id] = runtime_node
     with history.exclusive_lock():
         metadata = _read_run_metadata(path)
-        existing = metadata.get("manifest_node_map", node_map)
-        if not isinstance(existing, dict):
+        existing = metadata.get("manifest_node_map")
+        if existing is not None and not isinstance(existing, dict):
             raise ValueError("invalid manifest_node_map in the existing batch metadata")
-        appended = existing != node_map and any(existing.get(task) != node for task, node in node_map.items())
-        known = {**existing, **node_map}
+        known = {**(existing or {}), **node_map}
         # Validated depends_on edges, keyed by runtime node, so node-level scheduling
         # orders the same pairs that the batch check accepted.
         edges = None
@@ -925,32 +924,44 @@ def record_manifest_nodes(history, batch, entries, deps=None):
                 node_map[child]: sorted(known[parent] for parent in parents)
                 for child, parents in deps.items() if parents
             }
-        # Before any edges exist, the first batch's own edges are the default.
-        old_edges = metadata.get("node_dependency_edges", edges if existing == node_map else {})
-        if (edges is not None or "node_dependency_edges" in metadata) and not isinstance(old_edges, dict):
+        if existing is None or existing == node_map:
+            # The first batch, or a resume of the only batch: exactly the single-batch path.
+            if "manifest_batches" in metadata:
+                raise ValueError("manifest_batches disagrees with manifest_node_map")
+            if edges is not None and metadata.get("node_dependency_edges", edges) != edges:
+                raise ValueError("node_dependency_edges disagrees with the existing batch metadata")
+            updates = {"manifest_node_map": node_map}
+            if edges is not None:
+                updates["node_dependency_edges"] = edges
+            if any(key not in metadata for key in updates):
+                accept.write_json(path, {**metadata, **updates})
+            return node_map
+        if not existing or not node_map:
+            raise ValueError("manifest_node_map disagrees with the existing batch metadata")
+        try:
+            derived = _manifest_batches(existing)
+        except ValueError:
+            derived = None
+        if "manifest_batches" in metadata and metadata["manifest_batches"] != derived:
+            raise ValueError("manifest_batches disagrees with manifest_node_map")
+        old_edges = metadata.get("node_dependency_edges", {})
+        if not isinstance(old_edges, dict):
             raise ValueError("invalid node_dependency_edges in the existing batch metadata")
-        if not appended:
-            # The same batch again (a resume), alone or among appended batches.
+        recorded = {task: node for task, node in existing.items() if manifest_node_batch(node) == batch}
+        if recorded or derived is None:
+            # A resume of a batch already recorded must present exactly its recorded map.
+            if recorded != node_map:
+                raise ValueError("manifest_node_map disagrees with the existing batch metadata")
             if edges is not None:
                 mine = {node: old_edges[node] for node in node_map.values() if node in old_edges}
                 if mine != edges:
                     raise ValueError("node_dependency_edges disagrees with the existing batch metadata")
-            updates = {"manifest_node_map": node_map}
-            if edges is not None:
-                updates["node_dependency_edges"] = edges
-            if existing == node_map and any(key not in metadata for key in updates):
-                accept.write_json(path, {**metadata, **updates})
             return node_map
         repeated = sorted(set(existing) & set(node_map))
         if repeated:
             raise ValueError(f"manifest batch {batch!r} repeats task(s) {repeated!r} already recorded in this state directory")
-        if set(existing.values()) & set(node_map.values()) or any(
-            manifest_node_batch(node) == batch for node in existing.values()
-        ):
+        if set(existing.values()) & set(node_map.values()):
             raise ValueError(f"manifest batch {batch!r} conflicts with the existing batch metadata")
-        batches = _manifest_batches(existing)
-        if metadata.get("manifest_batches", batches) != batches:
-            raise ValueError("manifest_batches disagrees with manifest_node_map")
         updates = {
             "manifest_node_map": known,
             "manifest_batches": _manifest_batches(known),
@@ -968,10 +979,24 @@ def record_task_base(history, batch, task_id, base_sha):
     exec_local._validate_identifier(batch, "run_id")
     if type(task_id) is not str or not task_id.strip() or _valid_ci_sha(base_sha) != base_sha:
         raise ValueError("task base requires a manifest task ID and a full commit SHA")
-    history.append({
-        "type": "supervisor_message", "graph": batch, "feature": task_id,
-        "status": "base_pinned", "sha": base_sha, "timestamp": time.time(),
-    })
+    with history.exclusive_lock():
+        pinned = {
+            ev.get("sha") for ev in history.read_events()
+            if ev.get("type") == "supervisor_message" and ev.get("status") == "base_pinned"
+            and ev.get("graph") == batch and ev.get("feature") == task_id
+        }
+        if pinned - {base_sha}:
+            # A resume must not re-pin a task whose writer may already run on the first base.
+            raise ValueError(
+                f"task {task_id!r} in batch {batch!r} is already pinned to base "
+                f"{', '.join(sorted(map(str, pinned - {base_sha})))}; resume with that --base-sha, not {base_sha}"
+            )
+        if base_sha in pinned:
+            return
+        history.append({
+            "type": "supervisor_message", "graph": batch, "feature": task_id,
+            "status": "base_pinned", "sha": base_sha, "timestamp": time.time(),
+        })
 
 
 def pin_task_base(record, base_sha, resolve, fail):
