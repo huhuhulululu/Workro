@@ -49,6 +49,7 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _VERDICT_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _REVIEW_DISPATCH_KEYS = frozenset({"review_nonce", "receipt_sha", "dispatched_agent_id", "review_verdict_file"})
 _REVIEW_RECEIPT_KEYS = frozenset({"review_verdict", "review_findings"})
+_ROUTE_ONLY_KEYS = frozenset({"group", "paid"})
 
 # Assemble sensitive detection patterns from fragments so static repo boundary
 # scanners never flag literals inside this module.
@@ -142,6 +143,8 @@ _FIELD_SCHEMAS = {
     "launch_model": ("str", None),
     "effort": ("str", None),
     "account": ("str", None),
+    "group": ("str", None),
+    "paid": ("bool", None),
     "family": ("str", None),
     "acceptance": ("str_list", None),
     "data_level": ("enum", frozenset({"normal", "phi", "local_only"})),
@@ -431,6 +434,13 @@ def validate_event(event):
             raise LedgerError("invalid dispatch event status")
     if event.get("type") == "submit" and event.get("node_type") == "review" and "worktree_path" in event:
         raise LedgerError("review submit must not carry absolute worktree_path")
+    route_extra = _ROUTE_ONLY_KEYS.intersection(event)
+    if route_extra and event["type"] != "route":
+        raise LedgerError("group and paid are only allowed on route events")
+    if "group" in event and (type(event["group"]) is not str or not event["group"] or event["group"] != event["group"].strip()):
+        raise LedgerError("field 'group' must be a non-empty canonical string")
+    if "paid" in event and type(event["paid"]) is not bool:
+        raise LedgerError("field 'paid' must be a bool")
     if "launch_model" in event and not valid_launch_model(event["launch_model"], event.get("model")):
         raise LedgerError("invalid launch_model for model")
     if "ask_lines" in event and not (
