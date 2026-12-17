@@ -2154,6 +2154,11 @@ def _default_vm_writer_parts(*, repo_path: str, state_dir: str, config_dir: Any)
     return lease, vm_adapter.VMPlaneBreaker(state_base=state_dir)
 
 
+# VMWriterAdapter outcomes that, with no contract lease, prove no VM slot was taken: every other
+# lease-less outcome (unknown acquire, rc=5 create_unknown trip, SIGTERM during acquire) may hold one.
+_VM_WRITER_NO_LEASE_STATUSES = frozenset({"rejected", "refused", "breaker_open", "timeout", "denied", "cooling_down"})
+
+
 def _discard_files(*paths: Optional[str]) -> None:
     for path in paths:
         if path:
@@ -2202,6 +2207,11 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
         repo_path = lcfg.repos.get(dispatch.target_repo_key)
         if not isinstance(repo_path, str) or not os.path.isdir(repo_path):
             return _done(dispatch, "rejected", "missing_local_repo")
+        credential_roots = tuple(lcfg.repos.values())
+        if lcfg.push_credential is not None:
+            _cred, cred_err = accept.parse_push_credential(lcfg.push_credential, forbidden_roots=credential_roots, push_url=push_url)
+            if cred_err or _cred is None:
+                return _done(dispatch, "rejected", cred_err or "invalid_push_credential")
         try:
             vm_task_id = vm_adapter.build_vm_task_id(dispatch.task_id, attempt=dispatch.attempt_id, fence=(dispatch.fence if type(dispatch.fence) is int and dispatch.fence >= 1 else 1))
         except ValueError:
@@ -2231,10 +2241,16 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
         if built is not True:
             _discard_files(tarball)
             return _done(dispatch, "rejected", "vm_writer_tarball_failed")
+        spec_path, spec_preexisting = None, True
         try:
             spec_text = _compose_remote_prompt(dispatch, handover, node, events, float(eff_timeout), now=ts)
+            spec_path = exec_local._attempt_subpath(state_dir, "specs", dispatch, exec_local._spec_leaf(dispatch))
+            spec_preexisting = os.path.lexists(spec_path)
             spec_file = exec_local._write_spec_file(state_dir, dataclasses.replace(dispatch, spec_text=spec_text))
         except (exec_local.ExecLocalError, OSError, ValueError) as exc:
+            # A write that failed after the exclusive create leaves a partial spec: remove only a file this call created.
+            if spec_path and not spec_preexisting and getattr(exc, "code", None) != "spec_file_already_exists":
+                _discard_files(spec_path)
             _discard_files(tarball)
             return _done(dispatch, "rejected", exc.code if isinstance(exc, exec_local.ExecLocalError) else "spec_setup_failed")
 
@@ -2279,16 +2295,17 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
                 branch_out=branch_out, base_repo=repo_path, push_url=push_url, fence=(dispatch.fence if type(dispatch.fence) is int and dispatch.fence >= 1 else 1),
                 extra_run_args=["--tarball", tarball, "--suite-cmd", suite_cmd], owned_files=list(dispatch.owned_files),
                 git_cmd=lcfg.git_cmd, on_submit=_on_submit,
+                push_credential=lcfg.push_credential, credential_repo_roots=credential_roots,
             )
         except (ValueError, OSError, _ledger.LedgerError):
             # The lease may have been taken before the failure: keep the slot held for a human.
             _discard_files(tarball)
             return _hold_slot("vm_writer_state_uncertain")
         _discard_files(tarball)
-        if res.status == "unknown":
-            return _hold_slot("vm_slot_acquire_uncertain")
         if res.contract_lease is not None and not res.released:
             return _hold_slot("vm_slot_release_uncertain")
+        if res.contract_lease is None and res.status not in _VM_WRITER_NO_LEASE_STATUSES:
+            return _hold_slot("vm_slot_acquire_uncertain")
         reason = res.reason or res.status
         if not submitted:
             ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=f"before_submit_point:{reason}"))
@@ -2298,6 +2315,8 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
             return _done(sub, "completed", **common, exit_code=0)
         ledger.append_many([
             _event(sub, placement, ts, "receipt", state="failed", status="failed", reason=reason, exit_code=1, sample_ref=vm_task_id, branch=branch_out),
+            # The lease release was confirmed above (an unconfirmed one holds the slot), so free the slot.
+            _event(sub, placement, ts, "worker_release", state="released", status="released", reason=reason, sample_ref=vm_task_id, branch=branch_out),
             _event(sub, placement, ts, "release", status="attempt_failed", reason=reason, sample_ref=vm_task_id, branch=branch_out),
         ])
         return _done(sub, "failed", reason, **common, exit_code=1)

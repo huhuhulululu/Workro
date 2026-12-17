@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
+import signal
 import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
@@ -111,6 +113,11 @@ class VMFreeWriterWiringTests(unittest.TestCase):
             self.seen_tarball.append(os.path.isfile(argv[argv.index("--tarball") + 1]))
         rc, doc = self.replies[argv[1]]
         return rc, json.dumps(doc).encode("utf-8"), None
+
+    def write_local_exec(self, **extra: Any) -> None:
+        (self.config_dir / "local-exec.json").write_text(json.dumps({
+            "repos": {REPO: str(self.repo)}, "repo_push_urls": {REPO: PUSH_URL}, **extra,
+        }), encoding="utf-8")
 
     def _fake_delivery(self, **kw):
         self.deliveries.append(kw)
@@ -253,9 +260,70 @@ class VMFreeWriterWiringTests(unittest.TestCase):
     def test_writer_failure_after_submit_records_failed_receipt_and_release(self) -> None:
         self.replies["run"] = (0, {"status": "exited", "exit_code": 3})
         result = self.run_writer()
-        self.assertEqual((result.status, result.reason), ("failed", "writer_exit_3"))
-        self.assertEqual([(e["type"], e.get("status")) for e in self.events()],
-                         [("claim", "write_ahead"), ("submit", "submitted"), ("receipt", "failed"), ("release", "attempt_failed")])
+        self.assertEqual((result.status, result.reason, result.slot_kept), ("failed", "writer_exit_3", False))
+        evs = self.events()
+        self.assertEqual([(e["type"], e.get("status")) for e in evs],
+                         [("claim", "write_ahead"), ("submit", "submitted"), ("receipt", "failed"),
+                          ("worker_release", "released"), ("release", "attempt_failed")])
+        self.assertEqual(evs[3]["sample_ref"], evs[1]["sample_ref"])
+        self.assertEqual([c[1] for c in self.calls], ["acquire", "run", "release"])
+        # Confirmed release frees the slot and permits the next attempt.
+        self.assertEqual(workro_dispatch.count_inflight_dispatches(evs, placement="vm_free"), 0)
+        self.assertIsNone(exec_local._check_ledger_dispatch_allowed(self.ledger, self.record(attempt_id=2, fence=2)))
+
+    def test_ambiguous_create_rc5_at_acquire_holds_slot(self) -> None:
+        self.replies["acquire"] = (5, {"ambiguous": True, "reason": "create_unknown"})
+        result = self.run_writer()
+        self.assertEqual((result.status, result.reason, result.slot_kept), ("unknown_submitted", "vm_slot_acquire_uncertain", True))
+        evs = self.events()
+        self.assertEqual([(e["type"], e["state"]) for e in evs],
+                         [("claim", "write_ahead"), ("submit", "submitted"), ("unknown_submitted", "unknown_submitted")])
+        self.assertEqual(self.breaker.recorded, [5])
+        self.assertEqual(workro_dispatch.count_inflight_dispatches(evs, placement="vm_free"), 1)
+        self.assertIsNotNone(exec_local._check_ledger_dispatch_allowed(self.ledger, self.record(attempt_id=2, fence=2)))
+
+    def test_sigterm_during_acquire_holds_slot(self) -> None:
+        real = self._fake_run_capped
+
+        def interrupted(argv, timeout, env, max_bytes):
+            if list(argv)[1] == "acquire":
+                self.calls.append(list(argv))
+                raise vm_adapter._VMSigtermInterrupt("synthetic SIGTERM")
+            return real(argv, timeout, env, max_bytes)
+
+        with patch.object(vm_adapter, "_run_capped_detail", interrupted):
+            result = self.run_writer()
+        self.assertEqual((result.status, result.reason, result.slot_kept), ("unknown_submitted", "vm_slot_acquire_uncertain", True))
+        evs = self.events()
+        self.assertEqual([e["type"] for e in evs], ["claim", "submit", "unknown_submitted"])
+        self.assertEqual(workro_dispatch.count_inflight_dispatches(evs, placement="vm_free"), 1)
+
+    def test_push_credential_is_forwarded_to_delivery(self) -> None:
+        self.write_local_exec(push_credential={"host": "git.example.invalid", "helper": "synthetic-helper", "env_passthrough": []})
+        self.assert_happy(self.run_writer())
+        cred = self.deliveries[0]["push_credential"]
+        self.assertIsNotNone(cred)
+        self.assertEqual((cred.host, cred.helper), ("git.example.invalid", "synthetic-helper"))
+        self.assertEqual(tuple(self.deliveries[0]["credential_repo_roots"]), (str(self.repo),))
+
+    def test_push_credential_host_mismatch_rejects_then_retry_succeeds(self) -> None:
+        self.write_local_exec(push_credential={"host": "other.example.invalid", "helper": "synthetic-helper"})
+        self.assert_clean_reject(self.run_writer(), "push_credential_host_mismatch")
+        self.write_local_exec()
+        self.assert_happy(self.run_writer())
+
+    def test_partial_spec_write_is_removed_then_same_attempt_retry_succeeds(self) -> None:
+        rec = self.record(spec_text="x" * 16384)
+        prev_sig = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (4096, hard))
+        try:
+            result = self.run_writer(rec)
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+            signal.signal(signal.SIGXFSZ, prev_sig)
+        self.assert_clean_reject(result, "spec_setup_failed")
+        self.assert_happy(self.run_writer(rec))
 
     def test_acquire_denied_records_before_submit_point(self) -> None:
         self.replies["acquire"] = (2, {"status": "denied", "reason": "no_capacity"})
