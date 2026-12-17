@@ -244,6 +244,46 @@ class BobDispatchWireTests(CliFlowMixin, unittest.TestCase):
         self._edit("lanes.json", lambda lanes: lanes["lanes"][0].update(launch_model="acme-gw/codex/gpt-5.5-high"))
         self._assert_rejected()
 
+    # --- paid lanes without a lane launch_model (route keeps the rating launch) ----------------
+
+    def test_paid_lane_without_launch_model_keeps_rating_launch_round_trip(self):
+        for rating_launch in (RATING_LAUNCH, None):
+            with self.subTest(rating_launch=rating_launch):
+                self._edit("lanes.json", lambda lanes: [lane.pop("launch_model", None) for lane in lanes["lanes"]])
+                if rating_launch is None:
+                    self._edit("routing.json", lambda routing: routing["ratings"][0].pop("launch_model"))
+                self.intake_plan_claim()
+                decision = self._route(subscription_enough=False)
+                self.assertEqual((decision["account"], decision["paid"], decision["group"]), (PAID_ACCOUNT, True, "openai"))
+                self.assertEqual(decision.get("launch_model"), rating_launch)
+                event = self._route_events()[-1]
+                self.assertEqual((event["group"], event["paid"], event.get("launch_model")), ("openai", True, rating_launch))
+                code, row, started = self._dispatch()
+                self.assertEqual(code, 0, row)
+                self.assertEqual(len(started), 1)
+                if rating_launch is not None:
+                    self.assertEqual(started[0][started[0].index("--model") + 1], rating_launch)
+                self.tearDown()
+                self.setUp()
+
+    def test_paid_lane_without_launch_model_still_rejects_substitution_and_unregistered(self):
+        cases = (
+            ({"launch_model": LANE_LAUNCH}, None),
+            ({"launch_model": None}, None),
+            ({"group": "anthropic"}, None),
+            ({}, lambda routing: routing.update(paid_accounts={"openai": ["acct-other"]})),
+        )
+        for changes, routing_edit in cases:
+            with self.subTest(changes=changes, routing_edit=routing_edit is not None):
+                self._edit("lanes.json", lambda lanes: [lane.pop("launch_model", None) for lane in lanes["lanes"]])
+                self.intake_plan_claim()
+                self._route(subscription_enough=False)
+                if changes: self._tamper(**changes)
+                if routing_edit is not None: self._edit("routing.json", routing_edit)
+                self._assert_rejected()
+                self.tearDown()
+                self.setUp()
+
     # --- old events ---------------------------------------------------------------------------
 
     def test_old_event_without_group_and_paid_behaves_as_before(self):
@@ -288,6 +328,28 @@ class ConsumeRouteGroupPaidTests(unittest.TestCase):
                               ({"paid": "true"}, "invalid_route_paid"), ({"paid": None}, "invalid_route_paid")):
             with self.subTest(extra=extra):
                 self.assertEqual(dispatch._consume_route([{}, _event(**extra)], "node", 1, 0, {})[-1], reason)
+
+
+
+class ReviewPlanGroupPaidTests(unittest.TestCase):
+    def test_review_plan_keeps_optional_group_and_paid(self):
+        from workro import cli
+        second = {"lane_id": "local_orca_worker", "placement": "local", "agent": "codex", "family": "openai",
+                  "model": "gpt-5.4", "launch_model": LANE_LAUNCH, "effort": "high", "account": PAID_ACCOUNT,
+                  "group": "openai", "paid": True, "single_legal_candidate": False}
+        plan = json.loads(cli._review_plan_from_route_result({"second_reviewer": second}))["second_reviewer"]
+        self.assertEqual((plan["group"], plan["paid"], plan["launch_model"], plan["lane"]),
+                         ("openai", True, LANE_LAUNCH, "local_orca_worker"))
+        unpaid = json.loads(cli._review_plan_from_route_result({"second_reviewer": dict(second, paid=False)}))
+        self.assertIs(unpaid["second_reviewer"]["paid"], False)
+
+    def test_review_plan_without_group_and_paid_unchanged(self):
+        from workro import cli
+        second = {"lane_id": "local_audit", "placement": "local", "agent": "claude", "family": "anthropic",
+                  "model": "claude-x", "effort": "high", "account": "acct-b1", "single_legal_candidate": True}
+        plan = json.loads(cli._review_plan_from_route_result({"second_reviewer": second}))["second_reviewer"]
+        self.assertNotIn("group", plan)
+        self.assertNotIn("paid", plan)
 
 
 if __name__ == "__main__":

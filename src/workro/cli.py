@@ -672,7 +672,7 @@ def _find_release_node_context(events, ledger, node_id):
 def _review_plan_from_route_result(result):
     second = result.get("second_reviewer")
     if not isinstance(second, dict): return None
-    keys = ("lane_id", "placement", "agent", "family", "model", "launch_model", "effort", "account", "single_legal_candidate")
+    keys = ("lane_id", "placement", "agent", "family", "model", "launch_model", "effort", "account", "group", "paid", "single_legal_candidate")
     plan = {("lane" if key == "lane_id" else key): second[key] for key in keys if key in second and second[key] is not None}
     if not plan: return None
     return _ascii({"second_reviewer": plan}, sort=True)
