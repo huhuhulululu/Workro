@@ -25,6 +25,10 @@ from workro.export import _ReadOnlyLedger, _read_ledger_events, export, export_j
 from workro.ledger import EVENT_TYPES, Ledger, LedgerError
 
 
+def _allow_list_placeholder(value: str) -> str:
+    return "redacted:" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
 def _snapshot_dir(path: str):
     """Capture directory mtime_ns, entry names, and every file's bytes and mtime_ns."""
     dir_mtime_ns = os.stat(path).st_mtime_ns
@@ -839,9 +843,9 @@ class ExportNegativeAndReadOnlyTests(unittest.TestCase):
                 self.assertEqual(ev["repo"], "owner/repo-a")
                 self.assertEqual(ev["worktree_handle"], "wt_0123456789abcdef")
                 self.assertEqual(ev["rel_report"], f"reports/n-{idx}.md")
-                self.assertEqual(ev["url"], "https://example.com/users/1")
+                self.assertEqual(ev["url"], _allow_list_placeholder("https://example.com/users/1"))
                 self.assertEqual(ev["usage"], {"duration_s": 12.5, "source": "worker_report"})
-                self.assertEqual(ev["acceptance"], ["unit tests"])
+                self.assertEqual(ev["acceptance"], [_allow_list_placeholder("unit tests")])
                 self.assertEqual(ev["excluded"], [{"cand": "lane-a", "reason": "quota"}])
 
     def test_old_ledger_abs_path_handover_identifiers_and_split_nodes_never_leak(self) -> None:
