@@ -839,7 +839,7 @@ class ExportNegativeAndReadOnlyTests(unittest.TestCase):
                 self.assertEqual(ev["repo"], "owner/repo-a")
                 self.assertEqual(ev["worktree_handle"], "wt_0123456789abcdef")
                 self.assertEqual(ev["rel_report"], f"reports/n-{idx}.md")
-                self.assertEqual(ev["url"], "https://example.com/users/1")
+                self.assertEqual(ev["url"], "[redacted]")
                 self.assertEqual(ev["usage"], {"duration_s": 12.5, "source": "worker_report"})
                 self.assertEqual(ev["acceptance"], ["unit tests"])
                 self.assertEqual(ev["excluded"], [{"cand": "lane-a", "reason": "quota"}])
