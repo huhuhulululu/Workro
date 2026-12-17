@@ -13,8 +13,7 @@ from workro.accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeed
 from workro import accept, automerge, cli, dispatch, exec_local, ledger, plan_check, policy, remote_dispatch, route, scheduler, scopecheck  # noqa: E402
 _task, _merge_stop, _batch_route_lock = local(), Event(), Lock()
 REVIEW_BUDGET_S = 12 * 60
-def review_time_left():
-    return accept.review_time_remaining(getattr(_task, "review_deadline", None))
+def review_time_left(): return accept.review_time_remaining(getattr(_task, "review_deadline", None))
 def fail(reason: str, next_cmd: str | None = None, rc: int = 1) -> None:
     hook, _task.hook = getattr(_task, "hook", None), None
     if hook and getattr(_task, "review_deadline", None) is None: hook()
@@ -22,12 +21,9 @@ def fail(reason: str, next_cmd: str | None = None, rc: int = 1) -> None:
     if next_cmd: print(f"Next command: {next_cmd}", file=sys.stderr)
     raise SystemExit(rc or 1)
 parse_json = accept.parse_driver_response
-def sh(cmd, env, cwd=None, timeout=None):
-    return accept.run_review_bounded(cmd, env, cwd, timeout, review_time_left)
-def collect_local(*args):
-    return accept.collect_local_review_aware(*args, run_ok=run_ok, fail=fail, review_time_left=review_time_left)
-def fmt_cmd(cmd: list[str], cfg_dir: str) -> str:
-    return f"WORKRO_CONFIG_DIR={shlex.quote(cfg_dir)} {shlex.join(cmd)}"
+def sh(cmd, env, cwd=None, timeout=None): return accept.run_review_bounded(cmd, env, cwd, timeout, review_time_left)
+def collect_local(*args): return accept.collect_local_review_aware(*args, run_ok=run_ok, fail=fail, review_time_left=review_time_left)
+def fmt_cmd(cmd: list[str], cfg_dir: str) -> str: return f"WORKRO_CONFIG_DIR={shlex.quote(cfg_dir)} {shlex.join(cmd)}"
 _git_err = dispatch.format_git_failure
 def run_ok(cmd: list[str], env: dict[str, str], step: str, next_cmd: str, cwd: str | None = None, timeout=None) -> str:
     p = sh(cmd, env, cwd=cwd, timeout=timeout)
@@ -69,27 +65,38 @@ def preflight(cfg_dir, repo, verify, env, **kwargs):
 def run_policy_document(cfg_dir, repo, verify):
     ap = policy.read_optional_config_object(Path(cfg_dir, "accept-policy.json"))
     if verify:
-        if any(not cmd.strip() for cmd in verify):
-            fail("preflight: --verify command must not be empty")
+        if any(not cmd.strip() for cmd in verify): fail("preflight: --verify command must not be empty")
         ap.pop("verify_commands", None)
         repos = ap.setdefault("repos", {})
-        if not isinstance(repos, dict) or not isinstance(entry := repos.setdefault(repo, {}), dict):
-            fail("preflight: invalid accept-policy.json repository mapping")
+        if not isinstance(repos, dict) or not isinstance(entry := repos.setdefault(repo, {}), dict): fail("preflight: invalid accept-policy.json repository mapping")
         entry.update(repo=repo, verify_commands=verify)
     return ap
 def policy_commands(doc, repo):
     _, error, _ = accept._extract_trusted_verify_commands(doc, expected_repo=repo)
-    if error == "missing_verify_commands" or error == "missing_repo_policy":
-        fail(f"preflight: missing --verify and accept-policy.json has no verify_commands for {repo}")
-    if error:
-        fail(f"preflight: invalid accept policy for {repo}: {error}")
+    if error == "missing_verify_commands" or error == "missing_repo_policy": fail(f"preflight: missing --verify and accept-policy.json has no verify_commands for {repo}")
+    if error: fail(f"preflight: invalid accept policy for {repo}: {error}")
     entry = doc if "verify_commands" in doc else doc["repos"][repo]
     return entry["verify_commands"]
-def pin_run_policy(history, run_dir, cfg_dir, repo, verify):
+# s9 verify auto: missing verify (no accept-policy fallback) or a sole "auto" is filled from suggest_targeted_verify; supplied commands pass unchanged.
+def auto_verify(verify, label): return verify == "auto" or (isinstance(verify, list) and "auto" in verify and (verify == ["auto"] or fail(f"preflight: task {label}: verify auto cannot be mixed with other verify commands")))
+def policy_lacks_verify(cfg_dir, repo): return accept._extract_trusted_verify_commands(run_policy_document(cfg_dir, repo, []), expected_repo=repo)[1] in ("missing_verify_commands", "missing_repo_policy")
+def suggested_verify(allowed, checkout, label): return cmds if isinstance(cmds := plan_check.suggest_targeted_verify(allowed, checkout), list) and cmds and all(type(c) is str and c.strip() and c != "auto" and "\n" not in c and "\0" not in c for c in cmds) else fail(f"preflight: task {label}: verify auto produced no valid targeted verify commands for allowed files {allowed!r}")
+def auto_verify_specs(a, tmp):
+    try: docs = [(p, json.loads(Path(p).read_text(encoding="utf-8"))) for p in a.task_spec]
+    except (OSError, ValueError): return a.task_spec  # the batch loaders report unreadable specs as before
+    cfg, dag = os.path.realpath(str(policy.resolve_config_dir(a.config_dir))), any(isinstance(d, dict) and ("depends_on" in d or d.get("hard_deps", []) != [] or d.get("type") == "vm_accept") for _, d in docs)
+    return [auto_verify_spec(a, tmp, cfg, dag, i, p, d) for i, (p, d) in enumerate(docs, 1)]
+def auto_verify_spec(a, tmp, cfg, dag, i, p, d):  # fail closed before any task starts; rewrite only specs the engine validators would refuse
+    if not isinstance(d, dict) or not (auto_verify(d.get("verify"), lbl := d["id"] if isinstance(d.get("id"), str) and d["id"].strip() else p) or dag and "verify" not in d and d.get("type") != "vm_accept" and policy_lacks_verify(cfg, a.repo)): return p
+    d.get("type") == "vm_accept" and fail(f"preflight: task {lbl}: verify auto needs allowed_files and is not available for vm_accept"); isinstance(al := d.get("allowed_files"), list) and all(isinstance(f, str) for f in al) and Path(cfg, "local-exec.json").is_file() and (chk := exec_local.load_local_exec_config(config_dir=cfg).repos.get(a.repo)) and suggested_verify(al, chk, lbl)
+    if d.get("verify") == ["auto"]: return p
+    (t := Path(tmp, str(i), Path(p).name)).parent.mkdir(); t.write_text(json.dumps({**d, "verify": ["auto"], **({"task_file": os.path.abspath(Path(p).parent / d["task_file"])} if isinstance(d.get("task_file"), str) else {}), "id": d.get("id", p if [Path(q).name for q in a.task_spec].count(Path(p).name) > 1 else Path(p).name)}), encoding="utf-8"); return str(t)
+def pin_run_policy(history, run_dir, cfg_dir, repo, verify, allowed=(), checkout=None, label=""):
     directory = run_dir / "accept"
     path, digest_path = directory / "accept-policy.json", directory / "sha256"
     with history.exclusive_lock():
         if not os.path.lexists(directory):
+            if checkout is not None and (auto_verify(verify, label) or not verify and policy_lacks_verify(cfg_dir, repo)): verify = suggested_verify(allowed, checkout, label)
             doc = run_policy_document(cfg_dir, repo, verify)
             policy_commands(doc, repo)
             payload = (json.dumps(doc, sort_keys=True) + "\n").encode("utf-8")
@@ -104,20 +111,17 @@ def pin_run_policy(history, run_dir, cfg_dir, repo, verify):
                     target.chmod(0o400)
                 staged.rename(directory)
         else:
-            if accept._has_symlink_component(digest_path):
-                raise ValueError("accept policy digest path contains a symlink")
+            if accept._has_symlink_component(digest_path): raise ValueError("accept policy digest path contains a symlink")
             digest = dispatch.read_regular_text(str(digest_path)).strip()
         commands = policy_commands(plan_check.check_policy_pin(path, digest), repo)
-        if verify and commands != verify:
-            raise ValueError("--verify disagrees with the pinned accept policy for this run")
+        if verify and verify != ["auto"] and commands != verify: raise ValueError("--verify disagrees with the pinned accept policy for this run")
     return path, digest, commands
 def review_needs_human(reason: str) -> None:
     try: write_json(_task.review_state_path, {**_task.review_state, "status": "needs_human", "escalation": "needs_human", "reason": reason})
     except OSError: print("workro-run: could not persist the review stop", file=sys.stderr)
     _task.hook = None
     fail(f"needs_human: {reason}", _task.review_status_cmd, rc=20)
-def build_resume_cmd(raw_argv: list[str], rid: str, sd: str) -> list[str]:
-    return [str(Path(__file__).resolve()), *accept.driver_resume_args(raw_argv, rid, sd)]
+def build_resume_cmd(raw_argv: list[str], rid: str, sd: str) -> list[str]: return [str(Path(__file__).resolve()), *accept.driver_resume_args(raw_argv, rid, sd)]
 def remote_open_pr(sd: str, run_dir: Path, impl_id: str, reviews: list[tuple[str, dict]], placement: str, repo: str, base_b: str, branch: str, wbase: str, tip: str, title: str, env: dict[str, str], cfg_dir: str, st_cmd: list[str], node_ref: list[str | None], push_url: str, push_cred, git_cmd: str, repo_path: str) -> str:
     node_ref[0], bf = impl_id, run_dir / f"{impl_id}-pr-body.md"
     review_lines = "".join(f"- Review: `{rid}` verdict=`{doc['verdict']}` diff_sha256=`{doc['diff_sha256']}`\n" for rid, doc in reviews)
@@ -132,16 +136,13 @@ def main(argv: list[str] | None = None) -> None:
     a = p.parse_args(raw_argv)
     if not (WORKRO_BIN.is_file() and os.access(WORKRO_BIN, os.X_OK)): fail(f"sibling workro CLI missing or not executable: {WORKRO_BIN}")
     if a.est_lines is not None and (a.est_lines < 0 or a.task_spec): p.error("--est-lines requires single-task mode and a non-negative integer")
-    if a.implement_placement is not None and route.parse_run_placement_constraint(a.implement_placement)[0] is not None:
-        fail(f"invalid --implement-placement: {a.implement_placement!r}")
+    if a.implement_placement is not None and route.parse_run_placement_constraint(a.implement_placement)[0] is not None: fail(f"invalid --implement-placement: {a.implement_placement!r}")
     if not a.task_spec:
-        if not (a.task_file and a.allowed_file and a.title):
-            p.error("single-task mode requires --task-file, --allowed-file and --title")
+        if not (a.task_file and a.allowed_file and a.title): p.error("single-task mode requires --task-file, --allowed-file and --title")
         return run_task(a, raw_argv)
-    if a.task_file or a.allowed_file or a.title or a.verify:
-        p.error("--task-spec cannot be combined with single-task input flags")
+    if a.task_file or a.allowed_file or a.title or a.verify: p.error("--task-spec cannot be combined with single-task input flags")
     try:
-        result = cli.run_task_specs_preflighted(a, raw_argv, levels, Path(__file__).resolve(), run_task, ThreadPoolExecutor, run_json, os.environ)
+        with tempfile.TemporaryDirectory(prefix="workro-run-specs-") as spec_dir: a.task_spec = auto_verify_specs(a, spec_dir); result = cli.run_task_specs_preflighted(a, raw_argv, levels, Path(__file__).resolve(), run_task, ThreadPoolExecutor, run_json, os.environ)
     except (OSError, ValueError, exec_local.ExecLocalError) as exc:
         fail(str(exc))
     raise SystemExit(0 if result else 1)
@@ -192,7 +193,7 @@ def _run_task(a, raw_argv, batch):
     plan_sha, now_iso = hashlib.sha256(plan_src.read_bytes()).hexdigest(), now.strftime("%Y-%m-%dT%H:%M:%SZ")
     history = ledger.Ledger(sd)
     try:
-        policy_path, policy_digest, verify_cmds = pin_run_policy(history, run_dir, cfg_dir, a.repo, verify)
+        policy_path, policy_digest, verify_cmds = pin_run_policy(history, run_dir, cfg_dir, a.repo, verify, a.allowed_file, repo_path, f"{rid} ({a.title.strip()})")
     except (OSError, ValueError, ledger.LedgerError) as exc:
         fail(str(exc))
     def checked_policy(path=policy_path):
