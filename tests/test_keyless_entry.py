@@ -14,6 +14,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import sqlite3
 import stat
@@ -3964,21 +3965,117 @@ class WriterJobProofTests(unittest.TestCase):
         self.assertEqual(doc_rel["reason"], "cooldown_active", doc_rel)
         self.assertEqual(len(_read_provider_calls(self.p_state)), calls_before)
 
+    def _pid_running(self, pid: int) -> bool:
+        # A zombie has ended; it only waits for a parent that may never reap it.
+        try:
+            data = Path(f"/proc/{pid}/stat").read_bytes()
+        except OSError:
+            return _pid_alive(pid)
+        return data[data.rindex(b")") + 2:].split()[0] not in (b"Z", b"X")
+
+    def _wait_not_running(self, pid: int, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while self._pid_running(pid):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+        return True
+
     def test_5_writer_signalling_its_wrapper_cleans_tree_and_releases_proven_claim(self):
-        marker = self.root / "sig-wrapper.pid"
         _, tarball, _ = self._build_synthetic_repo(name="repo-sig-wrapper")
         handle = self._acquire_handle()
-        writer = f"printf '%s\\n' \"$$\" > {str(marker)!r}; kill -TERM \"$PPID\"; exec sleep 30"
+        for label, writer_fmt in (
+            ("exec_sleep", "printf '%s\\n' \"$$\" > {m}; kill -TERM \"$PPID\"; exec sleep 30"),
+            # A background child of the writer must not outlive the wrapper's SIGTERM either.
+            ("background_child", "sleep 30 & printf '%s\\n' \"$!\" > {m}; kill -TERM \"$PPID\"; wait"),
+        ):
+            with self.subTest(case=label):
+                marker = self.root / f"sig-wrapper-{label}.pid"
+                calls_start = len(_read_provider_calls(self.p_state))
+                rc, doc = self._run(handle, tarball, writer_fmt.format(m=shlex.quote(str(marker))), "10")
+                writer_pid = self._writer_pid(marker)
+                # The wrapper killed every descendant before it wrote the exit sentinel.
+                self.assertFalse(self._pid_running(writer_pid), "writer process must be gone when run returns")
+                self.assertEqual(rc, 0, doc)
+                self.assertEqual((doc["status"], doc["signal"], doc["ambiguous"]), ("killed", signal.SIGTERM, False), doc)
+                self.assertEqual(doc["stdout"], "", "no patch may be emitted for a signalled writer")
+                new_actions = [c["argv"][1] for c in _read_provider_calls(self.p_state)[calls_start:]]
+                self.assertIn("job-wait", new_actions)
+                self.assertNotIn("job-kill", new_actions)
+                self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+                # job-wait proved the job ended and the exit sentinel was read: the claim is released.
+                self.assertEqual(self._claims(), [])
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_7_missing_exit_sentinel_keeps_claim_while_writer_runs(self):
+        # The writer SIGKILLs its wrapper, so no exit sentinel is written while the writer goes on.
+        # job-wait proves the wrapper job ended, but without the sentinel the writer is not proven ended.
+        marker = self.root / "no-sentinel.pid"
+        _, tarball, _ = self._build_synthetic_repo(name="repo-no-sentinel")
+        handle = self._acquire_handle()
+        writer = f"printf '%s\\n' \"$$\" > {shlex.quote(str(marker))}; kill -KILL \"$PPID\"; exec sleep 30 >/dev/null 2>&1"
         rc, doc = self._run(handle, tarball, writer, "10")
-        self.assertEqual(rc, 0, doc)
-        self.assertEqual(doc["status"], "exited", doc)
-        self.assertNotEqual(doc["exit_code"], 0, doc)
-        self.assertEqual(doc["stdout"], "", "no patch may be emitted for a signalled writer")
-        self.assertNotIn("job-kill", self._provider_actions())
-        self.assertTrue(self._wait_pid_gone(self._writer_pid(marker)))
+        self.assertEqual(rc, 4, doc)
+        self.assertEqual((doc["status"], doc["error"], doc["ambiguous"]), ("error", "writer_status_unproven", True), doc)
+        self.assertNotIn("exit_code", doc)
+        actions = self._provider_actions()
+        self.assertIn("job-wait", actions)
         self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
-        # job-wait proved the job ended, so the claim is released and the handle can be released.
+
+        writer_pid = self._writer_pid(marker)
+        self.assertTrue(self._pid_running(writer_pid), "fixture: writer must still run")
+        self.assertEqual(len(self._claims()), 1, "claim must stay while the writer may run")
+        self._assert_second_run_refused(handle, tarball, "prior_run_teardown_blocked", 4)
+        rc_rel, doc_rel, _ = _run_shim_cli(["release", handle], env=self.env)
+        self.assertEqual((rc_rel, doc_rel["reason"]), (5, "run_teardown_blocked"), doc_rel)
+
+        os.kill(writer_pid, signal.SIGKILL)
+        self.assertTrue(self._wait_not_running(writer_pid))
+        _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_8_job_wait_and_exit_sentinel_disagreeing_keeps_claim(self):
+        # job-wait reports this job exited 1 (rc 1) while the writer itself exits 0: the two proofs
+        # disagree (or the sentinel is not written yet), so nothing is proven and the claim stays.
+        marker = self.root / "disagree.pid"
+        _, tarball, _ = self._build_synthetic_repo(name="repo-disagree")
+        handle = self._acquire_handle()
+        self._set_cfg(job_wait={
+            "rc": 1,
+            "doc": {"status": "exited", "exit_code": 1},
+            "wait_for_file": str(marker),
+        })
+        rc, doc = self._run(handle, tarball, f"printf '%s\\n' \"$$\" > {shlex.quote(str(marker))}", "10")
+        self.assertEqual(rc, 4, doc)
+        self.assertEqual(doc["status"], "error", doc)
+        self.assertIn(doc["error"], ("job_wait_failed", "writer_status_unproven"), doc)
+        self.assertTrue(doc["ambiguous"], doc)
+        self.assertEqual(doc.get("raw_rc"), 1, doc)
+        self.assertNotIn("job-kill", self._provider_actions())
+        self.assertEqual(len(self._claims()), 1)
+        self._assert_second_run_refused(handle, tarball, "prior_run_teardown_blocked", 4)
+
+        self._cleanup_any_jobs()
+        _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
+        self._set_cfg(job_wait=None)
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_9_writer_background_child_is_ended_before_the_sentinel(self):
+        # A writer that exits 0 but leaves a detached background child: the wrapper kills the child
+        # before it writes the exit sentinel, so the claim is released only once nothing of the writer runs.
+        marker = self.root / "bg-child.pid"
+        _, tarball, _ = self._build_synthetic_repo(name="repo-bg-child")
+        handle = self._acquire_handle()
+        writer = f"sleep 30 >/dev/null 2>&1 & printf '%s\\n' \"$!\" > {shlex.quote(str(marker))}; exit 0"
+        rc, doc = self._run(handle, tarball, writer, "20")
+        writer_pid = self._writer_pid(marker)
+        self.assertFalse(self._pid_running(writer_pid), "background child must be gone when run returns")
+        self.assertEqual(rc, 0, doc)
+        self.assertEqual((doc["status"], doc["exit_code"], doc["ambiguous"]), ("exited", 0, False), doc)
+        self.assertEqual(json.loads(doc["stdout"]), {"patch_b64": ""}, doc)
+        self.assertNotIn("job-kill", self._provider_actions())
         self.assertEqual(self._claims(), [])
+        self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
         self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
 
     def test_6_normal_writer_is_proven_ended_and_patch_is_unchanged(self):
