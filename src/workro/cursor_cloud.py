@@ -1,6 +1,6 @@
 """Shared cloud placement adapter (cursor_cloud and claude_cloud) over a dispatch script and git ls-remote."""
 from __future__ import annotations
-import contextlib, dataclasses, hashlib, hmac, json, math, os, pathlib, re, secrets, signal, stat, subprocess, tempfile, threading, time, uuid
+import contextlib, dataclasses, hashlib, hmac, json, math, os, pathlib, re, secrets, selectors, signal, stat, subprocess, tempfile, threading, time, uuid
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from . import accept, exec_local, lane_contract, ledger as _ledger, load_telemetry, policy, remote_adapter, remote_dispatch, rule_bundle, vm_adapter
 PLACEMENT, SUBMIT_POINT, DEFAULT_POLL_S, DEFAULT_WAIT_TIMEOUT_S = "cursor_cloud", "cursor_cloud_dispatch_invoked", 15.0, remote_dispatch.DEFAULT_COLLECT_TIMEOUT_S
@@ -14,6 +14,14 @@ CLAUDE_AMBIGUOUS_SUBMIT_CODE = 17
 CLAUDE_HELD_STATUS = "unknown_submitted"
 _CLAUDE_EXTRA_EXIT_REASONS: Mapping[int, str] = {16: "claude_cloud_unavailable", CLAUDE_AMBIGUOUS_SUBMIT_CODE: "claude_cloud_submit_ambiguous"}
 _TRAILER_LINE_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):[ \t]+(.+)$")
+# A blocked claude_cloud writer pushes a branch whose only change adds this file; collect reports needs_human with its text.
+CLAUDE_ASK_FILE, CLAUDE_ASK_MAX_BYTES, CLAUDE_ASK_EXIT_CODE = "CLOUD_ASK.md", 65536, 20
+_CLAUDE_ASK_ONLY = "claude_cloud_ask_only"
+_CLAUDE_VERIFY_GIT_FAILED = "claude_cloud_verify_git_failed"
+_CLAUDE_ASK_INSTRUCTION = (
+    f"If you cannot complete the task, write your question to {CLAUDE_ASK_FILE} at the repository root, commit only that file "
+    "with the required attempt trailer, push the branch, and stop. The acceptance-before-push rule applies only to a completed task."
+)
 
 
 class _SigTermReceived(BaseException):
@@ -172,9 +180,11 @@ def _claude_acceptance_commands(dispatch: exec_local.DispatchRecord, handover, n
         if any("\x00" in c or "\n" in c or "\r" in c or exec_local._contains_secret_shape(c) for c in cmds): return (), "invalid_verify_commands"
         if cmds: return cmds, None
     return (), None
-def _claude_spec_document(dispatch: exec_local.DispatchRecord, start_sha: str, branch: str, prompt: str, *, attempt_uuid: Optional[str] = None, acceptance: Sequence[str] = (), write_files: Optional[Sequence[str]] = None) -> str:
+def _claude_spec_document(dispatch: exec_local.DispatchRecord, start_sha: str, branch: str, prompt: str, *, attempt_uuid: Optional[str] = None, acceptance: Sequence[str] = (), write_files: Optional[Sequence[str]] = None, ask_route: bool = False) -> str:
     sample = DEFAULT_SAMPLE_LINE.split("：", 1)[-1]
     goal = prompt + ("\n\nAcceptance commands (run each from the repository root before pushing; all must pass):\n" + "\n".join(f"- {c}" for c in acceptance) if acceptance else "")
+    if ask_route and dispatch.node_type == "implement":
+        goal = f"{goal}\n\n{_CLAUDE_ASK_INSTRUCTION}"
     goal = f"{goal}\n\nCommit trailer (required): {CLAUDE_ATTEMPT_TRAILER_KEY}: {attempt_uuid}" if attempt_uuid else goal
     doc: Dict[str, Any] = {"repo": dispatch.target_repo_key, "model": dispatch.model, "sample": sample, "base": start_sha, "branch_out": branch, "goal": goal, "write": list(dispatch.owned_files if write_files is None else write_files), "agent": "claude"}
     if acceptance:
@@ -358,23 +368,98 @@ def _inspect_claude_branch_trailer(git_cmd: str, url: str, branch: str, commit_s
         raw = cat[0].stdout
         if "\n\n" not in raw: return False, None
         return _trailer_matches_attempt(raw.split("\n\n", 1)[1], expected_uuid), None
-def _verify_branch(git_cmd: str, url: str, branch: str, commit_sha: str, base_sha: str, owned_files: Sequence[str], state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, push_credential=None, require_changes: bool = True, expected_attempt_uuid: Optional[str] = None) -> Optional[str]:
+def _verify_branch(git_cmd: str, url: str, branch: str, commit_sha: str, base_sha: str, owned_files: Sequence[str], state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, push_credential=None, require_changes: bool = True, expected_attempt_uuid: Optional[str] = None, allow_ask: bool = False) -> Optional[str]:
+    """Verify an adopted branch; with allow_ask a failed or timed-out git call returns _CLAUDE_VERIFY_GIT_FAILED (retryable), never a verdict."""
     ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
+    # The branch may be ask-only and is unknown until the diff is read: a git failure before then must not lose the question.
+    git_fail = (lambda verdict: _CLAUDE_VERIFY_GIT_FAILED) if allow_ask else (lambda verdict: verdict)
     with _fetched_bare(git_cmd, url, branch, commit_sha, state_dir, repo_roots, git_runner, timeout, push_credential=push_credential, extra_fetch_args=("--filter=blob:none",)) as (bare, _, _, run, ferr):
+        # _fetched_bare reports init/fetch failure as cursor_fetch_failed and a failed rev-parse as cursor_head_not_descendant.
+        if ferr in ("cursor_fetch_failed", "cursor_head_not_descendant"): return git_fail(ferr)
         if ferr: return ferr
         if expected_attempt_uuid is not None:
-            if not ok(cat := run("-C", bare, "cat-file", "-p", commit_sha)): return "claude_cloud_trailer_mismatch"
+            if not ok(cat := run("-C", bare, "cat-file", "-p", commit_sha)): return git_fail("claude_cloud_trailer_mismatch")
             msg = cat[0].stdout.split("\n\n", 1)[1] if "\n\n" in cat[0].stdout else ""
             if not _trailer_matches_attempt(msg, expected_attempt_uuid): return "claude_cloud_trailer_mismatch"
-        if not ok(run("-C", bare, "merge-base", "--is-ancestor", base_sha, commit_sha)): return "cursor_head_not_descendant"
-        if not ok(dif := run("-C", bare, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", f"{base_sha}..{commit_sha}")): return "cursor_out_of_scope"
+        anc = run("-C", bare, "merge-base", "--is-ancestor", base_sha, commit_sha)
+        if not ok(anc):
+            # Exit 1 is git's "not an ancestor" answer; any other exit, error or timeout is a failed git call.
+            return "cursor_head_not_descendant" if (not anc[1] and anc[0] is not None and anc[0].returncode == 1) else git_fail("cursor_head_not_descendant")
+        if not ok(dif := run("-C", bare, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", f"{base_sha}..{commit_sha}")): return git_fail("cursor_out_of_scope")
         out = dif[0].stdout
         if out and not out.endswith("\x00"): return "cursor_out_of_scope"
         rows, perr = accept._parse_git_diff_raw_z(out)
         if perr: return "cursor_out_of_scope"
         if not rows: return "cursor_empty_change" if require_changes else None
+        if allow_ask and len(rows) == 1 and rows[0][0] == "000000" and rows[0][1] in ("100644", "100755") and rows[0][2] == "A" and rows[0][3] == CLAUDE_ASK_FILE:
+            return _CLAUDE_ASK_ONLY
         if any(om not in accept.ALLOWED_GIT_FILE_MODES or nm not in accept.ALLOWED_GIT_FILE_MODES for om, nm, _, _ in rows): return "cursor_link_entry"
         return "cursor_out_of_scope" if any(accept._is_forbidden_git_config_path(p) or not _path_owned(p, owned_files) for _, _, _, p in rows) else None
+def _read_git_stream_bounded(argv: Sequence[str], *, cwd: str, env: Mapping[str, str], timeout: float, limit: int) -> Optional[bytes]:
+    """Return git's stdout up to limit bytes, stopping git once limit is reached.
+
+    The process is always reaped and its exit status checked: None on start failure, timeout, a nonzero exit, or death by
+    any signal other than the reader's own SIGKILL sent after the limit was reached.
+    """
+    deadline = time.monotonic() + timeout
+    try:
+        proc = subprocess.Popen(list(argv), cwd=cwd, env=dict(env), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except Exception:
+        return None
+    chunks: List[bytes] = []
+    total = 0
+    try:
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_READ)
+            while total < limit:
+                left = deadline - time.monotonic()
+                if left <= 0 or not sel.select(left): return None
+                chunk = os.read(fd, min(65536, limit - total))
+                if not chunk: break
+                chunks.append(chunk); total += len(chunk)
+        if total >= limit:
+            # Oversized: stop git ourselves, but a process that already exited (or died) with any failure is a failed read.
+            stopped = False
+            if (rc := proc.poll()) is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                stopped = True
+                rc = proc.wait(timeout=5.0)
+            return b"".join(chunks) if rc == 0 or (stopped and rc == -signal.SIGKILL) else None
+        rc = proc.wait(timeout=max(0.01, deadline - time.monotonic()))
+        return b"".join(chunks) if rc == 0 else None
+    except Exception:
+        return None
+    finally:
+        if proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.kill(); proc.wait(timeout=5.0)
+        with contextlib.suppress(Exception):
+            proc.stdout.close()  # type: ignore[union-attr]
+def _read_claude_ask(git_cmd: str, url: str, branch: str, commit_sha: str, state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, push_credential=None) -> Tuple[Optional[List[str]], Optional[str]]:
+    """Read CLOUD_ASK.md at commit_sha, bounded to CLAUDE_ASK_MAX_BYTES and cleaned with remote_dispatch.scrub_ask_text."""
+    ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
+    obj_spec = f"{commit_sha}:{CLAUDE_ASK_FILE}"
+    with _fetched_bare(git_cmd, url, branch, commit_sha, state_dir, repo_roots, git_runner, timeout, push_credential=push_credential, extra_fetch_args=("--depth=1",)) as (bare, home, scratch, run, ferr):
+        if ferr: return None, ferr
+        if not ok(ctype := run("-C", bare, "cat-file", "-t", obj_spec)) or ctype[0].stdout.strip() != "blob": return None, "claude_cloud_ask_unreadable"
+        argv, env = [git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "cat-file", "blob", obj_spec], _git_env(home, scratch)
+        if git_runner is None:
+            # Read at most one byte past the bound from git's stdout, then stop git; the whole blob is never buffered.
+            out = _read_git_stream_bounded(argv, cwd=home, env=env, timeout=timeout, limit=CLAUDE_ASK_MAX_BYTES + 1)
+            if out is None: return None, "claude_cloud_ask_unreadable"
+        else:
+            try:
+                raw = git_runner(argv, cwd=home, env=env, timeout=timeout)
+                rc, out = (raw.returncode, raw.stdout) if isinstance(raw, (exec_local.CommandResult, accept.CommandResult)) else ((raw[0], raw[1]) if isinstance(raw, tuple) and len(raw) >= 2 else (None, None))
+            except Exception:
+                return None, "claude_cloud_ask_unreadable"
+            if type(rc) is not int or rc != 0: return None, "claude_cloud_ask_unreadable"
+        data = bytes(out) if isinstance(out, (bytes, bytearray)) else (out.encode("utf-8", errors="replace") if isinstance(out, str) else None)
+        if data is None: return None, "claude_cloud_ask_unreadable"
+        return remote_dispatch.scrub_ask_text(data[:CLAUDE_ASK_MAX_BYTES]), None
 def _resolve_rework_base_spec(dispatch: exec_local.DispatchRecord, events: Sequence[Mapping[str, Any]], expected_br: str) -> Tuple[bool, Optional[str], Optional[str], Optional[str]]:
     """Identify rework dispatches (attempt >= 2) from ledger reject/receipt only; return (is_rework, prior_branch, receipt_sha, err)."""
     if dispatch.attempt_id < 2 or not (disp_sha := _valid_sha(dispatch.base_sha)): return False, None, None, None
@@ -850,7 +935,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
                 if review_spec is not None:
                     prompt_text = _claude_spec_document(dispatch, review_spec["receipt_sha"], expected_br, prompt_text, write_files=(review_spec["verdict_file"],))
                 else:
-                    prompt_text = _claude_spec_document(dispatch, start_sha or "", expected_br, prompt_text, attempt_uuid=(attempt_rec.attempt_token if attempt_rec is not None else None), acceptance=claude_acceptance)
+                    prompt_text = _claude_spec_document(dispatch, start_sha or "", expected_br, prompt_text, attempt_uuid=(attempt_rec.attempt_token if attempt_rec is not None else None), acceptance=claude_acceptance, ask_route=True)
             spec_file = exec_local._write_spec_file(state_dir, dataclasses.replace(dispatch, spec_text=prompt_text), readonly_review=(dispatch.node_type == "review" and review_spec is None))
             os.makedirs(os.path.dirname(claim_file), mode=0o700, exist_ok=True)
             if not remote_adapter._write_json(pathlib.Path(claim_file), {"state": "write_ahead", "node": dispatch.node_id, "task": dispatch.task_id, "attempt": dispatch.attempt_id, "entry": exec_local._entry_binding_tag(cfg["dispatch_script"])}, exclusive=True): raise FileExistsError(claim_file)
@@ -980,6 +1065,7 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
             session_phase=lambda: _claude_session_phase(state_dir, execution.dispatch_id),
         )
         fail_reason: Optional[str] = None
+        asked, ask_lines = False, None
         if poll_err == "claude_cloud_ambiguous_branch":
             fail_reason, commit_sha = poll_err, None
         elif poll_err:
@@ -992,10 +1078,22 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
                     lcfg.git_cmd, url, adopted_br, commit_sha, base_sha, eff_owned, state_dir, repo_roots, git_runner,
                     accept.DEFAULT_CMD_TIMEOUT_S, push_credential=lcfg.push_credential,
                     require_changes=(execution.node_type != "review"), expected_attempt_uuid=attempt_rec.attempt_token,
+                    allow_ask=(execution.node_type == "implement"),
                 )
             )
+            # A git failure while verifying (fetch, rev-parse, cat-file, merge-base, diff) is retryable like a poll error.
+            if fail_reason == _CLAUDE_VERIFY_GIT_FAILED: return refuse(fail_reason)
+            if fail_reason == _CLAUDE_ASK_ONLY:
+                # A blocked writer pushed only CLOUD_ASK.md under its own trailer: report the ask now, never wait for the deadline.
+                fail_reason, asked = None, True
+                ask_lines, ask_err = _read_claude_ask(
+                    lcfg.git_cmd, url, adopted_br, commit_sha, state_dir, repo_roots, git_runner,
+                    accept.DEFAULT_CMD_TIMEOUT_S, push_credential=lcfg.push_credential,
+                )
+                # The question is never lost: any failure reading it leaves the attempt unsettled and retryable, like a poll error.
+                if ask_err or ask_lines is None: return refuse(ask_err or "claude_cloud_ask_unreadable")
             if fail_reason in _CRED_REFUSE_ERRORS: return refuse(fail_reason)
-            if fail_reason is None:
+            if fail_reason is None and not asked:
                 deliv_sha, deliv_err = _poll_ls_remote(
                     lcfg.git_cmd, url, adopted_br, git_runner, accept.DEFAULT_CMD_TIMEOUT_S, repo_roots,
                     strict=True, push_credential=lcfg.push_credential,
@@ -1013,6 +1111,11 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
             outcome, ev_kw, out_sha = "failed", dict(state=("failed" if writer_stopped else "writer_unconfirmed"), status="failed", reason=fail_reason, exit_code=1), None
             if attempt_rec.started_at <= fin_ts <= attempt_rec.deadline:
                 contract_receipt = lane_contract.Receipt(attempt_token=tok, kind="write", outcome="failed", finished_at=fin_ts, base_sha=attempt_rec.base_sha, head_sha=(commit_sha or attempt_rec.base_sha))
+        elif asked and commit_sha:
+            # Same receipt shape as the agy ask path (exit 20, needs_human); the attempt contract is settled so its slot frees.
+            outcome, ev_kw, out_sha = "needs_human", dict(state="writer_unconfirmed", status="needs_human", reason="needs_human", exit_code=CLAUDE_ASK_EXIT_CODE, branch=adopted_br, ask_lines=ask_lines), None
+            if attempt_rec.started_at <= fin_ts <= attempt_rec.deadline:
+                contract_receipt = lane_contract.Receipt(attempt_token=tok, kind="write", outcome="failed", finished_at=fin_ts, base_sha=attempt_rec.base_sha, head_sha=commit_sha)
         elif commit_sha:
             contract_receipt = lane_contract.Receipt(attempt_token=tok, kind="write", outcome="succeeded", finished_at=fin_ts, base_sha=attempt_rec.base_sha, head_sha=commit_sha)
             if lane_contract.validate_receipt(contract_receipt, attempt_rec) is not None:
@@ -1024,7 +1127,7 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
             if rec_ts >= attempt_rec.deadline and not held:
                 _fence_claude_attempt(state_dir, tok)
         with ledger.exclusive_lock():
-            if outcome == "pushed" and _check_claude_attempt_fenced(state_dir, execution):
+            if outcome in ("pushed", "needs_human") and _check_claude_attempt_fenced(state_dir, execution):
                 return refuse("claude_cloud_stale_attempt")
             if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev, release_reason=(fail_reason if writer_stopped else None))): return refuse(re_err)
             if contract_receipt is not None:
