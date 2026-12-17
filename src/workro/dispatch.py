@@ -238,6 +238,43 @@ def _consume_route(
     return ridx, rev, consumed, None
 
 
+_LANE_LAUNCH_INVALID = object()
+
+
+def _route_lane_config(consumed: Mapping[str, Any]) -> Tuple[Optional[Mapping[str, Any]], Optional[str]]:
+    """The lanes.json entry for the consumed route lane, or None when that lane is not configured."""
+    lane_id = consumed.get("lane")
+    if not exec_local._is_canonical_str(lane_id): return None, None
+    doc, cfg_err = _policy_doc("lanes.json")
+    if cfg_err is not None: return None, "invalid_lanes_config"
+    rows = doc.get("lanes") if isinstance(doc, Mapping) else None
+    if not isinstance(rows, list): return None, "invalid_lanes_config"
+    found = [row for row in rows if isinstance(row, Mapping) and row.get("id") == lane_id]
+    if len(found) > 1: return None, "invalid_lanes_config"
+    return (found[0] if found else None), None
+
+
+def _registered_paid(routing: Any, group: Any, account: Any) -> bool:
+    """True when account is listed in routing.paid_accounts for group (route() only picks paid accounts that are)."""
+    register = routing.get("paid_accounts") if isinstance(routing, Mapping) else None
+    names = register.get(group) if isinstance(register, Mapping) and isinstance(group, str) else None
+    return isinstance(names, list) and isinstance(account, str) and account in names
+
+
+def _expected_launch_model(rating: Mapping[str, Any], lane: Optional[Mapping[str, Any]], disabled: Any,
+                           paid: bool) -> Any:
+    """(present, value) the route must carry for this rating on this lane and account.
+
+    A lane-level launch_model applies only to the lane that declares it, and only for a paid account,
+    where it replaces the rating's own; subscription accounts and every other lane keep the rating's
+    launch_model exactly as before. A declared but unusable lane launch model always fails closed.
+    """
+    declared, value = route._lane_launch_model(lane, rating, disabled)
+    if declared and value is None: return _LANE_LAUNCH_INVALID
+    if declared and paid: return True, value
+    return ("launch_model" in rating), rating.get("launch_model")
+
+
 def _load_allowed_models_by_agent(consumed=None, node_type=None, *, risk="normal") -> Tuple[Optional[Dict[str, Tuple[str, ...]]], Optional[str]]:
     routing, cfg_err = _policy_doc("routing.json")
     if cfg_err is not None: return None, str(cfg_err)
@@ -250,8 +287,14 @@ def _load_allowed_models_by_agent(consumed=None, node_type=None, *, risk="normal
                    and rating.get("task_type") == node_type
                    and all(rating.get(key) == consumed[key] for key in ("agent", "model", "family"))
                    and route._resolve_rating_effort(rating.get("effort"), risk)[0] == consumed["effort"]]
-        if (not matches and "launch_model" in consumed) or any(("launch_model" in rating) != ("launch_model" in consumed)
-                              or rating.get("launch_model") != consumed.get("launch_model") for rating in matches):
+        route_lane, lane_err = _route_lane_config(consumed)
+        if lane_err is not None: return None, lane_err
+        expected = [_expected_launch_model(rating, route_lane, disabled,
+                                           _registered_paid(routing, rating.get("group"), consumed.get("account")))
+                    for rating in matches]
+        if any(item is _LANE_LAUNCH_INVALID for item in expected): return None, "invalid_launch_model"
+        if (not matches and "launch_model" in consumed) or any(item != (("launch_model" in consumed), consumed.get("launch_model"))
+                                                              for item in expected):
             return None, "route_launch_model_mismatch"
         if any(route._rating_launch_unqualified(rating) for rating in matches):
             return None, "launch_model_unqualified"
