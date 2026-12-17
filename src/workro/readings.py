@@ -86,6 +86,13 @@ _WIN_7D_RE = re.compile(r"(?:^|·)\s*" + _WIN_7D_LABEL + r"(\d+(?:\.\d+)?)%", re
 _WIN_WEEKLY_SUBBUCKET_RE = re.compile(r"(?:^|·)\s*weekly\s*\([^)]*\)\s*:?\s+(\d+(?:\.\d+)?)%", re.I)
 _WIN_5H_SEG_RE = re.compile(r"^(?:5\s*hours?|5h)\s+(\S+)$", re.I)
 _WIN_7D_SEG_RE = re.compile(r"^" + _WIN_7D_LABEL + r"(\S+)(?:\s+used)?$", re.I)
+# Any segment headed by a standard window label (5h, 7d, weekly, 30d and their long forms), value optional.
+_STD_WIN_HEAD_RE = re.compile(
+    r"^(?P<label>5\s*hours?|5h|7\s*days?|7d|30\s*days?|30d"
+    r"|weekly(?:\s*\(\s*all\s+models\s*\))?|current\s+week\s*\(\s*all\s+models\s*\))"
+    r"(?P<rest>\s*:.*|\s.*)?$",
+    re.I,
+)
 _CLAUDE_PROBE_WEEK_ALL_HEAD_RE = re.compile(
     r"^Current\s+week\s*\(\s*all\s+models\s*\)\s*:\s*(?P<rest>.+)$",
     re.IGNORECASE,
@@ -584,7 +591,9 @@ def _infer_agy_family(group_name: str) -> str:
 
 def _pct_token(raw: str) -> Optional[Any]:
     text = (raw or "").strip()
-    return _parse_pct_number(text) if text.endswith("%") else None
+    val = _parse_pct_number(text) if text.endswith("%") else None
+    # NaN% slips past the range check in _parse_pct_number; it is not a percent.
+    return val if val is not None and math.isfinite(val) else None
 
 
 def _min_pct(pattern: re.Pattern, detail: str) -> Optional[Any]:
@@ -656,7 +665,7 @@ def _parse_agy_row(
 ) -> List[Dict[str, Any]]:
     group_windows: Dict[str, Dict[str, Optional[Any]]] = {}
     group_order: List[str] = []
-    group_zero, group_unparsed = set(), set()
+    group_zero, group_unparsed, valueless_groups = set(), set(), set()
     report_match, win_part = _agy_parts(detail)
     for seg in win_part.split("·"):
         piece = seg.strip()
@@ -674,6 +683,11 @@ def _parse_agy_row(
         tokens = rest.strip().split()
         if gname.strip() and len(tokens) >= 2:
             _note_agy_pct(group_windows, group_order, group_zero, group_unparsed, gname.strip(), tokens[-1])
+        elif gname.strip() and _STD_WIN_HEAD_RE.match(rest.strip()):
+            # A valueless group window marks only its own group's row; it never creates a row.
+            valueless_groups.add(gname.strip())
+    # A bare standard window (no group) belongs to every group row of this account.
+    std_unparsed = _has_unparsed_std_window(win_part)
     ok_groups: List[str] = []
     breakdown_states: Dict[str, str] = {}
     if report_match:
@@ -702,7 +716,8 @@ def _parse_agy_row(
         win = group_windows.get(gname, {"5h": None, "7d": None})
         w5, w7 = win.get("5h"), win.get("7d")
         complete = (
-            w5 is not None and w7 is not None and gname not in group_unparsed
+            w5 is not None and w7 is not None and not std_unparsed
+            and gname not in group_unparsed and gname not in valueless_groups
             and _agy_required_windows_present(req_windows, detail, group_windows, group_unparsed, gname)
         )
         gstate = _agy_group_state(
@@ -725,6 +740,30 @@ def _has_unparsable_window_segment(detail: str, key: str) -> bool:
         (m := pat.match(seg.strip())) is not None and _pct_token(m.group(1)) is None
         for seg in detail.split("·")
     )
+
+
+def _std_label_key(label: str) -> str:
+    low = label.strip().lower()
+    if low.startswith("5"):
+        return "5h"
+    return "30d" if low.startswith("30") else "7d"
+
+
+def _has_unparsed_std_window(detail: str, probed_keys: AbstractSet[str] = frozenset()) -> bool:
+    """True when a standard-label window segment carries no parsable percent (probe-supplied keys excepted)."""
+    for seg in detail.split("·"):
+        matched = _STD_WIN_HEAD_RE.match(seg.strip())
+        if not matched:
+            continue
+        value = (matched.group("rest") or "").strip().lstrip(":").strip()
+        if value.startswith("("):
+            continue  # per-model sub-bucket such as `weekly (Fable)`, not an account window
+        if _std_label_key(matched.group("label")) in probed_keys:
+            continue
+        tokens = value.split()
+        if not tokens or _pct_token(tokens[0]) is None:
+            return True
+    return False
 
 
 def _parse_cursor_models_pct(detail: str) -> Optional[Any]:
@@ -1092,7 +1131,12 @@ def _capacity_lane_row(
     if zero or eff_status in ("暂停", "余量低"):
         state = "exhausted"
     elif eff_status == "可用":
-        state = "enough" if _required_windows_satisfied(req_windows, detail, windows, probed_keys=probed_keys) else "unknown"
+        state = (
+            "enough"
+            if _required_windows_satisfied(req_windows, detail, windows, probed_keys=probed_keys)
+            and not _has_unparsed_std_window(detail, probed_keys)
+            else "unknown"
+        )
     else:
         state = "unknown"
     row = _make_account(
