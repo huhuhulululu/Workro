@@ -291,10 +291,48 @@ def _timestamps(events):
     return times
 
 
+def _stamp(event: Mapping[str, Any]) -> Optional[float]:
+    parsed = _parse_timestamp(event.get("timestamp"))
+    return parsed.timestamp() if parsed is not None else None
+
+def _closes(event: Mapping[str, Any], submit: Mapping[str, Any]) -> bool:
+    """Terminal receipt or worker_release for the same node, attempt and fence."""
+    if any(event.get(key) != submit.get(key) for key in ("node", "attempt", "fence")):
+        return False
+    kind, status, state, code = event.get("type"), event.get("status"), event.get("state"), event.get("exit_code")
+    if kind == "worker_release":
+        return status != "release_failed"
+    if kind != "receipt" or status == "backpressure" or "before_submit_point" in (status, state):
+        return False
+    failed_code = isinstance(code, int) and not isinstance(code, bool) and code != 0
+    return is_needs_human_receipt(event) or status in ("completed", "failed") or state == "failed" or failed_code
+
+def _peak(events: Sequence[Mapping[str, Any]], submits: Sequence[Mapping[str, Any]]) -> int:
+    """Max simultaneously open slots. Ends sort before starts at equal times; an unclosed
+    slot stays open through the run's last finite timestamp (inclusive)."""
+    stamps = [t for t in map(_stamp, events) if t is not None]
+    marks = []
+    for submit in submits:
+        start = _stamp(submit)
+        if start is None:
+            continue
+        closes = [t for t in (_stamp(e) for e in events if _closes(e, submit)) if t is not None and t >= start]
+        if not closes:
+            marks += [(start, 1, 1), (max(stamps), 2, -1)]
+        elif min(closes) > start:
+            marks += [(start, 1, 1), (min(closes), 0, -1)]
+    active = peak = 0
+    for _, _, step in sorted(marks):
+        active += step
+        peak = max(peak, active)
+    return peak
+
 def _summarize(run_id: str, events: Sequence[Mapping[str, Any]], snapshot: Any) -> Dict[str, Any]:
     writers: Dict[Tuple[str, str], int] = {}
     reviewers: Dict[Tuple[str, str], int] = {}
-    local_writers = local_reviewers = 0
+    local_writers = local_reviewers = off_writers = off_reviewers = 0
+    local_slots: List[Mapping[str, Any]] = []
+    off_slots: List[Mapping[str, Any]] = []
     for event in events:
         if event.get("type") != "submit":
             continue
@@ -310,6 +348,11 @@ def _summarize(run_id: str, events: Sequence[Mapping[str, Any]], snapshot: Any) 
         if place == "local":
             local_writers += role == "writer"
             local_reviewers += role == "reviewer"
+            local_slots.append(event)
+        elif place in _PLACEMENTS and place != "unknown":
+            off_writers += role == "writer"
+            off_reviewers += role == "reviewer"
+            off_slots.append(event)
     groups = lambda counts: [{"lane": lane, "placement": place, "count": counts[(lane, place)]} for lane, place in sorted(counts)]
     return {
         "run_id": run_id,
@@ -319,6 +362,10 @@ def _summarize(run_id: str, events: Sequence[Mapping[str, Any]], snapshot: Any) 
         "reviewers": groups(reviewers),
         "local_writers": local_writers,
         "local_reviewers": local_reviewers,
+        "off_machine_writers": off_writers,
+        "off_machine_reviewers": off_reviewers,
+        "peak_off_machine_concurrency": _peak(events, off_slots),
+        "peak_local_concurrency": _peak(events, local_slots),
         "rework_rounds": sum(1 for event in events if event.get("type") == "reject" and event.get("reason") == "review_rework"),
         "human_interrupts": sum(1 for event in events if _interrupt(event)),
         "prs_opened": sum(1 for event in events if event.get("type") == "pr_opened"),
@@ -393,6 +440,10 @@ def render_bench_report(
         lines.extend([
             f"local_writers: {row['local_writers']}",
             f"local_reviewers: {row['local_reviewers']}",
+            f"off_machine_writers: {row['off_machine_writers']}",
+            f"off_machine_reviewers: {row['off_machine_reviewers']}",
+            f"peak_off_machine_concurrency: {row['peak_off_machine_concurrency']}",
+            f"peak_local_concurrency: {row['peak_local_concurrency']}",
             f"rework_rounds: {row['rework_rounds']}",
             f"human_interrupts: {row['human_interrupts']}",
             f"prs_opened: {row['prs_opened']}",
