@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import re
@@ -9,6 +10,7 @@ import unittest
 
 from scripts.ci import changed_paths, select_pr_tests
 from tests.test_boundary import (
+    UBUNTU_PR_ALWAYS_ON_TARGETS,
     _collect_balanced_flow,
     _parse_matrix_block,
     _parse_yaml_flow_mapping,
@@ -19,7 +21,9 @@ from tests.test_boundary import (
 
 ROOT = Path(__file__).resolve().parents[1]
 SELECTOR = ROOT / "scripts/ci/select_pr_tests.py"
+CHANGED_PATHS_SCRIPT = ROOT / "scripts/ci/changed_paths.py"
 WORKFLOW = ROOT / ".github/workflows/ci.yml"
+LINUX_ONLY_CLASS = "tests/test_remote_dispatch.py::RunWaitProcessGroupTests"
 FIXED = (
     "tests/test_boundary.py",
     "tests/test_vendor_legacy_smoke.py::VendorLegacySmokeTests::"
@@ -657,3 +661,278 @@ python() {
             )
             with self.assertRaises(ValueError):
                 select_pr_tests.module_dependents(["../outside.py"], root)
+
+
+def _pytest_step_run(workflow_text):
+    marker = "      - name: Run pytest suite (fail on skip)\n"
+    parts = workflow_text.split(marker)
+    if len(parts) != 2:
+        raise AssertionError("expected exactly one Run pytest suite (fail on skip) step")
+    run_block = parts[1].split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
+    return textwrap.dedent(run_block)
+
+
+class TestWorkflowPRRunnerScope(unittest.TestCase):
+    """Execute the real ci.yml pull_request pytest step on macOS and Ubuntu runner modes."""
+
+    def setUp(self):
+        self.run_block = _pytest_step_run(WORKFLOW.read_text(encoding="utf-8"))
+
+    def _run_pr_step(
+        self,
+        *,
+        runner_os,
+        diff_paths=(),
+        changed_path_bytes=b"",
+        deselect_override=None,
+        skip_xml="",
+        cwd=ROOT,
+    ):
+        shim = textwrap.dedent("""
+            _record_call() {
+                "$TEST_PYTHON" -I -B -c 'import json, sys; open(sys.argv[1], "a", encoding="utf-8").write(json.dumps(sys.argv[2:]) + "\\n")' "$TEST_CALL_LOG" "$@"
+            }
+            git() {
+                cat "$TEST_GIT_DIFF_FILE"
+            }
+            python() {
+                if [[ "$1" == "scripts/ci/select_pr_tests.py" ]]; then
+                    shift
+                    _record_call select_pr_tests "$@"
+                    "$TEST_PYTHON" -I -B "$TEST_SELECTOR" "$@"
+                elif [[ "$1" == "scripts/ci/changed_paths.py" ]]; then
+                    shift
+                    _record_call changed_paths "$@"
+                    if [[ -n "${TEST_DESELECT_FILE:-}" ]]; then
+                        cat "$TEST_DESELECT_FILE"
+                    else
+                        "$TEST_PYTHON" -I -B "$TEST_CHANGED_PATHS" "$@"
+                    fi
+                elif [[ "$1" == "-m" && "$2" == "pytest" ]]; then
+                    shift 2
+                    _record_call pytest "$@"
+                    junit=""
+                    for arg in "$@"; do
+                        case "$arg" in
+                            --junitxml=*) junit="${arg#--junitxml=}" ;;
+                        esac
+                    done
+                    if [[ "$TEST_SKIP_XML" == "any" || ( -n "$TEST_SKIP_XML" && "$(basename "$junit")" == "$TEST_SKIP_XML" ) ]]; then
+                        printf '%s\\n' '<testsuite><testcase classname="c" name="t"><skipped type="pytest.skip"/></testcase></testsuite>' > "$junit"
+                    else
+                        printf '%s\\n' '<testsuite><testcase classname="c" name="t"/></testsuite>' > "$junit"
+                    fi
+                else
+                    "$TEST_PYTHON" -I -B "$@"
+                fi
+            }
+        """)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(os.path.realpath(tmp))
+            home = base / "home"
+            home.mkdir()
+            diff_file = base / "git-diff.bin"
+            diff_file.write_bytes(b"".join(os.fsencode(p) + b"\0" for p in diff_paths))
+            changed_file = base / "changed-path-tests"
+            changed_file.write_bytes(changed_path_bytes)
+            call_log = base / "calls.jsonl"
+            call_log.write_text("", encoding="utf-8")
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(home),
+                "TMPDIR": str(base),
+                "GITHUB_EVENT_NAME": "pull_request",
+                "RUNNER_OS": runner_os,
+                "PR_BASE_SHA": "fixture-base",
+                "CI_CHANGED_PATH_TESTS_LIST": str(changed_file),
+                "TEST_PYTHON": sys.executable,
+                "TEST_SELECTOR": str(SELECTOR),
+                "TEST_CHANGED_PATHS": str(CHANGED_PATHS_SCRIPT),
+                "TEST_GIT_DIFF_FILE": str(diff_file),
+                "TEST_CALL_LOG": str(call_log),
+                "TEST_SKIP_XML": skip_xml,
+            }
+            if deselect_override is not None:
+                deselect_file = base / "deselect.bin"
+                deselect_file.write_bytes(deselect_override)
+                env["TEST_DESELECT_FILE"] = str(deselect_file)
+
+            result = subprocess.run(
+                ["bash", "-c", shim + "\n" + self.run_block],
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            calls = [
+                json.loads(line)
+                for line in call_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        return result, calls
+
+    def test_macos_pr_skips_always_on_runs_parallel_with_deselect_and_serial_workro_run(self):
+        result, calls = self._run_pr_step(
+            runner_os="macOS",
+            diff_paths=[
+                "tests/test_remote_dispatch.py",
+                "tests/test_vm_adapter.py",
+                "tests/test_workro_run.py",
+            ],
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        select_calls = [c[1:] for c in calls if c[0] == "select_pr_tests"]
+        self.assertEqual(select_calls, [["--runner-os", "macOS"]])
+
+        changed_calls = [c[1:] for c in calls if c[0] == "changed_paths"]
+        self.assertEqual(changed_calls, [["--runner-os", "macOS", "--linux-only"]])
+
+        pytest_calls = [c[1:] for c in calls if c[0] == "pytest"]
+        self.assertEqual(len(pytest_calls), 2, pytest_calls)
+        parallel, serial = pytest_calls
+
+        self.assertEqual(parallel[:5], ["-n", "auto", "--dist", "loadfile", "-q"])
+        parallel_targets = [a for a in parallel[5:] if not a.startswith("-")]
+        self.assertEqual(parallel_targets, ["tests/test_remote_dispatch.py", "tests/test_vm_adapter.py"])
+        for fixed_target in UBUNTU_PR_ALWAYS_ON_TARGETS:
+            self.assertNotIn(fixed_target, parallel_targets)
+        self.assertIn(f"--deselect={LINUX_ONLY_CLASS}", parallel)
+        self.assertTrue(any(a.startswith("--junitxml=") and a.endswith("/parallel.xml") for a in parallel))
+
+        self.assertEqual(serial[0], "-q")
+        self.assertNotIn("-n", serial)
+        serial_targets = [a for a in serial[1:] if not a.startswith("-")]
+        self.assertEqual(serial_targets, ["tests/test_workro_run.py"])
+        self.assertIn(f"--deselect={LINUX_ONLY_CLASS}", serial)
+        self.assertTrue(any(a.startswith("--junitxml=") and a.endswith("/serial.xml") for a in serial))
+
+    def test_macos_pr_parallel_only_serial_only_and_empty_selection(self):
+        # 1) Parallel-only selection (no tests/test_workro_run.py)
+        result, calls = self._run_pr_step(
+            runner_os="macOS",
+            diff_paths=["tests/test_remote_dispatch.py"],
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        pytest_calls = [c[1:] for c in calls if c[0] == "pytest"]
+        self.assertEqual(len(pytest_calls), 1, pytest_calls)
+        self.assertEqual(pytest_calls[0][:5], ["-n", "auto", "--dist", "loadfile", "-q"])
+        self.assertEqual(
+            [a for a in pytest_calls[0][5:] if not a.startswith("-")],
+            ["tests/test_remote_dispatch.py"],
+        )
+        self.assertIn(f"--deselect={LINUX_ONLY_CLASS}", pytest_calls[0])
+
+        # 2) Serial-only selection (only tests/test_workro_run.py)
+        result, calls = self._run_pr_step(
+            runner_os="macOS",
+            diff_paths=["tests/test_workro_run.py"],
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        pytest_calls = [c[1:] for c in calls if c[0] == "pytest"]
+        self.assertEqual(len(pytest_calls), 1, pytest_calls)
+        self.assertEqual(pytest_calls[0][0], "-q")
+        self.assertNotIn("-n", pytest_calls[0])
+        self.assertEqual(
+            [a for a in pytest_calls[0][1:] if not a.startswith("-")],
+            ["tests/test_workro_run.py"],
+        )
+        self.assertIn(f"--deselect={LINUX_ONLY_CLASS}", pytest_calls[0])
+
+        # 3) Empty macOS selection (no platform-sensitive paths changed) exits 0 cleanly
+        result, calls = self._run_pr_step(
+            runner_os="macOS",
+            diff_paths=["README.md"],
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("No selected PR tests require macOS.", result.stdout)
+        self.assertEqual([c[0] for c in calls], ["select_pr_tests"])
+        self.assertEqual(calls[0][1:], ["--runner-os", "macOS"])
+
+        # Negative contrast: passing the Ubuntu always-on list on macOS would NOT be empty.
+        with_fixed = run_selector(["README.md"], fixed=UBUNTU_PR_ALWAYS_ON_TARGETS, runner_os="macOS")
+        self.assertEqual(with_fixed.returncode, 0, os.fsdecode(with_fixed.stderr))
+        leaked = set(os.fsdecode(with_fixed.stdout).split("\0")) - {""}
+        self.assertTrue(
+            {"tests/test_boundary.py", "tests/test_cli.py"} <= leaked,
+            f"expected platform-sensitive always-on targets when fixed list is passed: {leaked}",
+        )
+
+    def test_ubuntu_pr_keeps_always_on_list_and_unchanged_pytest_command(self):
+        result, calls = self._run_pr_step(
+            runner_os="Linux",
+            diff_paths=["tests/test_readings.py"],
+            changed_path_bytes=b"tests/test_route_scenarios.py\0",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        select_calls = [c[1:] for c in calls if c[0] == "select_pr_tests"]
+        self.assertEqual(select_calls, [["--runner-os", "Linux", *UBUNTU_PR_ALWAYS_ON_TARGETS]])
+
+        changed_calls = [c[1:] for c in calls if c[0] == "changed_paths"]
+        self.assertEqual(changed_calls, [])
+
+        pytest_calls = [c[1:] for c in calls if c[0] == "pytest"]
+        self.assertEqual(len(pytest_calls), 1, pytest_calls)
+        cmd = pytest_calls[0]
+        self.assertEqual(cmd[:2], ["-q", "--durations=10"])
+        self.assertTrue(cmd[2].startswith("--junitxml=") and cmd[2].endswith("/pr.xml"), cmd)
+        self.assertEqual(
+            cmd[3:],
+            [*UBUNTU_PR_ALWAYS_ON_TARGETS, "tests/test_readings.py", "tests/test_route_scenarios.py"],
+        )
+        self.assertFalse(any(a.startswith("--deselect") or a == "-n" for a in cmd), cmd)
+
+    def test_pr_zero_skip_guard_applies_to_macos_and_ubuntu(self):
+        for runner_os, diff_paths, skip_xml in (
+            ("Linux", ["tests/test_readings.py"], "any"),
+            ("macOS", ["tests/test_remote_dispatch.py"], "any"),
+            ("macOS", ["tests/test_remote_dispatch.py", "tests/test_workro_run.py"], "serial.xml"),
+        ):
+            with self.subTest(runner_os=runner_os, skip_xml=skip_xml):
+                result, _ = self._run_pr_step(
+                    runner_os=runner_os,
+                    diff_paths=diff_paths,
+                    skip_xml=skip_xml,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("CI FAIL: skipped tests are forbidden", result.stdout + result.stderr)
+
+    def test_macos_pr_empty_and_malformed_deselect_and_bad_target(self):
+        # Empty deselect list must succeed cleanly under set -euo pipefail (bash 3.2 safe).
+        ok_res, ok_calls = self._run_pr_step(
+            runner_os="macOS",
+            diff_paths=["tests/test_vm_adapter.py"],
+            deselect_override=b"",
+        )
+        self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+        pytest_calls = [c[1:] for c in ok_calls if c[0] == "pytest"]
+        self.assertEqual(len(pytest_calls), 1, pytest_calls)
+        self.assertFalse(any(a.startswith("--deselect") for a in pytest_calls[0]), pytest_calls[0])
+
+        # Unterminated deselect record fails closed.
+        unterm_res, _ = self._run_pr_step(
+            runner_os="macOS",
+            diff_paths=["tests/test_vm_adapter.py"],
+            deselect_override=b"tests/test_remote_dispatch.py::RunWaitProcessGroupTests",
+        )
+        self.assertNotEqual(unterm_res.returncode, 0)
+        self.assertIn("unterminated record in macOS deselect list", unterm_res.stderr)
+
+        # Leading-dash deselect record fails closed.
+        dash_deselect_res, _ = self._run_pr_step(
+            runner_os="macOS",
+            diff_paths=["tests/test_vm_adapter.py"],
+            deselect_override=b"-k\0",
+        )
+        self.assertNotEqual(dash_deselect_res.returncode, 0)
+        self.assertIn("invalid macOS deselect record", dash_deselect_res.stderr)
+
+        # Leading-dash target record in PR list fails closed on macOS.
+        bad_target_res, _ = self._run_pr_step(
+            runner_os="macOS",
+            diff_paths=[],
+            changed_path_bytes=b"-k\0",
+        )
+        self.assertNotEqual(bad_target_res.returncode, 0)
+        self.assertIn("invalid macOS target record", bad_target_res.stderr)

@@ -1469,6 +1469,111 @@ def _has_macos_py39_matrix(text: str) -> bool:
     return False
 
 
+UBUNTU_PR_ALWAYS_ON_TARGETS: Tuple[str, ...] = (
+    "tests/test_deploy_gate.py",
+    "tests/test_boundary.py",
+    "tests/test_gates.py",
+    "tests/test_vendor_legacy_smoke.py::VendorLegacySmokeTests::test_d_manifest_matches_vendored_files_bijection",
+    "tests/test_policy.py",
+    "tests/test_accept_policy.py",
+    "tests/test_route.py",
+    "tests/test_route_lanes_invalid.py",
+    "tests/test_lane_caps.py",
+    "tests/test_readme_paths.py",
+    "tests/test_docs_cli.py",
+    "tests/test_cli.py",
+)
+
+
+def _check_ci_pr_macos_scope(workflow_text: str) -> List[str]:
+    """Pin the pull_request macOS scoping and Ubuntu always-on list in ci.yml."""
+    code_text = "\n".join(
+        line for line in workflow_text.splitlines() if not line.lstrip().startswith("#")
+    )
+    pr_marker = 'if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then'
+    macos_marker = 'elif [[ "$RUNNER_OS" == macOS ]]; then'
+    pr_start = code_text.find(pr_marker)
+    macos_start = code_text.find(macos_marker)
+    if pr_start < 0 or macos_start < 0 or pr_start >= macos_start:
+        return ["ci.yml missing pull_request / macOS pytest branch structure"]
+
+    pr_branch = code_text[pr_start:macos_start]
+    violations: List[str] = []
+
+    changed_idx = pr_branch.find('if [[ -n "$changed_path_tests_file" ]]; then')
+    if changed_idx < 0:
+        violations.append("ci.yml pull_request branch missing changed_path_tests_file handling")
+        selector_section = ""
+    else:
+        selector_section = pr_branch[:changed_idx]
+
+    selector_match = re.search(
+        r'(?ms)^(\s*)if \[\[ "\$RUNNER_OS" == macOS \]\]; then\n(.*?)^\1else\n(.*?)^\1fi\b',
+        selector_section,
+    )
+    if not selector_match:
+        violations.append(
+            "ci.yml pull_request selector must split macOS (no always-on list) from Ubuntu (always-on list)"
+        )
+    else:
+        macos_select, ubuntu_select = selector_match.group(2), selector_match.group(3)
+        if 'python scripts/ci/select_pr_tests.py --runner-os "$RUNNER_OS" > "$reports/pr-tests"' not in macos_select:
+            violations.append(
+                "ci.yml macOS pull_request branch must call select_pr_tests.py without fixed always-on targets"
+            )
+        leaked_always_on = [t for t in UBUNTU_PR_ALWAYS_ON_TARGETS if t in macos_select]
+        if leaked_always_on:
+            violations.append(
+                "ci.yml macOS pull_request branch must not pass always-on list: "
+                + ", ".join(leaked_always_on)
+            )
+        if 'python scripts/ci/select_pr_tests.py --runner-os "$RUNNER_OS"' not in ubuntu_select:
+            violations.append("ci.yml Ubuntu pull_request branch must call select_pr_tests.py")
+        missing_always_on = [t for t in UBUNTU_PR_ALWAYS_ON_TARGETS if t not in ubuntu_select]
+        if missing_always_on:
+            violations.append(
+                "ci.yml Ubuntu pull_request branch missing always-on targets: "
+                + ", ".join(missing_always_on)
+            )
+
+    if "No selected PR tests require macOS." not in pr_branch:
+        violations.append("ci.yml macOS pull_request branch must keep empty-selection exit message")
+
+    empty_pr_idx = pr_branch.find('if [[ ${#pr_tests[@]} -eq 0 ]]; then')
+    if empty_pr_idx < 0:
+        violations.append("ci.yml pull_request branch missing empty pr_tests guard")
+        exec_section = ""
+    else:
+        exec_section = pr_branch[empty_pr_idx:]
+
+    exec_match = re.search(
+        r'(?ms)^(\s*)if \[\[ "\$RUNNER_OS" == macOS \]\]; then\n(.*?)^\1else\n(.*?)^\1fi\b',
+        exec_section,
+    )
+    if not exec_match:
+        violations.append(
+            "ci.yml pull_request pytest execution must split macOS parallel/deselect from Ubuntu serial"
+        )
+    else:
+        macos_exec, ubuntu_exec = exec_match.group(2), exec_match.group(3)
+        for token in (
+            "python scripts/ci/changed_paths.py --runner-os macOS --linux-only",
+            'python -m pytest -n auto --dist loadfile -q "${macos_parallel[@]}"',
+            "tests/test_workro_run.py",
+            'python -m pytest -q "${macos_serial[@]}"',
+            '${macos_deselect[@]+"${macos_deselect[@]}"}',
+        ):
+            if token not in macos_exec:
+                violations.append(f"ci.yml macOS pull_request execution missing: {token}")
+        ubuntu_pytest_cmd = 'python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" "${pr_tests[@]}"'
+        if ubuntu_pytest_cmd not in ubuntu_exec:
+            violations.append("ci.yml Ubuntu pull_request execution must keep unchanged pytest command")
+        if "--deselect" in ubuntu_exec or "-n auto" in ubuntu_exec:
+            violations.append("ci.yml Ubuntu pull_request execution must not alter pytest flags")
+
+    return violations
+
+
 def check_ci_workflow(repo_root: Path) -> List[str]:
     """Verify .github/workflows/ci.yml uses GitHub-hosted runners (no self-hosted), no apt, and fail-on-skip."""
     path = repo_root / ".github" / "workflows" / "ci.yml"
@@ -1520,6 +1625,8 @@ def check_ci_workflow(repo_root: Path) -> List[str]:
 
     if 'skip.get("type") != "pytest.xfail"' not in non_comment_text:
         violations.append("ci.yml must fail when any test is skipped")
+
+    violations.extend(_check_ci_pr_macos_scope(text))
 
     return violations
 
@@ -2140,6 +2247,66 @@ class TestBoundaryRulesNegative(unittest.TestCase):
                         self.assertEqual([], hits)
                     else:
                         self.assertFalse(any("3.12 only" in h for h in hits), hits)
+
+    def test_negative_ci_pr_macos_scope_pin(self) -> None:
+        workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        with temp_repo(realpath=True) as root:
+            self._write(root, ".github/workflows/ci.yml", workflow)
+            self.assertEqual([], check_ci_workflow(root))
+
+        mutations = (
+            (
+                "macos_passes_always_on",
+                workflow.replace(
+                    'python scripts/ci/select_pr_tests.py --runner-os "$RUNNER_OS" > "$reports/pr-tests"',
+                    'python scripts/ci/select_pr_tests.py --runner-os "$RUNNER_OS" tests/test_boundary.py > "$reports/pr-tests"',
+                    1,
+                ),
+                "must not pass always-on list",
+            ),
+            (
+                "ubuntu_drops_always_on_target",
+                workflow.replace("tests/test_cli.py > \"$reports/pr-tests\"", "> \"$reports/pr-tests\"", 1),
+                "missing always-on targets",
+            ),
+            (
+                "macos_pr_drops_linux_only_deselect",
+                workflow.replace(
+                    'python scripts/ci/changed_paths.py --runner-os macOS --linux-only < /dev/null > "$reports/macos-deselect"',
+                    ': > "$reports/macos-deselect"',
+                    1,
+                ),
+                "scripts/ci/changed_paths.py --runner-os macOS --linux-only",
+            ),
+            (
+                "macos_pr_drops_parallel_xdist",
+                workflow.replace(
+                    'python -m pytest -n auto --dist loadfile -q "${macos_parallel[@]}"',
+                    'python -m pytest -q "${macos_parallel[@]}"',
+                    1,
+                ),
+                "-n auto --dist loadfile",
+            ),
+            (
+                "ubuntu_pr_changes_pytest_cmd",
+                workflow.replace(
+                    'python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" "${pr_tests[@]}"',
+                    'python -m pytest -n auto -q --junitxml="$reports/pr.xml" "${pr_tests[@]}"',
+                    1,
+                ),
+                "unchanged pytest command",
+            ),
+        )
+        for label, mutated, expected_substring in mutations:
+            with self.subTest(mutation=label):
+                self.assertNotEqual(mutated, workflow, f"mutation {label} did not alter ci.yml")
+                with temp_repo(realpath=True) as root:
+                    self._write(root, ".github/workflows/ci.yml", mutated)
+                    hits = check_ci_workflow(root)
+                    self.assertTrue(
+                        any(expected_substring in h for h in hits),
+                        f"{label}: expected {expected_substring!r} in {hits}",
+                    )
 
 
 if __name__ == "__main__":
