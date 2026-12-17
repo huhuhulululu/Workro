@@ -104,8 +104,17 @@ def _family_error_code(events, writer_id):
 def _collect_row(node_id, status, outcome, collected, reason, source=None, retryable=None):
     keys = ("task_id", "terminal", "branch", "commit", "exit_code", "reason")
     if source is None: vals = (None, None, None, None, None, reason)
-    else: vals = (source.task_id, source.terminal, source.branch, source.commit, source.exit_code, source.reason)
+    else: vals = (source.task_id, getattr(source, "terminal", getattr(source, "dispatch_id", None)), source.branch, source.commit, source.exit_code, source.reason)
     row = {"collected": collected, "status": status, "outcome": outcome, "node_id": node_id, **dict(zip(keys, vals))}
+    if isinstance(source, cursor_cloud.CloudReviewCollectResult):
+        row["verdict"] = source.verdict
+        row["approved"] = source.approved
+        if source.findings is not None:
+            row["findings"] = list(source.findings)
+        if source.detail is not None:
+            row["detail"] = source.detail
+        if source.report_path is not None:
+            row["report_path"] = source.report_path
     return {"retryable": retryable, **row} if retryable is not None else row
 
 
@@ -1725,11 +1734,17 @@ def main(argv=None, runner=None, gateway_runner=None):
                 return _emit_result(1, _collect_row(args.node_id, "failed", "refused", False, err or "not_submitted"))
             cmd_runner = workro_dispatch.adapt_command_runner(runner)
             cloud_placement = placement in cursor_cloud._CLOUD_ROWS
-            if cloud_placement:
+            cloud_review = placement == "claude_cloud" and execution.node_type == "review"
+            if cloud_review:
+                cres = cursor_cloud.collect_cursor_cloud_review(execution, ledger=ledger, placement=placement, git_runner=cmd_runner)
+                status = "completed" if cres.outcome in ("approve", "reject") and cres.commit else "failed"
+            elif cloud_placement:
                 owned = (_find_node_context(events, ledger, args.node_id)[1] or {}).get("owned_files")
                 cres = cursor_cloud.collect_cursor_cloud(execution, ledger=ledger, placement=placement, git_runner=cmd_runner, owned_files=owned)
-            else: cres = remote_dispatch.collect_remote(execution, ledger=ledger, placement=placement, runner=cmd_runner, git_runner=cmd_runner)
-            status = "completed" if cres.outcome == "pushed" and cres.commit else ("needs_human" if cres.outcome == "needs_human" else "failed")
+                status = "completed" if cres.outcome == "pushed" and cres.commit else ("needs_human" if cres.outcome == "needs_human" else "failed")
+            else:
+                cres = remote_dispatch.collect_remote(execution, ledger=ledger, placement=placement, runner=cmd_runner, git_runner=cmd_runner)
+                status = "completed" if cres.outcome == "pushed" and cres.commit else ("needs_human" if cres.outcome == "needs_human" else "failed")
             post_events = ledger.read_events()
             has_unknown = any(ev.get("type") == "unknown_submitted" and ev.get("node") == args.node_id for ev in post_events)
             is_orca = remote_dispatch._uses_orca_remote(execution.agent, placement)
