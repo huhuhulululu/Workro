@@ -56,63 +56,131 @@ def strip_urls_from_text(text: str) -> Tuple[str, int]:
 
 
 def strip_urls_from_value(value: Any) -> Tuple[Any, int]:
-    """Recursively strip http/https URLs from JSON-like values and dict keys."""
+    """Iteratively strip http/https URLs from JSON-like values and dict keys."""
     if isinstance(value, str):
         return strip_urls_from_text(value)
-    if isinstance(value, Mapping):
-        total = 0
-        cleaned_dict: Dict[str, Any] = {}
-        for raw_key, raw_item in value.items():
-            key_str = raw_key if isinstance(raw_key, str) else str(raw_key)
-            clean_key, key_count = strip_urls_from_text(key_str)
-            clean_item, item_count = strip_urls_from_value(raw_item)
-            total += key_count + item_count
-            if clean_key in cleaned_dict:
-                suffix = 2
-                while f"{clean_key}#{suffix}" in cleaned_dict:
-                    suffix += 1
-                clean_key = f"{clean_key}#{suffix}"
-            cleaned_dict[clean_key] = clean_item
-        return cleaned_dict, total
-    if isinstance(value, (list, tuple)):
-        total = 0
-        cleaned_items: List[Any] = []
-        for item in value:
-            clean_item, item_count = strip_urls_from_value(item)
-            total += item_count
-            cleaned_items.append(clean_item)
-        return cleaned_items, total
-    return value, 0
+    if not isinstance(value, (Mapping, list, tuple)):
+        return value, 0
+
+    total = 0
+    root_holder: List[Any] = [None]
+    stack: List[Tuple[Any, Any, Any]] = [(root_holder, 0, value)]
+    while stack:
+        container, key, current = stack.pop()
+        if isinstance(current, str):
+            cleaned_str, count = strip_urls_from_text(current)
+            total += count
+            container[key] = cleaned_str
+        elif isinstance(current, Mapping):
+            cleaned_dict: Dict[str, Any] = {}
+            container[key] = cleaned_dict
+            items_to_push: List[Tuple[Dict[str, Any], str, Any]] = []
+            for raw_key, raw_item in current.items():
+                key_str = raw_key if isinstance(raw_key, str) else str(raw_key)
+                clean_key, key_count = strip_urls_from_text(key_str)
+                total += key_count
+                if clean_key in cleaned_dict:
+                    suffix = 2
+                    while f"{clean_key}#{suffix}" in cleaned_dict:
+                        suffix += 1
+                    clean_key = f"{clean_key}#{suffix}"
+                cleaned_dict[clean_key] = None
+                items_to_push.append((cleaned_dict, clean_key, raw_item))
+            for task in reversed(items_to_push):
+                stack.append(task)
+        elif isinstance(current, (list, tuple)):
+            cleaned_list: List[Any] = [None] * len(current)
+            container[key] = cleaned_list
+            for idx in range(len(current) - 1, -1, -1):
+                stack.append((cleaned_list, idx, current[idx]))
+        else:
+            container[key] = current
+    return root_holder[0], total
 
 
 def contains_http_url(value: Any) -> bool:
     """Return True if any string or mapping key inside ``value`` has an http/https URL."""
-    if isinstance(value, str):
-        return _HTTP_URL_RE.search(value) is not None
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            if contains_http_url(str(key)) or contains_http_url(item):
+    stack: List[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if _HTTP_URL_RE.search(current) is not None:
                 return True
-        return False
-    if isinstance(value, (list, tuple)):
-        return any(contains_http_url(item) for item in value)
+        elif isinstance(current, Mapping):
+            for key, item in current.items():
+                key_str = key if isinstance(key, str) else str(key)
+                if _HTTP_URL_RE.search(key_str) is not None:
+                    return True
+                stack.append(item)
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
     return False
 
 
 def _freeze_value(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_value(item) for item in value)
-    return value
+    if not isinstance(value, (Mapping, list, tuple)):
+        return value
+    work: List[Tuple[str, Any]] = [("enter", value)]
+    results: List[Any] = []
+    while work:
+        action, payload = work.pop()
+        if action == "enter":
+            if isinstance(payload, Mapping):
+                keys = tuple(payload.keys())
+                values = tuple(payload.values())
+                work.append(("exit_map", keys))
+                for item in reversed(values):
+                    work.append(("enter", item))
+            elif isinstance(payload, (list, tuple)):
+                work.append(("exit_seq", len(payload)))
+                for item in reversed(payload):
+                    work.append(("enter", item))
+            else:
+                results.append(payload)
+        elif action == "exit_map":
+            keys = payload
+            count = len(keys)
+            if count:
+                vals = results[-count:]
+                del results[-count:]
+                frozen_dict = dict(zip(keys, vals))
+            else:
+                frozen_dict = {}
+            results.append(MappingProxyType(frozen_dict))
+        else:
+            count = payload
+            if count:
+                items = tuple(results[-count:])
+                del results[-count:]
+            else:
+                items = ()
+            results.append(items)
+    return results[0]
 
 
 def _thaw_value(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {k: _thaw_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_thaw_value(item) for item in value]
-    return value
+    if not isinstance(value, (Mapping, list, tuple)):
+        return value
+    root_holder: List[Any] = [None]
+    stack: List[Tuple[Any, Any, Any]] = [(root_holder, 0, value)]
+    while stack:
+        container, key, current = stack.pop()
+        if isinstance(current, Mapping):
+            thawed_dict: Dict[Any, Any] = {}
+            container[key] = thawed_dict
+            items = list(current.items())
+            for k, _v in items:
+                thawed_dict[k] = None
+            for k, v in reversed(items):
+                stack.append((thawed_dict, k, v))
+        elif isinstance(current, (list, tuple)):
+            thawed_list: List[Any] = [None] * len(current)
+            container[key] = thawed_list
+            for idx in range(len(current) - 1, -1, -1):
+                stack.append((thawed_list, idx, current[idx]))
+        else:
+            container[key] = current
+    return root_holder[0]
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -262,8 +330,16 @@ def validate_runner_path(
     path_str = _coerce_path_str(raw_path)
     if path_str is None:
         return None, "runner_missing"
+    if os.path.isabs(path_str):
+        resolved_path = path_str
+    else:
+        try:
+            caller_cwd = os.getcwd()
+        except OSError:
+            return None, "runner_unreadable"
+        resolved_path = os.path.join(caller_cwd, path_str)
     try:
-        st = os.stat(path_str, follow_symlinks=False)
+        st = os.stat(resolved_path, follow_symlinks=False)
     except (FileNotFoundError, NotADirectoryError):
         return None, "runner_missing"
     except OSError:
@@ -274,9 +350,9 @@ def validate_runner_path(
         return None, "runner_not_regular_file"
     if st.st_mode & stat.S_IWOTH:
         return None, "runner_world_writable"
-    if not (st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)) or not os.access(path_str, os.X_OK):
+    if not (st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)) or not os.access(resolved_path, os.X_OK):
         return None, "runner_not_executable"
-    return path_str, None
+    return resolved_path, None
 
 
 def validate_api_key_path(api_key_path: Union[str, os.PathLike[str], None]) -> Optional[str]:
@@ -355,13 +431,44 @@ def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
-def _parse_last_json_summary(stdout: str) -> Optional[Dict[str, Any]]:
-    last_line: Optional[str] = None
-    for line in reversed(stdout.splitlines()):
-        stripped = line.strip()
+def _extract_last_nonempty_line_bytes(out_b: bytes) -> Optional[bytes]:
+    """Return the last non-empty LF/CRLF-delimited line from stdout bytes."""
+    if not out_b:
+        return None
+    end = len(out_b)
+    while end > 0:
+        nl = out_b.rfind(b"\n", 0, end)
+        start = nl + 1
+        line = out_b[start:end]
+        if line.endswith(b"\r"):
+            line = line[:-1]
+        stripped = line.strip(b" \t")
         if stripped:
-            last_line = stripped
-            break
+            return stripped
+        end = nl if nl >= 0 else 0
+    return None
+
+
+def _extract_last_nonempty_line_str(stdout: str) -> Optional[str]:
+    """Return the last non-empty LF/CRLF-delimited line without splitting on Unicode separators."""
+    if not stdout:
+        return None
+    end = len(stdout)
+    while end > 0:
+        nl = stdout.rfind("\n", 0, end)
+        start = nl + 1
+        line = stdout[start:end]
+        if line.endswith("\r"):
+            line = line[:-1]
+        stripped = line.strip(" \t")
+        if stripped:
+            return stripped
+        end = nl if nl >= 0 else 0
+    return None
+
+
+def _parse_last_json_summary(stdout: str) -> Optional[Dict[str, Any]]:
+    last_line = _extract_last_nonempty_line_str(stdout)
     if last_line is None:
         return None
     try:
@@ -525,7 +632,9 @@ def run_mobile_acceptance(
             timed_out=True,
         )
 
-    if out_b and len(out_b) > MAX_OUTPUT_BYTES:
-        out_b = out_b[-MAX_OUTPUT_BYTES:]
-    stdout = out_b.decode("utf-8", errors="replace") if out_b else ""
+    last_line_b = _extract_last_nonempty_line_bytes(out_b) if out_b else None
+    if last_line_b is None or len(last_line_b) > MAX_OUTPUT_BYTES:
+        stdout = ""
+    else:
+        stdout = last_line_b.decode("utf-8", errors="replace")
     return _build_result_from_run(proc.returncode, stdout)

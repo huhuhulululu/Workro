@@ -14,6 +14,7 @@
 2. **执行参数**：`timeout_s` 必须为有限正数且不超过上限（默认 300 秒，上限 3600 秒），`runner_args` 必须为不含空字节的字符串序列。
 3. **运行脚本路径（`runner_path` 或 `WORKRO_AUTOSANA_RUNNER`）**：
    - 优先使用显式 `runner_path`，未提供时读取 `WORKRO_AUTOSANA_RUNNER`；
+   - 相对路径会在校验前相对调用方当前工作目录解析为绝对路径再传入子进程，避免受 `cwd` 或 `PATH` 劫持而执行未校验文件；
    - 必须存在、为普通可执行文件，不得为符号链接，且不得全局可写（world-writable）。
 4. **API 密钥文件（`api_key_path`）**：
    - 仅通过 `os.stat(..., follow_symlinks=False)` 检查文件存在、为普通文件（非符号链接）且权限严格为 `0600`；
@@ -23,7 +24,7 @@
 
 适配器以参数列表形式调用外部脚本，固定 `shell=False`，并在独立进程组内施加有限超时（超时后终止进程组并返回 `reason="runner_timeout"`、`timed_out=True`）。
 
-脚本需在最后一个非空标准输出行打印单个 JSON 摘要对象（如 `verdict`、`passed`、`failed`、`error`、`actions`、`run_status`）。仅当退出码为 `0` 且摘要满足 `verdict == "pass"`、`failed == 0`、`error == 0` 时返回 `passed=True`；**任何非零退出码均绝不视为通过**。
+脚本需在最后一个非空标准输出行（按 `\n`/`\r\n` 分行，保留字符串内合法 JSON Unicode 字符，不对末行中途截断）打印单个 JSON 摘要对象（如 `verdict`、`passed`、`failed`、`error`、`actions`、`run_status`）。仅当退出码为 `0` 且摘要满足 `verdict == "pass"`、`failed == 0`、`error == 0` 时返回 `passed=True`；**任何非零退出码均绝不视为通过**。
 
 | 场景 / 退出码 | `passed` | `reason` |
 | --- | --- | --- |

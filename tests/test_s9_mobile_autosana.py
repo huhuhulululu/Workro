@@ -17,6 +17,7 @@ from unittest import mock
 
 from workro.mobile_autosana import (
     EXIT_CODE_REASONS,
+    MAX_OUTPUT_BYTES,
     MAX_TIMEOUT_S,
     MobileAcceptResult,
     RUNNER_ENV_VAR,
@@ -706,6 +707,355 @@ class TestMobileAutosana(unittest.TestCase):
                     runner_path=stub,
                     runner_args=bad_args,  # type: ignore[arg-type]
                 )
+
+    def _write_raw_stdout_stub(
+        self,
+        dest: Path,
+        *,
+        stdout_bytes: bytes,
+        exit_code: int = 0,
+        mode: int = 0o700,
+        touch_marker: Optional[Path] = None,
+    ) -> Path:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        payload_file = dest.parent / f".{dest.name}.stdout.bin"
+        payload_file.write_bytes(stdout_bytes)
+        py_script = dest.parent / f".{dest.name}.py"
+        marker_code = (
+            f"Path({str(touch_marker)!r}).write_text('ran\\n', encoding='utf-8')\n"
+            if touch_marker is not None
+            else ""
+        )
+        py_script.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"{marker_code}"
+            f"sys.stdout.buffer.write(Path({str(payload_file)!r}).read_bytes())\n"
+            "sys.stdout.buffer.flush()\n"
+            f"sys.exit({int(exit_code)})\n",
+            encoding="utf-8",
+        )
+        dest.write_text(
+            "#!/bin/sh\n"
+            f"exec {shlex.quote(sys.executable)} -I -B {shlex.quote(str(py_script))} \"$@\"\n",
+            encoding="utf-8",
+        )
+        os.chmod(dest, mode)
+        return dest
+
+    def test_relative_runner_executes_validated_file_not_cwd_or_path_shadow(self) -> None:
+        pass_bytes = json.dumps({"verdict": "pass", "failed": 0, "error": 0}).encode("utf-8") + b"\n"
+
+        # Case 1: ./runner with cwd=child must run caller's 0700 runner (exit 1),
+        # not child/runner (mode 0777, exit 4).
+        dir_caller = self.tmp_dir / "caller_cwd"
+        dir_child = dir_caller / "child"
+        dir_caller.mkdir()
+        dir_child.mkdir()
+        child_marker = self.tmp_dir / "child-ww-ran"
+        self._write_raw_stdout_stub(dir_caller / "runner", stdout_bytes=b"", exit_code=1, mode=0o700)
+        self._write_raw_stdout_stub(
+            dir_child / "runner",
+            stdout_bytes=b"",
+            exit_code=4,
+            mode=0o777,
+            touch_marker=child_marker,
+        )
+
+        # Case 2: sub/run.sh with cwd=dir_d must run dir_c/sub/run.sh (exit 9),
+        # not dir_d/sub/run.sh (symlink to a passing runner).
+        dir_c = self.tmp_dir / "dir_c"
+        dir_d = self.tmp_dir / "dir_d"
+        (dir_c / "sub").mkdir(parents=True)
+        (dir_d / "sub").mkdir(parents=True)
+        symlink_marker = self.tmp_dir / "symlink-target-ran"
+        symlink_target = self._write_raw_stdout_stub(
+            self.tmp_dir / "symlink-pass-target.sh",
+            stdout_bytes=pass_bytes,
+            exit_code=0,
+            mode=0o700,
+            touch_marker=symlink_marker,
+        )
+        self._write_raw_stdout_stub(dir_c / "sub" / "run.sh", stdout_bytes=b"SAFE\n", exit_code=9, mode=0o700)
+        os.symlink(symlink_target, dir_d / "sub" / "run.sh")
+
+        # Case 3: bare runner_path with PATH listing dir_b first must run dir_a/autosana-run.sh (exit 9),
+        # not dir_b/autosana-run.sh (mode 0777 passing runner).
+        dir_a = self.tmp_dir / "dir_a"
+        dir_b = self.tmp_dir / "dir_b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        path_shadow_marker = self.tmp_dir / "path-shadow-ran"
+        self._write_raw_stdout_stub(dir_a / "autosana-run.sh", stdout_bytes=b"", exit_code=9, mode=0o700)
+        self._write_raw_stdout_stub(
+            dir_b / "autosana-run.sh",
+            stdout_bytes=pass_bytes,
+            exit_code=0,
+            mode=0o777,
+            touch_marker=path_shadow_marker,
+        )
+        shadow_env = dict(self.base_env)
+        shadow_env["PATH"] = f"{dir_b}{os.pathsep}{self.base_env['PATH']}"
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(dir_caller)
+            res_cwd = run_mobile_acceptance(
+                self.valid_policy,
+                self.key_file,
+                runner_path="./runner",
+                cwd="child",
+                timeout_s=10.0,
+                env=self.base_env,
+            )
+            self.assertFalse(res_cwd.passed)
+            self.assertEqual(res_cwd.exit_code, 1)
+            self.assertEqual(res_cwd.reason, "flow_failed")
+            self.assertFalse(child_marker.exists())
+
+            path_child_env = dict(self.base_env)
+            path_child_env["PATH"] = f"{dir_child}{os.pathsep}{self.base_env['PATH']}"
+            res_bare_child = run_mobile_acceptance(
+                self.valid_policy,
+                self.key_file,
+                runner_path="runner",
+                timeout_s=10.0,
+                env=path_child_env,
+            )
+            self.assertFalse(res_bare_child.passed)
+            self.assertEqual(res_bare_child.exit_code, 1)
+            self.assertEqual(res_bare_child.reason, "flow_failed")
+            self.assertFalse(child_marker.exists())
+
+            os.chdir(dir_c)
+            res_symlink_cwd = run_mobile_acceptance(
+                self.valid_policy,
+                self.key_file,
+                runner_path="sub/run.sh",
+                cwd=dir_d,
+                timeout_s=10.0,
+                env=self.base_env,
+            )
+            self.assertFalse(res_symlink_cwd.passed)
+            self.assertEqual(res_symlink_cwd.exit_code, 9)
+            self.assertEqual(res_symlink_cwd.reason, "unknown_exit_code")
+            self.assertFalse(symlink_marker.exists())
+
+            os.chdir(dir_a)
+            res_path_shadow = run_mobile_acceptance(
+                self.valid_policy,
+                self.key_file,
+                runner_path="autosana-run.sh",
+                timeout_s=10.0,
+                env=shadow_env,
+            )
+            self.assertFalse(res_path_shadow.passed)
+            self.assertEqual(res_path_shadow.exit_code, 9)
+            self.assertEqual(res_path_shadow.reason, "unknown_exit_code")
+            self.assertFalse(path_shadow_marker.exists())
+
+            env_runner_shadow = dict(shadow_env)
+            env_runner_shadow[RUNNER_ENV_VAR] = "autosana-run.sh"
+            res_env_shadow = run_mobile_acceptance(
+                self.valid_policy,
+                self.key_file,
+                timeout_s=10.0,
+                env=env_runner_shadow,
+            )
+            self.assertFalse(res_env_shadow.passed)
+            self.assertEqual(res_env_shadow.exit_code, 9)
+            self.assertEqual(res_env_shadow.reason, "unknown_exit_code")
+            self.assertFalse(path_shadow_marker.exists())
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_oversized_invalid_last_line_never_passes(self) -> None:
+        # Case 1: 'junk' followed by passing JSON right-padded with spaces so JSON+spaces == MAX_OUTPUT_BYTES.
+        short_json = b'{"verdict":"pass","failed":0,"error":0}'
+        padded_invalid = b"junk" + short_json + b" " * (MAX_OUTPUT_BYTES - len(short_json))
+        stub_padded = self._write_raw_stdout_stub(
+            self.tmp_dir / "autosana-junk-padded.sh",
+            stdout_bytes=padded_invalid,
+            exit_code=0,
+        )
+        res_padded = run_mobile_acceptance(
+            self.valid_policy,
+            self.key_file,
+            runner_path=stub_padded,
+            timeout_s=10.0,
+            env=self.base_env,
+        )
+        self.assertFalse(res_padded.passed)
+        self.assertEqual(res_padded.exit_code, 0)
+        self.assertEqual(res_padded.reason, "invalid_summary_json")
+        self.assertIsNone(res_padded.summary)
+
+        # Case 2: 'NOTJSON' followed by a JSON object of exact length MAX_OUTPUT_BYTES.
+        prefix = b'{"verdict":"pass","failed":0,"error":0,"pad":"'
+        suffix = b'"}'
+        pad_len = MAX_OUTPUT_BYTES - len(prefix) - len(suffix)
+        exact_max_json = prefix + (b"x" * pad_len) + suffix
+        self.assertEqual(len(exact_max_json), MAX_OUTPUT_BYTES)
+        stub_notjson = self._write_raw_stdout_stub(
+            self.tmp_dir / "autosana-notjson-max.sh",
+            stdout_bytes=b"NOTJSON" + exact_max_json,
+            exit_code=0,
+        )
+        res_notjson = run_mobile_acceptance(
+            self.valid_policy,
+            self.key_file,
+            runner_path=stub_notjson,
+            timeout_s=10.0,
+            env=self.base_env,
+        )
+        self.assertFalse(res_notjson.passed)
+        self.assertEqual(res_notjson.exit_code, 0)
+        self.assertEqual(res_notjson.reason, "invalid_summary_json")
+        self.assertIsNone(res_notjson.summary)
+
+        # Positive control: large log prefix (> MAX_OUTPUT_BYTES) followed by a valid last line still passes.
+        huge_logs = (b"preflight log output line\n" * ((MAX_OUTPUT_BYTES // 20) + 10)) + short_json + b"\n"
+        stub_huge_logs = self._write_raw_stdout_stub(
+            self.tmp_dir / "autosana-huge-logs.sh",
+            stdout_bytes=huge_logs,
+            exit_code=0,
+        )
+        res_huge_logs = run_mobile_acceptance(
+            self.valid_policy,
+            self.key_file,
+            runner_path=stub_huge_logs,
+            timeout_s=10.0,
+            env=self.base_env,
+        )
+        self.assertTrue(res_huge_logs.passed)
+        self.assertEqual(res_huge_logs.exit_code, 0)
+        self.assertEqual(res_huge_logs.reason, "pass")
+
+    def test_unicode_line_separators_in_json_string_pass(self) -> None:
+        payload = {
+            "verdict": "pass",
+            "failed": 0,
+            "error": 0,
+            "message": "a\u2028b",
+            "paragraph": "c\u2029d",
+            "next_line": "e\u0085f",
+        }
+        raw_json = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.assertIn("\u2028".encode("utf-8"), raw_json)
+        stub = self._write_raw_stdout_stub(
+            self.tmp_dir / "autosana-u2028.sh",
+            stdout_bytes=raw_json,
+            exit_code=0,
+        )
+        result = run_mobile_acceptance(
+            self.valid_policy,
+            self.key_file,
+            runner_path=stub,
+            timeout_s=10.0,
+            env=self.base_env,
+        )
+        self.assertTrue(result.passed)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.reason, "pass")
+        self.assertIsNotNone(result.summary)
+        assert result.summary is not None
+        self.assertEqual(result.summary["message"], "a\u2028b")
+        self.assertEqual(result.summary["paragraph"], "c\u2029d")
+        self.assertEqual(result.summary["next_line"], "e\u0085f")
+
+        # CRLF line endings also pass.
+        stub_crlf = self._write_raw_stdout_stub(
+            self.tmp_dir / "autosana-crlf.sh",
+            stdout_bytes=b"log\r\n" + raw_json + b"\r\n   \r\n",
+            exit_code=0,
+        )
+        res_crlf = run_mobile_acceptance(
+            self.valid_policy,
+            self.key_file,
+            runner_path=stub_crlf,
+            timeout_s=10.0,
+            env=self.base_env,
+        )
+        self.assertTrue(res_crlf.passed)
+        self.assertEqual(res_crlf.reason, "pass")
+
+        # Bare carriage return inside an unparsed prefix on the same line must not pass.
+        stub_bare_cr = self._write_raw_stdout_stub(
+            self.tmp_dir / "autosana-bare-cr.sh",
+            stdout_bytes=b'junk\r{"verdict":"pass","failed":0,"error":0}\n',
+            exit_code=0,
+        )
+        res_bare_cr = run_mobile_acceptance(
+            self.valid_policy,
+            self.key_file,
+            runner_path=stub_bare_cr,
+            timeout_s=10.0,
+            env=self.base_env,
+        )
+        self.assertFalse(res_bare_cr.passed)
+        self.assertEqual(res_bare_cr.reason, "invalid_summary_json")
+
+    def test_deeply_nested_json_returns_structured_result_without_recursion_error(self) -> None:
+        depth = 550
+        nested_arrays_json = (
+            '{"verdict":"pass","failed":0,"error":0,"deep":'
+            + ("[" * depth)
+            + "0"
+            + ("]" * depth)
+            + "}"
+        ).encode("utf-8")
+        stub = self._write_raw_stdout_stub(
+            self.tmp_dir / "autosana-deep-550.sh",
+            stdout_bytes=nested_arrays_json,
+            exit_code=0,
+        )
+        result = run_mobile_acceptance(
+            self.valid_policy,
+            self.key_file,
+            runner_path=stub,
+            timeout_s=10.0,
+            env=self.base_env,
+        )
+        self.assertTrue(result.passed)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.reason, "pass")
+        self.assertIsNotNone(result.summary)
+        thawed = result.to_dict()
+        self.assertTrue(thawed["passed"])
+        serialized = serialize_result(result)
+        self.assertIn('"verdict": "pass"', serialized)
+
+        # Deeply nested arrays containing a URL at the innermost leaf are still stripped cleanly.
+        nested_url_json = (
+            '{"verdict":"pass","failed":0,"error":0,"deep":'
+            + ("[" * depth)
+            + '"https://example.invalid/leaf"'
+            + ("]" * depth)
+            + "}"
+        ).encode("utf-8")
+        stub_url = self._write_raw_stdout_stub(
+            self.tmp_dir / "autosana-deep-url.sh",
+            stdout_bytes=nested_url_json,
+            exit_code=0,
+        )
+        res_url = run_mobile_acceptance(
+            self.valid_policy,
+            self.key_file,
+            runner_path=stub_url,
+            timeout_s=10.0,
+            env=self.base_env,
+        )
+        self.assertTrue(res_url.passed)
+        self.assertEqual(res_url.urls_stripped, 1)
+        self.assertFalse(contains_http_url(res_url.summary))
+        self.assertNotIn("example.invalid", serialize_result(res_url))
+
+        # Direct construction with deeply nested URL raises ValueError rather than RecursionError.
+        nested_bad = "https://example.invalid/deep"
+        for _ in range(depth):
+            nested_bad = [nested_bad]  # type: ignore[assignment]
+        with self.assertRaises(ValueError):
+            MobileAcceptResult(passed=True, reason="pass", summary={"deep": nested_bad})
 
 
 if __name__ == "__main__":
