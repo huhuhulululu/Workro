@@ -112,58 +112,6 @@ class BenchConcurrencyTests(unittest.TestCase):
                '{"type":"receipt","node":"r-a-impl","attempt":1,"fence":1,"status":"completed","exit_code":0,"timestamp":-Infinity}']
         self.assertEqual(self._row([
             _submit("r-a-impl", 10, "cursor_cloud"), _done("r-a-impl", 20),
-            _submit("r-b-impl", 20, "cursor_cloud"), _done("r-b-impl", 30),
-            _submit("r-c-impl", 30, "local"),
-            {"type": "worker_release", "node": "r-c-impl", "timestamp": 40, "attempt": 1, "fence": 1, "status": "released"},
-            _submit("r-d-impl", 40, "local"), _done("r-d-impl", 50),
-        ]), (2, 0, 1, 1))
-
-    def test_unclosed_submit_still_counted(self):
-        self.assertEqual(self._row([
-            _submit("r-a-impl", 10, "cursor_cloud"),
-            _submit("r-b-impl", 15, "cursor_cloud"), _done("r-b-impl", 30),
-        ]), (2, 0, 2, 0))
-        Ledger(self.state).append(_submit("r-rev", 40, "cursor_cloud"))
-        row = json.loads(render_bench_report(self.state, as_json=True))["runs"][0]
-        self.assertEqual((row["off_machine_reviewers"], row["peak_off_machine_concurrency"]), (1, 2))
-
-    def test_unclosed_submit_at_last_timestamp_counts(self):
-        self.assertEqual(self._row([_submit("r-a-impl", 10, "cursor_cloud")]), (1, 0, 1, 0))
-
-    def test_other_attempt_or_fence_does_not_close_slot(self):
-        self.assertEqual(self._row([
-            _submit("r-a-impl", 10, "cursor_cloud"),
-            _done("r-a-impl", 11, attempt=2), _done("r-a-impl", 12, fence=2),
-            _submit("r-b-impl", 13, "cursor_cloud"), _done("r-b-impl", 14), _done("r-a-impl", 15),
-        ]), (2, 0, 2, 0))
-
-    def test_unknown_placement_is_excluded(self):
-        self.assertEqual(self._row([
-            _submit("r-a-impl", 10, "not_a_real_place"), _submit("r-rev", 11, None),
-            _submit("r-b-impl", 12, "cursor_cloud"),
-        ]), (1, 0, 1, 0))
-        row = json.loads(render_bench_report(self.state, as_json=True))["runs"][0]
-        self.assertEqual((row["local_writers"], row["local_reviewers"]), (0, 0))
-
-    def test_mixed_local_and_cloud_counts_and_peaks(self):
-        self.assertEqual(self._row([
-            _submit("r-l1-impl", 0.5, "local"), _submit("r-l2-impl", 1.5, "local"),
-            _submit("r-c1-impl", 2, "cursor_cloud"), _submit("r-c-rev", 3, "cursor_cloud"),
-            _submit("r-c2-impl", 4, "cursor_cloud"), _submit("r-l-rev", 5, "local"),
-            _done("r-l1-impl", 6), _done("r-c1-impl", 7), _done("r-c-rev", 8),
-            _done("r-c2-impl", 9), _done("r-l2-impl", 10), _done("r-l-rev", 11),
-        ]), (2, 1, 3, 3))
-        row = json.loads(render_bench_report(self.state, as_json=True))["runs"][0]
-        self.assertEqual((row["local_writers"], row["local_reviewers"]), (2, 1))
-
-    def test_missing_or_non_finite_timestamps_are_ignored(self):
-        raw = [json.dumps({"type": "submit", "node": node, "attempt": 1, "fence": 1, "node_type": "implement",
-                           "placement": "cursor_cloud", "status": "submitted"}) + ts
-               for node, ts in (("r-n-impl", ""), ("r-i-impl", ""), ("r-x-impl", ""))]
-        raw = [raw[0], raw[1][:-1] + ',"timestamp":Infinity}', raw[2][:-1] + ',"timestamp":NaN}',
-               '{"type":"receipt","node":"r-a-impl","attempt":1,"fence":1,"status":"completed","exit_code":0,"timestamp":-Infinity}']
-        self.assertEqual(self._row([
-            _submit("r-a-impl", 10, "cursor_cloud"), _done("r-a-impl", 20),
             _submit("r-b-impl", 20, "cursor_cloud"), _done("r-b-impl", "not-a-time"), _done("r-b-impl", 30),
         ], raw_lines=raw), (5, 0, 1, 0))
 
