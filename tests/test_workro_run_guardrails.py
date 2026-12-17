@@ -28,7 +28,7 @@ class BatchGuardrailTests(unittest.TestCase):
         args = list(self.args)
         for index, change in enumerate(changes):
             spec = self.root / f"spec-{index}.json"
-            spec.write_text(json.dumps({"task_file": "task.txt", "title": "fixture", "allowed_files": [f"src/file-{index}"], **change}))
+            spec.write_text(json.dumps({"task_file": "task.txt", "title": "fixture", "allowed_files": [f"src/file-{index}"], "verify": ["true"], **change}))
             args.extend(("--task-spec", str(spec)))
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as caught:
@@ -118,7 +118,7 @@ class BatchGuardrailTests(unittest.TestCase):
             sub = self.root / f"dir-{idx}"
             sub.mkdir()
             spec = sub / "task.json"
-            spec.write_text(json.dumps({"task_file": "task.txt", "title": "fixture", "allowed_files": [f"src/f{idx}.py"]}))
+            spec.write_text(json.dumps({"task_file": "task.txt", "title": "fixture", "allowed_files": [f"src/f{idx}.py"], "verify": ["true"]}))
             args.extend(("--task-spec", str(spec)))
         errors = io.StringIO()
         with patch.dict(self.driver, {"run_task": Mock()}) as namespace:
