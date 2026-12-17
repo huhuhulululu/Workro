@@ -74,9 +74,10 @@ class LaneProbeResult:
     probed_at: str
     changed: bool
     duration_ms: int
+    remediation: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        row: Dict[str, Any] = {
             "lane_id": self.lane_id,
             "agent": self.agent,
             "placement": self.placement,
@@ -90,6 +91,154 @@ class LaneProbeResult:
             "changed": self.changed,
             "duration_ms": self.duration_ms,
         }
+        if self.remediation:
+            row["remediation"] = self.remediation
+        return row
+
+
+CODEX_GATEWAY_PROVIDER: str = "magpie"
+CODEX_GATEWAY_REMEDIATION: str = "magpie codex <model>"
+CODEX_CONFIG_MAX_BYTES: int = 1024 * 1024
+_TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _codex_config_result(ok: bool, reason: str, remediation: str = "") -> Dict[str, Any]:
+    return {"ok": ok, "reason": reason, "remediation": remediation}
+
+
+def _strip_toml_inline_comment(raw: str) -> str:
+    quote: Optional[str] = None
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "#":
+            return raw[:idx]
+    return raw
+
+
+def _unquote_toml_token(raw: str) -> Optional[str]:
+    token = raw.strip()
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        return token[1:-1]
+    if _TOML_BARE_KEY_RE.match(token):
+        return token
+    return None
+
+
+def _top_level_toml_string(text: str, wanted_key: str) -> Optional[str]:
+    """Return the value of a top-level `key = "value"` line, or None when absent."""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            return None
+        if "=" not in line:
+            continue
+        raw_key, raw_value = line.split("=", 1)
+        if _unquote_toml_token(raw_key) != wanted_key:
+            continue
+        value = _strip_toml_inline_comment(raw_value).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            return value[1:-1]
+        return ""
+    return None
+
+
+def check_codex_gateway_config(config_toml_path: Union[str, Path]) -> Dict[str, Any]:
+    """Read-only check that a Codex `config.toml` points at the magpie gateway.
+
+    Opens only `config_toml_path` (refusing a symlink or non-regular file), reads
+    it as text line by line, and inspects only top-level keys before the first
+    section header. Never prints or returns file contents.
+    """
+    path_str = os.fspath(config_toml_path)
+    try:
+        lst = os.lstat(path_str)
+    except FileNotFoundError:
+        return _codex_config_result(False, "codex_config_missing", CODEX_GATEWAY_REMEDIATION)
+    except OSError:
+        return _codex_config_result(False, "codex_config_unreadable")
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        return _codex_config_result(False, "codex_config_refused")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path_str, flags)
+    except FileNotFoundError:
+        return _codex_config_result(False, "codex_config_missing", CODEX_GATEWAY_REMEDIATION)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return _codex_config_result(False, "codex_config_refused")
+        return _codex_config_result(False, "codex_config_unreadable")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return _codex_config_result(False, "codex_config_refused")
+        chunks: List[bytes] = []
+        total = 0
+        while total <= CODEX_CONFIG_MAX_BYTES:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError:
+        return _codex_config_result(False, "codex_config_unreadable")
+    finally:
+        os.close(fd)
+    if total > CODEX_CONFIG_MAX_BYTES:
+        return _codex_config_result(False, "codex_config_unreadable")
+
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    provider = _top_level_toml_string(text, "model_provider")
+    if provider == CODEX_GATEWAY_PROVIDER:
+        return _codex_config_result(True, "ok")
+    return _codex_config_result(False, "codex_magpie_disconnected", CODEX_GATEWAY_REMEDIATION)
+
+
+def _load_codex_config_paths(
+    config_dir: Path,
+    explicit_paths: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, str]:
+    """Merge optional `codex_config_paths` from config.json with explicit overrides."""
+    merged: Dict[str, str] = {}
+    try:
+        cfg = policy.read_optional_config_object(config_dir / "config.json")
+    except policy.ConfigFileError:
+        cfg = {}
+    sources: List[Any] = []
+    if isinstance(cfg, Mapping):
+        sources.append(cfg.get("codex_config_paths"))
+    sources.append(explicit_paths)
+    for raw_map in sources:
+        if isinstance(raw_map, Mapping):
+            for k, v in raw_map.items():
+                if isinstance(k, str) and k.strip() and type(v) is str and v.strip():
+                    merged[k.strip()] = v.strip()
+    return merged
+
+
+def _codex_gateway_config_path(
+    lane: Mapping[str, Any],
+    codex_config_paths: Mapping[str, str],
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """Return the configured config.toml path for a gateway-keyed codex lane, else None."""
+    if lane.get("agent") != "codex" or lane.get("key") != "gateway":
+        return None
+    for candidate in (lane.get("id"), lane.get("account_lane"), lane.get("agent")):
+        if isinstance(candidate, str) and candidate.strip() in codex_config_paths:
+            return _expand_path(codex_config_paths[candidate.strip()], env=env)
+    return None
 
 
 def _repo_root() -> Path:
@@ -483,6 +632,7 @@ def _probe_single_lane(
     runner: Optional[Callable[..., Any]],
     env: Optional[Mapping[str, str]],
     now_fn: Callable[[], datetime],
+    codex_config_paths: Optional[Mapping[str, str]] = None,
 ) -> LaneProbeResult:
     t0 = time.monotonic()
     lane_id = str(lane.get("id") or "")
@@ -497,6 +647,7 @@ def _probe_single_lane(
         skipped: bool,
         probe_kind: str,
         probe_reason: str,
+        remediation: str = "",
     ) -> LaneProbeResult:
         elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
         return LaneProbeResult(
@@ -512,6 +663,7 @@ def _probe_single_lane(
             probed_at=_iso_utc(now_fn()),
             changed=(status != prev_status),
             duration_ms=elapsed_ms,
+            remediation=remediation,
         )
 
     if prev_status == "forbidden":
@@ -542,6 +694,19 @@ def _probe_single_lane(
             probe_kind=probe_kind,
             probe_reason="missing_key",
         )
+
+    codex_cfg_path = _codex_gateway_config_path(lane, codex_config_paths or {}, env=env)
+    if codex_cfg_path is not None:
+        gateway_check = check_codex_gateway_config(codex_cfg_path)
+        if not gateway_check["ok"]:
+            return _finish(
+                status="stopped",
+                ok=False,
+                skipped=False,
+                probe_kind=probe_kind,
+                probe_reason=str(gateway_check["reason"]),
+                remediation=str(gateway_check.get("remediation") or ""),
+            )
 
     if argv is None:
         return _finish(
@@ -689,6 +854,7 @@ def probe_lanes(
     timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
     key_paths: Optional[Mapping[str, Any]] = None,
     now_fn: Optional[Callable[[], datetime]] = None,
+    codex_config_paths: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Probe all configured lanes in `lanes.json` and optionally apply status updates.
 
@@ -709,6 +875,7 @@ def probe_lanes(
 
     merged_key_paths = _load_optional_key_paths(cfg_dir, explicit_key_paths=key_paths)
     orca_cmd, default_remote_script, by_lane_script = _load_local_exec_hints(cfg_dir)
+    merged_codex_paths = _load_codex_config_paths(cfg_dir, explicit_paths=codex_config_paths)
 
     results: List[LaneProbeResult] = []
     with tempfile.TemporaryDirectory(prefix="workro-lane-probe-") as tmp_dir:
@@ -726,6 +893,7 @@ def probe_lanes(
                     runner=runner,
                     env=env,
                     now_fn=clock,
+                    codex_config_paths=merged_codex_paths,
                 )
             )
 
@@ -785,4 +953,6 @@ def format_probe_report(report: Mapping[str, Any]) -> str:
             f"  {row.get('lane_id', '')}: {arrow} "
             f"(reason={row.get('probe_reason', '')}, probed_at={row.get('probed_at', '')})"
         )
+        if row.get("remediation"):
+            lines.append(f"    remediation: {row['remediation']}")
     return "\n".join(lines) + "\n"
