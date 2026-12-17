@@ -1685,6 +1685,9 @@ def main(argv=None, runner=None, gateway_runner=None):
                     **{key: result[key] for key in fields}, "reason": "routed",
                 }
                 if "launch_model" in result: event["launch_model"] = result["launch_model"]
+                # Dispatch authorizes a paid lane launch model only from these explicit route fields.
+                if not model_free:
+                    event.update({key: result[key] for key in ("group", "paid") if result.get(key) is not None})
                 lane_id = result.get("lane_id")
                 if isinstance(lane_id, str) and lane_id.strip(): event["lane"] = lane_id.strip()
                 event.update({key: state[key] for key in ("fence", "attempt") if state[key] >= 1})
