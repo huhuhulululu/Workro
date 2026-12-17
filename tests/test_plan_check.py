@@ -1069,5 +1069,53 @@ raise SystemExit(1)
             self.assertNotIn("runs", meta)
 
 
+
+class PinTaskBaseTests(unittest.TestCase):
+    def test_full_sha_is_recorded_and_short_ref_is_resolved(self) -> None:
+        recorded, resolved = [], "c" * 40
+        fail = lambda msg: (_ for _ in ()).throw(SystemExit(msg))
+        plan_check.pin_task_base(recorded.append, "a" * 40, lambda: self.fail("resolved a full SHA"), fail)
+        plan_check.pin_task_base(recorded.append, "main", lambda: resolved, fail)
+        self.assertEqual(recorded, ["a" * 40, resolved])
+        with self.assertRaisesRegex(SystemExit, "invalid base_sha"):
+            plan_check.pin_task_base(recorded.append, "--upload-pack=x", lambda: resolved, fail)
+
+        def refuse(_sha):
+            raise ValueError("task base requires a full commit SHA")
+        with self.assertRaisesRegex(SystemExit, "record task base"):
+            plan_check.pin_task_base(refuse, "b" * 40, lambda: resolved, fail)
+
+    def test_record_task_base_refuses_a_different_base_on_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            history = Ledger(os.path.join(tmp, "state"))
+            plan_check.record_task_base(history, "run-a", "w4-t01", "a" * 40)
+            plan_check.record_task_base(history, "run-a", "w4-t01", "a" * 40)
+            plan_check.record_task_base(history, "run-b", "w4-t01", "b" * 40)
+            with self.assertRaisesRegex(ValueError, "already pinned to base " + "a" * 40):
+                plan_check.record_task_base(history, "run-a", "w4-t01", "c" * 40)
+            pins = [(ev["graph"], ev["sha"]) for ev in history.read_events() if ev.get("status") == "base_pinned"]
+            self.assertEqual(pins, [("run-a", "a" * 40), ("run-b", "b" * 40)])
+            # Through pin_task_base, the refusal reaches fail() before any dispatch.
+            fail = lambda msg: (_ for _ in ()).throw(SystemExit(msg))
+            record = lambda sha: plan_check.record_task_base(history, "run-a", "w4-t01", sha)
+            with self.assertRaisesRegex(SystemExit, "record task base: .*already pinned"):
+                plan_check.pin_task_base(record, "main", lambda: "c" * 40, fail)
+
+    def test_resume_of_single_batch_must_match_recorded_map(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            history = Ledger(os.path.join(tmp, "state"))
+            entries = {"w4-t01": (1, "t01.json", {}), "w4-t02": (2, "t02.json", {})}
+            deps = {"w4-t01": (), "w4-t02": ("w4-t01",)}
+            plan_check.record_manifest_nodes(history, "run-a", entries, deps)
+            path = Path(history.state_dir, "run-metadata.json")
+            before = path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "manifest_node_map disagrees"):
+                plan_check.record_manifest_nodes(history, "run-a", {"w4-t01": entries["w4-t01"]}, {"w4-t01": ()})
+            with self.assertRaisesRegex(ValueError, "manifest_node_map disagrees"):
+                plan_check.record_manifest_nodes(history, "run-c", {}, {})
+            self.assertEqual(plan_check.record_manifest_nodes(history, "run-a", entries, deps),
+                             {"w4-t01": "run-a-1-impl", "w4-t02": "run-a-2-impl"})
+            self.assertEqual(path.read_bytes(), before)
+
 if __name__ == "__main__":
     unittest.main()

@@ -195,6 +195,7 @@ def _run_task(a, raw_argv, batch):
         policy_path, policy_digest, verify_cmds = pin_run_policy(history, run_dir, cfg_dir, a.repo, verify)
     except (OSError, ValueError, ledger.LedgerError) as exc:
         fail(str(exc))
+    if (pin_base := getattr(a, "on_base_pinned", None)) is not None: plan_check.pin_task_base(pin_base, base_sha, lambda: run_ok([git_cmd, "-C", repo_path, "rev-parse", "--verify", f"{base_sha}^{{commit}}"], env, "git rev-parse base", fmt_cmd(resume_cmd, cfg_dir)).strip(), fail)
     def checked_policy(path=policy_path):
         try:
             return plan_check.check_policy_pin(path, policy_digest)

@@ -707,6 +707,8 @@ def _load_run_metadata(
 
     The top-level `manifest_node_map` object is `{manifest_task_id: runtime_writer_node_id}`.
     Include exactly one entry per manifest task, with distinct nonempty runtime IDs.
+    When batches were appended to one state directory, `manifest_batches` lists
+    each batch's run ID and map; the batch maps must partition `manifest_node_map`.
     Review nodes are linked by the ledger's `graph_accepted.writer_node_id`.
     The top-level `ci_run_map` object binds manifest task IDs to their expected CI
     run IDs (nonempty strings or positive integers, matching the CI records' types).
@@ -730,7 +732,29 @@ def _load_run_metadata(
         or len(set(node_map.values())) != len(task_ids)
     ):
         return None, "invalid_manifest_node_map"
+    if "manifest_batches" in metadata and not _valid_manifest_batches(metadata["manifest_batches"], node_map):
+        return None, "conflicting_manifest_batches"
     return metadata, None
+
+
+def _valid_manifest_batches(batches: Any, node_map: Mapping[str, str]) -> bool:
+    """Appended batches partition the manifest node map, one run ID per batch."""
+    if not isinstance(batches, list) or not batches:
+        return False
+    seen_runs: Set[str] = set()
+    merged: Dict[str, str] = {}
+    for batch in batches:
+        if not isinstance(batch, dict) or set(batch) != {"run_id", "manifest_node_map"}:
+            return False
+        run_id, batch_map = batch["run_id"], batch["manifest_node_map"]
+        if not _is_token(run_id) or run_id in seen_runs or not isinstance(batch_map, dict) or not batch_map:
+            return False
+        seen_runs.add(run_id)
+        for task_id, node in batch_map.items():
+            if task_id in merged or plan_check.manifest_node_batch(node) != run_id:
+                return False
+            merged[task_id] = node
+    return merged == dict(node_map)
 
 
 def _is_token(value: Any) -> bool:
@@ -1925,6 +1949,100 @@ def _check_i6(
     return _invariant_result(True, None, evidence)
 
 
+def _task_bases(
+    events: Sequence[Mapping[str, Any]], node_map: Mapping[str, str],
+) -> Tuple[Dict[str, str], List[str]]:
+    """The base_pinned ledger record per manifest task from the task's own batch.
+
+    A task pinned to more than one distinct base (a resume that re-pinned it
+    after its writer may already have started) is reported as invalid.
+    """
+    bases: Dict[str, str] = {}
+    invalid: List[str] = []
+    conflicting: Set[str] = set()
+    for ev in events:
+        if ev.get("type") != "supervisor_message" or ev.get("status") != "base_pinned":
+            continue
+        task_id = ev.get("feature")
+        if not isinstance(task_id, str) or task_id not in node_map:
+            continue
+        if ev.get("graph") != plan_check.manifest_node_batch(node_map[task_id]):
+            continue
+        sha = ev.get("sha")
+        if type(sha) is not str or _GIT_SHA_RE.fullmatch(sha) is None:
+            invalid.append(task_id)
+            continue
+        if bases.setdefault(task_id, sha) != sha:
+            conflicting.add(task_id)
+    return bases, sorted(set(invalid) | conflicting)
+
+
+def _check_task_bases(
+    tasks: Sequence[Mapping[str, Any]],
+    events: Sequence[Mapping[str, Any]],
+    events_by_task: Mapping[str, Sequence[Mapping[str, Any]]],
+    metadata: Mapping[str, Any],
+    accepted: Mapping[str, _Acceptance],
+    repo_root: Optional[str],
+    vm_ids: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """Each recorded task base must contain every file/interface prerequisite.
+
+    A prerequisite is contained when its merge commit is an ancestor of the base,
+    or when the base is the accepted PR head of the prerequisite (or of a task
+    whose own base contains it), as in a stacked in-batch dependency. Appended
+    batches (``manifest_batches``) require a base record for every merged task.
+    Returns a failing I6 result, or None when the bases hold.
+    """
+    bases, invalid = _task_bases(events, metadata["manifest_node_map"])
+    if invalid:
+        return _invariant_result(False, "invalid_task_base", {"tasks": invalid})
+    if "manifest_batches" in metadata:
+        missing = [task["id"] for task in tasks if task["id"] not in vm_ids and task["id"] not in bases]
+        if missing:
+            return _invariant_result(False, "missing_task_base", {"missing_tasks": missing})
+    if not bases:
+        return None
+    merges: Dict[str, str] = {}
+    for tid, task_events in events_by_task.items():
+        latest: Optional[Tuple[float, str]] = None
+        for ev in task_events:
+            ts, sha = _parse_ts_seconds(ev.get("timestamp")), _valid_git_sha(ev.get("commit"))
+            if ev.get("type") == "merge" and ev.get("status") == "merged" and ts is not None and sha:
+                if latest is None or ts > latest[0]:
+                    latest = (ts, sha)
+        if latest is not None:
+            merges[tid] = latest[1]
+    heads = {tid: _valid_git_sha(proof.accept.get("sha")) for tid, proof in accepted.items()}
+
+    def contains(base: str, dep: str, seen: frozenset) -> bool:
+        merge = merges.get(dep)
+        if merge and repo_root and _git_proof(repo_root, "merge-base", "--is-ancestor", merge, base) is not None:
+            return True
+        return any(
+            head == base and tid not in seen
+            and (tid == dep or (tid in bases and contains(bases[tid], dep, seen | {tid})))
+            for tid, head in heads.items()
+        )
+
+    for task in tasks:
+        tid = task["id"]
+        if tid not in bases:
+            continue
+        for edge in task.get("depends_on", ()):
+            dep = edge.get("id") if isinstance(edge, Mapping) else None
+            evidence = edge.get("evidence") if isinstance(edge, Mapping) else None
+            kind = evidence.get("kind") if isinstance(evidence, Mapping) else None
+            if kind not in ("file", "interface") or dep in vm_ids:
+                continue
+            if not contains(bases[tid], dep, frozenset({tid})):
+                return _invariant_result(False, "task_base_before_dependency_merge", {
+                    "task_id": tid, "dependency": dep, "base_sha": bases[tid],
+                    "dependency_merge_commit": merges.get(dep),
+                })
+    return None
+
+
 def _finalize_report(
     manifest_id: Optional[str],
     schema_version: Optional[str],
@@ -2017,6 +2135,10 @@ def verify(
     i5_result, ci_timestamps = _check_i5(task_ids, events_by_task, ci_records, prs, metadata.get("ci_run_map"), vm_ids)
     git_root = os.path.realpath(os.fspath(repo_root)) if repo_root is not None else _detect_git_root(os.getcwd())
     i6_result = _check_i6(task_ids, events_by_task, accepted, prs, ci_timestamps, deploy_records, git_root, vm_ids)
+    if i6_result["passed"] and deps is not None:
+        base_failure = _check_task_bases(tasks, events, events_by_task, metadata, accepted, git_root, vm_ids)
+        if base_failure is not None:
+            i6_result = base_failure
 
     return _finalize_report(
         manifest_id,
