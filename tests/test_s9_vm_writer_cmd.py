@@ -111,6 +111,17 @@ class BuildVmWriterSuiteCmdTests(unittest.TestCase):
             timeout=20,
         )
 
+    def _run_sh(self, script: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["sh", "-c", script],
+            cwd=str(self.work_dir),
+            env=self.base_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+
     def _run_remote_extract(
         self,
         tar_path: Path,
@@ -285,6 +296,91 @@ class BuildVmWriterSuiteCmdTests(unittest.TestCase):
         self.assertEqual(res_fail2.returncode, 13, res_fail2.stderr)
         self.assertEqual(res_fail2.stdout, "step-one-ok\n")
         self.assertNotIn("THIRD_RAN", res_fail2.stdout)
+
+    def test_command_isolation_prevents_exec_exit_and_shell_state_hijack(self) -> None:
+        keyless = _load_keyless_entry_module()
+        remote_py = keyless._REMOTE_EXTRACT_AND_RUN_PY
+
+        # `exec true` must not replace the suite shell; subsequent commands still run.
+        exec_ok_script = build_vm_writer_suite_cmd(["exec true", "echo second"])
+        for label, runner in (("bash", self._run_bash), ("sh", self._run_sh)):
+            with self.subTest(case="exec_true", shell=label):
+                res = runner(exec_ok_script)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout, "second\n")
+        tar_exec = _make_synthetic_tar(self.root / "synthetic-exec.tar")
+        res_remote = self._run_remote_extract(tar_exec, exec_ok_script, remote_py)
+        self.assertEqual(res_remote.returncode, 0, res_remote.stderr)
+        self.assertEqual(res_remote.stdout, "second\n")
+
+        # `exec false`, `exit 0`, `exit 17`, and `readonly __workro_rc` stay isolated.
+        for label, cmds, expected_rc, expected_out in (
+            ("exec_false", ["exec false", "echo second"], 1, ""),
+            ("exit_zero", ["exit 0", "echo second"], 0, "second\n"),
+            ("exit_nonzero", ["exit 17", "echo second"], 17, ""),
+            ("readonly_guard_var", ["readonly __workro_rc=0; false", "echo second"], 1, ""),
+        ):
+            script = build_vm_writer_suite_cmd(cmds)
+            for shell_name, runner in (("bash", self._run_bash), ("sh", self._run_sh)):
+                with self.subTest(case=label, shell=shell_name):
+                    res = runner(script)
+                    self.assertEqual(res.returncode, expected_rc, res.stderr)
+                    self.assertEqual(res.stdout, expected_out)
+
+    def test_lexical_isolation_for_trailing_backslash_open_heredoc_and_delimiter_collision(self) -> None:
+        keyless = _load_keyless_entry_module()
+        remote_py = keyless._REMOTE_EXTRACT_AND_RUN_PY
+
+        # Trailing backslash must not join the command onto the fail-fast guard.
+        bs_fail_script = build_vm_writer_suite_cmd(["false \\", "printf 'SECOND\\n'"])
+        for shell_name, runner in (("sh", self._run_sh), ("bash", self._run_bash)):
+            with self.subTest(case="trailing_backslash_fail", shell=shell_name):
+                res = runner(bs_fail_script)
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assertEqual(res.stdout, "")
+        tar_bs = _make_synthetic_tar(self.root / "synthetic-bs.tar")
+        res_bs_remote = self._run_remote_extract(tar_bs, bs_fail_script, remote_py)
+        self.assertEqual(res_bs_remote.returncode, 1, res_bs_remote.stderr)
+        self.assertEqual(res_bs_remote.stdout, "")
+
+        bs_ok_script = build_vm_writer_suite_cmd(["true \\", "printf 'AFTER_BS\\n'"])
+        for shell_name, runner in (("sh", self._run_sh), ("bash", self._run_bash)):
+            with self.subTest(case="trailing_backslash_ok", shell=shell_name):
+                res = runner(bs_ok_script)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout, "AFTER_BS\n")
+
+        # Open heredoc in an earlier command must not swallow later commands or guards.
+        heredoc_script = build_vm_writer_suite_cmd(
+            ["cat <<EOF", "false", "EOF", "printf 'AFTER\\n'"]
+        )
+        for shell_name, runner in (("sh", self._run_sh), ("bash", self._run_bash)):
+            with self.subTest(case="open_heredoc", shell=shell_name):
+                res = runner(heredoc_script)
+                self.assertEqual(res.returncode, 1)
+                self.assertEqual(res.stdout, "")
+        tar_hd = _make_synthetic_tar(self.root / "synthetic-hd.tar")
+        res_hd_remote = self._run_remote_extract(tar_hd, heredoc_script, remote_py)
+        self.assertEqual(res_hd_remote.returncode, 1)
+        self.assertEqual(res_hd_remote.stdout, "")
+
+        # Unclosed quote fails fast and does not eat later commands.
+        quote_script = build_vm_writer_suite_cmd(["echo 'unclosed", "printf 'AFTER\\n'"])
+        for shell_name, runner in (("sh", self._run_sh), ("bash", self._run_bash)):
+            with self.subTest(case="unclosed_quote", shell=shell_name):
+                res = runner(quote_script)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(res.stdout, "")
+
+        # Command containing default heredoc delimiter text executes verbatim.
+        delim_script = build_vm_writer_suite_cmd(
+            ["printf '%s\\n' '__WORKRO_CMD_0__'", "true"]
+        )
+        for shell_name, runner in (("sh", self._run_sh), ("bash", self._run_bash)):
+            with self.subTest(case="delim_collision", shell=shell_name):
+                res = runner(delim_script)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout, "__WORKRO_CMD_0__\n")
 
 
 class BuildVmWriterTarballTests(unittest.TestCase):
@@ -502,6 +598,81 @@ class BuildVmWriterTarballTests(unittest.TestCase):
             self.assertFalse(build_vm_writer_tarball(repo, sha1, dest_to, timeout_s=5.0))
         self.assertFalse(dest_to.exists())
         self.assertEqual(list(self.out_dir.iterdir()), [])
+
+    def test_dest_symlink_parent_traversal_writes_resolved_target_and_preserves_sentinel(self) -> None:
+        repo, sha1, _ = self._create_repo(name="symlink-dest-repo")
+        target_out = self.root / "sym_out"
+        target_sub = target_out / "sub"
+        target_sub.mkdir(parents=True)
+        link = self.root / "link"
+        link.symlink_to(target_sub, target_is_directory=True)
+
+        sentinel = self.root / "archive.gz"
+        sentinel_bytes = b"sentinel-untouched\n"
+        sentinel.write_bytes(sentinel_bytes)
+
+        # POSIX path resolution resolves `link` -> `sym_out/sub`, then `..` -> `sym_out`.
+        requested = self.root / "link" / ".." / "archive.gz"
+        ok = build_vm_writer_tarball(repo, sha1, requested)
+        self.assertTrue(ok)
+
+        expected_archive = target_out / "archive.gz"
+        self.assertTrue(expected_archive.is_file())
+        self.assertEqual(sentinel.read_bytes(), sentinel_bytes)
+        with tarfile.open(expected_archive, "r:gz") as tf:
+            members = {
+                m.name: tf.extractfile(m).read()
+                for m in tf.getmembers()
+                if m.isfile()
+            }
+        self.assertEqual(members["base.txt"], b"v1\n")
+        self.assertNotIn("later.txt", members)
+
+        # Non-existent or non-directory intermediate segments before `..` must fail without touching sentinel.
+        plain_file = self.root / "not-a-dir"
+        plain_file.write_text("file\n", encoding="utf-8")
+        for bad_dest in (
+            self.root / "missing-dir" / ".." / "archive.gz",
+            plain_file / ".." / "archive.gz",
+        ):
+            with self.subTest(dest=str(bad_dest)):
+                self.assertFalse(build_vm_writer_tarball(repo, sha1, bad_dest))
+                self.assertEqual(sentinel.read_bytes(), sentinel_bytes)
+
+        # Replacing an existing symlink destination must not overwrite its target file.
+        dest_sym = self.out_dir / "dest-link.tar.gz"
+        dest_sym.symlink_to(sentinel)
+        self.assertTrue(build_vm_writer_tarball(repo, sha1, dest_sym))
+        self.assertEqual(sentinel.read_bytes(), sentinel_bytes)
+        self.assertFalse(dest_sym.is_symlink())
+        self.assertTrue(dest_sym.is_file())
+
+    def test_tarball_ignores_local_git_replace_refs(self) -> None:
+        repo, sha_a, sha_b = self._create_repo(name="replace-ref-repo")
+        self._git(repo, "replace", sha_a, sha_b)
+        # Confirm local replace ref is active for plain git.
+        self.assertEqual(self._git(repo, "show", f"{sha_a}:base.txt"), "v2")
+
+        dest = self.out_dir / "no-replace-commit.tar.gz"
+        self.assertTrue(build_vm_writer_tarball(repo, sha_a, dest))
+        with tarfile.open(dest, "r:gz") as tf:
+            members = {
+                m.name: tf.extractfile(m).read()
+                for m in tf.getmembers()
+                if m.isfile()
+            }
+        self.assertEqual(members["base.txt"], b"v1\n")
+        self.assertEqual(members["sub/nested.txt"], b"nested-v1\n")
+        self.assertNotIn("later.txt", members)
+
+        # Also verify blob-level replacement refs are ignored.
+        blob_a = self._git(repo, "--no-replace-objects", "rev-parse", f"{sha_a}:base.txt")
+        blob_b = self._git(repo, "--no-replace-objects", "rev-parse", f"{sha_b}:base.txt")
+        self._git(repo, "replace", blob_a, blob_b)
+        dest_blob = self.out_dir / "no-replace-blob.tar.gz"
+        self.assertTrue(build_vm_writer_tarball(repo, sha_a, dest_blob))
+        with tarfile.open(dest_blob, "r:gz") as tf:
+            self.assertEqual(tf.extractfile("base.txt").read(), b"v1\n")
 
     def test_module_is_standalone_without_ledger_spec_or_breaker_imports(self) -> None:
         tree = ast.parse(HELPER_PATH.read_text(encoding="utf-8"))

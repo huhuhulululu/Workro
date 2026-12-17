@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import math
 import os
+import stat
 import subprocess
 import tempfile
 from typing import Dict, List, Optional, Union
@@ -24,6 +25,7 @@ _FAIL_FAST_GUARD = (
 )
 _GIT_ISOLATION_ENV: Dict[str, str] = {
     "GIT_NO_LAZY_FETCH": "1",
+    "GIT_NO_REPLACE_OBJECTS": "1",
     "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_CONFIG_SYSTEM": os.devnull,
     "GIT_CONFIG_NOSYSTEM": "1",
@@ -31,6 +33,13 @@ _GIT_ISOLATION_ENV: Dict[str, str] = {
     "LANG": "C",
     "LC_ALL": "C",
 }
+
+
+def _heredoc_delim(index: int, cmd: str) -> str:
+    delim = f"__WORKRO_CMD_{index}__"
+    while delim in cmd:
+        delim += "_X"
+    return delim
 
 
 def build_vm_writer_suite_cmd(verify_commands: Sequence[str]) -> str:
@@ -60,8 +69,14 @@ def build_vm_writer_suite_cmd(verify_commands: Sequence[str]) -> str:
         validated.append(cmd)
 
     lines: List[str] = []
-    for cmd in validated:
+    for index, cmd in enumerate(validated):
+        delim = _heredoc_delim(index, cmd)
+        lines.append("__workro_cmd=''")
+        lines.append(f"IFS= read -r __workro_cmd <<'{delim}'")
         lines.append(cmd)
+        lines.append(delim)
+        lines.append(_FAIL_FAST_GUARD)
+        lines.append('/bin/sh -c -- "$__workro_cmd"')
         lines.append(_FAIL_FAST_GUARD)
     return "\n".join(lines) + "\n"
 
@@ -128,17 +143,22 @@ def build_vm_writer_tarball(
         return False
 
     try:
+        repo_st = os.stat(repo_raw)
+        if not stat.S_ISDIR(repo_st.st_mode):
+            return False
         repo_real = os.path.realpath(repo_raw)
-        if not os.path.isdir(repo_real):
+        if not os.path.samestat(repo_st, os.stat(repo_real)):
             return False
 
-        dest_abs = os.path.abspath(dest_raw)
-        dest_name = os.path.basename(dest_abs)
-        dest_parent_raw = os.path.dirname(dest_abs)
+        dest_parent_raw, dest_name = os.path.split(dest_raw)
         if not dest_name or dest_name in (".", ".."):
             return False
+        dest_parent_raw = dest_parent_raw or "."
+        parent_st = os.stat(dest_parent_raw)
+        if not stat.S_ISDIR(parent_st.st_mode):
+            return False
         dest_parent = os.path.realpath(dest_parent_raw)
-        if not os.path.isdir(dest_parent):
+        if not os.path.samestat(parent_st, os.stat(dest_parent)):
             return False
         dest_path = os.path.join(dest_parent, dest_name)
         if os.path.isdir(dest_path):
@@ -165,6 +185,7 @@ def build_vm_writer_tarball(
         os.close(fd)
         argv = [
             "git",
+            "--no-replace-objects",
             "-C",
             repo_real,
             "archive",
