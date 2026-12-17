@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import math
 import signal
-from threading import Event
+from threading import Event, local
 import unicodedata
 
 from .accept_core import *
@@ -326,7 +326,15 @@ def _terminate_review_group(proc, grace_s=None) -> None:
             os.killpg(proc.pid, signal.SIGKILL)
 
 
+_call_timeouts = local()
+
+
 def run_review_bounded(cmd, env, cwd, timeout, review_time_left) -> subprocess.CompletedProcess[str]:
+    """Run cmd bounded by timeout and the review budget; failures become a CompletedProcess.
+
+    Inside collect_local_review_aware a timeout set by the caller's own deadline is
+    re-raised as TimeoutExpired so the poller can report it as a deadline expiry.
+    """
     remaining = review_time_left()
     try:
         if remaining is None and timeout is None:
@@ -342,32 +350,78 @@ def run_review_bounded(cmd, env, cwd, timeout, review_time_left) -> subprocess.C
         return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
     except (OSError, subprocess.TimeoutExpired) as exc:
         review_time_left()
+        caller_bound = timeout is not None and (remaining is None or timeout <= remaining)
+        if isinstance(exc, subprocess.TimeoutExpired) and caller_bound and getattr(_call_timeouts, "propagate", False):
+            raise
         return subprocess.CompletedProcess(cmd, 127, "", str(exc))
 
 
-def collect_local_review_aware(orca_cmd: str, did: str, rfile: Path, poll_s: float, timeout_s: float, env: dict[str, str], verdict_ref: tuple[str, str, int] | None, *, run_ok, fail, review_time_left) -> None:
+def collect_local_review_aware(orca_cmd: str, did: str, rfile: Path, poll_s: float, timeout_s: float, env: dict[str, str], verdict_ref: tuple[str, str, int] | None, *, run_ok, fail, review_time_left, clock=None, sleep=None) -> None:
+    """Poll a local dispatch to completion; the overall deadline bounds every external call and sleep."""
     from . import dispatch, exec_local
     from .accept_fs import _has_symlink_component
 
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
     show_cmd = [orca_cmd, "orchestration", "worker-show", "--environment", "local", "--dispatch", did, "--json"]
-    deadline = time.monotonic() + timeout_s
+    deadline = clock() + timeout_s
+    state = ""
+
+    def budget_left() -> float:
+        return max(0.0, deadline - clock())
+
+    def timed_out(cmd) -> None:
+        fail(f"timed out waiting for {did} (state={state or 'unknown'})", shlex.join(cmd))
+
+    def bounded_call(cmd, step: str):
+        # The remaining budget is checked before the call and is the call's timeout.
+        limit_s = budget_left()
+        if limit_s <= 0.0:
+            timed_out(cmd)
+            return None
+        prior = getattr(_call_timeouts, "propagate", False)
+        _call_timeouts.propagate = True
+        try:
+            return run_ok(cmd, env, step, shlex.join(cmd), timeout=limit_s)
+        except subprocess.TimeoutExpired:
+            left = budget_left()
+            if left <= 0.0:
+                # The overall deadline ran out during the call: same report as an expiry between polls.
+                timed_out(cmd)
+            else:
+                fail(f"{step} call timed out with {left:.3g}s of the poll budget left", shlex.join(cmd))
+            return None
+        finally:
+            _call_timeouts.propagate = prior
+
     while True:
-        limit_s = max(0, deadline - time.monotonic()) if verdict_ref else None
-        res = parse_driver_response(run_ok(show_cmd, env, f"worker-show {did}", shlex.join(show_cmd), timeout=limit_s)).get("result") or {}
+        out = bounded_call(show_cmd, f"worker-show {did}")
+        if out is None:
+            return
+        res = parse_driver_response(out).get("result") or {}
         state = str(res.get("state") or "")
         if state.startswith(("succeeded", "failed", "stopped", "cancel")):
             break
-        if time.monotonic() >= deadline:
-            fail(f"timed out waiting for {did} (state={state or 'unknown'})", shlex.join(show_cmd))
-        remaining = review_time_left()
-        time.sleep(min(poll_s, max(0.0, deadline - time.monotonic()), remaining if remaining is not None else poll_s))
+        # The review callback may itself take time, so sample the overall budget after it.
+        review_left = review_time_left()
+        limit_s = budget_left()
+        if limit_s <= 0.0:
+            timed_out(show_cmd)
+            return
+        nap = min(poll_s, limit_s, review_left if review_left is not None else poll_s)
+        if nap > 0.0:
+            sleep(nap)
     limit = 50
     inbox = [orca_cmd, "orchestration", "inbox", "--environment", "local", *(("--run", res["runId"]) if res.get("runId") else ()), "--limit", str(limit), "--full", "--json"]
-    doc = parse_driver_response(run_ok(inbox, env, f"inbox {did}", shlex.join(inbox)))
+    out = bounded_call(inbox, f"inbox {did}")
+    if out is None:
+        return
+    doc = parse_driver_response(out)
     try:
         payload = dispatch.worker_done_from_inbox(doc, did, limit)
     except ValueError as exc:
         fail(str(exc), shlex.join(inbox))
+        return
     if verdict_ref:
         try:
             vp = exec_local.verdict_path_for(verdict_ref[0], verdict_ref[1], verdict_ref[1], verdict_ref[2])
