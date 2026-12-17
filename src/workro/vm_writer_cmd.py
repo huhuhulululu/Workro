@@ -1,0 +1,199 @@
+"""Pure, stateless helpers for VM writer verify suite commands and base tarballs.
+
+Standalone stdlib-only module (Python 3.9+ compatible) with no ledger,
+spec-file, or breaker side effects.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+import math
+import os
+import subprocess
+import tempfile
+from typing import Dict, List, Optional, Union
+
+PathLikeStr = Union[str, os.PathLike]
+
+DEFAULT_TARBALL_TIMEOUT_S: float = 60.0
+MAX_TARBALL_TIMEOUT_S: float = 300.0
+
+_GZIP_MAGIC = b"\x1f\x8b"
+_FAIL_FAST_GUARD = (
+    '__workro_rc=$?; if [ "$__workro_rc" -ne 0 ]; then exit "$__workro_rc"; fi'
+)
+_GIT_ISOLATION_ENV: Dict[str, str] = {
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_SYSTEM": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+    "LANG": "C",
+    "LC_ALL": "C",
+}
+
+
+def build_vm_writer_suite_cmd(verify_commands: Sequence[str]) -> str:
+    """Build one POSIX shell script running ``verify_commands`` in order, fail-fast.
+
+    Each command stands on its own line so a trailing ``#`` shell comment cannot
+    swallow later syntax, and the real non-zero exit code of the first failing
+    command is preserved.
+    """
+    if isinstance(verify_commands, (str, bytes, bytearray)) or not isinstance(
+        verify_commands, Sequence
+    ):
+        raise ValueError("verify_commands must be a non-empty sequence of strings")
+    if len(verify_commands) == 0:
+        raise ValueError("verify_commands must not be empty")
+
+    validated: List[str] = []
+    for index, cmd in enumerate(verify_commands):
+        if not isinstance(cmd, str):
+            raise ValueError(f"verify_commands[{index}] must be a str")
+        if "\x00" in cmd:
+            raise ValueError(f"verify_commands[{index}] must not contain NUL")
+        if "\n" in cmd or "\r" in cmd:
+            raise ValueError(f"verify_commands[{index}] must not contain a newline")
+        if not cmd.strip():
+            raise ValueError(f"verify_commands[{index}] must not be blank")
+        validated.append(cmd)
+
+    lines: List[str] = []
+    for cmd in validated:
+        lines.append(cmd)
+        lines.append(_FAIL_FAST_GUARD)
+    return "\n".join(lines) + "\n"
+
+
+def _coerce_path_str(value: object) -> Optional[str]:
+    if isinstance(value, str):
+        raw = value
+    elif isinstance(value, os.PathLike):
+        fspath = os.fspath(value)
+        if not isinstance(fspath, str):
+            return None
+        raw = fspath
+    else:
+        return None
+    if not raw or not raw.strip() or "\x00" in raw:
+        return None
+    return raw
+
+
+def _valid_pinned_base(pinned_base: object) -> bool:
+    if not isinstance(pinned_base, str):
+        return False
+    if not pinned_base or pinned_base != pinned_base.strip():
+        return False
+    if pinned_base.startswith("-"):
+        return False
+    return not any(
+        ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in pinned_base
+    )
+
+
+def _valid_timeout_s(timeout_s: object) -> bool:
+    if type(timeout_s) not in (int, float):
+        return False
+    try:
+        value = float(timeout_s)
+    except OverflowError:
+        return False
+    return math.isfinite(value) and 0.0 < value <= MAX_TARBALL_TIMEOUT_S
+
+
+def build_vm_writer_tarball(
+    base_repo: PathLikeStr,
+    pinned_base: str,
+    dest_tarball: PathLikeStr,
+    *,
+    timeout_s: float = DEFAULT_TARBALL_TIMEOUT_S,
+) -> bool:
+    """Archive ``pinned_base`` from ``base_repo`` into a gzip tarball at ``dest_tarball``.
+
+    Uses ``git archive`` with an argv list, ``shell=False``, and a bounded
+    timeout. Returns ``False`` without raising when inputs are invalid, the
+    commit is absent, or ``git`` fails, and never leaves a partial destination
+    file on failure.
+    """
+    if not _valid_timeout_s(timeout_s) or not _valid_pinned_base(pinned_base):
+        return False
+
+    repo_raw = _coerce_path_str(base_repo)
+    dest_raw = _coerce_path_str(dest_tarball)
+    if repo_raw is None or dest_raw is None:
+        return False
+    if dest_raw.endswith(os.sep) or (os.altsep and dest_raw.endswith(os.altsep)):
+        return False
+
+    try:
+        repo_real = os.path.realpath(repo_raw)
+        if not os.path.isdir(repo_real):
+            return False
+
+        dest_abs = os.path.abspath(dest_raw)
+        dest_name = os.path.basename(dest_abs)
+        dest_parent_raw = os.path.dirname(dest_abs)
+        if not dest_name or dest_name in (".", ".."):
+            return False
+        dest_parent = os.path.realpath(dest_parent_raw)
+        if not os.path.isdir(dest_parent):
+            return False
+        dest_path = os.path.join(dest_parent, dest_name)
+        if os.path.isdir(dest_path):
+            return False
+    except OSError:
+        return False
+
+    raw_path = os.environ.get("PATH") or os.defpath
+    git_env: Dict[str, str] = {
+        "PATH": raw_path if "\x00" not in raw_path else os.defpath,
+        **_GIT_ISOLATION_ENV,
+    }
+    repo_parent = os.path.dirname(repo_real)
+    if repo_parent and repo_parent != repo_real:
+        git_env["GIT_CEILING_DIRECTORIES"] = repo_parent
+
+    tmp_path: Optional[str] = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".workro-tar-",
+            suffix=".tmp",
+            dir=dest_parent,
+        )
+        os.close(fd)
+        argv = [
+            "git",
+            "-C",
+            repo_real,
+            "archive",
+            "--format=tar.gz",
+            f"--output={tmp_path}",
+            pinned_base,
+        ]
+        proc = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=git_env,
+            shell=False,
+            timeout=float(timeout_s),
+        )
+        if proc.returncode != 0 or not os.path.isfile(tmp_path):
+            return False
+        with open(tmp_path, "rb") as fh:
+            if fh.read(2) != _GZIP_MAGIC:
+                return False
+        os.replace(tmp_path, dest_path)
+        tmp_path = None
+        return True
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
