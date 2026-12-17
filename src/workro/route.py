@@ -2293,12 +2293,32 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
         and not forced_off_machine and _small_fix_task(node, risk, base_class)
     )
 
+    # S-tier promotion: an S-class task may use an M-tier bounded-fix candidate (tier_excess exactly 1,
+    # model tier exactly M, never L) when no exact-fit fast lane is available, before spilling to L tier.
+    s_tier_promotion = (
+        small_fix_active and base_class == "S" and effective_min_tier == COMPLEXITY_ORDER["S"]
+    )
+
+    def _small_fix_tier_ok(cand_tier_excess):
+        return cand_tier_excess == 0 or (
+            s_tier_promotion and cand_tier_excess == 1
+            and effective_min_tier + cand_tier_excess == COMPLEXITY_ORDER["M"])
+
+    def _small_fix_level(lane, account, remaining, cand_model, cand_effort, cand_tier_excess):
+        """0: exact-fit fast lane; 1: promoted M-tier fast lane for an S task; 2: not eligible."""
+        if not _small_fix_eligible(lane, account, remaining, cand_model, cand_effort, cand_tier_excess):
+            return 2
+        return 0 if cand_tier_excess == 0 else 1
+
     def _small_fix_eligible(lane, account, remaining, cand_model, cand_effort, cand_tier_excess):
-        if not small_fix_active or cand_tier_excess != 0 or lane.get("status") != "live":
+        if not small_fix_active or not _small_fix_tier_ok(cand_tier_excess) or lane.get("status") != "live":
             return False
         if not _catalog_bounded_fix_fit(model_tiers_map.get(cand_model), cand_effort):
             return False
         if not _is_finite_number(remaining) or not _small_fix_account_healthy(account):
+            return False
+        # A promoted M-tier lane (tier_excess 1) also needs at least 20% remaining on the routed window.
+        if cand_tier_excess != 0 and remaining < _SMALL_FIX_MIN_WINDOW:
             return False
         lid = lane.get("id", "")
         if lid in lane_caps and _positive_count(lane_inflight, lid) >= lane_caps[lid]:
@@ -2357,6 +2377,10 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             #    below its lane and plane cap. So an eligible fast lane beats every over-provisioned
             #    candidate; with no eligible fast lane (capped, not live, unhealthy) this level is
             #    constant and today's order applies, which spills off-machine.
+            #    S-tier promotion: for a class S task (minimum tier S), an M-tier model
+            #    (cand_tier_excess exactly 1, never L) passing the same fast-lane checks is eligible
+            #    at level 1 (exact fit is level 0), so an exact fit stays first and an M-tier fast
+            #    lane is preferred over spilling to an L-tier lane.
             # 3. plane == "local" ranks after off-machine within the same payment tier
             # 4. weekly_low_or_unk
             # 5. cand_tier_excess
@@ -2367,8 +2391,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             # then the existing tiebreakers: unknown_in_band, neg_rem, lane id, account, rating id
             return (
                 account.get("paid") is True,
-                ((account.get("paid") is True) in small_fix_paid_tiers
-                 and not _small_fix_eligible(lane, account, remaining, _norm_model, _norm_effort, cand_tier_excess)),
+                (_small_fix_level(lane, account, remaining, _norm_model, _norm_effort, cand_tier_excess)
+                 if (account.get("paid") is True) in small_fix_paid_tiers else 2),
                 plane == "local",
                 weekly_low_or_unk,
                 cand_tier_excess,
@@ -2401,7 +2425,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     # Payment tiers (paid True/False) that hold an eligible fast lane; level 2 compares within a tier.
     small_fix_paid_tiers = frozenset(
         c[2].get("paid") is True for c in candidates
-        if small_fix_active and _small_fix_eligible(c[1], c[2], c[3], c[4], c[5], c[6]))
+        if small_fix_active and _small_fix_level(c[1], c[2], c[3], c[4], c[5], c[6]) < 2)
     candidates.sort(key=_rank_key)
 
     if not candidates and matched_lanes:
