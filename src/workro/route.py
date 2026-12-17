@@ -2042,28 +2042,53 @@ def _high_risk_review_node(node):
 
 def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(),
           review_excluded_families=(), required_reviewer_families=None,
-          placement_constraint=None, inflight_by_plane=None, writer_stickiness=None):
+          placement_constraint=None, inflight_by_plane=None, writer_stickiness=None,
+          allow_single_seat_last_resort=False, review_excluded_accounts=()):
     """Route a node. A rating with last_resort true is used only to fill the second seat of a
     high-risk review when the result without last_resort ratings (R0) is
-    two_reviewer_families_unavailable; every other result is exactly R0."""
+    two_reviewer_families_unavailable, or a high-risk blind review seat routed alone because its
+    non-last_resort sibling seat is live when R0 is no_legal_candidate; every other result is
+    exactly R0."""
     kwargs = {"excluded_lanes": excluded_lanes, "review_excluded_families": review_excluded_families,
               "required_reviewer_families": required_reviewer_families,
               "placement_constraint": placement_constraint, "inflight_by_plane": inflight_by_plane,
               "writer_stickiness": writer_stickiness}
-    base = _route_core(node, _without_last_resort(config), snapshot, now, inflight_by_lane, **kwargs)
-    if base.get("reason") != "two_reviewer_families_unavailable" or not _high_risk_review_node(node):
+    stripped = _without_last_resort(config)
+    base = _route_core(node, stripped, snapshot, now, inflight_by_lane, **kwargs)
+    if not _high_risk_review_node(node) or stripped is config:
         return base
-    if _without_last_resort(config) is config:
+    base_reason = base.get("reason")
+    pair_retry = base_reason == "two_reviewer_families_unavailable"
+    single_seat_retry = (
+        allow_single_seat_last_resort is True
+        and required_reviewer_families == 1
+        and base_reason == "no_legal_candidate"
+    )
+    if not (pair_retry or single_seat_retry):
         return base
-    retry = _route_core(node, config, snapshot, now, inflight_by_lane, _last_resort=True, **kwargs)
-    if retry.get("reason") is not None or not isinstance(retry.get("second_reviewer"), dict):
+    if single_seat_retry:
+        if not isinstance(review_excluded_accounts, (list, tuple, set, frozenset)) or any(
+            not isinstance(acct, str) or not acct.strip() for acct in review_excluded_accounts
+        ):
+            return base
+        excluded_accounts = frozenset(acct.strip() for acct in review_excluded_accounts)
+    else:
+        excluded_accounts = frozenset()
+    retry = _route_core(
+        node, config, snapshot, now, inflight_by_lane,
+        _last_resort=True, _excluded_accounts=excluded_accounts, **kwargs,
+    )
+    if retry.get("reason") is not None or not retry.get("placement"):
+        return base
+    if pair_retry and not isinstance(retry.get("second_reviewer"), dict):
         return base
     retry["excluded"] = list(base.get("excluded") or [])
     return retry
 
 def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(),
           review_excluded_families=(), required_reviewer_families=None,
-          placement_constraint=None, inflight_by_plane=None, writer_stickiness=None, _last_resort=False):
+          placement_constraint=None, inflight_by_plane=None, writer_stickiness=None,
+          _last_resort=False, _excluded_accounts=frozenset()):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -2389,6 +2414,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                     lambda: "invalid_account" if (
                         acct_name is None or acct_name in invalid_accounts or _reading_identity_bad(account)
                         or acct_name == "unknown" or _family_unhashable(acct_family)) else None,
+                    lambda: "sibling_account" if _last_resort and acct_name in _excluded_accounts else None,
                     lambda: "writer_family" if acct_family in forbidden or derived_family in forbidden else None,
                     lambda: "excluded_writer_family" if (
                         not bundle_reviewer_only and acct_family in writer_excluded) else None,
@@ -2648,7 +2674,10 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         if chosen is None:
             return stop("two_reviewer_families_unavailable", excluded)
         return stamped(chosen)
-    return stamped(_build_item(candidates[0], disabled_models), single_legal_candidate=len(candidates) == 1)
+    chosen = _build_item(candidates[0], disabled_models)
+    if _last_resort and _is_last_resort(candidates[0][0]):
+        chosen["last_resort"] = True
+    return stamped(chosen, single_legal_candidate=len(candidates) == 1)
 
 # --- Bundle tier / topology / fallback selection (post-gate legal candidates only) ---
 
