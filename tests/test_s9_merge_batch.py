@@ -26,7 +26,7 @@ def _git(*args, cwd=None, git_dir=None):
 class Fixture:
     """A synthetic remote with stacked-compatible pull requests and a fake gh."""
 
-    def __init__(self, case, files=None):
+    def __init__(self, case, files=None, parents=None):
         self.case = case
         self.tmp = tempfile.TemporaryDirectory()
         case.addCleanup(self.tmp.cleanup)
@@ -47,7 +47,8 @@ class Fixture:
         for number, (name, content) in (files or {
             11: ("one.txt", "one\n"), 12: ("two.txt", "two\n"), 13: ("three.txt", "three\n"),
         }).items():
-            _git("checkout", "-q", "-B", f"pr{number}", self.base, cwd=self.work)
+            start = self.heads[parents[number]] if parents and number in parents else self.base
+            _git("checkout", "-q", "-B", f"pr{number}", start, cwd=self.work)
             (self.work / name).write_text(content, encoding="utf-8")
             _git("add", name, cwd=self.work)
             _git("commit", "-q", "-m", f"pr {number}", cwd=self.work)
@@ -63,6 +64,9 @@ class Fixture:
         self.merge_rc = {}
         self.after_merge = {}
         self.merge_commits = {}
+        self.before_merge = {}
+        self.on_view = []
+        self.wrong_tree = set()
         self.suite_calls = []
         self.suite_result = "pass"
         self.ledger = workro_ledger.Ledger(str(self.root / "state"))
@@ -84,15 +88,23 @@ class Fixture:
             if fields == "mergeCommit":
                 payload = {"mergeCommit": {"oid": self.merge_commits[number]}}
             else:
+                for hook in self.on_view:
+                    hook(number)
                 payload = dict(self.prs[number])
             return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
         if sub == ["pr", "merge"]:
             rc = self.merge_rc.get(number, 0)
             if rc:
                 return subprocess.CompletedProcess(args, rc, "", "synthetic merge refusal")
+            if number in self.before_merge:
+                self.before_merge[number]()
             main = _git("rev-parse", "refs/heads/main", git_dir=self.remote)
+            # Model a squash merge: three-way merge of the head onto current main,
+            # committed with main as its only parent.
+            tree = (f"{self.heads[number]}^{{tree}}" if number in self.wrong_tree
+                    else _git("merge-tree", "--write-tree", main, self.heads[number], git_dir=self.remote).splitlines()[0])
             commit = _git("-c", "user.name=Test", "-c", "user.email=test@localhost", "commit-tree",
-                          f"{self.heads[number]}^{{tree}}", "-p", main, "-m", f"squash {number}", git_dir=self.remote)
+                          tree, "-p", main, "-m", f"squash {number}", git_dir=self.remote)
             _git("update-ref", "refs/heads/main", commit, git_dir=self.remote)
             self.merge_commits[number] = commit
             self.prs[number]["state"] = "MERGED"
@@ -139,8 +151,26 @@ class Fixture:
     def expected_tree(self, numbers):
         _git("checkout", "-q", "--detach", self.base, cwd=self.work)
         for n in numbers:
-            _git("-c", "user.name=Test", "-c", "user.email=test@localhost", "merge", "-q", "--no-ff", "--no-edit", self.heads[n], cwd=self.work)
+            _git("merge", "-q", "--squash", self.heads[n], cwd=self.work)
+            _git("commit", "-q", "--allow-empty", "-m", f"squash {n}", cwd=self.work)
         return _git("rev-parse", "HEAD^{tree}", cwd=self.work)
+
+    def main_tip(self):
+        return _git("rev-parse", "refs/heads/main", git_dir=self.remote)
+
+    def landed_tree(self):
+        return _git("rev-parse", "refs/heads/main^{tree}", git_dir=self.remote)
+
+    def advance_main(self, name="unrelated.txt"):
+        blob = subprocess.run(["git", "--git-dir", str(self.remote), "hash-object", "-w", "--stdin"], input="unrelated\n",
+                              text=True, capture_output=True, check=True).stdout.strip()
+        main = self.main_tip()
+        listing = _git("ls-tree", main, git_dir=self.remote) + f"\n100644 blob {blob}\t{name}\n"
+        tree = subprocess.run(["git", "--git-dir", str(self.remote), "mktree"], input=listing,
+                              text=True, capture_output=True, check=True).stdout.strip()
+        commit = _git("-c", "user.name=Test", "-c", "user.email=test@localhost", "commit-tree", tree, "-p", main,
+                      "-m", "unrelated", git_dir=self.remote)
+        _git("update-ref", "refs/heads/main", commit, git_dir=self.remote)
 
 
 class MergeBatchTests(unittest.TestCase):
@@ -155,12 +185,14 @@ class MergeBatchTests(unittest.TestCase):
         self.assertEqual(report["status"], "merged", report)
         self.assertEqual(report["merged"], [11, 12, 13])
         self.assertEqual(report["base_sha"], fx.base)
-        # Exactly one stacked tree: one scratch checkout of base, one merge per PR, one tree read.
+        # Exactly one stacked tree: one scratch checkout of base, one squash per PR in order.
         self.assertEqual(len(fx.git_calls("checkout")), 1)
-        merges = [c for c in fx.git_calls("merge") if c[0] == "git" and "--no-ff" in c]
+        merges = [c for c in fx.git_calls("merge") if "--squash" in c]
         self.assertEqual([c[-1] for c in merges], [fx.heads[11], fx.heads[12], fx.heads[13]])
-        self.assertEqual(len(fx.git_calls("HEAD^{tree}")), 1)
+        self.assertFalse([c for c in fx.git_calls("merge") if "--no-ff" in c])
         self.assertEqual(report["tree_sha"], fx.expected_tree([11, 12, 13]))
+        # The content landed by the ordered squash merges is exactly the tested tree.
+        self.assertEqual(fx.landed_tree(), report["tree_sha"])
         # One remote suite run on that exact tree SHA.
         archives = [c for c in fx.suite_calls if c[0] == "git"]
         self.assertEqual(len(archives), 1)
@@ -173,9 +205,9 @@ class MergeBatchTests(unittest.TestCase):
             ["gh", "pr", "merge", str(n), "--repo", REPO, "--squash", "--match-head-commit", fx.heads[n]]
             for n in (11, 12, 13)
         ])
-        # Suite ran before the first merge.
+        # The stacked tree was built before the first merge.
         first_merge = fx.commands.index(merge_calls[0])
-        self.assertTrue(all(fx.commands.index(c) < first_merge for c in fx.git_calls("HEAD^{tree}")))
+        self.assertTrue(all(fx.commands.index(c) < first_merge for c in merges))
         # Ledger records each decision.
         events = fx.events()
         self.assertEqual([(e["pr_number"], e["status"]) for e in events], [(11, "merged"), (12, "merged"), (13, "merged")])
@@ -184,6 +216,24 @@ class MergeBatchTests(unittest.TestCase):
             self.assertEqual(e["sha"], fx.heads[e["pr_number"]])
             self.assertEqual(e["commit"], fx.merge_commits[e["pr_number"]])
             self.assertEqual(e["node"], "s9mq")
+            self.assertNotIn("reason", e)
+
+    def test_1_dependent_stack_tested_tree_matches_landed_squashes(self):
+        # PR 12 descends from PR 11 and reverts its base.txt change while adding bar.txt.
+        # Squash merges do not carry PR 11's ancestry, so base.txt lands as "one".
+        fx = Fixture(self, files={11: ("base.txt", "one\n"), 12: ("bar.txt", "bar\n")}, parents={12: 11})
+        _git("checkout", "-q", "pr12", cwd=fx.work)
+        (fx.work / "base.txt").write_text("base\n", encoding="utf-8")
+        _git("commit", "-q", "-am", "revert", cwd=fx.work)
+        fx.heads[12] = _git("rev-parse", "HEAD", cwd=fx.work)
+        fx.prs[12]["headRefOid"] = fx.heads[12]
+        _git("push", "-q", "-f", str(fx.remote), f"{fx.heads[12]}:refs/pull/12/head", cwd=fx.work)
+        report = fx.run(numbers=(11, 12))
+        self.assertEqual(report["status"], "merged", report)
+        self.assertEqual(len(fx.suite_entry_calls()), 1)
+        self.assertEqual(fx.landed_tree(), report["tree_sha"])
+        self.assertEqual(_git("show", f"{report['tree_sha']}:base.txt", git_dir=fx.remote), "one")
+        self.assertEqual(_git("show", f"{report['tree_sha']}:bar.txt", git_dir=fx.remote), "bar")
 
     def test_2_never_merges_pr_whose_head_differs_from_approved(self):
         with self.subTest("before building the tree"):
@@ -252,6 +302,14 @@ class MergeBatchTests(unittest.TestCase):
             ("failed check before merge", {}, lambda fx: fx.after_merge.__setitem__(11, lambda: fx.prs[12].update(
                 statusCheckRollup=[{"__typename": "StatusContext", "state": "FAILURE"}])), "checks", 12, [11]),
             ("failed merge", {}, lambda fx: fx.merge_rc.__setitem__(12, 1), "merge", 12, [11]),
+            # Base advances during the first pre-merge view: caught before any merge.
+            ("base moved before merge", {}, lambda fx: fx.on_view.append(
+                lambda n, seen=[]: (seen.append(n), len(seen) == 4 and fx.advance_main())), "base_check", 11, []),
+            # Base advances between the base check and the merge: the landed squash sits on an
+            # untested base, so the batch stops after it instead of merging the rest.
+            ("merge landed on untested base", {}, lambda fx: fx.before_merge.__setitem__(11, fx.advance_main),
+             "landed_check", 11, [11]),
+            ("landed tree differs from tested tree", {}, lambda fx: fx.wrong_tree.add(12), "landed_check", 12, [11, 12]),
         ]
         for label, kwargs, arrange, step, pr_number, merged in cases:
             with self.subTest(label):
@@ -275,6 +333,16 @@ class MergeBatchTests(unittest.TestCase):
         self.assertIn("gh pr merge failed for #12", fx.run()["reason"])
         fx = Fixture(self, files=conflict)
         self.assertIn("stacking conflict at #13", fx.run()["reason"])
+        fx = Fixture(self); fx.before_merge[11] = fx.advance_main
+        report = fx.run()
+        self.assertIn("ALERT", report["reason"])
+        self.assertIn("tested base", report["reason"])
+        self.assertNotEqual(fx.landed_tree(), report["tree_sha"])
+        self.assertEqual(fx.attempted_merges(), [11])
+        landed = [e for e in fx.events() if e["pr_number"] == 11][0]
+        self.assertTrue(landed["reason"].startswith("landed_unverified:"))
+        fx = Fixture(self); fx.wrong_tree.add(12)
+        self.assertIn("landed tree differs", fx.run()["reason"])
 
     def test_5_fewer_than_two_eligible_does_nothing(self):
         with self.subTest("single pull request"):

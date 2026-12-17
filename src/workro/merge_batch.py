@@ -1,12 +1,15 @@
 """Fail-closed batch delivery of approved, conflict-free pull requests.
 
 Given two or more eligible pull requests, each with its approved head SHA,
-``merge_batch`` stacks them in the given order onto the current base inside a
-scratch repository, runs the full suite exactly once on that stacked tree via
+``merge_batch`` squash-stacks them in the given order onto the current base
+inside a scratch repository (mirroring how each squash merge lands), runs the full suite exactly once on that stacked tree via
 ``remote_suite.run_remote_suite``, and only then merges the pull requests one
 by one with ``gh pr merge --squash --match-head-commit <approved head>``.
 
-The batch stops at the first failure; nothing after the failing step merges.
+Before each merge the base must still be the tested base (or the previous
+batch merge); after each merge the landed commit must have that base as its
+only parent and carry the tree tested at that stack position. The batch stops
+at the first failure; nothing after the failing step merges.
 Auto-merge is never used. This module is not wired into any default path.
 """
 import json, os, re, tempfile
@@ -20,6 +23,7 @@ _BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")
 _VIEW_FIELDS = "number,state,baseRefName,headRefOid,reviewDecision,mergeable,statusCheckRollup"
 _OK_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 _OK_STATES = frozenset({"SUCCESS"})
+_POST_MERGE_STEPS = frozenset({"gh_pr_merge", "gh_merge_commit", "git_fetch_landed", "git_landed_parents", "git_landed_tree", "git_landed_ancestor"})
 
 
 class _Stop(Exception):
@@ -148,14 +152,21 @@ def merge_batch(prs, *, repo, remote, config_dir, base_branch="main", git="git",
                     fetched = g("rev-parse", "--verify", "-q", f"refs/remotes/workro/pr/{number}^{{commit}}", step="git_rev_parse").stdout.strip()
                     if fetched != head: raise _Stop("head_check", f"#{number} fetched head differs from approved head", number)
                 if g("checkout", "-q", "--detach", base, step="git_checkout").returncode: raise _Stop("stack", "scratch checkout failed")
+                # Each PR is squashed onto the stack exactly as ``gh pr merge --squash``
+                # lands it: a three-way merge against merge-base(stack, head), committed
+                # with a single parent. A regular merge would keep PR ancestry and could
+                # test content that the ordered squash merges never deliver.
+                ident = ("-c", "user.name=Workro", "-c", "user.email=workro@localhost")
+                step_trees = []
                 for number, head in eligible:
-                    res = g("-c", "user.name=Workro", "-c", "user.email=workro@localhost", "merge", "--no-ff", "--no-edit", head, step="git_merge")
-                    if res.returncode:
-                        g("merge", "--abort", step="git_merge_abort")
+                    if g(*ident, "merge", "--squash", "-q", head, step="git_merge_squash").returncode:
                         raise _Stop("stack", f"stacking conflict at #{number}", number)
-                    if g("merge-base", "--is-ancestor", head, "HEAD", step="git_merge_ancestor").returncode: raise _Stop("stack", f"#{number} missing from stacked tree", number)
-                tree = g("rev-parse", "HEAD^{tree}", step="git_rev_parse_tree").stdout.strip()
-                if not _SHA40_RE.fullmatch(tree): raise _Stop("stack", "stacked tree unavailable")
+                    if g(*ident, "commit", "-q", "--allow-empty", "--no-verify", "-m", f"batch squash #{number}", step="git_commit").returncode:
+                        raise _Stop("stack", f"stacking commit failed at #{number}", number)
+                    step_tree = g("rev-parse", "--verify", "-q", "HEAD^{tree}", step="git_rev_parse_tree").stdout.strip()
+                    if not _SHA40_RE.fullmatch(step_tree): raise _Stop("stack", "stacked tree unavailable", number)
+                    step_trees.append(step_tree)
+                tree = step_trees[-1]
                 report["tree_sha"] = tree
 
                 # 3. Run the full suite exactly once on that exact tree.
@@ -169,12 +180,12 @@ def merge_batch(prs, *, repo, remote, config_dir, base_branch="main", git="git",
 
                 # 4. Merge one by one, re-checking the head immediately before each merge.
                 expected_base = base
-                for number, head in eligible:
-                    if base_tip("base_check") != expected_base: raise _Stop("base_check", f"base moved before merging #{number}", number)
+                for (number, head), step_tree in zip(eligible, step_trees):
                     info = view(number, "pre_merge_check")
                     if info.get("headRefOid") != head: raise _Stop("head_check", f"#{number} head differs from approved head immediately before merge", number)
                     if info.get("state") != "OPEN" or info.get("baseRefName") != base_branch: raise _Stop("pre_merge_check", f"#{number} is no longer open against base", number)
                     if _checks_failed(info.get("statusCheckRollup")): raise _Stop("checks", f"#{number} has a failed or pending check", number)
+                    if base_tip("base_check") != expected_base: raise _Stop("base_check", f"base moved before merging #{number}", number)
                     res = gh("pr", "merge", str(number), "--repo", repo, "--squash", "--match-head-commit", head, step="gh_pr_merge")
                     if res.returncode:
                         detail = accept._redact_error_text(res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}")
@@ -188,6 +199,23 @@ def merge_batch(prs, *, repo, remote, config_dir, base_branch="main", git="git",
                         record("merged", number, "merge commit unverified")
                         raise _Stop("merge_verify", f"ALERT: #{number} merged but merge commit could not be verified; inspect manually", number)
                     report["commits"][number] = commit
+                    # The landed commit must sit directly on the tested base and carry
+                    # exactly the tree tested at this position of the stack.
+                    problem = None
+                    if g("fetch", "-q", "--no-tags", "--", remote, f"+refs/heads/{base_branch}:refs/remotes/workro/landed", step="git_fetch_landed").returncode:
+                        problem = "landed base could not be fetched"
+                    else:
+                        parents = g("rev-list", "--parents", "-n", "1", commit, "--", step="git_landed_parents")
+                        landed_tree = g("rev-parse", "--verify", "-q", f"{commit}^{{tree}}", step="git_landed_tree").stdout.strip()
+                        if parents.returncode or parents.stdout.split() != [commit, expected_base]:
+                            problem = "merge commit does not sit directly on the tested base"
+                        elif landed_tree != step_tree:
+                            problem = "landed tree differs from the tested stacked tree"
+                        elif g("merge-base", "--is-ancestor", commit, "refs/remotes/workro/landed", step="git_landed_ancestor").returncode:
+                            problem = "merge commit is not on the base branch"
+                    if problem:
+                        record("merged", number, f"landed_unverified:{problem}", commit=commit)
+                        raise _Stop("landed_check", f"ALERT: #{number} merged but {problem}; inspect manually", number)
                     record("merged", number, commit=commit)
                     expected_base = commit
                 report.update(status="merged", step="done")
@@ -195,15 +223,19 @@ def merge_batch(prs, *, repo, remote, config_dir, base_branch="main", git="git",
         except _Stop as stop:
             report.update(status="stopped", step=stop.step, reason=automerge._safe_text(stop.reason), pr_number=stop.number)
         except automerge._StepTimeout as exc:
-            alert = "ALERT: merge state uncertain; inspect manually: " if exc.step in ("gh_pr_merge", "gh_merge_commit") else ""
+            alert = "ALERT: merge state uncertain; inspect manually: " if exc.step in _POST_MERGE_STEPS else ""
             report.update(status="stopped", step=exc.step, reason=automerge._safe_text(f"{alert}timeout:{exc.step}"))
         except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
             report.update(status="stopped", step=report["step"] or "internal", reason=automerge._safe_text(f"batch failed: {type(exc).__name__}"))
         report["status"] = "stopped"
         stopped_at = report["pr_number"]
         for number in heads:
-            if number in report["merged"] or number in decided: continue
+            if number in decided: continue
             try:
+                if number in report["merged"]:
+                    automerge._record_decision(ledger, "merged", node=node, repo=repo, branch=base_branch, tip=heads.get(number),
+                                               pr_num=number, risk=None, reason="merge state uncertain", commit=report["commits"].get(number))
+                    continue
                 automerge._record_decision(ledger, "stopped", node=node, repo=repo, branch=base_branch, tip=heads.get(number),
                                            pr_num=number, risk=None, reason=report["reason"] if number == stopped_at or stopped_at is None else f"batch stopped at {report['step']}")
             except (OSError, ValueError):
