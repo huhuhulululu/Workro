@@ -227,6 +227,13 @@ def _consume_route(
     if "launch_model" in rev:
         if not exec_local.valid_launch_model(rev["launch_model"], rev["model"]): return _route_fail("invalid_launch_model")
         consumed["launch_model"] = rev["launch_model"]
+    # Optional explicit paid-lane fields; route writes them, dispatch never infers them.
+    if "group" in rev:
+        if not exec_local._is_canonical_str(rev["group"]): return _route_fail("invalid_route_group")
+        consumed["group"] = rev["group"]
+    if "paid" in rev:
+        if type(rev["paid"]) is not bool: return _route_fail("invalid_route_paid")
+        consumed["paid"] = rev["paid"]
     consumed["fence"] = fence
     if "review_plan" in rev:
         raw_plan = rev.get("review_plan")
@@ -238,6 +245,48 @@ def _consume_route(
     return ridx, rev, consumed, None
 
 
+def _rating_launch_error(matches, consumed) -> Optional[str]:
+    """Rating launch_model equality check (today's rule); None when the consumed launch_model matches."""
+    if (not matches and "launch_model" in consumed) or any(("launch_model" in rating) != ("launch_model" in consumed)
+                          or rating.get("launch_model") != consumed.get("launch_model") for rating in matches):
+        return "route_launch_model_mismatch"
+    if any(route._rating_launch_unqualified(rating) for rating in matches):
+        return "launch_model_unqualified"
+    return None
+
+
+def _rating_matches(ratings, consumed, node_type, risk, group=None):
+    return [rating for rating in ratings if isinstance(rating, Mapping)
+            and rating.get("task_type") == node_type and (group is None or rating.get("group") == group)
+            and all(rating.get(key) == consumed[key] for key in ("agent", "model", "family"))
+            and route._resolve_rating_effort(rating.get("effort"), risk)[0] == consumed["effort"]]
+
+
+def _paid_lane_launch_error(routing, ratings, disabled, consumed, node_type, risk) -> Optional[str]:
+    """Authorize a paid route's launch_model from its explicit group; None when accepted.
+
+    The only acceptable launch_model is the valid, qualified one declared by the consumed lane for the
+    consumed model. A lane without one (or with one route would not use) is refused; a rating launch_model
+    match never authorizes a paid item.
+    """
+    mismatch = "route_launch_model_mismatch"
+    group = consumed.get("group")
+    if not exec_local._is_canonical_str(group): return mismatch
+    matches = _rating_matches(ratings, consumed, node_type, risk, group)
+    if not matches: return mismatch
+    # The paid register, not the route event or group membership, decides whether this account may be paid.
+    register = routing.get("paid_accounts")
+    names = register.get(group) if isinstance(register, Mapping) else None
+    if not isinstance(names, list) or consumed["account"] not in names: return mismatch
+    lanes_doc, cfg_err = _policy_doc("lanes.json")
+    if cfg_err is not None or not route._valid_lanes_config(lanes_doc): return "invalid_lanes_config"
+    lane = next((row for row in lanes_doc["lanes"] if row.get("id") == consumed["lane"]), None)
+    if lane is None or lane.get("agent") != consumed["agent"]: return mismatch
+    lane_launch = route._paid_lane_launch_model(lane, consumed["model"], disabled)
+    if lane_launch is None: return mismatch
+    return None if consumed.get("launch_model") == lane_launch else mismatch
+
+
 def _load_allowed_models_by_agent(consumed=None, node_type=None, *, risk="normal") -> Tuple[Optional[Dict[str, Tuple[str, ...]]], Optional[str]]:
     routing, cfg_err = _policy_doc("routing.json")
     if cfg_err is not None: return None, str(cfg_err)
@@ -245,16 +294,12 @@ def _load_allowed_models_by_agent(consumed=None, node_type=None, *, risk="normal
     ratings = routing.get("ratings") if isinstance(routing, Mapping) else None
     if disabled is None or not isinstance(ratings, list): return None, "invalid_model_config"
     if route._invalid_launch_models(routing): return None, "invalid_launch_model"
-    if consumed is not None:
-        matches = [rating for rating in ratings if isinstance(rating, Mapping)
-                   and rating.get("task_type") == node_type
-                   and all(rating.get(key) == consumed[key] for key in ("agent", "model", "family"))
-                   and route._resolve_rating_effort(rating.get("effort"), risk)[0] == consumed["effort"]]
-        if (not matches and "launch_model" in consumed) or any(("launch_model" in rating) != ("launch_model" in consumed)
-                              or rating.get("launch_model") != consumed.get("launch_model") for rating in matches):
-            return None, "route_launch_model_mismatch"
-        if any(route._rating_launch_unqualified(rating) for rating in matches):
-            return None, "launch_model_unqualified"
+    if consumed is not None and consumed.get("paid") is True:
+        paid_err = _paid_lane_launch_error(routing, ratings, disabled, consumed, node_type, risk)
+        if paid_err is not None: return None, paid_err
+    elif consumed is not None:
+        rating_err = _rating_launch_error(_rating_matches(ratings, consumed, node_type, risk), consumed)
+        if rating_err is not None: return None, rating_err
     by_agent: Dict[str, set] = {}
     for rating in ratings:
         if not isinstance(rating, Mapping): continue
