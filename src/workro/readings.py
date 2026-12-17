@@ -86,6 +86,16 @@ _WIN_7D_RE = re.compile(r"(?:^|·)\s*" + _WIN_7D_LABEL + r"(\d+(?:\.\d+)?)%", re
 _WIN_WEEKLY_SUBBUCKET_RE = re.compile(r"(?:^|·)\s*weekly\s*\([^)]*\)\s*:?\s+(\d+(?:\.\d+)?)%", re.I)
 _WIN_5H_SEG_RE = re.compile(r"^(?:5\s*hours?|5h)\s+(\S+)$", re.I)
 _WIN_7D_SEG_RE = re.compile(r"^" + _WIN_7D_LABEL + r"(\S+)(?:\s+used)?$", re.I)
+# Own-window allowlist: a standard label, at most one parenthesized model qualifier, an optional colon,
+# then the value token. The window is parsed only when that token is a plain percentage from 0 to 100.
+_OWN_WIN_LABEL = r"(?:5\s*hours?|5h|7\s*days?|7d|30\s*days?|30d|weekly|current\s+week)"
+_OWN_WIN_TAIL = (
+    r"(?P<label>" + _OWN_WIN_LABEL + r")(?=[\s(:：]|$)"
+    r"(?:\s*\([^()]*\))?\s*[:：]?\s*(?P<val>[^\s·]*)"
+)
+_OWN_WIN_BARE_RE = re.compile(r"(?:^|(?<=[\s·]))" + _OWN_WIN_TAIL, re.I)
+_OWN_WIN_GROUP_RE = re.compile(r"/" + _OWN_WIN_TAIL, re.I)
+_STRICT_PCT_RE = re.compile(r"^(\d{1,3}(?:\.\d+)?)%$")
 _CLAUDE_PROBE_WEEK_ALL_HEAD_RE = re.compile(
     r"^Current\s+week\s*\(\s*all\s+models\s*\)\s*:\s*(?P<rest>.+)$",
     re.IGNORECASE,
@@ -674,6 +684,9 @@ def _parse_agy_row(
         tokens = rest.strip().split()
         if gname.strip() and len(tokens) >= 2:
             _note_agy_pct(group_windows, group_order, group_zero, group_unparsed, gname.strip(), tokens[-1])
+    # Own-window allowlist: bare windows belong to every group row, `group/label` windows only to that group.
+    bare_parsed = _bare_own_windows_parsed(win_part)
+    unparsed_groups = _agy_groups_with_unparsed_window(win_part)
     ok_groups: List[str] = []
     breakdown_states: Dict[str, str] = {}
     if report_match:
@@ -708,6 +721,8 @@ def _parse_agy_row(
         gstate = _agy_group_state(
             status, gname, complete, gname in group_zero or w5 == 0 or w7 == 0, ok_set, breakdown_states, has_report,
         )
+        if gstate == "enough" and (not bare_parsed or gname in unparsed_groups):
+            gstate = "unknown"
         results.append(_make_account(
             lane="agy", account=account, state=gstate, family=_infer_agy_family(gname), group=gname, paid=False,
             windows=win, reset_at=None if (status == "部分受限" and gstate == "enough") else reset_at,
@@ -725,6 +740,38 @@ def _has_unparsable_window_segment(detail: str, key: str) -> bool:
         (m := pat.match(seg.strip())) is not None and _pct_token(m.group(1)) is None
         for seg in detail.split("·")
     )
+
+
+def _strict_pct_ok(token: str) -> bool:
+    matched = _STRICT_PCT_RE.match(token or "")
+    return matched is not None and 0 <= float(matched.group(1)) <= 100
+
+
+def _own_label_key(label: str) -> str:
+    low = label.strip().lower()
+    if low.startswith("5"):
+        return "5h"
+    return "30d" if low.startswith("30") else "7d"
+
+
+def _own_window_parsed(matched: re.Match, probed_keys: AbstractSet[str]) -> bool:
+    return _own_label_key(matched.group("label")) in probed_keys or _strict_pct_ok(matched.group("val"))
+
+
+def _bare_own_windows_parsed(detail: str, probed_keys: AbstractSet[str] = frozenset()) -> bool:
+    """True unless a standard-window label not attached to an AGY group (`X/label`) has a non-percent value."""
+    return all(_own_window_parsed(m, probed_keys) for m in _OWN_WIN_BARE_RE.finditer(detail))
+
+
+def _agy_groups_with_unparsed_window(win_part: str) -> set:
+    """AGY groups owning a `group/label value` window whose value is not a percentage (group = text before that slash)."""
+    bad = set()
+    for seg in win_part.split("·"):
+        piece = seg.strip()
+        hits = list(_OWN_WIN_GROUP_RE.finditer(piece))
+        if hits and not all(_own_window_parsed(m, frozenset()) for m in hits):
+            bad.add(piece[:hits[0].start()].strip())
+    return bad
 
 
 def _parse_cursor_models_pct(detail: str) -> Optional[Any]:
@@ -1092,7 +1139,12 @@ def _capacity_lane_row(
     if zero or eff_status in ("暂停", "余量低"):
         state = "exhausted"
     elif eff_status == "可用":
-        state = "enough" if _required_windows_satisfied(req_windows, detail, windows, probed_keys=probed_keys) else "unknown"
+        state = (
+            "enough"
+            if _required_windows_satisfied(req_windows, detail, windows, probed_keys=probed_keys)
+            and _bare_own_windows_parsed(detail, probed_keys)
+            else "unknown"
+        )
     else:
         state = "unknown"
     row = _make_account(
