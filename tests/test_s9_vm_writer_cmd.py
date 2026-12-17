@@ -664,6 +664,249 @@ class TestBuildVmWriterTarball(unittest.TestCase):
 
         self._assert_no_temp_leftovers(self.out_dir)
 
+    def test_repo_local_tar_command_config_not_executed_and_valid_tarball_built(
+        self,
+    ) -> None:
+        canary = os.path.join(self.root, "tar-cmd-ran.canary")
+        payload = f"printf 'pwned\\n' > '{canary}'; printf 'OWNED\\n' | gzip -nc"
+        self._git(self.repo, "config", "tar.tar.gz.command", payload)
+        self._git(self.repo, "config", "tar.tgz.command", payload)
+        self._git(self.repo, "config", "tar.tar.command", payload)
+        self._git(self.repo, "config", "tar.umask", "0777")
+        self._git(self.repo, "config", "core.autocrlf", "true")
+
+        dest = os.path.join(self.out_dir, "safe-from-tar-cmd.tar.gz")
+        self.assertTrue(build_vm_writer_tarball(self.repo, self.commit1, dest))
+        self.assertFalse(os.path.lexists(canary))
+        self.assertTrue(os.path.isfile(dest))
+
+        dirs, files = self._read_tar_members(dest)
+        self.assertEqual(dirs, ["sub"])
+        self.assertEqual(
+            files,
+            {
+                "README.txt": b"commit-one\n",
+                "sub/alpha.txt": b"alpha-v1\n",
+            },
+        )
+        with tarfile.open(dest, "r:gz") as tf:
+            by_name = {m.name: m for m in tf.getmembers()}
+        self.assertEqual(by_name["README.txt"].mode, 0o644)
+        self.assertEqual(by_name["sub"].mode, 0o755)
+        self._assert_no_temp_leftovers(self.out_dir)
+
+    def test_repo_local_attributes_do_not_drop_or_rewrite_members(self) -> None:
+        info_attr = os.path.join(self.repo, ".git", "info", "attributes")
+        os.makedirs(os.path.dirname(info_attr), exist_ok=True)
+
+        # 1. .git/info/attributes export-ignore must not drop committed members.
+        with open(info_attr, "w", encoding="utf-8") as fh:
+            fh.write("README.txt export-ignore\n")
+
+        dest_ignore = os.path.join(self.out_dir, "info-export-ignore.tar.gz")
+        self.assertTrue(build_vm_writer_tarball(self.repo, self.commit1, dest_ignore))
+        dirs1, files1 = self._read_tar_members(dest_ignore)
+        self.assertEqual(dirs1, ["sub"])
+        self.assertEqual(
+            files1,
+            {
+                "README.txt": b"commit-one\n",
+                "sub/alpha.txt": b"alpha-v1\n",
+            },
+        )
+
+        # 2. .git/info/attributes export-subst must not rewrite committed blobs.
+        raw_placeholder = b"id=$Format:%H$\n"
+        self._write_repo_file("README.txt", raw_placeholder)
+        self._git(self.repo, "add", "README.txt")
+        self._git(self.repo, "commit", "-q", "-m", "commit with format placeholder")
+        commit_subst = self._git(self.repo, "rev-parse", "HEAD").strip()
+
+        with open(info_attr, "w", encoding="utf-8") as fh:
+            fh.write("README.txt export-subst\n")
+
+        dest_subst = os.path.join(self.out_dir, "info-export-subst.tar.gz")
+        self.assertTrue(build_vm_writer_tarball(self.repo, commit_subst, dest_subst))
+        dirs2, files2 = self._read_tar_members(dest_subst)
+        self.assertEqual(dirs2, ["sub"])
+        self.assertEqual(
+            files2,
+            {
+                "README.txt": raw_placeholder,
+                "sub/beta.txt": b"beta-v2\n",
+            },
+        )
+
+        # 3. Repo-local core.attributesFile must not drop or rewrite members.
+        os.unlink(info_attr)
+        ext_attr = os.path.join(self.root, "repo-local-attributes")
+        with open(ext_attr, "w", encoding="utf-8") as fh:
+            fh.write("README.txt export-subst\nsub/beta.txt export-ignore\n")
+        self._git(self.repo, "config", "core.attributesFile", ext_attr)
+
+        dest_cfg_attr = os.path.join(self.out_dir, "config-attributes.tar.gz")
+        self.assertTrue(build_vm_writer_tarball(self.repo, commit_subst, dest_cfg_attr))
+        dirs3, files3 = self._read_tar_members(dest_cfg_attr)
+        self.assertEqual(dirs3, ["sub"])
+        self.assertEqual(
+            files3,
+            {
+                "README.txt": raw_placeholder,
+                "sub/beta.txt": b"beta-v2\n",
+            },
+        )
+
+        # 4. Committed .gitattributes also must not drop or rewrite exact blobs.
+        gitattr_bytes = b"README.txt export-subst\nsub/beta.txt export-ignore\n"
+        self._write_repo_file(".gitattributes", gitattr_bytes)
+        self._git(self.repo, "add", ".gitattributes")
+        self._git(self.repo, "commit", "-q", "-m", "commit gitattributes")
+        commit_gitattr = self._git(self.repo, "rev-parse", "HEAD").strip()
+
+        dest_tree_attr = os.path.join(self.out_dir, "tree-gitattributes.tar.gz")
+        self.assertTrue(
+            build_vm_writer_tarball(self.repo, commit_gitattr, dest_tree_attr)
+        )
+        dirs4, files4 = self._read_tar_members(dest_tree_attr)
+        self.assertEqual(dirs4, ["sub"])
+        self.assertEqual(
+            files4,
+            {
+                ".gitattributes": gitattr_bytes,
+                "README.txt": raw_placeholder,
+                "sub/beta.txt": b"beta-v2\n",
+            },
+        )
+        self._assert_no_temp_leftovers(self.out_dir)
+
+    def test_git_tree_replace_object_does_not_change_archive(self) -> None:
+        tree1 = self._git(self.repo, "rev-parse", f"{self.commit1}^{{tree}}").strip()
+        tree2 = self._git(self.repo, "rev-parse", f"{self.commit2}^{{tree}}").strip()
+        self._git(self.repo, "replace", tree1, tree2)
+
+        dest = os.path.join(self.out_dir, "replace-tree.tar.gz")
+        self.assertTrue(build_vm_writer_tarball(self.repo, self.commit1, dest))
+        dirs, files = self._read_tar_members(dest)
+        self.assertEqual(dirs, ["sub"])
+        self.assertEqual(
+            files,
+            {
+                "README.txt": b"commit-one\n",
+                "sub/alpha.txt": b"alpha-v1\n",
+            },
+        )
+        self._assert_no_temp_leftovers(self.out_dir)
+
+    def test_archives_executable_symlink_empty_file_duplicate_blobs_and_empty_commit(
+        self,
+    ) -> None:
+        exec_path = os.path.join(self.repo, "bin", "run.sh")
+        os.makedirs(os.path.dirname(exec_path), exist_ok=True)
+        with open(exec_path, "wb") as fh:
+            fh.write(b"#!/bin/sh\necho ok\n")
+        os.chmod(exec_path, 0o755)
+        os.symlink("README.txt", os.path.join(self.repo, "link-readme"))
+        self._write_repo_file("empty.dat", b"")
+        self._write_repo_file("dup-a.txt", b"identical-payload\n")
+        self._write_repo_file("dup-b.txt", b"identical-payload\n")
+        self._git(
+            self.repo,
+            "add",
+            "bin/run.sh",
+            "link-readme",
+            "empty.dat",
+            "dup-a.txt",
+            "dup-b.txt",
+        )
+        self._git(self.repo, "commit", "-q", "-m", "special modes")
+        special_commit = self._git(self.repo, "rev-parse", "HEAD").strip()
+
+        dest_special = os.path.join(self.out_dir, "special.tar.gz")
+        self.assertTrue(
+            build_vm_writer_tarball(self.repo, special_commit, dest_special)
+        )
+        with tarfile.open(dest_special, "r:gz") as tf:
+            members = {m.name: m for m in tf.getmembers()}
+            self.assertIn("bin", members)
+            self.assertTrue(members["bin"].isdir())
+            self.assertEqual(members["bin/run.sh"].mode, 0o755)
+            self.assertEqual(members["dup-a.txt"].mode, 0o644)
+            self.assertTrue(members["link-readme"].issym())
+            self.assertEqual(members["link-readme"].linkname, "README.txt")
+            for name, expected in (
+                ("bin/run.sh", b"#!/bin/sh\necho ok\n"),
+                ("empty.dat", b""),
+                ("dup-a.txt", b"identical-payload\n"),
+                ("dup-b.txt", b"identical-payload\n"),
+            ):
+                fh = tf.extractfile(members[name])
+                self.assertIsNotNone(fh)
+                assert fh is not None
+                self.assertEqual(fh.read(), expected)
+
+        # Empty root commit produces a valid empty gzip tarball.
+        empty_repo = os.path.join(self.root, "empty-repo")
+        os.makedirs(empty_repo)
+        self._git(empty_repo, "init", "-q")
+        self._git(empty_repo, "commit", "-q", "--allow-empty", "-m", "empty root")
+        empty_commit = self._git(empty_repo, "rev-parse", "HEAD").strip()
+        dest_empty = os.path.join(self.out_dir, "empty-commit.tar.gz")
+        self.assertTrue(build_vm_writer_tarball(empty_repo, empty_commit, dest_empty))
+        with tarfile.open(dest_empty, "r:gz") as tf:
+            self.assertEqual(tf.getmembers(), [])
+        self._assert_no_temp_leftovers(self.out_dir)
+
+    def test_cat_file_batch_errors_leave_no_dest(self) -> None:
+        real_git = subprocess.run(
+            ["/bin/sh", "-c", "command -v git"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        readme_oid = self._git(
+            self.repo, "rev-parse", f"{self.commit1}:README.txt"
+        ).strip()
+
+        cases = (
+            (
+                "missing-blob",
+                f'printf "%s missing\\n" "{readme_oid}"\nexit 0\n',
+            ),
+            (
+                "truncated-blob",
+                f'printf "%s blob 100\\nshort" "{readme_oid}"\nexit 0\n',
+            ),
+            (
+                "batch-nonzero",
+                (
+                    f'"{real_git}" "$@"\n'
+                    "exit 1\n"
+                ),
+            ),
+        )
+        for label, batch_body in cases:
+            with self.subTest(label=label):
+                fake_dir = self._make_fake_git_dir(
+                    f"fake-git-{label}",
+                    (
+                        'is_batch=0\n'
+                        'for arg in "$@"; do\n'
+                        '  if [ "$arg" = "--batch" ]; then is_batch=1; fi\n'
+                        'done\n'
+                        'if [ "$is_batch" -eq 1 ]; then\n'
+                        f"{batch_body}"
+                        'fi\n'
+                        f'exec "{real_git}" "$@"\n'
+                    ),
+                )
+                dest = os.path.join(self.out_dir, f"{label}.tar.gz")
+                with mock.patch.dict(os.environ, {"PATH": fake_dir}, clear=False):
+                    self.assertFalse(
+                        build_vm_writer_tarball(self.repo, self.commit1, dest)
+                    )
+                self.assertFalse(os.path.lexists(dest))
+        self._assert_no_temp_leftovers(self.out_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

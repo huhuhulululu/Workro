@@ -7,12 +7,17 @@ spec-file, or breaker side effects.
 from __future__ import annotations
 
 from collections.abc import Sequence
+import gzip
+import io
 import math
 import os
 import stat
 import subprocess
+import tarfile
 import tempfile
-from typing import Dict, List, Optional, Union
+import threading
+import time
+from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 
 PathLikeStr = Union[str, os.PathLike]
 
@@ -20,7 +25,17 @@ DEFAULT_TARBALL_TIMEOUT_S: float = 60.0
 MAX_TARBALL_TIMEOUT_S: float = 300.0
 
 _GZIP_MAGIC = b"\x1f\x8b"
+_MAX_SYMLINK_TARGET_BYTES = 65536
 _SYS_SYMLINKS = frozenset({"/tmp", "/var", "/etc"})
+_TREE_MODES: Dict[str, Tuple[str, bytes, int]] = {
+    "040000": ("tree", tarfile.DIRTYPE, 0o755),
+    "100644": ("blob", tarfile.REGTYPE, 0o644),
+    "100664": ("blob", tarfile.REGTYPE, 0o644),
+    "100755": ("blob", tarfile.REGTYPE, 0o755),
+    "120000": ("blob", tarfile.SYMTYPE, 0o777),
+    "160000": ("commit", tarfile.DIRTYPE, 0o755),
+}
+_HEX_CHARS = frozenset("0123456789abcdef")
 _FAIL_FAST_GUARD = (
     '__workro_rc=$?; if [ "$__workro_rc" -ne 0 ]; then exit "$__workro_rc"; fi'
 )
@@ -150,15 +165,56 @@ def _valid_timeout_s(timeout_s: object) -> bool:
     return math.isfinite(value) and 0.0 < value <= MAX_TARBALL_TIMEOUT_S
 
 
-def _resolve_commit(
-    repo_real: str, pinned_base: str, git_env: Dict[str, str], timeout_s: float
-) -> Optional[str]:
-    """Resolve ``pinned_base`` to a full commit id, or ``None`` if it is not a commit."""
-    argv = [
+class _TreeEntry(NamedTuple):
+    mode: str
+    obj_type: str
+    oid: str
+    path: str
+    tar_type: bytes
+    perm: int
+
+
+def _is_hex_oid(value: str, expected_len: Optional[int] = None) -> bool:
+    if expected_len is not None:
+        if len(value) != expected_len:
+            return False
+    elif len(value) not in (40, 64):
+        return False
+    return all(ch in _HEX_CHARS for ch in value)
+
+
+def _remaining_timeout(deadline: float) -> Optional[float]:
+    rem = deadline - time.monotonic()
+    return rem if rem > 0.0 else None
+
+
+def _git_base_argv(repo_real: str) -> List[str]:
+    return [
         "git",
         "--no-replace-objects",
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
+        "-c",
+        "protocol.allow=never",
         "-C",
         repo_real,
+    ]
+
+
+def _resolve_commit(
+    repo_real: str, pinned_base: str, git_env: Dict[str, str], deadline: float
+) -> Optional[str]:
+    """Resolve ``pinned_base`` to a full commit id, or ``None`` if it is not a commit."""
+    rem = _remaining_timeout(deadline)
+    if rem is None:
+        return None
+    argv = [
+        *_git_base_argv(repo_real),
         "rev-parse",
         "--verify",
         "--quiet",
@@ -173,7 +229,7 @@ def _resolve_commit(
             stderr=subprocess.PIPE,
             env=git_env,
             shell=False,
-            timeout=timeout_s,
+            timeout=rem,
         )
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
@@ -183,11 +239,321 @@ def _resolve_commit(
         commit_id = proc.stdout.decode("ascii").strip()
     except UnicodeDecodeError:
         return None
-    if len(commit_id) not in (40, 64) or any(
-        ch not in "0123456789abcdef" for ch in commit_id
-    ):
+    if not _is_hex_oid(commit_id):
         return None
     return commit_id
+
+
+def _read_commit_meta(
+    repo_real: str, commit_id: str, git_env: Dict[str, str], deadline: float
+) -> Optional[Tuple[str, int]]:
+    """Read ``(tree_id, committer_timestamp)`` directly from the raw commit object."""
+    rem = _remaining_timeout(deadline)
+    if rem is None:
+        return None
+    argv = [*_git_base_argv(repo_real), "cat-file", "commit", commit_id]
+    try:
+        proc = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+            shell=False,
+            timeout=rem,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if proc.returncode != 0 or not isinstance(proc.stdout, bytes):
+        return None
+
+    header_block = proc.stdout.split(b"\n\n", 1)[0]
+    tree_id: Optional[str] = None
+    commit_mtime: Optional[int] = None
+    oid_len = len(commit_id)
+    for line in header_block.split(b"\n"):
+        if not line or line.startswith(b" "):
+            continue
+        if line.startswith(b"tree "):
+            if tree_id is not None:
+                return None
+            try:
+                candidate = line[5:].decode("ascii")
+            except UnicodeDecodeError:
+                return None
+            if not _is_hex_oid(candidate, oid_len):
+                return None
+            tree_id = candidate
+        elif line.startswith(b"committer "):
+            if commit_mtime is not None:
+                return None
+            parts = line.rsplit(b" ", 2)
+            if len(parts) != 3 or not parts[2]:
+                return None
+            try:
+                commit_mtime = int(parts[1].decode("ascii"))
+                parts[2].decode("ascii")
+            except (UnicodeDecodeError, ValueError):
+                return None
+    if tree_id is None or commit_mtime is None:
+        return None
+    return tree_id, commit_mtime
+
+
+def _list_tree_entries(
+    repo_real: str,
+    tree_id: str,
+    oid_len: int,
+    git_env: Dict[str, str],
+    deadline: float,
+) -> Optional[List[_TreeEntry]]:
+    """List exact committed tree entries using ``git ls-tree -r -t -z``."""
+    rem = _remaining_timeout(deadline)
+    if rem is None:
+        return None
+    argv = [*_git_base_argv(repo_real), "ls-tree", "-r", "-t", "-z", tree_id]
+    try:
+        proc = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+            shell=False,
+            timeout=rem,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if proc.returncode != 0 or not isinstance(proc.stdout, bytes):
+        return None
+    if not proc.stdout:
+        return []
+    if not proc.stdout.endswith(b"\x00"):
+        return None
+
+    entries: List[_TreeEntry] = []
+    seen_paths = set()
+    for rec in proc.stdout[:-1].split(b"\x00"):
+        if b"\t" not in rec:
+            return None
+        meta_bytes, raw_path = rec.split(b"\t", 1)
+        meta_parts = meta_bytes.split(b" ")
+        if len(meta_parts) != 3:
+            return None
+        try:
+            mode = meta_parts[0].decode("ascii")
+            obj_type = meta_parts[1].decode("ascii")
+            oid = meta_parts[2].decode("ascii")
+        except UnicodeDecodeError:
+            return None
+        spec = _TREE_MODES.get(mode)
+        if spec is None or spec[0] != obj_type:
+            return None
+        if not _is_hex_oid(oid, oid_len):
+            return None
+        if (
+            not raw_path
+            or b"\x00" in raw_path
+            or raw_path.startswith(b"/")
+            or raw_path.endswith(b"/")
+        ):
+            return None
+        if any(seg in (b"", b".", b"..") for seg in raw_path.split(b"/")):
+            return None
+        path = raw_path.decode("utf-8", "surrogateescape")
+        if path in seen_paths:
+            return None
+        seen_paths.add(path)
+        entries.append(
+            _TreeEntry(
+                mode=mode,
+                obj_type=obj_type,
+                oid=oid,
+                path=path,
+                tar_type=spec[1],
+                perm=spec[2],
+            )
+        )
+    return entries
+
+
+def _read_exact(stream: io.BufferedReader, length: int) -> Optional[bytes]:
+    if length == 0:
+        return b""
+    chunks: List[bytes] = []
+    remaining = length
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+class _ExactStreamReader:
+    """Bounded reader yielding exactly ``length`` bytes from ``stream``."""
+
+    def __init__(self, stream: io.BufferedReader, length: int) -> None:
+        self._stream = stream
+        self.remaining = length
+
+    def read(self, size: int = -1) -> bytes:
+        if self.remaining <= 0:
+            return b""
+        want = self.remaining if size < 0 or size > self.remaining else size
+        data = _read_exact(self._stream, want)
+        if data is None:
+            return b""
+        self.remaining -= len(data)
+        return data
+
+
+def _write_tarball_from_tree(
+    repo_real: str,
+    entries: List[_TreeEntry],
+    commit_mtime: int,
+    tmp_path: str,
+    git_env: Dict[str, str],
+    deadline: float,
+) -> bool:
+    """Stream raw git blobs via ``git cat-file --batch`` into a PAX gzip tarball."""
+    rem = _remaining_timeout(deadline)
+    if rem is None:
+        return False
+    gzip_mtime = commit_mtime if 0 <= commit_mtime <= 0xFFFFFFFF else 0
+    blob_entries = [entry for entry in entries if entry.obj_type == "blob"]
+
+    proc: Optional[subprocess.Popen] = None
+    timer: Optional[threading.Timer] = None
+    timed_out = threading.Event()
+    try:
+        with tempfile.TemporaryFile(dir=os.path.dirname(tmp_path)) as oid_fh:
+            if blob_entries:
+                for entry in blob_entries:
+                    oid_fh.write(f"{entry.oid}\n".encode("ascii"))
+                oid_fh.flush()
+                oid_fh.seek(0)
+                proc = subprocess.Popen(
+                    [*_git_base_argv(repo_real), "cat-file", "--batch"],
+                    stdin=oid_fh,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=git_env,
+                    shell=False,
+                )
+
+                def _kill_on_timeout() -> None:
+                    timed_out.set()
+                    assert proc is not None
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+                timer = threading.Timer(rem, _kill_on_timeout)
+                timer.daemon = True
+                timer.start()
+
+            with open(tmp_path, "wb") as raw_fh:
+                with gzip.GzipFile(
+                    filename="",
+                    mode="wb",
+                    fileobj=raw_fh,
+                    mtime=gzip_mtime,
+                ) as gz_fh:
+                    with tarfile.open(
+                        fileobj=gz_fh,
+                        mode="w",
+                        format=tarfile.PAX_FORMAT,
+                        encoding="utf-8",
+                        errors="surrogateescape",
+                    ) as tf:
+                        for entry in entries:
+                            if timed_out.is_set() or _remaining_timeout(deadline) is None:
+                                return False
+                            ti = tarfile.TarInfo(name=entry.path)
+                            ti.type = entry.tar_type
+                            ti.mode = entry.perm
+                            ti.mtime = commit_mtime
+                            ti.uid = 0
+                            ti.gid = 0
+                            ti.uname = "root"
+                            ti.gname = "root"
+                            if entry.obj_type != "blob":
+                                ti.size = 0
+                                tf.addfile(ti)
+                                continue
+
+                            assert proc is not None and proc.stdout is not None
+                            hdr_line = proc.stdout.readline(256)
+                            if not hdr_line.endswith(b"\n"):
+                                return False
+                            hdr_parts = hdr_line[:-1].split(b" ")
+                            if len(hdr_parts) != 3:
+                                return False
+                            try:
+                                got_oid = hdr_parts[0].decode("ascii")
+                                got_type = hdr_parts[1]
+                                size = int(hdr_parts[2].decode("ascii"))
+                            except (UnicodeDecodeError, ValueError):
+                                return False
+                            if got_oid != entry.oid or got_type != b"blob" or size < 0:
+                                return False
+
+                            if entry.tar_type == tarfile.SYMTYPE:
+                                if size > _MAX_SYMLINK_TARGET_BYTES:
+                                    return False
+                                target_bytes = _read_exact(proc.stdout, size)
+                                if target_bytes is None or b"\x00" in target_bytes:
+                                    return False
+                                if _read_exact(proc.stdout, 1) != b"\n":
+                                    return False
+                                ti.size = 0
+                                ti.linkname = target_bytes.decode(
+                                    "utf-8", "surrogateescape"
+                                )
+                                tf.addfile(ti)
+                            else:
+                                ti.size = size
+                                reader = _ExactStreamReader(proc.stdout, size)
+                                tf.addfile(ti, reader)
+                                if reader.remaining != 0:
+                                    return False
+                                if _read_exact(proc.stdout, 1) != b"\n":
+                                    return False
+
+        if proc is not None:
+            assert proc.stdout is not None
+            if proc.stdout.read(1) != b"":
+                return False
+            proc.stdout.close()
+            wait_rem = _remaining_timeout(deadline)
+            if wait_rem is None:
+                return False
+            if proc.wait(timeout=wait_rem) != 0 or timed_out.is_set():
+                return False
+        return True
+    except (OSError, subprocess.TimeoutExpired, tarfile.TarError, ValueError):
+        return False
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if proc is not None:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait()
+                except OSError:
+                    pass
 
 
 def build_vm_writer_tarball(
@@ -200,8 +566,12 @@ def build_vm_writer_tarball(
     """Archive ``pinned_base`` from ``base_repo`` into a gzip tarball at ``dest_tarball``.
 
     The pin is first resolved with ``git rev-parse --verify`` to a full commit
-    id (trees, blobs and tags of non-commits are rejected), then that commit id
-    is archived. Uses ``git`` with an argv list, ``shell=False``, and a bounded
+    id (trees, blobs and tags of non-commits are rejected), then the exact
+    committed tree entries and raw blob bytes are read via git plumbing
+    (``cat-file`` / ``ls-tree`` with ``--no-replace-objects``) and written to a
+    PAX gzip tarball in Python. Repository-local ``tar.*.command`` config and
+    attributes (``export-ignore``, ``export-subst``) are never executed or
+    applied. Uses ``git`` with an argv list, ``shell=False``, and a bounded
     timeout. Returns ``False`` without raising when inputs are invalid, the
     commit is absent, or ``git`` fails, and never leaves a partial destination
     file on failure.
@@ -257,8 +627,18 @@ def build_vm_writer_tarball(
     if repo_parent and repo_parent != repo_real:
         git_env["GIT_CEILING_DIRECTORIES"] = repo_parent
 
-    commit_id = _resolve_commit(repo_real, pinned_base, git_env, float(timeout_s))
+    deadline = time.monotonic() + float(timeout_s)
+    commit_id = _resolve_commit(repo_real, pinned_base, git_env, deadline)
     if commit_id is None:
+        return False
+    commit_meta = _read_commit_meta(repo_real, commit_id, git_env, deadline)
+    if commit_meta is None:
+        return False
+    tree_id, commit_mtime = commit_meta
+    entries = _list_tree_entries(
+        repo_real, tree_id, len(commit_id), git_env, deadline
+    )
+    if entries is None:
         return False
 
     tmp_path: Optional[str] = None
@@ -269,26 +649,16 @@ def build_vm_writer_tarball(
             dir=dest_parent,
         )
         os.close(fd)
-        argv = [
-            "git",
-            "--no-replace-objects",
-            "-C",
+        if not _write_tarball_from_tree(
             repo_real,
-            "archive",
-            "--format=tar.gz",
-            f"--output={tmp_path}",
-            commit_id,
-        ]
-        proc = subprocess.run(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            env=git_env,
-            shell=False,
-            timeout=float(timeout_s),
-        )
-        if proc.returncode != 0 or not os.path.isfile(tmp_path):
+            entries,
+            commit_mtime,
+            tmp_path,
+            git_env,
+            deadline,
+        ):
+            return False
+        if not os.path.isfile(tmp_path):
             return False
         with open(tmp_path, "rb") as fh:
             if fh.read(2) != _GZIP_MAGIC:
