@@ -15,6 +15,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import venv
 
 
 REPO_ROOT = Path(os.path.realpath(Path(__file__).resolve().parent.parent))
@@ -238,15 +239,45 @@ def _is_separate_serial_workro_run_pass(pytest_calls: list[list[str]]) -> bool:
     return False
 
 
-def _collect_node_ids_via_pytest(calls: list[list[str]], real_python: str) -> list[str]:
+def _active_python_executable() -> str:
+    """Return the active interpreter path without dereferencing venv symlinks."""
+    return os.path.abspath(sys.executable)
+
+
+def _collect_node_ids_via_pytest(
+    calls: list[list[str]],
+    python_exe: str | None = None,
+    *,
+    tmp_root: Path | None = None,
+) -> list[str]:
+    interpreter = python_exe if python_exe is not None else _active_python_executable()
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    src_dir = str(REPO_ROOT / "src")
+    existing_pp = env.get("PYTHONPATH", "")
+    if existing_pp:
+        pp_parts = [p for p in existing_pp.split(os.pathsep) if p]
+        if src_dir not in pp_parts:
+            env["PYTHONPATH"] = os.pathsep.join([src_dir, *pp_parts])
+    else:
+        env["PYTHONPATH"] = src_dir
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    for var in (
+        "PYTEST_ADDOPTS",
+        "PYTEST_CURRENT_TEST",
+        "PYTEST_XDIST_WORKER",
+        "PYTEST_XDIST_WORKER_COUNT",
+        "PYTEST_XDIST_TESTRUNUID",
+        "__PYVENV_LAUNCHER__",
+    ):
+        env.pop(var, None)
+    cache_args: list[str] = []
+    if tmp_root is not None:
+        cache_args = ["-o", f"cache_dir={tmp_root / 'pytest-cache'}"]
     collected: list[str] = []
     for argv in calls:
         selection = _extract_pytest_selection_args(argv)
         proc = subprocess.run(
-            [real_python, "-B", "-m", "pytest", "--collect-only", "-q", *selection],
+            [interpreter, "-B", "-m", "pytest", *cache_args, "--collect-only", "-q", *selection],
             cwd=str(REPO_ROOT),
             env=env,
             capture_output=True,
@@ -380,9 +411,14 @@ def _collect_node_ids_via_unittest(calls: list[list[str]]) -> list[str]:
     return collected
 
 
-def _collect_node_ids(calls: list[list[str]], real_python: str) -> list[str]:
+def _collect_node_ids(
+    calls: list[list[str]],
+    python_exe: str | None = None,
+    *,
+    tmp_root: Path | None = None,
+) -> list[str]:
     if importlib.util.find_spec("pytest") is not None:
-        return _collect_node_ids_via_pytest(calls, real_python)
+        return _collect_node_ids_via_pytest(calls, python_exe, tmp_root=tmp_root)
     return _collect_node_ids_via_unittest(calls)
 
 
@@ -400,6 +436,7 @@ class RunFullSuiteTests(unittest.TestCase):
         self.log_path = self.tmp_root / "invocations.jsonl"
         self.cfg_path = self.tmp_root / "stub-cfg.json"
         self.real_python = os.path.realpath(sys.executable)
+        self.active_python = _active_python_executable()
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -656,8 +693,8 @@ class RunFullSuiteTests(unittest.TestCase):
             "ci.yml must remain unchanged (still runs test_workro_run.py separately)",
         )
 
-        script_ids = _collect_node_ids(script_pytest_calls, self.real_python)
-        ci_ids = _collect_node_ids(ci_pytest_calls, self.real_python)
+        script_ids = _collect_node_ids(script_pytest_calls, self.active_python, tmp_root=self.tmp_root)
+        ci_ids = _collect_node_ids(ci_pytest_calls, self.active_python, tmp_root=self.tmp_root)
         self.assertTrue(script_ids, "run-full-suite.sh collected zero test node ids")
         self.assertEqual(len(script_ids), len(set(script_ids)), "duplicate node ids collected by run-full-suite.sh")
         self.assertEqual(len(ci_ids), len(set(ci_ids)), "duplicate node ids collected by ci.yml")
@@ -674,13 +711,13 @@ class RunFullSuiteTests(unittest.TestCase):
 
     def test_node_id_parity_negative_controls_catch_drops_substitutions_and_serial_split(self) -> None:
         ci_pytest_calls = _capture_ci_full_suite_pytest_calls(self.tmp_root, self.real_python)
-        ci_set = set(_collect_node_ids(ci_pytest_calls, self.real_python))
+        ci_set = set(_collect_node_ids(ci_pytest_calls, self.active_python, tmp_root=self.tmp_root))
 
         # 1) Dropping test_workro_run.py via --ignore breaks node id parity even though the rest of tests/ still runs.
         dropped_calls = [
             ["-m", "pytest", "-n", "4", "--dist", "loadscope", "-q", "tests", "--ignore=tests/test_workro_run.py"]
         ]
-        dropped_set = set(_collect_node_ids(dropped_calls, self.real_python))
+        dropped_set = set(_collect_node_ids(dropped_calls, self.active_python, tmp_root=self.tmp_root))
         missing = ci_set - dropped_set
         self.assertTrue(missing, "ignoring test_workro_run.py must cause missing node ids")
         self.assertTrue(all(nid.startswith("tests/test_workro_run.py::") for nid in missing))
@@ -701,6 +738,120 @@ class RunFullSuiteTests(unittest.TestCase):
         # 4) Unrecognized pytest flags fail closed instead of being silently dropped.
         with self.assertRaises(AssertionError):
             _extract_pytest_selection_args(["-m", "pytest", "--unknown-selector", "tests"])
+
+    def test_pytest_collection_uses_active_symlinked_venv_interpreter(self) -> None:
+        venv_dir = self.tmp_root / "symlink-venv"
+        builder = venv.EnvBuilder(symlinks=True, with_pip=False)
+        context = builder.ensure_directories(venv_dir)
+        builder.create(venv_dir)
+        venv_python = Path(context.env_exe)
+        self.assertTrue(venv_python.is_symlink(), f"expected symlinked venv python: {venv_python}")
+        resolved_python = os.path.realpath(venv_python)
+        self.assertNotEqual(resolved_python, str(venv_python))
+
+        site_packages_proc = subprocess.run(
+            [str(venv_python), "-B", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        site_packages = Path(os.path.realpath(site_packages_proc.stdout.strip()))
+        self.assertEqual(
+            os.path.commonpath([str(venv_dir), str(site_packages)]),
+            str(venv_dir),
+            f"venv purelib must live inside {venv_dir}: {site_packages}",
+        )
+
+        probe_log = self.tmp_root / "venv-pytest-probe.jsonl"
+        fake_pytest = site_packages / "pytest"
+        fake_pytest.mkdir(parents=True, exist_ok=True)
+        (fake_pytest / "__init__.py").write_text("# Synthetic venv-only pytest stub\n", encoding="utf-8")
+        (fake_pytest / "__main__.py").write_text(
+            textwrap.dedent("""
+                import json
+                import os
+                import sys
+                from pathlib import Path
+
+                expected_venv = os.path.realpath(os.environ["VENV_PROBE_EXPECTED_PREFIX"])
+                actual_prefix = os.path.realpath(sys.prefix)
+                if actual_prefix != expected_venv:
+                    sys.stderr.write(f"expected venv prefix {expected_venv}, got {actual_prefix}\\n")
+                    sys.exit(2)
+
+                args = sys.argv[1:]
+                if "--collect-only" not in args or "-q" not in args:
+                    sys.stderr.write(f"missing --collect-only/-q in {args!r}\\n")
+                    sys.exit(3)
+
+                log_path = Path(os.environ["VENV_PROBE_LOG_PATH"])
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({
+                        "executable": os.path.abspath(sys.executable),
+                        "prefix": actual_prefix,
+                        "args": args,
+                    }) + "\\n")
+
+                if "tests/test_venv_probe_only.py" in args:
+                    print("tests/test_venv_probe_only.py::VenvProbe::test_only")
+                    print("")
+                    print("1 test collected in 0.01s")
+                    sys.exit(0)
+
+                if "--ignore=tests/test_workro_run.py" in args:
+                    print("tests/test_sample_venv.py::VenvProbe::test_main")
+                elif "tests/test_workro_run.py" in args:
+                    print("tests/test_workro_run.py::VenvProbe::test_workro_run")
+                else:
+                    print("tests/test_sample_venv.py::VenvProbe::test_main")
+                    print("tests/test_workro_run.py::VenvProbe::test_workro_run")
+                print("")
+                print("2 tests collected in 0.01s")
+            """).lstrip(),
+            encoding="utf-8",
+        )
+
+        # Positive case: run both parity tests inside the symlinked venv where pytest exists only in the venv.
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.home_dir),
+            "TMPDIR": str(self.run_tmp),
+            "PYTHONPATH": str(REPO_ROOT / "src"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "VENV_PROBE_EXPECTED_PREFIX": str(venv_dir),
+            "VENV_PROBE_LOG_PATH": str(probe_log),
+        }
+        proc = subprocess.run(
+            [
+                str(venv_python),
+                "-B",
+                "-m",
+                "unittest",
+                "tests.test_run_full_suite.RunFullSuiteTests.test_collected_node_ids_match_ci_full_suite_without_serial_workro_run_pass",
+                "tests.test_run_full_suite.RunFullSuiteTests.test_node_id_parity_negative_controls_catch_drops_substitutions_and_serial_split",
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, f"venv parity tests failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertTrue(probe_log.exists(), "venv pytest probe was never invoked")
+        invocations = [
+            json.loads(line)
+            for line in probe_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertGreaterEqual(len(invocations), 6, f"expected pytest collection calls from both tests: {invocations}")
+        for inv in invocations:
+            self.assertEqual(inv["prefix"], os.path.realpath(venv_dir))
+            self.assertEqual(inv["executable"], str(venv_python))
+
+        # Negative control: launching collection with os.path.realpath(venv_python) drops the venv
+        # and fails against a venv-only target (system python either lacks pytest or lacks the target).
+        probe_call = [["-m", "pytest", "-n", "4", "--dist", "loadscope", "-q", "tests/test_venv_probe_only.py"]]
+        with self.assertRaises(AssertionError):
+            _collect_node_ids_via_pytest(probe_call, resolved_python, tmp_root=self.tmp_root)
 
     def test_script_portability_and_ci_parity(self) -> None:
         syntax = subprocess.run(
