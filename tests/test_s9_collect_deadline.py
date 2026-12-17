@@ -113,6 +113,35 @@ class CollectDeadlineTests(unittest.TestCase):
         self.collect(clock, orca, timeout_s=10.0, poll_s=5.0, review_left=lambda: 0.25)
         self.assertEqual(clock.sleeps, [0.25])
 
+    def test_sleep_uses_budget_sampled_after_review_callback(self):
+        clock = FakeClock(start=0.0)
+        orca = FakeOrca(clock, ["running"], cost=0.5)
+
+        def slow_review_left():
+            clock.now += 0.25
+            return 10.0
+
+        with self.assertRaises(Failed):
+            self.collect(clock, orca, timeout_s=1.0, poll_s=5.0, review_left=slow_review_left)
+        # Call ends at 0.5, callback ends at 0.75: only 0.25 left, so the sleep is 0.25.
+        self.assertEqual(clock.sleeps, [0.25])
+        self.assertEqual(clock.now, 1.0)
+        self.assertEqual(orca.calls, [("worker-show", 1.0)])
+
+    def test_review_callback_spending_budget_fails_before_sleep(self):
+        clock = FakeClock(start=0.0)
+        orca = FakeOrca(clock, ["running"], cost=0.5)
+
+        def slow_review_left():
+            clock.now += 0.75
+            return 10.0
+
+        with self.assertRaises(Failed):
+            self.collect(clock, orca, timeout_s=1.0, poll_s=5.0, review_left=slow_review_left)
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual(orca.calls, [("worker-show", 1.0)])
+        self.assertIn("state=running", self.failures[0])
+
     def test_worker_show_timeout_expired_becomes_fail(self):
         for ref in (None, self.verdict_ref()[0]):
             with self.subTest(verdict_ref=ref is not None):

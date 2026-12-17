@@ -382,11 +382,12 @@ def collect_local_review_aware(orca_cmd: str, did: str, rfile: Path, poll_s: flo
         state = str(res.get("state") or "")
         if state.startswith(("succeeded", "failed", "stopped", "cancel")):
             break
+        # The review callback may itself take time, so sample the overall budget after it.
+        review_left = review_time_left()
         limit_s = budget_left()
         if limit_s <= 0.0:
             timed_out(show_cmd)
             return
-        review_left = review_time_left()
         nap = min(poll_s, limit_s, review_left if review_left is not None else poll_s)
         if nap > 0.0:
             sleep(nap)
