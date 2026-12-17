@@ -21,7 +21,7 @@ from .readings import restrict_lane_accounts
 from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, WORK_KINDS,
                      GROUPS, MEMBERS, PAID_REGISTER, WINDOWS, ACCOUNT, LANE, LANES,
                      STAGE, ROUTING, RATING, RISK_EFFORT, NODE, STAGE_CONFIG, REPO_POLICY,
-                     LEGACY_POLICY, EFFORT, INTEGER, TEXT, unique_object)
+                     LEGACY_POLICY, EFFORT, INTEGER, TEXT, BOOLEAN, unique_object)
 
 ALLOWED_RISKS = frozenset(RISK_EFFORT["keys"])
 COMPLEXITY_CLASSES = ("S", "M", "L")
@@ -145,6 +145,7 @@ _EXTENDED_RATING = {
         **RATING.get("optional", {}),
         "tier": _TIER_ENUM,
         "model_tier": _TIER_ENUM,
+        "last_resort": BOOLEAN,
     },
 }
 _EXTENDED_ROUTING = {
@@ -1850,16 +1851,19 @@ def _bundle_apply_extra_exclusions(legal_candidates, routing):
         kept.append(cand)
     return kept, excluded
 
-def _partition_high_risk(candidates, task_id=None, disabled_models=frozenset()):
-    primary = second = None
+def _high_risk_pair(candidates):
     for idx, cand in enumerate(candidates):
         partner = next(( other for other in candidates[idx + 1:]
             if other[0]["family"] != cand[0]["family"] and other[2]["account"] != cand[2]["account"] ), None)
         if partner is not None:
-            primary, second = cand, partner
-            break
-    if primary is None or second is None:
+            return cand, partner
+    return None
+
+def _partition_high_risk(candidates, task_id=None, disabled_models=frozenset()):
+    pair = _high_risk_pair(candidates)
+    if pair is None:
         return None
+    primary, second = pair
 
     def marked(item, other):
         built = _build_item(item, disabled_models)
@@ -1872,6 +1876,44 @@ def _partition_high_risk(candidates, task_id=None, disabled_models=frozenset()):
     second_item["task_id"] = task_id
     chosen["second_reviewer"] = second_item
     return chosen
+
+def _last_resort(rating):
+    return isinstance(rating, dict) and rating.get("last_resort") is True
+
+def _cand_label(cand):
+    rating, lane, account, _remaining, norm_model = cand[:5]
+    return "/".join((str(lane.get("id", "")), str(norm_model if norm_model is not None else rating.get("model")),
+                     str(account.get("account"))))
+
+def _pick_high_risk_reviewers(candidates, excluded, task_id=None, disabled_models=frozenset()):
+    """High-risk review pick: two distinct non-writer families, last_resort only for an unfillable seat.
+
+    Writer families are already excluded upstream, and _partition_high_risk only pairs different
+    families, so two lanes of one family never count as two. The pair is first taken from the
+    candidates without last_resort, so a last_resort candidate never changes which of them are
+    chosen; only when no such pair exists are last_resort candidates appended after them. Every
+    last_resort candidate (rating, lane, account, model) not holding a seat gets a
+    last_resort_not_needed row. On a failed pick whose survivors span fewer than two families,
+    each survivor gets a sole_reviewer_family:<family> row. Returns (chosen, multi_family_failure):
+    multi_family_failure is True when no pair exists although two or more families survive (e.g.
+    on one shared account); the caller then reports exactly the base excluded rows, without any
+    row this issue adds."""
+    normal = [cand for cand in candidates if not _last_resort(cand[0])]
+    spare = [cand for cand in candidates if _last_resort(cand[0])]
+    pool = normal
+    pair = _high_risk_pair(normal)
+    if pair is None and spare:
+        pool = normal + spare
+        pair = _high_risk_pair(pool)
+    if pair is None:
+        if len({cand[0]["family"] for cand in candidates}) >= 2:
+            return None, True
+        excluded.extend(_row(_cand_label(cand), f"sole_reviewer_family:{cand[0]['family']}") for cand in candidates)
+        return None, False
+    chosen = _partition_high_risk(pool, task_id=task_id, disabled_models=disabled_models)
+    excluded.extend(_row(_cand_label(cand), "last_resort_not_needed") for cand in spare
+                    if not any(cand is seat for seat in pair))
+    return chosen, False
 
 def _invalid_lanes_excluded(lanes_cfg):
     """Collect offending lane/stage identifiers when lanes_cfg fails schema.LANES."""
@@ -2031,7 +2073,17 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
         return blocked("invalid_node", readings_at=taken)
     task_id = _norm_str(node.get("id"))
 
+    # Issue 319: on a high-risk review node every lane the local_only filter removed keeps its
+    # data_level_local_only row on every return path (filled in once that filter has run).
+    local_only_dropped = []
+    # Every row this issue adds before the reviewer pick, so a pick that fails with two or more
+    # surviving families can report exactly the base excluded rows.
+    issue319_rows = []
+
     def stop(reason, rows=None):
+        if local_only_dropped:
+            rows = list(rows or [])
+            rows = [row for row in local_only_dropped if row not in rows] + rows
         return blocked(reason, rows, taken, task_id=task_id)
 
     run_constraint = None
@@ -2073,6 +2125,11 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             return stop("invalid_routing_config")
         local_lanes = [lane for lane in lanes_raw if isinstance(lane, dict)
                        and lane.get("placement") == "local" and lane.get("status") == "live"]
+        if node_type == "review" and node.get("risk") == "high":
+            local_only_dropped.extend(
+                _row(lane_id, "data_level_local_only") for lane in lanes_raw
+                if isinstance(lane, dict) and not any(lane is kept for kept in local_lanes)
+                and (lane_id := _norm_str(lane.get("id"))) is not None)
         if not local_lanes:
             return stop("data_level_local_only")
         config = copy.deepcopy(config)
@@ -2141,6 +2198,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                     return stop("invalid_routing_config")
                 prev_rt = rating_tier_overrides.get(idx)
                 rating_tier_overrides[idx] = parsed_rt if prev_rt is None else min(prev_rt, parsed_rt)
+        if "last_resort" in rating and not _is_exact_bool(rating["last_resort"]):
+            return stop("invalid_routing_config")
     if invalid_work_kind_ratings:
         return stop("invalid_work_kinds", invalid_work_kind_ratings)
 
@@ -2159,8 +2218,12 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 return stop(writer_err)
         forbidden = forbidden.union(review_excluded_families)
 
+    # Issue 319 rows and the last_resort seat rule apply to high-risk review nodes only;
+    # every other node keeps the base result (last_resort candidates are never used there).
+    high_risk_review = node_type == "review" and risk == "high"
     needs_two = node_type == "review" and (
         required_reviewer_families == 2 if required_reviewer_families is not None else node.get("risk") == "high" )
+    last_resort_seat_ok = high_risk_review and needs_two and not bundle_assign
     readings_map = config.get("readings_map") if isinstance(config.get("readings_map"), dict) else None
     if isinstance(readings_map, dict) and not readings_map.get("valid"):
         return stop("readings_invalid")
@@ -2229,6 +2292,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     windows_spec = parse_windows_spec(routing)
 
     excluded, candidates, local_capacity_blocked, visited_matched_lanes = [], [], [], set()
+    excluded.extend(local_only_dropped)
+    rated_lane_ids = set()
     orca_remote_cfg = _resolve_orca_remote_config(config)
     rule_args = {"restricted": restricted, "constraint": constraint, "node_type": node_type, "orca_remote_cfg": orca_remote_cfg}
 
@@ -2274,6 +2339,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             if not isinstance(lane, dict) or _norm_str(lane.get("agent")) != rating_agent:
                 continue
             lane_id_str = lane.get("id") if isinstance(lane.get("id"), str) else ""
+            rated_lane_ids.add(lane_id_str)
             if matched_lane_ids is not None and lane_id_str in matched_lane_ids:
                 visited_matched_lanes.add(lane_id_str)
             label = lane_id_str + "/" + str(norm_model if norm_model is not None else raw_model)
@@ -2295,6 +2361,10 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                     node_work_kinds and rating_work_kinds and node_work_kinds.isdisjoint(rating_work_kinds)) else None,
                 lambda: "agent_placement_banned" if _placement_banned(rating_agent, lane.get("placement"), routing) else None,
             ) or _placement_rule_reason(lane, **rule_args)
+            # A last_resort rating only ever fills a seat of a two-family high-risk review; anywhere
+            # else it is dropped here, before any capacity, cap or backpressure handling.
+            if reason is None and not last_resort_seat_ok and _last_resort(rating):
+                reason = "last_resort_high_risk_only"
             if reason is None:
                 plane = _plane_of(lane.get("placement"))
                 lane_capped = lane_id_str in lane_caps and lane_inflight.get(lane_id_str, 0) >= lane_caps[lane_id_str]
@@ -2384,6 +2454,15 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                     and _key_allowed(allowed, lane.get("key"), _norm_str(a.get("account")), norm_model) ]
                 if permitted and all(a.get("state") == "exhausted" and not _reading_reset_stale(a, now_dt) for a in permitted):
                     excluded.append(_row(label, "key_allows_only_exhausted"))
+
+    if high_risk_review:
+        for lane in lane_list:
+            lane_id_str = _norm_str(lane.get("id")) if isinstance(lane, dict) else None
+            if lane_id_str is None or lane.get("status") != "live" or lane_id_str in rated_lane_ids:
+                continue
+            issue319_rows.append(_row(lane_id_str, "no_rating_for_task_type"))
+            excluded.append(issue319_rows[-1])
+            visited_matched_lanes.add(lane_id_str)
 
     # Small-fix preference gate (implement only): off for restricted/local_only data and when an
     # explicit stage or run placement constraint forces the task off-machine.
@@ -2535,10 +2614,11 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     # priority is better than all of them. The best other priority is taken per payment tier, so a
     # candidate in the other tier never decides the backup's rank. Only claude_cloud candidates get a
     # non-zero rank, so the order among the other review candidates is exactly the base order.
+    # last_resort candidates are left out, so an unused one never moves a backup candidate.
     review_backup_others = {}
     if node_type == "review":
         for c in candidates:
-            if c[1].get("placement") != REVIEW_BACKUP_PLACEMENT:
+            if c[1].get("placement") != REVIEW_BACKUP_PLACEMENT and not _last_resort(c[0]):
                 review_backup_others.setdefault(c[2].get("paid") is True, []).append(_priority(c[0]))
 
     def _review_backup_rank(rating, lane, account):
@@ -2594,7 +2674,15 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                        fallback=bundle_pick["fallback"])
 
     if needs_two:
-        chosen = _partition_high_risk(candidates, task_id=task_id, disabled_models=disabled_models)
+        if high_risk_review:
+            chosen, multi_family_failure = _pick_high_risk_reviewers(
+                candidates, excluded, task_id=task_id, disabled_models=disabled_models)
+            if multi_family_failure:
+                added = local_only_dropped + issue319_rows
+                base_rows = [row for row in excluded if not any(row is new for new in added)]
+                return blocked("two_reviewer_families_unavailable", base_rows, taken, task_id=task_id)
+        else:
+            chosen = _partition_high_risk(candidates, task_id=task_id, disabled_models=disabled_models)
         if chosen is None:
             return stop("two_reviewer_families_unavailable", excluded)
         return stamped(chosen)
