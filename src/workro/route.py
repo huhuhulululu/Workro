@@ -118,7 +118,9 @@ TRUSTED_VERIFICATION_SOURCES = frozenset({"gateway_usage", "ledger", "audit"})
 BASE_AGENT_ALLOWED_PLACEMENTS = { "claude": frozenset({"claude_cloud", "agy_cloud", "local"}),
     "agy": frozenset({"agy_cloud", "remote-a", "local"}), "cursor": frozenset({"cursor_cloud", "local"}), }
 # Placements that can deliver a review verdict; A2 lifts non-local lanes here one by one.
-DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local", "remote-a", "agy_cloud", "vm_free"})
+DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local", "remote-a", "agy_cloud", "vm_free", "claude_cloud"})
+# Backup review placement: chosen only when every higher-priority review candidate is gone.
+REVIEW_BACKUP_PLACEMENT = "claude_cloud"
 VM_IMPLEMENT_EXCLUSION = "vm_implement_not_supported"
 DEFAULT_ACCOUNT_WINDOWS = { "subscription": {"required": ("5h", "7d"), "optional": ("30d",)},
     "paid": {"required": (), "optional": ("5h", "7d", "30d")}, }
@@ -1235,7 +1237,7 @@ def _review_placement_deliverable(lane, orca_config):
     placement = lane.get("placement")
     if placement not in DELIVERABLE_REVIEW_PLACEMENTS:
         return False
-    if placement in ("local", "agy_cloud", "vm_free"):
+    if placement in ("local", "agy_cloud", "vm_free", "claude_cloud"):
         return True
     return orca_config is not None and lane.get("agent") in orca_config.agents
 
@@ -2507,10 +2509,15 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 account.get("account", ""),
                 rating.get("id", ""),
             )
+        # The review backup rank sits after the payment tier, the local plane flag and the
+        # work-kind rank, so it never moves a paid candidate ahead of a subscription one (or the
+        # reverse) and never overrides a work-kind specialist. For every other node type, and for
+        # every non-backup review candidate, it is the constant 0, so their order is the base order.
         return (
             account.get("paid") is True,
             plane == "local",
             _work_kind_rank(rating, node_work_kinds),
+            _review_backup_rank(rating, lane, account) if node_type == "review" else 0,
             weekly_low_or_unk,
             _plane_ratio(plane),
             _priority(rating),
@@ -2522,6 +2529,27 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             lid,
             rating.get("id", ""),
         )
+
+    # claude_cloud is a backup review placement: within its payment tier it ranks after every other
+    # review candidate whose rating priority is better, and before them only when its own rating
+    # priority is better than all of them. The best other priority is taken per payment tier, so a
+    # candidate in the other tier never decides the backup's rank. Only claude_cloud candidates get a
+    # non-zero rank, so the order among the other review candidates is exactly the base order.
+    review_backup_others = {}
+    if node_type == "review":
+        for c in candidates:
+            if c[1].get("placement") != REVIEW_BACKUP_PLACEMENT:
+                review_backup_others.setdefault(c[2].get("paid") is True, []).append(_priority(c[0]))
+
+    def _review_backup_rank(rating, lane, account):
+        others = review_backup_others.get(account.get("paid") is True)
+        if lane.get("placement") != REVIEW_BACKUP_PLACEMENT or not others:
+            return 0
+        own = _priority(rating)
+        best_other = min(others)
+        if best_other < own:
+            return 1
+        return -1 if own < best_other else 0
 
     # Payment tiers (paid True/False) that hold an eligible fast lane; level 2 compares within a tier.
     small_fix_paid_tiers = frozenset(
