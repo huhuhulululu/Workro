@@ -34,8 +34,8 @@ def _git(cwd: Path, *args: str) -> str:
     env = {
         "PATH": os.environ.get("PATH", os.defpath), "HOME": str(cwd),
         "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_AUTHOR_NAME": "Synth", "GIT_AUTHOR_EMAIL": "synth@example.invalid",
-        "GIT_COMMITTER_NAME": "Synth", "GIT_COMMITTER_EMAIL": "synth@example.invalid",
+        "GIT_AUTHOR_NAME": "Synth", "GIT_AUTHOR_EMAIL": "synth",
+        "GIT_COMMITTER_NAME": "Synth", "GIT_COMMITTER_EMAIL": "synth",
         "GIT_AUTHOR_DATE": "2023-11-14T22:13:20Z", "GIT_COMMITTER_DATE": "2023-11-14T22:13:20Z",
     }
     return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
