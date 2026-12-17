@@ -1,0 +1,1116 @@
+"""Sprint-9 s9-claude-cloud-review-backup acceptance tests (synthetic fixtures only)."""
+
+from __future__ import annotations
+
+from functools import partial
+import json
+import os
+from pathlib import Path
+import subprocess
+import unittest
+from typing import Any, Dict, List, Optional, Tuple
+from unittest.mock import patch
+
+from tests.cli_harness import CliFlowMixin
+from tests._helpers_route import account, digested_policy, lane, limits, orca_remote, rating, review_delivery_env, verified_writer
+from workro import accept_policy, cursor_cloud, dispatch as workro_dispatch, exec_local, route as workro_route
+from workro.export import export_json
+from workro.ledger import Ledger
+from workro.policy import policy_digest
+
+_MODEL = "claude-fable-5-2"
+_CODEX_MODEL = "gpt-6.2-sol"
+_GROK_MODEL = "grok-4.7"
+_CURSOR_MODEL = "composer-2.5"
+_AGY_MODEL = "gemini-4-neon"
+_NOW_ISO = "2026-12-17T12:00:00+00:00"
+_A_KEY = "ANTHROPIC_" + "API_KEY"
+_A_TOK = "ANTHROPIC_" + "AUTH_TOKEN"
+
+
+def _signed_policy(repos: dict, legacy: dict) -> dict:
+    doc = {"version": 1, "repos": repos, "legacy_policy": legacy}
+    doc["sha256"] = policy_digest(doc)
+    return doc
+
+
+def _orca_remote_cfg(agents: Tuple[str, ...] = ("codex", "grok")) -> Dict[str, Any]:
+    return orca_remote(agents=agents, repo="synth/repo")
+
+
+def _backup_review_env(
+    *,
+    writer: Optional[Dict[str, Any]] = None,
+    risk: str = "normal",
+    priorities: Optional[Dict[str, int]] = None,
+    paused_lanes: Tuple[str, ...] = (),
+    include_cursor_cloud: bool = False,
+    include_claude_local: bool = False,
+    extra_lanes: Optional[List[Dict[str, Any]]] = None,
+    extra_accounts: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    pri = {"codex": 0, "grok": 1, "claude": 3, "cursor": 1}
+    if priorities:
+        pri.update(priorities)
+    lanes_list = [
+        lane(
+            "codex-remote", agent="codex", account_lane="codex", placement="remote-a",
+            priority=2, key="direct", status="live",
+        ),
+        lane(
+            "grok-remote", agent="grok", account_lane="grok", placement="remote-a",
+            priority=2, key="direct", status="live",
+        ),
+        lane(
+            "claude-cloud", agent="claude", account_lane="claude", placement="claude_cloud",
+            priority=0, key="direct", status="live",
+            entry="claude --cloud", submit_point="claude_cloud_dispatch_invoked",
+            reject_codes=[8, 16, 64, 65, 66],
+        ),
+    ]
+    if include_cursor_cloud:
+        lanes_list.append(
+            lane(
+                "cursor-cloud", agent="cursor", account_lane="cursor", placement="cursor_cloud",
+                priority=0, key="direct", status="live",
+                entry="cursor --cloud", submit_point="cursor_cloud_dispatch_invoked",
+                reject_codes=[8, 64, 65, 66],
+            )
+        )
+    if include_claude_local:
+        lanes_list.append(
+            lane(
+                "claude-local", agent="claude", account_lane="claude", placement="local",
+                priority=3, key="direct", status="live",
+            )
+        )
+    if extra_lanes:
+        lanes_list.extend(extra_lanes)
+    for ln in lanes_list:
+        if ln["id"] in paused_lanes:
+            ln["paused"] = True
+
+    ratings_list = [
+        rating(
+            "review-codex", task_type="review", agent="codex", family="openai",
+            group="openai", model=_CODEX_MODEL, effort="high", priority=pri["codex"],
+        ),
+        rating(
+            "review-grok", task_type="review", agent="grok", family="xai",
+            group="xai", model=_GROK_MODEL, effort="high", priority=pri["grok"],
+        ),
+        rating(
+            "review-claude", task_type="review", agent="claude", family="anthropic",
+            group="anthropic", model=_MODEL, effort="high", priority=pri["claude"],
+        ),
+    ]
+    if include_cursor_cloud:
+        ratings_list.append(
+            rating(
+                "review-cursor", task_type="review", agent="cursor", family="cursor",
+                group="cursor", model=_CURSOR_MODEL, effort="high", priority=pri["cursor"],
+            )
+        )
+
+    groups = {
+        "openai": ["openai"],
+        "xai": ["xai"],
+        "anthropic": ["anthropic"],
+        "google": ["google"],
+        "cursor": ["cursor"],
+        "Claude and GPT models": ["anthropic", "openai"],
+    }
+    group_members = {
+        "openai": ["acct-o1"],
+        "xai": ["acct-x1"],
+        "anthropic": ["acct-a1", "acct-a2"] if include_claude_local else ["acct-a1"],
+        "google": ["acct-g1"],
+        "cursor": ["acct-c1"],
+    }
+    legacy = {"repos": {"synth/repo": {"local_only": False}}}
+    cfg: Dict[str, Any] = {
+        "routing": {
+            "ratings": ratings_list,
+            "groups": groups,
+            "group_members": group_members,
+        },
+        "lanes": {
+            "stages": [
+                {"name": "build", "placement_constraint": "any"},
+                {"name": "review", "placement_constraint": "any"},
+            ],
+            "lanes": lanes_list,
+        },
+        "repo_policy": digested_policy({"synth/repo": {"local_only": False}}, legacy=legacy, blank_sha=True),
+        "limits": limits(
+            freshness_s=300,
+            local_workers=[1, 2],
+            plane_caps={"local": 2, "remote": 4, "cloud": 4, "vm": 2},
+            external_procs=4,
+        ),
+        "readings_map": {
+            "lanes": {
+                "codex": {"group": "openai", "required_windows": ["5h", "7d"]},
+                "grok": {"group": "xai", "required_windows": ["5h", "7d"]},
+                "claude": {"group": "anthropic", "required_windows": ["5h", "7d"]},
+                "cursor": {"group": "cursor", "required_windows": ["5h", "7d"]},
+            },
+            "providers": {},
+            "valid": True,
+        },
+        "orca_remote": _orca_remote_cfg(("codex", "grok")),
+    }
+
+    accts = [
+        account("acct-o1", lane="codex", family="openai", group="openai", windows={"5h": 80, "7d": 80}),
+        account("acct-x1", lane="grok", family="xai", group="xai", windows={"5h": 80, "7d": 80}),
+        account("acct-a1", lane="claude", family="anthropic", group="anthropic", windows={"5h": 80, "7d": 80}),
+    ]
+    if include_cursor_cloud:
+        accts.append(account("acct-c1", lane="cursor", family="cursor", group="cursor", windows={"5h": 80, "7d": 80}))
+    if include_claude_local:
+        accts.append(account("acct-a2", lane="claude", family="anthropic", group="anthropic", windows={"5h": 80, "7d": 80}))
+    if extra_accounts:
+        accts.extend(extra_accounts)
+    snap: Dict[str, Any] = {
+        "taken_at": _NOW_ISO,
+        "accounts": accts,
+        "key_allow": [],
+        "local": {"state": "enough", "external_procs": 0},
+    }
+
+    node_doc: Dict[str, Any] = {
+        "id": "rev-1",
+        "type": "review",
+        "repo": "synth/repo",
+        "stages": [{"name": "review"}],
+        "risk": risk,
+        "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+        "writer": writer if writer is not None else verified_writer("google"),
+    }
+    return node_doc, cfg, snap
+
+
+class ClaudeCloudReviewRoutingTests(unittest.TestCase):
+    """Acceptance items 1, 2, 3, and 6 (routing surface)."""
+
+    def test_1_ranking_backup_after_codex_and_grok_driven_by_priority(self) -> None:
+        # 1a) All three available -> codex (priority 0) chosen first.
+        node, cfg, snap = _backup_review_env(include_cursor_cloud=True)
+        res = workro_route.route(node, cfg, snap, _NOW_ISO)
+        self.assertEqual((res["lane_id"], res["placement"], res["agent"]), ("codex-remote", "remote-a", "codex"), res)
+        # cursor_cloud is still excluded as review_placement_not_deliverable.
+        self.assertIn(
+            {"cand": f"cursor-cloud/{_CURSOR_MODEL}", "reason": "review_placement_not_deliverable"},
+            res["excluded"],
+        )
+
+        # 1b) codex unavailable -> grok (priority 1) chosen before claude_cloud (priority 3).
+        node2, cfg2, snap2 = _backup_review_env(paused_lanes=("codex-remote",))
+        res2 = workro_route.route(node2, cfg2, snap2, _NOW_ISO)
+        self.assertEqual((res2["lane_id"], res2["placement"], res2["agent"]), ("grok-remote", "remote-a", "grok"), res2)
+
+        # 1c) grok excluded while codex available -> codex still chosen first.
+        node3, cfg3, snap3 = _backup_review_env()
+        res3 = workro_route.route(node3, cfg3, snap3, _NOW_ISO, excluded_lanes=("grok-remote",))
+        self.assertEqual((res3["lane_id"], res3["placement"], res3["agent"]), ("codex-remote", "remote-a", "codex"), res3)
+
+        # 1d) Both codex and grok unavailable or excluded -> claude_cloud backup chosen.
+        node4, cfg4, snap4 = _backup_review_env(paused_lanes=("codex-remote",))
+        res4 = workro_route.route(node4, cfg4, snap4, _NOW_ISO, excluded_lanes=("grok-remote",))
+        self.assertEqual(
+            (res4["lane_id"], res4["placement"], res4["agent"], res4["family"]),
+            ("claude-cloud", "claude_cloud", "claude", "anthropic"),
+            res4,
+        )
+
+        # 1e) Negative/invariance check: order comes from routing priority, not a hardcoded agent name.
+        node5, cfg5, snap5 = _backup_review_env(priorities={"claude": 0, "codex": 2, "grok": 3})
+        res5 = workro_route.route(node5, cfg5, snap5, _NOW_ISO)
+        self.assertEqual(
+            (res5["lane_id"], res5["placement"], res5["agent"]),
+            ("claude-cloud", "claude_cloud", "claude"),
+            res5,
+        )
+
+    def test_2_family_rule_never_routes_claude_cloud_for_anthropic_or_unknown_writer(self) -> None:
+        cases = [
+            (
+                "claude_cloud_verified_anthropic",
+                verified_writer("anthropic"),
+                "no_legal_candidate",
+                "writer_family",
+            ),
+            (
+                "agy_claude_unverified_group",
+                {"group": "Claude and GPT models"},
+                "no_legal_candidate",
+                "writer_family",
+            ),
+            (
+                "claude_local_unverified_group",
+                {"group": "anthropic"},
+                "no_legal_candidate",
+                "writer_family",
+            ),
+            (
+                "inferred_anthropic_from_served_model",
+                {"group": "google", "served_model": _MODEL},
+                "no_legal_candidate",
+                "writer_family",
+            ),
+            (
+                "claimed_non_anthropic_but_inferred_anthropic_model",
+                {"actual_family": "google", "model": _MODEL, "verified": True, "verified_by": "ledger"},
+                "contradictory_writer_family",
+                None,
+            ),
+            (
+                "unknown_writer_family",
+                {"group": "unknown-group"},
+                "writer_group_unknown",
+                None,
+            ),
+            (
+                "missing_writer_dict",
+                None,
+                "writer_group_unknown",
+                None,
+            ),
+        ]
+        for label, writer_doc, expected_reason, expected_excl_reason in cases:
+            with self.subTest(case=label):
+                node, cfg, snap = _backup_review_env(
+                    writer=writer_doc,
+                    paused_lanes=("codex-remote", "grok-remote"),
+                )
+                if writer_doc is None:
+                    node.pop("writer", None)
+                res = workro_route.route(node, cfg, snap, _NOW_ISO)
+                self.assertIsNone(res["placement"], res)
+                self.assertEqual(res["reason"], expected_reason, res)
+                if expected_excl_reason is not None:
+                    self.assertIn(
+                        {"cand": f"claude-cloud/{_MODEL}", "reason": expected_excl_reason},
+                        res["excluded"],
+                    )
+
+        # Also verify scheduler-supplied review_excluded_families={"anthropic"} blocks claude_cloud.
+        node_ex, cfg_ex, snap_ex = _backup_review_env(paused_lanes=("codex-remote", "grok-remote"))
+        node_ex.pop("writer", None)
+        res_ex = workro_route.route(
+            node_ex, cfg_ex, snap_ex, _NOW_ISO, review_excluded_families=frozenset({"anthropic"}),
+        )
+        self.assertIsNone(res_ex["placement"], res_ex)
+        self.assertEqual(res_ex["reason"], "no_legal_candidate", res_ex)
+        self.assertIn({"cand": f"claude-cloud/{_MODEL}", "reason": "writer_family"}, res_ex["excluded"])
+
+    def test_3_high_risk_two_distinct_non_writer_families_counts_claude_cloud_as_anthropic(self) -> None:
+        # 3a) High risk, writer=openai, only claude_cloud + claude_local (both anthropic) -> refuses!
+        node1, cfg1, snap1 = _backup_review_env(
+            writer=verified_writer("openai"),
+            risk="high",
+            paused_lanes=("codex-remote", "grok-remote"),
+            include_claude_local=True,
+        )
+        res1 = workro_route.route(node1, cfg1, snap1, _NOW_ISO)
+        self.assertIsNone(res1["placement"], res1)
+        self.assertEqual(res1["reason"], "two_reviewer_families_unavailable", res1)
+
+        # 3b) High risk, writer=anthropic, codex-remote (openai) + claude-cloud (anthropic) -> refuses!
+        node2, cfg2, snap2 = _backup_review_env(
+            writer=verified_writer("anthropic"),
+            risk="high",
+            paused_lanes=("grok-remote",),
+        )
+        res2 = workro_route.route(node2, cfg2, snap2, _NOW_ISO)
+        self.assertIsNone(res2["placement"], res2)
+        self.assertEqual(res2["reason"], "two_reviewer_families_unavailable", res2)
+        self.assertIn({"cand": f"claude-cloud/{_MODEL}", "reason": "writer_family"}, res2["excluded"])
+
+        # 3c) High risk, writer=openai, grok-remote (xai) + claude-cloud (anthropic) -> succeeds with 2 distinct families!
+        node3, cfg3, snap3 = _backup_review_env(
+            writer=verified_writer("openai"),
+            risk="high",
+        )
+        res3 = workro_route.route(node3, cfg3, snap3, _NOW_ISO)
+        self.assertEqual((res3["lane_id"], res3["family"]), ("grok-remote", "xai"), res3)
+        sec = res3.get("second_reviewer")
+        self.assertIsNotNone(sec, res3)
+        self.assertEqual((sec["lane_id"], sec["placement"], sec["family"]), ("claude-cloud", "claude_cloud", "anthropic"), sec)
+
+        # 3d) High risk, writer=google, all three available -> codex + grok chosen ahead of claude-cloud.
+        node4, cfg4, snap4 = _backup_review_env(risk="high")
+        res4 = workro_route.route(node4, cfg4, snap4, _NOW_ISO)
+        self.assertEqual((res4["lane_id"], res4["second_reviewer"]["lane_id"]), ("codex-remote", "grok-remote"), res4)
+
+    def test_6_unchanged_other_review_placements_deliverable_and_cursor_cloud_excluded(self) -> None:
+        self.assertEqual(
+            workro_route.DELIVERABLE_REVIEW_PLACEMENTS,
+            frozenset({"local", "remote-a", "agy_cloud", "vm_free", "claude_cloud"}),
+        )
+        self.assertNotIn("cursor_cloud", workro_route.DELIVERABLE_REVIEW_PLACEMENTS)
+        for placement, expected in (
+            ("local", True),
+            ("agy_cloud", True),
+            ("vm_free", True),
+            ("claude_cloud", True),
+            ("cursor_cloud", False),
+            ("vm_pro", False),
+        ):
+            self.assertEqual(
+                workro_route._review_placement_deliverable({"placement": placement, "agent": "claude"}, None),
+                expected,
+                placement,
+            )
+        # remote-a still requires orca_config containing the agent.
+        self.assertFalse(workro_route._review_placement_deliverable({"placement": "remote-a", "agent": "codex"}, None))
+        # Local review path via review_delivery_env still picks agy_cloud / local unchanged.
+        node_d, cfg_d, snap_d = review_delivery_env(now=_NOW_ISO, local_state="enough")
+        res_d = workro_route.route(node_d, cfg_d, snap_d, _NOW_ISO)
+        self.assertEqual((res_d["placement"], res_d["lane_id"]), ("agy_cloud", "agy-cloud"), res_d)
+
+
+class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
+    """Acceptance items 4, 5, and 6 (dispatch, collect, acceptance, and unchanged paths)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.root = Path(os.path.realpath(str(self.root)))
+        self.config_dir = Path(os.path.realpath(str(self.config_dir)))
+        self.repo_dir = Path(os.path.realpath(str(self.repo_dir)))
+        self.state = os.path.realpath(self.state)
+        self.fake_home = self.root / "fake_home"
+        self.fake_home.mkdir(parents=True, exist_ok=True)
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.fake_home)
+        os.environ["WORKRO_CONFIG_DIR"] = str(self.config_dir)
+
+        self.bare_remote = self.root / "bare_remote.git"
+        self.git(self.root, "init", "--bare", "-q", str(self.bare_remote))
+        self.git(self.bare_remote, "symbolic-ref", "HEAD", "refs/heads/main")
+        self.git(self.repo_dir, "push", "-q", str(self.bare_remote), "HEAD:refs/heads/main")
+
+        self.writer_branch = "workro/impl-1"
+        self.receipt_sha = self._push_commit(
+            self.writer_branch,
+            parent_ref="refs/heads/main",
+            files={"src/app.py": "def run():\n    return 42\n"},
+            tag="writer",
+        )
+        self.captured_spec = self.root / "captured_claude_spec.json"
+        self.captured_argv = self.root / "captured_claude_argv.json"
+        self.captured_env = self.root / "captured_claude_env.json"
+        self.fake_claude_script = self._write_fake_claude_script()
+        self.fake_cursor_script = self._write_fake_cursor_script()
+        self._configure_operator_files()
+
+    def tearDown(self) -> None:
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        super().tearDown()
+
+    def _write_fake_claude_script(self) -> Path:
+        script = self.root / "fake_claude_review_dispatch.py"
+        script.write_text(
+            "#!/usr/bin/python3\n"
+            "import json, os, sys\n"
+            f"spec_out = {str(self.captured_spec)!r}\n"
+            f"argv_out = {str(self.captured_argv)!r}\n"
+            f"env_out = {str(self.captured_env)!r}\n"
+            "argv = sys.argv[1:]\n"
+            "with open(argv_out, 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(argv, fh)\n"
+            "spec_path = argv[argv.index('--spec-file') + 1]\n"
+            "doc = json.load(open(spec_path, encoding='utf-8'))\n"
+            "with open(spec_out, 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(doc, fh, ensure_ascii=False)\n"
+            "with open(env_out, 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(sorted(os.environ.keys()), fh)\n"
+            "print(json.dumps({'ok': True, 'lane': 'claude-cloud', 'dispatch_id': 'sess_rev_001', 'branch': doc['branch_out'], 'url': None}, separators=(',', ':')))\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o700)
+        return script
+
+    def _write_fake_cursor_script(self) -> Path:
+        script = self.root / "fake_cursor_dispatch.sh"
+        script.write_text(
+            "#!/bin/sh\nset -eu\n"
+            'TASK=""\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '  if [ "$1" = "--task" ] && [ "$#" -ge 2 ]; then TASK="$2"; shift 2\n'
+            '  else shift; fi\n'
+            "done\n"
+            'printf "agent=bc_cur_001 branch=workro/%s url=https://cursor.example/agents/bc_cur_001\\n" "$TASK"\n',
+            encoding="utf-8",
+        )
+        script.chmod(0o700)
+        return script
+
+    def _configure_operator_files(self, *, wait_timeout_s: float = 30.0, poll_s: float = 1.0) -> None:
+        routing = {
+            "ratings": [
+                {
+                    "id": "impl-codex", "source": "owner line", "task_type": "implement",
+                    "agent": "codex", "family": "openai", "group": "openai",
+                    "model": _CODEX_MODEL, "effort": "high", "priority": 0,
+                },
+                {
+                    "id": "impl-claude", "source": "owner line", "task_type": "implement",
+                    "agent": "claude", "family": "anthropic", "group": "anthropic",
+                    "model": _MODEL, "effort": "high", "priority": 1,
+                },
+                {
+                    "id": "rev-claude", "source": "owner line", "task_type": "review",
+                    "agent": "claude", "family": "anthropic", "group": "anthropic",
+                    "model": _MODEL, "effort": "high", "priority": 3,
+                },
+                {
+                    "id": "rev-cursor", "source": "owner line", "task_type": "review",
+                    "agent": "cursor", "family": "cursor", "group": "cursor",
+                    "model": _CURSOR_MODEL, "effort": "high", "priority": 0,
+                },
+            ],
+            "groups": {
+                "openai": ["openai"],
+                "anthropic": ["anthropic"],
+                "cursor": ["cursor"],
+            },
+            "group_members": {
+                "openai": ["acct-o1"],
+                "anthropic": ["acct-a1"],
+                "cursor": ["acct-c1"],
+            },
+        }
+        lanes = {
+            "stages": [
+                {"name": "build", "placement_constraint": "any"},
+                {"name": "review", "placement_constraint": "any"},
+            ],
+            "lanes": [
+                {
+                    "id": "claude-cloud", "agent": "claude", "account_lane": "claude",
+                    "placement": "claude_cloud", "priority": 0, "key": "direct", "status": "live",
+                    "entry": "claude --cloud",
+                    "submit_point": "claude_cloud_dispatch_invoked",
+                    "reject_codes": [8, 16, 64, 65, 66],
+                    "probe": "fixture probe", "source": "plan §7",
+                },
+                {
+                    "id": "cursor-cloud", "agent": "cursor", "account_lane": "cursor",
+                    "placement": "cursor_cloud", "priority": 0, "key": "direct", "status": "live",
+                    "entry": "cursor --cloud",
+                    "submit_point": "cursor_cloud_dispatch_invoked",
+                    "reject_codes": [8, 64, 65, 66],
+                    "probe": "fixture probe", "source": "plan §7",
+                },
+                {
+                    "id": "codex-local", "agent": "codex", "account_lane": "codex",
+                    "placement": "local", "priority": 2, "key": "direct", "status": "live",
+                    "entry": "orca orchestration worker-start",
+                    "submit_point": "dispatch accepted",
+                    "reject_codes": [17],
+                    "probe": "fixture probe", "source": "plan §7",
+                },
+            ],
+        }
+        local_exec = {
+            "repos": {self.REPO: str(self.repo_dir)},
+            "repo_push_urls": {self.REPO: self.bare_remote.as_uri()},
+            "repo_selectors": {self.REPO: f"id:{self.REPO_PROJECT_ID}"},
+            "entries": {"orca_cmd": "orca", "git_cmd": "git"},
+            "claude_cloud": {
+                "dispatch_script": str(self.fake_claude_script),
+                "base": "main",
+                "wait_timeout_s": wait_timeout_s,
+                "poll_s": poll_s,
+            },
+            "cursor_cloud": {
+                "dispatch_script": str(self.fake_cursor_script),
+                "base": "main",
+                "wait_timeout_s": wait_timeout_s,
+                "poll_s": poll_s,
+            },
+        }
+        self.write_operator_configs(routing=routing, lanes=lanes, local_exec=local_exec)
+        legacy = {"repos": {self.REPO: {"local_only": False, "repo_class": "normal"}}}
+        (self.config_dir / "legacy-policy.json").write_text(json.dumps(legacy), encoding="utf-8")
+        (self.config_dir / "config.json").write_text(
+            json.dumps({"legacy_repo_policy_path": "legacy-policy.json"}), encoding="utf-8"
+        )
+        (self.config_dir / "repo-policy.json").write_text(
+            json.dumps(_signed_policy({self.REPO: {"local_only": False, "repo_class": "normal"}}, legacy)),
+            encoding="utf-8",
+        )
+
+    def _push_commit(
+        self,
+        branch: str,
+        *,
+        parent_ref: str,
+        files: Optional[Dict[str, bytes | str]] = None,
+        mode_overrides: Optional[Dict[str, str]] = None,
+        tag: str = "c",
+        commit_msg: Optional[str] = None,
+    ) -> str:
+        work = self.root / f"work_{tag}_{os.urandom(3).hex()}"
+        self.git(self.root, "clone", "-q", str(self.bare_remote), str(work))
+        self.git(work, "config", "user.name", "Synth Reviewer")
+        self.git(work, "config", "user.email", "synth-rev" + "@" + "example.invalid")
+        self.git(work, "fetch", "-q", "origin", parent_ref)
+        self.git(work, "checkout", "-q", "-B", "tmp-build", "FETCH_HEAD")
+        if files:
+            for rel, content in files.items():
+                raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+                blob_oid = subprocess.check_output(
+                    ["git", "-C", str(work), "hash-object", "-w", "--stdin"], input=raw
+                ).decode("ascii").strip()
+                mode = (mode_overrides or {}).get(rel, "100644")
+                self.git(work, "update-index", "--add", "--cacheinfo", f"{mode},{blob_oid},{rel}")
+            self.git(work, "commit", "-q", "-m", commit_msg or f"commit {tag}")
+        else:
+            self.git(work, "commit", "-q", "--allow-empty", "-m", commit_msg or f"empty {tag}")
+        sha = self.git(work, "rev-parse", "HEAD").strip()
+        self.git(work, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+        return sha
+
+    def _fake_clock(self, start: float = 0.0) -> Tuple[List[float], Any, Any]:
+        box = [start]
+        return box, (lambda: box[0]), (lambda dt: box.__setitem__(0, box[0] + max(0.0, float(dt))))
+
+    def _verdict_bytes(
+        self, verdict: str, nonce: str, sha: str, findings: Optional[List[str]] = None
+    ) -> bytes:
+        lines = [f"VERDICT: {verdict}", f"NONCE: {nonce}", f"SHA: {sha}"] + (findings or [])
+        return ("\n".join(lines) + "\n").encode("utf-8")
+
+    def _setup_claimed_routed_review(
+        self,
+        *,
+        item_ref: str = "item-s9ccr",
+        writer_family: str = "openai",
+        writer_model: str = _CODEX_MODEL,
+        review_placement: str = "claude_cloud",
+        review_lane: str = "claude-cloud",
+        review_agent: str = "claude",
+        review_model: str = _MODEL,
+        review_family: str = "anthropic",
+        review_account: str = "acct-a1",
+    ) -> Tuple[Ledger, int, int]:
+        split = [
+            {
+                "id": "impl-1",
+                "type": "implement",
+                "risk": "small",
+                "hard_deps": [],
+                "owned_files": ["src/app.py"],
+                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"},
+                "data": {},
+            },
+            {
+                "id": "rev-1",
+                "type": "review",
+                "risk": "small",
+                "hard_deps": ["impl-1"],
+                "review_of": "impl-1",
+                "owned_files": [],
+                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"},
+                "data": {},
+            },
+        ]
+        self.intake_plan_claim(item_ref=item_ref, draft_split=split)
+        ledger = Ledger(self.state)
+        writer_agent = "codex" if writer_family == "openai" else "claude"
+        writer_account = "acct-o1" if writer_family == "openai" else "acct-a1"
+        writer_common = {
+            "node": "impl-1",
+            "graph": item_ref,
+            "feature": item_ref,
+            "node_type": "implement",
+            "attempt": 1,
+            "fence": 1,
+            "placement": "local",
+            "lane": "codex-local",
+            "agent": writer_agent,
+            "model": writer_model,
+            "effort": "high",
+            "account": writer_account,
+            "family": writer_family,
+            "repo": self.REPO,
+            "sha": self.base_sha,
+            "branch": self.writer_branch,
+            "sample_ref": "ctx_impl1",
+        }
+        ledger.append_many(
+            [
+                {
+                    **writer_common,
+                    "type": "submit",
+                    "status": "submitted",
+                    "state": "submitted",
+                    "timestamp": 1699999900.0,
+                },
+                {
+                    **writer_common,
+                    "type": "receipt",
+                    "status": "completed",
+                    "state": "completed",
+                    "exit_code": 0,
+                    "commit": self.receipt_sha,
+                    "timestamp": 1699999950.0,
+                },
+            ]
+        )
+        code_n, rows_n, _ = self.invoke("next")
+        self.assertEqual((code_n, rows_n[0]["node"]), (0, "rev-1"), rows_n)
+        rev_fence, rev_attempt = rows_n[0]["fence"], rows_n[0]["attempt"]
+        ledger.append(
+            {
+                "type": "route",
+                "node": "rev-1",
+                "attempt": rev_attempt,
+                "fence": rev_fence,
+                "lane": review_lane,
+                "placement": review_placement,
+                "agent": review_agent,
+                "model": review_model,
+                "effort": "high",
+                "account": review_account,
+                "family": review_family,
+            }
+        )
+        return ledger, rev_attempt, rev_fence
+
+    def _dispatch_claude_review_via_cli(
+        self, *, now: float = 1700000000.0
+    ) -> Tuple[int, Dict[str, Any], Dict[str, Any]]:
+        self.spec_file.write_text("FREE_TEXT_MUST_NOT_LEAK_INTO_CLOUD_REVIEW\n", encoding="utf-8")
+        orig = cursor_cloud.execute_cursor_cloud_review
+        with patch.dict(os.environ, {_A_KEY: "sk-synth-scrub", _A_TOK: "tok-synth-scrub"}), patch.object(
+            cursor_cloud,
+            "execute_cursor_cloud_review",
+            wraps=lambda *a, **kw: orig(*a, **{**kw, "now": now}),
+        ) as spy_exec:
+            code, rows, _ = self.invoke("dispatch", "rev-1", "--spec-file", str(self.spec_file))
+        self.assertGreaterEqual(spy_exec.call_count, 1)
+        ledger = Ledger(self.state)
+        sub = [ev for ev in ledger.read_events() if ev.get("node") == "rev-1" and ev.get("type") == "submit"]
+        return code, rows[0], (sub[-1] if sub else {})
+
+    def test_4_dispatch_through_execute_cursor_cloud_review_readonly_prompt_order_and_pre_submit_check(self) -> None:
+        ledger, _, _ = self._setup_claimed_routed_review(item_ref="item-disp")
+        code, disp, sub = self._dispatch_claude_review_via_cli(now=1700000000.0)
+        self.assertEqual((code, disp["dispatched"], disp["status"]), (0, True, "submitted"), disp)
+
+        # Verify claude-cloud dispatch script argv & scrubbed env.
+        argv = json.loads(self.captured_argv.read_text(encoding="utf-8"))
+        self.assertEqual(argv[0], "--spec-file")
+        self.assertEqual(argv[2:], ["--lane", "claude-cloud"])
+        env_keys = json.loads(self.captured_env.read_text(encoding="utf-8"))
+        self.assertFalse(any(k.upper().startswith("ANTHROPIC_") for k in env_keys), env_keys)
+
+        # Verify JSON spec document has readonly review prompt, receipt_sha base, and only verdict file writable.
+        spec_doc = json.loads(self.captured_spec.read_text(encoding="utf-8"))
+        nonce = sub["review_nonce"]
+        expected_branch = cursor_cloud.review_branch_name("rev-1", nonce)
+        self.assertEqual(spec_doc["agent"], "claude")
+        self.assertEqual(spec_doc["repo"], self.REPO)
+        self.assertEqual(spec_doc["model"], _MODEL)
+        self.assertEqual(spec_doc["base"], self.receipt_sha)
+        self.assertEqual(spec_doc["branch_out"], expected_branch)
+        self.assertEqual(spec_doc["write"], [cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE])
+        expected_prompt = cursor_cloud.compose_cloud_review_prompt(
+            repo=self.REPO,
+            base=self.base_sha,
+            branch_to_review=self.writer_branch,
+            receipt_sha=self.receipt_sha,
+            nonce=nonce,
+            verdict_file=cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE,
+        )
+        self.assertEqual(spec_doc["goal"], expected_prompt)
+        self.assertNotIn("FREE_TEXT_MUST_NOT_LEAK_INTO_CLOUD_REVIEW", spec_doc["goal"])
+        self.assertNotIn("Workro-Attempt-UUID", spec_doc["goal"])
+
+        # Verify nonce + receipt_sha binding in ledger submit.
+        self.assertEqual(sub["placement"], "claude_cloud")
+        self.assertEqual(sub["branch"], expected_branch)
+        self.assertEqual(sub["receipt_sha"], self.receipt_sha)
+        self.assertEqual(sub["dispatched_agent_id"], "sess_rev_001")
+        self.assertEqual(sub["review_verdict_file"], cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE)
+        self.assertEqual(sub["expires_at"], 1700000030.0)
+
+        # Push valid APPROVE verdict and collect, then verify ledger order: write_ahead -> submit -> receipt.
+        self._push_commit(
+            expected_branch,
+            parent_ref=self.receipt_sha,
+            files={cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE: self._verdict_bytes("APPROVE", nonce, self.receipt_sha)},
+            tag="order_ok",
+        )
+        _, mono, slp = self._fake_clock(0.0)
+        with patch.object(
+            cursor_cloud,
+            "collect_cursor_cloud_review",
+            partial(cursor_cloud.collect_cursor_cloud_review, now=1700000010.0, monotonic_fn=mono, sleep_fn=slp),
+        ):
+            code_c, rows_c, _ = self.invoke("collect", "rev-1")
+        self.assertEqual((code_c, rows_c[0]["collected"], rows_c[0]["status"]), (0, True, "completed"), rows_c)
+
+        rev_events = [ev for ev in ledger.read_events() if ev.get("node") == "rev-1"]
+        seq = [
+            (ev.get("type"), ev.get("state"), ev.get("status"))
+            for ev in rev_events
+            if (ev.get("type") == "claim" and ev.get("state") == "write_ahead")
+            or ev.get("type") in ("submit", "receipt")
+        ]
+        self.assertEqual(
+            seq,
+            [
+                ("claim", "write_ahead", "write_ahead"),
+                ("submit", "submitted", "submitted"),
+                ("receipt", "completed", "completed"),
+            ],
+        )
+
+        # Negative test: pre_submit_check failure prevents script execution and prevents submit.
+        self.tearDown(); self.setUp()
+        ledger2 = Ledger(self.state)
+        rec = exec_local.DispatchRecord(
+            node_id="rev-pre", task_id="rev-pre", attempt_id=1, lane="claude-cloud",
+            agent="claude", model=_MODEL, effort="high", account_handle="acct-a1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=(),
+            spec_text="unused", node_type="review", family="anthropic", fence=1, branch="workro/rev-pre",
+        )
+        res_pre = cursor_cloud.execute_cursor_cloud_review(
+            rec,
+            receipt_sha=self.receipt_sha,
+            branch_to_review=self.writer_branch,
+            placement="claude_cloud",
+            ledger=ledger2,
+            handover={"node": "rev-pre", "data_level": "normal"},
+            config_dir=self.config_dir,
+            now=1700000000.0,
+            pre_submit_check=lambda: "stale_fence_at_submit",
+        )
+        self.assertEqual((res_pre.status, res_pre.submitted, res_pre.reason), ("rejected", False, "stale_fence_at_submit"))
+        self.assertEqual(ledger2.read_events(), [])
+        self.assertFalse(self.captured_argv.exists())
+
+        # Negative test: dispatch_node refuses claude_cloud review when writer family is anthropic.
+        self.tearDown(); self.setUp()
+        self._setup_claimed_routed_review(
+            item_ref="item-same-fam", writer_family="anthropic", writer_model=_MODEL,
+        )
+        before = self.ledger_bytes()
+        code_sf, rows_sf, _ = self.invoke("dispatch", "rev-1", "--spec-file", str(self.spec_file))
+        self.assertEqual((code_sf, rows_sf[0]["dispatched"], rows_sf[0]["reason"]), (1, False, "same_family_reviewer"))
+        self.assertEqual(self.ledger_bytes(), before)
+        self.assertFalse(self.captured_argv.exists())
+
+        # Negative test: paused claude_cloud plane refuses review before_submit_point with zero submit.
+        self.tearDown(); self.setUp()
+        ledger_p, _, _ = self._setup_claimed_routed_review(item_ref="item-paused")
+        pause_dir = self.fake_home / ".claude" / "state"
+        pause_dir.mkdir(parents=True, exist_ok=True)
+        (pause_dir / "claude-cloud-paused").write_text("paused\n", encoding="utf-8")
+        code_p, rows_p, _ = self.invoke("dispatch", "rev-1", "--spec-file", str(self.spec_file))
+        self.assertEqual(
+            (code_p, rows_p[0]["dispatched"], rows_p[0]["status"], rows_p[0]["reason"]),
+            (1, False, "before_submit_point", "claude_cloud_paused"),
+            rows_p,
+        )
+        self.assertFalse(any(ev.get("node") == "rev-1" and ev.get("type") == "submit" for ev in ledger_p.read_events()))
+        self.assertFalse(self.captured_argv.exists())
+
+        # Real scripts/cloud/claude-cloud-dispatch.sh compatibility with a fake claude CLI on PATH.
+        self.tearDown(); self.setUp()
+        real_script = Path(__file__).resolve().parents[1] / "scripts" / "cloud" / "claude-cloud-dispatch.sh"
+        fake_bin = self.root / "fake_bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        captured_cli = self.root / "captured_claude_cli.json"
+        fake_claude = fake_bin / "claude"
+        fake_claude.write_text(
+            "#!/usr/bin/python3\n"
+            "import json, sys\n"
+            f"out = {str(captured_cli)!r}\n"
+            "with open(out, 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(sys.argv[1:], fh, ensure_ascii=False)\n"
+            "print('https://claude.ai/code/session_rev_real_01')\n",
+            encoding="utf-8",
+        )
+        fake_claude.chmod(0o700)
+        lex = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
+        lex["claude_cloud"]["dispatch_script"] = str(real_script)
+        (self.config_dir / "local-exec.json").write_text(json.dumps(lex), encoding="utf-8")
+        self._setup_claimed_routed_review(item_ref="item-real-script")
+        with patch.dict(os.environ, {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}):
+            code_rs, disp_rs, sub_rs = self._dispatch_claude_review_via_cli(now=1700000000.0)
+        self.assertEqual((code_rs, disp_rs["dispatched"], disp_rs["status"]), (0, True, "submitted"), disp_rs)
+        self.assertEqual(sub_rs["dispatched_agent_id"], "session_rev_real_01")
+        cli_argv = json.loads(captured_cli.read_text(encoding="utf-8"))
+        self.assertEqual(cli_argv[0], "--cloud")
+        self.assertIn(f"git checkout -B {sub_rs['branch']} {self.receipt_sha}", cli_argv[1])
+        self.assertIn(f'Write only these files: ["{cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE}"]', cli_argv[1])
+        self.assertIn(f"NONCE: {sub_rs['review_nonce']}", cli_argv[1])
+        self.assertIn(f"SHA: {self.receipt_sha}", cli_argv[1])
+
+    def test_5_collect_approve_reject_with_findings_and_malformed_or_dead_reason_mapping(self) -> None:
+        # 5a) Approved verdict reaches existing review acceptance (read_bound_review + driver_review).
+        ledger, _, _ = self._setup_claimed_routed_review(item_ref="item-approve")
+        code_d, disp, sub = self._dispatch_claude_review_via_cli(now=1700000000.0)
+        self.assertEqual(code_d, 0, disp)
+        nonce, rev_branch = sub["review_nonce"], sub["branch"]
+        tip_ok = self._push_commit(
+            rev_branch,
+            parent_ref=self.receipt_sha,
+            files={cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE: self._verdict_bytes("APPROVE", nonce, self.receipt_sha)},
+            tag="approve",
+        )
+        _, mono, slp = self._fake_clock(0.0)
+        with patch.object(
+            cursor_cloud,
+            "collect_cursor_cloud_review",
+            partial(cursor_cloud.collect_cursor_cloud_review, now=1700000010.0, monotonic_fn=mono, sleep_fn=slp),
+        ):
+            code_c, rows_c, _ = self.invoke("collect", "rev-1")
+        col = rows_c[0]
+        self.assertEqual(
+            (code_c, col["collected"], col["status"], col["outcome"], col["verdict"], col["approved"], col["reason"], col["commit"]),
+            (0, True, "completed", "approve", "approve", True, "review_approved", tip_ok),
+            col,
+        )
+        _, receipt, bad = workro_dispatch.latest_node(ledger.read_events(), "rev-1")
+        self.assertFalse(bad)
+        self.assertIsNotNone(receipt.get("report_path"))
+        verdict_doc, vpath, verr, vdetail = accept_policy.read_bound_review(
+            self.state, receipt["report_path"], (self.REPO, self.base_sha, self.receipt_sha)
+        )
+        self.assertEqual((verr, vdetail), (None, None))
+        self.assertEqual(verdict_doc["verdict"], "approve")
+        drv_doc, drv_path = workro_dispatch.driver_review(
+            self.state, "rev-1", receipt, bad, self.REPO, self.base_sha, self.receipt_sha
+        )
+        self.assertEqual((drv_doc["verdict"], drv_path), ("approve", vpath))
+
+        # 5b) Rejected with findings -> parsed, scrubbed, reaches acceptance, never exported.
+        self.tearDown(); self.setUp()
+        ledger, _, _ = self._setup_claimed_routed_review(item_ref="item-reject")
+        code_d, _, sub = self._dispatch_claude_review_via_cli(now=1700000000.0)
+        self.assertEqual(code_d, 0)
+        nonce, rev_branch = sub["review_nonce"], sub["branch"]
+        secret_tok = "sk" + "-synthsecretfinding987654"
+        self._push_commit(
+            rev_branch,
+            parent_ref=self.receipt_sha,
+            files={
+                cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE: self._verdict_bytes(
+                    "REJECT", nonce, self.receipt_sha,
+                    [f"F1: src/app.py:2 wrong return value {secret_tok}", "F2: missing edge test"],
+                )
+            },
+            tag="reject",
+        )
+        _, mono, slp = self._fake_clock(0.0)
+        with patch.object(
+            cursor_cloud,
+            "collect_cursor_cloud_review",
+            partial(cursor_cloud.collect_cursor_cloud_review, now=1700000010.0, monotonic_fn=mono, sleep_fn=slp),
+        ):
+            code_c, rows_c, _ = self.invoke("collect", "rev-1")
+        col = rows_c[0]
+        self.assertEqual(
+            (code_c, col["collected"], col["status"], col["outcome"], col["verdict"], col["approved"], col["reason"]),
+            (0, True, "completed", "reject", "reject", False, "review_rejected"),
+            col,
+        )
+        self.assertEqual(len(col["findings"]), 2)
+        self.assertIn("src/app.py:2", col["findings"][0])
+        self.assertNotIn(secret_tok, "\n".join(col["findings"]))
+        _, receipt, bad = workro_dispatch.latest_node(ledger.read_events(), "rev-1")
+        drv_doc, _ = workro_dispatch.driver_review(
+            self.state, "rev-1", receipt, bad, self.REPO, self.base_sha, self.receipt_sha
+        )
+        self.assertTrue(drv_doc["verdict"].startswith("reject:"))
+        self.assertIn("missing edge test", drv_doc["verdict"])
+        self.assertNotIn("missing edge test", export_json(self.state))
+        self.assertNotIn(secret_tok, export_json(self.state))
+
+        # 5c) Malformed cases -> map to accept_policy.MALFORMED_VERDICT with zero verdict JSON written.
+        wrong_nonce, wrong_sha = "9" * 24, "b" * 40
+        malformed_cases = [
+            ("wrong_nonce", lambda n: {cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE: self._verdict_bytes("APPROVE", wrong_nonce, self.receipt_sha)}, "invalid_review_verdict", "nonce_mismatch"),
+            ("wrong_sha", lambda n: {cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE: self._verdict_bytes("APPROVE", n, wrong_sha)}, "invalid_review_verdict", "sha_mismatch"),
+            ("missing_verdict_file", lambda n: {"OTHER.txt": self._verdict_bytes("APPROVE", n, self.receipt_sha)}, "missing_verdict_file", "wrong_verdict_file"),
+            ("malformed_first_line", lambda n: {cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE: f"VERDICT: approve\nNONCE: {n}\nSHA: {self.receipt_sha}\n".encode("utf-8")}, "invalid_review_verdict", "bad_first_line"),
+            ("oversize_verdict", lambda n: {cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE: self._verdict_bytes("APPROVE", n, self.receipt_sha) + b"x" * (cursor_cloud.REVIEW_VERDICT_MAX_BYTES + 1)}, "invalid_review_verdict_size", "oversize"),
+        ]
+        for label, files_fn, expected_reason, expected_detail in malformed_cases:
+            with self.subTest(malformed=label):
+                self.tearDown(); self.setUp()
+                ledger, _, _ = self._setup_claimed_routed_review(item_ref=f"item-{label}")
+                code_d, _, sub = self._dispatch_claude_review_via_cli(now=1700000000.0)
+                self.assertEqual(code_d, 0)
+                nonce, rev_branch = sub["review_nonce"], sub["branch"]
+                self._push_commit(rev_branch, parent_ref=self.receipt_sha, files=files_fn(nonce), tag=label)
+                _, mono, slp = self._fake_clock(0.0)
+                with patch.object(
+                    cursor_cloud,
+                    "collect_cursor_cloud_review",
+                    partial(cursor_cloud.collect_cursor_cloud_review, now=1700000010.0, monotonic_fn=mono, sleep_fn=slp),
+                ):
+                    code_c, rows_c, _ = self.invoke("collect", "rev-1")
+                col = rows_c[0]
+                self.assertEqual((code_c, col["collected"], col["status"], col["approved"]), (1, False, "failed", False), col)
+                self.assertEqual((col["reason"], col["detail"]), (expected_reason, expected_detail), col)
+                self.assertIn(col["reason"], accept_policy.MALFORMED_VERDICT)
+                _, receipt, _ = workro_dispatch.latest_node(ledger.read_events(), "rev-1")
+                self.assertNotIn("report_path", receipt)
+
+        # 5d) Timeout (no branch pushed) and late verdict -> map to dispatch._REVIEW_DEAD_REASONS.
+        for label, collect_now, push_branch, expected_reason in (
+            ("timeout_missing", 1700000010.0, False, "review_verdict_missing"),
+            ("late_past_expiry", 1700000040.0, True, "review_verdict_late"),
+        ):
+            with self.subTest(dead=label):
+                self.tearDown(); self.setUp()
+                ledger, _, _ = self._setup_claimed_routed_review(item_ref=f"item-{label}")
+                code_d, _, sub = self._dispatch_claude_review_via_cli(now=1700000000.0)
+                self.assertEqual(code_d, 0)
+                nonce, rev_branch = sub["review_nonce"], sub["branch"]
+                if push_branch:
+                    self._push_commit(
+                        rev_branch,
+                        parent_ref=self.receipt_sha,
+                        files={cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE: self._verdict_bytes("APPROVE", nonce, self.receipt_sha)},
+                        tag=label,
+                    )
+                _, mono, slp = self._fake_clock(0.0)
+                with patch.object(
+                    cursor_cloud,
+                    "collect_cursor_cloud_review",
+                    partial(
+                        cursor_cloud.collect_cursor_cloud_review,
+                        timeout_s=3.0,
+                        poll_s=1.0,
+                        now=collect_now,
+                        monotonic_fn=mono,
+                        sleep_fn=slp,
+                    ),
+                ):
+                    code_c, rows_c, _ = self.invoke("collect", "rev-1")
+                col = rows_c[0]
+                self.assertEqual((code_c, col["collected"], col["status"], col["approved"]), (1, False, "failed", False), col)
+                self.assertEqual(col["reason"], expected_reason, col)
+                self.assertIn(col["reason"], workro_dispatch._REVIEW_DEAD_REASONS)
+                self.assertIn("claude-cloud", workro_dispatch.failed_lanes(ledger.read_events(), "rev-1", 2))
+
+    def test_6_unchanged_cursor_cloud_review_refused_and_claude_cloud_implement_unchanged(self) -> None:
+        # 6a) cursor_cloud review is still refused with cloud_review_not_routed and zero writes.
+        self._setup_claimed_routed_review(
+            item_ref="item-cur-refused",
+            review_placement="cursor_cloud",
+            review_lane="cursor-cloud",
+            review_agent="cursor",
+            review_model=_CURSOR_MODEL,
+            review_family="cursor",
+            review_account="acct-c1",
+        )
+        before = self.ledger_bytes()
+        code, rows, _ = self.invoke("dispatch", "rev-1", "--spec-file", str(self.spec_file))
+        self.assertEqual((code, rows[0]["dispatched"], rows[0]["reason"]), (1, False, "cloud_review_not_routed"), rows)
+        self.assertEqual(self.ledger_bytes(), before)
+
+        # 6a-2) Direct cursor_cloud review plumbing stays unchanged (wrong nonce -> review_unparseable, no report_path).
+        cur_ledger = Ledger(os.path.realpath(str(self.root / "state_cur_unchanged")))
+        cur_rec = exec_local.DispatchRecord(
+            node_id="rev-cur", task_id="rev-cur", attempt_id=1, lane="cursor-cloud",
+            agent="cursor", model=_CURSOR_MODEL, effort="high", account_handle="acct-c1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=(),
+            spec_text="unused", node_type="review", family="cursor", fence=1, branch="workro/rev-cur",
+        )
+        cur_dres = cursor_cloud.execute_cursor_cloud_review(
+            cur_rec, receipt_sha=self.receipt_sha, branch_to_review=self.writer_branch,
+            placement="cursor_cloud", ledger=cur_ledger,
+            handover={"node": "rev-cur", "data_level": "normal"},
+            config_dir=self.config_dir, now=1700000000.0,
+        )
+        self.assertEqual(cur_dres.status, "submitted", cur_dres)
+        self._push_commit(
+            cur_dres.review_branch,
+            parent_ref=self.receipt_sha,
+            files={cur_dres.verdict_file: self._verdict_bytes("APPROVE", "9" * 24, self.receipt_sha)},
+            tag="cur_bad_nonce",
+        )
+        _, mono_c, slp_c = self._fake_clock(0.0)
+        cur_cres = cursor_cloud.collect_cursor_cloud_review(
+            cur_dres, ledger=cur_ledger, config_dir=self.config_dir,
+            now=1700000010.0, sleep_fn=slp_c, monotonic_fn=mono_c,
+        )
+        self.assertEqual(
+            (cur_cres.outcome, cur_cres.approved, cur_cres.reason, cur_cres.detail, cur_cres.report_path),
+            ("unparseable", False, "review_unparseable", "nonce_mismatch", None),
+        )
+
+        # 6b) claude_cloud implement node still dispatches with Workro-Attempt-UUID and collects via collect_cursor_cloud.
+        self.tearDown(); self.setUp()
+        split = [
+            {
+                "id": "impl-c",
+                "type": "implement",
+                "risk": "small",
+                "hard_deps": [],
+                "owned_files": ["src/app.py"],
+                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"},
+                "data": {},
+            }
+        ]
+        self.intake_plan_claim(item_ref="item-impl-c", draft_split=split)
+        ledger = Ledger(self.state)
+        ledger.append(
+            {
+                "type": "route",
+                "node": "impl-c",
+                "attempt": 1,
+                "fence": 1,
+                "lane": "claude-cloud",
+                "placement": "claude_cloud",
+                "agent": "claude",
+                "model": _MODEL,
+                "effort": "high",
+                "account": "acct-a1",
+                "family": "anthropic",
+            }
+        )
+        self.spec_file.write_text("Goal: update src/app.py\n", encoding="utf-8")
+        code_i, rows_i, _ = self.invoke("dispatch", "impl-c", "--spec-file", str(self.spec_file))
+        self.assertEqual((code_i, rows_i[0]["dispatched"], rows_i[0]["status"]), (0, True, "submitted"), rows_i)
+        impl_spec = json.loads(self.captured_spec.read_text(encoding="utf-8"))
+        self.assertEqual(impl_spec["base"], self.base_sha)
+        self.assertEqual(impl_spec["write"], ["src/app.py"])
+        attempt_uuid = impl_spec["attempt_uuid"]
+        self.assertTrue(attempt_uuid)
+        pushed_sha = self._push_commit(
+            impl_spec["branch_out"],
+            parent_ref=self.base_sha,
+            files={"src/app.py": "def run():\n    return 99\n"},
+            tag="impl_c",
+            commit_msg=f"implement feature\n\n{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {attempt_uuid}",
+        )
+        _, mono, slp = self._fake_clock(0.0)
+        with patch.object(
+            cursor_cloud,
+            "collect_cursor_cloud",
+            partial(cursor_cloud.collect_cursor_cloud, monotonic_fn=mono, sleep_fn=slp),
+        ):
+            code_ic, rows_ic, _ = self.invoke("collect", "impl-c")
+        self.assertEqual(
+            (code_ic, rows_ic[0]["collected"], rows_ic[0]["status"], rows_ic[0]["commit"]),
+            (0, True, "completed", pushed_sha),
+            rows_ic,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

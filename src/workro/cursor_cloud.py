@@ -172,11 +172,11 @@ def _claude_acceptance_commands(dispatch: exec_local.DispatchRecord, handover, n
         if any("\x00" in c or "\n" in c or "\r" in c or exec_local._contains_secret_shape(c) for c in cmds): return (), "invalid_verify_commands"
         if cmds: return cmds, None
     return (), None
-def _claude_spec_document(dispatch: exec_local.DispatchRecord, start_sha: str, branch: str, prompt: str, *, attempt_uuid: Optional[str] = None, acceptance: Sequence[str] = ()) -> str:
+def _claude_spec_document(dispatch: exec_local.DispatchRecord, start_sha: str, branch: str, prompt: str, *, attempt_uuid: Optional[str] = None, acceptance: Sequence[str] = (), write_files: Optional[Sequence[str]] = None) -> str:
     sample = DEFAULT_SAMPLE_LINE.split("：", 1)[-1]
     goal = prompt + ("\n\nAcceptance commands (run each from the repository root before pushing; all must pass):\n" + "\n".join(f"- {c}" for c in acceptance) if acceptance else "")
     goal = f"{goal}\n\nCommit trailer (required): {CLAUDE_ATTEMPT_TRAILER_KEY}: {attempt_uuid}" if attempt_uuid else goal
-    doc: Dict[str, Any] = {"repo": dispatch.target_repo_key, "model": dispatch.model, "sample": sample, "base": start_sha, "branch_out": branch, "goal": goal, "write": list(dispatch.owned_files), "agent": "claude"}
+    doc: Dict[str, Any] = {"repo": dispatch.target_repo_key, "model": dispatch.model, "sample": sample, "base": start_sha, "branch_out": branch, "goal": goal, "write": list(dispatch.owned_files if write_files is None else write_files), "agent": "claude"}
     if acceptance:
         doc["acceptance"] = list(acceptance)
     if attempt_uuid:
@@ -758,7 +758,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
     claude_writer = claude and review_spec is None
     submit_point = "claude_cloud_dispatch_invoked" if claude else SUBMIT_POINT
     reason_prefix = "claude_cloud" if claude else "cursor_cloud"
-    parse_out = _parse_claude_stdout if claude_writer else _parse_dispatch_stdout
+    parse_out = _parse_claude_stdout if claude else _parse_dispatch_stdout
     with ledger.exclusive_lock():
         cfg, cfg_err = load_cursor_cloud_config(config_dir=config_dir, require_script=True, check_exec=(runner is None), config_key=("claude_cloud" if claude else "cursor_cloud"))
         try: lcfg, lcfg_err = exec_local.load_local_exec_config(config_dir=config_dir), None
@@ -781,13 +781,14 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
         if review_spec is not None:
             eff_wait_t = (cfg["wait_timeout_s"] if cfg else DEFAULT_WAIT_TIMEOUT_S) if review_spec["wait_timeout_s"] is None else review_spec["wait_timeout_s"]
             extra_sec = (review_spec["branch_to_review"], review_spec["verdict_file"])
-            rv_err = ("invalid_wait_timeout_s" if not remote_dispatch._valid_wait_timeout(eff_wait_t) else "invalid_review_node_type" if dispatch.node_type != "review" else "missing_repo" if not _valid_review_repo(dispatch.target_repo_key) else "invalid_receipt_sha" if not _valid_canonical_sha(review_spec["receipt_sha"]) else "invalid_branch_to_review" if not _valid_review_branch_arg(review_spec["branch_to_review"]) else "invalid_verdict_file" if not _valid_verdict_filename(review_spec["verdict_file"]) else "invalid_cursor_base" if not _valid_review_base(eff_b) else None)
+            rv_err = ("invalid_wait_timeout_s" if not remote_dispatch._valid_wait_timeout(eff_wait_t) else "invalid_review_node_type" if dispatch.node_type != "review" else "missing_repo" if not _valid_review_repo(dispatch.target_repo_key) else "invalid_receipt_sha" if not _valid_canonical_sha(review_spec["receipt_sha"]) else "invalid_branch_to_review" if not _valid_review_branch_arg(review_spec["branch_to_review"]) else "invalid_verdict_file" if not _valid_verdict_filename(review_spec["verdict_file"]) else ("invalid_claude_base" if claude else "invalid_cursor_base") if not _valid_review_base(eff_b) else None)
         err = ("invalid_timeout" if not vm_adapter._valid_timeout(eff_t) else "invalid_cursor_placement" if placement not in _CLOUD_ROWS else "invalid_cursor_agent" if (placement == PLACEMENT and dispatch.agent != "cursor") else "invalid_claude_agent" if (claude and dispatch.agent != "claude") else "invalid_cursor_model" if (placement == PLACEMENT and not _valid_cursor_model(dispatch.model)) else "invalid_claude_model" if (claude and not _valid_claude_model(dispatch.model, config_dir)) else "ledger_unreadable" if block == "ledger_unreadable" else "data_level_local_only" if remote_dispatch._is_restricted(handover, node, events, dispatch.node_id) else (cfg_err or lcfg_err or "invalid_exec_config") if (cfg_err or lcfg_err or not cfg or not lcfg) else rv_err if rv_err else "missing_repo" if not dispatch.target_repo_key else "missing_base_sha" if not _valid_sha(dispatch.base_sha) else "missing_push_url" if not accept._is_valid_push_url(url) else "invalid_cursor_base" if (not claude and eff_b is not None and not remote_dispatch._valid_tok(eff_b)) else "invalid_claude_base" if (claude and eff_b is not None and not remote_dispatch._valid_tok(eff_b)) else "invalid_purpose" if (not exec_local._is_canonical_str(eff_p) or "\n" in eff_p or "\r" in eff_p or exec_local._contains_secret_shape(eff_p)) else f"{reason_prefix}_retry_cap" if prior_n >= MAX_RETRIES_PER_NODE else claude_fence_err or block or claim_err or (pre_submit_check() if pre_submit_check else None) or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["dispatch_script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, eff_b or "", eff_p, *extra_sec)) else None))
         if err: return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=(err in (block, claude_fence_err, "prior_attempt_pending_claim") and err != "ledger_unreadable"), reason=err), out_info
         claude_acceptance: Tuple[str, ...] = ()
-        if claude_writer:
-            claude_acceptance, acc_err = _claude_acceptance_commands(dispatch, handover, node)
-            if acc_err: return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=acc_err), out_info
+        if claude:
+            if claude_writer:
+                claude_acceptance, acc_err = _claude_acceptance_commands(dispatch, handover, node)
+                if acc_err: return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=acc_err), out_info
             plane_err = _claude_plane_refusal(dispatch, config_dir)
             if plane_err == "invalid_claude_lane_contract":
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=plane_err), out_info
@@ -835,7 +836,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
         spec_file = None
         attempt_rec: Optional[lane_contract.Attempt] = None
         lease_rec: Optional[lane_contract.Lease] = None
-        eff_deadline_s = float(cfg.get("deadline_s", eff_wait_t)) if claude_writer else float(eff_wait_t)
+        eff_deadline_s = float(cfg.get("deadline_s", eff_wait_t)) if claude else float(eff_wait_t)
         try:
             script_id, ts = (None if runner is not None else ((st := os.lstat(cfg["dispatch_script"])).st_dev, st.st_ino)), remote_dispatch._resolve_clock_ts(now, clock)
             if claude_writer:
@@ -845,7 +846,11 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
                 if lane_contract.validate_attempt(attempt_rec) is not None or lane_contract.validate_lease(lease_rec) is not None:
                     return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="invalid_claude_lane_contract"), out_info
             prompt_text = (compose_cloud_review_prompt(repo=dispatch.target_repo_key, base=eff_b, branch_to_review=review_spec["branch_to_review"], receipt_sha=review_spec["receipt_sha"], nonce=out_info["nonce"], verdict_file=review_spec["verdict_file"]) if review_spec is not None else _compose_prompt(dispatch, handover, node, events))
-            if claude_writer: prompt_text = _claude_spec_document(dispatch, start_sha or "", expected_br, prompt_text, attempt_uuid=(attempt_rec.attempt_token if attempt_rec is not None else None), acceptance=claude_acceptance)
+            if claude:
+                if review_spec is not None:
+                    prompt_text = _claude_spec_document(dispatch, review_spec["receipt_sha"], expected_br, prompt_text, write_files=(review_spec["verdict_file"],))
+                else:
+                    prompt_text = _claude_spec_document(dispatch, start_sha or "", expected_br, prompt_text, attempt_uuid=(attempt_rec.attempt_token if attempt_rec is not None else None), acceptance=claude_acceptance)
             spec_file = exec_local._write_spec_file(state_dir, dataclasses.replace(dispatch, spec_text=prompt_text), readonly_review=(dispatch.node_type == "review" and review_spec is None))
             os.makedirs(os.path.dirname(claim_file), mode=0o700, exist_ok=True)
             if not remote_adapter._write_json(pathlib.Path(claim_file), {"state": "write_ahead", "node": dispatch.node_id, "task": dispatch.task_id, "attempt": dispatch.attempt_id, "entry": exec_local._entry_binding_tag(cfg["dispatch_script"])}, exclusive=True): raise FileExistsError(claim_file)
@@ -854,11 +859,11 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=is_cl, reason=(exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else ("prior_attempt_pending_claim" if is_cl else "spec_setup_failed")))), out_info
         ev_disp = dataclasses.replace(dispatch, branch=expected_br) if review_spec is not None else dispatch
         claim_ev, redacts = remote_dispatch._event(ev_disp, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg["dispatch_script"])), (cfg["dispatch_script"], spec_file)
-        argv = ([cfg["dispatch_script"], "--spec-file", spec_file, "--lane", "claude-cloud"] if claude_writer else [cfg["dispatch_script"], "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.model, "--base", start_sha, "--purpose", eff_p])
+        argv = ([cfg["dispatch_script"], "--spec-file", spec_file, "--lane", "claude-cloud"] if claude else [cfg["dispatch_script"], "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.model, "--base", start_sha, "--purpose", eff_p])
         before_load = load_telemetry.sample_local_load()
-        run_timeout = min(float(eff_t), eff_deadline_s) if claude_writer else float(eff_t)
-        rc, stdout, stderr, run_err = _run_script(argv, run_timeout, runner, script_id, _child_env(scrub_anthropic=True, config_dir=policy.resolve_config_dir(config_dir), state_dir=(state_dir if claude_writer else None)) if claude else None, sigterm_cleanup=claude_writer)
-        is_claude_pre = claude_writer and run_err is None and rc in _CLAUDE_PRE_SUBMIT_CODES and not parse_out(stdout, expected_br)[0]
+        run_timeout = min(float(eff_t), eff_deadline_s) if claude else float(eff_t)
+        rc, stdout, stderr, run_err = _run_script(argv, run_timeout, runner, script_id, _child_env(scrub_anthropic=True, config_dir=policy.resolve_config_dir(config_dir), state_dir=(state_dir if claude else None)) if claude else None, sigterm_cleanup=claude)
+        is_claude_pre = claude and run_err is None and rc in _CLAUDE_PRE_SUBMIT_CODES and not parse_out(stdout, expected_br)[0]
         if run_err == "entry_exec_failed" or is_claude_pre or (run_err is None and rc in _RETRYABLE_CODES and not parse_out(stdout, expected_br)[0]):
             if run_err == "entry_exec_failed":
                 st_n, rsn, ex_kw, can_retry = "before_submit_point", f"{reason_prefix}_exec_failed", {}, True
@@ -867,10 +872,10 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             else:
                 st_n, rsn, ex_kw, can_retry = "backpressure", _failure_reason(rc, stderr, redact_literals=redacts, prefix=reason_prefix), {"exit_code": rc}, (prior_n + 1 < MAX_RETRIES_PER_NODE)
             ledger.append(remote_dispatch._event(dispatch, placement, ts, "receipt", include_fence=False, state="before_submit_point", status=st_n, reason=f"before_submit_point:{rsn}", **ex_kw)); _unlink_quiet(claim_file, spec_file)
-            rec_kw = {"receipt": _before_submit_receipt(dispatch, submit_point, rsn)} if (claude_writer and st_n == "before_submit_point") else {}
+            rec_kw = {"receipt": _before_submit_receipt(dispatch, submit_point, rsn)} if (claude and st_n == "before_submit_point") else {}
             return exec_local._result_from_dispatch(dispatch, status=st_n, submitted=False, retryable=can_retry, slot_kept=False, submit_point=submit_point, reason=rsn, **ex_kw, **rec_kw), out_info
         aid, br, perr = parse_out(stdout, expected_br) if (run_err is None and rc == 0) else (None, None, None)
-        unk = f"{reason_prefix}_{run_err or 'error'}" if (run_err is not None or rc is None) else (_failure_reason(rc, stderr, redact_literals=redacts, prefix=reason_prefix) if rc != 0 else (perr or (None if (aid and br) else ("invalid_claude_output" if claude_writer else "invalid_cursor_output"))))
+        unk = f"{reason_prefix}_{run_err or 'error'}" if (run_err is not None or rc is None) else (_failure_reason(rc, stderr, redact_literals=redacts, prefix=reason_prefix) if rc != 0 else (perr or (None if (aid and br) else ("invalid_claude_output" if claude else "invalid_cursor_output"))))
         closed_extra: Dict[str, Any] = {}
         if review_spec is not None:
             out_info["expires_at"] = ts + float(eff_wait_t)
@@ -1176,6 +1181,7 @@ class CloudReviewCollectResult:
     outcome: str; approved: bool; verdict: Optional[str]; reason: str; detail: Optional[str] = None
     dispatch_id: Optional[str] = None; task_id: Optional[str] = None; branch: Optional[str] = None
     commit: Optional[str] = None; exit_code: Optional[int] = None; findings: Optional[Tuple[str, ...]] = None; ledger_recorded: bool = False
+    report_path: Optional[str] = None
 
 def execute_cursor_cloud_review(dispatch: exec_local.DispatchRecord, *, receipt_sha: str, branch_to_review: str, placement: str = PLACEMENT, verdict_file: str = DEFAULT_REVIEW_VERDICT_FILE, ledger: _ledger.Ledger, handover=None, node=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, wait_timeout_s=None, pre_submit_check=None, nonce_fn: Optional[Callable[[], str]] = None) -> CloudReviewDispatchResult:
     """Dispatch a cloud review via shared cursor_cloud launch plumbing with a >=96-bit nonce and closed ledger record."""
@@ -1233,6 +1239,90 @@ def _verify_and_read_review_verdict(git_cmd: str, url: str, branch: str, commit_
         if not ok(run2("-C", bare2, "cat-file", "-e", obj_spec)): return None, "oversize", None
         return _read_checked(bare2, home2, scratch2, run2)
 
+def _claude_review_unparseable_reason(detail: Optional[str]) -> str:
+    """Map cloud review parse/structure failures to existing MALFORMED_VERDICT reasons for claude_cloud."""
+    if detail == "oversize":
+        return "invalid_review_verdict_size"
+    if detail == "wrong_verdict_file":
+        return "missing_verdict_file"
+    return "invalid_review_verdict"
+
+
+def _materialize_claude_review_verdict(
+    *,
+    ledger: _ledger.Ledger,
+    ex: exec_local.ExecutionResult,
+    sub_ev: Mapping[str, Any],
+    lcfg: exec_local.LocalExecConfig,
+    url: str,
+    rec_branch: str,
+    commit_sha: str,
+    rec_sha: str,
+    state_dir: str,
+    repo_roots: Sequence[str],
+    git_runner: Any,
+    approved: bool,
+    findings: Optional[List[str]],
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Write a strict 5-key verdict JSON bound to base..receipt_sha so existing review acceptance can consume it."""
+    events_now = ledger.read_events()
+    writer_id = exec_local.resolve_writer_node_id(events_now, ex.node_id, state_dir=state_dir)
+    if writer_id is not None:
+        writer_sub, writer_rec = exec_local._bound_writer_completed_pair(events_now, state_dir, ex.node_id)
+        trusted = lambda claimed, model: fam if (fam := accept.normalize_family(claimed)) and fam == accept.infer_family_from_model(model) else None
+        w_fam = trusted(writer_sub.get("family"), writer_sub.get("model")) if isinstance(writer_sub, Mapping) else None
+        r_fam = trusted(sub_ev.get("family"), sub_ev.get("model"))
+        tip_ok = bool(writer_rec) and accept._normalize_git_sha(writer_rec.get("commit")) == rec_sha
+        if not (w_fam and r_fam and w_fam != r_fam and tip_ok):
+            fam_err = (
+                "review_tip_mismatch" if (w_fam and r_fam and not tip_ok)
+                else ("same_family_reviewer" if (w_fam and w_fam == r_fam and tip_ok) else "unknown_reviewer_family")
+            )
+            return None, fam_err, None
+    base_sha = _valid_sha(ex.base_sha or sub_ev.get("sha"))
+    repo_key = ex.target_repo_key or sub_ev.get("repo")
+    if not base_sha or not _valid_review_repo(repo_key):
+        return None, "invalid_review_verdict", None
+    with _fetched_bare(
+        lcfg.git_cmd, url, rec_branch, commit_sha, state_dir, repo_roots, git_runner,
+        accept.DEFAULT_CMD_TIMEOUT_S, push_credential=lcfg.push_credential,
+    ) as (bare, _, _, run, ferr):
+        if ferr in _CRED_REFUSE_ERRORS:
+            return None, None, ferr
+        if ferr or not bare:
+            return None, "invalid_review_verdict", None
+        diff_sha256, _, diff_err = accept.compute_diff_sha256(
+            bare, base_sha, rec_sha, runner=lambda argv, **_: run(*argv[1:])[0],
+        )
+        if diff_err or not diff_sha256:
+            return None, "invalid_review_verdict", None
+    pinned_diff = sub_ev.get("diff_sha256")
+    if pinned_diff is not None and accept._normalize_sha256(pinned_diff) != diff_sha256:
+        return None, "review_diff_hash_mismatch", None
+    findings_text = "\n".join(findings).strip() if findings else ""
+    verdict_val = "approve" if approved else (f"reject: {findings_text}" if findings_text else "reject")
+    verdict_doc = {
+        "repo": repo_key,
+        "base": base_sha,
+        "tip": rec_sha,
+        "diff_sha256": diff_sha256,
+        "verdict": verdict_val,
+    }
+    clean_v, v_err, _ = accept._validate_strict_verdict(verdict_doc, expected_binding=(repo_key, base_sha, rec_sha))
+    if clean_v is None or v_err is not None:
+        return None, "invalid_review_verdict", None
+    raw_json = (json.dumps(verdict_doc, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    try:
+        vpath = exec_local.verdict_path_for(state_dir, ex.task_id, ex.node_id, ex.attempt_id)
+        if accept._validate_verdict_path(vpath, state_dir=state_dir)[2] or os.path.islink(vpath) or (os.path.isfile(vpath) and pathlib.Path(vpath).read_bytes() != raw_json):
+            return None, "review_verdict_write_failed", None
+        if not os.path.isfile(vpath):
+            exec_local._atomic_write_bytes(vpath, raw_json)
+        return os.path.relpath(vpath, state_dir), None, None
+    except (OSError, ValueError, exec_local.ExecLocalError):
+        return None, "review_verdict_write_failed", None
+
+
 def collect_cursor_cloud_review(dispatch_result: Any, *, ledger: _ledger.Ledger, timeout_s: Optional[float] = None, poll_s: Optional[float] = None, placement: Optional[str] = None, config_dir=None, git_runner=None, now=None, sleep_fn: Optional[Callable[[float], None]] = None, monotonic_fn: Optional[Callable[[], float]] = None, reported_agent_id: Optional[str] = None) -> CloudReviewCollectResult:
     """Collect a cloud review verdict from the recorded branch via shared poll/fetch plumbing and cat-file."""
     if isinstance(dispatch_result, CloudReviewDispatchResult):
@@ -1248,6 +1338,7 @@ def collect_cursor_cloud_review(dispatch_result: Any, *, ledger: _ledger.Ledger,
     prep, err = _prepare_collect(ex, ledger=ledger, timeout_s=timeout_s, poll_s=poll_s, placement=placement, config_dir=config_dir, now=now, branch_override=caller_br, aid_override=aid, status_ok=st_ok, require_submit=True)
     if err or prep is None: return refuse(err or "invalid_collect_args")
     sub_ev, cfg, lcfg, state_dir, url, repo_roots, ts, eff_pl, submit_ts, aid, tid, caller_br = prep
+    claude = eff_pl == "claude_cloud"
     rec_branch, rec_nonce, rec_sha, rec_aid, rec_vf, raw_exp = sub_ev.get("branch"), sub_ev.get("review_nonce"), sub_ev.get("receipt_sha"), sub_ev.get("dispatched_agent_id"), (sub_ev.get("review_verdict_file") or DEFAULT_REVIEW_VERDICT_FILE), sub_ev.get("expires_at")
     rec_exp = float(raw_exp) if (type(raw_exp) in (int, float) and math.isfinite(raw_exp) and raw_exp >= 0) else None
     if not _valid_review_nonce(rec_nonce) or not _valid_canonical_sha(rec_sha) or not _valid_agent_id(rec_aid) or rec_aid != sub_ev.get("sample_ref") or rec_aid != aid or not _valid_verdict_filename(rec_vf):
@@ -1257,14 +1348,15 @@ def collect_cursor_cloud_review(dispatch_result: Any, *, ledger: _ledger.Ledger,
     if rec_branch != expected_br: return refuse("invalid_review_dispatch_record")
     if caller_br != rec_branch: return refuse("review_branch_mismatch", "wrong_branch")
     start_m, closed = mono(), {"branch": rec_branch, "review_nonce": rec_nonce, "receipt_sha": rec_sha, "dispatched_agent_id": rec_aid, "review_verdict_file": rec_vf}
-    def _record(rec_ts_val: float, outcome: str, approved: bool, out_v: str, reason: str, exit_code: int, ev_st: str, detail: Optional[str] = None, out_commit: Optional[str] = None, out_findings: Optional[list] = None) -> CloudReviewCollectResult:
-        ev_kw: Dict[str, Any] = dict(state=ev_st, status=ev_st, reason=reason, exit_code=exit_code, review_verdict=out_v, **closed, **({"commit": out_commit} if out_commit is not None else {}), **({"review_findings": out_findings} if out_findings else {}))
+    def _record(rec_ts_val: float, outcome: str, approved: bool, out_v: str, reason: str, exit_code: int, ev_st: str, detail: Optional[str] = None, out_commit: Optional[str] = None, out_findings: Optional[list] = None, report_path: Optional[str] = None) -> CloudReviewCollectResult:
+        ev_kw: Dict[str, Any] = dict(state=ev_st, status=ev_st, reason=reason, exit_code=exit_code, review_verdict=out_v, **closed, **({"commit": out_commit} if out_commit is not None else {}), **({"review_findings": out_findings} if out_findings else {}), **({"report_path": report_path} if report_path is not None else {}))
         if (re_err := _record_collect_receipt(ledger, ex, eff_pl, submit_ts, rec_ts_val, start_m, mono, ev_kw, sub_ev=sub_ev)): return refuse(re_err)
-        return CloudReviewCollectResult(outcome, approved, out_v, reason, detail, aid, tid, rec_branch, out_commit, exit_code, (tuple(out_findings) if out_findings else None), True)
+        return CloudReviewCollectResult(outcome, approved, out_v, reason, detail, aid, tid, rec_branch, out_commit, exit_code, (tuple(out_findings) if out_findings else None), True, report_path)
     if rec_exp is None or ts > rec_exp:
         return _record((ts if now is not None else time.time()), "late", False, "late", "review_verdict_late", 1, "failed")
     if reported_agent_id is not None and (not _valid_agent_id(reported_agent_id) or not secrets.compare_digest(reported_agent_id, rec_aid)):
-        return _record((ts if now is not None else time.time()), "unparseable", False, "unparseable", "review_unparseable", 1, "failed", "agent_mismatch")
+        bad_reason = _claude_review_unparseable_reason("agent_mismatch") if claude else "review_unparseable"
+        return _record((ts if now is not None else time.time()), "unparseable", False, "unparseable", bad_reason, 1, "failed", "agent_mismatch")
     commit_sha, poll_err = _poll_until_stable(lcfg.git_cmd, url, rec_branch, git_runner, float(cfg["wait_timeout_s"] if timeout_s is None else timeout_s), float(cfg["poll_s"] if poll_s is None else poll_s), repo_roots, mono, slp, push_credential=lcfg.push_credential)
     if poll_err: return refuse(poll_err)
     rec_ts = (ts + max(0.0, mono() - start_m)) if now is not None else time.time()
@@ -1278,6 +1370,20 @@ def collect_cursor_cloud_review(dispatch_result: Any, *, ledger: _ledger.Ledger,
     if udetail is None and raw_bytes is not None:
         verdict, findings, udetail = parse_cloud_review_verdict(raw_bytes, expected_nonce=rec_nonce, expected_sha=rec_sha)
     if udetail is not None or verdict not in ("approve", "reject"):
-        return _record(rec_ts, "unparseable", False, "unparseable", "review_unparseable", 1, "failed", udetail or "bad_first_line")
+        eff_detail = udetail or "bad_first_line"
+        bad_reason = _claude_review_unparseable_reason(eff_detail) if claude else "review_unparseable"
+        return _record(rec_ts, "unparseable", False, "unparseable", bad_reason, 1, "failed", eff_detail)
     approved = verdict == "approve"
-    return _record(rec_ts, verdict, approved, verdict, ("review_approved" if approved else "review_rejected"), 0, "completed", None, commit_sha, findings)
+    rel_report_path: Optional[str] = None
+    if claude:
+        rel_report_path, mat_err, mat_cred_err = _materialize_claude_review_verdict(
+            ledger=ledger, ex=ex, sub_ev=sub_ev, lcfg=lcfg, url=url,
+            rec_branch=rec_branch, commit_sha=commit_sha, rec_sha=rec_sha,
+            state_dir=state_dir, repo_roots=repo_roots, git_runner=git_runner,
+            approved=approved, findings=findings,
+        )
+        if mat_cred_err in _CRED_REFUSE_ERRORS:
+            return refuse(mat_cred_err)
+        if mat_err or rel_report_path is None:
+            return _record(rec_ts, "unparseable", False, "unparseable", mat_err or "invalid_review_verdict", 1, "failed", mat_err or "invalid_review_verdict")
+    return _record(rec_ts, verdict, approved, verdict, ("review_approved" if approved else "review_rejected"), 0, "completed", None, commit_sha, findings, rel_report_path)

@@ -42,7 +42,10 @@ _LANE_EXCLUSION_REASONS = (
     "no_legal_candidate", "data_level_local_only", "two_reviewer_families_unavailable",
 )
 # Review workers that died without a verdict. Other orca_worker_* reasons stay terminal.
-_REVIEW_DEAD_REASONS = frozenset({"orca_worker_dead", "orca_worker_errored", "orca_worker_stopped"})
+_REVIEW_DEAD_REASONS = frozenset({
+    "orca_worker_dead", "orca_worker_errored", "orca_worker_stopped",
+    "review_verdict_missing", "review_verdict_late",
+})
 _FAILURE_EXCLUSION_REASONS = (
     "no_legal_candidate", "data_level_local_only", "unknown_placement_constraint",
     "ambiguous_placement_constraint", "invalid_placement_constraint",
@@ -1090,6 +1093,36 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
                                  **extra}
 
 
+def _resolve_claude_cloud_review_target(
+    events: Sequence[Mapping[str, Any]],
+    state_dir: str,
+    validated: exec_local.DispatchRecord,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Resolve (receipt_sha, branch_to_review, err) for a claude_cloud review node from the bound writer."""
+    writer_sub, writer_rec = exec_local._bound_writer_completed_pair(events, state_dir, validated.node_id)
+    tip = accept._normalize_git_sha(writer_rec.get("commit")) if writer_rec else None
+    writer_branch, br_err = remote_dispatch._resolve_writer_target_branch(writer_sub, writer_rec)
+    if br_err == "writer_branch_mismatch":
+        return None, None, "writer_branch_mismatch"
+    if (
+        tip is None
+        or not writer_sub
+        or writer_sub.get("repo") != validated.target_repo_key
+        or br_err is not None
+        or not writer_branch
+    ):
+        return None, None, "missing_remote_writer_revision"
+    if validated.tip_sha is not None and accept._normalize_git_sha(validated.tip_sha) != tip:
+        return None, None, "review_tip_mismatch"
+    w_fam = accept.normalize_family(writer_sub.get("family"))
+    w_mod_fam = accept.infer_family_from_model(writer_sub.get("model")) if "model" in writer_sub else None
+    if w_fam == validated.family or w_mod_fam == validated.family:
+        return None, None, "same_family_reviewer"
+    if "model" in writer_sub and (w_mod_fam is None or (w_fam is not None and w_fam != w_mod_fam)):
+        return None, None, "writer_family_mismatch"
+    return tip, writer_branch, None
+
+
 def dispatch_node(
     *, ledger: Ledger, node_id: str, spec_file: str,
     find_node_context: Callable[[Sequence[Mapping[str, Any]], Ledger, str], Tuple[Any, Any, Any]],
@@ -1199,11 +1232,14 @@ def dispatch_node(
 
     if target_placement != "local":
         cloud_placement = target_placement in cursor_cloud._CLOUD_ROWS
-        if cloud_placement and node_type == "review": return _refuse_dispatch("cloud_review_not_routed")
+        if cloud_placement and node_type == "review" and target_placement != "claude_cloud":
+            return _refuse_dispatch("cloud_review_not_routed")
+        claude_cloud_review = target_placement == "claude_cloud" and node_type == "review"
         # A rework checkout must take precedence over the configured remote default base.
         remote_node = dict(node, base=resolved_base) if is_rework else node
         exec_fn = cursor_cloud.execute_cursor_cloud if cloud_placement else remote_dispatch.execute_remote
     elif target_placement == "local":
+        claude_cloud_review = False
         lane_cfg, local_cfg, _, _, env_err = exec_local.resolve_dispatch_environment(validated, exec_config=cfg, require_limits=True)
         if env_err is not None or lane_cfg is None or local_cfg is None: return _refuse_dispatch(env_err or "invalid_config")
         exec_kwargs: Dict[str, Any] = {
@@ -1215,14 +1251,47 @@ def dispatch_node(
     with ExitStack() as locks:
         locks.enter_context(ledger.exclusive_lock())
         if check_err := _recheck_under_lock(): return _refuse_dispatch(check_err)
-        reason = plane_status.dispatch_block(ledger.read_events(), route_ev, datetime.now(timezone.utc).timestamp(), ledger.state_dir)
+        locked_events = ledger.read_events()
+        reason = plane_status.dispatch_block(locked_events, route_ev, datetime.now(timezone.utc).timestamp(), ledger.state_dir)
         if reason: return _refuse_dispatch(reason)
-        if exec_lane in failed_lanes(ledger.read_events(), node_id, initial_attempt, fence=initial_fence): return _refuse_dispatch("lane_already_failed", failure_class="pre_submit_failure")
+        if exec_lane in failed_lanes(locked_events, node_id, initial_attempt, fence=initial_fence): return _refuse_dispatch("lane_already_failed", failure_class="pre_submit_failure")
+        extra: Dict[str, Any] = {}
         if target_placement == "local":
             result = exec_local.execute_local(validated, **exec_kwargs)
+        elif claude_cloud_review:
+            receipt_sha, branch_to_review, target_err = _resolve_claude_cloud_review_target(locked_events, ledger.state_dir, validated)
+            if target_err or not receipt_sha or not branch_to_review:
+                return _refuse_dispatch(target_err or "missing_remote_writer_revision")
+            rev_res = cursor_cloud.execute_cursor_cloud_review(
+                validated,
+                receipt_sha=receipt_sha,
+                branch_to_review=branch_to_review,
+                placement=target_placement,
+                ledger=ledger,
+                handover=handover,
+                node=remote_node,
+                runner=cmd_runner,
+                now=now,
+                timeout_s=timeout_s,
+                pre_submit_check=_recheck_under_lock,
+            )
+            result = rev_res.execution or exec_local._result_from_dispatch(
+                validated, status=rev_res.status, submitted=rev_res.submitted,
+                retryable=rev_res.retryable, slot_kept=rev_res.slot_kept,
+                dispatch_id=rev_res.dispatched_agent_id, reason=rev_res.reason,
+                exit_code=rev_res.exit_code,
+            )
+            if rev_res.submitted is True and rev_res.status == "submitted":
+                for key, val in (
+                    ("review_branch", rev_res.review_branch),
+                    ("receipt_sha", rev_res.receipt_sha),
+                    ("verdict_file", rev_res.verdict_file),
+                    ("expires_at", rev_res.expires_at),
+                ):
+                    if val is not None:
+                        extra[key] = val
         else:
             result = exec_fn(validated, placement=target_placement, ledger=ledger, handover=handover, node=remote_node, runner=cmd_runner, now=now, timeout_s=timeout_s, pre_submit_check=_recheck_under_lock)
-        extra: Dict[str, Any] = {}
         if result.status in ("before_submit_point", "unknown_submitted"):
             diagnostic: Dict[str, Any] = {
                 "node": node_id, "lane": exec_lane, "attempt": initial_attempt, "fence": initial_fence,

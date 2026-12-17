@@ -118,7 +118,7 @@ TRUSTED_VERIFICATION_SOURCES = frozenset({"gateway_usage", "ledger", "audit"})
 BASE_AGENT_ALLOWED_PLACEMENTS = { "claude": frozenset({"claude_cloud", "agy_cloud", "local"}),
     "agy": frozenset({"agy_cloud", "remote-a", "local"}), "cursor": frozenset({"cursor_cloud", "local"}), }
 # Placements that can deliver a review verdict; A2 lifts non-local lanes here one by one.
-DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local", "remote-a", "agy_cloud", "vm_free"})
+DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local", "remote-a", "agy_cloud", "vm_free", "claude_cloud"})
 VM_IMPLEMENT_EXCLUSION = "vm_implement_not_supported"
 DEFAULT_ACCOUNT_WINDOWS = { "subscription": {"required": ("5h", "7d"), "optional": ("30d",)},
     "paid": {"required": (), "optional": ("5h", "7d", "30d")}, }
@@ -1235,7 +1235,7 @@ def _review_placement_deliverable(lane, orca_config):
     placement = lane.get("placement")
     if placement not in DELIVERABLE_REVIEW_PLACEMENTS:
         return False
-    if placement in ("local", "agy_cloud", "vm_free"):
+    if placement in ("local", "agy_cloud", "vm_free", "claude_cloud"):
         return True
     return orca_config is not None and lane.get("agent") in orca_config.agents
 
