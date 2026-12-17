@@ -107,6 +107,21 @@ class STierFastLaneTests(unittest.TestCase):
         res = route(_s_node(), config, snapshot, NOW)
         self.assertEqual(res.get("lane_id"), "agy-cloud", res)
 
+    def test_m_tier_below_20_percent_remaining_is_not_promoted(self):
+        # Weekly window healthy, but the routed remaining window is 19%: below the 20% floor.
+        accounts = _accounts()
+        accounts[1]["windows"] = {"5h": 19, "7d": 90}
+        config, snapshot = self._env(accounts=accounts)
+        res = route(_s_node(), config, snapshot, NOW)
+        self.assertEqual(res.get("lane_id"), "agy-cloud", res)
+
+    def test_m_tier_at_20_percent_remaining_is_promoted(self):
+        accounts = _accounts()
+        accounts[1]["windows"] = {"5h": 20, "7d": 90}
+        config, snapshot = self._env(accounts=accounts)
+        res = route(_s_node(), config, snapshot, NOW)
+        self.assertEqual((res.get("lane_id"), res.get("model")), ("cursor-local", "composer-2.5"), res)
+
     def test_l_tier_model_with_bounded_fix_is_never_promoted(self):
         # Synthetic catalog: gemini-4-neon/high (tier L) also lists bounded_fix. agy-local is a healthy
         # local L-tier lane; agy-cloud reads a weekly-low account so only agy-local could ever be

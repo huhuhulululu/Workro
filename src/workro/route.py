@@ -2317,6 +2317,9 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
             return False
         if not _is_finite_number(remaining) or not _small_fix_account_healthy(account):
             return False
+        # A promoted M-tier lane (tier_excess 1) also needs at least 20% remaining on the routed window.
+        if cand_tier_excess != 0 and remaining < _SMALL_FIX_MIN_WINDOW:
+            return False
         lid = lane.get("id", "")
         if lid in lane_caps and _positive_count(lane_inflight, lid) >= lane_caps[lid]:
             return False
