@@ -28,7 +28,7 @@ from tests.test_workro_run import (  # noqa: E402
     TIP_SHA,
     _isolated_checkout,
 )
-from workro import orca_probe, plan_check  # noqa: E402
+from workro import accept, orca_probe, plan_check  # noqa: E402
 
 
 class WorkroRunAutoVerifyTests(unittest.TestCase):
@@ -512,6 +512,161 @@ class WorkroRunAutoVerifyTests(unittest.TestCase):
             run_id="ok-spec",
         )
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+
+    def test_pytest_long_value_opts_and_boolean_flags_preflight_behavior(self) -> None:
+        # Targetless pytest commands using value-taking long options must fail closed at preflight.
+        refused_cli = (
+            ("log_file_mode", "pytest --log-file-mode w"),
+            ("pythonwarnings", "pytest --pythonwarnings ignore"),
+            ("config_file", "pytest --config-file pytest.ini"),
+            ("pdbcls", "pytest --pdbcls pdb:Pdb"),
+            ("log_auto_indent", "pytest --log-auto-indent 4"),
+            ("log_disable", "pytest --log-disable urllib3"),
+            ("python_m_pythonwarnings", "python3 -B -m pytest --pythonwarnings ignore"),
+            ("pythonwarnings_collect_only", "pytest --pythonwarnings ignore --collect-only -q"),
+            ("config_file_collect_only", "pytest --config-file pytest.ini --collect-only -q"),
+            ("debug_file_only", "pytest --debug debug.log"),
+            ("debug_and_keyword", "pytest --debug -k test_core"),
+            ("cov_pkg_only", "pytest --cov src"),
+            ("stepwise_skip_no_target", "pytest --stepwise-skip"),
+        )
+        for label, cmd in refused_cli:
+            with self.subTest(mode="cli_refuse", case=label, cmd=cmd):
+                self._reset_logs()
+                proc = self._run_single(allowed_files=["src/example/core.py"], verify=[cmd], run_id=f"pyo-{label[:16]}")
+                self.assertNotEqual(proc.returncode, 0, msg=f"expected refusal for {cmd!r}")
+                self.assertIn("preflight:", proc.stderr)
+                self.assertIn("pytest", proc.stderr.lower())
+                self.assertFalse(self.workro_log.exists())
+                self.assertFalse((self.state_dir / "ledger.jsonl").exists())
+
+        # Task-spec and accept-policy.json fallback also reject targetless pytest long options.
+        for label, cmd in (
+            ("spec_log_file_mode", "pytest --log-file-mode w"),
+            ("spec_pythonwarnings", "pytest --pythonwarnings ignore"),
+        ):
+            with self.subTest(mode="task_spec_refuse", case=label):
+                self._reset_logs()
+                proc = self._run_specs(
+                    [{"allowed_files": ["src/example/core.py"], "verify": [cmd], "depends_on": []}],
+                    run_id=f"pys-{label[:14]}",
+                )
+                self.assertNotEqual(proc.returncode, 0, msg=f"expected refusal for {cmd!r}")
+                self.assertIn("preflight:", proc.stderr)
+                self.assertFalse(self.workro_log.exists())
+                self.assertFalse((self.state_dir / "run-metadata.json").exists())
+
+        self._reset_logs()
+        (self.cfg_dir / "accept-policy.json").write_text(
+            json.dumps({"repos": {REPO_KEY: {"repo": REPO_KEY, "verify_commands": ["pytest --pythonwarnings ignore"]}}}),
+            encoding="utf-8",
+        )
+        proc_pol = self._run_single(allowed_files=["src/example/core.py"], verify=[], run_id="py-pol-refuse")
+        self.assertNotEqual(proc_pol.returncode, 0)
+        self.assertIn("preflight:", proc_pol.stderr)
+        self.assertIn("pytest", proc_pol.stderr.lower())
+        self.assertFalse(self.workro_log.exists())
+        (self.cfg_dir / "accept-policy.json").unlink(missing_ok=True)
+
+        # Boolean pytest flags (like --stepwise-skip) and value opts paired with an explicit file target pass.
+        allowed_cli = (
+            ("stepwise_skip_file", ["pytest --stepwise-skip test_one.py"]),
+            ("log_file_mode_with_file", ["pytest --log-file-mode w tests/test_core.py"]),
+            ("pythonwarnings_with_file", ["pytest --pythonwarnings ignore tests/test_core.py"]),
+            ("debug_flag_with_file", ["pytest --debug -q tests/test_core.py"]),
+        )
+        for label, cmds in allowed_cli:
+            with self.subTest(mode="cli_allow", case=label, cmds=cmds):
+                self._reset_logs()
+                proc = self._run_single(allowed_files=["src/example/core.py"], verify=cmds, run_id=f"pyok-{label[:14]}")
+                self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+
+    def test_wrapped_and_shell_flag_discover_invocations_refused_before_dispatch(self) -> None:
+        refused_wrapped = (
+            ("timeout_discover", "timeout 30 python3 -m unittest discover", "discover"),
+            ("timeout_opts_discover", "timeout -k 5 -s KILL 30 python3 -m unittest discover", "discover"),
+            ("timeout_eq_pytest", "timeout --signal=TERM 30 pytest --log-file-mode w", "pytest"),
+            ("env_timeout_discover", "env PYTHONPATH=src timeout 30 python3 -m unittest discover", "discover"),
+            ("timeout_env_discover", "timeout 30 env PYTHONPATH=src python3 -m unittest discover", "discover"),
+            ("nice_discover", "nice -n 5 python3 -m unittest discover", "discover"),
+            ("nohup_discover", "nohup python3 -m unittest discover", "discover"),
+            ("uv_run_discover", "uv run python3 -m unittest discover", "discover"),
+            ("uv_run_m_discover", "uv run -m unittest discover", "discover"),
+            ("sh_e_c_discover", "sh -e -c 'python3 -m unittest discover'", "discover"),
+            ("bash_e_c_discover", "bash -e -c 'python3 -m unittest discover'", "discover"),
+            ("sh_o_errexit_c_discover", "sh -o errexit -c 'python3 -m unittest discover'", "discover"),
+            ("bash_o_pipefail_c", "bash -o pipefail -e -c 'python3 -m unittest discover'", "discover"),
+            ("sh_co_errexit", "sh -co errexit 'python3 -m unittest discover'", "discover"),
+            ("sh_c_after_flag", "sh -c -e 'python3 -m unittest discover'", "discover"),
+            ("sh_c_ddash", "sh -c -- 'python3 -m unittest discover'", "discover"),
+            ("sh_plus_e_c", "sh +e -c 'python3 -m unittest discover'", "discover"),
+            ("bash_long_opts_c", "bash --noprofile --norc -e -c 'pytest --pythonwarnings ignore'", "pytest"),
+            ("sh_e_c_timeout_discover", "sh -e -c 'timeout 30 python3 -m unittest discover'", "discover"),
+            ("timeout_bash_e_c", "timeout 30 bash -e -c 'python3 -m unittest discover'", "discover"),
+            ("sh_c_exec_discover", "sh -c 'exec python3 -m unittest discover'", "discover"),
+        )
+        for label, cmd, expected_word in refused_wrapped:
+            with self.subTest(mode="cli_refuse", case=label, cmd=cmd):
+                self._reset_logs()
+                proc = self._run_single(allowed_files=["src/example/core.py"], verify=[cmd], run_id=f"wrp-{label[:16]}")
+                self.assertNotEqual(proc.returncode, 0, msg=f"expected refusal for {cmd!r}")
+                self.assertIn("preflight:", proc.stderr)
+                self.assertIn(expected_word, proc.stderr.lower())
+                self.assertFalse(self.workro_log.exists())
+                self.assertFalse(self.orca_log.exists())
+                self.assertFalse((self.state_dir / "ledger.jsonl").exists())
+
+        # Wrapped explicit targets remain allowed.
+        for label, cmd in (
+            ("timeout_explicit_unittest", "timeout 30 python3 -B -m unittest tests.test_core"),
+            ("sh_e_c_explicit_unittest", "sh -e -c 'python3 -B -m unittest tests.test_core'"),
+        ):
+            with self.subTest(mode="cli_allow", case=label, cmd=cmd):
+                self._reset_logs()
+                proc = self._run_single(allowed_files=["src/example/core.py"], verify=[cmd], run_id=f"wrok-{label[:14]}")
+                self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+
+    def test_verify_auto_strips_policy_verify_groups_and_policy_fallback_rejects_discover_groups(self) -> None:
+        expected = ["PYTHONPATH=src python3 -B -m unittest tests.test_alpha tests.test_core"]
+
+        # Both repo-level and top-level verify_groups must be stripped when --verify auto pins targeted commands.
+        for label, policy_doc in (
+            ("repo_verify_groups", {"repos": {REPO_KEY: {"repo": REPO_KEY, "verify_groups": [["python3 -m unittest discover"]]}}}),
+            ("top_verify_groups", {"verify_groups": [["python3 -m unittest discover"]]}),
+        ):
+            with self.subTest(mode="auto_overrides_groups", case=label):
+                self._reset_logs()
+                (self.cfg_dir / "accept-policy.json").write_text(json.dumps(policy_doc), encoding="utf-8")
+                proc = self._run_single(allowed_files=["src/example/core.py"], verify=["auto"], run_id=f"vg-{label[:14]}")
+                self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+                pin_path = self.state_dir / "runs" / f"vg-{label[:14]}" / "accept" / "accept-policy.json"
+                pin = json.loads(pin_path.read_text(encoding="utf-8"))
+                self.assertNotIn("verify_groups", pin)
+                self.assertNotIn("verify_groups", pin["repos"][REPO_KEY])
+                self.assertEqual(pin["repos"][REPO_KEY]["verify_commands"], expected)
+                parsed, err, detail = accept._extract_trusted_verify_commands(pin, expected_repo=REPO_KEY)
+                self.assertIsNone(err, msg=f"detail={detail}")
+                self.assertIsNotNone(parsed)
+                self.assertEqual([display for _, _, display in parsed], expected)
+
+        # Falling back to accept-policy.json with discover/targetless commands in verify_groups or argv lists fails closed.
+        bad_policies = (
+            ("repo_group_discover", {"repos": {REPO_KEY: {"repo": REPO_KEY, "verify_groups": [["python3 -m unittest discover"]]}}}, "discover"),
+            ("repo_group_overrides_safe_cmds", {"repos": {REPO_KEY: {"repo": REPO_KEY, "verify_commands": ["python3 -B -m unittest tests.test_core"], "verify_groups": [["python3 -m unittest discover"]]}}}, "discover"),
+            ("top_group_pytest", {"verify_groups": [["pytest --pythonwarnings ignore"]]}, "pytest"),
+            ("argv_discover", {"repos": {REPO_KEY: {"repo": REPO_KEY, "verify_commands": [["python3", "-m", "unittest", "discover"]]}}}, "discover"),
+            ("argv_compound_sh_discover", {"repos": {REPO_KEY: {"repo": REPO_KEY, "verify_commands": [["sh", "-e", "-c", "set -e; python3 -m unittest discover"]]}}}, "discover"),
+        )
+        for label, policy_doc, expected_word in bad_policies:
+            with self.subTest(mode="policy_fallback_refuse", case=label):
+                self._reset_logs()
+                (self.cfg_dir / "accept-policy.json").write_text(json.dumps(policy_doc), encoding="utf-8")
+                proc = self._run_single(allowed_files=["src/example/core.py"], verify=[], run_id=f"vgf-{label[:14]}")
+                self.assertNotEqual(proc.returncode, 0, msg=f"expected refusal for policy {label}")
+                self.assertIn("preflight:", proc.stderr)
+                self.assertIn(expected_word, proc.stderr.lower())
+                self.assertFalse(self.workro_log.exists())
+                self.assertFalse((self.state_dir / "ledger.jsonl").exists())
 
 
 if __name__ == "__main__":
