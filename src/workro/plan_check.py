@@ -140,6 +140,22 @@ def _spec_id(spec: Mapping[str, Any], index: int) -> str:
     return resolved if resolved is not None else fallback
 
 
+def _validate_risk(val: Any, label: str) -> str:
+    if type(val) is not str or val not in _VALID_RISK_LEVELS:
+        expected = ", ".join(sorted(_VALID_RISK_LEVELS))
+        raise ValueError(f"{label}: invalid risk {val!r} (expected {expected})")
+    return val
+
+
+def _spec_error_label(filename: str, spec: Mapping[str, Any]) -> str:
+    for key in ("id", "task_id", "title"):
+        raw = spec.get(key)
+        if type(raw) is str and raw.strip():
+            name = raw.strip()
+            return f"{filename} ({name})" if name != filename else filename
+    return filename
+
+
 def _validate_optional_fields(spec: Mapping[str, Any], label: str) -> None:
     if "verify" in spec:
         _validate_str_list(spec["verify"], label, "verify", allow_empty=True)
@@ -148,6 +164,8 @@ def _validate_optional_fields(spec: Mapping[str, Any], label: str) -> None:
         if type(val) is not str or val not in _VALID_DATA_LEVELS:
             expected = ", ".join(sorted(_VALID_DATA_LEVELS))
             raise ValueError(f"{label}: invalid data_level {val!r} (expected {expected})")
+    if "risk" in spec:
+        _validate_risk(spec["risk"], label)
 
 
 def _spec_allowed_files(spec: Mapping[str, Any], label: str) -> List[str]:
@@ -513,6 +531,9 @@ def prepare_dependency_batch(
         ]
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
+    for _, path, spec in specs:
+        if isinstance(spec, dict) and "risk" in spec:
+            _validate_risk(spec["risk"], _spec_error_label(path, spec))
     if not any(isinstance(spec, dict) and (
         "depends_on" in spec or ("hard_deps" in spec and spec["hard_deps"] != [])
         or spec.get("type") == "vm_accept"
@@ -702,6 +723,8 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
     for _, filename, spec in specs:
         if "est_lines" in spec and (type(spec["est_lines"]) is not int or spec["est_lines"] < 0):
             raise ValueError(f"{filename}: invalid est_lines")
+        if "risk" in spec:
+            _validate_risk(spec["risk"], _spec_error_label(filename, spec))
     batch_resume = [str(driver), *accept.driver_resume_args(raw_argv, batch, sd)]
     if dag:
         history = ledger.Ledger(sd)
@@ -713,7 +736,9 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
         cmd = batch_resume
         try:
             if spec.get("type") == "vm_accept":
-                return dispatch.drive_vm_accept(entry, dag, batch, a, history, run_json)
+                vm_args = argparse.Namespace(**vars(a))
+                vm_args.risk = spec.get("risk", a.risk)
+                return dispatch.drive_vm_accept(entry, dag, batch, vm_args, history, run_json)
             args = argparse.Namespace(**vars(a))
             args.task_file = str(Path(filename).parent / spec["task_file"])
             args.allowed_file, args.verify, args.title = spec["allowed_files"], spec.get("verify", []), spec["title"]
@@ -723,6 +748,7 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
                 args.on_ci_complete = partial(record_ci_run, history, task_id, manifest_nodes[task_id])
             args.base_sha = upstream_tip if upstream_tip is not None else a.base_sha
             args.data_level = spec.get("data_level", a.data_level)
+            args.risk = spec.get("risk", a.risk)
             args.implement_placement = spec.get("placement_constraint", a.implement_placement)
             args.est_lines = spec.get("est_lines")
             cmd = [str(driver), "--repo", a.repo, "--data-level", args.data_level,
@@ -1649,10 +1675,7 @@ def emit_task_specs(
         else:
             verify = _validate_str_list(raw_verify, task_id, "verify", allow_empty=False)
 
-        risk = task["risk"]
-        if type(risk) is not str or risk not in _VALID_RISK_LEVELS:
-            expected = ", ".join(sorted(_VALID_RISK_LEVELS))
-            raise ValueError(f"{task_id}: invalid risk {risk!r} (expected {expected})")
+        risk = _validate_risk(task["risk"], task_id)
 
         raw_deps = task["depends_on"]
         if not isinstance(raw_deps, (list, tuple)):
