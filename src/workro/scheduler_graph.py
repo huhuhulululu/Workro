@@ -1,6 +1,7 @@
 """Pure task-graph checks: paths, provenance, review exclusion, and validation."""
 
 from functools import lru_cache
+import json
 import re
 import time
 
@@ -573,6 +574,23 @@ def _agreed_family(model, claimed, prior=None, *, check_prior=False):
 def _lineage_row(state, **updates):
     return {**state, **updates}
 
+def _route_is_last_resort(ev):
+    if "review_plan" not in ev:
+        return False
+    raw_plan = ev.get("review_plan")
+    if not isinstance(raw_plan, str) or not raw_plan.strip():
+        return True
+    try:
+        plan = json.loads(raw_plan)
+    except ValueError:
+        return True
+    if not isinstance(plan, dict):
+        return True
+    if "last_resort" not in plan:
+        return False
+    val = plan["last_resort"]
+    return True if type(val) is not bool else val
+
 def replay_lineage(events, upstreams=None):
     """Current route/submit/receipt lineage, keyed by node, with bound terminal receipts."""
     claims, live = {}, {}
@@ -602,13 +620,22 @@ def replay_lineage(events, upstreams=None):
                 if state.get("submit"):
                     continue
                 model = ev.get("model")
-                live[nid] = {"route_model": model, "family": _agreed_family(model, ev.get("family"))}
+                live[nid] = {
+                    "route_model": model,
+                    "family": _agreed_family(model, ev.get("family")),
+                    "account": _stripped(ev.get("account")),
+                    "last_resort": _route_is_last_resort(ev),
+                }
             elif kind == "submit" and ev.get("status") == "submitted" and ev.get("state") in (None, "submitted"):
                 family = _agreed_family(
                     ev.get("model", state.get("route_model")), ev.get("family"),
                     state.get("family") if state else None, check_prior=bool(state),
                 )
-                live[nid] = _lineage_row(state, family=family, submit=ev, receipt=None)
+                updates = {"family": family, "submit": ev, "receipt": None}
+                acct = _stripped(ev.get("account"))
+                if acct is not None:
+                    updates["account"] = acct
+                live[nid] = _lineage_row(state, **updates)
             elif kind == "receipt":
                 result = classify_bound_receipt(ev, state.get("submit"))
                 if result in ("failed", "needs_human"):
@@ -669,7 +696,10 @@ def _resolve_model_family(obj, family_key):
     )
 def _resolve_actual_obj(actual_obj):
     return _resolve_model_family(actual_obj, "family")
-def _exclusion_result(blocked, reason, excluded=(), eligible=(), required=None):
+def _exclusion_result(
+    blocked, reason, excluded=(), eligible=(), required=None, *,
+    live_sibling=False, sibling_last_resort=False, sibling_accounts=(),
+):
     excluded_set = excluded if isinstance(excluded, frozenset) else frozenset(excluded)
     eligible_set = eligible if isinstance(eligible, frozenset) else frozenset(eligible)
     row = {"blocked": blocked, "reason": reason, "excluded": excluded_set, "eligible": eligible_set}
@@ -678,6 +708,11 @@ def _exclusion_result(blocked, reason, excluded=(), eligible=(), required=None):
     return {
         "blocked": blocked, "reason": reason, "required_reviewer_families": required,
         "excluded": excluded_set, "eligible": eligible_set,
+        "live_sibling": bool(live_sibling),
+        "sibling_last_resort": bool(sibling_last_resort),
+        "sibling_accounts": (
+            sibling_accounts if isinstance(sibling_accounts, frozenset) else frozenset(sibling_accounts)
+        ),
     }
 def _candidate_pool(candidate_families):
     source = DEFAULT_CANDIDATE_FAMILIES if candidate_families is None else candidate_families
@@ -777,6 +812,7 @@ def resolve_review_exclusion(
         if req_fam is not None:
             writer_excluded.add(req_fam)
     excluded, live_sibling = set(writer_excluded), False
+    sibling_last_resort, sibling_accounts = False, set()
     if high_writers and review_node.get("review_role") in BLIND_REVIEW_ROLES:
         for nid, other_writers in upstreams.items():
             if (nid == review_node["id"] or not (high_writers & other_writers)
@@ -789,13 +825,32 @@ def resolve_review_exclusion(
                 return _exclusion_result(True, "unverifiable_sibling_family", excluded)
             live_sibling = True
             excluded.add(sibling_family)
+            if lineage is not None and nid in lineage:
+                if lineage[nid].get("last_resort") is True:
+                    sibling_last_resort = True
+                acct = _stripped(lineage[nid].get("account"))
+                if acct is not None:
+                    sibling_accounts.add(acct)
+            else:
+                actual = nodes_by_id[nid].get("actual")
+                if isinstance(actual, dict):
+                    if actual.get("last_resort") is True:
+                        sibling_last_resort = True
+                    acct = _stripped(actual.get("account"))
+                    if acct is not None:
+                        sibling_accounts.add(acct)
     eligible = pool - excluded
     if not eligible:
         return _exclusion_result(True, "no_eligible_reviewer_family", excluded)
     needs_two = bool(high_writers and not live_sibling and review_node.get("review_role") in BLIND_REVIEW_ROLES)
     if needs_two and len(eligible) < 2:
         return _exclusion_result(True, "two_reviewer_families_unavailable", excluded, eligible)
-    return _exclusion_result(False, None, excluded, eligible, 2 if needs_two else 1)
+    return _exclusion_result(
+        False, None, excluded, eligible, 2 if needs_two else 1,
+        live_sibling=live_sibling,
+        sibling_last_resort=sibling_last_resort,
+        sibling_accounts=sibling_accounts,
+    )
 def _compute_ancestors(by_id):
     color, ancestors = {}, {}
     def dfs(nid):

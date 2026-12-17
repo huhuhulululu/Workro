@@ -299,7 +299,12 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 
 ### 7.5 兜底评级 `ratings[].last_resort`
 
-`ratings[]` 可选布尔字段 `last_resort`（非布尔值如字符串 `"true"`、`1`、`null` 使 `route` 返回 `invalid_routing_config`；`false` 与省略等价）。`route` 先在去掉所有 `last_resort: true` 评级的配置上求出基准结果 R0；除高风险（`risk: "high"`）评审节点外一律原样返回 R0，因此兜底评级永不作为写手、也不参与普通评审。高风险评审节点仅在 R0 为 `two_reviewer_families_unavailable` 时重试：兜底候选排在全部普通候选之后，且只能填第二评审席位，两席仍须为不同的非写手家族且不共用账户；重试成功则返回该配对（`excluded` 与 R0 相同），否则原样返回 R0。
+`ratings[]` 可选布尔字段 `last_resort`（非布尔值如字符串 `"true"`、`1`、`null` 使 `route` 返回 `invalid_routing_config`；`false` 与省略等价）。`route` 先在去掉所有 `last_resort: true` 评级的配置上求出基准结果 R0；除高风险（`risk: "high"`）评审节点外一律原样返回 R0，因此兜底评级永不作为写手、也不参与普通评审或高风险 `security` 评审。
+
+高风险盲评在两条路径下可触发兜底重试，其余所有节点与 R0 原因一律原样返回 R0（含 `excluded`）：
+
+1. **双席配对路由**（无存活兄弟盲评席位，`required_reviewer_families == 2`）：仅当 R0 为 `two_reviewer_families_unavailable` 时重试；兜底候选排在全部普通候选之后，且只能填第二评审席位，两席仍须为不同的非写手家族且不共用账户；重试成功则返回该配对（`excluded` 与 R0 相同），否则原样返回 R0。
+2. **单席补位路由**（兄弟盲评席位已存活，`required_reviewer_families == 1`，`live_sibling == True`）：仅当存活兄弟席位自身未使用兜底评级且 R0 为 `no_legal_candidate` 时重试；兜底候选须满足与普通候选相同的写手家族、兄弟家族、兄弟账户与账户容量规则。重试成功时决策带 `"last_resort": true`（`excluded` 与 R0 相同），且 `workro route` 写入的 `route` 事件在 `review_plan` JSON 中记录 `"last_resort": true`，保证同一次评审的两席盲评（包括裁决重试与预提交重路由）在任何路径上至多只有一席由兜底评级承担；重试失败则原样返回 R0。
 
 重试配对中各席位的 `single_legal_candidate` 只统计对该席位合法的候选：兜底候选永不计入第一席位；第二席位统计所有可填入该席位的候选（含兜底候选）。没有任何兜底评级时，该标志与 R0 完全一致。
 
