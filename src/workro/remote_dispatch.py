@@ -1835,6 +1835,37 @@ def _append_submit(ledger: _ledger.Ledger, dispatch: exec_local.DispatchRecord, 
     return sub
 
 
+def _append_terminal_rows(ledger: _ledger.Ledger, rows: Sequence[Mapping[str, Any]]) -> None:
+    """Shared terminal ledger writer for the remote writer lanes.
+
+    The rows go in one atomic batch. A ledger failure is retried once so a transient write error
+    after the claim or submit does not leave the slot held; a second failure propagates."""
+    batch = list(rows)
+    try:
+        ledger.append_many(batch)
+    except (_ledger.LedgerError, OSError):
+        ledger.append_many(batch)
+
+
+def _failed_terminal_rows(rec: Any, placement: str, ts: float, reason: str, *, sample_ref: Optional[str], branch: Optional[str], exit_code: int, before_submit: bool = False, worker_release_reason: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Failed receipt and attempt release; a confirmed worker release frees the slot with them."""
+    rows: List[Dict[str, Any]] = []
+    if before_submit:
+        rows.append(_event(rec, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=reason, sample_ref=sample_ref, branch=branch, exit_code=exit_code))
+    rows.append(_event(rec, placement, ts, "receipt", state="failed", status="failed", reason=reason, sample_ref=sample_ref, branch=branch, exit_code=exit_code))
+    if worker_release_reason is not None:
+        rows.append(_event(rec, placement, ts, "worker_release", state="released", status="released", reason=worker_release_reason, sample_ref=sample_ref))
+    rows.append(_event(rec, placement, ts, "release", status="attempt_failed", reason=reason, sample_ref=sample_ref, branch=branch))
+    return rows
+
+
+def _completed_terminal_rows(rec: Any, placement: str, ts: float, *, sample_ref: str, branch: str, commit: str, worker_release_reason: str) -> List[Dict[str, Any]]:
+    return [
+        _event(rec, placement, ts, "receipt", state="completed", status="completed", reason="ok", sample_ref=sample_ref, branch=branch, commit=commit, exit_code=0),
+        _event(rec, placement, ts, "worker_release", state="released", status="released", reason=worker_release_reason, sample_ref=sample_ref),
+    ]
+
+
 def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
     """Invoke Orca supervised worker CLI for remote-a Codex/Grok and record in ledger."""
     orca_cfg, orca_err = orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=(runner is None))
@@ -1917,7 +1948,7 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
 
         def _gate_reject(reason, *, exit_code=None):
             extra = {} if exit_code is None else {"exit_code": exit_code}
-            ledger.append(_before_submit_receipt(dispatch, placement, ts, reason, **extra))
+            _append_terminal_rows(ledger, [_before_submit_receipt(dispatch, placement, ts, reason, **extra)])
             return _done(dispatch, "rejected", reason, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, **extra)
 
         if isinstance(run_err, str) and run_err.startswith("pre_spawn_gate:"):
@@ -1933,11 +1964,7 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
         # Terminal failure: record dispatch_id (if seen) and Orca environment, never resubmit, release the slot.
         unk_ledger_reason, fail_rc = f"orca_submit_unknown:env={orca_cfg.environment}", (rc if (isinstance(rc, int) and rc != 0) else 1)
         failed_disp = dataclasses.replace(dispatch, branch=expected_branch)
-        ledger.append_many([
-            _event(failed_disp, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=unk_ledger_reason, sample_ref=verdict.dispatch_id, branch=expected_branch, exit_code=fail_rc),
-            _event(failed_disp, placement, ts, "receipt", state="failed", status="failed", reason=unk_ledger_reason, sample_ref=verdict.dispatch_id, branch=expected_branch, exit_code=fail_rc),
-            _event(failed_disp, placement, ts, "release", status="attempt_failed", reason=unk_ledger_reason, sample_ref=verdict.dispatch_id, branch=expected_branch),
-        ])
+        _append_terminal_rows(ledger, _failed_terminal_rows(failed_disp, placement, ts, unk_ledger_reason, sample_ref=verdict.dispatch_id, branch=expected_branch, exit_code=fail_rc, before_submit=True))
         return _done(failed_disp, "failed", "orca_submit_unknown", dispatch_id=verdict.dispatch_id, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, exit_code=rc)
 
 
@@ -1962,7 +1989,34 @@ class _VMWriterRunLease(vm_adapter.VMLeaseAdapter):
     """Lease adapter for the writer run verb: run takes only handle, --tarball, --suite-cmd, --timeout.
 
     VMWriterAdapter puts the task id and turn budget on both acquire and run; the acquire call keeps
-    them, the run call drops that leading pair so the run arguments stay the fixed writer suite form."""
+    them, the run call drops that leading pair so the run arguments stay the fixed writer suite form.
+    It also keeps the acquire and release outcomes, which VMWriterResult does not carry: an acquire
+    that answered rc 5 comes back as breaker_tripped without a lease although the VM may exist."""
+
+    acquire_started = False
+    last_acquire: Optional[vm_adapter.LeaseResult] = None
+    last_release: Optional[vm_adapter.LeaseResult] = None
+
+    def acquire(self, args=(), **kwargs):
+        self.acquire_started, self.last_acquire = True, None
+        res = super().acquire(args, **kwargs)
+        self.last_acquire = res
+        return res
+
+    def release(self, lease, args=(), **kwargs):
+        self.last_release = None
+        res = super().release(lease, args, **kwargs)
+        self.last_release = res
+        return res
+
+    def vm_state(self, res: vm_adapter.VMWriterResult) -> Tuple[bool, bool]:
+        """(leased, uncertain): uncertain when an acquire did not answer clearly or a leased VM's release is unconfirmed."""
+        acq = self.last_acquire
+        leased = res.contract_lease is not None or (acq is not None and acq.status == "leased")
+        if leased:
+            released = res.released or (self.last_release is not None and self.last_release.status == "released")
+            return True, not released
+        return False, self.acquire_started and (acq is None or acq.status == "unknown")
 
     def run(self, lease, args=(), **kwargs):
         clean = list(args)
@@ -2114,52 +2168,42 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
                 on_submit=on_submit, push_credential=lcfg.push_credential, credential_repo_roots=tuple(lcfg.repos.values()),
             )
         except (OSError, ValueError):
-            # The adapter's own cleanup ran, but its release outcome is not known here.
-            res = vm_adapter.VMWriterResult(status="unknown", reason="vm_entry_failed", vm_task_id=vm_task_id)
+            # The adapter's own cleanup ran; the lease adapter's recorded acquire/release outcomes decide the slot.
+            res = vm_adapter.VMWriterResult(status="failed", reason="vm_entry_failed", vm_task_id=vm_task_id)
         finally:
             _unlink_quiet(tarball)
-        return _record_vm_writer_outcome(res, dispatch=dispatch, sub=state["sub"], submitted=state["submitted"], ledger_error=state["ledger_error"], ledger=ledger, placement=placement, ts=ts, vm_task_id=vm_task_id, branch_out=branch_out, spec_file=spec_file)
+        return _record_vm_writer_outcome(res, lease=lease, dispatch=dispatch, sub=state["sub"], submitted=state["submitted"], ledger_error=state["ledger_error"], ledger=ledger, placement=placement, ts=ts, vm_task_id=vm_task_id, branch_out=branch_out, spec_file=spec_file)
 
 
-def _record_vm_writer_outcome(res, *, dispatch, sub, submitted: bool, ledger_error: Optional[str], ledger: _ledger.Ledger, placement: str, ts: float, vm_task_id: str, branch_out: str, spec_file: str) -> exec_local.ExecutionResult:
-    """Receipt rows for a VM writer run: every provider string is sanitized before any ledger write."""
-    leased = res.contract_lease is not None
+def _record_vm_writer_outcome(res, *, lease: _VMWriterRunLease, dispatch, sub, submitted: bool, ledger_error: Optional[str], ledger: _ledger.Ledger, placement: str, ts: float, vm_task_id: str, branch_out: str, spec_file: str) -> exec_local.ExecutionResult:
+    """Receipt rows for a VM writer run through the shared terminal writer; provider text is sanitized first."""
+    leased, vm_uncertain = lease.vm_state(res)
     code = _VM_WRITER_STATUS_REASONS.get(res.status, "vm_writer_failed")
     detail = _vm_provider_text(res.reason, res.detail)
     common = dict(spec_file=spec_file, submit_point=VM_WRITER_SUBMIT_POINT)
-    vm_uncertain = (leased and not res.released) or (not leased and res.status == "unknown")
+    rec = sub if submitted else dispatch
     try:
         if vm_uncertain:
             # The VM may still exist: keep the slot until an operator confirms.
             uncertain = "vm_release_unconfirmed" if leased else "vm_acquire_unconfirmed"
-            rec = sub if submitted else dispatch
-            ledger.append(_event(rec, placement, ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=_vm_ledger_reason(uncertain, detail), sample_ref=vm_task_id))
+            _append_terminal_rows(ledger, [_event(rec, placement, ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=_vm_ledger_reason(uncertain, detail), sample_ref=vm_task_id)])
             return _done(rec, "unknown_submitted", uncertain, dispatch_id=vm_task_id, **common)
         if not submitted:
             if res.status == "rejected" and leased:
                 # Refused by on_submit (engine recheck, final policy gate, deadline or ledger write).
                 reason = ledger_error or res.reason or code
-                ledger.append(_before_submit_receipt(dispatch, placement, ts, reason))
+                _append_terminal_rows(ledger, [_before_submit_receipt(dispatch, placement, ts, reason)])
                 return _done(dispatch, "rejected", reason, **common)
-            ledger.append(_before_submit_receipt(dispatch, placement, ts, _vm_ledger_reason(code, detail)))
+            _append_terminal_rows(ledger, [_before_submit_receipt(dispatch, placement, ts, _vm_ledger_reason(code, detail))])
             return _done(dispatch, "before_submit_point", code, **common)
         delivery = res.delivery
         if res.status == "succeeded" and delivery is not None and delivery.ok and delivery.sha:
-            ledger.append_many([
-                _event(sub, placement, ts, "receipt", state="completed", status="completed", reason="ok", sample_ref=vm_task_id, branch=branch_out, commit=delivery.sha, exit_code=0),
-                _event(sub, placement, ts, "worker_release", state="released", status="released", reason="vm_released", sample_ref=vm_task_id),
-            ])
+            _append_terminal_rows(ledger, _completed_terminal_rows(sub, placement, ts, sample_ref=vm_task_id, branch=branch_out, commit=delivery.sha, worker_release_reason="vm_released"))
             return _done(sub, "completed", None, dispatch_id=vm_task_id, exit_code=0, **common)
-        fail_reason = _vm_ledger_reason(code, detail)
-        ledger.append_many([
-            _event(sub, placement, ts, "receipt", state="failed", status="failed", reason=fail_reason, sample_ref=vm_task_id, branch=branch_out, exit_code=1),
-            _event(sub, placement, ts, "worker_release", state="released", status="released", reason="vm_released", sample_ref=vm_task_id),
-            _event(sub, placement, ts, "release", status="attempt_failed", reason=fail_reason, sample_ref=vm_task_id),
-        ])
+        _append_terminal_rows(ledger, _failed_terminal_rows(sub, placement, ts, _vm_ledger_reason(code, detail), sample_ref=vm_task_id, branch=branch_out, exit_code=1, worker_release_reason="vm_released"))
         return _done(sub, "failed", code, dispatch_id=vm_task_id, exit_code=1, **common)
     except (_ledger.LedgerError, OSError):
         # The writer adapter ran its release on every exit path; the ledger cannot record the outcome.
-        rec = sub if submitted else dispatch
         held = submitted or vm_uncertain
         return _done(rec, "unknown_submitted" if held else "before_submit_point", "ledger_write_failed", dispatch_id=vm_task_id if held else None, **common)
 

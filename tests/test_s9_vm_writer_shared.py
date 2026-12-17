@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
 from tests._helpers_remote_dispatch import git_stdio_tuple, ok_runner, write_repo_policy
+from tests.synthetic_shapes import mail_address
 from workro import cursor_cloud, exec_local, exec_local_support, remote_dispatch, rule_bundle, vm_adapter, vm_writer_cmd
 from workro.dispatch import count_inflight_dispatches
 from workro.ledger import Ledger, LedgerError, validate_event
@@ -99,7 +100,7 @@ class VMWriterSharedTestBase(CliFlowMixin, unittest.TestCase):
             "orca": {
                 "enabled": True, "command": "orca", "environment": "remote-a-env",
                 "repo_selectors": {self.REPO: "id:proj-remote-a"}, "agents": ["codex", "grok"],
-                "worker_identity": {"name": "Workro Bot", "email": "workro-bot@example.invalid"},
+                "worker_identity": {"name": "Workro Bot", "email": mail_address("workro-bot", "example.invalid")},
                 "poll_interval_s": 5, "timeouts": {"submit_s": 60, "poll_s": 15, "collect_s": 300, "release_s": 15},
             },
         }
@@ -233,6 +234,31 @@ class SharedStructureTests(VMWriterSharedTestBase):
                 self.assertEqual(set(seen), set(shared) - {"_reject_unlinking"})
 
 
+    def test_terminal_failure_rows_use_the_shared_writer_on_both_lanes(self) -> None:
+        shared = ("_append_terminal_rows", "_failed_terminal_rows")
+        failing = {
+            ORCA: {"runner": lambda argv, **kw: exec_local.CommandResult(0, "not json", "")},
+            VM: {},
+        }
+        self.scenario(run={"rc": 0, "out": {"status": "exited", "exit_code": 3, "stdout": ""}})
+        for lane in LANES:
+            with self.subTest(lane=lane):
+                seen: List[str] = []
+                patches = [patch.object(remote_dispatch, name, side_effect=(lambda *a, _n=name, _r=getattr(remote_dispatch, name), **k: (seen.append(_n), _r(*a, **k))[1]))
+                           for name in shared]
+                for p in patches:
+                    p.start()
+                try:
+                    ledger = self.new_ledger()
+                    res = self.run_lane(lane, self.record(lane), ledger, **failing[lane])
+                finally:
+                    for p in patches:
+                        p.stop()
+                self.assertEqual((res.status, res.slot_kept), ("failed", False))
+                self.assertEqual(set(seen), set(shared))
+                self.assertEqual(count_inflight_dispatches(ledger.read_events()), 0)
+
+
 class Item1ProviderTextTests(VMWriterSharedTestBase):
     def _check_rows(self, ledger: Ledger) -> List[Dict[str, Any]]:
         events = ledger.read_events()
@@ -289,6 +315,50 @@ class Item1ProviderTextTests(VMWriterSharedTestBase):
                     self.assertNotIn("run", self.verbs())
                     self.assertEqual([e["type"] for e in ledger.read_events()], ["claim", "receipt"])
                     self.assertEqual(count_inflight_dispatches(ledger.read_events()), 0)
+
+    def _fail_once(self, ledger: Ledger, fail_type: str) -> Any:
+        real = ledger.append_many
+        state = {"failed": False}
+
+        def failing(rows, *a, **k):
+            if not state["failed"] and any(r.get("type") == fail_type for r in rows):
+                state["failed"] = True
+                raise LedgerError("synthetic ledger failure")
+            return real(rows, *a, **k)
+        return patch.object(ledger, "append_many", side_effect=failing), state
+
+    def test_item1_transient_ledger_failure_after_submit_releases_the_slot(self) -> None:
+        self.scenario(run={"rc": 0, "out": {"status": "exited", "exit_code": 3, "stdout": ""}})
+        ledger = self.new_ledger()
+        patcher, state = self._fail_once(ledger, "receipt")
+        with patcher:
+            res = self.run_lane(VM, self.record(VM), ledger)
+        self.assertTrue(state["failed"])
+        self.assertEqual((res.status, res.slot_kept), ("failed", False))
+        self.assertEqual(self.verbs(), ["acquire", "run", "release"])
+        events = ledger.read_events()
+        self.assertEqual([(e["type"], e.get("status")) for e in events],
+                         [("claim", "write_ahead"), ("submit", "submitted"), ("receipt", "failed"),
+                          ("worker_release", "released"), ("release", "attempt_failed")])
+        self.assertEqual(count_inflight_dispatches(events), 0)
+        self.scenario()
+        (self.entry_dir / "calls.jsonl").unlink(missing_ok=True)
+        self.assert_ok(VM, self.run_lane(VM, self.record(VM, attempt_id=2), ledger))
+
+    def test_item1_transient_ledger_failure_after_claim_releases_the_slot(self) -> None:
+        self.scenario(acquire={"rc": 2, "out": {"status": "denied", "reason": "quota"}})
+        ledger = self.new_ledger()
+        patcher, state = self._fail_once(ledger, "receipt")
+        with patcher:
+            res = self.run_lane(VM, self.record(VM), ledger)
+        self.assertTrue(state["failed"])
+        self.assertEqual((res.status, res.slot_kept), ("before_submit_point", False))
+        events = ledger.read_events()
+        self.assertEqual([(e["type"], e.get("status")) for e in events], [("claim", "write_ahead"), ("receipt", "submit_not_started")])
+        self.assertEqual(count_inflight_dispatches(events), 0)
+        self.scenario()
+        (self.entry_dir / "calls.jsonl").unlink(missing_ok=True)
+        self.assert_ok(VM, self.run_lane(VM, self.record(VM, attempt_id=2), ledger))
 
 
 class Item2ReworkParityTests(VMWriterSharedTestBase):
@@ -391,7 +461,7 @@ class Item3PreClaimParityTests(VMWriterSharedTestBase):
 
 class Item4ValidationBeforeWriteTests(VMWriterSharedTestBase):
     def test_item4_push_url_userinfo_and_invalid_branch_out(self) -> None:
-        self.write_local_exec(push_url="ssh://git@git.example.invalid/example/synth-repo.git")
+        self.write_local_exec(push_url="ssh://" + mail_address("git", "git.example.invalid") + "/example/synth-repo.git")
         ledger = self.new_ledger()
         with patch.object(remote_dispatch, "_verify_orca_base_rules_digest", side_effect=AssertionError("fetched")):
             res = self.run_lane(VM, self.record(VM), ledger)
@@ -454,6 +524,10 @@ class Item6SlotAccountingTests(VMWriterSharedTestBase):
         for label, overrides, reason, verbs in (
             ("acquire", {"acquire": {"rc": 1, "out": {}}}, "vm_acquire_unconfirmed", ["acquire"]),
             ("release", {"release": {"rc": 1, "out": {}}}, "vm_release_unconfirmed", ["acquire", "run", "release"]),
+            # The ambiguous-create answer a keyless entry gives after retaining the slot: rc 5 trips the
+            # plane breaker and VMWriterAdapter reports breaker_tripped without a lease.
+            ("acquire_rc5_ambiguous", {"acquire": {"rc": 5, "out": {"ambiguous": True, "reason": "create_unknown", "http_status": 503}}},
+             "vm_acquire_unconfirmed", ["acquire"]),
         ):
             with self.subTest(case=label):
                 self.scenario(**overrides)
