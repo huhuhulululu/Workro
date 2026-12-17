@@ -162,6 +162,19 @@ class LaneLaunchModelTests(unittest.TestCase):
         consumed = dict(_consumed(result), account="acct-sub")
         self.assertEqual(self._dispatch(consumed, node), (None, "route_launch_model_mismatch"))
 
+    def test_unrelated_paid_registration_does_not_authorize_subscription_item(self):
+        node, config, snapshot = _env(sub_state="enough")
+        routing = config["routing"]
+        routing["groups"]["other"] = ["openai"]
+        routing["group_members"]["other"] = ["acct-other"]
+        routing["paid_accounts"]["other"] = ["acct-sub"]
+        result = route.route(node, config, snapshot, _SPREAD_NOW)
+        self.assertEqual((result.get("account"), result.get("launch_model")), ("acct-sub", RATING_LAUNCH), result)
+        self._write(config)
+        consumed = dict(_consumed(result), launch_model=LANE_LAUNCH)
+        self.assertEqual(self._dispatch(consumed, node), (None, "route_launch_model_mismatch"))
+        self.assertIsNone(self._dispatch(_consumed(result), node)[1])
+
 
 if __name__ == "__main__":
     unittest.main()

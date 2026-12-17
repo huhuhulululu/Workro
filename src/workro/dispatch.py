@@ -238,13 +238,16 @@ def _consume_route(
     return ridx, rev, consumed, None
 
 
-def _paid_lane_launch_matches(consumed: Mapping[str, Any], routing: Any, disabled: Any) -> bool:
-    """True only when the consumed lane declares a valid launch_model equal to the consumed one for a registered paid account."""
+def _paid_lane_launch_matches(consumed: Mapping[str, Any], routing: Any, disabled: Any, matches: Sequence[Mapping[str, Any]]) -> bool:
+    """True only when the consumed lane declares a valid launch_model equal to the consumed one for an account
+    registered as paid in the group of a matching rating; paid registration in an unrelated group never counts."""
     launch, lane_id, model = consumed.get("launch_model"), consumed.get("lane"), consumed.get("model")
     if not exec_local._is_canonical_str(launch) or not exec_local._is_canonical_str(lane_id) or not exec_local._is_canonical_str(model):
         return False
     register = route.parse_paid_register(routing)
-    if register is None or not any(consumed.get("account") in names for _, names in register.groups): return False
+    rating_groups = {rating.get("group") for rating in matches if isinstance(rating.get("group"), str)}
+    if register is None or not any(group in rating_groups and consumed.get("account") in names
+                                   for group, names in register.groups): return False
     lanes_doc, cfg_err = _policy_doc("lanes.json")
     lane_items = lanes_doc.get("lanes") if cfg_err is None and isinstance(lanes_doc, Mapping) else None
     if not isinstance(lane_items, list): return False
@@ -265,7 +268,7 @@ def _load_allowed_models_by_agent(consumed=None, node_type=None, *, risk="normal
                    and rating.get("task_type") == node_type
                    and all(rating.get(key) == consumed[key] for key in ("agent", "model", "family"))
                    and route._resolve_rating_effort(rating.get("effort"), risk)[0] == consumed["effort"]]
-        lane_launch_ok = bool(matches) and _paid_lane_launch_matches(consumed, routing, disabled)
+        lane_launch_ok = bool(matches) and _paid_lane_launch_matches(consumed, routing, disabled, matches)
         if not lane_launch_ok and ((not matches and "launch_model" in consumed) or any(("launch_model" in rating) != ("launch_model" in consumed)
                               or rating.get("launch_model") != consumed.get("launch_model") for rating in matches)):
             return None, "route_launch_model_mismatch"
