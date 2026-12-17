@@ -152,11 +152,15 @@ class AutoVerifyFillTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.pinned["single"], EXPECTED_TARGETED)
 
-    def test_cli_missing_verify_keeps_accept_policy_fallback(self):
+    def test_missing_verify_is_filled_even_with_accept_policy_commands(self):
         (self.cfg / "accept-policy.json").write_text(json.dumps({"verify_commands": ["true"]}), encoding="utf-8")
         rc, err = self._single()
         self.assertEqual(rc, 0, err)
-        self.assertEqual(self.pinned["single"], ["true"])
+        self.assertEqual(self.pinned["single"], EXPECTED_TARGETED)
+        rc, err = self._batch(self._write_spec("dag_missing", id="dag-missing", depends_on=[]), run_id="bp")
+        self.assertEqual(self.pinned.get("bp-1"), EXPECTED_TARGETED, err)
+        rc, err = self._batch(self._write_spec("flat_missing"), run_id="bq")
+        self.assertEqual(self.pinned.get("bq-1"), EXPECTED_TARGETED, err)
 
     def test_spec_missing_verify_is_filled(self):
         rc, err = self._batch(self._write_spec("missing"), run_id="b1")
@@ -218,12 +222,29 @@ class AutoVerifyFillTest(unittest.TestCase):
 
     def test_empty_suggestion_for_missing_verify_fails_that_task_closed(self):
         (self.checkout / "scripts" / "leak_scan.py").unlink()
-        rc, err = self._batch(self._write_spec("bad", allowed_files=["docs/notes.md"]), run_id="b9")
+        good = self._write_spec("good", verify=["true"])
+        bad = self._write_spec("bad", allowed_files=["docs/notes.md"])
+        for name, specs in (("flat", (good, bad)), ("dag", (self._write_spec("dgood", id="dgood", depends_on=[], verify=["true"]),
+                                                            self._write_spec("dbad", id="dbad", depends_on=[], allowed_files=["docs/notes.md"])))):
+            rc, err = self._batch(*specs, run_id=f"b9{name}")
+            self.assertNotEqual(rc, 0)
+            self.assertIn("task " + (str(bad) if name == "flat" else "dbad"), err)
+            self.assertIn("verify auto produced no valid targeted verify commands", err)
+            self.assertEqual(self.pinned, {}, "no sibling task may start when a missing-verify fill fails")
+            self.assertFalse((self.state / "runs" / f"b9{name}-1" / "accept").exists())
+        rc, err = self._single(allowed=("docs/notes.md",))
         self.assertNotEqual(rc, 0)
-        self.assertIn("task b9-1 (spec bad)", err)
-        self.assertIn("verify auto produced no valid targeted verify commands", err)
+        self.assertIn("single (synthetic auto task)", err)
         self.assertEqual(self.pinned, {})
-        self.assertFalse((self.state / "runs" / "b9-1" / "accept").exists())
+
+    def test_duplicate_json_keys_are_still_rejected(self):
+        dup = self.tmp / "dup.json"
+        dup.write_text('{"id": "dup", "depends_on": [], "task_file": "task.txt", "verify": "auto", '
+                       '"allowed_files": ["src/synth/core.py"], "title": "one", "title": "two"}', encoding="utf-8")
+        rc, err = self._batch(dup, run_id="bd")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("duplicate JSON key: 'title'", err)
+        self.assertEqual(self.pinned, {})
 
     def test_auto_mixed_with_command_is_refused(self):
         rc, err = self._single("auto", "true")
