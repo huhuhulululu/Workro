@@ -4,7 +4,7 @@ import collections, dataclasses, datetime, hashlib, json, math, os, pathlib, re,
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
-from . import accept, automerge, exec_local, exec_local_config, ledger as _ledger, load_telemetry, orca_probe, orca_remote, policy, remote_adapter, rule_bundle, vm_adapter
+from . import accept, automerge, exec_local, exec_local_config, lane_contract, ledger as _ledger, load_telemetry, orca_probe, orca_remote, policy, remote_adapter, rule_bundle, vm_adapter, vm_writer_cmd
 from .route import remote_dispatch_exclusion
 from .scheduler import is_needs_human_receipt
 DEFAULT_COLLECT_TIMEOUT_S, SUBMIT_POINT, VALID_WHERES, NO_REAL_SAMPLES_LINE, ALLOWED_FILES_PREFIX = 5400.0, "remote_dispatch_invoked", ("cloud", "local"), "真实样本：无（仅合成夹具与桩，不含任何真实数据与凭据）", "允许写入的文件："
@@ -1666,6 +1666,7 @@ _DONE_FLAGS = {
     "submitted": (True, False, True),
     "unknown_submitted": (None, False, True),
     "failed": (False, False, False),
+    "completed": (True, False, False),
 }
 
 
@@ -2136,8 +2137,208 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
     return result
 
 
+VM_FREE_PLACEMENT = "vm_free"
+VM_WRITER_SUBMIT_POINT = "vm_writer_run_invoked"
+
+
+def _vm_free_verify_commands(handover: Optional[Mapping[str, Any]], node: Optional[Mapping[str, Any]]) -> List[str]:
+    """Verify commands for the VM suite, read like _compose_remote_prompt (node first, then handover)."""
+    pick = lambda k: (node.get(k) if isinstance(node, Mapping) and node.get(k) else None) or (handover.get(k) if isinstance(handover, Mapping) and handover.get(k) else None)
+    clean = lambda xs: [v.strip() for v in xs if isinstance(v, str) and v.strip()] if isinstance(xs, (list, tuple)) else []
+    return clean(pick("verify_commands")) or clean(pick("acceptance"))
+
+
+def _default_vm_writer_parts(*, repo_path: str, state_dir: str, config_dir: Any) -> Tuple[vm_adapter.VMLeaseAdapter, Optional[vm_adapter.VMPlaneBreaker]]:
+    """Build the keyless lease adapter and VM-plane breaker the same way the vm_accept path does."""
+    lease = vm_adapter.VMLeaseAdapter(config_dir=config_dir, env=dict(os.environ, PROVIDER_REPO=repo_path), env_allowlist=vm_adapter.KEYLESS_ENV_ALLOWLIST)
+    return lease, vm_adapter.VMPlaneBreaker(state_base=state_dir)
+
+
+# VMWriterAdapter outcomes that, with no contract lease, prove no VM slot was taken: every other
+# lease-less outcome (unknown acquire, rc=5 create_unknown trip, SIGTERM during acquire) may hold one.
+_VM_WRITER_NO_LEASE_STATUSES = frozenset({"rejected", "refused", "breaker_open", "timeout", "denied", "cooling_down"})
+
+
+def _discard_files(*paths: Optional[str]) -> None:
+    for path in paths:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None) -> exec_local.ExecutionResult:
+    """Run one implement attempt on the free-VM writer lane and record write_ahead, submit, receipt.
+
+    Every gate that can reject runs before the write-ahead claim; a rejection after the spec file
+    is written removes it (and the base tarball) so the same attempt can be retried.
+    """
+    if (lm := _launch_model_err(dispatch, config_dir)):
+        return _done(dispatch, "rejected", lm)
+    eff_timeout = vm_adapter.VM_WRITER_DEFAULT_DEADLINE_S if timeout_s is None else timeout_s
+    eff_purpose = purpose if purpose is not None else ((node.get("purpose") if isinstance(node, Mapping) and node.get("purpose") is not None else None) or f"{dispatch.node_type}:{dispatch.node_id}")
+    with ledger.exclusive_lock():
+        block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
+        events = [] if block == "ledger_unreadable" else ledger.read_events()
+        eff_base = (node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None) or dispatch.base_sha
+        policy_ok, policy_snap = _repo_policy_snapshot(dispatch.target_repo_key, config_dir=config_dir)
+        verify = _vm_free_verify_commands(handover, node)
+        err = _gate_prefix(eff_timeout, placement, block, handover, node, events, dispatch.node_id) or _gate_files(dispatch, eff_base, eff_purpose, before_base=("repo_policy_local_only" if not policy_ok else None), before_files=("missing_verify_commands" if not verify else None)) or block or (pre_submit_check() if pre_submit_check else None)
+        if err:
+            return _done(dispatch, "rejected", err, slot_kept=(err == block and block != "ledger_unreadable"))
+        try:
+            suite_cmd = vm_writer_cmd.build_vm_writer_suite_cmd(verify)
+        except ValueError:
+            return _done(dispatch, "rejected", "invalid_verify_commands")
+        if exec_local._contains_secret_shape(suite_cmd):
+            return _done(dispatch, "rejected", "secret_in_argv")
+        writer_task = {"type": dispatch.node_type, "data_level": "normal", "verify_commands": list(verify), "title": eff_purpose}
+        if not (suitability := vm_adapter.check_vm_suitability(writer_task)).suitable:
+            return _done(dispatch, "rejected", suitability.reason or "vm_unsuitable")
+        pinned_base, pinned, base_err = _pin_immutable_base(dispatch, eff_base)
+        if base_err or not pinned_base or pinned is None:
+            return _done(dispatch, "rejected", base_err or "missing_base_sha")
+        dispatch = pinned
+        loaded, push_err = _load_remote_push(dispatch, ledger, config_dir)
+        if push_err or loaded is None:
+            return _done(dispatch, "rejected", push_err or "missing_push_url")
+        state_dir, lcfg, push_url = loaded
+        branch_out = f"workro/{_cloud_task(dispatch.task_id, dispatch.attempt_id)}"
+        # The checks VMWriterAdapter.execute applies, run here so they reject before any spec or claim.
+        if (target_err := vm_adapter._validate_push_url(push_url) or vm_adapter._validate_branch_out(branch_out)):
+            return _done(dispatch, "rejected", target_err)
+        repo_path = lcfg.repos.get(dispatch.target_repo_key)
+        if not isinstance(repo_path, str) or not os.path.isdir(repo_path):
+            return _done(dispatch, "rejected", "missing_local_repo")
+        credential_roots = tuple(lcfg.repos.values())
+        if lcfg.push_credential is not None:
+            _cred, cred_err = accept.parse_push_credential(lcfg.push_credential, forbidden_roots=credential_roots, push_url=push_url)
+            if cred_err or _cred is None:
+                return _done(dispatch, "rejected", cred_err or "invalid_push_credential")
+        try:
+            vm_task_id = vm_adapter.build_vm_task_id(dispatch.task_id, attempt=dispatch.attempt_id, fence=(dispatch.fence if type(dispatch.fence) is int and dispatch.fence >= 1 else 1))
+        except ValueError:
+            return _done(dispatch, "rejected", "invalid_task_id")
+        try:
+            lease_adapter, breaker = _default_vm_writer_parts(repo_path=repo_path, state_dir=state_dir, config_dir=config_dir)
+            writer = vm_adapter.VMWriterAdapter(lease_adapter=lease_adapter, breaker=breaker)
+            entry_tag = exec_local._entry_binding_tag(lease_adapter._validated_entry())
+        except (ValueError, TypeError, OSError, exec_local.ExecLocalError):
+            return _done(dispatch, "rejected", "vm_writer_unconfigured")
+        if breaker is not None and not (bstat := breaker.check(vm_adapter.VM_PLANE, dry_run=True)).allow_routing:
+            return _done(dispatch, "rejected", bstat.reason or "vm_plane_breaker_open")
+        try:
+            ts = _resolve_clock_ts(now, clock)
+        except exec_local.ExecLocalError as exc:
+            return _done(dispatch, "rejected", exc.code)
+        started = time.time()
+        attempt = lane_contract.Attempt(lane_id=dispatch.lane, task_id=dispatch.task_id, attempt=dispatch.attempt_id, base_sha=pinned_base, deadline=started + float(eff_timeout), started_at=started)
+        if lane_contract.validate_attempt(attempt) is not None:
+            return _done(dispatch, "rejected", "invalid_attempt")
+        tarball = os.path.join(state_dir, "vm-writer", f"{vm_task_id}.tar.gz")
+        try:
+            os.makedirs(os.path.dirname(tarball), mode=0o700, exist_ok=True)
+            built = vm_writer_cmd.build_vm_writer_tarball(repo_path, pinned_base, tarball, timeout_s=min(vm_writer_cmd.DEFAULT_TARBALL_TIMEOUT_S, float(eff_timeout)))
+        except OSError:
+            built = False
+        if built is not True:
+            _discard_files(tarball)
+            return _done(dispatch, "rejected", "vm_writer_tarball_failed")
+        spec_path, spec_preexisting = None, True
+        try:
+            spec_text = _compose_remote_prompt(dispatch, handover, node, events, float(eff_timeout), now=ts)
+            spec_path = exec_local._attempt_subpath(state_dir, "specs", dispatch, exec_local._spec_leaf(dispatch))
+            spec_preexisting = os.path.lexists(spec_path)
+            spec_file = exec_local._write_spec_file(state_dir, dataclasses.replace(dispatch, spec_text=spec_text))
+        except (exec_local.ExecLocalError, OSError, ValueError) as exc:
+            # A write that failed after the exclusive create leaves a partial spec: remove only a file this call created.
+            if spec_path and not spec_preexisting and getattr(exc, "code", None) != "spec_file_already_exists":
+                _discard_files(spec_path)
+            _discard_files(tarball)
+            return _done(dispatch, "rejected", exc.code if isinstance(exc, exec_local.ExecLocalError) else "spec_setup_failed")
+
+        def final_gate() -> Optional[str]:
+            # pre_submit_check runs first so a policy or data-level change made during it is seen below.
+            if pre_submit_check and (check_err := pre_submit_check()):
+                return check_err
+            if _is_restricted(handover, node, ledger.read_events(), dispatch.node_id):
+                return "data_level_local_only"
+            allows, cur_snap = _repo_policy_snapshot(dispatch.target_repo_key, config_dir=config_dir)
+            if not allows or cur_snap is None or cur_snap != policy_snap:
+                return "repo_policy_local_only"
+            return None
+
+        def _unlink_reject(reason: str):
+            _discard_files(spec_file, tarball)
+            return _done(dispatch, "rejected", reason)
+
+        try:
+            pre_claim_err = final_gate()
+        except Exception:
+            # Any failure of the gate (I/O included) is a rejection: nothing may be left behind.
+            return _unlink_reject("pre_claim_gate_failed")
+        if pre_claim_err:
+            return _unlink_reject(pre_claim_err)
+        if time.time() >= attempt.deadline:
+            return _unlink_reject("deadline_exceeded")
+        ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=entry_tag))
+        sub = dataclasses.replace(dispatch, branch=branch_out)
+        submitted: List[bool] = []
+
+        def _on_submit() -> Optional[str]:
+            # Called by VMWriterAdapter with the lease held and before the writer run starts.
+            if gate_err := final_gate():
+                return gate_err
+            ledger.append(_event(sub, placement, ts, "submit", state="submitted", status="submitted", sample_ref=vm_task_id, branch=branch_out, reason=VM_WRITER_SUBMIT_POINT))
+            submitted.append(True)
+            return None
+
+        common = {"spec_file": spec_file, "submit_point": VM_WRITER_SUBMIT_POINT, "dispatch_id": vm_task_id}
+
+        def _hold_slot(reason: str):
+            rows = [] if submitted else [_event(sub, placement, ts, "submit", state="submitted", status="submitted", sample_ref=vm_task_id, branch=branch_out, reason=VM_WRITER_SUBMIT_POINT)]
+            rows.append(_event(sub, placement, ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=reason, sample_ref=vm_task_id, branch=branch_out))
+            ledger.append_many(rows)
+            return _done(sub, "unknown_submitted", reason, **common)
+
+        try:
+            res = writer.execute(
+                attempt, task=writer_task,
+                branch_out=branch_out, base_repo=repo_path, push_url=push_url, fence=(dispatch.fence if type(dispatch.fence) is int and dispatch.fence >= 1 else 1),
+                extra_run_args=["--tarball", tarball, "--suite-cmd", suite_cmd], owned_files=list(dispatch.owned_files),
+                git_cmd=lcfg.git_cmd, on_submit=_on_submit,
+                push_credential=lcfg.push_credential, credential_repo_roots=credential_roots,
+            )
+        except (ValueError, OSError, _ledger.LedgerError):
+            # The lease may have been taken before the failure: keep the slot held for a human.
+            _discard_files(tarball)
+            return _hold_slot("vm_writer_state_uncertain")
+        _discard_files(tarball)
+        if res.contract_lease is not None and not res.released:
+            return _hold_slot("vm_slot_release_uncertain")
+        if res.contract_lease is None and res.status not in _VM_WRITER_NO_LEASE_STATUSES:
+            return _hold_slot("vm_slot_acquire_uncertain")
+        reason = res.reason or res.status
+        if not submitted:
+            ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=f"before_submit_point:{reason}"))
+            return _done(dispatch, "rejected", reason, spec_file=spec_file, submit_point=VM_WRITER_SUBMIT_POINT)
+        if res.status == "succeeded" and res.receipt is not None and isinstance(res.receipt.sha, str):
+            ledger.append(_event(sub, placement, ts, "receipt", state="completed", status="completed", reason="pushed", exit_code=0, commit=res.receipt.sha, sample_ref=vm_task_id, branch=branch_out))
+            return _done(sub, "completed", **common, exit_code=0)
+        ledger.append_many([
+            _event(sub, placement, ts, "receipt", state="failed", status="failed", reason=reason, exit_code=1, sample_ref=vm_task_id, branch=branch_out),
+            # The lease release was confirmed above (an unconfirmed one holds the slot), so free the slot.
+            _event(sub, placement, ts, "worker_release", state="released", status="released", reason=reason, sample_ref=vm_task_id, branch=branch_out),
+            _event(sub, placement, ts, "release", status="attempt_failed", reason=reason, sample_ref=vm_task_id, branch=branch_out),
+        ])
+        return _done(sub, "failed", reason, **common, exit_code=1)
+
+
 def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
     """Invoke operator-configured remote backend (Orca supervised worker for remote-a Codex/Grok, else agy-dispatch.sh) and record in ledger."""
+    if placement == VM_FREE_PLACEMENT and dispatch.node_type == "implement":
+        return _execute_vm_free_writer(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, purpose=purpose, config_dir=config_dir, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check)
     if _uses_orca_remote(dispatch.agent, placement):
         return _execute_orca_remote(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, purpose=purpose, config_dir=config_dir, runner=runner, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, monotonic=monotonic)
     # A fenced route can predate the remote-a routing restriction.
