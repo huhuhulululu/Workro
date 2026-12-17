@@ -1,13 +1,14 @@
 """Resource readings snapshot for Workro routing (Python 3.9 stdlib only).
 
 Produces the shared Readings snapshot JSON dict:
-  - accounts: capacity-script summary when `WORKRO_CAPACITY_SCRIPT` or `capacity_script` is set; otherwise quota rows from `gateway_snapshot.fetch_snapshot`
+  - accounts: capacity-script summary when `WORKRO_CAPACITY_SCRIPT`, `local-exec.json` `entries.capacity_script`, or `capacity_script` is set; otherwise quota rows from `gateway_snapshot.fetch_snapshot`
   - key_allow: account gateway key->account/model allow list (unknown/null when unread)
   - local: Orca local active workers + external exec process count
 """
 
 from __future__ import annotations
 
+from .orca_probe import _is_canonical_str
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .types import VALID_FAMILIES, strict_reading_token
 import hashlib
@@ -221,24 +222,53 @@ def _attach_required_windows(entry: Dict[str, Any], spec: Mapping[str, Any], pai
     return True
 
 
-def _default_capacity_script() -> Optional[str]:
-    env_override = (os.environ.get("WORKRO_CAPACITY_SCRIPT") or "").strip()
-    return env_override or None
+def _env_capacity_script(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    src = os.environ if env is None else env
+    raw = src.get("WORKRO_CAPACITY_SCRIPT")
+    cleaned = raw.strip() if isinstance(raw, str) else ""
+    return cleaned or None
 
 
-def _resolve_capacity_script(capacity_script: Optional[Any] = None) -> Optional[str]:
-    if capacity_script is not None:
-        raw = os.fspath(capacity_script) if isinstance(capacity_script, os.PathLike) else capacity_script
-        cleaned = raw.strip() if isinstance(raw, str) else ""
-        return cleaned or None
-    return _default_capacity_script()
+def _load_config_capacity_script(
+    config_dir: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Read and validate entries.capacity_script from effective local-exec.json.
+
+    Returns (abs_path, None) when validly configured, (None, None) when unset,
+    or (None, 'capacity_source_invalid') when local-exec.json or the entry is invalid.
+    """
+    cfg_path = resolve_config_dir(config_dir=config_dir, env=env) / "local-exec.json"
+    try:
+        doc = read_config_object(cfg_path)
+    except ConfigFileError as exc:
+        if exc.kind == "missing":
+            return None, None
+        if exc.kind == "config_dir_invalid":
+            try:
+                os.lstat(cfg_path)
+            except FileNotFoundError:
+                return None, None
+            except OSError:
+                pass
+        return None, "capacity_source_invalid"
+    if "entries" not in doc:
+        return None, None
+    raw_entries = doc["entries"]
+    if not isinstance(raw_entries, Mapping):
+        return None, "capacity_source_invalid"
+    cap_raw = raw_entries.get("capacity_script")
+    if cap_raw is None:
+        return None, None
+    if not _is_canonical_str(cap_raw) or not os.path.isabs(cap_raw) or ".." in Path(cap_raw).parts:
+        return None, "capacity_source_invalid"
+    return cap_raw, None
 
 
-def _validate_capacity_script(capacity_script: Optional[Any] = None) -> Tuple[Optional[str], Optional[str]]:
-    script = _resolve_capacity_script(capacity_script)
-    if script is None or "\x00" in script:
+def _validate_script_file(script: str, *, expand_user: bool = True) -> Tuple[Optional[str], Optional[str]]:
+    if not script or "\x00" in script:
         return None, "capacity_source_missing"
-    expanded = os.path.expanduser(script)
+    expanded = os.path.expanduser(script) if expand_user else script
     try:
         st = os.stat(expanded)
     except OSError:
@@ -250,6 +280,53 @@ def _validate_capacity_script(capacity_script: Optional[Any] = None) -> Tuple[Op
     return expanded, None
 
 
+def _default_capacity_script(
+    *,
+    config_dir: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    env_override = _env_capacity_script(env)
+    if env_override is not None:
+        return env_override
+    cfg_script, cfg_err = _load_config_capacity_script(config_dir=config_dir, env=env)
+    return None if cfg_err is not None else cfg_script
+
+
+def _resolve_capacity_script(
+    capacity_script: Optional[Any] = None,
+    *,
+    config_dir: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    if capacity_script is not None:
+        raw = os.fspath(capacity_script) if isinstance(capacity_script, os.PathLike) else capacity_script
+        cleaned = raw.strip() if isinstance(raw, str) else ""
+        return cleaned or None
+    return _default_capacity_script(config_dir=config_dir, env=env)
+
+
+def _validate_capacity_script(
+    capacity_script: Optional[Any] = None,
+    *,
+    config_dir: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    if capacity_script is not None:
+        script = _resolve_capacity_script(capacity_script)
+        if script is None:
+            return None, "capacity_source_missing"
+        return _validate_script_file(script, expand_user=True)
+    env_script = _env_capacity_script(env)
+    if env_script is not None:
+        return _validate_script_file(env_script, expand_user=True)
+    cfg_script, cfg_err = _load_config_capacity_script(config_dir=config_dir, env=env)
+    if cfg_err is not None:
+        return None, cfg_err
+    if cfg_script is None:
+        return None, "capacity_source_missing"
+    return _validate_script_file(cfg_script, expand_user=False)
+
+
 def _resolve_capacity_source(
     capacity_script: Optional[Any] = None,
     *,
@@ -258,9 +335,19 @@ def _resolve_capacity_source(
 ) -> Tuple[Optional[str], Optional[str], str]:
     from . import gateway_snapshot
 
-    text = _resolve_capacity_script(capacity_script)
-    if text:
-        return (*_validate_capacity_script(text), "script")
+    if capacity_script is not None:
+        text = _resolve_capacity_script(capacity_script)
+        if text:
+            return (*_validate_script_file(text, expand_user=True), "script")
+    else:
+        env_script = _env_capacity_script(env)
+        if env_script is not None:
+            return (*_validate_script_file(env_script, expand_user=True), "script")
+        cfg_script, cfg_err = _load_config_capacity_script(config_dir=config_dir, env=env)
+        if cfg_err is not None:
+            return None, cfg_err, "script"
+        if cfg_script is not None:
+            return (*_validate_script_file(cfg_script, expand_user=False), "script")
     loaded, err = gateway_snapshot.load_gateway_snapshot_config(config_dir=config_dir, env=env)
     if err is None and loaded is not None:
         return None, None, "gateway"

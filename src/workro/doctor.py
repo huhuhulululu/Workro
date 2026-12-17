@@ -170,22 +170,75 @@ def _check_capacity_source(
     env: Optional[Mapping[str, str]] = None,
     config_dir: Optional[Union[str, Path]] = None,
 ) -> List[Dict[str, str]]:
-    if env is None:
-        script_arg, probe_env = None, None
-    else:
-        raw_script = env.get("WORKRO_CAPACITY_SCRIPT")
-        script_arg, probe_env = (raw_script if isinstance(raw_script, str) else ""), env
-    _path, reason, _kind = readings._resolve_capacity_source(script_arg, config_dir=config_dir, env=probe_env)
-    if reason is None:
-        return []
-    if reason == "capacity_source_not_executable":
-        detail = "WORKRO_CAPACITY_SCRIPT is not executable; capacity readings for route will fail"
-    else:
-        detail = (
-            "WORKRO_CAPACITY_SCRIPT is unset or does not point to a regular file; "
-            "capacity readings for route will fail"
+    from . import gateway_snapshot
+
+    findings: List[Dict[str, str]] = []
+    env_script = readings._env_capacity_script(env)
+    cfg_script, cfg_err = readings._load_config_capacity_script(config_dir=config_dir, env=env)
+
+    if env_script is not None:
+        _env_path, env_err = readings._validate_script_file(env_script, expand_user=True)
+        if env_err == "capacity_source_not_executable":
+            findings.append(
+                _finding(
+                    env_err,
+                    "warn",
+                    "WORKRO_CAPACITY_SCRIPT is not executable; capacity readings for route will fail",
+                )
+            )
+        elif env_err is not None:
+            findings.append(
+                _finding(
+                    env_err,
+                    "warn",
+                    "WORKRO_CAPACITY_SCRIPT is unset or does not point to a regular file; "
+                    "capacity readings for route will fail",
+                )
+            )
+
+    if cfg_err is not None:
+        findings.append(
+            _finding(
+                "capacity_source_invalid",
+                "error",
+                "config local-exec.json entries.capacity_script is invalid; "
+                "capacity readings for route will fail",
+            )
         )
-    return [_finding(reason, "warn", detail)]
+    elif cfg_script is not None:
+        _cfg_path, cfg_file_err = readings._validate_script_file(cfg_script, expand_user=False)
+        if cfg_file_err == "capacity_source_not_executable":
+            findings.append(
+                _finding(
+                    cfg_file_err,
+                    "error",
+                    "config local-exec.json entries.capacity_script is not executable; "
+                    "capacity readings for route will fail",
+                )
+            )
+        elif cfg_file_err is not None:
+            findings.append(
+                _finding(
+                    cfg_file_err,
+                    "error",
+                    "config local-exec.json entries.capacity_script is missing or does not point to a regular file; "
+                    "capacity readings for route will fail",
+                )
+            )
+
+    if env_script is None and cfg_script is None and cfg_err is None:
+        loaded, gw_err = gateway_snapshot.load_gateway_snapshot_config(config_dir=config_dir, env=env)
+        if gw_err is not None or loaded is None:
+            findings.append(
+                _finding(
+                    "capacity_source_missing",
+                    "warn",
+                    "WORKRO_CAPACITY_SCRIPT and config local-exec.json entries.capacity_script are unset; "
+                    "capacity readings for route will fail",
+                )
+            )
+
+    return findings
 
 
 _PROVIDER_SUFFIX = "/vendor/legacy/scripts/vm/provider.sh"
