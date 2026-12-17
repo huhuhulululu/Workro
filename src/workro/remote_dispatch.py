@@ -2137,6 +2137,11 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
     return result
 
 
+def _vm_reason(reason: Any) -> str:
+    """Ledger-safe token for an untrusted lease/run/gate reason (paths, control chars, secrets collapse)."""
+    return reason if isinstance(reason, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", reason) and not exec_local._contains_sensitive_ledger_value(reason) else "vm_writer_error"
+
+
 def _execute_vm_writer(dispatch, *, placement, ledger, handover, node, purpose, config_dir, now, clock, timeout_s, pre_submit_check, vm_writer):
     """Free-VM writer: every pre-claim check, then O_EXCL spec, write_ahead claim, submit on lease, receipt."""
     pick = lambda k: (node.get(k) if isinstance(node, Mapping) and node.get(k) else None) or (handover.get(k) if isinstance(handover, Mapping) and handover.get(k) else None)
@@ -2149,6 +2154,8 @@ def _execute_vm_writer(dispatch, *, placement, ledger, handover, node, purpose, 
             try: os.unlink(path)
             except OSError: pass
         return _done(dispatch, "rejected", reason, **kw)
+    def _policy_err():  # data guard; rechecked after tarball build and again at the submit point
+        return "data_level_local_only" if _is_restricted(handover, node, ledger.read_events(), dispatch.node_id) else ("repo_policy_local_only" if not _repo_policy_snapshot(dispatch.target_repo_key, config_dir=config_dir)[0] else None)
     with ledger.exclusive_lock():
         block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
         events = [] if block == "ledger_unreadable" else ledger.read_events()
@@ -2161,51 +2168,72 @@ def _execute_vm_writer(dispatch, *, placement, ledger, handover, node, purpose, 
         if err or push_err or push is None:
             return _reject(err or push_err or "missing_push_url")
         dispatch, (state_dir, lcfg, push_url) = pinned_dispatch, push
+        ts, mono0 = _resolve_clock_ts(now, clock), time.monotonic()
+        now_fn = lambda: ts + (time.monotonic() - mono0)  # caller clock drives deadline and breaker
+        branch = f"workro/{_cloud_task(dispatch.task_id, dispatch.attempt_id)}"
+        attempt = _Attempt(lane_id=dispatch.lane, task_id=dispatch.task_id, attempt=dispatch.attempt_id, base_sha=pinned, deadline=ts + float(eff_timeout), started_at=ts)
+        task = {"type": dispatch.node_type, "data_level": "normal", "kind": pick("kind"), "work_kinds": pick("work_kinds"), "verify_commands": verify}
+        repo_path = lcfg.repos.get(dispatch.target_repo_key) or ""
         try:
             vm_task_id = vm_adapter.build_vm_task_id(dispatch.task_id, attempt=dispatch.attempt_id, fence=dispatch.fence or 1)
-            writer = vm_writer or vm_adapter.VMWriterAdapter(lease_adapter=vm_adapter.VMLeaseAdapter(config_dir=config_dir), breaker=vm_adapter.VMPlaneBreaker(state_base=os.path.join(state_dir, "vm-breaker")))
-            breaker_reason = None if writer.breaker is None else (lambda st: None if st.allow_routing else st.reason)(writer.breaker.check(vm_adapter.VM_PLANE))
+            if vm_writer is None:  # production: same keyless env and shared breaker state as dispatch.py
+                lease = vm_adapter.VMLeaseAdapter(config_dir=config_dir, env=dict(os.environ, PROVIDER_REPO=repo_path), env_allowlist=vm_adapter.KEYLESS_ENV_ALLOWLIST)
+                lease._validated_entry()
+                vm_writer = vm_adapter.VMWriterAdapter(lease_adapter=lease, breaker=vm_adapter.VMPlaneBreaker(state_base=ledger.state_dir))
+            bstat = None if vm_writer.breaker is None else vm_writer.breaker.check(vm_adapter.VM_PLANE, now=int(ts), dry_run=True)
         except (ValueError, OSError):
             return _reject("vm_writer_unconfigured")
-        if breaker_reason or not verify:
-            return _reject(breaker_reason or "missing_verify_commands")
+        if bstat is not None and not bstat.allow_routing:
+            return _reject(_vm_reason(bstat.reason))
+        if not verify:
+            return _reject("missing_verify_commands")
+        suit = vm_adapter.check_vm_suitability(task)
+        if err := (None if suit.suitable else _vm_reason(suit.reason or "vm_unsuitable")) or vm_adapter._validate_branch_out(branch) or vm_adapter._validate_push_url(push_url) or ("invalid_attempt" if vm_adapter.validate_attempt(attempt) else None):
+            return _reject(err)
         try:
             suite_cmd = vm_writer_cmd.build_vm_writer_suite_cmd(verify)
             tarball = os.path.join(state_dir, "vm_writer", f"{vm_task_id}.tar.gz")
             os.makedirs(os.path.dirname(tarball), mode=0o700, exist_ok=True)
         except (ValueError, OSError):
             return _reject("invalid_verify_commands")
-        created.append(tarball)
-        if not vm_writer_cmd.build_vm_writer_tarball(lcfg.repos.get(dispatch.target_repo_key) or "", pinned, tarball):
+        if not os.path.lexists(tarball):  # never unlink a file this invocation did not create
+            created.append(tarball)
+        if not vm_writer_cmd.build_vm_writer_tarball(repo_path, pinned, tarball):
             return _reject("vm_tarball_failed")
+        if err := _policy_err():
+            return _reject(err)
+        spec_path = None
         try:
-            ts = _resolve_clock_ts(now, clock)
+            spec_path = exec_local._attempt_subpath(state_dir, "specs", dispatch, exec_local._spec_leaf(dispatch))
+            spec_existed = os.path.lexists(spec_path)
             spec_file = exec_local._write_spec_file(state_dir, dataclasses.replace(dispatch, spec_text=_compose_remote_prompt(dispatch, handover, node, events, float(eff_timeout), now=ts)))
         except (exec_local.ExecLocalError, OSError) as exc:
-            return _reject(exc.code if isinstance(exc, exec_local.ExecLocalError) else "spec_setup_failed")
-        branch = f"workro/{_cloud_task(dispatch.task_id, dispatch.attempt_id)}"
+            code = exc.code if isinstance(exc, exec_local.ExecLocalError) else "spec_setup_failed"
+            if spec_path is not None and not spec_existed and code != "spec_file_already_exists":
+                created.append(spec_path)
+            return _reject(code)
         sub, submitted = dataclasses.replace(dispatch, branch=branch), []
         sub_ev = lambda: _event(sub, placement, ts, "submit", state="submitted", status="submitted", sample_ref=vm_task_id, branch=branch)
         def _on_submit():
-            if pre_submit_check and (gate := pre_submit_check()): return gate
+            if gate := (_policy_err() or (pre_submit_check() if pre_submit_check else None)): return _vm_reason(gate)
             ledger.append(sub_ev()); submitted.append(True)
         kw = {"spec_file": spec_file, "submit_point": SUBMIT_POINT}
-        ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(writer.lease_adapter.entry)))
-        start = time.time()
-        res = writer.execute(_Attempt(lane_id=dispatch.lane, task_id=dispatch.task_id, attempt=dispatch.attempt_id, base_sha=pinned, deadline=start + float(eff_timeout), started_at=start), task={"type": dispatch.node_type, "data_level": "normal", "kind": pick("kind")}, branch_out=branch, base_repo=lcfg.repos[dispatch.target_repo_key], push_url=push_url, fence=dispatch.fence or 1, extra_run_args=["--tarball", tarball, "--suite-cmd", suite_cmd], owned_files=dispatch.owned_files, git_cmd=lcfg.git_cmd, on_submit=_on_submit, push_credential=lcfg.push_credential, credential_repo_roots=tuple(lcfg.repos.values()))
+        ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(vm_writer.lease_adapter.entry)))
+        res = vm_writer.execute(attempt, task=task, branch_out=branch, base_repo=repo_path, push_url=push_url, fence=dispatch.fence or 1, extra_run_args=["--tarball", tarball, "--suite-cmd", suite_cmd], owned_files=dispatch.owned_files, now_fn=now_fn, git_cmd=lcfg.git_cmd, on_submit=_on_submit, push_credential=lcfg.push_credential, credential_repo_roots=tuple(lcfg.repos.values()))
+        reason = _vm_reason(res.reason)
         if res.status == "unknown" or (res.contract_lease is not None and not res.released):
             unk = f"vm_writer_{'acquire' if res.status == 'unknown' else 'release'}_unconfirmed"
             ledger.append_many(([] if submitted else [sub_ev()]) + [_event(sub, placement, ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=unk, sample_ref=vm_task_id)])
             return _done(sub, "unknown_submitted", unk, dispatch_id=vm_task_id, **kw)
         if not submitted:
-            ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=f"before_submit_point:{res.reason}"))
-            return _done(dispatch, "before_submit_point", res.reason, **kw)
+            ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=f"before_submit_point:{reason}"))
+            return _done(dispatch, "before_submit_point", reason, **kw)
         if res.status == "succeeded" and res.receipt is not None:
             ledger.append(_event(sub, placement, ts, "receipt", state="completed", status="completed", sample_ref=vm_task_id, branch=branch, commit=res.receipt.sha, exit_code=0))
             return exec_local._result_from_dispatch(sub, status="completed", submitted=True, retryable=False, slot_kept=False, dispatch_id=vm_task_id, exit_code=0, **kw)
-        ledger.append_many([_event(sub, placement, ts, "receipt", state="failed", status="failed", reason=f"vm_writer:{res.reason}", sample_ref=vm_task_id, branch=branch, exit_code=1),
-                            _event(sub, placement, ts, "release", status="attempt_failed", reason=f"vm_writer:{res.reason}", sample_ref=vm_task_id, branch=branch)])
-        return _done(sub, "failed", res.reason, dispatch_id=vm_task_id, exit_code=1, **kw)
+        ledger.append_many([_event(sub, placement, ts, "receipt", state="failed", status="failed", reason=f"vm_writer:{reason}", sample_ref=vm_task_id, branch=branch, exit_code=1),
+                            _event(sub, placement, ts, "release", status="attempt_failed", reason=f"vm_writer:{reason}", sample_ref=vm_task_id, branch=branch)])
+        return _done(sub, "failed", reason, dispatch_id=vm_task_id, exit_code=1, **kw)
 
 
 def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None, vm_writer=None) -> exec_local.ExecutionResult:

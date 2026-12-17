@@ -19,19 +19,26 @@ SYNTH_SHA = "c" * 40
 
 
 class FakeLease(vm_adapter.VMLeaseAdapter):
-    def __init__(self, *, acquire="leased", release="released"):  # no config read, no real entry
+    def __init__(self, *, acquire="leased", release="released", reason="", on_acquire=None, run_error=None):  # no config read, no real entry
         self.entry, self.acquire_timeout, self.calls = "/fake/vm-entry", 90.0, []
-        self._acquire, self._release = acquire, release
+        self._acquire, self._release, self._reason, self._on_acquire, self._run_error = acquire, release, reason, on_acquire, run_error
 
     def _has_legacy_ssh_key(self):
         return False
 
+    def _validated_entry(self):
+        return self.entry
+
     def acquire(self, args=(), *, timeout=None):
         self.calls.append(["acquire", *args])
-        return vm_adapter.LeaseResult(self._acquire, handle="vmh-1" if self._acquire == "leased" else None)
+        if self._on_acquire:
+            self._on_acquire()
+        return vm_adapter.LeaseResult(self._acquire, handle="vmh-1" if self._acquire == "leased" else None, reason=self._reason)
 
     def run(self, lease, args=(), *, suite_timeout, run_overhead_s=0.0, max_output_bytes=1):
         self.calls.append(["run", lease.handle, *vm_adapter._prepare_run_args(args, suite_timeout)])
+        if self._run_error:
+            return vm_adapter.RunResult(status="error", exit_code=1, error=self._run_error)
         return vm_adapter.RunResult(status="exited", exit_code=0, stdout=json.dumps({"patch": "synthetic"}))
 
     def release(self, lease, args=(), *, timeout=None):
@@ -176,6 +183,98 @@ class VMWriterDispatchTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual((res.status, res.reason, res.slot_kept, res.submitted), ("unknown_submitted", reason, True, None))
                 self.assertEqual([e["type"] for e in self.events()], ["claim", "submit", "unknown_submitted"])
                 self.assertEqual(exec_local._check_ledger_dispatch_allowed(self.ledger, self.record()), "prior_attempt_unknown_submitted")
+
+    def assert_retry_succeeds(self, **kw) -> None:
+        res = self.run_vm(self.writer(), **kw)
+        self.assertEqual(res.status, "completed", res.reason)
+        self.assertEqual([e["type"] for e in self.events()], ["claim", "submit", "receipt"])
+
+    def test_default_writer_uses_keyless_env_and_shared_breaker_state(self) -> None:
+        seen, built = {}, self.writer()
+        def lease_factory(**kw):
+            seen["lease"] = kw
+            return FakeLease()
+        def breaker_factory(**kw):
+            seen["breaker"] = kw
+            return FakeBreaker()
+        with patch.object(vm_adapter, "VMLeaseAdapter", side_effect=lease_factory), \
+                patch.object(vm_adapter, "VMPlaneBreaker", side_effect=breaker_factory), \
+                patch.object(vm_adapter, "VMWriterAdapter", side_effect=lambda **kw: seen.setdefault("writer", kw) and built):
+            res = self.run_vm(None)
+        self.assertEqual(res.status, "completed", res.reason)
+        self.assertEqual(seen["lease"]["env_allowlist"], vm_adapter.KEYLESS_ENV_ALLOWLIST)
+        self.assertEqual(seen["lease"]["env"]["PROVIDER_REPO"], os.path.realpath(str(self.repo_dir)))
+        self.assertEqual(os.path.realpath(seen["breaker"]["state_base"]), os.path.realpath(self.ledger.state_dir))
+        self.assertEqual(sorted(seen["writer"]), ["breaker", "lease_adapter"])
+
+    def test_real_breaker_open_respects_caller_clock_and_is_not_mutated(self) -> None:
+        breaker = vm_adapter.VMPlaneBreaker(state_base=self.ledger.state_dir, threshold=1, cooldown_s=300)
+        breaker.record_provider_rc(5, now=1700000000)
+        lease = FakeLease()
+        res = remote_dispatch.execute_remote(self.record(), placement="vm_free", ledger=self.ledger, node=self.node,
+                                             config_dir=self.config_dir, now=1700000050.0, vm_writer=self.writer(lease, breaker))
+        self.assert_clean_preclaim(res, "vm_plane_breaker_open")
+        self.assertEqual(lease.calls, [])
+        self.assertFalse(breaker.check(vm_adapter.VM_PLANE, now=1700000050, dry_run=True).allow_routing)
+
+    def test_adapter_rejections_run_before_claim_and_retry_succeeds(self) -> None:
+        cases = (
+            ("vm_unsuitable_task_kind", {"node": dict(self.node, kind="full_suite")}),
+            ("vm_unsuitable_verify_env", {"node": {"verify_commands": ["python3 -m pytest"]}}),
+            ("invalid_branch_out", {"rec": self.record(task_id="impl:1")}),
+        )
+        for reason, kw in cases:
+            with self.subTest(reason=reason):
+                lease = FakeLease()
+                self.assert_clean_preclaim(self.run_vm(self.writer(lease), **kw), reason)
+                self.assertEqual(lease.calls, [])
+        self.assert_retry_succeeds()
+
+    def test_spec_write_failure_unlinks_new_spec_and_retry_succeeds(self) -> None:
+        real_fdopen = os.fdopen
+        def failing_fdopen(fd, *a, **k):
+            raise OSError("synthetic fdopen failure")
+        with patch.object(os, "fdopen", side_effect=failing_fdopen):
+            res = self.run_vm(self.writer())
+        self.assertIs(os.fdopen, real_fdopen)
+        self.assert_clean_preclaim(res, "spec_setup_failed")
+        self.assert_retry_succeeds()
+
+    def test_preexisting_tarball_is_preserved_on_preclaim_failure(self) -> None:
+        tarball = Path(self.state) / "vm_writer" / "impl-1-a1-f1.tar.gz"
+        tarball.parent.mkdir(parents=True, exist_ok=True)
+        tarball.write_bytes(b"prior")
+        res = self.run_vm(self.writer(), rec=self.record(base_sha="d" * 40))
+        self.assertEqual((res.status, res.reason), ("rejected", "vm_tarball_failed"))
+        self.assertEqual(tarball.read_bytes(), b"prior")
+        self.assertEqual(self.spec_files(), [])
+        self.assertEqual(self.events(), [])
+
+    def test_local_only_flip_is_rechecked_before_claim_and_at_submit(self) -> None:
+        real_build = vm_writer_cmd.build_vm_writer_tarball
+        def build_then_flip(*a, **k):
+            ok = real_build(*a, **k)
+            write_repo_policy(self.config_dir, self.REPO, local_only=True)
+            return ok
+        with patch.object(vm_writer_cmd, "build_vm_writer_tarball", side_effect=build_then_flip):
+            self.assert_clean_preclaim(self.run_vm(self.writer()), "repo_policy_local_only")
+        write_repo_policy(self.config_dir, self.REPO)
+        lease = FakeLease(on_acquire=lambda: write_repo_policy(self.config_dir, self.REPO, local_only=True))
+        res = self.run_vm(self.writer(lease))
+        self.assertEqual((res.status, res.reason, res.submitted), ("before_submit_point", "repo_policy_local_only", False))
+        self.assertEqual([c[0] for c in lease.calls], ["acquire", "release"])
+        self.assertNotIn("submit", [e["type"] for e in self.events()])
+
+    def test_untrusted_lease_and_run_reasons_are_sanitized(self) -> None:
+        res = self.run_vm(self.writer(FakeLease(acquire="denied", reason="failed at /tmp/foo\nbar")))
+        self.assertEqual((res.status, res.reason), ("before_submit_point", "vm_writer_error"))
+        self.assertEqual([(e["type"], e.get("reason")) for e in self.events()][1:],
+                         [("receipt", "before_submit_point:vm_writer_error")])
+        self.assertEqual(exec_local._check_ledger_dispatch_allowed(self.ledger, self.record(attempt_id=2)), None)
+        rec = self.record(attempt_id=2)
+        res = self.run_vm(self.writer(FakeLease(run_error="boom \x07 at /var/synth/x")), rec=rec)
+        self.assertEqual((res.status, res.reason), ("failed", "vm_writer_error"))
+        self.assertEqual([e["type"] for e in self.events()][-2:], ["receipt", "release"])
 
     def test_review_node_on_vm_free_does_not_use_writer(self) -> None:
         lease = FakeLease()
