@@ -16,6 +16,7 @@ from tests._helpers_route import (
     make_rating as _make_rating,
 )
 from workro import dispatch
+from workro.readings import load_readings_map
 from workro.route import parse_accounts, route
 
 NOW = "2026-12-09T12:00:00Z"
@@ -216,6 +217,70 @@ class UnmappedPaidRowTests(unittest.TestCase):
         self.assertIsNone(parse_accounts(snapshot["accounts"], config["routing"], config["lanes"], now=NOW))
         result = route(_make_node(), config, snapshot, NOW)
         self.assertNotEqual(result.get("lane_id"), BOB_LANE, result)
+
+    def test_unmapped_paid_row_sharing_subscription_account_fails_closed(self):
+        config, snapshot = _exhausted_env()
+        snapshot["accounts"].append({"lane": "gw-openai", "account": "acct-sub1", "family": FAMILY,
+                                     "group": "unknown", "paid": True, "state": "unknown", "windows": {}})
+        self.assertIsNone(parse_accounts(snapshot["accounts"], config["routing"], config["lanes"], now=NOW))
+        result = route(_make_node(), config, snapshot, NOW)
+        self.assertNotEqual(result.get("lane_id"), BOB_LANE, result)
+        self.assertNotEqual(result.get("launch_model"), BOB_LAUNCH)
+
+    def test_group_member_on_unmapped_lane_fails_closed(self):
+        config, snapshot = _exhausted_env()
+        config["routing"]["group_members"][GROUP] = ["acct-sub1", "acct-sub3"]
+        snapshot["accounts"].append({"lane": "gw-openai", "account": "acct-sub3", "family": FAMILY,
+                                     "group": "unknown", "paid": True, "state": "unknown", "windows": {}})
+        self.assertIsNone(parse_accounts(snapshot["accounts"], config["routing"], config["lanes"], now=NOW))
+        result = route(_make_node(), config, snapshot, NOW)
+        self.assertNotEqual(result.get("lane_id"), BOB_LANE, result)
+
+    def test_unmapped_paid_rows_sharing_an_account_fail_closed(self):
+        config, snapshot = _exhausted_env()
+        row = {"lane": "gw-openai", "account": "acct-gw-u1", "family": FAMILY, "group": "unknown",
+               "paid": True, "state": "unknown", "windows": {}}
+        snapshot["accounts"].extend([row, dict(row, lane="gw-other")])
+        self.assertIsNone(parse_accounts(snapshot["accounts"], config["routing"], config["lanes"], now=NOW))
+        self.assertNotEqual(route(_make_node(), config, snapshot, NOW).get("lane_id"), BOB_LANE)
+
+    def _readings_map(self, providers):
+        import json
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "readings-map.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"lanes": {}, "providers": providers}, handle)
+            rmap = load_readings_map(path)
+        self.assertTrue(rmap["valid"], rmap)
+        return rmap
+
+    def test_malformed_provider_mapped_paid_row_fails_closed(self):
+        config, snapshot = _exhausted_env()
+        config["readings_map"] = self._readings_map({"extra": {"lane": "gw-extra", "family": FAMILY, "paid": True}})
+        snapshot["accounts"].append({"lane": "gw-extra", "account": "acct-u1", "family": FAMILY,
+                                     "group": "unknown", "paid": True, "state": "unknown", "windows": {}})
+        self.assertIsNone(parse_accounts(snapshot["accounts"], config["routing"], config["lanes"], now=NOW,
+                                         readings_map=config["readings_map"]))
+        result = route(_make_node(), config, snapshot, NOW)
+        self.assertEqual(result.get("reason"), "no_legal_candidate", result)
+        self.assertNotEqual(result.get("lane_id"), BOB_LANE)
+
+    def test_unmapped_paid_rows_ignored_with_unrelated_readings_map(self):
+        config, snapshot = _exhausted_env()
+        config["readings_map"] = self._readings_map({"extra": {"lane": "gw-extra", "family": FAMILY, "paid": True}})
+        snapshot["accounts"].extend(_unmapped_paid_rows())
+        result = route(_make_node(), config, snapshot, NOW)
+        self.assertEqual((result["lane_id"], result["launch_model"]), (BOB_LANE, BOB_LAUNCH), result)
+
+    def test_untrusted_readings_map_never_ignores_rows(self):
+        config, snapshot = _exhausted_env()
+        snapshot["accounts"].extend(_unmapped_paid_rows())
+        for rmap in ({"valid": False}, {"valid": True, "lanes": {}, "providers": {"x": {"family": FAMILY}}}):
+            with self.subTest(rmap=rmap):
+                self.assertIsNone(parse_accounts(snapshot["accounts"], config["routing"], config["lanes"],
+                                                 now=NOW, readings_map=rmap))
 
 
 if __name__ == "__main__":

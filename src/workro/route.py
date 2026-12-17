@@ -1449,26 +1449,54 @@ def parse_windows_spec(routing):
         result.append(spec)
     return tuple(result)
 
-def _paid_register_names(routing):
-    """Every account name listed under routing.paid_accounts, without validating the register."""
-    register = routing.get("paid_accounts") if isinstance(routing, dict) else None
+def _configured_account_names(routing):
+    """Every account name listed under routing.paid_accounts or routing.group_members, without validating them."""
     names = set()
-    for entry in register.values() if isinstance(register, dict) else ():
+    if not isinstance(routing, dict):
+        return names
+    register, members = routing.get("paid_accounts"), routing.get("group_members")
+    entries = list(register.values()) if isinstance(register, dict) else []
+    for entry in members.values() if isinstance(members, dict) else ():
+        entries.append(entry.get("accounts") if isinstance(entry, dict) else entry)
+    for entry in entries:
         for name in entry if isinstance(entry, list) else ():
             if isinstance(name, str):
                 names.add(name)
     return names
 
-def _unmapped_paid_row(raw, account_lanes, groups, paid_names):
-    """True for a paid reading row that no configured lane, routing group or paid register maps."""
+def _readings_map_lanes(readings_map):
+    """Lanes the readings map covers (its lane entries and provider mappings); None when it cannot be trusted."""
+    if readings_map is None:
+        return set()
+    if not isinstance(readings_map, dict) or readings_map.get("valid") is not True:
+        return None
+    lanes_map, providers = readings_map.get("lanes"), readings_map.get("providers")
+    if not isinstance(lanes_map, dict) or not isinstance(providers, dict):
+        return None
+    mapped = {name for name in lanes_map if isinstance(name, str)}
+    for spec in providers.values():
+        lane = spec.get("lane") if isinstance(spec, dict) else None
+        if not isinstance(lane, str):
+            return None
+        mapped.add(lane)
+    return mapped
+
+def _unmapped_paid_row(raw, account_lanes, groups, account_names, mapped_lanes, account_counts):
+    """True for a paid reading row that nothing configured maps and that shares no account with another row.
+
+    A row is mapped when its lane is a configured lane or a readings-map lane/provider lane, its group is
+    a routing group, or its account is listed in routing.group_members or routing.paid_accounts.
+    """
     if not isinstance(raw, dict) or raw.get("paid") is not True:
         return False
     lane, group, account = raw.get("lane"), raw.get("group"), raw.get("account")
-    return not ((isinstance(lane, str) and lane in account_lanes)
+    if not isinstance(account, str) or account_counts.get(account, 0) != 1:
+        return False
+    return not ((isinstance(lane, str) and (lane in account_lanes or lane in mapped_lanes))
                 or (isinstance(group, str) and group in groups)
-                or (isinstance(account, str) and account in paid_names))
+                or account in account_names)
 
-def parse_accounts(raw_list, routing, lanes_cfg=None, now=None):
+def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=None):
     if not _valid_lanes_config(lanes_cfg):
         return None
     lanes = lanes_cfg.get("lanes") if isinstance(lanes_cfg, dict) else None
@@ -1477,12 +1505,22 @@ def parse_accounts(raw_list, routing, lanes_cfg=None, now=None):
         return None
     account_lanes = {entry.get("account_lane", entry.get("agent")) for entry in lanes
                      if isinstance(entry, dict) and _norm_str(entry.get("account_lane", entry.get("agent"))) is not None}
-    # Paid rows that belong to no configured lane, routing group or paid register (for example a
-    # gateway balance row with group "unknown" and no windows) cannot be routed and are ignored.
-    # Every subscription row and every mapped paid row stays strictly validated below.
+    # Paid rows that belong to no configured lane, readings-map lane or provider, routing group, group
+    # member or paid register (for example a gateway balance row with group "unknown" and no windows)
+    # cannot be routed and are ignored. A row whose account also appears in another row is never
+    # ignored, so account conflicts still fail closed. Every other row stays strictly validated below.
+    mapped_lanes = _readings_map_lanes(readings_map)
+    if mapped_lanes is None:
+        return None
     if isinstance(raw_list, list):
-        paid_names = _paid_register_names(routing)
-        raw_list = [raw for raw in raw_list if not _unmapped_paid_row(raw, account_lanes, groups, paid_names)]
+        account_counts = {}
+        for raw in raw_list:
+            account = raw.get("account") if isinstance(raw, dict) else None
+            if isinstance(account, str):
+                account_counts[account] = account_counts.get(account, 0) + 1
+        names = _configured_account_names(routing)
+        raw_list = [raw for raw in raw_list
+                    if not _unmapped_paid_row(raw, account_lanes, groups, names, mapped_lanes, account_counts)]
     if not validate(raw_list, {"type": "list", "item": ACCOUNT, "unique": True, "min": 1}):
         return None
     now_dt = _time(now) if now is not None else None
@@ -2175,7 +2213,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                     plane = _plane_of(lane.get("placement"))
                     plane_loads[plane] = plane_loads.get(plane, 0) + n
     allowed = snapshot.get("key_allow") if isinstance(snapshot.get("key_allow"), list) else []
-    parsed_accounts = parse_accounts(accounts, routing, lanes_cfg, now=now) if fresh else None
+    parsed_accounts = parse_accounts(accounts, routing, lanes_cfg, now=now, readings_map=readings_map) if fresh else None
     paid_readings = {(item.lane, item.account, item.group): item for item in parsed_accounts or ()}
     paid_register = parse_paid_register(routing)
     windows_spec = parse_windows_spec(routing)
