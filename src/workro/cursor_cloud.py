@@ -172,9 +172,16 @@ def _claude_acceptance_commands(dispatch: exec_local.DispatchRecord, handover, n
         if any("\x00" in c or "\n" in c or "\r" in c or exec_local._contains_secret_shape(c) for c in cmds): return (), "invalid_verify_commands"
         if cmds: return cmds, None
     return (), None
-def _claude_spec_document(dispatch: exec_local.DispatchRecord, start_sha: str, branch: str, prompt: str, *, attempt_uuid: Optional[str] = None, acceptance: Sequence[str] = (), write_files: Optional[Sequence[str]] = None) -> str:
+CLOUD_ASK_FILE = "CLOUD_ASK.md"
+CLAUDE_ASK_PARAGRAPH = (
+    f"If you cannot complete the task, write your question to {CLOUD_ASK_FILE} at the repository root, "
+    "commit only that file with the required attempt trailer, push the branch, and stop. "
+    "The acceptance-before-push rule applies only to a completed task."
+)
+def _claude_spec_document(dispatch: exec_local.DispatchRecord, start_sha: str, branch: str, prompt: str, *, attempt_uuid: Optional[str] = None, acceptance: Sequence[str] = (), write_files: Optional[Sequence[str]] = None, ask_route: bool = False) -> str:
     sample = DEFAULT_SAMPLE_LINE.split("：", 1)[-1]
     goal = prompt + ("\n\nAcceptance commands (run each from the repository root before pushing; all must pass):\n" + "\n".join(f"- {c}" for c in acceptance) if acceptance else "")
+    goal = f"{goal}\n\n{CLAUDE_ASK_PARAGRAPH}" if (ask_route and dispatch.node_type == "implement") else goal
     goal = f"{goal}\n\nCommit trailer (required): {CLAUDE_ATTEMPT_TRAILER_KEY}: {attempt_uuid}" if attempt_uuid else goal
     doc: Dict[str, Any] = {"repo": dispatch.target_repo_key, "model": dispatch.model, "sample": sample, "base": start_sha, "branch_out": branch, "goal": goal, "write": list(dispatch.owned_files if write_files is None else write_files), "agent": "claude"}
     if acceptance:
@@ -375,6 +382,25 @@ def _verify_branch(git_cmd: str, url: str, branch: str, commit_sha: str, base_sh
         if not rows: return "cursor_empty_change" if require_changes else None
         if any(om not in accept.ALLOWED_GIT_FILE_MODES or nm not in accept.ALLOWED_GIT_FILE_MODES for om, nm, _, _ in rows): return "cursor_link_entry"
         return "cursor_out_of_scope" if any(accept._is_forbidden_git_config_path(p) or not _path_owned(p, owned_files) for _, _, _, p in rows) else None
+def _diff_capturing_runner(git_runner, base_sha: str, commit_sha: str):
+    """Pass each git call through unchanged and keep the raw result of _verify_branch's own base..commit diff.
+
+    No git call is added, so every runner sequence sees the same calls as before.
+    """
+    inner, rng, seen = (_wrap_git_runner(git_runner) or accept.default_runner), f"{base_sha}..{commit_sha}", []
+    def run(argv, **kw):
+        raw = inner(argv, **kw)
+        if list(argv[-5:]) == ["diff", "--raw", "-z", "--no-renames", rng]: seen.append(raw)
+        return raw
+    return run, seen
+def _ask_only_diff(seen: Sequence[Any]) -> bool:
+    """True when the one captured diff is exactly one added regular CLOUD_ASK.md. File content is never read."""
+    if len(seen) != 1: return False
+    raw = seen[0]
+    res, err = accept._invoke_runner(lambda argv, **kw: raw, ("diff",))
+    if err or res is None or res.returncode != 0 or not res.stdout.endswith("\x00"): return False
+    rows, perr = accept._parse_git_diff_raw_z(res.stdout)
+    return not perr and len(rows) == 1 and rows[0] in (("000000", "100644", "A", CLOUD_ASK_FILE), ("000000", "100755", "A", CLOUD_ASK_FILE))
 def _resolve_rework_base_spec(dispatch: exec_local.DispatchRecord, events: Sequence[Mapping[str, Any]], expected_br: str) -> Tuple[bool, Optional[str], Optional[str], Optional[str]]:
     """Identify rework dispatches (attempt >= 2) from ledger reject/receipt only; return (is_rework, prior_branch, receipt_sha, err)."""
     if dispatch.attempt_id < 2 or not (disp_sha := _valid_sha(dispatch.base_sha)): return False, None, None, None
@@ -850,7 +876,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
                 if review_spec is not None:
                     prompt_text = _claude_spec_document(dispatch, review_spec["receipt_sha"], expected_br, prompt_text, write_files=(review_spec["verdict_file"],))
                 else:
-                    prompt_text = _claude_spec_document(dispatch, start_sha or "", expected_br, prompt_text, attempt_uuid=(attempt_rec.attempt_token if attempt_rec is not None else None), acceptance=claude_acceptance)
+                    prompt_text = _claude_spec_document(dispatch, start_sha or "", expected_br, prompt_text, attempt_uuid=(attempt_rec.attempt_token if attempt_rec is not None else None), acceptance=claude_acceptance, ask_route=True)
             spec_file = exec_local._write_spec_file(state_dir, dataclasses.replace(dispatch, spec_text=prompt_text), readonly_review=(dispatch.node_type == "review" and review_spec is None))
             os.makedirs(os.path.dirname(claim_file), mode=0o700, exist_ok=True)
             if not remote_adapter._write_json(pathlib.Path(claim_file), {"state": "write_ahead", "node": dispatch.node_id, "task": dispatch.task_id, "attempt": dispatch.attempt_id, "entry": exec_local._entry_binding_tag(cfg["dispatch_script"])}, exclusive=True): raise FileExistsError(claim_file)
@@ -984,18 +1010,24 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
             fail_reason, commit_sha = poll_err, None
         elif poll_err:
             return refuse(poll_err)
+        asked = False
         if commit_sha is not None:
             adopted_br = matched_br or br
-            fail_reason = (
-                "cursor_stale_head" if commit_sha in stale_shas
-                else _verify_branch(
-                    lcfg.git_cmd, url, adopted_br, commit_sha, base_sha, eff_owned, state_dir, repo_roots, git_runner,
+            if commit_sha in stale_shas:
+                fail_reason = "cursor_stale_head"
+            else:
+                verify_runner, seen_diffs = _diff_capturing_runner(git_runner, base_sha, commit_sha)
+                fail_reason = _verify_branch(
+                    lcfg.git_cmd, url, adopted_br, commit_sha, base_sha, eff_owned, state_dir, repo_roots, verify_runner,
                     accept.DEFAULT_CMD_TIMEOUT_S, push_credential=lcfg.push_credential,
                     require_changes=(execution.node_type != "review"), expected_attempt_uuid=attempt_rec.attempt_token,
                 )
-            )
+                # _verify_branch reaches its diff only after the trailer and ancestry checks pass, so a captured
+                # ask-only diff means a matching-trailer descendant whose sole change adds CLOUD_ASK.md.
+                asked = execution.node_type == "implement" and fail_reason in (None, "cursor_out_of_scope") and _ask_only_diff(seen_diffs)
+                if asked: fail_reason = None
             if fail_reason in _CRED_REFUSE_ERRORS: return refuse(fail_reason)
-            if fail_reason is None:
+            if fail_reason is None and not asked:
                 deliv_sha, deliv_err = _poll_ls_remote(
                     lcfg.git_cmd, url, adopted_br, git_runner, accept.DEFAULT_CMD_TIMEOUT_S, repo_roots,
                     strict=True, push_credential=lcfg.push_credential,
@@ -1009,7 +1041,13 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
         contract_receipt: Optional[lane_contract.Receipt] = None
         # Off-base head from a session the dispatch script reports as terminal cannot push again; anything else stays fail-closed.
         writer_stopped = bool(fail_reason == "cursor_head_not_descendant" and commit_sha is not None and _claude_session_phase(state_dir, execution.dispatch_id) == "ended")
-        if fail_reason:
+        if asked:
+            # Same receipt shape as the agy ask path; the pointer names the branch and commit, never the file content.
+            ask_lines = remote_dispatch._scrub_ask_lines([f"question in {CLOUD_ASK_FILE} on branch {adopted_br} at {commit_sha}"])
+            outcome, ev_kw, out_sha = "needs_human", dict(state="writer_unconfirmed", status="needs_human", reason="needs_human", exit_code=20, ask_lines=ask_lines), None
+            if attempt_rec.started_at <= fin_ts <= attempt_rec.deadline:
+                contract_receipt = lane_contract.Receipt(attempt_token=tok, kind="write", outcome="failed", finished_at=fin_ts, base_sha=attempt_rec.base_sha, head_sha=commit_sha)
+        elif fail_reason:
             outcome, ev_kw, out_sha = "failed", dict(state=("failed" if writer_stopped else "writer_unconfirmed"), status="failed", reason=fail_reason, exit_code=1), None
             if attempt_rec.started_at <= fin_ts <= attempt_rec.deadline:
                 contract_receipt = lane_contract.Receipt(attempt_token=tok, kind="write", outcome="failed", finished_at=fin_ts, base_sha=attempt_rec.base_sha, head_sha=(commit_sha or attempt_rec.base_sha))
@@ -1024,7 +1062,7 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
             if rec_ts >= attempt_rec.deadline and not held:
                 _fence_claude_attempt(state_dir, tok)
         with ledger.exclusive_lock():
-            if outcome == "pushed" and _check_claude_attempt_fenced(state_dir, execution):
+            if outcome in ("pushed", "needs_human") and _check_claude_attempt_fenced(state_dir, execution):
                 return refuse("claude_cloud_stale_attempt")
             if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev, release_reason=(fail_reason if writer_stopped else None))): return refuse(re_err)
             if contract_receipt is not None:
