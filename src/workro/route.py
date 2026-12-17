@@ -1125,6 +1125,27 @@ def _partition_launch_models(routing, lanes=None):
         unqualified.append(_norm_str(lane.get("id")) or f"lanes[{index}]")
     return invalid, unqualified
 
+def _lane_launch_model(lane, rating, disabled=None):
+    """Return (declared, value) for a lane-level launch_model checked against this rating.
+
+    declared is True when the lane carries launch_model; value is that launch model only when it is
+    valid for the rating's model, not disabled, on a lane of the rating's agent, and provider-qualified
+    for codex. A declared but unusable lane launch model returns (True, None) so callers fail closed.
+    """
+    if not isinstance(lane, Mapping) or "launch_model" not in lane:
+        return False, None
+    value = lane["launch_model"]
+    agent = rating.get("agent") if isinstance(rating, Mapping) else None
+    model = rating.get("model") if isinstance(rating, Mapping) else None
+    if (_norm_str(agent) is None or lane.get("agent") != agent
+            or not valid_launch_model(value, model) or _launch_model_banned(value, disabled)
+            or (agent == "codex" and not _has_provider_prefix(value))):
+        return True, None
+    parsed = parse_qualified_launch_model(value)
+    if parsed is not None and not all(parsed):
+        return True, None
+    return True, value
+
 def _invalid_launch_models(routing):
     return _partition_launch_models(routing)[0]
 
@@ -1428,24 +1449,52 @@ def parse_windows_spec(routing):
         result.append(spec)
     return tuple(result)
 
+def _paid_register_names(routing):
+    """Every account name listed under routing.paid_accounts, without validating the register."""
+    register = routing.get("paid_accounts") if isinstance(routing, dict) else None
+    names = set()
+    for entry in register.values() if isinstance(register, dict) else ():
+        for name in entry if isinstance(entry, list) else ():
+            if isinstance(name, str):
+                names.add(name)
+    return names
+
+def _unmapped_paid_row(raw, account_lanes, groups, paid_names):
+    """True for a paid reading row that no configured lane, routing group or paid register maps."""
+    if not isinstance(raw, dict) or raw.get("paid") is not True:
+        return False
+    lane, group, account = raw.get("lane"), raw.get("group"), raw.get("account")
+    return not ((isinstance(lane, str) and lane in account_lanes)
+                or (isinstance(group, str) and group in groups)
+                or (isinstance(account, str) and account in paid_names))
+
 def parse_accounts(raw_list, routing, lanes_cfg=None, now=None):
-    if not validate(raw_list, {"type": "list", "item": ACCOUNT, "unique": True, "min": 1}) or not _valid_lanes_config(lanes_cfg):
+    if not _valid_lanes_config(lanes_cfg):
+        return None
+    lanes = lanes_cfg.get("lanes") if isinstance(lanes_cfg, dict) else None
+    groups = routing.get("groups") if isinstance(routing, dict) else None
+    if not isinstance(lanes, list) or not lanes or not validate(groups, GROUPS) or not groups:
+        return None
+    account_lanes = {entry.get("account_lane", entry.get("agent")) for entry in lanes
+                     if isinstance(entry, dict) and _norm_str(entry.get("account_lane", entry.get("agent"))) is not None}
+    # Paid rows that belong to no configured lane, routing group or paid register (for example a
+    # gateway balance row with group "unknown" and no windows) cannot be routed and are ignored.
+    # Every subscription row and every mapped paid row stays strictly validated below.
+    if isinstance(raw_list, list):
+        paid_names = _paid_register_names(routing)
+        raw_list = [raw for raw in raw_list if not _unmapped_paid_row(raw, account_lanes, groups, paid_names)]
+    if not validate(raw_list, {"type": "list", "item": ACCOUNT, "unique": True, "min": 1}):
         return None
     now_dt = _time(now) if now is not None else None
     if now is not None and now_dt is None:
         return None
     specs = parse_windows_spec(routing)
-    lanes = lanes_cfg.get("lanes") if isinstance(lanes_cfg, dict) else None
-    groups = routing.get("groups") if isinstance(routing, dict) else None
-    if (specs is None or not isinstance(raw_list, list) or not raw_list
-            or not isinstance(lanes, list) or not lanes or not validate(groups, GROUPS) or not groups):
+    if specs is None or not isinstance(raw_list, list) or not raw_list:
         return None
     if any(_norm_str(group) is None or not isinstance(families, list) or not families
            or any(not _valid_family(family) for family in families)
            or len(set(families)) != len(families) for group, families in groups.items()):
         return None
-    account_lanes = {entry.get("account_lane", entry.get("agent")) for entry in lanes
-                     if isinstance(entry, dict) and _norm_str(entry.get("account_lane", entry.get("agent"))) is not None}
     readings = []
     for raw in raw_list:
         windows = raw.get("windows") if isinstance(raw, dict) else None
@@ -1655,9 +1704,15 @@ def _agy_claude_5h_ok(account, config):
 
 def _build_item(candidate):
     rating, lane, account, _, norm_model, norm_effort = candidate[:6]
-    launch = rating.get("launch_model") if "launch_model" in rating else None
-    parsed = parse_qualified_launch_model(launch) if type(launch) is str else None
-    include_launch = "launch_model" in rating and not (parsed is not None and not all(parsed))
+    # A validated lane-level launch_model (e.g. a paid gateway lane) wins over the rating's own;
+    # route() already excluded candidates whose lane declares an unusable one.
+    _, lane_launch = _lane_launch_model(lane, rating)
+    if lane_launch is not None:
+        launch, include_launch = lane_launch, True
+    else:
+        launch = rating.get("launch_model") if "launch_model" in rating else None
+        parsed = parse_qualified_launch_model(launch) if type(launch) is str else None
+        include_launch = "launch_model" in rating and not (parsed is not None and not all(parsed))
     return { "placement": lane["placement"], "agent": rating["agent"], "family": rating["family"], "model": norm_model,
         **({"launch_model": launch} if include_launch else {}), "effort": norm_effort,
         "account": account["account"], "lane_id": lane["id"], "entry": lane["entry"],
@@ -2178,6 +2233,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 lambda: "placement_constraint" if matched_lane_ids is not None and lane_id_str not in matched_lane_ids else None,
                 lambda: "previous_attempt_failed" if lane_id_str in excluded_lanes else None,
                 lambda: "disabled_model" if norm_model is None or norm_effort is None else None,
+                lambda: "invalid_launch_model" if _lane_launch_model(lane, rating, disabled_models) == (True, None) else None,
                 lambda: "lane_paused" if _lane_paused(lane, now_dt) else None,
                 lambda: "lane_forbidden" if lane.get("status") == "forbidden" else None,
                 lambda: "capability_unrated" if (
