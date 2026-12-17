@@ -727,6 +727,87 @@ def _has_unparsable_window_segment(detail: str, key: str) -> bool:
     )
 
 
+# Own-window grammar (issue 317): every own window segment must carry a plain 0-100 percentage.
+_OWN_STD_LABELS = ("5 hours", "5 hour", "30 days", "7 days", "weekly", "30d", "5h", "7d")
+_OWN_PROBE_LABELS = frozenset({"weekly", "7d"})
+_OWN_QUALIFIER_RE = re.compile(r"(?:\([^()（）]*\)|（[^()（）]*）)\s+")
+_OWN_VALUE_RE = re.compile(r"(?P<int>\d+)(?:\.(?P<frac>\d+))?%(?:\s+used)?", re.ASCII)
+_OWN_WINDOW_NAME_RE = re.compile(r"[A-Za-z0-9]+")
+_AGY_REPORT_PREFIX = "够用的组"
+
+
+def _boundary_after(text: str, size: int) -> bool:
+    return size >= len(text) or not text[size].isalnum()
+
+
+def _own_std_label(text: str) -> Optional[str]:
+    low = text.lower()
+    for label in _OWN_STD_LABELS:
+        if low.startswith(label) and _boundary_after(text, len(label)):
+            return label
+    return None
+
+
+def _own_pct_value_ok(rest: str) -> bool:
+    matched = _OWN_VALUE_RE.fullmatch(rest)
+    if matched is None:
+        return False
+    whole = matched.group("int").lstrip("0") or "0"
+    if len(whole) < 3 or (len(whole) == 3 and whole < "100"):
+        return True
+    return whole == "100" and set(matched.group("frac") or "") <= {"0"}
+
+
+def _own_window_value_ok(rest: str, label: str, probed_keys: AbstractSet[str]) -> bool:
+    body = rest.lstrip()
+    if label in _OWN_PROBE_LABELS and "7d" in probed_keys and not body.startswith(("(", "（")):
+        return True
+    qualifier = _OWN_QUALIFIER_RE.match(body)
+    if qualifier is not None:
+        body = body[qualifier.end():]
+    return _own_pct_value_ok(body)
+
+
+def _own_windows_parsed(
+    detail: str, own_group: Optional[str] = None, probed_keys: AbstractSet[str] = frozenset(),
+) -> bool:
+    """True when every own window segment of the row carries a plain 0-100 percentage (G1-G4)."""
+    group_prefix = (own_group.strip().lower() + "/") if own_group else None
+    for seg in (detail or "").split("·"):
+        piece = seg.strip()
+        if not piece or piece.startswith(_AGY_REPORT_PREFIX):
+            continue
+        label = _own_std_label(piece)
+        if label is not None:
+            if not _own_window_value_ok(piece[len(label):], label, probed_keys):
+                return False
+            continue
+        if group_prefix is None or not piece.lower().startswith(group_prefix):
+            continue
+        tail = piece[len(group_prefix):]
+        win = _own_std_label(tail)
+        if win is None:
+            named = _OWN_WINDOW_NAME_RE.match(tail)
+            if named is None:
+                return False
+            win = named.group(0)
+        if not _own_window_value_ok(tail[len(win):], "", frozenset()):
+            return False
+    return True
+
+
+def _demote_unparsed_row(
+    row: Dict[str, Any], detail: str, probed_keys: AbstractSet[str] = frozenset(),
+) -> None:
+    """Move an enough or exhausted row to unknown when an own window is not a plain percentage."""
+    if row["state"] not in ("enough", "exhausted"):
+        return
+    own_group = row["group"] if row["lane"] == "agy" else None
+    if not _own_windows_parsed(detail, own_group, probed_keys):
+        row["state"] = "unknown"
+        row["capacity_unavailable"] = "unknown"
+
+
 def _parse_cursor_models_pct(detail: str) -> Optional[Any]:
     return _min_over(_CURSOR_MODELS_RE, detail, _pct_token)
 
@@ -1063,7 +1144,7 @@ def _capacity_lane_row(
     reset_at,
     threshold,
     claude_7d_probe: Optional[Callable[[], Optional[Any]]] = None,
-):
+) -> Tuple[Dict[str, Any], AbstractSet[str]]:
     lane = meta["lane"]
     paid = False if lane in SUBSCRIPTION_LANES else meta["paid"]
     windows = _parse_standard_windows(detail)
@@ -1100,7 +1181,7 @@ def _capacity_lane_row(
         paid=paid, windows=windows, reset_at=reset_at,
     )
     _mark_capacity_availability(row, eff_status, threshold, req_windows, detail)
-    return row
+    return row, probed_keys
 
 
 def _parse_capacity_summary_with_meta(
@@ -1153,16 +1234,21 @@ def _parse_capacity_summary_with_meta(
             continue
         detail, status = tail.group("detail").strip(), tail.group("status")
         reset_at = _parse_reset_at(tail.group("reset"), ref_dt)
+        probed_keys: AbstractSet[str] = frozenset()
         if meta["lane"] == "agy":
             rows = _parse_agy_row(account, detail, status, reset_at, req_windows=meta["required_windows"])
             for row in rows:
                 _mark_capacity_availability(row, status, threshold, meta["required_windows"], detail)
-            accounts.extend(rows)
-            continue
-        accounts.append(_capacity_lane_row(
-            meta, account, detail, status, reset_at, threshold,
-            claude_7d_probe=get_probed_claude_7d if (is_fresh and not map_invalid and claude_7d_probe is not None) else None,
-        ))
+        else:
+            lane_row, probed_keys = _capacity_lane_row(
+                meta, account, detail, status, reset_at, threshold,
+                claude_7d_probe=get_probed_claude_7d if (is_fresh and not map_invalid and claude_7d_probe is not None) else None,
+            )
+            rows = [lane_row]
+        # Single point where the row state is settled: after every branch above, including zero/exhausted.
+        for row in rows:
+            _demote_unparsed_row(row, detail, probed_keys)
+        accounts.extend(rows)
     if not is_fresh or map_invalid:
         _force_unknown(accounts)
     return accounts, generated_at, (is_fresh and not map_invalid)
