@@ -254,6 +254,15 @@ if act == "exec-json":
         time.sleep(float(e["delay_s"]))
     if e.get("run_wrapper_locally") and len(rest) >= 3:
         wrapper = rest[2]
+        if e.get("kill_finish_without_running") and "writer.status.json" in wrapper:
+            sys.stdout.write(json.dumps({{
+                "status": "killed",
+                "signal": int(e["kill_finish_without_running"]),
+                "stdout": "",
+                "stderr": "",
+                "duration_ms": 10,
+            }}) + "\\n")
+            sys.exit(0)
         obs = json.loads((STATE / "push_observed.json").read_text(encoding="utf-8"))
         tar_copy = str(STATE / "pushed.tar")
         calls = [json.loads(line) for line in (STATE / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -2769,11 +2778,16 @@ class WriterModeTests(unittest.TestCase):
             except (OSError, ValueError, KeyError):
                 pass
 
-    def _build_synthetic_repo(self, extra_files: dict[str, tuple[str, int]] | None = None) -> tuple[Path, Path, str]:
+    def _build_synthetic_repo(
+        self,
+        extra_files: dict[str, tuple[str, int]] | None = None,
+        *,
+        name: str = "synth-repo",
+    ) -> tuple[Path, Path, str]:
         """Create a synthetic git repo with committed files and a gzip tarball built from HEAD."""
         from workro.vm_writer_cmd import build_vm_writer_tarball
 
-        repo = self.root / "synth-repo"
+        repo = self.root / name
         repo.mkdir()
         git_env = {
             "PATH": os.environ.get("PATH", os.defpath),
@@ -2807,7 +2821,7 @@ class WriterModeTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(repo), "add", "-A"], env=git_env, check=True)
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "synthetic base"], env=git_env, check=True)
         base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], env=git_env, text=True).strip()
-        tarball = self.root / "base.tar.gz"
+        tarball = self.root / f"{name}.tar.gz"
         self.assertTrue(build_vm_writer_tarball(repo, base_sha, tarball))
         return repo, tarball, base_sha
 
@@ -3093,6 +3107,187 @@ class WriterModeTests(unittest.TestCase):
                 self.assertEqual(rc, 2, doc)
                 self.assertEqual(doc, {"status": "error", "error": "invalid_writer_args"})
         self.assertEqual(_read_provider_calls(self.p_state), [], "refused writer args must make zero provider calls")
+
+    def test_8_gitattributes_minus_diff_still_exports_applicable_unified_patch(self):
+        handle = self._acquire_handle()
+        git_env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(self.fake_home),
+            "TMPDIR": str(self.tmp_dir),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        }
+        cases = (
+            ("minus_diff", {".gitattributes": ("src/app.py -diff\n", 0o644)}),
+            ("binary_macro", {".gitattributes": ("*.py binary\n", 0o644)}),
+            ("nested_gitattributes", {"src/.gitattributes": ("app.py -diff\n", 0o644)}),
+        )
+        for label, extra in cases:
+            with self.subTest(case=label):
+                repo, tarball, base_sha = self._build_synthetic_repo(extra, name=f"repo-{label}")
+                proc = self._run_raw([
+                    "run", handle,
+                    "--tarball", str(tarball),
+                    "--writer-cmd", "python3 -I -B tools/stub_writer.py",
+                    "--suite-cmd", "grep -q 'return 42' src/app.py",
+                    "--timeout", "30",
+                ])
+                self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+                doc = json.loads(proc.stdout)
+                self.assertEqual((doc["status"], doc["exit_code"]), ("exited", 0), doc)
+                patch_doc = json.loads(doc["stdout"])
+                self.assertEqual(set(patch_doc.keys()), {"patch"})
+                patch_text = patch_doc["patch"]
+                self.assertNotIn("Binary files", patch_text)
+                self.assertIn("-    return 41", patch_text)
+                self.assertIn("+    return 42", patch_text)
+
+                fresh = self.root / f"fresh-{label}"
+                subprocess.run(["git", "clone", "-q", str(repo), str(fresh)], env=git_env, check=True)
+                subprocess.run(["git", "-C", str(fresh), "checkout", "-q", "--detach", base_sha], env=git_env, check=True)
+                check_proc = subprocess.run(
+                    ["git", "-C", str(fresh), "apply", "--check", "-"],
+                    input=patch_text,
+                    text=True,
+                    capture_output=True,
+                    env=git_env,
+                )
+                self.assertEqual(check_proc.returncode, 0, check_proc.stderr)
+                apply_proc = subprocess.run(
+                    ["git", "-C", str(fresh), "apply", "-"],
+                    input=patch_text,
+                    text=True,
+                    capture_output=True,
+                    env=git_env,
+                )
+                self.assertEqual(apply_proc.returncode, 0, apply_proc.stderr)
+                self.assertEqual(
+                    (fresh / "src" / "app.py").read_text(encoding="utf-8"),
+                    "def answer():\n    return 42\n",
+                )
+                self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_9_writer_exit_124_and_exit_2_with_propagate_rc_not_misclassified(self):
+        _, tarball, _ = self._build_synthetic_repo()
+        self.cfg["job_wait"] = {"propagate_rc": True}
+        self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+        handle = self._acquire_handle()
+        for code in (124, 2):
+            with self.subTest(exit_code=code):
+                before_calls = len(_read_provider_calls(self.p_state))
+                marker = self.root / f"suite-skipped-exit-{code}.marker"
+                rc, doc, err = _run_shim_cli([
+                    "run", handle,
+                    "--tarball", str(tarball),
+                    "--writer-cmd", f"exit {code}",
+                    "--suite-cmd", f"touch {marker}",
+                    "--timeout", "10",
+                ], env=self.env)
+                self.assertEqual(rc, 0, (doc, err))
+                assert doc is not None
+                self.assertEqual(doc["status"], "exited", doc)
+                self.assertEqual(doc["exit_code"], code, doc)
+                self.assertFalse(doc["timed_out"], doc)
+                self.assertEqual(doc["stdout"], "", "no patch object may be emitted on writer failure")
+                self.assertNotIn("patch", doc)
+                self.assertFalse(marker.exists(), "suite must not run after nonzero writer exit")
+                new_actions = [
+                    c["argv"][1]
+                    for c in _read_provider_calls(self.p_state)[before_calls:]
+                    if len(c["argv"]) >= 2
+                ]
+                self.assertNotIn("job-kill", new_actions, f"completed writer must not trigger job-kill: {new_actions}")
+                self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_10_signal_termination_cleans_up_vm_work_tree(self):
+        _, tarball, _ = self._build_synthetic_repo()
+        handle = self._acquire_handle()
+
+        # 1) Real entry, writer terminates via SIGTERM -> killed(15), no patch, suite skipped, vm-tmp clean.
+        with self.subTest(case="writer_sigterm"):
+            marker = self.root / "suite-after-writer-sigterm.marker"
+            rc, doc, err = _run_shim_cli([
+                "run", handle,
+                "--tarball", str(tarball),
+                "--writer-cmd", "kill -TERM $$",
+                "--suite-cmd", f"touch {marker}",
+                "--timeout", "10",
+            ], env=self.env)
+            self.assertEqual(rc, 0, (doc, err))
+            assert doc is not None
+            self.assertEqual(doc["status"], "killed", doc)
+            self.assertEqual(doc["signal"], signal.SIGTERM, doc)
+            self.assertEqual(doc["stdout"], "")
+            self.assertNotIn("patch", doc)
+            self.assertFalse(marker.exists())
+            self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+
+        # 2) Real entry, suite terminates via SIGTERM -> killed(15), no patch, vm-tmp clean.
+        with self.subTest(case="suite_sigterm"):
+            rc, doc, err = _run_shim_cli([
+                "run", handle,
+                "--tarball", str(tarball),
+                "--writer-cmd", "python3 -I -B tools/stub_writer.py",
+                "--suite-cmd", "kill -TERM $$",
+                "--timeout", "10",
+            ], env=self.env)
+            self.assertEqual(rc, 0, (doc, err))
+            assert doc is not None
+            self.assertEqual(doc["status"], "killed", doc)
+            self.assertEqual(doc["signal"], signal.SIGTERM, doc)
+            self.assertEqual(doc["stdout"], "")
+            self.assertNotIn("patch", doc)
+            self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+
+        # 3) Direct finish wrapper check: cleans up its own workro-run root BEFORE self-signaling.
+        with self.subTest(case="finish_wrapper_cleans_before_self_signal"):
+            spec = importlib.util.spec_from_file_location("workro_keyless_entry_sig_mod", str(SHIM_PATH))
+            mod = importlib.util.module_from_spec(spec)
+            assert spec and spec.loader
+            spec.loader.exec_module(mod)
+            run_root = self.root / "workro-run-sig-direct"
+            run_root.mkdir(mode=0o700)
+            (run_root / "writer.log").write_text("fatal writer note\n", encoding="utf-8")
+            (run_root / "writer.status.json").write_text(
+                json.dumps({"status": "killed", "signal": int(signal.SIGTERM)}),
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", mod._REMOTE_WRITER_FINISH_PY, str(run_root), "true", "1"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, -signal.SIGTERM)
+            self.assertFalse(run_root.exists(), "finish wrapper must remove root before sending itself SIGTERM")
+            self.assertIn("fatal writer note", proc.stderr)
+
+        # 4) Host defensive cleanup when Phase 3 is externally killed (e.g. SIGKILL/OOM) without running finally.
+        with self.subTest(case="host_defensive_cleanup_on_external_kill"):
+            self.cfg["exec_json"]["kill_finish_without_running"] = int(signal.SIGKILL)
+            self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+            try:
+                rc, doc, err = _run_shim_cli([
+                    "run", handle,
+                    "--tarball", str(tarball),
+                    "--writer-cmd", "true",
+                    "--suite-cmd", "true",
+                    "--timeout", "10",
+                ], env=self.env)
+            finally:
+                self.cfg["exec_json"].pop("kill_finish_without_running", None)
+                self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+            self.assertEqual(rc, 0, (doc, err))
+            assert doc is not None
+            self.assertEqual(doc["status"], "killed", doc)
+            self.assertEqual(doc["signal"], int(signal.SIGKILL), doc)
+            self.assertEqual(doc["stdout"], "")
+            self.assertNotIn("patch", doc)
+            self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
 
 
 if __name__ == "__main__":

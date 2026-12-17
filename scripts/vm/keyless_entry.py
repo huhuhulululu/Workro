@@ -282,15 +282,28 @@ _REMOTE_WRITER_SETUP_PY = (
     "        'GIT_WORK_TREE': work,\n"
     "        'GIT_CONFIG_NOSYSTEM': '1',\n"
     "        'GIT_CONFIG_GLOBAL': '/dev/null',\n"
+    "        'GIT_CONFIG_SYSTEM': '/dev/null',\n"
     "        'GIT_TERMINAL_PROMPT': '0',\n"
     "        'GIT_AUTHOR_NAME': 'workro',\n"
     "        'GIT_AUTHOR_EMAIL': 'workro.invalid',\n"
     "        'GIT_COMMITTER_NAME': 'workro',\n"
     "        'GIT_COMMITTER_EMAIL': 'workro.invalid',\n"
     "    }\n"
-    "    for gargs in (\n"
+    "    init_res = subprocess.run(\n"
     "        ['git', '-c', 'core.hooksPath=/dev/null', 'init', '--quiet'],\n"
-    "        ['git', '-c', 'core.hooksPath=/dev/null', 'add', '-A', '-f'],\n"
+    "        env=git_env, cwd=work, stdin=subprocess.DEVNULL,\n"
+    "        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,\n"
+    "    )\n"
+    "    if init_res.returncode != 0:\n"
+    "        sys.stderr.write(init_res.stderr.decode('utf-8', 'replace'))\n"
+    "        sys.exit(1)\n"
+    "    info_dir = os.path.join(base_git, 'info')\n"
+    "    os.makedirs(info_dir, mode=0o700, exist_ok=True)\n"
+    "    afd = os.open(os.path.join(info_dir, 'attributes'), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)\n"
+    "    with os.fdopen(afd, 'w', encoding='utf-8') as afh:\n"
+    "        afh.write('* !diff !text !eol !crlf !ident !filter !working-tree-encoding\\n')\n"
+    "    for gargs in (\n"
+    "        ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.autocrlf=false', 'add', '-A', '-f'],\n"
     "        ['git', '-c', 'core.hooksPath=/dev/null', 'commit', '--quiet', '--allow-empty', '-m', 'base'],\n"
     "    ):\n"
     "        res = subprocess.run(gargs, env=git_env, cwd=work, stdin=subprocess.DEVNULL,\n"
@@ -370,7 +383,7 @@ _REMOTE_WRITER_FINISH_PY = (
     "        sys.stderr.write(text)\n"
     "        if not text.endswith('\\n'):\n"
     "            sys.stderr.write('\\n')\n"
-    "try:\n"
+    "def run():\n"
     "    writer_tail = read_tail(log_path)\n"
     "    try:\n"
     "        with open(status_path, 'r', encoding='utf-8') as fh:\n"
@@ -378,32 +391,29 @@ _REMOTE_WRITER_FINISH_PY = (
     "    except (OSError, ValueError):\n"
     "        write_err(writer_tail)\n"
     "        sys.stderr.write('writer status missing\\n')\n"
-    "        sys.exit(126)\n"
+    "        return (126, None)\n"
     "    if not isinstance(wstat, dict):\n"
     "        write_err(writer_tail)\n"
     "        sys.stderr.write('writer status malformed\\n')\n"
-    "        sys.exit(126)\n"
+    "        return (126, None)\n"
     "    if wstat.get('status') == 'killed':\n"
     "        write_err(writer_tail)\n"
     "        sig = wstat.get('signal')\n"
     "        if type(sig) is int and sig > 0:\n"
-    "            try: signal.signal(sig, signal.SIG_DFL)\n"
-    "            except OSError: pass\n"
-    "            os.kill(os.getpid(), sig)\n"
-    "            sys.exit(128 + sig)\n"
-    "        sys.exit(126)\n"
+    "            return (None, sig)\n"
+    "        return (126, None)\n"
     "    w_rc = wstat.get('exit_code')\n"
     "    if wstat.get('status') != 'exited' or type(w_rc) is not int:\n"
     "        write_err(writer_tail)\n"
     "        sys.stderr.write('writer status malformed\\n')\n"
-    "        sys.exit(126)\n"
+    "        return (126, None)\n"
     "    if w_rc != 0:\n"
     "        write_err(writer_tail)\n"
-    "        sys.exit(w_rc)\n"
+    "        return (w_rc, None)\n"
     "    if allow_suite != '1':\n"
     "        write_err(writer_tail)\n"
     "        sys.stderr.write('workro: job-wait failed\\n')\n"
-    "        sys.exit(126)\n"
+    "        return (126, None)\n"
     "    git_env = {\n"
     "        'PATH': os.environ.get('PATH') or '/usr/local/bin:/usr/bin:/bin',\n"
     "        'HOME': empty_home,\n"
@@ -414,17 +424,18 @@ _REMOTE_WRITER_FINISH_PY = (
     "        'GIT_WORK_TREE': work,\n"
     "        'GIT_CONFIG_NOSYSTEM': '1',\n"
     "        'GIT_CONFIG_GLOBAL': '/dev/null',\n"
+    "        'GIT_CONFIG_SYSTEM': '/dev/null',\n"
     "        'GIT_TERMINAL_PROMPT': '0',\n"
     "    }\n"
     "    add_res = subprocess.run(\n"
-    "        ['git', '-c', 'core.hooksPath=/dev/null', 'add', '-A'],\n"
+    "        ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.autocrlf=false', 'add', '-A'],\n"
     "        env=git_env, cwd=work, stdin=subprocess.DEVNULL,\n"
     "        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,\n"
     "    )\n"
     "    if add_res.returncode != 0:\n"
     "        write_err(writer_tail)\n"
     "        write_err(add_res.stderr.decode('utf-8', 'replace'))\n"
-    "        sys.exit(1)\n"
+    "        return (1, None)\n"
     "    suite_tail = b''\n"
     "    with subprocess.Popen(\n"
     "        ['env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=' + empty_home,\n"
@@ -441,28 +452,36 @@ _REMOTE_WRITER_FINISH_PY = (
     "    if suite_tail:\n"
     "        write_err(suite_tail.decode('utf-8', 'replace'))\n"
     "    if s_rc < 0:\n"
-    "        sig = -s_rc\n"
-    "        try: signal.signal(sig, signal.SIG_DFL)\n"
-    "        except OSError: pass\n"
-    "        os.kill(os.getpid(), sig)\n"
-    "        sys.exit(128 + sig)\n"
+    "        return (None, -s_rc)\n"
     "    if s_rc != 0:\n"
-    "        sys.exit(s_rc)\n"
+    "        return (s_rc, None)\n"
     "    diff_res = subprocess.run(\n"
     "        ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.quotepath=off',\n"
-    "         'diff', '--cached', '--no-renames', 'HEAD'],\n"
+    "         '-c', 'core.autocrlf=false', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false',\n"
+    "         'diff', '--cached', '--no-renames', '--no-color', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD'],\n"
     "        env=git_env, cwd=work, stdin=subprocess.DEVNULL,\n"
     "        stdout=subprocess.PIPE, stderr=subprocess.PIPE,\n"
     "    )\n"
     "    if diff_res.returncode != 0:\n"
     "        write_err(diff_res.stderr.decode('utf-8', 'replace'))\n"
-    "        sys.exit(1)\n"
+    "        return (1, None)\n"
     "    patch_text = diff_res.stdout.decode('utf-8', 'replace')\n"
     "    sys.stdout.write(json.dumps({'patch': patch_text}, ensure_ascii=False) + '\\n')\n"
     "    sys.stdout.flush()\n"
-    "    sys.exit(0)\n"
+    "    return (0, None)\n"
+    "rc, kill_sig = 1, None\n"
+    "try:\n"
+    "    rc, kill_sig = run()\n"
     "finally:\n"
     "    shutil.rmtree(root, ignore_errors=True)\n"
+    "if kill_sig is not None:\n"
+    "    sys.stderr.flush()\n"
+    "    try: signal.signal(kill_sig, signal.SIG_DFL)\n"
+    "    except (OSError, ValueError): pass\n"
+    "    try: os.kill(os.getpid(), kill_sig)\n"
+    "    except (OSError, ValueError): pass\n"
+    "    sys.exit(128 + kill_sig)\n"
+    "sys.exit(rc)\n"
 )
 
 
@@ -1654,18 +1673,24 @@ def _run_writer_mode(
         return None
 
     def _cleanup_remote() -> None:
-        nonlocal remote_cleaned
+        nonlocal remote_cleaned, quiet_stopped
         if quiet_stopped or remote_cleaned or remote_root is None:
             return
-        remote_cleaned = True
         cleanup_cmd = (
             f"exec python3 -I -B -c {shlex.quote(_REMOTE_WRITER_CLEANUP_PY)} "
             f"{shlex.quote(remote_root)} {shlex.quote(remote_tar)}"
         )
-        _run_provider(
+        c_rc, c_out, _ = _run_provider(
             [provider_cmd, pid, "exec-json", vm_id, str(int(REMOTE_CLEANUP_TIMEOUT_CAP_S)), cleanup_cmd],
             deadline=deadline, cap_s=REMOTE_CLEANUP_TIMEOUT_CAP_S,
         )
+        c_doc = _decode_json_object(c_out)
+        c_http, _ = _http_and_retry(c_doc)
+        if c_http in QUIET_HTTP_CODES:
+            quiet_stopped = True
+            return
+        if c_rc == 0 and isinstance(c_doc, dict) and c_doc.get("status") == "exited" and c_doc.get("exit_code") == 0:
+            remote_cleaned = True
 
     def _finish_timeout(stderr_msg: str = "writer timed out\n") -> int:
         cd_rc = _kill_active_job()
@@ -1788,21 +1813,7 @@ def _run_writer_mode(
                 quiet_stopped = True
                 active_job_id = None
                 return record_cooldown_and_clear_claim(w_http, w_ra, "job_wait_cooldown")
-            if w_rc == 2:
-                cd_rc = _kill_active_job()
-                if cd_rc is not None:
-                    return cd_rc
-                _cleanup_remote()
-                clear_run_claim()
-                return _emit_run_err("egress_denied" if (isinstance(w_doc, dict) and w_doc.get("egress_denied") is True) else "job_wait_denied", 2)
-            is_wait_timeout = (
-                w_fail == "provider_timeout"
-                or w_rc == 124
-                or (isinstance(w_doc, dict) and (w_doc.get("timed_out") is True or w_doc.get("status") in ("timeout", "running")))
-            )
-            if is_wait_timeout:
-                if w_fail != "provider_timeout" and wait_s < total_rem_s and (work_deadline - time.monotonic()) > 0.05:
-                    continue
+            if w_fail == "provider_timeout":
                 return _finish_timeout("writer timed out\n")
             if w_rc is None:
                 cd_rc = _kill_active_job()
@@ -1811,6 +1822,31 @@ def _run_writer_mode(
                 _cleanup_remote()
                 clear_run_claim()
                 return _emit_run_err(w_fail or "job_wait_failed", 4, truncated=(w_fail == "output_overflow"), ambiguous=True)
+            w_status = w_doc.get("status") if isinstance(w_doc, dict) else None
+            w_timed_out = isinstance(w_doc, dict) and (
+                w_doc.get("timed_out") is True or w_status in ("timeout", "running")
+            )
+            w_completed = (
+                isinstance(w_doc, dict)
+                and not w_timed_out
+                and w_doc.get("egress_denied") is not True
+                and (
+                    (w_status == "exited" and type(w_doc.get("exit_code")) is int)
+                    or w_status == "killed"
+                )
+            )
+            if w_rc == 2 and not w_completed:
+                cd_rc = _kill_active_job()
+                if cd_rc is not None:
+                    return cd_rc
+                _cleanup_remote()
+                clear_run_claim()
+                return _emit_run_err("egress_denied" if (isinstance(w_doc, dict) and w_doc.get("egress_denied") is True) else "job_wait_denied", 2)
+            is_wait_timeout = w_timed_out or (not w_completed and w_rc == 124)
+            if is_wait_timeout:
+                if wait_s < total_rem_s and (work_deadline - time.monotonic()) > 0.05:
+                    continue
+                return _finish_timeout("writer timed out\n")
             wait_rc = w_rc
             active_job_id = None
             break
@@ -1861,8 +1897,11 @@ def _run_writer_mode(
         if f_st == "timeout" or f_parsed.get("timed_out") is True:
             return _finish_timeout(f_parsed.get("stderr") or "suite timed out\n")
 
-        # Phase 3 ran to completion and removed remote_root in its own finally block.
-        remote_cleaned = True
+        # Phase 3 only guarantees its own finally block ran on normal exit; clean up defensively on signal/OOM termination.
+        if f_st == "exited":
+            remote_cleaned = True
+        else:
+            _cleanup_remote()
         if (f_st == "exited" and f_parsed.get("exit_code") == 126 and allow_suite == "0"
                 and (f_parsed.get("stderr") or "").endswith("workro: job-wait failed\n")):
             clear_run_claim()
