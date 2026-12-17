@@ -14,7 +14,7 @@ from workro.route import parse_accounts, route
 
 NOW = "2026-12-09T12:00:00Z"
 ACCOUNT_WINDOWS = {
-    "subscription": {"required": ["5h", "7d"], "optional": ["30d"]},
+    "subscription": {"required": ["5h", "7d"], "optional": ["30d", "cursor_models"]},
     "paid": {"required": [], "optional": ["5h", "7d", "30d", "balance"]},
 }
 READINGS_MAP = {
@@ -147,6 +147,30 @@ class LaneSubscriptionWindowTests(unittest.TestCase):
         odd["lanes"]["grok"]["required_windows"] = ["9d"]
         self.assertIsNone(_parse([_codex(), _sub("acct-g1", "grok", "xai", {"5h": None, "9d": 5})], readings_map=odd))
 
+    def test_lane_tuple_with_standard_key_outside_global_spec_falls_back(self):
+        odd = copy.deepcopy(READINGS_MAP)
+        odd["lanes"]["codex"]["required_windows"] = ["balance"]
+        rows = [_sub("acct-c1", "codex", "openai", {"balance": 0}, state="exhausted"),
+                _paid("acct-b1", "bob", "openai", {"balance": 25})]
+        self.assertIsNone(_parse(rows, readings_map=odd))
+        config, snapshot = _env(rows, readings_map=odd)
+        res = route(make_node(), config, snapshot, NOW)
+        self.assertNotEqual((res.get("lane_id"), res.get("paid")), ("bob-local", True), res)
+
+    def test_cursor_models_outside_global_spec_falls_back(self):
+        narrow = copy.deepcopy(ACCOUNT_WINDOWS)
+        narrow["subscription"]["optional"] = ["30d"]
+        self.assertIsNone(_parse([_codex(), _cursor()], account_windows=narrow))
+
+    def test_disallowed_none_window_fails_closed(self):
+        for windows in ({"7d": 60, "balance": None}, {"7d": 60, "cursor_models": None, "balance": None}):
+            with self.subTest(windows=windows):
+                self.assertIsNone(_parse([_codex(), _sub("acct-g1", "grok", "xai", windows)]))
+        narrow = copy.deepcopy(ACCOUNT_WINDOWS)
+        narrow["subscription"]["optional"] = ["30d"]
+        self.assertIsNone(_parse([_codex(), _sub("acct-g1", "grok", "xai", {"7d": 60, "cursor_models": None})],
+                                 account_windows=narrow))
+
 
 class ExhaustedEmptyPaidTests(unittest.TestCase):
     def test_paused_exhausted_paid_row_with_empty_windows_is_accepted(self):
@@ -159,6 +183,19 @@ class ExhaustedEmptyPaidTests(unittest.TestCase):
         for state in ("enough", "unknown"):
             with self.subTest(state=state):
                 self.assertIsNone(_parse([_codex(), _paid("acct-p1", "bob", "openai", {}, state=state)]))
+
+    def test_stale_reset_downgrading_empty_paid_row_fails_closed(self):
+        for reset_at in ("2026-12-09T11:00:00Z", NOW, "bad-ts"):
+            with self.subTest(reset_at=reset_at):
+                rows = [_codex(), _paid("acct-p1", "bob", "openai", {}, state="exhausted", reset_at=reset_at)]
+                config, _snapshot = _env(rows)
+                self.assertIsNone(parse_accounts(rows, config["routing"], config["lanes"], now=NOW,
+                                                 readings_map=config["readings_map"]))
+        rows = [_codex(), _paid("acct-p1", "bob", "openai", {}, state="exhausted", reset_at="2026-12-10T00:00:00Z")]
+        config, _snapshot = _env(rows)
+        parsed = parse_accounts(rows, config["routing"], config["lanes"], now=NOW, readings_map=config["readings_map"])
+        self.assertIsNotNone(parsed)
+        self.assertEqual(_by_account(parsed)["acct-p1"].state, "exhausted")
 
     def test_paid_row_with_required_windows_and_empty_windows_fails_closed(self):
         required = copy.deepcopy(ACCOUNT_WINDOWS)

@@ -1356,18 +1356,24 @@ def _lane_subscription_spec(lane, global_spec, readings_map):
     req = subscription_required_windows(lane, readings_map)
     g_req, g_opt = global_spec
     if (type(req) is not tuple or not req or any(_norm_str(key) is None for key in req)
-            or len(set(req)) != len(req) or not set(req).issubset(_window_allowed(g_req, g_opt))):
+            or type(g_req) is not tuple or type(g_opt) is not tuple
+            or any(_norm_str(key) is None for key in g_req + g_opt)):
         return None
-    return req, tuple(key for key in g_req + g_opt if key not in req)
+    # Only the global subscription keys themselves count; the standard keys (e.g. balance) do not.
+    global_keys = tuple(dict.fromkeys(_window_storage_key(key) for key in g_req + g_opt))
+    req = tuple(_window_storage_key(key) for key in req)
+    if len(set(req)) != len(req) or not set(req).issubset(global_keys):
+        return None
+    return req, tuple(key for key in global_keys if key not in req)
 
 def _lane_subscription_windows(raw, windows, spec):
     """Validate subscription windows against a lane spec; return the kept windows or None (fail closed)."""
     required, optional = spec
     if not isinstance(windows, dict) or not windows:
         return None
-    if any(key not in _window_allowed(required, optional) for key in windows):
+    if any(key not in required and key not in optional for key in windows):
         return None
-    if any(not _is_nonneg_finite_number(_window_value(raw, windows, key)) for key in required):
+    if any(not _is_nonneg_finite_number(windows.get(key)) for key in required):
         return None
     kept = {}
     for key, value in windows.items():
@@ -1477,7 +1483,7 @@ def _schema_view(raw, routing, readings_map):
     lane_spec = _lane_subscription_spec(raw.get("lane"), global_spec, readings_map) if global_spec else None
     if lane_spec is None:
         return raw
-    kept = {key: value for key, value in raw["windows"].items() if value is not None or key in lane_spec[0]}
+    kept = {key: value for key, value in raw["windows"].items() if value is not None or key not in lane_spec[1]}
     return dict(raw, windows=kept)
 
 def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=None):
@@ -1526,6 +1532,8 @@ def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=Non
         else:
             kept = windows
         eff_state = "unknown" if now_dt is not None and _reading_reset_stale(raw, now_dt) else raw["state"]
+        if not kept and eff_state != "exhausted":
+            return None
         readings.append(AccountReading(raw["lane"], raw["account"], raw["family"], raw["group"],
                                        raw["paid"], eff_state, tuple(sorted(kept.items()))))
     valid, invalid = _reading_violations(raw_list)
