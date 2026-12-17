@@ -36,7 +36,6 @@ import time
 import tokenize
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from workro import accel_probe
 from workro.scheduler_graph import GraphError, _shared_overlap, extract_shared_resources
 
 EXIT_OK = 0
@@ -637,76 +636,6 @@ def prepare_dependency_batch(
     return entries, deps
 
 
-def effective_batch_cap(
-    ready_roots: int,
-    active_cap: int,
-    safe_cloud_cap: Optional[int],
-    plane_readings: Optional[Sequence[Mapping[str, Any]]] = None,
-) -> int:
-    """Return the batch concurrency cap, raising it for excess ready roots when cloud capacity allows.
-
-    Reuses ``accel_probe``'s ``cloud_cap_below_ready_roots`` check per plane
-    reading: when ``ready_roots > active_cap`` and at least one zero-host-CPU
-    cloud plane reading is healthy with at least 50% remaining quota, returns
-    ``min(ready_roots, safe_cloud_cap)`` (never lowering ``active_cap``).
-    Unknown, empty-window, unhealthy, below-50%, or incomplete readings never
-    block a qualifying reading and never qualify by themselves. With no
-    qualifying readings available or any invalid cap input, returns
-    ``active_cap`` unchanged.
-    """
-    if (
-        plane_readings is None
-        or safe_cloud_cap is None
-        or not isinstance(plane_readings, Sequence)
-        or isinstance(plane_readings, (str, bytes, bytearray))
-    ):
-        return active_cap
-    tasks = {
-        "ready_roots": ready_roots,
-        "active_cloud_cap": active_cap,
-        "safe_cloud_cap": safe_cloud_cap,
-    }
-    for reading in plane_readings:
-        if not isinstance(reading, Mapping):
-            continue
-        state = reading.get("state")
-        if isinstance(state, str) and state.strip().lower() == "unknown":
-            continue
-        if "windows" in reading:
-            windows = reading["windows"]
-            if not isinstance(windows, Mapping) or not windows:
-                continue
-        snapshot = {
-            "tasks": tasks,
-            "planes": [reading],
-        }
-        for finding in accel_probe.probe(snapshot):
-            if (
-                finding.get("signal") == accel_probe.SIGNAL_CLOUD_CAP_UNDERUTILIZED
-                and finding.get("severity") == accel_probe.SEVERITY_WARN
-            ):
-                return max(active_cap, min(ready_roots, safe_cloud_cap))
-    return active_cap
-
-
-def _batch_cloud_cap_inputs(
-    state_dir_path: str,
-    config_dir_path: Path,
-) -> Tuple[Optional[int], Optional[int], Optional[List[Dict[str, Any]]]]:
-    """Read local active_cloud_cap, safe_cloud_cap, and plane readings for dependency-batch cap sizing."""
-    from workro import cli, ledger
-
-    try:
-        snapshot, _, _ = cli._build_accel_snapshot(state_dir_path, config_dir=str(config_dir_path))
-    except (OSError, ValueError, ledger.LedgerError):
-        return None, None, None
-    tasks = snapshot.get("tasks") if isinstance(snapshot, Mapping) else None
-    active_cloud_cap = tasks.get("active_cloud_cap") if isinstance(tasks, Mapping) else None
-    safe_cloud_cap = tasks.get("safe_cloud_cap") if isinstance(tasks, Mapping) else None
-    planes = snapshot.get("planes") if isinstance(snapshot, Mapping) else None
-    return active_cloud_cap, safe_cloud_cap, planes
-
-
 def drive_dependency_batch(pool: Any, worker: Any, entries: Mapping[str, Any], deps: Mapping[str, Sequence[str]], cap: int, history: Any, batch: str) -> bool:
     """Launch ready specs whose workers return an accepted tip or signal failure."""
     if cap < 1:
@@ -800,12 +729,6 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
     if dag:
         history = ledger.Ledger(sd)
         manifest_nodes = record_manifest_nodes(history, batch, entries, deps)
-        ready_roots = sum(1 for parents in deps.values() if not parents)
-        active_cloud_cap, safe_cloud_cap, plane_readings = _batch_cloud_cap_inputs(sd, cfg_dir)
-        active_cap = active_cloud_cap if type(active_cloud_cap) is int and active_cloud_cap >= 0 else worker_cap
-        raised_cap = effective_batch_cap(ready_roots, active_cap, safe_cloud_cap, plane_readings)
-        if raised_cap > active_cap:
-            worker_cap = raised_cap
 
     def worker(entry, upstream_tip=None):
         index, filename, spec = entry
