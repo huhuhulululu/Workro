@@ -77,29 +77,61 @@ _SLACK_APP_PREFIX = "xa" + "pp-"
 _GITLAB_PREFIX = "gl" + "pat-"
 _NPM_HF_PREFIXES = "|".join(("np" + "m", "h" + "f"))
 _PYPI_PREFIX = "py" + "pi-"
-_STRIPE_PREFIXES = "|".join(("p" + "k", "r" + "k"))
+_PROJECTED_ID_RE = re.compile(r"^redacted:[0-9a-f]{16}$")
+_STRIPE_PREFIXES = "|".join(("s" + "k", "p" + "k", "r" + "k"))
+_STRIPE_WHSEC_PREFIX = "wh" + "sec_"
 _SG_PREFIX = "S" + "G" + r"\."
 _JWT_PREFIX = "ey" + "J"
 _PEM_BEGIN = "-----" + "BEGIN "
 _PEM_END = "-----" + "END "
 
-_PATH_BODY = r"[^\s\"'`<>()\[\]{},;]*"
-_URL_RE = re.compile(
-    r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://" + _PATH_BODY
+_PATH_CHAR = r"[^\s\"'`<>()\[\]{},;]"
+_PATH_SEG_NO_SEP = r"[^\s\"'`<>()\[\]{},;/\\]+"
+_FINAL_EXT_CONT = (
+    r"(?:(?:[ ]+[^\s\"'`<>()\[\]{},;/\\.]+){0,2}[ ]+"
+    + _PATH_SEG_NO_SEP
+    + r"\.[A-Za-z0-9]{1,8}(?=$|[\s\"'`<>()\[\]{},;]))?"
 )
-_FILE_URI_RE = re.compile(r"(?i)\bfile://" + _PATH_BODY)
-_NON_FILE_URL_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9+.-])(?!file://)[A-Za-z][A-Za-z0-9+.-]*://" + _PATH_BODY
+_UNIX_PATH_TAIL = (
+    _PATH_CHAR
+    + r"*(?:(?:[ ]+"
+    + _PATH_SEG_NO_SEP
+    + r"){1,3}/"
+    + _PATH_CHAR
+    + r"*)*"
+    + _FINAL_EXT_CONT
 )
-_UNC_PATH_RE = re.compile(r"\\\\[A-Za-z0-9._-]+\\" + _PATH_BODY)
-_WIN_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]" + _PATH_BODY)
-_TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])~[A-Za-z0-9._-]*[\\/]" + _PATH_BODY)
-_UNIX_ABS_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9._~+/-])/(?!/)(?:"
-    r"(?:" + _UNIX_TOP_DIRS + r")(?:/" + _PATH_BODY + r")?(?![A-Za-z0-9._~+-])"
-    r"|(?:[A-Za-z0-9._~+-]+/)+" + _PATH_BODY + r")",
+_WIN_PATH_TAIL = (
+    _PATH_CHAR
+    + r"*(?:(?:[ ]+"
+    + _PATH_SEG_NO_SEP
+    + r"){1,3}[\\/]"
+    + _PATH_CHAR
+    + r"*)*"
+    + _FINAL_EXT_CONT
+)
+_URL_BODY = r"(?:[^\s\"'`<>()\[\]{},;]|\[[^\s\"'`<>()\[\]{},;]*\])*"
+
+_QUOTED_ABS_PATH_RE = re.compile(
+    r"([\"'])(?:"
+    r"file://[^\r\n\"']+"
+    r"|\\\\[A-Za-z0-9._-]+\\[^\r\n\"']*"
+    r"|//[A-Za-z0-9._-]+/[^\r\n\"']*"
+    r"|[A-Za-z]:[\\/][^\r\n\"']*"
+    r"|~[A-Za-z0-9._-]*[\\/][^\r\n\"']*"
+    r"|/[A-Za-z0-9._~+-][^\r\n\"']*"
+    r")\1",
     re.IGNORECASE,
 )
+_FILE_URI_RE = re.compile(r"(?i)(?<![A-Za-z])file://" + _WIN_PATH_TAIL)
+_URL_RE = re.compile(r"(?<![A-Za-z])[A-Za-z][A-Za-z0-9+.-]*://" + _URL_BODY)
+_NON_FILE_URL_RE = re.compile(
+    r"(?i)(?<![A-Za-z])(?!file://)[A-Za-z][A-Za-z0-9+.-]*://" + _URL_BODY
+)
+_UNC_PATH_RE = re.compile(r"\\\\[A-Za-z0-9._-]+\\" + _WIN_PATH_TAIL)
+_WIN_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]" + _WIN_PATH_TAIL)
+_TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9])~[A-Za-z0-9._-]*[\\/]" + _WIN_PATH_TAIL)
+_UNIX_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9~+/])/+[A-Za-z0-9._~+-]" + _UNIX_PATH_TAIL)
 _STANDALONE_ABS_PATH_RE = re.compile(
     r"^(?:"
     r"file://[^\s]+"
@@ -108,13 +140,6 @@ _STANDALONE_ABS_PATH_RE = re.compile(
     r"|~[A-Za-z0-9._-]*[\\/][^\s]*"
     r"|/[^\s]*"
     r")$",
-    re.IGNORECASE,
-)
-_ABS_PATH_RE = re.compile(
-    r"(?:^|[\s=:\"'(\[])(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9._-]+\\|~[^/\\\s]*[\\/]|file://|/(?:"
-    + _UNIX_TOP_DIRS
-    + r")/)"
-    r"|(?<![A-Za-z0-9._~+/-])/(?!/)(?:[A-Za-z0-9._~+-]+/)+[A-Za-z0-9._~+-]*",
     re.IGNORECASE,
 )
 
@@ -128,14 +153,40 @@ _PEM_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 
-_AUTH_HEADER_MULTI_RE = re.compile(
-    r"(?i)(\b(?:proxy-)?authorization\s*[:=]\s*(?:digest|aws4-hmac-sha256)\s+)[^\r\n]+"
+_AUTH_KNOWN_SINGLE_SCHEMES = frozenset(
+    {
+        "bearer",
+        "basic",
+        "token",
+        "negotiate",
+        "ntlm",
+        "apikey",
+        "api-key",
+        "api_key",
+        "key",
+        "bot",
+        "ssws",
+        "splunk",
+        "hmac",
+        "aws",
+        "dpop",
+        "vapid",
+    }
 )
-_AUTH_HEADER_RE = re.compile(
-    r"(?i)(\b(?:proxy-)?authorization\s*[:=]\s*(?:(?:bearer|basic|token|negotiate|ntlm)\s+)?)"
-    r"(?!(?:digest|aws4-hmac-sha256)\s+\[redacted\])"
-    r"[^\s,;\"'`<>()\[\]{}]+"
+_AUTH_KNOWN_MULTI_SCHEMES = frozenset(
+    {
+        "digest",
+        "aws4-hmac-sha256",
+        "oauth",
+        "signature",
+        "hoba",
+        "mutual",
+    }
 )
+_AUTH_HEADER_RE = re.compile(r"(?i)(\b(?:proxy-)?authorization\s*[:=]\s*)([^\r\n]+)")
+_AUTH_TOK_RE = re.compile(r"[^\s,;\"'`<>()\[\]{}]+")
+_AUTH_QUOTED_RE = re.compile(r"([\"'])[^\"'\r\n]+\1")
+_AUTH_PARAM_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*\s*=")
 _BEARER_RE = re.compile(r"((?i:\bbearer)\s+)[A-Za-z0-9._~+/=-]+")
 _BASIC_AUTH_RE = re.compile(
     r"((?i:\bbasic)\s+)(?=[A-Za-z0-9+/=]{6,})"
@@ -148,25 +199,61 @@ _TOKEN_SCHEME_RE = re.compile(
     r"|[A-Za-z0-9._~+/=-]*[a-z][A-Za-z0-9._~+/=-]*[A-Z])[A-Za-z0-9._~+/=-]*"
 )
 
-_CRED_NAME_CORE = (
-    r"(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|passphrase|pwd|"
-    r"private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|"
-    r"auth(?:orization)?|credential(?:s)?|cookie|session(?:[_-]?id)?|bearer)"
+_IDENT_ONLY_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{1,80}")
+_CAMEL_SPLIT_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+|\d+")
+_CRED_SINGLE_WORDS = frozenset(
+    {
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "passphrase",
+        "pwd",
+        "auth",
+        "authorization",
+        "credential",
+        "credentials",
+        "cookie",
+        "session",
+        "bearer",
+        "apikey",
+    }
 )
-_CRED_KEY_RE = re.compile(
-    r"(?i)(?:^|[._-])" + _CRED_NAME_CORE + r"(?:$|[._-])"
+_CRED_WORD_PAIRS = frozenset(
+    {
+        ("api", "key"),
+        ("private", "key"),
+        ("access", "key"),
+        ("signing", "key"),
+        ("encryption", "key"),
+        ("secret", "key"),
+        ("session", "id"),
+    }
 )
-_CRED_ASSIGN_NAME = (
-    r"(?:[A-Za-z0-9_.-]*[_-])?" + _CRED_NAME_CORE + r"(?:[_-][A-Za-z0-9_.-]+)?"
+_CRED_SUFFIXES = (
+    "apikey",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "passphrase",
+    "privatekey",
+    "accesskey",
+    "signingkey",
+    "encryptionkey",
+    "authorization",
+    "credential",
+    "credentials",
+    "cookie",
+    "bearer",
 )
+_HEADER_HANDLED_NAMES = frozenset({"authorization", "proxy-authorization", "cookie", "set-cookie"})
 _COOKIE_HEADER_RE = re.compile(r"(?i)(\b(?:set-)?cookie\s*:\s*)[^\r\n\"'`]+")
 _CRED_ASSIGN_QUOTED_RE = re.compile(
-    r"(?i)(\b" + _CRED_ASSIGN_NAME + r"\s*[:=]\s*)([\"'])[^\"'\r\n]+\2"
+    r"(\b([A-Za-z][A-Za-z0-9_.-]{1,80})\s*[:=]\s*)([\"'])([^\"'\r\n]+)\3"
 )
 _CRED_ASSIGN_UNQUOTED_RE = re.compile(
-    r"(?i)(\b" + _CRED_ASSIGN_NAME + r"\s*[:=]\s*)"
-    r"(?!(?:bearer|basic|token|digest|negotiate|ntlm|aws4-hmac-sha256)\s+\[redacted\])"
-    r"[^\s,;\"'`<>()\[\]{}]+"
+    r"(\b([A-Za-z][A-Za-z0-9_.-]{1,80})\s*[:=]\s*)([^\s,;\"'`<>()\[\]{}]+)"
 )
 
 _VENDOR_CRED_RE = re.compile(
@@ -180,6 +267,7 @@ _VENDOR_CRED_RE = re.compile(
     r"|(?<![A-Za-z0-9])(?:" + _NPM_HF_PREFIXES + r")_[A-Za-z0-9]{16,}"
     r"|(?<![A-Za-z0-9])" + re.escape(_PYPI_PREFIX) + r"[A-Za-z0-9_-]{16,}"
     r"|(?<![A-Za-z0-9])(?:" + _STRIPE_PREFIXES + r")_(?:live|test)_[A-Za-z0-9]{12,}"
+    r"|(?<![A-Za-z0-9])" + re.escape(_STRIPE_WHSEC_PREFIX) + r"[A-Za-z0-9]{12,}"
     r"|(?<![A-Za-z0-9])" + _SG_PREFIX + r"[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"
     r"|\b" + _JWT_PREFIX + r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?\b"
 )
@@ -201,16 +289,14 @@ _PRIVATE_IPV4_RE = re.compile(
     r")(?::\d{1,5}(?![0-9]))?(?![A-Za-z0-9.])"
 )
 _LONG_HEX_RE = re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{24,}(?![A-Za-z0-9])")
-_OPAQUE_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_+/-])[A-Za-z0-9_+/-]{24,}={0,2}(?![A-Za-z0-9_+/-=])")
-_CAMEL_CASE_RE = re.compile(r"(?:[A-Z][a-z]+[0-9]*|[A-Z][0-9]+){2,}|[a-z]+(?:[A-Z][a-z]+[0-9]*)+")
-_PATH_SEG_RE = re.compile(r"[a-z0-9._-]+|(?:[A-Z][a-z]+)+")
-_ENTROPY_THRESHOLD = 4.0
-
-_START_URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
-_START_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
-_START_AUTH_OR_CRED_RE = re.compile(
-    r"(?i)^(?:(?:proxy-)?authorization|(?:set-)?cookie|" + _CRED_ASSIGN_NAME + r")\s*:"
+_OPAQUE_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_+/-])[A-Za-z0-9_+/-]{22,}={0,2}(?![A-Za-z0-9_+/-=])")
+_CAMEL_CASE_RE = re.compile(
+    r"(?:[A-Z][a-z]{2,}[0-9]*){2,}|(?:[A-Z][a-z]+){2,}[0-9]*|[a-z]{2,}(?:[A-Z][a-z]+)+[0-9]*"
 )
+_CLEAN_WORD_RE = re.compile(
+    r"[a-z]+[0-9]*|[A-Z]+[0-9]*|[0-9]+|[A-Z][a-z]+[0-9]*|" + _CAMEL_CASE_RE.pattern
+)
+_ENTROPY_THRESHOLD = 4.0
 
 _ID_KEYS = frozenset({"node", "graph", "item_ref", "feature"})
 _EXPORT_DROPPED_KEYS = frozenset(
@@ -278,28 +364,39 @@ def _high_entropy(value: str) -> bool:
     return classes == 3 and entropy >= _ENTROPY_THRESHOLD
 
 
+def _is_clean_segmented_identifier(token: str) -> bool:
+    if "+" in token or "=" in token:
+        return False
+    if "/" not in token and "-" not in token and "_" not in token:
+        return bool(_CAMEL_CASE_RE.fullmatch(token))
+    parts = re.split(r"[/\-_]", token)
+    if any(not p for p in parts):
+        return False
+    return all(_CLEAN_WORD_RE.fullmatch(p) for p in parts)
+
+
 def _is_opaque_base64_or_entropy(token: str) -> bool:
-    if _CAMEL_CASE_RE.fullmatch(token):
+    if len(token) < 24:
         return False
     if re.fullmatch(r"[0-9a-fA-F]{24,}", token):
         return True
+    if _is_clean_segmented_identifier(token):
+        return False
     if _high_entropy(token):
         return True
     has_lower = any(c.islower() for c in token)
     has_upper = any(c.isupper() for c in token)
     has_digit = any(c.isdigit() for c in token)
     has_b64_sym = "+" in token or "/" in token
-    if token.endswith("=") and len(token) >= 24 and re.fullmatch(r"[A-Za-z0-9+/_-]{22,}={1,2}", token):
+    if token.endswith("=") and re.fullmatch(r"[A-Za-z0-9+/_-]{22,}={1,2}", token):
         return (has_lower + has_upper + has_digit + has_b64_sym) >= 2
-    if len(token) >= 32 and re.fullmatch(r"[A-Za-z0-9+/_-]{32,}", token):
-        if "/" in token:
-            if "+" not in token and all(_PATH_SEG_RE.fullmatch(seg) for seg in token.split("/")):
-                return False
-            return has_upper and has_lower and (has_digit or "+" in token)
-        if has_upper and has_lower and (has_digit or "+" in token):
-            return True
-        if has_upper and has_lower and "_" not in token and "-" not in token:
-            return True
+    if re.fullmatch(r"[A-Za-z0-9+/_-]{24,}", token):
+        if has_upper and has_lower:
+            if ("_" not in token and "-" not in token) or has_digit or "+" in token:
+                return True
+            entropy = -sum((count / len(token)) * math.log2(count / len(token)) for count in Counter(token).values())
+            if entropy >= 3.5:
+                return True
     return False
 
 
@@ -308,26 +405,128 @@ def _redact_opaque_match(match: re.Match) -> str:
     return _REDACTED if _is_opaque_base64_or_entropy(tok) else tok
 
 
+def _is_cred_identifier(ident: str) -> bool:
+    if not _IDENT_ONLY_RE.fullmatch(ident):
+        return False
+    words = [w.lower() for w in _CAMEL_SPLIT_RE.findall(ident)]
+    if not words:
+        return False
+    for idx, word in enumerate(words):
+        if word in _CRED_SINGLE_WORDS:
+            return True
+        if idx + 1 < len(words) and (word, words[idx + 1]) in _CRED_WORD_PAIRS:
+            return True
+        if len(word) >= 6 and word.endswith(_CRED_SUFFIXES):
+            return True
+    return False
+
+
+def _redact_auth_header(match: re.Match) -> str:
+    prefix = match.group(1)
+    rest = match.group(2)
+    if rest.startswith(_REDACTED):
+        tail = rest[len(_REDACTED):]
+        return prefix + _REDACTED + _AUTH_HEADER_RE.sub(_redact_auth_header, tail)
+    q_match = _AUTH_QUOTED_RE.match(rest)
+    if q_match is not None:
+        quote = q_match.group(1)
+        tail = rest[q_match.end():]
+        return f"{prefix}{quote}{_REDACTED}{quote}" + _AUTH_HEADER_RE.sub(_redact_auth_header, tail)
+    tok1_match = _AUTH_TOK_RE.match(rest)
+    if tok1_match is None:
+        return match.group(0)
+    tok1 = tok1_match.group(0)
+    after1 = rest[tok1_match.end():]
+    tok1_lower = tok1.lower()
+    ws_match = re.match(r"([ \t]+)", after1)
+    if tok1_lower in _AUTH_KNOWN_MULTI_SCHEMES:
+        if ws_match is None:
+            return match.group(0)
+        return f"{prefix}{tok1}{ws_match.group(1)}{_REDACTED}"
+    if tok1_lower in _AUTH_KNOWN_SINGLE_SCHEMES:
+        if ws_match is None:
+            return match.group(0)
+        ws = ws_match.group(1)
+        after_ws = after1[ws_match.end():]
+        if after_ws.startswith(_REDACTED):
+            tail = after_ws[len(_REDACTED):]
+            return f"{prefix}{tok1}{ws}{_REDACTED}" + _AUTH_HEADER_RE.sub(_redact_auth_header, tail)
+        q2 = _AUTH_QUOTED_RE.match(after_ws)
+        if q2 is not None:
+            quote = q2.group(1)
+            tail = after_ws[q2.end():]
+            return f"{prefix}{tok1}{ws}{quote}{_REDACTED}{quote}" + _AUTH_HEADER_RE.sub(_redact_auth_header, tail)
+        tok2_match = _AUTH_TOK_RE.match(after_ws)
+        if tok2_match is None:
+            return match.group(0)
+        tail = after_ws[tok2_match.end():]
+        return f"{prefix}{tok1}{ws}{_REDACTED}" + _AUTH_HEADER_RE.sub(_redact_auth_header, tail)
+    if ws_match is not None:
+        after_ws = after1[ws_match.end():]
+        if _AUTH_PARAM_RE.match(after_ws):
+            return f"{prefix}{_REDACTED}"
+        q2 = _AUTH_QUOTED_RE.match(after_ws)
+        if q2 is not None:
+            tail = after_ws[q2.end():]
+            return f"{prefix}{_REDACTED}" + _AUTH_HEADER_RE.sub(_redact_auth_header, tail)
+        tok2_match = _AUTH_TOK_RE.match(after_ws)
+        if tok2_match is not None:
+            tail = after_ws[tok2_match.end():]
+            return f"{prefix}{_REDACTED}" + _AUTH_HEADER_RE.sub(_redact_auth_header, tail)
+    return f"{prefix}{_REDACTED}" + _AUTH_HEADER_RE.sub(_redact_auth_header, after1)
+
+
+def _redact_cred_assign_quoted(match: re.Match) -> str:
+    ident = match.group(2)
+    if ident.lower() in _HEADER_HANDLED_NAMES or not _is_cred_identifier(ident):
+        return match.group(0)
+    return f"{match.group(1)}{match.group(3)}{_REDACTED}{match.group(3)}"
+
+
+def _redact_cred_assign_unquoted(match: re.Match) -> str:
+    ident = match.group(2)
+    if ident.lower() in _HEADER_HANDLED_NAMES or not _is_cred_identifier(ident):
+        return match.group(0)
+    return f"{match.group(1)}{_REDACTED}"
+
+
+def _redact_colon_bearing_secrets(text: str) -> str:
+    """Redact sensitive shapes that themselves contain colons (PEMs, paths, URLs, host/IP ports)."""
+    out = _PEM_BLOCK_RE.sub(_REDACTED, text)
+    out = _PEM_HEADER_RE.sub(_REDACTED, out)
+    out = _QUOTED_ABS_PATH_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}{m.group(1)}", out)
+    out = _FILE_URI_RE.sub(_REDACTED, out)
+    out = _URL_RE.sub(_REDACTED, out)
+    out = _UNC_PATH_RE.sub(_REDACTED, out)
+    out = _WIN_DRIVE_PATH_RE.sub(_REDACTED, out)
+    out = _TILDE_PATH_RE.sub(_REDACTED, out)
+    out = _UNIX_ABS_PATH_RE.sub(_REDACTED, out)
+    out = _PRIVATE_HOST_RE.sub(_REDACTED, out)
+    out = _PRIVATE_IPV4_RE.sub(_REDACTED, out)
+    return out
+
+
 def _redact_text(text: str) -> str:
     """Deterministically redact paths, URLs, credentials, and private identifiers in a string."""
     if not text:
         return text
     out = _PEM_BLOCK_RE.sub(_REDACTED, text)
     out = _PEM_HEADER_RE.sub(_REDACTED, out)
+    out = _QUOTED_ABS_PATH_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}{m.group(1)}", out)
+    out = _FILE_URI_RE.sub(_REDACTED, out)
     out = _URL_RE.sub(_REDACTED, out)
-    out = _AUTH_HEADER_MULTI_RE.sub(r"\1" + _REDACTED, out)
-    out = _AUTH_HEADER_RE.sub(r"\1" + _REDACTED, out)
+    out = _AUTH_HEADER_RE.sub(_redact_auth_header, out)
     out = _BEARER_RE.sub(r"\1" + _REDACTED, out)
     out = _BASIC_AUTH_RE.sub(r"\1" + _REDACTED, out)
     out = _TOKEN_SCHEME_RE.sub(r"\1" + _REDACTED, out)
     out = _COOKIE_HEADER_RE.sub(r"\1" + _REDACTED, out)
-    out = _CRED_ASSIGN_QUOTED_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}{m.group(2)}", out)
-    out = _CRED_ASSIGN_UNQUOTED_RE.sub(r"\1" + _REDACTED, out)
-    out = _VENDOR_CRED_RE.sub(_REDACTED, out)
     out = _UNC_PATH_RE.sub(_REDACTED, out)
     out = _WIN_DRIVE_PATH_RE.sub(_REDACTED, out)
     out = _TILDE_PATH_RE.sub(_REDACTED, out)
     out = _UNIX_ABS_PATH_RE.sub(_REDACTED, out)
+    out = _CRED_ASSIGN_QUOTED_RE.sub(_redact_cred_assign_quoted, out)
+    out = _CRED_ASSIGN_UNQUOTED_RE.sub(_redact_cred_assign_unquoted, out)
+    out = _VENDOR_CRED_RE.sub(_REDACTED, out)
     out = _EMAIL_RE.sub(_REDACTED, out)
     out = _PRIVATE_HOST_RE.sub(_REDACTED, out)
     out = _PRIVATE_IPV4_RE.sub(_REDACTED, out)
@@ -344,27 +543,20 @@ def _is_reason_key(key: Any) -> bool:
 
 
 def _is_cred_key(key: Any) -> bool:
-    return isinstance(key, str) and bool(_CRED_KEY_RE.search(key))
+    return isinstance(key, str) and _is_cred_identifier(key)
 
 
 def _redact_reason(value: str) -> str:
     """Keep only the stable code before a reason colon, then redact any remaining sensitive shapes."""
-    stripped = value.strip()
-    if not stripped:
+    if not value.strip():
         return value
-    if (
-        ":" in stripped
-        and not _START_URL_RE.match(stripped)
-        and not _START_WIN_DRIVE_RE.match(stripped)
-        and not stripped.upper().startswith(_PEM_BEGIN.upper())
-        and not _START_AUTH_OR_CRED_RE.match(stripped)
-    ):
-        prefix = stripped.split(":", 1)[0].strip()
-        if "\n" not in prefix and "\r" not in prefix:
-            if not prefix:
-                return _REDACTED
-            return _redact_text(prefix)
-    return _redact_text(value)
+    pre = _redact_colon_bearing_secrets(value)
+    if ":" in pre:
+        prefix = pre.split(":", 1)[0].strip()
+        if not prefix:
+            return _REDACTED
+        return _redact_text(prefix)
+    return _redact_text(pre)
 
 
 def _is_standalone_abs_path(value: Any) -> bool:
@@ -378,11 +570,20 @@ def _is_abs_filesystem_path(value: Any) -> bool:
         return False
     if text.startswith(("/", "\\")) or bool(_FILE_URI_RE.search(text)):
         return True
-    without_urls = _NON_FILE_URL_RE.sub(" ", text)
-    return bool(_ABS_PATH_RE.search(without_urls))
+    cleaned = _PEM_BLOCK_RE.sub(" ", text)
+    cleaned = _PEM_HEADER_RE.sub(" ", cleaned)
+    cleaned = _NON_FILE_URL_RE.sub(" ", cleaned)
+    return bool(
+        _UNC_PATH_RE.search(cleaned)
+        or _WIN_DRIVE_PATH_RE.search(cleaned)
+        or _TILDE_PATH_RE.search(cleaned)
+        or _UNIX_ABS_PATH_RE.search(cleaned)
+    )
 
 
 def _is_sensitive_export_id(value: str) -> bool:
+    if _PROJECTED_ID_RE.match(value):
+        return False
     # Lazy imports: exec_local_model imports this module at load time.
     from .exec_local_model import _LEDGER_SENSITIVE_PATTERNS
     from .vm_adapter import _EMBEDDED_CRED_URL_RE
@@ -639,9 +840,17 @@ def _read_verified_split_nodes(state_dir: str, handover_id: str, split_sha256: s
         return set(), set()
     if not isinstance(items, list):
         return set(), set()
-    cleaned_items = [_sanitize_event(item) for item in items if isinstance(item, dict)]
-    node_ids = {nid for item in cleaned_items for nid in (_non_empty_str(item.get("id")),) if nid}
-    graph_ids = {gid for item in cleaned_items for gid in (_non_empty_str(item.get("graph")),) if gid}
+    node_ids: Set[str] = set()
+    graph_ids: Set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_nid = _non_empty_str(item.get("id"))
+        if raw_nid is not None and not _is_abs_filesystem_path(raw_nid):
+            node_ids.add(_project_handover_id(raw_nid))
+        raw_gid = _non_empty_str(item.get("graph"))
+        if raw_gid is not None and not _is_abs_filesystem_path(raw_gid):
+            graph_ids.add(_project_handover_id(raw_gid))
     return node_ids, graph_ids
 
 
@@ -805,12 +1014,38 @@ def _repo_matches(handover: _HandoverRecord, event_repo: Optional[str]) -> bool:
     return handover.repo is None or event_repo is None or handover.repo == event_repo
 
 
+def _export_repo_key(raw_ev: Mapping[str, Any], ev: Mapping[str, Any]) -> Optional[str]:
+    """Return unredacted repo identity for internal matching only when the field survived sanitization."""
+    if _non_empty_str(ev.get("repo")) is None:
+        return None
+    return _non_empty_str(raw_ev.get("repo"))
+
+
+def _extract_raw_handover_id(
+    raw_ev: Mapping[str, Any],
+    node_val: Optional[str],
+    item_ref: Optional[str],
+    plain_graph: Optional[str],
+) -> Optional[str]:
+    if node_val is not None:
+        return _non_empty_str(raw_ev.get("node"))
+    if item_ref is not None:
+        raw_parsed = _try_parse_json_dict(raw_ev.get("graph"))
+        if raw_parsed is not None:
+            return _non_empty_str(raw_parsed.get("item_ref"))
+    if plain_graph is not None:
+        return _non_empty_str(raw_ev.get("graph"))
+    return None
+
+
 def _resolve_event_handover(
     ev: Mapping[str, Any],
     graph_to_hids: Mapping[str, Set[str]],
     node_to_hids: Mapping[str, Set[str]],
     feature_to_hids: Mapping[str, Set[str]],
     repo_pr_to_hids: Mapping[Tuple[str, int], Set[str]],
+    *,
+    event_repo: Optional[str] = None,
 ) -> Optional[str]:
     gid = _non_empty_str(ev.get("graph"))
     if gid in graph_to_hids:
@@ -822,7 +1057,8 @@ def _resolve_event_handover(
     if feat in feature_to_hids:
         return _unique_lookup(feature_to_hids, feat)
     if _is_merged_receipt_event(ev):
-        repo, pr_num = _non_empty_str(ev.get("repo")), _extract_pr_number(ev)
+        repo = event_repo if event_repo is not None else _non_empty_str(ev.get("repo"))
+        pr_num = _extract_pr_number(ev)
         if repo is not None and pr_num is not None:
             return _unique_lookup(repo_pr_to_hids, (repo, pr_num))
     return None
@@ -848,7 +1084,7 @@ def export(state_dir: Any = None) -> Dict[str, Any]:
         if hid is None:
             continue
         rec = handovers.setdefault(hid, _HandoverRecord(handover_id=hid))
-        repo = _non_empty_str(ev.get("repo"))
+        repo = _export_repo_key(raw_ev, ev)
         if repo is not None and rec.repo is None:
             rec.repo = repo
         ts = _parse_timestamp(ev.get("timestamp"))
@@ -858,8 +1094,9 @@ def export(state_dir: Any = None) -> Dict[str, Any]:
         rec.node_ids.add(hid)
         rec.features.update(x for x in (hid, _non_empty_str(ev.get("feature"))) if x)
         split_sha = _non_empty_str(raw_ev.get("split_sha256"))
-        if split_sha is not None:
-            split_nodes, split_graphs = _read_verified_split_nodes(resolved_dir, hid, split_sha)
+        raw_hid = _extract_raw_handover_id(raw_ev, node_val, item_ref, plain_graph)
+        if split_sha is not None and raw_hid is not None:
+            split_nodes, split_graphs = _read_verified_split_nodes(resolved_dir, raw_hid, split_sha)
             rec.node_ids.update(split_nodes)
             rec.graph_ids.update(split_graphs)
 
@@ -895,16 +1132,18 @@ def export(state_dir: Any = None) -> Dict[str, Any]:
                 feature_to_nodes.setdefault((hid, feat), set()).add(nid)
 
     repo_pr_to_hids: Dict[Tuple[str, int], Set[str]] = {}
-    for ev in events:
+    for raw_ev, ev in zip(raw_events, events):
         if not _is_pr_opened_event(ev):
             continue
-        hid = _resolve_event_handover(ev, graph_to_hids, node_to_hids, feature_to_hids, repo_pr_to_hids)
+        ev_repo = _export_repo_key(raw_ev, ev)
+        hid = _resolve_event_handover(
+            ev, graph_to_hids, node_to_hids, feature_to_hids, repo_pr_to_hids, event_repo=ev_repo
+        )
         pr_num = _extract_pr_number(ev)
         pr_ts = _parse_timestamp(ev.get("timestamp"))
         if hid is None or pr_num is None or pr_ts is None:
             continue
         rec = handovers[hid]
-        ev_repo = _non_empty_str(ev.get("repo"))
         eff_repo = ev_repo or rec.repo
         if eff_repo is not None and _repo_matches(rec, ev_repo) and (rec.handover_ts is None or pr_ts >= rec.handover_ts):
             prev = rec.opened_prs.get((eff_repo, pr_num))
@@ -912,15 +1151,17 @@ def export(state_dir: Any = None) -> Dict[str, Any]:
             repo_pr_to_hids.setdefault((eff_repo, pr_num), set()).add(hid)
 
     # Pass 2: replay events chronologically to collect timestamps and rework rounds.
-    for ev in events:
+    for raw_ev, ev in zip(raw_events, events):
         if ev.get("type") == "handover":
             continue
-        hid = _resolve_event_handover(ev, graph_to_hids, node_to_hids, feature_to_hids, repo_pr_to_hids)
+        ev_repo = _export_repo_key(raw_ev, ev)
+        hid = _resolve_event_handover(
+            ev, graph_to_hids, node_to_hids, feature_to_hids, repo_pr_to_hids, event_repo=ev_repo
+        )
         if hid is None:
             continue
         rec = handovers[hid]
         etype = ev.get("type")
-        ev_repo = _non_empty_str(ev.get("repo"))
 
         if _is_pr_opened_event(ev):
             ts = _parse_timestamp(ev.get("timestamp"))

@@ -565,6 +565,308 @@ class Sprint9ExportRedactionTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(summary_json), doc)
 
+    def test_reason_auth_prefix_and_multiline_strip_free_text_after_colon(self) -> None:
+        events = [
+            {
+                "type": "handover",
+                "node": "h-reason-edge",
+                "repo": "owner/repo-s9",
+                "reason": "auth_failed: synthetic tenant note",
+                "timestamp": "2026-12-17T01:00:00Z",
+            },
+            {
+                "type": "receipt",
+                "node": "h-reason-edge",
+                "attempt": 1,
+                "fence": 1,
+                "status": "failed",
+                "exit_code": 1,
+                "reason": "failed\ndetail: tenant-private-note",
+                "timestamp": "2026-12-17T01:01:00Z",
+            },
+            {
+                "type": "receipt",
+                "node": "h-reason-edge",
+                "attempt": 1,
+                "fence": 1,
+                "status": "failed",
+                "exit_code": 1,
+                "reason": "verify_failed:\ntenant-private-note",
+                "timestamp": "2026-12-17T01:02:00Z",
+            },
+        ]
+        sanitized, raw_text, _, summary_json = _export_both(events)
+        sanitized_json = json.dumps(sanitized, sort_keys=True)
+        for secret in ("synthetic tenant note", "tenant-private-note"):
+            self.assertIn(secret, raw_text)
+            self.assertNotIn(secret, sanitized_json)
+            self.assertNotIn(secret, summary_json)
+        self.assertEqual(sanitized[0]["reason"], "auth_failed")
+        self.assertEqual(sanitized[1]["reason"], "failed\ndetail")
+        self.assertEqual(sanitized[2]["reason"], "verify_failed")
+        for ev in sanitized:
+            self.assertEqual(_sanitize_event(ev), ev)
+
+    def test_unix_root_level_prefixed_forward_unc_and_spaced_paths_redacted(self) -> None:
+        home_docs = macos_home_path("synth-op", "My Documents", "secret.txt")
+        home_notes = macos_home_path("synth-op", "My Documents", "notes.txt")
+        home_cache = macos_home_path("synth-op", "secret.txt")
+        win_quoted = 'opened "C:\\Program Files\\Tenant\\private.txt" ok'
+        win_reason = "C:\\Program Files\\secret\\key.txt"
+        unc_spaced = "\\\\fileserver\\share name\\secret.dat"
+        tilde_spaced = "~/Library/Application Support/secret.env"
+        file_uri_spaced = f"file://{home_docs}"
+        fwd_unc = "//fileserver/private-share/secret.dat"
+
+        receipt_ev: Dict[str, Any] = {
+            "type": "receipt",
+            "node": "h-path-edge",
+            "attempt": 1,
+            "fence": 1,
+            "status": "completed",
+            "exit_code": 0,
+            "note": f"see {home_docs} now",
+            "reason": win_reason,
+            "log": f"mounted {unc_spaced} ok",
+            "cfg": tilde_spaced,
+            "uri": file_uri_spaced,
+            "quoted": win_quoted,
+            "root_note": "read /tenant.txt ok",
+            "cache_note": f"cache_{home_cache}",
+            "fwd_unc_note": f"mounted {fwd_unc} ok",
+            home_notes: "stable",
+            "timestamp": "2026-12-17T01:05:00Z",
+        }
+        events = [
+            {
+                "type": "handover",
+                "node": "h-path-edge",
+                "repo": "owner/repo-s9",
+                "timestamp": "2026-12-17T01:00:00Z",
+            },
+            receipt_ev,
+        ]
+        sanitized, raw_text, _, summary_json = _export_both(events)
+        sanitized_json = json.dumps(sanitized, sort_keys=True)
+        for secret in (
+            "Documents/secret.txt",
+            "Documents/notes.txt",
+            "Files\\secret\\key.txt",
+            "Files\\Tenant\\private.txt",
+            "name\\secret.dat",
+            "Support/secret.env",
+            "/tenant.txt",
+            home_cache,
+            fwd_unc,
+        ):
+            json_secret = json.dumps(secret)[1:-1]
+            self.assertIn(json_secret, raw_text)
+            self.assertNotIn(json_secret, sanitized_json)
+            self.assertNotIn(json_secret, summary_json)
+
+        clean_rcpt = sanitized[1]
+        self.assertEqual(clean_rcpt["note"], "see [redacted] now")
+        self.assertEqual(clean_rcpt["reason"], "[redacted]")
+        self.assertEqual(clean_rcpt["log"], "mounted [redacted] ok")
+        self.assertEqual(clean_rcpt["cfg"], "[redacted]")
+        self.assertEqual(clean_rcpt["uri"], "[redacted]")
+        self.assertEqual(clean_rcpt["quoted"], 'opened "[redacted]" ok')
+        self.assertEqual(clean_rcpt["root_note"], "read [redacted] ok")
+        self.assertEqual(clean_rcpt["cache_note"], "cache_[redacted]")
+        self.assertEqual(clean_rcpt["fwd_unc_note"], "mounted [redacted] ok")
+        self.assertEqual(clean_rcpt["[redacted]"], "stable")
+        self.assertEqual(_sanitize_event(clean_rcpt), clean_rcpt)
+
+        # Prefixed/embedded absolute paths in handover nodes must never be published in handover_id.
+        leaky_nodes = [
+            ("root_prose", "read /tenant.txt ok", "/tenant.txt"),
+            ("dash_etc", "id-/etc/shadow", "/etc/shadow"),
+            ("dash_tmp", "id-/tmp/workro-secret/trace.log", "/tmp/workro-secret/trace.log"),
+            ("under_opt", "id_/opt/private-org/secret.sh", "/opt/private-org/secret.sh"),
+            ("dot_opt", "id./opt/private-org/secret.sh", "/opt/private-org/secret.sh"),
+            ("fwd_unc_node", f"note {fwd_unc}", fwd_unc),
+        ]
+        for label, bad_node, secret in leaky_nodes:
+            with self.subTest(bad_node_kind=label):
+                node_events = [
+                    {
+                        "type": "handover",
+                        "node": bad_node,
+                        "repo": "owner/repo-s9",
+                        "timestamp": "2026-12-17T01:00:00Z",
+                    }
+                ]
+                node_sanitized, node_raw, _, node_summary = _export_both(node_events)
+                self.assertIn(secret, node_raw)
+                self.assertNotIn(secret, json.dumps(node_sanitized, sort_keys=True))
+                self.assertNotIn(secret, node_summary)
+
+    def test_ipv6_url_and_punctuated_url_schemes_redacted(self) -> None:
+        ipv6_url = "https://[2001:db8::1]/tenant-secret"
+        dash_url = "-https://secret.example/repo.git"
+        prose_dash_url = "see -https://secret.example/private.git"
+        events = [
+            {
+                "type": "handover",
+                "node": dash_url,
+                "repo": "owner/repo-s9",
+                "timestamp": "2026-12-17T01:00:00Z",
+            },
+            {
+                "type": "handover",
+                "node": prose_dash_url,
+                "repo": "owner/repo-s9",
+                "timestamp": "2026-12-17T01:00:00Z",
+            },
+            {
+                "type": "receipt",
+                "node": dash_url,
+                "attempt": 1,
+                "fence": 1,
+                "status": "completed",
+                "exit_code": 0,
+                "note": f"hit {ipv6_url} ok",
+                "meta": {ipv6_url: "stable-ipv6"},
+                "timestamp": "2026-12-17T01:05:00Z",
+            },
+        ]
+        sanitized, raw_text, doc, summary_json = _export_both(events)
+        sanitized_json = json.dumps(sanitized, sort_keys=True)
+        for secret in ("[2001:db8::1]", "tenant-secret", "secret.example/repo.git", "secret.example/private.git"):
+            self.assertIn(secret, raw_text)
+            self.assertNotIn(secret, sanitized_json)
+            self.assertNotIn(secret, summary_json)
+        self.assertEqual(sanitized[2]["note"], "hit [redacted] ok")
+        self.assertEqual(sanitized[2]["meta"], {"[redacted]": "stable-ipv6"})
+        expected_ids = sorted(
+            "redacted:" + hashlib.sha256(hid.encode("utf-8")).hexdigest()[:16]
+            for hid in (dash_url, prose_dash_url)
+        )
+        self.assertEqual([row["handover_id"] for row in doc["handovers"]], expected_ids)
+
+    def test_custom_auth_scheme_camelcase_cred_stripe_sk_and_short_or_slash_base64(self) -> None:
+        stripe_sk = "sk" + "_test_" + ("ZqRT" * 6)
+        b64_slash_40 = base64.b64encode(hashlib.sha256(b"2622").digest()[:30]).decode("ascii")
+        b64_24_unpadded = base64.b64encode(b"s9-export-secret!!").decode("ascii")
+        b64_24_padded = base64.b64encode(b"s9-export-secret!").decode("ascii")
+        b64_24_pad2 = base64.b64encode(b"s9-export-secret").decode("ascii")
+        camel_key = "client" + "Secret"
+
+        cases = [
+            ("auth_apikey", "Authorization: ApiKey synth-private", "synth-private", "Authorization: ApiKey [redacted]"),
+            ("auth_custom", "Authorization: CustomScheme synth-private", "synth-private", "Authorization: [redacted]"),
+            ("camel_assign", f"{camel_key}=synth-private", "synth-private", f"{camel_key}=[redacted]"),
+            ("stripe_sk", stripe_sk, stripe_sk, "[redacted]"),
+            ("b64_slash_40", b64_slash_40, b64_slash_40, "[redacted]"),
+            ("b64_24_unpadded", b64_24_unpadded, b64_24_unpadded, "[redacted]"),
+            ("b64_24_padded", f"tok {b64_24_padded} ok", b64_24_padded, "tok [redacted] ok"),
+            ("b64_24_pad2", f"tok {b64_24_pad2} ok", b64_24_pad2, "tok [redacted] ok"),
+        ]
+        for label, probe, secret, expected_note in cases:
+            with self.subTest(case=label):
+                events = _merged_events(probe, pr_number=40, extra_receipt={"note": probe, camel_key: "synth-json-val"})
+                sanitized, raw_text, doc, summary_json = _export_both(events)
+                sanitized_json = json.dumps(sanitized, sort_keys=True)
+                self.assertIn(secret, raw_text)
+                self.assertNotIn(secret, sanitized_json)
+                self.assertNotIn(secret, summary_json)
+                self.assertNotIn("synth-json-val", sanitized_json)
+                self.assertEqual(sanitized[1]["note"], expected_note)
+                self.assertEqual(sanitized[1][camel_key], "[redacted]")
+                expected_id = "redacted:" + hashlib.sha256(probe.encode("utf-8")).hexdigest()[:16]
+                self.assertEqual(doc["handovers"][0]["handover_id"], expected_id)
+                self.assertEqual(doc["handovers"][0]["status"], "merged")
+                for ev in sanitized:
+                    self.assertEqual(_sanitize_event(ev), ev)
+
+    def test_merge_verification_requires_matching_repo_even_when_repo_is_redacted(self) -> None:
+        repo_release = "ExampleOrg" + "/" + "Project2026" + "-production-release"
+        repo_staging = "ExampleOrg" + "/" + "Project2026" + "-production-staging"
+        for label, open_repo, merge_repo in (
+            ("pascal_slug", repo_release, repo_staging),
+            ("url_repo", "https://git.example/org/release.git", "https://git.example/org/staging.git"),
+        ):
+            with self.subTest(repo_kind=label):
+                events = [
+                    {"type": "handover", "node": "h-repo-check", "repo": open_repo, "timestamp": 100},
+                    {"type": "pr_opened", "node": "h-repo-check", "repo": open_repo, "pr_number": 1, "timestamp": 110},
+                    {"type": "merge", "repo": merge_repo, "pr_number": 1, "status": "merged", "exit_code": 0, "timestamp": 120},
+                ]
+                _, _, doc, _ = _export_both(events)
+                self.assertEqual(doc["handovers"][0]["status"], "unverified")
+                self.assertIsNone(doc["handovers"][0]["merge_time"])
+                self.assertIsNone(doc["handovers"][0]["elapsed_handover_to_merge_s"])
+
+                matching_events = [
+                    {"type": "handover", "node": "h-repo-check", "repo": open_repo, "timestamp": 100},
+                    {"type": "pr_opened", "node": "h-repo-check", "repo": open_repo, "pr_number": 1, "timestamp": 110},
+                    {"type": "merge", "repo": open_repo, "pr_number": 1, "status": "merged", "exit_code": 0, "timestamp": 120},
+                ]
+                _, _, match_doc, _ = _export_both(matching_events)
+                self.assertEqual(match_doc["handovers"][0]["status"], "merged")
+                self.assertEqual(match_doc["handovers"][0]["elapsed_handover_to_merge_s"], 20.0)
+
+    def test_verified_split_membership_preserved_for_redacted_parent_and_child_ids(self) -> None:
+        parent_hex = "a" * 32
+        child_hex = "b" * 32
+        cases = [
+            ("redacted_parent", parent_hex, "n-alpha", "redacted:" + hashlib.sha256(parent_hex.encode("utf-8")).hexdigest()[:16], parent_hex),
+            ("redacted_child", "item-split", child_hex, "item-split", child_hex),
+            ("redacted_both", parent_hex, child_hex, "redacted:" + hashlib.sha256(parent_hex.encode("utf-8")).hexdigest()[:16], parent_hex),
+        ]
+        for label, parent_id, child_id, expected_hid, forbidden in cases:
+            with self.subTest(split_case=label), tempfile.TemporaryDirectory() as raw_dir:
+                state_dir = os.path.realpath(raw_dir)
+                split_payload = json.dumps([{"id": child_id, "type": "implement"}], separators=(",", ":")).encode("utf-8")
+                split_sha = hashlib.sha256(split_payload).hexdigest()
+                split_dir = os.path.join(state_dir, "handover-splits")
+                os.makedirs(split_dir, exist_ok=True)
+                split_file = os.path.join(split_dir, hashlib.sha256(parent_id.encode("utf-8")).hexdigest() + ".json")
+                with open(split_file, "wb") as fh:
+                    fh.write(split_payload)
+
+                _write_raw_ledger(
+                    state_dir,
+                    [
+                        {
+                            "type": "handover",
+                            "node": parent_id,
+                            "repo": "owner/repo-s9",
+                            "split_sha256": split_sha,
+                            "timestamp": 100,
+                        },
+                        {
+                            "type": "pr_opened",
+                            "node": child_id,
+                            "repo": "owner/repo-s9",
+                            "pr_number": 1,
+                            "status": "opened",
+                            "timestamp": 110,
+                        },
+                        {
+                            "type": "merge",
+                            "node": child_id,
+                            "repo": "owner/repo-s9",
+                            "pr_number": 1,
+                            "status": "merged",
+                            "exit_code": 0,
+                            "timestamp": 120,
+                        },
+                    ],
+                )
+                _, sanitized = _read_ledger_events(state_dir)
+                doc = export(state_dir)
+                summary_json = export_json(state_dir)
+
+                self.assertNotIn(forbidden, json.dumps(sanitized, sort_keys=True))
+                self.assertNotIn(forbidden, summary_json)
+                self.assertEqual(doc["summary"], {"merged": 1, "total": 1, "unverified": 0})
+                row = doc["handovers"][0]
+                self.assertEqual(row["handover_id"], expected_hid)
+                self.assertEqual(row["status"], "merged")
+                self.assertIsNotNone(row["pr_open_time"])
+                self.assertEqual(row["elapsed_handover_to_merge_s"], 20.0)
+
 
 if __name__ == "__main__":
     unittest.main()
