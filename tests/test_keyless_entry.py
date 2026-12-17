@@ -2387,5 +2387,176 @@ class KeylessEntryTests(unittest.TestCase):
             self.assertEqual(adapter.release(lease).status, "released")
 
 
+# Prelude that simulates a Python whose tarfile module lacks data_filter (for example 3.9.6).
+_NO_DATA_FILTER_PRELUDE = (
+    "import tarfile\n"
+    "if hasattr(tarfile, 'data_filter'):\n"
+    "    del tarfile.data_filter\n"
+    "assert not hasattr(tarfile, 'data_filter')\n"
+)
+
+# Plants a symlink inside the fresh extraction dir so a member resolves outside it.
+_PLANT_ESCAPE_SYMLINK_PRELUDE = (
+    "import os\n"
+    "_real_makedirs = os.makedirs\n"
+    "def _planting_makedirs(path, *a, **kw):\n"
+    "    _real_makedirs(path, *a, **kw)\n"
+    "    if os.path.basename(path) == 'work' and not os.path.lexists(os.path.join(path, 'link')):\n"
+    "        os.symlink(os.environ['WORKRO_TEST_OUTSIDE'], os.path.join(path, 'link'))\n"
+    "os.makedirs = _planting_makedirs\n"
+)
+
+# Records the extract call instead of extracting, so the data-filter branch is checked on any Python.
+_RECORD_DATA_FILTER_PRELUDE = (
+    "import sys, tarfile\n"
+    "if not hasattr(tarfile, 'data_filter'):\n"
+    "    tarfile.data_filter = lambda member, dest_path: member\n"
+    "def _record_extract(self, member, path='', **kw):\n"
+    "    sys.stderr.write('extract filter=%r\\n' % (kw.get('filter'),))\n"
+    "tarfile.TarFile.extract = _record_extract\n"
+)
+
+
+class RemoteExtractFallbackTests(unittest.TestCase):
+    """Run the remote extract snippet locally, through its fallback path when data_filter is absent."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("workro_keyless_entry_fallback_mod", str(SHIM_PATH))
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        self.snippet = mod._REMOTE_EXTRACT_AND_RUN_PY
+        self._tmp = config_test_dir()
+        self.root = Path(self._tmp.__enter__())
+        self.addCleanup(self._tmp.__exit__, None, None, None)
+        self.vm_tmp = self.root / "vm-tmp"
+        self.vm_tmp.mkdir()
+        self.outside = self.root / "outside"
+        self.outside.mkdir()
+        self.suite_marker = self.root / "suite-ran"
+
+    def _run_snippet(self, tar_path: Path, suite_cmd: str, *, prelude: str = _NO_DATA_FILTER_PRELUDE):
+        env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "TMPDIR": str(self.vm_tmp),
+            "WORKRO_TEST_OUTSIDE": str(self.outside),
+        }
+        return subprocess.run(
+            [sys.executable, "-c", prelude + self.snippet, str(tar_path), suite_cmd],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+
+    def _assert_rejected(self, tar_path: Path, *, message: str = "unsafe tar member"):
+        proc = self._run_snippet(tar_path, f"touch {self.suite_marker}")
+        self.assertEqual(proc.returncode, 125, proc.stderr)
+        self.assertIn(message, proc.stderr)
+        self.assertFalse(self.suite_marker.exists(), "suite must not run after a rejected member")
+        self.assertEqual(list(self.vm_tmp.iterdir()), [], "extraction root must be removed")
+        self.assertFalse(tar_path.exists(), "pushed tarball must be removed")
+        self.assertEqual(list(self.outside.iterdir()), [], "nothing may be written outside the extraction dir")
+
+    def _special_member(self, name: str, kind: bytes, **attrs) -> tarfile.TarInfo:
+        info = tarfile.TarInfo(name=name)
+        info.type = kind
+        info.mode = 0o644
+        for key, value in attrs.items():
+            setattr(info, key, value)
+        return info
+
+    def test_fallback_success_extracts_files_and_directories(self):
+        tar_path = _make_tarball(self.root / "ok.tar", {"top.txt": b"top\n", "sub/nested.txt": b"payload\n"})
+        proc = self._run_snippet(tar_path, "cat top.txt sub/nested.txt && test -d sub")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "top\npayload\n")
+        self.assertEqual(list(self.vm_tmp.iterdir()), [])
+        self.assertFalse(tar_path.exists())
+
+    def test_fallback_strips_setuid_setgid_sticky_and_group_world_write(self):
+        tar_path = self.root / "modes.tar"
+        with tarfile.open(tar_path, "w") as tf:
+            dir_info = tarfile.TarInfo(name="dir")
+            dir_info.type = tarfile.DIRTYPE
+            dir_info.mode = 0o7777
+            tf.addfile(dir_info)
+            for name, mode in (("dir/all.bin", 0o7777), ("open.txt", 0o666), ("none.txt", 0o000),
+                               ("suid.bin", 0o4755), ("sgid.bin", 0o2755), ("sticky.txt", 0o1644)):
+                info = tarfile.TarInfo(name=name)
+                info.size = 1
+                info.mode = mode
+                tf.addfile(info, io.BytesIO(b"x"))
+        names = ["dir", "dir/all.bin", "open.txt", "none.txt", "suid.bin", "sgid.bin", "sticky.txt"]
+        proc = self._run_snippet(tar_path, "ls -ld " + " ".join(names))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        observed = {line.split()[-1]: line.split()[0][:10] for line in proc.stdout.splitlines()}
+        self.assertEqual(observed, {
+            "dir": "drwxr-xr-x",
+            "dir/all.bin": "-rwxr-xr-x",
+            "open.txt": "-rw-r--r--",
+            "none.txt": "-rw-------",
+            "suid.bin": "-rwxr-xr-x",
+            "sgid.bin": "-rwxr-xr-x",
+            "sticky.txt": "-rw-r--r--",
+        })
+
+    def test_fallback_rejects_absolute_names(self):
+        target = self.outside / "abs.txt"
+        info = tarfile.TarInfo(name=str(target))
+        info.size = 1
+        self._assert_rejected(_make_tarball(self.root / "abs.tar", {}, extra_members=[(info, b"x")]))
+
+    def test_fallback_rejects_dotdot_components(self):
+        for idx, name in enumerate(("../escape.txt", "sub/../../escape.txt", "sub/..", "a/../b.txt")):
+            with self.subTest(name=name):
+                tar_path = _make_tarball(self.root / f"dotdot-{idx}.tar", {"ok.txt": b"ok\n", name: b"x"})
+                self._assert_rejected(tar_path)
+                self.assertFalse((self.root / "escape.txt").exists())
+
+    def test_fallback_rejects_symlinks(self):
+        info = self._special_member("link", tarfile.SYMTYPE, linkname=str(self.outside))
+        self._assert_rejected(_make_tarball(self.root / "sym.tar", {"ok.txt": b"ok\n"}, extra_members=[(info, None)]))
+
+    def test_fallback_rejects_hardlinks(self):
+        info = self._special_member("hard", tarfile.LNKTYPE, linkname="ok.txt")
+        self._assert_rejected(_make_tarball(self.root / "hard.tar", {"ok.txt": b"ok\n"}, extra_members=[(info, None)]))
+
+    def test_fallback_rejects_devices(self):
+        for kind in (tarfile.CHRTYPE, tarfile.BLKTYPE):
+            with self.subTest(kind=kind):
+                info = self._special_member("dev", kind, devmajor=1, devminor=3)
+                self._assert_rejected(_make_tarball(self.root / f"dev-{kind.decode()}.tar", {}, extra_members=[(info, None)]))
+
+    def test_fallback_rejects_fifos(self):
+        info = self._special_member("pipe", tarfile.FIFOTYPE)
+        self._assert_rejected(_make_tarball(self.root / "fifo.tar", {}, extra_members=[(info, None)]))
+
+    def test_fallback_rejects_resolved_destination_outside_extraction_dir(self):
+        tar_path = _make_tarball(self.root / "resolved.tar", {"link/evil.txt": b"pwned\n"})
+        proc = self._run_snippet(tar_path, f"touch {self.suite_marker}",
+                                 prelude=_NO_DATA_FILTER_PRELUDE + _PLANT_ESCAPE_SYMLINK_PRELUDE)
+        self.assertEqual(proc.returncode, 125, proc.stderr)
+        self.assertIn("unsafe tar member", proc.stderr)
+        self.assertFalse(self.suite_marker.exists())
+        self.assertEqual(list(self.outside.iterdir()), [])
+        self.assertEqual(list(self.vm_tmp.iterdir()), [])
+
+    def test_fallback_keeps_member_count_and_byte_limits(self):
+        self.assertIn("count > 50000", self.snippet)
+        self.assertIn("total > 1073741824", self.snippet)
+        big = tarfile.TarInfo(name="big.bin")
+        big.size = 1073741825
+        raw = io.BytesIO()
+        raw.write(big.tobuf(tarfile.DEFAULT_FORMAT, tarfile.ENCODING, "surrogateescape"))
+        raw.write(b"\0" * 1024)
+        tar_path = self.root / "big.tar"
+        tar_path.write_bytes(raw.getvalue())
+        self._assert_rejected(tar_path, message="tar size limit exceeded")
+
+    def test_data_filter_path_is_used_unchanged_when_available(self):
+        tar_path = _make_tarball(self.root / "filtered.tar", {"ok.txt": b"ok\n"})
+        proc = self._run_snippet(tar_path, "true", prelude=_RECORD_DATA_FILTER_PRELUDE)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "extract filter='data'\n")
+
+
 if __name__ == "__main__":
     unittest.main()
