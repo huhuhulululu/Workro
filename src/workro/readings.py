@@ -1567,6 +1567,13 @@ def _finite_nonneg(val: Any) -> Optional[float]:
     return number
 
 
+def _finite_negative(val: Any) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    number = float(val)
+    return number == number and number != float("-inf") and number < 0
+
+
 def _gateway_number(row: Mapping[str, Any], key: Optional[str]) -> Optional[Any]:
     if key == "balance":
         return _finite_nonneg(row.get("balance"))
@@ -1690,6 +1697,10 @@ def _accounts_from_gateway_snapshot(
             reset = gateway_snapshot.parse_time(row.get("resets_at"))
             if reset is not None:
                 bucket["resets"].append(reset)
+            if (key == "balance" and bucket["meta"]["paid"] is True and _finite_negative(row.get("balance"))
+                    and _is_fresh_at(read_at, now_dt, freshness_s)):
+                # Only a fresh negative balance is a known fact; an untimed or stale one stays unknown.
+                bucket["negative_balance"] = True
             number = _gateway_number(row, key)
             if number is None:
                 continue
@@ -1711,6 +1722,9 @@ def _accounts_from_gateway_snapshot(
                 nonpositive = True
         # A missing, untimed, or stale required reading stays unknown and cannot borrow another account's clock.
         state = "unknown" if bucket["blocked"] or not req_ok else ("exhausted" if nonpositive else "enough")
+        if bucket.get("negative_balance"):
+            # A finite negative paid balance is a known fact: the row is exhausted and never routable.
+            state, windows = "exhausted", {}
         built = _make_account(
             lane=lane, account=account, state=state, family=bucket["family"], group=group,
             paid=bucket["meta"]["paid"], windows=windows,

@@ -17,7 +17,7 @@ from .policy import (ConfigFileError, default_catalog_path, load_json_config, lo
                      validate_routing_catalog, _entry_explicitly_allows_egress)
 from .scheduler import _resolve_claimed_and_model
 from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, parse_qualified_launch_model, strict_reading_token, valid_launch_model
-from .readings import restrict_lane_accounts
+from .readings import LANE_META, restrict_lane_accounts
 from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, WORK_KINDS,
                      GROUPS, MEMBERS, PAID_REGISTER, WINDOWS, ACCOUNT, LANE, LANES,
                      STAGE, ROUTING, RATING, RISK_EFFORT, NODE, STAGE_CONFIG, REPO_POLICY,
@@ -1387,6 +1387,43 @@ def _lane_subscription_windows(raw, windows, spec):
         kept[key] = value
     return kept or None
 
+def _builtin_paid_lane(lane):
+    meta = LANE_META.get(lane) if type(lane) is str else None
+    return meta is not None and meta[2] is True
+
+def _declared_paid_lane(lane, readings_map):
+    """True when ``lane`` is a paid reading source for a valid readings map.
+
+    That is a lanes entry with ``paid: true``, or a providers entry for that lane whose ``paid`` is not false
+    (providers default to paid, as in the readings loader), or a built-in paid lane of readings.LANE_META
+    (openai, anthropic, gemini) whose lanes entry does not set ``paid: false``. The capacity_unavailable
+    marker is not consulted.
+    """
+    if _norm_str(lane) is None or not isinstance(readings_map, dict) or readings_map.get("valid") is not True:
+        return False
+    lanes = readings_map.get("lanes")
+    entry = lanes.get(lane) if isinstance(lanes, dict) else None
+    if isinstance(entry, dict) and entry.get("paid") is True:
+        return True
+    if _builtin_paid_lane(lane) and not (isinstance(entry, dict) and entry.get("paid") is False):
+        return True
+    providers = readings_map.get("providers")
+    return isinstance(providers, dict) and any(
+        isinstance(spec, dict) and spec.get("lane", name) == lane and spec.get("paid", True) is True
+        for name, spec in providers.items())
+
+def _unknown_empty_reading(raw, windows, readings_map=None):
+    """A schema-valid row with state unknown and windows exactly {}: kept as an unroutable reading.
+
+    Subscription rows qualify as is. A paid row qualifies when the readings map declares its lane a paid
+    reading source; an undeclared paid lane with no windows stays malformed (s9-parse-accounts-live).
+    """
+    if not (isinstance(raw, dict) and raw.get("state") == "unknown" and type(windows) is dict and not windows):
+        return False
+    if raw.get("paid") is False:
+        return True
+    return raw.get("paid") is True and _declared_paid_lane(raw.get("lane"), readings_map)
+
 def _exhausted_empty_paid(raw, windows, required):
     return raw.get("paid") is True and raw.get("state") == "exhausted" and not required and type(windows) is dict and not windows
 
@@ -1519,7 +1556,11 @@ def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=Non
                 or not _valid_family(raw.get("family")) or not _is_exact_bool(raw.get("paid"))
                 or raw.get("state") not in ("enough", "exhausted", "unknown")):
             return None
-        if lane_spec is not None:
+        if _unknown_empty_reading(raw, windows, readings_map):
+            # A reading that reports state unknown with exactly empty windows is a known non-fact: keep it
+            # as an unroutable reading instead of voiding the whole list (it is never "enough").
+            kept = {}
+        elif lane_spec is not None:
             kept = _lane_subscription_windows(raw, windows, lane_spec)
             if kept is None:
                 return None
@@ -1533,7 +1574,7 @@ def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=Non
         else:
             kept = windows
         eff_state = "unknown" if now_dt is not None and _reading_reset_stale(raw, now_dt) else raw["state"]
-        if not kept and eff_state != "exhausted":
+        if not kept and eff_state != "exhausted" and not _unknown_empty_reading(raw, windows, readings_map):
             return None
         readings.append(AccountReading(raw["lane"], raw["account"], raw["family"], raw["group"],
                                        raw["paid"], eff_state, tuple(sorted(kept.items()))))
@@ -1622,7 +1663,9 @@ def may_choose_paid(account, accounts, members, paid_register, windows_spec, gro
     if any( _norm_str(item.lane) is None or _norm_str(item.account) is None
         or _norm_str(item.group) is None or not _valid_family(item.family)
         or not _is_exact_bool(item.paid) or item.state not in ("enough", "exhausted", "unknown")
-        or type(item.windows) is not tuple or (not item.windows and not _exhausted_empty_reading(item, windows_spec))
+        or type(item.windows) is not tuple
+        or (not item.windows and not _exhausted_empty_reading(item, windows_spec)
+            and not (item.state == "unknown" and isinstance(groups, dict) and item.group in groups))
         or any(type(window) is not tuple or len(window) != 2
                or _norm_str(window[0]) is None or not _is_nonneg_finite_number(window[1]) for window in item.windows)
         for item in (account,) + accounts ):
