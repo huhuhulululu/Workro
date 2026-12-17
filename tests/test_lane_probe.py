@@ -117,6 +117,12 @@ class LaneProbeTests(unittest.TestCase):
             },
         )
         self._env_patch.start()
+        os.environ.pop("CODEX_HOME", None)
+        # Gateway-keyed codex lanes are preflighted against Codex's default
+        # config.toml; give the isolated HOME a synthetic magpie-connected one.
+        codex_dir = self.home_dir / ".codex"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        (codex_dir / "config.toml").write_text('model_provider = "magpie"\n', encoding="utf-8")
 
     def tearDown(self) -> None:
         self._env_patch.stop()

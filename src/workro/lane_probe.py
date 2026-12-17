@@ -21,6 +21,7 @@ import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
+import io
 import json
 import math
 import os
@@ -74,9 +75,10 @@ class LaneProbeResult:
     probed_at: str
     changed: bool
     duration_ms: int
+    remediation: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        row: Dict[str, Any] = {
             "lane_id": self.lane_id,
             "agent": self.agent,
             "placement": self.placement,
@@ -90,6 +92,246 @@ class LaneProbeResult:
             "changed": self.changed,
             "duration_ms": self.duration_ms,
         }
+        if self.remediation:
+            row["remediation"] = self.remediation
+        return row
+
+
+CODEX_GATEWAY_PROVIDER: str = "magpie"
+CODEX_GATEWAY_REMEDIATION: str = "magpie codex <model>"
+_CODEX_CONFIG_MAX_LINE: int = 64 * 1024
+_CODEX_CONFIG_MAX_TOP_LEVEL: int = 1024 * 1024
+# Rule 1 of the recognizer contract: a bare `model_provider` key, a single-line
+# basic or literal string without escapes, optional blanks and trailing comment.
+_CODEX_PROVIDER_LINE_RE = re.compile(
+    r"^[ \t]*model_provider[ \t]*=[ \t]*(?:\"([^\"\\]*)\"|'([^']*)')[ \t]*(?:#.*)?$"
+)
+_CODEX_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+(?:[ \t]*\.[ \t]*[A-Za-z0-9_-]+)*$")
+_CODEX_MULTILINE_DELIMITERS = ('"' * 3, "'" * 3)
+
+
+class _CodexConfigUnrecognized(Exception):
+    """Top-level region of a codex config.toml falls outside the strict recognizer."""
+
+
+def _codex_config_result(ok: bool, reason: str, remediation: str = "") -> Dict[str, Any]:
+    return {"ok": ok, "reason": reason, "remediation": remediation}
+
+
+def _bracket_delta(line: str) -> int:
+    """Net `[`/`{` minus `]`/`}` outside single-line strings and comments.
+
+    Raises `_CodexConfigUnrecognized` on an escape sequence inside a basic string
+    or an unterminated string; multiline delimiters are rejected by the caller.
+    """
+    delta = 0
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "#":
+            break
+        if ch in ("'", '"'):
+            close = line.find(ch, i + 1)
+            if close < 0:
+                raise _CodexConfigUnrecognized()
+            if ch == '"' and "\\" in line[i + 1:close]:
+                raise _CodexConfigUnrecognized()
+            i = close + 1
+            continue
+        if ch in "[{":
+            delta += 1
+        elif ch in "]}":
+            delta -= 1
+        i += 1
+    return delta
+
+
+def _recognize_codex_provider(handle: Any) -> str:
+    """Strictly recognize the top-level `model_provider` of a codex config.toml.
+
+    Intentionally narrower than TOML. Returns "magpie" when exactly one rule-1
+    line selects magpie, "other" for a rule-1 line with another value, and
+    "absent" when no top-level line names model_provider. Raises
+    `_CodexConfigUnrecognized` for every other shape of the top-level region
+    (multiline delimiters, quoted keys, escapes, other value forms, duplicates,
+    nested or ambiguous lines). Reads only up to the first section header.
+    """
+    depth = 0
+    total = 0
+    provider_values: List[str] = []
+    while True:
+        raw = handle.readline(_CODEX_CONFIG_MAX_LINE + 1)
+        if not raw:
+            break
+        total += len(raw)
+        if total > _CODEX_CONFIG_MAX_TOP_LEVEL or len(raw) > _CODEX_CONFIG_MAX_LINE:
+            raise _CodexConfigUnrecognized()
+        if raw.endswith("\r\n"):
+            line = raw[:-2]
+        elif raw.endswith("\n"):
+            line = raw[:-1]
+        else:
+            line = raw
+        if any(d in line for d in _CODEX_MULTILINE_DELIMITERS) or "\r" in line or "\ufffd" in line:
+            raise _CodexConfigUnrecognized()
+        stripped = line.strip(" \t")
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            if depth != 0:
+                raise _CodexConfigUnrecognized()
+            break
+        depth_before = depth
+        depth += _bracket_delta(line)
+        if depth < 0:
+            raise _CodexConfigUnrecognized()
+        key_part = line.split("=", 1)[0]
+        if depth_before == 0:
+            if "=" not in line or not _CODEX_BARE_KEY_RE.match(key_part.strip(" \t")):
+                # Quoted keys, keys with quoted parts, or lines that are not key/value.
+                raise _CodexConfigUnrecognized()
+        if "model_provider" not in key_part:
+            continue
+        match = _CODEX_PROVIDER_LINE_RE.match(line) if depth_before == 0 else None
+        if match is None:
+            raise _CodexConfigUnrecognized()
+        provider_values.append(match.group(1) if match.group(1) is not None else match.group(2))
+    if depth != 0 or len(provider_values) > 1:
+        raise _CodexConfigUnrecognized()
+    if not provider_values:
+        return "absent"
+    return "magpie" if provider_values[0] == CODEX_GATEWAY_PROVIDER else "other"
+
+
+def _codex_config_symlink_component(path_str: str) -> Optional[bool]:
+    """Return True when `path_str` or an existing parent component is a symlink.
+
+    Each component of the non-normalized absolute path is checked with lstat,
+    and the resolved real path must equal the lexically absolute path. Returns
+    None when a component cannot be inspected for a reason other than absence.
+    """
+    absolute = path_str if os.path.isabs(path_str) else os.path.join(os.getcwd(), path_str)
+    prefix = os.sep
+    for part in (p for p in absolute.split(os.sep) if p):
+        prefix = os.path.join(prefix, part)
+        try:
+            st = os.lstat(prefix)
+        except FileNotFoundError:
+            break
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            return True
+    return os.path.realpath(absolute) != os.path.abspath(absolute)
+
+
+def check_codex_gateway_config(config_toml_path: Union[str, Path]) -> Dict[str, Any]:
+    """Read-only check that a Codex `config.toml` points at the magpie gateway.
+
+    Refuses the path when it or any existing parent directory is a symlink, opens
+    only `config_toml_path` (never following a symlink, refusing non-regular
+    files), and applies a strict recognizer to the top-level region before the
+    first section header. Never prints or returns file contents, and the
+    remediation hint is always the magpie codex command, never a login command.
+    """
+    path_str = os.fspath(config_toml_path)
+    symlinked = _codex_config_symlink_component(path_str)
+    if symlinked is None:
+        return _codex_config_result(False, "codex_config_unreadable")
+    if symlinked:
+        return _codex_config_result(False, "codex_config_symlink_refused")
+    try:
+        lst = os.lstat(path_str)
+    except FileNotFoundError:
+        return _codex_config_result(False, "codex_config_missing", CODEX_GATEWAY_REMEDIATION)
+    except OSError:
+        return _codex_config_result(False, "codex_config_unreadable")
+    if stat.S_ISLNK(lst.st_mode):
+        return _codex_config_result(False, "codex_config_symlink_refused")
+    if not stat.S_ISREG(lst.st_mode):
+        return _codex_config_result(False, "codex_config_refused")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path_str, flags)
+    except FileNotFoundError:
+        return _codex_config_result(False, "codex_config_missing", CODEX_GATEWAY_REMEDIATION)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return _codex_config_result(False, "codex_config_symlink_refused")
+        return _codex_config_result(False, "codex_config_unreadable")
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return _codex_config_result(False, "codex_config_unreadable")
+    if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
+        os.close(fd)
+        return _codex_config_result(False, "codex_config_refused")
+    try:
+        with io.open(fd, "r", encoding="utf-8", errors="replace", newline="") as handle:
+            provider = _recognize_codex_provider(handle)
+    except _CodexConfigUnrecognized:
+        return _codex_config_result(False, "codex_config_unrecognized", CODEX_GATEWAY_REMEDIATION)
+    except (OSError, ValueError):
+        return _codex_config_result(False, "codex_config_unreadable")
+    if provider == "magpie":
+        return _codex_config_result(True, "ok")
+    return _codex_config_result(False, "codex_magpie_disconnected", CODEX_GATEWAY_REMEDIATION)
+
+
+def _load_codex_config_paths(
+    config_dir: Path,
+    explicit_paths: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, str]:
+    """Merge optional `codex_config_paths` from config.json with explicit overrides."""
+    merged: Dict[str, str] = {}
+    try:
+        cfg = policy.read_optional_config_object(config_dir / "config.json")
+    except policy.ConfigFileError:
+        cfg = {}
+    sources: List[Any] = []
+    if isinstance(cfg, Mapping):
+        sources.append(cfg.get("codex_config_paths"))
+    sources.append(explicit_paths)
+    for raw_map in sources:
+        if isinstance(raw_map, Mapping):
+            for k, v in raw_map.items():
+                if isinstance(k, str) and k.strip() and type(v) is str and v.strip():
+                    merged[k.strip()] = v.strip()
+    return merged
+
+
+def _default_codex_config_path(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Return Codex's own default config.toml location ($CODEX_HOME or ~/.codex)."""
+    source = os.environ if env is None else env
+    codex_home = source.get("CODEX_HOME")
+    if isinstance(codex_home, str) and codex_home.strip():
+        return os.path.join(_expand_path(codex_home.strip(), env=env), "config.toml")
+    home = source.get("HOME")
+    if isinstance(home, str) and home.strip():
+        return os.path.join(home.strip(), ".codex", "config.toml")
+    return None
+
+
+def _codex_gateway_config_path(
+    lane: Mapping[str, Any],
+    codex_config_paths: Mapping[str, str],
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """Return the config.toml path to check for a gateway-keyed codex lane, else None.
+
+    An explicit `codex_config_paths` entry (by lane id, account_lane, or agent)
+    wins; otherwise Codex's default location is used so the check never silently
+    skips a gateway lane.
+    """
+    if lane.get("agent") != "codex" or lane.get("key") != "gateway":
+        return None
+    for candidate in (lane.get("id"), lane.get("account_lane"), lane.get("agent")):
+        if isinstance(candidate, str) and candidate.strip() in codex_config_paths:
+            return _expand_path(codex_config_paths[candidate.strip()], env=env)
+    return _default_codex_config_path(env=env)
 
 
 def _repo_root() -> Path:
@@ -483,6 +725,7 @@ def _probe_single_lane(
     runner: Optional[Callable[..., Any]],
     env: Optional[Mapping[str, str]],
     now_fn: Callable[[], datetime],
+    codex_config_paths: Optional[Mapping[str, str]] = None,
 ) -> LaneProbeResult:
     t0 = time.monotonic()
     lane_id = str(lane.get("id") or "")
@@ -497,6 +740,7 @@ def _probe_single_lane(
         skipped: bool,
         probe_kind: str,
         probe_reason: str,
+        remediation: str = "",
     ) -> LaneProbeResult:
         elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
         return LaneProbeResult(
@@ -512,6 +756,7 @@ def _probe_single_lane(
             probed_at=_iso_utc(now_fn()),
             changed=(status != prev_status),
             duration_ms=elapsed_ms,
+            remediation=remediation,
         )
 
     if prev_status == "forbidden":
@@ -542,6 +787,19 @@ def _probe_single_lane(
             probe_kind=probe_kind,
             probe_reason="missing_key",
         )
+
+    codex_cfg_path = _codex_gateway_config_path(lane, codex_config_paths or {}, env=env)
+    if codex_cfg_path is not None:
+        gateway_check = check_codex_gateway_config(codex_cfg_path)
+        if not gateway_check["ok"]:
+            return _finish(
+                status="stopped",
+                ok=False,
+                skipped=False,
+                probe_kind=probe_kind,
+                probe_reason=str(gateway_check["reason"]),
+                remediation=str(gateway_check.get("remediation") or ""),
+            )
 
     if argv is None:
         return _finish(
@@ -689,6 +947,7 @@ def probe_lanes(
     timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
     key_paths: Optional[Mapping[str, Any]] = None,
     now_fn: Optional[Callable[[], datetime]] = None,
+    codex_config_paths: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Probe all configured lanes in `lanes.json` and optionally apply status updates.
 
@@ -709,6 +968,7 @@ def probe_lanes(
 
     merged_key_paths = _load_optional_key_paths(cfg_dir, explicit_key_paths=key_paths)
     orca_cmd, default_remote_script, by_lane_script = _load_local_exec_hints(cfg_dir)
+    merged_codex_paths = _load_codex_config_paths(cfg_dir, explicit_paths=codex_config_paths)
 
     results: List[LaneProbeResult] = []
     with tempfile.TemporaryDirectory(prefix="workro-lane-probe-") as tmp_dir:
@@ -726,6 +986,7 @@ def probe_lanes(
                     runner=runner,
                     env=env,
                     now_fn=clock,
+                    codex_config_paths=merged_codex_paths,
                 )
             )
 
@@ -785,4 +1046,6 @@ def format_probe_report(report: Mapping[str, Any]) -> str:
             f"  {row.get('lane_id', '')}: {arrow} "
             f"(reason={row.get('probe_reason', '')}, probed_at={row.get('probed_at', '')})"
         )
+        if row.get("remediation"):
+            lines.append(f"    remediation: {row['remediation']}")
     return "\n".join(lines) + "\n"
