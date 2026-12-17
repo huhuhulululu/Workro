@@ -736,9 +736,29 @@ def _parse_balance_value(detail: str) -> Optional[float]:
     if not m:
         return None
     try:
-        return float(m.group(1).replace(",", "").replace("$", "").replace(" ", ""))
+        value = float(m.group(1).replace(",", "").replace("$", "").replace(" ", ""))
     except ValueError:
         return None
+    return value if math.isfinite(value) else None
+
+
+def _balance_window_value(balance: Optional[float]) -> Optional[float]:
+    """Routing-ready balance window: finite and non-negative (<= 0 collapses to 0.0)."""
+    if balance is None or not math.isfinite(balance):
+        return None
+    return float(balance) if balance > 0 else 0.0
+
+
+def _apply_paid_balance_window(
+    windows: Dict[str, Optional[Any]], req_windows: Sequence[str], balance: Optional[float],
+) -> None:
+    value = _balance_window_value(balance)
+    if value is not None:
+        windows["balance"] = value
+    if not any(_std_window_key(req) in ("5h", "7d") for req in req_windows):
+        for key in ("5h", "7d"):
+            if windows.get(key) is None:
+                windows.pop(key, None)
 
 
 def _has_zero_key_window(lane: str, detail: str, windows: Dict[str, Optional[Any]]) -> bool:
@@ -1062,6 +1082,8 @@ def _capacity_lane_row(
         req_windows = ()
     balance = _parse_balance_value(detail) if (paid and "balance" in req_windows) else None
     zero = _has_zero_key_window(lane, detail, windows) or (balance is not None and balance <= 0)
+    if paid and "balance" in req_windows:
+        _apply_paid_balance_window(windows, req_windows, balance)
     eff_status = (
         "可用"
         if lane == "claude" and status == "未知" and _probe_supplied_required_windows(req_windows, probed_keys)
