@@ -123,9 +123,16 @@ class TestReadingsSchemaAndParsing(ReadingsFixtureTest):
             self.assertTrue(acct["group"])
             self.assertIsInstance(acct["paid"], bool)
             self.assertIn(acct["state"], ALLOWED_STATES)
-            self.assertLessEqual(set(acct["windows"].keys()), {"5h", "7d", "cursor_models"})
-            self.assertIn("5h", acct["windows"])
-            self.assertIn("7d", acct["windows"])
+            self.assertLessEqual(set(acct["windows"].keys()), {"5h", "7d", "cursor_models", "balance"})
+            if not acct["paid"]:
+                # Subscription rows keep 5h/7d keys (None where unknown) and never carry balance.
+                self.assertIn("5h", acct["windows"])
+                self.assertIn("7d", acct["windows"])
+                self.assertNotIn("balance", acct["windows"])
+            if "balance" in acct["windows"]:
+                bal = acct["windows"]["balance"]
+                self.assertIsInstance(bal, float)
+                self.assertTrue(bal >= 0 and bal != float("inf"))
             for wval in acct["windows"].values():
                 self.assertTrue(wval is None or isinstance(wval, (int, float)))
             if acct["cooldown_until"] is not None:
