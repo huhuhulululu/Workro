@@ -877,25 +877,34 @@ def _has_parsed_windows(row: Mapping[str, Any]) -> bool:
 
 
 def _drop_unknown_subscription_siblings(
-    entries: Sequence[Tuple[Dict[str, Any], Tuple[str, str, str], bool, bool]],
+    entries: Sequence[Tuple[Dict[str, Any], Tuple[str, str], bool, bool]],
 ) -> Tuple[List[Dict[str, Any]], List[bool]]:
     """Drop unknown subscription rows with no parsed windows when another sibling of the same provider is fresh and fully parsed."""
     identity_counts: Dict[Tuple[str, str, str], int] = {}
-    healthy_accounts_by_provider: Dict[Tuple[str, str, str], set] = {}
-    for row, prov_key, is_healthy, _is_candidate in entries:
+    healthy_accounts_by_provider: Dict[Tuple[str, str], set] = {}
+    unhealthy_accounts_by_provider: Dict[Tuple[str, str], set] = {}
+    non_candidate_lane_accounts: set = set()
+    for row, prov_key, is_healthy, is_candidate in entries:
         ident = (row["lane"], row["account"], row["group"])
         identity_counts[ident] = identity_counts.get(ident, 0) + 1
         if is_healthy:
             healthy_accounts_by_provider.setdefault(prov_key, set()).add(row["account"])
+        else:
+            unhealthy_accounts_by_provider.setdefault(prov_key, set()).add(row["account"])
+        if not is_candidate:
+            non_candidate_lane_accounts.add((row["lane"], row["account"]))
     kept: List[Dict[str, Any]] = []
     dropped_flags: List[bool] = []
     for row, prov_key, _is_healthy, is_candidate in entries:
         ident = (row["lane"], row["account"], row["group"])
-        healthy_siblings = healthy_accounts_by_provider.get(prov_key)
+        healthy_siblings = (
+            healthy_accounts_by_provider.get(prov_key, set())
+            - unhealthy_accounts_by_provider.get(prov_key, set())
+        )
         drop = (
             is_candidate
             and identity_counts.get(ident, 0) == 1
-            and bool(healthy_siblings)
+            and (row["lane"], row["account"]) not in non_candidate_lane_accounts
             and any(acct != row["account"] for acct in healthy_siblings)
         )
         dropped_flags.append(drop)
@@ -1222,7 +1231,7 @@ def _parse_capacity_summary_with_meta(
                 probed_claude_7d = claude_7d_probe()
         return probed_claude_7d
 
-    entries: List[Tuple[Dict[str, Any], Tuple[str, str, str], bool, bool]] = []
+    entries: List[Tuple[Dict[str, Any], Tuple[str, str], bool, bool]] = []
     ref_dt = generated_at or now_dt
     for line in lines[table_start:]:
         stripped = line.strip()
@@ -1240,7 +1249,7 @@ def _parse_capacity_summary_with_meta(
                 lane=meta["lane"], account=account, state="unknown",
                 family=meta["family"], group=meta["group"], paid=meta["paid"],
             )
-            entries.append((row, (raw_channel, row["lane"], row["group"]), False, False))
+            entries.append((row, (raw_channel, row["lane"]), False, False))
             continue
         detail, status = tail.group("detail").strip(), tail.group("status")
         reset_at = _parse_reset_at(tail.group("reset"), ref_dt)
@@ -1257,7 +1266,7 @@ def _parse_capacity_summary_with_meta(
                     row["paid"] is False and status == "未知"
                     and row["state"] == "unknown" and not _has_parsed_windows(row)
                 )
-                entries.append((row, (raw_channel, row["lane"], row["group"]), is_healthy, is_candidate))
+                entries.append((row, (raw_channel, row["lane"]), is_healthy, is_candidate))
             continue
         row, fully_parsed = _capacity_lane_row_entry(
             meta, account, detail, status, reset_at, threshold,
@@ -1267,7 +1276,7 @@ def _parse_capacity_summary_with_meta(
             row["paid"] is False and status == "未知"
             and row["state"] == "unknown" and not _has_parsed_windows(row)
         )
-        entries.append((row, (raw_channel, row["lane"], row["group"]), fully_parsed, is_candidate))
+        entries.append((row, (raw_channel, row["lane"]), fully_parsed, is_candidate))
     fresh_and_valid = is_fresh and not map_invalid
     if fresh_and_valid and allow_sibling_drop:
         accounts, _dropped = _drop_unknown_subscription_siblings(entries)
@@ -1798,10 +1807,12 @@ def _accounts_from_gateway_snapshot(
             bucket = grouped.setdefault((meta["lane"], account, group), {
                 "meta": meta, "windows": {}, "held": False, "until": False, "resets": [], "reads": {}, "blocked": False,
                 "family": _infer_agy_family(group) if gname and meta["lane"] == "agy" else meta["family"],
-                "channel": raw_channel, "read_times": [],
+                "channel": raw_channel, "read_times": [], "partial": False,
             })
             if read_at is not None:
                 bucket["read_times"].append(read_at)
+            if not _is_fresh_at(read_at, now_dt, freshness_s):
+                bucket["partial"] = True
             if row.get("unhealthy") is True or (row.get("kind") != "balance" and row.get("window") is None):
                 bucket["blocked"] = True
             bucket["held"] = bucket["held"] or row.get("held") is True
@@ -1815,10 +1826,11 @@ def _accounts_from_gateway_snapshot(
                 bucket["negative_balance"] = True
             number = _gateway_number(row, key)
             if number is None:
+                bucket["partial"] = True
                 continue
             _note_min(bucket["windows"], key, number)
             _note_read(bucket["reads"], key, read_at)
-    entries: List[Tuple[Dict[str, Any], Tuple[str, str, str], bool, bool]] = []
+    entries: List[Tuple[Dict[str, Any], Tuple[str, str], bool, bool]] = []
     bucket_read_times: List[List[datetime]] = []
     for (lane, account, group), bucket in grouped.items():
         windows, req = bucket["windows"], bucket["meta"].get("required_windows") or ()
@@ -1845,9 +1857,15 @@ def _accounts_from_gateway_snapshot(
         )
         if state != "enough":
             built["capacity_unavailable"] = ("paused" if bucket["until"] else "low_headroom") if state == "exhausted" else "unknown"
-        is_healthy = built["paid"] is False and state in ("enough", "exhausted") and not bucket["blocked"] and req_ok
+        is_healthy = (
+            built["paid"] is False
+            and state in ("enough", "exhausted")
+            and not bucket["blocked"]
+            and not bucket["partial"]
+            and req_ok
+        )
         is_candidate = built["paid"] is False and state == "unknown" and not _has_parsed_windows(built)
-        entries.append((built, (bucket["channel"], lane, group), is_healthy, is_candidate))
+        entries.append((built, (bucket["channel"], lane), is_healthy, is_candidate))
         bucket_read_times.append(bucket["read_times"])
     claude_meta = (
         _claude_gateway_probe_meta(readings_map)
@@ -1862,7 +1880,7 @@ def _accounts_from_gateway_snapshot(
             else "claude"
         )
         claude_row = _gateway_claude_row(claude_meta, acct_handle, probed_7d)
-        entries.append((claude_row, ("claude", "claude", claude_row["group"]), False, False))
+        entries.append((claude_row, ("claude", "claude"), False, False))
         bucket_read_times.append([now_dt] if probed_7d is not None else [])
     kept_accounts, dropped_flags = _drop_unknown_subscription_siblings(entries)
     kept_read_times = [

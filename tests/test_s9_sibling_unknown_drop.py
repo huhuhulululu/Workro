@@ -14,7 +14,7 @@ from tests import config_test_dir
 from tests._helpers_readings_boundary import LIMITS_PATH, ps_runner
 from tests._helpers_route import build_env, limits as route_limits, make_lane, make_node, make_rating
 from workro import gateway_snapshot, readings
-from workro.route import may_choose_paid, parse_accounts, parse_paid_register, parse_windows_spec, route
+from workro.route import AccountReading, may_choose_paid, parse_accounts, parse_paid_register, parse_windows_spec, route
 
 NOW_DT = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)
 NOW_ISO = "2026-12-09T17:48:00Z"
@@ -32,6 +32,7 @@ READINGS_MAP = {
         "grok": {"group": "xai", "required_windows": ["7d"]},
         "cursor": {"group": "cursor", "required_windows": ["cursor_models"]},
         "claude": {"group": "anthropic", "required_windows": ["7d"]},
+        "agy": {"group": "google", "required_windows": ["5h", "7d"]},
         "openai": {"group": "openai", "family": "openai", "paid": True, "required_windows": ["balance"]},
         "anthropic": {"group": "anthropic", "family": "anthropic", "paid": True, "required_windows": ["balance"]},
         "gemini": {"group": "google", "family": "google", "paid": True, "required_windows": ["balance"]},
@@ -66,6 +67,8 @@ GROUPS = {
     "cursor": ["cursor"],
     "anthropic": ["anthropic"],
     "google": ["google"],
+    "Gemini Models": ["google"],
+    "Claude and GPT models": ["anthropic"],
 }
 
 
@@ -215,6 +218,7 @@ def _route_lanes(*, bob_priority=1, codex_priority=0, bob_placement="local"):
         make_lane("cursor-local", agent="cursor", account_lane="cursor", priority=4),
         make_lane("claude-local", agent="claude", account_lane="claude", priority=5),
         make_lane("claude-paid", agent="claude", account_lane="claude-paid", priority=6),
+        make_lane("agy-local", agent="agy", account_lane="agy", priority=7),
     ]
 
 
@@ -323,6 +327,99 @@ class SiblingUnknownDropAcceptanceTests(unittest.TestCase):
                 self.assertIsNotNone(parsed)
                 self.assertEqual([item.account for item in parsed], healthy_ids)
 
+        # AGY provider sibling drop (provider key must not split on group):
+        # Capacity summary: acct-a1 (group='Gemini Models', state='enough') + acct-a2 (detail='-', status='未知', group='unknown').
+        for label, agy_ok_line in (
+            (
+                "report-short",
+                "agy      acct-a1   Gemini Models/5h 80% · Gemini Models/weekly 70% · 够用的组：Gemini Models 可用     -            实测/agy\n",
+            ),
+            (
+                "report-with-breakdown",
+                "agy      acct-a1   Gemini Models/5h 80% · Gemini Models/weekly 70% · 够用的组：Gemini Models（Gemini Models 确认够用） 可用     -            实测/agy\n",
+            ),
+        ):
+            with self.subTest(path="summary-agy-sibling", variant=label):
+                agy_text = _summary_text([
+                    agy_ok_line,
+                    _sum_unknown("agy", "acct-a2", detail="-"),
+                ])
+                direct_agy = readings.parse_capacity_summary(
+                    agy_text, now=NOW_DT, freshness_s=600, readings_map=READINGS_MAP,
+                )
+                self.assertEqual(
+                    [(r["lane"], r["account"], r["group"], r["state"], r["windows"]) for r in direct_agy],
+                    [("agy", "acct-a1", "Gemini Models", "enough", {"5h": 80, "7d": 70})],
+                )
+                agy_snap = _run_capacity_snapshot(agy_text)
+                self.assertTrue(agy_snap["capacity_fresh"])
+                self.assertEqual([r["account"] for r in agy_snap["accounts"]], ["acct-a1"])
+
+                agy_cfg, _ = _route_env(agy_snap["accounts"])
+                agy_parsed = parse_accounts(
+                    agy_snap["accounts"], agy_cfg["routing"], agy_cfg["lanes"],
+                    now=NOW_ISO, readings_map=agy_cfg["readings_map"],
+                )
+                self.assertIsNotNone(agy_parsed)
+                self.assertEqual([(item.account, item.group, item.state) for item in agy_parsed],
+                                 [("acct-a1", "Gemini Models", "enough")])
+
+                # Negative proof: keeping acct-a2 (group='unknown', state='unknown') voids route.parse_accounts.
+                with_agy_unknown = list(agy_snap["accounts"]) + [{
+                    "lane": "agy", "account": "acct-a2", "family": "google", "group": "unknown",
+                    "paid": False, "state": "unknown", "windows": {"5h": None, "7d": None},
+                    "cooldown_until": None, "reset_at": None,
+                }]
+                self.assertIsNone(parse_accounts(
+                    with_agy_unknown, agy_cfg["routing"], agy_cfg["lanes"],
+                    now=NOW_ISO, readings_map=agy_cfg["readings_map"],
+                ))
+
+        # Gateway path for AGY: acct-a1 measured Gemini Models/5h & weekly + acct-a2 window=None (group='google').
+        raw_agy_gw = [
+            {
+                "channel": "agy", "account": "acct-a1", "window": "Gemini Models/5h", "kind": "subscription",
+                "remaining": 0.8, "resets_at": RESET_FUTURE, "held": False,
+                "read_at": FRESH_TS, "source": "measured", "origin": "gateway",
+            },
+            {
+                "channel": "agy", "account": "acct-a1", "window": "Gemini Models/weekly", "kind": "subscription",
+                "remaining": 0.7, "resets_at": RESET_FUTURE, "held": False,
+                "read_at": FRESH_TS, "source": "measured", "origin": "gateway",
+            },
+            {
+                "channel": "agy", "account": "acct-a2", "window": None, "kind": "subscription",
+                "remaining": None, "resets_at": None, "held": False,
+                "read_at": FRESH_TS, "source": "measured", "origin": "gateway",
+            },
+        ]
+        agy_gw_accounts, _gen, agy_gw_fresh = readings._accounts_from_gateway_snapshot(
+            {"sources": {"quota": {"status": "ok"}, "agy": {"status": "ok"}}, "quota": raw_agy_gw},
+            READINGS_MAP, NOW_DT, 600,
+        )
+        self.assertTrue(agy_gw_fresh)
+        self.assertEqual(
+            [(r["lane"], r["account"], r["group"], r["state"], r["windows"]) for r in agy_gw_accounts],
+            [("agy", "acct-a1", "Gemini Models", "enough", {"5h": 80, "7d": 70})],
+        )
+        agy_gw_cfg, _ = _route_env(agy_gw_accounts)
+        agy_gw_parsed = parse_accounts(
+            agy_gw_accounts, agy_gw_cfg["routing"], agy_gw_cfg["lanes"],
+            now=NOW_ISO, readings_map=agy_gw_cfg["readings_map"],
+        )
+        self.assertIsNotNone(agy_gw_parsed)
+        self.assertEqual([(item.account, item.group, item.state) for item in agy_gw_parsed],
+                         [("acct-a1", "Gemini Models", "enough")])
+        # Negative proof: keeping acct-a2 under group='google' with empty windows voids route.parse_accounts.
+        self.assertIsNone(parse_accounts(
+            list(agy_gw_accounts) + [{
+                "lane": "agy", "account": "acct-a2", "family": "google", "group": "google",
+                "paid": False, "state": "unknown", "windows": {}, "cooldown_until": None, "reset_at": None,
+            }],
+            agy_gw_cfg["routing"], agy_gw_cfg["lanes"],
+            now=NOW_ISO, readings_map=agy_gw_cfg["readings_map"],
+        ))
+
     def test_2_remaining_subscriptions_route_subscription_first_no_paid_while_usable(self):
         # Capacity summary: 3 exhausted + 1 usable codex + 1 unknown codex + registered bob paid (even higher lane priority).
         text = _summary_text([
@@ -413,10 +510,12 @@ class SiblingUnknownDropAcceptanceTests(unittest.TestCase):
                          ("codex-local", healthy_ids[3], False), gw_res)
 
     def test_3_all_healthy_siblings_exhausted_plus_one_unknown_bob_eligible_via_may_choose_paid_and_s9unr3_regression(self):
-        # Mandatory s9unr3 money-path regression (synthetic live-shaped snapshot):
+        # Mandatory s9unr3 money-path regression (issue 274 comment 7804630481, synthetic rows):
         # 4 exhausted codex + 1 unknown codex (no parsed windows) + grok (7d-only) + cursor (cursor_models-only)
-        # + claude (7d-only) + bob positive balances + negative/paused paid rows.
-        summary_s9unr3 = _summary_text([
+        # + bob positive balances + negative/paused paid rows (no healthy claude reading).
+        # Post-parse guards append both an unknown empty-window claude reading and a paid reading in
+        # unregistered group 'ghost' (with a balance, and again exhausted with empty windows).
+        summary_s9unr3_rows = [
             _sum_codex_exhausted("acct-c1", w5=100, w7=0, status="暂停"),
             _sum_codex_exhausted("acct-c2", w5=0, w7=0, status="暂停"),
             _sum_codex_exhausted("acct-c3", w5=100, w7=0, status="余量低"),
@@ -424,13 +523,12 @@ class SiblingUnknownDropAcceptanceTests(unittest.TestCase):
             _sum_unknown("codex", "acct-c5"),
             f"grok     acct-g1   7 days 60%                         可用     {RESET_SHORT} 实测/remote\n",
             f"cursor   acct-u1   Cursor Models 50%                  可用     {RESET_SHORT} 实测/remote\n",
-            f"claude   acct-a1   weekly 40%                         可用     {RESET_SHORT} 实测/claude\n",
             _sum_paid("bob", "acct-b1", detail="余额≈$25.00（网关估）", status="可用"),
             _sum_paid("bob", "acct-b2", detail="余额≈$12.50（网关估）", status="可用"),
             _sum_paid("openai", "acct-p1", detail="余额≈-$1.00（网关估）", status="暂停"),
             _sum_paid("claude-paid", "acct-p2", detail="余额≈$0.00（网关估）", status="暂停"),
-        ])
-        snap_sum = _run_capacity_snapshot(summary_s9unr3)
+        ]
+        snap_sum = _run_capacity_snapshot(_summary_text(summary_s9unr3_rows))
         self.assertTrue(snap_sum["capacity_fresh"])
         self.assertEqual(
             [r["account"] for r in snap_sum["accounts"] if r["lane"] == "codex"],
@@ -441,9 +539,28 @@ class SiblingUnknownDropAcceptanceTests(unittest.TestCase):
             codex_ids=("acct-c1", "acct-c2", "acct-c3", "acct-c4"),
             dropped_id="acct-c5",
             bob_ids=("acct-b1", "acct-b2"),
-            extra_members={"xai": ["acct-g1"], "cursor": ["acct-u1"], "anthropic": ["acct-a1"]},
+            extra_members={"xai": ["acct-g1"], "cursor": ["acct-u1"]},
             label="summary",
         )
+
+        # End-to-end summary check with a lone unknown empty-window Claude row present in the snapshot:
+        # unknown codex is dropped, lone unknown claude is kept -> parse_accounts is None and bob is blocked.
+        snap_sum_with_unk_claude = _run_capacity_snapshot(
+            _summary_text(summary_s9unr3_rows + [_sum_unknown("claude", "acct-a-unk", detail="-")])
+        )
+        self.assertNotIn("acct-c5", {r["account"] for r in snap_sum_with_unk_claude["accounts"]})
+        self.assertIn("acct-a-unk", {r["account"] for r in snap_sum_with_unk_claude["accounts"]})
+        sum_unk_cfg, sum_unk_route_snap = _route_env(
+            snap_sum_with_unk_claude["accounts"],
+            group_members={"openai": ["acct-c1", "acct-c2", "acct-c3", "acct-c4"], "xai": ["acct-g1"], "cursor": ["acct-u1"]},
+            paid_accounts={"openai": ["acct-b1", "acct-b2"]},
+            taken_at=snap_sum_with_unk_claude["taken_at"],
+        )
+        self.assertIsNone(parse_accounts(
+            snap_sum_with_unk_claude["accounts"], sum_unk_cfg["routing"], sum_unk_cfg["lanes"],
+            now=NOW_ISO, readings_map=sum_unk_cfg["readings_map"],
+        ))
+        self.assertEqual(route(make_node(), sum_unk_cfg, sum_unk_route_snap, NOW_ISO).get("reason"), "no_legal_candidate")
 
         # Same s9unr3 money-path regression driven end-to-end through gateway snapshot (including fresh negative paid balance -> empty windows exhausted).
         codex_users = ["user-c1", "user-c2", "user-c3", "user-c4"]
@@ -452,9 +569,9 @@ class SiblingUnknownDropAcceptanceTests(unittest.TestCase):
         bob_ids = (gateway_snapshot.code("bob", "user-b1"), gateway_snapshot.code("bob", "user-b2"))
         grok_id = gateway_snapshot.code("grok", "user-g1")
         cursor_id = gateway_snapshot.code("cursor", "user-u1")
-        claude_id = gateway_snapshot.code("claude", "user-a1")
+        claude_unk_id = gateway_snapshot.code("claude", "user-a-unk")
 
-        gw_snap = _run_gateway_snapshot([
+        gw_s9unr3_entries = [
             _gw_codex("user-c1", w5=100, w7=0, held=True),
             _gw_codex("user-c2", w5=0, w7=0, held=True),
             _gw_codex("user-c3", w5=100, w7=0, held=True),
@@ -468,15 +585,12 @@ class SiblingUnknownDropAcceptanceTests(unittest.TestCase):
                 "provider": "cursor", "user": "user-u1", "readAt": FRESH_TS, "kind": "subscription",
                 "windows": [{"name": "cursor_models", "remaining": 50, "resetsAt": RESET_FUTURE}],
             },
-            {
-                "provider": "claude", "user": "user-a1", "readAt": FRESH_TS, "kind": "subscription",
-                "windows": [{"name": "7 days", "remaining": 40, "resetsAt": RESET_FUTURE}],
-            },
             _gw_paid("bob", "user-b1", 25.0),
             _gw_paid("bob", "user-b2", 12.5),
             _gw_paid("openai", "user-p1", -1.0, extra={"until": "2026-12-09T10:00:00Z"}),
             _gw_paid("claude-paid", "user-p2", -0.5, extra={"until": "2026-12-09T10:00:00Z"}),
-        ])
+        ]
+        gw_snap = _run_gateway_snapshot(gw_s9unr3_entries)
         self.assertTrue(gw_snap["capacity_fresh"])
         self.assertEqual([r["account"] for r in gw_snap["accounts"] if r["lane"] == "codex"], list(codex_ids))
         self.assertNotIn(dropped_id, {r["account"] for r in gw_snap["accounts"]})
@@ -485,9 +599,27 @@ class SiblingUnknownDropAcceptanceTests(unittest.TestCase):
             codex_ids=codex_ids,
             dropped_id=dropped_id,
             bob_ids=bob_ids,
-            extra_members={"xai": [grok_id], "cursor": [cursor_id], "anthropic": [claude_id]},
+            extra_members={"xai": [grok_id], "cursor": [cursor_id]},
             label="gateway",
         )
+
+        # End-to-end gateway check with a lone unknown empty-window Claude row in the snapshot.
+        gw_snap_with_unk_claude = _run_gateway_snapshot(
+            gw_s9unr3_entries + [_gw_unknown_sub("claude", "user-a-unk", windows=[])]
+        )
+        self.assertNotIn(dropped_id, {r["account"] for r in gw_snap_with_unk_claude["accounts"]})
+        self.assertIn(claude_unk_id, {r["account"] for r in gw_snap_with_unk_claude["accounts"]})
+        gw_unk_cfg, gw_unk_route_snap = _route_env(
+            gw_snap_with_unk_claude["accounts"],
+            group_members={"openai": list(codex_ids), "xai": [grok_id], "cursor": [cursor_id]},
+            paid_accounts={"openai": list(bob_ids)},
+            taken_at=gw_snap_with_unk_claude["taken_at"],
+        )
+        self.assertIsNone(parse_accounts(
+            gw_snap_with_unk_claude["accounts"], gw_unk_cfg["routing"], gw_unk_cfg["lanes"],
+            now=NOW_ISO, readings_map=gw_unk_cfg["readings_map"],
+        ))
+        self.assertEqual(route(make_node(), gw_unk_cfg, gw_unk_route_snap, NOW_ISO).get("reason"), "no_legal_candidate")
 
     def _assert_s9unr3_paid_selection_and_guards(self, snap, *, codex_ids, dropped_id, bob_ids, extra_members, label):
         group_members = {"openai": list(codex_ids), **extra_members}
@@ -503,15 +635,19 @@ class SiblingUnknownDropAcceptanceTests(unittest.TestCase):
         )
         self.assertIsNotNone(parsed, label)
         bob_reading = next(item for item in parsed if item.account == bob_ids[0])
+        paid_reg = parse_paid_register(config["routing"])
+        win_spec = parse_windows_spec(config["routing"])
+        groups_cfg = config["routing"]["groups"]
+        rmap_cfg = config["readings_map"]
         self.assertTrue(
             may_choose_paid(
                 bob_reading,
                 parsed,
                 tuple(codex_ids),
-                parse_paid_register(config["routing"]),
-                parse_windows_spec(config["routing"]),
-                config["routing"]["groups"],
-                readings_map=config["readings_map"],
+                paid_reg,
+                win_spec,
+                groups_cfg,
+                readings_map=rmap_cfg,
             ),
             label,
         )
@@ -520,6 +656,78 @@ class SiblingUnknownDropAcceptanceTests(unittest.TestCase):
         res = route(make_node(), config, route_snap, NOW_ISO)
         self.assertEqual((res.get("lane_id"), res.get("paid"), res.get("group")), ("bob-local", True, "openai"), (label, res))
         self.assertIn(res.get("account"), bob_ids, (label, res))
+
+        # s9unr3 issue 274 comment 7804630481 post-parse guards:
+        # Append both an unknown empty-window Claude reading and a paid reading in unregistered group 'ghost',
+        # testing the ghost row with a balance and again exhausted with empty windows.
+        unknown_empty_claude = AccountReading(
+            "claude", "acct-claude-unk", "anthropic", "anthropic", False, "unknown", (),
+        )
+        ghost_cases = (
+            (
+                "ghost-with-balance",
+                AccountReading("bob", "acct-ghost-bal", "openai", "ghost", True, "enough", (("balance", 25.0),)),
+                {
+                    "lane": "bob", "account": "acct-ghost-bal", "family": "openai", "group": "ghost",
+                    "paid": True, "state": "enough", "windows": {"balance": 25.0},
+                    "cooldown_until": None, "reset_at": None,
+                },
+            ),
+            (
+                "ghost-exhausted-empty",
+                AccountReading("bob", "acct-ghost-exh", "openai", "ghost", True, "exhausted", ()),
+                {
+                    "lane": "bob", "account": "acct-ghost-exh", "family": "openai", "group": "ghost",
+                    "paid": True, "state": "exhausted", "windows": {},
+                    "cooldown_until": None, "reset_at": None,
+                },
+            ),
+        )
+        self.assertFalse(
+            may_choose_paid(
+                bob_reading, parsed + (unknown_empty_claude,), tuple(codex_ids),
+                paid_reg, win_spec, groups_cfg, readings_map=rmap_cfg,
+            ),
+            (label, "unknown-empty-claude-alone"),
+        )
+        for ghost_label, ghost_reading, ghost_raw in ghost_cases:
+            with self.subTest(path=label, s9unr3_ghost=ghost_label):
+                # Combined append (unknown empty-window Claude + ghost paid): paid selection must stay refused.
+                combined = parsed + (unknown_empty_claude, ghost_reading)
+                self.assertFalse(may_choose_paid(
+                    bob_reading, combined, tuple(codex_ids),
+                    paid_reg, win_spec, groups_cfg, readings_map=rmap_cfg,
+                ))
+                self.assertFalse(may_choose_paid(
+                    ghost_reading, combined, tuple(codex_ids),
+                    paid_reg, win_spec, groups_cfg, readings_map=rmap_cfg,
+                ))
+                # Ghost alone after parsing: unregistered ghost itself is never selectable, while bob in configured
+                # group openai remains eligible under may_choose_paid; pre-parse parse_accounts still fails closed.
+                with_ghost = parsed + (ghost_reading,)
+                self.assertFalse(may_choose_paid(
+                    ghost_reading, with_ghost, tuple(codex_ids),
+                    paid_reg, win_spec, groups_cfg, readings_map=rmap_cfg,
+                ))
+                self.assertTrue(may_choose_paid(
+                    bob_reading, with_ghost, tuple(codex_ids),
+                    paid_reg, win_spec, groups_cfg, readings_map=rmap_cfg,
+                ))
+                raw_with_ghost = list(snap["accounts"]) + [ghost_raw]
+                self.assertIsNone(parse_accounts(
+                    raw_with_ghost, config["routing"], config["lanes"],
+                    now=NOW_ISO, readings_map=rmap_cfg,
+                ))
+                ghost_cfg, ghost_route_snap = _route_env(
+                    raw_with_ghost,
+                    group_members=group_members,
+                    paid_accounts={"openai": list(bob_ids)},
+                    taken_at=snap["taken_at"],
+                )
+                self.assertEqual(
+                    route(make_node(), ghost_cfg, ghost_route_snap, NOW_ISO).get("reason"),
+                    "no_legal_candidate",
+                )
 
         # Guard 1: lane inflight cap on bob-local blocks paid selection.
         capped_cfg, capped_snap = _route_env(
@@ -628,8 +836,8 @@ class SiblingUnknownDropAcceptanceTests(unittest.TestCase):
             now=NOW_ISO, readings_map=cfg_five["readings_map"],
         ))
 
-        # (b) Lone unknown grok row & (c) lone unknown claude row (both alone and alongside 4 healthy codex rows).
-        for provider, acct_name in (("grok", "acct-g1"), ("claude", "acct-a1")):
+        # (b) Lone unknown grok, claude, and agy rows (both alone and alongside 4 healthy codex rows).
+        for provider, acct_name in (("grok", "acct-g1"), ("claude", "acct-a1"), ("agy", "acct-y1")):
             with self.subTest(path="summary", lone_provider=provider):
                 lone_only = _run_capacity_snapshot(_summary_text([_sum_unknown(provider, acct_name)]))
                 self.assertEqual([(r["lane"], r["account"], r["state"]) for r in lone_only["accounts"]],
@@ -735,6 +943,7 @@ class SiblingUnknownDropAcceptanceTests(unittest.TestCase):
             ("missing-7d-available", f"codex    acct-c1   5 hours 80%                        可用     {RESET_SHORT} 实测/remote\n"),
             ("missing-7d-exhausted-0pct", f"codex    acct-c1   5 hours 0%                         暂停     {RESET_SHORT} 实测/remote\n"),
             ("unparsable-7d", f"codex    acct-c1   5 hours 80% · 7 days bad%          可用     {RESET_SHORT} 实测/remote\n"),
+            ("exhausted-with-duplicate-unparsable-7d", f"codex    acct-c1   5 hours 0% · 7 days 0% · 7 days -  暂停     {RESET_SHORT} 实测/remote\n"),
             ("paused-no-windows", f"codex    acct-c1   -                                  暂停     {RESET_SHORT} 实测/remote\n"),
             ("unknown-status-with-zero", f"codex    acct-c1   5 hours 0% · 7 days 50%            未知     {RESET_SHORT} 实测/remote\n"),
         )
@@ -749,6 +958,7 @@ class SiblingUnknownDropAcceptanceTests(unittest.TestCase):
 
         c1_id = gateway_snapshot.code("codex", "user-c1")
         c2_id = gateway_snapshot.code("codex", "user-c2")
+        bob_partial_id = gateway_snapshot.code("bob", "user-b-partial")
         partial_gw_cases = (
             ("only-5h-positive", {
                 "provider": "codex", "user": "user-c1", "readAt": FRESH_TS, "kind": "subscription",
@@ -758,13 +968,134 @@ class SiblingUnknownDropAcceptanceTests(unittest.TestCase):
                 "provider": "codex", "user": "user-c1", "readAt": FRESH_TS, "kind": "subscription",
                 "windows": [{"name": "5 hours", "remaining": 0, "resetsAt": RESET_FUTURE}],
             }),
+            ("exhausted-with-second-null-7d", {
+                "provider": "codex", "user": "user-c1", "readAt": FRESH_TS, "kind": "subscription",
+                "windows": [
+                    {"name": "5 hours", "remaining": 0, "resetsAt": RESET_FUTURE},
+                    {"name": "7 days", "remaining": 0, "resetsAt": RESET_FUTURE},
+                    {"name": "7 days", "remaining": None, "resetsAt": RESET_FUTURE},
+                ],
+            }),
+            ("exhausted-with-second-out-of-range-7d", {
+                "provider": "codex", "user": "user-c1", "readAt": FRESH_TS, "kind": "subscription",
+                "windows": [
+                    {"name": "5 hours", "remaining": 0, "resetsAt": RESET_FUTURE},
+                    {"name": "7 days", "remaining": 0, "resetsAt": RESET_FUTURE},
+                    {"name": "7 days", "remaining": 150, "resetsAt": RESET_FUTURE},
+                ],
+            }),
+            ("exhausted-with-unrecognized-window", {
+                "provider": "codex", "user": "user-c1", "readAt": FRESH_TS, "kind": "subscription",
+                "windows": [
+                    {"name": "5 hours", "remaining": 0, "resetsAt": RESET_FUTURE},
+                    {"name": "7 days", "remaining": 0, "resetsAt": RESET_FUTURE},
+                    {"name": "mystery", "remaining": 50, "resetsAt": RESET_FUTURE},
+                ],
+            }),
+            ("exhausted-with-null-optional-30d", {
+                "provider": "codex", "user": "user-c1", "readAt": FRESH_TS, "kind": "subscription",
+                "windows": [
+                    {"name": "5 hours", "remaining": 0, "resetsAt": RESET_FUTURE},
+                    {"name": "7 days", "remaining": 0, "resetsAt": RESET_FUTURE},
+                    {"name": "30 days", "remaining": None, "resetsAt": RESET_FUTURE},
+                ],
+            }),
             ("unhealthy-full-windows", _gw_codex("user-c1", extra={"revoked": True})),
         )
         for label, sibling_entry in partial_gw_cases:
             with self.subTest(path="gateway-partial", case=label):
-                gw_snap = _run_gateway_snapshot([sibling_entry, _gw_unknown_sub("codex", "user-c2")])
-                self.assertEqual([r["account"] for r in gw_snap["accounts"]], [c1_id, c2_id])
+                gw_snap = _run_gateway_snapshot([
+                    sibling_entry,
+                    _gw_unknown_sub("codex", "user-c2", windows=[]),
+                    _gw_paid("bob", "user-b-partial", 25.0),
+                ])
+                self.assertEqual([r["account"] for r in gw_snap["accounts"]], [c1_id, c2_id, bob_partial_id])
                 self.assertEqual(gw_snap["accounts"][1]["state"], "unknown")
+                gw_cfg, gw_route_snap = _route_env(
+                    gw_snap["accounts"],
+                    group_members={"openai": [c1_id]},
+                    paid_accounts={"openai": [bob_partial_id]},
+                    taken_at=gw_snap["taken_at"],
+                )
+                self.assertIsNone(parse_accounts(
+                    gw_snap["accounts"], gw_cfg["routing"], gw_cfg["lanes"],
+                    now=NOW_ISO, readings_map=gw_cfg["readings_map"],
+                ))
+                gw_res = route(make_node(), gw_cfg, gw_route_snap, NOW_ISO)
+                self.assertEqual(gw_res.get("reason"), "no_legal_candidate", (label, gw_res))
+
+        # AGY sibling with one healthy group and one partially parsed group must NOT drop another unknown AGY row.
+        agy_partial_summary = _summary_text([
+            "agy      acct-a1   Gemini Models/5h 80% · Gemini Models/weekly 70% · Claude and GPT models/5h bad% · 够用的组：Gemini Models（Gemini Models 确认够用） 可用     -            实测/agy\n",
+            _sum_unknown("agy", "acct-a2", detail="-"),
+        ])
+        agy_partial_rows = readings.parse_capacity_summary(
+            agy_partial_summary, now=NOW_DT, freshness_s=600, readings_map=READINGS_MAP,
+        )
+        self.assertIn("acct-a2", [r["account"] for r in agy_partial_rows])
+        agy_partial_gw, _gen, agy_partial_fresh = readings._accounts_from_gateway_snapshot(
+            {
+                "sources": {"quota": {"status": "ok"}, "agy": {"status": "ok"}},
+                "quota": [
+                    {
+                        "channel": "agy", "account": "acct-a1", "window": "Gemini Models/5h", "kind": "subscription",
+                        "remaining": 0.8, "resets_at": RESET_FUTURE, "held": False,
+                        "read_at": FRESH_TS, "source": "measured", "origin": "gateway",
+                    },
+                    {
+                        "channel": "agy", "account": "acct-a1", "window": "Gemini Models/weekly", "kind": "subscription",
+                        "remaining": 0.7, "resets_at": RESET_FUTURE, "held": False,
+                        "read_at": FRESH_TS, "source": "measured", "origin": "gateway",
+                    },
+                    {
+                        "channel": "agy", "account": "acct-a1", "window": "Claude and GPT models/5h", "kind": "subscription",
+                        "remaining": None, "resets_at": RESET_FUTURE, "held": False,
+                        "read_at": FRESH_TS, "source": "measured", "origin": "gateway",
+                    },
+                    {
+                        "channel": "agy", "account": "acct-a2", "window": None, "kind": "subscription",
+                        "remaining": None, "resets_at": None, "held": False,
+                        "read_at": FRESH_TS, "source": "measured", "origin": "gateway",
+                    },
+                ],
+            },
+            READINGS_MAP, NOW_DT, 600,
+        )
+        self.assertTrue(agy_partial_fresh)
+        self.assertIn("acct-a2", [r["account"] for r in agy_partial_gw])
+
+        # Untimed optional 30d window on an otherwise fresh exhausted codex row must not qualify it as healthy.
+        untimed_opt_accounts, _gen, untimed_opt_fresh = readings._accounts_from_gateway_snapshot(
+            {
+                "sources": {"quota": {"status": "ok"}},
+                "quota": [
+                    {
+                        "channel": "codex", "account": "acct-c1", "window": "5h", "kind": "subscription",
+                        "remaining": 0.0, "resets_at": RESET_FUTURE, "held": True,
+                        "read_at": FRESH_TS, "source": "measured", "origin": "gateway",
+                    },
+                    {
+                        "channel": "codex", "account": "acct-c1", "window": "7d", "kind": "subscription",
+                        "remaining": 0.0, "resets_at": RESET_FUTURE, "held": True,
+                        "read_at": FRESH_TS, "source": "measured", "origin": "gateway",
+                    },
+                    {
+                        "channel": "codex", "account": "acct-c1", "window": "30d", "kind": "subscription",
+                        "remaining": 0.5, "resets_at": RESET_FUTURE, "held": False,
+                        "read_at": None, "source": "measured", "origin": "gateway",
+                    },
+                    {
+                        "channel": "codex", "account": "acct-c2", "window": None, "kind": "subscription",
+                        "remaining": None, "resets_at": None, "held": False,
+                        "read_at": FRESH_TS, "source": "measured", "origin": "gateway",
+                    },
+                ],
+            },
+            READINGS_MAP, NOW_DT, 600,
+        )
+        self.assertTrue(untimed_opt_fresh)
+        self.assertEqual([r["account"] for r in untimed_opt_accounts], ["acct-c1", "acct-c2"])
+        self.assertEqual(untimed_opt_accounts[1]["state"], "unknown")
 
         # Stale-one-window gateway sibling (5h fresh, 7d stale) does not count as healthy.
         raw_split_fresh = [
@@ -915,7 +1246,7 @@ class SiblingUnknownDropAcceptanceTests(unittest.TestCase):
                             now=NOW_ISO, readings_map=gw_cfg["readings_map"],
                         ))
 
-        # (d) Duplicate account identity in capacity summary is never hidden by sibling drop.
+        # (d) Duplicate account identity in capacity summary (codex and agy) is never hidden by sibling drop.
         dup_text = _summary_text([
             _sum_codex_ok("acct-c1"),
             _sum_codex_ok("acct-c2"),
@@ -927,6 +1258,28 @@ class SiblingUnknownDropAcceptanceTests(unittest.TestCase):
         self.assertIsNone(parse_accounts(
             dup_rows, dup_cfg["routing"], dup_cfg["lanes"],
             now=NOW_ISO, readings_map=dup_cfg["readings_map"],
+        ))
+
+        dup_agy_text = _summary_text([
+            "agy      acct-a1   Gemini Models/5h 80% · Gemini Models/weekly 70% · 够用的组：Gemini Models 可用     -            实测/agy\n",
+            "agy      acct-a2   Gemini Models/5h 80% · Gemini Models/weekly 70% · 够用的组：Gemini Models 可用     -            实测/agy\n",
+            _sum_unknown("agy", "acct-a1", detail="-"),
+        ])
+        dup_agy_rows = readings.parse_capacity_summary(
+            dup_agy_text, now=NOW_DT, freshness_s=600, readings_map=READINGS_MAP,
+        )
+        self.assertEqual(
+            [(r["account"], r["group"], r["state"]) for r in dup_agy_rows],
+            [
+                ("acct-a1", "Gemini Models", "enough"),
+                ("acct-a2", "Gemini Models", "enough"),
+                ("acct-a1", "unknown", "unknown"),
+            ],
+        )
+        dup_agy_cfg, _ = _route_env(dup_agy_rows)
+        self.assertIsNone(parse_accounts(
+            dup_agy_rows, dup_agy_cfg["routing"], dup_agy_cfg["lanes"],
+            now=NOW_ISO, readings_map=dup_agy_cfg["readings_map"],
         ))
 
 
