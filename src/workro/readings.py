@@ -651,9 +651,9 @@ def _remember_group(group_order: List[str], gname: str) -> None:
         group_order.append(gname)
 
 
-def _parse_agy_row(
+def _parse_agy_row_entries(
     account: str, detail: str, status: str, reset_at: Optional[str], req_windows: Sequence[str] = (),
-) -> List[Dict[str, Any]]:
+) -> List[Tuple[Dict[str, Any], bool]]:
     group_windows: Dict[str, Dict[str, Optional[Any]]] = {}
     group_order: List[str] = []
     group_zero, group_unparsed = set(), set()
@@ -696,7 +696,7 @@ def _parse_agy_row(
         std_win = _parse_standard_windows(detail)
         # Unparsed or missing AGY windows must never fall back to status='可用' as enough.
         fallback = "exhausted" if _has_zero_key_window("agy", detail, std_win) or status in ("暂停", "余量低") else "unknown"
-        return [_make_account(lane="agy", account=account, state=fallback, windows=std_win, reset_at=reset_at)]
+        return [(_make_account(lane="agy", account=account, state=fallback, windows=std_win, reset_at=reset_at), False)]
     ok_set, has_report, results = set(ok_groups), bool(report_match), []
     for gname in group_order:
         win = group_windows.get(gname, {"5h": None, "7d": None})
@@ -708,11 +708,17 @@ def _parse_agy_row(
         gstate = _agy_group_state(
             status, gname, complete, gname in group_zero or w5 == 0 or w7 == 0, ok_set, breakdown_states, has_report,
         )
-        results.append(_make_account(
+        results.append((_make_account(
             lane="agy", account=account, state=gstate, family=_infer_agy_family(gname), group=gname, paid=False,
             windows=win, reset_at=None if (status == "部分受限" and gstate == "enough") else reset_at,
-        ))
+        ), complete))
     return results
+
+
+def _parse_agy_row(
+    account: str, detail: str, status: str, reset_at: Optional[str], req_windows: Sequence[str] = (),
+) -> List[Dict[str, Any]]:
+    return [row for row, _complete in _parse_agy_row_entries(account, detail, status, reset_at, req_windows=req_windows)]
 
 
 def _parse_standard_windows(detail: str) -> Dict[str, Optional[Any]]:
@@ -836,6 +842,66 @@ def _required_windows_satisfied(
     probed_keys: AbstractSet[str] = frozenset(),
 ) -> bool:
     return bool(req_windows) and all(_configured_window_ok(req, detail, windows, probed_keys) for req in req_windows)
+
+
+def _configured_window_parsed(
+    req: str,
+    detail: str,
+    windows: Mapping[str, Any],
+    probed_keys: AbstractSet[str] = frozenset(),
+) -> bool:
+    key = _std_window_key(req)
+    if key:
+        return windows.get(key) is not None and (key in probed_keys or not _has_unparsable_window_segment(detail, key))
+    if req == "cursor_models":
+        cursor = windows.get("cursor_models")
+        cursor = _parse_cursor_models_pct(detail) if cursor is None else cursor
+        return cursor is not None and not any(_pct_token(m.group(1)) is None for m in _CURSOR_MODELS_RE.finditer(detail))
+    if req in KNOWN_AGY_GROUP_WINDOWS:
+        return _parse_agy_named_window_pct(detail, req) is not None
+    return False
+
+
+def _required_windows_fully_parsed(
+    req_windows: Sequence[str],
+    detail: str,
+    windows: Mapping[str, Any],
+    probed_keys: AbstractSet[str] = frozenset(),
+) -> bool:
+    return bool(req_windows) and all(_configured_window_parsed(req, detail, windows, probed_keys) for req in req_windows)
+
+
+def _has_parsed_windows(row: Mapping[str, Any]) -> bool:
+    windows = row.get("windows")
+    return isinstance(windows, Mapping) and any(val is not None for val in windows.values())
+
+
+def _drop_unknown_subscription_siblings(
+    entries: Sequence[Tuple[Dict[str, Any], Tuple[str, str, str], bool, bool]],
+) -> Tuple[List[Dict[str, Any]], List[bool]]:
+    """Drop unknown subscription rows with no parsed windows when another sibling of the same provider is fresh and fully parsed."""
+    identity_counts: Dict[Tuple[str, str, str], int] = {}
+    healthy_accounts_by_provider: Dict[Tuple[str, str, str], set] = {}
+    for row, prov_key, is_healthy, _is_candidate in entries:
+        ident = (row["lane"], row["account"], row["group"])
+        identity_counts[ident] = identity_counts.get(ident, 0) + 1
+        if is_healthy:
+            healthy_accounts_by_provider.setdefault(prov_key, set()).add(row["account"])
+    kept: List[Dict[str, Any]] = []
+    dropped_flags: List[bool] = []
+    for row, prov_key, _is_healthy, is_candidate in entries:
+        ident = (row["lane"], row["account"], row["group"])
+        healthy_siblings = healthy_accounts_by_provider.get(prov_key)
+        drop = (
+            is_candidate
+            and identity_counts.get(ident, 0) == 1
+            and bool(healthy_siblings)
+            and any(acct != row["account"] for acct in healthy_siblings)
+        )
+        dropped_flags.append(drop)
+        if not drop:
+            kept.append(row)
+    return kept, dropped_flags
 
 
 def _extract_capacity_generated_at(text: str) -> Optional[datetime]:
@@ -1055,7 +1121,7 @@ def _probe_supplied_required_windows(
     )
 
 
-def _capacity_lane_row(
+def _capacity_lane_row_entry(
     meta,
     account,
     detail,
@@ -1063,7 +1129,7 @@ def _capacity_lane_row(
     reset_at,
     threshold,
     claude_7d_probe: Optional[Callable[[], Optional[Any]]] = None,
-):
+) -> Tuple[Dict[str, Any], bool]:
     lane = meta["lane"]
     paid = False if lane in SUBSCRIPTION_LANES else meta["paid"]
     windows = _parse_standard_windows(detail)
@@ -1100,6 +1166,27 @@ def _capacity_lane_row(
         paid=paid, windows=windows, reset_at=reset_at,
     )
     _mark_capacity_availability(row, eff_status, threshold, req_windows, detail)
+    fully_parsed = (
+        not paid
+        and eff_status != "未知"
+        and state in ("enough", "exhausted")
+        and _required_windows_fully_parsed(req_windows, detail, windows, probed_keys=probed_keys)
+    )
+    return row, fully_parsed
+
+
+def _capacity_lane_row(
+    meta,
+    account,
+    detail,
+    status,
+    reset_at,
+    threshold,
+    claude_7d_probe: Optional[Callable[[], Optional[Any]]] = None,
+):
+    row, _fully_parsed = _capacity_lane_row_entry(
+        meta, account, detail, status, reset_at, threshold, claude_7d_probe=claude_7d_probe,
+    )
     return row
 
 
@@ -1107,6 +1194,8 @@ def _parse_capacity_summary_with_meta(
     text: str, now: Optional[datetime] = None, freshness_s: int = DEFAULT_FRESHNESS_S,
     readings_map: Optional[Dict[str, Any]] = None,
     claude_7d_probe: Optional[Callable[[], Optional[Any]]] = None,
+    *,
+    allow_sibling_drop: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Optional[datetime], bool]:
     now_dt = _now_utc(now)
     map_invalid = isinstance(readings_map, dict) and readings_map.get("valid") is False
@@ -1133,39 +1222,60 @@ def _parse_capacity_summary_with_meta(
                 probed_claude_7d = claude_7d_probe()
         return probed_claude_7d
 
-    accounts: List[Dict[str, Any]] = []
+    entries: List[Tuple[Dict[str, Any], Tuple[str, str, str], bool, bool]] = []
     ref_dt = generated_at or now_dt
     for line in lines[table_start:]:
         stripped = line.strip()
         if not stripped or stripped.startswith(("按服务商", "异常")):
             break
         parts = stripped.split(None, 2)
-        meta = _resolve_channel_meta(parts[0], effective_map) if parts and parts[0] != "*" else None
+        raw_channel = parts[0] if parts else ""
+        meta = _resolve_channel_meta(raw_channel, effective_map) if raw_channel and raw_channel != "*" else None
         account = _normalize_account_handle(parts[1]) if meta is not None and len(parts) >= 2 else None
         if account is None:
             continue
         tail = _ROW_TAIL_RE.match(parts[2]) if len(parts) >= 3 else None
         if tail is None:
-            accounts.append(_make_account(
+            row = _make_account(
                 lane=meta["lane"], account=account, state="unknown",
                 family=meta["family"], group=meta["group"], paid=meta["paid"],
-            ))
+            )
+            entries.append((row, (raw_channel, row["lane"], row["group"]), False, False))
             continue
         detail, status = tail.group("detail").strip(), tail.group("status")
         reset_at = _parse_reset_at(tail.group("reset"), ref_dt)
         if meta["lane"] == "agy":
-            rows = _parse_agy_row(account, detail, status, reset_at, req_windows=meta["required_windows"])
-            for row in rows:
+            for row, complete in _parse_agy_row_entries(
+                account, detail, status, reset_at, req_windows=meta["required_windows"],
+            ):
                 _mark_capacity_availability(row, status, threshold, meta["required_windows"], detail)
-            accounts.extend(rows)
+                is_healthy = (
+                    row["paid"] is False and status != "未知"
+                    and row["state"] in ("enough", "exhausted") and complete
+                )
+                is_candidate = (
+                    row["paid"] is False and status == "未知"
+                    and row["state"] == "unknown" and not _has_parsed_windows(row)
+                )
+                entries.append((row, (raw_channel, row["lane"], row["group"]), is_healthy, is_candidate))
             continue
-        accounts.append(_capacity_lane_row(
+        row, fully_parsed = _capacity_lane_row_entry(
             meta, account, detail, status, reset_at, threshold,
             claude_7d_probe=get_probed_claude_7d if (is_fresh and not map_invalid and claude_7d_probe is not None) else None,
-        ))
-    if not is_fresh or map_invalid:
-        _force_unknown(accounts)
-    return accounts, generated_at, (is_fresh and not map_invalid)
+        )
+        is_candidate = (
+            row["paid"] is False and status == "未知"
+            and row["state"] == "unknown" and not _has_parsed_windows(row)
+        )
+        entries.append((row, (raw_channel, row["lane"], row["group"]), fully_parsed, is_candidate))
+    fresh_and_valid = is_fresh and not map_invalid
+    if fresh_and_valid and allow_sibling_drop:
+        accounts, _dropped = _drop_unknown_subscription_siblings(entries)
+    else:
+        accounts = [entry[0] for entry in entries]
+        if not fresh_and_valid:
+            _force_unknown(accounts)
+    return accounts, generated_at, fresh_and_valid
 
 
 def _advance_option(tokens: Sequence[str], index: int, value_flags: Optional[Sequence[str]] = None, sticky: Sequence[str] = ()) -> int:
@@ -1390,6 +1500,7 @@ def _collect_accounts(
     accounts, generated_at, is_fresh = _parse_capacity_summary_with_meta(
         out, now=now_dt, freshness_s=freshness_s, readings_map=readings_map,
         claude_7d_probe=probe_fn,
+        allow_sibling_drop=(rc == 0),
     )
     if rc != 0:
         _force_unknown(accounts)
@@ -1672,24 +1783,25 @@ def _accounts_from_gateway_snapshot(
     sources = snap.get("sources") if isinstance(snap, dict) else None
     rows = snap.get("quota") if isinstance(snap, dict) else None
     grouped: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-    read_times: List[datetime] = []
     if isinstance(rows, list) and (_gateway_source_ok(sources, "quota") or _gateway_source_ok(sources, "agy")):
         for row in rows:
             if not isinstance(row, dict) or row.get("source") != "measured":
                 continue
-            meta = _resolve_channel_meta(str(row.get("channel") or ""), readings_map)
+            raw_channel = str(row.get("channel") or "")
+            meta = _resolve_channel_meta(raw_channel, readings_map)
             account = None if meta is None else _normalize_account_handle(str(row.get("account") or ""))
             if meta is None or account is None:
                 continue
             read_at = gateway_snapshot.parse_time(row.get("read_at"))
-            if read_at is not None:
-                read_times.append(read_at)
             key, gname = _gateway_key("balance" if row.get("kind") == "balance" else row.get("window"))
             group = gname or meta["group"]
             bucket = grouped.setdefault((meta["lane"], account, group), {
                 "meta": meta, "windows": {}, "held": False, "until": False, "resets": [], "reads": {}, "blocked": False,
                 "family": _infer_agy_family(group) if gname and meta["lane"] == "agy" else meta["family"],
+                "channel": raw_channel, "read_times": [],
             })
+            if read_at is not None:
+                bucket["read_times"].append(read_at)
             if row.get("unhealthy") is True or (row.get("kind") != "balance" and row.get("window") is None):
                 bucket["blocked"] = True
             bucket["held"] = bucket["held"] or row.get("held") is True
@@ -1706,7 +1818,8 @@ def _accounts_from_gateway_snapshot(
                 continue
             _note_min(bucket["windows"], key, number)
             _note_read(bucket["reads"], key, read_at)
-    accounts: List[Dict[str, Any]] = []
+    entries: List[Tuple[Dict[str, Any], Tuple[str, str, str], bool, bool]] = []
+    bucket_read_times: List[List[datetime]] = []
     for (lane, account, group), bucket in grouped.items():
         windows, req = bucket["windows"], bucket["meta"].get("required_windows") or ()
         req_ok = bool(req)
@@ -1732,10 +1845,13 @@ def _accounts_from_gateway_snapshot(
         )
         if state != "enough":
             built["capacity_unavailable"] = ("paused" if bucket["until"] else "low_headroom") if state == "exhausted" else "unknown"
-        accounts.append(built)
+        is_healthy = built["paid"] is False and state in ("enough", "exhausted") and not bucket["blocked"] and req_ok
+        is_candidate = built["paid"] is False and state == "unknown" and not _has_parsed_windows(built)
+        entries.append((built, (bucket["channel"], lane, group), is_healthy, is_candidate))
+        bucket_read_times.append(bucket["read_times"])
     claude_meta = (
         _claude_gateway_probe_meta(readings_map)
-        if claude_7d_probe is not None and freshness_s > 0 and not any(a.get("lane") == "claude" for a in accounts)
+        if claude_7d_probe is not None and freshness_s > 0 and not any(entry[0].get("lane") == "claude" for entry in entries)
         else None
     )
     if claude_meta is not None:
@@ -1745,14 +1861,22 @@ def _accounts_from_gateway_snapshot(
             if claude_account and claude_account != "unknown" and strict_reading_token(claude_account)
             else "claude"
         )
-        accounts.append(_gateway_claude_row(claude_meta, acct_handle, probed_7d))
-        if probed_7d is not None:
-            read_times.append(now_dt)
-    generated = min(read_times) if read_times else None
-    fresh = _is_fresh_at(generated, now_dt, freshness_s)
-    if not fresh:
-        _force_unknown(accounts)
-    return accounts, generated, fresh
+        claude_row = _gateway_claude_row(claude_meta, acct_handle, probed_7d)
+        entries.append((claude_row, ("claude", "claude", claude_row["group"]), False, False))
+        bucket_read_times.append([now_dt] if probed_7d is not None else [])
+    kept_accounts, dropped_flags = _drop_unknown_subscription_siblings(entries)
+    kept_read_times = [
+        moment for times, dropped in zip(bucket_read_times, dropped_flags) if not dropped for moment in times
+    ]
+    kept_generated = min(kept_read_times) if kept_read_times else None
+    kept_fresh = _is_fresh_at(kept_generated, now_dt, freshness_s)
+    if kept_fresh:
+        return kept_accounts, kept_generated, True
+    all_accounts = [entry[0] for entry in entries]
+    all_read_times = [moment for times in bucket_read_times for moment in times]
+    generated = min(all_read_times) if all_read_times else None
+    _force_unknown(all_accounts)
+    return all_accounts, generated, False
 
 
 def _blocked_snapshot(now_dt: datetime, reason: str) -> Dict[str, Any]:
