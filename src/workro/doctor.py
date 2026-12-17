@@ -16,6 +16,7 @@ from . import orca_remote
 from . import readings
 from . import route
 from .policy import ConfigFileError, default_example_dir, load_json_config, read_config_object, resolve_config_dir
+from .types import parse_qualified_launch_model, valid_launch_model
 
 _SEVERITY_ORDER = {"error": 0, "warn": 1}
 
@@ -464,6 +465,61 @@ def _check_lane_probes(
     return findings, report
 
 
+def _check_paid_config(
+    routing: Mapping[str, Any], lanes_cfg: Mapping[str, Any], *, config_dir: Path,
+) -> List[Dict[str, str]]:
+    """Fail-closed consistency of lane launch models, paid_accounts groups and readings-map providers.
+
+    Details name only config keys and lane ids, never launch model values or account names.
+    """
+    findings: List[Dict[str, str]] = []
+    lanes = [entry for entry in lanes_cfg.get("lanes", ()) if isinstance(entry, Mapping)]
+    for index, lane in enumerate(lanes):
+        if "launch_model" not in lane:
+            continue
+        value = lane["launch_model"]
+        parts = parse_qualified_launch_model(value)
+        if parts is None or not all(parts) or not valid_launch_model(value, parts[2]):
+            lane_id = lane.get("id") if isinstance(lane.get("id"), str) else f"#{index}"
+            findings.append(_finding(
+                "lane_launch_model_invalid", "error",
+                f"lane {lane_id} launch_model is not a valid qualified prefix/provider/model id",
+            ))
+    if "paid_accounts" in routing:
+        paid, groups = routing.get("paid_accounts"), routing.get("groups")
+        if not isinstance(paid, Mapping) or not isinstance(groups, Mapping):
+            findings.append(_finding("paid_accounts_invalid", "error", "routing paid_accounts or groups is not an object"))
+        else:
+            for group in sorted(str(key) for key in paid if key not in groups):
+                findings.append(_finding(
+                    "paid_accounts_unknown_group", "error",
+                    f"routing paid_accounts group {group} is not declared in routing groups",
+                ))
+    try:
+        readings_map: Any = read_config_object(Path(config_dir) / "readings-map.json")
+    except ConfigFileError as exc:
+        if exc.kind == "missing":
+            return findings
+        findings.append(_finding("readings_map_invalid", "error", "readings-map.json is unreadable or not a JSON object"))
+        return findings
+    if "providers" not in readings_map:
+        return findings
+    providers = readings_map.get("providers")
+    if not isinstance(providers, Mapping):
+        findings.append(_finding("readings_map_invalid", "error", "readings-map.json providers is not an object"))
+        return findings
+    account_lanes = {lane.get("account_lane") for lane in lanes if isinstance(lane.get("account_lane"), str)}
+    for name in sorted(str(key) for key in providers):
+        spec = providers[name]
+        provider_lane = spec.get("lane", name) if isinstance(spec, Mapping) else None
+        if not isinstance(provider_lane, str) or provider_lane not in account_lanes:
+            findings.append(_finding(
+                "readings_provider_unknown_lane", "error",
+                f"readings-map provider {name} lane does not match any account_lane in lanes.json",
+            ))
+    return findings
+
+
 def run_doctor(
     *,
     config_dir: Optional[Union[str, Path]] = None,
@@ -490,6 +546,7 @@ def run_doctor(
     findings.extend(_check_live_lanes_banned(routing, lanes_cfg, orca_config=orca_config))
     findings.extend(_check_capacity_source(env=env, config_dir=local_dir))
     findings.extend(_check_grok_vm_prerequisites(lanes_cfg, config_dir=config_dir, env=env))
+    findings.extend(_check_paid_config(routing, lanes_cfg, config_dir=local_dir))
     if check_gateway:
         findings.extend(
             _check_gateway_catalog(
