@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import unittest
 from unittest.mock import Mock, patch
 
-from workro import accel_probe, dispatch, ledger, plan_check
+from workro import accel_probe, cli, dispatch, ledger, plan_check
 
 
 REPO_KEY = "org-x/synth-repo"
@@ -88,6 +88,7 @@ class AccelReadyRootsTests(unittest.TestCase):
         self,
         *,
         safe_cloud_cap: int = 6,
+        active_cloud_lane_cap: Optional[int] = None,
         lane_status: str = "live",
         quota_pct: Optional[float] = 80.0,
         write_readings: bool = True,
@@ -110,7 +111,7 @@ class AccelReadyRootsTests(unittest.TestCase):
                 },
             ]
         }
-        limits = {
+        limits: Dict[str, Any] = {
             "freshness_s": {"value": 600, "source": "synthetic"},
             "local_workers": {"value": [1, 1], "source": "synthetic"},
             "plane_caps": {
@@ -123,6 +124,8 @@ class AccelReadyRootsTests(unittest.TestCase):
                 "source": "synthetic",
             },
         }
+        if active_cloud_lane_cap is not None:
+            limits["max_inflight_dispatches_by_lane"] = {"claude-cloud": active_cloud_lane_cap}
         (self.cfg_dir / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
         (self.cfg_dir / "limits.json").write_text(json.dumps(limits), encoding="utf-8")
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -199,7 +202,7 @@ class AccelReadyRootsTests(unittest.TestCase):
         self,
         spec_paths: List[Path],
         *,
-        active_cap: int,
+        active_cap: Optional[int] = None,
         run_id: str,
     ) -> Tuple[bool, List[int], List[int], List[int]]:
         """Run run_task_specs with a deterministic Future pool (no sleeps) and record caps/wave sizes."""
@@ -245,7 +248,12 @@ class AccelReadyRootsTests(unittest.TestCase):
             return TIP_PREFIX + "1"
 
         ns = self._namespace(spec_paths, run_id=run_id)
-        with patch.object(dispatch, "batch_worker_cap", return_value=active_cap), \
+        batch_cap_patch = (
+            patch.object(dispatch, "batch_worker_cap", return_value=active_cap)
+            if active_cap is not None
+            else patch.object(dispatch, "batch_worker_cap", wraps=dispatch.batch_worker_cap)
+        )
+        with batch_cap_patch, \
                 patch.object(plan_check, "drive_dependency_batch", side_effect=spy_drive), \
                 patch.object(plan_check, "wait", side_effect=controlled_wait), \
                 redirect_stdout(io.StringIO()):
@@ -319,9 +327,22 @@ class AccelReadyRootsTests(unittest.TestCase):
             )
         self.assertEqual(first_wave_size, [6])
 
-        # End-to-end through run_task_specs with real ThreadPoolExecutor + Barrier(6):
-        # all 6 workers MUST start concurrently before the first finishes (fails if cap stays 4).
-        self._write_cloud_env(safe_cloud_cap=6, lane_status="live", quota_pct=80.0)
+        # End-to-end through run_task_specs with REAL dispatch.batch_worker_cap,
+        # ThreadPoolExecutor + Barrier(6): plane_caps sum is 9 (cloud 6 + local/remote/vm 1),
+        # while claude-cloud lane cap sets active_cloud_cap=4 and safe_cloud_cap=6.
+        # All 6 workers MUST start concurrently before the first finishes, and
+        # drive_dependency_batch MUST receive 6 (not 9 and not 4).
+        self._write_cloud_env(
+            safe_cloud_cap=6,
+            active_cloud_lane_cap=4,
+            lane_status="live",
+            quota_pct=80.0,
+        )
+        self.assertEqual(dispatch.batch_worker_cap(str(self.cfg_dir)), 9)
+        snap, _, _ = cli._build_accel_snapshot(str(self.state_dir), config_dir=str(self.cfg_dir))
+        self.assertEqual(snap["tasks"]["active_cloud_cap"], 4)
+        self.assertEqual(snap["tasks"]["safe_cloud_cap"], 6)
+
         spec_paths = [self._write_spec(f"r{i}", f"file_{i}.py") for i in range(1, 7)]
         barrier = threading.Barrier(6, timeout=5)
         lock = threading.Lock()
@@ -352,8 +373,7 @@ class AccelReadyRootsTests(unittest.TestCase):
             return TIP_PREFIX + "3"
 
         ns = self._namespace(spec_paths, run_id="cap6")
-        with patch.object(dispatch, "batch_worker_cap", return_value=4), \
-                patch.object(plan_check, "drive_dependency_batch", side_effect=tracked_drive), \
+        with patch.object(plan_check, "drive_dependency_batch", side_effect=tracked_drive), \
                 redirect_stdout(io.StringIO()):
             ok = plan_check.run_task_specs(
                 ns,
@@ -369,6 +389,95 @@ class AccelReadyRootsTests(unittest.TestCase):
         self.assertEqual(observed_caps, [6])
         self.assertEqual(started_before_first_finish[0], 6)
         self.assertEqual(finished_count[0], 6)
+
+        # Regression for real limits with 8 independent roots (active_cloud_cap=4, safe_cloud_cap=6,
+        # real batch_worker_cap=9): drive_dependency_batch must receive min(8, 6) == 6 (not 9)
+        # and launch exactly 6 workers in the first wave (not 8).
+        self._reset_state()
+        self._write_cloud_env(
+            safe_cloud_cap=6,
+            active_cloud_lane_cap=4,
+            lane_status="live",
+            quota_pct=80.0,
+        )
+        eight_specs = [self._write_spec(f"e{i}", f"efile_{i}.py") for i in range(1, 9)]
+        ok8, pool8, caps8, wave8 = self._run_with_controlled_pool(eight_specs, run_id="cap6-of-8")
+        self.assertTrue(ok8)
+        self.assertEqual(pool8, [6])
+        self.assertEqual(caps8, [6])
+        self.assertEqual(wave8, [6])
+
+        # Same 8-root real-limits reproducer with real ThreadPoolExecutor + Barrier(6):
+        # peak concurrency must be 6 (not 8) and drive_dependency_batch must receive 6 (not 9).
+        self._reset_state()
+        self._write_cloud_env(
+            safe_cloud_cap=6,
+            active_cloud_lane_cap=4,
+            lane_status="live",
+            quota_pct=80.0,
+        )
+        barrier8 = threading.Barrier(6, timeout=5)
+        lock8 = threading.Lock()
+        entered8 = [0]
+        active8 = [0]
+        peak8 = [0]
+        pool8_real: List[int] = []
+        caps8_real: List[int] = []
+
+        def tracked_pool8(*, max_workers: int) -> ThreadPoolExecutor:
+            pool8_real.append(max_workers)
+            return ThreadPoolExecutor(max_workers=max_workers)
+
+        def tracked_drive8(pool: Any, worker_fn: Any, ents: Any, dp: Any, cap: int, hist: Any, b: str) -> bool:
+            caps8_real.append(cap)
+            return real_drive(pool, worker_fn, ents, dp, cap, hist, b)
+
+        def concurrent_run8(args: Any, _argv: Any, batch: bool = False) -> str:
+            self.assertTrue(batch)
+            with lock8:
+                entered8[0] += 1
+                join_barrier = entered8[0] <= 6
+                active8[0] += 1
+                if active8[0] > peak8[0]:
+                    peak8[0] = active8[0]
+            if join_barrier:
+                barrier8.wait()
+            with lock8:
+                active8[0] -= 1
+            return TIP_PREFIX + "4"
+
+        ns8 = self._namespace(eight_specs, run_id="cap6-of-8-real")
+        with patch.object(plan_check, "drive_dependency_batch", side_effect=tracked_drive8), \
+                redirect_stdout(io.StringIO()):
+            ok8_real = plan_check.run_task_specs(
+                ns8,
+                ["--repo", REPO_KEY, "--data-level", "normal"],
+                ("normal", "local_only", "phi"),
+                self.driver,
+                concurrent_run8,
+                tracked_pool8,
+                Mock(),
+            )
+        self.assertTrue(ok8_real)
+        self.assertEqual(pool8_real, [6])
+        self.assertEqual(caps8_real, [6])
+        self.assertEqual(peak8[0], 6)
+        self.assertEqual(entered8[0], 8)
+
+        # Also verify min(ready_roots=5, safe_cloud_cap=6) == 5 with real batch_worker_cap=9.
+        self._reset_state()
+        self._write_cloud_env(
+            safe_cloud_cap=6,
+            active_cloud_lane_cap=4,
+            lane_status="live",
+            quota_pct=80.0,
+        )
+        five_specs = [self._write_spec(f"f{i}", f"ffile_{i}.py") for i in range(1, 6)]
+        ok5, pool5, caps5, wave5 = self._run_with_controlled_pool(five_specs, run_id="cap5-of-5")
+        self.assertTrue(ok5)
+        self.assertEqual(pool5, [5])
+        self.assertEqual(caps5, [5])
+        self.assertEqual(wave5, [5])
 
     # --- Acceptance 2 ---
 
@@ -404,10 +513,11 @@ class AccelReadyRootsTests(unittest.TestCase):
             ("no_readings", "live", None, False),
         )
         for idx, (label, lane_status, quota_pct, write_readings) in enumerate(e2e_cases, 1):
-            with self.subTest(e2e=label):
+            with self.subTest(e2e=label, mode="cap4"):
                 self._reset_state()
                 self._write_cloud_env(
                     safe_cloud_cap=6,
+                    active_cloud_lane_cap=4,
                     lane_status=lane_status,
                     quota_pct=quota_pct,
                     write_readings=write_readings,
@@ -420,6 +530,23 @@ class AccelReadyRootsTests(unittest.TestCase):
                 self.assertEqual(drive_caps, [4])
                 self.assertEqual(first_wave, [4])
 
+            with self.subTest(e2e=label, mode="real_limits_unchanged"):
+                self._reset_state()
+                self._write_cloud_env(
+                    safe_cloud_cap=6,
+                    active_cloud_lane_cap=4,
+                    lane_status=lane_status,
+                    quota_pct=quota_pct,
+                    write_readings=write_readings,
+                )
+                ok, pool_sizes, drive_caps, first_wave = self._run_with_controlled_pool(
+                    spec_paths, run_id=f"real-unchanged-{idx}"
+                )
+                self.assertTrue(ok)
+                self.assertEqual(drive_caps, [9])
+                self.assertEqual(pool_sizes, [6])
+                self.assertEqual(first_wave, [6])
+
     # --- Acceptance 3 ---
 
     def test_3_ready_roots_below_active_cap_leaves_cap_unchanged(self) -> None:
@@ -428,8 +555,13 @@ class AccelReadyRootsTests(unittest.TestCase):
             with self.subTest(ready_roots=ready_roots):
                 self.assertEqual(plan_check.effective_batch_cap(ready_roots, 4, 6, readings), 4)
 
-        # End-to-end: 3 ready roots + 1 dependent child with active cap 4, safe cap 6, healthy 80%.
-        self._write_cloud_env(safe_cloud_cap=6, lane_status="live", quota_pct=80.0)
+        # End-to-end: 3 ready roots + 1 dependent child with active cloud cap 4, safe cap 6, healthy 80%.
+        self._write_cloud_env(
+            safe_cloud_cap=6,
+            active_cloud_lane_cap=4,
+            lane_status="live",
+            quota_pct=80.0,
+        )
         r1 = self._write_spec("sub-r1", "sub_1.py", owned_interfaces=["api.sub1"])
         r2 = self._write_spec("sub-r2", "sub_2.py")
         r3 = self._write_spec("sub-r3", "sub_3.py")
@@ -447,6 +579,21 @@ class AccelReadyRootsTests(unittest.TestCase):
         self.assertEqual(pool_sizes, [4])
         self.assertEqual(first_wave, [3])
 
+        self._reset_state()
+        self._write_cloud_env(
+            safe_cloud_cap=6,
+            active_cloud_lane_cap=4,
+            lane_status="live",
+            quota_pct=80.0,
+        )
+        ok_real, pool_real, caps_real, wave_real = self._run_with_controlled_pool(
+            [r1, r2, r3, c1], run_id="belowcap-real"
+        )
+        self.assertTrue(ok_real)
+        self.assertEqual(caps_real, [9])
+        self.assertEqual(pool_real, [4])
+        self.assertEqual(wave_real, [3])
+
     # --- Acceptance 4 ---
 
     def test_4_safe_cap_below_active_cap_never_lowers_cap(self) -> None:
@@ -455,7 +602,7 @@ class AccelReadyRootsTests(unittest.TestCase):
             with self.subTest(safe_cap=safe_cap):
                 self.assertEqual(plan_check.effective_batch_cap(6, 4, safe_cap, readings), 4)
 
-        # End-to-end: 6 ready roots, active cap 4, safe cap 2, healthy claude_cloud at 80% -> cap stays 4.
+        # End-to-end: 6 ready roots, safe cap 2, healthy claude_cloud at 80% -> cap is never lowered.
         self._write_cloud_env(safe_cloud_cap=2, lane_status="live", quota_pct=80.0)
         spec_paths = [self._write_spec(f"lowsafe-{i}", f"lowsafe_{i}.py") for i in range(1, 7)]
         ok, pool_sizes, drive_caps, first_wave = self._run_with_controlled_pool(
@@ -465,6 +612,16 @@ class AccelReadyRootsTests(unittest.TestCase):
         self.assertEqual(pool_sizes, [4])
         self.assertEqual(drive_caps, [4])
         self.assertEqual(first_wave, [4])
+
+        self._reset_state()
+        self._write_cloud_env(safe_cloud_cap=2, lane_status="live", quota_pct=80.0)
+        ok_real, pool_real, caps_real, wave_real = self._run_with_controlled_pool(
+            spec_paths, run_id="lowsafe-real"
+        )
+        self.assertTrue(ok_real)
+        self.assertEqual(caps_real, [5])
+        self.assertEqual(pool_real, [5])
+        self.assertEqual(wave_real, [5])
 
     # --- Acceptance 5 ---
 
@@ -490,6 +647,7 @@ class AccelReadyRootsTests(unittest.TestCase):
             *,
             setup_readings: Optional[float],
             bypass_cap_fn: bool,
+            use_real_batch_cap: bool = False,
         ) -> Dict[str, Any]:
             self._reset_state()
             if setup_readings is None:
@@ -499,7 +657,12 @@ class AccelReadyRootsTests(unittest.TestCase):
                     if p.exists():
                         p.unlink()
             else:
-                self._write_cloud_env(safe_cloud_cap=6, lane_status="live", quota_pct=setup_readings)
+                self._write_cloud_env(
+                    safe_cloud_cap=6,
+                    active_cloud_lane_cap=4,
+                    lane_status="live",
+                    quota_pct=setup_readings,
+                )
 
             recorded_calls: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
             pool_sizes: List[int] = []
@@ -549,7 +712,12 @@ class AccelReadyRootsTests(unittest.TestCase):
                 if bypass_cap_fn
                 else patch.object(plan_check, "effective_batch_cap", wraps=plan_check.effective_batch_cap)
             )
-            with patch.object(dispatch, "batch_worker_cap", return_value=4), \
+            batch_cap_patch = (
+                patch.object(dispatch, "batch_worker_cap", wraps=dispatch.batch_worker_cap)
+                if use_real_batch_cap
+                else patch.object(dispatch, "batch_worker_cap", return_value=4)
+            )
+            with batch_cap_patch, \
                     patch.object(plan_check, "drive_dependency_batch", side_effect=spy_drive), \
                     patch.object(plan_check, "wait", side_effect=deterministic_wait), \
                     cap_patch, \
@@ -582,12 +750,17 @@ class AccelReadyRootsTests(unittest.TestCase):
         baseline = execute_scenario(setup_readings=None, bypass_cap_fn=True)
         no_readings = execute_scenario(setup_readings=None, bypass_cap_fn=False)
         low_quota = execute_scenario(setup_readings=40.0, bypass_cap_fn=False)
+        real_baseline = execute_scenario(setup_readings=40.0, bypass_cap_fn=True, use_real_batch_cap=True)
+        real_low_quota = execute_scenario(setup_readings=40.0, bypass_cap_fn=False, use_real_batch_cap=True)
 
         # Behaviour and outputs with no readings match baseline identically (including state files).
         self.assertEqual(no_readings, baseline)
         # Behaviour and outputs with non-qualifying readings (40%) match baseline on every runtime output.
         for key in ("ok", "pool_sizes", "drive_caps", "recorded_calls", "stdout", "stderr", "events", "metadata"):
             self.assertEqual(low_quota[key], baseline[key], key)
+        # With real limits.json and dispatch.batch_worker_cap, returning active_cap keeps everything identical.
+        self.assertEqual(real_low_quota, real_baseline)
+        self.assertEqual(real_baseline["drive_caps"], [9])
 
         # Sanity-check the actual batch behaviour recorded.
         self.assertFalse(baseline["ok"])

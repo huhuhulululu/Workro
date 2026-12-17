@@ -678,18 +678,19 @@ def effective_batch_cap(
 def _batch_cloud_cap_inputs(
     state_dir_path: str,
     config_dir_path: Path,
-) -> Tuple[Optional[int], Optional[List[Dict[str, Any]]]]:
-    """Read local safe_cloud_cap and plane readings for dependency-batch cap sizing."""
+) -> Tuple[Optional[int], Optional[int], Optional[List[Dict[str, Any]]]]:
+    """Read local active_cloud_cap, safe_cloud_cap, and plane readings for dependency-batch cap sizing."""
     from workro import cli, ledger
 
     try:
         snapshot, _, _ = cli._build_accel_snapshot(state_dir_path, config_dir=str(config_dir_path))
     except (OSError, ValueError, ledger.LedgerError):
-        return None, None
+        return None, None, None
     tasks = snapshot.get("tasks") if isinstance(snapshot, Mapping) else None
+    active_cloud_cap = tasks.get("active_cloud_cap") if isinstance(tasks, Mapping) else None
     safe_cloud_cap = tasks.get("safe_cloud_cap") if isinstance(tasks, Mapping) else None
     planes = snapshot.get("planes") if isinstance(snapshot, Mapping) else None
-    return safe_cloud_cap, planes
+    return active_cloud_cap, safe_cloud_cap, planes
 
 
 def drive_dependency_batch(pool: Any, worker: Any, entries: Mapping[str, Any], deps: Mapping[str, Sequence[str]], cap: int, history: Any, batch: str) -> bool:
@@ -786,8 +787,11 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
         history = ledger.Ledger(sd)
         manifest_nodes = record_manifest_nodes(history, batch, entries, deps)
         ready_roots = sum(1 for parents in deps.values() if not parents)
-        safe_cloud_cap, plane_readings = _batch_cloud_cap_inputs(sd, cfg_dir)
-        worker_cap = effective_batch_cap(ready_roots, worker_cap, safe_cloud_cap, plane_readings)
+        active_cloud_cap, safe_cloud_cap, plane_readings = _batch_cloud_cap_inputs(sd, cfg_dir)
+        active_cap = active_cloud_cap if type(active_cloud_cap) is int and active_cloud_cap >= 0 else worker_cap
+        raised_cap = effective_batch_cap(ready_roots, active_cap, safe_cloud_cap, plane_readings)
+        if raised_cap > active_cap:
+            worker_cap = raised_cap
 
     def worker(entry, upstream_tip=None):
         index, filename, spec = entry
