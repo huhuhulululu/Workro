@@ -1387,6 +1387,15 @@ def _lane_subscription_windows(raw, windows, spec):
         kept[key] = value
     return kept or None
 
+def _unknown_empty_reading(raw, windows):
+    """State unknown, windows exactly {}, and the readings source's explicit unavailability marker.
+
+    The readings source tags every non-enough row with capacity_unavailable; an unmarked empty row is
+    still treated as malformed and voids the list (s9-parse-accounts-live keeps that contract).
+    """
+    return (isinstance(raw, dict) and raw.get("state") == "unknown" and type(windows) is dict and not windows
+            and raw.get("capacity_unavailable") in ("paused", "low_headroom", "unknown"))
+
 def _exhausted_empty_paid(raw, windows, required):
     return raw.get("paid") is True and raw.get("state") == "exhausted" and not required and type(windows) is dict and not windows
 
@@ -1519,7 +1528,11 @@ def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=Non
                 or not _valid_family(raw.get("family")) or not _is_exact_bool(raw.get("paid"))
                 or raw.get("state") not in ("enough", "exhausted", "unknown")):
             return None
-        if lane_spec is not None:
+        if _unknown_empty_reading(raw, windows):
+            # A reading that reports state unknown with exactly empty windows is a known non-fact: keep it
+            # as an unroutable reading instead of voiding the whole list (it is never "enough").
+            kept = {}
+        elif lane_spec is not None:
             kept = _lane_subscription_windows(raw, windows, lane_spec)
             if kept is None:
                 return None
@@ -1533,7 +1546,7 @@ def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=Non
         else:
             kept = windows
         eff_state = "unknown" if now_dt is not None and _reading_reset_stale(raw, now_dt) else raw["state"]
-        if not kept and eff_state != "exhausted":
+        if not kept and eff_state != "exhausted" and not _unknown_empty_reading(raw, windows):
             return None
         readings.append(AccountReading(raw["lane"], raw["account"], raw["family"], raw["group"],
                                        raw["paid"], eff_state, tuple(sorted(kept.items()))))
@@ -1622,7 +1635,8 @@ def may_choose_paid(account, accounts, members, paid_register, windows_spec, gro
     if any( _norm_str(item.lane) is None or _norm_str(item.account) is None
         or _norm_str(item.group) is None or not _valid_family(item.family)
         or not _is_exact_bool(item.paid) or item.state not in ("enough", "exhausted", "unknown")
-        or type(item.windows) is not tuple or (not item.windows and not _exhausted_empty_reading(item, windows_spec))
+        or type(item.windows) is not tuple
+        or (not item.windows and not _exhausted_empty_reading(item, windows_spec) and item.state != "unknown")
         or any(type(window) is not tuple or len(window) != 2
                or _norm_str(window[0]) is None or not _is_nonneg_finite_number(window[1]) for window in item.windows)
         for item in (account,) + accounts ):
