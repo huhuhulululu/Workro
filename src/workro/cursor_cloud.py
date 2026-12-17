@@ -441,6 +441,7 @@ def _poll_until_stable(git_cmd: str, url: str, br: str, git_runner, timeout_s: f
         if sha is not None and sha == prev_sha: return sha, None
         if (rem := deadline - mono()) <= 0: return None, None
         prev_sha = sha; slp(min(poll_s, rem))
+_CLAUDE_SESSION_ACTIVE = frozenset({"running", "queued", "pending", "in_progress", "starting"})
 _CLAUDE_SESSION_TERMINAL = frozenset({"ended", "finished", "stopped"})
 def _claude_session_phase(state_dir: str, dispatch_id: Optional[str]) -> Optional[str]:
     """Return running or ended from the session receipt. Missing or unreadable keeps the two-poll rule."""
@@ -456,12 +457,15 @@ def _claude_session_phase(state_dir: str, dispatch_id: Optional[str]) -> Optiona
     if not isinstance(doc, Mapping) or doc.get("dispatch_id") != dispatch_id:
         return None
     status = doc.get("status")
-    return "running" if status == "running" else "ended" if status in _CLAUDE_SESSION_TERMINAL else None
+    if not isinstance(status, str):
+        return None
+    return "running" if status in _CLAUDE_SESSION_ACTIVE else "ended" if status in _CLAUDE_SESSION_TERMINAL else None
 def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, stale_shas: Sequence[str], state_dir: str, git_runner, timeout_s: float, poll_s: float, repo_roots: Sequence[str], mono: Callable[[], float], slp: Callable[[float], None], *, push_credential=None, session_phase: Optional[Callable[[], Optional[str]]] = None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Poll expected branch and claude/* branches; adopt the unique commit whose UUID trailer matches this attempt.
 
     A running session receipt blocks the lock so a later push in the same session is not review_tip_mismatch.
-    Once the receipt is ended, one observation is enough, including a push seen only as the window expires.
+    Once the receipt is ended, two consecutive identical observations are still required while remaining budget > poll_s;
+    when remaining budget <= poll_s, a single observation is adopted so a push seen near expiry is not lost.
     No receipt keeps the two consecutive observations.
     """
     deadline, prev_matched = mono() + timeout_s, None
@@ -496,13 +500,17 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
         if len(matched) > 1:
             return None, None, "claude_cloud_ambiguous_branch"
         if len(matched) == 1 and phase != "running":
-            # ended: the session will not push again, so the single sighting is the tip.
-            if phase == "ended" or prev_matched == matched[0]:
+            if prev_matched == matched[0]:
+                return matched[0][0], matched[0][1], None
+            rem = deadline - mono()
+            # ended: still require two consecutive observations while budget > poll_s; adopt once when budget <= poll_s.
+            if phase == "ended" and rem <= poll_s:
                 return matched[0][0], matched[0][1], None
             prev_matched = matched[0]
         else:
             prev_matched = None
-        if (rem := deadline - mono()) <= 0: return None, None, None
+            rem = deadline - mono()
+        if rem <= 0: return None, None, None
         slp(min(poll_s, rem))
 def _claude_pause_path(env: Optional[Mapping[str, str]] = None) -> str:
     src = os.environ if env is None else env
