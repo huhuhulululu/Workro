@@ -672,7 +672,7 @@ def _find_release_node_context(events, ledger, node_id):
 def _review_plan_from_route_result(result):
     second = result.get("second_reviewer")
     if not isinstance(second, dict): return None
-    keys = ("lane_id", "placement", "agent", "family", "model", "launch_model", "effort", "account", "single_legal_candidate")
+    keys = ("lane_id", "placement", "agent", "family", "model", "launch_model", "effort", "account", "group", "paid", "single_legal_candidate")
     plan = {("lane" if key == "lane_id" else key): second[key] for key in keys if key in second and second[key] is not None}
     if not plan: return None
     return _ascii({"second_reviewer": plan}, sort=True)
@@ -1685,6 +1685,9 @@ def main(argv=None, runner=None, gateway_runner=None):
                     **{key: result[key] for key in fields}, "reason": "routed",
                 }
                 if "launch_model" in result: event["launch_model"] = result["launch_model"]
+                # Dispatch authorizes a paid lane launch model only from these explicit route fields.
+                if not model_free:
+                    event.update({key: result[key] for key in ("group", "paid") if result.get(key) is not None})
                 lane_id = result.get("lane_id")
                 if isinstance(lane_id, str) and lane_id.strip(): event["lane"] = lane_id.strip()
                 event.update({key: state[key] for key in ("fence", "attempt") if state[key] >= 1})
