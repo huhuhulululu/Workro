@@ -2,6 +2,7 @@
 from __future__ import annotations
 import collections, dataclasses, datetime, hashlib, json, math, os, pathlib, re, selectors, shlex, signal, subprocess, sys, tempfile, threading, time, uuid
 from contextlib import contextmanager
+from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 from . import accept, automerge, exec_local, exec_local_config, ledger as _ledger, load_telemetry, orca_probe, orca_remote, policy, remote_adapter, rule_bundle, vm_adapter
@@ -1290,6 +1291,16 @@ def _resolve_clock_ts(now: Optional[float] = None, clock: Optional[Callable[[], 
     return exec_local._resolve_now(None)
 
 
+def _pick_node_then_handover(handover: Optional[Mapping[str, Any]], node: Optional[Mapping[str, Any]], key: str) -> Any:
+    return (node.get(key) if isinstance(node, Mapping) and node.get(key) else None) or (handover.get(key) if isinstance(handover, Mapping) and handover.get(key) else None)
+
+
+def _remote_verify_commands(handover: Optional[Mapping[str, Any]], node: Optional[Mapping[str, Any]]) -> List[str]:
+    """The one verify command source for remote writers: node before handover, verify_commands before acceptance."""
+    clean_cmds = lambda xs: [v.strip() for v in xs if isinstance(v, str) and v.strip()] if isinstance(xs, (list, tuple)) else []
+    return clean_cmds(_pick_node_then_handover(handover, node, "verify_commands")) or clean_cmds(_pick_node_then_handover(handover, node, "acceptance"))
+
+
 def _compose_remote_prompt(
     dispatch: exec_local.DispatchRecord,
     handover: Optional[Mapping[str, Any]],
@@ -1301,9 +1312,7 @@ def _compose_remote_prompt(
     clock: Optional[Callable[[], float]] = None,
 ) -> str:
     assert not _is_restricted(handover, node, events, dispatch.node_id), "remote prompt requires normal data_level"
-    pick = lambda k: (node.get(k) if isinstance(node, Mapping) and node.get(k) else None) or (handover.get(k) if isinstance(handover, Mapping) and handover.get(k) else None)
-    clean_cmds = lambda xs: [v.strip() for v in xs if isinstance(v, str) and v.strip()] if isinstance(xs, (list, tuple)) else []
-    verify, dl = clean_cmds(pick("verify_commands")) or clean_cmds(pick("acceptance")), pick("deadline")
+    verify, dl = _remote_verify_commands(handover, node), _pick_node_then_handover(handover, node, "deadline")
     ts_now = _resolve_clock_ts(now, clock)
     try:
         deadline_utc = datetime.datetime.fromtimestamp(ts_now + float(wait_timeout_s), tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1542,19 +1551,16 @@ def _repo_policy_snapshot(repo_key: Optional[str], *, config_dir=None) -> Tuple[
 
 def _recheck_orca_egress_policy(dispatch: exec_local.DispatchRecord, *, handover: Optional[Mapping[str, Any]], node: Optional[Mapping[str, Any]], ledger: _ledger.Ledger, config_dir: Any, snapshot: _OrcaSubmitGateSnapshot) -> Optional[str]:
     """Re-read every other input first; repo policy read and comparison are the VERY LAST operation before spawn."""
-    if _is_restricted(handover, node, ledger.read_events(), dispatch.node_id):
-        return "data_level_local_only"
-    cur, err = orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=False)
-    if err or cur is None or not cur.enabled:
-        return "remote_a_orca_unconfigured"
-    if cur.environment != snapshot.orca_environment:
-        return "orca_environment_changed"
-    if dispatch.agent not in cur.agents or cur.agents != snapshot.orca_agents or cur.command != snapshot.orca_command or cur.resolve_repo_selector(dispatch.target_repo_key) != snapshot.repo_selector:
-        return "remote_a_orca_unconfigured"
-    allows, cur_snap = _repo_policy_snapshot(dispatch.target_repo_key, config_dir=config_dir)
-    if not allows or cur_snap is None or cur_snap != snapshot.repo_policy_snap or dict(cur_snap).get(dispatch.target_repo_key) is not False:
-        return "repo_policy_local_only"
-    return None
+    def _orca_backend() -> Optional[str]:
+        cur, err = orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=False)
+        if err or cur is None or not cur.enabled:
+            return "remote_a_orca_unconfigured"
+        if cur.environment != snapshot.orca_environment:
+            return "orca_environment_changed"
+        if dispatch.agent not in cur.agents or cur.agents != snapshot.orca_agents or cur.command != snapshot.orca_command or cur.resolve_repo_selector(dispatch.target_repo_key) != snapshot.repo_selector:
+            return "remote_a_orca_unconfigured"
+        return None
+    return _recheck_remote_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, repo_policy_snap=snapshot.repo_policy_snap, backend_check=_orca_backend)
 
 
 def _spawn_orca_subprocess(argv: Sequence[str], *, runner: Any, timeout_s: float, deadline: Optional[float] = None, monotonic: Optional[Callable[[], float]] = None, require_complete_stderr: bool = False, pre_spawn_gate: Optional[Callable[[], Optional[str]]] = None) -> Tuple[Optional[int], str, str, Optional[str]]:
@@ -1666,6 +1672,7 @@ _DONE_FLAGS = {
     "submitted": (True, False, True),
     "unknown_submitted": (None, False, True),
     "failed": (False, False, False),
+    "completed": (True, False, False),
 }
 
 
@@ -1691,6 +1698,223 @@ def _prior_digest(events, dispatch):
     return next((e.get("rules_digest") for e in reversed(events) if e.get("node") == dispatch.node_id and e.get("type") in ("submit", "receipt") and type(e.get("attempt")) is int and 1 <= e["attempt"] < dispatch.attempt_id and isinstance(e.get("rules_digest"), str) and exec_local._HEX64_RE.match(e["rules_digest"])), None)
 
 
+# ---------------------------------------------------------------------------
+# Shared remote writer steps. The orca-remote lane and the vm_free writer lane both
+# run these exact functions for the pre-claim gate, rework base and committed rules
+# check, spec writing, unlink-on-reject, the final policy gate and ledger rows.
+# ---------------------------------------------------------------------------
+
+_FINAL_GATE_IO_REASON = "final_gate_unreadable"
+_FINAL_GATE_ERRORS = (OSError, ValueError, _ledger.LedgerError, exec_local.ExecLocalError)
+
+
+def _prior_attempt_terminal(events: Sequence[Mapping[str, Any]], dispatch: exec_local.DispatchRecord) -> bool:
+    return any(
+        ev.get("node") == dispatch.node_id and ev.get("attempt") == dispatch.attempt_id and (dispatch.fence is None or ev.get("fence") == dispatch.fence)
+        and ((ev.get("type") == "receipt" and ev.get("status") == "failed") or (ev.get("type") == "release" and ev.get("status") == "attempt_failed"))
+        for ev in events
+    )
+
+
+def _remote_pre_gate(dispatch, *, placement, block, handover, node, events, eff_timeout, eff_base, eff_purpose, policy_ok, before_files, terminal_reason, pre_submit_check) -> Optional[str]:
+    """First gate under the ledger lock, before any network, spec or ledger write."""
+    return (_gate_prefix(eff_timeout, placement, block, handover, node, events, dispatch.node_id)
+            or _gate_files(dispatch, eff_base, eff_purpose, before_base=("repo_policy_local_only" if not policy_ok else None), before_files=before_files)
+            or (terminal_reason if _prior_attempt_terminal(events, dispatch) else None)
+            or block or (pre_submit_check() if pre_submit_check else None))
+
+
+def _recheck_remote_egress_policy(dispatch: exec_local.DispatchRecord, *, handover, node, ledger: _ledger.Ledger, config_dir: Any, repo_policy_snap, backend_check: Optional[Callable[[], Optional[str]]] = None) -> Optional[str]:
+    """Data level first, then the lane backend, then the repo policy read as the VERY LAST operation."""
+    if _is_restricted(handover, node, ledger.read_events(), dispatch.node_id):
+        return "data_level_local_only"
+    if backend_check is not None and (err := backend_check()):
+        return err
+    allows, cur_snap = _repo_policy_snapshot(dispatch.target_repo_key, config_dir=config_dir)
+    if not allows or cur_snap is None or cur_snap != repo_policy_snap or dict(cur_snap).get(dispatch.target_repo_key) is not False:
+        return "repo_policy_local_only"
+    return None
+
+
+def _safe_final_gate(gate: Callable[[], Optional[str]]) -> Callable[[], Optional[str]]:
+    """An I/O failure while re-reading policy refuses instead of escaping past cleanup."""
+    def _run() -> Optional[str]:
+        try:
+            return gate()
+        except _FINAL_GATE_ERRORS:
+            return _FINAL_GATE_IO_REASON
+    return _run
+
+
+def _gate_and_deadline(final_gate: Callable[[], Optional[str]], submit_deadline: float, mono: Callable[[], float], timeout_reason: str) -> Optional[str]:
+    """Final policy gate, then the pre-claim deadline."""
+    if err := final_gate():
+        return err
+    return timeout_reason if submit_deadline - mono() <= 0 else None
+
+
+def _resolve_remote_base_and_rules(dispatch: exec_local.DispatchRecord, events: Sequence[Mapping[str, Any]], eff_base: str, *, ledger: _ledger.Ledger, config_dir, git_runner, eff_timeout: float, submit_deadline: float, mono: Callable[[], float], timeout_reason: str):
+    """Rework base (moved base rejects) or immutable pin, then the committed AGENTS.md check.
+
+    Returns (dispatch, eff_base, remote_digest, reason)."""
+    is_rework, rework_sha, rework_err = _resolve_remote_rework_base(dispatch, events)
+    expected_digest = dispatch.rules_digest
+
+    def _rules_digest_or_reason(rec, base_ref: str, *, override: Optional[str] = None):
+        rem_rules = submit_deadline - mono()
+        if rem_rules <= 0:
+            return None, timeout_reason
+        verified_sha, digest, rules_err = _verify_orca_base_rules_digest(rec, base_ref, ledger=ledger, config_dir=config_dir, git_runner=git_runner, timeout_s=min(float(eff_timeout), rem_rules), expected_digest=expected_digest, deadline=submit_deadline, monotonic=mono, base_sha_override=override)
+        if rules_err == "deadline_exceeded":
+            return None, timeout_reason
+        if rules_err or not digest or verified_sha != (override if override is not None else base_ref):
+            return None, (rules_err or "rules_file_unreadable")
+        return digest, None
+
+    if is_rework:
+        if rework_err or not rework_sha:
+            return dispatch, eff_base, None, (rework_err or "rework_base_moved")
+        if not (orca_probe.is_valid_base_sha(rework_sha) and rework_sha.strip("0")):
+            return dispatch, eff_base, None, "invalid_base_sha"
+        remote_digest, rules_fail = _rules_digest_or_reason(dispatch, rework_sha, override=rework_sha)
+        eff_base = rework_sha
+    else:
+        pinned_base, updated_dispatch, base_err = _pin_immutable_base(dispatch, eff_base)
+        if base_err or not pinned_base or updated_dispatch is None:
+            return dispatch, eff_base, None, (base_err or "missing_base_sha")
+        dispatch, eff_base = updated_dispatch, pinned_base
+        remote_digest, rules_fail = _rules_digest_or_reason(dispatch, eff_base)
+    return dispatch, eff_base, remote_digest, rules_fail
+
+
+def _unlink_quiet(*paths: Optional[str]) -> None:
+    for path in paths:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def _spec_setup_reason(exc: BaseException) -> str:
+    if isinstance(exc, exec_local.ExecLocalError):
+        return exc.code
+    if isinstance(exc, _ledger.LedgerError):
+        return "state_dir_inside_git_work_tree"
+    if isinstance(exc, ValueError) and str(exc) == "secret_in_argv":
+        return "secret_in_argv"
+    return "spec_setup_failed"
+
+
+def _write_remote_spec(ledger: _ledger.Ledger, dispatch: exec_local.DispatchRecord, spec_text: str, *, readonly_review: bool = False) -> Tuple[Optional[str], Optional[str]]:
+    """Write the attempt spec with exclusive create; a failed write removes the file it created.
+
+    Returns (spec_file, None) or (None, reason)."""
+    rec = dataclasses.replace(dispatch, spec_text=spec_text)
+    created: Optional[str] = None
+    try:
+        state_dir = _ledger.resolve_state_dir(ledger.state_dir)
+        path = exec_local._attempt_subpath(state_dir, "specs", rec, exec_local._spec_leaf(rec))
+        created = None if os.path.lexists(path) else path
+        return exec_local._write_spec_file(state_dir, rec, readonly_review=readonly_review), None
+    except (exec_local.ExecLocalError, _ledger.LedgerError, OSError, ValueError) as exc:
+        if created is not None:
+            _unlink_quiet(created)
+        return None, _spec_setup_reason(exc)
+
+
+def _reject_unlinking(dispatch: exec_local.DispatchRecord, reason: str, *paths: Optional[str]) -> exec_local.ExecutionResult:
+    """Unlink-on-reject: a refusal before the write-ahead claim leaves no spec or staged file."""
+    _unlink_quiet(*paths)
+    return _done(dispatch, "rejected", reason)
+
+
+def _append_write_ahead_claim(ledger: _ledger.Ledger, dispatch: exec_local.DispatchRecord, placement: str, ts: float, entry: str) -> None:
+    ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(entry)))
+
+
+def _before_submit_receipt(dispatch: Any, placement: str, ts: float, reason: str, **extra: Any) -> Dict[str, Any]:
+    return _event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=f"before_submit_point:{reason}", **extra)
+
+
+def _submit_row(dispatch: exec_local.DispatchRecord, placement: str, ts: float, *, sample_ref: str, branch: str, binding: str, before_load: Any) -> Tuple[exec_local.DispatchRecord, Dict[str, Any]]:
+    sub = dataclasses.replace(dispatch, branch=branch)
+    return sub, _event(sub, placement, ts, "submit", state="submitted", status="submitted", sample_ref=sample_ref, branch=branch, exit_code=0, reason=binding, local_load_before=before_load)
+
+
+def _append_submit(ledger: _ledger.Ledger, dispatch: exec_local.DispatchRecord, placement: str, ts: float, *, sample_ref: str, branch: str, binding: str, before_load: Any) -> exec_local.DispatchRecord:
+    sub, row = _submit_row(dispatch, placement, ts, sample_ref=sample_ref, branch=branch, binding=binding, before_load=before_load)
+    ledger.append(row)
+    return sub
+
+
+def _rows_landed(ledger: _ledger.Ledger, rows: Sequence[Mapping[str, Any]]) -> bool:
+    """True when rows are the ledger's last committed events (an append that wrote and then raised)."""
+    if not rows:
+        return True
+    try:
+        want = [json.loads(json.dumps(r, ensure_ascii=True, allow_nan=False, separators=(",", ":"))) for r in rows]
+        tail = ledger.read_events()[-len(want):]
+    except (_ledger.LedgerError, OSError, ValueError, TypeError):
+        return False
+    return tail == want
+
+
+def _append_terminal_rows(ledger: _ledger.Ledger, rows: Sequence[Mapping[str, Any]]) -> None:
+    """The one terminal ledger writer for the orca-remote and vm_free writer lanes.
+
+    Failure and success receipts, worker releases, attempt releases and unknown_submitted rows all
+    go through here, in one atomic batch. A ledger error is retried once so a transient write error
+    after the claim or submit does not leave the slot held; rows that already landed before the
+    error are not written twice. A second failure propagates."""
+    batch = list(rows)
+    for attempt in (1, 2):
+        try:
+            ledger.append_many(batch)
+            return
+        except (_ledger.LedgerError, OSError):
+            if _rows_landed(ledger, batch):
+                return
+            if attempt == 2:
+                raise
+
+
+def _terminal_receipt_row(rec: Any, placement: str, ts: float, status: str, reason: Optional[str], *, exit_code: Optional[int], **extra: Any) -> Dict[str, Any]:
+    """A completed or failed terminal receipt carrying the dispatch's own writer agent and family."""
+    return _event(rec, placement, ts, "receipt", state=status, status=status, reason=reason, exit_code=exit_code, **extra)
+
+
+def _worker_release_row(rec: Any, placement: str, ts: float, *, sample_ref: Optional[str], reason: Optional[str], state: str = "released", status: str = "released", exit_code: Optional[int] = None) -> Dict[str, Any]:
+    return _event(rec, placement, ts, "worker_release", sample_ref=sample_ref, state=state, status=status, reason=reason, exit_code=exit_code)
+
+
+def _attempt_failed_release_row(rec: Any, placement: str, ts: float, reason: Optional[str], *, sample_ref: Optional[str], branch: Optional[str]) -> Dict[str, Any]:
+    return _event(rec, placement, ts, "release", status="attempt_failed", reason=reason, sample_ref=sample_ref, branch=branch)
+
+
+def _unknown_submitted_row(rec: Any, placement: str, ts: float, reason: str, **extra: Any) -> Dict[str, Any]:
+    return _event(rec, placement, ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=reason, **extra)
+
+
+def _failed_terminal_rows(rec: Any, placement: str, ts: float, reason: str, *, sample_ref: Optional[str], branch: Optional[str], exit_code: int, before_submit: bool = False, worker_release_reason: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Failed receipt and attempt release; a confirmed worker release frees the slot with them."""
+    rows: List[Dict[str, Any]] = []
+    if before_submit:
+        rows.append(_event(rec, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=reason, sample_ref=sample_ref, branch=branch, exit_code=exit_code))
+    rows.append(_terminal_receipt_row(rec, placement, ts, "failed", reason, exit_code=exit_code, sample_ref=sample_ref, branch=branch))
+    if worker_release_reason is not None:
+        rows.append(_worker_release_row(rec, placement, ts, sample_ref=sample_ref, reason=worker_release_reason))
+    rows.append(_attempt_failed_release_row(rec, placement, ts, reason, sample_ref=sample_ref, branch=branch))
+    return rows
+
+
+def _completed_terminal_rows(rec: Any, placement: str, ts: float, *, sample_ref: str, branch: str, commit: str, worker_release_reason: str) -> List[Dict[str, Any]]:
+    return [
+        _terminal_receipt_row(rec, placement, ts, "completed", "ok", exit_code=0, sample_ref=sample_ref, branch=branch, commit=commit),
+        _worker_release_row(rec, placement, ts, sample_ref=sample_ref, reason=worker_release_reason),
+    ]
+
+
 def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
     """Invoke Orca supervised worker CLI for remote-a Codex/Grok and record in ledger."""
     orca_cfg, orca_err = orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=(runner is None))
@@ -1707,20 +1931,15 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
     with ledger.exclusive_lock():
         block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
         events = [] if block == "ledger_unreadable" else ledger.read_events()
-        prior_attempt_terminal = any(
-            ev.get("node") == dispatch.node_id and ev.get("attempt") == dispatch.attempt_id and (dispatch.fence is None or ev.get("fence") == dispatch.fence)
-            and ((ev.get("type") == "receipt" and ev.get("status") == "failed") or (ev.get("type") == "release" and ev.get("status") == "attempt_failed"))
-            for ev in events
-        )
         eff_base = (node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None) or orca_cfg.base or dispatch.base_sha
         repo_selector = orca_cfg.resolve_repo_selector(dispatch.target_repo_key)
         policy_ok, initial_policy_snap = _repo_policy_snapshot(dispatch.target_repo_key, config_dir=config_dir)
-        err = _gate_prefix(eff_timeout, placement, block, handover, node, events, dispatch.node_id) or _gate_files(dispatch, eff_base, eff_purpose, before_base=("repo_policy_local_only" if not policy_ok else None), before_files=("missing_orca_repo_selector" if not repo_selector else None)) or ("orca_submit_unknown" if prior_attempt_terminal else None) or block or (pre_submit_check() if pre_submit_check else None)
+        err = _remote_pre_gate(dispatch, placement=placement, block=block, handover=handover, node=node, events=events, eff_timeout=eff_timeout, eff_base=eff_base, eff_purpose=eff_purpose, policy_ok=policy_ok, before_files=("missing_orca_repo_selector" if not repo_selector else None), terminal_reason="orca_submit_unknown", pre_submit_check=pre_submit_check)
         if err:
             return _done(dispatch, "rejected", err, slot_kept=(err == block and block != "ledger_unreadable"))
         assert initial_policy_snap is not None and repo_selector is not None
         gate_snapshot = _OrcaSubmitGateSnapshot(repo_policy_snap=initial_policy_snap, orca_environment=orca_cfg.environment, orca_agents=orca_cfg.agents, orca_command=orca_cfg.command, repo_selector=repo_selector)
-        final_gate = lambda: _recheck_orca_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, snapshot=gate_snapshot)
+        final_gate = _safe_final_gate(lambda: _recheck_orca_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, snapshot=gate_snapshot))
         mono = monotonic or time.monotonic
         submit_deadline = mono() + float(eff_timeout)
         review, expected_branch = None, f"workro/{_cloud_task(dispatch.task_id, dispatch.attempt_id)}"
@@ -1731,33 +1950,7 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
                 return _done(dispatch, "before_submit_point", reason)
             review = (dispatch.target_repo_key, writer_branch, tip)
             dispatch = dataclasses.replace(dispatch, tip_sha=tip)
-        is_rework, rework_sha, rework_err = _resolve_remote_rework_base(dispatch, events)
-        expected_digest = dispatch.rules_digest
-
-        def _rules_digest_or_reason(base_ref: str, *, override: Optional[str] = None):
-            rem_rules = submit_deadline - mono()
-            if rem_rules <= 0:
-                return None, "orca_submit_timeout"
-            verified_sha, digest, rules_err = _verify_orca_base_rules_digest(dispatch, base_ref, ledger=ledger, config_dir=config_dir, git_runner=git_runner, timeout_s=min(float(eff_timeout), rem_rules), expected_digest=expected_digest, deadline=submit_deadline, monotonic=mono, base_sha_override=override)
-            if rules_err == "deadline_exceeded":
-                return None, "orca_submit_timeout"
-            if rules_err or not digest or verified_sha != (override if override is not None else base_ref):
-                return None, (rules_err or "rules_file_unreadable")
-            return digest, None
-
-        if is_rework:
-            if rework_err or not rework_sha:
-                return _done(dispatch, "rejected", rework_err or "rework_base_moved")
-            if not (orca_probe.is_valid_base_sha(rework_sha) and rework_sha.strip("0")):
-                return _done(dispatch, "rejected", "invalid_base_sha")
-            remote_digest, rules_fail = _rules_digest_or_reason(rework_sha, override=rework_sha)
-            eff_base = rework_sha
-        else:
-            pinned_base, updated_dispatch, base_err = _pin_immutable_base(dispatch, eff_base)
-            if base_err or not pinned_base or updated_dispatch is None:
-                return _done(dispatch, "rejected", base_err or "missing_base_sha")
-            dispatch, eff_base = updated_dispatch, pinned_base
-            remote_digest, rules_fail = _rules_digest_or_reason(eff_base)
+        dispatch, eff_base, remote_digest, rules_fail = _resolve_remote_base_and_rules(dispatch, events, eff_base, ledger=ledger, config_dir=config_dir, git_runner=git_runner, eff_timeout=float(eff_timeout), submit_deadline=submit_deadline, mono=mono, timeout_reason="orca_submit_timeout")
         if rules_fail:
             return _done(dispatch, "rejected", rules_fail)
         if dispatch.node_type == "review":
@@ -1775,10 +1968,8 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
             review = (r_repo, r_writer_branch, r_tip, review_diff_sha256)
             dispatch = dataclasses.replace(dispatch, diff_sha256=review_diff_sha256)
         # Re-check policy, data_level, Orca enabled/agents, and deadline right after git fetch (before writing spec).
-        if post_fetch_err := final_gate():
+        if post_fetch_err := _gate_and_deadline(final_gate, submit_deadline, mono, "orca_submit_timeout"):
             return _done(dispatch, "rejected", post_fetch_err)
-        if submit_deadline - mono() <= 0:
-            return _done(dispatch, "rejected", "orca_submit_timeout")
         dispatch = dataclasses.replace(dispatch, rules_digest=remote_digest)
         if not (orca_probe.is_valid_base_sha(eff_base) and eff_base.strip("0")):
             return _done(dispatch, "rejected", "invalid_base_sha")
@@ -1786,31 +1977,27 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
             ts = _resolve_clock_ts(now, clock)
             base_prompt = dispatch.spec_text if review else _compose_remote_prompt(dispatch, handover, node, events, orca_cfg.timeouts.collect_s, now=ts)
             worker_spec = orca_remote.compose_worker_spec(base_prompt, branch=expected_branch, base_ref=eff_base, identity=orca_cfg.worker_identity, review=review)
-            spec_file = exec_local._write_spec_file(_ledger.resolve_state_dir(ledger.state_dir), dataclasses.replace(dispatch, spec_text=worker_spec), readonly_review=(dispatch.node_type == "review"))
+        except (exec_local.ExecLocalError, _ledger.LedgerError, OSError, ValueError) as exc:
+            return _done(dispatch, "rejected", _spec_setup_reason(exc))
+        spec_file, spec_err = _write_remote_spec(ledger, dispatch, worker_spec, readonly_review=(dispatch.node_type == "review"))
+        if spec_err or spec_file is None:
+            return _done(dispatch, "rejected", spec_err or "spec_setup_failed")
+        try:
             argv = orca_remote.build_worker_start_argv(orca_cfg, repo_key=dispatch.target_repo_key, agent=dispatch.agent, task_title=orca_remote.build_task_title(dispatch.task_id, dispatch.node_id, dispatch.attempt_id), spec_file=spec_file, model=dispatch.launch_model or dispatch.model, base_sha=eff_base)
         except (exec_local.ExecLocalError, _ledger.LedgerError, OSError, ValueError) as exc:
-            reason = exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else ("secret_in_argv" if isinstance(exc, ValueError) and str(exc) == "secret_in_argv" else "spec_setup_failed"))
-            return _done(dispatch, "rejected", reason)
+            return _reject_unlinking(dispatch, _spec_setup_reason(exc), spec_file)
         binding = orca_remote.format_environment_binding(orca_cfg.environment, attempt_id=dispatch.attempt_id)
         before_load = load_telemetry.sample_local_load()
         # Re-check policy, data_level, Orca enabled/agents, and deadline after spec/telemetry I/O and before write-ahead claim.
-        def _unlink_reject(reason: str):
-            try:
-                os.unlink(spec_file)
-            except OSError:
-                pass
-            return _done(dispatch, "rejected", reason)
-        if pre_claim_err := final_gate():
-            return _unlink_reject(pre_claim_err)
-        if submit_deadline - mono() <= 0:
-            return _unlink_reject("orca_submit_timeout")
-        ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(orca_cfg.command)))
+        if pre_claim_err := _gate_and_deadline(final_gate, submit_deadline, mono, "orca_submit_timeout"):
+            return _reject_unlinking(dispatch, pre_claim_err, spec_file)
+        _append_write_ahead_claim(ledger, dispatch, placement, ts, orca_cfg.command)
         # Spawn builds scrubbed env, then runs final_gate and the deadline check as the last step before Popen.
         rc, stdout, stderr, run_err = _spawn_orca_subprocess(argv, runner=runner, timeout_s=float(eff_timeout), deadline=submit_deadline, monotonic=mono, require_complete_stderr=True, pre_spawn_gate=final_gate)
 
         def _gate_reject(reason, *, exit_code=None):
             extra = {} if exit_code is None else {"exit_code": exit_code}
-            ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=f"before_submit_point:{reason}", **extra))
+            _append_terminal_rows(ledger, [_before_submit_receipt(dispatch, placement, ts, reason, **extra)])
             return _done(dispatch, "rejected", reason, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, **extra)
 
         if isinstance(run_err, str) and run_err.startswith("pre_spawn_gate:"):
@@ -1821,18 +2008,303 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
         if verdict.outcome == "rejected":
             return _gate_reject(verdict.reason or "orca_submit_rejected", exit_code=rc)
         if verdict.outcome == "submitted" and verdict.dispatch_id:
-            sub = dataclasses.replace(dispatch, branch=expected_branch)
-            ledger.append(_event(sub, placement, ts, "submit", state="submitted", status="submitted", sample_ref=verdict.dispatch_id, branch=expected_branch, exit_code=0, reason=binding, local_load_before=before_load))
+            sub = _append_submit(ledger, dispatch, placement, ts, sample_ref=verdict.dispatch_id, branch=expected_branch, binding=binding, before_load=before_load)
             return _done(sub, "submitted", dispatch_id=verdict.dispatch_id, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, exit_code=0)
         # Terminal failure: record dispatch_id (if seen) and Orca environment, never resubmit, release the slot.
         unk_ledger_reason, fail_rc = f"orca_submit_unknown:env={orca_cfg.environment}", (rc if (isinstance(rc, int) and rc != 0) else 1)
         failed_disp = dataclasses.replace(dispatch, branch=expected_branch)
-        ledger.append_many([
-            _event(failed_disp, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=unk_ledger_reason, sample_ref=verdict.dispatch_id, branch=expected_branch, exit_code=fail_rc),
-            _event(failed_disp, placement, ts, "receipt", state="failed", status="failed", reason=unk_ledger_reason, sample_ref=verdict.dispatch_id, branch=expected_branch, exit_code=fail_rc),
-            _event(failed_disp, placement, ts, "release", status="attempt_failed", reason=unk_ledger_reason, sample_ref=verdict.dispatch_id, branch=expected_branch),
-        ])
+        _append_terminal_rows(ledger, _failed_terminal_rows(failed_disp, placement, ts, unk_ledger_reason, sample_ref=verdict.dispatch_id, branch=expected_branch, exit_code=fail_rc, before_submit=True))
         return _done(failed_disp, "failed", "orca_submit_unknown", dispatch_id=verdict.dispatch_id, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, exit_code=rc)
+
+
+VM_FREE_PLACEMENT = "vm_free"
+VM_WRITER_SUBMIT_POINT = "vm_writer_lease_acquired"
+_VM_WRITER_TIMEOUT_REASON = "vm_submit_timeout"
+# VMWriterResult statuses reached before any VM was leased; the provider text that comes with them is
+# sanitized before it reaches the ledger.
+_VM_WRITER_STATUS_REASONS = MappingProxyType({
+    "denied": "vm_acquire_denied", "cooling_down": "vm_acquire_cooling_down", "unknown": "vm_acquire_unconfirmed",
+    "breaker_open": "vm_plane_breaker_open", "breaker_tripped": "vm_plane_breaker_open", "refused": "vm_unsuitable",
+    "timeout": "vm_writer_timeout", "terminated": "vm_writer_terminated", "failed": "vm_writer_failed",
+    "rejected": "vm_writer_rejected", "reviewed": "vm_writer_failed",
+})
+_VM_WRITER_UNCERTAIN_STATUSES = frozenset({"breaker_tripped", "terminated"})
+
+
+def _uses_vm_free_writer(dispatch: exec_local.DispatchRecord, placement: Optional[str]) -> bool:
+    return placement == VM_FREE_PLACEMENT and dispatch.node_type == "implement"
+
+
+class _VMWriterRunLease(vm_adapter.VMLeaseAdapter):
+    """Lease adapter for the writer run verb: run takes only handle, --tarball, --suite-cmd, --timeout.
+
+    VMWriterAdapter puts the task id and turn budget on both acquire and run; the acquire call keeps
+    them, the run call drops that leading pair so the run arguments stay the fixed writer suite form.
+    It also keeps the acquire and release outcomes, which VMWriterResult does not carry: an acquire
+    that answered rc 5 comes back as breaker_tripped without a lease although the VM may exist."""
+
+    acquire_started = False
+    last_acquire: Optional[vm_adapter.LeaseResult] = None
+    last_release: Optional[vm_adapter.LeaseResult] = None
+
+    def acquire(self, args=(), **kwargs):
+        self.acquire_started, self.last_acquire = True, None
+        res = super().acquire(args, **kwargs)
+        self.last_acquire = res
+        return res
+
+    def release(self, lease, args=(), **kwargs):
+        self.last_release = None
+        res = super().release(lease, args, **kwargs)
+        self.last_release = res
+        return res
+
+    def vm_state(self, res: vm_adapter.VMWriterResult) -> Tuple[bool, bool]:
+        """(leased, uncertain): uncertain when an acquire did not answer clearly or a leased VM's release is unconfirmed.
+
+        breaker_tripped (acquire or run exit 5) and terminated (SIGTERM mid-call) without a contract
+        lease and without a confirmed release are uncertain whatever the acquire body said: exit 5
+        is the provider's ambiguous-create answer, so the VM may exist."""
+        acq = self.last_acquire
+        leased = res.contract_lease is not None or (acq is not None and acq.status == "leased")
+        released = res.released or (self.last_release is not None and self.last_release.status == "released")
+        if leased:
+            return True, not released
+        if res.status in _VM_WRITER_UNCERTAIN_STATUSES and not released:
+            return False, True
+        return False, self.acquire_started and (acq is None or acq.status == "unknown")
+
+    def run(self, lease, args=(), **kwargs):
+        clean = list(args)
+        if len(clean) >= 4 and clean[0] == "--task-id" and clean[2] == "--max-turns":
+            clean = clean[4:]
+        return super().run(lease, clean, **kwargs)
+
+
+def _vm_writer_components(config_dir, repo_path: str, state_dir: str):
+    """Lease adapter, plane breaker and writer adapter for the vm_free writer lane."""
+    lease = _VMWriterRunLease(config_dir=config_dir, env=dict(os.environ, PROVIDER_REPO=repo_path), env_allowlist=vm_adapter.KEYLESS_ENV_ALLOWLIST)
+    lease._validated_entry()
+    breaker = vm_adapter.VMPlaneBreaker(state_base=state_dir)
+    return lease, breaker, vm_adapter.VMWriterAdapter(lease_adapter=lease, breaker=breaker)
+
+
+def _vm_provider_text(*values: Any) -> str:
+    """Provider reason/error text through the existing vm_accept sanitizer (one bounded, redacted line)."""
+    from .dispatch import _vm_accept_error
+    texts = [v for v in values if isinstance(v, str) and v.strip()]
+    return _vm_accept_error({"reason": texts[0] if texts else None, "error": texts[1] if len(texts) > 1 else None})
+
+
+def _vm_ledger_reason(code: str, detail: str) -> str:
+    from .dispatch import _vm_receipt_reason
+    return _vm_receipt_reason(code, detail)
+
+
+def _ensure_vm_pinned_base(lcfg, repo_path: str, push_url: str, base_sha: str, *, state_dir: str, git_runner, timeout_s: float) -> bool:
+    """Make the pinned base commit readable in the checkout the tarball builder reads.
+
+    A base that is already a local commit is used as is. Otherwise the exact commit is fetched from
+    the configured push URL into repo_path's object store: no refs or FETCH_HEAD are written, hooks
+    are off, objects are fsck-checked and push credentials stay scoped to a scratch HOME."""
+    from . import cursor_cloud
+    if not (orca_probe.is_valid_base_sha(base_sha) and base_sha.strip("0")):
+        return False
+    fn, git = cursor_cloud._wrap_git_runner(git_runner), lcfg.git_cmd
+    parent = os.path.join(state_dir, "vm_fetch_scratch")
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    repo_roots = tuple(lcfg.repos.values())
+    with tempfile.TemporaryDirectory(prefix="base-", dir=parent) as tmp:
+        scratch = os.path.realpath(tmp)
+        home = os.path.join(scratch, "home")
+        os.mkdir(home, 0o700)
+        if cursor_cloud._in_repo(scratch, repo_roots):
+            return False
+        env = cursor_cloud._git_env(home, scratch)
+        ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
+        has_commit = lambda: ok(accept._invoke_runner(fn, [git, "-C", repo_path, "-c", f"core.hooksPath={os.devnull}", "cat-file", "-e", f"{base_sha}^{{commit}}"], cwd=home, env=env, timeout=timeout_s))
+        if has_commit():
+            return True
+        cred_args, fetch_env, cred_err = cursor_cloud._remote_git_opts(push_url, lcfg.push_credential, home, scratch, (*repo_roots, scratch))
+        if cred_err:
+            return False
+        fetched = accept._invoke_runner(fn, [git, "-C", repo_path, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true", *cred_args, "fetch", "--no-tags", "--no-write-fetch-head", "--", push_url, base_sha], cwd=home, env=fetch_env, timeout=timeout_s)
+        return ok(fetched) and has_commit()
+
+
+def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
+    """vm_free implement writer: the orca-remote lane steps, with a leased free VM as the worker."""
+    from . import vm_writer_cmd
+    if (lm := _launch_model_err(dispatch, config_dir)):
+        return _done(dispatch, "rejected", lm)
+    eff_timeout = vm_adapter.VM_WRITER_DEFAULT_DEADLINE_S if timeout_s is None else timeout_s
+    eff_purpose = purpose if purpose is not None else ((node.get("purpose") if isinstance(node, Mapping) and node.get("purpose") is not None else None) or f"{dispatch.node_type}:{dispatch.node_id}")
+    with ledger.exclusive_lock():
+        block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
+        events = [] if block == "ledger_unreadable" else ledger.read_events()
+        eff_base = (node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None) or dispatch.base_sha
+        policy_ok, initial_policy_snap = _repo_policy_snapshot(dispatch.target_repo_key, config_dir=config_dir)
+        err = _remote_pre_gate(dispatch, placement=placement, block=block, handover=handover, node=node, events=events, eff_timeout=eff_timeout, eff_base=eff_base, eff_purpose=eff_purpose, policy_ok=policy_ok, before_files=None, terminal_reason="vm_submit_unknown", pre_submit_check=pre_submit_check)
+        if err:
+            return _done(dispatch, "rejected", err, slot_kept=(err == block and block != "ledger_unreadable"))
+        # Validation before any write: push URL, branch, VM task id, verify commands, local repo, VM entry.
+        try:
+            lcfg = exec_local.load_local_exec_config(config_dir=config_dir)
+        except exec_local.ExecLocalError as exc:
+            return _done(dispatch, "rejected", exc.code)
+        push_url = lcfg.repo_push_urls.get(dispatch.target_repo_key)
+        if push_url is None:
+            return _done(dispatch, "rejected", "missing_push_url")
+        branch_out = f"workro/{_cloud_task(dispatch.task_id, dispatch.attempt_id)}"
+        if bad := (vm_adapter._validate_push_url(push_url) or vm_adapter._validate_branch_out(branch_out)):
+            return _done(dispatch, "rejected", bad)
+        try:
+            vm_task_id = vm_adapter.build_vm_task_id(dispatch.task_id, attempt=dispatch.attempt_id, fence=dispatch.fence or 1)
+        except ValueError:
+            return _done(dispatch, "rejected", "invalid_task_id")
+        # The same source and order as the prompt header (_compose_remote_prompt), so they cannot diverge.
+        verify = _remote_verify_commands(handover, node)
+        if not verify:
+            return _done(dispatch, "rejected", "missing_verify_commands")
+        if not vm_adapter.valid_vm_verify_commands(verify) or any(exec_local._contains_secret_shape(cmd) for cmd in verify):
+            return _done(dispatch, "rejected", "invalid_verify_commands")
+        try:
+            suite_cmd = vm_writer_cmd.build_vm_writer_suite_cmd(verify)
+        except ValueError:
+            return _done(dispatch, "rejected", "invalid_verify_commands")
+        writer_task = {"type": "implement", "verify_commands": list(verify)}
+        suitability = vm_adapter.check_vm_suitability(writer_task)
+        if not suitability.suitable:
+            return _done(dispatch, "rejected", suitability.reason or "vm_unsuitable")
+        repo_path = lcfg.repos.get(dispatch.target_repo_key)
+        if not isinstance(repo_path, str) or not os.path.isabs(repo_path) or not os.path.isdir(repo_path):
+            return _done(dispatch, "rejected", "missing_repo")
+        try:
+            state_dir = _ledger.resolve_state_dir(ledger.state_dir)
+            lease, breaker, writer = _vm_writer_components(config_dir, repo_path, state_dir)
+        except _ledger.LedgerError:
+            return _done(dispatch, "rejected", "state_dir_inside_git_work_tree")
+        except (ValueError, OSError):
+            return _done(dispatch, "rejected", "vm_entry_failed")
+        assert initial_policy_snap is not None
+        final_gate = _safe_final_gate(lambda: _recheck_remote_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, repo_policy_snap=initial_policy_snap))
+        mono = monotonic or time.monotonic
+        submit_deadline = mono() + float(eff_timeout)
+        dispatch, eff_base, remote_digest, rules_fail = _resolve_remote_base_and_rules(dispatch, events, eff_base, ledger=ledger, config_dir=config_dir, git_runner=git_runner, eff_timeout=float(eff_timeout), submit_deadline=submit_deadline, mono=mono, timeout_reason=_VM_WRITER_TIMEOUT_REASON)
+        if rules_fail:
+            return _done(dispatch, "rejected", rules_fail)
+        if post_fetch_err := _gate_and_deadline(final_gate, submit_deadline, mono, _VM_WRITER_TIMEOUT_REASON):
+            return _done(dispatch, "rejected", post_fetch_err)
+        dispatch = dataclasses.replace(dispatch, rules_digest=remote_digest)
+        if not (orca_probe.is_valid_base_sha(eff_base) and eff_base.strip("0")):
+            return _done(dispatch, "rejected", "invalid_base_sha")
+        try:
+            breaker_ok = breaker.check(vm_adapter.VM_PLANE, now=int(_resolve_clock_ts(now, clock)), dry_run=True).allow_routing
+        except (ValueError, OSError):
+            breaker_ok = False
+        if not breaker_ok:
+            return _done(dispatch, "rejected", "vm_plane_breaker_open")
+        try:
+            ts = _resolve_clock_ts(now, clock)
+            prompt = _compose_remote_prompt(dispatch, handover, node, events, float(eff_timeout), now=ts)
+        except (exec_local.ExecLocalError, _ledger.LedgerError, OSError, ValueError) as exc:
+            return _done(dispatch, "rejected", _spec_setup_reason(exc))
+        spec_file, spec_err = _write_remote_spec(ledger, dispatch, prompt)
+        if spec_err or spec_file is None:
+            return _done(dispatch, "rejected", spec_err or "spec_setup_failed")
+        tarball: Optional[str] = None
+        try:
+            tarball = exec_local._attempt_subpath(state_dir, "vm_tarballs", dispatch, f"attempt-{dispatch.attempt_id}.tar.gz")
+            os.makedirs(os.path.dirname(tarball), mode=0o700, exist_ok=True)
+            # A pinned (rework) base that exists only on the remote is fetched into the checkout the builder reads.
+            built = (not os.path.lexists(tarball)) and _ensure_vm_pinned_base(lcfg, repo_path, push_url, eff_base, state_dir=state_dir, git_runner=git_runner, timeout_s=min(float(eff_timeout), float(accept.DEFAULT_CMD_TIMEOUT_S))) and vm_writer_cmd.build_vm_writer_tarball(repo_path, eff_base, tarball, timeout_s=min(float(eff_timeout), vm_writer_cmd.DEFAULT_TARBALL_TIMEOUT_S))
+        except (exec_local.ExecLocalError, OSError, ValueError):
+            built = False
+        if not built:
+            # The builder never leaves a partial tarball, and a pre-existing one is not this call's to remove.
+            return _reject_unlinking(dispatch, "vm_missing_pinned_base", spec_file)
+        before_load = load_telemetry.sample_local_load()
+        if pre_claim_err := _gate_and_deadline(final_gate, submit_deadline, mono, _VM_WRITER_TIMEOUT_REASON):
+            return _reject_unlinking(dispatch, pre_claim_err, spec_file, tarball)
+        try:
+            _append_write_ahead_claim(ledger, dispatch, placement, ts, lease.entry)
+        except (_ledger.LedgerError, OSError):
+            return _reject_unlinking(dispatch, "ledger_write_failed", spec_file, tarball)
+
+        state = {"submitted": False, "sub": dispatch, "ledger_error": None}
+
+        def on_submit() -> Optional[str]:
+            # The last gate before the VM runs: engine recheck, then the shared final policy gate.
+            if pre_submit_check is not None and (gate_err := pre_submit_check()):
+                return gate_err
+            if gate_err := _gate_and_deadline(final_gate, submit_deadline, mono, _VM_WRITER_TIMEOUT_REASON):
+                return gate_err
+            submit_kw = dict(sample_ref=vm_task_id, branch=branch_out, binding=f"vm_writer:{VM_FREE_PLACEMENT}", before_load=before_load)
+            try:
+                state["sub"] = _append_submit(ledger, dispatch, placement, ts, **submit_kw)
+            except (_ledger.LedgerError, OSError):
+                # Never run the VM on a ledger that just failed. A submit row that landed before the
+                # error is settled against the VM release like any other submitted attempt.
+                state["ledger_error"] = "ledger_write_failed"
+                sub, row = _submit_row(dispatch, placement, ts, **submit_kw)
+                if _rows_landed(ledger, [row]):
+                    state["sub"], state["submitted"] = sub, True
+                return "ledger_write_failed"
+            state["submitted"] = True
+            return None
+
+        started = _resolve_clock_ts(now, clock)
+        attempt = vm_adapter.Attempt(lane_id=dispatch.lane, task_id=dispatch.task_id, attempt=dispatch.attempt_id, base_sha=eff_base, deadline=started + float(eff_timeout), started_at=started)
+        try:
+            res = writer.execute(
+                attempt, task=writer_task, branch_out=branch_out, base_repo=repo_path, push_url=push_url,
+                fence=dispatch.fence or 1, extra_run_args=["--tarball", tarball, "--suite-cmd", suite_cmd],
+                owned_files=list(dispatch.owned_files), now_fn=lambda: _resolve_clock_ts(now, clock), git_cmd=lcfg.git_cmd,
+                on_submit=on_submit, push_credential=lcfg.push_credential, credential_repo_roots=tuple(lcfg.repos.values()),
+            )
+        except (OSError, ValueError):
+            # The adapter's own cleanup ran; the lease adapter's recorded acquire/release outcomes decide the slot.
+            res = vm_adapter.VMWriterResult(status="failed", reason="vm_entry_failed", vm_task_id=vm_task_id)
+        finally:
+            _unlink_quiet(tarball)
+        return _record_vm_writer_outcome(res, lease=lease, dispatch=dispatch, sub=state["sub"], submitted=state["submitted"], ledger_error=state["ledger_error"], ledger=ledger, placement=placement, ts=ts, vm_task_id=vm_task_id, branch_out=branch_out, spec_file=spec_file)
+
+
+def _record_vm_writer_outcome(res, *, lease: _VMWriterRunLease, dispatch, sub, submitted: bool, ledger_error: Optional[str], ledger: _ledger.Ledger, placement: str, ts: float, vm_task_id: str, branch_out: str, spec_file: str) -> exec_local.ExecutionResult:
+    """Receipt rows for a VM writer run through the shared terminal writer; provider text is sanitized first."""
+    leased, vm_uncertain = lease.vm_state(res)
+    code = _VM_WRITER_STATUS_REASONS.get(res.status, "vm_writer_failed")
+    detail = _vm_provider_text(res.reason, res.detail)
+    common = dict(spec_file=spec_file, submit_point=VM_WRITER_SUBMIT_POINT)
+    rec = sub if submitted else dispatch
+    try:
+        if vm_uncertain:
+            # The VM may still exist: keep the slot until an operator confirms.
+            uncertain = "vm_release_unconfirmed" if leased else "vm_acquire_unconfirmed"
+            _append_terminal_rows(ledger, [_unknown_submitted_row(rec, placement, ts, _vm_ledger_reason(uncertain, detail), sample_ref=vm_task_id)])
+            return _done(rec, "unknown_submitted", uncertain, dispatch_id=vm_task_id, **common)
+        if submitted and ledger_error:
+            # The submit row landed but its append raised; the VM never ran and its release is confirmed.
+            _append_terminal_rows(ledger, _failed_terminal_rows(sub, placement, ts, ledger_error, sample_ref=vm_task_id, branch=branch_out, exit_code=1, worker_release_reason="vm_released"))
+            return _done(sub, "failed", ledger_error, dispatch_id=vm_task_id, exit_code=1, **common)
+        if not submitted:
+            if res.status == "rejected" and leased:
+                # Refused by on_submit (engine recheck, final policy gate, deadline or ledger write).
+                reason = ledger_error or res.reason or code
+                _append_terminal_rows(ledger, [_before_submit_receipt(dispatch, placement, ts, reason)])
+                return _done(dispatch, "rejected", reason, **common)
+            _append_terminal_rows(ledger, [_before_submit_receipt(dispatch, placement, ts, _vm_ledger_reason(code, detail))])
+            return _done(dispatch, "before_submit_point", code, **common)
+        delivery = res.delivery
+        if res.status == "succeeded" and delivery is not None and delivery.ok and delivery.sha:
+            _append_terminal_rows(ledger, _completed_terminal_rows(sub, placement, ts, sample_ref=vm_task_id, branch=branch_out, commit=delivery.sha, worker_release_reason="vm_released"))
+            return _done(sub, "completed", None, dispatch_id=vm_task_id, exit_code=0, **common)
+        _append_terminal_rows(ledger, _failed_terminal_rows(sub, placement, ts, _vm_ledger_reason(code, detail), sample_ref=vm_task_id, branch=branch_out, exit_code=1, worker_release_reason="vm_released"))
+        return _done(sub, "failed", code, dispatch_id=vm_task_id, exit_code=1, **common)
+    except (_ledger.LedgerError, OSError):
+        # The writer adapter ran its release on every exit path; the ledger cannot record the outcome.
+        held = submitted or vm_uncertain
+        return _done(rec, "unknown_submitted" if held else "before_submit_point", "ledger_write_failed", dispatch_id=vm_task_id if held else None, **common)
 
 
 def _classify_collect_backend(execution: exec_local.ExecutionResult, placement: Optional[str], sub_ev: Optional[Mapping[str, Any]]) -> Tuple[str, Optional[str]]:
@@ -1874,11 +2346,11 @@ def _release_orca_worker(orca_cfg: orca_remote.OrcaRemoteConfig, execution: exec
         rel_state, rel_status, rel_reason = "released", "released", None
     else:
         rel_state, rel_status, rel_reason = "release_pending", "release_failed", f"orca_worker_release_{run_err or f'exit_{rc}'}"
-    ev = _event(execution, eff_placement, rec_ts, "worker_release", sample_ref=dispatch_id, state=rel_state, status=rel_status, reason=rel_reason, exit_code=rc)
+    ev = _worker_release_row(execution, eff_placement, rec_ts, sample_ref=dispatch_id, state=rel_state, status=rel_status, reason=rel_reason, exit_code=rc)
+    rows = [ev]
     if release_claim_reason is not None and rel_status == "released":
-        ledger.append_many([ev, _event(execution, eff_placement, rec_ts, "release", status="attempt_failed", reason=release_claim_reason, sample_ref=dispatch_id, branch=execution.branch)])
-    else:
-        ledger.append(ev)
+        rows.append(_attempt_failed_release_row(execution, eff_placement, rec_ts, release_claim_reason, sample_ref=dispatch_id, branch=execution.branch))
+    _append_terminal_rows(ledger, rows)
     return ev
 
 
@@ -2102,11 +2574,11 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
             commit_err, verdict_raw, report["report_path"] = (fin_err, None, None) if fin_err else (None, verdict_raw, stored)
         common = {"usage": usage, "rules_digest": eff_rules_digest, "local_load_delta": load_delta}
         if timed_out:
-            ledger.append(_event(execution, eff_placement, rec_ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason="collect_timeout", exit_code=poll_rc))
+            _append_terminal_rows(ledger, [_unknown_submitted_row(execution, eff_placement, rec_ts, "collect_timeout", exit_code=poll_rc)])
             result = CollectResult("needs_human", did, tid, br, poll_rc, "collect_timeout")
         elif poll_err is not None or poll is None or poll.status == "unknown":
             reason = f"collect_{poll_err or (poll.reason if poll else 'orca_poll_unknown') or 'orca_poll_unknown'}"
-            ledger.append(_event(execution, eff_placement, rec_ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=reason, exit_code=poll_rc))
+            _append_terminal_rows(ledger, [_unknown_submitted_row(execution, eff_placement, rec_ts, reason, exit_code=poll_rc)])
             result = CollectResult("failed", did, tid, br, poll_rc, reason)
         elif poll.status == "needs_human":
             # Non-terminal resumable receipt: backpressure/waiting_on_human stays re-pollable and unreleased.
@@ -2114,22 +2586,22 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
             result = CollectResult("needs_human", did, tid, br, 20, "waiting_on_human")
         elif poll.status == "failed":
             fail_reason = poll.reason or "orca_worker_failed"
-            ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="failed", status="failed", reason=fail_reason, exit_code=1, **common))
+            _append_terminal_rows(ledger, [_terminal_receipt_row(execution, eff_placement, rec_ts, "failed", fail_reason, exit_code=1, **common)])
             result, should_release, release_claim_reason = CollectResult("failed", did, tid, br, 1, fail_reason), True, fail_reason
         elif commit_err in ("ls_remote_failed", "ls_remote_malformed", "review_fetch_failed", "review_verdict_write_failed"):
             reason, exit_code = f"collect_{commit_err}", (23 if commit_err in ("ls_remote_failed", "ls_remote_malformed") else 24)
             ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="retryable_failed", status="backpressure", reason=reason, exit_code=exit_code, **common))
             result = CollectResult("failed", did, tid, br, exit_code, reason)
         elif is_review and commit_err:
-            ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="failed", status="failed", reason=commit_err, exit_code=1, **common))
+            _append_terminal_rows(ledger, [_terminal_receipt_row(execution, eff_placement, rec_ts, "failed", commit_err, exit_code=1, **common)])
             result, should_release, release_claim_reason = CollectResult("failed", did, tid, br, 1, commit_err), True, commit_err
         elif commit_err is not None or not commit_sha:
             # Unsuccessful SHA collection: fail closed and never release the worker.
             reason = f"collect_{commit_err or 'remote_commit_not_found'}"
-            ledger.append(_event(execution, eff_placement, rec_ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=reason, exit_code=0))
+            _append_terminal_rows(ledger, [_unknown_submitted_row(execution, eff_placement, rec_ts, reason, exit_code=0)])
             result = CollectResult("failed", did, tid, br, 0, reason)
         else:
-            ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="completed", status="completed", reason="pushed", exit_code=0, commit=commit_sha, **common, **report))
+            _append_terminal_rows(ledger, [_terminal_receipt_row(execution, eff_placement, rec_ts, "completed", "pushed", exit_code=0, commit=commit_sha, **common, **report)])
             result, should_release = CollectResult("pushed", did, tid, br, 0, "pushed", commit_sha), True
     if should_release:
         _release(rec_ts, release_claim_reason)
@@ -2140,6 +2612,8 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
     """Invoke operator-configured remote backend (Orca supervised worker for remote-a Codex/Grok, else agy-dispatch.sh) and record in ledger."""
     if _uses_orca_remote(dispatch.agent, placement):
         return _execute_orca_remote(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, purpose=purpose, config_dir=config_dir, runner=runner, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, monotonic=monotonic)
+    if _uses_vm_free_writer(dispatch, placement):
+        return _execute_vm_free_writer(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, purpose=purpose, config_dir=config_dir, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, monotonic=monotonic)
     # A fenced route can predate the remote-a routing restriction.
     if reason := remote_dispatch_exclusion(dispatch.agent, placement):
         return _done(dispatch, "rejected", reason)
