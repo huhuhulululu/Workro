@@ -4,8 +4,9 @@ Synthetic data only: neutral account handles, synthetic gateway rows and reading
 
 Invariants:
 1. A paid gateway row with a finite negative balance is emitted as exhausted with empty windows.
-2. A row with state unknown, windows exactly {} and the readings source's capacity_unavailable marker is kept
-   as an unroutable reading; malformed rows still void the whole list.
+2. A schema-valid row with state unknown and windows exactly {} is kept as an unroutable reading, with or
+   without a capacity_unavailable marker (paid rows: on a lane the readings map declares paid); malformed
+   rows still void the whole list.
 3. An unknown subscription never counts as exhausted for the paid gate.
 4. Earlier bob fixtures (issue 274) still hold.
 5. A live-shaped end-to-end snapshot routes subscription first, paid only when every subscription is exhausted.
@@ -216,12 +217,41 @@ class UnknownEmptyRowParseTests(unittest.TestCase):
         reasons = {row.get("reason") for row in res.get("excluded") or ()}
         self.assertIn("capacity_unknown", reasons, res)
 
-    def test_unmarked_unknown_empty_row_still_voids(self):
-        # Without the readings source's capacity_unavailable marker the row stays malformed.
+    def test_unmarked_unknown_empty_rows_are_kept(self):
+        # capacity_unavailable is optional in the ACCOUNT schema; the keep rule does not depend on it.
         for paid in (False, True):
             with self.subTest(paid=paid):
                 row = (_sub if not paid else _paid)("acct-x1", windows={}, state="unknown")
-                self.assertIsNone(_parse([_sub("acct-c1"), row]))
+                self.assertNotIn("capacity_unavailable", row)
+                parsed = _parse([_sub("acct-c1"), row])
+                self.assertIsNotNone(parsed)
+                reading = _by_account(parsed)["acct-x1"]
+                self.assertEqual((reading.paid, reading.state, reading.windows), (paid, "unknown", ()))
+
+    def test_paid_unknown_row_kept_when_lane_declared_only_by_provider(self):
+        rmap = copy.deepcopy(READINGS_MAP)
+        rmap["lanes"]["bob"] = {"group": "openai"}
+        self.assertIsNotNone(_parse([_sub("acct-c1"), _paid("acct-x1", windows={}, state="unknown")],
+                                    readings_map=rmap))
+
+    def test_paid_unknown_row_on_undeclared_paid_lane_still_voids(self):
+        # A paid row with no windows on a lane the readings map never names as a paid source is malformed.
+        rmap = copy.deepcopy(READINGS_MAP)
+        rmap["lanes"]["bob"] = {"group": "openai"}
+        rmap["providers"] = {}
+        for marker in (None, "unknown"):
+            with self.subTest(marker=marker):
+                row = _paid("acct-x1", windows={}, state="unknown")
+                if marker is not None:
+                    row["capacity_unavailable"] = marker
+                self.assertIsNone(_parse([_sub("acct-c1"), row], readings_map=rmap))
+        rmap["providers"] = {"openai": dict(READINGS_MAP["providers"]["openai"], paid=False, lane="codex")}
+        self.assertIsNone(_parse([_sub("acct-c1"), _paid("acct-x1", windows={}, state="unknown")], readings_map=rmap))
+
+    def test_paid_unknown_row_without_readings_map_still_voids(self):
+        config, _snapshot = _env([_sub("acct-c1")])
+        rows = [_sub("acct-c1"), _paid("acct-x1", windows={}, state="unknown")]
+        self.assertIsNone(parse_accounts(rows, config["routing"], config["lanes"], now=NOW, readings_map=None))
 
     def test_enough_with_empty_windows_still_voids(self):
         for row in (_sub("acct-x1", windows={}, state="enough", capacity_unavailable="unknown"),
@@ -302,14 +332,24 @@ class PaidGateMoneyInvariantTests(unittest.TestCase):
 
     def test_unknown_paid_row_in_another_group_does_not_block_paid_pick(self):
         groups = dict(GROUPS, other=["openai"])
-        other = make_account("acct-o1", lane="bob", family="openai", group="other", paid=True,
-                             state="unknown", windows={})
-        other["capacity_unavailable"] = "unknown"
-        accounts = [_sub("acct-c1", state="exhausted"), _paid("acct-b1"), other]
-        self.assertIsNotNone(_parse(accounts, groups=groups))
-        res = _route(accounts, groups=groups)
-        self.assertEqual((res.get("lane_id"), res.get("account"), res.get("paid"), res.get("group")),
-                         ("bob-local", "acct-b1", True, "openai"), res)
+        for marker in (None, "unknown"):
+            with self.subTest(marker=marker):
+                other = make_account("acct-o1", lane="bob", family="openai", group="other", paid=True,
+                                     state="unknown", windows={})
+                if marker is not None:
+                    other["capacity_unavailable"] = marker
+                accounts = [_sub("acct-c1", state="exhausted"), _paid("acct-b1"), other]
+                self.assertIsNotNone(_parse(accounts, groups=groups))
+                res = _route(accounts, groups=groups)
+                self.assertEqual((res.get("lane_id"), res.get("account"), res.get("paid"), res.get("group")),
+                                 ("bob-local", "acct-b1", True, "openai"), res)
+
+    def test_unmarked_unknown_subscription_gives_no_paid_pick(self):
+        for others in ((), (_sub("acct-c1", state="exhausted"),)):
+            with self.subTest(others=len(others)):
+                unknown = _sub("acct-c2", windows={}, state="unknown")
+                res = _route(list(others) + [unknown, _paid("acct-b1")])
+                self.assertFalse(_is_paid_pick(res), res)
 
     def test_unknown_subscription_in_another_group_does_not_block_paid_pick(self):
         accounts = [_sub("acct-c1", state="exhausted"), _paid("acct-b1"),
@@ -403,9 +443,8 @@ class UnroutableRowsDispatchTests(BobDispatchWireTests):
     def _snapshot(self, *, subscription_enough):
         snap = super()._snapshot(subscription_enough=subscription_enough)
         snap["accounts"].append({
-            "lane": "claude", "account": "acct-d9", "family": "anthropic", "group": "anthropic", "paid": True,
+            "lane": "claude", "account": "acct-d9", "family": "anthropic", "group": "anthropic", "paid": False,
             "state": "unknown", "windows": {}, "cooldown_until": None, "reset_at": None,
-            "capacity_unavailable": "unknown",
         })
         return snap
 
