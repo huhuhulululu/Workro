@@ -2136,8 +2136,165 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
     return result
 
 
+VM_FREE_PLACEMENT = "vm_free"
+VM_WRITER_SUBMIT_POINT = "vm_writer_on_submit"
+_VM_WRITER_REASON_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,79}$")
+_VM_WRITER_TASK_KEYS = ("kind", "work_kinds", "verify_commands", "verify", "goal", "title", "description", "data", "data_level")
+
+
+@dataclasses.dataclass(frozen=True)
+class _VMWriterContext:
+    """Operator-configured free-VM writer, its plane breaker, and delivery target."""
+    writer: Any
+    breaker: Any
+    base_repo: str
+    push_url: str
+    push_credential: Any = None
+    credential_repo_roots: Tuple[str, ...] = ()
+
+
+def _build_vm_writer_context(dispatch: exec_local.DispatchRecord, ledger: _ledger.Ledger, config_dir) -> Tuple[Optional[_VMWriterContext], Optional[str]]:
+    """Wire vm_adapter.VMWriterAdapter + VMPlaneBreaker from operator config; (None, reason) fails closed."""
+    loaded, err = _load_remote_push(dispatch, ledger, config_dir)
+    if err or loaded is None:
+        return None, err or "missing_push_url"
+    state_dir, lcfg, url = loaded
+    repo_path = lcfg.repos.get(dispatch.target_repo_key) if dispatch.target_repo_key else None
+    if not isinstance(repo_path, str) or not os.path.isabs(repo_path):
+        return None, "missing_repo"
+    try:
+        lease = vm_adapter.VMLeaseAdapter(config_dir=config_dir, env=dict(os.environ, PROVIDER_REPO=repo_path), env_allowlist=vm_adapter.KEYLESS_ENV_ALLOWLIST)
+        lease._validated_entry()
+        breaker = vm_adapter.VMPlaneBreaker(state_base=state_dir)
+        writer = vm_adapter.VMWriterAdapter(lease_adapter=lease, breaker=breaker)
+    except (ValueError, OSError):
+        return None, "vm_entry_failed"
+    return _VMWriterContext(writer, breaker, repo_path, url, lcfg.push_credential, tuple(lcfg.repos.values())), None
+
+
+def _vm_writer_task(dispatch: exec_local.DispatchRecord, node: Any) -> Dict[str, Any]:
+    task: Dict[str, Any] = {"type": dispatch.node_type, "spec_text": dispatch.spec_text}
+    if isinstance(node, Mapping):
+        task.update({k: node[k] for k in _VM_WRITER_TASK_KEYS if k in node and node[k] is not None})
+    return task
+
+
+def _vm_writer_reason(reason: Any, default: str) -> str:
+    """Provider-supplied reasons are untrusted: keep only short canonical tokens in the ledger."""
+    if isinstance(reason, str) and _VM_WRITER_REASON_RE.fullmatch(reason) and not exec_local._contains_sensitive_ledger_value(reason):
+        return reason
+    return default
+
+
+def _vm_writer_policy_err(dispatch: exec_local.DispatchRecord, handover, node, events, config_dir) -> Optional[str]:
+    if _is_restricted(handover, node, events, dispatch.node_id):
+        return "data_level_local_only"
+    if not _repo_policy_snapshot(dispatch.target_repo_key, config_dir=config_dir)[0]:
+        return "repo_policy_local_only"
+    return None
+
+
+def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None) -> exec_local.ExecutionResult:
+    """Run an implement node on the free-VM writer lane: write_ahead claim, submit at on_submit, then receipt.
+
+    Restricted data or a local_only repo policy refuses before any ledger row and is re-checked just
+    before submit. An uncertain lease acquire or release records unknown_submitted so the slot stays held.
+    """
+    eff_timeout = exec_local.DEFAULT_EXEC_TIMEOUT_S if timeout_s is None else timeout_s
+    eff_purpose = purpose if purpose is not None else ((node.get("purpose") if isinstance(node, Mapping) and node.get("purpose") is not None else None) or f"{dispatch.node_type}:{dispatch.node_id}")
+    with ledger.exclusive_lock():
+        block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
+        events = [] if block == "ledger_unreadable" else ledger.read_events()
+        eff_base = (node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None) or dispatch.base_sha
+        err = (_gate_prefix(eff_timeout, placement, block, handover, node, events, dispatch.node_id)
+               or _vm_writer_policy_err(dispatch, handover, node, events, config_dir)
+               or _launch_model_err(dispatch, config_dir)
+               or _gate_files(dispatch, eff_base, eff_purpose) or block
+               or (pre_submit_check() if pre_submit_check else None))
+        if err:
+            return _done(dispatch, "rejected", err, slot_kept=(err == block and block != "ledger_unreadable"))
+        pinned_base, pinned, base_err = _pin_immutable_base(dispatch, eff_base)
+        if base_err or not pinned_base or pinned is None:
+            return _done(dispatch, "rejected", base_err or "missing_base_sha")
+        dispatch = pinned
+        task = _vm_writer_task(dispatch, node)
+        suitability = vm_adapter.check_vm_suitability(task)
+        if not suitability.suitable:
+            return _done(dispatch, "rejected", suitability.reason or "vm_unsuitable")
+        fence = dispatch.fence if isinstance(dispatch.fence, int) and dispatch.fence >= 1 else 1
+        try:
+            vm_task_id = vm_adapter.build_vm_task_id(dispatch.task_id, attempt=dispatch.attempt_id, fence=fence)
+        except ValueError:
+            return _done(dispatch, "rejected", "invalid_task_id")
+        ctx, ctx_err = _build_vm_writer_context(dispatch, ledger, config_dir)
+        if ctx_err or ctx is None:
+            return _done(dispatch, "rejected", ctx_err or "vm_entry_failed")
+        try:
+            ts = _resolve_clock_ts(now, clock)
+        except exec_local.ExecLocalError as exc:
+            return _done(dispatch, "rejected", exc.code)
+        # Dry-run check: an open VM plane breaker refuses before any claim and leaves breaker state untouched.
+        try:
+            bstat = ctx.breaker.check(vm_adapter.VM_PLANE, now=int(ts), dry_run=True)
+        except (ValueError, OSError):
+            bstat = None
+        if bstat is None or not bstat.allow_routing:
+            return _done(dispatch, "rejected", _vm_writer_reason(getattr(bstat, "reason", None), "vm_plane_breaker_error"))
+        try:
+            prompt = _compose_remote_prompt(dispatch, handover, node, events, float(eff_timeout), now=ts)
+            spec_file = exec_local._write_spec_file(_ledger.resolve_state_dir(ledger.state_dir), dataclasses.replace(dispatch, spec_text=prompt))
+        except (exec_local.ExecLocalError, _ledger.LedgerError, OSError) as exc:
+            return _done(dispatch, "rejected", exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else "spec_setup_failed"))
+        branch_out = f"workro/{_cloud_task(dispatch.task_id, dispatch.attempt_id)}"
+        sub_rec = dataclasses.replace(dispatch, branch=branch_out)
+        attempt = vm_adapter.Attempt(lane_id=dispatch.lane, task_id=dispatch.task_id, attempt=dispatch.attempt_id, base_sha=pinned_base, deadline=ts + float(eff_timeout), started_at=ts)
+        now_fn = (lambda: _resolve_clock_ts(now, clock))
+        submitted = False
+
+        def on_submit() -> Optional[str]:
+            nonlocal submitted
+            with ledger.exclusive_lock():
+                if (gate := _vm_writer_policy_err(dispatch, handover, node, ledger.read_events(), config_dir)):
+                    return gate
+                ledger.append(_event(sub_rec, placement, now_fn(), "submit", state="submitted", status="submitted", sample_ref=vm_task_id, reason=VM_WRITER_SUBMIT_POINT))
+                submitted = True
+            return None
+
+        ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason="vm_writer_acquire"))
+        run_args = ["--repo", dispatch.target_repo_key, "--base", pinned_base, "--branch", branch_out, "--prompt-file", spec_file]
+        try:
+            res = ctx.writer.execute(
+                attempt, task=task, branch_out=branch_out, base_repo=ctx.base_repo, push_url=ctx.push_url, fence=fence,
+                extra_run_args=run_args, owned_files=list(dispatch.owned_files), now_fn=now_fn, on_submit=on_submit,
+                push_credential=ctx.push_credential, credential_repo_roots=ctx.credential_repo_roots,
+            )
+        except (OSError, ValueError):
+            res = None
+        rec_ts = now_fn()
+        common = dict(spec_file=spec_file, submit_point=VM_WRITER_SUBMIT_POINT)
+        lease_held = res is not None and res.contract_lease is not None and not res.released
+        acquire_uncertain = res is not None and res.contract_lease is None and res.status in ("unknown", "breaker_tripped", "terminated")
+        if res is None or lease_held or acquire_uncertain:
+            reason = "vm_writer_error" if res is None else ("vm_release_unconfirmed" if lease_held else "vm_acquire_unconfirmed")
+            rec = sub_rec if submitted else dispatch
+            ledger.append(_event(rec, placement, rec_ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=reason, sample_ref=vm_task_id))
+            return _done(rec, "unknown_submitted", reason, submitted=(True if submitted else None), dispatch_id=(vm_task_id if submitted else None), **common)
+        reason = _vm_writer_reason(res.reason, "vm_writer_failed")
+        if not submitted:
+            ledger.append(_event(dispatch, placement, rec_ts, "receipt", state="before_submit_point", status="submit_not_started", reason=f"before_submit_point:{reason}"))
+            return _done(dispatch, "before_submit_point", reason, **common)
+        sha = vm_adapter.vm_accept_sha(res.receipt.sha) if (res.status == "succeeded" and res.receipt is not None) else None
+        if sha:
+            ledger.append(_event(sub_rec, placement, rec_ts, "receipt", state="completed", status="completed", reason="pushed", sample_ref=vm_task_id, exit_code=0, commit=sha))
+            return exec_local._result_from_dispatch(sub_rec, status="completed", submitted=True, retryable=False, slot_kept=False, dispatch_id=vm_task_id, exit_code=0, **common)
+        ledger.append(_event(sub_rec, placement, rec_ts, "receipt", state="failed", status="failed", reason=reason, sample_ref=vm_task_id, exit_code=1))
+        return _done(sub_rec, "failed", reason, submitted=True, dispatch_id=vm_task_id, exit_code=1, **common)
+
+
 def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
-    """Invoke operator-configured remote backend (Orca supervised worker for remote-a Codex/Grok, else agy-dispatch.sh) and record in ledger."""
+    """Invoke operator-configured remote backend (Orca supervised worker for remote-a Codex/Grok, vm_adapter writer for vm_free implement, else agy-dispatch.sh) and record in ledger."""
+    if placement == VM_FREE_PLACEMENT and dispatch.node_type == "implement":
+        return _execute_vm_free_writer(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, purpose=purpose, config_dir=config_dir, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check)
     if _uses_orca_remote(dispatch.agent, placement):
         return _execute_orca_remote(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, purpose=purpose, config_dir=config_dir, runner=runner, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, monotonic=monotonic)
     # A fenced route can predate the remote-a routing restriction.
