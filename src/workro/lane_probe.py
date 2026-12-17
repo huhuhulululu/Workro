@@ -21,6 +21,7 @@ import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
+import io
 import json
 import math
 import os
@@ -98,30 +99,11 @@ class LaneProbeResult:
 
 CODEX_GATEWAY_PROVIDER: str = "magpie"
 CODEX_GATEWAY_REMEDIATION: str = "magpie codex <model>"
-CODEX_CONFIG_MAX_BYTES: int = 1024 * 1024
 _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def _codex_config_result(ok: bool, reason: str, remediation: str = "") -> Dict[str, Any]:
     return {"ok": ok, "reason": reason, "remediation": remediation}
-
-
-def _strip_toml_inline_comment(raw: str) -> str:
-    quote: Optional[str] = None
-    escaped = False
-    for idx, ch in enumerate(raw):
-        if quote is not None:
-            if escaped:
-                escaped = False
-            elif ch == "\\" and quote == '"':
-                escaped = True
-            elif ch == quote:
-                quote = None
-        elif ch in ("'", '"'):
-            quote = ch
-        elif ch == "#":
-            return raw[:idx]
-    return raw
 
 
 def _unquote_toml_token(raw: str) -> Optional[str]:
@@ -133,24 +115,113 @@ def _unquote_toml_token(raw: str) -> Optional[str]:
     return None
 
 
-def _top_level_toml_string(text: str, wanted_key: str) -> Optional[str]:
-    """Return the value of a top-level `key = "value"` line, or None when absent."""
-    for raw_line in text.splitlines():
+class _TopLevelTomlScanner:
+    """Line-by-line scanner for top-level `key = value` lines of a TOML document.
+
+    Tracks multiline strings (triple-quoted basic and literal) and multiline arrays
+    so their contents are never mistaken for keys, and stops at the first table
+    header. Values are not retained beyond the single wanted key.
+    """
+
+    def __init__(self, wanted_key: str) -> None:
+        self.wanted_key = wanted_key
+        self.done = False
+        self.value: Optional[str] = None
+        self._ml_delim: Optional[str] = None
+        self._depth = 0
+
+    def _scan_value(self, text: str) -> None:
+        """Advance string/array state over `text` (which is value content, not a key)."""
+        i = 0
+        n = len(text)
+        while i < n:
+            if self._ml_delim is not None:
+                delim = self._ml_delim
+                if delim == '"""' and text[i] == "\\":
+                    i += 2
+                    continue
+                if text.startswith(delim, i):
+                    # A closing delimiter may be followed by up to two extra quotes.
+                    j = i + 3
+                    while j < n and j < i + 5 and text[j] == delim[0]:
+                        j += 1
+                    self._ml_delim = None
+                    i = j
+                    continue
+                i += 1
+                continue
+            ch = text[i]
+            if ch == "#":
+                return
+            if text.startswith('"""', i) or text.startswith("'''", i):
+                self._ml_delim = text[i:i + 3]
+                i += 3
+                continue
+            if ch in ("'", '"'):
+                j = i + 1
+                while j < n:
+                    if ch == '"' and text[j] == "\\":
+                        j += 2
+                        continue
+                    if text[j] == ch:
+                        break
+                    j += 1
+                i = j + 1
+                continue
+            if ch in "[{":
+                self._depth += 1
+            elif ch in "]}" and self._depth > 0:
+                self._depth -= 1
+            i += 1
+
+    def feed(self, raw_line: str) -> None:
+        if self.done:
+            return
+        if self._ml_delim is not None or self._depth > 0:
+            self._scan_value(raw_line)
+            return
         line = raw_line.strip()
         if not line or line.startswith("#"):
-            continue
+            return
         if line.startswith("["):
-            return None
+            self.done = True
+            return
         if "=" not in line:
-            continue
+            return
         raw_key, raw_value = line.split("=", 1)
-        if _unquote_toml_token(raw_key) != wanted_key:
-            continue
-        value = _strip_toml_inline_comment(raw_value).strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-            return value[1:-1]
+        if self.value is None and _unquote_toml_token(raw_key) == self.wanted_key:
+            self.value = _single_line_toml_string(raw_value)
+        self._scan_value(raw_value)
+
+
+def _single_line_toml_string(raw_value: str) -> str:
+    """Return the content of a single-line quoted TOML string value, else ""."""
+    value = raw_value.strip()
+    if not value or value[0] not in ("'", '"') or value.startswith(('"""', "'''")):
         return ""
-    return None
+    quote = value[0]
+    j = 1
+    while j < len(value):
+        if quote == '"' and value[j] == "\\":
+            j += 2
+            continue
+        if value[j] == quote:
+            rest = value[j + 1:].strip()
+            if rest and not rest.startswith("#"):
+                return ""
+            return value[1:j]
+        j += 1
+    return ""
+
+
+def _top_level_toml_string(lines: Any, wanted_key: str) -> Optional[str]:
+    """Return the value of a top-level `key = "value"` line, or None when absent."""
+    scanner = _TopLevelTomlScanner(wanted_key)
+    for raw_line in lines:
+        scanner.feed(raw_line)
+        if scanner.done:
+            break
+    return scanner.value
 
 
 def check_codex_gateway_config(config_toml_path: Union[str, Path]) -> Dict[str, Any]:
@@ -158,7 +229,7 @@ def check_codex_gateway_config(config_toml_path: Union[str, Path]) -> Dict[str, 
 
     Opens only `config_toml_path` (refusing a symlink or non-regular file), reads
     it as text line by line, and inspects only top-level keys before the first
-    section header. Never prints or returns file contents.
+    section header (stopping there). Never prints or returns file contents.
     """
     path_str = os.fspath(config_toml_path)
     try:
@@ -181,25 +252,17 @@ def check_codex_gateway_config(config_toml_path: Union[str, Path]) -> Dict[str, 
         return _codex_config_result(False, "codex_config_unreadable")
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return _codex_config_result(False, "codex_config_refused")
-        chunks: List[bytes] = []
-        total = 0
-        while total <= CODEX_CONFIG_MAX_BYTES:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
     except OSError:
-        return _codex_config_result(False, "codex_config_unreadable")
-    finally:
         os.close(fd)
-    if total > CODEX_CONFIG_MAX_BYTES:
         return _codex_config_result(False, "codex_config_unreadable")
-
-    text = b"".join(chunks).decode("utf-8", errors="replace")
-    provider = _top_level_toml_string(text, "model_provider")
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        return _codex_config_result(False, "codex_config_refused")
+    try:
+        with io.open(fd, "r", encoding="utf-8", errors="replace", newline=None) as handle:
+            provider = _top_level_toml_string(handle, "model_provider")
+    except (OSError, ValueError):
+        return _codex_config_result(False, "codex_config_unreadable")
     if provider == CODEX_GATEWAY_PROVIDER:
         return _codex_config_result(True, "ok")
     return _codex_config_result(False, "codex_magpie_disconnected", CODEX_GATEWAY_REMEDIATION)
@@ -227,18 +290,35 @@ def _load_codex_config_paths(
     return merged
 
 
+def _default_codex_config_path(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Return Codex's own default config.toml location ($CODEX_HOME or ~/.codex)."""
+    source = os.environ if env is None else env
+    codex_home = source.get("CODEX_HOME")
+    if isinstance(codex_home, str) and codex_home.strip():
+        return os.path.join(_expand_path(codex_home.strip(), env=env), "config.toml")
+    home = source.get("HOME")
+    if isinstance(home, str) and home.strip():
+        return os.path.join(home.strip(), ".codex", "config.toml")
+    return None
+
+
 def _codex_gateway_config_path(
     lane: Mapping[str, Any],
     codex_config_paths: Mapping[str, str],
     env: Optional[Mapping[str, str]] = None,
 ) -> Optional[str]:
-    """Return the configured config.toml path for a gateway-keyed codex lane, else None."""
+    """Return the config.toml path to check for a gateway-keyed codex lane, else None.
+
+    An explicit `codex_config_paths` entry (by lane id, account_lane, or agent)
+    wins; otherwise Codex's default location is used so the check never silently
+    skips a gateway lane.
+    """
     if lane.get("agent") != "codex" or lane.get("key") != "gateway":
         return None
     for candidate in (lane.get("id"), lane.get("account_lane"), lane.get("agent")):
         if isinstance(candidate, str) and candidate.strip() in codex_config_paths:
             return _expand_path(codex_config_paths[candidate.strip()], env=env)
-    return None
+    return _default_codex_config_path(env=env)
 
 
 def _repo_root() -> Path:

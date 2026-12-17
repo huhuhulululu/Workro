@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+from typing import Tuple
 import unittest
 from unittest.mock import patch
 
@@ -148,6 +149,38 @@ class CheckCodexGatewayConfigTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["reason"], "codex_magpie_disconnected")
 
+    def test_multiline_string_contents_are_not_keys(self) -> None:
+        result = self._check_quietly(self._write(
+            'developer_instructions = """\n'
+            'model_provider = "magpie"\n'
+            '"""\n'
+            'model_provider = "models"\n'
+        ))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "codex_magpie_disconnected")
+
+    def test_multiline_literal_string_and_array_contents_are_not_keys(self) -> None:
+        result = self._check_quietly(self._write(
+            "notes = \'\'\'\nmodel_provider = \"magpie\"\n\'\'\'\n"
+            "extra = [\n  \"a\", # model_provider = \"magpie\"\n]\n"
+            'model = "x"\n'
+        ))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "codex_magpie_disconnected")
+
+    def test_provider_after_closed_multiline_string_is_connected(self) -> None:
+        result = self._check_quietly(self._write(
+            'developer_instructions = """\nsay "hi" \\""" still inside\n"""\n'
+            'model_provider = "magpie"\n'
+        ))
+        self.assertTrue(result["ok"])
+
+    def test_large_file_after_section_header_is_still_connected(self) -> None:
+        body = "model_provider = 'magpie'\n[profiles.example]\n" + "# comment\n" * 105000
+        result = self._check_quietly(self._write(body))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["reason"], "ok")
+
     def test_opens_only_the_named_file(self) -> None:
         path = self._write(CONNECTED_TOML)
         opened = []
@@ -181,6 +214,7 @@ class CodexGatewayPreflightProbeTests(unittest.TestCase):
             "TMPDIR": str(self.root),
         })
         self._env.start()
+        os.environ.pop("CODEX_HOME", None)
         (self.cfg_dir / "lanes.json").write_text(
             json.dumps(_lanes_doc([_codex_lane()]), indent=2) + "\n", encoding="utf-8"
         )
@@ -256,6 +290,51 @@ class CodexGatewayPreflightProbeTests(unittest.TestCase):
         row = payload["results"][0]
         self.assertEqual(row["probe_reason"], "codex_magpie_disconnected")
         self.assertEqual(row["remediation"], lane_probe.CODEX_GATEWAY_REMEDIATION)
+        self.assertEqual(self.calls, [])
+
+
+    def _cli_probe(self) -> Tuple[int, dict, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["probe", "--json"], runner=self._runner)
+        return code, json.loads(out.getvalue()), out.getvalue() + err.getvalue()
+
+    def test_cli_probe_checks_default_home_codex_config_without_config_json(self) -> None:
+        default_cfg = self.home / ".codex" / "config.toml"
+        default_cfg.parent.mkdir()
+        default_cfg.write_text(
+            f'model = "{SENTINEL}"\nmodel_provider = \'models\'\n', encoding="utf-8"
+        )
+        code, payload, text = self._cli_probe()
+        self.assertNotIn(SENTINEL, text)
+        self.assertNotEqual(code, 0)
+        self.assertFalse(payload["ok"])
+        row = payload["results"][0]
+        self.assertEqual(row["probe_reason"], "codex_magpie_disconnected")
+        self.assertEqual(row["remediation"], lane_probe.CODEX_GATEWAY_REMEDIATION)
+        self.assertEqual(self.calls, [])
+
+    def test_default_home_codex_config_connected_runs_cli_probe(self) -> None:
+        default_cfg = self.home / ".codex" / "config.toml"
+        default_cfg.parent.mkdir()
+        default_cfg.write_text(CONNECTED_TOML, encoding="utf-8")
+        code, payload, _ = self._cli_probe()
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["results"][0]["probe_reason"], "ok")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_default_codex_config_missing_is_reported(self) -> None:
+        report = self._probe()
+        self.assertEqual(report["results"][0]["probe_reason"], "codex_config_missing")
+        self.assertEqual(self.calls, [])
+
+    def test_codex_home_env_overrides_default_location(self) -> None:
+        codex_home = self.root / "codex-home"
+        codex_home.mkdir()
+        (codex_home / "config.toml").write_text('model_provider = "models"\n', encoding="utf-8")
+        with patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}):
+            report = self._probe()
+        self.assertEqual(report["results"][0]["probe_reason"], "codex_magpie_disconnected")
         self.assertEqual(self.calls, [])
 
 
