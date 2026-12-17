@@ -145,6 +145,7 @@ _EXTENDED_RATING = {
         **RATING.get("optional", {}),
         "tier": _TIER_ENUM,
         "model_tier": _TIER_ENUM,
+        "last_resort": {"type": "bool"},
     },
 }
 _EXTENDED_ROUTING = {
@@ -1850,9 +1851,11 @@ def _bundle_apply_extra_exclusions(legal_candidates, routing):
         kept.append(cand)
     return kept, excluded
 
-def _partition_high_risk(candidates, task_id=None, disabled_models=frozenset()):
+def _partition_high_risk(candidates, task_id=None, disabled_models=frozenset(), first_seat_ok=None):
     primary = second = None
     for idx, cand in enumerate(candidates):
+        if first_seat_ok is not None and not first_seat_ok(cand):
+            continue
         partner = next(( other for other in candidates[idx + 1:]
             if other[0]["family"] != cand[0]["family"] and other[2]["account"] != cand[2]["account"] ), None)
         if partner is not None:
@@ -2020,9 +2023,45 @@ def _route_vm_accept(node, config, now, constraint, excluded_lanes, lane_loads, 
         excluded.append(_row(lid, reason))
     return stop("no_legal_candidate", excluded)
 
+def _is_last_resort(rating):
+    return isinstance(rating, dict) and rating.get("last_resort") is True
+
+def _without_last_resort(config):
+    """Copy of config with every last_resort rating removed; the input is never mutated."""
+    routing = config.get("routing") if isinstance(config, dict) else None
+    ratings = routing.get("ratings") if isinstance(routing, dict) else None
+    if not isinstance(ratings, list) or not any(_is_last_resort(r) for r in ratings):
+        return config
+    return {**config, "routing": {**routing, "ratings": [r for r in ratings if not _is_last_resort(r)]}}
+
+def _high_risk_review_node(node):
+    return (isinstance(node, dict) and _norm_str(node.get("type")) == "review"
+            and node.get("risk") == "high" and node.get("bundle_assign") is not True)
+
 def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(),
           review_excluded_families=(), required_reviewer_families=None,
           placement_constraint=None, inflight_by_plane=None, writer_stickiness=None):
+    """Route a node. A rating with last_resort true is used only to fill the second seat of a
+    high-risk review when the result without last_resort ratings (R0) is
+    two_reviewer_families_unavailable; every other result is exactly R0."""
+    kwargs = {"excluded_lanes": excluded_lanes, "review_excluded_families": review_excluded_families,
+              "required_reviewer_families": required_reviewer_families,
+              "placement_constraint": placement_constraint, "inflight_by_plane": inflight_by_plane,
+              "writer_stickiness": writer_stickiness}
+    base = _route_core(node, _without_last_resort(config), snapshot, now, inflight_by_lane, **kwargs)
+    if base.get("reason") != "two_reviewer_families_unavailable" or not _high_risk_review_node(node):
+        return base
+    if _without_last_resort(config) is config:
+        return base
+    retry = _route_core(node, config, snapshot, now, inflight_by_lane, _last_resort=True, **kwargs)
+    if retry.get("reason") is not None or not isinstance(retry.get("second_reviewer"), dict):
+        return base
+    retry["excluded"] = list(base.get("excluded") or [])
+    return retry
+
+def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(),
+          review_excluded_families=(), required_reviewer_families=None,
+          placement_constraint=None, inflight_by_plane=None, writer_stickiness=None, _last_resort=False):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -2129,6 +2168,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     for idx, rating in enumerate(ratings):
         if not isinstance(rating, dict):
             continue
+        if "last_resort" in rating and not _is_exact_bool(rating["last_resort"]):
+            return stop("invalid_routing_config")
         r_wk_err, r_wk = _validate_work_kinds(rating)
         if r_wk_err is not None:
             invalid_work_kind_ratings.append(_row(_norm_str(rating.get("id")) or f"ratings[{idx}]", r_wk_err))
@@ -2538,6 +2579,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     review_backup_others = {}
     if node_type == "review":
         for c in candidates:
+            if _last_resort and _is_last_resort(c[0]):
+                continue
             if c[1].get("placement") != REVIEW_BACKUP_PLACEMENT:
                 review_backup_others.setdefault(c[2].get("paid") is True, []).append(_priority(c[0]))
 
@@ -2555,7 +2598,11 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     small_fix_paid_tiers = frozenset(
         c[2].get("paid") is True for c in candidates
         if small_fix_active and _small_fix_level(c[1], c[2], c[3], c[4], c[5], c[6]) < 2)
-    candidates.sort(key=_rank_key)
+    if _last_resort:
+        # Retry mode: last_resort candidates rank after every normal candidate.
+        candidates.sort(key=lambda c: (_is_last_resort(c[0]), _rank_key(c)))
+    else:
+        candidates.sort(key=_rank_key)
 
     if not candidates and matched_lanes:
         for lane in matched_lanes:
@@ -2594,7 +2641,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                        fallback=bundle_pick["fallback"])
 
     if needs_two:
-        chosen = _partition_high_risk(candidates, task_id=task_id, disabled_models=disabled_models)
+        chosen = _partition_high_risk(candidates, task_id=task_id, disabled_models=disabled_models,
+                                      first_seat_ok=(lambda c: not _is_last_resort(c[0])) if _last_resort else None)
         if chosen is None:
             return stop("two_reviewer_families_unavailable", excluded)
         return stamped(chosen)

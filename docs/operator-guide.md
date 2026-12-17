@@ -297,6 +297,10 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 | `rated_lane_not_live` | `route.preflight_lanes_config`：`routing.json` 中某条 `ratings[]` 的 `agent` 在 `lanes.json` 里没有任何 `status: "live"` 的匹配通道（包括对应通道处于 `entry_present_unprobed`/`stopped`/`forbidden`，或根本没有配置该 `agent` 的通道）。 | 1. 经探针确认目标通道可用后，在 `WORKRO_CONFIG_DIR/lanes.json` 将对应通道 `status` 改为 `"live"`，并保证 `entry`/`submit_point`/`probe` 非空且 `reject_codes` 有效不含 `0`。<br>2. 若该 `agent` 暂不投入运行，则从 `WORKRO_CONFIG_DIR/routing.json` 移除对应 `ratings` 条目。 |
 | `repo_local_only_no_local_lane` | `route.preflight_lanes_config(config_dir, repo=...)`：传入 `repo` 时，经 `policy.load_repo_policy` 与 `route.parse_repo_policy` 合并判定该仓不允许出机（包括 `repo-policy.json` 缺失/校验失败、`local_only: true` 或 legacy 策略未同时显式放行），且所有被 `ratings` 匹配到的 `live` 通道中没有任何 `placement: "local"` 的通道（未评级的本机 `live` 通道与非 `live` 的本机通道均不计入）。注：`bin/workro-run` 的 `preflight` 当前调用 `route.preflight_lanes_config(cfg_dir)` 未传 `repo`，传入 `repo` 调用预检时触发本校验。 | 1. 若该仓必须锁定本机：在 `WORKRO_CONFIG_DIR/lanes.json` 启用至少一条 `placement: "local"`、`status: "live"` 的通道，并在 `WORKRO_CONFIG_DIR/routing.json` 为该通道对应的 `agent` 添加评级。<br>2. 若该仓允许非本机出机：在 `WORKRO_CONFIG_DIR/repo-policy.json` 与其 `legacy_policy_path`（或 `config.json` 的 `legacy_repo_policy_path`）所指 legacy 文件中同时显式写入 `"local_only": false`（且 `repo_class` 为 `"normal"` 或省略），并重算 `repo-policy.json` 的 `sha256`。 |
 
+### 7.5 兜底评级 `ratings[].last_resort`
+
+`ratings[]` 可选布尔字段 `last_resort`（非布尔值如字符串 `"true"`、`1`、`null` 使 `route` 返回 `invalid_routing_config`；`false` 与省略等价）。`route` 先在去掉所有 `last_resort: true` 评级的配置上求出基准结果 R0；除高风险（`risk: "high"`）评审节点外一律原样返回 R0，因此兜底评级永不作为写手、也不参与普通评审。高风险评审节点仅在 R0 为 `two_reviewer_families_unavailable` 时重试：兜底候选排在全部普通候选之后，且只能填第二评审席位，两席仍须为不同的非写手家族且不共用账户；重试成功则返回该配对（`excluded` 与 R0 相同），否则原样返回 R0。
+
 ## 8. 原生 Agy 云端通道（`agy_cloud` 与 `remote_dispatch_by_lane`）
 
 原生 Agy 云端通道允许当前宿主机直接调用 `agy-dispatch.sh --where cloud`（不经 SSH `--host` 转发到远端机）派发与回收任务，同时保留其他非本机通道继续沿用顶层 `remote_dispatch`（带 `host`）的既有行为。下文行为以 `src/workro/remote_dispatch.py` 与 `src/workro/route.py` 为准；示例均为通用占位符（`example-lane`、`/path/to/agy-dispatch.sh`、`id:<project-id>::<path>`、`host-x`）。
