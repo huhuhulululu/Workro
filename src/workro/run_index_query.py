@@ -8,7 +8,51 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .bench_report import _PLACEMENTS, _peak, _role, _route, _slot
 from .run_index_write import RunIndexError, _connect_readonly, _resolve_index_path
+
+_CONCURRENCY_FIELDS = ("type", "node", "node_type", "attempt", "fence", "placement", "lane", "status", "state", "exit_code")
+
+
+def _ledger_view(row: sqlite3.Row) -> Dict[str, Any]:
+    """Rebuild the ledger-shaped fields bench_report reads from a projected row.
+
+    The index stores parsed timestamps as finite non-negative epochs, so they
+    parse back to the same instant bench_report sees in the raw ledger.
+    """
+    view: Dict[str, Any] = {key: row[key] for key in _CONCURRENCY_FIELDS}
+    view["timestamp"] = row["timestamp_epoch"]
+    return view
+
+
+def _concurrency(rows: Sequence[sqlite3.Row]) -> Dict[str, int]:
+    """Off-machine counts and peak concurrency with bench_report's ledger semantics."""
+    events = [_ledger_view(r) for r in rows]
+    off_writers = off_reviewers = 0
+    local_slots: List[Dict[str, Any]] = []
+    off_slots: List[Dict[str, Any]] = []
+    for event in events:
+        if event["type"] != "submit":
+            continue
+        node = event["node"]
+        if not isinstance(node, str) or not node:
+            continue
+        role = _role(node, event)
+        if role is None:
+            continue
+        _, place = _slot(event, _route(events, node, event["attempt"], event["fence"]))
+        if place == "local":
+            local_slots.append(event)
+        elif place in _PLACEMENTS and place != "unknown":
+            off_writers += role == "writer"
+            off_reviewers += role == "reviewer"
+            off_slots.append(event)
+    return {
+        "off_machine_writers": off_writers,
+        "off_machine_reviewers": off_reviewers,
+        "peak_off_machine_concurrency": _peak(events, off_slots),
+        "peak_local_concurrency": _peak(events, local_slots),
+    }
 
 
 def _bind_eq(clauses: List[str], params: List[Any], column: str, value: Optional[str]) -> None:
@@ -417,6 +461,7 @@ def query_run_summaries(
                 "skipped_reasons": {k: skip_counts[k] for k in sorted(skip_counts)},
                 "first_timestamp_iso": first_ts[1] if first_ts is not None else None,
                 "last_timestamp_iso": last_ts[1] if last_ts is not None else None,
+                **_concurrency(evs),
             }
         )
     return summaries
