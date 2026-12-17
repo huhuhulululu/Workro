@@ -2139,7 +2139,9 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
 VM_FREE_PLACEMENT = "vm_free"
 VM_WRITER_SUBMIT_POINT = "vm_writer_on_submit"
 _VM_WRITER_REASON_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,79}$")
-_VM_WRITER_TASK_KEYS = ("kind", "work_kinds", "verify_commands", "verify", "goal", "title", "description", "data", "data_level")
+_VM_WRITER_TASK_KEYS = ("kind", "work_kinds", "goal", "title", "description", "data", "data_level")
+_VM_WRITER_VERIFY_KEYS = ("verify_commands", "verify", "acceptance")
+VM_WRITER_ENTRY = "vm_adapter.VMWriterAdapter:vm"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2172,10 +2174,29 @@ def _build_vm_writer_context(dispatch: exec_local.DispatchRecord, ledger: _ledge
     return _VMWriterContext(writer, breaker, repo_path, url, lcfg.push_credential, tuple(lcfg.repos.values())), None
 
 
-def _vm_writer_task(dispatch: exec_local.DispatchRecord, node: Any) -> Dict[str, Any]:
+def _vm_writer_verify_commands(node: Any, handover: Any) -> Optional[List[str]]:
+    """Every verification command the VM may be asked to run (node and handover); None when malformed."""
+    cmds: List[str] = []
+    for src in (node, handover):
+        if not isinstance(src, Mapping):
+            continue
+        for key in _VM_WRITER_VERIFY_KEYS:
+            raw = src.get(key)
+            if raw is None:
+                continue
+            if type(raw) is str:
+                raw = [raw]
+            if not isinstance(raw, (list, tuple)) or any(type(c) is not str for c in raw):
+                return None
+            cmds.extend(c for c in raw if c.strip() and c not in cmds)
+    return cmds
+
+
+def _vm_writer_task(dispatch: exec_local.DispatchRecord, node: Any, verify_commands: Sequence[str]) -> Dict[str, Any]:
     task: Dict[str, Any] = {"type": dispatch.node_type, "spec_text": dispatch.spec_text}
     if isinstance(node, Mapping):
         task.update({k: node[k] for k in _VM_WRITER_TASK_KEYS if k in node and node[k] is not None})
+    task["verify_commands"] = list(verify_commands)
     return task
 
 
@@ -2213,12 +2234,22 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
                or (pre_submit_check() if pre_submit_check else None))
         if err:
             return _done(dispatch, "rejected", err, slot_kept=(err == block and block != "ledger_unreadable"))
-        pinned_base, pinned, base_err = _pin_immutable_base(dispatch, eff_base)
+        is_rework, rework_sha, rework_err = _resolve_remote_rework_base(dispatch, events)
+        if is_rework:
+            # Rework starts from the rejected commit; a moved dispatch base refuses before any VM launch.
+            if rework_err or not rework_sha:
+                return _done(dispatch, "rejected", rework_err or "rework_base_moved")
+            pinned_base, pinned, base_err = _pin_immutable_base(dispatch, rework_sha)
+        else:
+            pinned_base, pinned, base_err = _pin_immutable_base(dispatch, eff_base)
         if base_err or not pinned_base or pinned is None:
             return _done(dispatch, "rejected", base_err or "missing_base_sha")
         dispatch = pinned
-        task = _vm_writer_task(dispatch, node)
-        suitability = vm_adapter.check_vm_suitability(task)
+        verify_cmds = _vm_writer_verify_commands(node, handover)
+        if verify_cmds is None:
+            return _done(dispatch, "rejected", "invalid_task_spec")
+        task = _vm_writer_task(dispatch, node, verify_cmds)
+        suitability = vm_adapter.check_vm_suitability(task, verify_commands=verify_cmds)
         if not suitability.suitable:
             return _done(dispatch, "rejected", suitability.reason or "vm_unsuitable")
         fence = dispatch.fence if isinstance(dispatch.fence, int) and dispatch.fence >= 1 else 1
@@ -2260,7 +2291,7 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
                 submitted = True
             return None
 
-        ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason="vm_writer_acquire"))
+        ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(VM_WRITER_ENTRY)))
         run_args = ["--repo", dispatch.target_repo_key, "--base", pinned_base, "--branch", branch_out, "--prompt-file", spec_file]
         try:
             res = ctx.writer.execute(
@@ -2287,8 +2318,14 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
         if sha:
             ledger.append(_event(sub_rec, placement, rec_ts, "receipt", state="completed", status="completed", reason="pushed", sample_ref=vm_task_id, exit_code=0, commit=sha))
             return exec_local._result_from_dispatch(sub_rec, status="completed", submitted=True, retryable=False, slot_kept=False, dispatch_id=vm_task_id, exit_code=0, **common)
-        ledger.append(_event(sub_rec, placement, rec_ts, "receipt", state="failed", status="failed", reason=reason, sample_ref=vm_task_id, exit_code=1))
-        return _done(sub_rec, "failed", reason, submitted=True, dispatch_id=vm_task_id, exit_code=1, **common)
+        # The lease release is confirmed here (uncertain releases took the unknown_submitted branch above),
+        # so settle the failed attempt: receipt, worker_release and attempt_failed release free the slot.
+        ledger.append_many([
+            _event(sub_rec, placement, rec_ts, "receipt", state="failed", status="failed", reason=reason, sample_ref=vm_task_id, exit_code=1),
+            _event(sub_rec, placement, rec_ts, "worker_release", state="released", status="released", reason=reason, sample_ref=vm_task_id),
+            _event(sub_rec, placement, rec_ts, "release", status="attempt_failed", reason=reason, sample_ref=vm_task_id),
+        ])
+        return _done(sub_rec, "failed", reason, submitted=True, dispatch_id=vm_task_id, exit_code=1, slot_kept=False, **common)
 
 
 def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:

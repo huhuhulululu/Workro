@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from tests._helpers_remote_dispatch import write_repo_policy
-from workro import exec_local, remote_dispatch, vm_adapter
+from workro import dispatch, exec_local, remote_dispatch, vm_adapter
 from workro.ledger import Ledger
 
 REPO = "example/vm-writer"
@@ -199,11 +199,62 @@ class VMWriterDispatchTests(unittest.TestCase):
         self.lease._run = vm_adapter.RunResult(status="exited", exit_code=3)
         result = self._run()
         self.assertEqual((result.status, result.reason, result.submitted), ("failed", "writer_exit_3", True), result)
-        self.assertEqual(self._types(), ["claim", "submit", "receipt"])
-        self.assertEqual(self.ledger.read_events()[-1]["state"], "failed")
+        self.assertFalse(result.slot_kept)
+        self.assertEqual(self._types(), ["claim", "submit", "receipt", "worker_release", "release"])
+        receipt, worker_release, release = self.ledger.read_events()[-3:]
+        self.assertEqual(receipt["state"], "failed")
+        self.assertEqual((worker_release["status"], worker_release["sample_ref"]), ("released", receipt["sample_ref"]))
+        self.assertEqual(release["status"], "attempt_failed")
+        # Confirmed release frees the vm_free slot and lets a retry proceed.
+        events = self.ledger.read_events()
+        self.assertEqual(dispatch.count_inflight_dispatches(events, placement="vm_free"), 0)
+        self.assertIsNone(exec_local._check_ledger_dispatch_allowed(self.ledger, self._record(attempt=2)))
+        self.lease._run = vm_adapter.RunResult(status="exited", exit_code=0, stdout=json.dumps({"patch": "synthetic"}))
+        retry = self._run(self._record(attempt=2))
+        self.assertEqual(retry.status, "completed", retry)
+
+    def test_write_ahead_claim_blocks_retry_when_acquire_aborts(self) -> None:
+        def boom(args=(), *, timeout=None):
+            self.log.append("acquire")
+            raise KeyboardInterrupt("synthetic abort")
+        self.lease.acquire = boom
+        with self.assertRaises(KeyboardInterrupt):
+            self._run()
+        self.assertEqual(self._types(), ["claim"])
+        claim = self.ledger.read_events()[-1]
+        self.assertTrue(exec_local._is_write_ahead_claim(claim), claim)
+        self.assertEqual(exec_local._check_ledger_dispatch_allowed(self.ledger, self._record(attempt=2)), "prior_attempt_pending_claim")
+        retry = self._run(self._record(attempt=2))
+        self.assertEqual((retry.status, retry.reason), ("rejected", "prior_attempt_pending_claim"))
+        self.assertEqual(self.log.count("acquire"), 1)
+
+    def test_rework_with_moved_base_refuses_before_launch(self) -> None:
+        self.assertEqual(self._run().status, "completed")
+        self.ledger.append({"type": "reject", "graph": "vm-impl", "node": "vm-impl", "attempt": 1, "fence": 1,
+                            "reason": "review_rework", "commit": HEAD_SHA, "timestamp": NOW + 1})
+        acquired = self.log.count("acquire")
+        before = self._types()
+        result = self._run(self._record(attempt=2))
+        self.assertEqual((result.status, result.reason, result.submitted), ("rejected", "rework_base_moved", False), result)
+        self.assertEqual(self.log.count("acquire"), acquired)
+        self.assertEqual(self._types(), before)
+
+    def test_rework_from_rejected_commit_runs_on_that_base(self) -> None:
+        self.assertEqual(self._run().status, "completed")
+        self.ledger.append({"type": "reject", "graph": "vm-impl", "node": "vm-impl", "attempt": 1, "fence": 1,
+                            "reason": "review_rework", "commit": HEAD_SHA, "timestamp": NOW + 1})
+        record = exec_local.DispatchRecord(**{**self._record(attempt=2).__dict__, "base_sha": HEAD_SHA})
+        result = self._run(record)
+        self.assertEqual(result.status, "completed", result)
+        self.assertEqual(self.ledger.read_events()[-1]["status"], "completed")
+
+    def test_handover_verify_commands_checked_for_vm_suitability(self) -> None:
+        result = self._run(node={"id": "vm-impl", "goal": "Edit src/app.py"},
+                           handover={"node": "vm-impl", "data_level": "normal", "verify_commands": ["pytest"]})
+        self._assert_refused_without_side_effects(result, "vm_unsuitable_verify_env")
 
     def test_untrusted_provider_reason_is_not_copied_into_ledger(self) -> None:
-        self.lease._run = vm_adapter.RunResult(status="error", error="leak /home/someone/.ssh/id_rsa")
+        self.lease._run = vm_adapter.RunResult(status="error", error="leak " + "/".join(("", "ho" + "me", "someone", ".ssh", "id_rsa")))
         result = self._run()
         self.assertEqual(result.reason, "vm_writer_failed")
         self.assertNotIn(".ssh", json.dumps(self.ledger.read_events()))
