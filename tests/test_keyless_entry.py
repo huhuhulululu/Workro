@@ -2498,6 +2498,33 @@ class RemoteExtractFallbackTests(unittest.TestCase):
             "sticky.txt": "-rw-r--r--",
         })
 
+    def test_fallback_creates_implicit_parent_directories_without_group_world_write(self):
+        for umask in (0o002, 0o000):
+            with self.subTest(umask=oct(umask)):
+                tar_path = self.root / f"nested-{umask:o}.tar"
+                with tarfile.open(tar_path, "w") as tf:
+                    info = tarfile.TarInfo(name="first/second/file.txt")
+                    info.size = 1
+                    info.mode = 0o644
+                    tf.addfile(info, io.BytesIO(b"x"))
+                    dir_info = tarfile.TarInfo(name="top/mid/leaf")
+                    dir_info.type = tarfile.DIRTYPE
+                    dir_info.mode = 0o777
+                    tf.addfile(dir_info)
+                names = ["first", "first/second", "first/second/file.txt", "top", "top/mid", "top/mid/leaf"]
+                prelude = _NO_DATA_FILTER_PRELUDE + f"import os\nos.umask(0o{umask:o})\n"
+                proc = self._run_snippet(tar_path, "ls -ld " + " ".join(names), prelude=prelude)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                observed = {line.split()[-1]: line.split()[0][:10] for line in proc.stdout.splitlines()}
+                self.assertEqual(observed, {
+                    "first": "drwx------",
+                    "first/second": "drwx------",
+                    "first/second/file.txt": "-rw-r--r--",
+                    "top": "drwx------",
+                    "top/mid": "drwx------",
+                    "top/mid/leaf": "drwxr-xr-x",
+                })
+
     def test_fallback_rejects_absolute_names(self):
         target = self.outside / "abs.txt"
         info = tarfile.TarInfo(name=str(target))
