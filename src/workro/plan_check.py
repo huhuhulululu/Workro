@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 import ast
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import contextmanager
 from functools import partial
@@ -24,6 +24,7 @@ import json
 import math
 import os
 from pathlib import Path, PureWindowsPath
+import posixpath
 import re
 import shlex
 import shutil
@@ -317,10 +318,18 @@ def _checkout_test_imports(checkout: Path) -> Dict[str, Set[str]]:
     """Index Python tests within the supplied checkout without importing them."""
     imports: Dict[str, Set[str]] = {}
     tests_dir = checkout / "tests"
-    if tests_dir.is_symlink() and not tests_dir.resolve().is_relative_to(checkout):
-        return imports
+    if tests_dir.is_symlink():
+        try:
+            if not tests_dir.resolve().is_relative_to(checkout):
+                return imports
+        except (OSError, RuntimeError):
+            return imports
     for path in sorted(tests_dir.rglob("*.py")):
-        if not path.resolve().is_relative_to(checkout) or not path.is_file():
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if not resolved.is_relative_to(checkout) or not path.is_file():
             continue
         relative = path.relative_to(checkout)
         try:
@@ -1315,21 +1324,151 @@ def check_parallel(
     return conflicts
 
 
+def _normalize_py_path(raw_path: Any) -> Optional[str]:
+    """Normalize a repo-relative POSIX .py path, rejecting absolute paths, '..' and non-.py files."""
+    if type(raw_path) is not str:
+        return None
+    if not raw_path or "\x00" in raw_path or "\\" in raw_path:
+        return None
+    if raw_path.startswith("/") or raw_path.endswith("/"):
+        return None
+    if PureWindowsPath(raw_path).drive:
+        return None
+    if ".." in raw_path.split("/"):
+        return None
+    norm = posixpath.normpath(raw_path)
+    if norm in (".", "..") or norm.startswith("/") or norm.startswith("../"):
+        return None
+    if not norm.endswith(".py"):
+        return None
+    return norm
+
+
+def _test_path_to_module(raw_path: Any) -> Optional[str]:
+    """Map a normalized tests/**/*.py path to a dotted unittest module name, or None."""
+    norm = _normalize_py_path(raw_path)
+    if norm is None:
+        return None
+    parts = norm[:-3].split("/")
+    if len(parts) < 2 or parts[0] != "tests":
+        return None
+    if "__pycache__" in parts[:-1]:
+        return None
+    if not all(part.isidentifier() for part in parts):
+        return None
+    return ".".join(parts)
+
+
+def _resolve_checkout_dir(checkout: Optional[str | os.PathLike[str]]) -> Optional[Path]:
+    if checkout is None:
+        return None
+    try:
+        raw = os.fspath(checkout)
+    except TypeError as exc:
+        raise ValueError("checkout must be a directory path") from exc
+    if type(raw) is not str or not raw.strip():
+        raise ValueError("checkout must be a non-empty directory path")
+    try:
+        root = Path(os.path.realpath(raw))
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"checkout cannot be resolved: {exc}") from exc
+    if not root.is_dir():
+        raise ValueError(f"checkout must be an existing directory: {checkout}")
+    return root
+
+
+def _suggest_targeted_verify_from_index(
+    allowed_files: Iterable[str],
+    root: Optional[Path],
+    test_imports: Mapping[str, Set[str]],
+) -> List[str]:
+    if isinstance(allowed_files, (str, bytes)) or not isinstance(allowed_files, Iterable):
+        raise ValueError("allowed_files must be an iterable of path strings")
+
+    modules: Set[str] = set()
+    allowed_py: Set[str] = set()
+    glob_py: List[str] = []
+
+    for raw_path in allowed_files:
+        norm = _normalize_py_path(raw_path)
+        if norm is None:
+            continue
+        allowed_py.add(norm)
+        if _has_glob(norm):
+            glob_py.append(norm)
+        direct_mod = _test_path_to_module(norm)
+        if direct_mod is not None:
+            modules.add(direct_mod)
+
+    if root is not None and test_imports and allowed_py:
+        from workro.accept import path_within_owned_files
+
+        source_paths = set().union(*test_imports.values())
+        owned_sources = source_paths.intersection(allowed_py)
+        if glob_py:
+            existing_sources = {
+                path for path in source_paths
+                if (root / path).is_file()
+            }
+            owned_sources.update(
+                source for source in existing_sources - owned_sources
+                if path_within_owned_files(source, glob_py)
+            )
+        for test_path, sources in test_imports.items():
+            matched = not sources.isdisjoint(owned_sources)
+            if not matched and glob_py and path_within_owned_files(test_path, glob_py):
+                matched = True
+            if matched:
+                mod = _test_path_to_module(test_path)
+                if mod is not None:
+                    modules.add(mod)
+
+    commands: List[str] = []
+    if modules:
+        commands.append(f"PYTHONPATH=src python3 -B -m unittest {' '.join(sorted(modules))}")
+    if root is not None:
+        leak_scan = root / "scripts" / "leak_scan.py"
+        try:
+            if leak_scan.is_file() and leak_scan.resolve().is_relative_to(root):
+                commands.append("python3 scripts/leak_scan.py")
+        except (OSError, RuntimeError):
+            pass
+    return commands
+
+
+def suggest_targeted_verify(
+    allowed_files: Iterable[str],
+    checkout: Optional[str | os.PathLike[str]] = None,
+) -> List[str]:
+    """Return sorted, de-duplicated targeted verify commands for allowed_files."""
+    root = _resolve_checkout_dir(checkout)
+    test_imports = _checkout_test_imports(root) if root is not None else {}
+    return _suggest_targeted_verify_from_index(allowed_files, root, test_imports)
+
+
 def emit_task_specs(
     plan_doc: Mapping[str, Any],
     out_dir: str | os.PathLike[str],
+    *,
+    auto_verify: bool = False,
+    checkout: Optional[str | os.PathLike[str]] = None,
 ) -> List[Path]:
     """Validate a decomposed plan object and emit per-task spec JSON and prompt files.
 
     Each entry in ``plan_doc["tasks"]`` must declare ``id``, ``title``,
-    ``task_prompt``, ``allowed_files``, ``verify``, ``risk``, and ``depends_on``
-    (plus optional ``data_level`` and dependency-evidence/routing fields).
+    ``task_prompt``, ``allowed_files``, ``verify`` (unless ``auto_verify=True``),
+    ``risk``, and ``depends_on`` (plus optional ``data_level`` and
+    dependency-evidence/routing fields). Setting ``auto_verify=True`` or a
+    task's ``verify`` to ``"auto"`` fills ``verify`` via
+    ``suggest_targeted_verify(allowed_files, checkout)``.
     Overlapping unordered ``allowed_files``/``shared_resources`` and dependency
     cycles (detected via stdlib ``graphlib``) fail before any file is written.
     Returns emitted task-spec JSON paths in topological execution order.
     """
     from workro import exec_local, route
 
+    if type(auto_verify) is not bool:
+        raise ValueError("auto_verify must be a bool")
     if not isinstance(plan_doc, Mapping):
         raise ValueError("plan_doc must be a JSON object with a 'tasks' list")
     raw_tasks = plan_doc.get("tasks")
@@ -1345,6 +1484,8 @@ def emit_task_specs(
     raw_out = Path(raw_out_str)
     if (raw_out.is_symlink() or raw_out.exists()) and not raw_out.is_dir():
         raise ValueError(f"out_dir must be a directory: {out_dir}")
+    resolved_checkout = _resolve_checkout_dir(checkout)
+    checkout_test_imports: Optional[Dict[str, Set[str]]] = None
 
     seen_ids: Set[str] = set()
     seen_stems: Set[str] = set()
@@ -1375,7 +1516,12 @@ def emit_task_specs(
         seen_stems.add(stem_key)
         task_ids.append(task_id)
 
-        for required in ("title", "task_prompt", "allowed_files", "verify", "risk", "depends_on"):
+        required_fields = (
+            ("title", "task_prompt", "allowed_files", "risk", "depends_on")
+            if auto_verify
+            else ("title", "task_prompt", "allowed_files", "verify", "risk", "depends_on")
+        )
+        for required in required_fields:
             if required not in task:
                 raise ValueError(f"{task_id}: missing required field {required!r}")
 
@@ -1389,7 +1535,19 @@ def emit_task_specs(
 
         allowed_files = _validate_str_list(task["allowed_files"], task_id, "allowed_files", allow_empty=False)
         allowed_by_id[task_id] = _allowed_batch_paths(allowed_files, task_id, None)
-        verify = _validate_str_list(task["verify"], task_id, "verify", allow_empty=False)
+        raw_verify = task.get("verify")
+        is_auto_sentinel = type(raw_verify) is str and raw_verify == "auto"
+        is_empty_verify = isinstance(raw_verify, (list, tuple)) and len(raw_verify) == 0
+        if is_auto_sentinel or (auto_verify and ("verify" not in task or raw_verify is None or is_empty_verify)):
+            if resolved_checkout is not None and checkout_test_imports is None:
+                checkout_test_imports = _checkout_test_imports(resolved_checkout)
+            verify = _suggest_targeted_verify_from_index(
+                allowed_files,
+                resolved_checkout,
+                checkout_test_imports or {},
+            )
+        else:
+            verify = _validate_str_list(raw_verify, task_id, "verify", allow_empty=False)
 
         risk = task["risk"]
         if type(risk) is not str or risk not in _VALID_RISK_LEVELS:
