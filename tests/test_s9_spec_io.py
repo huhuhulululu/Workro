@@ -90,11 +90,15 @@ class WriteExclusiveSpecTests(unittest.TestCase):
             self.assertEqual(tmp_file.read_bytes(), b"ordered-body\n")
             real_fsync(fd)
 
-        def spy_link(src: str, dst: str) -> None:
+        def spy_link(src: str, dst: str, *, src_dir_fd=None, dst_dir_fd=None) -> None:
             events.append("link")
-            self.assertEqual(os.path.realpath(os.path.dirname(src)), str(self.root))
-            self.assertEqual(dst, str(target))
-            real_link(src, dst)
+            self.assertIsNotNone(src_dir_fd)
+            self.assertEqual(src_dir_fd, dst_dir_fd)
+            dir_st = os.fstat(src_dir_fd)
+            root_st = os.stat(self.root)
+            self.assertEqual((dir_st.st_dev, dir_st.st_ino), (root_st.st_dev, root_st.st_ino))
+            self.assertEqual(dst, target.name)
+            real_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
         with mock.patch("workro.spec_io.os.fsync", side_effect=spy_fsync), \
              mock.patch("workro.spec_io.os.link", side_effect=spy_link):
@@ -141,7 +145,7 @@ class WriteExclusiveSpecTests(unittest.TestCase):
         missing_parent_target = self.root / "does-not-exist" / "surrogate.spec.txt"
         cases = ("\ud800", "prefix-\udfff-suffix", "\ud800\udc00")
 
-        with mock.patch("workro.spec_io.tempfile.mkstemp") as mock_mkstemp, \
+        with mock.patch("workro.spec_io.os.open") as mock_open, \
              mock.patch("workro.spec_io.os.link") as mock_link:
             for bad_text in cases:
                 with self.subTest(bad_text=repr(bad_text)):
@@ -149,7 +153,7 @@ class WriteExclusiveSpecTests(unittest.TestCase):
                         write_exclusive_spec(target, bad_text)
                     with self.assertRaises(UnicodeEncodeError):
                         write_exclusive_spec(missing_parent_target, bad_text)
-            mock_mkstemp.assert_not_called()
+            mock_open.assert_not_called()
             mock_link.assert_not_called()
 
         self.assertEqual(os.listdir(self.root), [])
@@ -158,13 +162,13 @@ class WriteExclusiveSpecTests(unittest.TestCase):
         target = self.root / "nonstr.spec.txt"
         bad_inputs = (b"bytes", bytearray(b"ba"), None, 42, ["a"], {"k": "v"})
 
-        with mock.patch("workro.spec_io.tempfile.mkstemp") as mock_mkstemp, \
+        with mock.patch("workro.spec_io.os.open") as mock_open, \
              mock.patch("workro.spec_io.os.link") as mock_link:
             for bad_value in bad_inputs:
                 with self.subTest(bad_type=type(bad_value).__name__):
                     with self.assertRaises(TypeError):
                         write_exclusive_spec(target, bad_value)  # type: ignore[arg-type]
-            mock_mkstemp.assert_not_called()
+            mock_open.assert_not_called()
             mock_link.assert_not_called()
 
         self.assertEqual(os.listdir(self.root), [])
@@ -300,27 +304,187 @@ class WriteExclusiveSpecTests(unittest.TestCase):
                 subdir.mkdir()
                 target = subdir / "spec.txt"
                 opened_fds = []
-                real_mkstemp = tempfile.mkstemp
+                real_open = os.open
 
-                def spy_mkstemp(*args, **kwargs):
-                    fd, name = real_mkstemp(*args, **kwargs)
+                def spy_open(*args, **kwargs):
+                    fd = real_open(*args, **kwargs)
                     opened_fds.append(fd)
-                    return fd, name
+                    return fd
 
-                with mock.patch("workro.spec_io.tempfile.mkstemp", side_effect=spy_mkstemp), \
+                with mock.patch("workro.spec_io.os.open", side_effect=spy_open), \
                      mock.patch("workro.spec_io.os.fdopen", side_effect=exc):
                     with self.assertRaises(type(exc)):
                         write_exclusive_spec(target, "never-written\n")
 
-                self.assertEqual(len(opened_fds), 1)
-                with self.assertRaises(OSError) as fd_ctx:
-                    os.fstat(opened_fds[0])
-                self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
+                self.assertGreaterEqual(len(opened_fds), 2)
+                for leaked_fd in opened_fds:
+                    with self.assertRaises(OSError) as fd_ctx:
+                        os.fstat(leaked_fd)
+                    self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
                 self.assertEqual(os.listdir(subdir), [])
 
                 write_exclusive_spec(target, f"retry-fdopen-{label}\n")
                 self.assertEqual(target.read_bytes(), f"retry-fdopen-{label}\n".encode("utf-8"))
                 self.assertEqual(os.listdir(subdir), ["spec.txt"])
+
+    def test_parent_replaced_with_symlink_during_fsync_uses_pinned_dir(self) -> None:
+        parent = self.root / "parent"
+        parent.mkdir()
+        alternate = self.root / "alternate"
+        alternate.mkdir()
+        moved = self.root / "moved"
+        real_fsync = os.fsync
+        recorded = []
+
+        def swap_parent_on_fsync(fd: int) -> None:
+            real_fsync(fd)
+            entries = os.listdir(parent)
+            self.assertEqual(len(entries), 1)
+            tmp_name = entries[0]
+            recorded.append(tmp_name)
+            os.rename(parent, moved)
+            os.symlink(alternate, parent)
+            sub_file = alternate / tmp_name
+            sub_file.write_bytes(b"substitute\n")
+            os.chmod(sub_file, 0o644)
+
+        with mock.patch("workro.spec_io.os.fsync", side_effect=swap_parent_on_fsync):
+            write_exclusive_spec(parent / "spec", "synthetic")
+
+        self.assertEqual(len(recorded), 1)
+        tmp_name = recorded[0]
+        self.assertFalse(os.path.lexists(alternate / "spec"))
+        self.assertEqual((alternate / tmp_name).read_bytes(), b"substitute\n")
+        self.assertEqual(stat.S_IMODE(os.lstat(alternate / tmp_name).st_mode), 0o644)
+        self.assertEqual((moved / "spec").read_bytes(), b"synthetic")
+        self.assertEqual(stat.S_IMODE(os.lstat(moved / "spec").st_mode), 0o600)
+        self.assertEqual(os.listdir(moved), ["spec"])
+
+    def test_target_replaced_with_symlink_during_fsync_raises_eloop_and_cleans_temp(self) -> None:
+        target = self.root / "raced-link.spec.txt"
+        decoy = self.root / "decoy.txt"
+        decoy.write_bytes(b"keep-me\n")
+        real_fsync = os.fsync
+
+        def plant_symlink_on_fsync(fd: int) -> None:
+            real_fsync(fd)
+            os.symlink(decoy, target)
+
+        with mock.patch("workro.spec_io.os.fsync", side_effect=plant_symlink_on_fsync):
+            with self.assertRaises(OSError) as ctx:
+                write_exclusive_spec(target, "must-not-follow\n")
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        self.assertNotIsInstance(ctx.exception, FileExistsError)
+        self.assertTrue(os.path.islink(target))
+        self.assertEqual(decoy.read_bytes(), b"keep-me\n")
+        self.assertEqual(sorted(os.listdir(self.root)), ["decoy.txt", "raced-link.spec.txt"])
+
+    def test_symlink_parent_through_dotdot_and_dot_refused(self) -> None:
+        real_dir = self.root / "real"
+        sub_dir = real_dir / "sub"
+        deep_dir = sub_dir / "deep"
+        deep_dir.mkdir(parents=True)
+        link = self.root / "link"
+        os.symlink(real_dir, link)
+
+        # Direct reproducer: link/sub/../spec.txt resolves parent through symlink + ..
+        for rel in (
+            "link/sub/../spec.txt",
+            "link/./spec.txt",
+            "link/sub/deep/../../spec.txt",
+        ):
+            with self.subTest(rel=rel):
+                with self.assertRaises(OSError) as ctx:
+                    write_exclusive_spec(os.path.join(str(self.root), rel), "through-dotdot\n")
+                self.assertEqual(ctx.exception.errno, errno.ELOOP)
+                self.assertEqual(os.listdir(real_dir), ["sub"])
+
+        # Multi-hop symlink + .. where normpath differs from physical traversal
+        outer = self.root / "outer"
+        outer.mkdir()
+        os.symlink(sub_dir, outer / "link_to_sub")
+        os.symlink(real_dir, real_dir / "link_self")
+        with self.assertRaises(OSError) as ctx_multi:
+            write_exclusive_spec(
+                os.path.join(str(outer), "link_to_sub", "..", "link_self", "sub", "..", "spec.txt"),
+                "multi-hop\n",
+            )
+        self.assertEqual(ctx_multi.exception.errno, errno.ELOOP)
+        self.assertEqual(sorted(os.listdir(real_dir)), ["link_self", "sub"])
+
+        # Missing intermediate directory before .. must still raise FileNotFoundError
+        with self.assertRaises(FileNotFoundError):
+            write_exclusive_spec(os.path.join(str(real_dir), "missing", "..", "spec.txt"), "missing\n")
+        self.assertFalse(os.path.lexists(real_dir / "spec.txt"))
+
+        # Real directory with .. (no symlink parent) succeeds
+        write_exclusive_spec(os.path.join(str(real_dir), "sub", "..", "valid.txt"), "ok-dotdot\n")
+        self.assertEqual((real_dir / "valid.txt").read_bytes(), b"ok-dotdot\n")
+        self.assertEqual(stat.S_IMODE(os.lstat(real_dir / "valid.txt").st_mode), 0o600)
+
+        # Directory-only leaf names (. and ..) are rejected
+        for bad_leaf in (os.path.join(str(real_dir), "."), os.path.join(str(real_dir), "..")):
+            with self.assertRaises(IsADirectoryError):
+                write_exclusive_spec(bad_leaf, "not-a-file\n")
+
+    def test_injected_failures_during_unlink_after_link_rollback_and_retry_succeeds(self) -> None:
+        errors = (
+            ("interrupt", KeyboardInterrupt("injected unlink interrupt")),
+            ("oserror", OSError(errno.EIO, "injected unlink io error")),
+            ("runtime", RuntimeError("injected unlink failure")),
+        )
+        real_unlink = os.unlink
+
+        for label, exc in errors:
+            with self.subTest(phase="before-real-unlink", error=label):
+                subdir = self.root / f"unlink-before-{label}"
+                subdir.mkdir()
+                target = subdir / "spec.txt"
+                failed_once = False
+
+                def fail_first_unlink(*args, **kwargs):
+                    nonlocal failed_once
+                    if not failed_once:
+                        failed_once = True
+                        raise exc
+                    return real_unlink(*args, **kwargs)
+
+                with mock.patch("workro.spec_io.os.unlink", side_effect=fail_first_unlink):
+                    with self.assertRaises(type(exc)):
+                        write_exclusive_spec(target, "first-attempt\n")
+
+                self.assertTrue(failed_once)
+                self.assertFalse(os.path.lexists(target))
+                self.assertEqual(os.listdir(subdir), [])
+
+                write_exclusive_spec(target, f"retry-unlink-{label}\n")
+                self.assertEqual(target.read_bytes(), f"retry-unlink-{label}\n".encode("utf-8"))
+                self.assertEqual(stat.S_IMODE(os.lstat(target).st_mode), 0o600)
+                self.assertEqual(os.listdir(subdir), ["spec.txt"])
+
+        # Interrupt arriving right after the first unlink removes the temp file
+        subdir = self.root / "unlink-after-interrupt"
+        subdir.mkdir()
+        target = subdir / "spec.txt"
+        interrupted_after = False
+
+        def interrupt_after_first_unlink(*args, **kwargs):
+            nonlocal interrupted_after
+            result = real_unlink(*args, **kwargs)
+            if not interrupted_after:
+                interrupted_after = True
+                raise KeyboardInterrupt("interrupt after unlink")
+            return result
+
+        with mock.patch("workro.spec_io.os.unlink", side_effect=interrupt_after_first_unlink):
+            with self.assertRaises(KeyboardInterrupt):
+                write_exclusive_spec(target, "first-attempt\n")
+
+        self.assertFalse(os.path.lexists(target))
+        self.assertEqual(os.listdir(subdir), [])
+        write_exclusive_spec(target, "retry-after-post-unlink-interrupt\n")
+        self.assertEqual(target.read_bytes(), b"retry-after-post-unlink-interrupt\n")
+        self.assertEqual(os.listdir(subdir), ["spec.txt"])
 
 
 if __name__ == "__main__":
