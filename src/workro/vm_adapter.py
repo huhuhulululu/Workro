@@ -7,6 +7,8 @@ external entry/operator; persistence of 'release attempted' across process
 restarts is the caller's ledger responsibility.
 """
 
+import base64
+import binascii
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import fnmatch
@@ -1359,14 +1361,15 @@ def _precheck_commit_in_repo(
 
     has_left_marker = False
     has_right_marker = False
-    for line in raw_diff.decode("utf-8", errors="replace").splitlines():
-        if line.startswith("+++ "):
+    # Scan the diff as bytes: patch content is never decoded as text.
+    for line in raw_diff.splitlines():
+        if line.startswith(b"+++ "):
             continue
-        if line.startswith("+"):
+        if line.startswith(b"+"):
             body = line[1:]
-            if body.startswith("<<<<<<<"):
+            if body.startswith(b"<<<<<<<"):
                 has_left_marker = True
-            elif body.startswith(">>>>>>>"):
+            elif body.startswith(b">>>>>>>"):
                 has_right_marker = True
     if has_left_marker or has_right_marker:
         return VMPrecheckResult(False, "conflict_markers", ("unresolved merge conflict markers in added lines",), changed_paths)
@@ -1430,15 +1433,40 @@ def _stage_base_repo(
     return None
 
 
+def decode_patch_b64(value: Any) -> Optional[bytes]:
+    """Strictly decode a canonical base64 patch string; None when invalid.
+
+    Only the standard alphabet with correct padding is accepted (no whitespace,
+    no newlines, no non-zero trailing bits), so one string maps to one byte string.
+    """
+    if type(value) is not str:
+        return None
+    try:
+        raw = value.encode("ascii")
+        decoded = base64.b64decode(raw, validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError):
+        return None
+    if base64.b64encode(decoded) != raw:
+        return None
+    return decoded
+
+
 def _apply_patch_to_stage(
-    stage: str, tmp: str, patch_text: str, commit_message: str,
+    stage: str, tmp: str, patch: Union[str, bytes], commit_message: str,
     home: str, env: Dict[str, str], rem_fn: Callable[[], float], git_cmd: str,
 ) -> Tuple[Optional[str], Optional[str], str]:
-    if type(patch_text) is not str or not patch_text.strip():
-        return None, "empty_patch", "patch_text is empty"
     pfile = os.path.join(tmp, "candidate.patch")
-    with open(pfile, "w", encoding="utf-8") as fh:
-        fh.write(patch_text)
+    if type(patch) is bytes:
+        # Binary patch: the exact bytes git produced are written and applied as-is.
+        if not patch.strip():
+            return None, "empty_patch", "patch is empty"
+        with open(pfile, "wb") as bfh:
+            bfh.write(patch)
+    else:
+        if type(patch) is not str or not patch.strip():
+            return None, "empty_patch", "patch_text is empty"
+        with open(pfile, "w", encoding="utf-8") as fh:
+            fh.write(patch)
     for apply_flag in ("--check", "--index"):
         rc, _, stderr_b, err = _run_git(
             [git_cmd, "-C", stage, "apply", apply_flag, pfile],
@@ -1472,8 +1500,13 @@ def precheck_vm_patch(
     owned_files: Optional[Sequence[str]] = None,
     timeout: float = 30.0,
     git_cmd: str = "git",
+    patch_bytes: Optional[bytes] = None,
 ) -> VMPrecheckResult:
-    """Validate a VM commit or patch against base_sha without legacy T06 false failures."""
+    """Validate a VM commit or patch against base_sha without legacy T06 false failures.
+
+    patch_bytes carries the exact bytes git produced (for example a decoded
+    patch_b64 export); they are applied without any text decoding.
+    """
     if not _valid_timeout(timeout):
         raise ValueError("timeout must be a finite number in (0, 3600]")
     if type(base_sha) is not str or not _HEX40_RE.fullmatch(base_sha):
@@ -1481,9 +1514,15 @@ def precheck_vm_patch(
     repo_path = os.fspath(repo_dir)
     if not os.path.isdir(repo_path):
         return VMPrecheckResult(False, "invalid_repo", ("repo_dir is missing",))
-    if (head_sha is None) == (patch_text is None):
+    if patch_bytes is None and (head_sha is None) == (patch_text is None):
         reason = "missing_precheck_input" if head_sha is None else "ambiguous_precheck_input"
         return VMPrecheckResult(False, reason, ("provide exactly one of head_sha or patch_text",))
+    if patch_bytes is not None:
+        if head_sha is not None or patch_text is not None:
+            return VMPrecheckResult(False, "ambiguous_precheck_input",
+                                    ("provide exactly one of head_sha, patch_text or patch_bytes",))
+        if type(patch_bytes) is not bytes:
+            return VMPrecheckResult(False, "patch_apply_failed", ("patch_bytes must be bytes",))
 
     with tempfile.TemporaryDirectory(prefix="workro-vm-precheck-") as tmp:
         home = os.path.join(tmp, "home")
@@ -1504,9 +1543,10 @@ def precheck_vm_patch(
         setup_err = _stage_base_repo(stage, home, repo_path, base_sha, env, rem_fn, git_cmd)
         if setup_err:
             return VMPrecheckResult(False, "staging_failed", (setup_err,))
-        assert patch_text is not None
+        patch_in: Union[str, bytes, None] = patch_bytes if patch_bytes is not None else patch_text
+        assert patch_in is not None
         new_head, perr, pdetail = _apply_patch_to_stage(
-            stage, tmp, patch_text, "vm precheck snapshot", home, env, rem_fn, git_cmd,
+            stage, tmp, patch_in, "vm precheck snapshot", home, env, rem_fn, git_cmd,
         )
         if perr or not new_head:
             return VMPrecheckResult(False, perr or "staging_failed", (pdetail,))
@@ -1530,8 +1570,14 @@ def export_and_push_vm_commit(
     git_cmd: str = "git",
     push_credential=None,
     credential_repo_roots: Sequence[str] = (),
+    patch_b64: Optional[str] = None,
 ) -> VMDeliveryResult:
-    """Export a VM commit (from git bundle or patch), run precheck, and push to branch_out."""
+    """Export a VM commit (from git bundle or patch), run precheck, and push to branch_out.
+
+    Exactly one of bundle_path, patch_text or patch_b64 is accepted. patch_b64 is the
+    base64 of the exact bytes git produced; it is decoded strictly (invalid base64 is a
+    patch error) and the bytes are applied without any text decoding.
+    """
     if not _valid_timeout(timeout):
         raise ValueError("timeout must be a finite number in (0, 3600]")
     if type(base_sha) is not str or not _HEX40_RE.fullmatch(base_sha):
@@ -1545,8 +1591,16 @@ def export_and_push_vm_commit(
     base_path = os.fspath(base_repo)
     if not os.path.isdir(base_path):
         return VMDeliveryResult(False, branch_out, reason="invalid_base_repo")
-    if (bundle_path is None) == (patch_text is None):
-        return VMDeliveryResult(False, branch_out, reason="missing_vm_export_artifact")
+    if patch_b64 is None:
+        if (bundle_path is None) == (patch_text is None):
+            return VMDeliveryResult(False, branch_out, reason="missing_vm_export_artifact")
+        patch_in: Union[str, bytes, None] = patch_text
+    else:
+        if bundle_path is not None or patch_text is not None:
+            return VMDeliveryResult(False, branch_out, reason="missing_vm_export_artifact")
+        patch_in = decode_patch_b64(patch_b64)
+        if patch_in is None:
+            return VMDeliveryResult(False, branch_out, reason="patch_apply_failed")
 
     deadline = time.monotonic() + float(timeout)
 
@@ -1609,9 +1663,9 @@ def export_and_push_vm_commit(
                 if err or rc != 0 or not _HEX40_RE.fullmatch(head_sha):
                     return VMDeliveryResult(False, branch_out, reason="invalid_exported_commit")
             else:
-                assert patch_text is not None
+                assert patch_in is not None
                 head_sha, perr, _ = _apply_patch_to_stage(
-                    stage, tmp, patch_text, commit_message, home, env, _rem, git_cmd,
+                    stage, tmp, patch_in, commit_message, home, env, _rem, git_cmd,
                 )
                 if perr or not head_sha:
                     return VMDeliveryResult(False, branch_out, reason=perr or "invalid_exported_commit")
@@ -1650,6 +1704,27 @@ def _extract_vm_artifact_from_stdout(stdout: str) -> Tuple[Optional[str], Option
     bpath = doc.get("bundle_path") if type(doc.get("bundle_path")) is str else None
     ptext = doc.get("patch") if type(doc.get("patch")) is str else None
     return bpath, ptext
+
+
+def _extract_vm_patch_b64_from_stdout(stdout: str) -> Tuple[Optional[str], bool]:
+    """Return (patch_b64, malformed) for a writer stdout object.
+
+    Documents without a patch_b64 key keep the existing text contract and yield
+    (None, False). A document carrying both patch and patch_b64, or a patch_b64 that
+    is not a string, is malformed. The string is returned undecoded; delivery decodes it.
+    """
+    if not stdout or not stdout.strip():
+        return None, False
+    try:
+        doc = json.loads(stdout.strip(), object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        return None, False
+    if type(doc) is not dict or "patch_b64" not in doc:
+        return None, False
+    value = doc["patch_b64"]
+    if "patch" in doc or type(value) is not str:
+        return None, True
+    return value, False
 
 
 def vm_accept_sha(value):
@@ -1926,6 +2001,10 @@ class VMWriterAdapter:
                 _release_lease_bounded()
                 return _make_res("reviewed", "ok", review_output=run_res.stdout)
             out_bundle, out_patch = _extract_vm_artifact_from_stdout(run_res.stdout)
+            out_patch_b64, out_malformed = _extract_vm_patch_b64_from_stdout(run_res.stdout)
+            if out_malformed:
+                _release_lease_bounded()
+                return _make_res("failed", "malformed_run_output")
             if on_submit is not None and out_bundle is not None:
                 _release_lease_bounded()
                 return _make_res("failed", "vm_bundle_path_forbidden")
@@ -1940,6 +2019,8 @@ class VMWriterAdapter:
                 patch_text=(patch_text if patch_text is not None else out_patch),
                 owned_files=owned_files, timeout=min(60.0, rem), git_cmd=git_cmd,
                 push_credential=push_credential, credential_repo_roots=credential_repo_roots,
+                # Explicit caller artifacts keep precedence over the writer's stdout object.
+                patch_b64=(out_patch_b64 if bundle_path is None and patch_text is None else None),
             )
             finished_at = float(now_fn())
             if finished_at > attempt.deadline:
