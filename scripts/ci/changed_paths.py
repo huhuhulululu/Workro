@@ -258,15 +258,136 @@ def select_tests_from_diff(data, repo_root):
     return select_tests_for_paths(parse_name_status_z(data), repo_root)
 
 
+def macos_targets(targets):
+    """Keep only the platform-sensitive targets that need a macOS runner.
+
+    Paths are resolved against the current working directory, which must be the repository root.
+    """
+    return [target for target in targets if select_pr_tests.platform_sensitive(target)]
+
+
+# Tests that skip on macOS by design. A skip fails CI, so macOS runs deselect them.
+LINUX_ONLY_TESTS = ("tests/test_remote_dispatch.py::RunWaitProcessGroupTests",)
+
+
+def _all_test_paths(root):
+    tests_dir = root / "tests"
+    if not tests_dir.is_dir():
+        return []
+    found = []
+    for py_file in sorted(tests_dir.rglob("*.py")):
+        rel = py_file.relative_to(root)
+        if not py_file.is_file() or not select_pr_tests.is_test(rel):
+            continue
+        _ensure_within_repo(rel, root)
+        found.append(rel.as_posix())
+    return found
+
+
+def macos_suite_targets(repo_root):
+    """Return the sorted macOS platform-sensitive test modules for a full (non-PR) macOS run.
+
+    This is the set `--runner-os macOS` keeps when every test module is selected. Run from the
+    repository root: platform sensitivity is resolved against the current working directory.
+    """
+    root = Path(os.path.realpath(os.fspath(repo_root)))
+    if root != Path(os.path.realpath(os.getcwd())):
+        raise ValueError("macOS suite selection must run from the repository root")
+    return sorted(macos_targets(_all_test_paths(root)))
+
+
+def _skips_off_linux(decorator):
+    """True for `unittest.skipUnless(<linux check>, ...)` or `unittest.skipIf(<darwin check>, ...)`."""
+    if not isinstance(decorator, ast.Call) or not decorator.args:
+        return False
+    func = decorator.func
+    name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+    if name not in ("skipUnless", "skipIf"):
+        return False
+    condition = decorator.args[0]
+    strings = {
+        node.value.lower()
+        for node in ast.walk(condition)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    mentions_platform = any(
+        isinstance(node, ast.Attribute) and node.attr in ("platform", "system")
+        for node in ast.walk(condition)
+    )
+    if not mentions_platform:
+        return False
+    if name == "skipUnless":
+        return any(value.startswith("linux") for value in strings)
+    return any(value in ("darwin", "macos") for value in strings)
+
+
+def linux_only_node_ids(targets, repo_root):
+    """Return sorted pytest node IDs among `targets` that skip off Linux and must be deselected on macOS.
+
+    Combines LINUX_ONLY_TESTS with test classes and methods decorated with a Linux-only skip.
+    IDs already covered by a broader listed prefix are dropped.
+    """
+    root = Path(os.path.realpath(os.fspath(repo_root)))
+    modules = {target.split("::", 1)[0] for target in targets}
+    found = {node_id for node_id in LINUX_ONLY_TESTS if node_id.split("::", 1)[0] in modules}
+    for module in sorted(modules):
+        rel = _validate_repo_path(module)
+        _ensure_within_repo(rel, root)
+        if not (root / rel).is_file():
+            continue
+        tree = select_pr_tests._read_python_ast(root / rel, root)
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if any(_skips_off_linux(d) for d in node.decorator_list):
+                    found.add(f"{module}::{node.name}")
+                    continue
+            if isinstance(node, ast.ClassDef):
+                for member in node.body:
+                    if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                        _skips_off_linux(d) for d in member.decorator_list
+                    ):
+                        found.add(f"{module}::{node.name}::{member.name}")
+    return sorted(
+        node_id
+        for node_id in found
+        if not any(node_id != other and node_id.startswith(other + "::") for other in found)
+    )
+
+
+def _write_records(records):
+    sys.stdout.buffer.write(b"".join(os.fsencode(record) + b"\0" for record in records))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner-os", help="GitHub Actions runner OS")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--full-suite",
+        action="store_true",
+        help="ignore stdin and emit every test module for the runner OS (macOS: platform-sensitive only)",
+    )
+    mode.add_argument(
+        "--linux-only",
+        action="store_true",
+        help="ignore stdin and emit node IDs that skip off Linux, for pytest --deselect on macOS",
+    )
     args = parser.parse_args()
     try:
+        if args.full_suite:
+            if args.runner_os == "macOS":
+                _write_records(macos_suite_targets(Path.cwd()))
+            else:
+                _write_records(_all_test_paths(Path(os.path.realpath(os.getcwd()))))
+            return
+        if args.linux_only:
+            root = Path(os.path.realpath(os.getcwd()))
+            _write_records(linux_only_node_ids(_all_test_paths(root), root))
+            return
         targets = select_tests_from_diff(sys.stdin.buffer.read(), Path.cwd())
         if args.runner_os == "macOS":
-            targets = [target for target in targets if select_pr_tests.platform_sensitive(target)]
-        sys.stdout.buffer.write(b"".join(os.fsencode(target) + b"\0" for target in targets))
+            targets = macos_targets(targets)
+        _write_records(targets)
     except (OSError, SyntaxError, ValueError) as exc:
         sys.exit(f"PR changed-path test selection failed: {exc}")
 
