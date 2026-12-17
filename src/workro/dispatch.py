@@ -238,6 +238,21 @@ def _consume_route(
     return ridx, rev, consumed, None
 
 
+def _paid_lane_launch_matches(consumed: Mapping[str, Any], routing: Any, disabled: Any) -> bool:
+    """True only when the consumed lane declares a valid launch_model equal to the consumed one for a registered paid account."""
+    launch, lane_id, model = consumed.get("launch_model"), consumed.get("lane"), consumed.get("model")
+    if not exec_local._is_canonical_str(launch) or not exec_local._is_canonical_str(lane_id) or not exec_local._is_canonical_str(model):
+        return False
+    register = route.parse_paid_register(routing)
+    if register is None or not any(consumed.get("account") in names for _, names in register.groups): return False
+    lanes_doc, cfg_err = _policy_doc("lanes.json")
+    lane_items = lanes_doc.get("lanes") if cfg_err is None and isinstance(lanes_doc, Mapping) else None
+    if not isinstance(lane_items, list): return False
+    lanes = [lane for lane in lane_items if isinstance(lane, Mapping) and lane.get("id") == lane_id]
+    if len(lanes) != 1 or lanes[0].get("agent") != consumed.get("agent"): return False
+    return route._lane_launch_model(lanes[0], model, disabled) == launch
+
+
 def _load_allowed_models_by_agent(consumed=None, node_type=None, *, risk="normal") -> Tuple[Optional[Dict[str, Tuple[str, ...]]], Optional[str]]:
     routing, cfg_err = _policy_doc("routing.json")
     if cfg_err is not None: return None, str(cfg_err)
@@ -250,8 +265,9 @@ def _load_allowed_models_by_agent(consumed=None, node_type=None, *, risk="normal
                    and rating.get("task_type") == node_type
                    and all(rating.get(key) == consumed[key] for key in ("agent", "model", "family"))
                    and route._resolve_rating_effort(rating.get("effort"), risk)[0] == consumed["effort"]]
-        if (not matches and "launch_model" in consumed) or any(("launch_model" in rating) != ("launch_model" in consumed)
-                              or rating.get("launch_model") != consumed.get("launch_model") for rating in matches):
+        lane_launch_ok = bool(matches) and _paid_lane_launch_matches(consumed, routing, disabled)
+        if not lane_launch_ok and ((not matches and "launch_model" in consumed) or any(("launch_model" in rating) != ("launch_model" in consumed)
+                              or rating.get("launch_model") != consumed.get("launch_model") for rating in matches)):
             return None, "route_launch_model_mismatch"
         if any(route._rating_launch_unqualified(rating) for rating in matches):
             return None, "launch_model_unqualified"

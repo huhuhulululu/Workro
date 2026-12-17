@@ -1128,6 +1128,16 @@ def _partition_launch_models(routing, lanes=None):
 def _invalid_launch_models(routing):
     return _partition_launch_models(routing)[0]
 
+def _lane_launch_model(lane, model, disabled):
+    """The lane's own launch_model when valid for model, provider-qualified and not banned; else None."""
+    if not isinstance(lane, Mapping) or "launch_model" not in lane or disabled is None:
+        return None
+    value = lane["launch_model"]
+    if (type(value) is not str or not valid_launch_model(value, model)
+            or _launch_model_banned(value, disabled) or not _has_provider_prefix(value)):
+        return None
+    return value
+
 def _unqualified_launch_models(routing, lanes=None):
     return _partition_launch_models(routing, lanes)[1]
 
@@ -1653,11 +1663,15 @@ def _agy_claude_5h_ok(account, config):
         return False
     return w5h > threshold
 
-def _build_item(candidate):
+def _build_item(candidate, disabled=None):
     rating, lane, account, _, norm_model, norm_effort = candidate[:6]
     launch = rating.get("launch_model") if "launch_model" in rating else None
     parsed = parse_qualified_launch_model(launch) if type(launch) is str else None
     include_launch = "launch_model" in rating and not (parsed is not None and not all(parsed))
+    # Paid accounts launch with the lane's own launch_model; subscription accounts keep the rating's.
+    lane_launch = _lane_launch_model(lane, norm_model, disabled) if account.get("paid") is True else None
+    if lane_launch is not None:
+        launch, include_launch = lane_launch, True
     return { "placement": lane["placement"], "agent": rating["agent"], "family": rating["family"], "model": norm_model,
         **({"launch_model": launch} if include_launch else {}), "effort": norm_effort,
         "account": account["account"], "lane_id": lane["id"], "entry": lane["entry"],
@@ -1747,7 +1761,7 @@ def _bundle_apply_extra_exclusions(legal_candidates, routing):
         kept.append(cand)
     return kept, excluded
 
-def _partition_high_risk(candidates, task_id=None):
+def _partition_high_risk(candidates, task_id=None, disabled=None):
     primary = second = None
     for idx, cand in enumerate(candidates):
         partner = next(( other for other in candidates[idx + 1:]
@@ -1759,7 +1773,7 @@ def _partition_high_risk(candidates, task_id=None):
         return None
 
     def marked(item, other):
-        built = _build_item(item)
+        built = _build_item(item, disabled)
         built["single_legal_candidate"] = sum(
             row[0]["family"] != other[0]["family"] and row[2]["account"] != other[2]["account"] for row in candidates
         ) == 1
@@ -2446,7 +2460,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
 
     if not candidates:
         backpressure = (node_type == "review" and local_capacity_blocked and (
-            not needs_two or _partition_high_risk(local_capacity_blocked, task_id=task_id) is not None))
+            not needs_two or _partition_high_risk(local_capacity_blocked, task_id=task_id, disabled=disabled_models) is not None))
         return stop("backpressure" if backpressure else "no_legal_candidate", excluded)
 
     if bundle_assign:
@@ -2460,16 +2474,16 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
         rows = _dedupe_excluded(excluded + bundle_pick.get("excluded", []))
         if not bundle_pick.get("ok"):
             return stop(bundle_pick["reason"], rows)
-        return stamped(_build_item(bundle_pick["writer_tuple"]), rows, writer=bundle_pick["writer"],
+        return stamped(_build_item(bundle_pick["writer_tuple"], disabled_models), rows, writer=bundle_pick["writer"],
                        reviewers=bundle_pick["reviewers"], final_round_rescue=bundle_pick.get("final_round_rescue"),
                        fallback=bundle_pick["fallback"])
 
     if needs_two:
-        chosen = _partition_high_risk(candidates, task_id=task_id)
+        chosen = _partition_high_risk(candidates, task_id=task_id, disabled=disabled_models)
         if chosen is None:
             return stop("two_reviewer_families_unavailable", excluded)
         return stamped(chosen)
-    return stamped(_build_item(candidates[0]), single_legal_candidate=len(candidates) == 1)
+    return stamped(_build_item(candidates[0], disabled_models), single_legal_candidate=len(candidates) == 1)
 
 # --- Bundle tier / topology / fallback selection (post-gate legal candidates only) ---
 
