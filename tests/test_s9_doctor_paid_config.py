@@ -9,7 +9,7 @@ import unittest
 
 from tests import config_test_dir
 from tests.test_doctor import _clean_lanes, _clean_limits, _clean_routing
-from workro import doctor
+from workro import doctor, readings
 
 _SECRET_ACCOUNT = "acct-synthetic-paid-zz9"
 
@@ -95,6 +95,23 @@ class DoctorPaidConfigTest(unittest.TestCase):
             "anthropic-api": {"lane": "claude", "family": "anthropic"},
         }}
         self.assertTrue(self._run()["ok"])
+
+    def test_readings_provider_lane_trimmed_like_readings_loader_passes(self) -> None:
+        self.readings_map = {"providers": {
+            "synthetic": {"lane": " codex ", "family": "openai", "paid": False},
+        }}
+        result = self._run()
+        loaded = readings.load_readings_map(self.cfg_dir / "readings-map.json")
+        self.assertTrue(loaded["valid"], loaded)
+        self.assertEqual(loaded["providers"]["synthetic"]["lane"], "codex")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self._checks(result), set())
+
+    def test_readings_provider_blank_lane_fails(self) -> None:
+        self.readings_map = {"providers": {"stray": {"lane": "   ", "family": "openai"}}}
+        result = self._run()
+        self.assertFalse(result["ok"])
+        self.assertEqual(self._checks(result), {"readings_provider_unknown_lane"})
 
     def test_readings_map_without_providers_stays_ok(self) -> None:
         self.readings_map = {"lanes": {}}

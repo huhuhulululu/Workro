@@ -508,11 +508,13 @@ def _check_paid_config(
     if not isinstance(providers, Mapping):
         findings.append(_finding("readings_map_invalid", "error", "readings-map.json providers is not an object"))
         return findings
-    account_lanes = {lane.get("account_lane") for lane in lanes if isinstance(lane.get("account_lane"), str)}
+    account_lanes = {lane["account_lane"].strip() for lane in lanes if isinstance(lane.get("account_lane"), str)}
     for name in sorted(str(key) for key in providers):
         spec = providers[name]
+        # Effective lane mirrors readings.load_readings_map: lane defaults to the provider name, both trimmed.
         provider_lane = spec.get("lane", name) if isinstance(spec, Mapping) else None
-        if not isinstance(provider_lane, str) or provider_lane not in account_lanes:
+        provider_lane = provider_lane.strip() if isinstance(provider_lane, str) else ""
+        if not provider_lane or provider_lane not in account_lanes:
             findings.append(_finding(
                 "readings_provider_unknown_lane", "error",
                 f"readings-map provider {name} lane does not match any account_lane in lanes.json",
