@@ -2507,6 +2507,26 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                 account.get("account", ""),
                 rating.get("id", ""),
             )
+        if node_type == "review":
+            # Review ranking honors configured rating/lane priority before plane load ratio,
+            # so a lower-priority backup lane (e.g. claude_cloud) is only chosen when
+            # higher-priority review lanes are unavailable, excluded, or at capacity;
+            # plane load ratio still breaks ties between equal-priority review lanes.
+            return (
+                account.get("paid") is True,
+                plane == "local",
+                _work_kind_rank(rating, node_work_kinds),
+                weekly_low_or_unk,
+                _priority(rating),
+                _priority(lane),
+                _plane_ratio(plane),
+                unknown_in_band,
+                neg_rem,
+                account.get("account", ""),
+                _positive_count(lane_inflight, lid),
+                lid,
+                rating.get("id", ""),
+            )
         return (
             account.get("paid") is True,
             plane == "local",

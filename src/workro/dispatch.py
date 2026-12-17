@@ -1120,6 +1120,8 @@ def _resolve_claude_cloud_review_target(
         return None, None, "same_family_reviewer"
     if "model" in writer_sub and (w_mod_fam is None or (w_fam is not None and w_fam != w_mod_fam)):
         return None, None, "writer_family_mismatch"
+    if w_fam is None and w_mod_fam is None:
+        return None, None, "unknown_writer_family"
     return tip, writer_branch, None
 
 

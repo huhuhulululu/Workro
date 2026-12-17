@@ -233,6 +233,42 @@ class ClaudeCloudReviewRoutingTests(unittest.TestCase):
             res5,
         )
 
+        # 1f) Under plane or lane load below capacity, higher-priority review lanes still beat claude_cloud backup.
+        for label, paused, kw, expected in (
+            ("grok_over_claude_with_remote_plane_load_1", ("codex-remote",), {"inflight_by_plane": {"remote": 1}}, ("grok-remote", "remote-a", "grok")),
+            ("grok_over_claude_with_remote_plane_load_3", ("codex-remote",), {"inflight_by_plane": {"remote": 3}}, ("grok-remote", "remote-a", "grok")),
+            ("grok_over_claude_with_grok_lane_load_1", ("codex-remote",), {"inflight_by_lane": {"grok-remote": 1}}, ("grok-remote", "remote-a", "grok")),
+            ("codex_over_grok_and_claude_with_remote_load_1", (), {"inflight_by_plane": {"remote": 1}}, ("codex-remote", "remote-a", "codex")),
+        ):
+            with self.subTest(loaded_ranking=label):
+                n_ld, c_ld, s_ld = _backup_review_env(paused_lanes=paused)
+                r_ld = workro_route.route(n_ld, c_ld, s_ld, _NOW_ISO, **kw)
+                self.assertEqual((r_ld["lane_id"], r_ld["placement"], r_ld["agent"]), expected, r_ld)
+
+        # When remote plane reaches its hard cap (4), grok is excluded and claude_cloud backup is chosen.
+        n_cap, c_cap, s_cap = _backup_review_env(paused_lanes=("codex-remote",))
+        r_cap = workro_route.route(n_cap, c_cap, s_cap, _NOW_ISO, inflight_by_plane={"remote": 4})
+        self.assertEqual((r_cap["lane_id"], r_cap["placement"], r_cap["agent"]), ("claude-cloud", "claude_cloud", "claude"), r_cap)
+        self.assertIn({"cand": f"grok-remote/{_GROK_MODEL}", "reason": "plane_inflight_cap"}, r_cap["excluded"])
+
+        # High-risk review under remote load still picks codex + grok before claude_cloud.
+        n_hr, c_hr, s_hr = _backup_review_env(risk="high")
+        r_hr = workro_route.route(n_hr, c_hr, s_hr, _NOW_ISO, inflight_by_plane={"remote": 1})
+        self.assertEqual((r_hr["lane_id"], r_hr["second_reviewer"]["lane_id"]), ("codex-remote", "grok-remote"), r_hr)
+
+        # Priority inversion under cloud load still honors configured priority over plane load.
+        n_inv, c_inv, s_inv = _backup_review_env(priorities={"claude": 0, "codex": 2, "grok": 3})
+        r_inv = workro_route.route(n_inv, c_inv, s_inv, _NOW_ISO, inflight_by_plane={"cloud": 1})
+        self.assertEqual((r_inv["lane_id"], r_inv["placement"], r_inv["agent"]), ("claude-cloud", "claude_cloud", "claude"), r_inv)
+
+        # Equal rating and lane priorities across planes still use plane load ratio to break ties.
+        n_eq, c_eq, s_eq = _backup_review_env(paused_lanes=("codex-remote",), priorities={"codex": 0, "grok": 1, "claude": 1})
+        for ln in c_eq["lanes"]["lanes"]:
+            if ln["id"] in ("grok-remote", "claude-cloud"):
+                ln["priority"] = 2
+        r_eq = workro_route.route(n_eq, c_eq, s_eq, _NOW_ISO, inflight_by_plane={"remote": 1})
+        self.assertEqual((r_eq["lane_id"], r_eq["placement"]), ("claude-cloud", "claude_cloud"), r_eq)
+
     def test_2_family_rule_never_routes_claude_cloud_for_anthropic_or_unknown_writer(self) -> None:
         cases = [
             (
@@ -599,6 +635,7 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
         review_model: str = _MODEL,
         review_family: str = "anthropic",
         review_account: str = "acct-a1",
+        writer_worktree: Optional[Path] = None,
     ) -> Tuple[Ledger, int, int]:
         split = [
             {
@@ -652,6 +689,7 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
                     "status": "submitted",
                     "state": "submitted",
                     "timestamp": 1699999900.0,
+                    **({"worktree_path": os.path.realpath(str(writer_worktree))} if writer_worktree is not None else {}),
                 },
                 {
                     **writer_common,
@@ -734,10 +772,11 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
         self.assertNotIn("FREE_TEXT_MUST_NOT_LEAK_INTO_CLOUD_REVIEW", spec_doc["goal"])
         self.assertNotIn("Workro-Attempt-UUID", spec_doc["goal"])
 
-        # Verify nonce + receipt_sha binding in ledger submit.
+        # Verify nonce + receipt_sha + commit binding in ledger submit.
         self.assertEqual(sub["placement"], "claude_cloud")
         self.assertEqual(sub["branch"], expected_branch)
         self.assertEqual(sub["receipt_sha"], self.receipt_sha)
+        self.assertEqual(sub["commit"], self.receipt_sha)
         self.assertEqual(sub["dispatched_agent_id"], "sess_rev_001")
         self.assertEqual(sub["review_verdict_file"], cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE)
         self.assertEqual(sub["expires_at"], 1700000030.0)
@@ -1006,6 +1045,76 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
                 self.assertIn(col["reason"], workro_dispatch._REVIEW_DEAD_REASONS)
                 self.assertIn("claude-cloud", workro_dispatch.failed_lanes(ledger.read_events(), "rev-1", 2))
 
+    def _make_clean_writer_checkout(self, name: str, *, linked: bool = False) -> Path:
+        wt = Path(os.path.realpath(str(self.root / name)))
+        if linked:
+            self.git(self.repo_dir, "fetch", "-q", str(self.bare_remote), f"refs/heads/{self.writer_branch}:refs/heads/{self.writer_branch}")
+            self.git(self.repo_dir, "worktree", "add", "-q", str(wt), self.writer_branch)
+        else:
+            self.git(self.root, "clone", "-q", str(self.bare_remote), str(wt))
+            self.git(wt, "fetch", "-q", "origin", self.writer_branch)
+            self.git(wt, "checkout", "-q", self.receipt_sha)
+        return Path(os.path.realpath(str(wt)))
+
+    def test_5b_collect_reaches_workro_accept_bound_to_writer_tip_without_tip_override(self) -> None:
+        # Both standalone and linked clean writer checkouts at receipt_sha must pass `workro accept rev-1`
+        # without an operator-supplied --tip-sha or --expected-tip override.
+        for label, linked in (("standalone_checkout", False), ("linked_worktree", True)):
+            with self.subTest(checkout=label):
+                self.tearDown(); self.setUp()
+                writer_wt = self._make_clean_writer_checkout(f"writer_{label}", linked=linked)
+                self._setup_claimed_routed_review(item_ref=f"item-accept-{label}", writer_worktree=writer_wt)
+                code_d, disp, sub = self._dispatch_claude_review_via_cli(now=1700000000.0)
+                self.assertEqual((code_d, disp["dispatched"]), (0, True), disp)
+                self.assertEqual(sub.get("receipt_sha"), self.receipt_sha, sub)
+                self.assertEqual(sub.get("commit"), self.receipt_sha, sub)
+                nonce, rev_branch = sub["review_nonce"], sub["branch"]
+                self._push_commit(
+                    rev_branch,
+                    parent_ref=self.receipt_sha,
+                    files={cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE: self._verdict_bytes("APPROVE", nonce, self.receipt_sha)},
+                    tag=f"acc_{label}",
+                )
+                _, mono, slp = self._fake_clock(0.0)
+                with patch.object(
+                    cursor_cloud,
+                    "collect_cursor_cloud_review",
+                    partial(cursor_cloud.collect_cursor_cloud_review, now=1700000010.0, monotonic_fn=mono, sleep_fn=slp),
+                ):
+                    code_c, rows_c, _ = self.invoke("collect", "rev-1")
+                self.assertEqual((code_c, rows_c[0]["collected"], rows_c[0]["outcome"]), (0, True, "approve"), rows_c)
+
+                code_a, rows_a, _ = self.invoke("accept", "rev-1")
+                acc = rows_a[0]
+                self.assertEqual((code_a, acc.get("accepted"), acc.get("ok"), acc.get("reason")), (0, True, True, None), acc)
+                self.assertEqual(acc["ledger_event"]["type"], "accept")
+                self.assertEqual(acc["ledger_event"]["sha"], self.receipt_sha)
+                self.assertEqual(acc["ledger_event"]["commit"], self.base_sha)
+
+        # Negative check: a collected REJECT verdict also binds to receipt_sha (refusing as review_rejected, not readonly_tracked_change).
+        self.tearDown(); self.setUp()
+        writer_wt_rej = self._make_clean_writer_checkout("writer_reject", linked=False)
+        self._setup_claimed_routed_review(item_ref="item-accept-reject", writer_worktree=writer_wt_rej)
+        code_d, _, sub = self._dispatch_claude_review_via_cli(now=1700000000.0)
+        self.assertEqual(code_d, 0)
+        nonce, rev_branch = sub["review_nonce"], sub["branch"]
+        self._push_commit(
+            rev_branch,
+            parent_ref=self.receipt_sha,
+            files={cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE: self._verdict_bytes("REJECT", nonce, self.receipt_sha, ["F1: bug"])},
+            tag="acc_reject",
+        )
+        _, mono, slp = self._fake_clock(0.0)
+        with patch.object(
+            cursor_cloud,
+            "collect_cursor_cloud_review",
+            partial(cursor_cloud.collect_cursor_cloud_review, now=1700000010.0, monotonic_fn=mono, sleep_fn=slp),
+        ):
+            code_c, rows_c, _ = self.invoke("collect", "rev-1")
+        self.assertEqual((code_c, rows_c[0]["collected"], rows_c[0]["outcome"]), (0, True, "reject"), rows_c)
+        code_a, rows_a, _ = self.invoke("accept", "rev-1")
+        self.assertEqual((code_a, rows_a[0].get("accepted"), rows_a[0].get("reason")), (1, False, "review_verdict_rejected"), rows_a)
+
     def test_6_unchanged_cursor_cloud_review_refused_and_claude_cloud_implement_unchanged(self) -> None:
         # 6a) cursor_cloud review is still refused with cloud_review_not_routed and zero writes.
         self._setup_claimed_routed_review(
@@ -1037,6 +1146,9 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
             config_dir=self.config_dir, now=1700000000.0,
         )
         self.assertEqual(cur_dres.status, "submitted", cur_dres)
+        cur_sub = [ev for ev in cur_ledger.read_events() if ev.get("type") == "submit"][-1]
+        self.assertEqual(cur_sub.get("receipt_sha"), self.receipt_sha)
+        self.assertNotIn("commit", cur_sub)
         self._push_commit(
             cur_dres.review_branch,
             parent_ref=self.receipt_sha,
