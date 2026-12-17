@@ -1342,6 +1342,47 @@ def _window_spec_for_account(account, routing, readings_map=None):
         return req, opt_spec[1]
     return _routing_window_spec(routing, "paid") if paid is True else None
 
+def _lane_subscription_spec(lane, global_spec, readings_map):
+    """Per-lane subscription window spec, or None to fall back to the global spec.
+
+    The lane's required windows must be a non-empty subset of the keys the global subscription spec
+    allows; the remaining global keys become optional for the lane.
+    """
+    if (_norm_str(lane) is None or not isinstance(readings_map, dict) or readings_map.get("valid") is not True
+            or type(global_spec) is not tuple or len(global_spec) != 2):
+        return None
+    from .readings import subscription_required_windows
+
+    req = subscription_required_windows(lane, readings_map)
+    g_req, g_opt = global_spec
+    if (type(req) is not tuple or not req or any(_norm_str(key) is None for key in req)
+            or len(set(req)) != len(req) or not set(req).issubset(_window_allowed(g_req, g_opt))):
+        return None
+    return req, tuple(key for key in g_req + g_opt if key not in req)
+
+def _lane_subscription_windows(raw, windows, spec):
+    """Validate subscription windows against a lane spec; return the kept windows or None (fail closed)."""
+    required, optional = spec
+    if not isinstance(windows, dict) or not windows:
+        return None
+    if any(key not in _window_allowed(required, optional) for key in windows):
+        return None
+    if any(not _is_nonneg_finite_number(_window_value(raw, windows, key)) for key in required):
+        return None
+    kept = {}
+    for key, value in windows.items():
+        if value is None:
+            if key in required:
+                return None
+            continue
+        if not _is_nonneg_finite_number(value):
+            return None
+        kept[key] = value
+    return kept or None
+
+def _exhausted_empty_paid(raw, windows, required):
+    return raw.get("paid") is True and raw.get("state") == "exhausted" and not required and type(windows) is dict and not windows
+
 def _remaining_window(account, routing=None, readings_map=None):
     """Allow-list gate: every required window must be valid finite non-negative; optional windows may be None or valid; unknown keys rejected."""
     windows = account.get("windows")
@@ -1428,8 +1469,22 @@ def parse_windows_spec(routing):
         result.append(spec)
     return tuple(result)
 
-def parse_accounts(raw_list, routing, lanes_cfg=None, now=None):
-    if not validate(raw_list, {"type": "list", "item": ACCOUNT, "unique": True, "min": 1}) or not _valid_lanes_config(lanes_cfg):
+def _schema_view(raw, routing, readings_map):
+    """Row as checked by the ACCOUNT schema: lane-allowed None windows are dropped, everything else as-is."""
+    if not isinstance(raw, dict) or raw.get("paid") is not False or not isinstance(raw.get("windows"), dict):
+        return raw
+    global_spec = _window_spec_for_account({"paid": False}, routing)
+    lane_spec = _lane_subscription_spec(raw.get("lane"), global_spec, readings_map) if global_spec else None
+    if lane_spec is None:
+        return raw
+    kept = {key: value for key, value in raw["windows"].items() if value is not None or key in lane_spec[0]}
+    return dict(raw, windows=kept)
+
+def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=None):
+    if (not isinstance(raw_list, list) or not raw_list
+            or not validate([_schema_view(raw, routing, readings_map) for raw in raw_list],
+                            {"type": "list", "item": ACCOUNT, "unique": True, "min": 1})
+            or not _valid_lanes_config(lanes_cfg)):
         return None
     now_dt = _time(now) if now is not None else None
     if now is not None and now_dt is None:
@@ -1450,18 +1505,29 @@ def parse_accounts(raw_list, routing, lanes_cfg=None, now=None):
     for raw in raw_list:
         windows = raw.get("windows") if isinstance(raw, dict) else None
         required, optional = specs[raw["paid"]] if isinstance(raw, dict) and _is_exact_bool(raw.get("paid")) else ((), ())
-        if (not validate(raw, ACCOUNT) or _reading_identity_bad(raw)
+        lane_spec = (_lane_subscription_spec(raw.get("lane"), specs[False], readings_map)
+                     if isinstance(raw, dict) and raw.get("paid") is False else None)
+        if (not validate(_schema_view(raw, routing, readings_map), ACCOUNT) or _reading_identity_bad(raw)
                 or raw["lane"] not in account_lanes or raw.get("family") not in groups.get(raw["group"], ())
                 or not _valid_family(raw.get("family")) or not _is_exact_bool(raw.get("paid"))
-                or raw.get("state") not in ("enough", "exhausted", "unknown")
-                or not isinstance(windows, dict) or not windows
+                or raw.get("state") not in ("enough", "exhausted", "unknown")):
+            return None
+        if lane_spec is not None:
+            kept = _lane_subscription_windows(raw, windows, lane_spec)
+            if kept is None:
+                return None
+        elif _exhausted_empty_paid(raw, windows, required):
+            kept = {}
+        elif (not isinstance(windows, dict) or not windows
                 or any(key not in _window_allowed(required, optional) for key in windows)
                 or any(not _is_nonneg_finite_number(_window_value(raw, windows, key)) for key in required)
                 or any(not _is_nonneg_finite_number(value) for value in windows.values())):
             return None
+        else:
+            kept = windows
         eff_state = "unknown" if now_dt is not None and _reading_reset_stale(raw, now_dt) else raw["state"]
         readings.append(AccountReading(raw["lane"], raw["account"], raw["family"], raw["group"],
-                                       raw["paid"], eff_state, tuple(sorted(windows.items()))))
+                                       raw["paid"], eff_state, tuple(sorted(kept.items()))))
     valid, invalid = _reading_violations(raw_list)
     if not valid or invalid:
         return None
@@ -1537,7 +1603,7 @@ def parse_node_egress(node, lanes):
         stage = node["stages"][0]["name"]
     return NodeEgressFacts(repo, stage, "normal", False, ())
 
-def may_choose_paid(account, accounts, members, paid_register, windows_spec, groups):
+def may_choose_paid(account, accounts, members, paid_register, windows_spec, groups, readings_map=None):
     if (type(account) is not AccountReading or type(accounts) is not tuple
             or not accounts or any(type(item) is not AccountReading for item in accounts)
             or type(members) is not tuple or not members or any(_norm_str(name) is None for name in members)
@@ -1547,7 +1613,8 @@ def may_choose_paid(account, accounts, members, paid_register, windows_spec, gro
     if any( _norm_str(item.lane) is None or _norm_str(item.account) is None
         or _norm_str(item.group) is None or not _valid_family(item.family)
         or not _is_exact_bool(item.paid) or item.state not in ("enough", "exhausted", "unknown")
-        or type(item.windows) is not tuple or not item.windows or any(type(window) is not tuple or len(window) != 2
+        or type(item.windows) is not tuple or (not item.windows and not _exhausted_empty_reading(item, windows_spec))
+        or any(type(window) is not tuple or len(window) != 2
                or _norm_str(window[0]) is None or not _is_nonneg_finite_number(window[1]) for window in item.windows)
         for item in (account,) + accounts ):
         return False
@@ -1561,7 +1628,10 @@ def may_choose_paid(account, accounts, members, paid_register, windows_spec, gro
                   for part in spec) for spec in windows_spec):
         return False
     for item in accounts:
-        required, optional = windows_spec[item.paid]
+        if not item.windows:
+            continue
+        lane_spec = _lane_subscription_spec(item.lane, windows_spec[False], readings_map) if item.paid is False else None
+        required, optional = lane_spec if lane_spec is not None else windows_spec[item.paid]
         names = tuple(name for name, _ in item.windows)
         if (len(set(names)) != len(names) or not set(required).issubset(names)
                 or any(name not in required + optional for name in names)):
@@ -1583,6 +1653,11 @@ def may_choose_paid(account, accounts, members, paid_register, windows_spec, gro
     subscriptions = [item for item in accounts if item.group == account.group and item.paid is False]
     return (set(members) == {item.account for item in subscriptions}
             and all(item.state == "exhausted" for item in subscriptions))
+
+def _exhausted_empty_reading(item, windows_spec):
+    spec = windows_spec[True] if type(windows_spec) is tuple and len(windows_spec) == 2 else None
+    return (item.paid is True and item.state == "exhausted" and type(spec) is tuple and len(spec) == 2
+            and spec[0] == ())
 
 def may_egress(node, policy, stages):
     if type(node) is not NodeEgressFacts or type(policy) is not RepoPolicy or type(stages) is not StageRegister:
@@ -2137,7 +2212,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                     plane = _plane_of(lane.get("placement"))
                     plane_loads[plane] = plane_loads.get(plane, 0) + n
     allowed = snapshot.get("key_allow") if isinstance(snapshot.get("key_allow"), list) else []
-    parsed_accounts = parse_accounts(accounts, routing, lanes_cfg, now=now) if fresh else None
+    parsed_accounts = parse_accounts(accounts, routing, lanes_cfg, now=now, readings_map=readings_map) if fresh else None
     paid_readings = {(item.lane, item.account, item.group): item for item in parsed_accounts or ()}
     paid_register = parse_paid_register(routing)
     windows_spec = parse_windows_spec(routing)
@@ -2273,7 +2348,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
                     lambda: "subscription_not_exhausted" if paid_val is True and not may_choose_paid(
                         paid_readings.get(paid_key), parsed_accounts,
                         _trusted_group_members(routing, rating_group),
-                        paid_register, windows_spec, routing.get("groups")) else None,
+                        paid_register, windows_spec, routing.get("groups"), readings_map=readings_map) else None,
                     lambda: "agy_claude_5h_threshold" if (
                         node_type == "review" and _is_agy_claude(rating, lane, account)
                         and not _agy_claude_5h_ok(account, config)) else None,
