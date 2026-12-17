@@ -1,3 +1,4 @@
+import base64
 from contextlib import contextmanager, nullcontext
 import fcntl
 import json
@@ -1994,6 +1995,167 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
             self.assertTrue(r_to.released)
             self.assertFalse(r_to.global_abort)
             self.assertEqual(len(_read_calls(to_state)), 3)
+
+
+
+_B64_WRITER = (
+    "import os\n"
+    "from pathlib import Path\n"
+    "Path('assets').mkdir(exist_ok=True)\n"
+    "Path('assets/blob.bin').write_bytes(b'A' * 8192 + bytes([0x00, 0xff]))\n"
+    "Path('data').mkdir(exist_ok=True)\n"
+    "Path('data/invalid.txt').write_bytes(bytes([0xc3, 0x28]))\n"
+    "p = Path('src/app.py')\n"
+    "p.write_text(p.read_text(encoding='utf-8').replace(\"'hi'\", \"'hello'\"), encoding='utf-8')\n"
+    "os.chmod('scripts/run.sh', 0o755)\n"
+    "os.rename('docs/old_name.txt', 'docs/new_name.txt')\n"
+)
+
+
+def _init_binary_fixture(root: Path):
+    """Base repo with files to edit, chmod and rename; returns (bare, base, base_sha, patch_bytes, writer_tree)."""
+    bare, base, _ = _init_test_git_repos(root)
+    (base / "scripts").mkdir()
+    (base / "scripts" / "run.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    (base / "scripts" / "run.sh").chmod(0o644)
+    (base / "docs").mkdir()
+    (base / "docs" / "old_name.txt").write_text("".join(f"synthetic line {i}\n" for i in range(20)), encoding="utf-8")
+    (base / "tools").mkdir()
+    (base / "tools" / "bin_writer.py").write_text(_B64_WRITER, encoding="utf-8")
+    _git(base, "add", "-A")
+    _git(base, "commit", "-q", "-m", "fixture base")
+    base_sha = _git(base, "rev-parse", "HEAD")
+    _git(base, "push", "-q", "origin", "main")
+
+    writer_tree_dir = root / "vm-writer-tree"
+    _git(root, "clone", "-q", str(base), str(writer_tree_dir))
+    subprocess.run([sys.executable, "-I", "-B", "tools/bin_writer.py"], cwd=writer_tree_dir, check=True)
+    _git(writer_tree_dir, "add", "-A")
+    writer_tree = _git(writer_tree_dir, "write-tree")
+    proc = subprocess.run(
+        ["git", "-C", str(writer_tree_dir), "-c", "core.quotepath=off", "diff", "--cached",
+         "--binary", "--full-index", "-M", "--no-color", "--no-ext-diff", "--no-textconv", "HEAD", "--"],
+        capture_output=True, check=True,
+    )
+    return bare, base, base_sha, proc.stdout, writer_tree
+
+
+class VMWriterPatchB64Tests(unittest.TestCase):
+    def _execute(self, root: Path, stdout_doc, name: str, branch_out: str, base: Path, bare: Path, base_sha: str):
+        from workro.lane_contract import Attempt
+
+        stdout = stdout_doc if isinstance(stdout_doc, str) else json.dumps(stdout_doc)
+        cfg_dir, _, state_dir = _write_fake_entry(root, [
+            (0, json.dumps({"status": "leased", "handle": f"h-{name}"})),
+            (0, json.dumps({"status": "exited", "exit_code": 0, "stdout": stdout})),
+            (0, json.dumps({"status": "released"})),
+        ], name=name)
+        writer = vm_adapter.VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir))
+        attempt = Attempt("instabox-vm", f"task-{name}", 1, base_sha, 200.0, 100.0, f"tok-{name}")
+        res = writer.execute(
+            attempt,
+            task={"task_text": "Apply synthetic writer change", "verify_commands": []},
+            branch_out=branch_out, base_repo=base, push_url=str(bare), now_fn=lambda: 110.0,
+        )
+        return res, state_dir
+
+    def test_patch_b64_fixture_staged_commit_tree_equals_writer_tree(self):
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            bare, base, base_sha, patch_bytes, writer_tree = _init_binary_fixture(root)
+            self.assertIn(b"rename from docs/old_name.txt", patch_bytes)
+            self.assertIn(b"new mode 100755", patch_bytes)
+            self.assertIn(b"\xc3\x28", patch_bytes)
+            branch_out = "workro/task-b64-a1-f1"
+            res, state_dir = self._execute(
+                root, {"patch_b64": base64.b64encode(patch_bytes).decode("ascii")}, "b64", branch_out, base, bare, base_sha,
+            )
+            self.assertEqual((res.status, res.reason), ("succeeded", "ok"), res)
+            self.assertTrue(res.released)
+            pushed = _git(bare, "rev-parse", f"refs/heads/{branch_out}")
+            self.assertEqual(res.receipt.sha, pushed)
+            self.assertEqual(_git(bare, "rev-parse", f"{pushed}^{{tree}}"), writer_tree)
+            self.assertEqual(_git(bare, "rev-parse", f"{pushed}^"), base_sha)
+            self.assertEqual(len(_read_calls(state_dir)), 3)
+
+    def test_precheck_vm_patch_accepts_the_same_patch_bytes(self):
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            _, base, base_sha, patch_bytes, _ = _init_binary_fixture(root)
+            res = vm_adapter.precheck_vm_patch(base, base_sha=base_sha, patch_bytes=patch_bytes)
+            self.assertTrue(res.ok, res)
+            self.assertEqual(
+                set(res.changed_files),
+                {"assets/blob.bin", "data/invalid.txt", "src/app.py", "scripts/run.sh",
+                 "docs/old_name.txt", "docs/new_name.txt"},
+            )
+            both = vm_adapter.precheck_vm_patch(base, base_sha=base_sha, patch_bytes=patch_bytes, patch_text="x")
+            self.assertEqual(both.reason, "ambiguous_precheck_input")
+            self.assertEqual(vm_adapter.precheck_vm_patch(base, base_sha=base_sha, patch_bytes=b"").reason, "empty_patch")
+
+    def test_empty_patch_b64_is_handled_like_empty_text_patch(self):
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            bare, base, base_sha = _init_test_git_repos(root)
+            results = {}
+            for key, value in (("patch", ""), ("patch_b64", "")):
+                branch_out = f"workro/task-empty-{key.replace('_', '-')}-a1-f1"
+                res, _ = self._execute(root, {key: value}, f"empty-{key}", branch_out, base, bare, base_sha)
+                results[key] = (res.status, res.reason, res.released, res.delivery.reason)
+            self.assertEqual(results["patch_b64"], results["patch"])
+            self.assertEqual(results["patch_b64"], ("failed", "empty_patch", True, "empty_patch"))
+            self.assertEqual(_git(bare, "for-each-ref", "refs/heads/workro"), "")
+
+    def test_malformed_or_invalid_patch_b64_is_rejected_and_nothing_applied(self):
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            bare, base, base_sha = _init_test_git_repos(root)
+            valid_text = "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1,2 +1,2 @@\n def greet():\n-    return 'hi'\n+    return 'x'\n"
+            valid_b64 = base64.b64encode(valid_text.encode("utf-8")).decode("ascii")
+            self.assertTrue(valid_b64.endswith("="))
+            cases = (
+                ("both_keys", {"patch": valid_text, "patch_b64": valid_b64}, "malformed_run_output", None),
+                ("b64_int", {"patch_b64": 123}, "malformed_run_output", None),
+                ("b64_null", {"patch_b64": None}, "malformed_run_output", None),
+                ("b64_list", {"patch_b64": [valid_b64]}, "malformed_run_output", None),
+                ("bad_alphabet", {"patch_b64": "not base64!"}, "patch_apply_failed", "patch_apply_failed"),
+                ("missing_padding", {"patch_b64": valid_b64.rstrip("=")}, "patch_apply_failed", "patch_apply_failed"),
+                ("short_padding", {"patch_b64": "QQ"}, "patch_apply_failed", "patch_apply_failed"),
+                ("non_canonical_bits", {"patch_b64": "QR=="}, "patch_apply_failed", "patch_apply_failed"),
+                ("embedded_newline", {"patch_b64": valid_b64[:8] + "\n" + valid_b64[8:]}, "patch_apply_failed", "patch_apply_failed"),
+                ("non_ascii", {"patch_b64": "QUJD\u00e9"}, "patch_apply_failed", "patch_apply_failed"),
+            )
+            for name, doc, reason, delivery_reason in cases:
+                with self.subTest(case=name):
+                    branch_out = f"workro/task-{name.replace('_', '-')}-a1-f1"
+                    with patch.object(vm_adapter, "_apply_patch_to_stage", side_effect=AssertionError("applied")), \
+                            patch.object(vm_adapter, "_stage_base_repo", side_effect=AssertionError("staged")):
+                        res, state_dir = self._execute(root, doc, name.replace("_", "-"), branch_out, base, bare, base_sha)
+                    self.assertEqual((res.status, res.reason), ("failed", reason), res)
+                    self.assertTrue(res.released)
+                    self.assertEqual(len(_read_calls(state_dir)), 3)
+                    if delivery_reason is None:
+                        self.assertIsNone(res.delivery)
+                    else:
+                        self.assertEqual(res.delivery.reason, delivery_reason)
+                        self.assertFalse(res.delivery.ok)
+            self.assertEqual(_git(bare, "for-each-ref", "refs/heads/workro"), "")
+
+    def test_export_requires_exactly_one_artifact_and_decodes_strictly(self):
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            bare, base, base_sha = _init_test_git_repos(root)
+            common = dict(base_repo=base, base_sha=base_sha, branch_out="workro/task-x-a1-f1", push_url=str(bare))
+            self.assertEqual(vm_adapter.export_and_push_vm_commit(**common, patch_text="x", patch_b64="").reason,
+                             "missing_vm_export_artifact")
+            self.assertEqual(vm_adapter.export_and_push_vm_commit(**common, bundle_path=str(root), patch_b64="").reason,
+                             "missing_vm_export_artifact")
+            self.assertEqual(vm_adapter.export_and_push_vm_commit(**common, patch_b64="@@@@").reason, "patch_apply_failed")
+            self.assertEqual(vm_adapter.decode_patch_b64(""), b"")
+            self.assertEqual(vm_adapter.decode_patch_b64("AP8="), b"\x00\xff")
+            for bad in ("AP9=", "AP8", " AP8=", "AP8=\n", b"AP8=", None, 1):
+                with self.subTest(bad=bad):
+                    self.assertIsNone(vm_adapter.decode_patch_b64(bad))
 
 
 if __name__ == "__main__":
