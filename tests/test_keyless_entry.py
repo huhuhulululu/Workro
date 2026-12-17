@@ -106,7 +106,7 @@ def _write_fake_provider(root: Path, cfg: dict, *, name: str = "fake-provider") 
 
     script = root / name
     body = f"""#!{sys.executable}
-import json, os, shutil, sqlite3, subprocess, sys, time
+import json, os, shutil, signal, sqlite3, subprocess, sys, time
 from pathlib import Path
 
 STATE = Path({str(state_dir)!r})
@@ -252,16 +252,50 @@ if act == "exec-json":
         time.sleep(60)
     if e.get("delay_s"):
         time.sleep(float(e["delay_s"]))
+    after_action = e.get("after_action_override")
+    if isinstance(after_action, dict):
+        target_act = after_action.get("after_action")
+        logged_calls = [json.loads(line) for line in (STATE / "calls.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        if any(len(x["argv"]) >= 2 and x["argv"][1] == target_act for x in logged_calls):
+            if "doc" in after_action:
+                sys.stdout.write(json.dumps(after_action["doc"]) + "\\n")
+            sys.exit(after_action.get("rc", 0))
     if e.get("run_wrapper_locally") and len(rest) >= 3:
         wrapper = rest[2]
+        if e.get("kill_finish_without_running") and "writer.status.json" in wrapper:
+            sys.stdout.write(json.dumps({{
+                "status": "killed",
+                "signal": int(e["kill_finish_without_running"]),
+                "stdout": "",
+                "stderr": "",
+                "duration_ms": 10,
+            }}) + "\\n")
+            sys.exit(0)
         obs = json.loads((STATE / "push_observed.json").read_text(encoding="utf-8"))
         tar_copy = str(STATE / "pushed.tar")
-        Path(tar_copy).write_bytes(bytes.fromhex(obs["pushed_bytes"]))
         calls = [json.loads(line) for line in (STATE / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
         push_call = [x for x in calls if len(x["argv"]) >= 5 and x["argv"][1] == "push"][-1]
         remote_tar = push_call["argv"][4]
-        wrapper_local = wrapper.replace(remote_tar, tar_copy)
-        proc = subprocess.run(["sh", "-c", wrapper_local], capture_output=True, text=True)
+        if remote_tar in wrapper:
+            Path(tar_copy).write_bytes(bytes.fromhex(obs["pushed_bytes"]))
+            wrapper_local = wrapper.replace(remote_tar, tar_copy)
+        else:
+            wrapper_local = wrapper
+        vm_tmp = STATE / "vm-tmp"
+        vm_tmp.mkdir(parents=True, exist_ok=True)
+        run_env = dict(os.environ, TMPDIR=str(vm_tmp))
+        tmo = int(rest[1]) if rest[1].isdigit() else None
+        try:
+            proc = subprocess.run(["sh", "-c", wrapper_local], capture_output=True, text=True, env=run_env, timeout=tmo)
+        except subprocess.TimeoutExpired:
+            sys.stdout.write(json.dumps({{
+                "status": "timeout",
+                "timed_out": True,
+                "stdout": "",
+                "stderr": "",
+                "duration_ms": 10,
+            }}) + "\\n")
+            sys.exit(0)
         if proc.returncode < 0:
             sys.stdout.write(json.dumps({{
                 "status": "killed",
@@ -285,6 +319,142 @@ if act == "exec-json":
     if "doc" in e:
         sys.stdout.write(json.dumps(e["doc"]) + "\\n")
     sys.exit(e.get("rc", 0))
+
+if act == "job-start":
+    js = CFG.get("job_start", {{}})
+    if "doc" in js:
+        sys.stdout.write(json.dumps(js["doc"]) + "\\n")
+        sys.exit(js.get("rc", 0))
+    if CFG.get("exec_json", {{}}).get("run_wrapper_locally") and len(rest) >= 2:
+        jobs_dir = STATE / "jobs"
+        jobs_dir.mkdir(parents=True, exist_ok=True)
+        vm_tmp = STATE / "vm-tmp"
+        vm_tmp.mkdir(parents=True, exist_ok=True)
+        job_id = f"job-{{os.getpid()}}-{{len(list(jobs_dir.glob('*.meta.json'))) + 1}}"
+        done_path = jobs_dir / f"{{job_id}}.done.json"
+        meta_path = jobs_dir / f"{{job_id}}.meta.json"
+        helper_code = (
+            "import json, os, signal, subprocess, sys\\n"
+            "cmd, done_path = sys.argv[1], sys.argv[2]\\n"
+            "proc = subprocess.Popen(['sh', '-c', cmd], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\\n"
+            "def _on_term(sig, _frame):\\n"
+            "    try: proc.kill()\\n"
+            "    except OSError: pass\\n"
+            "    try: proc.wait(timeout=1)\\n"
+            "    except Exception: pass\\n"
+            "    os._exit(128 + sig)\\n"
+            "signal.signal(signal.SIGTERM, _on_term)\\n"
+            "rc = proc.wait()\\n"
+            "tmp = done_path + '.tmp'\\n"
+            "with open(tmp, 'w', encoding='utf-8') as fh:\\n"
+            "    json.dump({{'rc': rc, 'pid': os.getpid()}}, fh)\\n"
+            "os.replace(tmp, done_path)\\n"
+        )
+        run_env = dict(os.environ, TMPDIR=str(vm_tmp))
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", helper_code, rest[1], str(done_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+            env=run_env,
+        )
+        meta_path.write_text(json.dumps({{"job_id": job_id, "pgid": proc.pid, "vm_id": rest[0]}}), encoding="utf-8")
+        sys.stdout.write(job_id + "\\n")
+        sys.exit(0)
+    sys.exit(js.get("rc", 2))
+
+if act == "job-wait":
+    jw = CFG.get("job_wait", {{}})
+    if jw.get("wait_for_file"):
+        dl_f = time.monotonic() + 10.0
+        while not Path(jw["wait_for_file"]).exists():
+            if time.monotonic() >= dl_f:
+                sys.exit("timed out waiting for job-wait ready file")
+            time.sleep(0.01)
+    if "raw" in jw:
+        sys.stdout.write(jw["raw"])
+        sys.exit(jw.get("rc", 0))
+    if "doc" in jw:
+        sys.stdout.write(json.dumps(jw["doc"]) + "\\n")
+        sys.exit(jw.get("rc", 0))
+    if CFG.get("exec_json", {{}}).get("run_wrapper_locally") and len(rest) >= 2:
+        job_id = rest[1]
+        wsec = int(rest[2]) if len(rest) >= 3 and rest[2].isdigit() else 60
+        jobs_dir = STATE / "jobs"
+        meta_path = jobs_dir / f"{{job_id}}.meta.json"
+        done_path = jobs_dir / f"{{job_id}}.done.json"
+        if not meta_path.is_file():
+            sys.exit(2)
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        pgid = int(meta["pgid"])
+        dl = time.monotonic() + float(wsec)
+        while not done_path.exists():
+            if time.monotonic() >= dl:
+                sys.stdout.write(json.dumps({{"status": "timeout", "timed_out": True}}) + "\\n")
+                sys.exit(124)
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                if done_path.exists():
+                    break
+                sys.stdout.write(json.dumps({{"status": "killed"}}) + "\\n")
+                sys.exit(0)
+            except PermissionError:
+                pass
+            time.sleep(0.01)
+        done = json.loads(done_path.read_text(encoding="utf-8"))
+        rc_val = int(done["rc"])
+        sys.stdout.write(json.dumps({{"status": "exited", "exit_code": rc_val}}) + "\\n")
+        if jw.get("propagate_rc"):
+            sys.exit(rc_val if rc_val >= 0 else 128 + (-rc_val))
+        sys.exit(0)
+    sys.exit(jw.get("rc", 2))
+
+if act == "job-kill":
+    jk = CFG.get("job_kill", {{}})
+    if "doc" in jk:
+        sys.stdout.write(json.dumps(jk["doc"]) + "\\n")
+        sys.exit(jk.get("rc", 0))
+    if CFG.get("exec_json", {{}}).get("run_wrapper_locally") and len(rest) >= 2:
+        job_id = rest[1]
+        jobs_dir = STATE / "jobs"
+        meta_path = jobs_dir / f"{{job_id}}.meta.json"
+        if not meta_path.is_file():
+            sys.exit(2)
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        pgid = int(meta["pgid"])
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            pass
+        dl = time.monotonic() + 0.2
+        while time.monotonic() < dl:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                break
+            except OSError:
+                break
+            time.sleep(0.01)
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        dl = time.monotonic() + 1.0
+        while time.monotonic() < dl:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                break
+            except OSError:
+                break
+            time.sleep(0.01)
+        (jobs_dir / f"{{job_id}}.killed").write_text(json.dumps({{"pgid": pgid}}), encoding="utf-8")
+        sys.stdout.write(json.dumps({{"status": "killed", "job_id": job_id}}) + "\\n")
+        sys.exit(0)
+    sys.exit(jk.get("rc", 2))
 
 if act == "delete":
     d = CFG.get("delete", {{}})
@@ -2583,6 +2753,935 @@ class RemoteExtractFallbackTests(unittest.TestCase):
         proc = self._run_snippet(tar_path, "true", prelude=_RECORD_DATA_FILTER_PRELUDE)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stderr, "extract filter='data'\n")
+
+
+class WriterModeTests(unittest.TestCase):
+    """End-to-end tests for keyless_entry.py run --writer-cmd using the real shim and local fake provider."""
+
+    def setUp(self):
+        self._tmp = config_test_dir()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(os.path.realpath(self._tmp.name))
+        self.cfg = _default_provider_cfg()
+        self.cfg["exec_json"] = {"run_wrapper_locally": True}
+        self.provider, self.cfg_path, self.p_state = _write_fake_provider(self.root, self.cfg)
+        self.vm_state = self.root / "vm-state"
+        self.fake_home = self.root / "home"
+        self.fake_home.mkdir(mode=0o700)
+        self.tmp_dir = self.root / "tmp"
+        self.tmp_dir.mkdir(mode=0o700)
+        self.cfg_dir = _write_adapter_config(self.root, provider_cmd=self.provider)
+        self.env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "WORKRO_CONFIG_DIR": str(self.cfg_dir),
+            "PROVIDER_CMD": str(self.provider),
+            **_repo_env(self.root),
+            "VM_STATE": str(self.vm_state),
+            "TMPDIR": str(self.tmp_dir),
+            "HOME": str(self.fake_home),
+            "LANG": "C",
+            "LC_ALL": "C",
+        }
+        self.addCleanup(self._cleanup_any_jobs)
+
+    def _cleanup_any_jobs(self):
+        jobs_dir = self.p_state / "jobs"
+        if not jobs_dir.is_dir():
+            return
+        for meta_file in jobs_dir.glob("*.meta.json"):
+            try:
+                pgid = int(json.loads(meta_file.read_text(encoding="utf-8"))["pgid"])
+                os.killpg(pgid, signal.SIGKILL)
+            except (OSError, ValueError, KeyError):
+                pass
+
+    def _build_synthetic_repo(
+        self,
+        extra_files: dict[str, tuple[str, int]] | None = None,
+        *,
+        name: str = "synth-repo",
+    ) -> tuple[Path, Path, str]:
+        """Create a synthetic git repo with committed files and a gzip tarball built from HEAD."""
+        from workro.vm_writer_cmd import build_vm_writer_tarball
+
+        repo = self.root / name
+        repo.mkdir()
+        git_env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(self.fake_home),
+            "TMPDIR": str(self.tmp_dir),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "Workro Test",
+            "GIT_AUTHOR_EMAIL": "workro-test.invalid",
+            "GIT_COMMITTER_NAME": "Workro Test",
+            "GIT_COMMITTER_EMAIL": "workro-test.invalid",
+        }
+        subprocess.run(["git", "init", "-q", str(repo)], env=git_env, check=True)
+        (repo / "src").mkdir()
+        (repo / "src" / "app.py").write_text("def answer():\n    return 41\n", encoding="utf-8")
+        (repo / "tools").mkdir()
+        stub = repo / "tools" / "stub_writer.py"
+        stub.write_text(
+            "from pathlib import Path\n"
+            "p = Path('src/app.py')\n"
+            "p.write_text(p.read_text(encoding='utf-8').replace('return 41', 'return 42'), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        if extra_files:
+            for rel, (content, mode) in extra_files.items():
+                dest = repo / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(content, encoding="utf-8")
+                dest.chmod(mode)
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "synthetic base"], env=git_env, check=True)
+        base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], env=git_env, text=True).strip()
+        tarball = self.root / f"{name}.tar.gz"
+        self.assertTrue(build_vm_writer_tarball(repo, base_sha, tarball))
+        return repo, tarball, base_sha
+
+    def _acquire_handle(self) -> str:
+        rc, doc, err = _run_shim_cli(["acquire"], env=self.env)
+        self.assertEqual(rc, 0, (doc, err))
+        assert doc is not None
+        return doc["handle"]
+
+    def _provider_actions(self) -> list[str]:
+        return [c["argv"][1] for c in _read_provider_calls(self.p_state) if len(c["argv"]) >= 2]
+
+    def _run_raw(self, argv: list[str], timeout: float = 30.0) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [str(SHIM_PATH)] + argv,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def test_1_real_entry_writer_path_applies_patch_and_runs_suite_after_writer(self):
+        repo, tarball, base_sha = self._build_synthetic_repo()
+        handle = self._acquire_handle()
+        marker = self.root / "suite-after-writer.marker"
+        suite_cmd = (
+            "python3 -I -B -c \"from pathlib import Path; "
+            "assert 'return 42' in Path('src/app.py').read_text(encoding='utf-8'); "
+            f"Path({str(marker)!r}).write_text('suite-ok', encoding='utf-8')\""
+        )
+        proc = self._run_raw([
+            "run", handle,
+            "--tarball", str(tarball),
+            "--writer-cmd", "python3 -I -B tools/stub_writer.py",
+            "--suite-cmd", suite_cmd,
+            "--timeout", "30",
+        ])
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        doc = json.loads(proc.stdout)
+        self.assertEqual(doc["status"], "exited", doc)
+        self.assertEqual(doc["exit_code"], 0, doc)
+        self.assertTrue(marker.is_file(), "suite must have run after the writer")
+        self.assertEqual(marker.read_text(encoding="utf-8"), "suite-ok")
+
+        # Entry stdout payload must be exactly one JSON object with the patch.
+        patch_doc = json.loads(doc["stdout"])
+        self.assertEqual(set(patch_doc.keys()), {"patch"})
+        patch_text = patch_doc["patch"]
+        self.assertIn("return 41", patch_text)
+        self.assertIn("return 42", patch_text)
+
+        # Verify provider verbs included job-start and job-wait (and no job-kill).
+        actions = self._provider_actions()
+        self.assertIn("job-start", actions)
+        self.assertIn("job-wait", actions)
+        self.assertNotIn("job-kill", actions)
+
+        # Apply the returned patch with git apply to a fresh copy of the base and verify the edit.
+        fresh = self.root / "fresh-copy"
+        git_env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(self.fake_home),
+            "TMPDIR": str(self.tmp_dir),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        }
+        subprocess.run(["git", "clone", "-q", str(repo), str(fresh)], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(fresh), "checkout", "-q", "--detach", base_sha], env=git_env, check=True)
+        apply_proc = subprocess.run(
+            ["git", "-C", str(fresh), "apply", "-"],
+            input=patch_text,
+            text=True,
+            capture_output=True,
+            env=git_env,
+        )
+        self.assertEqual(apply_proc.returncode, 0, apply_proc.stderr)
+        self.assertEqual((fresh / "src" / "app.py").read_text(encoding="utf-8"), "def answer():\n    return 42\n")
+
+        # Also verify VMLeaseAdapter.run consumes the real entry output cleanly.
+        adapter = VMLeaseAdapter(env=self.env, timeout=30.0, env_allowlist=KEYLESS_ENV_ALLOWLIST)
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+        lease = adapter.acquire()
+        self.assertEqual(lease.status, "leased")
+        marker.unlink()
+        run_res = adapter.run(
+            lease,
+            ["--tarball", str(tarball), "--writer-cmd", "python3 -I -B tools/stub_writer.py", "--suite-cmd", suite_cmd],
+            suite_timeout=30,
+        )
+        self.assertEqual((run_res.status, run_res.exit_code), ("exited", 0), run_res)
+        self.assertEqual(json.loads(run_res.stdout), {"patch": patch_text})
+        self.assertTrue(marker.is_file())
+        self.assertEqual(adapter.release(lease).status, "released")
+        # Remote working tree must be cleaned up.
+        self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+
+    def test_2_writer_exits_nonzero_reports_failure_no_patch_and_skips_suite(self):
+        _, tarball, _ = self._build_synthetic_repo({
+            "tools/fail_writer.py": (
+                "from pathlib import Path; import sys\n"
+                "Path('src/app.py').write_text('def answer():\\n    return 99\\n', encoding='utf-8')\n"
+                "sys.stdout.write('{\"patch\": \"SHOULD_NOT_LEAK\"}\\n')\n"
+                "sys.stderr.write('writer boom\\n')\n"
+                "sys.exit(7)\n",
+                0o755,
+            ),
+        })
+        handle = self._acquire_handle()
+        for propagate_rc in (False, True):
+            with self.subTest(propagate_rc=propagate_rc):
+                self.cfg["job_wait"] = {"propagate_rc": propagate_rc}
+                self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+                marker = self.root / f"suite-should-not-run-{int(propagate_rc)}.marker"
+                rc, doc, err = _run_shim_cli([
+                    "run", handle,
+                    "--tarball", str(tarball),
+                    "--writer-cmd", "python3 -I -B tools/fail_writer.py",
+                    "--suite-cmd", f"touch {marker}",
+                    "--timeout", "30",
+                ], env=self.env)
+                self.assertEqual(rc, 0, (doc, err))
+                assert doc is not None
+                self.assertEqual(doc["status"], "exited", doc)
+                self.assertEqual(doc["exit_code"], 7, doc)
+                self.assertEqual(doc["stdout"], "", "no patch object may be printed when writer fails")
+                self.assertNotIn("patch", doc)
+                self.assertIn("writer boom", doc["stderr"])
+                self.assertFalse(marker.exists(), "suite must not run when writer exits non-zero")
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_3_suite_fails_after_successful_writer_reports_failure_and_no_patch(self):
+        _, tarball, _ = self._build_synthetic_repo()
+        handle = self._acquire_handle()
+        marker = self.root / "suite-ran-and-failed.marker"
+        suite_cmd = (
+            "python3 -I -B -c \"from pathlib import Path; import sys; "
+            "assert 'return 42' in Path('src/app.py').read_text(encoding='utf-8'); "
+            f"Path({str(marker)!r}).write_text('checked', encoding='utf-8'); "
+            "sys.stdout.write('suite failure detail\\n'); sys.exit(3)\""
+        )
+        rc, doc, err = _run_shim_cli([
+            "run", handle,
+            "--tarball", str(tarball),
+            "--writer-cmd", "python3 -I -B tools/stub_writer.py",
+            "--suite-cmd", suite_cmd,
+            "--timeout", "30",
+        ], env=self.env)
+        self.assertEqual(rc, 0, (doc, err))
+        assert doc is not None
+        self.assertEqual(doc["status"], "exited", doc)
+        self.assertEqual(doc["exit_code"], 3, doc)
+        self.assertEqual(doc["stdout"], "", "no patch object may be printed when suite fails")
+        self.assertNotIn("patch", doc)
+        self.assertTrue(marker.is_file(), "suite must have run after successful writer")
+        self.assertIn("suite failure detail", doc["stderr"])
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_4_writer_exceeds_budget_calls_job_kill_reports_timeout_and_no_patch(self):
+        ready = self.root / "hang-writer.ready"
+        _, tarball, _ = self._build_synthetic_repo({
+            "tools/hang_writer.sh": (
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$$\" > {str(ready)!r}\n"
+                "exec sleep 60\n",
+                0o755,
+            ),
+        })
+        handle = self._acquire_handle()
+        suite_marker = self.root / "suite-after-timeout.marker"
+        rc, doc, err = _run_shim_cli([
+            "run", handle,
+            "--tarball", str(tarball),
+            "--writer-cmd", "./tools/hang_writer.sh",
+            "--suite-cmd", f"touch {suite_marker}",
+            "--timeout", "2",
+        ], env=self.env, timeout=20.0)
+        self.assertEqual(rc, 0, (doc, err))
+        assert doc is not None
+        self.assertEqual(doc["status"], "timeout", doc)
+        self.assertTrue(doc["timed_out"], doc)
+        self.assertEqual(doc["stdout"], "", "no patch object may be printed on timeout")
+        self.assertNotIn("patch", doc)
+        self.assertFalse(suite_marker.exists(), "suite must not run after writer timeout")
+
+        actions = self._provider_actions()
+        self.assertIn("job-start", actions)
+        self.assertIn("job-wait", actions)
+        self.assertIn("job-kill", actions, f"job-kill must be called on budget timeout; saw {actions}")
+
+        # Verify the writer process itself was killed and remote tmp cleaned up.
+        self.assertTrue(ready.is_file())
+        writer_pid = int(ready.read_text(encoding="utf-8").strip())
+        self.assertFalse(_pid_alive(writer_pid), "timed-out writer process must be dead after job-kill")
+        self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_5_writer_printing_to_stdout_does_not_corrupt_patch_object(self):
+        _, tarball, _ = self._build_synthetic_repo({
+            "tools/noisy_writer.py": (
+                "from pathlib import Path; import sys\n"
+                "sys.stdout.write('hello noisy stdout\\n')\n"
+                "sys.stdout.write('{\"patch\": \"CORRUPTED_FAKE_PATCH\"}\\n')\n"
+                "sys.stdout.write('not even json {{{\\n')\n"
+                "sys.stderr.write('writer stderr line\\n')\n"
+                "p = Path('src/app.py')\n"
+                "p.write_text(p.read_text(encoding='utf-8').replace('return 41', 'return 42'), encoding='utf-8')\n",
+                0o755,
+            ),
+        })
+        handle = self._acquire_handle()
+        proc = self._run_raw([
+            "run", handle,
+            "--tarball", str(tarball),
+            "--writer-cmd", "python3 -I -B tools/noisy_writer.py",
+            "--suite-cmd", "echo 'noisy suite stdout' && echo 'noisy suite stderr' >&2",
+            "--timeout", "30",
+        ])
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        # Outer entry stdout must be exactly one JSON object.
+        outer_lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(outer_lines), 1, proc.stdout)
+        doc = json.loads(proc.stdout)
+        self.assertEqual((doc["status"], doc["exit_code"]), ("exited", 0), doc)
+
+        # Inner run stdout must also be exactly one JSON object containing only the real patch.
+        inner_lines = [line for line in doc["stdout"].splitlines() if line.strip()]
+        self.assertEqual(len(inner_lines), 1, doc["stdout"])
+        patch_doc = json.loads(doc["stdout"])
+        self.assertEqual(set(patch_doc.keys()), {"patch"})
+        self.assertNotIn("CORRUPTED_FAKE_PATCH", doc["stdout"])
+        self.assertNotIn("hello noisy stdout", doc["stdout"])
+        self.assertNotIn("noisy suite stdout", doc["stdout"])
+        self.assertIn("return 42", patch_doc["patch"])
+        self.assertIn("hello noisy stdout", doc["stderr"])
+        self.assertIn("noisy suite stdout", doc["stderr"])
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_6_no_writer_change_returns_empty_patch_only_if_suite_passed(self):
+        _, tarball, _ = self._build_synthetic_repo()
+        handle = self._acquire_handle()
+
+        # Passing suite with no writer changes -> success with {"patch": ""}.
+        marker = self.root / "noop-suite.marker"
+        rc_ok, doc_ok, err_ok = _run_shim_cli([
+            "run", handle,
+            "--tarball", str(tarball),
+            "--writer-cmd", "true",
+            "--suite-cmd", f"touch {marker}",
+            "--timeout", "30",
+        ], env=self.env)
+        self.assertEqual(rc_ok, 0, (doc_ok, err_ok))
+        assert doc_ok is not None
+        self.assertEqual((doc_ok["status"], doc_ok["exit_code"]), ("exited", 0), doc_ok)
+        self.assertEqual(json.loads(doc_ok["stdout"]), {"patch": ""})
+        self.assertTrue(marker.is_file())
+
+        # Failing suite with no writer changes -> failure with no patch object.
+        rc_fail, doc_fail, err_fail = _run_shim_cli([
+            "run", handle,
+            "--tarball", str(tarball),
+            "--writer-cmd", "true",
+            "--suite-cmd", "exit 4",
+            "--timeout", "30",
+        ], env=self.env)
+        self.assertEqual(rc_fail, 0, (doc_fail, err_fail))
+        assert doc_fail is not None
+        self.assertEqual((doc_fail["status"], doc_fail["exit_code"]), ("exited", 4), doc_fail)
+        self.assertEqual(doc_fail["stdout"], "")
+        self.assertNotIn("patch", doc_fail)
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_7_writer_cmd_with_vm_accept_or_empty_refused_with_invalid_writer_args(self):
+        tarball = _make_tarball(self.root / "repo.tar")
+        cases = (
+            ("with_vm_accept", ["run", "h-1", "--tarball", str(tarball), "--vm-accept", "--writer-cmd", "true", "--timeout", "10"]),
+            ("empty_value", ["run", "h-1", "--tarball", str(tarball), "--suite-cmd", "true", "--writer-cmd", "", "--timeout", "10"]),
+            ("empty_equals", ["run", "h-1", "--tarball", str(tarball), "--suite-cmd", "true", "--writer-cmd=", "--timeout", "10"]),
+            ("whitespace_only", ["run", "h-1", "--tarball", str(tarball), "--suite-cmd", "true", "--writer-cmd", "   ", "--timeout", "10"]),
+        )
+        for label, argv in cases:
+            with self.subTest(case=label):
+                rc, doc, _ = _run_shim_cli(argv, env=self.env)
+                self.assertEqual(rc, 2, doc)
+                self.assertEqual(doc, {"status": "error", "error": "invalid_writer_args"})
+        self.assertEqual(_read_provider_calls(self.p_state), [], "refused writer args must make zero provider calls")
+
+    def test_8_gitattributes_minus_diff_still_exports_applicable_unified_patch(self):
+        handle = self._acquire_handle()
+        git_env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(self.fake_home),
+            "TMPDIR": str(self.tmp_dir),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        }
+        cases = (
+            ("minus_diff", {".gitattributes": ("src/app.py -diff\n", 0o644)}),
+            ("binary_macro", {".gitattributes": ("*.py binary\n", 0o644)}),
+            ("nested_gitattributes", {"src/.gitattributes": ("app.py -diff\n", 0o644)}),
+        )
+        for label, extra in cases:
+            with self.subTest(case=label):
+                repo, tarball, base_sha = self._build_synthetic_repo(extra, name=f"repo-{label}")
+                proc = self._run_raw([
+                    "run", handle,
+                    "--tarball", str(tarball),
+                    "--writer-cmd", "python3 -I -B tools/stub_writer.py",
+                    "--suite-cmd", "grep -q 'return 42' src/app.py",
+                    "--timeout", "30",
+                ])
+                self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+                doc = json.loads(proc.stdout)
+                self.assertEqual((doc["status"], doc["exit_code"]), ("exited", 0), doc)
+                patch_doc = json.loads(doc["stdout"])
+                self.assertEqual(set(patch_doc.keys()), {"patch"})
+                patch_text = patch_doc["patch"]
+                self.assertNotIn("Binary files", patch_text)
+                self.assertIn("-    return 41", patch_text)
+                self.assertIn("+    return 42", patch_text)
+
+                fresh = self.root / f"fresh-{label}"
+                subprocess.run(["git", "clone", "-q", str(repo), str(fresh)], env=git_env, check=True)
+                subprocess.run(["git", "-C", str(fresh), "checkout", "-q", "--detach", base_sha], env=git_env, check=True)
+                check_proc = subprocess.run(
+                    ["git", "-C", str(fresh), "apply", "--check", "-"],
+                    input=patch_text,
+                    text=True,
+                    capture_output=True,
+                    env=git_env,
+                )
+                self.assertEqual(check_proc.returncode, 0, check_proc.stderr)
+                apply_proc = subprocess.run(
+                    ["git", "-C", str(fresh), "apply", "-"],
+                    input=patch_text,
+                    text=True,
+                    capture_output=True,
+                    env=git_env,
+                )
+                self.assertEqual(apply_proc.returncode, 0, apply_proc.stderr)
+                self.assertEqual(
+                    (fresh / "src" / "app.py").read_text(encoding="utf-8"),
+                    "def answer():\n    return 42\n",
+                )
+                self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_9_writer_exit_124_and_exit_2_with_propagate_rc_not_misclassified(self):
+        _, tarball, _ = self._build_synthetic_repo()
+        self.cfg["job_wait"] = {"propagate_rc": True}
+        self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+        handle = self._acquire_handle()
+        for code in (124, 2):
+            with self.subTest(exit_code=code):
+                before_calls = len(_read_provider_calls(self.p_state))
+                marker = self.root / f"suite-skipped-exit-{code}.marker"
+                rc, doc, err = _run_shim_cli([
+                    "run", handle,
+                    "--tarball", str(tarball),
+                    "--writer-cmd", f"exit {code}",
+                    "--suite-cmd", f"touch {marker}",
+                    "--timeout", "10",
+                ], env=self.env)
+                self.assertEqual(rc, 0, (doc, err))
+                assert doc is not None
+                self.assertEqual(doc["status"], "exited", doc)
+                self.assertEqual(doc["exit_code"], code, doc)
+                self.assertFalse(doc["timed_out"], doc)
+                self.assertEqual(doc["stdout"], "", "no patch object may be emitted on writer failure")
+                self.assertNotIn("patch", doc)
+                self.assertFalse(marker.exists(), "suite must not run after nonzero writer exit")
+                new_actions = [
+                    c["argv"][1]
+                    for c in _read_provider_calls(self.p_state)[before_calls:]
+                    if len(c["argv"]) >= 2
+                ]
+                self.assertNotIn("job-kill", new_actions, f"completed writer must not trigger job-kill: {new_actions}")
+                self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_10_signal_termination_cleans_up_vm_work_tree(self):
+        _, tarball, _ = self._build_synthetic_repo()
+        handle = self._acquire_handle()
+
+        # 1) Real entry, writer terminates via SIGTERM -> killed(15), no patch, suite skipped, vm-tmp clean.
+        with self.subTest(case="writer_sigterm"):
+            marker = self.root / "suite-after-writer-sigterm.marker"
+            rc, doc, err = _run_shim_cli([
+                "run", handle,
+                "--tarball", str(tarball),
+                "--writer-cmd", "kill -TERM $$",
+                "--suite-cmd", f"touch {marker}",
+                "--timeout", "10",
+            ], env=self.env)
+            self.assertEqual(rc, 0, (doc, err))
+            assert doc is not None
+            self.assertEqual(doc["status"], "killed", doc)
+            self.assertEqual(doc["signal"], signal.SIGTERM, doc)
+            self.assertEqual(doc["stdout"], "")
+            self.assertNotIn("patch", doc)
+            self.assertFalse(marker.exists())
+            self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+
+        # 2) Real entry, suite terminates via SIGTERM -> killed(15), no patch, vm-tmp clean.
+        with self.subTest(case="suite_sigterm"):
+            rc, doc, err = _run_shim_cli([
+                "run", handle,
+                "--tarball", str(tarball),
+                "--writer-cmd", "python3 -I -B tools/stub_writer.py",
+                "--suite-cmd", "kill -TERM $$",
+                "--timeout", "10",
+            ], env=self.env)
+            self.assertEqual(rc, 0, (doc, err))
+            assert doc is not None
+            self.assertEqual(doc["status"], "killed", doc)
+            self.assertEqual(doc["signal"], signal.SIGTERM, doc)
+            self.assertEqual(doc["stdout"], "")
+            self.assertNotIn("patch", doc)
+            self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+
+        # 3) Direct finish wrapper check: cleans up its own workro-run root BEFORE self-signaling.
+        with self.subTest(case="finish_wrapper_cleans_before_self_signal"):
+            spec = importlib.util.spec_from_file_location("workro_keyless_entry_sig_mod", str(SHIM_PATH))
+            mod = importlib.util.module_from_spec(spec)
+            assert spec and spec.loader
+            spec.loader.exec_module(mod)
+            run_root = self.root / "workro-run-sig-direct"
+            run_root.mkdir(mode=0o700)
+            (run_root / "writer.log").write_text("fatal writer note\n", encoding="utf-8")
+            (run_root / "writer.status.json").write_text(
+                json.dumps({"status": "killed", "signal": int(signal.SIGTERM)}),
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", mod._REMOTE_WRITER_FINISH_PY, str(run_root), "true", "1"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, -signal.SIGTERM)
+            self.assertFalse(run_root.exists(), "finish wrapper must remove root before sending itself SIGTERM")
+            self.assertIn("fatal writer note", proc.stderr)
+
+        # 4) Host defensive cleanup when Phase 3 is externally killed (e.g. SIGKILL/OOM) without running finally.
+        with self.subTest(case="host_defensive_cleanup_on_external_kill"):
+            self.cfg["exec_json"]["kill_finish_without_running"] = int(signal.SIGKILL)
+            self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+            try:
+                rc, doc, err = _run_shim_cli([
+                    "run", handle,
+                    "--tarball", str(tarball),
+                    "--writer-cmd", "true",
+                    "--suite-cmd", "true",
+                    "--timeout", "10",
+                ], env=self.env)
+            finally:
+                self.cfg["exec_json"].pop("kill_finish_without_running", None)
+                self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+            self.assertEqual(rc, 0, (doc, err))
+            assert doc is not None
+            self.assertEqual(doc["status"], "killed", doc)
+            self.assertEqual(doc["signal"], int(signal.SIGKILL), doc)
+            self.assertEqual(doc["stdout"], "")
+            self.assertNotIn("patch", doc)
+            self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_11_f1_job_wait_error_or_unreadable_status_kills_job_and_retains_claim(self):
+        # F1a: job-wait returns rc 5 with {"status": "error"} for a writer that sleeps past the budget;
+        # entry keeps job id, calls job-kill, result is not a plain exit, and a second run on the same
+        # handle is refused until the claim is resolved.
+        with self.subTest(case="job_wait_rc5_status_error"):
+            ready = self.root / "f1-sleep.ready"
+            _, tarball, _ = self._build_synthetic_repo({
+                "tools/sleep_writer.sh": (
+                    "#!/bin/sh\n"
+                    f"printf '%s\\n' \"$$\" > {str(ready)!r}\n"
+                    "exec sleep 60\n",
+                    0o755,
+                ),
+            }, name="repo-f1-rc5")
+            handle = self._acquire_handle()
+            suite_marker = self.root / "f1-suite.marker"
+            self.cfg["job_wait"] = {
+                "rc": 5,
+                "doc": {"status": "error"},
+                "wait_for_file": str(ready),
+            }
+            self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+            rc, doc, err = _run_shim_cli([
+                "run", handle,
+                "--tarball", str(tarball),
+                "--writer-cmd", "./tools/sleep_writer.sh",
+                "--suite-cmd", f"touch {suite_marker}",
+                "--timeout", "2",
+            ], env=self.env, timeout=20.0)
+            self.assertEqual(rc, 4, (doc, err))
+            assert doc is not None
+            self.assertNotEqual(doc.get("status"), "exited", f"job-wait error must not be a plain exit: {doc}")
+            self.assertEqual(doc["status"], "error", doc)
+            self.assertEqual(doc["error"], "job_wait_failed", doc)
+            self.assertTrue(doc.get("ambiguous"), doc)
+            self.assertEqual(doc.get("raw_rc"), 5, doc)
+            self.assertNotIn("patch", doc)
+            self.assertFalse(suite_marker.exists(), "suite must not run after job-wait error")
+
+            actions = self._provider_actions()
+            self.assertIn("job-start", actions)
+            self.assertIn("job-wait", actions)
+            self.assertIn("job-kill", actions, f"job-kill must be called after job-wait error; saw {actions}")
+            self.assertTrue(ready.is_file())
+            writer_pid = int(ready.read_text(encoding="utf-8").strip())
+            self.assertFalse(_pid_alive(writer_pid), "sleeping writer must be dead after job-kill")
+
+            # Lease run_claim must remain until resolved, refusing both a second run and release with 0 calls.
+            self.assertEqual(len(_db_query(self.vm_state, "SELECT * FROM run_claim")), 1)
+            calls_before = len(_read_provider_calls(self.p_state))
+            rc2, doc2, _ = _run_shim_cli([
+                "run", handle,
+                "--tarball", str(tarball),
+                "--writer-cmd", "true",
+                "--suite-cmd", "true",
+                "--timeout", "10",
+            ], env=self.env)
+            self.assertEqual(rc2, 4, doc2)
+            assert doc2 is not None
+            self.assertEqual(doc2["status"], "error", doc2)
+            self.assertEqual(doc2["error"], "prior_run_teardown_blocked", doc2)
+            self.assertTrue(doc2.get("ambiguous"), doc2)
+            rc_rel_blk, doc_rel_blk, _ = _run_shim_cli(["release", handle], env=self.env)
+            self.assertEqual(rc_rel_blk, 5, doc_rel_blk)
+            assert doc_rel_blk is not None
+            self.assertEqual(doc_rel_blk["reason"], "run_teardown_blocked", doc_rel_blk)
+            self.assertEqual(len(_read_provider_calls(self.p_state)), calls_before)
+
+            # Once the claim is resolved and job-wait is healthy, run and release succeed again.
+            _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
+            self.cfg.pop("job_wait", None)
+            self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+            rc_ok, doc_ok, err_ok = _run_shim_cli([
+                "run", handle,
+                "--tarball", str(tarball),
+                "--writer-cmd", "true",
+                "--suite-cmd", "true",
+                "--timeout", "10",
+            ], env=self.env)
+            self.assertEqual(rc_ok, 0, (doc_ok, err_ok))
+            self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+        # F1b: unreadable non-JSON job-wait status (even with rc 0) must still call job-kill and retain claim.
+        with self.subTest(case="job_wait_unreadable_status"):
+            ready = self.root / "f1-unreadable.ready"
+            _, tarball, _ = self._build_synthetic_repo({
+                "tools/sleep_writer_u.sh": (
+                    "#!/bin/sh\n"
+                    f"printf '%s\\n' \"$$\" > {str(ready)!r}\n"
+                    "exec sleep 60\n",
+                    0o755,
+                ),
+            }, name="repo-f1-unreadable")
+            handle = self._acquire_handle()
+            calls_start = len(_read_provider_calls(self.p_state))
+            self.cfg["job_wait"] = {
+                "rc": 0,
+                "raw": "corrupted non-json status\n",
+                "wait_for_file": str(ready),
+            }
+            self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+            rc, doc, err = _run_shim_cli([
+                "run", handle,
+                "--tarball", str(tarball),
+                "--writer-cmd", "./tools/sleep_writer_u.sh",
+                "--suite-cmd", "true",
+                "--timeout", "2",
+            ], env=self.env, timeout=20.0)
+            self.assertEqual(rc, 4, (doc, err))
+            assert doc is not None
+            self.assertEqual(doc["status"], "error", doc)
+            self.assertEqual(doc["error"], "job_wait_failed", doc)
+            self.assertTrue(doc.get("ambiguous"), doc)
+            new_actions = [
+                c["argv"][1] for c in _read_provider_calls(self.p_state)[calls_start:] if len(c["argv"]) >= 2
+            ]
+            self.assertIn("job-kill", new_actions)
+            self.assertEqual(len(_db_query(self.vm_state, "SELECT * FROM run_claim")), 1)
+            rc2, doc2, _ = _run_shim_cli([
+                "run", handle,
+                "--tarball", str(tarball),
+                "--writer-cmd", "true",
+                "--suite-cmd", "true",
+                "--timeout", "10",
+            ], env=self.env)
+            self.assertEqual(rc2, 4, doc2)
+            assert doc2 is not None
+            self.assertEqual(doc2["error"], "prior_run_teardown_blocked", doc2)
+            _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
+            self.cfg.pop("job_wait", None)
+            self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+            self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+        # F1c: unconfirmed job-kill (both on budget timeout and on job-wait error) reports ambiguous
+        # job_kill_unconfirmed and does not clear run_claim.
+        for label, wait_cfg in (
+            ("timeout_unconfirmed_kill", None),
+            ("wait_err_unconfirmed_kill", {"rc": 5, "doc": {"status": "error"}}),
+        ):
+            with self.subTest(case=label):
+                ready = self.root / f"f1-{label}.ready"
+                _, tarball, _ = self._build_synthetic_repo({
+                    "tools/sleep_writer_k.sh": (
+                        "#!/bin/sh\n"
+                        f"printf '%s\\n' \"$$\" > {str(ready)!r}\n"
+                        "exec sleep 60\n",
+                        0o755,
+                    ),
+                }, name=f"repo-f1-{label}")
+                handle = self._acquire_handle()
+                calls_start = len(_read_provider_calls(self.p_state))
+                if wait_cfg is not None:
+                    self.cfg["job_wait"] = {**wait_cfg, "wait_for_file": str(ready)}
+                else:
+                    self.cfg.pop("job_wait", None)
+                self.cfg["job_kill"] = {"rc": 5, "doc": {"status": "error"}}
+                self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+                try:
+                    rc, doc, err = _run_shim_cli([
+                        "run", handle,
+                        "--tarball", str(tarball),
+                        "--writer-cmd", "./tools/sleep_writer_k.sh",
+                        "--suite-cmd", "true",
+                        "--timeout", "2",
+                    ], env=self.env, timeout=20.0)
+                    self.assertEqual(rc, 4, (doc, err))
+                    assert doc is not None
+                    self.assertEqual(doc["status"], "error", doc)
+                    self.assertEqual(doc["error"], "job_kill_unconfirmed", doc)
+                    self.assertTrue(doc.get("ambiguous"), doc)
+                    if wait_cfg is None:
+                        self.assertTrue(doc.get("timed_out"), doc)
+                    new_actions = [
+                        c["argv"][1] for c in _read_provider_calls(self.p_state)[calls_start:] if len(c["argv"]) >= 2
+                    ]
+                    self.assertIn("job-kill", new_actions)
+                    self.assertEqual(len(_db_query(self.vm_state, "SELECT * FROM run_claim")), 1)
+                    rc2, doc2, _ = _run_shim_cli([
+                        "run", handle,
+                        "--tarball", str(tarball),
+                        "--writer-cmd", "true",
+                        "--suite-cmd", "true",
+                        "--timeout", "10",
+                    ], env=self.env)
+                    self.assertEqual(rc2, 4, doc2)
+                    assert doc2 is not None
+                    self.assertEqual(doc2["error"], "prior_run_teardown_blocked", doc2)
+                finally:
+                    self._cleanup_any_jobs()
+                    _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
+                    self.cfg.pop("job_wait", None)
+                    self.cfg.pop("job_kill", None)
+                    self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+                    self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_12_f2_cleanup_http_429_persists_cooldown_and_quiet_stop_for_release(self):
+        # F2a: writer sleep 10, timeout 2, exec_json returns rc 4 with http_status 429 and retry_after 120
+        # after job-wait is logged (i.e. during cleanup after job-kill); cooldown + quiet_stop persist
+        # before run returns, so the following release makes zero provider calls.
+        with self.subTest(case="cleanup_exec_json_429_after_job_kill"):
+            _, tarball, _ = self._build_synthetic_repo(name="repo-f2-cleanup")
+            handle = self._acquire_handle()
+            self.cfg["exec_json"] = {
+                "run_wrapper_locally": True,
+                "after_action_override": {
+                    "after_action": "job-wait",
+                    "rc": 4,
+                    "doc": {"status": "error", "http_status": 429, "retry_after": 120},
+                },
+            }
+            self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+            rc, doc, err = _run_shim_cli([
+                "run", handle,
+                "--tarball", str(tarball),
+                "--writer-cmd", "sleep 10",
+                "--suite-cmd", "true",
+                "--timeout", "2",
+            ], env=self.env, timeout=20.0)
+            self.assertEqual(rc, 3, (doc, err))
+            assert doc is not None
+            self.assertEqual(doc["status"], "error", doc)
+            self.assertEqual(doc["error"], "provider_cooldown_triggered", doc)
+            self.assertEqual(doc["http_status"], 429, doc)
+            self.assertTrue(doc.get("ambiguous"), doc)
+
+            actions = self._provider_actions()
+            self.assertIn("job-start", actions)
+            self.assertIn("job-wait", actions)
+            self.assertIn("job-kill", actions)
+            # Cleanup exec-json ran after job-kill and triggered the 429.
+            kill_idx = actions.index("job-kill")
+            self.assertIn("exec-json", actions[kill_idx + 1:], actions)
+
+            # Cooldown and quiet_stop must be persisted on the handle, identical to a main-run 429.
+            cd_rows = _db_query(self.vm_state, "SELECT http_status, post_create, recorded_at_epoch, backoff_until_epoch, reason FROM cooldown")
+            self.assertEqual(len(cd_rows), 1, cd_rows)
+            self.assertEqual(cd_rows[0]["http_status"], 429)
+            self.assertEqual(cd_rows[0]["post_create"], 1)
+            self.assertGreaterEqual(cd_rows[0]["backoff_until_epoch"] - cd_rows[0]["recorded_at_epoch"], 120)
+            slot_rows = _db_query(self.vm_state, "SELECT quiet_stop, quiet_stop_http_status FROM slot")
+            self.assertEqual(slot_rows[0]["quiet_stop"], 1)
+            self.assertEqual(slot_rows[0]["quiet_stop_http_status"], 429)
+            self.assertEqual(_db_query(self.vm_state, "SELECT * FROM run_claim"), [])
+
+            # Immediate release MUST make zero provider calls.
+            calls_before_release = len(_read_provider_calls(self.p_state))
+            rc_rel, doc_rel, err_rel = _run_shim_cli(["release", handle], env=self.env)
+            self.assertEqual(rc_rel, 4, (doc_rel, err_rel))
+            assert doc_rel is not None
+            self.assertTrue(doc_rel.get("ambiguous"), doc_rel)
+            self.assertEqual(doc_rel["http_status"], 429, doc_rel)
+            self.assertEqual(doc_rel["reason"], "cooldown_active", doc_rel)
+            self.assertEqual(
+                len(_read_provider_calls(self.p_state)),
+                calls_before_release,
+                "release after cleanup 429 must make zero provider calls",
+            )
+            # And a subsequent run also makes zero provider calls.
+            rc_run2, doc_run2, _ = _run_shim_cli([
+                "run", handle,
+                "--tarball", str(tarball),
+                "--writer-cmd", "true",
+                "--suite-cmd", "true",
+                "--timeout", "10",
+            ], env=self.env)
+            self.assertEqual(rc_run2, 3, doc_run2)
+            self.assertEqual(len(_read_provider_calls(self.p_state)), calls_before_release)
+
+        # F2b: HTTP 429 on job-kill itself also persists cooldown + quiet_stop and skips cleanup & release delete.
+        with self.subTest(case="job_kill_429_skips_cleanup_and_release"):
+            with config_test_dir() as tmp2:
+                root2 = Path(os.path.realpath(tmp2))
+                cfg2 = _default_provider_cfg()
+                cfg2["exec_json"] = {"run_wrapper_locally": True}
+                cfg2["job_kill"] = {"rc": 4, "doc": {"status": "error", "http_status": 429, "retry_after": 120}}
+                prov2, _, p_state2 = _write_fake_provider(root2, cfg2)
+                vm_state2 = root2 / "vm-state"
+                home2 = root2 / "home"
+                home2.mkdir(mode=0o700)
+                tmp_dir2 = root2 / "tmp"
+                tmp_dir2.mkdir(mode=0o700)
+                env2 = {
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "PROVIDER_CMD": str(prov2),
+                    **_repo_env(root2),
+                    "VM_STATE": str(vm_state2),
+                    "TMPDIR": str(tmp_dir2),
+                    "HOME": str(home2),
+                    "LANG": "C",
+                    "LC_ALL": "C",
+                }
+                _, tarball, _ = self._build_synthetic_repo(name="repo-f2-jobkill")
+                rc_acq, acq, _ = _run_shim_cli(["acquire"], env=env2)
+                self.assertEqual(rc_acq, 0, acq)
+                assert acq is not None
+                handle2 = acq["handle"]
+                try:
+                    rc, doc, err = _run_shim_cli([
+                        "run", handle2,
+                        "--tarball", str(tarball),
+                        "--writer-cmd", "sleep 10",
+                        "--suite-cmd", "true",
+                        "--timeout", "2",
+                    ], env=env2, timeout=20.0)
+                    self.assertEqual(rc, 3, (doc, err))
+                    assert doc is not None
+                    self.assertEqual(doc["error"], "provider_cooldown_triggered", doc)
+                    self.assertEqual(doc["http_status"], 429, doc)
+                    actions2 = [c["argv"][1] for c in _read_provider_calls(p_state2) if len(c["argv"]) >= 2]
+                    kill_idx = actions2.index("job-kill")
+                    self.assertEqual(actions2[kill_idx + 1:], [], f"no provider call may follow job-kill 429: {actions2}")
+                    self.assertEqual(_db_query(vm_state2, "SELECT quiet_stop FROM slot")[0]["quiet_stop"], 1)
+                    calls_before_rel2 = len(_read_provider_calls(p_state2))
+                    rc_rel2, doc_rel2, _ = _run_shim_cli(["release", handle2], env=env2)
+                    self.assertEqual(rc_rel2, 4, doc_rel2)
+                    self.assertEqual(len(_read_provider_calls(p_state2)), calls_before_rel2)
+                finally:
+                    jobs_dir2 = p_state2 / "jobs"
+                    if jobs_dir2.is_dir():
+                        for mf in jobs_dir2.glob("*.meta.json"):
+                            try:
+                                os.killpg(int(json.loads(mf.read_text(encoding="utf-8"))["pgid"]), signal.SIGKILL)
+                            except (OSError, ValueError, KeyError):
+                                pass
+
+        # F2c: HTTP 429 during cleanup after a job-start failure also persists cooldown + quiet_stop.
+        with self.subTest(case="cleanup_429_after_job_start_failure"):
+            with config_test_dir() as tmp3:
+                root3 = Path(os.path.realpath(tmp3))
+                cfg3 = _default_provider_cfg()
+                cfg3["exec_json"] = {
+                    "run_wrapper_locally": True,
+                    "after_action_override": {
+                        "after_action": "job-start",
+                        "rc": 4,
+                        "doc": {"status": "error", "http_status": 429, "retry_after": 120},
+                    },
+                }
+                cfg3["job_start"] = {"rc": 5, "doc": {"status": "error"}}
+                prov3, _, p_state3 = _write_fake_provider(root3, cfg3)
+                vm_state3 = root3 / "vm-state"
+                home3 = root3 / "home"
+                home3.mkdir(mode=0o700)
+                tmp_dir3 = root3 / "tmp"
+                tmp_dir3.mkdir(mode=0o700)
+                env3 = {
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "PROVIDER_CMD": str(prov3),
+                    **_repo_env(root3),
+                    "VM_STATE": str(vm_state3),
+                    "TMPDIR": str(tmp_dir3),
+                    "HOME": str(home3),
+                    "LANG": "C",
+                    "LC_ALL": "C",
+                }
+                _, tarball, _ = self._build_synthetic_repo(name="repo-f2-jobstart")
+                rc_acq, acq, _ = _run_shim_cli(["acquire"], env=env3)
+                self.assertEqual(rc_acq, 0, acq)
+                assert acq is not None
+                handle3 = acq["handle"]
+                rc, doc, err = _run_shim_cli([
+                    "run", handle3,
+                    "--tarball", str(tarball),
+                    "--writer-cmd", "true",
+                    "--suite-cmd", "true",
+                    "--timeout", "10",
+                ], env=env3, timeout=20.0)
+                self.assertEqual(rc, 3, (doc, err))
+                assert doc is not None
+                self.assertEqual(doc["error"], "provider_cooldown_triggered", doc)
+                self.assertEqual(doc["http_status"], 429, doc)
+                self.assertEqual(_db_query(vm_state3, "SELECT quiet_stop FROM slot")[0]["quiet_stop"], 1)
+                calls_before_rel3 = len(_read_provider_calls(p_state3))
+                rc_rel3, doc_rel3, _ = _run_shim_cli(["release", handle3], env=env3)
+                self.assertEqual(rc_rel3, 4, doc_rel3)
+                self.assertEqual(len(_read_provider_calls(p_state3)), calls_before_rel3)
 
 
 if __name__ == "__main__":
