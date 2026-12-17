@@ -1,0 +1,612 @@
+"""Sprint-9 tests for raising dependency-batch concurrency when ready roots exceed active cloud cap."""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
+import copy
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import threading
+from types import MappingProxyType
+from typing import Any, Dict, List, Optional, Tuple
+import unittest
+from unittest.mock import Mock, patch
+
+from workro import accel_probe, dispatch, ledger, plan_check
+
+
+REPO_KEY = "org-x/synth-repo"
+TIP_PREFIX = "a" * 39
+
+
+def _cloud_reading(
+    *,
+    name: str = "claude_cloud",
+    plane: str = "cloud",
+    healthy: bool = True,
+    zero_host_cpu: Optional[bool] = True,
+    quota_remaining_pct: Any = 80,
+) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {
+        "name": name,
+        "plane": plane,
+        "healthy": healthy,
+    }
+    if zero_host_cpu is not None:
+        entry["zero_host_cpu"] = zero_host_cpu
+    if quota_remaining_pct is not ...:
+        entry["quota_remaining_pct"] = quota_remaining_pct
+    return entry
+
+
+class AccelReadyRootsTests(unittest.TestCase):
+    """Acceptance tests 1-5 for s9-accel-ready-roots (synthetic fixtures only)."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-s9-accel-roots-")))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.home_dir = self.tmp / "home"
+        self.home_dir.mkdir()
+        self.repo_dir = self.tmp / "repo"
+        self.repo_dir.mkdir()
+        self.cfg_dir = self.tmp / "cfg"
+        self.cfg_dir.mkdir()
+        self.state_dir = self.tmp / "state"
+        self.driver = self.tmp / "workro-checkout" / "bin" / "workro-run"
+        self.driver.parent.mkdir(parents=True)
+        self.driver.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        (self.tmp / "workro-checkout" / "config").mkdir()
+        (self.tmp / "task.txt").write_text("Synthetic task body.\n", encoding="utf-8")
+
+        local_exec = {
+            "repos": {REPO_KEY: str(self.repo_dir)},
+            "repo_selectors": {REPO_KEY: "id:proj_synth_roots"},
+            "repo_push_urls": {REPO_KEY: f"file://{self.tmp}/remote.git"},
+            "worktree_selectors": {REPO_KEY: "new-top-level"},
+            "entries": {"orca_cmd": "orca", "git_cmd": "git"},
+        }
+        (self.cfg_dir / "local-exec.json").write_text(json.dumps(local_exec), encoding="utf-8")
+
+        self._env_patch = patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.home_dir),
+                "WORKRO_CONFIG_DIR": str(self.cfg_dir),
+                "WORKRO_STATE_DIR": str(self.state_dir),
+            },
+        )
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+
+    def _write_cloud_env(
+        self,
+        *,
+        safe_cloud_cap: int = 6,
+        lane_status: str = "live",
+        quota_pct: Optional[float] = 80.0,
+        write_readings: bool = True,
+    ) -> None:
+        lanes = {
+            "lanes": [
+                {
+                    "id": "agy-local",
+                    "agent": "agy",
+                    "account_lane": "agy",
+                    "placement": "local",
+                    "status": "live",
+                },
+                {
+                    "id": "claude-cloud",
+                    "agent": "claude",
+                    "account_lane": "claude",
+                    "placement": "claude_cloud",
+                    "status": lane_status,
+                },
+            ]
+        }
+        limits = {
+            "freshness_s": {"value": 600, "source": "synthetic"},
+            "local_workers": {"value": [1, 1], "source": "synthetic"},
+            "plane_caps": {
+                "value": {
+                    "cloud": safe_cloud_cap,
+                    "remote": 1,
+                    "vm": 1,
+                    "local": 1,
+                },
+                "source": "synthetic",
+            },
+        }
+        (self.cfg_dir / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
+        (self.cfg_dir / "limits.json").write_text(json.dumps(limits), encoding="utf-8")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        snap_path = self.state_dir / "readings-snapshot.json"
+        if write_readings and quota_pct is not None:
+            snap = {
+                "capacity_fresh": True,
+                "accounts": [
+                    {
+                        "lane": "claude",
+                        "account": "acct-synth-1",
+                        "state": "ok",
+                        "windows": {"5h": quota_pct, "7d": quota_pct},
+                    }
+                ],
+            }
+            snap_path.write_text(json.dumps(snap), encoding="utf-8")
+        elif snap_path.exists():
+            snap_path.unlink()
+
+    def _reset_state(self) -> None:
+        shutil.rmtree(self.state_dir, ignore_errors=True)
+
+    def _write_spec(
+        self,
+        task_id: str,
+        allowed_file: str,
+        *,
+        depends_on: Optional[List[Dict[str, Any]]] = None,
+        reads: Optional[List[str]] = None,
+        owned_interfaces: Optional[List[str]] = None,
+        imports: Optional[List[str]] = None,
+    ) -> Path:
+        spec: Dict[str, Any] = {
+            "id": task_id,
+            "task_file": "task.txt",
+            "allowed_files": [allowed_file],
+            "verify": ["true"],
+            "title": f"Task {task_id}",
+            "risk": "small",
+            "depends_on": list(depends_on) if depends_on is not None else [],
+        }
+        if reads is not None:
+            spec["reads"] = reads
+        if owned_interfaces is not None:
+            spec["owned_interfaces"] = owned_interfaces
+        if imports is not None:
+            spec["imports"] = imports
+        path = self.tmp / f"{task_id}.json"
+        path.write_text(json.dumps(spec), encoding="utf-8")
+        return path
+
+    def _namespace(self, spec_paths: List[Path], *, run_id: str) -> argparse.Namespace:
+        return argparse.Namespace(
+            task_spec=[str(p) for p in spec_paths],
+            repo=REPO_KEY,
+            data_level="normal",
+            config_dir=str(self.cfg_dir),
+            state_dir=str(self.state_dir),
+            risk="small",
+            run_id=run_id,
+            base_branch="main",
+            base_sha="0" * 39 + "1",
+            plan_file=None,
+            poll_interval=0.01,
+            timeout=10.0,
+            implement_placement=None,
+            no_rework=False,
+            scope_check_off=True,
+            retry_failed=False,
+        )
+
+    def _run_with_controlled_pool(
+        self,
+        spec_paths: List[Path],
+        *,
+        active_cap: int,
+        run_id: str,
+    ) -> Tuple[bool, List[int], List[int], List[int]]:
+        """Run run_task_specs with a deterministic Future pool (no sleeps) and record caps/wave sizes."""
+        pool_max_workers: List[int] = []
+        drive_caps: List[int] = []
+        first_wait_counts: List[int] = []
+        pending_futures: List[Future] = []
+
+        class ControlledPool:
+            def __init__(self, *, max_workers: int) -> None:
+                pool_max_workers.append(max_workers)
+
+            def __enter__(self) -> "ControlledPool":
+                return self
+
+            def __exit__(self, *_exc: Any) -> None:
+                return None
+
+            def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Future:
+                fut: Future = Future()
+                fut._work = (fn, args, kwargs)  # type: ignore[attr-defined]
+                pending_futures.append(fut)
+                return fut
+
+        def controlled_wait(futures: Any, *, return_when: Any) -> Tuple[set, set]:
+            self.assertEqual(return_when, FIRST_COMPLETED)
+            fut_list = list(futures)
+            if not first_wait_counts:
+                first_wait_counts.append(len(fut_list))
+            chosen = fut_list[0]
+            fn, args, kwargs = chosen._work  # type: ignore[attr-defined]
+            chosen.set_result(fn(*args, **kwargs))
+            return {chosen}, set(fut_list[1:])
+
+        real_drive = plan_check.drive_dependency_batch
+
+        def spy_drive(pool: Any, worker: Any, entries: Any, deps: Any, cap: int, history: Any, batch: str) -> bool:
+            drive_caps.append(cap)
+            return real_drive(pool, worker, entries, deps, cap, history, batch)
+
+        def fake_run_task(args: Any, _argv: Any, batch: bool = False) -> str:
+            self.assertTrue(batch)
+            return TIP_PREFIX + "1"
+
+        ns = self._namespace(spec_paths, run_id=run_id)
+        with patch.object(dispatch, "batch_worker_cap", return_value=active_cap), \
+                patch.object(plan_check, "drive_dependency_batch", side_effect=spy_drive), \
+                patch.object(plan_check, "wait", side_effect=controlled_wait), \
+                redirect_stdout(io.StringIO()):
+            ok = plan_check.run_task_specs(
+                ns,
+                ["--repo", REPO_KEY, "--data-level", "normal"],
+                ("normal", "local_only", "phi"),
+                self.driver,
+                fake_run_task,
+                ControlledPool,
+                Mock(),
+            )
+        return ok, pool_max_workers, drive_caps, first_wait_counts
+
+    # --- Acceptance 1 ---
+
+    def test_1_six_ready_roots_healthy_claude_cloud_80pct_raises_cap_to_six_and_starts_six_workers(self) -> None:
+        readings = [_cloud_reading(name="claude_cloud", quota_remaining_pct=80)]
+        before = copy.deepcopy(readings)
+
+        # Pure function reuses accel_probe by import and does not mutate inputs.
+        with patch.object(accel_probe, "probe", wraps=accel_probe.probe) as probe_spy:
+            self.assertEqual(plan_check.effective_batch_cap(6, 4, 6, readings), 6)
+            self.assertGreaterEqual(probe_spy.call_count, 1)
+        self.assertEqual(readings, before)
+
+        # Immutable tuple of MappingProxyType and min(ready_roots, safe_cloud_cap) clamping.
+        frozen_readings = (MappingProxyType(readings[0]),)
+        self.assertEqual(plan_check.effective_batch_cap(6, 4, 6, frozen_readings), 6)
+        self.assertEqual(plan_check.effective_batch_cap(5, 4, 6, frozen_readings), 5)
+        self.assertEqual(plan_check.effective_batch_cap(8, 4, 6, frozen_readings), 6)
+        # Exact 50% boundary qualifies.
+        self.assertEqual(
+            plan_check.effective_batch_cap(6, 4, 6, [_cloud_reading(quota_remaining_pct=50)]),
+            6,
+        )
+
+        # Direct drive_dependency_batch with effective cap starts all 6 workers before the first finishes.
+        entries = {
+            f"root-{i}": (i, f"root-{i}.json", {"id": f"root-{i}", "depends_on": []})
+            for i in range(1, 7)
+        }
+        deps = {f"root-{i}": () for i in range(1, 7)}
+        submitted: Dict[str, Future] = {}
+        first_wave_size: List[int] = []
+        worker, history = Mock(), Mock()
+
+        def fake_submit(callback: Any, entry: Any, *bases: Any) -> Future:
+            self.assertIs(callback, worker)
+            self.assertEqual(bases, ())
+            fut: Future = Future()
+            submitted[entry[2]["id"]] = fut
+            return fut
+
+        def finish_one(futures: Any, *, return_when: Any) -> Tuple[set, set]:
+            self.assertEqual(return_when, FIRST_COMPLETED)
+            if not first_wave_size:
+                first_wave_size.append(len(submitted))
+                self.assertEqual(len(futures), 6)
+            chosen = next(iter(futures))
+            chosen.set_result(TIP_PREFIX + "2")
+            return {chosen}, set(futures) - {chosen}
+
+        effective = plan_check.effective_batch_cap(len(deps), 4, 6, readings)
+        self.assertEqual(effective, 6)
+        with patch.object(plan_check, "wait", side_effect=finish_one):
+            pool = Mock()
+            pool.submit.side_effect = fake_submit
+            self.assertTrue(
+                plan_check.drive_dependency_batch(pool, worker, entries, deps, effective, history, "direct-six")
+            )
+        self.assertEqual(first_wave_size, [6])
+
+        # End-to-end through run_task_specs with real ThreadPoolExecutor + Barrier(6):
+        # all 6 workers MUST start concurrently before the first finishes (fails if cap stays 4).
+        self._write_cloud_env(safe_cloud_cap=6, lane_status="live", quota_pct=80.0)
+        spec_paths = [self._write_spec(f"r{i}", f"file_{i}.py") for i in range(1, 7)]
+        barrier = threading.Barrier(6, timeout=5)
+        lock = threading.Lock()
+        started_before_first_finish = [0]
+        finished_count = [0]
+        pool_sizes: List[int] = []
+        observed_caps: List[int] = []
+
+        def tracked_pool_factory(*, max_workers: int) -> ThreadPoolExecutor:
+            pool_sizes.append(max_workers)
+            return ThreadPoolExecutor(max_workers=max_workers)
+
+        real_drive = plan_check.drive_dependency_batch
+
+        def tracked_drive(pool: Any, worker_fn: Any, ents: Any, dp: Any, cap: int, hist: Any, b: str) -> bool:
+            observed_caps.append(cap)
+            return real_drive(pool, worker_fn, ents, dp, cap, hist, b)
+
+        def concurrent_run_task(args: Any, _argv: Any, batch: bool = False) -> str:
+            self.assertTrue(batch)
+            with lock:
+                if finished_count[0] == 0:
+                    started_before_first_finish[0] += 1
+            # Blocks until all 6 workers have started concurrently before any worker returns.
+            barrier.wait()
+            with lock:
+                finished_count[0] += 1
+            return TIP_PREFIX + "3"
+
+        ns = self._namespace(spec_paths, run_id="cap6")
+        with patch.object(dispatch, "batch_worker_cap", return_value=4), \
+                patch.object(plan_check, "drive_dependency_batch", side_effect=tracked_drive), \
+                redirect_stdout(io.StringIO()):
+            ok = plan_check.run_task_specs(
+                ns,
+                ["--repo", REPO_KEY, "--data-level", "normal"],
+                ("normal", "local_only", "phi"),
+                self.driver,
+                concurrent_run_task,
+                tracked_pool_factory,
+                Mock(),
+            )
+        self.assertTrue(ok)
+        self.assertEqual(pool_sizes, [6])
+        self.assertEqual(observed_caps, [6])
+        self.assertEqual(started_before_first_finish[0], 6)
+        self.assertEqual(finished_count[0], 6)
+
+    # --- Acceptance 2 ---
+
+    def test_2_low_quota_unhealthy_plane_or_no_readings_keeps_cap_at_four(self) -> None:
+        # Pure function cases that must all keep cap at 4.
+        non_qualifying = (
+            ("quota_40", [_cloud_reading(quota_remaining_pct=40)]),
+            ("quota_49_9", [_cloud_reading(quota_remaining_pct=49.9)]),
+            ("unhealthy_80", [_cloud_reading(healthy=False, quota_remaining_pct=80)]),
+            ("unhealthy_none_quota", [_cloud_reading(healthy=False, quota_remaining_pct=None)]),
+            ("host_cpu_cloud", [_cloud_reading(zero_host_cpu=False, quota_remaining_pct=80)]),
+            ("non_cloud_plane", [_cloud_reading(name="remote-a", plane="remote", zero_host_cpu=False, quota_remaining_pct=None)]),
+            ("no_readings_none", None),
+            ("no_readings_empty", []),
+            ("missing_quota", [_cloud_reading(quota_remaining_pct=...)]),
+            ("nan_quota", [_cloud_reading(quota_remaining_pct=float("nan"))]),
+            ("malformed_readings", "not-a-list"),
+        )
+        for label, readings in non_qualifying:
+            with self.subTest(case=label):
+                self.assertEqual(plan_check.effective_batch_cap(6, 4, 6, readings), 4)
+
+        self.assertEqual(
+            plan_check.effective_batch_cap(6, 4, None, [_cloud_reading(quota_remaining_pct=80)]),
+            4,
+        )
+
+        # End-to-end through run_task_specs for quota 40%, unhealthy plane, and no readings.
+        spec_paths = [self._write_spec(f"q{i}", f"qfile_{i}.py") for i in range(1, 7)]
+        e2e_cases = (
+            ("quota_40", "live", 40.0, True),
+            ("unhealthy_plane", "stopped", 80.0, True),
+            ("no_readings", "live", None, False),
+        )
+        for idx, (label, lane_status, quota_pct, write_readings) in enumerate(e2e_cases, 1):
+            with self.subTest(e2e=label):
+                self._reset_state()
+                self._write_cloud_env(
+                    safe_cloud_cap=6,
+                    lane_status=lane_status,
+                    quota_pct=quota_pct,
+                    write_readings=write_readings,
+                )
+                ok, pool_sizes, drive_caps, first_wave = self._run_with_controlled_pool(
+                    spec_paths, active_cap=4, run_id=f"stay4-{idx}"
+                )
+                self.assertTrue(ok)
+                self.assertEqual(pool_sizes, [4])
+                self.assertEqual(drive_caps, [4])
+                self.assertEqual(first_wave, [4])
+
+    # --- Acceptance 3 ---
+
+    def test_3_ready_roots_below_active_cap_leaves_cap_unchanged(self) -> None:
+        readings = [_cloud_reading(name="claude_cloud", quota_remaining_pct=80)]
+        for ready_roots in (0, 1, 2, 3, 4):
+            with self.subTest(ready_roots=ready_roots):
+                self.assertEqual(plan_check.effective_batch_cap(ready_roots, 4, 6, readings), 4)
+
+        # End-to-end: 3 ready roots + 1 dependent child with active cap 4, safe cap 6, healthy 80%.
+        self._write_cloud_env(safe_cloud_cap=6, lane_status="live", quota_pct=80.0)
+        r1 = self._write_spec("sub-r1", "sub_1.py", owned_interfaces=["api.sub1"])
+        r2 = self._write_spec("sub-r2", "sub_2.py")
+        r3 = self._write_spec("sub-r3", "sub_3.py")
+        c1 = self._write_spec(
+            "sub-c1",
+            "sub_c1.py",
+            imports=["api.sub1"],
+            depends_on=[{"id": "sub-r1", "evidence": {"kind": "interface", "ref": "api.sub1"}}],
+        )
+        ok, pool_sizes, drive_caps, first_wave = self._run_with_controlled_pool(
+            [r1, r2, r3, c1], active_cap=4, run_id="belowcap"
+        )
+        self.assertTrue(ok)
+        self.assertEqual(drive_caps, [4])
+        self.assertEqual(pool_sizes, [4])
+        self.assertEqual(first_wave, [3])
+
+    # --- Acceptance 4 ---
+
+    def test_4_safe_cap_below_active_cap_never_lowers_cap(self) -> None:
+        readings = [_cloud_reading(name="claude_cloud", quota_remaining_pct=80)]
+        for safe_cap in (0, 1, 2, 3, 4):
+            with self.subTest(safe_cap=safe_cap):
+                self.assertEqual(plan_check.effective_batch_cap(6, 4, safe_cap, readings), 4)
+
+        # End-to-end: 6 ready roots, active cap 4, safe cap 2, healthy claude_cloud at 80% -> cap stays 4.
+        self._write_cloud_env(safe_cloud_cap=2, lane_status="live", quota_pct=80.0)
+        spec_paths = [self._write_spec(f"lowsafe-{i}", f"lowsafe_{i}.py") for i in range(1, 7)]
+        ok, pool_sizes, drive_caps, first_wave = self._run_with_controlled_pool(
+            spec_paths, active_cap=4, run_id="lowsafe"
+        )
+        self.assertTrue(ok)
+        self.assertEqual(pool_sizes, [4])
+        self.assertEqual(drive_caps, [4])
+        self.assertEqual(first_wave, [4])
+
+    # --- Acceptance 5 ---
+
+    def test_5_existing_batch_behaviour_and_outputs_unchanged_when_cap_returns_active_cap(self) -> None:
+        # DAG with 2 roots (one succeeds, one fails) and 2 children (one runs on parent tip, one skipped).
+        root_ok = self._write_spec("dag-ok", "dag_ok.py", owned_interfaces=["api.ok"])
+        root_fail = self._write_spec("dag-fail", "dag_fail.py", owned_interfaces=["api.fail"])
+        child_ok = self._write_spec(
+            "dag-child-ok",
+            "dag_child_ok.py",
+            imports=["api.ok"],
+            depends_on=[{"id": "dag-ok", "evidence": {"kind": "interface", "ref": "api.ok"}}],
+        )
+        child_skip = self._write_spec(
+            "dag-child-skip",
+            "dag_child_skip.py",
+            imports=["api.fail"],
+            depends_on=[{"id": "dag-fail", "evidence": {"kind": "interface", "ref": "api.fail"}}],
+        )
+        spec_paths = [root_ok, root_fail, child_ok, child_skip]
+
+        def execute_scenario(
+            *,
+            setup_readings: Optional[float],
+            bypass_cap_fn: bool,
+        ) -> Dict[str, Any]:
+            self._reset_state()
+            if setup_readings is None:
+                # No lanes/limits/readings files at all (classic baseline state).
+                for cfg_name in ("lanes.json", "limits.json"):
+                    p = self.cfg_dir / cfg_name
+                    if p.exists():
+                        p.unlink()
+            else:
+                self._write_cloud_env(safe_cloud_cap=6, lane_status="live", quota_pct=setup_readings)
+
+            recorded_calls: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+            pool_sizes: List[int] = []
+            drive_caps: List[int] = []
+
+            class DeterministicPool:
+                def __init__(self, *, max_workers: int) -> None:
+                    pool_sizes.append(max_workers)
+
+                def __enter__(self) -> "DeterministicPool":
+                    return self
+
+                def __exit__(self, *_exc: Any) -> None:
+                    return None
+
+                def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Future:
+                    fut: Future = Future()
+                    fut._work = (fn, args, kwargs)  # type: ignore[attr-defined]
+                    return fut
+
+            def deterministic_wait(futures: Any, *, return_when: Any) -> Tuple[set, set]:
+                self.assertEqual(return_when, FIRST_COMPLETED)
+                fut_list = list(futures)
+                chosen = fut_list[0]
+                fn, args, kwargs = chosen._work  # type: ignore[attr-defined]
+                chosen.set_result(fn(*args, **kwargs))
+                return {chosen}, set(fut_list[1:])
+
+            def fake_run_task(args: Any, raw_argv: List[str], batch: bool = False) -> Any:
+                self.assertTrue(batch)
+                cmd_base = raw_argv[raw_argv.index("--base-sha") + 1] if "--base-sha" in raw_argv else None
+                recorded_calls[args.title] = (args.base_sha, cmd_base)
+                if args.title == "Task dag-fail":
+                    return False
+                return TIP_PREFIX + "9"
+
+            real_drive = plan_check.drive_dependency_batch
+
+            def spy_drive(pool: Any, worker_fn: Any, ents: Any, dp: Any, cap: int, hist: Any, b: str) -> bool:
+                drive_caps.append(cap)
+                return real_drive(pool, worker_fn, ents, dp, cap, hist, b)
+
+            stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+            ns = self._namespace(spec_paths, run_id="unchanged")
+            cap_patch = (
+                patch.object(plan_check, "effective_batch_cap", side_effect=lambda _r, active, _s, _p=None: active)
+                if bypass_cap_fn
+                else patch.object(plan_check, "effective_batch_cap", wraps=plan_check.effective_batch_cap)
+            )
+            with patch.object(dispatch, "batch_worker_cap", return_value=4), \
+                    patch.object(plan_check, "drive_dependency_batch", side_effect=spy_drive), \
+                    patch.object(plan_check, "wait", side_effect=deterministic_wait), \
+                    cap_patch, \
+                    redirect_stdout(stdout_buf), \
+                    redirect_stderr(stderr_buf):
+                ok = plan_check.run_task_specs(
+                    ns,
+                    ["--repo", REPO_KEY, "--data-level", "normal"],
+                    ("normal", "local_only", "phi"),
+                    self.driver,
+                    fake_run_task,
+                    DeterministicPool,
+                    Mock(),
+                )
+            events = ledger.Ledger(str(self.state_dir)).read_events()
+            metadata = json.loads((self.state_dir / "run-metadata.json").read_text(encoding="utf-8"))
+            state_files = sorted(p.name for p in self.state_dir.iterdir())
+            return {
+                "ok": ok,
+                "pool_sizes": pool_sizes,
+                "drive_caps": drive_caps,
+                "recorded_calls": recorded_calls,
+                "stdout": stdout_buf.getvalue(),
+                "stderr": stderr_buf.getvalue(),
+                "events": events,
+                "metadata": metadata,
+                "state_files": state_files,
+            }
+
+        baseline = execute_scenario(setup_readings=None, bypass_cap_fn=True)
+        no_readings = execute_scenario(setup_readings=None, bypass_cap_fn=False)
+        low_quota = execute_scenario(setup_readings=40.0, bypass_cap_fn=False)
+
+        # Behaviour and outputs with no readings match baseline identically (including state files).
+        self.assertEqual(no_readings, baseline)
+        # Behaviour and outputs with non-qualifying readings (40%) match baseline on every runtime output.
+        for key in ("ok", "pool_sizes", "drive_caps", "recorded_calls", "stdout", "stderr", "events", "metadata"):
+            self.assertEqual(low_quota[key], baseline[key], key)
+
+        # Sanity-check the actual batch behaviour recorded.
+        self.assertFalse(baseline["ok"])
+        self.assertEqual(baseline["pool_sizes"], [4])
+        self.assertEqual(baseline["drive_caps"], [4])
+        self.assertEqual(
+            baseline["recorded_calls"]["Task dag-child-ok"],
+            (TIP_PREFIX + "9", TIP_PREFIX + "9"),
+        )
+        self.assertNotIn("Task dag-child-skip", baseline["recorded_calls"])
+        self.assertIn("skipped 'dag-child-skip'", baseline["stderr"])
+        self.assertEqual(
+            baseline["metadata"]["node_dependency_edges"],
+            {
+                "unchanged-3-impl": ["unchanged-1-impl"],
+                "unchanged-4-impl": ["unchanged-2-impl"],
+            },
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
