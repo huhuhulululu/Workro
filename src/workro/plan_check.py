@@ -314,9 +314,103 @@ def _imported_source_paths(tree: ast.AST, test: Path) -> Set[str]:
     return sources
 
 
+def _bin_script_workro_sources(script: Path) -> Set[str]:
+    """Statically map a bin script's direct absolute workro imports to source paths; unreadable scripts add nothing."""
+    try:
+        with tokenize.open(script) as script_file:
+            tree = ast.parse(script_file.read())
+    except (OSError, SyntaxError, UnicodeError, ValueError, RecursionError, LookupError):
+        return set()
+    filtered = ast.Module(body=[], type_ignores=[])
+    for entry in ast.walk(tree):
+        if isinstance(entry, ast.Import):
+            aliases = [a for a in entry.names if a.name == "workro" or a.name.startswith("workro.")]
+            if aliases:
+                filtered.body.append(ast.Import(names=aliases))
+        elif isinstance(entry, ast.ImportFrom) and not entry.level:
+            module = entry.module or ""
+            if module == "workro" or module.startswith("workro."):
+                filtered.body.append(ast.ImportFrom(module=module, names=entry.names, level=0))
+    if not filtered.body:
+        return set()
+    return _imported_source_paths(filtered, Path("bin"))
+
+
+def _checkout_bin_scripts(checkout: Path) -> Dict[str, Path]:
+    """Map 'bin/...' relative paths of regular files inside checkout/bin to their paths."""
+    scripts: Dict[str, Path] = {}
+    bin_dir = checkout / "bin"
+    try:
+        if not bin_dir.is_dir() or not bin_dir.resolve().is_relative_to(checkout):
+            return scripts
+        candidates = sorted(bin_dir.rglob("*"))
+    except (OSError, RuntimeError):
+        return scripts
+    for path in candidates:
+        try:
+            if not path.is_file() or not path.resolve().is_relative_to(checkout):
+                continue
+        except (OSError, RuntimeError):
+            continue
+        scripts[path.relative_to(checkout).as_posix()] = path
+    return scripts
+
+
+_BIN_PATH_RE = re.compile(r"(?<![\w.-])bin(?:/[\w.-]+)+")
+
+
+def _referenced_bin_scripts(tree: ast.AST, scripts: Mapping[str, Path]) -> Set[str]:
+    """Return bin script paths a test names by path: 'bin/x' strings or adjacent 'bin', 'x' path parts."""
+    found: Set[str] = set()
+
+    def match_text(text: str) -> None:
+        for hit in _BIN_PATH_RE.finditer(text):
+            parts = hit.group(0).split("/")
+            for end in range(2, len(parts) + 1):
+                candidate = "/".join(parts[:end])
+                if candidate in scripts:
+                    found.add(candidate)
+
+    def match_parts(operands: Sequence[ast.AST]) -> None:
+        for start, operand in enumerate(operands):
+            if not (isinstance(operand, ast.Constant) and operand.value == "bin"):
+                continue
+            joined = "bin"
+            for following in operands[start + 1:]:
+                if not (isinstance(following, ast.Constant) and type(following.value) is str):
+                    break
+                joined = f"{joined}/{following.value.strip('/')}"
+                if joined in scripts:
+                    found.add(joined)
+
+    def flatten_div(node: ast.AST) -> List[ast.AST]:
+        operands: List[ast.AST] = []
+        while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            operands.append(node.right)
+            node = node.left
+        operands.append(node)
+        operands.reverse()
+        return operands
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and type(node.value) is str and "bin/" in node.value:
+            match_text(node.value)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            match_parts(flatten_div(node))
+        elif isinstance(node, ast.Call):
+            match_parts(node.args)
+    return found
+
+
 def _checkout_test_imports(checkout: Path) -> Dict[str, Set[str]]:
-    """Index Python tests within the supplied checkout without importing them."""
+    """Index Python tests within the supplied checkout without importing them.
+
+    A test that names a script under bin/ by path also counts that script's direct
+    workro imports (parsed statically, no transitive closure) as its sources.
+    """
     imports: Dict[str, Set[str]] = {}
+    scripts = _checkout_bin_scripts(checkout)
+    script_sources: Dict[str, Set[str]] = {}
     tests_dir = checkout / "tests"
     if tests_dir.is_symlink():
         try:
@@ -337,7 +431,13 @@ def _checkout_test_imports(checkout: Path) -> Dict[str, Set[str]]:
                 tree = ast.parse(test_file.read())
         except (OSError, SyntaxError, UnicodeError, ValueError, RecursionError):
             continue
-        imports[relative.as_posix()] = _imported_source_paths(tree, relative)
+        sources = _imported_source_paths(tree, relative)
+        if scripts:
+            for script in sorted(_referenced_bin_scripts(tree, scripts)):
+                if script not in script_sources:
+                    script_sources[script] = _bin_script_workro_sources(scripts[script])
+                sources |= script_sources[script]
+        imports[relative.as_posix()] = sources
     return imports
 
 
