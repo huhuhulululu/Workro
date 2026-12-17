@@ -1069,5 +1069,21 @@ raise SystemExit(1)
             self.assertNotIn("runs", meta)
 
 
+
+class PinTaskBaseTests(unittest.TestCase):
+    def test_full_sha_is_recorded_and_short_ref_is_resolved(self) -> None:
+        recorded, resolved = [], "c" * 40
+        fail = lambda msg: (_ for _ in ()).throw(SystemExit(msg))
+        plan_check.pin_task_base(recorded.append, "a" * 40, lambda: self.fail("resolved a full SHA"), fail)
+        plan_check.pin_task_base(recorded.append, "main", lambda: resolved, fail)
+        self.assertEqual(recorded, ["a" * 40, resolved])
+        with self.assertRaisesRegex(SystemExit, "invalid base_sha"):
+            plan_check.pin_task_base(recorded.append, "--upload-pack=x", lambda: resolved, fail)
+
+        def refuse(_sha):
+            raise ValueError("task base requires a full commit SHA")
+        with self.assertRaisesRegex(SystemExit, "record task base"):
+            plan_check.pin_task_base(refuse, "b" * 40, lambda: resolved, fail)
+
 if __name__ == "__main__":
     unittest.main()
