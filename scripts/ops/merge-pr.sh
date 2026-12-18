@@ -10,7 +10,11 @@
 #   and zero unresolved review threads (<= 100 total). Then squash-merges with --match-head-commit.
 #   Reuses repo/SHA validation, sanitized git execution, GitHub REST API wrapper, and PR base validation
 #   from scripts/lib/deploy_gate.py.
+#   Every gh call targets the verified host github.com: GH_HOST is pinned for the checks and the
+#   merge, the API calls pass --hostname github.com, and the merge names -R github.com/<owner/name>.
 set -u
+
+VERIFIED_GH_HOST=github.com
 
 if [ -z "${WORKRO_OPS_REPO:-}" ]; then
   echo "merge-pr: missing required environment variable WORKRO_OPS_REPO" >&2
@@ -43,7 +47,7 @@ if [ -L "$DEPLOY_GATE_PY" ] || [ ! -f "$DEPLOY_GATE_PY" ] || [ ! -r "$DEPLOY_GAT
   exit 9
 fi
 
-python3 -I -B - "$DEPLOY_GATE_PY" "$R" "$E" "$N" "$H" "$G" <<'PY' || exit $?
+GH_HOST="$VERIFIED_GH_HOST" python3 -I -B - "$DEPLOY_GATE_PY" "$R" "$E" "$N" "$H" "$G" <<'PY' || exit $?
 import importlib.util
 import json
 import re
@@ -210,4 +214,4 @@ if unresolved != 0:
 print(f"merge-pr: PR {pr_num} head {head}, threads {total}, unresolved 0")
 PY
 
-gh pr merge "$N" -R "$R" --squash --match-head-commit "$H"
+GH_HOST="$VERIFIED_GH_HOST" gh pr merge "$N" -R "$VERIFIED_GH_HOST/$R" --squash --match-head-commit "$H"

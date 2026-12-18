@@ -7,7 +7,7 @@ Required env:
 Lists every assertion line in tests/ at <base-sha> that names one of <term>
 (changed functions, flags, reason strings), plus assertEqual/assertNotIn/assertIn/
 assertIsNone/assertIsNotNone lines in any test function that references one of them.
-Writes <out>; launch scripts use launch-guard.sh to require that <out> exists,
+Tracked names are read with -z (no git path quoting). Writes <out>; launch scripts use launch-guard.sh to require that <out> exists,
 is non-empty, and is newer than the spec file.
 """
 
@@ -43,14 +43,14 @@ def main(argv=None) -> int:
 
     try:
         files_out = subprocess.check_output(
-            ["git", "-C", engine, "ls-tree", "-r", "--name-only", base, "tests/"],
+            ["git", "-c", "core.quotepath=off", "-C", engine, "ls-tree", "-r", "-z", "--name-only", base, "tests/"],
             env=git_env,
-            text=True,
         )
     except (OSError, subprocess.CalledProcessError) as exc:
         sys.stderr.write(f"premise-scan: git ls-tree failed: {exc}\n")
         return 1
-    files = [line for line in files_out.splitlines() if line.strip()]
+    # -z output is NUL-separated and never path-quoted, so non-ASCII names survive intact.
+    files = [name.decode("utf-8", "surrogateescape") for name in files_out.split(b"\0") if name]
 
     hits = []
     for rel_path in files:
@@ -58,11 +58,9 @@ def main(argv=None) -> int:
             continue
         try:
             src = subprocess.check_output(
-                ["git", "-C", engine, "show", f"{base}:{rel_path}"],
+                ["git", "-C", engine, "show", f"{base}:{rel_path}".encode("utf-8", "surrogateescape")],
                 env=git_env,
-                text=True,
-                errors="replace",
-            ).splitlines()
+            ).decode("utf-8", "replace").splitlines()
         except (OSError, subprocess.CalledProcessError) as exc:
             sys.stderr.write(f"premise-scan: git show failed for {rel_path}: {exc}\n")
             return 1
@@ -79,7 +77,7 @@ def main(argv=None) -> int:
             ):
                 hits.append(f"{rel_path}:{lineno}:{func}: {line.strip()[:200]}")
 
-    with open(out_path, "w", encoding="utf-8") as fh:
+    with open(out_path, "w", encoding="utf-8", errors="replace") as fh:
         fh.write(f"base={base} terms={' '.join(terms)}\n" + "\n".join(hits) + "\n")
     print(f"{len(hits)} assertion lines -> {out_path}")
     return 0

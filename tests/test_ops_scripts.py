@@ -106,7 +106,7 @@ class OpsScriptsSmokeTests(unittest.TestCase):
         _git(self.root, "clone", "-q", str(origin), str(clone), home=self.home)
         return origin, clone, base_sha, head_sha
 
-    def test_o1_merge_pr_gate_record_and_match_head(self) -> None:
+    def _merge_fixture(self) -> tuple:
         _, engine, _, head_sha = self._make_origin_and_clone()
         _git(engine, "fetch", "-q", "origin", "main", head_sha, home=self.home)
         merge_tree = _git(engine, "merge-tree", "--write-tree", "origin/main", head_sha, home=self.home).splitlines()[0]
@@ -125,6 +125,9 @@ import sys
 args = sys.argv[1:]
 with open(os.environ["FAKE_GH_CALLS"], "a", encoding="utf-8") as fh:
     fh.write(json.dumps(args) + "\\n")
+if os.environ.get("FAKE_GH_ENV_LOG"):
+    with open(os.environ["FAKE_GH_ENV_LOG"], "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"argv": args, "gh_host": os.environ.get("GH_HOST")}}) + "\\n")
 
 if args[:2] == ["pr", "merge"]:
     sys.exit(0)
@@ -164,6 +167,62 @@ sys.exit(1)
             FAKE_PR_HEAD=head_sha,
             FAKE_THREADS_RESOLVED="yes",
         )
+        return env, calls_log, head_sha, merge_tree
+
+    def _install_suite_fakes(self) -> None:
+        remote_bin = self.root / "remote-bin"
+        remote_bin.mkdir()
+        _write_executable(
+            remote_bin / "timeout",
+            "#!/usr/bin/env bash\nshift\nexec \"$@\"\n",
+        )
+        _write_executable(
+            remote_bin / "uv",
+            f"""#!{sys.executable}
+import sys
+args = sys.argv[1:]
+if "tests/test_workro_run.py" in args:
+    print("3 passed in 0.12s")
+else:
+    print("18 passed in 0.45s")
+""",
+        )
+
+        fake_ssh = self.fake_bin / "ssh"
+        _write_executable(
+            fake_ssh,
+            f"""#!{sys.executable}
+import os
+import subprocess
+import sys
+
+args = sys.argv[1:]
+if os.environ["WORKRO_OPS_HOST"] not in args:
+    sys.stderr.write("missing host\\n")
+    sys.exit(2)
+remote_cmd = args[-1]
+if "/proc/loadavg" in remote_cmd:
+    with open(os.environ["FAKE_SSH_LOG"], "a", encoding="utf-8") as fh:
+        fh.write("LOAD_CMD: " + remote_cmd + "\\n")
+    print(os.environ.get("FAKE_LOAD", "0.40"))
+    print("0")
+    print("0")
+    sys.exit(0)
+if remote_cmd == "bash -s":
+    script = sys.stdin.read()
+    with open(os.environ["FAKE_SSH_LOG"], "a", encoding="utf-8") as fh:
+        fh.write("SUITE_SCRIPT:\\n" + script + "\\n")
+    env = os.environ.copy()
+    env["PATH"] = os.environ["FAKE_REMOTE_BIN"] + os.pathsep + env["PATH"]
+    cp = subprocess.run(["bash", "-s"], input=script, env=env, text=True, cwd=os.environ.get("FAKE_REMOTE_CWD") or None)
+    sys.exit(cp.returncode)
+sys.stderr.write("unexpected ssh command: " + remote_cmd + "\\n")
+sys.exit(1)
+""",
+        )
+
+    def test_o1_merge_pr_gate_record_and_match_head(self) -> None:
+        env, calls_log, head_sha, merge_tree = self._merge_fixture()
 
         bad_tree = self.root / "bad-tree.gate"
         bad_tree.write_text(
@@ -284,6 +343,40 @@ sys.exit(1)
         idx = merge_calls[0].index("--match-head-commit")
         self.assertEqual(merge_calls[0][idx + 1], head_sha)
 
+    def test_o7_merge_pr_pins_verified_host_for_every_gh_call(self) -> None:
+        env, calls_log, head_sha, merge_tree = self._merge_fixture()
+        env_log = self.root / "gh-env.jsonl"
+        env = dict(env, GH_HOST="alt-gh.invalid", FAKE_GH_ENV_LOG=str(env_log))
+        gate = self.root / "o7.gate"
+        gate.write_text(
+            "\n".join([merge_tree, "suite_jobs=2", "10 passed in 1.00s", "2 passed in 0.20s", "leak=0", "suite_seconds=5"])
+            + "\n",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head_sha, str(gate)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        records = [json.loads(line) for line in env_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertGreaterEqual(len(records), 3, records)
+        for rec in records:
+            with self.subTest(argv=rec["argv"]):
+                self.assertEqual(rec["gh_host"], "github.com")
+                self.assertNotIn("alt-gh.invalid", " ".join(rec["argv"]))
+        api_calls = [rec["argv"] for rec in records if rec["argv"][:1] == ["api"]]
+        self.assertTrue(api_calls)
+        for argv in api_calls:
+            idx = argv.index("--hostname")
+            self.assertEqual(argv[idx + 1], "github.com")
+        merges = [rec["argv"] for rec in records if rec["argv"][:2] == ["pr", "merge"]]
+        self.assertEqual(len(merges), 1, records)
+        merge_argv = merges[0]
+        self.assertEqual(merge_argv[merge_argv.index("-R") + 1], "github.com/" + SYNTH_REPO)
+        self.assertEqual(merge_argv[merge_argv.index("--match-head-commit") + 1], head_sha)
+
     def test_o2_load_gate_refuse_and_ok(self) -> None:
         wt_dir = self.root / "remote-worktrees"
         ssh_log = self.root / "load-gate-ssh.log"
@@ -377,63 +470,49 @@ print(os.environ.get("FAKE_WRITERS", "0"))
         self.assertTrue(any("compute_gate_token" in line for line in lines[1:]))
         self.assertFalse(any("test_unrelated" in line for line in lines[1:]))
 
+    def test_o8_premise_scan_lists_non_ascii_file_names(self) -> None:
+        repo = self.root / "scan-repo-utf8"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main", home=self.home)
+        tests_dir = repo / "tests"
+        tests_dir.mkdir()
+        (tests_dir / "test_caf\u00e9.py").write_text(
+            "\n".join([
+                "import unittest",
+                "",
+                "class CafeTests(unittest.TestCase):",
+                "    def test_cafe_term(self):",
+                "        self.assertTrue(brew_token_flag)",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        _git(repo, "add", "-A", home=self.home)
+        _git(repo, "commit", "-q", "-m", "add cafe test", home=self.home)
+        base_sha = _git(repo, "rev-parse", "HEAD", home=self.home)
+
+        out_file = self.root / "premise-utf8.txt"
+        res = subprocess.run(
+            [sys.executable, "-B", str(PREMISE_SCAN), base_sha, str(out_file), "brew_token_flag"],
+            env=self._base_env(WORKRO_OPS_ENGINE=str(repo)),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        lines = [line for line in out_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertIn(
+            "tests/test_caf\u00e9.py:5:test_cafe_term: self.assertTrue(brew_token_flag)",
+            lines[1:],
+            lines,
+        )
+
     def test_o4_suite2_writes_record_lines_in_fixed_order(self) -> None:
         _, remote_repo, base_sha, head_sha = self._make_origin_and_clone()
+        self._install_suite_fakes()
         expected_tree = _git(remote_repo, "merge-tree", "--write-tree", base_sha, head_sha, home=self.home).splitlines()[0]
-
-        remote_bin = self.root / "remote-bin"
-        remote_bin.mkdir()
-        _write_executable(
-            remote_bin / "timeout",
-            "#!/usr/bin/env bash\nshift\nexec \"$@\"\n",
-        )
-        _write_executable(
-            remote_bin / "uv",
-            f"""#!{sys.executable}
-import sys
-args = sys.argv[1:]
-if "tests/test_workro_run.py" in args:
-    print("3 passed in 0.12s")
-else:
-    print("18 passed in 0.45s")
-""",
-        )
 
         wt_dir = self.root / "suite-worktrees"
         ssh_log = self.root / "suite-ssh.log"
-        fake_ssh = self.fake_bin / "ssh"
-        _write_executable(
-            fake_ssh,
-            f"""#!{sys.executable}
-import os
-import subprocess
-import sys
-
-args = sys.argv[1:]
-if os.environ["WORKRO_OPS_HOST"] not in args:
-    sys.stderr.write("missing host\\n")
-    sys.exit(2)
-remote_cmd = args[-1]
-if "/proc/loadavg" in remote_cmd:
-    with open(os.environ["FAKE_SSH_LOG"], "a", encoding="utf-8") as fh:
-        fh.write("LOAD_CMD: " + remote_cmd + "\\n")
-    print(os.environ.get("FAKE_LOAD", "0.40"))
-    print("0")
-    print("0")
-    sys.exit(0)
-if remote_cmd == "bash -s":
-    script = sys.stdin.read()
-    with open(os.environ["FAKE_SSH_LOG"], "a", encoding="utf-8") as fh:
-        fh.write("SUITE_SCRIPT:\\n" + script + "\\n")
-    env = os.environ.copy()
-    env["PATH"] = os.environ["FAKE_REMOTE_BIN"] + os.pathsep + env["PATH"]
-    cp = subprocess.run(["bash", "-s"], input=script, env=env, text=True)
-    sys.exit(cp.returncode)
-sys.stderr.write("unexpected ssh command: " + remote_cmd + "\\n")
-sys.exit(1)
-""",
-        )
-
+        remote_bin = self.root / "remote-bin"
         out_file = self.root / "suite-record.txt"
         env = self._base_env(
             WORKRO_OPS_HOST=SYNTH_HOST,
@@ -465,6 +544,38 @@ sys.exit(1)
         self.assertRegex(lines[3], r"^\d+ passed\b")
         self.assertEqual(lines[4], "leak=0")
         self.assertRegex(lines[5], r"^suite_seconds=\d+$")
+
+    def test_o9_suite2_cleanup_removes_worktree_registration_with_relative_repo(self) -> None:
+        _, remote_repo, base_sha, head_sha = self._make_origin_and_clone()
+        self._install_suite_fakes()
+        wt_dir = self.root / "suite-worktrees-rel"
+        out_file = self.root / "suite-record-rel.txt"
+        env = self._base_env(
+            WORKRO_OPS_HOST=SYNTH_HOST,
+            WORKRO_OPS_DIR=str(OPS_DIR),
+            WORKRO_OPS_REMOTE_REPO=remote_repo.name,
+            WORKRO_OPS_WORKTREE_DIR=str(wt_dir),
+            WORKRO_SUITE_JOBS="2",
+            FAKE_REMOTE_BIN=str(self.root / "remote-bin"),
+            FAKE_SSH_LOG=str(self.root / "suite-ssh-rel.log"),
+            FAKE_REMOTE_CWD=str(remote_repo.parent),
+            FAKE_LOAD="0.40",
+        )
+        res = subprocess.run(
+            ["bash", str(SUITE2), str(out_file), base_sha, head_sha],
+            env=env,
+            capture_output=True,
+            text=True,
+            cwd=str(self.home),
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr + "\n" + out_file.read_text(encoding="utf-8"))
+        lines = [line.strip() for line in out_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(lines[4], "leak=0", lines)
+
+        porcelain = _git(remote_repo, "worktree", "list", "--porcelain", home=self.home)
+        entries = [line for line in porcelain.splitlines() if line.startswith("worktree ")]
+        self.assertEqual(entries, ["worktree " + str(remote_repo)], porcelain)
+        self.assertEqual(list(wt_dir.iterdir()) if wt_dir.exists() else [], [])
 
     def test_o5_launch_guard_missing_empty_older_and_newer(self) -> None:
         spec = self.root / "spec.md"

@@ -10,6 +10,8 @@
 #   Merges <head...> onto <base> in a detached worktree on the remote host, runs the full
 #   suite and leak scan, and writes the gate record lines to <out> in fixed order:
 #   tree SHA, suite_jobs, pytest passed lines, leak=<rc>, suite_seconds=<sec>.
+#   The remote repo path is resolved to an absolute path before any cd, and cleanup removes
+#   both the temporary worktree directory and its git worktree registration.
 set -u
 
 if [ -z "${WORKRO_OPS_HOST:-}" ]; then
@@ -89,12 +91,12 @@ for _h in "$@"; do
 done
 
 ssh "$WORKRO_OPS_HOST" "bash -s" > "$OUT" 2>&1 <<EOF
-R=${Q_REMOTE_REPO}
+R=\$(cd -- ${Q_REMOTE_REPO} && pwd -P) || exit 1
 cd "\$R" && git fetch -q origin main 'refs/heads/workro/*:refs/remotes/origin/workro/*' || exit 1
 mkdir -p ${Q_WORKTREE_DIR} || exit 1
 T=\$(mktemp -d ${Q_WORKTREE_DIR}/wr-p1.XXXX) || exit 1
 T=\$(cd "\$T" && pwd -P) || exit 1
-trap 'cd /; git -C "\$R" worktree remove --force "\$T" 2>/dev/null || rm -rf "\$T"' EXIT
+trap 'cd /; git -C "\$R" worktree remove --force "\$T" 2>/dev/null || { rm -rf "\$T"; git -C "\$R" worktree prune 2>/dev/null; }' EXIT
 git worktree add -q --detach "\$T" ${Q_BASE} || exit 1
 cd "\$T" || exit 1
 for h in${Q_HEADS}; do git -c user.name=Workro -c user.email=workro.invalid merge -q --no-edit "\$h" || echo "CONFLICT \$h"; done
