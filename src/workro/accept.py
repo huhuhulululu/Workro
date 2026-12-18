@@ -128,6 +128,10 @@ def accept_worker_result(
             model: Optional[str] = None,
             rev_results: Tuple[ReviewEvidenceResult, ...] = (),
             verify_res: Optional[VerifyResult] = None,
+            timed_out: Optional[bool] = None,
+            command: Optional[str] = None,
+            timeout_s: Optional[float] = None,
+            elapsed_s: Optional[float] = None,
         ) -> AcceptResult:
             ev = _record_reject(
                 ledger,
@@ -149,6 +153,10 @@ def accept_worker_result(
                 family=family,
                 model=model,
                 routing=routing,
+                timed_out=timed_out,
+                command=command,
+                timeout_s=timeout_s,
+                elapsed_s=elapsed_s,
             )
             return AcceptResult(
                 ok=False,
@@ -361,6 +369,11 @@ def accept_worker_result(
         )
         if pol_reason is not None or parsed_cmds is None:
             return _reject(pol_reason or "missing_repo_policy", pol_detail)
+        verify_timeout_s, to_reason, to_detail = _extract_verify_timeout_s(
+            repo_policy if repo_policy is not None else {}, expected_repo=norm_repo
+        )
+        if to_reason is not None:
+            return _reject(to_reason, to_detail)
 
         # Use ONE pinned detached snapshot checkout at pinned_tip strictly from the engine clean repo.
         if linked_snap_dir is not None and linked_clean_home is not None:
@@ -493,7 +506,7 @@ def accept_worker_result(
 
         # Gate 3: Run trusted policy verify_commands inside the pinned detached snapshot.
         verify = _execute_verify_commands_in_checkout(
-            snapshot_dir, clean_home, parsed_cmds, runner=runner, timeout_s=DEFAULT_VERIFY_TIMEOUT_S
+            snapshot_dir, clean_home, parsed_cmds, runner=runner, timeout_s=verify_timeout_s
         )
         if not verify.ok:
             reject_status = (
@@ -502,6 +515,14 @@ def accept_worker_result(
                 else ("rework" if verify.red_class == "test_red" else "rejected")
             )
             reject_reason = verify.red_class if verify.reason in VALID_RED_CLASSES else (verify.reason or "verify_failed")
+            timeout_kw: Dict[str, Any] = {}
+            if verify.timed_out:
+                timeout_kw = {
+                    "timed_out": True,
+                    "command": verify.failed_command,
+                    "timeout_s": verify.timeout_s,
+                    "elapsed_s": verify.elapsed_s,
+                }
             return _reject(
                 reject_reason,
                 verify.detail,
@@ -509,6 +530,7 @@ def accept_worker_result(
                 exit_code=verify.exit_code,
                 rev_results=tuple(review_results),
                 verify_res=verify,
+                **timeout_kw,
             )
 
         eff_rules_digest = _normalize_sha256(rules_digest)

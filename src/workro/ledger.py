@@ -122,6 +122,7 @@ _USAGE_SCHEMA = {"input_tokens": ("nonneg_int", None), "output_tokens": ("nonneg
 #   "enum:<set>"     : non-empty str in enum set
 #   "pos_int"        : strict int (not bool) >= 1
 #   "int"            : strict int (not bool)
+#   "pos_num"        : strict int|float (not bool), finite, > 0
 #   "nonneg_num"     : strict int|float (not bool), finite, >= 0
 #   "time"           : finite nonneg int|float (not bool) OR non-empty str
 #   "bool"           : strict bool
@@ -156,6 +157,10 @@ _FIELD_SCHEMAS = {
     "expires_at": ("time", None),
     "lease_until": ("time", None),
     "exit_code": ("int", None),
+    "timed_out": ("bool", None),
+    "command": ("str", None),
+    "timeout_s": ("pos_num", None),
+    "elapsed_s": ("nonneg_num", None),
     "pr": ("pos_int", None),
     "pr_number": ("pos_int", None),
     "commit": ("str", None),
@@ -321,6 +326,11 @@ def _validate_scalar(key, value, kind, param):
     if kind == "int":
         if not _is_strict_int(value):
             raise LedgerError(f"field {key!r} must be an int")
+        return
+
+    if kind == "pos_num":
+        if not _is_finite_number(value) or value <= 0:
+            raise LedgerError(f"field {key!r} must be a finite number > 0")
         return
 
     if kind == "nonneg_num":

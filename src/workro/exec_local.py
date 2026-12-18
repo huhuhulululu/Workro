@@ -794,6 +794,18 @@ def accept_remote_writer(
         cfg = load_local_exec_config(config_dir=config_dir)
     except ExecLocalError:
         return _no("scratch_unavailable")
+    eff_config_dir = resolve_config_dir(config_dir)
+    verify_timeout_s: Optional[float] = None
+    try:
+        accept_pol = read_config_object(eff_config_dir / "accept-policy.json")
+    except ConfigFileError as exc:
+        if exc.kind != "missing":
+            return _no("invalid_timeout")
+        accept_pol = None
+    if accept_pol is not None:
+        verify_timeout_s, to_reason, _ = _accept._extract_verify_timeout_s(accept_pol, expected_repo=repo_key)
+        if to_reason is not None:
+            return _no("invalid_timeout")
     repo_path = cfg.repos.get(repo_key)
     if not repo_path or not _is_valid_branch_name(branch):
         return _no("scratch_unavailable")
@@ -812,10 +824,26 @@ def accept_remote_writer(
             return _no("scratch_unavailable")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return _no("verify_timeout")
+            first_cmd = None
+            if verify_commands:
+                raw0 = verify_commands[0]
+                argv0, _, err0 = _accept._parse_policy_command(raw0)
+                if err0 is None and argv0 is not None:
+                    first_cmd = raw0.strip() if isinstance(raw0, str) else " ".join(argv0)
+            elapsed_s = round(max(0.0, float(timeout_s) - remaining), 3)
+            limit_s = verify_timeout_s if verify_timeout_s is not None else float(timeout_s)
+            return _done(_accept._remote_decision(
+                "verify_timeout",
+                base_sha=base,
+                tip_sha=tip,
+                command=first_cmd,
+                timeout_s=limit_s,
+                elapsed_s=elapsed_s,
+            ))
         # The verified review report digest (any risk tier) is compared exactly with the snapshot's own diff.
         res = _accept.guard_remote_snapshot(cwd, base_sha=base, tip_sha=tip, allowed_files=allowed_files, verify_commands=verify_commands,
-                                            env=_scratch_isolation_env(scratch_root, verify_home), timeout_s=remaining, git_cmd=cfg.git_cmd,
+                                            env=_scratch_isolation_env(scratch_root, verify_home), timeout_s=remaining,
+                                            verify_timeout_s=verify_timeout_s, git_cmd=cfg.git_cmd,
                                             recorded_diff_sha256=review_diff, recorded_by_driver=review_diff is not None,
                                             git_runner=_adapt_accept_runner(runner) if runner is not None else None)
     finally:

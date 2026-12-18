@@ -105,6 +105,8 @@ _GLOB_META_CHARS = frozenset({"*", "?", "["})
 DEFAULT_CMD_TIMEOUT_S = 120.0
 
 DEFAULT_VERIFY_TIMEOUT_S = 300.0
+MAX_VERIFY_TIMEOUT_S = 1800.0
+_RUNNER_TIMEOUT_ERR = "runner unavailable: command timed out"
 
 class _DuplicateJSONKeyError(ValueError):
     """Internal error raised when JSON contains duplicate object keys."""
@@ -188,6 +190,9 @@ class VerifyResult:
     failed_command: Optional[str] = None
     exit_code: Optional[int] = None
     commands_run: Tuple[str, ...] = ()
+    timed_out: bool = False
+    timeout_s: Optional[float] = None
+    elapsed_s: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return _result_dict(self)
@@ -305,7 +310,7 @@ def _invoke_runner(
     try:
         raw = fn([str(x) for x in argv], cwd=cwd, env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return None, "runner unavailable: command timed out"
+        return None, _RUNNER_TIMEOUT_ERR
     except OSError as exc:
         return None, f"runner unavailable: os error ({exc.__class__.__name__})"
     except Exception as exc:
@@ -400,6 +405,18 @@ def _is_valid_branch_name(val: Any) -> bool:
         return False
     return _BRANCH_BAD_RE.search(stripped) is None
 
+def validate_verify_timeout_s(raw: Any) -> Tuple[Optional[float], Optional[str]]:
+    """Validate verify_timeout_s: finite positive number <= MAX_VERIFY_TIMEOUT_S; never clamped."""
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, (int, float))
+        or not math.isfinite(raw)
+        or raw <= 0
+        or raw > MAX_VERIFY_TIMEOUT_S
+    ):
+        return None, f"verify_timeout_s must be a finite number in (0, {MAX_VERIFY_TIMEOUT_S:g}]"
+    return float(raw), None
+
 def _resolve_now_safe(now: Optional[float]) -> Tuple[Optional[float], Optional[str]]:
     if now is None:
         return time.time(), None
@@ -423,16 +440,24 @@ def _build_whitelisted_event(
     status: Optional[str] = None, exit_code: Optional[int] = None, pr_number: Optional[int] = None,
     attempt: Optional[int] = None, fence: Optional[int] = None, family: Optional[str] = None,
     model: Optional[str] = None, rules_digest: Optional[str] = None, routing: Optional[Mapping[str, Any]] = None,
+    timed_out: Optional[bool] = None, command: Optional[str] = None,
+    timeout_s: Optional[float] = None, elapsed_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     ev: Dict[str, Any] = {"type": event_type, "timestamp": timestamp}
     _copy_stripped(ev, {
         "node": node, "graph": graph, "repo": repo, "node_type": node_type, "risk": risk, "feature": feature,
         "sample_ref": sample_ref, "commit": commit, "sha": sha, "diff_sha256": diff_sha256, "reason": reason,
-        "status": status, "family": family, "model": model, "rules_digest": rules_digest,
+        "status": status, "family": family, "model": model, "rules_digest": rules_digest, "command": command,
     })
     for key, val in (("exit_code", exit_code), ("pr_number", pr_number), ("attempt", attempt), ("fence", fence)):
         if _is_strict_int(val) and (key == "exit_code" or val >= 1):
             ev[key] = val
+    if _is_strict_bool(timed_out):
+        ev["timed_out"] = timed_out
+    if not isinstance(timeout_s, bool) and isinstance(timeout_s, (int, float)) and math.isfinite(timeout_s) and timeout_s > 0:
+        ev["timeout_s"] = float(timeout_s)
+    if not isinstance(elapsed_s, bool) and isinstance(elapsed_s, (int, float)) and math.isfinite(elapsed_s) and elapsed_s >= 0:
+        ev["elapsed_s"] = float(elapsed_s)
     if isinstance(routing, Mapping):
         routed: Dict[str, Any] = {}
         for key in ("placement", "agent", "model", "effort", "account", "family"):
@@ -504,6 +529,13 @@ def _record_pr_open_failed(ledger: Ledger, *, reason: str, timestamp: float, **k
 
 def _record_reject(ledger: Ledger, *, reason: str, timestamp: float, **kwargs: Any) -> Optional[Dict[str, Any]]:
     """Record a whitelisted reject event; falls back to minimal sanitized event so LedgerError never escapes."""
-    return _record_named(ledger, "reject", reason=reason, timestamp=timestamp, fallback="rejected", keys=("repo", "commit", "sha", "diff_sha256", "exit_code", "status"), per_field=True, fields=kwargs)
+    return _record_named(
+        ledger, "reject", reason=reason, timestamp=timestamp, fallback="rejected",
+        keys=(
+            "node", "node_type", "repo", "attempt", "fence", "commit", "sha", "diff_sha256",
+            "exit_code", "status", "timed_out", "command", "timeout_s", "elapsed_s",
+        ),
+        per_field=True, fields=kwargs,
+    )
 
 __all__ = [name for name in globals() if not name.startswith("__")]
