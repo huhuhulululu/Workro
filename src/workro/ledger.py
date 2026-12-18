@@ -59,6 +59,12 @@ _GATEWAY_USAGE_PROVIDER_CLASSES = frozenset({"own", "fallback"})
 _GATEWAY_USAGE_SCOPES = frozenset({"gateway_wide_model_window_not_seat_proof"})
 _GATEWAY_USAGE_LINE_PREFIX = "served by fallback as "
 
+_REROUTE_FIELDS = {
+    "review_round": ("pos_int", None),
+    "previous_placement": ("str", None),
+    "new_placement": ("str", None),
+}
+
 # Assemble sensitive detection patterns from fragments so static repo boundary
 # scanners never flag literals inside this module.
 _SK_PREFIX = "sk" + "-"
@@ -547,7 +553,12 @@ def validate_event(event):
         exp = event.get("expires_at")
         if not _is_finite_number(exp) or exp < 0:
             raise LedgerError("review submit with review_nonce requires finite non-negative expires_at")
-    _validate_dict_against_schema(event, _FIELD_SCHEMAS, require_all=False)
+    schema = _FIELD_SCHEMAS
+    if event["type"] == "route" and event.get("reason") == "implement_placement_changed":
+        if _REROUTE_FIELDS.keys() - event.keys():
+            raise LedgerError("re-route requires its review round and both placement constraints")
+        schema = {**schema, **_REROUTE_FIELDS}
+    _validate_dict_against_schema(event, schema, require_all=False)
     return event
 
 

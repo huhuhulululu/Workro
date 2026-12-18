@@ -131,9 +131,11 @@ def check_local_saturation(
         return res.returncode, res.stdout
 
     try:
+        map_path = Path(readings_map_path) if readings_map_path is not None else None
+        cfg_dir = map_path.expanduser().parent if map_path is not None else resolve_config_dir()
         snap = readings.snapshot(
             now=now, parsed_limits=limits, capacity_script=capacity_script, orca_cmd=orca_cmd, run_cmd=_readings_run_cmd,
-            readings_map_path=Path(readings_map_path) if readings_map_path is not None else None, include_accounts=False,
+            readings_map_path=map_path, include_accounts=False, config_dir=cfg_dir,
         )
     except Exception:
         return _sat(False, "local_saturation_unknown", "unknown", None, None)

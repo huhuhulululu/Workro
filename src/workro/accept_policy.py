@@ -924,6 +924,13 @@ def load_review_state(path: Path) -> dict:
                                                       or state["writer_expiry_attempt"] < 1))
             or ("stale_binding_retried" in state and type(state["stale_binding_retried"]) is not bool)):
         raise ReviewRejected("invalid review state")
+    if "stronger_writer_placement" in state:
+        from .route import parse_run_placement_constraint
+
+        placement = state["stronger_writer_placement"]
+        if (state.get("status") != "needs_human" or state.get("escalation") != "needs_human"
+                or (placement is not None and parse_run_placement_constraint(placement)[0] is not None)):
+            raise ReviewRejected("invalid review state")
     return state
 
 
