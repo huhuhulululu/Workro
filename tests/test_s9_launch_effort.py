@@ -119,7 +119,7 @@ class TestA2RemoteOrcaCarriesRoutedEffort(CliFlowMixin, unittest.TestCase):
         self.write_operator_configs(lanes=codex_remote_lanes(), local_exec=local_exec)
         write_repo_policy(self.config_dir, self.REPO, local_only=False, repo_class="normal")
         cfg_doc = json.loads((self.config_dir / "config.json").read_text(encoding="utf-8"))
-        cfg_doc["gateway_prefix"] = "elfjo-magpie"
+        cfg_doc["gateway_prefix"] = "gw-example"
         (self.config_dir / "config.json").write_text(json.dumps(cfg_doc), encoding="utf-8")
         (self.config_dir / "keyallow-map.json").write_text(
             json.dumps({"lanes": {"codex": "codex", "grok": "grok"}}), encoding="utf-8",
@@ -129,7 +129,7 @@ class TestA2RemoteOrcaCarriesRoutedEffort(CliFlowMixin, unittest.TestCase):
         ])
 
     def test_a2_remote_codex_launch_model_xhigh_effort_follows_model(self) -> None:
-        launch_model = "elfjo-magpie/codex/gpt-6.3-astra"
+        launch_model = "gw-example/codex/gpt-6.3-astra"
         rec = exec_local.DispatchRecord(
             node_id="n-s9-astra", task_id="t-s9-astra", attempt_id=1, lane="codex-remote",
             agent="codex", model="gpt-6.3-astra", effort="xhigh", account_handle="acct-a1",
