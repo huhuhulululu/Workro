@@ -1,11 +1,181 @@
 """Confirmed release and definite pre-submit refusal with synthetic inputs."""
 
+import json
 from pathlib import Path
+import shlex
 import unittest
 
 from tests.cli_harness import CliFlowMixin
-from workro import cursor_cloud, dispatch, exec_local
+from workro import cursor_cloud, dispatch, exec_local, host_reservations, remote_dispatch
 from workro.ledger import Ledger
+
+
+class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
+    NODE = "impl-1"
+    TERMINAL = "term_synthetic"
+    SSH_TARGET = "synthetic-target"
+    REASON = "checked the stopped attempt"
+    NOW = 1_700_000_000
+
+    def _open_submit(self, placement="agy_cloud", *, binding=None):
+        self.intake_plan_claim(item_ref=self.NODE)
+        self.ledger = Ledger(self.state)
+        self.sample = self.TERMINAL if placement == "agy_cloud" else self.DISPATCH_ID
+        self.placement = placement
+        self.pool = "cloud" if placement == "agy_cloud" else "local"
+        lane, agent = ("agy-cloud", "agy") if placement == "agy_cloud" else ("local_orca_worker", "codex")
+        if placement == "agy_cloud":
+            config_path = self.config_dir / "local-exec.json"
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            config["remote_dispatch_by_lane"] = {lane: {
+                "script": str(self.root / "agy-dispatch.sh"),
+                "host": self.SSH_TARGET,
+                "where": "cloud",
+                "worktree": f"path:{self.repo_dir}",
+            }}
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            self.child = f"id:{self.REPO_PROJECT_ID}::{self.root / 'synthetic-child'}"
+            self.assertIsNotNone(remote_dispatch._save_remote_worktree_record(
+                self.state, self.NODE, self.NODE, 1, worktree=self.child,
+                parent=f"path:{self.repo_dir}", host=self.SSH_TARGET,
+                branch=f"workro/{self.NODE}", base_sha=self.base_sha,
+            ))
+        identity = {
+            "node": self.NODE, "graph": self.NODE, "node_type": "implement",
+            "attempt": 1, "fence": 1, "placement": placement, "lane": lane, "agent": agent,
+        }
+        submit = {
+            **identity, "type": "submit", "state": "submitted", "status": "submitted",
+            "sample_ref": self.sample, "repo": self.REPO, "sha": self.base_sha,
+            "branch": f"workro/{self.NODE}",
+        }
+        if placement == "agy_cloud":
+            submit["reason"] = binding or remote_dispatch._host_binding(self.SSH_TARGET)
+        self.ledger.append_many([{**identity, "type": "route"}, submit])
+        self.assertEqual(host_reservations.reserve(
+            self.placement, self.pool, "synthetic-seat", 1, self.state,
+            config_dir=self.config_dir, cap=1, now=self.NOW,
+            node_id=self.NODE, task_id=self.NODE, attempt_id=1, dispatch_id=self.sample,
+        ), (True, None))
+        self.assertEqual(self._seats(), 1)
+
+    def _verify(self, *responses):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            rc, doc = responses[len(calls) - 1]
+            return exec_local.CommandResult(rc, json.dumps(doc) if isinstance(doc, dict) else doc, "")
+
+        code, rows, _ = self.invoke("release", self.NODE, "--reason", self.REASON, "--verify-stopped", runner=run)
+        return (code, rows[0]), calls
+
+    def _seats(self):
+        inflight = dispatch.count_inflight_dispatches(self.ledger.read_events(), self.placement)
+        reserved = host_reservations.counts(self.placement, config_dir=self.config_dir, now=self.NOW + 1)
+        self.assertEqual(reserved.get(self.placement, {}).get(self.pool, 0), inflight)
+        return inflight
+
+    def _assert_released(self, result, proof):
+        self.assertEqual(result, (0, {
+            "released": True, "node": self.NODE, "dispatch_id": self.sample, "reason": "operator_stopped",
+        }))
+        self.assertEqual(self._seats(), 0)
+        events = self.ledger.read_events()
+        self.assertEqual([event["type"] for event in events[-3:]], ["receipt", "worker_release", "release"])
+        releases = [event for event in events if event["type"] == "worker_release"]
+        self.assertEqual(len(releases), 1)
+        self.assertEqual(releases[0]["reason"], self.REASON)
+        self.assertEqual(releases[0].get("command"), f"proof:{proof}")
+        self.assertEqual((releases[0]["attempt"], releases[0]["fence"], releases[0]["sample_ref"]), (1, 1, self.sample))
+
+    def _assert_refused(self, responses, reason):
+        before = self.ledger_bytes()
+        result, calls = self._verify(*responses)
+        self.assertEqual(result, (1, {"released": False, "reason": reason}))
+        self.assertEqual(self.ledger_bytes(), before)
+        self.assertEqual(self._seats(), 1)
+        return calls
+
+    def _remote_command(self, *args):
+        return ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", self.SSH_TARGET,
+                'PATH="$PATH:$HOME/.local/bin" ' + shlex.join(["orca", *args])]
+
+    def _terminal_reply(self, *, connected=False, cause=None, handle=None):
+        terminal = {"handle": handle or self.TERMINAL, "connected": connected, "writable": connected}
+        if cause is not None:
+            terminal["exitCause"] = {"kind": cause}
+        return 0, {"ok": True, "result": {"terminal": terminal}}
+
+    def test_agy_closed_terminal_releases_and_records_proof_once(self):
+        self._open_submit()
+        result, calls = self._verify(self._terminal_reply(cause="operator_close"))
+        self._assert_released(result, "remote_terminal_closed")
+        self.assertEqual(calls, [self._remote_command("terminal", "show", "--terminal", self.TERMINAL, "--json")])
+        before = self.ledger_bytes()
+        retried, calls = self._verify()
+        self.assertEqual(retried[0], 0)
+        self.assertTrue(retried[1]["released"])
+        self.assertEqual(calls, [])
+        self.assertEqual(self.ledger_bytes(), before)
+
+    def test_agy_absent_terminal_releases_with_complete_remote_inventory(self):
+        self._open_submit()
+        result, calls = self._verify(
+            (1, {"ok": False, "error": {"code": "terminal_handle_stale"}}),
+            (0, {"ok": True, "result": {
+                "terminals": [], "totalCount": 0, "truncated": False,
+                "hostScope": {"hostIds": ["synthetic-scope"], "omittedHostIds": []},
+            }}),
+        )
+        self._assert_released(result, "remote_terminal_absent")
+        self.assertEqual(calls[-1], self._remote_command("terminal", "list", "--worktree", self.child, "--limit", "1", "--json"))
+
+    def test_agy_live_terminal_keeps_seat(self):
+        self._open_submit()
+        calls = self._assert_refused([self._terminal_reply(connected=True)], "remote_terminal_live")
+        self.assertEqual(len(calls), 1)
+
+    def test_agy_remote_read_failure_keeps_seat(self):
+        self._open_submit()
+        calls = self._assert_refused([(255, "transport failed")], "remote_terminal_status_unreadable")
+        self.assertEqual(len(calls), 1)
+
+    def test_agy_mismatched_terminal_cannot_prove_stop(self):
+        self._open_submit()
+        self._assert_refused([self._terminal_reply(cause="exited", handle="term_other")], "remote_terminal_status_unreadable")
+
+    def test_agy_disconnect_without_exit_proof_keeps_seat(self):
+        self._open_submit()
+        self._assert_refused([self._terminal_reply(cause="unknown")], "remote_terminal_stop_unconfirmed")
+
+    def test_agy_conflicting_remote_status_keeps_seat(self):
+        self._open_submit()
+        self._assert_refused([(0, '{"ok":false,"ok":true}')], "remote_terminal_status_unreadable")
+
+    def test_agy_changed_remote_host_cannot_prove_stop(self):
+        self._open_submit(binding=remote_dispatch._host_binding("synthetic-other"))
+        self.assertEqual(self._assert_refused([], "remote_host_changed"), [])
+
+    def test_agy_stale_handle_with_replacement_keeps_seat(self):
+        self._open_submit()
+        self._assert_refused([
+            (1, {"ok": False, "error": {"code": "terminal_handle_stale"}}),
+            (0, {"ok": True, "result": {
+                "terminals": [{"handle": "term_replacement", "connected": True}],
+                "totalCount": 1, "truncated": False,
+                "hostScope": {"hostIds": ["synthetic-scope"], "omittedHostIds": []},
+            }}),
+        ], "remote_terminal_stop_unconfirmed")
+
+    def test_orca_worker_show_still_releases_and_records_proof(self):
+        self._open_submit("local")
+        result, calls = self._verify((0, {"ok": True, "result": {
+            "dispatchId": self.DISPATCH_ID, "state": "stopped", "liveness": "exited",
+        }}))
+        self._assert_released(result, "orca_worker_show")
+        self.assertEqual(calls, [["orca", "orchestration", "worker-show", "--environment", "local",
+                                  "--dispatch", self.DISPATCH_ID, "--json"]])
 
 
 class CursorConfirmedRejectionTests(CliFlowMixin, unittest.TestCase):
