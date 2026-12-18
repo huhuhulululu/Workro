@@ -1525,6 +1525,12 @@ def _parse_authoritative_list(raw: bytes) -> Optional[List[Tuple[str, str, str]]
 
 # --- Verbs ---
 
+def _instabox_lease_s(max_runtime_s: int) -> int:
+    """Lease instabox records for ``max_runtime_s``: rounded-up minutes plus 15, capped."""
+    minutes = (max_runtime_s + 59) // 60
+    return min((minutes + 15) * 60, INSTABOX_MAX_TTL_S)
+
+
 def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connection, deadline: float, max_runtime_s: int) -> int:
     def _check_slot_and_cd() -> Optional[int]:
         cd_state, cd_code = _cooldown_status_in_tx(conn)
@@ -1601,7 +1607,10 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
     for pid in providers:
         if pid == "instabox":
             free = instabox_free_accounts(os.environ)
-            if max_runtime_s > INSTABOX_MAX_TTL_S or not free:
+            # Skip instabox when the lease it would actually record (requested minutes plus
+            # the entry's 15 minute margin, capped at INSTABOX_MAX_TTL_S) is shorter than the
+            # requested runtime; later eligible providers are still tried.
+            if _instabox_lease_s(max_runtime_s) < max_runtime_s or not free:
                 saw_contract_err = True
                 continue
         else:
@@ -1668,7 +1677,7 @@ def _cmd_acquire(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
     if pid == "instabox":
         if not _instabox_available(account, instabox_free_accounts(os.environ)):
             return _emit({"status": "denied", "reason": "account_unavailable"}, 2)
-        max_runtime_s = min((minutes + 15) * 60, INSTABOX_MAX_TTL_S)
+        max_runtime_s = _instabox_lease_s(max_runtime_s)
     handle, correlation_id, owner_token = f"h-{secrets.token_hex(16)}", f"workro-{secrets.token_hex(16)}", secrets.token_hex(16)
     corr_supported = 1 if caps_doc.get("correlation_key") is True else 0
     image = args.image if args.image is not None else ("template:agent-browser" if pid == "instabox" else "")
