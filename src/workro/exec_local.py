@@ -785,22 +785,35 @@ def accept_remote_writer(
         return _no("missing_allowed_files")
     if isinstance(verify_commands, (str, bytes)) or not isinstance(verify_commands, Sequence):
         return _no("verify_command_invalid")
-    if not (isinstance(timeout_s, (int, float)) and not isinstance(timeout_s, bool) and math.isfinite(timeout_s) and timeout_s > 0):
+    overall_timeout_s = _accept._finite_float_or_none(timeout_s)
+    if overall_timeout_s is None or overall_timeout_s <= 0:
         return _no("invalid_timeout")
     # Reviews that disagree yield None here and are refused by the review proof under the ledger lock.
     review_diff, _ = _accept.remote_review_diff_sha256(ledger, evs, node=node, repo=repo_key, base=base, tip=tip)
-    deadline = time.monotonic() + float(timeout_s)
+    deadline = time.monotonic() + overall_timeout_s
     try:
         cfg = load_local_exec_config(config_dir=config_dir)
     except ExecLocalError:
         return _no("scratch_unavailable")
+    eff_config_dir = resolve_config_dir(config_dir)
+    verify_timeout_s: Optional[float] = None
+    try:
+        accept_pol = read_config_object(eff_config_dir / "accept-policy.json")
+    except ConfigFileError as exc:
+        if exc.kind != "missing":
+            return _no("invalid_timeout")
+        accept_pol = None
+    if accept_pol is not None:
+        verify_timeout_s, to_reason, _ = _accept._extract_verify_timeout_s(accept_pol, expected_repo=repo_key)
+        if to_reason is not None:
+            return _no("invalid_timeout")
     repo_path = cfg.repos.get(repo_key)
     if not repo_path or not _is_valid_branch_name(branch):
         return _no("scratch_unavailable")
     forbidden = tuple(r for r in (repo_path, *cfg.repos.values()) if r)
     scratch_root: Optional[str] = None
     try:
-        scratch_root, cwd, err = _materialize_review_scratch(state_dir, cfg, repo_key, repo_path, branch, tip, runner or default_runner, float(timeout_s))
+        scratch_root, cwd, err = _materialize_review_scratch(state_dir, cfg, repo_key, repo_path, branch, tip, runner or default_runner, overall_timeout_s)
         if err is not None or cwd is None or scratch_root is None:
             return _no("tip_mismatch" if err == "review_scratch_tip_mismatch" else "scratch_unavailable")
         verify_home = os.path.join(scratch_root, "verify-home")
@@ -815,7 +828,8 @@ def accept_remote_writer(
             return _no("verify_timeout")
         # The verified review report digest (any risk tier) is compared exactly with the snapshot's own diff.
         res = _accept.guard_remote_snapshot(cwd, base_sha=base, tip_sha=tip, allowed_files=allowed_files, verify_commands=verify_commands,
-                                            env=_scratch_isolation_env(scratch_root, verify_home), timeout_s=remaining, git_cmd=cfg.git_cmd,
+                                            env=_scratch_isolation_env(scratch_root, verify_home), timeout_s=remaining,
+                                            verify_timeout_s=verify_timeout_s, git_cmd=cfg.git_cmd,
                                             recorded_diff_sha256=review_diff, recorded_by_driver=review_diff is not None,
                                             git_runner=_adapt_accept_runner(runner) if runner is not None else None)
     finally:

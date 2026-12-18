@@ -465,7 +465,7 @@ def _parse_command_sequence(
         argv, env_ov, err = _parse_policy_command(raw_cmd)
         if err is not None or argv is None:
             return None, err
-        display = raw_cmd.strip() if isinstance(raw_cmd, str) else " ".join(argv)
+        display = raw_cmd.strip() if isinstance(raw_cmd, str) else shlex.join(argv)
         parsed.append((argv, env_ov, display))
     return parsed, None
 
@@ -477,6 +477,38 @@ def _is_parsed_verify_command(item: Any) -> bool:
         and isinstance(item[1], dict)
         and isinstance(item[2], str)
     )
+
+def _extract_verify_timeout_s(
+    repo_policy: Any,
+    expected_repo: Optional[str] = None,
+) -> Tuple[float, Optional[str], Optional[str]]:
+    """Extract and validate optional verify_timeout_s from a repo policy entry; absent means 300s."""
+    if not isinstance(repo_policy, Mapping):
+        return DEFAULT_VERIFY_TIMEOUT_S, None, None
+    entry: Mapping[str, Any] = repo_policy
+    if (
+        "verify_commands" not in repo_policy
+        and "verify_groups" not in repo_policy
+        and isinstance(repo_policy.get("repos"), Mapping)
+    ):
+        if expected_repo is None or expected_repo not in repo_policy["repos"]:
+            return DEFAULT_VERIFY_TIMEOUT_S, None, None
+        sub = repo_policy["repos"][expected_repo]
+        if not isinstance(sub, Mapping):
+            return DEFAULT_VERIFY_TIMEOUT_S, "missing_repo_policy", "malformed repo entry in trusted repo_policy"
+        entry = sub
+
+    policy_repo = entry.get("repo")
+    if expected_repo is not None and policy_repo is not None:
+        if not isinstance(policy_repo, str) or policy_repo.strip() != expected_repo.strip():
+            return DEFAULT_VERIFY_TIMEOUT_S, "policy_repo_mismatch", f"repo_policy targets {policy_repo!r}, not {expected_repo!r}"
+
+    if "verify_timeout_s" not in entry:
+        return DEFAULT_VERIFY_TIMEOUT_S, None, None
+    timeout_s, err = validate_verify_timeout_s(entry["verify_timeout_s"])
+    if err is not None or timeout_s is None:
+        return DEFAULT_VERIFY_TIMEOUT_S, "invalid_verify_timeout", err
+    return timeout_s, None, None
 
 def _extract_trusted_verify_commands(
     repo_policy: Any,
@@ -498,6 +530,11 @@ def _extract_trusted_verify_commands(
     if expected_repo is not None and policy_repo is not None:
         if not isinstance(policy_repo, str) or policy_repo.strip() != expected_repo.strip():
             return None, "policy_repo_mismatch", f"repo_policy targets {policy_repo!r}, not {expected_repo!r}"
+
+    if "verify_timeout_s" in entry:
+        _, to_err = validate_verify_timeout_s(entry["verify_timeout_s"])
+        if to_err is not None:
+            return None, "invalid_verify_timeout", to_err
 
     raw_groups = entry.get("verify_groups")
     if raw_groups is not None:
@@ -587,16 +624,41 @@ def _run_verify_sequence(
 ) -> VerifyResult:
     ran: List[str] = []
 
-    def _stop(reason: str, detail: str, rc: int) -> VerifyResult:
-        return VerifyResult(ok=False, reason=reason, detail=detail, red_class=reason, failed_command=display, exit_code=rc, commands_run=tuple(ran))
+    def _stop(
+        reason: str,
+        detail: str,
+        rc: int,
+        *,
+        timed_out: bool = False,
+        limit_s: Optional[float] = None,
+        elapsed_s: Optional[float] = None,
+    ) -> VerifyResult:
+        return VerifyResult(
+            ok=False,
+            reason=reason,
+            detail=detail,
+            red_class=reason,
+            failed_command=display,
+            exit_code=rc,
+            commands_run=tuple(ran),
+            timed_out=timed_out,
+            timeout_s=limit_s,
+            elapsed_s=elapsed_s,
+        )
 
     for argv, env_ov, display in parsed_cmds:
         ran.append(display)
+        t0 = time.monotonic()
         ok, res, err = _run_checked(
             runner, argv, cwd=checkout_dir, env=_safe_verify_env(env_ov, clean_home), timeout=timeout_s,
         )
         if ok is not None:
             continue
+        if err == _RUNNER_TIMEOUT_ERR:
+            elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
+            limit_s = float(timeout_s)
+            detail = f"verify command timed out after {elapsed_s:.3f}s (limit {limit_s:g}s): {display}"
+            return _stop("infra_red", detail, -1, timed_out=True, limit_s=limit_s, elapsed_s=elapsed_s)
         if err is not None or res is None:
             red = classify_failure({"step": display, "exit_reason": err or "runner unavailable"})
             return _stop(red, err or "verify command execution failed", -1)
@@ -661,6 +723,9 @@ def _execute_verify_commands_in_checkout(
                     failed_command=res.failed_command,
                     exit_code=res.exit_code,
                     commands_run=all_ran,
+                    timed_out=res.timed_out,
+                    timeout_s=res.timeout_s,
+                    elapsed_s=res.elapsed_s,
                 )
         return VerifyResult(ok=True, commands_run=all_ran)
     finally:
@@ -673,7 +738,7 @@ def run_verify_commands(
     *,
     expected_repo: Optional[str] = None,
     runner: Optional[RunnerFn] = None,
-    timeout_s: float = DEFAULT_VERIFY_TIMEOUT_S,
+    timeout_s: Optional[float] = None,
 ) -> VerifyResult:
     norm_tip = _normalize_git_sha(tip_sha)
     if norm_tip is None:
@@ -681,6 +746,14 @@ def run_verify_commands(
     parsed_cmds, pol_reason, pol_detail = _extract_trusted_verify_commands(repo_policy, expected_repo=expected_repo)
     if pol_reason is not None or parsed_cmds is None:
         return VerifyResult(ok=False, reason=pol_reason, detail=pol_detail)
+    if timeout_s is not None:
+        eff_timeout_s, to_detail = validate_verify_timeout_s(timeout_s)
+        if to_detail is not None or eff_timeout_s is None:
+            return VerifyResult(ok=False, reason="invalid_verify_timeout", detail=to_detail)
+    else:
+        eff_timeout_s, to_reason, to_detail = _extract_verify_timeout_s(repo_policy, expected_repo=expected_repo)
+        if to_reason is not None:
+            return VerifyResult(ok=False, reason=to_reason, detail=to_detail)
     clean_roots: List[str] = []
     try:
         clean_dir, _, fetch_err, fetch_detail = _ensure_and_fetch_clean_repo(
@@ -689,12 +762,12 @@ def run_verify_commands(
         )
         if fetch_err is not None or clean_dir is None:
             return VerifyResult(ok=False, reason="checkout_failed", detail=fetch_detail or "git fetch failed", red_class="infra_red", failed_command="git fetch", exit_code=-1)
-        tmp_root, checkout_dir, clean_home, snap_err = _create_pinned_snapshot(clean_dir, norm_tip, runner=runner, timeout_s=timeout_s)
+        tmp_root, checkout_dir, clean_home, snap_err = _create_pinned_snapshot(clean_dir, norm_tip, runner=runner, timeout_s=DEFAULT_VERIFY_TIMEOUT_S)
         if tmp_root is not None:
             clean_roots.append(tmp_root)
         if snap_err is not None or checkout_dir is None or clean_home is None:
             return snap_err or VerifyResult(ok=False, reason="checkout_failed", detail="snapshot creation failed", red_class="infra_red")
-        return _execute_verify_commands_in_checkout(checkout_dir, clean_home, parsed_cmds, runner=runner, timeout_s=timeout_s)
+        return _execute_verify_commands_in_checkout(checkout_dir, clean_home, parsed_cmds, runner=runner, timeout_s=eff_timeout_s)
     finally:
         _purge_roots(clean_roots)
 

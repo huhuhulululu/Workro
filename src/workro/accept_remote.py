@@ -273,6 +273,7 @@ def guard_remote_snapshot(
     verify_commands: Sequence[Any],
     env: Mapping[str, str],
     timeout_s: float,
+    verify_timeout_s: Optional[float] = None,
     git_cmd: str = "git",
     recorded_diff_sha256: Optional[str] = None,
     recorded_by_driver: bool = False,
@@ -287,7 +288,16 @@ def guard_remote_snapshot(
     if base is None or tip is None:
         return _remote_decision("invalid_sha")
     fields: Dict[str, Any] = {"base_sha": base, "tip_sha": tip}
-    deadline = time.monotonic() + max(0.0, timeout_s)
+    if verify_timeout_s is not None:
+        eff_verify_timeout_s, to_err = validate_verify_timeout_s(verify_timeout_s)
+        if to_err is not None or eff_verify_timeout_s is None:
+            return _remote_decision("invalid_timeout", **fields)
+    else:
+        eff_verify_timeout_s = DEFAULT_VERIFY_TIMEOUT_S
+    overall_timeout_s = _finite_float_or_none(timeout_s)
+    if overall_timeout_s is None:
+        return _remote_decision("invalid_timeout", **fields)
+    deadline = time.monotonic() + max(0.0, overall_timeout_s)
 
     def _git(*args: str) -> Optional[CommandResult]:
         rem = deadline - time.monotonic()
@@ -332,24 +342,46 @@ def guard_remote_snapshot(
             return _remote_decision("diff_sha_mismatch", **fields)
     if not verify_commands:
         return _remote_decision("missing_verify_commands", **fields)
-    parsed: List[Tuple[List[str], Dict[str, str]]] = []
+    parsed: List[Tuple[List[str], Dict[str, str], str]] = []
     for raw in verify_commands:
         argv, env_ov, err = _parse_policy_command(raw)
         if err is not None or argv is None or any(
             k in _REMOTE_VERIFY_FORBIDDEN_OVERRIDE_KEYS or k.startswith(_REMOTE_VERIFY_FORBIDDEN_OVERRIDE_PREFIXES) for k in env_ov
         ):
             return _remote_decision("verify_command_invalid", **fields)
-        parsed.append((argv, env_ov))
+        display = raw.strip() if isinstance(raw, str) else shlex.join(argv)
+        parsed.append((argv, env_ov, display))
     out = b""
-    for idx, (argv, env_ov) in enumerate(parsed, 1):
+    for idx, (argv, env_ov, display) in enumerate(parsed, 1):
         rem = deadline - time.monotonic()
         if rem <= 0:
-            return _remote_decision("verify_timeout", verify_commands_run=idx - 1, verify_output=out, **fields)
-        rc, timed_out, chunk = run_isolated_capped(argv, cwd=scratch_repo, env={**env, **env_ov}, timeout_s=rem,
+            return _remote_decision(
+                "verify_timeout",
+                verify_commands_run=idx - 1,
+                verify_output=out,
+                **fields,
+            )
+        cmd_limit = min(rem, eff_verify_timeout_s)
+        t0 = time.monotonic()
+        rc, timed_out, chunk = run_isolated_capped(argv, cwd=scratch_repo, env={**env, **env_ov}, timeout_s=cmd_limit,
                                                    cap_bytes=max(0, output_cap_bytes - len(out)))
+        elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
         out += chunk
         if timed_out:
-            return _remote_decision("verify_timeout", verify_commands_run=idx, verify_output=out, **fields)
+            reported_limit = (
+                eff_verify_timeout_s
+                if cmd_limit == eff_verify_timeout_s
+                else (round(cmd_limit, 3) if cmd_limit >= 0.001 else cmd_limit)
+            )
+            return _remote_decision(
+                "verify_timeout",
+                verify_commands_run=idx,
+                verify_output=out,
+                command=display,
+                timeout_s=reported_limit,
+                elapsed_s=elapsed_s,
+                **fields,
+            )
         if rc is None:
             return _remote_decision("verify_launch_failed", verify_commands_run=idx, verify_output=out, **fields)
         if rc != 0:
@@ -381,6 +413,24 @@ def record_remote_accept_decision(
         if isinstance(d.get(src), str):
             kw[key] = d[src]
     if not result.accepted:
+        if result.reason == "verify_timeout":
+            cmd = d.get("command")
+            to_val = _finite_float_or_none(d.get("timeout_s"))
+            el_val = _finite_float_or_none(d.get("elapsed_s"))
+            if (
+                _is_strict_int(d.get("verify_commands_run"))
+                and d["verify_commands_run"] >= 1
+                and isinstance(cmd, str)
+                and cmd.strip()
+                and to_val is not None
+                and to_val > 0
+                and el_val is not None
+                and el_val >= 0
+            ):
+                kw["timed_out"] = True
+                kw["command"] = cmd.strip()
+                kw["timeout_s"] = to_val
+                kw["elapsed_s"] = el_val
         return _record_reject(ledger, timestamp=timestamp, status="rejected", **kw)
     scope = d.get("changed_files")
     try:

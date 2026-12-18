@@ -105,6 +105,8 @@ _GLOB_META_CHARS = frozenset({"*", "?", "["})
 DEFAULT_CMD_TIMEOUT_S = 120.0
 
 DEFAULT_VERIFY_TIMEOUT_S = 300.0
+MAX_VERIFY_TIMEOUT_S = 1800.0
+_RUNNER_TIMEOUT_ERR = "runner unavailable: command timed out"
 
 class _DuplicateJSONKeyError(ValueError):
     """Internal error raised when JSON contains duplicate object keys."""
@@ -188,6 +190,9 @@ class VerifyResult:
     failed_command: Optional[str] = None
     exit_code: Optional[int] = None
     commands_run: Tuple[str, ...] = ()
+    timed_out: bool = False
+    timeout_s: Optional[float] = None
+    elapsed_s: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return _result_dict(self)
@@ -305,7 +310,7 @@ def _invoke_runner(
     try:
         raw = fn([str(x) for x in argv], cwd=cwd, env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return None, "runner unavailable: command timed out"
+        return None, _RUNNER_TIMEOUT_ERR
     except OSError as exc:
         return None, f"runner unavailable: os error ({exc.__class__.__name__})"
     except Exception as exc:
@@ -400,12 +405,34 @@ def _is_valid_branch_name(val: Any) -> bool:
         return False
     return _BRANCH_BAD_RE.search(stripped) is None
 
+def _finite_float_or_none(raw: Any) -> Optional[float]:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        val = float(raw)
+    except OverflowError:
+        return None
+    return val if math.isfinite(val) else None
+
+def validate_verify_timeout_s(raw: Any) -> Tuple[Optional[float], Optional[str]]:
+    """Validate verify_timeout_s: finite positive number <= MAX_VERIFY_TIMEOUT_S; never clamped."""
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, (int, float))
+        or (isinstance(raw, float) and not math.isfinite(raw))
+        or raw <= 0
+        or raw > MAX_VERIFY_TIMEOUT_S
+    ):
+        return None, f"verify_timeout_s must be a finite number in (0, {MAX_VERIFY_TIMEOUT_S:g}]"
+    return float(raw), None
+
 def _resolve_now_safe(now: Optional[float]) -> Tuple[Optional[float], Optional[str]]:
     if now is None:
         return time.time(), None
-    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now) or now < 0:
+    val = _finite_float_or_none(now)
+    if val is None or val < 0:
         return None, "now must be a finite non-negative number"
-    return float(now), None
+    return val, None
 
 def _has_control_chars(text: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
@@ -423,16 +450,26 @@ def _build_whitelisted_event(
     status: Optional[str] = None, exit_code: Optional[int] = None, pr_number: Optional[int] = None,
     attempt: Optional[int] = None, fence: Optional[int] = None, family: Optional[str] = None,
     model: Optional[str] = None, rules_digest: Optional[str] = None, routing: Optional[Mapping[str, Any]] = None,
+    timed_out: Optional[bool] = None, command: Optional[str] = None,
+    timeout_s: Optional[float] = None, elapsed_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     ev: Dict[str, Any] = {"type": event_type, "timestamp": timestamp}
     _copy_stripped(ev, {
         "node": node, "graph": graph, "repo": repo, "node_type": node_type, "risk": risk, "feature": feature,
         "sample_ref": sample_ref, "commit": commit, "sha": sha, "diff_sha256": diff_sha256, "reason": reason,
-        "status": status, "family": family, "model": model, "rules_digest": rules_digest,
+        "status": status, "family": family, "model": model, "rules_digest": rules_digest, "command": command,
     })
     for key, val in (("exit_code", exit_code), ("pr_number", pr_number), ("attempt", attempt), ("fence", fence)):
         if _is_strict_int(val) and (key == "exit_code" or val >= 1):
             ev[key] = val
+    if _is_strict_bool(timed_out):
+        ev["timed_out"] = timed_out
+    to_val = _finite_float_or_none(timeout_s)
+    if to_val is not None and to_val > 0:
+        ev["timeout_s"] = to_val
+    el_val = _finite_float_or_none(elapsed_s)
+    if el_val is not None and el_val >= 0:
+        ev["elapsed_s"] = el_val
     if isinstance(routing, Mapping):
         routed: Dict[str, Any] = {}
         for key in ("placement", "agent", "model", "effort", "account", "family"):
@@ -502,8 +539,32 @@ def _record_pr_open_failed(ledger: Ledger, *, reason: str, timestamp: float, **k
     """Record a post-push PR-open failure without voiding a prior accept (retry open-pr idempotently)."""
     return _record_named(ledger, "pr_open_failed", reason=reason, timestamp=timestamp, fallback="pr_open_failed", keys=("repo", "commit", "sha", "diff_sha256", "exit_code", "status", "node"), per_field=False, fields=kwargs)
 
+def _ledger_command_display(command: str) -> str:
+    """Redact whole shell words so a matched path prefix cannot leave a private suffix."""
+    redacted = "[REDACTED]"
+
+    def sensitive(text: str) -> bool:
+        return _has_control_chars(text) or any(pattern.search(text) for _, pattern in _LEDGER_SENSITIVE_PATTERNS)
+
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return redacted
+    scrubbed = [redacted if sensitive(word) else shlex.quote(word) for word in words]
+    display = " ".join(scrubbed) if redacted in scrubbed or sensitive(command) else command
+    return display if display.strip() and not sensitive(display) else redacted
+
 def _record_reject(ledger: Ledger, *, reason: str, timestamp: float, **kwargs: Any) -> Optional[Dict[str, Any]]:
     """Record a whitelisted reject event; falls back to minimal sanitized event so LedgerError never escapes."""
-    return _record_named(ledger, "reject", reason=reason, timestamp=timestamp, fallback="rejected", keys=("repo", "commit", "sha", "diff_sha256", "exit_code", "status"), per_field=True, fields=kwargs)
+    if kwargs.get("timed_out") is True and isinstance(command := kwargs.get("command"), str):
+        kwargs["command"] = _ledger_command_display(command)
+    return _record_named(
+        ledger, "reject", reason=reason, timestamp=timestamp, fallback="rejected",
+        keys=(
+            "node", "node_type", "repo", "attempt", "fence", "commit", "sha", "diff_sha256",
+            "exit_code", "status", "timed_out", "command", "timeout_s", "elapsed_s",
+        ),
+        per_field=True, fields=kwargs,
+    )
 
 __all__ = [name for name in globals() if not name.startswith("__")]
