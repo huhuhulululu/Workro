@@ -363,7 +363,22 @@ class VMLeaseRuntimeTests(VMLeaseRuntimeTestBase):
     def test_remote_dispatch_vm_free_writer_3600s_forwards_lease_runtime(self) -> None:
         (self.base / "AGENTS.md").write_text("# Synthetic rules\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.base), "add", "AGENTS.md"], check=True)
-        subprocess.run(["git", "-C", str(self.base), "commit", "-q", "-m", "add rules"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.base),
+                "-c",
+                "user.name=workro-test",
+                "-c",
+                "user.email=workro-test.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "add rules",
+            ],
+            check=True,
+        )
         base_sha = subprocess.check_output(
             ["git", "-C", str(self.base), "rev-parse", "HEAD"], text=True
         ).strip()
