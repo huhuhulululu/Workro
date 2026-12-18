@@ -621,14 +621,15 @@ class StopVerbTests(unittest.TestCase):
         node_id: str = "remote-1",
         dispatch_id: str = REMOTE_DID,
         env_name: str = "remote-a-env",
-        reason_env: str | None = None,
+        submit_reason: str | None = None,
         agent: str = "codex",
         kind: str = "implement",
         writer_id: str | None = None,
     ) -> tuple[int, int]:
         self._write_configs(orca_block=self._remote_orca_block(environment=env_name))
         attempt, fence = self._intake_plan_claim(node_id, kind=kind, writer_id=writer_id)
-        recorded_env = reason_env or env_name
+        if submit_reason is None:
+            submit_reason = orca_remote.format_environment_binding(env_name, attempt_id=attempt)
         ledger.Ledger(str(self.state_dir)).append_many([
             {
                 "type": "route",
@@ -669,7 +670,7 @@ class StopVerbTests(unittest.TestCase):
                 "repo": self.REPO,
                 "sha": self.BASE_SHA,
                 **({"commit": TIP_SHA} if kind == "review" else {}),
-                "reason": orca_remote.format_environment_binding(recorded_env, attempt_id=attempt),
+                "reason": submit_reason,
                 "timestamp": 1700000001.0,
             },
         ])
@@ -844,7 +845,7 @@ class StopVerbTests(unittest.TestCase):
             node_id="remote-prev",
             dispatch_id="ctx_remprev02",
             env_name="remote-a-new",
-            reason_env="remote-a-old",
+            submit_reason=orca_remote.format_environment_binding("remote-a-old"),
         )
         runner_prev, calls_prev = self._make_stop_and_show_runner("ctx_remprev02")
         code_prev, rows_prev, err_prev = self._invoke(
@@ -858,6 +859,59 @@ class StopVerbTests(unittest.TestCase):
                 ["orca-rem", "orchestration", "worker-show", "--environment", "remote-a-old", "--dispatch", "ctx_remprev02", "--json"],
             ],
         )
+
+    def test_s2_remote_stop_refuses_legacy_environment_binding_before_orca(self) -> None:
+        self._setup_open_remote_a_submit(
+            env_name="remote-a-old", submit_reason="orca_env_sha256:" + "a" * 64,
+        )
+        self._write_configs(orca_block=self._remote_orca_block(environment="remote-a-new"))
+        before = self._ledger_bytes()
+        # The new environment would also accept this dispatch ID.
+        runner, calls = self._make_stop_and_show_runner(self.REMOTE_DID)
+        code, rows, err = self._invoke("stop", "remote-1", "--reason", "stop worker", runner=runner)
+        self.assertEqual(calls, [])
+        self.assertEqual(
+            (code, rows[0]["stopped"], rows[0]["reason"]),
+            (1, False, "missing_recorded_orca_environment"), err,
+        )
+        self.assertEqual(self._ledger_bytes(), before)
+        self.assertEqual(dispatch.count_inflight_dispatches(ledger.Ledger(str(self.state_dir)).read_events()), 1)
+
+    def _check_remote_release_recovery(self, *, with_receipt: bool) -> None:
+        self._setup_open_remote_a_submit()
+        history = ledger.Ledger(str(self.state_dir))
+        submit = history.read_events()[-1]
+        if with_receipt:
+            history.append({
+                **submit, "type": "receipt", "state": "failed", "status": "failed",
+                "reason": "orca_worker_dead", "exit_code": 1, "timestamp": 1700000002.0,
+            })
+        history.append({
+            **submit, "type": "worker_release", "state": "released", "status": "released",
+            "reason": "released" if with_receipt else "orca_worker_dead", "timestamp": 1700000003.0,
+        })
+        runner, calls = self._make_stop_and_show_runner(self.REMOTE_DID)
+        code, rows, err = self._invoke("stop", "remote-1", "--reason", "interrupted release", runner=runner)
+        self.assertEqual(calls, [])
+        self.assertEqual((code, rows[0]["stopped"], rows[0]["reason"]), (1, False, "no_inflight_submit"), err)
+        self.assertTrue(rows[0]["recovered"])
+        events = history.read_events()
+        self.assertEqual(sum(ev["type"] == "worker_release" for ev in events), 1)
+        self.assertEqual(
+            [(ev["type"], ev["status"], ev["reason"]) for ev in events if ev["type"] in ("receipt", "release")],
+            [("receipt", "failed", "orca_worker_dead"), ("release", "attempt_failed", "orca_worker_dead")],
+        )
+        self.assertEqual(dispatch.count_inflight_dispatches(events), 0)
+        before_retry = self._ledger_bytes()
+        self.assertEqual(self._invoke("stop", "remote-1", "--reason", "retry", runner=runner)[0], 1)
+        self.assertEqual(calls, [])
+        self.assertEqual(self._ledger_bytes(), before_retry)
+
+    def test_s2_remote_stop_recovers_confirmed_release_without_receipt(self) -> None:
+        self._check_remote_release_recovery(with_receipt=False)
+
+    def test_s2_remote_stop_recovers_confirmed_release_with_receipt(self) -> None:
+        self._check_remote_release_recovery(with_receipt=True)
 
     def test_s3_second_stop_is_idempotent_reports_already_stopped_and_writes_nothing(self) -> None:
         """S3: second stop on an already operator_stopped node reports already_stopped, invokes no runner, and writes nothing."""
