@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# usage: launch-wait.sh <state-dir> <runner-pid> <log-file> [wait-seconds]
+#   Waits up to [wait-seconds] (default 90) for the first "route" row in
+#   <state-dir>/ledger.jsonl or for <runner-pid> to exit, and prints one line:
+#     exit 0: ROUTED node=... placement=... lane=... agent=... model=... effort=...
+#     exit 3: RUNNER EXITED: <first refusal line from log-file>
+#     exit 4: NO ROUTE within <wait-seconds>s (runner <runner-pid> still alive)[; last log: <line>]
+set -u
+
+if [ "$#" -lt 3 ] || [ "$#" -gt 4 ] || [ -z "${1:-}" ] || [ -z "${2:-}" ] || [ -z "${3:-}" ]; then
+  echo "launch-wait: usage: launch-wait.sh <state-dir> <runner-pid> <log-file> [wait-seconds]" >&2
+  exit 2
+fi
+
+ST="$1"
+P="$2"
+LOG="$3"
+if [ "$#" -eq 4 ]; then
+  BOUND="$4"
+else
+  BOUND="90"
+fi
+
+case "$P" in
+  ''|0*|*[!0-9]*)
+    echo "launch-wait: invalid runner pid: $P" >&2
+    exit 2
+    ;;
+esac
+
+python3 -I -B - "$ST" "$P" "$LOG" "$BOUND" <<'PY'
+import json
+import math
+import os
+import re
+import stat
+import sys
+import time
+
+state_dir, pid_raw, log_path, bound_raw = sys.argv[1:5]
+
+if not re.fullmatch(r"[1-9][0-9]*", pid_raw):
+    sys.stderr.write(f"launch-wait: invalid runner pid: {pid_raw}\n")
+    sys.exit(2)
+pid = int(pid_raw)
+
+if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", bound_raw):
+    sys.stderr.write(f"launch-wait: invalid wait bound: {bound_raw}\n")
+    sys.exit(2)
+bound_seconds = float(bound_raw)
+if not math.isfinite(bound_seconds) or bound_seconds < 0:
+    sys.stderr.write(f"launch-wait: invalid wait bound: {bound_raw}\n")
+    sys.exit(2)
+
+ledger_path = os.path.join(state_dir, "ledger.jsonl")
+_SKIP_RE = re.compile(r"companion-test|advisory", re.IGNORECASE)
+_REFUSAL_RE = re.compile(r"workro-run:|preflight|error|refus", re.IGNORECASE)
+
+
+def _is_regular_file(path: str) -> bool:
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def find_first_route(path: str):
+    if not _is_regular_file(path):
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and obj.get("type") == "route":
+                    return obj
+    except OSError:
+        return None
+    return None
+
+
+def format_routed(ev: dict) -> str:
+    parts = ["ROUTED"]
+    for key in ("node", "placement", "lane", "agent", "model", "effort"):
+        val = ev.get(key)
+        text = "None" if val is None else " ".join(str(val).split())
+        parts.append(f"{key}={text}")
+    return " ".join(parts)
+
+
+def pid_alive(target_pid: int) -> bool:
+    try:
+        os.kill(target_pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def first_refusal_line(path: str) -> str:
+    if not _is_regular_file(path):
+        return "(no log output)"
+    fallback = ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                cleaned = " ".join(raw.split())
+                if not cleaned or _SKIP_RE.search(cleaned):
+                    continue
+                if not fallback:
+                    fallback = cleaned
+                if _REFUSAL_RE.search(cleaned):
+                    return cleaned[:240]
+    except OSError:
+        return "(no log output)"
+    return fallback[:240] if fallback else "(no refusal line in log)"
+
+
+def last_log_line(path: str) -> str:
+    if not _is_regular_file(path):
+        return ""
+    last = ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                cleaned = " ".join(raw.split())
+                if cleaned:
+                    last = cleaned
+    except OSError:
+        return ""
+    return last[:200]
+
+
+deadline = time.monotonic() + bound_seconds
+while True:
+    route_row = find_first_route(ledger_path)
+    if route_row is not None:
+        print(format_routed(route_row))
+        sys.exit(0)
+    if not pid_alive(pid):
+        route_row = find_first_route(ledger_path)
+        if route_row is not None:
+            print(format_routed(route_row))
+            sys.exit(0)
+        print(f"RUNNER EXITED: {first_refusal_line(log_path)}")
+        sys.exit(3)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        break
+    time.sleep(min(0.2, remaining))
+
+route_row = find_first_route(ledger_path)
+if route_row is not None:
+    print(format_routed(route_row))
+    sys.exit(0)
+if not pid_alive(pid):
+    route_row = find_first_route(ledger_path)
+    if route_row is not None:
+        print(format_routed(route_row))
+        sys.exit(0)
+    print(f"RUNNER EXITED: {first_refusal_line(log_path)}")
+    sys.exit(3)
+
+tail = last_log_line(log_path)
+if tail:
+    print(f"NO ROUTE within {bound_raw}s (runner {pid} still alive); last log: {tail}")
+else:
+    print(f"NO ROUTE within {bound_raw}s (runner {pid} still alive)")
+sys.exit(4)
+PY

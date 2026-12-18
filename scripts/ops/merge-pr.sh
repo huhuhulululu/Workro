@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# usage: WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<engine-checkout> merge-pr.sh <pr-number> <head-sha> <gate-record>
+# usage: WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<engine-checkout> merge-pr.sh <pr-number> <head-sha> <gate-record> [<other-batch-head>...]
 #   Required env:
 #     WORKRO_OPS_REPO    GitHub repository slug owner/name (no default).
 #     WORKRO_OPS_ENGINE  Local engine git checkout used for fetch and merge-tree (no default).
-#   Refuses (exit 9) unless <gate-record> first line equals the tree from
-#   git merge-tree --write-tree origin/main <head-sha>, contains at least two
-#   "<N> passed" lines, no failure/error/conflict line, leak=0, and suite_seconds=<int>,
-#   and unless the PR is open/unmerged targeting main on WORKRO_OPS_REPO with head <head-sha>
-#   and zero unresolved review threads (<= 100 total). Then squash-merges with --match-head-commit.
+#   Optional trailing arguments list the other heads of the same gated batch that are
+#   not merged yet. Without them, <gate-record> line 1 must equal the tree from
+#   git merge-tree --write-tree origin/main <head-sha>. With them, each listed head is
+#   fetched and merged in the given order after <head-sha>, and <gate-record> line 1 must
+#   equal that batch tree; any mismatch or conflict refuses with exit 9.
+#   Also refuses (exit 9) unless <gate-record> contains at least two "<N> passed" lines,
+#   no failure/error/conflict line, leak=0, and suite_seconds=<int>, and unless the PR is
+#   open/unmerged targeting main on WORKRO_OPS_REPO with head <head-sha> and zero
+#   unresolved review threads (<= 100 total). Then squash-merges with --match-head-commit.
 #   Reuses repo/SHA validation, sanitized git execution, GitHub REST API wrapper, and PR base validation
 #   from scripts/lib/deploy_gate.py.
 #   Every gh call targets the verified host github.com: GH_HOST is pinned for the checks and the
@@ -32,13 +36,14 @@ R="$WORKRO_OPS_REPO"
 E="$WORKRO_OPS_ENGINE"
 
 if [ -z "$N" ] || [ -z "$H" ]; then
-  echo "merge-pr: usage: WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<engine-checkout> merge-pr.sh <pr-number> <head-sha> <gate-record>" >&2
+  echo "merge-pr: usage: WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<engine-checkout> merge-pr.sh <pr-number> <head-sha> <gate-record> [<other-batch-head>...]" >&2
   exit 2
 fi
 if [ -z "$G" ] || [ ! -f "$G" ]; then
   echo "merge-pr: gate record missing"
   exit 9
 fi
+shift 3
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 DEPLOY_GATE_PY="${SCRIPT_DIR}/../lib/deploy_gate.py"
@@ -47,7 +52,7 @@ if [ -L "$DEPLOY_GATE_PY" ] || [ ! -f "$DEPLOY_GATE_PY" ] || [ ! -r "$DEPLOY_GAT
   exit 9
 fi
 
-GH_HOST="$VERIFIED_GH_HOST" python3 -I -B - "$DEPLOY_GATE_PY" "$R" "$E" "$N" "$H" "$G" <<'PY' || exit $?
+GH_HOST="$VERIFIED_GH_HOST" python3 -I -B - "$DEPLOY_GATE_PY" "$R" "$E" "$N" "$H" "$G" "$@" <<'PY' || exit $?
 import importlib.util
 import json
 import re
@@ -56,6 +61,7 @@ import subprocess
 import sys
 
 deploy_gate_py, repo, engine, pr_num, head, gate_path = sys.argv[1:7]
+batch_heads = sys.argv[7:]
 
 spec = importlib.util.spec_from_file_location("deploy_gate", deploy_gate_py)
 if spec is None or spec.loader is None:
@@ -73,6 +79,10 @@ if not re.fullmatch(r"[1-9][0-9]*", pr_num):
 if not deploy_gate.SHA_RE.fullmatch(head):
     print(f"merge-pr: invalid head SHA: {head}")
     sys.exit(9)
+for other in batch_heads:
+    if not deploy_gate.SHA_RE.fullmatch(other):
+        print(f"merge-pr: invalid batch head SHA: {other}")
+        sys.exit(9)
 
 try:
     fetch_cp = deploy_gate.run_git(engine, "fetch", "-q", "origin", "main", head)
@@ -97,6 +107,60 @@ if not deploy_gate.SHA_RE.fullmatch(want):
     print("merge-pr: merge-tree conflict")
     sys.exit(9)
 
+batch_desc = " ".join(batch_heads)
+if batch_heads:
+    def _batch_commit(tree_sha: str, parent_a: str, parent_b: str) -> str:
+        try:
+            ct_cp = deploy_gate.run_git(
+                engine,
+                "-c",
+                "user.name=Workro",
+                "-c",
+                "user.email=workro.invalid",
+                "commit-tree",
+                tree_sha,
+                "-p",
+                parent_a,
+                "-p",
+                parent_b,
+                "-m",
+                "batch-check",
+            )
+        except SystemExit:
+            print(f"merge-pr: batch commit-tree failed (batch: {batch_desc})")
+            sys.exit(9)
+        commit_sha = ct_cp.stdout.strip() if ct_cp.returncode == 0 else ""
+        if not deploy_gate.SHA_RE.fullmatch(commit_sha):
+            print(f"merge-pr: batch commit-tree failed (batch: {batch_desc})")
+            sys.exit(9)
+        return commit_sha
+
+    cur_commit = _batch_commit(want, "origin/main", head)
+    for idx, other in enumerate(batch_heads):
+        try:
+            other_fetch = deploy_gate.run_git(engine, "fetch", "-q", "origin", other)
+        except SystemExit:
+            print(f"merge-pr: batch fetch failed for {other}")
+            sys.exit(9)
+        if other_fetch.returncode != 0:
+            print(f"merge-pr: batch fetch failed for {other}")
+            sys.exit(9)
+        try:
+            mt_cp = deploy_gate.run_git(engine, "merge-tree", "--write-tree", cur_commit, other)
+        except SystemExit:
+            print(f"merge-pr: batch merge-tree conflict for {other} (batch: {batch_desc})")
+            sys.exit(9)
+        if mt_cp.returncode != 0:
+            print(f"merge-pr: batch merge-tree conflict for {other} (batch: {batch_desc})")
+            sys.exit(9)
+        mt_lines = [line.strip() for line in mt_cp.stdout.splitlines() if line.strip()]
+        want = mt_lines[0] if mt_lines else ""
+        if not deploy_gate.SHA_RE.fullmatch(want):
+            print(f"merge-pr: batch merge-tree conflict for {other} (batch: {batch_desc})")
+            sys.exit(9)
+        if idx + 1 < len(batch_heads):
+            cur_commit = _batch_commit(want, cur_commit, other)
+
 try:
     with open(gate_path, encoding="utf-8") as fh:
         raw_lines = [line.rstrip("\r\n") for line in fh.readlines()]
@@ -107,7 +171,10 @@ except (OSError, UnicodeDecodeError):
 bad = []
 first_line = raw_lines[0] if raw_lines else None
 if first_line != want:
-    bad.append(f"tree {first_line!r} != merge result {want}")
+    if batch_heads:
+        bad.append(f"tree {first_line!r} != batch merge result {want} (batch: {batch_desc})")
+    else:
+        bad.append(f"tree {first_line!r} != merge result {want}")
 stripped = [line.strip() for line in raw_lines]
 passed = [line for line in raw_lines if re.search(r"\b\d+ passed\b", line)]
 if len(passed) < 2:
@@ -121,7 +188,10 @@ if not any(re.fullmatch(r"suite_seconds=\d+", line) for line in stripped):
 if bad:
     print("merge-pr: gate record refused: " + "; ".join(bad))
     sys.exit(9)
-print(f"merge-pr: gate record ok for tree {want}")
+if batch_heads:
+    print(f"merge-pr: gate record ok for batch tree {want} (batch: {batch_desc})")
+else:
+    print(f"merge-pr: gate record ok for tree {want}")
 
 gh_bin = shutil.which("gh")
 if not gh_bin:
