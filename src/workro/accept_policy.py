@@ -766,6 +766,25 @@ def collect_local_review_aware(
                 fail(f"review {verdict_ref[1]}: invalid_report_file at assigned verdict path")
                 return None
             if _has_valid_assigned_verdict(verdict_ref[0], vp):
+                state_dir, node, attempt = verdict_ref
+                events = Ledger(state_dir).read_events()
+                submit_idx = dispatch._rfind(
+                    events,
+                    lambda ev: dispatch._is_open_submit(ev)
+                    and ev.get("node") == node
+                    and ev.get("attempt") == attempt
+                    and ev.get("sample_ref") == did,
+                )
+                fence = events[submit_idx].get("fence") if submit_idx >= 0 else None
+                if _is_strict_int(fence) and fence >= 1 and any(
+                    ev.get("type") == "receipt"
+                    and ev.get("status") == "failed"
+                    and ev.get("reason") == "operator_stopped"
+                    and dispatch._bound_ids(ev, node, attempt, fence)
+                    and ev.get("sample_ref") == did
+                    for ev in events[submit_idx + 1:]
+                ):
+                    return "operator_stopped"
                 raw_tid = res.get("taskId")
                 task_id = (
                     raw_tid.strip()
