@@ -1565,11 +1565,18 @@ def _check_ci_pr_macos_scope(workflow_text: str) -> List[str]:
         ):
             if token not in macos_exec:
                 violations.append(f"ci.yml macOS pull_request execution missing: {token}")
-        ubuntu_pytest_cmd = 'python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" "${pr_tests[@]}"'
-        if ubuntu_pytest_cmd not in ubuntu_exec:
-            violations.append("ci.yml Ubuntu pull_request execution must keep unchanged pytest command")
-        if "--deselect" in ubuntu_exec or "-n auto" in ubuntu_exec:
-            violations.append("ci.yml Ubuntu pull_request execution must not alter pytest flags")
+        for token in (
+            "tests/test_workro_run.py",
+            "python -c 'import xdist'",
+            'python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}"',
+            'python -m pytest -q --durations=10 --junitxml="$reports/serial.xml" "${pr_serial[@]}"',
+            "falling back to serial",
+            'python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" "${pr_tests[@]}"',
+        ):
+            if token not in ubuntu_exec:
+                violations.append(f"ci.yml Ubuntu pull_request execution missing: {token}")
+        if "--deselect" in ubuntu_exec:
+            violations.append("ci.yml Ubuntu pull_request execution must not use --deselect")
 
     return violations
 
@@ -2288,13 +2295,51 @@ class TestBoundaryRulesNegative(unittest.TestCase):
                 "-n auto --dist loadfile",
             ),
             (
-                "ubuntu_pr_changes_pytest_cmd",
+                "ubuntu_pr_drops_parallel_xdist",
                 workflow.replace(
-                    'python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" "${pr_tests[@]}"',
-                    'python -m pytest -n auto -q --junitxml="$reports/pr.xml" "${pr_tests[@]}"',
+                    'python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}"',
+                    'python -m pytest -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}"',
                     1,
                 ),
-                "unchanged pytest command",
+                "-n auto --dist loadfile",
+            ),
+            (
+                "ubuntu_pr_adds_deselect",
+                workflow.replace(
+                    'python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}"',
+                    'python -m pytest -n auto --dist loadfile -q --durations=10 --deselect=tests/test_remote_dispatch.py --junitxml="$reports/parallel.xml" "${pr_parallel[@]}"',
+                    1,
+                ),
+                "--deselect",
+            ),
+            (
+                "ubuntu_pr_drops_serial_workro_run",
+                workflow.replace(
+                    'python -m pytest -q --durations=10 --junitxml="$reports/serial.xml" "${pr_serial[@]}"',
+                    'python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/serial.xml" "${pr_serial[@]}"',
+                    1,
+                ),
+                'python -m pytest -q --durations=10 --junitxml="$reports/serial.xml" "${pr_serial[@]}"',
+            ),
+            (
+                "ubuntu_pr_drops_fallback",
+                workflow.replace(
+                    '              else\n'
+                    '                echo "pytest-xdist unavailable; falling back to serial pytest."\n'
+                    '                python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" "${pr_tests[@]}"\n',
+                    "",
+                    1,
+                ),
+                "falling back to serial",
+            ),
+            (
+                "ubuntu_pr_drops_xdist_import_check",
+                workflow.replace(
+                    "if python -c 'import xdist' >/dev/null 2>&1; then",
+                    "if true; then",
+                    1,
+                ),
+                "python -c 'import xdist'",
             ),
         )
         for label, mutated, expected_substring in mutations:

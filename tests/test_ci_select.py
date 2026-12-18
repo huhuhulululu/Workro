@@ -686,6 +686,7 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
         changed_path_bytes=b"",
         deselect_override=None,
         skip_xml="",
+        xdist_available=True,
         cwd=ROOT,
     ):
         shim = textwrap.dedent("""
@@ -708,6 +709,9 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                     else
                         "$TEST_PYTHON" -I -B "$TEST_CHANGED_PATHS" "$@"
                     fi
+                elif [[ "$1" == "-c" && "${2:-}" == "import xdist" ]]; then
+                    _record_call xdist_check "$@"
+                    [[ "${TEST_XDIST_AVAILABLE:-1}" == "1" ]]
                 elif [[ "$1" == "-m" && "$2" == "pytest" ]]; then
                     shift 2
                     _record_call pytest "$@"
@@ -751,6 +755,7 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                 "TEST_GIT_DIFF_FILE": str(diff_file),
                 "TEST_CALL_LOG": str(call_log),
                 "TEST_SKIP_XML": skip_xml,
+                "TEST_XDIST_AVAILABLE": "1" if xdist_available else "0",
             }
             if deselect_override is not None:
                 deselect_file = base / "deselect.bin"
@@ -858,42 +863,164 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
             f"expected platform-sensitive always-on targets when fixed list is passed: {leaked}",
         )
 
-    def test_ubuntu_pr_keeps_always_on_list_and_unchanged_pytest_command(self):
+    def test_ubuntu_pr_keeps_always_on_list_and_splits_xdist_and_serial_workro_run(self):
+        # Sample 1: selection WITHOUT tests/test_workro_run.py
+        expected_without = [
+            *UBUNTU_PR_ALWAYS_ON_TARGETS,
+            "tests/test_readings.py",
+            "tests/test_route_scenarios.py",
+        ]
         result, calls = self._run_pr_step(
             runner_os="Linux",
             diff_paths=["tests/test_readings.py"],
             changed_path_bytes=b"tests/test_route_scenarios.py\0",
+            xdist_available=True,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
         select_calls = [c[1:] for c in calls if c[0] == "select_pr_tests"]
         self.assertEqual(select_calls, [["--runner-os", "Linux", *UBUNTU_PR_ALWAYS_ON_TARGETS]])
-
-        changed_calls = [c[1:] for c in calls if c[0] == "changed_paths"]
-        self.assertEqual(changed_calls, [])
+        self.assertEqual([c[1:] for c in calls if c[0] == "changed_paths"], [])
+        call_kinds = [c[0] for c in calls]
+        self.assertIn("xdist_check", call_kinds)
+        self.assertLess(call_kinds.index("xdist_check"), call_kinds.index("pytest"))
 
         pytest_calls = [c[1:] for c in calls if c[0] == "pytest"]
         self.assertEqual(len(pytest_calls), 1, pytest_calls)
-        cmd = pytest_calls[0]
-        self.assertEqual(cmd[:2], ["-q", "--durations=10"])
-        self.assertTrue(cmd[2].startswith("--junitxml=") and cmd[2].endswith("/pr.xml"), cmd)
-        self.assertEqual(
-            cmd[3:],
-            [*UBUNTU_PR_ALWAYS_ON_TARGETS, "tests/test_readings.py", "tests/test_route_scenarios.py"],
+        parallel_only = pytest_calls[0]
+        self.assertEqual(parallel_only[:6], ["-n", "auto", "--dist", "loadfile", "-q", "--durations=10"])
+        self.assertTrue(
+            parallel_only[6].startswith("--junitxml=") and parallel_only[6].endswith("/parallel.xml"),
+            parallel_only,
         )
-        self.assertFalse(any(a.startswith("--deselect") or a == "-n" for a in cmd), cmd)
+        self.assertEqual(parallel_only[7:], expected_without)
+        self.assertFalse(any(a.startswith("--deselect") for a in parallel_only), parallel_only)
+        self.assertNotIn("falling back to serial", result.stdout)
+
+        # Sample 2: selection WITH tests/test_workro_run.py
+        expected_with = [
+            *UBUNTU_PR_ALWAYS_ON_TARGETS,
+            "tests/test_readings.py",
+            "tests/test_workro_run.py",
+            "tests/test_route_scenarios.py",
+        ]
+        result_with, calls_with = self._run_pr_step(
+            runner_os="Linux",
+            diff_paths=["tests/test_readings.py", "tests/test_workro_run.py"],
+            changed_path_bytes=b"tests/test_route_scenarios.py\0",
+            xdist_available=True,
+        )
+        self.assertEqual(result_with.returncode, 0, result_with.stdout + result_with.stderr)
+
+        select_calls_with = [c[1:] for c in calls_with if c[0] == "select_pr_tests"]
+        self.assertEqual(select_calls_with, [["--runner-os", "Linux", *UBUNTU_PR_ALWAYS_ON_TARGETS]])
+        self.assertEqual([c[1:] for c in calls_with if c[0] == "changed_paths"], [])
+        call_kinds_with = [c[0] for c in calls_with]
+        self.assertIn("xdist_check", call_kinds_with)
+        self.assertLess(call_kinds_with.index("xdist_check"), call_kinds_with.index("pytest"))
+
+        pytest_calls_with = [c[1:] for c in calls_with if c[0] == "pytest"]
+        self.assertEqual(len(pytest_calls_with), 2, pytest_calls_with)
+        parallel, serial = pytest_calls_with
+
+        self.assertEqual(parallel[:6], ["-n", "auto", "--dist", "loadfile", "-q", "--durations=10"])
+        self.assertTrue(
+            parallel[6].startswith("--junitxml=") and parallel[6].endswith("/parallel.xml"),
+            parallel,
+        )
+        parallel_targets = parallel[7:]
+        self.assertNotIn("tests/test_workro_run.py", parallel_targets)
+        self.assertEqual(
+            parallel_targets,
+            [t for t in expected_with if t != "tests/test_workro_run.py"],
+        )
+        self.assertFalse(any(a.startswith("--deselect") for a in parallel), parallel)
+
+        self.assertEqual(serial[:2], ["-q", "--durations=10"])
+        self.assertTrue(
+            serial[2].startswith("--junitxml=") and serial[2].endswith("/serial.xml"),
+            serial,
+        )
+        self.assertNotIn("-n", serial)
+        self.assertNotIn("--dist", serial)
+        self.assertFalse(any(a.startswith("--deselect") for a in serial), serial)
+        serial_targets = serial[3:]
+        self.assertEqual(serial_targets, ["tests/test_workro_run.py"])
+
+        # Union of split targets equals the old serial call's targets without duplicates.
+        self.assertTrue(set(parallel_targets).isdisjoint(serial_targets))
+        self.assertEqual(set(parallel_targets) | set(serial_targets), set(expected_with))
+        self.assertEqual(len(parallel_targets) + len(serial_targets), len(expected_with))
+        self.assertNotIn("falling back to serial", result_with.stdout)
+
+    def test_ubuntu_pr_falls_back_to_serial_when_xdist_import_fails(self):
+        cases = (
+            (
+                "without_workro_run",
+                ["tests/test_readings.py"],
+                b"tests/test_route_scenarios.py\0",
+                [
+                    *UBUNTU_PR_ALWAYS_ON_TARGETS,
+                    "tests/test_readings.py",
+                    "tests/test_route_scenarios.py",
+                ],
+            ),
+            (
+                "with_workro_run",
+                ["tests/test_readings.py", "tests/test_workro_run.py"],
+                b"tests/test_route_scenarios.py\0",
+                [
+                    *UBUNTU_PR_ALWAYS_ON_TARGETS,
+                    "tests/test_readings.py",
+                    "tests/test_workro_run.py",
+                    "tests/test_route_scenarios.py",
+                ],
+            ),
+        )
+        for label, diff_paths, changed_bytes, expected_targets in cases:
+            with self.subTest(case=label):
+                result, calls = self._run_pr_step(
+                    runner_os="Linux",
+                    diff_paths=diff_paths,
+                    changed_path_bytes=changed_bytes,
+                    xdist_available=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+                call_kinds = [c[0] for c in calls]
+                self.assertIn("xdist_check", call_kinds)
+                self.assertLess(call_kinds.index("xdist_check"), call_kinds.index("pytest"))
+
+                fallback_lines = [
+                    line for line in result.stdout.splitlines() if "falling back to serial" in line
+                ]
+                self.assertEqual(len(fallback_lines), 1, result.stdout)
+
+                pytest_calls = [c[1:] for c in calls if c[0] == "pytest"]
+                self.assertEqual(len(pytest_calls), 1, pytest_calls)
+                cmd = pytest_calls[0]
+                self.assertEqual(cmd[:2], ["-q", "--durations=10"])
+                self.assertTrue(cmd[2].startswith("--junitxml=") and cmd[2].endswith("/pr.xml"), cmd)
+                self.assertEqual(cmd[3:], expected_targets)
+                self.assertFalse(
+                    any(a.startswith("--deselect") or a in ("-n", "--dist") for a in cmd),
+                    cmd,
+                )
 
     def test_pr_zero_skip_guard_applies_to_macos_and_ubuntu(self):
-        for runner_os, diff_paths, skip_xml in (
-            ("Linux", ["tests/test_readings.py"], "any"),
-            ("macOS", ["tests/test_remote_dispatch.py"], "any"),
-            ("macOS", ["tests/test_remote_dispatch.py", "tests/test_workro_run.py"], "serial.xml"),
+        for runner_os, diff_paths, skip_xml, xdist_available in (
+            ("Linux", ["tests/test_readings.py"], "any", True),
+            ("Linux", ["tests/test_readings.py", "tests/test_workro_run.py"], "serial.xml", True),
+            ("Linux", ["tests/test_readings.py"], "pr.xml", False),
+            ("macOS", ["tests/test_remote_dispatch.py"], "any", True),
+            ("macOS", ["tests/test_remote_dispatch.py", "tests/test_workro_run.py"], "serial.xml", True),
         ):
-            with self.subTest(runner_os=runner_os, skip_xml=skip_xml):
+            with self.subTest(runner_os=runner_os, skip_xml=skip_xml, xdist_available=xdist_available):
                 result, _ = self._run_pr_step(
                     runner_os=runner_os,
                     diff_paths=diff_paths,
                     skip_xml=skip_xml,
+                    xdist_available=xdist_available,
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("CI FAIL: skipped tests are forbidden", result.stdout + result.stderr)
