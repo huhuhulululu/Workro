@@ -1,6 +1,6 @@
 #!/bin/sh
 exec python3 -I - "$@" <<'PY'
-import contextlib, errno, fcntl, json, os, pty, re, select, signal, socket, subprocess, sys, time
+import contextlib, errno, fcntl, json, os, pty, re, select, signal, socket, stat, subprocess, sys, time
 from pathlib import Path
 
 
@@ -175,8 +175,7 @@ def _ps_bin():
 
 
 def _ps_identity(pid):
-    """Return (consulted, started). A ps blip is not consulted, so a live watch keeps waiting.
-    A zombie or a missing pid is consulted with started None: the process has ended."""
+    """Return (known, start time). A zombie has a known identity with no start time."""
     try:
         number = int(pid)
         if number <= 0:
@@ -189,16 +188,16 @@ def _ps_identity(pid):
         return False, None
     if done.stderr:
         return False, None
-    lines = [line.strip() for line in done.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
-    if not lines:
-        return done.returncode == 1, None
-    if done.returncode != 0:
+    try:
+        lines = [line.strip() for line in done.stdout.decode("utf-8").splitlines() if line.strip()]
+    except UnicodeDecodeError:
         return False, None
-    state, _, started = lines[-1].partition(" ")
-    started = started.strip()
-    if not state or state[:1] in {"Z", "X"} or not started:
+    if not lines or done.returncode != 0:
+        return False, None
+    state, *started = lines[-1].split(None, 1)
+    if state[:1] in {"Z", "X"}:
         return True, None
-    return True, started
+    return (True, started[0]) if started else (False, None)
 
 
 def proc_start(pid):
@@ -209,15 +208,14 @@ def proc_start(pid):
 
 
 def proc_still(pid, started):
+    """Check liveness and retain the first readable start time for PID reuse checks."""
     alive = _signalable(pid)
-    if alive is False:
-        return False
-    if alive is None:
-        return True
+    if alive is not True:
+        return alive is None, started
     consulted, ident = _ps_identity(pid)
     if not consulted:
-        return True
-    return ident is not None and ident == started
+        return True, started
+    return ident is not None and (started is None or ident == started), ident
 
 
 def _close_other_fds(keep):
@@ -319,7 +317,11 @@ def _watch_cli(handshake, master_fd, cli_pid, started, receipt, sid, branch):
                 accepted = handshake.recv(1) == b"1"
         while True:
             pty_open = isinstance(held, int) and _drain_pty(held)
-            if not (proc_still(cli_pid, started) if accepted else pty_open):
+            if accepted:
+                alive, started = proc_still(cli_pid, started)
+            else:
+                alive = pty_open
+            if not alive:
                 break
             time.sleep(0.2)
         if isinstance(held, int):
@@ -331,13 +333,38 @@ def _watch_cli(handshake, master_fd, cli_pid, started, receipt, sid, branch):
         os._exit(0)
 
 
-def _detach_watcher(parent_socket, watcher_socket, master_fd, cli_pid, started, receipt, sid, branch):
+def _watcher_wait_fd():
+    """A caller can pass an inherited pipe write FD in WORKRO_CLAUDE_WATCHER_FD.
+
+    After dispatch returns, close the caller's write end and read the pipe to EOF.
+    This waits for any watcher, including a drain-only watcher, to be reaped.
+    The pipe carries no data. Use a fresh pipe per dispatch.
+    """
     try:
+        fd = int(os.environ.get("WORKRO_CLAUDE_WATCHER_FD", ""))
+        if (fd >= 3 and stat.S_ISFIFO(os.fstat(fd).st_mode)
+                and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY):
+            return fd
+    except (OSError, OverflowError, ValueError):
+        pass
+    return None
+
+
+def _detach_watcher(parent_socket, watcher_socket, master_fd, cli_pid, started, receipt, sid, branch, wait_fd):
+    launch_read = launch_write = None
+    try:
+        if wait_fd is not None:
+            launch_read, launch_write = os.pipe()
         intermediate = os.fork()
     except OSError:
+        if launch_read is not None:
+            os.close(launch_read)
+            os.close(launch_write)
         return False
     if intermediate == 0:
         try:
+            if launch_read is not None:
+                os.close(launch_read)
             if parent_socket is not None:
                 parent_socket.close()
             os.setsid()
@@ -345,8 +372,28 @@ def _detach_watcher(parent_socket, watcher_socket, master_fd, cli_pid, started, 
         except OSError:
             os._exit(1)
         if grandchild > 0:
+            if launch_write is not None:
+                # Release dispatch after the fork. Keep the caller's pipe open until waitpid.
+                with contextlib.suppress(OSError):
+                    os.write(launch_write, b"1")
+                if watcher_socket is not None:
+                    watcher_socket.close()
+                os.close(master_fd)
+                os.closerange(0, 3)
+                _close_other_fds([wait_fd])
+                os.waitpid(grandchild, 0)
             os._exit(0)
+        if launch_write is not None:
+            os.close(launch_write)
+            os.close(wait_fd)
         _watch_cli(watcher_socket, master_fd, cli_pid, started, receipt, sid, branch)
+    if launch_write is not None:
+        os.close(launch_write)
+        try:
+            if os.read(launch_read, 1) == b"1":
+                return True
+        finally:
+            os.close(launch_read)
     try:
         _done, status = os.waitpid(intermediate, 0)
     except OSError:
@@ -356,13 +403,12 @@ def _detach_watcher(parent_socket, watcher_socket, master_fd, cli_pid, started, 
 
 def arm_session(child, receipt, sid, branch, master_fd):
     """Arm the receipt and hand over the PTY, or try to drain it without a receipt."""
+    wait_fd = _watcher_wait_fd()
     watcher_started = False
     try:
         started = proc_start(child.pid)
         payload = {"status": "running", "dispatch_id": sid, "branch": branch}
-        if started is None:
-            if child.poll() is None:
-                return False
+        if child.poll() is not None:
             payload["status"] = "ended"
             return write_receipt(receipt, payload)
         if not write_receipt(receipt, payload):
@@ -372,7 +418,7 @@ def arm_session(child, receipt, sid, branch, master_fd):
             parent_socket, watcher_socket = socket.socketpair()
             with parent_socket, watcher_socket:
                 watcher_started = _detach_watcher(
-                    parent_socket, watcher_socket, master_fd, child.pid, started, receipt, sid, branch,
+                    parent_socket, watcher_socket, master_fd, child.pid, started, receipt, sid, branch, wait_fd,
                 )
                 watcher_socket.close()
                 if not watcher_started or not select.select([parent_socket], [], [], 1.0)[0]:
@@ -390,7 +436,7 @@ def arm_session(child, receipt, sid, branch, master_fd):
         return False
     finally:
         if not watcher_started and child.poll() is None:
-            _detach_watcher(None, None, master_fd, child.pid, None, None, sid, branch)
+            _detach_watcher(None, None, master_fd, child.pid, None, None, sid, branch, wait_fd)
 
 
 def stop(*_):

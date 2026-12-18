@@ -53,10 +53,22 @@ def sleep(dt):
 
 root = Path({root!r})
 sys.path.insert(0, str(root / "src"))
-from workro import cursor_cloud
-cursor_cloud.collect_cursor_cloud = functools.partial(
-    cursor_cloud.collect_cursor_cloud, monotonic_fn=mono, sleep_fn=sleep,
-)
+from workro import accept, cursor_cloud
+collect = cursor_cloud.collect_cursor_cloud
+
+@functools.wraps(collect)
+def collect_with_clock(execution, **kwargs):
+    git_runner = kwargs.pop("git_runner", None) or accept.default_runner
+
+    def record_poll(argv, **kw):
+        if "ls-remote" in argv and argv[-1] == "refs/heads/" + execution.branch:
+            clock.setdefault("branch_polls", []).append(mono())
+            clock_path.write_text(json.dumps(clock), encoding="utf-8")
+        return git_runner(argv, **kw)
+
+    return collect(execution, monotonic_fn=mono, sleep_fn=sleep, git_runner=record_poll, **kwargs)
+
+cursor_cloud.collect_cursor_cloud = collect_with_clock
 from workro.cli import main
 raise SystemExit(main())
 """
@@ -294,12 +306,13 @@ class _WorkroRunClaudeCloudBase(unittest.TestCase):
 
 
 class S9CloudCleanStopC1Tests(_WorkroRunClaudeCloudBase):
-  def test_c1_terminal_session_without_push_collects_within_one_poll_and_releases_seat(self) -> None:
-    """C1: ended session and unchanged branch -> no_delivery receipt within one poll interval; seat freed."""
+  def test_c1_terminal_session_without_push_spends_poll_budget_and_releases_seat(self) -> None:
+    """C1: an ended session without a push releases the seat after polling uses its budget."""
     proc = self._run_driver(session_status="ended")
     self.assertNotEqual(proc.returncode, 0, proc.stderr)
     clock = json.loads(self.clock_path.read_text(encoding="utf-8"))
-    self.assertEqual(clock["sleeps"], [], clock)
+    self.assertEqual(sum(clock["sleeps"]), 12.0, clock)
+    self.assertGreaterEqual(clock["branch_polls"][-1], 112.0, clock)
     events = Ledger(str(self.state_dir)).read_events()
     rec = self._writer_receipt(events)
     self.assertTrue(str(rec["reason"]).startswith("claude_cloud_no_delivery:"))
@@ -381,6 +394,7 @@ class S9CloudCleanStopAdapterTests(cc.ClaudeCloudAdapterTests):
       self._write_session(ledger.state_dir, res.dispatch_id, session_status)
     sleeps: List[float] = []
     clock = {"now": 100.0}
+    self.branch_polls: List[float] = []
 
     def mono() -> float:
       return clock["now"]
@@ -389,6 +403,11 @@ class S9CloudCleanStopAdapterTests(cc.ClaudeCloudAdapterTests):
       sleeps.append(dt)
       clock["now"] += dt
 
+    def record_poll(argv, **kwargs):
+      if "ls-remote" in argv and argv[-1] == f"refs/heads/{res.branch}":
+        self.branch_polls.append(mono())
+      return runner(argv, **kwargs)
+
     cres = cursor_cloud.collect_cursor_cloud(
       res,
       ledger=ledger,
@@ -396,7 +415,7 @@ class S9CloudCleanStopAdapterTests(cc.ClaudeCloudAdapterTests):
       config_dir=self.config_dir,
       timeout_s=timeout_s,
       poll_s=poll_s,
-      git_runner=runner,
+      git_runner=record_poll,
       now=1700000010.0,
       sleep_fn=slp,
       monotonic_fn=mono,
@@ -464,7 +483,8 @@ class S9CloudCleanStopAdapterTests(cc.ClaudeCloudAdapterTests):
 
     self._write_session(ledger.state_dir, res.dispatch_id, "finished")
     cres, sleeps, after = self._collect(ledger, res, runner, timeout_s=12.0, poll_s=3.0)
-    self.assertEqual(sleeps, [])
+    self.assertEqual(sum(sleeps), 12.0)
+    self.assertGreaterEqual(self.branch_polls[-1], 112.0)
     self.assertEqual(cres.outcome, "failed")
     self.assertTrue(str(cres.reason).startswith("claude_cloud_no_delivery:"))
     self.assertIn(f"branch_sha={self.base_sha}", cres.reason)
@@ -495,7 +515,8 @@ class S9CloudCleanStopAdapterTests(cc.ClaudeCloudAdapterTests):
     cres, sleeps, after = self._collect(
       ledger, res, runner, timeout_s=12.0, poll_s=3.0,
     )
-    self.assertEqual(sleeps, [])
+    self.assertEqual(sum(sleeps), 12.0)
+    self.assertGreaterEqual(self.branch_polls[-1], 112.0)
     self.assertEqual(cres.outcome, "failed")
     self.assertEqual(cres.reason, "claude_cloud_no_delivery:session=ended:branch_sha=absent")
     self.assertNotEqual(after[0].get("reason"), "claude_cloud_collect_timeout")
