@@ -75,3 +75,37 @@ class RemoteVerifyTailTests(unittest.TestCase):
             "verify_output_bytes": len(line.encode("utf-8")) + 1,
         }
         self.assertEqual(written, (json.dumps(expected, sort_keys=True) + "\n").encode("utf-8"))
+
+    def test_truncated_verify_output_keeps_only_complete_failure_lines(self):
+        secret = "FAIL:synth_guard_value"
+        report = "FAIL: synthetic test failed"
+        footer = "synthetic verify diagnostic"
+        lines = f"{secret}\n{report}\n"
+        padding_bytes = accept.REMOTE_VERIFY_OUTPUT_CAP_BYTES - len(lines) - len(footer) - 1
+        padding_rows, padding_remainder = divmod(padding_bytes, 3)
+        result, _, written, _ = self._run_verify(
+            "import sys\n"
+            # The capture boundary falls immediately after the credential key.
+            f"sys.stdout.write({('token=' + lines)!r})\n"
+            f"sys.stdout.write('ok\\n' * {padding_rows} + 'x' * {padding_remainder})\n"
+            f"print({footer!r})\n"
+            "sys.exit(1)",
+        )
+        self.assertEqual(result.reason, "verify_failed")
+        decision = json.loads(written)
+        self.assertEqual(decision["verify_failure_summary"]["lines"], [report])
+        self.assertTrue(decision["verify_output_tail"].rstrip().endswith(footer))
+        self.assertNotIn(secret.encode(), written)
+
+    def test_verify_output_at_capture_limit_keeps_its_first_line(self):
+        report = "FAIL: synthetic test failed"
+        padding_bytes = accept.REMOTE_VERIFY_OUTPUT_CAP_BYTES - len(report) - 1
+        result, _, written, _ = self._run_verify(
+            "import sys\n"
+            f"print({report!r})\n"
+            f"sys.stdout.write(' ' * {padding_bytes})\n"
+            "sys.exit(1)",
+        )
+        self.assertEqual(result.reason, "verify_failed")
+        decision = json.loads(written)
+        self.assertEqual(decision["verify_output_tail"], report + "\n")

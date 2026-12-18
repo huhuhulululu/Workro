@@ -200,11 +200,8 @@ def _summarize_verify_failure(command_index: int, output: bytes) -> Dict[str, An
     return {"command_index": command_index, "lines": kept}
 
 
-def _verify_failure_tail(output: bytes, capture_limit: int) -> str:
+def _verify_failure_tail(output: bytes) -> str:
     text = output.decode("utf-8", "replace")
-    if len(output) == capture_limit:
-        # A partial first line may be missing the key or prefix needed to redact a value.
-        text = text.partition("\n")[2]
     scrubbed = "\n".join(
         _VERIFY_VERDICT_FIELD_RE.sub("[REDACTED]", _scrub_verify_failure_line(line))
         for line in text.split("\n")
@@ -381,12 +378,17 @@ def guard_remote_snapshot(
             )
         cmd_limit = min(rem, eff_verify_timeout_s)
         remaining_output = max(0, output_cap_bytes - len(out))
-        # Keep enough context to scrub a failed command even after earlier commands fill the aggregate buffer.
+        # Keep failure context even after the aggregate buffer fills, plus one byte to check the first line.
         capture_limit = max(remaining_output, 2 * REMOTE_VERIFY_FAILURE_TAIL_MAX_BYTES)
         t0 = time.monotonic()
         rc, timed_out, chunk = run_isolated_capped(argv, cwd=scratch_repo, env={**env, **env_ov}, timeout_s=cmd_limit,
-                                                   cap_bytes=capture_limit)
+                                                   cap_bytes=capture_limit + 1)
         elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
+        failure_output = chunk
+        if rc and len(chunk) > capture_limit:
+            preceding, chunk = chunk[:1], chunk[1:]
+            # A partial first line may be missing the key or prefix needed to redact a value.
+            failure_output = chunk if preceding == b"\n" else chunk.partition(b"\n")[2]
         retained = chunk[:remaining_output]
         out += retained
         if timed_out:
@@ -407,13 +409,16 @@ def guard_remote_snapshot(
         if rc is None:
             return _remote_decision("verify_launch_failed", verify_commands_run=idx, verify_output=out, **fields)
         if rc != 0:
+            summary_output = failure_output[:remaining_output]
+            if failure_output[remaining_output:remaining_output + 1] not in (b"", b"\n"):
+                summary_output = summary_output.rpartition(b"\n")[0]
             return _remote_decision(
                 "verify_failed",
                 verify_commands_run=idx,
                 verify_exit_code=rc,
                 verify_output=out,
-                verify_failure_summary=_summarize_verify_failure(idx, retained),
-                verify_output_tail=_verify_failure_tail(chunk, capture_limit),
+                verify_failure_summary=_summarize_verify_failure(idx, summary_output),
+                verify_output_tail=_verify_failure_tail(failure_output),
                 **fields,
             )
     return _remote_decision("ok", verify_commands_run=len(parsed), verify_exit_code=0, verify_output=out, **fields)
