@@ -743,7 +743,7 @@ def _build_parser():
     _add_args(sub.add_parser("intake-handover"), ("file",))
     _add_args(sub.add_parser("split", help="Split one goal file into validated task specs; launches nothing."), (
         "goal", (("--repo",), {"required": True}), (("--base-sha",), {"required": True}),
-        (("--out",), {"required": True}), "--reply-file",
+        (("--out",), {"required": True}), "--reply-file", "--repo-id",
         (("--risk",), {"choices": ("small", "normal", "high"), "default": "normal"}),
     ))
     _add_args(sub.add_parser("plan"), (check_parallel, (("handover_id",), {"nargs": "?"})))
@@ -1426,12 +1426,15 @@ def _split_route_fn(runner, gateway_runner):
     return route_fn
 
 
-def _run_split(args, reply_source, runner, gateway_runner):
+def _run_split(args, reply_source, route_fn, runner, gateway_runner):
+    if route_fn is None:
+        route_fn = _split_route_fn(runner, gateway_runner)
     if reply_source is None:
         reply_source = (intake_split.reply_file_source(args.reply_file) if args.reply_file is not None
-                        else intake_split.routed_reply_source(_split_route_fn(runner, gateway_runner)))
+                        else intake_split.no_launcher_reply_source)
     try:
-        paths = intake_split.split_goal(args.goal, args.repo, args.base_sha, args.out, reply_source=reply_source, risk=args.risk)
+        paths = intake_split.split_goal(args.goal, args.repo, args.base_sha, args.out, route_fn=route_fn,
+                                        reply_source=reply_source, risk=args.risk, repo_id=args.repo_id)
     except intake_split.SplitRefused as exc:
         message, payload = intake_split.render_refusal(exc)
         print(message, file=sys.stderr)
@@ -1441,7 +1444,7 @@ def _run_split(args, reply_source, runner, gateway_runner):
     return 0
 
 
-def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None):
+def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, split_route_fn=None):
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)
@@ -1497,7 +1500,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None):
             ))
             return 0
         if args.command == "split":
-            return _run_split(args, split_reply_source, runner, gateway_runner)
+            return _run_split(args, split_reply_source, split_route_fn, runner, gateway_runner)
         if args.command == "status" and args.accel:
             return _run_status_accel(args.state_dir or _state_dir(), include_planes=args.planes)
         ledger = Ledger(args.state_dir or _state_dir())

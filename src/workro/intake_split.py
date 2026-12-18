@@ -1,8 +1,10 @@
 """Intake split: turn one goal file into validated task specs without launching anything.
 
 ``split_goal`` builds a read-only decompose brief (the decompose skill plus the goal
-text), obtains one plan JSON reply from an injectable reply source for a ``diagnose``
-node, runs ``workro.plan_check`` on the plan and the intake scope check on every task,
+text) and a ``diagnose`` node, routes that node through the existing routing (an
+injectable ``route_fn``; the node names no lane, agent or model), hands the brief, the
+node and the routed decision to an injectable reply source that obtains one plan JSON
+reply from the routed worker, runs ``workro.plan_check`` on the plan and the intake scope check on every task,
 and only then writes one task-spec JSON plus one task Markdown per task through
 ``plan_check.emit_task_specs``. Any finding refuses before anything is written.
 
@@ -23,11 +25,13 @@ from workro import plan_check, scopecheck
 
 DECOMPOSE_NODE_TYPE = "diagnose"
 DECOMPOSE_NODE_ID = "intake-split-decompose"
+DECOMPOSE_STAGE = "build"
 SKILL_RELPATH = Path("skills") / "workro-decompose" / "SKILL.md"
 _VALID_RISKS = ("small", "normal", "high")
 _FENCED_JSON_RE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL)
 
-ReplySource = Callable[[str, Mapping[str, Any]], str]
+ReplySource = Callable[[str, Mapping[str, Any], Mapping[str, Any]], str]
+RouteFn = Callable[[Mapping[str, Any]], Mapping[str, Any]]
 
 
 class SplitRefused(Exception):
@@ -72,11 +76,33 @@ def build_brief(skill_text: str, goal_text: str, *, repo: str, base_sha: str) ->
     )
 
 
-def decompose_node(repo: str, base_sha: str, *, risk: str = "normal") -> Dict[str, Any]:
-    """A diagnose node for the routing layer; it names no lane, agent or model."""
+def decompose_node(repo: str, *, risk: str = "normal") -> Dict[str, Any]:
+    """A diagnose node in the routing node shape; it names no lane, agent or model.
+
+    It carries one registered stage so the stage constraint resolves, and only routing
+    node fields (the base commit travels in the brief, not on the routed node)."""
     if risk not in _VALID_RISKS:
         raise SplitRefused("invalid_arguments", f"invalid risk {risk!r}")
-    return {"id": DECOMPOSE_NODE_ID, "type": DECOMPOSE_NODE_TYPE, "risk": risk, "repo": repo, "base_sha": base_sha}
+    if not isinstance(repo, str) or not repo.strip():
+        raise SplitRefused("invalid_arguments", "repo id must be non-empty text")
+    return {
+        "id": DECOMPOSE_NODE_ID, "type": DECOMPOSE_NODE_TYPE, "risk": risk, "repo": repo,
+        "stages": [{"name": DECOMPOSE_STAGE}],
+    }
+
+
+def route_decompose(route_fn: RouteFn, node: Mapping[str, Any]) -> Dict[str, Any]:
+    """Route the diagnose node; refuse unless routing returns a placement."""
+    try:
+        decision = route_fn(dict(node))
+    except SplitRefused:
+        raise
+    except Exception as exc:  # routing failures refuse the split; nothing is written
+        raise SplitRefused("no_decompose_route", f"routing the decompose node failed: {type(exc).__name__}: {exc}") from exc
+    if not isinstance(decision, Mapping) or not decision.get("placement"):
+        reason = decision.get("reason") if isinstance(decision, Mapping) else None
+        raise SplitRefused("no_decompose_route", f"no diagnose route for the decompose worker: {reason or 'blocked'}")
+    return dict(decision)
 
 
 def parse_plan_reply(reply: Any) -> Dict[str, Any]:
@@ -142,11 +168,18 @@ def split_goal(
     base_sha: str,
     out_dir: os.PathLike[str] | str,
     *,
+    route_fn: RouteFn,
     reply_source: ReplySource,
     risk: str = "normal",
+    repo_id: Optional[str] = None,
     skill_path: Optional[os.PathLike[str] | str] = None,
 ) -> List[Path]:
-    """Split one goal file into task specs in ``out_dir``; raise SplitRefused on any finding."""
+    """Split one goal file into task specs in ``out_dir``; raise SplitRefused on any finding.
+
+    ``repo_id`` is the repository name the routing policy knows; it defaults to the local
+    repo path, which no repo policy lists, so routing then fails closed to local lanes."""
+    if not callable(route_fn):
+        raise SplitRefused("invalid_arguments", "route_fn must be callable")
     if not callable(reply_source):
         raise SplitRefused("invalid_arguments", "reply_source must be callable")
     if not isinstance(base_sha, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", base_sha):
@@ -163,9 +196,10 @@ def split_goal(
     if not goal_text.strip():
         raise SplitRefused("invalid_arguments", f"goal file is empty: {goal_path}")
 
-    node = decompose_node(repo_path, base_sha, risk=risk)
-    brief = build_brief(load_skill_text(skill_path), goal_text, repo=repo_path, base_sha=base_sha)
-    plan = parse_plan_reply(reply_source(brief, dict(node)))
+    node = decompose_node(repo_id if repo_id is not None else repo_path, risk=risk)
+    brief = build_brief(load_skill_text(skill_path), goal_text, repo=node["repo"], base_sha=base_sha)
+    decision = route_decompose(route_fn, node)
+    plan = parse_plan_reply(reply_source(brief, dict(node), dict(decision)))
     _check_plan(plan, repo_path)
     _check_scope(plan, repo_path, base_sha)
     try:
@@ -176,9 +210,9 @@ def split_goal(
 
 
 def reply_file_source(path: os.PathLike[str] | str) -> ReplySource:
-    """A reply source that returns a captured decompose reply from a file."""
+    """A reply source that returns a captured reply of the routed decompose worker."""
 
-    def source(_brief: str, _node: Mapping[str, Any]) -> str:
+    def source(_brief: str, _node: Mapping[str, Any], _decision: Mapping[str, Any]) -> str:
         try:
             return Path(path).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
@@ -187,21 +221,14 @@ def reply_file_source(path: os.PathLike[str] | str) -> ReplySource:
     return source
 
 
-def routed_reply_source(route_fn: Callable[[Mapping[str, Any]], Mapping[str, Any]]) -> ReplySource:
-    """Route the diagnose node with the existing routing, then refuse: this step has no
-    ledger-free decompose worker launcher, so a captured reply must be supplied."""
-
-    def source(_brief: str, node: Mapping[str, Any]) -> str:
-        decision = route_fn(node)
-        if not isinstance(decision, Mapping) or not decision.get("placement"):
-            reason = decision.get("reason") if isinstance(decision, Mapping) else None
-            raise SplitRefused("no_decompose_route", f"no diagnose route for the decompose worker: {reason or 'blocked'}")
-        raise SplitRefused(
-            "decompose_reply_required",
-            "a diagnose route exists, but split does not launch workers; supply the worker reply with --reply-file",
-        )
-
-    return source
+def no_launcher_reply_source(_brief: str, _node: Mapping[str, Any], decision: Mapping[str, Any]) -> str:
+    """Default reply source: routing found a worker, but this step launches no worker."""
+    lane = decision.get("lane_id") if isinstance(decision, Mapping) else None
+    raise SplitRefused(
+        "decompose_reply_required",
+        f"routing chose {lane or 'a diagnose lane'} for the decompose worker, but split launches no workers; "
+        "supply that worker's reply with --reply-file",
+    )
 
 
 def render_refusal(refusal: SplitRefused) -> Sequence[str]:

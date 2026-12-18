@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import copy
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -12,7 +14,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from workro import cli, host_reservations, plan_check
+from tests.replay_helpers import load_replay_fixture
+from workro import cli, host_reservations, intake_split, plan_check, route
 
 _GIT_READ_ONLY = frozenset({"rev-parse", "ls-tree", "ls-files", "cat-file"})
 
@@ -25,6 +28,24 @@ def _git_env(home: str) -> dict:
         "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
     })
     return env
+
+
+_DECISION = {"placement": "local", "lane_id": "fixture-lane", "agent": "fixture-agent", "model": "fixture-model", "effort": "high"}
+_NORMAL_DATA = {"repo_class": "normal", "task_local_only": False, "no_model_read": []}
+
+
+def _diagnose_route_fixture():
+    """R2 replay config with diagnose ratings and a registered build stage (synthetic)."""
+    base = copy.deepcopy(load_replay_fixture("R2"))
+    base["snapshot"]["taken_at"] = datetime.now(timezone.utc).isoformat()
+    config = base["config"]
+    config["lanes"]["stages"].append({"name": "build", "placement_constraint": "any"})
+    for rating in list(config["routing"]["ratings"]):
+        diag = copy.deepcopy(rating)
+        diag["id"] = "diag-" + rating["id"]
+        diag["task_type"] = "diagnose"
+        config["routing"]["ratings"].append(diag)
+    return config, base["snapshot"]
 
 
 _FIXTURE_FILES = {
@@ -79,18 +100,28 @@ class IntakeSplitTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.calls = []
+        self.routed = []
 
     def _source(self, plan) -> callable:
-        def source(brief, node):
-            self.calls.append((brief, dict(node)))
+        def source(brief, node, decision):
+            self.calls.append((brief, dict(node), dict(decision)))
             return plan if isinstance(plan, str) else "```json\n" + json.dumps(plan) + "\n```\n"
         return source
 
-    def _split(self, plan):
+    def _route(self, decision=_DECISION) -> callable:
+        def route_fn(node):
+            self.routed.append(dict(node))
+            return dict(decision)
+        return route_fn
+
+    def _split(self, plan, *, route_fn="default", extra=()):
         out, err = io.StringIO(), io.StringIO()
-        argv = ["split", str(self.goal), "--repo", str(self.repo), "--base-sha", self.base, "--out", str(self.out)]
+        argv = ["split", str(self.goal), "--repo", str(self.repo), "--base-sha", self.base, "--out", str(self.out), *extra]
+        kwargs = {"split_reply_source": self._source(plan)}
+        if route_fn is not None:
+            kwargs["split_route_fn"] = self._route() if route_fn == "default" else route_fn
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = cli.main(argv, split_reply_source=self._source(plan))
+            code = cli.main(argv, **kwargs)
         return code, out.getvalue(), err.getvalue()
 
     def _out_entries(self) -> list:
@@ -115,14 +146,19 @@ class IntakeSplitTests(unittest.TestCase):
         self.assertEqual(spec["task_file"], "alpha.md")
         self.assertEqual(spec["allowed_files"], ["src/pkg/alpha.py", "tests/test_alpha.py"])
         self.assertIn("Change the alpha module", (self.out / "alpha.md").read_text(encoding="utf-8"))
-        # The worker brief is the decompose skill plus the goal, for a diagnose node.
+        # The diagnose node is routed first; the reply call gets the brief, node and decision.
+        self.assertEqual(len(self.routed), 1)
+        routed = self.routed[0]
+        self.assertEqual(routed["type"], "diagnose")
+        self.assertEqual(routed["stages"], [{"name": "build"}])
+        self.assertFalse({"lane", "lane_id", "agent", "model", "account", "base_sha"} & set(routed))
         self.assertEqual(len(self.calls), 1)
-        brief, node = self.calls[0]
+        brief, node, decision = self.calls[0]
         self.assertIn("# Decompose a task", brief)
         self.assertIn("Update alpha and beta independently.", brief)
-        self.assertEqual(node["type"], "diagnose")
-        self.assertEqual(node["base_sha"], self.base)
-        self.assertFalse({"lane", "agent", "model", "account"} & set(node))
+        self.assertIn(self.base, brief)
+        self.assertEqual(node, routed)
+        self.assertEqual(decision, _DECISION)
 
     def test_s2_unordered_shared_file_refuses_with_file_overlap(self) -> None:
         plan = {"tasks": [
@@ -147,6 +183,67 @@ class IntakeSplitTests(unittest.TestCase):
         self.assertIn("shared_helper", err)
         self.assertEqual(json.loads(out.strip().splitlines()[-1])["kind"], "scope")
         self.assertFalse(self.out.exists())
+
+    def test_no_route_refuses_before_reply_and_writes_nothing(self) -> None:
+        plan = {"tasks": [_task("alpha", ["src/pkg/alpha.py", "tests/test_alpha.py"])]}
+        code, out, err = self._split(plan, route_fn=self._route({"placement": None, "reason": "no_capacity"}))
+        self.assertNotEqual(code, 0)
+        self.assertIn("no_capacity", err)
+        self.assertEqual(json.loads(out.strip().splitlines()[-1])["kind"], "no_decompose_route")
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.out.exists())
+
+    def test_repo_id_names_the_routed_repo(self) -> None:
+        plan = {"tasks": [_task("alpha", ["src/pkg/alpha.py", "tests/test_alpha.py"])]}
+        code, _, err = self._split(plan, extra=["--repo-id", "example/repo"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.routed[0]["repo"], "example/repo")
+
+    def test_default_route_fn_uses_existing_routing_on_success_path(self) -> None:
+        config, snapshot = _diagnose_route_fixture()
+        plan = {"tasks": [_task("alpha", ["src/pkg/alpha.py", "tests/test_alpha.py"])]}
+        with mock.patch.object(cli, "load_config", return_value=config), \
+                mock.patch.object(cli.keyallow, "make_key_allow_provider", return_value=object()), \
+                mock.patch.object(cli.readings, "snapshot", return_value=snapshot), \
+                mock.patch.object(cli, "route_node", wraps=cli.route_node) as routed:
+            code, _, err = self._split(plan, route_fn=None, extra=["--repo-id", "example/repo"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(routed.call_count, 1)
+        self.assertEqual(routed.call_args.args[0]["type"], "diagnose")
+        _, _, decision = self.calls[0]
+        self.assertEqual(decision["placement"], "local")
+        self.assertEqual(decision["lane_id"], "grok-local")
+        self.assertEqual(self._out_entries(), ["alpha.json", "alpha.md"])
+
+    def test_decompose_node_is_a_valid_egress_routing_node(self) -> None:
+        node = {**intake_split.decompose_node("example/repo"), "data_level": "normal", "data": dict(_NORMAL_DATA)}
+        lanes = json.loads((Path(__file__).resolve().parents[1] / "config" / "lanes.json").read_text(encoding="utf-8"))
+        self.assertEqual(route._resolve_stage_constraint(node, lanes), (None, "any"))
+        facts = route.parse_node_egress(node, lanes)
+        self.assertIsNotNone(facts)
+        self.assertEqual((facts.repo, facts.stage), ("example/repo", "build"))
+
+    def test_without_reply_routes_then_refuses_without_launching(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["split", str(self.goal), "--repo", str(self.repo), "--base-sha", self.base, "--out", str(self.out)]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv, split_route_fn=self._route())
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(self.routed), 1)
+        self.assertEqual(json.loads(out.getvalue().strip().splitlines()[-1])["kind"], "decompose_reply_required")
+        self.assertIn("fixture-lane", err.getvalue())
+        self.assertFalse(self.out.exists())
+
+    def test_reply_file_is_used_after_routing(self) -> None:
+        reply = self.root / "reply.json"
+        reply.write_text(json.dumps({"tasks": [_task("alpha", ["src/pkg/alpha.py", "tests/test_alpha.py"])]}), encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["split", str(self.goal), "--repo", str(self.repo), "--base-sha", self.base, "--out", str(self.out), "--reply-file", str(reply)]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv, split_route_fn=self._route())
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(len(self.routed), 1)
+        self.assertEqual(self._out_entries(), ["alpha.json", "alpha.md"])
 
     def _assert_isolated_run(self) -> None:
         plan = {"tasks": [
