@@ -108,7 +108,13 @@ def _workro_main() -> int:
                 patches.enter_context(patch.object(exec_local, "_check_ledger_dispatch_allowed", return_value="ledger_unreadable"))
             if mode == "reroute":
                 patches.enter_context(patch.object(remote_dispatch, "execute_remote", side_effect=remote_launch))
-            return cli.main(args, runner=runner)
+            rc = cli.main(args, runner=runner)
+            if mode == "missing-plane-caps" and args[2] == "route" and rc == 0:
+                path = fixture.config_dir / "limits.json"
+                limits = json.loads(path.read_text())
+                del limits["plane_caps"]
+                path.write_text(json.dumps(limits))
+            return rc
     finally:
         if mode == "kill" and args[2] == "dispatch":
             (root / "dispatch-exited").touch()
@@ -476,6 +482,17 @@ class SlotHoldTests(TestCase):
         self.assertEqual(result["reason"], "driver_slot_not_held")
         self.assertFalse((self.root / "at-launch").exists())
         self.assertFalse(any(ev["type"] == "submit" for ev in self.history.read_events()))
+
+    def test_missing_plane_caps_refuses_local_dispatch_without_taking_slot(self):
+        store = slots.capacity_dir(self.fixture.config_dir)
+        before = list(store.iterdir()) if store.exists() else None
+
+        with self._start_driver("missing-plane-caps") as (proc, err):
+            self._result(proc, err, f"dispatch {NODE} failed (rc=1): invalid_caps")
+
+        self.assertEqual(self._keys("driver-exit"), set())
+        self.assertFalse((self.root / "before-dispatch").exists())
+        self.assertEqual(list(store.iterdir()) if store.exists() else None, before)
 
     def test_r1_refusal_releases_without_receipt(self):
         with self._start_driver("invalid-spec") as (proc, err):

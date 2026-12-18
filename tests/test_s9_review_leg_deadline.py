@@ -476,12 +476,13 @@ else:
 class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
     """Replay tests (R1-R5) through real bin/workro-run with fake clock, fake dispatch, and fake Orca."""
 
-    def _write_limits(self, doc: dict | None) -> None:
-        path = self.cfg_dir / "limits.json"
-        if doc is None:
-            path.unlink(missing_ok=True)
-        else:
-            path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    def _write_limits(self, doc: dict) -> None:
+        limits = {
+            "local_workers": {"value": [2, 3]},
+            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
+            **doc,
+        }
+        (self.cfg_dir / "limits.json").write_text(json.dumps(limits, indent=2), encoding="utf-8")
 
     def _write_leg_stubs(self, *, workro_overrides: dict | None = None, orca_overrides: dict | None = None) -> None:
         orca_cfg = {
