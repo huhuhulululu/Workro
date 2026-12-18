@@ -1,0 +1,338 @@
+"""Keep each local dispatch's capacity slot in its supervising driver."""
+from __future__ import annotations
+
+import atexit
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from threading import Event, Lock, Thread
+
+from . import slots
+from .ledger import LedgerError
+from .scheduler import is_needs_human_receipt
+
+DRIVER_SLOT_ENV = "WORKRO_DRIVER_SLOT"
+NONLOCAL_DISPATCH = "nonlocal"
+
+
+def slot_key(state_dir, task, node, attempt, fence):
+    fields = [os.path.realpath(state_dir), task, node, attempt, fence]
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Attempt:
+    task: str
+    node: str
+    number: int
+    fence: int
+
+    @classmethod
+    def from_event(cls, node, event):
+        number, fence = event.get("attempt"), event.get("fence")
+        if type(number) is int and number > 0 and type(fence) is int and fence > 0:
+            return cls(event.get("graph") or event.get("feature") or node, node, number, fence)
+        return None
+
+    def receipted(self, events, *, before_submit=False):
+        for event in events:
+            if event.get("type") != "receipt" or event.get("node") != self.node:
+                continue
+            if event.get("attempt") != self.number or (event.get("graph") or self.task) != self.task:
+                continue
+            status, fence = event.get("status"), event.get("fence")
+            if event.get("state") == "before_submit_point":
+                if before_submit and fence in (None, self.fence) and status in (
+                    "before_submit_point", "submit_not_started", "backpressure",
+                ):
+                    return True
+            elif fence == self.fence and (status in ("completed", "failed") or is_needs_human_receipt(event)):
+                return True
+        return False
+
+
+class _DriverSlots:
+    def __init__(self, history, config_dir):
+        self.history = history
+        self.config_dir = config_dir
+        self._held = {}
+        self._lock = Lock()
+        self._exit_registered = False
+
+    def _take(self, attempt, lane):
+        return slots.take(slot_key(self.history.state_dir, attempt.task, attempt.node, attempt.number, attempt.fence),
+                          placement="local", lane=lane, config_dir=self.config_dir)
+
+    def _remember(self, attempt, slot, since):
+        # Called with _lock held. Keep even a failed batch task's unsettled slots until process exit.
+        self._held[attempt] = (slot, since)
+        if not self._exit_registered:
+            atexit.register(self._report_unsettled)
+            self._exit_registered = True
+
+    def _report_unsettled(self):
+        with self._lock:
+            for attempt in self._held:
+                print(f"workro-run: {attempt.node} attempt {attempt.number} (fence {attempt.fence}) slot ended with the driver", file=sys.stderr)
+
+    def settle(self, node, number, *, before_submit=False):
+        with self._lock:
+            held = [(attempt, entry) for attempt, entry in self._held.items()
+                    if attempt.node == node and attempt.number == number]
+        if not held:
+            return
+        try:
+            events = self.history.read_events()
+        except (LedgerError, OSError):
+            return
+        with self._lock:
+            for attempt, entry in held:
+                slot, since = entry
+                if self._held.get(attempt) == entry and attempt.receipted(events[since:], before_submit=before_submit):
+                    slot.close()
+                    del self._held[attempt]
+
+    def dispatch(self, sh, node, claim, decision):
+        """Acquire immediately before each dispatch call and observe its receipts on return."""
+        attempt = Attempt.from_event(node, claim)
+        lane = decision.get("lane_id") or decision.get("lane")
+
+        def invoke(cmd, env):
+            marker = NONLOCAL_DISPATCH
+            if decision["placement"] == "local":
+                try:
+                    slot = self._take_for_dispatch(node, attempt, lane)
+                except slots.SlotRefused as exc:
+                    return _refusal(cmd, "workro_inflight_cap", exc.code)
+                except slots.SlotError as exc:
+                    return _refusal(cmd, exc.code)
+                if slot is not None and slot.lane != lane:
+                    return _refusal(cmd, "workro_inflight_cap", "slot_already_held")
+                # An incomplete claim can reach dispatch for its normal validation.
+                # The marker prevents it from taking the by-hand path.
+                marker = f"{slot.key}:{slot.lane}" if slot else "unbound"
+            try:
+                return sh(cmd, dict(env, **{DRIVER_SLOT_ENV: marker}))
+            finally:
+                self.settle(node, claim.get("attempt"), before_submit=True)
+
+        return invoke
+
+    def _take_for_dispatch(self, node, attempt, lane):
+        if attempt is None or not lane:
+            return None
+        with self.history.exclusive_lock():
+            events = self.history.read_events()
+            # Require the actual route to have been written for this claim before taking a slot.
+            if not any(ev.get("type") == "route" and ev.get("node") == node and ev.get("fence") == attempt.fence
+                       and ev.get("placement") == "local" and ev.get("lane") == lane for ev in events):
+                return None
+            with self._lock:
+                entry = self._held.get(attempt)
+                if entry is not None:
+                    return entry[0]
+                slot = self._take(attempt, lane)
+                self._remember(attempt, slot, len(events))
+                return slot
+
+    @contextmanager
+    def collecting(self, node, number, submit, route, since):
+        """Retry a resumed acquisition independently of the result collection calls."""
+        attempt = Attempt.from_event(node, submit)
+        lane = submit.get("lane") or route.get("lane") or submit.get("placement")
+        finished = Event()
+
+        def retry():
+            with self._lock:
+                if attempt in self._held:
+                    return
+            while not finished.is_set():
+                try:
+                    slot = self._take(attempt, lane)
+                except slots.SlotError:
+                    finished.wait(0.25)
+                    continue
+                with self._lock:
+                    if finished.is_set() or attempt in self._held:
+                        slot.close()
+                    else:
+                        self._remember(attempt, slot, since)
+                return
+
+        if attempt is not None and lane:
+            Thread(target=retry, daemon=True).start()
+        try:
+            yield
+        finally:
+            finished.set()
+            self.settle(node, number)
+
+def _refusal(cmd, reason, slot_reason=None):
+    doc = {"dispatched": False, "dispatch_outcome": "refused", "reason": reason}
+    if slot_reason is not None:
+        doc["slot_reason"] = slot_reason
+    return subprocess.CompletedProcess(cmd, 1, json.dumps(doc), "")
+
+
+
+def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orca_cmd,
+                impl_id, node_ref, review_state, review_state_path, review_budget_s, task, upstream_tip, batch,
+                *, batch_route_lock, review_time_left, fmt_cmd, fail, run_json, sh, run_ok, collect_local,
+                pinned_env, publish_review, writer_revision, clock):
+    """Bind the driver’s route, dispatch, and collection sequence to one slot owner."""
+    from . import accept, cli, dispatch, exec_local, remote_dispatch, scheduler
+    from .accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, write_json
+
+    holds = _DriverSlots(history, cfg_dir)
+    parse_json = accept.parse_driver_response
+
+    def drive(nid: str, ho: dict, spec_fn, on_routed=None, *, _run_deadline: float | None = None) -> str:
+        review_time_left()
+        base_sha, feedback = writer_revision()
+        reworking = bool(feedback and nid == impl_id)
+        is_review = ho["kind"] == "review"
+        rewrite = not is_review and review_state.get("escalation") == "escalated"
+        if not is_review and a.est_lines is not None: ho["est_lines"] = a.est_lines
+        if not is_review or not ho.get("review_role"): node_ref[0] = nid
+        hf, sf, rf = (run_dir / f"{nid}-{suffix}" for suffix in ("handover.json", "spec.md", "report.json"))
+        remote_dispatch.reconcile_released_orca_failures(history)
+        evs = history.read_events()
+        if any(e.get("node") == nid and e.get("type") == "release" and e.get("status") == "released" for e in evs): fail(f"{nid} was released", fmt_cmd(st_cmd, cfg_dir))
+        for bad_t in ("unknown_submitted", "dispatch_unknown", "graph_rejected"):
+            if any(e.get("node") == nid and e.get("type") == bad_t for e in evs): fail(f"{nid} is {bad_t} in ledger", fmt_cmd(st_cmd, cfg_dir))
+        if remote_dispatch.has_pending_orca_release(evs, nid):
+            rel_p = sh([*base, "collect", nid], env); evs = history.read_events()
+            if remote_dispatch.has_pending_orca_release(evs, nid): fail(f"collect {nid} release still pending (rc={rel_p.returncode}): {parse_json(rel_p.stdout).get('reason') or rel_p.stderr.strip() or rel_p.stdout.strip()}", fmt_cmd(resume_cmd, cfg_dir), rel_p.returncode or 1)
+        has_ho, has_plan = any(e.get("node") == nid and e.get("type") == "handover" for e in evs), any(e.get("node") == nid and e.get("type") == "graph_accepted" for e in evs)
+        if has_ho and nid == impl_id and upstream_tip is not None:
+            existing = json.loads(dispatch.read_regular_text(str(hf)))
+            if existing.get("base_sha") != upstream_tip:
+                fail(f"{nid} existing handover has a different dependency base", fmt_cmd(st_cmd, cfg_dir))
+        ci = next((i for i in range(len(evs) - 1, -1, -1) if evs[i].get("node") == nid and evs[i].get("type") == "claim" and evs[i].get("status") not in ("heartbeat", "write_ahead") and evs[i].get("state") != "write_ahead"), -1)
+        tail = evs[ci + 1:] if ci >= 0 else evs
+        rt_ev = next((e for e in reversed(tail) if e.get("node") == nid and e.get("type") == "route"), {})
+        si = next((i for i in range(len(tail) - 1, -1, -1) if tail[i].get("node") == nid and tail[i].get("type") == "submit" and tail[i].get("status") == "submitted"), -1)
+        sub_ev, post_claim, post_sub = (tail[si] if si >= 0 else {}), [e for e in tail if e.get("node") == nid], ([e for e in tail[si + 1:] if e.get("node") == nid] if si >= 0 else [])
+        rec_ev = next((e for e in reversed(post_sub) if e.get("type") == "receipt" and (not dispatch.is_before_submit_receipt(e) or scheduler.is_needs_human_receipt(e))), {})
+        if rec_ev and scheduler.is_unconfirmed_writer_receipt(rec_ev, sub_ev, following_events=post_sub): fail(f"{nid} writer not confirmed stopped: {rec_ev.get('reason')}", fmt_cmd(st_cmd, cfg_dir))
+        pending_sub = bool(sub_ev) and not rec_ev and not any(e.get("type") in ("release", "reject") for e in post_sub)
+        if nid == impl_id and not pending_sub: task.review_deadline = accept.resume_review_clock(review_state_path, review_state, review_budget_s); review_time_left()
+        if sub_ev and dispatch.remote_writer_ok(rec_ev, any(e.get("type") == "reject" for e in post_sub)):
+            if on_routed: on_routed()
+            return dispatch.placement_of(rt_ev, sub_ev)
+        recorded_reason = rec_ev.get("reason")
+        if is_review and isinstance(recorded_reason, str) and recorded_reason in MALFORMED_VERDICT:
+            accept.check_remote_review_binding(history, nid, recorded_reason, cfg_dir, review_time_left)
+            raise MalformedVerdict(f"{nid}: {recorded_reason}")
+        if rec_ev and not a.retry_failed and not dispatch.remote_writer_ok(rec_ev, False) and not (is_review and str(rec_ev.get("reason") or "") in dispatch._REVIEW_DEAD_REASONS):
+            fail(f"{nid} stopped (exit_code={rec_ev.get('exit_code')}): {rec_ev.get('reason') or rec_ev.get('status')}", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
+        prefailed = any(e.get("type") == "receipt" and e.get("state") == "before_submit_point" for e in post_claim)
+        if prefailed and not sub_ev and not a.retry_failed:
+            fail(f"{nid} failed before submit", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
+        active_claim = ci >= 0 and not rec_ev and not any(e.get("type") in ("release", "reject") or (e.get("type") == "receipt" and not dispatch.is_before_submit_receipt(e)) for e in post_claim)
+        if pending_sub:
+            placement, disp, attempt = dispatch.placement_of(rt_ev, sub_ev), {"status": "submitted", "dispatch_id": sub_ev.get("sample_ref")}, int(sub_ev.get("attempt") or (evs[ci].get("attempt") if ci >= 0 else 1) or 1)
+            if on_routed: on_routed()
+        else:
+            if not has_ho:
+                exec_local._atomic_write_bytes(str(hf), (json.dumps(ho, indent=2) + "\n").encode("utf-8"))
+                run_json([*base, "intake-handover", str(hf)], env, cfg_dir, f"intake-handover {nid}", st_cmd)
+            if not has_plan: run_json([*base, "plan", nid], env, cfg_dir, f"plan {nid}", st_cmd)
+            if active_claim:
+                claim = evs[ci]
+                attempt = int(claim.get("attempt") or 1)
+            else:
+                if nid == impl_id: accept.check_writer_budget(evs, impl_id, rewrite)
+                nxt = run_json([*base, "next"], dict(env, WORKRO_NEXT_NODE=nid), cfg_dir, f"next {nid}", st_cmd)
+                if not nxt.get("claimable") or nxt.get("node") != nid:
+                    fail(f"next did not claim {nid}: {nxt}", fmt_cmd(st_cmd, cfg_dir))
+                claim = nxt
+                rt_ev = {}
+                attempt = int(claim.get("attempt") or 1)
+            failed_set, impl_pl = (cli.failed_lanes_after_submit(evs, nid, attempt, fence=int(evs[ci].get("fence") or 0)) if active_claim else set()), (getattr(a, "implement_placement", None) if nid == impl_id else None)
+            decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
+            overrides = [*(["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if reworking else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
+            batch_writer = batch and not is_review
+            lock, deadline = (batch_route_lock if batch_writer else None), accept.review_leg_run_deadline(a.timeout, _run_deadline, clock=clock)
+            capacity_left = lambda: max(0.0, deadline - clock())
+            while True:
+                if lock is not None: lock.acquire()
+                try:
+                    if not decision.get("placement"):
+                        decision = run_json([*base, "route", nid, *(["--placement", impl_pl] if impl_pl is not None else []), *(["--codex-rewrite"] if rewrite else [])], env, cfg_dir, f"route {nid}", st_cmd, capacity_wait=capacity_left(), wait_lock=lock).get("decision") or {}
+                    if rewrite and (accept.normalize_family(decision.get("family")) != "openai" or decision.get("agent") != "codex"): raise ReviewNeedsHuman("no stronger writer available")
+                    placement = decision.get("placement")
+                    if not isinstance(placement, str) or not placement.strip():
+                        fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
+                    if on_routed: on_routed()
+                    if is_review and placement != "local":
+                        publish_review()
+                    exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
+                    disp = run_json(
+                        [*base, "dispatch", nid, "--spec-file", str(sf), *overrides,
+                         *(["--agent", "codex", "--model", decision["model"]] if rewrite else [])],
+                        pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd,
+                        capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=batch_writer,
+                        review=is_review, resume=resume_cmd if reworking else None, wait_lock=lock,
+                        invoke=holds.dispatch(sh, nid, claim, decision),
+                    )
+                finally:
+                    if lock is not None: lock.release()
+                # Dispatch atomically checks caps and submits. A capacity refusal lets us read fresh routing state.
+                reason = disp.get("reason")
+                pre_submit_failure = disp.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"
+                if not (pre_submit_failure or accept.is_pool_cap_backpressure(disp) or (batch_writer and reason == "workro_inflight_cap")): break
+                decision = {}
+        if disp.get("status") == "completed": return placement
+        if reworking and disp.get("status") == "submitted" and (placement != "local" or (isinstance(disp.get("dispatch_id"), str) and bool(disp["dispatch_id"].strip()))): task.review_deadline = accept.pause_review_clock(review_state_path, review_state, attempt, a.timeout)
+        did = disp.get("dispatch_id")
+        review_leg = accept.ReviewLegCollection(history, nid, attempt, cfg_dir=cfg_dir, placement=placement, did=did, is_review=is_review,
+                                               pending_submit=sub_ev if pending_sub else None, timeout_s=a.timeout, run_deadline=_run_deadline, clock=clock)
+        if placement != "local":
+            if disp.get("status") != "submitted":
+                fail(f"non-local placement {placement!r} did not complete during dispatch", fmt_cmd(st_cmd, cfg_dir))
+            if review_leg.wait_remote(a.poll_interval, env, run_ok=run_ok, sh=sh, fail=fail, review_time_left=review_time_left):
+                holds.settle(nid, attempt)
+                return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
+            p = sh([*base, "collect", nid], env)
+            holds.settle(nid, attempt)
+            col = parse_json(p.stdout)
+            if (p.returncode == 0 and col.get("status") == "completed") or (not is_review and col.get("reason") == "already_collected" and cli.reusable_collected_receipt(history.read_events(), nid, disp.get("dispatch_id"))): return placement
+            collected_reason = col.get("reason")
+            if is_review and col.get("status") == "failed" and isinstance(collected_reason, str):
+                accept.check_remote_review_binding(history, nid, collected_reason, cfg_dir, review_time_left)
+                if collected_reason in dispatch._REVIEW_DEAD_REASONS: return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
+                if collected_reason in MALFORMED_VERDICT: raise MalformedVerdict(f"{nid}: {collected_reason}")
+            detail = col.get("reason") or col.get("error") or col.get("status") or p.stderr.strip() or p.stdout.strip() or f"rc={p.returncode}"
+            if col.get("status") == "needs_human" and col.get("exit_code") == 20 and (ask := remote_dispatch.latest_ask_lines(history.read_events(), nid)) is not None:
+                task.hook = None
+                if any(ln.strip() for ln in ask): detail += "\n" + "\n".join(ask)
+            if reworking and accept.paused_writer_finished(history.read_events(), nid, attempt): task.review_deadline = accept.resume_review_clock(review_state_path, review_state, review_budget_s)
+            fail(f"collect {nid} did not complete (status={col.get('status')!r}, rc={p.returncode}): {detail}", fmt_cmd(resume_cmd, cfg_dir), p.returncode or 1)
+        if not isinstance(did, str) or not did.strip():
+            fail(f"dispatch {nid} missing dispatch_id", fmt_cmd(st_cmd, cfg_dir))
+        def report(cmd, env):
+            try:
+                return sh(cmd, env)
+            finally:
+                holds.settle(nid, attempt)
+
+        with holds.collecting(nid, attempt, sub_ev if pending_sub else {}, rt_ev, len(evs)):
+            reroute_review = review_leg.collect_local(orca_cmd, did, rf, a.poll_interval, env, collect=collect_local)
+            if not reroute_review:
+                if reworking:
+                    task.review_deadline = accept.resume_review_clock(review_state_path, review_state, review_budget_s)
+                report_cmd = [*base, "report", nid, "--file", str(rf)]
+                report_doc = run_json(report_cmd, env, cfg_dir, f"report {nid}", st_cmd, review=is_review, invoke=report)
+                if report_doc.get("reason") == "report_artifact_empty" and is_review:
+                    write_json(rf, accept.verdictless_report(json.loads(dispatch.read_regular_text(str(rf))), did, fail))
+                    run_json(report_cmd, env, cfg_dir, f"report {nid}", st_cmd, invoke=report)
+        if reroute_review:
+            return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
+        return placement
+
+    return drive

@@ -16,6 +16,7 @@ from __future__ import annotations
 from functools import partial
 
 from workro import host_reservations
+from workro.slot_hold import DRIVER_SLOT_ENV
 from workro.exec_local_worker import *
 from workro.exec_local_report import *
 
@@ -38,6 +39,7 @@ def execute_local(
     timeout_s: Optional[float] = None,
     item: Optional[int] = None,
     pre_submit_check: Optional[Callable[[], Optional[str]]] = None,
+    launch_slot: Optional[Callable[[], None]] = None,
 ) -> ExecutionResult:
     """Validate, probe Orca contract, check saturation, execute locally, and log to ledger."""
     if not isinstance(ledger, Ledger):
@@ -66,7 +68,8 @@ def execute_local(
             return _execute_local_locked(
                 dispatch=dispatch, ledger=ledger, runner=runner, config_dir=config_dir, exec_config=exec_config,
                 lanes_config=lanes_config, lanes_path=lanes_path, effective_state_dir=effective_state_dir,
-                limits_path=limits_path, now=now, ts=ts, timeout_s=timeout_s, item=item, pre_submit_check=pre_submit_check,
+                limits_path=limits_path, now=now, ts=ts, timeout_s=timeout_s, item=item,
+                pre_submit_check=pre_submit_check, launch_slot=launch_slot,
             )
     except (LedgerError, OSError):
         return _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="ledger_unreadable")
@@ -163,6 +166,7 @@ def _execute_local_locked(
     exec_config: Optional[Union[LocalExecConfig, Mapping[str, Any]]], lanes_config: Optional[Union[Mapping[str, LaneConfig], Mapping[str, Any]]],
     lanes_path: Optional[Union[str, Path]], effective_state_dir: str, limits_path: Optional[Union[str, Path]], now: Optional[float],
     ts: float, timeout_s: Optional[float], item: Optional[int], pre_submit_check: Optional[Callable[[], Optional[str]]] = None,
+    launch_slot: Optional[Callable[[], None]] = None,
 ) -> ExecutionResult:
     # Refuse when the ledger is unreadable or this task already has a pending submit / unknown_submitted.
     ledger_block = _check_ledger_dispatch_allowed(ledger, dispatch)
@@ -207,8 +211,12 @@ def _execute_local_locked(
 
     def _run_reserved(launch_fd: int) -> ExecutionResult:
         nonlocal dispatch
-        # Keep the slot occupied if the dispatcher dies while a launch subprocess is running.
-        launch_runner = runner or partial(default_runner, pass_fds=(launch_fd,))
+        # The legacy reservation guard can outlive dispatch. The capacity slot stays with its owner.
+        guarded_runner = runner or partial(default_runner, pass_fds=(launch_fd,))
+
+        def launch_runner(argv, *, env, **kwargs):
+            worker_env = {k: v for k, v in env.items() if k != DRIVER_SLOT_ENV}
+            return guarded_runner(argv, env=worker_env, **kwargs)
         # 5. Dispatch by node_type: implement/review via Orca or script audit; non-repo via entry script.
         if dispatch.node_type not in NON_REPO_NODE_TYPES:
             assert target_repo_path is not None
@@ -311,6 +319,8 @@ def _execute_local_locked(
     deadline_utc = datetime.fromtimestamp(ts + eff_timeout_s, tz=timezone.utc).isoformat().replace("+00:00", "Z")
     result: Optional[ExecutionResult] = None
     launch_id = None
+    if launch_slot is not None:
+        launch_slot()
     try:
         with host_reservations.launch_guard(eff_config_dir) as (launch_id, launch_fd):
             ok, reason = host_reservations.reserve(
