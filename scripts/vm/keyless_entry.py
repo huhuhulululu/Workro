@@ -627,7 +627,13 @@ except PatchError as exc:
 finally:
     shutil.rmtree(root, ignore_errors=True)
 if rc < 0:
-    os.kill(os.getpid(), -rc)
+    sig = -rc
+    sys.stderr.flush()
+    try: signal.signal(sig, signal.SIG_DFL)
+    except (OSError, ValueError): pass
+    try: os.kill(os.getpid(), sig)
+    except (OSError, ValueError): pass
+    sys.exit(128 + sig)
 sys.exit(rc)
 """
 
@@ -1813,23 +1819,23 @@ def _emit_run_result(
 
 def _classify_job_wait(w_rc: Optional[int], w_doc: Optional[Dict[str, Any]], job_id: str) -> str:
     """A completed query must identify the job it observed."""
-    if w_rc == 124:
-        return "running"
     doc = w_doc or {}
-    if (doc.get("error") or doc.get("ambiguous") is True or doc.get("egress_denied") is True
-            or doc.get("status") == "error"):
-        return "error"
-    if doc.get("timed_out") is True or doc.get("status") in ("timeout", "running"):
-        return "running"
-    ids = [doc[key] for key in ("job_id", "jobId") if key in doc]
-    if ids and all(value == job_id for value in ids):
-        code = doc.get("exit_code")
-        if (doc.get("status") == "exited" and type(code) is int and -255 <= code <= 255
-                and w_rc in (0, code if code >= 0 else 128 - code)):
-            return "ended"
-        if doc.get("status") == "killed" and w_rc == 0:
-            return "ended"
-    return "denied" if w_rc == 2 else "error"
+    status = doc.get("status")
+    explicit_error = (doc.get("error") or doc.get("ambiguous") is True
+                      or doc.get("egress_denied") is True or status == "error")
+    running = w_rc == 124 or doc.get("timed_out") is True or status in ("timeout", "running")
+    if not explicit_error and not running:
+        ids = [doc[key] for key in ("job_id", "jobId") if key in doc]
+        if ids and all(value == job_id for value in ids):
+            code = doc.get("exit_code")
+            if (status == "exited" and type(code) is int and -255 <= code <= 255
+                    and w_rc in (0, code if code >= 0 else 128 - code)):
+                return "ended"
+            if status == "killed" and w_rc == 0:
+                return "ended"
+    if w_rc == 2:
+        return "denied"
+    return "running" if running and not explicit_error else "error"
 
 
 def _remote_result_error(stdout: Any) -> Optional[str]:
@@ -2113,7 +2119,9 @@ def _run_writer_mode(
                 return _finish_timeout("writer timed out\n")
             w_state = _classify_job_wait(w_rc, w_doc, job_id)
             if w_state == "denied":
-                err_code = "egress_denied" if (isinstance(w_doc, dict) and w_doc.get("egress_denied") is True) else "job_wait_denied"
+                egress_denied = w_doc and (w_doc.get("egress_denied") is True or w_doc.get("error")
+                                           or w_doc.get("status") == "error")
+                err_code = "egress_denied" if egress_denied else "job_wait_denied"
                 return _finish_wait_error(err_code, 2, raw_rc=w_rc, http_status=w_http)
             if w_state == "running":
                 if wait_s < total_rem_s and (work_deadline - time.monotonic()) > 0.05:
@@ -2137,7 +2145,9 @@ def _run_writer_mode(
         if w_doc.get("status") == "killed":
             writer_exit = 128 + signal.SIGTERM
         if writer_exit == -signal.SIGKILL:
-            _cleanup_remote()
+            cd_rc = _cleanup_remote()
+            if cd_rc is not None:
+                return cd_rc
             return run_error("writer_status_unproven", 4, ambiguous=True)
         if writer_exit in (128 + signal.SIGTERM, 128 + signal.SIGINT, 128 + signal.SIGHUP):
             writer_exit = 128 - writer_exit
@@ -2268,7 +2278,7 @@ def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connecti
         return (ids, None) if ids is not None else (None, _emit_run_err("corrupt_session", 2))
 
     outcome: Dict[str, Any] = {}
-    cooldown_seen = False
+    cooldown_rc: Optional[int] = None
     run_claimed = False
     suite_in_flight = False
     cancel_path = f"/tmp/workro-{run_token}.cancel"
@@ -2294,15 +2304,17 @@ def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connecti
     run_error = partial(_emit_run_err, emit=emit)
 
     def record_cooldown(code: int, ra: Optional[int], reason: str, *, report: bool = True) -> int:
-        nonlocal cooldown_seen
-        cooldown_seen = True
+        nonlocal cooldown_rc
         with _tx(conn, deadline):
             _persist_cooldown_in_tx(conn, provider=pid, account=account, http_status=code,
                                     handle=args.handle, post_create=True, reason=reason, retry_after_s=ra)
-        rc = 3 if code == 429 else 4
+        cooldown_rc = 3 if code == 429 else 4
         if report:
-            return run_error("provider_cooldown_triggered", rc, http_status=code, ambiguous=True)
-        return rc
+            timed_out = outcome.get("timed_out") is True
+            outcome.clear()
+            return run_error("provider_cooldown_triggered", cooldown_rc, http_status=code,
+                             timed_out=timed_out, ambiguous=True)
+        return cooldown_rc
 
     def run() -> int:
         nonlocal suite_in_flight
@@ -2411,11 +2423,12 @@ def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connecti
             with _defer_run_signals():
                 if conn.execute("SELECT 1 FROM run_claim WHERE claim_token = ?", (run_token,)).fetchone():
                     try:
-                        if suite_in_flight and not cooldown_seen:
+                        if suite_in_flight and cooldown_rc is None:
                             cancel_suite()
                     finally:
-                        reason = "delete_cooldown" if cooldown_seen else _finish_run_delete(
+                        reason = "delete_cooldown" if cooldown_rc is not None else _finish_run_delete(
                             conn, provider_cmd, pid, account, vm_id, args.handle, run_token, deadline,
+                            record_cooldown,
                         )
                         if reason:
                             with _tx(conn, deadline):
@@ -2425,15 +2438,17 @@ def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connecti
                             outcome["vm_deleted"] = True
         elif outcome:
             # Standalone acceptance-suite leases retain their separate release verb.
-            if not cooldown_seen or outcome.get("error") == "provider_cooldown_triggered":
+            if cooldown_rc is None or outcome.get("error") == "provider_cooldown_triggered":
                 with _tx(conn, deadline):
                     conn.execute("DELETE FROM run_claim WHERE claim_token = ?", (run_token,))
 
     if managed and reason:
-        if not cooldown_seen and outcome.get("error") != "cooldown_active":
+        if cooldown_rc is None and outcome.get("error") != "cooldown_active":
             return _emit_run_err(reason, 4, ambiguous=True, timed_out=outcome.get("timed_out") is True,
                                  emit=lambda doc, rc: _emit({**doc, "teardown_pending": True}, rc))
         outcome["teardown_pending"] = True
+    if cooldown_rc is not None:
+        rc = cooldown_rc
     return _emit(outcome, rc) if outcome else rc
 
 
@@ -2463,7 +2478,7 @@ def _delete_confirmed(rc: Optional[int], raw: bytes) -> bool:
                  or doc.get("deleted") is True))
 
 
-def _finish_run_delete(conn, provider_cmd, pid, account, vm_id, handle, token, deadline) -> Optional[str]:
+def _finish_run_delete(conn, provider_cmd, pid, account, vm_id, handle, token, deadline, record_cooldown) -> Optional[str]:
     with _tx(conn, deadline):
         cooldown, _ = _cooldown_status_in_tx(conn)
         if cooldown == "active":
@@ -2483,11 +2498,10 @@ def _finish_run_delete(conn, provider_cmd, pid, account, vm_id, handle, token, d
     except Exception:
         return "delete_unconfirmed"
     code, retry = _http_and_retry(_decode_json_object(raw))
+    if code in QUIET_HTTP_CODES:
+        record_cooldown(code, retry, "delete_cooldown")
+        return "delete_cooldown"
     with _tx(conn, deadline):
-        if code in QUIET_HTTP_CODES:
-            _persist_cooldown_in_tx(conn, provider=pid, account=account, http_status=code, handle=handle,
-                                    post_create=True, reason="delete_cooldown", retry_after_s=retry)
-            return "delete_cooldown"
         if not _delete_confirmed(rc, raw):
             return "delete_timeout" if failure == "provider_timeout" else "delete_unconfirmed"
         conn.execute("INSERT OR REPLACE INTO released_run (id, handle) VALUES (1, ?)", (handle,))
@@ -2600,7 +2614,7 @@ def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float,
         handle, recorded_vm_id, owner_token = row["handle"], row["vm_id"], row["owner_token"]
         created_at, max_rt = row["created_at_epoch"], row["max_runtime_s"]
         if (type(pid) is not str or not _PROVIDER_ID_RE.fullmatch(pid)
-                or type(account) is not str or not (_INSTABOX_ACCOUNT_RE if inspect else _ACCOUNT_RE).fullmatch(account)
+                or type(account) is not str or not (_INSTABOX_ACCOUNT_RE if pid == "instabox" else _ACCOUNT_RE).fullmatch(account)
                 or type(corr_id) is not str or not _CORRELATION_ID_RE.fullmatch(corr_id)):
             return _emit({"ambiguous": True, "reason": "reservation_invalid"}, 5)
         conn.execute("UPDATE slot SET state = 'reconciling', claim_pid = ?, claim_token = ?, provider_pgid = NULL WHERE id = 1 AND owner_token = ?", (os.getpid(), claim_token, owner_token))

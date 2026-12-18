@@ -20,7 +20,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import config_test_dir
-from tests.test_keyless_entry import SHIM_PATH, _db_query, _default_provider_cfg, _make_tarball
+from tests.test_keyless_entry import SHIM_PATH, _db_exec, _db_query, _default_provider_cfg, _make_tarball
 from tests.test_vm_adapter import _init_test_git_repos, _write_fake_entry
 from workro import remote_dispatch, vm_adapter
 
@@ -49,7 +49,7 @@ def _exited(code=0, stdout="", **extra):
 
 
 class FakeProvider:
-    def __init__(self, entry, root, mode="success", delete=(0, b"", None)):
+    def __init__(self, entry, root, mode="success", delete=(0, b"", None), *, wait=None, cooldown=None):
         self.entry = entry
         self.root = root
         self.state = root / "state"
@@ -58,6 +58,8 @@ class FakeProvider:
         self.remote_root = root / "workro-run-fixture"
         self.events = []
         self.delete = delete
+        self.wait = wait
+        self.cooldown = cooldown
         self.mode = mode
         self.clock = 100.0
         self.work_waits = 0
@@ -117,6 +119,8 @@ class FakeProvider:
             code = tokens[5]
             if code == getattr(self.entry, "_REMOTE_CANCEL_SUITE_PY", None):
                 self._record("suite-cancel")
+                if self.cooldown and self.cooldown[0] == "suite-cancel":
+                    return 4, _json({"http_status": self.cooldown[1]}), None
                 self.clock += cap_s
                 return _exited()
             if code == self.entry._REMOTE_WRITER_SETUP_PY:
@@ -128,6 +132,8 @@ class FakeProvider:
                 return _exited(stdout=json.dumps({"root": str(self.remote_root)}))
             if code == self.entry._REMOTE_WRITER_CLEANUP_PY:
                 self._record("cleanup")
+                if self.cooldown and self.cooldown[0] == "cleanup":
+                    return 4, _json({"http_status": self.cooldown[1]}), None
                 return _exited(stdout='{"writer_status_read": true}')
             if self.mode in ("status_hint", "exit_124", "writer_failure"):
                 expected = {"status_hint": 7, "exit_124": 124, "writer_failure": 7}[self.mode]
@@ -153,6 +159,8 @@ class FakeProvider:
                 return 0, _json({"status": "killed", "job_id": JOB}), None
             self._record(action)
             self.work_waits += 1
+            if self.wait is not None:
+                return self.wait
             if self.mode == "signal":
                 os.kill(os.getpid(), signal.SIGTERM)
                 raise AssertionError("the shim did not handle SIGTERM")
@@ -188,6 +196,8 @@ class FakeProvider:
             return rc, raw, failure
         if action == "list":
             self._record(action)
+            if argv[1] == "instabox":
+                return 0, b"", None
             return 0, _json(self.fixture["list"]["doc"]), None
         if action == "job-kill":
             self._record(action)
@@ -325,6 +335,20 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual((rc, doc["status"]), (0, "reconciled"))
                 self.assertEqual(provider.claims(), [])
 
+    def test_reconcile_run_claim_uses_provider_account_pattern(self):
+        for label, account, expected in (
+            ("valid", "_fixture", (0, "reconciled")),
+            ("invalid", "f" * 33, (5, "reservation_invalid")),
+        ):
+            with self.subTest(label=label):
+                provider = self.fake(label, delete=(5, b"", None))
+                provider.run()
+                _db_exec(provider.state, "UPDATE slot SET provider = ?, account = ?", ("instabox", account))
+                with patch.object(self.entry, "_is_pid_dead", return_value=True):
+                    rc, doc = provider.cli("reconcile")
+                self.assertEqual((rc, doc.get("reason") or doc.get("status")), expected)
+                self.assertEqual("list" in provider.events, label == "valid")
+
     def test_l2_every_regular_exit_deletes_before_clear(self):
         for mode, expected in (("success", ("exited", 0)), ("writer_failure", ("exited", 7)),
                                ("verify_failure", ("exited", 3)), ("timeout", ("timeout", None))):
@@ -334,6 +358,26 @@ class LifecycleTests(unittest.TestCase):
                     _, doc = provider.run(writer=writer)
                     self.assert_deleted_before_clear(provider)
                     self.assertEqual((doc["status"], doc.get("exit_code")), expected)
+
+    def test_suite_cancel_reports_cooldown_exit_status(self):
+        for http, expected_rc in ((429, 3), (401, 4), (403, 4)):
+            with self.subTest(http=http):
+                provider = self.fake(str(http), mode="timeout", cooldown=("suite-cancel", http))
+                rc, doc = provider.run(writer=None)
+                self.assertEqual((rc, doc["error"], doc["http_status"]),
+                                 (expected_rc, "provider_cooldown_triggered", http))
+                self.assertEqual(provider.events, ["push", "suite", "suite-cancel"])
+                self.assertTrue(doc["teardown_pending"])
+
+    def test_run_delete_reports_cooldown_exit_status(self):
+        for http, expected_rc in ((429, 3), (401, 4), (403, 4)):
+            with self.subTest(http=http):
+                provider = self.fake(str(http), delete=(4, _json({"http_status": http}), None))
+                rc, doc = provider.run()
+                self.assertEqual((rc, doc["error"], doc.get("http_status")),
+                                 (expected_rc, "provider_cooldown_triggered", http))
+                self.assertEqual(provider.events[-1], "delete_with_claim")
+                self.assertEqual(provider.claims()[0]["teardown_reason"], "delete_cooldown")
 
     def test_l2_exception_deletes_before_clear(self):
         for path, writer, cancel in PATHS:
@@ -487,6 +531,62 @@ print(json.dumps({'patch_b64': base64.b64encode(patch).decode()}))
         self.assertEqual((doc["status"], doc.get("exit_code"), doc.get("timed_out")), ("exited", 124, False))
         self.assertFalse(provider.verified)
         self.assertNotIn("job-kill", provider.events)
+
+    def test_job_wait_egress_denial_is_terminal(self):
+        for label, payload in (("flag", {"egress_denied": True}), ("error", {"error": "synthetic denial"})):
+            with self.subTest(payload=label):
+                provider = self.fake(label, wait=(2, _json(payload), None))
+                rc, doc = provider.run()
+                self.assertEqual((provider.work_waits, rc, doc["error"]), (1, 2, "egress_denied"))
+                self.assert_deleted_before_clear(provider)
+
+    def test_job_wait_transport_timeout_with_explicit_error_is_retried_as_error(self):
+        provider = self.fake("error", wait=(124, _json({"status": "error", "error": "synthetic detail"}), None))
+        rc, doc = provider.run()
+        self.assertEqual((provider.work_waits, rc, doc["error"]), (3, 4, "job_wait_failed"))
+        self.assertFalse(doc.get("timed_out"))
+        self.assert_deleted_before_clear(provider)
+
+    def test_writer_sigkill_cleanup_reports_cooldown_exit_status(self):
+        wait_result = 0, _json({"status": "exited", "job_id": JOB, "exit_code": -signal.SIGKILL}), None
+        for http, expected_rc in ((429, 3), (401, 4), (403, 4)):
+            with self.subTest(http=http):
+                provider = self.fake(str(http), wait=wait_result, cooldown=("cleanup", http))
+                rc, doc = provider.run()
+                self.assertEqual((rc, doc["error"], doc["http_status"]),
+                                 (expected_rc, "provider_cooldown_triggered", http))
+                self.assertEqual(provider.events[-1], "cleanup")
+                self.assertTrue(doc["teardown_pending"])
+
+    def test_writer_finish_resets_ignored_signal_before_reraising(self):
+        expected_stderr = b"synthetic writer diagnostic"
+        (self.root / "writer.log").write_bytes(expected_stderr)
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", self.entry._REMOTE_WRITER_FINISH_PY,
+             str(self.root), "true", str(-signal.SIGPIPE)],
+            capture_output=True, timeout=5,
+        )
+        self.assertEqual((proc.returncode, proc.stderr), (-signal.SIGPIPE, expected_stderr))
+
+    def test_writer_finish_flushes_stderr_and_falls_back_to_signal_exit_code(self):
+        expected_stderr = b"synthetic writer diagnostic"
+        (self.root / "writer.log").write_bytes(expected_stderr)
+        stderr = io.BytesIO()
+        flushed = []
+        args = ["wrapper", str(self.root), "true", str(-signal.SIGTERM)]
+        with (
+            io.TextIOWrapper(stderr, encoding="utf-8") as stream,
+            patch.object(sys, "argv", args),
+            patch.object(sys, "stderr", stream),
+            patch.object(signal, "signal"),
+            patch.object(os, "kill", side_effect=lambda *_: flushed.append(stderr.getvalue())),
+        ):
+            with self.assertRaises(SystemExit) as stopped:
+                exec(compile(self.entry._REMOTE_WRITER_FINISH_PY, "<VM writer finish>", "exec"), {})
+        with self.subTest(check="flush"):
+            self.assertEqual(flushed, [expected_stderr])
+        with self.subTest(check="exit status"):
+            self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
 
     def test_l7_remaining_child_does_not_hold_the_result_or_slot(self):
         provider = self.fake("child", mode="child")
