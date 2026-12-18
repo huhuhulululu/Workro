@@ -2171,11 +2171,17 @@ sys.exit(1)
         commit_gate = self._write_gate_record(self.root / "d1-commit.gate", commit_tree)
 
         cases = [
-            ("pr-title", {"FAKE_PR_TITLE": "prefix " + SYNTH_DENY_MARKER}, "pr_title", head_sha, gate),
-            ("pr-body", {"FAKE_PR_BODY": "notes\n" + SYNTH_DENY_MARKER + "\n"}, "pr_body", head_sha, gate),
-            ("commit-message", {}, "commits", commit_head, commit_gate),
+            (
+                "pr-title", {"FAKE_PR_TITLE": "prefix " + SYNTH_DENY_MARKER},
+                "pr_title=1 pr_body=0 commits=0 tree_files=0", head_sha, gate,
+            ),
+            (
+                "pr-body", {"FAKE_PR_BODY": "notes\n" + SYNTH_DENY_MARKER + "\n"},
+                "pr_title=0 pr_body=1 commits=0 tree_files=0", head_sha, gate,
+            ),
+            ("commit-message", {}, "pr_title=0 pr_body=0 commits=1 tree_files=0", commit_head, commit_gate),
         ]
-        for label, extra, place_token, case_head, case_gate in cases:
+        for label, extra, expected_counts, case_head, case_gate in cases:
             with self.subTest(case=label):
                 calls_log.write_text("", encoding="utf-8")
                 res = subprocess.run(
@@ -2187,7 +2193,7 @@ sys.exit(1)
                 self.assertEqual(res.returncode, 9, res.stdout + res.stderr)
                 deny_lines = [line for line in res.stdout.splitlines() if "denylist refused" in line.lower()]
                 self.assertEqual(len(deny_lines), 1, res.stdout)
-                self.assertIn(place_token, deny_lines[0])
+                self.assertEqual(deny_lines[0], f"merge-pr: denylist refused: {expected_counts}")
                 self.assertNotIn(SYNTH_DENY_MARKER, res.stdout)
                 calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
                 self.assertFalse(any(call[:2] == ["pr", "merge"] for call in calls), calls)
@@ -2195,7 +2201,7 @@ sys.exit(1)
         _git(seed, "checkout", "-q", "workro/feature", home=self.home)
         (seed / "feature.txt").write_text(SYNTH_DENY_MARKER + "\n", encoding="utf-8")
         _git(seed, "add", "feature.txt", home=self.home)
-        _git(seed, "commit", "-q", "--amend", "--no-edit", home=self.home)
+        _git(seed, "commit", "-q", "--amend", "-m", "Update feature file", home=self.home)
         marked_head = _git(seed, "rev-parse", "HEAD", home=self.home)
         _git(seed, "push", "-q", "--force", "origin", "workro/feature", home=self.home)
         engine = Path(env["WORKRO_OPS_ENGINE"])
@@ -2214,10 +2220,42 @@ sys.exit(1)
         self.assertEqual(tree_res.returncode, 9, tree_res.stdout + tree_res.stderr)
         deny_lines = [line for line in tree_res.stdout.splitlines() if "denylist refused" in line.lower()]
         self.assertEqual(len(deny_lines), 1, tree_res.stdout)
-        self.assertIn("tree_files", deny_lines[0])
+        self.assertEqual(deny_lines[0], "merge-pr: denylist refused: pr_title=0 pr_body=0 commits=0 tree_files=1")
         self.assertNotIn(SYNTH_DENY_MARKER, tree_res.stdout)
         blob = _git(engine, "show", f"{marked_head}:feature.txt", home=self.home)
         self.assertIn(SYNTH_DENY_MARKER, blob)
+
+    def test_d1_merge_pr_denylist_tree_filename_with_tab(self) -> None:
+        env, calls_log, _, _ = self._merge_fixture()
+        cfg = self._workro_config_dir(denylist_body=SYNTH_DENY_MARKER + "\n", name="workro-config-tab")
+        seed = self.root / "seed"
+        engine = Path(env["WORKRO_OPS_ENGINE"])
+        filename = "feature\tfile.txt"
+        (seed / filename).write_text(SYNTH_DENY_MARKER + "\n", encoding="utf-8")
+        _git(seed, "add", filename, home=self.home)
+        _git(seed, "commit", "-q", "-m", "Add feature file", home=self.home)
+        marked_head = _git(seed, "rev-parse", "HEAD", home=self.home)
+        _git(seed, "push", "-q", "origin", "workro/feature", home=self.home)
+        _git(engine, "fetch", "-q", "origin", marked_head, home=self.home)
+        marked_tree = _git(
+            engine, "merge-tree", "--write-tree", "origin/main", marked_head, home=self.home,
+        ).splitlines()[0]
+        gate = self._write_gate_record(self.root / "d1-tab.gate", marked_tree)
+
+        res = subprocess.run(
+            ["bash", str(MERGE_PR), "42", marked_head, str(gate)],
+            env=dict(env, WORKRO_CONFIG_DIR=str(cfg), FAKE_PR_HEAD=marked_head),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 9, res.stdout + res.stderr)
+        self.assertIn(
+            "merge-pr: denylist refused: pr_title=0 pr_body=0 commits=0 tree_files=1",
+            res.stdout.splitlines(),
+        )
+        self.assertNotIn(SYNTH_DENY_MARKER, res.stdout + res.stderr)
+        calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+        self.assertFalse(any(call[:2] == ["pr", "merge"] for call in calls), calls)
 
     def test_d2_merge_pr_denylist_tree_non_ascii_filename_and_binary_blob(self) -> None:
         env, calls_log, head_sha, merge_tree = self._merge_fixture()

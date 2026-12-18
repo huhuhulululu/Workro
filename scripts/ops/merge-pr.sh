@@ -272,13 +272,12 @@ def _tree_file_hits(tree_sha: str, patterns: list) -> int:
     for entry in ls_raw.split(b"\0"):
         if not entry:
             continue
-        tab = entry.rfind(b"\t")
-        if tab < 0:
+        meta, tab, _ = entry.partition(b"\t")
+        parts = meta.split()
+        if not tab or len(parts) != 3 or parts[1] not in (b"blob", b"tree", b"commit"):
             print("merge-pr: cannot scan merge tree for denylist")
             sys.exit(9)
-        meta = entry[:tab]
-        parts = meta.split()
-        if len(parts) != 3 or parts[1] != b"blob":
+        if parts[1] != b"blob":
             continue
         blob_sha = parts[2].decode("ascii")
         try:
