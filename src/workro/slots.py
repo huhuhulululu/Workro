@@ -17,9 +17,8 @@ open file description:
   before returning.
 
 NFS home directories are out of scope (``flock`` may degrade to ``fcntl``
-locks there). Callers that fork without exec while holding a slot are covered
-only by the after-fork hook, which closes module-owned descriptors in the
-child without unlocking them. Caller-owned duplicates are not tracked.
+locks there). Fork without exec is unsupported. A child that forks without
+exec may keep a slot held until it exits.
 """
 
 from __future__ import annotations
@@ -36,7 +35,7 @@ import re
 import stat
 from threading import RLock
 import time
-from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Set, Tuple, Union
+from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Tuple, Union
 
 from .host_reservations import DEFAULT_LOCK_TIMEOUT_S, LOCK_FILENAME, _LOCK_POLL_INTERVAL_S
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
@@ -62,7 +61,6 @@ _STAGING_PREFIX = ".tmp-"
 _STAGING_SUFFIX = ".slot.tmp"
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FD_GUARD = RLock()
-_OPEN_FDS: Set[_OwnedFD] = set()
 
 
 class SlotError(ValueError):
@@ -125,12 +123,10 @@ class SlotSnapshot:
 
 
 class _OwnedFD:
-    """Track descriptors across open, close and Python's fork callbacks."""
+    """Own a file descriptor and close it at most once."""
 
     def __init__(self, path: Union[str, Path], flags: int, mode: int = 0o777, *, dir_fd: Optional[int] = None) -> None:
-        with _FD_GUARD:
-            self.fd: Optional[int] = os.open(path, flags, mode, dir_fd=dir_fd)
-            _OPEN_FDS.add(self)
+        self.fd: Optional[int] = os.open(path, flags, mode, dir_fd=dir_fd)
 
     def fileno(self) -> int:
         if self.fd is None:
@@ -141,7 +137,6 @@ class _OwnedFD:
         with _FD_GUARD:
             if self.fd is not None:
                 fd, self.fd = self.fd, None
-                _OPEN_FDS.remove(self)
                 os.close(fd)
 
     def __enter__(self) -> _OwnedFD:
@@ -149,24 +144,6 @@ class _OwnedFD:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
-
-
-def _close_after_fork() -> None:
-    try:
-        for owned in tuple(_OPEN_FDS):
-            try:
-                owned.close()
-            except OSError:
-                pass
-    finally:
-        _FD_GUARD.release()
-
-
-os.register_at_fork(
-    before=_FD_GUARD.acquire,
-    after_in_parent=_FD_GUARD.release,
-    after_in_child=_close_after_fork,
-)
 
 
 class Slot:
@@ -216,7 +193,6 @@ class Slot:
         """Return a non-inheritable duplicate that the caller must close.
 
         It survives this handle closing and may be used with ``pass_fds``.
-        Unlike the borrowed FD, it is not closed by the module after a fork.
         """
         with _FD_GUARD:
             return os.dup(self.fd)
@@ -332,7 +308,6 @@ def _open_directory(
     code: str,
     create: bool,
     dir_fd: Optional[int] = None,
-    require_private: bool = True,
 ) -> Optional[_OwnedFD]:
     created = False
     try:
@@ -342,7 +317,10 @@ def _open_directory(
             if create:
                 try:
                     with _private_creation_mask():
-                        os.mkdir(path, 0o700, dir_fd=dir_fd)
+                        if dir_fd is None:
+                            os.makedirs(path, mode=0o700)
+                        else:
+                            os.mkdir(path, 0o700, dir_fd=dir_fd)
                     created = True
                 except FileExistsError:
                     pass
@@ -353,13 +331,12 @@ def _open_directory(
         raise SlotError(f"cannot open directory: {exc}", code=code) from exc
 
     try:
-        if created or require_private:
-            fd = owned.fileno()
-            st = os.fstat(fd)
-            if not stat.S_ISDIR(st.st_mode) or not _is_private(st):
-                raise SlotError("directory must be private and owned by the effective uid", code=code)
-            if created:
-                os.fchmod(fd, 0o700)
+        fd = owned.fileno()
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or not _is_private(st):
+            raise SlotError("directory must be private and owned by the effective uid", code=code)
+        if created:
+            os.fchmod(fd, 0o700)
         return owned
     except BaseException as exc:
         owned.close()
@@ -380,34 +357,20 @@ def _open_capacity_dir(cfg_fd: int, *, create: bool) -> Iterator[Optional[int]]:
 
 @contextmanager
 def _open_config_dir(path: Path, *, create: bool, operator_only: bool = False) -> Iterator[Optional[int]]:
-    """Walk directories without following symlinks, pinning the config directory."""
-    code = "config_dir_invalid"
-    checkout_stat = None
+    """Pin the private config directory without following a final symlink."""
     if operator_only:
         checkout = Path(__file__).resolve().parents[2]
         if (checkout / ".git").exists():
-            checkout_stat = checkout.stat()
-
-    with ExitStack() as opened:
-        dir_fd = None
-        parent = None
-        for index, component in enumerate(path.parts):
-            child = _open_directory(
-                component, code=code, create=create and index > 0, dir_fd=dir_fd,
-                require_private=index == len(path.parts) - 1,
-            )
-            if child is not None:
-                opened.callback(child.close)
-            if parent is not None:
-                parent.close()
-            if child is None:
-                dir_fd = None
-                break
-            dir_fd = child.fileno()
-            if checkout_stat is not None and os.path.samestat(os.fstat(dir_fd), checkout_stat):
+            path = Path(os.path.realpath(path.parent)) / path.name
+            if path.is_relative_to(checkout):
                 raise SlotError("limits cannot come from the checkout", code="limits_unreadable")
-            parent = child
-        yield dir_fd
+
+    owned = _open_directory(path, code="config_dir_invalid", create=create)
+    if owned is None:
+        yield None
+    else:
+        with owned:
+            yield owned.fileno()
 
 
 @contextmanager

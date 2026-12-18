@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
-import errno
 import fcntl
 import gc
 import inspect
 import json
 import os
 from pathlib import Path
-import select
 import signal
 import stat
 import subprocess
@@ -136,36 +133,6 @@ def _cleanup_proc(proc: subprocess.Popen[Any]) -> None:
                 pass
 
 
-@contextmanager
-def _fork_holder(fd: int):
-    ready_read, ready_write = os.pipe()
-    exit_read, exit_write = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        try:
-            os.close(ready_read)
-            os.close(exit_write)
-            try:
-                os.fstat(fd)
-                status = b"open"
-            except OSError as exc:
-                status = b"closed" if exc.errno == errno.EBADF else b"error"
-            os.write(ready_write, status)
-            os.read(exit_read, 1)
-        finally:
-            os._exit(0)
-    os.close(ready_write)
-    os.close(exit_read)
-    try:
-        if not select.select([ready_read], [], [], 5)[0]:
-            raise AssertionError("fork child did not report descriptor state")
-        yield os.read(ready_read, 16)
-    finally:
-        os.close(ready_read)
-        os.close(exit_write)
-        os.waitpid(pid, 0)
-
-
 def _attempt_take(cfg: Path) -> str:
     script = (
         "import sys\n"
@@ -183,37 +150,6 @@ def _attempt_take(cfg: Path) -> str:
         env=_subproc_env(), capture_output=True, text=True, timeout=5, check=True,
     )
     return proc.stdout.strip()
-
-
-@contextmanager
-def _fork_during_snapshot(cfg: Path, *, while_locked=None):
-    real_open = os.open
-    real_listdir = os.listdir
-    opened = []
-
-    def observe_open(path, *args, **kwargs):
-        fd = real_open(path, *args, **kwargs)
-        if Path(path).name == host_reservations.LOCK_FILENAME:
-            opened.append(fd)
-        return fd
-
-    with ExitStack() as child:
-        def fork_while_locked(dir_fd):
-            nonlocal state
-            if while_locked is None:
-                state = child.enter_context(_fork_holder(opened[0]))
-            else:
-                with _fork_holder(opened[0]) as state:
-                    while_locked()
-                while_locked()
-            return real_listdir(dir_fd)
-
-        state = None
-        with patch.object(os, "open", side_effect=observe_open), patch.object(os, "listdir", side_effect=fork_while_locked):
-            snapshot(config_dir=cfg)
-        if state is None:
-            raise AssertionError("snapshot did not reach the critical section")
-        yield state
 
 
 def _run_concurrent_takers(
@@ -1467,21 +1403,6 @@ class TestSlotsRoundFour(unittest.TestCase):
                                 pass
                         self.assertEqual(refused.exception.code, "invalid_slot_input")
 
-    def test_fork_child_does_not_keep_slot_held(self) -> None:
-        with config_test_dir() as td:
-            cfg = Path(os.path.realpath(td)) / "cfg"
-            with self._take(cfg) as slot, _fork_holder(slot.fd):
-                slot.close()
-                self.assertEqual(snapshot(config_dir=cfg).total, 0)
-
-    def test_fork_child_does_not_keep_host_lock_held(self) -> None:
-        with config_test_dir() as td:
-            cfg = Path(os.path.realpath(td)) / "cfg"
-            cfg.mkdir(mode=0o700)
-            capacity_dir(cfg).mkdir(mode=0o700)
-            with _fork_during_snapshot(cfg):
-                self.assertEqual(_attempt_take(cfg), "taken")
-
     def test_handover_fd_outlives_slot_object(self) -> None:
         with config_test_dir() as td:
             cfg = Path(os.path.realpath(td)) / "cfg"
@@ -1495,27 +1416,6 @@ class TestSlotsRoundFour(unittest.TestCase):
             finally:
                 os.close(fd)
             self.assertEqual(snapshot(config_dir=cfg).total, 0)
-
-    def test_child_closes_slot_without_unlocking_parent(self) -> None:
-        with config_test_dir() as td:
-            cfg = Path(os.path.realpath(td)) / "cfg"
-            with self._take(cfg) as slot:
-                with _fork_holder(slot.fd) as state:
-                    self.assertEqual(_attempt_take(cfg), "total_cap_reached")
-                self.assertEqual(_attempt_take(cfg), "total_cap_reached")
-                self.assertEqual(state, b"closed")
-
-    def test_child_closes_host_lock_without_unlocking_parent(self) -> None:
-        with config_test_dir() as td:
-            cfg = Path(os.path.realpath(td)) / "cfg"
-            cfg.mkdir(mode=0o700)
-            capacity_dir(cfg).mkdir(mode=0o700)
-
-            def assert_excluded():
-                self.assertEqual(_attempt_take(cfg), "reservation_lock_timeout")
-
-            with _fork_during_snapshot(cfg, while_locked=assert_excluded) as state:
-                self.assertEqual(state, b"closed")
 
     def test_take_uses_same_capacity_descriptor_for_scan_and_publish(self) -> None:
         with config_test_dir() as td:
