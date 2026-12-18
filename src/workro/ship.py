@@ -1,5 +1,9 @@
 """Ship one reviewed PR using a recorded hosted merge gate.
 
+The deploy gate accepts any one listed review context and has no tier logic.
+Only workro-ship requires 88/blind for high risk. The deploy gate keeps
+88/review in its list permanently as the manual key.
+
 Main can advance between the last read and the hosted squash. The merge
 request pins the PR head only. A server-side control is needed to close that
 window. A squash with an unexpected parent or tree receives a failure status.
@@ -32,6 +36,7 @@ from .model_lineage import infer_family_from_model
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ".github/workflows/merge-gate.yml"
 CONTEXT = "workro/ship"
+BASE_NOT_IN_MAIN = "task_base_not_in_main"
 SHA = re.compile(r"[a-f0-9]{40}")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}")
 GATE_SUMMARY = re.compile(r"[1-9][0-9]* passed(?:, [1-9][0-9]* (?:deselected|warnings?))*"
@@ -239,6 +244,7 @@ class Snapshot:
         for task in tasks:
             require(self.is_ancestor(task.base_sha, task.head), "task_base_not_ancestor")
             require(not self.is_ancestor(task.head, main), "head_already_in_main")
+            require(self.is_ancestor(task.base_sha, main), BASE_NOT_IN_MAIN)
 
     def is_ancestor(self, base, head):
         result = subprocess.run(["git", "-C", self.engine, "merge-base", "--is-ancestor", base, head],
@@ -745,8 +751,9 @@ def ship_lock(directory, main, *, readonly):
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         description="Ship one reviewed PR using a recorded hosted merge gate.",
-        epilog="The deploy gate accepts any one configured review context and does not apply risk tiers. "
-               "It keeps 88/review as a permanent manual key. workro-ship enforces 88/blind for high risk.")
+        epilog="The deploy gate accepts any one listed review context and has no tier logic. "
+               "Only workro-ship requires 88/blind for high risk. "
+               "The deploy gate keeps 88/review in its list permanently as the manual key.")
     parser.add_argument("--repo", required=True, metavar="OWNER/REPO")
     parser.add_argument("--engine", default=os.environ.get("WORKRO_OPS_ENGINE", str(ROOT)), help="trusted Git checkout")
     parser.add_argument("--state-dir", default=str(Path.home() / ".local/state/workro-ship"),
@@ -806,8 +813,8 @@ def main(argv=None):
                         mail = operate(journal, binding, hosted, snapshot, engine, tasks, lines, deadline,
                                        args.poll_interval, lock_fds)
             except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, KeyboardInterrupt) as exc:
-                if not args.check_only and journal.record is not None:
-                    reason = exc.args[0] if isinstance(exc, Refused) else "ship_interrupted" if isinstance(exc, KeyboardInterrupt) else "ship_unverified"
+                reason = str(exc) if isinstance(exc, Refused) else "ship_interrupted" if isinstance(exc, KeyboardInterrupt) else "ship_unverified"
+                if not args.check_only and journal.record is not None and reason != BASE_NOT_IN_MAIN:
                     try:
                         hosted.status(target.head, "failure", reason)
                     except (Refused, KeyError, TypeError, AttributeError):

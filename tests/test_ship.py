@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from workro import accept_core, accept_store
+from workro import accept_core, accept_remote, accept_store
 from workro.ledger import Ledger
 
 
@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 COMMAND = ROOT / "bin/workro-ship"
 REPO = "example/project"
 BASE, HEAD, MAIN, QUEUED, OTHER = (digit * 40 for digit in "abcde")
+STACK_BASE = "f" * 40
 TREE, BATCH, SQUASH, INTERMEDIATE = (digit * 40 for digit in "1234")
 DIFF = b"synthetic patch\n"
 DIGEST = hashlib.sha256(DIFF).hexdigest()
@@ -44,6 +45,7 @@ class ShipTest(unittest.TestCase):
         self.task = self.evidence(7, HEAD, "high")
         self.queued = self.evidence(6, QUEUED, "normal")
         self.prs = {7: HEAD, 6: QUEUED}
+        self.ancestry = {(BASE, MAIN), (BASE, HEAD), (BASE, QUEUED), (BASE, OTHER)}
         self.main = MAIN
         self.blind = "success"
         self.paths = [CHANGE]
@@ -69,21 +71,21 @@ class ShipTest(unittest.TestCase):
         self.dispatches = []
         self.merges = []
 
-    def evidence(self, pr, head, risk):
+    def evidence(self, pr, head, risk, *, base=BASE):
         directory = self.root / f"evidence-{pr}"
         ledger = Ledger(str(directory))
-        binding = dict(repo=REPO, commit=BASE, sha=head, diff_sha256=DIGEST, risk=risk)
+        binding = dict(repo=REPO, commit=base, sha=head, diff_sha256=DIGEST, risk=risk)
         ledger.append(dict(binding, type="accept", node="writer", node_type="implement",
                            status="accepted", family="openai", model="gpt-synthetic"))
         verdicts = []
         for family, model in [("anthropic", "claude-synthetic"), ("google", "gemini-synthetic")]:
             node = f"review-{family}"
             report = f"{node}.json"
-            verdict = dict(repo=REPO, base=BASE, tip=head, diff_sha256=DIGEST, verdict="approve")
+            verdict = dict(repo=REPO, base=base, tip=head, diff_sha256=DIGEST, verdict="approve")
             (directory / report).write_text(json.dumps(verdict), encoding="utf-8")
             digest = accept_core._canonical_sha256(verdict)
             self.assertIsNone(accept_store._store_accepted_review_record(
-                ledger, node=node, session=node, repo=REPO, base_sha=BASE, tip_sha=head,
+                ledger, node=node, session=node, repo=REPO, base_sha=base, tip_sha=head,
                 diff_sha256=DIGEST, verdict_doc=verdict, verdict_sha256=digest,
                 audit_sha256="f" * 64, served_family=family, served_model=model))
             ledger.append(dict(type="receipt", node_type="review", node=node, status="completed", report_path=report))
@@ -92,7 +94,7 @@ class ShipTest(unittest.TestCase):
             verdicts.append(report)
             if risk == "normal":
                 break
-        return dict(pr=pr, head=head, base_sha=BASE, risk=risk, allowed_files=[CHANGE],
+        return dict(pr=pr, head=head, base_sha=base, risk=risk, allowed_files=[CHANGE],
                     engine_state_dir=str(directory), verdicts=verdicts)
 
     def invoke(self, *, queue=False, task_file=False, check_only=False):
@@ -127,7 +129,9 @@ class ShipTest(unittest.TestCase):
         cmd, *args = map(str, argv)
         if cmd == "git":
             if "--is-ancestor" in args:
-                return subprocess.CompletedProcess(argv, int(args[-2] != BASE), b"", b"")
+                self.assertEqual(args[:-2], ["-C", str(self.engine), "merge-base", "--is-ancestor"])
+                ancestor = tuple(args[-2:]) in self.ancestry
+                return subprocess.CompletedProcess(argv, int(not ancestor), b"", b"")
             data = self.git(args)
         elif cmd == "gh":
             data = self.gh(args, kwargs.get("input"))
@@ -162,7 +166,7 @@ class ShipTest(unittest.TestCase):
         if args[0] == "fetch":
             return b""
         if args[0] == "diff":
-            self.assertIn(f"{BASE}..{args[-1].split('..')[-1]}", args)
+            self.assertIn(args[-1], [f"{task['base_sha']}..{task['head']}" for task in (self.task, self.queued)])
             if "--name-only" in args:
                 self.assertIn("-z", args)
                 self.assertIn("--no-renames", args)
@@ -281,6 +285,61 @@ class ShipTest(unittest.TestCase):
     def test_s1_stale_base(self):
         self.change_verdict(self.task, base=OTHER)
         self.refuse("verdict_base_mismatch", preflight=True)
+
+    def test_s1_target_base_not_in_main(self):
+        self.task = self.evidence(7, HEAD, "high", base=STACK_BASE)
+        self.ancestry.add((STACK_BASE, HEAD))
+        self.refuse("task_base_not_in_main", preflight=True)
+
+    def test_s1_queued_base_not_in_main(self):
+        self.queued = self.evidence(6, QUEUED, "normal", base=STACK_BASE)
+        self.ancestry.add((STACK_BASE, QUEUED))
+        self.gate_tree = BATCH
+        self.refuse("task_base_not_in_main", preflight=True, queue=True)
+
+    def test_s1_base_not_in_recorded_main_does_not_write(self):
+        self.task = self.evidence(7, HEAD, "high", base=STACK_BASE)
+        self.ancestry.update({(STACK_BASE, HEAD), (STACK_BASE, MAIN)})
+        self.interrupt_at("gate")
+        # Simulate a pre-existing journal that accepted a stacked base.
+        self.ancestry.remove((STACK_BASE, MAIN))
+        before = self.calls[:]
+        state = {path: path.read_bytes() for path in self.state.rglob("*") if path.is_file()}
+        for check_only in (False, True):
+            with self.subTest(check_only=check_only):
+                result = self.invoke(check_only=check_only)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("task_base_not_in_main", result.stderr)
+                self.assertEqual(self.calls, before)
+        self.assertEqual({path: path.read_bytes() for path in state}, state)
+
+    def test_s1_task_base_not_ancestor(self):
+        self.ancestry.remove((BASE, HEAD))
+        self.refuse("task_base_not_ancestor", preflight=True)
+
+    def test_s1_head_already_in_main(self):
+        self.ancestry.add((HEAD, MAIN))
+        self.refuse("head_already_in_main", preflight=True)
+
+    def test_s1_high_risk_on_writer_accept(self):
+        self.task["risk"] = "normal"
+        self.refuse("risk_mismatch", preflight=True)
+
+    def test_s1_high_risk_on_writer_submit_with_remote_accept(self):
+        self.task = self.evidence(7, HEAD, "normal")
+        ledger = Ledger(self.task["engine_state_dir"])
+        writer = dict(node="writer", node_type="implement", repo=REPO, attempt=1, fence=1)
+        ledger.append_many([
+            dict(writer, type="submit", status="submitted", risk="high", sha=BASE),
+            dict(writer, type="receipt", status="completed", commit=HEAD, family="openai", model="gpt-synthetic"),
+        ])
+        accepted = accept_remote.record_remote_accept_decision(
+            ledger, node="writer", repo=REPO, attempt=1, fence=1, timestamp=1,
+            result=accept_remote.RemoteAcceptResult(True, "ok", dict(
+                base_sha=BASE, tip_sha=HEAD, diff_sha256=DIGEST, changed_files=1)))
+        self.assertIsNotNone(accepted)
+        self.assertNotIn("risk", accepted)
+        self.refuse("risk_mismatch", preflight=True)
 
     def test_s1_diff(self):
         self.change_verdict(self.task, diff_sha256="a" * 64)
