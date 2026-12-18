@@ -242,10 +242,18 @@ class CursorConfirmedRejectionTests(CliFlowMixin, unittest.TestCase):
         self.git(self.root, "init", "--bare", str(bare))
         self.git(self.repo_dir, "push", str(bare), "HEAD:refs/heads/main")
         self.script = str(self.root / "cursor-dispatch.sh")
+        key, repo_policy, cloud_lane = (self.root / name for name in ("cursor.key", "cursor-policy.json", "cursor-lanes.md"))
+        key.write_bytes(b"dummy012")
+        key.chmod(0o600)
+        repo_policy.write_text("{}\n", encoding="utf-8")
+        cloud_lane.write_text("fixture\n", encoding="utf-8")
         self.write_operator_configs(local_exec={
             "repos": {self.REPO: str(self.repo_dir)},
             "repo_push_urls": {self.REPO: bare.as_uri()},
-            "cursor_cloud": {"dispatch_script": self.script},
+            "cursor_cloud": {
+                "dispatch_script": self.script, "key_file": str(key),
+                "repo_policy": str(repo_policy), "cloud_lane_file": str(cloud_lane),
+            },
         })
         self.ledger = Ledger(self.state)
         self.record = exec_local.DispatchRecord(

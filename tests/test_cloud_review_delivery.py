@@ -472,12 +472,21 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         return script
 
     def _configure_env(self, *, wait_timeout_s: float = 30.0, poll_s: float = 1.0) -> None:
+        key, repo_policy, cloud_lane = (self.root / name for name in ("cursor.key", "cursor-policy.json", "cursor-lanes.md"))
+        key.write_bytes(b"dummy012")
+        key.chmod(0o600)
+        repo_policy.write_text("{}\n", encoding="utf-8")
+        cloud_lane.write_text("fixture\n", encoding="utf-8")
         local_exec: Dict[str, Any] = {
             "repos": {self.REPO: str(self.repo_dir)},
             "repo_push_urls": {self.REPO: self.bare_remote.as_uri()},
             "repo_selectors": {self.REPO: f"id:{self.REPO_PROJECT_ID}"},
             "entries": {"orca_cmd": "orca", "git_cmd": "git"},
-            "cursor_cloud": {"dispatch_script": str(self.fake_script), "base": "main", "wait_timeout_s": wait_timeout_s, "poll_s": poll_s},
+            "cursor_cloud": {
+                "dispatch_script": str(self.fake_script), "base": "main",
+                "wait_timeout_s": wait_timeout_s, "poll_s": poll_s,
+                "key_file": str(key), "repo_policy": str(repo_policy), "cloud_lane_file": str(cloud_lane),
+            },
         }
         self.write_operator_configs(local_exec=local_exec)
         legacy = {"repos": {self.REPO: {"local_only": False, "repo_class": "normal"}}}
