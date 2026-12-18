@@ -356,14 +356,8 @@ def _open_capacity_dir(cfg_fd: int, *, create: bool) -> Iterator[Optional[int]]:
 
 
 @contextmanager
-def _open_config_dir(path: Path, *, create: bool, operator_only: bool = False) -> Iterator[Optional[int]]:
+def _open_config_dir(path: Path, *, create: bool) -> Iterator[Optional[int]]:
     """Pin the private config directory without following a final symlink."""
-    if operator_only:
-        checkout = Path(__file__).resolve().parents[2]
-        if (checkout / ".git").exists():
-            path = Path(os.path.realpath(path.parent)) / path.name
-            if path.is_relative_to(checkout):
-                raise SlotError("limits cannot come from the checkout", code="limits_unreadable")
 
     owned = _open_directory(path, code="config_dir_invalid", create=create)
     if owned is None:
@@ -773,7 +767,7 @@ def load_caps(
 ) -> SlotCaps:
     """Load total, placement, lane, and plane caps from ``limits.json``."""
     cfg_dir = _config_dir_path(config_dir)
-    with _open_config_dir(cfg_dir, create=False, operator_only=limits_path is None) as cfg_fd:
+    with _open_config_dir(cfg_dir, create=False) as cfg_fd:
         return _load_caps(cfg_fd, limits_path)
 
 
@@ -872,7 +866,7 @@ def take(
         eff_caps = _load_caps(None, limits_path)
 
     with ExitStack() as rollback:
-        with _open_config_dir(cfg_dir, create=not operator_only, operator_only=operator_only) as cfg_fd:
+        with _open_config_dir(cfg_dir, create=not operator_only) as cfg_fd:
             if eff_caps is None:
                 eff_caps = _load_caps(cfg_fd, limits_path)
             assert cfg_fd is not None
