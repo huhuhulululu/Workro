@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -108,24 +109,6 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         self.git(self.repo_dir, "branch", "-M", "main")
         self.git(self.repo_dir, "remote", "add", "origin", f"file://{self.origin_bare}")
         self.git(self.repo_dir, "push", "-q", "origin", "main")
-
-        # Map https://github.com/<REPO>.git -> file://<origin_bare> in fake_home gitconfig.
-        subprocess.run(
-            [
-                "git",
-                "config",
-                "--global",
-                f"url.file://{self.origin_bare}.insteadOf",
-                f"https://github.com/{self.REPO}.git",
-            ],
-            env={
-                "HOME": str(self.fake_home),
-                "PATH": str(self.fake_bin),
-                "GIT_CONFIG_NOSYSTEM": "1",
-            },
-            check=True,
-            capture_output=True,
-        )
 
         # Operator policy files for real agy-dispatch.sh egress-gate.
         self.agy_policy_file = self.root_real / "agy-repo-policy.json"
@@ -235,6 +218,17 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         )
         fake_agy.chmod(0o755)
 
+    def _git_instead_of_env(self) -> dict[str, str]:
+        """Map https://github.com/<REPO>.git -> file://<origin_bare> independent of global gitconfig."""
+        return {
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.file://{self.origin_bare}.insteadOf",
+            "GIT_CONFIG_VALUE_0": f"https://github.com/{self.REPO}.git",
+            "GIT_ALLOW_PROTOCOL": "file",
+        }
+
     def _write_dispatch_wrapper(
         self,
         name: str,
@@ -258,6 +252,9 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
             wait_exec = f'  exec "{self.fake_bin / "bash"}" "{AGY_DISPATCH}" wait --poll 1 "$@"\n'
         if wait_out is not None:
             wait_exec = f'  set -- --out "{wait_out}" "$@"\n' + wait_exec
+        git_exports = "".join(
+            f"export {k}={shlex.quote(v)}\n" for k, v in self._git_instead_of_env().items()
+        )
         wrapper.write_text(
             "#!/bin/sh\n"
             f'export HOME="{self.fake_home}"\n'
@@ -269,8 +266,8 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
             f'export WORKRO_POLICY_REQUIRED="{self.REPO}"\n'
             f'export WORKRO_AGY_SETTINGS_FILE="{self.agy_settings_file}"\n'
             f'export WORKRO_VENDOR_ROOT="{REPO_ROOT / "vendor" / "legacy"}"\n'
-            'export GIT_CONFIG_NOSYSTEM=1\n'
-            'export GIT_ALLOW_PROTOCOL=file\n'
+            "unset GIT_CONFIG_PARAMETERS\n"
+            f"{git_exports}"
             f"{hook_block}"
             'if [ "$1" = "wait" ]; then\n'
             '  shift\n'
@@ -412,8 +409,7 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         env_patch = {
             "PATH": f"{self.fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
             "HOME": str(self.fake_home),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_ALLOW_PROTOCOL": "file",
+            **self._git_instead_of_env(),
         }
         with patch.dict(os.environ, env_patch, clear=False):
             dcode, drows, _ = self.invoke("dispatch", item_ref, "--spec-file", str(self.spec_file))
@@ -443,8 +439,7 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
             "WORKRO_CONFIG_DIR": os.path.realpath(str(self.config_dir)),
             "WORKRO_CAPACITY_SCRIPT": str(self.cap_script),
             "PYTHONPATH": str(REPO_ROOT / "src"),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_ALLOW_PROTOCOL": "file",
+            **self._git_instead_of_env(),
         }
         proc = subprocess.run(
             [
