@@ -1,18 +1,20 @@
 """Confirmed release and definite pre-submit refusal with synthetic inputs."""
 
+from collections.abc import Mapping
 import json
 from pathlib import Path
 import shlex
 import unittest
+from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
-from workro import cursor_cloud, dispatch, exec_local, host_reservations, remote_dispatch
+from workro import accept, cursor_cloud, dispatch, exec_local, host_reservations, remote_dispatch
 from workro.ledger import Ledger
 
 
 class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
     NODE = "impl-1"
-    TERMINAL = "term_synthetic"
+    TERMINAL = "term_x"
     SSH_TARGET = "synthetic-target"
     REASON = "checked the stopped attempt"
     NOW = 1_700_000_000
@@ -101,15 +103,16 @@ class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
         return ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", self.SSH_TARGET,
                 'PATH="$PATH:$HOME/.local/bin" ' + shlex.join(["orca", *args])]
 
-    def _terminal_reply(self, *, connected=False, writable=False, verdict=None, handle=None):
-        terminal = {"handle": handle or self.TERMINAL, "connected": connected, "writable": writable}
-        if verdict is not None:
-            terminal["verdict"] = verdict
+    def _terminal_reply(self, **fields):
+        terminal = {
+            "handle": self.TERMINAL, "orphaned": True, "connected": False, "writable": False,
+            "lastOutputAt": 1, "executionHostId": "local", "paneRuntimeId": -1, **fields,
+        }
         return 0, {"ok": True, "result": {"terminal": terminal}}
 
     def test_agy_closed_terminal_releases_and_records_proof_once(self):
         self._open_submit()
-        result, calls = self._verify(self._terminal_reply(verdict="exited"))
+        result, calls = self._verify(self._terminal_reply(exitCause={"kind": "operator_close"}))
         self._assert_released(result, "remote_terminal_closed")
         self.assertEqual(calls, [self._remote_command("terminal", "show", "--terminal", self.TERMINAL, "--json")])
         before = self.ledger_bytes()
@@ -118,6 +121,29 @@ class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
         self.assertTrue(retried[1]["released"])
         self.assertEqual(calls, [])
         self.assertEqual(self.ledger_bytes(), before)
+
+    def test_agy_signaled_terminal_releases(self):
+        self._open_submit()
+        result, _ = self._verify(self._terminal_reply(exitCause={"kind": "signaled"}))
+        self._assert_released(result, "remote_terminal_closed")
+
+    def test_agy_terminal_show_does_not_read_verdict(self):
+        class Terminal(dict):
+            # Route get and membership checks through the same guarded lookup.
+            get = Mapping.get
+            __contains__ = Mapping.__contains__
+
+            def __getitem__(self, key):
+                if key == "verdict":
+                    raise AssertionError("terminal show has no verdict field")
+                return super().__getitem__(key)
+
+        self._open_submit()
+        rc, doc = self._terminal_reply(exitCause={"kind": "operator_close"})
+        doc["result"]["terminal"] = Terminal(doc["result"]["terminal"])
+        with patch.object(accept, "_loads_json_strict", return_value=(doc, None)):
+            result, _ = self._verify((rc, doc))
+        self._assert_released(result, "remote_terminal_closed")
 
     def test_agy_absent_terminal_releases_with_complete_remote_inventory(self):
         self._open_submit()
@@ -132,17 +158,23 @@ class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(calls[-1], self._remote_command("terminal", "list", "--worktree", self.child, "--limit", "1", "--json"))
 
     def test_agy_live_terminal_keeps_seat(self):
+        self.TERMINAL = "term_y"
         self._open_submit()
-        calls = self._assert_refused(
-            [self._terminal_reply(connected=True, writable=True, verdict="live")], "remote_terminal_live",
+        running = self._terminal_reply(
+            orphaned=False, connected=True, writable=True, lastOutputAt=None, agentWait=None,
         )
+        calls = self._assert_refused([running], "remote_terminal_live")
         self.assertEqual(len(calls), 1)
 
-    def test_agy_exited_verdict_with_live_flags_keeps_seat(self):
+    def test_agy_exited_terminal_releases_only_when_both_flags_are_false(self):
         self._open_submit()
+        cause = {"kind": "exited", "exitCode": 0}
         for flags in ({"connected": True}, {"writable": True}):
             with self.subTest(**flags):
-                self._assert_refused([self._terminal_reply(verdict="exited", **flags)], "remote_terminal_live")
+                reply = self._terminal_reply(exitCause=cause, **flags)
+                self._assert_refused([reply], "remote_terminal_live")
+        result, _ = self._verify(self._terminal_reply(exitCause=cause))
+        self._assert_released(result, "remote_terminal_closed")
 
     def test_agy_remote_read_failure_keeps_seat(self):
         self._open_submit()
@@ -151,13 +183,25 @@ class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
 
     def test_agy_mismatched_terminal_cannot_prove_stop(self):
         self._open_submit()
-        self._assert_refused([self._terminal_reply(verdict="exited", handle="term_other")], "remote_terminal_status_unreadable")
+        other = self._terminal_reply(exitCause={"kind": "operator_close"}, handle="term_other")
+        self._assert_refused([other], "remote_terminal_status_unreadable")
 
     def test_agy_disconnect_without_exit_proof_keeps_seat(self):
         self._open_submit()
-        for verdict in (None, "unknown"):
-            with self.subTest(verdict=verdict):
-                self._assert_refused([self._terminal_reply(verdict=verdict)], "remote_terminal_stop_unconfirmed")
+        for fields in ({}, {"exitCause": None}, {"verdict": "exited"}):
+            with self.subTest(**fields):
+                self._assert_refused([self._terminal_reply(**fields)], "remote_terminal_live")
+
+    def test_agy_malformed_close_evidence_keeps_seat(self):
+        self._open_submit()
+        for fields in (
+            {"exitCause": "exited"}, {"exitCause": {}}, {"exitCause": {"kind": 1}},
+            {"exitCause": {"kind": " "}}, {"exitCause": {"kind": "exited"}, "connected": 0},
+            {"exitCause": {"kind": "exited"}, "writable": None},
+            {"exitCause": {"kind": ""}, "verdict": "exited"},
+        ):
+            with self.subTest(**fields):
+                self._assert_refused([self._terminal_reply(**fields)], "remote_terminal_stop_unconfirmed")
 
     def test_agy_conflicting_remote_status_keeps_seat(self):
         self._open_submit()

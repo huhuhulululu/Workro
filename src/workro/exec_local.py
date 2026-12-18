@@ -383,11 +383,14 @@ def verify_agy_cloud_terminal_stopped(submit_event, *, state_dir, task_id, runne
         observed = result.get("terminal") if isinstance(result, dict) else None
         if not isinstance(observed, dict) or observed.get("handle") != terminal:
             return False, unreadable
-        connected, writable, verdict = (observed.get(key) for key in ("connected", "writable", "verdict"))
-        if connected is True or writable is True or verdict == "live":
+        connected = observed.get("connected")
+        writable = observed.get("writable")
+        exit_cause = observed.get("exitCause")
+        if connected is True or writable is True or exit_cause is None:
             return False, "remote_terminal_live"
         # A disconnected terminal alone can reflect a failed transport or an unconfirmed stop.
-        if connected is False and writable is False and verdict == "exited":
+        if (connected is False and writable is False
+                and isinstance(exit_cause, dict) and _is_canonical_str(exit_cause.get("kind"))):
             return True, "remote_terminal_closed"
         return False, "remote_terminal_stop_unconfirmed"
 
