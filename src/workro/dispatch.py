@@ -44,7 +44,7 @@ _LANE_EXCLUSION_REASONS = (
 # Review workers that died without a verdict. Other orca_worker_* reasons stay terminal.
 _REVIEW_DEAD_REASONS = frozenset({
     "orca_worker_dead", "orca_worker_errored", "orca_worker_stopped",
-    "review_verdict_missing", "review_verdict_late", "review_leg_timeout",
+    "review_verdict_missing", "review_verdict_late", "review_leg_timeout", "operator_stopped",
 })
 _REVIEW_LEG_FAILURE_COPY_FIELDS: Tuple[str, ...] = (
     "node", "graph", "feature", "node_type", "placement", "lane", "agent", "model",

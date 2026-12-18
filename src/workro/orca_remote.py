@@ -678,6 +678,10 @@ def build_worker_release_argv(cfg: OrcaRemoteConfig, dispatch_id: str) -> List[s
     return _dispatch_verb_argv(cfg, dispatch_id, "worker-release", ())
 
 
+def build_worker_stop_argv(cfg: OrcaRemoteConfig, dispatch_id: str) -> List[str]:
+    return _dispatch_verb_argv(cfg, dispatch_id, "worker-stop", ())
+
+
 def _parse_bounded_json_obj(stdout: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     if not isinstance(stdout, str):
         return None, "invalid_orca_json"
