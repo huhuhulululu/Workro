@@ -38,16 +38,20 @@ class LeakScanTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.repo = Path(self.temp.name) / "repo"
+        self.scratch = Path(os.path.realpath(self.temp.name))
+        self.repo = self.scratch / "repo"
         self.repo.mkdir()
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
         self.env = os.environ.copy()
         self.env.pop("WORKRO_LEAK_WORDS_FILE", None)
 
     def write(self, path, text, tracked=True):
+        return self.write_bytes(path, text.encode("utf-8"), tracked)
+
+    def write_bytes(self, path, data, tracked=True):
         target = self.repo / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+        target.write_bytes(data)
         if tracked:
             subprocess.run(["git", "add", "--", path], cwd=self.repo, check=True)
         return target
@@ -99,18 +103,49 @@ class LeakScanTests(unittest.TestCase):
         self.assertIn("probe.txt:1:entropy-token:", result.stdout)
 
     def test_tracked_binary_bytes_are_scanned(self):
-        target = self.write("blob.bin", "placeholder")
         value = mail_address("person", "example.org")
-        target.write_bytes(b"\xff\x00" + value.encode("ascii"))
+        self.write_bytes("blob.bin", b"\xff\x00" + value.encode("ascii"))
         result = self.scan()
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn("blob.bin:1:email:", result.stdout)
         self.assertNotIn(value, result.stdout)
 
+    def test_attributes_cannot_hide_stored_denylist_matches(self):
+        self.write(
+            ".gitattributes",
+            "encoded.txt working-tree-encoding=UTF-16LE\nfiltered.txt filter=fixture\n",
+        )
+        subprocess.run(
+            ["git", "config", "filter.fixture.smudge", "sed 's/.*/ordinary checkout text/'"],
+            cwd=self.repo, check=True,
+        )
+        words = self.scratch / "words.txt"
+        self.env["WORKRO_LEAK_WORDS_FILE"] = str(words)
+        for name, word, encoding in (
+            ("encoded.txt", "synthetic encoded marker", "utf-16-le"),
+            ("filtered.txt", "synthetic filtered marker", "utf-8"),
+        ):
+            with self.subTest(name=name):
+                words.write_text(word + "\n", encoding="utf-8")
+                target = self.write_bytes(name, (word + "\n").encode(encoding))
+                target.unlink()
+                subprocess.run(["git", "checkout-index", "--", name], cwd=self.repo, check=True)
+                self.assertNotIn(word.encode("utf-8"), target.read_bytes())
+                result = self.scan()
+                self.assertIn(f"{name}:1:denylist:", result.stdout)
+                self.assertEqual(1, result.returncode, result.stderr)
+
+    def test_unstaged_edits_do_not_change_scan(self):
+        self.write("probe.txt", "clean\n")
+        self.write("probe.txt", mail_address("person", "example.org"), tracked=False)
+        result = self.scan()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("", result.stdout)
+
     def test_denylist_requires_environment_and_is_literal_case_insensitive(self):
         word = "Synthetic.Word+"
         self.write("probe.txt", "synthetic.word+\nSyntheticXWordddd\n")
-        words = Path(self.temp.name) / "words.txt"
+        words = self.scratch / "words.txt"
         words.write_text("\n" + word + "\n", encoding="utf-8")
         self.assertEqual(0, self.scan().returncode)
         self.env["WORKRO_LEAK_WORDS_FILE"] = str(words)
@@ -134,19 +169,31 @@ class LeakScanTests(unittest.TestCase):
         self.write("blocked.txt", "clean")
         self.assertEqual(0, self.scan().returncode)
 
+    def test_tracked_allowlist_uses_stored_bytes(self):
+        self.write(".gitattributes", ".leakscan-allow working-tree-encoding=UTF-16LE\n")
+        value = mail_address("person", "example.org")
+        self.write("allowed.txt", value)
+        self.write("blocked.txt", value)
+        rule = "allowed.txt:person@examp[l]e[.]org\n"
+        self.write_bytes(".leakscan-allow", rule.encode("utf-16-le"))
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn("blocked.txt:1:email:", result.stdout)
+        self.assertNotIn("allowed.txt:1:email:", result.stdout)
+
     def test_usage_errors_are_safe(self):
         self.write("clean.txt", "clean")
         self.assertEqual(2, self.scan("--unknown").returncode)
-        self.env["WORKRO_LEAK_WORDS_FILE"] = str(Path(self.temp.name) / "missing")
+        self.env["WORKRO_LEAK_WORDS_FILE"] = str(self.scratch / "missing")
         result = self.scan()
         self.assertEqual(2, result.returncode)
-        self.assertNotIn(self.temp.name, result.stderr)
+        self.assertNotIn(str(self.scratch), result.stderr)
         self.env.pop("WORKRO_LEAK_WORDS_FILE")
         self.write(".leakscan-allow", "# Bad regex must fail closed.\nclean.txt:[\n")
         self.assertEqual(2, self.scan().returncode)
 
     def test_symlink_never_reads_external_target(self):
-        external = Path(self.temp.name) / "external.txt"
+        external = self.scratch / "external.txt"
         external.write_text("outside", encoding="utf-8")
         (self.repo / "link").symlink_to(external)
         subprocess.run(["git", "add", "link"], cwd=self.repo, check=True)
@@ -224,7 +271,7 @@ class LeakScanTests(unittest.TestCase):
         self.write("dir/file.txt", "clean")
         (self.repo / "dir" / "file.txt").unlink()
         (self.repo / "dir").rmdir()
-        outside = Path(self.temp.name) / "outside"
+        outside = self.scratch / "outside"
         outside.mkdir()
         (outside / "file.txt").write_text("clean")
         (self.repo / "dir").symlink_to(outside, target_is_directory=True)
@@ -234,7 +281,7 @@ class LeakScanTests(unittest.TestCase):
         value = mail_address("person", "example.org")
         self.write("probe.txt", value + " " + mail_address("otherperson", "example.org") + "\n")
         self.write(".leakscan-allow", "probe.txt:person@examp[l]e[.]org\n")
-        words = Path(self.temp.name) / "words"
+        words = self.scratch / "words"
         words.write_text(value)
         self.env["WORKRO_LEAK_WORDS_FILE"] = str(words)
         result = self.scan()
@@ -243,13 +290,13 @@ class LeakScanTests(unittest.TestCase):
 
     def test_bare_home_whitespace_denylist_and_utf16(self):
         self.write("probe.txt", macos_home_path("alice") + "\n" + linux_home_path("bob") + "\n  \t\n")
-        words = Path(self.temp.name) / "words"
+        words = self.scratch / "words"
         words.write_text("  \n\t\n")
         self.env["WORKRO_LEAK_WORDS_FILE"] = str(words)
         result = self.scan()
         self.assertEqual(2, result.stdout.count(":home-path:"))
         self.assertNotIn(":denylist:", result.stdout)
-        (self.repo / "probe.txt").write_bytes(mail_address("person", "example.org").encode("utf-16"))
+        self.write_bytes("probe.txt", mail_address("person", "example.org").encode("utf-16"))
         self.assertIn(":email:", self.scan().stdout)
 
     def test_tailnet_suffix_literal_even_when_split_in_source(self):
@@ -383,7 +430,7 @@ class LeakScanTests(unittest.TestCase):
         # High-entropy tokens and denylist words inside tests/synthetic_shapes.py are NEVER exempted.
         token = "aB3dE6gH9jK2mN5p" + "Q8sT1vW4yZ7cF0iL"
         deny_word = "SyntheticDenyNeedle"
-        words = Path(self.temp.name) / "deny_words.txt"
+        words = self.scratch / "deny_words.txt"
         words.write_text(deny_word + "\n", encoding="utf-8")
         self.env["WORKRO_LEAK_WORDS_FILE"] = str(words)
         self.write("tests/synthetic_shapes.py", helper_samples + token + "\n" + deny_word + "\n")
@@ -408,7 +455,7 @@ class LeakScanTests(unittest.TestCase):
         self.assertEqual(0, self.scan().returncode)
 
     def test_bom_prefixed_ascii(self):
-        self.write("probe", "").write_bytes(b"\xff\xfe" + mail_address("alice", "example.com").encode("ascii") + b"\n")
+        self.write_bytes("probe", b"\xff\xfe" + mail_address("alice", "example.com").encode("ascii") + b"\n")
         self.assertIn("probe:1:email:", self.scan().stdout)
 
     def test_url_and_slash_base64(self):
