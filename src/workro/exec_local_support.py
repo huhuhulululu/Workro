@@ -784,8 +784,14 @@ def _remote_writer_branch(sub_ev: Optional[Mapping[str, Any]], rec_ev: Optional[
 _STOPPED_WORKER_STATES: FrozenSet[str] = frozenset({
     "stopped", "dead", "failed", "errored", "cancelled", "canceled", "abandoned", "exited", "killed", "terminated",
 })
+_SETTLED_TERMINAL_WORKER_STATES: FrozenSet[str] = frozenset({
+    "succeeded", "completed",
+})
 _DEAD_WORKER_LIVENESS: FrozenSet[str] = frozenset({
     "exited", "dead", "stopped", "terminated", "not_running",
+})
+_RECLAIMABLE_TERMINAL_STATES: FrozenSet[str] = frozenset({
+    "reclaimable", "released",
 })
 
 
@@ -838,7 +844,7 @@ def verify_orca_worker_stopped(
     config_dir: Optional[Union[str, Path]] = None,
     timeout_s: float = 15.0,
 ) -> Tuple[bool, str]:
-    """Return ``(True, state)`` only when Orca positively confirms the worker is stopped or dead."""
+    """Return ``(True, state)`` only when Orca positively confirms the worker is stopped, dead, or settled."""
     dispatch_id = submit_event.get("sample_ref")
     argv = _resolve_orca_worker_show_argv(submit_event, resolved_placement=resolved_placement, config_dir=config_dir)
     if argv is None or not isinstance(dispatch_id, str):
@@ -863,32 +869,51 @@ def verify_orca_worker_stopped(
         raw_did = result["worker"].get("dispatchId")
     if raw_did != dispatch_id:
         return False, "worker_status_dispatch_id_mismatch"
-    stage = result.get("stage")
-    if isinstance(stage, str) and stage.strip().lower() == "server_record":
+    worker = result.get("worker") if isinstance(result.get("worker"), Mapping) else None
+    raw_stage = result.get("stage")
+    if raw_stage is None and worker is not None:
+        raw_stage = worker.get("stage")
+    if isinstance(raw_stage, str) and raw_stage.strip().lower() == "server_record":
         return False, "worker_status_unverified"
-    if result.get("waitingOnHuman") is True:
+    if result.get("waitingOnHuman") is True or (worker is not None and worker.get("waitingOnHuman") is True):
         return False, "worker_still_live"
     raw_liveness = result.get("liveness")
-    if raw_liveness is None and isinstance(result.get("worker"), Mapping):
-        raw_liveness = result["worker"].get("liveness")
+    if raw_liveness is None and worker is not None:
+        raw_liveness = worker.get("liveness")
     liveness: Optional[str] = None
     if raw_liveness is not None:
         if not _is_canonical_str(raw_liveness):
             return False, "worker_status_unreadable"
         liveness = raw_liveness.lower()
-        if liveness not in _DEAD_WORKER_LIVENESS:
-            return False, "worker_still_live"
     raw_state = result.get("state")
-    if raw_state is None and isinstance(result.get("worker"), Mapping):
-        raw_state = result["worker"].get("state")
+    if raw_state is None and worker is not None:
+        raw_state = worker.get("state")
+    norm_state: Optional[str] = None
     if raw_state is not None:
         if not _is_canonical_str(raw_state):
             return False, "worker_status_unreadable"
         norm_state = raw_state.lower()
+    raw_terminal = result.get("terminalState")
+    if raw_terminal is None and worker is not None:
+        raw_terminal = worker.get("terminalState")
+    terminal_state = raw_terminal.lower() if _is_canonical_str(raw_terminal) else None
+    settled_stage = _is_canonical_str(raw_stage) and raw_stage.lower() == "settled"
+    liveness_dead = liveness is None or liveness in _DEAD_WORKER_LIVENESS
+    if norm_state is not None:
         if norm_state in _STOPPED_WORKER_STATES:
+            if not liveness_dead:
+                return False, "worker_still_live"
+            return True, norm_state
+        if (
+            norm_state in _SETTLED_TERMINAL_WORKER_STATES
+            and settled_stage
+            and (liveness_dead or terminal_state in _RECLAIMABLE_TERMINAL_STATES)
+        ):
             return True, norm_state
         return False, "worker_still_live"
     if liveness is not None:
+        if not liveness_dead:
+            return False, "worker_still_live"
         return True, liveness
     return False, "worker_status_unreadable"
 
