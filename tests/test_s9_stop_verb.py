@@ -1349,12 +1349,13 @@ class LocalReviewVerdictRestoreTests(unittest.TestCase):
 class StopVerbDriverTests(_WorkroRunDriverBase, unittest.TestCase):
     """Acceptance test S5: real bin/workro-run reassigns a review seat stopped by `workro stop` (local and remote-a)."""
 
-    def _write_limits(self, doc: dict | None) -> None:
-        path = self.cfg_dir / "limits.json"
-        if doc is None:
-            path.unlink(missing_ok=True)
-        else:
-            path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    def _write_limits(self, doc: dict) -> None:
+        limits = {
+            "local_workers": {"value": [2, 3]},
+            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
+            **doc,
+        }
+        (self.cfg_dir / "limits.json").write_text(json.dumps(limits, indent=2), encoding="utf-8")
 
     def _run_virtual_clock(
         self,

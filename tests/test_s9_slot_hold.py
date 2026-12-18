@@ -1,0 +1,611 @@
+"""Process-level acceptance tests for the local dispatch slot owner."""
+from __future__ import annotations
+
+from contextlib import ExitStack, contextmanager
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from unittest import TestCase
+from unittest.mock import patch
+
+from tests.cli_harness import CliFlowMixin
+from tests._helpers_cli_run import git_identity_env, policy_docs
+from workro import accept, cli, exec_local, ledger, orca_probe, remote_dispatch, slot_hold, slots
+
+ROOT = Path(__file__).resolve().parents[1]
+NODE = "fixture-impl"
+SLOT_ENV = "WORKRO_DRIVER_SLOT"
+LOCAL_A = "local_orca_worker"
+LOCAL_B = "local_alternate"
+REMOTE = "cloud_alternate"
+
+
+def _fixture(root: Path) -> CliFlowMixin:
+    fixture = CliFlowMixin()
+    fixture.root = root
+    fixture.config_dir = root / "config"
+    fixture.state = str(root / "state")
+    fixture.repo_dir = root / "repo"
+    fixture.spec_file = root / "task.txt"
+    return fixture
+
+
+def _write_observation(root: Path, stage: str, **extra) -> None:
+    snap = slots.snapshot(config_dir=root / "config")
+    target = root / stage
+    temp = target.with_suffix(".tmp")
+    temp.write_text(json.dumps({"keys": sorted(snap.keys), "total": snap.total, **extra}))
+    temp.replace(target)
+
+
+def _wait_for_file(path: Path) -> None:
+    deadline = time.monotonic() + 20
+    while not path.is_file():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out waiting for fixture stage {path.name}")
+        time.sleep(0.01)
+
+
+def _workro_main() -> int:
+    """Run the actual CLI with synthetic readings, launch responses, and faults."""
+    root = Path(os.environ["SLOT_FIXTURE_ROOT"])
+    fixture = _fixture(root)
+    mode = os.environ["SLOT_FIXTURE_MODE"]
+    args = sys.argv[1:]
+    node = args[3] if len(args) > 3 else None
+    if args[2] == "route":
+        _write_observation(root, f"before-route-{node}")
+    if args[2] == "dispatch":
+        _write_observation(root, "before-dispatch")
+        history = ledger.Ledger(fixture.state)
+        route = next(ev for ev in reversed(history.read_events()) if ev["type"] == "route" and ev["node"] == node)
+        _write_observation(root, f"dispatch-{node}-{route['lane']}")
+        if mode == "dispatch-result":
+            print((root / "dispatch-result.json").read_text())
+            return 1
+        if mode == "invalid-spec" or (mode == "batch-fail" and node == "fixture-1-impl"):
+            args[args.index("--spec-file") + 1] = str(root / "missing-spec")
+        if mode in ("reroute", "missing-inbox") and route["lane"] == LOCAL_A:
+            # A concurrent pre-submit failure can disqualify the recorded lane before dispatch checks it.
+            history.append({
+                "type": "dispatch_failed", "node": node, "lane": LOCAL_A,
+                "attempt": route["attempt"], "fence": route["fence"],
+                "timestamp": route["timestamp"], "status": "pre_submit_failure", "reason": "fixture_lane_failed",
+            })
+    fake_runner, _ = fixture.make_runner()
+
+    def runner(argv, *, cwd=None, env=None, timeout=None):
+        if argv[:3] == ["orca", "orchestration", "worker-start"] and "--help" not in argv:
+            _write_observation(root, "at-launch")
+            if mode == "pre-submit":
+                raise FileNotFoundError(errno.ENOENT, "fixture launch unavailable")
+            if mode in ("timeout-with-id", "timeout-without-id", "batch-fail"):
+                output = orca_probe.format_receipt_line(fixture.DISPATCH_ID) if mode == "timeout-with-id" else None
+                raise subprocess.TimeoutExpired(argv, timeout, output=output)
+            if mode == "kill":
+                _wait_for_file(root / "exit-launch")
+        return fake_runner(argv, cwd=cwd, env=env, timeout=timeout)
+
+    def remote_launch(*args, **kwargs):
+        _write_observation(root, "remote-launch")
+        return exec_local.ExecutionResult(status="failed", submitted=True, retryable=False, slot_kept=False,
+                                          reason="fixture_remote_finished")
+
+    try:
+        with ExitStack() as patches:
+            patches.enter_context(patch.object(cli.readings, "snapshot", return_value=fixture.fresh_snapshot()))
+            patches.enter_context(patch.object(exec_local, "default_runner", side_effect=runner))
+            if mode == "rejected":
+                patches.enter_context(patch.object(exec_local, "_check_ledger_dispatch_allowed", return_value="ledger_unreadable"))
+            if mode == "reroute":
+                patches.enter_context(patch.object(remote_dispatch, "execute_remote", side_effect=remote_launch))
+            rc = cli.main(args, runner=runner)
+            if mode == "missing-plane-caps" and args[2] == "route" and rc == 0:
+                path = fixture.config_dir / "limits.json"
+                limits = json.loads(path.read_text())
+                del limits["plane_caps"]
+                path.write_text(json.dumps(limits))
+            return rc
+    finally:
+        if mode == "kill" and args[2] == "dispatch":
+            (root / "dispatch-exited").touch()
+
+
+def _orca_main() -> None:
+    """Supply deterministic worker-show and worker_done responses to the driver."""
+    root = Path(os.environ["SLOT_FIXTURE_ROOT"])
+    fixture = _fixture(root)
+    mode = os.environ["SLOT_FIXTURE_MODE"]
+    command = sys.argv[2]
+    if command == "worker-show":
+        index = len(list(root.glob("poll-*"))) + 1
+        finished = (root / "finish-worker").is_file()
+        _write_observation(root, f"poll-{index}", finished=finished)
+        print(json.dumps({"ok": True, "result": {"state": "failed" if finished else "running"}}))
+    elif command == "inbox":
+        payload = {"taskId": "fixture-task", "dispatchId": fixture.DISPATCH_ID, "outcome": "failed"}
+        result = {"messages": [{"type": "worker_done", "payload": payload}]}
+        if mode == "missing-inbox":
+            result = {"messages": [], "truncated": True}
+        print(json.dumps({"ok": True, "result": result}))
+    else:
+        raise AssertionError(f"unexpected Orca command {command}")
+
+
+def _driver_main() -> None:
+    """Run the driver with fixture preflight and observe its ordinary error exit path."""
+    root = Path(os.environ["SLOT_FIXTURE_ROOT"])
+    fixture = _fixture(root)
+    mode = os.environ["SLOT_FIXTURE_MODE"]
+    namespace = runpy.run_path(sys.argv.pop(1))["main"].__globals__
+    fail = namespace["fail"]
+    take = slots.take
+
+    def observe_refusal(*args, **kwargs):
+        try:
+            return take(*args, **kwargs)
+        except slots.SlotRefused:
+            (root / "take-refused").touch()
+            raise
+
+    def observed_fail(*args, **kwargs):
+        if mode == "batch-fail" and "invalid_spec_file" in args[0]:
+            _write_observation(root, "batch-refusal")
+        _write_observation(root, "driver-exit")
+        fail(*args, **kwargs)
+
+    def preflight(*args, **kwargs):
+        if mode == "batch-fail" and kwargs["owned_files"] == ["src/other.py"]:
+            _wait_for_file(root / "batch-refusal")
+        return "orca", "git", str(fixture.repo_dir), "", ["true"], None, None
+
+    namespace["fail"] = observed_fail
+    namespace["preflight"] = preflight
+    with ExitStack() as patches:
+        patches.enter_context(patch.object(slots, "take", side_effect=observe_refusal))
+        if mode == "take-io":
+            take_for_dispatch = slot_hold._DriverSlots._take_for_dispatch
+            failures = iter((("exclusive_lock", OSError("fixture lock failure")),
+                             ("read_events", ledger.LedgerError("fixture read failure"))))
+
+            def interpose_take(holds, *args):
+                failure = next(failures, None)
+                if failure is None:
+                    return take_for_dispatch(holds, *args)
+                method, error = failure
+                (root / method).touch()
+                with patch.object(holds.history, method, side_effect=error):
+                    return take_for_dispatch(holds, *args)
+
+            patches.enter_context(patch.object(slot_hold._DriverSlots, "_take_for_dispatch", interpose_take))
+        if mode == "pool-backpressure":
+            sh = namespace["sh"]
+            read_events = ledger.Ledger.read_events
+            fail_next_read = False
+
+            def dispatch_then_fail_read(cmd, env, *args, **kwargs):
+                nonlocal fail_next_read
+                result = sh(cmd, env, *args, **kwargs)
+                if cmd[0] == str(root / "bin" / "workro") and cmd[3] == "dispatch":
+                    fail_next_read = accept.is_pool_cap_backpressure(json.loads(result.stdout))
+                return result
+
+            def read_with_fault(history):
+                nonlocal fail_next_read
+                if fail_next_read:
+                    fail_next_read = False
+                    raise ledger.LedgerError("fixture settlement read failure")
+                return read_events(history)
+
+            patches.enter_context(patch.object(ledger.Ledger, "read_events", read_with_fault))
+            namespace["sh"] = dispatch_then_fail_read
+        namespace["main"]()
+
+
+class SlotHoldTests(TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(os.path.realpath(temp.name))
+        self.fixture = _fixture(self.root)
+        self.fixture.config_dir.mkdir()
+        self.fixture.repo_dir.mkdir()
+        self.base = self.fixture.init_synthetic_repo(self.fixture.repo_dir)
+        self.fixture.write_operator_configs()
+        self.fixture.spec_file.write_text("Update src/app.py.\n")
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.driver = self.bin / "workro-run"
+        shutil.copy2(ROOT / "bin" / "workro-run", self.driver)
+        (self.root / "src").symlink_to(ROOT / "src", target_is_directory=True)
+        for name, entry in (("workro", "_workro_main"), ("orca", "_orca_main")):
+            path = self.bin / name
+            path.write_text(f"#!{sys.executable}\nfrom tests import test_s9_slot_hold\nraise SystemExit(test_s9_slot_hold.{entry}())\n")
+            path.chmod(0o700)
+        self.env = git_identity_env(self.root, isolate_config=True)
+        self.env.update(
+            PATH=os.pathsep.join((str(self.bin), self.env["PATH"])),
+            PYTHONPATH=os.pathsep.join((str(ROOT / "src"), str(ROOT))),
+            PYTHONDONTWRITEBYTECODE="1",
+            WORKRO_CONFIG_DIR=str(self.fixture.config_dir),
+            SLOT_FIXTURE_ROOT=str(self.root),
+            SLOT_FIXTURE_MODE="normal",
+        )
+        self.history = ledger.Ledger(self.fixture.state)
+
+    def _claim(self, node):
+        return next(event for event in reversed(self.history.read_events())
+                    if event["type"] == "claim" and event.get("status") == "claimed" and event["node"] == node)
+
+    def _claim_key(self, node=NODE) -> str:
+        claim = self._claim(node)
+        fields = [self.fixture.state, claim.get("graph") or node, node, claim["attempt"], claim["fence"]]
+        return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+    def _keys(self, stage: str) -> set[str]:
+        path = self.root / stage
+        _wait_for_file(path)
+        snap = json.loads(path.read_text())
+        self.assertEqual(snap["total"], len(snap["keys"]))
+        return set(snap["keys"])
+
+    def _snapshot(self) -> set[str]:
+        code = "from workro import slots; import json; print(json.dumps(sorted(slots.snapshot().keys)))"
+        proc = subprocess.run([sys.executable, "-B", "-c", code], env=self.env, capture_output=True, text=True, timeout=10, check=True)
+        return set(json.loads(proc.stdout))
+
+    @contextmanager
+    def _start_driver(self, mode="normal", *, specs=(), timeout=15):
+        driver_args = [
+            "--repo", self.fixture.REPO, "--data-level", "normal",
+            "--state-dir", self.fixture.state, "--run-id", "fixture", "--base-sha", self.base,
+            "--poll-interval", "0.03", "--timeout", str(timeout), "--scope-check-off",
+        ]
+        if specs:
+            for spec in specs:
+                driver_args.extend(("--task-spec", str(spec)))
+        else:
+            driver_args.extend(("--task-file", str(self.fixture.spec_file), "--allowed-file", "src/app.py",
+                                "--verify", "true", "--title", "Fixture"))
+        command = [sys.executable, "-B", "-c", "from tests.test_s9_slot_hold import _driver_main; _driver_main()", str(self.driver), *driver_args]
+        with (self.root / "stdout").open("w+") as out, (self.root / "stderr").open("w+") as err:
+            with subprocess.Popen(command, env=dict(self.env, SLOT_FIXTURE_MODE=mode), stdout=out, stderr=err) as proc:
+                try:
+                    yield proc, err
+                finally:
+                    (self.root / "exit-launch").touch()
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait(timeout=20)
+
+    def _result(self, proc, err, reason: str) -> str:
+        code = proc.wait(timeout=20)
+        err.seek(0)
+        stderr = err.read()
+        self.assertEqual(code, 1, stderr)
+        self.assertIn(reason, stderr)
+        return stderr
+
+    def _operator(self, *args, **extra_env):
+        proc = subprocess.run([self.bin / "workro", "--state-dir", self.fixture.state, *args], env=dict(self.env, **extra_env), capture_output=True, text=True, timeout=15)
+        return proc.returncode, json.loads(proc.stdout)
+
+    def _prepare_claim(self, node=NODE, owned_file="src/app.py") -> None:
+        handover = self.root / f"{node}-handover.json"
+        handover.write_text(json.dumps({
+            "item_ref": node, "repo": self.fixture.REPO, "base_sha": self.base, "kind": "implement",
+            "owned_files": [owned_file], "source": {"plan_sha256": self.fixture.PLAN_SHA, "approval": "fixture"},
+            "acceptance": ["true"], "data_level": "normal", "risk_tier": "small", "handed_at": "2026-01-01T00:00:00Z",
+        }))
+        for args in (("intake-handover", str(handover)), ("plan", node), ("next",), ("route", node)):
+            rc, result = self._operator(*args)
+            self.assertEqual(rc, 0, result)
+
+    def _dispatch(self, node=NODE, **extra_env):
+        return self._operator("dispatch", node, "--spec-file", str(self.fixture.spec_file), **extra_env)
+
+    def _receipts(self) -> list[dict]:
+        return [event for event in self.history.read_events() if event["type"] == "receipt" and event["node"] == NODE]
+
+    def _set_limits(self, **updates):
+        path = self.fixture.config_dir / "limits.json"
+        limits = json.loads(path.read_text())
+        path.with_suffix(".tmp").write_text(json.dumps(dict(limits, **updates)))
+        path.with_suffix(".tmp").replace(path)
+
+    def _add_alternate(self, *, remote=False):
+        path = self.fixture.config_dir / "lanes.json"
+        doc = json.loads(path.read_text())
+        alternate = dict(doc["lanes"][0], id=LOCAL_B, priority=2)
+        if remote:
+            alternate.update(id=REMOTE, placement="agy_cloud", entry="scripts/cloud/agy-dispatch.sh",
+                             submit_point="remote_dispatch_invoked")
+            legacy, policy = policy_docs(self.fixture.REPO)
+            for name, payload in (("legacy-policy.json", legacy), ("repo-policy.json", policy),
+                                  ("config.json", {"legacy_repo_policy_path": "legacy-policy.json"})):
+                (self.fixture.config_dir / name).write_text(json.dumps(payload))
+        doc["lanes"].append(alternate)
+        path.write_text(json.dumps(doc))
+
+    def _batch_spec(self, owned_file):
+        path = self.root / f"{Path(owned_file).stem}-batch.json"
+        path.write_text(json.dumps({"task_file": self.fixture.spec_file.name, "allowed_files": [owned_file],
+                                    "verify": ["true"], "title": "Fixture"}))
+        return path
+
+    def test_h1_driver_holds_one_slot_before_dispatch_through_collection(self):
+        with self._start_driver() as (proc, err):
+            before = self._keys("before-dispatch")
+            polled = self._keys("poll-1")
+            (self.root / "finish-worker").touch()
+            self._result(proc, err, "report fixture-impl failed")
+        key = self._claim_key()
+        self.assertEqual(before, {key})
+        self.assertEqual(self._keys("at-launch"), {key})
+        self.assertEqual(polled, {key})
+        self.assertEqual(self._receipts()[-1]["status"], "failed")
+        self.assertEqual(self._keys("driver-exit"), set())
+        self.assertEqual(self._snapshot(), set())
+
+    def test_h2_pre_submit_receipt_releases(self):
+        with self._start_driver("pre-submit") as (proc, err):
+            self._result(proc, err, "all_lanes_failed")
+        self.assertEqual(self._receipts()[-1]["reason"], "before_submit_point:worker_start_exec_failed")
+        self.assertEqual(self._keys("at-launch"), {self._claim_key()})
+        self.assertEqual(self._keys("driver-exit"), set())
+        self.assertEqual(self._snapshot(), set())
+
+    def _assert_ambiguous_exit(self, mode, dispatch_id):
+        with self._start_driver(mode) as (proc, err):
+            stderr = self._result(proc, err, "worker_start_timeout")
+        self.assertEqual(self._receipts(), [])
+        unknown = next(ev for ev in self.history.read_events() if ev["type"] == "unknown_submitted")
+        self.assertEqual(unknown.get("sample_ref"), dispatch_id)
+        self.assertEqual(self._keys("driver-exit"), {self._claim_key()})
+        self.assertIn(f"{NODE} attempt 1 (fence 1) slot ended with the driver", stderr)
+        self.assertEqual(self._snapshot(), set())
+
+    def test_h2_timeout_with_dispatch_id(self):
+        self._assert_ambiguous_exit("timeout-with-id", self.fixture.DISPATCH_ID)
+
+    def test_h2_timeout_without_dispatch_id(self):
+        self._assert_ambiguous_exit("timeout-without-id", None)
+
+    def test_h3_sigkill_releases_while_dispatch_is_still_alive(self):
+        with self._start_driver("kill") as (proc, _):
+            launched = self._keys("at-launch")
+            proc.send_signal(signal.SIGKILL)
+            self.assertEqual(proc.wait(timeout=10), -signal.SIGKILL)
+            after_kill = self._snapshot()
+            self.assertFalse((self.root / "dispatch-exited").exists())
+        _wait_for_file(self.root / "dispatch-exited")
+        self.assertEqual(launched, {self._claim_key()})
+        self.assertEqual(after_kill, set())
+
+    def _hold_only_slot(self):
+        limits = self.fixture.config_dir / "limits.json"
+        doc = json.loads(limits.read_text())
+        doc["max_inflight_dispatches"] = {"value": 1}
+        limits.write_text(json.dumps(doc))
+        return slots.take("fixture-blocker", placement="local", lane="other-lane", config_dir=self.fixture.config_dir)
+
+    def _prepare_resume(self):
+        self._prepare_claim()
+        rc, result = self._dispatch()
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(result["status"], "submitted")
+        (self.root / "before-dispatch").unlink()
+
+    def test_h4_resume_retakes_in_flight_slot(self):
+        self._prepare_resume()
+        key = self._claim_key()
+        with self._start_driver() as (proc, err):
+            self._keys("poll-1")
+            visible = self._wait_for_slot(key)
+            (self.root / "finish-worker").touch()
+            self._result(proc, err, "report fixture-impl failed")
+        self.assertIn(key, visible)
+        self.assertFalse((self.root / "before-dispatch").exists())
+        self.assertEqual(self._keys("driver-exit"), set())
+
+    def test_h4_resume_collects_even_if_slot_stays_full(self):
+        self._prepare_resume()
+        with self._hold_only_slot() as blocker, self._start_driver() as (proc, err):
+            self.assertEqual(self._keys("poll-1"), {blocker.key})
+            (self.root / "finish-worker").touch()
+            self._result(proc, err, "report fixture-impl failed")
+            self.assertEqual(self._keys("driver-exit"), {blocker.key})
+        self.assertFalse((self.root / "before-dispatch").exists())
+        self.assertEqual(self._receipts()[-1]["status"], "failed")
+        self.assertTrue((self.root / "take-refused").is_file())
+
+    def test_h4_resume_retakes_after_capacity_returns(self):
+        self._prepare_resume()
+        key = self._claim_key()
+        with self._hold_only_slot() as blocker, self._start_driver() as (proc, err):
+            self.assertEqual(self._keys("poll-1"), {blocker.key})
+            # Seeing several worker polls ensures collection ran while the blocker was held.
+            self.assertEqual(self._keys("poll-3"), {blocker.key})
+            blocker.close()
+            acquired = self._wait_for_slot(key)
+            (self.root / "finish-worker").touch()
+            self._result(proc, err, "report fixture-impl failed")
+        self.assertIn(key, acquired)
+        self.assertEqual(self._keys("driver-exit"), set())
+
+    def _wait_for_slot(self, key: str) -> set[str]:
+        deadline = time.monotonic() + 5
+        while True:
+            held = self._snapshot()
+            if key in held or time.monotonic() >= deadline:
+                return held
+            time.sleep(0.03)
+
+    def test_driver_waits_for_capacity_before_calling_dispatch(self):
+        with self._hold_only_slot() as blocker, self._start_driver() as (proc, err):
+            deadline = time.monotonic() + 10
+            while not any((self.root / stage).exists() for stage in ("take-refused", "before-dispatch")):
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    self.fail("driver did not attempt to dispatch before the fixture deadline")
+                time.sleep(0.01)
+            self.assertFalse((self.root / "before-dispatch").exists())
+            self.assertEqual(self._receipts(), [])
+            self.assertEqual(self._snapshot(), {blocker.key})
+            blocker.close()
+            self._keys("before-dispatch")
+            (self.root / "finish-worker").touch()
+            self._result(proc, err, "report fixture-impl failed")
+        self.assertEqual(self._keys("at-launch"), {self._claim_key()})
+        self.assertEqual(self._snapshot(), set())
+
+    def test_h5_hand_dispatch_holds_its_own_slot(self):
+        self._prepare_claim()
+        rc, result = self._dispatch()
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(self._keys("at-launch"), {self._claim_key()})
+        self.assertEqual(result["slot_holder"], "dispatch")
+        self.assertEqual(self._snapshot(), set())
+
+    def test_h5_dispatch_refuses_missing_driver_slot(self):
+        self._prepare_claim()
+        rc, result = self._dispatch(**{SLOT_ENV: f"{self._claim_key()}:local_orca_worker"})
+        self.assertEqual(rc, 1, result)
+        self.assertEqual(result["reason"], "driver_slot_not_held")
+        self.assertFalse((self.root / "at-launch").exists())
+        self.assertFalse(any(ev["type"] == "submit" for ev in self.history.read_events()))
+
+    def test_missing_plane_caps_refuses_local_dispatch_without_taking_slot(self):
+        store = slots.capacity_dir(self.fixture.config_dir)
+        before = list(store.iterdir()) if store.exists() else None
+
+        with self._start_driver("missing-plane-caps") as (proc, err):
+            self._result(proc, err, f"dispatch {NODE} failed (rc=1): invalid_caps")
+
+        self.assertEqual(self._keys("driver-exit"), set())
+        self.assertFalse((self.root / "before-dispatch").exists())
+        self.assertEqual(list(store.iterdir()) if store.exists() else None, before)
+
+    def test_r1_refusal_releases_without_receipt(self):
+        with self._start_driver("invalid-spec") as (proc, err):
+            stderr = self._result(proc, err, "invalid_spec_file")
+        self.assertEqual(self._keys("before-dispatch"), {self._claim_key()})
+        self.assertEqual(self._receipts(), [])
+        self.assertEqual(self._keys("driver-exit"), set())
+        self.assertNotIn("slot ended with the driver", stderr)
+
+    def test_r1_rejected_execution_releases_without_receipt(self):
+        with self._start_driver("rejected") as (proc, err):
+            stderr = self._result(proc, err, "ledger_unreadable")
+        self.assertEqual(self._keys("before-dispatch"), {self._claim_key()})
+        self.assertEqual(self._receipts(), [])
+        self.assertEqual(self._keys("driver-exit"), set())
+        self.assertNotIn("slot ended with the driver", stderr)
+
+    def _assert_dispatch_result_keeps_slot(self, **fields):
+        result = {"dispatch_outcome": "refused", "reason": "fixture_dispatch_result", **fields}
+        (self.root / "dispatch-result.json").write_text(json.dumps(result))
+        with self._start_driver("dispatch-result") as (proc, err):
+            self._result(proc, err, result["reason"])
+        key = self._claim_key()
+        self.assertEqual(self._keys("before-dispatch"), {key})
+        self.assertEqual(self._receipts(), [])
+        self.assertEqual(self._keys("driver-exit"), {key})
+        self.assertEqual(self._snapshot(), set())
+
+    def test_unknown_submission_result_keeps_slot(self):
+        for field, value in (("status", "unknown_submitted"), ("terminal_reason", "submission_unknown")):
+            with self.subTest(field=field):
+                self._assert_dispatch_result_keeps_slot(dispatched=False, **{field: value})
+
+    def test_dispatch_id_result_keeps_slot(self):
+        for fields in ({"dispatched": False}, {"dispatched": True}, {}):
+            with self.subTest(fields=fields):
+                self._assert_dispatch_result_keeps_slot(dispatch_id=self.fixture.DISPATCH_ID, **fields)
+
+    def test_refused_result_with_submitted_true_keeps_slot(self):
+        self._assert_dispatch_result_keeps_slot(dispatched=False, submitted=True)
+
+    def test_r2_single_task_reroutes_to_a_different_local_lane(self):
+        self._add_alternate()
+        (self.root / "finish-worker").touch()
+        with self._start_driver("reroute", timeout=3) as (proc, err):
+            self._result(proc, err, "report fixture-impl failed")
+        self.assertEqual(self._keys(f"before-route-{NODE}"), set())
+        self.assertEqual(self._keys(f"dispatch-{NODE}-{LOCAL_B}"), {self._claim_key()})
+
+    def test_r2_batch_reroutes_after_ledger_lane_cap_refusal(self):
+        node = "fixture-1-impl"
+        self._add_alternate()
+        self._set_limits(max_inflight_dispatches=2, max_inflight_dispatches_by_lane={LOCAL_A: 1, LOCAL_B: 1},
+                         plane_caps={"value": {"local": 2, "cloud": 3, "remote": 3, "vm": 3}},
+                         local_workers={"value": [2, 2]})
+        self._prepare_claim(node)
+        self._prepare_claim("peer-impl", "src/other.py")
+        rc, result = self._dispatch("peer-impl")
+        self.assertEqual((rc, result["status"], result["route"]["lane"]), (0, "submitted", LOCAL_A), result)
+        self.assertEqual(self._snapshot(), set())
+        (self.root / "finish-worker").touch()
+        with self._start_driver(specs=(self._batch_spec("src/app.py"),), timeout=4) as (proc, err):
+            self._result(proc, err, f"report {node} failed")
+        key = self._claim_key(node)
+        self.assertEqual(self._keys(f"dispatch-{node}-{LOCAL_A}"), {key})
+        self.assertEqual(self._keys(f"dispatch-{node}-{LOCAL_B}"), {key})
+        self.assertEqual(self._keys(f"before-route-{node}"), set())
+
+    def test_r2_remote_reroute_has_no_local_slot(self):
+        self._prepare_claim()
+        self._add_alternate(remote=True)
+        with self._start_driver("reroute") as (proc, err):
+            self._result(proc, err, "fixture_remote_finished")
+        self.assertEqual(self._keys("remote-launch"), set())
+
+    def test_r3_batch_releases_refused_slot_while_other_task_runs(self):
+        specs = (self._batch_spec("src/app.py"), self._batch_spec("src/other.py"))
+        with self._start_driver("batch-fail", specs=specs) as (proc, err):
+            stderr = self._result(proc, err, "worker_start_timeout")
+        self.assertIn("invalid_spec_file", stderr)
+        self.assertEqual(self._keys("at-launch"), {self._claim_key("fixture-2-impl")})
+        self.assertNotIn("fixture-1-impl attempt 1 (fence 1) slot ended with the driver", stderr)
+        fence = self._claim("fixture-2-impl")["fence"]
+        self.assertIn(f"fixture-2-impl attempt 1 (fence {fence}) slot ended with the driver", stderr)
+        self.assertEqual(self._snapshot(), set())
+
+    def test_r4_missing_worker_done_after_reroute_keeps_unsettled_slot_through_exit(self):
+        self._add_alternate()
+        (self.root / "finish-worker").touch()
+        with self._start_driver("missing-inbox", timeout=3) as (proc, err):
+            stderr = self._result(proc, err, f"worker_done for {self.fixture.DISPATCH_ID} not found (inbox may be truncated)")
+        self.assertEqual(self._receipts(), [])
+        self.assertEqual(self._keys("driver-exit"), {self._claim_key()})
+        self.assertIn(f"{NODE} attempt 1 (fence 1) slot ended with the driver", stderr)
+        self.assertEqual(self._snapshot(), set())
+
+    def test_r5_pool_backpressure_receipt_releases_before_reroute(self):
+        self._prepare_claim()
+        self._set_limits(host_pool_caps={"value": {"local": {"local": 0}}})
+        (self.root / f"before-route-{NODE}").unlink()
+        with self._start_driver("pool-backpressure") as (proc, err):
+            self.assertEqual(self._keys(f"before-route-{NODE}"), set())
+            self.assertEqual(self._receipts()[-1]["reason"], "before_submit_point:pool_cap_reached")
+            self._set_limits(host_pool_caps={"value": {"local": {"local": 1}}})
+            (self.root / "finish-worker").touch()
+            self._result(proc, err, "report fixture-impl failed")
+        self.assertEqual(self._snapshot(), set())
+
+    def test_r6_slot_take_retries_after_ledger_lock_and_read_failures(self):
+        (self.root / "finish-worker").touch()
+        with self._start_driver("take-io") as (proc, err):
+            self._result(proc, err, "report fixture-impl failed")
+        self.assertTrue((self.root / "exclusive_lock").is_file())
+        self.assertTrue((self.root / "read_events").is_file())
+        self.assertEqual(self._keys("at-launch"), {self._claim_key()})
+        self.assertEqual(self._snapshot(), set())

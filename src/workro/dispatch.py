@@ -16,9 +16,10 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from . import accept, cursor_cloud, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, vm_adapter
+from . import accept, cursor_cloud, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, slots, vm_adapter
 from .ledger import Ledger
 from .scheduler import _resolve_claimed_and_model, classify_bound_receipt, is_unconfirmed_writer_receipt
+from .slot_hold import DRIVER_SLOT_ENV, NONLOCAL_DISPATCH, slot_key
 
 PLACEMENT_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_placement"
 LANE_INFLIGHT_CAP_KEY = route.LANE_INFLIGHT_CAP_KEY
@@ -1148,6 +1149,7 @@ def dispatch_node(
     if placement_constraint is not None:
         pl_err, _ = route.parse_run_placement_constraint(placement_constraint)
         if pl_err is not None: return _refuse_dispatch(pl_err)
+    driver_slot = os.environ.get(DRIVER_SLOT_ENV)
     with ExitStack() as vm_lock:
         vm_lock.enter_context(ledger.exclusive_lock())
         ctx, err = load_node_state(
@@ -1165,6 +1167,8 @@ def dispatch_node(
         if route_err or consumed is None or route_ev is None: return _refuse_dispatch(route_err or "missing_route")
         if pl_check_err := _check_dispatch_placement(consumed, placement_constraint): return _refuse_dispatch(pl_check_err)
         exec_lane, target_placement = consumed["lane"], consumed["placement"]
+        if driver_slot is not None and (target_placement != "local") != (driver_slot == NONLOCAL_DISPATCH):
+            return _refuse_dispatch("driver_slot_route_mismatch")
         if reason := (None if model_free and target_placement in _VM_ACCEPT_PLACEMENTS
                       else route.vm_placement_refusal(target_placement, node_type)):
             return _refuse_dispatch(reason)
@@ -1265,7 +1269,26 @@ def dispatch_node(
         if exec_lane in failed_lanes(locked_events, node_id, initial_attempt, fence=initial_fence): return _refuse_dispatch("lane_already_failed", failure_class="pre_submit_failure")
         extra: Dict[str, Any] = {}
         if target_placement == "local":
-            result = exec_local.execute_local(validated, **exec_kwargs)
+            key = slot_key(ledger.state_dir, task_id, node_id, initial_attempt, initial_fence)
+            if driver_slot is not None and driver_slot != f"{key}:{exec_lane}":
+                return _refuse_dispatch("driver_slot_route_mismatch")
+
+            def launch_slot():
+                if driver_slot:
+                    if key not in slots.snapshot().keys:
+                        raise slots.SlotError("the driver slot is absent", code="driver_slot_not_held")
+                else:
+                    locks.enter_context(slots.take(key, placement=target_placement, lane=exec_lane))
+                    extra["slot_holder"] = "dispatch"
+
+            try:
+                if driver_slot:
+                    launch_slot()
+                result = exec_local.execute_local(validated, launch_slot=launch_slot, **exec_kwargs)
+            except slots.SlotRefused as exc:
+                return _refuse_dispatch("workro_inflight_cap", slot_reason=exc.code)
+            except slots.SlotError as exc:
+                return _refuse_dispatch(exc.code)
         elif claude_cloud_review:
             receipt_sha, branch_to_review, target_err = _resolve_claude_cloud_review_target(locked_events, ledger.state_dir, validated)
             if target_err or not receipt_sha or not branch_to_review:
