@@ -101,6 +101,7 @@ def _execute_local_orca_worker(
         base_sha=base_sha,
         worktree_mode=worktree_mode,
         item=item,
+        effort=dispatch.effort,
     )
     try:
         _reverify_rules_at_base(target_repo_path, dispatch, runner, cfg, state_dir)
