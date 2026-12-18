@@ -1490,79 +1490,11 @@ def _schema_view(raw, routing, readings_map):
     kept = {key: value for key, value in raw["windows"].items() if value is not None or key not in lane_spec[1]}
     return dict(raw, windows=kept)
 
-@dataclass(frozen=True)
-class DroppedReading:
-    index: int
-    lane: object
-    account: object
-    group: object
-    reason: str
-
-def _dropped_group(raw, readings_map):
-    """Group a dropped row belongs to: its own group text, else the readings-map group of its lane, else None."""
-    if not isinstance(raw, dict):
-        return None
-    group = _norm_str(raw.get("group"))
-    if group is not None:
-        return group
-    lanes = readings_map.get("lanes") if isinstance(readings_map, dict) and readings_map.get("valid") is True else None
-    entry = lanes.get(raw.get("lane")) if isinstance(lanes, dict) and isinstance(raw.get("lane"), str) else None
-    return _norm_str(entry.get("group")) if isinstance(entry, dict) else None
-
-def _account_row_reading(raw, ctx):
-    """Validate one capacity row; return (AccountReading, None) or (None, drop reason)."""
-    routing, readings_map, specs, groups, account_lanes, now_dt = ctx
-    if not isinstance(raw, dict):
-        return None, "not_object"
-    if _reading_identity_bad(raw):
-        return None, "identity_invalid"
-    if type(raw.get("group")) is not str or raw["group"] not in groups:
-        return None, "group_unmapped"
-    if raw["lane"] not in account_lanes:
-        return None, "lane_unmapped"
-    view = _schema_view(raw, routing, readings_map)
-    if not validate(view, ACCOUNT):
-        windows_only = isinstance(view, dict) and validate(dict(view, windows={}), ACCOUNT)
-        return None, "windows_invalid" if windows_only else "schema_invalid"
-    if not _valid_family(raw.get("family")) or raw.get("family") not in groups.get(raw["group"], ()):
-        return None, "family_not_in_group"
-    if not _is_exact_bool(raw.get("paid")):
-        return None, "paid_invalid"
-    if raw.get("state") not in ("enough", "exhausted", "unknown"):
-        return None, "state_invalid"
-    windows = raw.get("windows")
-    required, optional = specs[raw["paid"]]
-    lane_spec = (_lane_subscription_spec(raw.get("lane"), specs[False], readings_map)
-                 if raw.get("paid") is False else None)
-    if lane_spec is not None:
-        kept = _lane_subscription_windows(raw, windows, lane_spec)
-        if kept is None:
-            return None, "windows_invalid"
-    elif _exhausted_empty_paid(raw, windows, required):
-        kept = {}
-    elif (not isinstance(windows, dict) or not windows
-            or any(key not in _window_allowed(required, optional) for key in windows)
-            or any(not _is_nonneg_finite_number(_window_value(raw, windows, key)) for key in required)
-            or any(not _is_nonneg_finite_number(value) for value in windows.values())):
-        return None, "windows_invalid"
-    else:
-        kept = windows
-    eff_state = "unknown" if now_dt is not None and _reading_reset_stale(raw, now_dt) else raw["state"]
-    if not kept and eff_state != "exhausted":
-        return None, "windows_empty"
-    return AccountReading(raw["lane"], raw["account"], raw["family"], raw["group"],
-                          raw["paid"], eff_state, tuple(sorted(kept.items()))), None
-
-def partition_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=None):
-    """Validate capacity rows one by one.
-
-    Returns None when the list or the routing/lanes configuration itself is unusable; otherwise a pair
-    (readings, dropped): readings is a tuple of AccountReading for the rows kept, in input order, and dropped
-    is a tuple of DroppedReading naming each removed row and why. A row failing validation is dropped on its
-    own; it never removes other valid rows, paid rows of its group included. Fail-closed for paid selection
-    is applied by route() from the dropped rows (see paid_closed_groups), not by removing readings here.
-    """
-    if not isinstance(raw_list, list) or not raw_list or not _valid_lanes_config(lanes_cfg):
+def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=None):
+    if (not isinstance(raw_list, list) or not raw_list
+            or not validate([_schema_view(raw, routing, readings_map) for raw in raw_list],
+                            {"type": "list", "item": ACCOUNT, "unique": True, "min": 1})
+            or not _valid_lanes_config(lanes_cfg)):
         return None
     now_dt = _time(now) if now is not None else None
     if now is not None and now_dt is None:
@@ -1570,7 +1502,8 @@ def partition_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map
     specs = parse_windows_spec(routing)
     lanes = lanes_cfg.get("lanes") if isinstance(lanes_cfg, dict) else None
     groups = routing.get("groups") if isinstance(routing, dict) else None
-    if specs is None or not isinstance(lanes, list) or not lanes or not validate(groups, GROUPS) or not groups:
+    if (specs is None or not isinstance(raw_list, list) or not raw_list
+            or not isinstance(lanes, list) or not lanes or not validate(groups, GROUPS) or not groups):
         return None
     if any(_norm_str(group) is None or not isinstance(families, list) or not families
            or any(not _valid_family(family) for family in families)
@@ -1578,50 +1511,39 @@ def partition_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map
         return None
     account_lanes = {entry.get("account_lane", entry.get("agent")) for entry in lanes
                      if isinstance(entry, dict) and _norm_str(entry.get("account_lane", entry.get("agent"))) is not None}
-    ctx = (routing, readings_map, specs, groups, account_lanes, now_dt)
-    identified = [raw for raw in raw_list if not _reading_identity_bad(raw)
-                  and type(raw.get("group")) is str and type(raw.get("paid")) is bool]
-    _valid, duplicates = _reading_violations(identified)
-    kept, dropped = [], []
-
-    def drop(index, raw, reason):
-        row = raw if isinstance(raw, dict) else {}
-        dropped.append(DroppedReading(index, row.get("lane"), row.get("account"),
-                                      _dropped_group(raw, readings_map), reason))
-
-    for index, raw in enumerate(raw_list):
-        reading, reason = _account_row_reading(raw, ctx)
-        if reason is None and raw["account"] in duplicates:
-            reading, reason = None, "account_duplicate"
-        if reason is not None:
-            drop(index, raw, reason)
+    readings = []
+    for raw in raw_list:
+        windows = raw.get("windows") if isinstance(raw, dict) else None
+        required, optional = specs[raw["paid"]] if isinstance(raw, dict) and _is_exact_bool(raw.get("paid")) else ((), ())
+        lane_spec = (_lane_subscription_spec(raw.get("lane"), specs[False], readings_map)
+                     if isinstance(raw, dict) and raw.get("paid") is False else None)
+        if (not validate(_schema_view(raw, routing, readings_map), ACCOUNT) or _reading_identity_bad(raw)
+                or raw["lane"] not in account_lanes or raw.get("family") not in groups.get(raw["group"], ())
+                or not _valid_family(raw.get("family")) or not _is_exact_bool(raw.get("paid"))
+                or raw.get("state") not in ("enough", "exhausted", "unknown")):
+            return None
+        if lane_spec is not None:
+            kept = _lane_subscription_windows(raw, windows, lane_spec)
+            if kept is None:
+                return None
+        elif _exhausted_empty_paid(raw, windows, required):
+            kept = {}
+        elif (not isinstance(windows, dict) or not windows
+                or any(key not in _window_allowed(required, optional) for key in windows)
+                or any(not _is_nonneg_finite_number(_window_value(raw, windows, key)) for key in required)
+                or any(not _is_nonneg_finite_number(value) for value in windows.values())):
+            return None
         else:
-            kept.append((index, raw, reading))
-    return tuple(reading for _index, _raw, reading in kept), tuple(dropped)
-
-def paid_closed_groups(readings, dropped):
-    """Groups whose paid selection stays refused: a dropped row or an unknown reading in the group.
-
-    Returns (groups, close_all); close_all is True when a dropped row's group cannot be told. Acts on paid
-    selection only; the valid readings of those groups stay in the parsed readings.
-    """
-    closed = {item.group for item in dropped} | {item.group for item in readings if item.state == "unknown"}
-    return frozenset(group for group in closed if group is not None), None in closed
-
-def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=None):
-    """Kept account readings from partition_accounts, or None.
-
-    Rows whose group is not a configured routing group (unmapped rows) are dropped on their own. A dropped row
-    of a configured group, or one whose group cannot be told, still fails the whole list closed for callers of
-    this function; route() itself uses partition_accounts, so such a row only closes paid for its own group.
-    """
-    result = partition_accounts(raw_list, routing, lanes_cfg, now=now, readings_map=readings_map)
-    if result is None or not result[0]:
+            kept = windows
+        eff_state = "unknown" if now_dt is not None and _reading_reset_stale(raw, now_dt) else raw["state"]
+        if not kept and eff_state != "exhausted":
+            return None
+        readings.append(AccountReading(raw["lane"], raw["account"], raw["family"], raw["group"],
+                                       raw["paid"], eff_state, tuple(sorted(kept.items()))))
+    valid, invalid = _reading_violations(raw_list)
+    if not valid or invalid:
         return None
-    groups = routing["groups"]
-    if any(item.group is None or item.group in groups for item in result[1]):
-        return None
-    return result[0]
+    return tuple(readings)
 
 @dataclass(frozen=True)
 class RepoPolicy:
@@ -2369,13 +2291,8 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                     plane = _plane_of(lane.get("placement"))
                     plane_loads[plane] = plane_loads.get(plane, 0) + n
     allowed = snapshot.get("key_allow") if isinstance(snapshot.get("key_allow"), list) else []
-    partitioned = partition_accounts(accounts, routing, lanes_cfg, now=now, readings_map=readings_map) if fresh else None
-    parsed_accounts = (partitioned[0] or None) if partitioned is not None else None
-    # Fail closed inside the group only: a dropped row or an unknown reading keeps paid refused for its own
-    # group (every group when a dropped row's group cannot be told); the group's valid readings stay parsed.
-    closed_groups, close_all = paid_closed_groups(*partitioned) if partitioned is not None else (frozenset(), True)
-    paid_readings = {(item.lane, item.account, item.group): item for item in parsed_accounts or ()
-                     if not close_all and item.group not in closed_groups}
+    parsed_accounts = parse_accounts(accounts, routing, lanes_cfg, now=now, readings_map=readings_map) if fresh else None
+    paid_readings = {(item.lane, item.account, item.group): item for item in parsed_accounts or ()}
     paid_register = parse_paid_register(routing)
     windows_spec = parse_windows_spec(routing)
 
