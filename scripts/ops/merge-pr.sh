@@ -1,8 +1,19 @@
 #!/usr/bin/env bash
-# usage: WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<engine-checkout> merge-pr.sh <pr-number> <head-sha> <gate-record> [<other-batch-head>...]
+# usage: WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<engine-checkout> merge-pr.sh <pr-number> <head-sha> (<gate-record> | --run <run-id>) [<other-batch-head>...]
 #   Required env:
 #     WORKRO_OPS_REPO    GitHub repository slug owner/name (no default).
 #     WORKRO_OPS_ENGINE  Local engine git checkout used for fetch and merge-tree (no default).
+#   With --run <run-id> (positive decimal GitHub Actions workflow run id), reads the run on
+#   github.com and refuses (exit 9), naming the reason, unless all hold:
+#     - repository matches WORKRO_OPS_REPO (and head_repository if present)
+#     - workflow path is .github/workflows/merge-gate.yml
+#     - event is workflow_dispatch
+#     - head_branch is main
+#     - status is completed
+#     - conclusion is success
+#   Then downloads only the artifact merge-gate-record into a fresh temporary directory
+#   (removed on every exit path), refuses (exit 9) if missing, not a single regular file, or
+#   empty, and runs the exact same record and batch tree checks as the local <gate-record> form.
 #   Optional trailing arguments list the other heads of the same gated batch that are
 #   not merged yet. Without them, <gate-record> line 1 must equal the tree from
 #   git merge-tree --write-tree origin/main <head-sha>. With them, each listed head is
@@ -15,7 +26,7 @@
 #   Reuses repo/SHA validation, sanitized git execution, GitHub REST API wrapper, and PR base validation
 #   from scripts/lib/deploy_gate.py.
 #   Every gh call targets the verified host github.com: GH_HOST is pinned for the checks and the
-#   merge, the API calls pass --hostname github.com, and the merge names -R github.com/<owner/name>.
+#   merge, the API calls pass --hostname github.com, and run download / pr merge name -R github.com/<owner/name>.
 set -u
 
 VERIFIED_GH_HOST=github.com
@@ -36,14 +47,26 @@ R="$WORKRO_OPS_REPO"
 E="$WORKRO_OPS_ENGINE"
 
 if [ -z "$N" ] || [ -z "$H" ]; then
-  echo "merge-pr: usage: WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<engine-checkout> merge-pr.sh <pr-number> <head-sha> <gate-record> [<other-batch-head>...]" >&2
+  echo "merge-pr: usage: WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<engine-checkout> merge-pr.sh <pr-number> <head-sha> (<gate-record> | --run <run-id>) [<other-batch-head>...]" >&2
   exit 2
 fi
-if [ -z "$G" ] || [ ! -f "$G" ]; then
-  echo "merge-pr: gate record missing"
-  exit 9
+if [ "$G" = "--run" ]; then
+  GATE_MODE="run"
+  GATE_ARG="${4:-}"
+  if [ "$#" -ge 4 ]; then
+    shift 4
+  else
+    shift 3
+  fi
+else
+  if [ -z "$G" ] || [ ! -f "$G" ]; then
+    echo "merge-pr: gate record missing"
+    exit 9
+  fi
+  GATE_MODE="file"
+  GATE_ARG="$G"
+  shift 3
 fi
-shift 3
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 DEPLOY_GATE_PY="${SCRIPT_DIR}/../lib/deploy_gate.py"
@@ -52,16 +75,25 @@ if [ -L "$DEPLOY_GATE_PY" ] || [ ! -f "$DEPLOY_GATE_PY" ] || [ ! -r "$DEPLOY_GAT
   exit 9
 fi
 
-GH_HOST="$VERIFIED_GH_HOST" python3 -I -B - "$DEPLOY_GATE_PY" "$R" "$E" "$N" "$H" "$G" "$@" <<'PY' || exit $?
+GH_HOST="$VERIFIED_GH_HOST" python3 -I -B - "$DEPLOY_GATE_PY" "$R" "$E" "$N" "$H" "$GATE_MODE" "$GATE_ARG" "$@" <<'PY' || exit $?
 import importlib.util
 import json
+import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
+import tempfile
 
-deploy_gate_py, repo, engine, pr_num, head, gate_path = sys.argv[1:7]
-batch_heads = sys.argv[7:]
+VERIFIED_GH_HOST = "github.com"
+HOSTED_WORKFLOW_PATH = ".github/workflows/merge-gate.yml"
+HOSTED_ARTIFACT_NAME = "merge-gate-record"
+MAX_HOSTED_RECORD_BYTES = 1024 * 1024
+
+deploy_gate_py, repo, engine, pr_num, head, gate_mode, gate_arg = sys.argv[1:8]
+batch_heads = sys.argv[8:]
 
 spec = importlib.util.spec_from_file_location("deploy_gate", deploy_gate_py)
 if spec is None or spec.loader is None:
@@ -79,11 +111,195 @@ if not re.fullmatch(r"[1-9][0-9]*", pr_num):
 if not deploy_gate.SHA_RE.fullmatch(head):
     print(f"merge-pr: invalid head SHA: {head}")
     sys.exit(9)
+if gate_mode == "run" and not re.fullmatch(r"[1-9][0-9]*", gate_arg):
+    print(f"merge-pr: invalid run id: {gate_arg}")
+    sys.exit(9)
 batch_desc = " ".join(batch_heads)
 for other in batch_heads:
     if not deploy_gate.SHA_RE.fullmatch(other):
         print(f"merge-pr: invalid batch head SHA: {other}")
         sys.exit(9)
+
+
+def _remove_tree(path: str) -> None:
+    for dirpath, dirnames, _ in os.walk(path, topdown=True, followlinks=False):
+        try:
+            os.chmod(dirpath, 0o700)
+        except OSError:
+            pass
+        for name in dirnames:
+            d = os.path.join(dirpath, name)
+            try:
+                if not os.path.islink(d):
+                    os.chmod(d, 0o700)
+            except OSError:
+                pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _load_hosted_gate_lines(gh_bin: str, run_id: str) -> list:
+    try:
+        run = deploy_gate.gh_api_json(
+            gh_bin,
+            f"repos/{repo}/actions/runs/{run_id}",
+            head,
+            f"workflow run {run_id}",
+        )
+    except SystemExit:
+        print(f"merge-pr: cannot read workflow run {run_id}")
+        sys.exit(9)
+    if not isinstance(run, dict):
+        print(f"merge-pr: cannot read workflow run {run_id}")
+        sys.exit(9)
+
+    run_bad = []
+    if "id" in run:
+        rid = run.get("id")
+        if isinstance(rid, bool) or not isinstance(rid, int) or str(rid) != run_id:
+            run_bad.append(f"run id {rid!r} != {run_id}")
+    run_repo_obj = run.get("repository")
+    run_repo = (
+        run_repo_obj.get("full_name").strip()
+        if isinstance(run_repo_obj, dict) and isinstance(run_repo_obj.get("full_name"), str)
+        else ""
+    )
+    if run_repo.lower() != repo.lower():
+        run_bad.append(f"repository {run_repo!r} != {repo}")
+    if "head_repository" in run:
+        head_repo_obj = run.get("head_repository")
+        head_repo = (
+            head_repo_obj.get("full_name").strip()
+            if isinstance(head_repo_obj, dict) and isinstance(head_repo_obj.get("full_name"), str)
+            else ""
+        )
+        if head_repo.lower() != repo.lower():
+            run_bad.append(f"head_repository {head_repo!r} != {repo}")
+    run_path = run.get("path")
+    if not isinstance(run_path, str) or run_path != HOSTED_WORKFLOW_PATH:
+        run_bad.append(f"workflow path {run_path!r} != {HOSTED_WORKFLOW_PATH}")
+    run_event = run.get("event")
+    if not isinstance(run_event, str) or run_event != "workflow_dispatch":
+        run_bad.append(f"event {run_event!r} != 'workflow_dispatch'")
+    run_branch = run.get("head_branch")
+    if not isinstance(run_branch, str) or run_branch != deploy_gate.BASE_BRANCH:
+        run_bad.append(f"head_branch {run_branch!r} != {deploy_gate.BASE_BRANCH!r}")
+    run_status = run.get("status")
+    if not isinstance(run_status, str) or run_status != "completed":
+        run_bad.append(f"status {run_status!r} != 'completed'")
+    run_conclusion = run.get("conclusion")
+    if not isinstance(run_conclusion, str) or run_conclusion != "success":
+        run_bad.append(f"conclusion {run_conclusion!r} != 'success'")
+    if run_bad:
+        print(f"merge-pr: workflow run {run_id} refused: " + "; ".join(run_bad))
+        sys.exit(9)
+
+    def _on_sigterm(_signum, _frame):
+        sys.exit(143)
+
+    tmp_dir = None
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        tmp_dir = tempfile.mkdtemp(prefix="workro-merge-pr-")
+        try:
+            dl = subprocess.run(
+                [
+                    gh_bin,
+                    "run",
+                    "download",
+                    run_id,
+                    "-R",
+                    f"{VERIFIED_GH_HOST}/{repo}",
+                    "-n",
+                    HOSTED_ARTIFACT_NAME,
+                    "-D",
+                    tmp_dir,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=deploy_gate.GH_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} missing or download failed for run {run_id}")
+            sys.exit(9)
+        if dl.returncode != 0:
+            print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} missing or download failed for run {run_id}")
+            sys.exit(9)
+
+        def _walk_err(_exc):
+            print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} unreadable for run {run_id}")
+            sys.exit(9)
+
+        record_files = []
+        for dirpath, dirnames, filenames in os.walk(tmp_dir, followlinks=False, onerror=_walk_err):
+            for name in dirnames:
+                entry = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(entry)
+                except OSError:
+                    print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} unreadable for run {run_id}")
+                    sys.exit(9)
+                if stat.S_ISLNK(st.st_mode):
+                    print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} contains symlink for run {run_id}")
+                    sys.exit(9)
+            for name in filenames:
+                entry = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(entry)
+                except OSError:
+                    print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} unreadable for run {run_id}")
+                    sys.exit(9)
+                if stat.S_ISLNK(st.st_mode):
+                    print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} contains symlink for run {run_id}")
+                    sys.exit(9)
+                if not stat.S_ISREG(st.st_mode):
+                    print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} contains non-regular file for run {run_id}")
+                    sys.exit(9)
+                record_files.append(entry)
+
+        if not record_files:
+            print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} missing record file for run {run_id}")
+            sys.exit(9)
+        if len(record_files) > 1:
+            print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} contains more than one record file ({len(record_files)}) for run {run_id}")
+            sys.exit(9)
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = -1
+        try:
+            fd = os.open(record_files[0], flags)
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                os.close(fd)
+                fd = -1
+                print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} contains non-regular file for run {run_id}")
+                sys.exit(9)
+            if fst.st_size > MAX_HOSTED_RECORD_BYTES:
+                os.close(fd)
+                fd = -1
+                print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} record exceeds size limit for run {run_id}")
+                sys.exit(9)
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                fd = -1
+                lines = [line.rstrip("\r\n") for line in fh.readlines()]
+        except (OSError, UnicodeDecodeError):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} record unreadable for run {run_id}")
+            sys.exit(9)
+
+        if not lines or not any(line.strip() for line in lines):
+            print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} record is empty for run {run_id}")
+            sys.exit(9)
+        return lines
+    finally:
+        if tmp_dir is not None:
+            _remove_tree(tmp_dir)
+        signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def _fetch_failed(target_head: str = "") -> None:
@@ -166,12 +382,20 @@ if batch_heads:
         if idx + 1 < len(batch_heads):
             cur_commit = _batch_commit(want, cur_commit, other)
 
-try:
-    with open(gate_path, encoding="utf-8") as fh:
-        raw_lines = [line.rstrip("\r\n") for line in fh.readlines()]
-except (OSError, UnicodeDecodeError):
-    print("merge-pr: gate record missing")
-    sys.exit(9)
+gh_bin = None
+if gate_mode == "run":
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        print("merge-pr: gh not found")
+        sys.exit(9)
+    raw_lines = _load_hosted_gate_lines(gh_bin, gate_arg)
+else:
+    try:
+        with open(gate_arg, encoding="utf-8") as fh:
+            raw_lines = [line.rstrip("\r\n") for line in fh.readlines()]
+    except (OSError, UnicodeDecodeError):
+        print("merge-pr: gate record missing")
+        sys.exit(9)
 
 bad = []
 first_line = raw_lines[0] if raw_lines else None
@@ -198,10 +422,11 @@ if batch_heads:
 else:
     print(f"merge-pr: gate record ok for tree {want}")
 
-gh_bin = shutil.which("gh")
-if not gh_bin:
-    print("merge-pr: gh not found")
-    sys.exit(9)
+if gh_bin is None:
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        print("merge-pr: gh not found")
+        sys.exit(9)
 
 deploy_gate.REPO = repo
 try:
