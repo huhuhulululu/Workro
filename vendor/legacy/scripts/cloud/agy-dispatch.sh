@@ -2799,17 +2799,20 @@ sys.stdout.write(out)
     return 0
   }
 
-  # 本机执行模式核对任务分支祖先关系与允许写入清单（越界/非基线后代均不推，20，保留克隆）。
+  local LOCAL_GUARD_WHY=""
+  # 本机执行模式核对任务分支祖先关系与允许写入清单（不合规时写 LOCAL_GUARD_WHY 并返回 1，由调用方决定收尾）。
   # $1=1 时允许 CUR_SHA == BASE_SHA（提交未提交 CLOUD_ASK.md 前的预检）。
   local_check_ancestry_and_allowed() {
     local allow_same="${1:-0}" bad=""
+    LOCAL_GUARD_WHY=""
     if ! "${C_GIT}" -C "${CLONE_DIR}" merge-base --is-ancestor "${BASE_SHA}" "${CUR_SHA}" 2>/dev/null; then
-      leave_for_human 20 "需要人工介入" "任务分支不是从派发时的基线长出来的，未推送；终端与克隆目录 ${CLONE_DIR} 保留"
+      LOCAL_GUARD_WHY="任务分支不是从派发时的基线长出来的，未推送；终端与克隆目录 ${CLONE_DIR} 保留"
+      return 1
     fi
     if [ "${allow_same}" = 1 ] && [ "${CUR_SHA}" = "${BASE_SHA}" ]; then
       return 0
     fi
-    bad=$("${C_PY}" -I -B -c '
+    if ! bad=$("${C_PY}" -I -B -c '
 import fnmatch, json, subprocess, sys
 git_cmd, clone_dir, base_sha, cur_sha, meta_path = sys.argv[1:6]
 try:
@@ -2846,16 +2849,21 @@ for raw_path in p.stdout.split(b"\x00"):
     if not ok(path) and path not in seen:
         seen.add(path)
         print(path.encode("utf-8", errors="replace").decode("utf-8"))
-' "${C_GIT}" "${CLONE_DIR}" "${BASE_SHA}" "${CUR_SHA}" "${TASK_DIR}/meta.json") \
-      || leave_for_human 20 "需要人工介入" "读不到任务分支的改动清单，未推送；终端与克隆目录 ${CLONE_DIR} 保留"
-    if [ -n "${bad}" ]; then
-      leave_for_human 20 "需要人工介入" "改动越界，未推送：允许写入清单之外的文件 $(printf '%s' "${bad}" | tr '\n' ' ')；终端与克隆目录 ${CLONE_DIR} 保留"
+' "${C_GIT}" "${CLONE_DIR}" "${BASE_SHA}" "${CUR_SHA}" "${TASK_DIR}/meta.json"); then
+      LOCAL_GUARD_WHY="读不到任务分支的改动清单，未推送；终端与克隆目录 ${CLONE_DIR} 保留"
+      return 1
     fi
+    if [ -n "${bad}" ]; then
+      LOCAL_GUARD_WHY="改动越界，未推送：允许写入清单之外的文件 $(printf '%s' "${bad}" | tr '\n' ' ')；终端与克隆目录 ${CLONE_DIR} 保留"
+      return 1
+    fi
+    return 0
   }
 
-  # 本机无头模式：若工作区仅有未提交常规文件 CLOUD_ASK.md 且 HEAD 位于任务分支，先过守卫再单独提交并刷新 CUR_SHA。
+  # 本机无头模式：若工作区仅有未提交常规文件 CLOUD_ASK.md（含被忽略的未跟踪文件）且 HEAD 位于任务分支，先过守卫再单独提交并刷新 CUR_SHA。
   local_commit_uncommitted_ask() {
     local ask_st=""
+    LOCAL_GUARD_WHY=""
     ask_st=$("${C_PY}" -I -B - "${C_GIT}" "${CLONE_DIR}" "${C_ASK_FILE}" "${BRANCH}" <<'PY'
 import os, subprocess, sys
 git_cmd, clone_dir, ask_file, branch = sys.argv[1:5]
@@ -2867,63 +2875,85 @@ if p.returncode != 0:
     print("dirty")
     sys.exit(0)
 raw = p.stdout
-if not raw:
-    print("clean")
-    sys.exit(0)
-tokens = raw.split(b"\x00")
-i = 0
 only_ask = False
-while i < len(tokens):
-    rec = tokens[i]
-    i += 1
-    if not rec:
-        continue
-    if len(rec) < 4 or rec[2:3] != b" ":
-        print("dirty")
-        sys.exit(0)
-    xy = rec[:2].decode("ascii", errors="replace")
-    path = rec[3:].decode("utf-8", errors="surrogateescape")
-    if "R" in xy or "C" in xy:
+if raw:
+    tokens = raw.split(b"\x00")
+    i = 0
+    while i < len(tokens):
+        rec = tokens[i]
         i += 1
-        print("dirty")
+        if not rec:
+            continue
+        if len(rec) < 4 or rec[2:3] != b" ":
+            print("dirty")
+            sys.exit(0)
+        xy = rec[:2].decode("ascii", errors="replace")
+        path = rec[3:].decode("utf-8", errors="surrogateescape")
+        if "R" in xy or "C" in xy:
+            i += 1
+            print("dirty")
+            sys.exit(0)
+        if path != ask_file or "D" in xy:
+            print("dirty")
+            sys.exit(0)
+        only_ask = True
+ask_path = os.path.join(clone_dir, ask_file)
+if not only_ask:
+    if not os.path.lexists(ask_path):
+        print("clean")
         sys.exit(0)
-    if path != ask_file or "D" in xy:
-        print("dirty")
+    tracked = subprocess.run(
+        [git_cmd, "-C", clone_dir, "ls-files", "--error-unmatch", "--", ask_file],
+        capture_output=True,
+    )
+    if tracked.returncode == 0:
+        print("clean")
         sys.exit(0)
     only_ask = True
-if not only_ask:
-    print("clean")
-    sys.exit(0)
-ask_path = os.path.join(clone_dir, ask_file)
 if os.path.islink(ask_path) or not os.path.isfile(ask_path):
-    print("dirty")
+    print("refuse_ask_type")
     sys.exit(0)
 head = subprocess.run([git_cmd, "-C", clone_dir, "symbolic-ref", "-q", "HEAD"], capture_output=True, text=True)
 if head.returncode != 0 or head.stdout.strip() != "refs/heads/" + branch:
-    print("dirty")
+    print("refuse_head")
     sys.exit(0)
 print("commit")
 PY
 ) || ask_st="dirty"
-    if [ "${ask_st}" = "commit" ]; then
-      local_check_ancestry_and_allowed 1
-      local c_name="" c_email=""
-      c_name=$("${C_GIT}" -C "${CLONE_DIR}" config --get user.name 2>/dev/null || true)
-      c_email=$("${C_GIT}" -C "${CLONE_DIR}" config --get user.email 2>/dev/null || true)
-      if "${C_GIT}" -C "${CLONE_DIR}" add -- "${C_ASK_FILE}" >/dev/null 2>&1; then
-        if [ -n "${c_name}" ] && [ -n "${c_email}" ]; then
-          "${C_GIT}" -C "${CLONE_DIR}" commit -q -m "add ${C_ASK_FILE}" -- "${C_ASK_FILE}" >/dev/null 2>&1 || true
-        else
-          "${C_GIT}" -C "${CLONE_DIR}" -c "user.name=Workro" -c "user.email=noreply@${C_GIT_NOREPLY_DOMAIN}" \
-            commit -q -m "add ${C_ASK_FILE}" -- "${C_ASK_FILE}" >/dev/null 2>&1 || true
+    case "${ask_st}" in
+      refuse_ask_type)
+        LOCAL_GUARD_WHY="克隆目录 ${CLONE_DIR} 里的 ${C_ASK_FILE} 不是常规文件，未推送；终端与克隆目录 ${CLONE_DIR} 保留"
+        return 1
+        ;;
+      refuse_head)
+        LOCAL_GUARD_WHY="克隆目录 ${CLONE_DIR} 当前 HEAD 不在任务分支 ${BRANCH} 上，未推送；终端与克隆目录 ${CLONE_DIR} 保留"
+        return 1
+        ;;
+      commit)
+        local_check_ancestry_and_allowed 1 || return 1
+        local c_name="" c_email="" commit_ok=0
+        c_name=$("${C_GIT}" -C "${CLONE_DIR}" config --get user.name 2>/dev/null || true)
+        c_email=$("${C_GIT}" -C "${CLONE_DIR}" config --get user.email 2>/dev/null || true)
+        if "${C_GIT}" -C "${CLONE_DIR}" add -f -- "${C_ASK_FILE}" >/dev/null 2>&1; then
+          if [ -n "${c_name}" ] && [ -n "${c_email}" ]; then
+            "${C_GIT}" -C "${CLONE_DIR}" commit -q -m "add ${C_ASK_FILE}" -- "${C_ASK_FILE}" >/dev/null 2>&1 && commit_ok=1
+          else
+            "${C_GIT}" -C "${CLONE_DIR}" -c "user.name=Workro" -c "user.email=noreply@${C_GIT_NOREPLY_DOMAIN}" \
+              commit -q -m "add ${C_ASK_FILE}" -- "${C_ASK_FILE}" >/dev/null 2>&1 && commit_ok=1
+          fi
         fi
-      fi
-      query_branch_sha
-      if [ -n "${CUR_SHA}" ] && [ "${CUR_SHA}" != "${BEFORE_SHA}" ]; then
-        NEW_COMMIT=1
-        SHORT_SHA="${CUR_SHA:0:7}"
-      fi
-    fi
+        query_branch_sha
+        if [ -n "${CUR_SHA}" ] && [ "${CUR_SHA}" != "${BEFORE_SHA}" ]; then
+          NEW_COMMIT=1
+          SHORT_SHA="${CUR_SHA:0:7}"
+        fi
+        if [ "${commit_ok}" != 1 ] || [ -z "${CUR_SHA}" ] || ! "${C_GIT}" -C "${CLONE_DIR}" cat-file -e "${CUR_SHA}:${C_ASK_FILE}" 2>/dev/null; then
+          LOCAL_GUARD_WHY="无法提交未提交的 ${C_ASK_FILE}，未推送；终端与克隆目录 ${CLONE_DIR} 保留"
+          return 1
+        fi
+        ;;
+    esac
+    return 0
   }
 
   # 本机执行模式判完成后：先确认工作区干净，再核对改动只落在允许写入清单内（越界不推，20），推送任务分支并核对 ls-remote（失败 23）。
@@ -2932,7 +2962,9 @@ PY
     if ! check_local_clean 0; then
       leave_for_human 20 "需要人工介入" "克隆目录 ${CLONE_DIR} 工作区不干净（仍有未提交或未跟踪内容），未推送，克隆目录保留；剩余内容：${LOCAL_DIRTY}"
     fi
-    local_check_ancestry_and_allowed 0
+    if ! local_check_ancestry_and_allowed 0; then
+      leave_for_human 20 "需要人工介入" "${LOCAL_GUARD_WHY}"
+    fi
     if ! local_git push -q origin "${CUR_SHA}:refs/heads/${BRANCH}" >/dev/null 2>&1; then
       leave_for_human 23 "推送失败" "推送 ${BRANCH} 失败；终端与克隆目录 ${CLONE_DIR} 保留"
     fi
@@ -2944,9 +2976,21 @@ PY
   }
 
   # 本机无头模式提问收尾：未提交 CLOUD_ASK.md 先提交，经既有守卫推送任务分支，打印提问与无头回复，保留克隆并以 20 退出。
+  # 任一守卫拒绝时不推送，仍照既有行为输出已检查到的提问帧并保留克隆以 20 退出。
   local_ship_ask() {
     local why_extra="${1:-}"
-    local_commit_uncommitted_ask
+    if ! local_commit_uncommitted_ask; then
+      emit_ask_file
+      leave_for_human 20 "需要人工介入" "${LOCAL_GUARD_WHY}"
+    fi
+    if ! check_local_clean 0; then
+      emit_ask_file
+      leave_for_human 20 "需要人工介入" "克隆目录 ${CLONE_DIR} 工作区不干净（仍有未提交或未跟踪内容），未推送，克隆目录保留；剩余内容：${LOCAL_DIRTY}"
+    fi
+    if ! local_check_ancestry_and_allowed 0; then
+      emit_ask_file
+      leave_for_human 20 "需要人工介入" "${LOCAL_GUARD_WHY}"
+    fi
     local_ship
     emit_ask_file
     emit_headless_response
@@ -3157,9 +3201,9 @@ EOF_T
     #     结果 JSON 的 denied_actions 为非空列表时（即使 SUCCESS 且退出 0）按 DENIED 立即失败（退出码 22），不推送、不转人工。
     #     先读摘要再取分支尖（摘要出现时 agy 已退出），收尾只推这一个已核对的提交；结果 JSON 的 result 字段作为 --out 回复。
     if [ "${WHERE}" = "local" ] && [ -n "${TASK_DIR}" ] && [ -f "${TASK_DIR}/headless-status.json" ] && [ ! -L "${TASK_DIR}/headless-status.json" ]; then
-      local hl_status="" hl_rc="" hl_denied="" hl_res_valid="0" hl_has_marker="0"
+      local hl_status="" hl_rc="" hl_denied="" hl_check_marker="0" hl_has_marker="0"
       HL_NO_MARKER=0
-      read -r hl_status hl_rc hl_denied hl_res_valid hl_has_marker <<EOF_HL
+      read -r hl_status hl_rc hl_denied hl_check_marker hl_has_marker <<EOF_HL
 $(_AW_SECRET_RE="${WAIT_SECRET_RE}" "${C_PY}" -I -B -c '
 import json, os, re, sys, unicodedata
 def denied_names(v):
@@ -3185,11 +3229,14 @@ try:
 except Exception:
     st, rc = "UNREADABLE", -1
 res_valid = 0
+check_marker = 0
 has_marker = 0
 res = None
 raw_resp = None
 raw_res = None
 rpath, last_path, py_wait, resp_path, done_marker, branch = sys.argv[2:8]
+task_dir = os.path.dirname(rpath)
+mpath = os.path.join(task_dir, "headless-marker.json")
 if os.path.lexists(resp_path):
     try:
         os.unlink(resp_path)
@@ -3224,6 +3271,7 @@ def get_ns():
         exec(py_wait, ns)
     return ns
 if res_valid:
+    check_marker = 1
     def _done_hit(txt):
         if not isinstance(txt, str):
             return False
@@ -3231,22 +3279,51 @@ if res_valid:
         return bool(lns and lns[-1].strip() in (done_marker, done_marker + " " + branch))
     if _done_hit(raw_resp) or _done_hit(raw_res):
         has_marker = 1
-if isinstance(raw_resp, str) and raw_resp.strip():
+elif os.path.isfile(mpath) and not os.path.islink(mpath):
+    check_marker = 1
+    try:
+        with open(mpath, "rb") as mf:
+            mb = mf.read(4097)
+        if len(mb) <= 4096:
+            md = json.loads(mb.decode("utf-8"))
+            if isinstance(md, dict) and md.get("has_marker") is True:
+                has_marker = 1
+    except Exception:
+        has_marker = 0
+elif os.path.lexists(rpath) or os.path.lexists(os.path.join(task_dir, "headless-stderr.log")):
+    check_marker = 1
+    has_marker = 0
+def clean_bounded_lines(raw_text, max_lines, max_bytes=400, keep_tail=False):
     n = get_ns()
-    clean_r = re.sub("\r\n|[\r\v\f\x1c-\x1e\x85\u2028\u2029]", "\n", n["ANSI"].sub("", raw_resp))
-    clean_r = "".join(ch for ch in clean_r if ch in "\t\n" or unicodedata.category(ch) not in ("Cc", "Cf"))
-    clean_r = n["scrub_cloud_secrets"](unicodedata.normalize("NFKC", clean_r))
-    r_parts = clean_r[:-1].split("\n") if clean_r.endswith("\n") else ([] if not clean_r else clean_r.split("\n"))
+    clean = re.sub("\r\n|[\r\v\f\x1c-\x1e\x85\u2028\u2029]", "\n", n["ANSI"].sub("", raw_text))
+    clean = "".join(ch for ch in clean if ch in "\t\n" or unicodedata.category(ch) not in ("Cc", "Cf"))
+    clean = n["scrub_cloud_secrets"](unicodedata.normalize("NFKC", clean))
+    parts = clean[:-1].split("\n") if clean.endswith("\n") else ([] if not clean else clean.split("\n"))
+    sliced = parts[-max_lines:] if (keep_tail and len(parts) > max_lines) else parts[:max_lines]
+    out = []
+    for ln in sliced:
+        kept = []
+        nbytes = 0
+        for ch in ln:
+            enc = ch.encode("utf-8")
+            if nbytes + len(enc) > max_bytes:
+                break
+            kept.append(ch)
+            nbytes += len(enc)
+        out.append(n["scrub_cloud_secrets"]("".join(kept)))
+    return out
+if isinstance(raw_resp, str) and raw_resp.strip():
+    r_parts = clean_bounded_lines(raw_resp, 21, 400, keep_tail=False)
     if any(p.strip() for p in r_parts):
         os.umask(0o077)
         with open(resp_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(r_parts[:100]) + "\n")
+            f.write("\n".join(r_parts) + "\n")
 if isinstance(res, str):
-    n = get_ns()
+    l_parts = clean_bounded_lines(res, 20, 400, keep_tail=True)
     os.umask(0o077)
     with open(last_path, "w", encoding="utf-8") as f:
-        f.write(n["scrub_cloud_secrets"](n["ANSI"].sub("", res)).rstrip("\n") + "\n")
-print(st, rc, ",".join(den) or "-", res_valid, has_marker)
+        f.write("\n".join(l_parts) + "\n")
+print(st, rc, ",".join(den) or "-", check_marker, has_marker)
 ' "${TASK_DIR}/headless-status.json" "${TASK_DIR}/headless-result.json" "${TMP_W}/last.txt" "${PY_WAIT}" "${TMP_W}/headless-response.txt" "${DONE_MARKER}" "${BRANCH}" 2>/dev/null)
 EOF_HL
       SCREEN_FILE="${TMP_W}/last.txt"
@@ -3261,7 +3338,7 @@ EOF_HL
           HL_FAIL_WHY="Agy 无头模式被拒绝的动作 denied_actions=${hl_denied}（exit=${hl_rc:--1}；无头模式无法授权自定义权限，本轮已中止），未推送；克隆目录 ${CLONE_DIR} 保留" ;;
         SUCCESS:0)
           READ_STATE="done"
-          if [ "${HL_LOCAL}" = 1 ] && [ "${hl_res_valid}" = 1 ] && [ "${hl_has_marker}" = 0 ]; then
+          if [ "${HL_LOCAL}" = 1 ] && [ "${hl_check_marker}" = 1 ] && [ "${hl_has_marker}" = 0 ]; then
             HL_NO_MARKER=1
           fi
           ;;
@@ -4296,9 +4373,12 @@ def check_quota():
 # 本机无头包装器（写入任务目录 run-headless.py）：agy 在独立会话（自成进程组）里跑，收到 TERM/INT/HUP 时对该进程组先 TERM、宽限后 KILL；
 # 结束后只按结果 JSON 顶层 status 与退出码写 headless-status.json（不扫描 agy 的文本输出）。
 HEADLESS_RUNNER = r'''import json, os, re, signal, subprocess, sys, time
+DONE_MARKER = __DONE_MARKER__
+BRANCH = __BRANCH__
 tdir, prompt_path, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]
 status_path = os.path.join(tdir, "headless-status.json")
 result_path = os.path.join(tdir, "headless-result.json")
+marker_path = os.path.join(tdir, "headless-marker.json")
 got = []
 for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(s, lambda n, f: got.append(n))
@@ -4311,6 +4391,12 @@ def write_status(status, rc, denied=None):
     with open(status_path + ".tmp", "w", encoding="utf-8") as f:
         f.write(json.dumps(doc, separators=(",", ":")) + "\n")
     os.replace(status_path + ".tmp", status_path)
+
+
+def write_marker(has_marker):
+    with open(marker_path + ".tmp", "w", encoding="utf-8") as f:
+        f.write(json.dumps({"has_marker": bool(has_marker)}, separators=(",", ":")) + "\n")
+    os.replace(marker_path + ".tmp", marker_path)
 
 
 def stop_group(p):
@@ -4332,7 +4418,7 @@ def stop_group(p):
     p.wait()
 
 
-for stale in (status_path, result_path):
+for stale in (status_path, result_path, marker_path):
     if os.path.lexists(stale):
         os.unlink(stale)
 with open(prompt_path, encoding="utf-8") as f:
@@ -4353,11 +4439,21 @@ if got:
     sys.exit(128 + got[0])
 status = "UNKNOWN"
 denied = []
+has_marker = False
+ansi_re = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 try:
     with open(result_path, encoding="utf-8") as f:
         doc = json.load(f)
     if isinstance(doc, dict) and isinstance(doc.get("status"), str) and re.fullmatch(r"[A-Za-z_]{1,32}", doc["status"].strip()):
         status = doc["status"].strip().upper()
+    if isinstance(doc, dict):
+        for field in ("response", "result"):
+            val = doc.get(field)
+            if isinstance(val, str):
+                lns = ansi_re.sub("", val).rstrip().splitlines()
+                if lns and lns[-1].strip() in (DONE_MARKER, DONE_MARKER + " " + BRANCH):
+                    has_marker = True
+                    break
     # 无头模式无法授权自定义权限：denied_actions 非空即本轮被中止，状态记为 DENIED（即使 SUCCESS 且退出 0）。
     acts = doc.get("denied_actions") if isinstance(doc, dict) else None
     if isinstance(acts, list) and acts:
@@ -4368,6 +4464,7 @@ try:
         status = "DENIED"
 except (OSError, ValueError):
     pass
+write_marker(has_marker)
 write_status(status, rc, denied)
 sys.exit(rc if 0 <= rc < 256 else 1)
 '''
@@ -4391,8 +4488,13 @@ def write_runtime():
     runner = os.path.join(tdir, "run-headless.py")
     if local:
         real_cwd = E["_AD_CLONE_DIR"]
+        runner_src = (
+            HEADLESS_RUNNER
+            .replace("__DONE_MARKER__", json.dumps(E["_AD_DONE_MARKER"]))
+            .replace("__BRANCH__", json.dumps("workro/" + E["_AD_TASK"]))
+        )
         with open(runner, "w", encoding="utf-8") as f:
-            f.write(HEADLESS_RUNNER)
+            f.write(runner_src)
         os.chmod(runner, 0o600)
     with open(run_agy, "w", encoding="utf-8") as f:
         f.write("#!/bin/bash\n")
