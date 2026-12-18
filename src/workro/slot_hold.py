@@ -293,8 +293,11 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             while True:
                 if lock is not None: lock.acquire()
                 try:
-                    decision = rework_writer.writer_decision(decision, base, nid, impl_pl, rewrite, env, cfg_dir, st_cmd,
-                                                            run_json=run_json, capacity_wait=capacity_left, wait_lock=lock)
+                    decision = rework_writer.writer_decision(
+                        decision, base, nid, impl_pl, rewrite, env, cfg_dir, st_cmd,
+                        run_json=run_json, capacity_wait=capacity_left, wait_lock=lock, events=evs,
+                        step=rework_writer.review_route_step(evs, impl_id, nid) if is_review else f"route {nid}",
+                    )
                     placement = decision.get("placement")
                     if not isinstance(placement, str) or not placement.strip():
                         fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
@@ -304,7 +307,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                     exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
                     disp = run_json(
                         [*base, "dispatch", nid, "--spec-file", str(sf), *overrides,
-                         *(["--agent", "codex", "--model", decision["model"]] if rewrite else [])],
+                         *(["--agent", decision["agent"], "--model", decision["model"]] if rewrite else [])],
                         pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd,
                         capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=batch_writer,
                         review=is_review, resume=resume_cmd if reworking else None, wait_lock=lock,
