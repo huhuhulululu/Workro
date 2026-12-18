@@ -208,19 +208,41 @@ sys.exit(1)
         self.assertEqual(calls_log.read_text(encoding="utf-8"), "")
 
         valid_gate = self.root / "valid.gate"
-        valid_gate.write_text(
-            "\n".join([
-                merge_tree,
-                "suite_jobs=2",
-                "10 passed in 1.00s",
-                "2 passed in 0.20s",
-                "leak=0",
-                "suite_seconds=5",
-            ]) + "\n",
-            encoding="utf-8",
-        )
+        valid_body = "\n".join([
+            merge_tree,
+            "suite_jobs=2",
+            "10 passed in 1.00s",
+            "2 passed in 0.20s",
+            "leak=0",
+            "suite_seconds=5",
+        ]) + "\n"
+        valid_gate.write_text(valid_body, encoding="utf-8")
 
-        # Unresolved review thread refuses with exit 8 and does not merge.
+        # Leading blank line makes line 1 differ from the merge tree -> exit 9.
+        blank_first = self.root / "blank-first.gate"
+        blank_first.write_text("\n" + valid_body, encoding="utf-8")
+        res_blank = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head_sha, str(blank_first)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_blank.returncode, 9, res_blank.stdout + res_blank.stderr)
+        self.assertEqual(calls_log.read_text(encoding="utf-8"), "")
+
+        # Lowercase conflict line refuses with exit 9.
+        lower_conflict = self.root / "lower-conflict.gate"
+        lower_conflict.write_text(valid_body + "conflict\n", encoding="utf-8")
+        res_conflict = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head_sha, str(lower_conflict)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_conflict.returncode, 9, res_conflict.stdout + res_conflict.stderr)
+        self.assertEqual(calls_log.read_text(encoding="utf-8"), "")
+
+        # Unresolved review thread refuses with exit 9 and does not merge.
         env_unresolved = dict(env, FAKE_THREADS_RESOLVED="no")
         res_unresolved = subprocess.run(
             ["bash", str(MERGE_PR), "42", head_sha, str(valid_gate)],
@@ -228,9 +250,23 @@ sys.exit(1)
             capture_output=True,
             text=True,
         )
-        self.assertEqual(res_unresolved.returncode, 8, res_unresolved.stdout + res_unresolved.stderr)
+        self.assertEqual(res_unresolved.returncode, 9, res_unresolved.stdout + res_unresolved.stderr)
         prior_calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertFalse(any(call[:2] == ["pr", "merge"] for call in prior_calls))
+
+        # Head mismatch refuses with exit 9 and does not merge.
+        calls_log.write_text("", encoding="utf-8")
+        mismatch_head = ("0" if head_sha[0] != "0" else "1") + head_sha[1:]
+        env_head_mismatch = dict(env, FAKE_PR_HEAD=mismatch_head)
+        res_head = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head_sha, str(valid_gate)],
+            env=env_head_mismatch,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_head.returncode, 9, res_head.stdout + res_head.stderr)
+        head_calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertFalse(any(call[:2] == ["pr", "merge"] for call in head_calls))
 
         # Valid gate record + matching head + resolved threads merges with --match-head-commit.
         calls_log.write_text("", encoding="utf-8")
@@ -249,6 +285,8 @@ sys.exit(1)
         self.assertEqual(merge_calls[0][idx + 1], head_sha)
 
     def test_o2_load_gate_refuse_and_ok(self) -> None:
+        wt_dir = self.root / "remote-worktrees"
+        ssh_log = self.root / "load-gate-ssh.log"
         fake_ssh = self.fake_bin / "ssh"
         _write_executable(
             fake_ssh,
@@ -259,6 +297,8 @@ import sys
 if os.environ["WORKRO_OPS_HOST"] not in sys.argv:
     sys.stderr.write("missing expected host\\n")
     sys.exit(2)
+with open(os.environ["FAKE_SSH_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(sys.argv[-1] + "\\n")
 print(os.environ["FAKE_LOAD"])
 print(os.environ.get("FAKE_GATES", "0"))
 print(os.environ.get("FAKE_WRITERS", "0"))
@@ -267,7 +307,12 @@ print(os.environ.get("FAKE_WRITERS", "0"))
 
         high = subprocess.run(
             ["bash", str(LOAD_GATE), "3", "writer"],
-            env=self._base_env(WORKRO_OPS_HOST=SYNTH_HOST, FAKE_LOAD="4.50"),
+            env=self._base_env(
+                WORKRO_OPS_HOST=SYNTH_HOST,
+                WORKRO_OPS_WORKTREE_DIR=str(wt_dir),
+                FAKE_SSH_LOG=str(ssh_log),
+                FAKE_LOAD="4.50",
+            ),
             capture_output=True,
             text=True,
         )
@@ -276,12 +321,20 @@ print(os.environ.get("FAKE_WRITERS", "0"))
 
         low = subprocess.run(
             ["bash", str(LOAD_GATE), "3", "writer"],
-            env=self._base_env(WORKRO_OPS_HOST=SYNTH_HOST, FAKE_LOAD="1.20"),
+            env=self._base_env(
+                WORKRO_OPS_HOST=SYNTH_HOST,
+                WORKRO_OPS_WORKTREE_DIR=str(wt_dir),
+                FAKE_SSH_LOG=str(ssh_log),
+                FAKE_LOAD="1.20",
+            ),
             capture_output=True,
             text=True,
         )
         self.assertEqual(low.returncode, 0, low.stdout + low.stderr)
         self.assertIn("ok", low.stdout)
+        logged_cmds = ssh_log.read_text(encoding="utf-8")
+        self.assertIn(str(wt_dir), logged_cmds)
+        self.assertNotIn("/tmp/wr-p1", logged_cmds)
 
     def test_o3_premise_scan_lists_assertions_and_writes_output(self) -> None:
         repo = self.root / "scan-repo"
@@ -346,6 +399,8 @@ else:
 """,
         )
 
+        wt_dir = self.root / "suite-worktrees"
+        ssh_log = self.root / "suite-ssh.log"
         fake_ssh = self.fake_bin / "ssh"
         _write_executable(
             fake_ssh,
@@ -360,12 +415,16 @@ if os.environ["WORKRO_OPS_HOST"] not in args:
     sys.exit(2)
 remote_cmd = args[-1]
 if "/proc/loadavg" in remote_cmd:
+    with open(os.environ["FAKE_SSH_LOG"], "a", encoding="utf-8") as fh:
+        fh.write("LOAD_CMD: " + remote_cmd + "\\n")
     print(os.environ.get("FAKE_LOAD", "0.40"))
     print("0")
     print("0")
     sys.exit(0)
 if remote_cmd == "bash -s":
     script = sys.stdin.read()
+    with open(os.environ["FAKE_SSH_LOG"], "a", encoding="utf-8") as fh:
+        fh.write("SUITE_SCRIPT:\\n" + script + "\\n")
     env = os.environ.copy()
     env["PATH"] = os.environ["FAKE_REMOTE_BIN"] + os.pathsep + env["PATH"]
     cp = subprocess.run(["bash", "-s"], input=script, env=env, text=True)
@@ -380,8 +439,10 @@ sys.exit(1)
             WORKRO_OPS_HOST=SYNTH_HOST,
             WORKRO_OPS_DIR=str(OPS_DIR),
             WORKRO_OPS_REMOTE_REPO=str(remote_repo),
+            WORKRO_OPS_WORKTREE_DIR=str(wt_dir),
             WORKRO_SUITE_JOBS="2",
             FAKE_REMOTE_BIN=str(remote_bin),
+            FAKE_SSH_LOG=str(ssh_log),
             FAKE_LOAD="0.40",
         )
         res = subprocess.run(
@@ -392,6 +453,9 @@ sys.exit(1)
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr + "\n" + out_file.read_text(encoding="utf-8"))
         self.assertIn("SUITE_DONE", res.stdout)
+        logged = ssh_log.read_text(encoding="utf-8")
+        self.assertIn(str(wt_dir), logged)
+        self.assertNotIn("/tmp/wr-p1", logged)
 
         lines = [line.strip() for line in out_file.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertEqual(len(lines), 6, lines)
@@ -466,7 +530,10 @@ sys.exit(1)
             (
                 "load-gate.sh",
                 ["bash", str(LOAD_GATE), "3", "writer"],
-                {"WORKRO_OPS_HOST": SYNTH_HOST},
+                {
+                    "WORKRO_OPS_HOST": SYNTH_HOST,
+                    "WORKRO_OPS_WORKTREE_DIR": str(self.root / "wt"),
+                },
             ),
             (
                 "premise-scan.py",
@@ -480,6 +547,7 @@ sys.exit(1)
                     "WORKRO_OPS_HOST": SYNTH_HOST,
                     "WORKRO_OPS_DIR": str(OPS_DIR),
                     "WORKRO_OPS_REMOTE_REPO": str(self.root),
+                    "WORKRO_OPS_WORKTREE_DIR": str(self.root / "wt"),
                 },
             ),
             (

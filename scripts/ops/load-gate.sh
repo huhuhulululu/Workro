@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# usage: WORKRO_OPS_HOST=<host> load-gate.sh <max_1min_load> [writer|gate|other]
-#   Required env: WORKRO_OPS_HOST (remote suite host, no default).
+# usage: WORKRO_OPS_HOST=<host> WORKRO_OPS_WORKTREE_DIR=<remote-worktree-dir> load-gate.sh <max_1min_load> [writer|gate|other]
+#   Required env:
+#     WORKRO_OPS_HOST          Remote suite host (no default).
+#     WORKRO_OPS_WORKTREE_DIR  Remote parent directory for suite gate worktrees (no default).
 #   Refuses (exit 7) when the remote 1-minute load is at or above <max_1min_load>,
 #   when mode=writer and a full-suite gate worktree is running on the remote host,
 #   or when mode=gate and more than one agy writer is active on the remote host.
@@ -11,15 +13,34 @@ if [ -z "${WORKRO_OPS_HOST:-}" ]; then
   echo "load-gate: missing required environment variable WORKRO_OPS_HOST" >&2
   exit 2
 fi
+if [ -z "${WORKRO_OPS_WORKTREE_DIR:-}" ]; then
+  echo "load-gate: missing required environment variable WORKRO_OPS_WORKTREE_DIR" >&2
+  exit 2
+fi
+NL=$'\n'
 case "$WORKRO_OPS_HOST" in
-  -*)
+  -*|*"$NL"*)
     echo "load-gate: invalid WORKRO_OPS_HOST" >&2
     exit 2
     ;;
 esac
+case "$WORKRO_OPS_WORKTREE_DIR" in
+  -*|*"$NL"*)
+    echo "load-gate: invalid WORKRO_OPS_WORKTREE_DIR" >&2
+    exit 2
+    ;;
+esac
+WT_DIR="$WORKRO_OPS_WORKTREE_DIR"
+while [ "${WT_DIR%/}" != "$WT_DIR" ]; do
+  WT_DIR="${WT_DIR%/}"
+done
+if [ -z "$WT_DIR" ]; then
+  echo "load-gate: invalid WORKRO_OPS_WORKTREE_DIR" >&2
+  exit 2
+fi
 
 if [ "$#" -lt 1 ] || [ -z "${1:-}" ]; then
-  echo "load-gate: usage: WORKRO_OPS_HOST=<host> load-gate.sh <max_1min_load> [writer|gate|other]" >&2
+  echo "load-gate: usage: WORKRO_OPS_HOST=<host> WORKRO_OPS_WORKTREE_DIR=<remote-worktree-dir> load-gate.sh <max_1min_load> [writer|gate|other]" >&2
   exit 2
 fi
 MAX_LOAD="$1"
@@ -36,7 +57,9 @@ else
   M="other"
 fi
 
-R=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$WORKRO_OPS_HOST" 'cut -d" " -f1 /proc/loadavg; ls -d /tmp/wr-p1.* 2>/dev/null | wc -l; ps -eo args | grep -E "^/usr/bin/python3 -I -B .*/agy-tasks/[^ ]*-impl-" | grep -v grep | wc -l' 2>/dev/null) || {
+Q_WT_DIR=$(printf '%q' "$WT_DIR")
+REMOTE_CMD="cut -d\" \" -f1 /proc/loadavg; ls -d -- ${Q_WT_DIR}/wr-p1.* 2>/dev/null | wc -l; ps -eo args | grep -E \"^/usr/bin/python3 -I -B .*/agy-tasks/[^ ]*-impl-\" | grep -v grep | wc -l"
+R=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$WORKRO_OPS_HOST" "$REMOTE_CMD" 2>/dev/null) || {
   echo "load-gate: cannot read remote state, refusing"
   exit 7
 }

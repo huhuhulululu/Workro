@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# usage: WORKRO_OPS_HOST=<host> WORKRO_OPS_DIR=<ops-dir> WORKRO_OPS_REMOTE_REPO=<remote-repo> suite2.sh <out> <base> [head...]
+# usage: WORKRO_OPS_HOST=<host> WORKRO_OPS_DIR=<ops-dir> WORKRO_OPS_REMOTE_REPO=<remote-repo> WORKRO_OPS_WORKTREE_DIR=<remote-worktree-dir> suite2.sh <out> <base> [head...]
 #   Required env:
-#     WORKRO_OPS_HOST         Remote suite host (no default).
-#     WORKRO_OPS_DIR          Local directory containing load-gate.sh (no default).
-#     WORKRO_OPS_REMOTE_REPO  Repository checkout path on the remote host (no default).
+#     WORKRO_OPS_HOST          Remote suite host (no default).
+#     WORKRO_OPS_DIR           Local directory containing load-gate.sh (no default).
+#     WORKRO_OPS_REMOTE_REPO   Repository checkout path on the remote host (no default).
+#     WORKRO_OPS_WORKTREE_DIR  Remote parent directory for temporary suite worktrees (no default).
 #   Optional env:
 #     WORKRO_SUITE_JOBS       Parallel pytest worker count (positive int, default 2).
 #   Merges <head...> onto <base> in a detached worktree on the remote host, runs the full
@@ -23,15 +24,40 @@ if [ -z "${WORKRO_OPS_REMOTE_REPO:-}" ]; then
   echo "suite2: missing required environment variable WORKRO_OPS_REMOTE_REPO" >&2
   exit 2
 fi
+if [ -z "${WORKRO_OPS_WORKTREE_DIR:-}" ]; then
+  echo "suite2: missing required environment variable WORKRO_OPS_WORKTREE_DIR" >&2
+  exit 2
+fi
+NL=$'\n'
 case "$WORKRO_OPS_HOST" in
-  -*)
+  -*|*"$NL"*)
     echo "suite2: invalid WORKRO_OPS_HOST" >&2
     exit 2
     ;;
 esac
+case "$WORKRO_OPS_REMOTE_REPO" in
+  *"$NL"*)
+    echo "suite2: invalid WORKRO_OPS_REMOTE_REPO" >&2
+    exit 2
+    ;;
+esac
+case "$WORKRO_OPS_WORKTREE_DIR" in
+  -*|*"$NL"*)
+    echo "suite2: invalid WORKRO_OPS_WORKTREE_DIR" >&2
+    exit 2
+    ;;
+esac
+WT_DIR="$WORKRO_OPS_WORKTREE_DIR"
+while [ "${WT_DIR%/}" != "$WT_DIR" ]; do
+  WT_DIR="${WT_DIR%/}"
+done
+if [ -z "$WT_DIR" ]; then
+  echo "suite2: invalid WORKRO_OPS_WORKTREE_DIR" >&2
+  exit 2
+fi
 
 if [ "$#" -lt 2 ] || [ -z "${1:-}" ] || [ -z "${2:-}" ]; then
-  echo "suite2: usage: WORKRO_OPS_HOST=<host> WORKRO_OPS_DIR=<ops-dir> WORKRO_OPS_REMOTE_REPO=<remote-repo> suite2.sh <out> <base> [head...]" >&2
+  echo "suite2: usage: WORKRO_OPS_HOST=<host> WORKRO_OPS_DIR=<ops-dir> WORKRO_OPS_REMOTE_REPO=<remote-repo> WORKRO_OPS_WORKTREE_DIR=<remote-worktree-dir> suite2.sh <out> <base> [head...]" >&2
   exit 2
 fi
 
@@ -54,6 +80,7 @@ bash "$WORKRO_OPS_DIR/load-gate.sh" 4 gate > "$OUT.gatecheck" 2>&1 || {
 }
 
 Q_REMOTE_REPO=$(printf '%q' "$WORKRO_OPS_REMOTE_REPO")
+Q_WORKTREE_DIR=$(printf '%q' "$WT_DIR")
 Q_BASE=$(printf '%q' "$B")
 Q_JOBS=$(printf '%q' "$JOBS")
 Q_HEADS=""
@@ -62,10 +89,14 @@ for _h in "$@"; do
 done
 
 ssh "$WORKRO_OPS_HOST" "bash -s" > "$OUT" 2>&1 <<EOF
-cd ${Q_REMOTE_REPO} && git fetch -q origin main 'refs/heads/workro/*:refs/remotes/origin/workro/*'
-T=\$(mktemp -d /tmp/wr-p1.XXXX)
-trap 'cd /; git -C ${Q_REMOTE_REPO} worktree remove --force "\$T" 2>/dev/null || rm -rf "\$T"' EXIT
-git worktree add -q --detach "\$T" ${Q_BASE}; cd "\$T"
+R=${Q_REMOTE_REPO}
+cd "\$R" && git fetch -q origin main 'refs/heads/workro/*:refs/remotes/origin/workro/*' || exit 1
+mkdir -p ${Q_WORKTREE_DIR} || exit 1
+T=\$(mktemp -d ${Q_WORKTREE_DIR}/wr-p1.XXXX) || exit 1
+T=\$(cd "\$T" && pwd -P) || exit 1
+trap 'cd /; git -C "\$R" worktree remove --force "\$T" 2>/dev/null || rm -rf "\$T"' EXIT
+git worktree add -q --detach "\$T" ${Q_BASE} || exit 1
+cd "\$T" || exit 1
 for h in${Q_HEADS}; do git -c user.name=Workro -c user.email=workro.invalid merge -q --no-edit "\$h" || echo "CONFLICT \$h"; done
 git rev-parse 'HEAD^{tree}'; echo suite_jobs=${Q_JOBS}
 export PATH="\$HOME/.local/bin:\$PATH"
