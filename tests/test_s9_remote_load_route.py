@@ -15,9 +15,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import Mock, patch
 
-from tests._helpers_route import (account, config_dir, digested_policy, lane, limits, orca_remote, rating,
-                                  real_config_root, verified_writer)
-from workro import dispatch, orca_remote as workro_orca_remote, plan_check, readings, route as workro_route, schema
+from tests._helpers_route import (account, build_env, capacity_ps_worker_runner, config_dir, digested_policy,
+                                  lane, limits, make_node, orca_remote, plant_executable, plant_json, rating,
+                                  real_config_root, verified_writer, workers_payload)
+from workro import dispatch, keyallow, orca_remote as workro_orca_remote, plan_check, readings, route as workro_route, schema
 
 _NOW = datetime(2026, 12, 17, 12, 0, 0, tzinfo=timezone.utc)
 _NOW_ISO = "2026-12-17T12:00:00+00:00"
@@ -447,6 +448,119 @@ def _quiet_runner(argv, timeout=None, env=None):
     return 1, ""
 
 
+class SnapshotConfigIsolationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = config_dir()
+        self.addCleanup(tmp.cleanup)
+        root = real_config_root(tmp.name)
+        self.process_config = root / "process-config"
+        self.fixture_config = root / "fixture-config"
+        self.process_config.mkdir()
+        self.fixture_config.mkdir()
+        process_state = self.process_config / "state"
+        process_state.mkdir()
+        self.process_cache = process_state / readings.REMOTE_LOAD_CACHE_FILE
+        self._plant_remote_config(self.process_config, "placeholder")
+        env = patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.process_config), "WORKRO_STATE_DIR": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        self.ssh_calls = []
+        self.now = datetime(2026, 12, 9, 17, 48, tzinfo=timezone.utc)
+        self.capacity_script = str(plant_executable(self.fixture_config, "capacity.sh"))
+        self.lanes_map = {"codex": {"group": "openai", "required_windows": ["5h", "7d"]}}
+        self.map_path = plant_json(self.fixture_config, "readings-map.json", {"lanes": self.lanes_map})
+
+    def _plant_remote_config(self, root, alias):
+        script = plant_executable(root, "remote-dispatch.sh")
+        plant_json(root, "local-exec.json", {"remote_dispatch": {"script": str(script), "host": alias, "where": "cloud"}})
+
+    def _runner(self, *capacity_rows):
+        capacity = "\n".join((
+            "实时余量（阈值 10%，生成于 2026-12-09T17:47:29Z）",
+            "通道       账户      关键窗口剩余                     状态     重置/恢复      来源",
+            *capacity_rows,
+        ))
+        local_runner = capacity_ps_worker_runner(capacity_out=capacity, workers_json=workers_payload([]))
+
+        def run(argv, timeout=None, env=None):
+            if argv[0] == "ssh":
+                self.ssh_calls.append(argv)
+                return 0, "0.75 0.5 0.25 1/100 42\n"
+            return local_runner(argv, timeout, env)
+
+        return run
+
+    def _assert_process_config_unused(self):
+        with self.subTest(effect="ssh"):
+            self.assertEqual(len(self.ssh_calls), 0)
+        with self.subTest(effect="cache"):
+            self.assertFalse(self.process_cache.exists())
+
+    def test_paused_lane_snapshot_ignores_process_remote_config(self):
+        primary, fallback = "sample-primary", "sample-fallback"
+        config, _ = build_env(
+            [rating("writer", task_type="implement", agent="codex", family="openai", group="openai", model="sample-model")],
+            [lane("primary", agent="codex", account_lane="codex", account_ref=primary),
+             lane("fallback", agent="codex", account_lane="codex", account_ref=fallback, priority=1)],
+            [account(name, lane="codex", family="openai", group="openai") for name in (primary, fallback)],
+        )
+        config["readings_map"] = {"lanes": self.lanes_map, "providers": {}, "valid": True}
+        runner = self._runner(
+            f"codex    {primary}   5 hours 100% · 7 days 23%        暂停     12-09T22:47Z 实测",
+            f"codex    {fallback}   5 hours 100% · 7 days 37%        可用     12-09T22:47Z 实测",
+        )
+        snap = readings.snapshot(now=self.now, capacity_script=self.capacity_script, run_cmd=runner,
+                                 readings_map_path=self.map_path, parsed_limits=readings.parse_limits(config["limits"]))
+        self._assert_process_config_unused()
+        self.assertNotIn("remote_load", snap)
+        result = workro_route.route(make_node(), config, snap, self.now.isoformat())
+        self.assertEqual(result["lane_id"], "fallback")
+        self.assertIn("lane_unavailable:primary:paused", [row["reason"] for row in result["excluded"]])
+
+    def test_keyallow_snapshot_ignores_process_remote_config(self):
+        sample = "sample-account"
+        config, _ = build_env(
+            [rating("review", task_type="review", agent="codex", family="openai", group="openai", model=_CODEX_MODEL)],
+            [lane("local", agent="codex", account_lane="codex", key="gateway")],
+            [account(sample, lane="codex", family="openai", group="openai")],
+        )
+        config["readings_map"] = {"lanes": self.lanes_map, "providers": {}, "valid": True}
+        limits_path = plant_json(self.fixture_config, "limits.json", config["limits"])
+        command = str(self.fixture_config / "catalog-command")
+        plant_json(self.fixture_config, "config.json", {"gateway_cmd": command, "gateway_prefix": "sample"})
+        plant_json(self.fixture_config, "keyallow-map.json", {"lanes": {"codex": "codex"}})
+        catalog_runner = Mock(return_value=(0, f"  Group Sample   group/sample   order   sample/codex/{_CODEX_MODEL}\n"))
+        provider = keyallow.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"],
+                                                    config_dir=self.fixture_config, runner=catalog_runner)
+        runner = self._runner(f"codex    {sample}   5 hours 100% · 7 days 60%        可用     12-09T22:47Z 实测")
+        snap = readings.snapshot(now=self.now, limits_path=limits_path, capacity_script=self.capacity_script,
+                                 run_cmd=runner, readings_map_path=self.map_path, key_allow_provider=provider)
+        self._assert_process_config_unused()
+        self.assertNotIn("remote_load", snap)
+        self.assertEqual([(row["allowed"], row["why"]) for row in snap["key_allow"]], [(True, "served")])
+        node = make_node(task_type="review", writer=verified_writer("google"))
+        result = workro_route.route(node, config, snap, self.now.isoformat(), required_reviewer_families=1)
+        self.assertEqual(result["lane_id"], "local")
+
+    def test_remote_load_without_config_directory_or_reader_is_omitted(self):
+        snap = readings.snapshot(now=self.now, parsed_limits=readings.parse_limits(limits()), include_accounts=False,
+                                 include_remote_load=True, run_cmd=self._runner())
+        self.assertNotIn("remote_load", snap)
+        self._assert_process_config_unused()
+
+    def test_remote_load_uses_explicit_config_directory(self):
+        alias = "fixture-placeholder"
+        self._plant_remote_config(self.fixture_config, alias)
+        fixture_state = self.fixture_config / "state"
+        fixture_state.mkdir()
+        snap = readings.snapshot(now=self.now, parsed_limits=readings.parse_limits(limits()), include_accounts=False,
+                                 include_remote_load=True, config_dir=self.fixture_config, run_cmd=self._runner())
+        self.assertEqual(snap["remote_load"]["load_1m"], 0.75)
+        self.assertEqual([argv[7] for argv in self.ssh_calls], [alias])
+        self.assertTrue((fixture_state / readings.REMOTE_LOAD_CACHE_FILE).is_file())
+        self.assertFalse(self.process_cache.exists())
+
+
 class RemoteLoadReadingTests(unittest.TestCase):
     def setUp(self):
         self._tmp = config_dir()
@@ -581,7 +695,7 @@ class RemoteLoadReadingTests(unittest.TestCase):
         self.assertIsNone(readings.remote_load_reading(_NOW, run_cmd=_quiet_runner, config_dir=str(self.root),
                                                        cache_path=self.cache))
         snap = readings.snapshot(now=_NOW, parsed_limits=readings.parse_limits(limits()), include_accounts=False,
-                                 include_remote_load=True, run_cmd=_quiet_runner)
+                                 include_remote_load=True, config_dir=self.root, run_cmd=_quiet_runner)
         self.assertNotIn("remote_load", snap)
 
     def test_b1_orca_only_snapshot_excludes_shared_host_for_writers_and_reviews(self):
@@ -590,7 +704,7 @@ class RemoteLoadReadingTests(unittest.TestCase):
         parsed, error = workro_orca_remote.load_orca_remote_config(self.root)
         self.assertIsNone(error)
         snap = readings.snapshot(now=_NOW, parsed_limits=readings.parse_limits(limits()), include_accounts=False,
-                                 include_remote_load=True, run_cmd=_quiet_runner)
+                                 include_remote_load=True, config_dir=self.root, run_cmd=_quiet_runner)
         self.assertNotIn("remote_load", snap)
         for node_type, risk in (("implement", "normal"), ("review", "high")):
             with self.subTest(node_type=node_type):

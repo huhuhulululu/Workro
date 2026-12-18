@@ -2081,12 +2081,17 @@ def snapshot(
     key_allow_provider: Optional[Callable[[Sequence[Dict[str, Any]]], List[Dict[str, Any]]]] = None,
     run_cmd: Optional[RunCmdFn] = None, readings_map_path: Optional[Path] = None, *,
     parsed_limits: Optional[Dict[str, Any]] = None, include_accounts: bool = True,
+    config_dir: Any = None,
     gateway_runner: Optional[Callable[..., Any]] = None,
     claude_usage_runner: Optional[Callable[..., Any]] = None,
     include_remote_load: Optional[bool] = None,
     remote_load_reader: Optional[Callable[[], Tuple[int, str]]] = None,
     remote_load_cache_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
+    """Collect readings, using config_dir for the remote load host and default cache root.
+
+    A snapshot without a config directory or an injected remote load reader omits remote load.
+    """
     now_dt = _now_utc(now)
     limits = load_limits(limits_path) if parsed_limits is None else parsed_limits
     if not limits["valid"]:
@@ -2142,17 +2147,20 @@ def snapshot(
         "taken_at": _iso_utc(taken_dt), "capacity_fresh": cap_fresh,
         "accounts": accounts, "key_allow": key_allow, "local": local,
     }
-    if include_accounts if include_remote_load is None else include_remote_load:
+    read_remote_load = include_accounts if include_remote_load is None else include_remote_load
+    if isinstance(config_dir, str):
+        config_dir = config_dir.strip() or None
+    if read_remote_load and (config_dir is not None or remote_load_reader is not None):
         remote_load = remote_load_reading(
-            now_dt, run_cmd=runner, reader=remote_load_reader, cache_path=remote_load_cache_path,
-            cache_s=eff_freshness,
+            now_dt, run_cmd=runner, reader=remote_load_reader, config_dir=config_dir,
+            cache_path=remote_load_cache_path, cache_s=eff_freshness,
         )
         if remote_load is not None:
             result["remote_load"] = remote_load
     return result
 
 def main() -> int:
-    result = snapshot()
+    result = snapshot(config_dir=resolve_config_dir())
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 1 if "reason" in result else 0
 
