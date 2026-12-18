@@ -37,6 +37,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ".github/workflows/merge-gate.yml"
 CONTEXT = "workro/ship"
 BASE_NOT_IN_MAIN = "task_base_not_in_main"
+MERGE_BASE_MISMATCH = "task_merge_base_mismatch"
 SHA = re.compile(r"[a-f0-9]{40}")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}")
 GATE_SUMMARY = re.compile(r"[1-9][0-9]* passed(?:, [1-9][0-9]* (?:deselected|warnings?))*"
@@ -222,8 +223,8 @@ class Snapshot:
         self.git("fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules",
                  "--no-auto-maintenance", "--refmap=", "origin", main, *(task.head for task in tasks))
 
-    def git(self, *args):
-        return command(["git", "-C", self.engine, *args], "git_" + args[0] + "_failed", env=self.env)
+    def git(self, *args, reason=None):
+        return command(["git", "-C", self.engine, *args], reason or f"git_{args[0]}_failed", env=self.env)
 
     def diff(self, task):
         def runner(argv, *, cwd, env, timeout):
@@ -245,6 +246,9 @@ class Snapshot:
             require(self.is_ancestor(task.base_sha, task.head), "task_base_not_ancestor")
             require(not self.is_ancestor(task.head, main), "head_already_in_main")
             require(self.is_ancestor(task.base_sha, main), BASE_NOT_IN_MAIN)
+            # The reviewed range must start at the same base Git uses to merge.
+            bases = self.git("merge-base", "--all", main, task.head, reason=MERGE_BASE_MISMATCH)
+            require(bases.splitlines() == [task.base_sha], MERGE_BASE_MISMATCH)
 
     def is_ancestor(self, base, head):
         result = subprocess.run(["git", "-C", self.engine, "merge-base", "--is-ancestor", base, head],
@@ -814,7 +818,8 @@ def main(argv=None):
                                        args.poll_interval, lock_fds)
             except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, KeyboardInterrupt) as exc:
                 reason = str(exc) if isinstance(exc, Refused) else "ship_interrupted" if isinstance(exc, KeyboardInterrupt) else "ship_unverified"
-                if not args.check_only and journal.record is not None and reason != BASE_NOT_IN_MAIN:
+                if (not args.check_only and journal.record is not None
+                        and reason not in (BASE_NOT_IN_MAIN, MERGE_BASE_MISMATCH)):
                     try:
                         hosted.status(target.head, "failure", reason)
                     except (Refused, KeyError, TypeError, AttributeError):

@@ -27,6 +27,7 @@ TREE, BATCH, SQUASH, INTERMEDIATE = (digit * 40 for digit in "1234")
 DIFF = b"synthetic patch\n"
 DIGEST = hashlib.sha256(DIFF).hexdigest()
 CHANGE = "src/item.py"
+OUTSIDE = "outside.txt"
 RUN = 721
 
 
@@ -46,6 +47,7 @@ class ShipTest(unittest.TestCase):
         self.queued = self.evidence(6, QUEUED, "normal")
         self.prs = {7: HEAD, 6: QUEUED}
         self.ancestry = {(BASE, MAIN), (BASE, HEAD), (BASE, QUEUED), (BASE, OTHER)}
+        self.merge_bases = {(MAIN, head): BASE for head in (HEAD, QUEUED, OTHER)}
         self.main = MAIN
         self.blind = "success"
         self.paths = [CHANGE]
@@ -71,22 +73,22 @@ class ShipTest(unittest.TestCase):
         self.dispatches = []
         self.merges = []
 
-    def evidence(self, pr, head, risk, *, base=BASE):
+    def evidence(self, pr, head, risk, *, base=BASE, diff=DIGEST):
         directory = self.root / f"evidence-{pr}"
         ledger = Ledger(str(directory))
-        binding = dict(repo=REPO, commit=base, sha=head, diff_sha256=DIGEST, risk=risk)
+        binding = dict(repo=REPO, commit=base, sha=head, diff_sha256=diff, risk=risk)
         ledger.append(dict(binding, type="accept", node="writer", node_type="implement",
                            status="accepted", family="openai", model="gpt-synthetic"))
         verdicts = []
         for family, model in [("anthropic", "claude-synthetic"), ("google", "gemini-synthetic")]:
             node = f"review-{family}"
             report = f"{node}.json"
-            verdict = dict(repo=REPO, base=base, tip=head, diff_sha256=DIGEST, verdict="approve")
+            verdict = dict(repo=REPO, base=base, tip=head, diff_sha256=diff, verdict="approve")
             (directory / report).write_text(json.dumps(verdict), encoding="utf-8")
             digest = accept_core._canonical_sha256(verdict)
             self.assertIsNone(accept_store._store_accepted_review_record(
                 ledger, node=node, session=node, repo=REPO, base_sha=base, tip_sha=head,
-                diff_sha256=DIGEST, verdict_doc=verdict, verdict_sha256=digest,
+                diff_sha256=diff, verdict_doc=verdict, verdict_sha256=digest,
                 audit_sha256="f" * 64, served_family=family, served_model=model))
             ledger.append(dict(type="receipt", node_type="review", node=node, status="completed", report_path=report))
             ledger.append(dict(binding, type="accept", node_type="review", node=node, status="accepted",
@@ -128,6 +130,8 @@ class ShipTest(unittest.TestCase):
     def fake_run(self, argv, **kwargs):
         cmd, *args = map(str, argv)
         if cmd == "git":
+            if hasattr(self, "real_git_run"):
+                return self.real_git_run(argv, **kwargs)
             if "--is-ancestor" in args:
                 self.assertEqual(args[:-2], ["-C", str(self.engine), "merge-base", "--is-ancestor"])
                 ancestor = tuple(args[-2:]) in self.ancestry
@@ -165,6 +169,8 @@ class ShipTest(unittest.TestCase):
             return str(self.engine / "objects").encode()
         if args[0] == "fetch":
             return b""
+        if args[:2] == ["merge-base", "--all"]:
+            return (self.merge_bases[tuple(args[2:])] + "\n").encode()
         if args[0] == "diff":
             self.assertIn(args[-1], [f"{task['base_sha']}..{task['head']}" for task in (self.task, self.queued)])
             if "--name-only" in args:
@@ -198,8 +204,8 @@ class ShipTest(unittest.TestCase):
             self.assertIn("isRequired(pullRequestId:", data["query"])
             self.assertEqual(data["variables"], {"prId": "node-7", "after": None})
             contexts = {"nodes": self.checks, "pageInfo": {"hasNextPage": False}}
-            commit = {"oid": HEAD, "statusCheckRollup": {"contexts": contexts}}
-            pr = {"headRefOid": HEAD, "commits": {"nodes": [{"commit": commit}]}}
+            commit = {"oid": self.prs[7], "statusCheckRollup": {"contexts": contexts}}
+            pr = {"headRefOid": self.prs[7], "commits": {"nodes": [{"commit": commit}]}}
             return {"data": {"node": pr}}
         prefix = f"repos/{REPO}/"
         self.assertTrue(args[1].startswith(prefix))
@@ -214,8 +220,8 @@ class ShipTest(unittest.TestCase):
             return {"number": pr, "base": {"ref": "main", "repo": {"full_name": REPO}},
                     "head": {"sha": self.prs[pr]}, "merged": merged, "merge_commit_sha": SQUASH if merged else None,
                     "state": "closed" if merged or not self.prs[pr] else "open"}
-        if endpoint == f"commits/{HEAD}/status":
-            return {"sha": HEAD, "statuses": [{"context": "88/blind", "state": self.blind}]}
+        if endpoint == f"commits/{self.task['head']}/status":
+            return {"sha": self.task["head"], "statuses": [{"context": "88/blind", "state": self.blind}]}
         if endpoint.startswith("statuses/"):
             self.assertEqual(endpoint.split("/")[1], self.task["head"])
             self.assertEqual(data["context"], "workro/ship")
@@ -300,6 +306,7 @@ class ShipTest(unittest.TestCase):
     def test_s1_base_not_in_recorded_main_does_not_write(self):
         self.task = self.evidence(7, HEAD, "high", base=STACK_BASE)
         self.ancestry.update({(STACK_BASE, HEAD), (STACK_BASE, MAIN)})
+        self.merge_bases[MAIN, HEAD] = STACK_BASE
         self.interrupt_at("gate")
         # Simulate a pre-existing journal that accepted a stacked base.
         self.ancestry.remove((STACK_BASE, MAIN))
@@ -312,6 +319,87 @@ class ShipTest(unittest.TestCase):
                 self.assertIn("task_base_not_in_main", result.stderr)
                 self.assertEqual(self.calls, before)
         self.assertEqual({path: path.read_bytes() for path in state}, state)
+
+    def init_real_git(self):
+        self.real_git_run = subprocess.run
+        self.origin = self.root / "origin"
+        self.origin.mkdir()
+        for directory in (self.origin, self.engine):
+            self.git_command("init", "--object-format=sha1", "-b", "main", directory=directory)
+        self.git_command("remote", "add", "origin", str(self.origin), directory=self.engine)
+        return self.git_change(OUTSIDE, "original\n", "base")
+
+    def git_command(self, *args, directory=None):
+        env = dict(accept_core._clean_git_env(), GIT_AUTHOR_DATE="2025-01-01T00:00:00Z",
+                   GIT_COMMITTER_DATE="2025-01-01T00:00:00Z")
+        return self.real_git_run(
+            ["git", "-C", str(directory or self.origin), "-c", "user.name=Workro", "-c", "user.email=workro", *args],
+            env=env, check=True, capture_output=True).stdout
+
+    def git_change(self, path, contents, message):
+        file = self.origin / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(contents, encoding="utf-8")
+        self.git_command("add", "--", path)
+        self.git_command("commit", "-m", message)
+        return self.git_command("rev-parse", "HEAD").decode().strip()
+
+    def git_merge(self, main, head):
+        return self.git_command("merge-tree", "--write-tree", main, head).decode().strip()
+
+    def git_merge_commit(self, tree, left, right):
+        return self.git_command("commit-tree", tree, "-p", left, "-p", right, "-m", "join").decode().strip()
+
+    def set_real_binding(self, base, main, head, *, queued=None):
+        self.main = self.parent = self.run["head_sha"] = main
+        self.prs[7] = head
+        diff = self.git_command("-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", f"{base}..{head}")
+        self.task = self.evidence(7, head, "high", base=base, diff=hashlib.sha256(diff).hexdigest())
+        self.gate_tree = self.merged_tree = self.git_merge(main, head)
+        if queued is not None:
+            self.prs[6] = queued
+            diff = self.git_command("-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", f"{base}..{queued}")
+            self.queued = self.evidence(6, queued, "normal", base=base, diff=hashlib.sha256(diff).hexdigest())
+            first = self.git_merge_commit(self.merged_tree, main, head)
+            self.gate_tree = self.git_merge(first, queued)
+
+    def revert_main_outside_scope(self):
+        base = self.init_real_git()
+        main = self.git_change(OUTSIDE, "changed on main\n", "main change")
+        self.git_command("checkout", "--detach", base)
+        self.git_change(CHANGE, "reviewed change\n", "task change")
+        self.git_command("merge", "--no-ff", "-m", "merge main", main)
+        head = self.git_change(OUTSIDE, "original\n", "restore base contents")
+        self.assertEqual(self.git_command("diff", "--name-only", base, head).decode().splitlines(), [CHANGE])
+        self.assertEqual(self.git_command("merge-base", "--all", main, head).decode().splitlines(), [main])
+        tree = self.git_merge(main, head)
+        self.assertEqual(self.git_command("show", f"{tree}:{OUTSIDE}"), b"original\n")
+        return base, main, head
+
+    def test_s1_target_merge_base_mismatch_after_revert(self):
+        base, main, head = self.revert_main_outside_scope()
+        self.set_real_binding(base, main, head)
+        self.refuse("task_merge_base_mismatch", preflight=True)
+
+    def test_s1_queued_merge_base_mismatch_after_revert(self):
+        base, main, queued = self.revert_main_outside_scope()
+        self.git_command("checkout", "--detach", base)
+        head = self.git_change("src/target.py", "independent change\n", "target change")
+        self.set_real_binding(base, main, head, queued=queued)
+        self.task["allowed_files"] = ["src/target.py"]
+        self.refuse("task_merge_base_mismatch", preflight=True, queue=True)
+
+    def test_s1_criss_cross_has_multiple_merge_bases(self):
+        base = self.init_real_git()
+        tree = self.git_command("rev-parse", f"{base}^{{tree}}").decode().strip()
+        left, right = (self.git_command("commit-tree", tree, "-p", base, "-m", label).decode().strip()
+                       for label in ("left", "right"))
+        main = self.git_merge_commit(tree, left, right)
+        self.git_command("checkout", "--detach", self.git_merge_commit(tree, right, left))
+        head = self.git_change(CHANGE, "reviewed change\n", "task change")
+        self.assertCountEqual(self.git_command("merge-base", "--all", main, head).decode().splitlines(), [left, right])
+        self.set_real_binding(base, main, head)
+        self.refuse("task_merge_base_mismatch", preflight=True)
 
     def test_s1_task_base_not_ancestor(self):
         self.ancestry.remove((BASE, HEAD))
