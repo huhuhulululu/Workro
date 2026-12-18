@@ -12,6 +12,8 @@ from pathlib import Path
 import stat
 import subprocess
 
+from workro.readings import DEFAULT_PLACEMENT_EXEC_HOST
+
 
 CLI_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "cli"
 PLAN_SHA = "a" * 64
@@ -115,6 +117,7 @@ def ensure_bare(bare: Path) -> None:
 def plane_limits(*, external_procs=9999, local_workers=None, plane=None):
     return {
         "freshness_s": {"value": 600, "source": "default-unsourced"},
+        "placement_exec_host": {"value": dict(DEFAULT_PLACEMENT_EXEC_HOST), "source": "fixture"},
         "local_workers": {"value": list(local_workers or [2, 3]), "source": "default-unsourced"},
         "plane_caps": {"value": dict(plane or {"cloud": 3, "remote": 3, "vm": 3, "local": 3})},
         "external_procs": {"value": external_procs, "source": "default-unsourced"},

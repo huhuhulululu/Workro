@@ -17,7 +17,7 @@ from unittest.mock import Mock, patch
 
 from tests._helpers_route import (account, config_dir, digested_policy, lane, limits, orca_remote, rating,
                                   real_config_root, verified_writer)
-from workro import dispatch, orca_remote as workro_orca_remote, readings, route as workro_route, schema
+from workro import dispatch, orca_remote as workro_orca_remote, plan_check, readings, route as workro_route, schema
 
 _NOW = datetime(2026, 12, 17, 12, 0, 0, tzinfo=timezone.utc)
 _NOW_ISO = "2026-12-17T12:00:00+00:00"
@@ -192,6 +192,61 @@ class RemoteLoadRouteTests(unittest.TestCase):
         self.assertEqual(result.get("reason"), "no_legal_candidate", result)
         self.assertLoadExcluded(result, "codex-remote")
         self.assertLoadExcluded(result, "agy-cloud")
+
+    def test_pinned_writer_preflight_defers_the_live_load_check(self):
+        node, cfg, _ = _env(node_type="implement", risk="normal")
+        repo = node["repo"]
+        with config_dir() as tmp:
+            root = real_config_root(tmp)
+            (root / "local-exec.json").write_text(json.dumps({
+                "repos": {repo: str(root)}, "repo_selectors": {repo: "id:fixture"},
+                "repo_push_urls": {repo: root.as_uri()},
+            }), encoding="utf-8")
+            repos = [{"id": "fixture", "path": str(root)}]
+            runner = Mock(return_value=json.dumps({"result": {"repos": repos}}))
+            with patch.object(workro_route, "preflight_lanes_config", return_value=None), \
+                    patch.object(workro_route, "load_config", return_value=cfg):
+                result = plan_check.preflight_checkout(
+                    str(root), repo, {}, placement="codex-remote", data_level="normal",
+                    estimate=node["est_lines"], owned_files=node["owned_files"], run_ok=runner, fail=self.fail,
+                )
+            self.assertEqual(result[2], str(root))
+
+    def test_live_pinned_route_fails_closed_with_empty_snapshot_or_absent_load(self):
+        for node_type in ("implement", "review"):
+            node, cfg, snap = _env(node_type=node_type, risk="normal")
+            for snapshot in ({}, snap):
+                with self.subTest(node_type=node_type, empty=not snapshot):
+                    result = _route(node, cfg, snapshot, placement_constraint="codex-remote")
+                    self.assertEqual(result["reason"], "no_legal_candidate", result)
+                    self.assertLoadExcluded(result, "codex-remote")
+
+    def test_static_preflight_cannot_select_a_writer_even_with_live_accounts(self):
+        node, cfg, snap = _env(node_type="implement", risk="normal")
+        result = _route(node, cfg, _with_load(snap, _reading(0.5)),
+                        placement_constraint="codex-remote", static_preflight=True)
+        self.assertEqual(result["reason"], "no_legal_candidate", result)
+        self.assertIsNone(result["lane_id"])
+        self.assertIn("account_reading_missing", [row["reason"] for row in result["excluded"]])
+
+    def test_static_preflight_still_checks_limits_and_unknown_placements(self):
+        for key, value in ((readings.REMOTE_LOAD_LIMIT_KEY, {"writer": 0, "review": 4}),
+                           (readings.PLACEMENT_EXEC_HOST_KEY, {"agy_cloud": True})):
+            with self.subTest(key=key):
+                node, cfg, _ = _env(node_type="implement", limits_extra={key: {"value": value}})
+                result = _route(node, cfg, {}, placement_constraint="codex-remote", static_preflight=True)
+                self.assertEqual(result["reason"], "invalid threshold in limits.json", result)
+        node, cfg, _ = _env(node_type="implement", limits_extra={readings.PLACEMENT_EXEC_HOST_KEY: {"value": {}}})
+        result = _route(node, cfg, {}, placement_constraint="codex-remote", static_preflight=True)
+        self.assertEqual(result["reason"], "no_legal_candidate", result)
+        self.assertLoadExcluded(result, "codex-remote")
+
+    def test_only_plan_check_requests_static_preflight(self):
+        package = _ROOT / "src" / "workro"
+        sources = [*package.rglob("*.py"), _ROOT / "bin" / "workro-run", _ROOT / "bin" / "workro"]
+        callers = [path for path in sources if path != package / "route.py"
+                   and "static_preflight" in path.read_text(encoding="utf-8")]
+        self.assertEqual(callers, [package / "plan_check.py"])
 
     def test_l4_low_load_gives_exactly_todays_result(self):
         for node_type, risk in (("implement", "normal"), ("review", "high"), ("review", "normal")):

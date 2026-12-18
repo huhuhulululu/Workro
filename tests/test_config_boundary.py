@@ -21,7 +21,7 @@ class CommittedExamplesTest(unittest.TestCase):
     def test_committed_example_bytes_match_reviewed_sha256(self):
         expected = {
             "lanes.json": "34287146a8910bdde50486f9ffd2db26acf2ac7b548a7a29c3f770676c03ebcc",
-            "limits.json": "466eabc36fb0c2c71897267d44da38e007b1778f22521b0b82c16c4a4911d3e5",
+            "limits.json": "f157eb371e6b8746b5e181245fd353af76f8f34d37a1a000de41c1fbe854f863",
             "repo-policy.json": "d507b9cec10d0bf598b699e1f5956674a2bfe1df3c6d5b1816be823a43dbde83",
             "routing.json": "61af6e501541ccb7475785ca18797dfeb1ca3f446e4e8742f04dc644d4fd7882",
         }
@@ -64,10 +64,11 @@ class CommittedExamplesTest(unittest.TestCase):
             "vm_running": [2, 3], "vm_stagger_s": [30, 60], "vm_cooldown_s": 600,
             "vm_breaker_s": 3600, "pending_reviews": 3, "stack_depth": 1,
             "agy_claude_5h_percent": 30,
+            "remote_host_load_max": {"writer": 3, "review": 4},
             "plane_caps": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
         }
         limits = json.loads((EXAMPLES / "limits.json").read_text(), object_pairs_hook=unique_object)
-        self.assertEqual(limits.keys(), maxima.keys())
+        self.assertEqual(limits.keys(), maxima.keys() | {"placement_exec_host"})
         for name, ceiling in maxima.items():
             with self.subTest(limit=name):
                 value = limits[name]["value"]

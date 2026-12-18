@@ -17,9 +17,11 @@ DRIVER = REPO_ROOT / "bin" / "workro-run"
 SRC_DIR = REPO_ROOT / "src"
 FAKE_AGY_DISPATCH = REPO_ROOT / "tests" / "fixtures" / "remote_dispatch" / "fake_agy_dispatch.sh"
 
+from tests._helpers_cli_run import SSH_STUB  # noqa: E402
 from tests.replay_helpers import REPLAY_READINGS_MAP  # noqa: E402
 from tests.test_workro_run import _isolated_checkout  # noqa: E402
 from workro import accept, ledger, orca_probe, policy  # noqa: E402
+from workro.readings import DEFAULT_PLACEMENT_EXEC_HOST  # noqa: E402
 
 REPO_KEY = "org-x/repo-y"
 PROJ_ID = "proj_dl_0001"
@@ -551,6 +553,7 @@ class WorkroRunMixedDataLevelEndToEndTests(unittest.TestCase):
         }
         limits = {
             "freshness_s": {"value": 600, "source": "default-unsourced"},
+            "placement_exec_host": {"value": dict(DEFAULT_PLACEMENT_EXEC_HOST), "source": "fixture"},
             "local_workers": {"value": [4, 4], "source": "default-unsourced"},
             "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 4}},
             "external_procs": {"value": 9999, "source": "default-unsourced"},
@@ -610,10 +613,7 @@ class WorkroRunMixedDataLevelEndToEndTests(unittest.TestCase):
             self.stub_bin / "gh",
             FAKE_GH_TEMPLATE.format(python=sys.executable, state_file=str(self.gh_state), log_file=str(self.gh_log)),
         )
-        _write_exec(
-            self.stub_bin / "ssh",
-            '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n',
-        )
+        _write_exec(self.stub_bin / "ssh", SSH_STUB)
         return tip_sha, diff_sha
 
     def _env(self, extra: dict[str, str] | None = None) -> dict[str, str]:

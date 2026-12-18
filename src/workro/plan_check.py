@@ -789,7 +789,8 @@ def preflight_checkout(cfg_dir: str, repo: str, env: dict[str, str], retry_faile
         if "reason" in routing_cfg: fail(f"preflight: {routing_cfg['reason']}")
         node = {"type": "implement", "stage": "build", "repo": repo, "data_level": data_level, "risk": risk, "data": cli._derive_node_data(repo, data_level, routing_cfg)}
         if estimate is not None: node.update(est_lines=estimate, owned_files=owned_files)
-        decision = route.route(node, routing_cfg, {}, datetime.now(timezone.utc).isoformat(), placement_constraint=placement)
+        decision = route.route(node, routing_cfg, {}, datetime.now(timezone.utc).isoformat(),
+                               placement_constraint=placement, static_preflight=True)
         # With no readings, these exclusions identify lanes that passed the static routing checks.
         if decision.get("reason") and not any(item["reason"] == "account_reading_missing" or item["reason"].endswith(":reading_stale") for item in decision.get("excluded", ())):
             fail(f"preflight: {dispatch.format_failure_detail(decision, None)}")

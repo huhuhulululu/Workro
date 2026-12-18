@@ -2087,16 +2087,20 @@ def _high_risk_review_node(node):
 def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(),
           review_excluded_families=(), required_reviewer_families=None,
           placement_constraint=None, inflight_by_plane=None, writer_stickiness=None,
-          allow_single_seat_last_resort=False, review_excluded_accounts=()):
+          allow_single_seat_last_resort=False, review_excluded_accounts=(), static_preflight=False):
     """Route a node. A rating with last_resort true is used only to fill the second seat of a
     high-risk review when the result without last_resort ratings (R0) is
     two_reviewer_families_unavailable, or a high-risk blind review seat routed alone because its
     non-last_resort sibling seat is live when R0 is no_legal_candidate; every other result is
-    exactly R0."""
+    exactly R0. Static writer preflight checks placement eligibility without live readings."""
     kwargs = {"excluded_lanes": excluded_lanes, "review_excluded_families": review_excluded_families,
               "required_reviewer_families": required_reviewer_families,
               "placement_constraint": placement_constraint, "inflight_by_plane": inflight_by_plane,
               "writer_stickiness": writer_stickiness}
+    if static_preflight is True and isinstance(node, dict) and node.get("type") == "implement":
+        # Preflight must never return a dispatchable writer, even if passed live accounts.
+        snapshot = {}
+        kwargs["static_preflight"] = True
     stripped = _without_last_resort(config)
     base = _route_core(node, stripped, snapshot, now, inflight_by_lane, **kwargs)
     if not _high_risk_review_node(node) or stripped is config:
@@ -2132,7 +2136,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
 def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(),
           review_excluded_families=(), required_reviewer_families=None,
           placement_constraint=None, inflight_by_plane=None, writer_stickiness=None,
-          _last_resort=False, _excluded_accounts=frozenset()):
+          _last_resort=False, _excluded_accounts=frozenset(), static_preflight=False):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -2326,6 +2330,8 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     placement_hosts, valid = parse_placement_exec_hosts(limits)
     if error or not valid:
         return stop(error or "invalid threshold in limits.json")
+    if static_preflight:
+        remote_host_blocked = False
 
     lane_list = lanes_cfg.get("lanes") if isinstance(lanes_cfg.get("lanes"), list) else []
     if isinstance(inflight_by_plane, Mapping):

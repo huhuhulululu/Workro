@@ -23,6 +23,7 @@ from workro import cli
 from workro import exec_local
 from workro import orca_probe
 from workro.ledger import Ledger
+from workro.readings import DEFAULT_PLACEMENT_EXEC_HOST, REMOTE_LOAD_HOST
 
 
 class CliFlowMixin:
@@ -139,6 +140,7 @@ class CliFlowMixin:
         if limits is None:
             limits = {
                 "freshness_s": {"value": 600, "source": "default-unsourced"},
+                "placement_exec_host": {"value": dict(DEFAULT_PLACEMENT_EXEC_HOST), "source": "fixture"},
                 "local_workers": {"value": [2, 3], "source": "default-unsourced"},
                 "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
                 "external_procs": {"value": 12, "source": "default-unsourced"},
@@ -169,8 +171,11 @@ class CliFlowMixin:
             (self.config_dir / name).write_text(json.dumps(doc), encoding="utf-8")
 
     def fresh_snapshot(self):
+        taken_at = datetime.now(timezone.utc).isoformat()
         return {
-            "taken_at": datetime.now(timezone.utc).isoformat(),
+            "taken_at": taken_at,
+            "remote_load": {"host": REMOTE_LOAD_HOST, "state": "ok", "load_1m": 0.5,
+                            "taken_at": taken_at, "reason": None},
             "accounts": [
                 {
                     "lane": "codex", "account": "acct-a1", "family": "openai", "group": "openai",
