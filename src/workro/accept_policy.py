@@ -307,6 +307,22 @@ def parse_driver_response(text: str) -> dict:
     return obj if isinstance(obj, dict) else {}
 
 
+def is_pool_cap_backpressure(doc: Any) -> bool:
+    """True when a dispatch refused before submit with a pool_cap_reached backpressure receipt."""
+    if not isinstance(doc, Mapping) or doc.get("status") != "backpressure" or doc.get("submitted") is not False:
+        return False
+    if doc.get("dispatched") is True or doc.get("dispatch_id") or doc.get("reason") != "pool_cap_reached":
+        return False
+    receipt = doc.get("receipt")
+    return (
+        isinstance(receipt, Mapping)
+        and receipt.get("kind") == "before_submit_point"
+        and receipt.get("reason") in ("pool_cap_reached", "before_submit_point:pool_cap_reached")
+        and receipt.get("submitted") is not True
+        and receipt.get("reached_submit_point") is not True
+    )
+
+
 REVIEW_TERM_GRACE_S = 5.0
 
 
