@@ -1,0 +1,825 @@
+"""Ship one reviewed PR using a recorded hosted merge gate.
+
+Main can advance between the last read and the hosted squash. The merge
+request pins the PR head only. A server-side control is needed to close that
+window. A squash with an unexpected parent or tree receives a failure status.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime
+import errno
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+from . import accept_core, accept_decide, accept_fs, accept_paths, accept_policy, accept_store
+from .ledger import Ledger, resolve_state_dir
+from .model_lineage import infer_family_from_model
+
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = ".github/workflows/merge-gate.yml"
+CONTEXT = "workro/ship"
+SHA = re.compile(r"[a-f0-9]{40}")
+REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}")
+GATE_SUMMARY = re.compile(r"[1-9][0-9]* passed(?:, [1-9][0-9]* (?:deselected|warnings?))*"
+                          r" in [0-9]+\.[0-9]{2}s(?: \([0-9]+:[0-9]{2}:[0-9]{2}\))?")
+
+
+class Refused(Exception):
+    """A public, fixed reason suitable for a commit status."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise Refused(reason)
+
+
+def sha(value, reason):
+    require(isinstance(value, str) and SHA.fullmatch(value.lower()), reason)
+    return value.lower()
+
+
+def read_text(path, reason):
+    raw, error = accept_fs._read_regular_bytes_nofollow(path, max_bytes=1024 * 1024)
+    require(not error, reason)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeError:
+        raise Refused(reason) from None
+
+
+def read_json(path, reason):
+    doc, error = accept_core._loads_json_strict(read_text(path, reason))
+    require(not error, reason)
+    return doc
+
+
+def public_field(text, pattern):
+    return (isinstance(text, str) and re.fullmatch(pattern, text, flags=re.ASCII)
+            and accept_core._redact_error_text(text) == text)
+
+
+@dataclass(frozen=True)
+class Task:
+    pr: int
+    head: str
+    base_sha: str
+    risk: str
+    allowed_files: list[str]
+    engine_state_dir: str
+    verdicts: list[str]
+
+    @classmethod
+    def parse(cls, doc, parent):
+        require(set(doc) <= set(cls.__annotations__) | {"task_file"}, "invalid_task")
+        pr, risk = doc.get("pr"), doc.get("risk")
+        require(type(pr) is int and pr > 0, "invalid_pr")
+        require(risk in ("normal", "high", "small"), "invalid_risk")
+        head = sha(doc.get("head"), "invalid_head")
+        base, allowed = doc.get("base_sha"), doc.get("allowed_files")
+        if doc.get("task_file") is not None:
+            require(not allowed and isinstance(doc["task_file"], str), "ambiguous_scope")
+            text = read_text(parent / doc["task_file"], "invalid_task_file")
+            scopes = re.findall(r"(?im)^Allowed files:[ \t]*(.+)$", text)
+            bases = re.findall(r"(?im)^Base:[ \t]*(.*)$", text)
+            require(len(scopes) == 1 and len(bases) <= 1, "ambiguous_task")
+            allowed = [item.strip() for item in scopes[0].split(",")]
+            if bases:
+                task_base = sha(bases[0].strip(), "invalid_base")
+                require(base is None or sha(base, "invalid_base") == task_base, "task_base_mismatch")
+                base = task_base
+        require(isinstance(allowed, list) and allowed and all(
+            not accept_paths._validate_owned_pattern(item)[1] for item in allowed), "invalid_allowed_files")
+        state = doc.get("engine_state_dir")
+        require(isinstance(state, str) and state.strip(), "invalid_engine_state")
+        directory = resolve_state_dir(str(parent / state))
+        paths = doc.get("verdicts")
+        require(isinstance(paths, list) and paths, "missing_verdict_file")
+        reports = []
+        for path in paths:
+            require(isinstance(path, str), "invalid_report_file")
+            if os.path.isabs(path):
+                path = os.path.relpath(path, directory)
+            require(not accept_paths._validate_git_literal_path(path)[1] and public_field(path, r"[\w./-]+"),
+                    "invalid_report_file")
+            reports.append(path)
+        return cls(pr, head, sha(base, "invalid_base"), risk, allowed, directory, reports)
+
+
+def coverage(repo, task, diff):
+    """Bind identical approval documents to distinct nodes via their recorded report paths."""
+    directory = Path(task.engine_state_dir)
+    for name in ("ledger.jsonl", "ledger.jsonl.lock"):
+        path = directory / name
+        require(path.is_file() and not path.is_symlink(), "invalid_engine_state")
+    for name in ("evidence", "evidence/accepted_reviews"):
+        path = directory / name
+        require(path.is_dir() and not path.is_symlink(), "invalid_engine_state")
+    ledger = Ledger(task.engine_state_dir)
+    binding = (repo, task.base_sha, task.head)
+    with ledger.exclusive_lock():
+        events, error, _ = accept_core._safe_read_ledger_events(ledger)
+        require(not error, "invalid_engine_ledger")
+        decisions, receipts, submissions = {}, {}, {}
+        for event in events:
+            event_type = event.get("type")
+            node = event.get("node")
+            if event_type == "submit" and event.get("status") == "submitted":
+                submissions[node] = event
+                receipts.pop(node, None)
+            if event_type == "receipt":
+                receipts[node] = event
+            if event_type in ("accept", "reject", "submit"):
+                decisions[node] = event
+        writers = [event for event in decisions.values()
+                   if event.get("type") == "accept" and event.get("node_type") == "implement"
+                   and (event.get("repo"), event.get("commit"), event.get("sha")) == binding
+                   and event.get("diff_sha256") == diff]
+        require(len(writers) == 1, "writer_proof_mismatch")
+        writer_event = writers[0]
+        writer_node = writer_event["node"]
+        writer_receipt = receipts.get(writer_node, {})
+        writer_submit = submissions.get(writer_node, {})
+        writer = accept_policy.normalize_family(writer_event.get("family"))
+        if not writer and writer_event.get("reason") == "remote_accept_ok":
+            writer, _, error, _ = accept_decide._resolve_trusted_writer_actual_family(
+                ledger=ledger, node=writer_node, repo=repo, attempt=writer_event.get("attempt"),
+                fence=writer_event.get("fence"), writer_actual=None, writer_family=None)
+            require(not error and writer_receipt.get("commit") == task.head
+                    and writer_receipt.get("status") == "completed", "writer_proof_mismatch")
+        require(writer and writer_event.get("status") == "accepted", "writer_proof_mismatch")
+        require("high" not in (writer_event.get("risk"), writer_submit.get("risk")) or task.risk == "high", "risk_mismatch")
+        lines = {}
+        for path in task.verdicts:
+            verdict, _, error, detail = accept_policy.read_bound_review(task.engine_state_dir, path, binding)
+            if error == "invalid_binding":
+                field = detail.split()[1]
+                raise Refused(f"verdict_{field}_mismatch")
+            require(not error, error)
+            require(verdict["diff_sha256"] == diff, "diff_hash_mismatch")
+            require(verdict["verdict"] == "approve", "verdict_not_approve")
+            nodes = [node for node, receipt in receipts.items()
+                     if receipt.get("node_type") == "review" and receipt.get("report_path") == path
+                     and receipt.get("status") == "completed" and receipt.get("exit_code", 0) == 0]
+            require(len(nodes) == 1 and isinstance(nodes[0], str), "review_proof_mismatch")
+            node = nodes[0]
+            record, error, _ = accept_store._load_accepted_review_record(ledger, node)
+            digest = accept_core._canonical_sha256(verdict)
+            require(not error and record["verdict_sha256"] == digest and record["diff_sha256"] == diff
+                    and (record["repo"], record["base"], record["tip"]) == binding, "review_proof_mismatch")
+            family, model = record["served_family"], record["served_model"]
+            require(infer_family_from_model(model) == family and public_field(model, r"[\w./:+-]+")
+                    and decisions.get(node, {}).get("type") == "accept"
+                    and decisions[node].get("status") == "accepted"
+                    and accept_decide._has_bound_reviewer_intake_proof(
+                        events, review_node=node, repo=repo, base_sha=task.base_sha, tip_sha=task.head,
+                        diff_sha256=diff, verdict_sha256=digest, served_family=family, served_model=model),
+                    "review_proof_mismatch")
+            if family != writer:
+                lines[family] = (f"family={family} range={task.base_sha}..{task.head} "
+                                 f"diff={diff} verdict={path} model={model}")
+        require(len(lines) >= (2 if task.risk == "high" else 1), "insufficient_families")
+        return sorted(lines.values())
+
+
+def command(argv, reason, *, env, data=None, timeout=90, pass_fds=()):
+    try:
+        result = subprocess.run(argv, env=env, input=data, stdin=subprocess.DEVNULL if data is None else None,
+                                capture_output=True, timeout=timeout, pass_fds=pass_fds)
+        require(result.returncode == 0, reason)
+        return result.stdout.decode("utf-8")
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        raise Refused(reason) from None
+
+
+class Snapshot:
+    """Fetch and construct temporary trees without changing the operator's checkout or refs."""
+
+    def __init__(self, engine, scratch, main, tasks):
+        self.engine = engine
+        self.env = dict(accept_core._clean_git_env(), GIT_NO_REPLACE_OBJECTS="1")
+        objects = self.git("rev-parse", "--path-format=absolute", "--git-path", "objects").strip()
+        require(os.path.isabs(objects) and os.pathsep not in objects, "invalid_checkout")
+        self.env.update(GIT_OBJECT_DIRECTORY=scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
+        self.git("fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules",
+                 "--no-auto-maintenance", "--refmap=", "origin", main, *(task.head for task in tasks))
+
+    def git(self, *args):
+        return command(["git", "-C", self.engine, *args], "git_" + args[0] + "_failed", env=self.env)
+
+    def diff(self, task):
+        def runner(argv, *, cwd, env, timeout):
+            result = subprocess.run(argv, cwd=cwd, env=self.env, timeout=timeout,
+                                    stdin=subprocess.DEVNULL, capture_output=True)
+            return result.returncode, result.stdout.decode("utf-8"), ""
+
+        digest, _, error = accept_fs.compute_diff_sha256(self.engine, task.base_sha, task.head, runner=runner)
+        require(not error, "diff_compute_failed")
+        names = self.git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z",
+                         f"{task.base_sha}..{task.head}")
+        require(names.endswith("\0"), "missing_changed_files")
+        for name in names[:-1].split("\0"):
+            require(accept_paths.path_within_owned_files(name, task.allowed_files), "out_of_scope_file")
+        return digest
+
+    def check_ancestry(self, main, tasks):
+        for task in tasks:
+            require(self.is_ancestor(task.base_sha, task.head), "task_base_not_ancestor")
+            require(not self.is_ancestor(task.head, main), "head_already_in_main")
+
+    def is_ancestor(self, base, head):
+        result = subprocess.run(["git", "-C", self.engine, "merge-base", "--is-ancestor", base, head],
+                                env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=90)
+        require(result.returncode in (0, 1), "ancestry_unverified")
+        return result.returncode == 0
+
+    def trees(self, base, heads):
+        """Return the squash tree for the first head and the full ordered batch tree."""
+        for index, head in enumerate(heads):
+            tree = sha(self.git("merge-tree", "--write-tree", base, head).strip(), "invalid_merge_tree")
+            if index == 0:
+                first = tree
+            if index + 1 < len(heads):
+                commit = self.git("-c", "user.name=Workro", "-c", "user.email=workro", "commit-tree", tree,
+                                  "-p", base, "-p", head, "-m", "batch-check")
+                base = sha(commit.strip(), "invalid_batch_commit")
+        return first, tree
+
+
+# Fetch the check results and their commit together. A PR-number-only list can
+# otherwise describe a different tip while the branch is being updated.
+PR_CHECK_ID = """
+query($owner:String!, $name:String!, $pr:Int!) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$pr) { id headRefOid isInMergeQueue isMergeQueueEnabled autoMergeRequest { enabledAt } }
+  }
+}
+"""
+CHECK_QUERY = """
+query($prId:ID!, $after:String) {
+  node(id:$prId) {
+    ... on PullRequest {
+      headRefOid
+      commits(last:1) { nodes { commit {
+        oid
+        statusCheckRollup { contexts(first:100, after:$after) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            __typename
+            ... on CheckRun {
+              name status conclusion startedAt completedAt isRequired(pullRequestId:$prId)
+            }
+            ... on StatusContext { context state isRequired(pullRequestId:$prId) }
+          }
+        } }
+      } } }
+    }
+  }
+}
+"""
+
+
+class Hosted:
+    def __init__(self, repo):
+        self.repo = repo
+        self.env = accept_core._clean_git_env()
+        for key in ("GH_REPO", "GH_DEBUG", "DEBUG", "BASH_ENV", "ENV"):
+            self.env.pop(key, None)
+        # Reuse accept's public service host, matching the pinned merge script.
+        self.host = accept_decide._validate_pr_url.__kwdefaults__["expected_host"]
+        self.env.update(GH_HOST=self.host, GH_PROMPT_DISABLED="1", GIT_NO_REPLACE_OBJECTS="1")
+
+    def api(self, endpoint, body=None, *, reason="api_failed"):
+        url = endpoint if endpoint == "graphql" else f"repos/{self.repo}/{endpoint}"
+        args = ["gh", "api", url, "--hostname", self.host]
+        data = None
+        if body is not None:
+            args.extend(["--method", "POST", "--input", "-"])
+            data = accept_core._canonical_json_bytes(body)
+        raw = command(args, reason, env=self.env, data=data)
+        try:
+            return json.loads(raw, object_pairs_hook=accept_core._no_dup_object_pairs_hook,
+                              parse_constant=accept_core._reject_json_constant)
+        except (ValueError, RecursionError):
+            raise Refused(reason) from None
+
+    def graphql(self, query, **variables):
+        response = self.api("graphql", {"query": query, "variables": variables}, reason="checks_unverified")
+        require(not response.get("errors"), "checks_unverified")
+        return response["data"]
+
+    def main_sha(self):
+        ref = self.api("git/ref/heads/main")
+        require(ref["ref"] == "refs/heads/main" and ref["object"]["type"] == "commit", "invalid_main")
+        return sha(ref["object"]["sha"], "invalid_main")
+
+    def pull(self, task, *, queued=False, merged=False):
+        pr = self.api(f"pulls/{task.pr}", reason="queued_head_not_open" if queued else "pr_unverified")
+        require(pr["number"] == task.pr and pr["base"]["ref"] == "main"
+                and pr["base"]["repo"]["full_name"].lower() == self.repo.lower(), "pr_mismatch")
+        expected_state = "closed" if merged else "open"
+        reason = "merge_unverified" if merged else "pr_not_open"
+        require(pr["state"] == expected_state and pr["merged"] is merged, "queued_head_not_open" if queued else reason)
+        require(pr["head"]["sha"] == task.head, "queued_head_not_open" if queued else "pr_head_mismatch")
+        return pr
+
+    def check_open(self, tasks):
+        for task in tasks:
+            self.pull(task, queued=task != tasks[-1])
+            if task.risk == "high":
+                status = self.api(f"commits/{task.head}/status?per_page=100")
+                blind = [s["state"] for s in status["statuses"] if s["context"] == "88/blind"]
+                require(status["sha"] == task.head and blind == ["success"], "blind_not_success")
+
+    def status(self, head, state, reason):
+        body = {"context": CONTEXT, "state": state, "description": reason}
+        result = self.api(f"statuses/{head}", body, reason="status_write_failed")
+        require(result.get("context") == CONTEXT and result.get("state") == state, "status_write_failed")
+
+    def dispatch(self, main, heads):
+        body = {"ref": "main", "return_run_details": True,
+                "inputs": {"base_sha": main, "head_shas": " ".join(heads)}}
+        response = self.api("actions/workflows/merge-gate.yml/dispatches", body, reason="dispatch_unconfirmed")
+        run_id = response.get("workflow_run_id")
+        require(type(run_id) is int and run_id > 0, "dispatch_unconfirmed")
+        return run_id
+
+    def gate_green(self, run_id, main):
+        run = self.api(f"actions/runs/{run_id}", reason="run_binding_mismatch")
+        require(type(run["id"]) is int and run["id"] == run_id and run["head_sha"] == main
+                and run["head_branch"] == "main" and run["event"] == "workflow_dispatch"
+                and run["path"] in (WORKFLOW, WORKFLOW + "@main", WORKFLOW + "@refs/heads/main")
+                and run["repository"]["full_name"].lower() == self.repo.lower()
+                and run["head_repository"]["full_name"].lower() == self.repo.lower()
+                and run["run_attempt"] == 1, "run_binding_mismatch")
+        if run["status"] != "completed":
+            require(run["status"] in ("queued", "in_progress", "waiting", "pending", "requested"), "gate_failed")
+            return False
+        require(run["conclusion"] == "success", "gate_failed")
+        return True
+
+    def check_tree(self, run_id, expected):
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(os.path.realpath(scratch))
+            command(["gh", "run", "download", str(run_id), "-R", f"{self.host}/{self.repo}", "-n", "merge-gate-record",
+                     "-D", str(directory)], "gate_record_missing", env=self.env)
+            path = directory / "merge-gate-record"
+            require(list(directory.iterdir()) == [path], "gate_record_invalid")
+            lines = read_text(path, "gate_record_missing").splitlines()
+            require(len(lines) == 5, "gate_record_invalid")
+            require(lines[0] == expected, "gate_tree_mismatch")
+            require(all(GATE_SUMMARY.fullmatch(line) for line in lines[1:3]) and lines[3] == "leak=0"
+                    and re.fullmatch(r"suite_seconds=(?:0|[1-9][0-9]*)", lines[4]), "gate_record_invalid")
+
+    def checks(self, task):
+        owner, name = self.repo.split("/")
+        pr = self.graphql(PR_CHECK_ID, owner=owner, name=name, pr=task.pr)["repository"]["pullRequest"]
+        require(pr["headRefOid"] == task.head, "pr_head_mismatch")
+        require(pr["isInMergeQueue"] is False and pr["isMergeQueueEnabled"] is False
+                and pr["autoMergeRequest"] is None, "automatic_merge_enabled")
+        checks = self.check_contexts(task.head, pr["id"])
+        pending = False
+        durations, jobs = [], set()
+        for check in checks:
+            require(type(check["isRequired"]) is bool, "checks_unverified")
+            if check["__typename"] == "StatusContext":
+                if check["isRequired"]:
+                    require(check["context"] != CONTEXT, "ship_status_required_before_merge")
+                    require(check["state"] in ("SUCCESS", "PENDING", "EXPECTED"), "required_check_failed")
+                    pending |= check["state"] != "SUCCESS"
+                continue
+            require(check["__typename"] == "CheckRun", "checks_unverified")
+            complete = check["status"] == "COMPLETED"
+            if check["isRequired"] and complete:
+                require(check["conclusion"] == "SUCCESS", "required_check_failed")
+            pending |= check["isRequired"] and not complete
+            if not (complete and "ubuntu" in check["name"].lower()):
+                continue
+            name = check["name"]
+            require(public_field(name, r"[\w .(),/+:-]+"), "invalid_job_name")
+            try:
+                start, end = (datetime.fromisoformat(check[key].replace("Z", "+00:00"))
+                              for key in ("startedAt", "completedAt"))
+            except (ValueError, AttributeError, KeyError):
+                raise Refused("invalid_job_duration") from None
+            require(start.tzinfo and end.tzinfo and end >= start, "invalid_job_duration")
+            jobs.add(name)
+            durations.append(f"{name} {int((end - start).total_seconds())}s")
+        expected_jobs = {"test (ubuntu-latest, py3.9)", "test (ubuntu-latest, py3.12)"}
+        return None if pending or not expected_jobs <= jobs else sorted(durations)
+
+    def check_contexts(self, head, pr_id):
+        cursor, seen = None, set()
+        while True:
+            pr = self.graphql(CHECK_QUERY, prId=pr_id, after=cursor)["node"]
+            commit = pr["commits"]["nodes"][0]["commit"]
+            require(pr["headRefOid"] == commit["oid"] == head, "pr_head_mismatch")
+            if not commit["statusCheckRollup"]:
+                return
+            contexts = commit["statusCheckRollup"]["contexts"]
+            yield from contexts["nodes"]
+            page = contexts["pageInfo"]
+            require(type(page["hasNextPage"]) is bool, "checks_incomplete")
+            if not page["hasNextPage"]:
+                return
+            cursor = page["endCursor"]
+            require(isinstance(cursor, str) and cursor and cursor not in seen, "checks_incomplete")
+            seen.add(cursor)
+
+    def verify_merge(self, task, main, tree):
+        pr = self.pull(task, merged=True)
+        commit = sha(pr["merge_commit_sha"], "merge_unverified")
+        squash = self.api(f"git/commits/{commit}")
+        require(squash["sha"] == commit, "merge_unverified")
+        require(len(squash["parents"]) == 1 and squash["parents"][0]["sha"] == main, "merge_parent_mismatch")
+        require(squash["tree"]["sha"] == tree, "merge_tree_mismatch")
+        return commit
+
+
+@dataclass(frozen=True)
+class GateBinding:
+    repo: str
+    pr: int
+    main: str
+    heads: list[str]
+    tree: str
+    squash_tree: str
+    evidence: str
+
+    @classmethod
+    def parse(cls, record):
+        try:
+            binding = cls(**record["binding"])
+            require(type(binding.pr) is int and binding.pr > 0 and isinstance(binding.repo, str)
+                    and isinstance(binding.heads, list) and bool(binding.heads) and len(set(binding.heads)) == len(binding.heads)
+                    and all(SHA.fullmatch(value) for value in (binding.main, binding.tree, binding.squash_tree, *binding.heads))
+                    and re.fullmatch(r"[a-f0-9]{64}", binding.evidence), "invalid_ship_state")
+            return binding
+        except (KeyError, TypeError, AttributeError):
+            raise Refused("invalid_ship_state") from None
+
+
+def save_file(path, data):
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                os.fsync(directory)
+            except OSError as exc:
+                # Some filesystems implement fsync for regular files only.
+                if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                    raise
+        finally:
+            os.close(directory)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+class Journal:
+    """One record for this head, plus a repo-wide mapping of run IDs to dispatches."""
+
+    def __init__(self, directory, task, hosted):
+        self.directory = directory
+        self.path = directory / f"ship-{task.head}.json"
+        self.task = task
+        self.hosted = hosted
+        self.record = read_json(self.path, "invalid_ship_state") if os.path.lexists(self.path) else None
+
+    def save(self, **values):
+        next_record = {**(self.record or {}), **values}
+        save_file(self.path, accept_core._canonical_json_bytes(next_record))
+        self.record = next_record
+
+    def pin(self, binding):
+        if self.record is None:
+            self.save(binding=asdict(binding), dispatch=uuid.uuid4().hex, phase="new", run_id=None)
+            return
+        self.match(binding)
+
+    def match(self, binding):
+        previous = GateBinding.parse(self.record)
+        require((previous.repo, previous.pr) == (binding.repo, binding.pr), "pr_mismatch")
+        require(previous.main == binding.main, "main_moved")
+        require(previous.heads == binding.heads, "heads_mismatch")
+        require((previous.tree, previous.squash_tree) == (binding.tree, binding.squash_tree), "tree_mismatch")
+        require(previous.evidence == binding.evidence, "evidence_mismatch")
+
+    def phase(self):
+        if self.record is None:
+            return "new"
+        phase = self.record.get("phase")
+        require(phase in ("new", "dispatching", "gating", "commenting", "commented", "merging", "complete")
+                and isinstance(self.record.get("dispatch"), str)
+                and re.fullmatch(r"[a-f0-9]{32}", self.record["dispatch"]), "invalid_ship_state")
+        return phase
+
+    def ensure_run(self, binding):
+        phase = self.record.get("phase")
+        if phase == "new":
+            self.hosted.status(self.task.head, "pending", "merge_gate_pending")
+            # Persist the intent before dispatch so an ambiguous request cannot
+            # cause a second dispatch.
+            self.save(phase="dispatching")
+            run_id = self.hosted.dispatch(binding.main, binding.heads)
+            self.claim_run(run_id, binding)
+            self.save(phase="gating", run_id=run_id)
+        if phase == "dispatching":
+            self.save(phase="gating", run_id=self.find_dispatched_run(binding))
+        return self.verify_run(binding)
+
+    def claim_run(self, run_id, binding):
+        path = self.directory / f"run-{run_id}.json"
+        require(not os.path.lexists(path), "run_id_reused")
+        save_file(path, accept_core._canonical_json_bytes(self.run_record(run_id, binding)))
+
+    def run_record(self, run_id, binding):
+        return dict(run_id=run_id, dispatch=self.record["dispatch"], binding=asdict(binding))
+
+    def verify_run(self, binding):
+        run_id = self.record.get("run_id")
+        reason = "run_binding_mismatch"
+        require(type(run_id) is int and run_id > 0, reason)
+        path = self.directory / f"run-{run_id}.json"
+        require(read_json(path, reason) == self.run_record(run_id, binding), reason)
+        return run_id
+
+    def find_dispatched_run(self, binding):
+        """Recover a received ID if interrupted between the two durable writes."""
+        matches = []
+        for path in self.directory.glob("run-*.json"):
+            match = re.fullmatch(r"run-([1-9][0-9]*)\.json", path.name)
+            if match:
+                run_id = int(match[1])
+                if read_json(path, "invalid_ship_state") == self.run_record(run_id, binding):
+                    matches.append(run_id)
+        require(len(matches) == 1, "dispatch_unconfirmed")
+        return matches[0]
+
+    def comment_body(self, lines):
+        marker = f"<!-- workro/ship {self.record['dispatch']} -->"
+        return "\n".join([marker, "", *("    " + line for line in lines), ""])
+
+    def verify_comment(self, lines):
+        endpoint = f"issues/{self.task.pr}/comments"
+        body = self.comment_body(lines)
+        page = 1
+        while True:
+            comments = self.hosted.api(f"{endpoint}?per_page=100&page={page}", reason="comment_unconfirmed")
+            require(isinstance(comments, list) and len(comments) <= 100, "comment_unconfirmed")
+            if any(comment.get("body") == body for comment in comments):
+                return
+            require(len(comments) == 100, "comment_unconfirmed")
+            page += 1
+
+    def comment(self, lines):
+        if self.record["phase"] == "commenting":
+            # A prior POST can have succeeded before its result was saved.
+            self.verify_comment(lines)
+        else:
+            endpoint = f"issues/{self.task.pr}/comments"
+            body = self.comment_body(lines)
+            self.save(phase="commenting")
+            comment = self.hosted.api(endpoint, {"body": body}, reason="comment_unconfirmed")
+            require(comment.get("body") == body, "comment_unconfirmed")
+        self.save(phase="commented")
+
+    def complete(self, binding, run_id, lines, durations):
+        require(isinstance(durations, list) and durations and all(
+            public_field(value, r"[\w .(),/+:-]+ [0-9]+s") for value in durations), "invalid_job_duration")
+        commit = self.hosted.verify_merge(self.task, binding.main, binding.squash_tree)
+        mail = "\n".join([f"gate_run={run_id}", f"merge_commit={commit}", f"tree={binding.squash_tree}",
+                          *lines, *(f"ubuntu_job={duration}" for duration in durations), ""])
+        save_file(self.path.with_suffix(".mail"), mail.encode("utf-8"))
+        if self.record["phase"] != "complete":
+            self.hosted.status(self.task.head, "success", "merged_with_expected_tree")
+            self.save(phase="complete")
+        return mail
+
+
+def wait_for(probe, deadline, interval, reason):
+    while True:
+        result = probe()
+        if result:
+            return result
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, reason)
+        time.sleep(min(interval, remaining))
+
+
+def validate_tasks(repo, snapshot, tasks):
+    return [coverage(repo, task, snapshot.diff(task)) for task in tasks]
+
+
+def binding_for(hosted, snapshot, main, tasks, lines):
+    target = tasks[-1]
+    heads = [task.head for task in tasks]
+    first, script_tree = snapshot.trees(main, [target.head, *heads[:-1]])
+    tree = snapshot.trees(main, heads)[1] if len(heads) > 1 else first
+    require(tree == script_tree, "batch_order_tree_mismatch")
+    evidence = accept_core._canonical_sha256([
+        dict(pr=task.pr, head=task.head, base=task.base_sha, risk=task.risk,
+             covered=scope, allowed_files=sorted(set(task.allowed_files))) for task, scope in zip(tasks, lines)
+    ])
+    return GateBinding(hosted.repo.lower(), target.pr, main, heads, tree, first, evidence)
+
+
+def prepare(hosted, journal, engine, scratch, main, tasks):
+    phase = journal.phase()
+    recovering = phase in ("merging", "complete")
+    basis = GateBinding.parse(journal.record).main if recovering else main
+    if not recovering:
+        if journal.record:
+            require(GateBinding.parse(journal.record).main == main, "main_moved")
+        hosted.check_open(tasks)
+    snapshot = Snapshot(engine, scratch, basis, tasks)
+    snapshot.check_ancestry(basis, tasks)
+    lines = validate_tasks(hosted.repo, snapshot, tasks)
+    binding = binding_for(hosted, snapshot, basis, tasks, lines)
+    if journal.record:
+        journal.match(binding)
+    if not recovering:
+        require(hosted.main_sha() == main, "main_moved")
+    return snapshot, binding, lines
+
+
+def check_gate(hosted, binding, run_id, deadline, interval):
+    wait_for(lambda: hosted.gate_green(run_id, binding.main), deadline, interval, "gate_timeout")
+    hosted.check_tree(run_id, binding.tree)
+
+
+def check_only(journal, binding, hosted, tasks, lines, deadline, interval):
+    task = tasks[-1]
+    phase = journal.phase()
+    if phase in ("merging", "complete"):
+        run_id = journal.verify_run(binding)
+        if phase == "merging":
+            require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
+        hosted.verify_merge(task, binding.main, binding.squash_tree)
+        return "already_merged\n"
+    if phase != "new":
+        run_id = journal.find_dispatched_run(binding) if phase == "dispatching" else journal.verify_run(binding)
+        check_gate(hosted, binding, run_id, deadline, interval)
+    wait_for(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
+    if phase == "commenting":
+        journal.verify_comment(lines[-1])
+    hosted.check_open(tasks)
+    require(hosted.main_sha() == binding.main, "main_moved")
+    return "would_merge\n"
+
+
+def operate(journal, binding, hosted, snapshot, engine, tasks, lines, deadline, interval, lock_fds):
+    task = tasks[-1]
+    journal.pin(binding)
+    phase = journal.record["phase"]
+    if phase in ("merging", "complete"):
+        run_id = journal.verify_run(binding)
+        if phase == "merging":
+            require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
+        return journal.complete(binding, run_id, lines[-1], journal.record["durations"])
+
+    run_id = journal.ensure_run(binding)
+    check_gate(hosted, binding, run_id, deadline, interval)
+    durations = wait_for(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
+    if journal.record["phase"] != "commented":
+        journal.comment(lines[-1])
+    # Review decisions and queued heads can change while the gate is running.
+    hosted.check_open(tasks)
+    require(validate_tasks(hosted.repo, snapshot, tasks) == lines, "evidence_mismatch")
+    require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
+    durations = hosted.checks(task)
+    require(durations, "required_checks_changed")
+    hosted.pull(task)
+    require(hosted.main_sha() == binding.main, "main_moved")
+    journal.save(phase="merging", durations=durations)
+    env = dict(hosted.env, WORKRO_OPS_ENGINE=engine, WORKRO_OPS_REPO=hosted.repo)
+    command([str(ROOT / "scripts/ops/merge-pr.sh"), str(task.pr), task.head, "--run", str(run_id),
+             *binding.heads[:-1]], "merge_failed", env=env, timeout=600, pass_fds=lock_fds)
+    return journal.complete(binding, run_id, lines[-1], durations)
+
+
+@contextmanager
+def ship_lock(directory, main, *, readonly):
+    if not readonly:
+        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    # The repo lock also covers transitions to a new main and run ID ownership.
+    fds = []
+    try:
+        for name in ("repo.lock", f"main-{main}.lock"):
+            flags = os.O_RDONLY if readonly else os.O_RDWR | os.O_CREAT
+            try:
+                fd = os.open(directory / name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            except FileNotFoundError:
+                if readonly:
+                    continue
+                raise
+            fds.append(fd)
+            require(stat.S_ISREG(os.fstat(fd).st_mode), "invalid_ship_state")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield tuple(fds)
+    except BlockingIOError:
+        raise Refused("ship_busy") from None
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        description="Ship one reviewed PR using a recorded hosted merge gate.",
+        epilog="The deploy gate accepts any one configured review context and does not apply risk tiers. "
+               "It keeps 88/review as a permanent manual key. workro-ship enforces 88/blind for high risk.")
+    parser.add_argument("--repo", required=True, metavar="OWNER/REPO")
+    parser.add_argument("--engine", default=os.environ.get("WORKRO_OPS_ENGINE", str(ROOT)), help="trusted Git checkout")
+    parser.add_argument("--state-dir", default=str(Path.home() / ".local/state/workro-ship"),
+                        help="shared ship state directory for all invocations on this machine")
+    parser.add_argument("--pr", required=True, type=int)
+    parser.add_argument("--head", required=True)
+    parser.add_argument("--base-sha", help="task base, also accepted from a Base line in --task-file")
+    parser.add_argument("--risk", required=True, choices=("small", "normal", "high"))
+    parser.add_argument("--engine-state-dir", required=True, help="engine run's ledger and evidence directory")
+    parser.add_argument("--verdict", action="append", required=True, help="verdict path relative to the engine state directory")
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--allowed-file", action="append", help="allowed path or pattern (repeatable)")
+    scope.add_argument("--task-file", type=Path, help="task text with one comma-separated Allowed files line")
+    parser.add_argument("--queued", action="append", default=[], type=Path, metavar="JSON",
+                        help="ordered queued PR specifications with pr, head, base_sha, risk, engine_state_dir, "
+                             "verdicts, and either allowed_files or task_file")
+    parser.add_argument("--timeout", type=float, default=3600, help="seconds to wait for gate and checks")
+    parser.add_argument("--poll-interval", type=float, default=10, help="seconds between polls")
+    parser.add_argument("--check-only", action="store_true",
+                        help="read-only preflight, including any recorded gate and current required checks")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        require(REPO.fullmatch(args.repo) and ".." not in args.repo, "invalid_repo")
+        require(math.isfinite(args.timeout) and args.timeout > 0 and math.isfinite(args.poll_interval)
+                and args.poll_interval >= 0, "invalid_timeout")
+        engine = os.path.realpath(args.engine)
+        require(Path(engine).is_dir(), "invalid_checkout")
+        state = Path(resolve_state_dir(args.state_dir))
+        target = Task.parse(dict(pr=args.pr, head=args.head, base_sha=args.base_sha, risk=args.risk,
+                                 allowed_files=args.allowed_file, task_file=str(args.task_file) if args.task_file else None,
+                                 engine_state_dir=args.engine_state_dir, verdicts=args.verdict), Path.cwd())
+        queue = [path.absolute() for path in args.queued]
+        tasks = [*(Task.parse(read_json(path, "invalid_queue"), path.parent) for path in queue), target]
+        require(len({task.head for task in tasks}) == len({task.pr for task in tasks}) == len(tasks), "duplicate_queued_head")
+        hosted = Hosted(args.repo)
+        main_sha = hosted.main_sha()
+        directory = state / accept_core._canonical_sha256(args.repo.lower())
+        require(not directory.is_symlink(), "invalid_ship_state")
+        journal = Journal(directory, target, hosted)
+        if journal.record is None:
+            with tempfile.TemporaryDirectory() as scratch:
+                prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks)
+        with ship_lock(directory, main_sha, readonly=args.check_only) as lock_fds:
+            # Reopen state under lock to observe dispatches made during preflight.
+            journal = Journal(directory, target, hosted)
+            try:
+                deadline = time.monotonic() + args.timeout
+                with tempfile.TemporaryDirectory() as scratch:
+                    snapshot, binding, lines = prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks)
+                    if args.check_only:
+                        mail = check_only(journal, binding, hosted, tasks, lines, deadline, args.poll_interval)
+                    else:
+                        mail = operate(journal, binding, hosted, snapshot, engine, tasks, lines, deadline,
+                                       args.poll_interval, lock_fds)
+            except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, KeyboardInterrupt) as exc:
+                if not args.check_only and journal.record is not None:
+                    reason = exc.args[0] if isinstance(exc, Refused) else "ship_interrupted" if isinstance(exc, KeyboardInterrupt) else "ship_unverified"
+                    try:
+                        hosted.status(target.head, "failure", reason)
+                    except (Refused, KeyError, TypeError, AttributeError):
+                        print("workro-ship: failure_status_unconfirmed", file=sys.stderr)
+                raise
+        print(mail, end="")
+        return 0
+    except Refused as exc:
+        print(f"workro-ship: {exc}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("workro-ship: ship_interrupted", file=sys.stderr)
+        return 130
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+        print("workro-ship: ship_unverified", file=sys.stderr)
+    return 1

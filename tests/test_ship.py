@@ -1,0 +1,536 @@
+"""Exercise the ship command with synthetic engine evidence and stubbed processes."""
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from workro import accept_core, accept_store
+from workro.ledger import Ledger
+
+
+ROOT = Path(__file__).resolve().parents[1]
+COMMAND = ROOT / "bin/workro-ship"
+REPO = "example/project"
+BASE, HEAD, MAIN, QUEUED, OTHER = (digit * 40 for digit in "abcde")
+TREE, BATCH, SQUASH, INTERMEDIATE = (digit * 40 for digit in "1234")
+DIFF = b"synthetic patch\n"
+DIGEST = hashlib.sha256(DIFF).hexdigest()
+CHANGE = "src/item.py"
+RUN = 721
+
+
+class Interrupted(BaseException):
+    """Simulate process loss, bypassing normal error handling."""
+
+
+class ShipTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name))
+        self.engine = self.root / "checkout"
+        self.engine.mkdir()
+        self.state = self.root / "ship"
+        self.task = self.evidence(7, HEAD, "high")
+        self.queued = self.evidence(6, QUEUED, "normal")
+        self.prs = {7: HEAD, 6: QUEUED}
+        self.main = MAIN
+        self.blind = "success"
+        self.paths = [CHANGE]
+        self.run = {"id": RUN, "head_sha": MAIN, "head_branch": "main", "run_attempt": 1,
+                    "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO},
+                    "path": ".github/workflows/merge-gate.yml", "event": "workflow_dispatch",
+                    "status": "completed", "conclusion": "success"}
+        self.checks = [{"__typename": "CheckRun", "name": f"test (ubuntu-latest, py{minor})",
+                        "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True,
+                        "startedAt": "2025-01-01T00:00:00Z", "completedAt": f"2025-01-01T00:00:{seconds}Z"}
+                       for minor, seconds in (("3.9", 17), ("3.12", 23))]
+        self.gate_tree = self.merged_tree = TREE
+        self.parent = MAIN
+        self.merged = False
+        self.merge_result = "merged"
+        self.stop_at = None
+        self.on_comment = None
+        self.automatic_merge = False
+        self.gate_reads = self.check_reads = 0
+        self.calls = []
+        self.comments = []
+        self.statuses = []
+        self.dispatches = []
+        self.merges = []
+
+    def evidence(self, pr, head, risk):
+        directory = self.root / f"evidence-{pr}"
+        ledger = Ledger(str(directory))
+        binding = dict(repo=REPO, commit=BASE, sha=head, diff_sha256=DIGEST, risk=risk)
+        ledger.append(dict(binding, type="accept", node="writer", node_type="implement",
+                           status="accepted", family="openai", model="gpt-synthetic"))
+        verdicts = []
+        for family, model in [("anthropic", "claude-synthetic"), ("google", "gemini-synthetic")]:
+            node = f"review-{family}"
+            report = f"{node}.json"
+            verdict = dict(repo=REPO, base=BASE, tip=head, diff_sha256=DIGEST, verdict="approve")
+            (directory / report).write_text(json.dumps(verdict), encoding="utf-8")
+            digest = accept_core._canonical_sha256(verdict)
+            self.assertIsNone(accept_store._store_accepted_review_record(
+                ledger, node=node, session=node, repo=REPO, base_sha=BASE, tip_sha=head,
+                diff_sha256=DIGEST, verdict_doc=verdict, verdict_sha256=digest,
+                audit_sha256="f" * 64, served_family=family, served_model=model))
+            ledger.append(dict(type="receipt", node_type="review", node=node, status="completed", report_path=report))
+            ledger.append(dict(binding, type="accept", node_type="review", node=node, status="accepted",
+                               family=family, model=model, sample_ref=f"verdict:{digest}"))
+            verdicts.append(report)
+            if risk == "normal":
+                break
+        return dict(pr=pr, head=head, base_sha=BASE, risk=risk, allowed_files=[CHANGE],
+                    engine_state_dir=str(directory), verdicts=verdicts)
+
+    def invoke(self, *, queue=False, task_file=False, check_only=False):
+        task = self.task
+        args = [str(COMMAND), "--repo", REPO, "--engine", str(self.engine), "--state-dir", str(self.state),
+                "--pr", str(task["pr"]), "--head", task["head"], "--risk", task["risk"],
+                "--engine-state-dir", task["engine_state_dir"], "--poll-interval", "0", "--timeout", "1"]
+        if check_only:
+            args.append("--check-only")
+        if task_file:
+            path = self.root / "task.txt"
+            path.write_text(f"Goal: update the item\nBase: {BASE}\nAllowed files: {CHANGE}\n", encoding="utf-8")
+            args.extend(["--task-file", str(path)])
+        else:
+            args.extend(["--base-sha", task["base_sha"]])
+            for allowed in task["allowed_files"]:
+                args.extend(["--allowed-file", allowed])
+        for report in task["verdicts"]:
+            args.extend(["--verdict", report])
+        if queue:
+            path = self.root / "queued.json"
+            path.write_text(json.dumps(self.queued), encoding="utf-8")
+            args.extend(["--queued", str(path)])
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, "argv", args), patch.object(sys, "path", list(sys.path)), \
+                patch.object(subprocess, "run", self.fake_run), redirect_stdout(stdout), redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as result:
+                runpy.run_path(str(COMMAND), run_name="__main__")
+        return subprocess.CompletedProcess(args, result.exception.code, stdout.getvalue(), stderr.getvalue())
+
+    def fake_run(self, argv, **kwargs):
+        cmd, *args = map(str, argv)
+        if cmd == "git":
+            if "--is-ancestor" in args:
+                return subprocess.CompletedProcess(argv, int(args[-2] != BASE), b"", b"")
+            data = self.git(args)
+        elif cmd == "gh":
+            data = self.gh(args, kwargs.get("input"))
+        else:
+            self.assertEqual(Path(cmd), ROOT / "scripts/ops/merge-pr.sh")
+            self.assertEqual(kwargs["env"]["WORKRO_OPS_REPO"], REPO)
+            self.assertEqual(kwargs["env"]["WORKRO_OPS_ENGINE"], str(self.engine))
+            self.merges.append(args)
+            self.calls.append("merge")
+            self.interrupt("merge")
+            self.merged = self.merge_result == "merged"
+            if self.merged:
+                self.main = SQUASH
+            self.interrupt("after_merge")
+            return subprocess.CompletedProcess(argv, int(self.merge_result == "failed"), b"", b"")
+        if not isinstance(data, bytes):
+            data = json.dumps(data).encode()
+        return subprocess.CompletedProcess(argv, 0, data, b"")
+
+    def interrupt(self, point):
+        if self.stop_at == point:
+            self.stop_at = None
+            raise Interrupted()
+
+    def git(self, args):
+        self.assertEqual(args[:2], ["-C", str(self.engine)])
+        args = args[2:]
+        while args[0] == "-c":
+            args = args[2:]
+        if args[0] == "rev-parse":
+            return str(self.engine / "objects").encode()
+        if args[0] == "fetch":
+            return b""
+        if args[0] == "diff":
+            self.assertIn(f"{BASE}..{args[-1].split('..')[-1]}", args)
+            if "--name-only" in args:
+                self.assertIn("-z", args)
+                self.assertIn("--no-renames", args)
+                return b"".join(path.encode() + b"\0" for path in self.paths)
+            self.assertIn("--no-ext-diff", args)
+            return DIFF
+        if args[0] == "merge-tree":
+            return (BATCH if args[-2] == INTERMEDIATE else TREE).encode()
+        if args[0] == "commit-tree":
+            return INTERMEDIATE.encode()
+        self.fail(f"unexpected git command {args}")
+
+    def gh(self, args, payload):
+        if args[:2] == ["run", "download"]:
+            self.assertEqual(args[2], str(RUN))
+            self.assertEqual(args[args.index("-n") + 1], "merge-gate-record")
+            (Path(args[args.index("-D") + 1]) / "merge-gate-record").write_text(
+                f"{self.gate_tree}\n7 passed in 1.00s\n3 passed in 2.00s\nleak=0\nsuite_seconds=3\n", encoding="utf-8")
+            return b""
+        self.assertEqual(args[0], "api")
+        data = json.loads(payload) if payload else {}
+        if args[1] == "graphql":
+            if "pr" in data["variables"]:
+                self.assertEqual(data["variables"]["pr"], 7)
+                pull = {"id": "node-7", "headRefOid": self.prs[7], "isInMergeQueue": False,
+                        "isMergeQueueEnabled": self.automatic_merge, "autoMergeRequest": None}
+                return {"data": {"repository": {"pullRequest": pull}}}
+            self.check_reads += 1
+            self.assertIn("isRequired(pullRequestId:", data["query"])
+            self.assertEqual(data["variables"], {"prId": "node-7", "after": None})
+            contexts = {"nodes": self.checks, "pageInfo": {"hasNextPage": False}}
+            commit = {"oid": HEAD, "statusCheckRollup": {"contexts": contexts}}
+            pr = {"headRefOid": HEAD, "commits": {"nodes": [{"commit": commit}]}}
+            return {"data": {"node": pr}}
+        prefix = f"repos/{REPO}/"
+        self.assertTrue(args[1].startswith(prefix))
+        endpoint = args[1][len(prefix):].split("?")[0]
+        if endpoint == "git/ref/heads/main":
+            return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": self.main}}
+        if endpoint.startswith("pulls/"):
+            pr = int(endpoint.split("/")[1])
+            merged = self.merged and pr == 7
+            if merged:
+                self.calls.append("MERGED")
+            return {"number": pr, "base": {"ref": "main", "repo": {"full_name": REPO}},
+                    "head": {"sha": self.prs[pr]}, "merged": merged, "merge_commit_sha": SQUASH if merged else None,
+                    "state": "closed" if merged or not self.prs[pr] else "open"}
+        if endpoint == f"commits/{HEAD}/status":
+            return {"sha": HEAD, "statuses": [{"context": "88/blind", "state": self.blind}]}
+        if endpoint.startswith("statuses/"):
+            self.assertEqual(endpoint.split("/")[1], self.task["head"])
+            self.assertEqual(data["context"], "workro/ship")
+            self.statuses.append(data)
+            self.calls.append(data["state"])
+            self.interrupt(data["state"])
+            return data
+        if endpoint == "actions/workflows/merge-gate.yml/dispatches":
+            self.assertIs(data["return_run_details"], True)
+            self.assertEqual(data["ref"], "main")
+            self.dispatches.append(data["inputs"])
+            self.calls.append("dispatch")
+            self.interrupt("dispatch")
+            return {"workflow_run_id": RUN}
+        if endpoint == f"actions/runs/{RUN}":
+            self.gate_reads += 1
+            self.interrupt("gate")
+            return self.run
+        if endpoint == "issues/7/comments":
+            if not data:
+                return self.comments
+            self.comments.append(data)
+            self.calls.append("comment")
+            if self.on_comment:
+                self.on_comment()
+            self.interrupt("comment")
+            return {"id": 25, **data}
+        if endpoint == f"git/commits/{SQUASH}":
+            self.calls.append("tree")
+            return {"sha": SQUASH, "parents": [{"sha": self.parent}], "tree": {"sha": self.merged_tree}}
+        self.fail(f"unexpected gh command {args}")
+
+    def change_verdict(self, task, **changes):
+        path = Path(task["engine_state_dir"]) / task["verdicts"][0]
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({**raw, **changes}), encoding="utf-8")
+
+    def refuse(self, reason, *, preflight=False, **options):
+        result = self.invoke(**options)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(reason, result.stderr)
+        self.assertNotIn("success", self.calls)
+        if preflight:
+            check = self.invoke(check_only=True, **options)
+            self.assertEqual((check.returncode, check.stderr), (result.returncode, result.stderr))
+            self.assertEqual(self.calls, [])
+            self.assertFalse(self.state.exists())
+        else:
+            self.assertEqual(self.statuses[-1]["state"], "failure")
+            self.assertIn(reason, self.statuses[-1]["description"])
+
+    def success(self, **options):
+        result = self.invoke(**options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def interrupt_at(self, point):
+        self.stop_at = point
+        with self.assertRaises(Interrupted):
+            self.invoke()
+        self.assertNotIn("success", self.calls)
+
+    def test_s1_stale_tip(self):
+        self.change_verdict(self.task, tip=OTHER)
+        self.refuse("verdict_tip_mismatch", preflight=True)
+
+    def test_s1_stale_base(self):
+        self.change_verdict(self.task, base=OTHER)
+        self.refuse("verdict_base_mismatch", preflight=True)
+
+    def test_s1_diff(self):
+        self.change_verdict(self.task, diff_sha256="a" * 64)
+        self.refuse("diff_hash_mismatch", preflight=True)
+
+    def test_s1_reject(self):
+        self.change_verdict(self.task, verdict="reject")
+        self.refuse("verdict_not_approve", preflight=True)
+
+    def test_s1_high_requires_two_families(self):
+        self.task["verdicts"].pop()
+        self.refuse("insufficient_families", preflight=True)
+
+    def test_s1_repeated_review_does_not_supply_a_family(self):
+        self.task["verdicts"][1] = self.task["verdicts"][0]
+        self.refuse("insufficient_families", preflight=True)
+
+    def test_s1_writer_family_is_excluded(self):
+        ledger = Ledger(self.task["engine_state_dir"])
+        ledger.append({**ledger.read_events()[0], "family": "google", "model": "gemini-synthetic"})
+        self.refuse("insufficient_families", preflight=True)
+
+    def test_s1_revoked_ledger_accept(self):
+        ledger = Ledger(self.task["engine_state_dir"])
+        ledger.append({**ledger.read_events()[-1], "type": "reject", "status": "rejected"})
+        self.refuse("review_proof_mismatch", preflight=True)
+
+    def test_s1_files(self):
+        self.paths.append("src/other.py")
+        self.refuse("out_of_scope_file", preflight=True)
+
+    def test_s1_blind(self):
+        self.blind = "failure"
+        self.refuse("blind_not_success", preflight=True)
+
+    def test_s1_head_moved(self):
+        self.prs[7] = OTHER
+        self.refuse("pr_head_mismatch", preflight=True)
+
+    def test_s1_queued_closed_or_stale(self):
+        for head in (None, OTHER):
+            with self.subTest(head=head):
+                self.prs[6] = head
+                self.refuse("queued_head_not_open", preflight=True, queue=True)
+
+    def test_s1_queued_own_verdict(self):
+        self.change_verdict(self.queued, tip=HEAD)
+        self.refuse("verdict_tip_mismatch", preflight=True, queue=True)
+
+    def test_s2_resume_after_dispatch(self):
+        self.interrupt_at("gate")
+        self.success()
+        self.assertEqual(len(self.dispatches), 1)
+        self.assertEqual(self.merges, [["7", HEAD, "--run", str(RUN)]])
+
+    def test_s2_ambiguous_dispatch_does_not_redispatch(self):
+        self.interrupt_at("dispatch")
+        self.refuse("dispatch_unconfirmed")
+        self.assertEqual(len(self.dispatches), 1)
+
+    def test_s2_resume_from_durable_dispatch_receipt(self):
+        from workro.ship import Journal
+
+        save = Journal.save
+
+        def interrupted_after_receipt(journal, **values):
+            if values.get("phase") == "gating":
+                raise Interrupted()
+            save(journal, **values)
+
+        with patch.object(Journal, "save", interrupted_after_receipt), self.assertRaises(Interrupted):
+            self.invoke()
+        self.success()
+        self.assertEqual(len(self.dispatches), 1)
+        self.assertEqual(len(self.merges), 1)
+
+    def test_s2_recorded_main(self):
+        self.interrupt_at("gate")
+        self.main = OTHER
+        self.refuse("main_moved")
+        self.assertEqual(len(self.dispatches), 1)
+
+    def test_s2_recorded_heads(self):
+        self.interrupt_at("gate")
+        self.refuse("heads_mismatch", queue=True)
+        self.assertEqual(len(self.dispatches), 1)
+
+    def corrupt_record(self, field, value):
+        self.interrupt_at("gate")
+        path, = self.state.rglob(f"ship-{HEAD}.json")
+        record = json.loads(path.read_text(encoding="utf-8"))
+        target = record if field == "run_id" else record["binding"]
+        target[field] = value
+        path.write_text(json.dumps(record), encoding="utf-8")
+
+    def test_s2_recorded_tree(self):
+        self.corrupt_record("tree", OTHER)
+        self.refuse("tree_mismatch")
+        self.assertEqual(len(self.dispatches), 1)
+        self.assertEqual(self.merges, [])
+
+    def test_s2_recorded_pr(self):
+        self.corrupt_record("pr", 9)
+        self.refuse("pr_mismatch")
+        self.assertEqual(self.merges, [])
+
+    def test_s2_recorded_run_id(self):
+        self.corrupt_record("run_id", 722)
+        self.refuse("run_binding_mismatch")
+        self.assertEqual(self.merges, [])
+
+    def test_s2_other_pr_dispatch_id_replayed(self):
+        self.interrupt_at("gate")
+        self.task = self.evidence(8, OTHER, "normal")
+        self.prs[8] = OTHER
+        self.refuse("run_id_reused")
+        self.assertEqual(self.merges, [])
+
+    def test_s2_hosted_run_wrong_main(self):
+        self.run["head_sha"] = OTHER
+        self.refuse("run_binding_mismatch")
+        self.assertEqual(self.merges, [])
+
+    def test_s2_hosted_tree_mismatch(self):
+        self.gate_tree = OTHER
+        self.refuse("gate_tree_mismatch")
+        self.assertEqual(self.merges, [])
+
+    def test_s3_red_gate(self):
+        self.run["conclusion"] = "failure"
+        self.refuse("gate_failed")
+        self.assertEqual(self.merges, [])
+
+    def test_s3_red_required_check(self):
+        self.checks[1]["conclusion"] = "FAILURE"
+        self.refuse("required_check_failed")
+        self.assertEqual(self.merges, [])
+
+    def test_s3_automatic_merge_is_refused(self):
+        self.automatic_merge = True
+        check = self.invoke(check_only=True)
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("automatic_merge_enabled", check.stderr)
+        self.assertEqual(self.calls, [])
+        self.refuse("automatic_merge_enabled")
+        self.assertEqual(self.merges, [])
+
+    def test_s3_ship_status_cannot_be_a_prerequisite(self):
+        self.checks.append({"__typename": "StatusContext", "context": "workro/ship",
+                            "isRequired": True, "state": "PENDING"})
+        self.refuse("ship_status_required_before_merge")
+        self.assertEqual(self.merges, [])
+
+    def test_s4_order_and_exactly_once(self):
+        self.gate_tree = BATCH
+        self.success(queue=True)
+        self.assertEqual(self.dispatches, [{"base_sha": MAIN, "head_shas": f"{QUEUED} {HEAD}"}])
+        self.assertEqual(self.merges, [["7", HEAD, "--run", str(RUN), QUEUED]])
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("model=gemini-synthetic", self.comments[0]["body"])
+        self.assertEqual(self.calls, ["pending", "dispatch", "comment", "merge", "MERGED", "tree", "success"])
+
+    def test_s5_mail(self):
+        mail = self.success(task_file=True)
+        for text in (f"gate_run={RUN}", f"merge_commit={SQUASH}", f"tree={TREE}",
+                     "test (ubuntu-latest, py3.9) 17s", "test (ubuntu-latest, py3.12) 23s"):
+            self.assertIn(text, mail)
+        for family, model in (("anthropic", "claude-synthetic"), ("google", "gemini-synthetic")):
+            line = f"family={family} range={BASE}..{HEAD} diff={DIGEST} verdict=review-{family}.json model={model}"
+            self.assertIn(line, mail)
+            self.assertIn(line, self.comments[0]["body"])
+        path, = self.state.rglob("*.mail")
+        self.assertEqual(path.read_text(encoding="utf-8"), mail)
+        self.assertNotIn(str(self.root), mail)
+
+    def test_s6_failed_merge(self):
+        self.merge_result = "failed"
+        self.refuse("merge_failed")
+
+    def test_s6_open_after_merge(self):
+        self.merge_result = "open"
+        self.refuse("merge_unverified")
+
+    def test_s6_wrong_merge_tree(self):
+        self.merged_tree = OTHER
+        self.refuse("merge_tree_mismatch")
+
+    def test_s6_wrong_merge_parent(self):
+        self.parent = OTHER
+        self.refuse("merge_parent_mismatch")
+
+    def test_s6_interrupted_after_pending_with_closed_pr(self):
+        self.interrupt_at("gate")
+        self.prs[7] = None
+        self.refuse("pr_not_open")
+        self.assertEqual(self.merges, [])
+
+    def test_s6_interrupted_after_comment(self):
+        self.interrupt_at("comment")
+        self.success()
+        self.assertEqual(len(self.comments), 1)
+        self.assertEqual(len(self.dispatches), 1)
+
+    def test_s6_interrupted_merge_still_open(self):
+        self.interrupt_at("merge")
+        self.refuse("merge_unverified")
+        self.assertEqual(len(self.merges), 1)
+
+    def test_s6_interrupted_after_merge(self):
+        self.interrupt_at("after_merge")
+        mail = self.success()
+        self.assertEqual(mail, self.success())
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.calls.count("success"), 1)
+
+    def test_s7_main_moves(self):
+        self.on_comment = lambda: setattr(self, "main", OTHER)
+        self.refuse("main_moved")
+        self.assertEqual(self.merges, [])
+
+    def test_s7_head_moves(self):
+        self.on_comment = lambda: self.prs.update({7: OTHER})
+        self.refuse("pr_head_mismatch")
+        self.assertEqual(self.merges, [])
+
+    def test_s7_concurrent_invocation(self):
+        def contender():
+            result = self.invoke()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("ship_busy", result.stderr)
+
+        self.on_comment = contender
+        self.success()
+        self.assertEqual(len(self.dispatches), 1)
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.calls.count("failure"), 0)
+
+    def test_s8_check_only_would_merge(self):
+        self.assertEqual(self.success(check_only=True), "would_merge\n")
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.state.exists())
+
+    def test_s8_check_only_checks_recorded_gate(self):
+        self.interrupt_at("gate")
+        calls = self.calls[:]
+        before = {path: path.read_bytes() for path in self.state.rglob("*") if path.is_file()}
+        self.assertEqual(self.success(check_only=True), "would_merge\n")
+        self.gate_tree = OTHER
+        result = self.invoke(check_only=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("gate_tree_mismatch", result.stderr)
+        self.assertEqual(self.calls, calls)
+        self.assertEqual({path: path.read_bytes() for path in self.state.rglob("*") if path.is_file()}, before)
