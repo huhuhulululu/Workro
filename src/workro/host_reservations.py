@@ -186,7 +186,12 @@ def _close_reservation_terminal(
         remote_cmd = 'PATH="$PATH:$HOME/.local/bin" ' + shlex.join(base_argv)
         argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, remote_cmd]
     env = _scrubbed_orca_env()
-    result = _run_orca_json(argv, runner=runner, env=env, timeout_s=timeout_s)
+    doc = _run_orca_doc(argv, runner=runner, env=env, timeout_s=timeout_s)
+    if host == "local" and worker_exited and _is_stale_terminal_reply(doc):
+        # The caller confirmed via worker-show that this exact dispatch/terminal exited; Orca now reports
+        # the handle no longer exists, so there is no terminal left to close.
+        return True
+    result = doc.get("result") if isinstance(doc, dict) and doc.get("ok") is True else None
     close = result.get("close") if isinstance(result, dict) else None
     return isinstance(close, dict) and close.get("handle") == terminal_handle and (
         close.get("ptyKilled") is True
@@ -195,7 +200,20 @@ def _close_reservation_terminal(
     )
 
 
+def _is_stale_terminal_reply(doc: Any) -> bool:
+    if not isinstance(doc, dict) or doc.get("ok") is not False:
+        return False
+    error = doc.get("error")
+    return isinstance(error, dict) and error.get("code") == "terminal_handle_stale"
+
+
 def _run_orca_json(argv, *, runner, env, timeout_s):
+    doc = _run_orca_doc(argv, runner=runner, env=env, timeout_s=timeout_s)
+    return doc.get("result") if isinstance(doc, dict) and doc.get("ok") is True else None
+
+
+def _run_orca_doc(argv, *, runner, env, timeout_s):
+    """Run an Orca command; return its parsed JSON document only when rc is 0, else None."""
     try:
         if runner is not None:
             raw = runner(argv, cwd=None, env=env, timeout=timeout_s)
@@ -211,10 +229,9 @@ def _run_orca_json(argv, *, runner, env, timeout_s):
             rc, stdout = proc.returncode, proc.stdout.decode("utf-8", "replace")
         if not _is_strict_int(rc) or rc != 0 or not isinstance(stdout, str):
             return None
-        doc = json.loads(stdout, object_pairs_hook=unique_object)
+        return json.loads(stdout, object_pairs_hook=unique_object)
     except Exception:
         return None
-    return doc.get("result") if isinstance(doc, dict) and doc.get("ok") is True else None
 
 
 def _uses_local_worker_liveness(entry: Mapping[str, Any]) -> bool:
