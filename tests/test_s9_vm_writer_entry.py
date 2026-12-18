@@ -7,6 +7,7 @@ Synthetic fixtures only; no network calls, no real VMs, no credentials.
 from __future__ import annotations
 
 import base64
+import dataclasses
 import importlib.util
 import io
 import json
@@ -20,7 +21,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from workro import vm_adapter, vm_writer_cmd
+from tests import test_s9_vm_writer_shared as shared
+from workro import exec_local, remote_dispatch, vm_adapter, vm_writer_cmd
 from workro.lane_contract import Attempt
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -87,9 +89,7 @@ class ModelAndEffortAllowlistTests(unittest.TestCase):
             ("codex/gpt-6.3-astra", "high"),
         )
         for raw_model, expected in (
-            ("gpt-6.3-astra", "codex/gpt-6.3-astra"),
             ("codex/gpt-6.3-astra", "codex/gpt-6.3-astra"),
-            ("gpt-6.2-sol", "codex/gpt-6.2-sol"),
             ("codex/gpt-6.2-sol", "codex/gpt-6.2-sol"),
         ):
             for effort in ("low", "medium", "high", "xhigh"):
@@ -105,6 +105,9 @@ class ModelAndEffortAllowlistTests(unittest.TestCase):
             "   ",
             "gpt-5.4",
             "codex/gpt-5.4",
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            " codex/gpt-6.3-astra",
             "gpt-6.2-astra",
             "codex/gpt-6.2-astra",
             "claude-fable-5-2",
@@ -336,11 +339,11 @@ class WriterTimeoutAndOutputTests(unittest.TestCase):
         self.assertEqual(run_argv[run_argv.index("--timeout") + 1], "1800")
         lease_adapter.release(lease)
 
-        # VMWriterAdapter forwards the full dispatch timeout (>600s) when --writer-cmd is present,
+        # VMWriterAdapter forwards the dispatch timeout less the run overhead (>600s) when --writer-cmd is present,
         # and keeps the 600s cap when --writer-cmd is absent.
         calls_file.unlink()
         writer = vm_adapter.VMWriterAdapter(lease_adapter=vm_adapter.VMLeaseAdapter(config_dir=cfg_dir))
-        attempt_writer = Attempt("instabox-vm", "task-long", 1, self.base_sha, 1900.0, 100.0, "tok-long")
+        attempt_writer = Attempt("instabox-vm", "task-long", 1, self.base_sha, 1960.0, 100.0, "tok-long")
         writer.execute(
             attempt_writer,
             task={"task_text": "Edit", "verify_commands": []},
@@ -350,7 +353,7 @@ class WriterTimeoutAndOutputTests(unittest.TestCase):
             extra_run_args=["--tarball", "/tmp/a.tar", "--suite-cmd", "true", "--writer-cmd", "true"],
             now_fn=lambda: 100.0,
         )
-        attempt_plain = Attempt("instabox-vm", "task-plain", 1, self.base_sha, 1900.0, 100.0, "tok-plain")
+        attempt_plain = Attempt("instabox-vm", "task-plain", 1, self.base_sha, 1960.0, 100.0, "tok-plain")
         writer.execute(
             attempt_plain,
             task={"task_text": "Edit", "verify_commands": []},
@@ -528,6 +531,282 @@ class WriterTimeoutAndOutputTests(unittest.TestCase):
         self.assertTrue(doc_to["timed_out"])
         self.assertEqual(doc_to["stdout"], "")
         self.assertIn("job-kill", [a[2] for a in argvs_to])
+
+
+class PiWriterArgvTests(unittest.TestCase):
+    def test_exact_pi_argv_with_provider_model_effort_and_prompt_path(self) -> None:
+        self.assertEqual(
+            vm_writer_cmd.build_vm_writer_pi_argv("synthprov", "codex/gpt-6.2-sol", "medium"),
+            [
+                "pi", "-p", "--mode", "json", "--model", "synthprov/codex/gpt-6.2-sol", "--thinking", "medium",
+                "--tools", "read,grep,find,ls,edit,write", "-nc", "-ns", "--no-extensions", "--no-mcp", "--no-session",
+                "@../prompt.md", "按文件中的任务书完成，最后一条消息只写一行结果说明",
+            ],
+        )
+        default_argv = vm_writer_cmd.build_vm_writer_pi_argv("synthprov")
+        self.assertEqual(default_argv[5], "synthprov/codex/gpt-6.3-astra")
+        self.assertEqual(default_argv[7], "high")
+        cmd = vm_writer_cmd.build_vm_writer_pi_cmd("synthprov", "codex/gpt-6.3-astra", "xhigh")
+        self.assertEqual(shlex.split(cmd), vm_writer_cmd.build_vm_writer_pi_argv("synthprov", "codex/gpt-6.3-astra", "xhigh"))
+
+    def test_bad_provider_model_effort_or_prompt_path_refused(self) -> None:
+        for bad in ("", " synthprov", "-x", "a b", "a/b", "../p", "p;rm", "p$(x)", None, 7, "x" * 65):
+            with self.subTest(provider=bad):
+                with self.assertRaisesRegex(ValueError, "invalid_vm_writer_provider"):
+                    vm_writer_cmd.build_vm_writer_pi_argv(bad)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "unsupported_vm_writer_model"):
+            vm_writer_cmd.build_vm_writer_pi_argv("synthprov", "codex/gpt-5.4", "high")
+        with self.assertRaisesRegex(ValueError, "invalid_vm_writer_effort"):
+            vm_writer_cmd.build_vm_writer_pi_argv("synthprov", "codex/gpt-6.3-astra", "max")
+        for bad_path in ("", "-p", "a b", "../", "./x", "a//b", "x\n", "$(x)"):
+            with self.subTest(prompt_path=bad_path):
+                with self.assertRaisesRegex(ValueError, "invalid_vm_writer_prompt_path"):
+                    vm_writer_cmd.build_vm_writer_pi_argv("synthprov", prompt_path=bad_path)
+
+
+# ---------------------------------------------------------------------------------------------
+# Dispatch-level writer entry: remote_dispatch -> VMWriterAdapter -> keyless_entry run.
+# ---------------------------------------------------------------------------------------------
+
+_PROMPT_SENTINEL = "PROMPT_SENTINEL_S9VWC_4417"
+_ENTRY_SPEC = f"Bounded synthetic spec: make answer() return 42. {_PROMPT_SENTINEL}"
+
+# The pi stub committed in the throwaway repo: it checks its own argv shape, reads the task from the
+# prompt file named by @path, edits one file and prints the real git diff of the work tree.
+_PI_STUB = """#!/usr/bin/env python3
+import json, subprocess, sys
+from pathlib import Path
+EXPECTED = ["-p", "--mode", "json", "--model", "synthprov/codex/gpt-6.3-astra", "--thinking", "high",
+            "--tools", "read,grep,find,ls,edit,write", "-nc", "-ns", "--no-extensions", "--no-mcp", "--no-session"]
+args = sys.argv[1:]
+if args[:len(EXPECTED)] != EXPECTED or len(args) != len(EXPECTED) + 2:
+    sys.stderr.write("pi stub: unexpected argv\\n"); sys.exit(3)
+prompt_ref, instruction = args[-2:]
+if not prompt_ref.startswith("@") or instruction != "\\u6309\\u6587\\u4ef6\\u4e2d\\u7684\\u4efb\\u52a1\\u4e66\\u5b8c\\u6210\\uff0c\\u6700\\u540e\\u4e00\\u6761\\u6d88\\u606f\\u53ea\\u5199\\u4e00\\u884c\\u7ed3\\u679c\\u8bf4\\u660e":
+    sys.stderr.write("pi stub: unexpected prompt reference\\n"); sys.exit(4)
+prompt = Path(prompt_ref[1:]).read_text(encoding="utf-8")
+if "PROMPT_SENTINEL_S9VWC_4417" not in prompt:
+    sys.exit(5)
+app = Path("src/app.py")
+app.write_text(app.read_text(encoding="utf-8").replace("return 41", "return 42"), encoding="utf-8")
+diff = subprocess.run(["git", "diff"], stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
+sys.stdout.write(json.dumps({"type": "result", "patch": diff}) + "\\n")
+"""
+
+_CHECK_ANSWER = (
+    "from pathlib import Path\n"
+    "import sys\n"
+    "print('VERIFY_OUT_SENTINEL')\n"
+    "sys.exit(0 if 'return 42' in Path('src/app.py').read_text(encoding='utf-8') else 1)\n"
+)
+
+# Provider command in front of the local fake provider: the fake VM image has the committed pi
+# stub on PATH (the work tree's tools/ directory); everything else is the fake provider unchanged.
+_PROVIDER_FRONT = """#!{python}
+import os, sys
+real = {real!r}
+argv = sys.argv[1:]
+if len(argv) >= 2 and argv[1] == "job-start":
+    needle = "PATH=/usr/local/bin:"
+    if not any(needle in a for a in argv[2:]):
+        sys.exit(97)
+    argv = argv[:2] + [a.replace(needle, "PATH=tools:/usr/local/bin:") for a in argv[2:]]
+os.execv(real, [real] + argv)
+"""
+
+
+class _EntryDispatchBase(shared.VMWriterSharedTestBase):
+    def entry_record(self, **changes):
+        return dataclasses.replace(self.record(shared.VM), spec_text=_ENTRY_SPEC, **changes)
+
+
+class WriterDispatchRefusalTests(_EntryDispatchBase):
+    """A3 and the lane image/provider gates: refused before any spec, claim or acquire (no lease)."""
+
+    def test_a3_model_outside_allowlist_or_non_canonical_effort_refused_before_acquire(self) -> None:
+        for changes, reason in (
+            ({"model": "codex/gpt-5.4"}, "unsupported_vm_writer_model"),
+            ({"model": "gpt-6.3-astra"}, "unsupported_vm_writer_model"),
+            ({"model": "codex/gpt-6.2-astra"}, "unsupported_vm_writer_model"),
+            ({"effort": "max"}, "invalid_vm_writer_effort"),
+            ({"effort": "HIGH"}, "invalid_vm_writer_effort"),
+        ):
+            with self.subTest(changes=changes):
+                ledger = self.new_ledger()
+                res = self.run_lane(shared.VM, self.entry_record(**changes), ledger)
+                self.assert_clean_reject(ledger, res, reason)
+                self.assertNotIn("acquire", self.verbs())
+
+    def test_a3_launch_model_outside_allowlist_refused_before_acquire(self) -> None:
+        ledger = self.new_ledger()
+        with patch.object(remote_dispatch, "_launch_model_err", return_value=None):
+            res = self.run_lane(shared.VM, self.entry_record(launch_model="codex/gpt-5.4"), ledger)
+        self.assert_clean_reject(ledger, res, "unsupported_vm_writer_model")
+
+    def test_routed_second_model_and_effort_reach_the_writer_cmd(self) -> None:
+        ledger = self.new_ledger()
+        self.assert_ok(shared.VM, self.run_lane(shared.VM, self.entry_record(model="codex/gpt-6.2-sol", effort="medium"), ledger))
+        argv = next(c for c in self.vm_calls() if c["argv"][0] == "run")["argv"]
+        writer = shlex.split(argv[argv.index("--writer-cmd") + 1])
+        self.assertEqual(writer[writer.index("--model") + 1], "synthprov/codex/gpt-6.2-sol")
+        self.assertEqual(writer[writer.index("--thinking") + 1], "medium")
+
+    def _with_vm_lane(self, **lane_changes) -> None:
+        lane = dict(shared.VM_LANE)
+        for key, value in lane_changes.items():
+            if value is None:
+                lane.pop(key, None)
+            else:
+                lane[key] = value
+        (self.config_dir / "lanes.json").write_text(json.dumps(shared.vm_writer_lanes(lane)), encoding="utf-8")
+
+    def test_lane_without_valid_image_refused_before_acquire(self) -> None:
+        for image, reason in ((None, "missing_vm_image"), ("default", "invalid_vm_image"),
+                              ("--image=x", "invalid_vm_image"), ("template:a b", "invalid_vm_image")):
+            with self.subTest(image=image):
+                self._with_vm_lane(image=image)
+                ledger = self.new_ledger()
+                self.assert_clean_reject(ledger, self.run_lane(shared.VM, self.entry_record(), ledger), reason)
+        self._with_vm_lane(id="other-vm")
+        ledger = self.new_ledger()
+        self.assert_clean_reject(ledger, self.run_lane(shared.VM, self.entry_record(), ledger), "vm_writer_lane_not_configured")
+
+    def test_image_from_lane_is_passed_to_acquire(self) -> None:
+        ledger = self.new_ledger()
+        self.assert_ok(shared.VM, self.run_lane(shared.VM, self.entry_record(), ledger))
+        acquire = next(c for c in self.vm_calls() if c["argv"][0] == "acquire")["argv"]
+        self.assertEqual(acquire[acquire.index("--image") + 1], shared.VM_IMAGE)
+
+    def test_missing_or_invalid_pi_provider_refused_before_acquire(self) -> None:
+        for provider, reason in ((None, "missing_vm_writer_provider"), ("", "invalid_vm_writer_provider"),
+                                 ("a/b", "invalid_vm_writer_provider"), (["x"], "invalid_vm_writer_provider")):
+            with self.subTest(provider=provider):
+                cfg = json.loads((self.config_dir / "config.json").read_text(encoding="utf-8"))
+                cfg.pop(remote_dispatch.VM_WRITER_PI_PROVIDER_KEY, None)
+                if provider is not None:
+                    cfg[remote_dispatch.VM_WRITER_PI_PROVIDER_KEY] = provider
+                (self.config_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+                ledger = self.new_ledger()
+                self.assert_clean_reject(ledger, self.run_lane(shared.VM, self.entry_record(), ledger), reason)
+
+    def test_a4_dispatch_timeout_above_600_reaches_the_writer_run(self) -> None:
+        ledger = self.new_ledger()
+        self.assert_ok(shared.VM, self.run_lane(shared.VM, self.entry_record(), ledger, timeout_s=1800))
+        argv = next(c for c in self.vm_calls() if c["argv"][0] == "run")["argv"]
+        run_timeout = int(argv[argv.index("--timeout") + 1])
+        self.assertGreater(run_timeout, vm_adapter.MAX_SUITE_TIMEOUT_S)
+        self.assertLessEqual(run_timeout, 1800)
+
+
+class WriterDispatchEndToEndTests(_EntryDispatchBase):
+    """A1, A2, A5: the real keyless_entry against the local fake provider, through VMWriterAdapter
+    and remote_dispatch. The fake provider runs the real remote wrappers locally on the pushed tarball."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        from tests import test_keyless_entry as tke
+        tools = self.repo_dir / "tools"
+        tools.mkdir(exist_ok=True)
+        (tools / "pi").write_text(_PI_STUB, encoding="utf-8")
+        (tools / "pi").chmod(0o755)
+        (tools / "check_answer.py").write_text(_CHECK_ANSWER, encoding="utf-8")
+        self.git(self.repo_dir, "add", "-A")
+        self.git(self.repo_dir, "commit", "-q", "-m", "synthetic pi stub")
+        self.base_sha = self.git(self.repo_dir, "rev-parse", "HEAD")
+        self.git(self.repo_dir, "push", "-q", self.bare.as_uri(), "HEAD:refs/heads/synthetic-base")
+        # The entry's egress gate reads the repo's origin slug against the synthetic policy and list.
+        self.git(self.repo_dir, "remote", "add", "origin", "https://example.invalid/example/repo.git")
+        pcfg = tke._default_provider_cfg()
+        pcfg["exec_json"] = {"run_wrapper_locally": True}
+        fake, _cfg_path, self.p_state = tke._write_fake_provider(self.root, pcfg)
+        front = self.root / "provider-front"
+        front.write_text(_PROVIDER_FRONT.format(python=sys.executable, real=str(fake)), encoding="utf-8")
+        front.chmod(0o700)
+        cfg = json.loads((self.config_dir / "config.json").read_text(encoding="utf-8"))
+        cfg.update({"vm_lease_entry": str(SHIM_PATH), "vm_provider_cmd": str(front)})
+        (self.config_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        policy_file = self.root / "egress-policy.json"
+        policy_file.write_text('{"example/repo":{"local_only":false}}', encoding="utf-8")
+        cloud_file = self.root / "cloud.md"
+        cloud_file.write_text("| example/repo | synthetic |\n", encoding="utf-8")
+        home = self.root / "entry-home"
+        home.mkdir(mode=0o700)
+        env = {"VM_STATE": str(self.root / "vm-state"), "WORKRO_REPO_POLICY": str(policy_file),
+               "WORKRO_CLOUD_LANE_FILE": str(cloud_file), "HOME": str(home)}
+        env_patch = patch.dict(os.environ, env)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        for var in ("WORKRO_VM_STATE_BASE", "WORKRO_INSTABOX_BIN", "WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX"):
+            os.environ.pop(var, None)
+        self.addCleanup(self._kill_jobs)
+
+    def _kill_jobs(self) -> None:
+        for meta in (self.p_state / "jobs").glob("*.meta.json") if (self.p_state / "jobs").is_dir() else ():
+            try:
+                os.killpg(int(json.loads(meta.read_text(encoding="utf-8"))["pgid"]), 9)
+            except (OSError, ValueError, KeyError):
+                pass
+
+    def provider_calls(self):
+        path = self.p_state / "calls.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()] if path.exists() else []
+
+    def test_a1_real_entry_writer_stub_edit_lands_on_the_pushed_branch(self) -> None:
+        ledger = self.new_ledger()
+        res = self.run_lane(shared.VM, self.entry_record(), ledger, timeout_s=900)
+        self.assertEqual((res.status, res.submitted), ("completed", True), res)
+        heads = subprocess.run(["git", "--git-dir", str(self.bare), "for-each-ref", "--format=%(refname:short)", "refs/heads/workro/"],
+                               capture_output=True, text=True, check=True).stdout.split()
+        self.assertEqual(len(heads), 1, heads)
+        pushed = subprocess.run(["git", "--git-dir", str(self.bare), "show", f"{heads[0]}:src/app.py"],
+                                capture_output=True, text=True, check=True).stdout
+        self.assertEqual(pushed, "def answer():\n    return 42\n")
+        parent = subprocess.run(["git", "--git-dir", str(self.bare), "rev-parse", f"{heads[0]}^"],
+                                capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(parent, self.base_sha)
+        # The writer ran under job-start/job-wait, never as a plain exec-json suite run.
+        actions = [c["argv"][1] for c in self.provider_calls() if len(c["argv"]) >= 2]
+        self.assertIn("job-start", actions)
+        self.assertIn("job-wait", actions)
+        self.assertNotIn("job-kill", actions)
+
+        # A2: the prompt text is in no argv the fake provider recorded; the writer-cmd value is paths
+        # and the model/effort tokens only.
+        for call in self.provider_calls():
+            for tok in call["argv"]:
+                self.assertNotIn(_PROMPT_SENTINEL, tok)
+                self.assertNotIn("make answer() return 42", tok)
+        job_start = next(c["argv"] for c in self.provider_calls() if len(c["argv"]) >= 2 and c["argv"][1] == "job-start")
+        wrapper_argv = shlex.split(job_start[-1])
+        writer_value = wrapper_argv[-1]
+        self.assertEqual(shlex.split(writer_value), vm_writer_cmd.build_vm_writer_pi_argv("synthprov"))
+        self.assertNotIn(_PROMPT_SENTINEL, writer_value)
+        self.assertFalse(exec_local._contains_secret_shape(writer_value))
+
+    def test_a5_verify_output_on_stderr_and_stdout_is_one_patch_object(self) -> None:
+        captured = []
+        real_run = vm_adapter.VMLeaseAdapter.run
+
+        def spy(adapter, lease, args=(), **kwargs):
+            res = real_run(adapter, lease, args, **kwargs)
+            captured.append(res)
+            return res
+
+        ledger = self.new_ledger()
+        with patch.object(vm_adapter.VMLeaseAdapter, "run", spy):
+            res = self.run_lane(shared.VM, self.entry_record(), ledger, timeout_s=900)
+        self.assertEqual((res.status, res.submitted), ("completed", True), res)
+        self.assertEqual(len(captured), 1)
+        run = captured[0]
+        self.assertEqual((run.status, run.exit_code), ("exited", 0), run)
+        self.assertIn("VERIFY_OUT_SENTINEL", run.stderr)
+        self.assertNotIn("VERIFY_OUT_SENTINEL", run.stdout)
+        doc = json.loads(run.stdout)
+        self.assertEqual(set(doc), {"patch_b64"})
+        patch_bytes = base64.b64decode(doc["patch_b64"], validate=True)
+        self.assertIn(b"+    return 42", patch_bytes)
+        self.assertNotIn(b"prompt.md", patch_bytes)
+        self.assertNotIn(_PROMPT_SENTINEL.encode("ascii"), patch_bytes)
 
 
 class KeylessVmEntrySpecTests(unittest.TestCase):

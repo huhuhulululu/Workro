@@ -2086,7 +2086,7 @@ def _uses_vm_free_writer(dispatch: exec_local.DispatchRecord, placement: Optiona
 
 
 class _VMWriterRunLease(vm_adapter.VMLeaseAdapter):
-    """Lease adapter for the writer run verb: run takes only handle, --tarball, --suite-cmd, --timeout.
+    """Lease adapter for the writer run verb: run takes only handle, --tarball, --suite-cmd, --writer-cmd, --timeout.
 
     VMWriterAdapter puts the task id and turn budget on both acquire and run; the acquire call keeps
     them, the run call drops that leading pair so the run arguments stay the fixed writer suite form.
@@ -2137,6 +2137,43 @@ def _vm_writer_components(config_dir, repo_path: str, state_dir: str):
     lease._validated_entry()
     breaker = vm_adapter.VMPlaneBreaker(state_base=state_dir)
     return lease, breaker, vm_adapter.VMWriterAdapter(lease_adapter=lease, breaker=breaker)
+
+
+VM_WRITER_PI_PROVIDER_KEY = "vm_writer_pi_provider"
+
+
+def _vm_writer_launch_settings(dispatch: exec_local.DispatchRecord, placement: str, config_dir) -> Tuple[Optional[Tuple[str, str]], Optional[str]]:
+    """(image, pi provider) for the VM writer from operator config, or a reject reason; read before any write.
+
+    The image comes from the dispatch lane's lanes.json row (the field vm_accept already uses) and must
+    pass valid_vm_image. The pi provider prefix is the name of the model provider in the VM's pi
+    configuration: a required config.json string, with no default here."""
+    from . import route, vm_writer_cmd
+    cfg_dir = policy.resolve_config_dir(config_dir)
+    try:
+        lanes_doc = policy.read_config_object(cfg_dir / "lanes.json")
+    except policy.ConfigFileError:
+        return None, "invalid_lanes_config"
+    if not route._valid_lanes_config(lanes_doc):
+        return None, "invalid_lanes_config"
+    lane = next((row for row in lanes_doc["lanes"] if row["id"] == dispatch.lane), None)
+    if lane is None or lane.get("placement") != placement:
+        return None, "vm_writer_lane_not_configured"
+    image = lane.get("image")
+    if image is None:
+        return None, "missing_vm_image"
+    if not vm_adapter.valid_vm_image(image):
+        return None, "invalid_vm_image"
+    try:
+        cfg = policy.read_config_object(cfg_dir / "config.json")
+    except policy.ConfigFileError:
+        return None, "missing_vm_writer_provider"
+    provider = cfg.get(VM_WRITER_PI_PROVIDER_KEY) if isinstance(cfg, Mapping) else None
+    if provider is None:
+        return None, "missing_vm_writer_provider"
+    if not vm_writer_cmd.valid_vm_writer_pi_provider(provider) or exec_local._contains_secret_shape(provider):
+        return None, "invalid_vm_writer_provider"
+    return (image, provider), None
 
 
 def _vm_provider_text(*values: Any) -> str:
@@ -2229,6 +2266,21 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
         repo_path = lcfg.repos.get(dispatch.target_repo_key)
         if not isinstance(repo_path, str) or not os.path.isabs(repo_path) or not os.path.isdir(repo_path):
             return _done(dispatch, "rejected", "missing_repo")
+        # The writer launch: routed model and effort on the two-id allowlist, the lane's VM image and
+        # the pi provider name, all refused here, before any spec, tarball, claim or acquire.
+        try:
+            vm_model, vm_effort = vm_writer_cmd.resolve_vm_writer_model_effort(dispatch.launch_model if dispatch.launch_model is not None else dispatch.model, dispatch.effort)
+        except ValueError as exc:
+            return _done(dispatch, "rejected", str(exc))
+        launch, launch_err = _vm_writer_launch_settings(dispatch, placement, config_dir)
+        if launch_err or launch is None:
+            return _done(dispatch, "rejected", launch_err or "invalid_vm_image")
+        vm_image, pi_provider = launch
+        try:
+            # Paths and the model/effort tokens only: the prompt travels as a file inside the tarball.
+            writer_cmd = vm_writer_cmd.build_vm_writer_pi_cmd(pi_provider, vm_model, vm_effort)
+        except ValueError as exc:
+            return _done(dispatch, "rejected", str(exc))
         try:
             state_dir = _ledger.resolve_state_dir(ledger.state_dir)
             lease, breaker, writer = _vm_writer_components(config_dir, repo_path, state_dir)
@@ -2267,7 +2319,7 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
             tarball = exec_local._attempt_subpath(state_dir, "vm_tarballs", dispatch, f"attempt-{dispatch.attempt_id}.tar.gz")
             os.makedirs(os.path.dirname(tarball), mode=0o700, exist_ok=True)
             # A pinned (rework) base that exists only on the remote is fetched into the checkout the builder reads.
-            built = (not os.path.lexists(tarball)) and _ensure_vm_pinned_base(lcfg, repo_path, push_url, eff_base, state_dir=state_dir, git_runner=git_runner, timeout_s=min(float(eff_timeout), float(accept.DEFAULT_CMD_TIMEOUT_S))) and vm_writer_cmd.build_vm_writer_tarball(repo_path, eff_base, tarball, timeout_s=min(float(eff_timeout), vm_writer_cmd.DEFAULT_TARBALL_TIMEOUT_S))
+            built = (not os.path.lexists(tarball)) and _ensure_vm_pinned_base(lcfg, repo_path, push_url, eff_base, state_dir=state_dir, git_runner=git_runner, timeout_s=min(float(eff_timeout), float(accept.DEFAULT_CMD_TIMEOUT_S))) and vm_writer_cmd.build_vm_writer_tarball(repo_path, eff_base, tarball, timeout_s=min(float(eff_timeout), vm_writer_cmd.DEFAULT_TARBALL_TIMEOUT_S), prompt_text=prompt)
         except (exec_local.ExecLocalError, OSError, ValueError):
             built = False
         if not built:
@@ -2324,9 +2376,9 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
         try:
             res = writer.execute(
                 attempt, task=writer_task, branch_out=branch_out, base_repo=repo_path, push_url=push_url,
-                fence=dispatch.fence or 1, extra_run_args=["--tarball", tarball, "--suite-cmd", suite_cmd],
+                fence=dispatch.fence or 1, extra_run_args=["--tarball", tarball, "--suite-cmd", suite_cmd, "--writer-cmd", writer_cmd],
                 owned_files=list(dispatch.owned_files), now_fn=lambda: _resolve_clock_ts(now, clock), git_cmd=lcfg.git_cmd,
-                on_submit=on_submit, push_credential=lcfg.push_credential, credential_repo_roots=tuple(lcfg.repos.values()),
+                on_submit=on_submit, image=vm_image, push_credential=lcfg.push_credential, credential_repo_roots=tuple(lcfg.repos.values()),
             )
         except (OSError, ValueError):
             # The adapter's own cleanup ran; the lease adapter's recorded acquire/release outcomes decide the slot.

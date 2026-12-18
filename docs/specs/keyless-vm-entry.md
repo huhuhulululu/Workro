@@ -34,14 +34,24 @@ The terminal receipt records the pinned `sha`, a pass or fail status, total dura
 
 ## Writer entry
 
-For implement dispatches on the free-VM writer lane, `keyless_entry.py run` accepts `--writer-cmd` alongside `--tarball`, `--suite-cmd`, and `--timeout`:
+For implement dispatches on the free-VM writer lane (`vm_free`), `remote_dispatch` calls `keyless_entry.py run <handle> --tarball <path> --suite-cmd <script> --writer-cmd <cmd> --timeout <s>` through `VMWriterAdapter`. The writer command is exactly this pi argv, run with cwd at the work tree:
+
+```
+pi -p --mode json --model <provider>/<route model id> --thinking <effort> --tools read,grep,find,ls,edit,write -nc -ns --no-extensions --no-mcp --no-session @../prompt.md 按文件中的任务书完成，最后一条消息只写一行结果说明
+```
+
+`<provider>` is the name of the model provider in the VM's pi configuration. It is operator data: the required `vm_writer_pi_provider` string in `config.json` (next to `vm_lease_entry`), with no default in code; a missing or malformed value (anything but one plain name token) is refused before `acquire`. It lives in `config.json` because a `lanes.json` lane row accepts no extra fields. The route model id is the dispatch's `launch_model` when set, else its `model`; the effort is the dispatch's `effort`.
+
+The writer entry guarantees:
 
 1. **Prompt file delivery (never in argv):** The task prompt is packaged as a regular `0600` file (`.workro-writer-prompt.md`) inside the pinned base tarball and extracted by the remote setup wrapper outside the repository work tree at `../prompt.md` (inside the run's `0700` temporary root, removed on cleanup). Neither the provider argv nor `--writer-cmd` carries prompt text or key material.
-2. **Model and effort allowlist:** The writer entry allows only `codex/gpt-6.3-astra` (default, effort `high`) or `codex/gpt-6.2-sol`, paired with a canonical effort (`low`, `medium`, `high`, `xhigh`). Any other model ID or non-canonical effort is refused before `acquire` with no lease. Note: the old repo vm-key-setup.sh models path always sets group/cc-work plus its members from the old roles file, so it must not be run against the legion-vm key; it would undo the two-id allowlist (codex/gpt-6.3-astra, codex/gpt-6.2-sol).
+2. **Model and effort allowlist:** The writer entry allows only `codex/gpt-6.3-astra` (default, effort `high`) or `codex/gpt-6.2-sol` when the route names it, matched exactly (no aliases), paired with a canonical effort (`low`, `medium`, `high`, `xhigh`). Any other model ID or non-canonical effort is refused before `acquire` with no lease. Note: the old repo vm-key-setup.sh models path always sets group/cc-work plus its members from the old roles file, so it must not be run against the legion-vm key; it would undo the two-id allowlist (codex/gpt-6.3-astra, codex/gpt-6.2-sol).
 3. **Timeout separation:** Plain `exec-json` runs (without `--writer-cmd`) remain strictly bounded to 1–600 seconds (`MAX_SUITE_TIMEOUT_S`). Writer runs (`--writer-cmd`) accept `--timeout` up to the dispatch ceiling (1–3600 seconds, `MAX_TIMEOUT_S`): Phase 2 runs the writer under `job-start` and chunked `job-wait` (with process-group kill on timeout) up to the dispatch timeout, while Phase 1 setup and Phase 3 verify/export keep their own bounded `exec-json` timeout (capped at 600 seconds).
 4. **Output separation:** During Phase 2 and Phase 3, writer logs and verify suite stdout/stderr are directed to `stderr`; the run's `stdout` is exactly one JSON object carrying the base64-encoded binary git diff (`{"patch_b64": "..."}`).
-5. **VM image validation:** The VM image comes from lane configuration and is validated with `valid_vm_image` before `acquire`.
+5. **VM image validation:** The VM image is the `image` field of the dispatch lane's `lanes.json` row (the field `vm_accept` already reads). A lane with no row for the dispatch lane and placement, no image, or an image that fails `valid_vm_image` is refused before `acquire` (`vm_writer_lane_not_configured`, `missing_vm_image`, `invalid_vm_image`) with no spec, tarball, claim or lease. A valid image is passed to `acquire --image`.
 6. **No key handling:** This writer entry layer does not read, write, or forward gateway or provider API keys.
+
+Refusal reasons before `acquire`: `unsupported_vm_writer_model`, `invalid_vm_writer_effort`, `missing_vm_writer_provider`, `invalid_vm_writer_provider`, plus the image reasons above. Writer runs reserve the adapter's run overhead inside the dispatch deadline, so `--timeout` is the dispatch budget less that overhead, up to 3600 seconds.
 
 ## Historical design proposal
 

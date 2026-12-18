@@ -10,6 +10,7 @@ import dataclasses
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import time
@@ -50,6 +51,38 @@ resp = scen.get(argv[0], {{}})
 sys.stdout.write(json.dumps(resp.get("out", {{}})))
 sys.exit(resp.get("rc", 0))
 """
+
+
+# Synthetic operator data: a neutral pi provider name and a valid synthetic VM image.
+PI_PROVIDER = "synthprov"
+VM_IMAGE = "template:synthetic-writer"
+VM_LANE = {
+    "id": "instabox-vm", "agent": "codex", "placement": VM, "priority": 1, "key": "direct", "status": "live",
+    "entry": "keyless_entry run", "submit_point": "vm_writer_lease_acquired", "reject_codes": [17],
+    "probe": "fixture probe", "source": "synthetic fixture", "image": VM_IMAGE,
+}
+
+
+def vm_writer_lanes(vm_lane: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The harness lanes.json plus the vm_free writer lane row that carries the VM image."""
+    return {
+        "stages": [{"name": "build", "placement_constraint": "any"}, {"name": "review", "placement_constraint": "any"}],
+        "lanes": [
+            {
+                "id": "local_orca_worker", "agent": "codex", "account_lane": "codex",
+                "placement": "local", "priority": 1, "key": "direct", "status": "live",
+                "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked",
+                "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7",
+            },
+            {
+                "id": "local_audit", "agent": "claude", "account_lane": "claude",
+                "placement": "local", "priority": 1, "key": "direct", "status": "live",
+                "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked",
+                "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7",
+            },
+            dict(VM_LANE if vm_lane is None else vm_lane),
+        ],
+    }
 
 
 def _default_scenario() -> Dict[str, Any]:
@@ -106,7 +139,7 @@ class VMWriterSharedTestBase(CliFlowMixin, unittest.TestCase):
         }
         if push_credential is not None:
             local_exec["push_credential"] = push_credential
-        self.write_operator_configs(local_exec=local_exec)
+        self.write_operator_configs(local_exec=local_exec, lanes=vm_writer_lanes())
         self.set_policy(local_only=False)
 
     def set_policy(self, *, local_only: bool) -> None:
@@ -114,6 +147,7 @@ class VMWriterSharedTestBase(CliFlowMixin, unittest.TestCase):
         # write_repo_policy owns config.json; keep the VM lease entry next to the policy pointer.
         (self.config_dir / "config.json").write_text(json.dumps({
             "legacy_repo_policy_path": "legacy-policy.json", "vm_lease_entry": str(self.entry),
+            remote_dispatch.VM_WRITER_PI_PROVIDER_KEY: PI_PROVIDER,
         }), encoding="utf-8")
 
     def set_scenario(self, scenario: Dict[str, Any]) -> None:
@@ -143,7 +177,7 @@ class VMWriterSharedTestBase(CliFlowMixin, unittest.TestCase):
         return exec_local.DispatchRecord(
             node_id=node_id, task_id=task_id, attempt_id=attempt_id,
             lane="codex-remote" if orca else "instabox-vm", agent="codex",
-            model="gpt-5.4", effort="high", account_handle="acct-a1",
+            model="codex/gpt-6.3-astra", effort="high", account_handle="acct-a1",
             target_repo_key=self.REPO, base_sha=base_sha or self.base_sha, owned_files=("src/app.py",),
             spec_text="Bounded synthetic spec: make answer() return 42.", node_type=node_type,
             family="openai", fence=1, rules_digest=rule_bundle.rules_digest(self.repo_dir),
@@ -600,9 +634,23 @@ class Item8RunArgumentsAndUnchangedPathsTests(VMWriterSharedTestBase):
         run = next(c for c in self.vm_calls() if c["argv"][0] == "run")
         argv = run["argv"]
         self.assertEqual(argv[:2], ["run", HANDLE])
-        self.assertEqual([a for a in argv[2:] if a.startswith("--")], ["--tarball", "--suite-cmd", "--timeout"])
-        self.assertEqual(len(argv), 8)
+        self.assertEqual([a for a in argv[2:] if a.startswith("--")], ["--tarball", "--suite-cmd", "--writer-cmd", "--timeout"])
+        self.assertEqual(len(argv), 10)
         self.assertEqual(argv[argv.index("--suite-cmd") + 1], vm_writer_cmd.build_vm_writer_suite_cmd(VERIFY))
+        # The writer-cmd is the pi argv with the routed model and effort and the prompt file path.
+        writer_argv = shlex.split(argv[argv.index("--writer-cmd") + 1])
+        self.assertEqual(writer_argv, [
+            "pi", "-p", "--mode", "json", "--model", f"{PI_PROVIDER}/codex/gpt-6.3-astra", "--thinking", "high",
+            "--tools", "read,grep,find,ls,edit,write", "-nc", "-ns", "--no-extensions", "--no-mcp", "--no-session",
+            f"@{vm_writer_cmd.WRITER_PROMPT_REL_PATH}", vm_writer_cmd.VM_WRITER_PI_INSTRUCTION,
+        ])
+        # Paths only: no prompt text and nothing key-shaped in the value.
+        writer_value = argv[argv.index("--writer-cmd") + 1]
+        rec = self.record(VM)
+        for needle in (rec.spec_text, "Bounded synthetic spec", "make answer() return 42"):
+            self.assertNotIn(needle, writer_value)
+        self.assertFalse(exec_local._contains_secret_shape(writer_value))
+        self.assertNotRegex(writer_value, r"(?i)(api[_-]?key|token|secret|password|bearer|sk-)")
         self.assertTrue(argv[argv.index("--timeout") + 1].isdigit())
         self.assertTrue(run["tarball_gzip"])
         acquire = next(c for c in self.vm_calls() if c["argv"][0] == "acquire")["argv"]
@@ -1000,7 +1048,7 @@ class Round4Item1NoSubmitLedgerFaultTests(Round3Base):
 
 class Round4Item2VmAgentSettlementTests(Round3Base):
     def vm_record(self, attempt_id: int = 1) -> exec_local.DispatchRecord:
-        return dataclasses.replace(self.record(VM, attempt_id=attempt_id), agent="vm", model="gpt-5.4", family="openai")
+        return dataclasses.replace(self.record(VM, attempt_id=attempt_id), agent="vm", model="codex/gpt-6.3-astra", family="openai")
 
     def test_r4_item2_vm_agent_implement_record_settles_its_submit(self) -> None:
         from workro import exec_local_config
@@ -1015,7 +1063,7 @@ class Round4Item2VmAgentSettlementTests(Round3Base):
         submit = next(e for e in events if e["type"] == "submit")
         receipt = next(e for e in events if e["type"] == "receipt")
         self.assertEqual((submit["agent"], submit["placement"], submit["lane"]), ("vm", VM, "instabox-vm"))
-        self.assertEqual((receipt["agent"], receipt["family"], receipt["model"], receipt["lane"]), ("codex", "openai", "gpt-5.4", "instabox-vm"))
+        self.assertEqual((receipt["agent"], receipt["family"], receipt["model"], receipt["lane"]), ("codex", "openai", "codex/gpt-6.3-astra", "instabox-vm"))
         pending = {"node": submit["node"], "attempt": submit["attempt"], "lane": submit["placement"], "dispatch_id": submit["sample_ref"],
                    "node_type": submit["node_type"], "fence": submit.get("fence"), "repo": submit.get("repo"), "sha": submit.get("sha")}
         self.assertTrue(exec_local_config._is_bound_terminal_receipt(receipt, pending, "task-1"))

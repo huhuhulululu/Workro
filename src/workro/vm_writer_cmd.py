@@ -11,13 +11,14 @@ import gzip
 import io
 import math
 import os
+import shlex
 import stat
+import string
 import subprocess
 import tarfile
 import tempfile
 import threading
 import time
-from types import MappingProxyType
 from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 
 PathLikeStr = Union[str, os.PathLike]
@@ -33,12 +34,13 @@ VM_WRITER_ALLOWED_MODELS = frozenset({
     "codex/gpt-6.2-sol",
 })
 VM_WRITER_CANONICAL_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
-_VM_WRITER_MODEL_ALIASES = MappingProxyType({
-    "gpt-6.3-astra": "codex/gpt-6.3-astra",
-    "codex/gpt-6.3-astra": "codex/gpt-6.3-astra",
-    "gpt-6.2-sol": "codex/gpt-6.2-sol",
-    "codex/gpt-6.2-sol": "codex/gpt-6.2-sol",
-})
+# The writer is launched as exactly this pi argv (cwd: the work tree); only the provider prefix,
+# the routed model id, the effort and the prompt file path vary. The instruction argument is fixed.
+VM_WRITER_PI_BIN: str = "pi"
+VM_WRITER_PI_TOOLS: str = "read,grep,find,ls,edit,write"
+VM_WRITER_PI_INSTRUCTION: str = "按文件中的任务书完成，最后一条消息只写一行结果说明"
+_PI_PROVIDER_CHARS = frozenset(string.ascii_letters + string.digits + "._-")
+_PROMPT_PATH_CHARS = _PI_PROVIDER_CHARS | frozenset("/")
 
 _GZIP_MAGIC = b"\x1f\x8b"
 _MAX_SYMLINK_TARGET_BYTES = 65536
@@ -75,13 +77,14 @@ def resolve_vm_writer_model_effort(
 
     Only ``codex/gpt-6.3-astra`` (default, effort ``high``) and
     ``codex/gpt-6.2-sol`` are allowed, paired with a canonical effort in
-    ``{"low", "medium", "high", "xhigh"}``. Any other model or effort raises
+    ``{"low", "medium", "high", "xhigh"}``. The model id must be one of the two
+    ids exactly (no aliases, no case folding). Any other model or effort raises
     ``ValueError`` with a machine-readable reason code.
     """
     if model is None:
         resolved_model = VM_WRITER_DEFAULT_MODEL
-    elif type(model) is str and model in _VM_WRITER_MODEL_ALIASES:
-        resolved_model = _VM_WRITER_MODEL_ALIASES[model]
+    elif type(model) is str and model in VM_WRITER_ALLOWED_MODELS:
+        resolved_model = model
     else:
         raise ValueError("unsupported_vm_writer_model")
 
@@ -93,6 +96,69 @@ def resolve_vm_writer_model_effort(
         raise ValueError("invalid_vm_writer_effort")
 
     return resolved_model, resolved_effort
+
+
+def valid_vm_writer_pi_provider(provider: object) -> bool:
+    """The pi provider prefix from operator config: one plain name token, never a path or option."""
+    return (
+        type(provider) is str
+        and 1 <= len(provider) <= 64
+        and provider[0].isascii()
+        and provider[0].isalnum()
+        and all(ch in _PI_PROVIDER_CHARS for ch in provider)
+    )
+
+
+def _valid_prompt_path(path: object) -> bool:
+    if type(path) is not str or not path or len(path) > 256 or path.startswith("-"):
+        return False
+    if not all(ch in _PROMPT_PATH_CHARS for ch in path):
+        return False
+    segments = path.split("/")
+    return all(seg not in ("", ".") for seg in segments) and segments[-1] != ".."
+
+
+def build_vm_writer_pi_argv(
+    provider: str,
+    model: Optional[str] = None,
+    effort: Optional[str] = None,
+    *,
+    prompt_path: str = WRITER_PROMPT_REL_PATH,
+) -> List[str]:
+    """The exact pi argv the VM writer runs with cwd at the work tree.
+
+    ``provider`` is the name of the model provider in the VM's pi configuration
+    (operator data); ``model`` and ``effort`` pass the two-id allowlist. The argv
+    carries the prompt file path, never prompt text or key material.
+    """
+    if not valid_vm_writer_pi_provider(provider):
+        raise ValueError("invalid_vm_writer_provider")
+    resolved_model, resolved_effort = resolve_vm_writer_model_effort(model, effort)
+    if not _valid_prompt_path(prompt_path):
+        raise ValueError("invalid_vm_writer_prompt_path")
+    return [
+        VM_WRITER_PI_BIN, "-p", "--mode", "json",
+        "--model", f"{provider}/{resolved_model}",
+        "--thinking", resolved_effort,
+        "--tools", VM_WRITER_PI_TOOLS,
+        "-nc", "-ns", "--no-extensions", "--no-mcp", "--no-session",
+        f"@{prompt_path}",
+        VM_WRITER_PI_INSTRUCTION,
+    ]
+
+
+def build_vm_writer_pi_cmd(
+    provider: str,
+    model: Optional[str] = None,
+    effort: Optional[str] = None,
+    *,
+    prompt_path: str = WRITER_PROMPT_REL_PATH,
+) -> str:
+    """``build_vm_writer_pi_argv`` as one POSIX shell command line for ``--writer-cmd``."""
+    return " ".join(
+        shlex.quote(tok)
+        for tok in build_vm_writer_pi_argv(provider, model, effort, prompt_path=prompt_path)
+    )
 
 
 def _heredoc_delim(index: int, cmd: str) -> str:
