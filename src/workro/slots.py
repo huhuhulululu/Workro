@@ -911,26 +911,48 @@ def load_caps(
         return _load_caps(cfg_fd, limits_path)
 
 
-def _load_caps(cfg_fd: Optional[int], limits_path: Optional[Union[str, Path]]) -> SlotCaps:
+def placement_has_host(placement: str, *, config_dir: Optional[Union[str, Path]] = None) -> bool:
+    """Check the optional host map before resolving full capacity limits for a seat."""
+    with _open_config_dir(config_dir, create=False) as cfg_fd:
+        limits_doc = _read_limits(cfg_fd, None, missing_ok=True)
+    if HOSTS_KEY not in limits_doc:
+        return False
+    return any(placement in host.placements for host in parse_hosts(limits_doc[HOSTS_KEY]).values())
+
+
+def _read_limits(
+    cfg_fd: Optional[int], limits_path: Optional[Union[str, Path]], *, missing_ok: bool = False,
+) -> Dict[str, Any]:
     try:
         if limits_path is not None:
-            limits_doc = read_config_object(limits_path)
-        else:
-            path = Path("limits.json")
-            if cfg_fd is None:
-                raise ConfigFileError("missing", path)
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            with _OwnedFD(path, flags, dir_fd=cfg_fd) as owned:
-                fd = owned.fileno()
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise ConfigFileError("not a regular file", path)
-                with open(fd, encoding="utf-8", closefd=False) as stream:
-                    limits_doc = json.load(stream, object_pairs_hook=unique_object)
-                if not isinstance(limits_doc, dict):
-                    raise ConfigFileError("must contain a JSON object", path)
+            return read_config_object(limits_path)
+        path = Path("limits.json")
+        if cfg_fd is None:
+            if missing_ok:
+                return {}
+            raise ConfigFileError("missing", path)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            owned = _OwnedFD(path, flags, dir_fd=cfg_fd)
+        except FileNotFoundError:
+            if missing_ok:
+                return {}
+            raise
+        with owned:
+            fd = owned.fileno()
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ConfigFileError("not a regular file", path)
+            with open(fd, encoding="utf-8", closefd=False) as stream:
+                limits_doc = json.load(stream, object_pairs_hook=unique_object)
+        if not isinstance(limits_doc, dict):
+            raise ConfigFileError("must contain a JSON object", path)
+        return limits_doc
     except (OSError, ValueError, RecursionError) as exc:
         raise SlotError(str(exc), code="limits_unreadable") from exc
 
+
+def _load_caps(cfg_fd: Optional[int], limits_path: Optional[Union[str, Path]]) -> SlotCaps:
+    limits_doc = _read_limits(cfg_fd, limits_path)
     plane_caps, plane_err = _parse_plane_caps(limits_doc)
     if plane_err is not None or plane_caps is None:
         raise SlotError(plane_err or "invalid plane_caps in limits.json", code="invalid_caps")
@@ -960,6 +982,30 @@ def snapshot(*, config_dir: Optional[Union[str, Path]] = None) -> SlotSnapshot:
                     if cap_fd is not None:
                         return _scan_slots_locked(cap_fd, prune_stale=False)
     return SlotSnapshot(total=0, placement={}, lane={}, plane={}, keys=frozenset())
+
+
+def is_held(
+    key: str,
+    *,
+    placement: str,
+    lane: str,
+    kind: str,
+    config_dir: Optional[Union[str, Path]] = None,
+) -> bool:
+    """Check that a driver's live seat matches the fenced dispatch."""
+    filename = _slot_filename(_validate_token(key, "key"))
+    with _open_config_dir(config_dir, create=False) as cfg_fd:
+        if cfg_fd is None:
+            return False
+        with _host_lock(cfg_fd, DEFAULT_LOCK_TIMEOUT_S), _open_capacity_dir(cfg_fd, create=False) as cap_fd:
+            if cap_fd is None:
+                return False
+            held = _open_and_probe_slot(cap_fd, filename, read_meta=True, prune_stale=False)
+            if held is None:
+                return False
+            _, _, meta = held
+            assert meta is not None
+            return (meta["key"], meta["placement"], meta["lane"], meta["kind"]) == (key, placement, lane, kind)
 
 
 def take(
@@ -1103,6 +1149,8 @@ def _read_holds_locked(cap_fd: int) -> List[Dict[str, Any]]:
 def _write_holds_locked(cap_fd: int, holds: List[Dict[str, Any]]) -> None:
     payload = (json.dumps({"version": 1, "holds": holds}, ensure_ascii=True, allow_nan=False,
                           sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(payload) > _MAX_HOLDS_BYTES:
+        raise SlotError("host holds exceed maximum size", code="holds_full")
     for name in os.listdir(cap_fd):
         if name.startswith(_HOLDS_TMP_PREFIX) and name.endswith(_HOLDS_TMP_SUFFIX):
             try:
@@ -1229,8 +1277,10 @@ __all__ = [
     "SLOT_KINDS",
     "add_hold",
     "host_of",
+    "is_held",
     "occupancy",
     "parse_hosts",
+    "placement_has_host",
     "release_hold",
     "PLACEMENT_INFLIGHT_CAP_KEY",
     "SLOT_SUFFIX",

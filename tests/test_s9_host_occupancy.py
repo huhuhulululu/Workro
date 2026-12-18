@@ -11,9 +11,13 @@ import subprocess
 import time
 import unittest
 from typing import Any, Dict, Iterator, Optional
+from unittest.mock import patch
 
 from tests import config_test_dir
-from workro import cli, slot_hold, slots
+from tests.cli_harness import CliFlowMixin
+from tests.test_dispatch import VMAcceptFixtureMixin
+from workro import cli, dispatch, host_reservations, slot_hold, slots
+from workro.ledger import Ledger
 from workro.slots import SlotError, SlotRefused, load_caps, snapshot, take
 
 HOST = "host-a"
@@ -44,7 +48,7 @@ def _host(total: int, heavy: int, placements=("local", REMOTE)) -> Dict[str, Any
 @contextmanager
 def _cfg(limits: Dict[str, Any]) -> Iterator[Path]:
     with config_test_dir() as td:
-        cfg = Path(td) / "cfg"
+        cfg = Path(os.path.realpath(td)) / "cfg"
         cfg.mkdir(mode=0o700)
         (cfg / "limits.json").write_text(json.dumps(limits), encoding="utf-8")
         yield cfg
@@ -191,6 +195,37 @@ class HostOccupancyTest(unittest.TestCase):
             self.assertEqual((later["holds"], later["full"]), (0, False))
             self.assertEqual(json.loads(holds_file.read_text())["holds"], [])
 
+    def test_holds_at_byte_limit_can_be_shown_released_and_expired(self) -> None:
+        at = 1700000000
+        with _cfg(_limits(_host(total=256, heavy=0))) as cfg, patch.object(slots.time, "time", return_value=at):
+            holds_file = slots.capacity_dir(cfg) / slots.HOLDS_FILENAME
+            args = ["--config-dir", str(cfg)]
+            for _ in range(104):
+                slots.add_hold(HOST, kind="light", ref="\U0001f642" * 200, ttl_s=60, config_dir=cfg)
+            # Fill the exact remaining bytes with a valid ref. An astral code point takes 12 JSON bytes.
+            sample = slots.add_hold(HOST, kind="light", ref="x", ttl_s=60, config_dir=cfg)
+            remaining = slots._MAX_HOLDS_BYTES - holds_file.stat().st_size + 1
+            slots.release_hold(sample["id"], config_dir=cfg)
+            wide, ascii_bytes = divmod(remaining, 12)
+            ref = "\U0001f642" * wide + "x" * ascii_bytes
+            hold = slots.add_hold(HOST, kind="light", ref=ref, ttl_s=60, config_dir=cfg)
+            full = holds_file.read_bytes()
+            self.assertEqual(len(full), slots._MAX_HOLDS_BYTES)
+
+            rc, refusal = _cli("occupancy", "hold", "--host", HOST, "--kind", "light", "--ref", "x",
+                               "--ttl-s", "60", *args)
+            self.assertEqual((rc, refusal.get("reason")), (1, "holds_full"))
+            self.assertEqual(holds_file.read_bytes(), full)
+            rc, shown = _cli("occupancy", "show", *args)
+            self.assertEqual((rc, shown["hosts"][HOST]["holds"]), (0, 105))
+            rc, released = _cli("occupancy", "release", "--id", hold["id"], *args)
+            self.assertEqual((rc, released["released"]["id"]), (0, hold["id"]))
+            slots.add_hold(HOST, kind="light", ref=ref, ttl_s=60, config_dir=cfg)
+            self.assertEqual(holds_file.stat().st_size, slots._MAX_HOLDS_BYTES)
+            later = occupancy(config_dir=cfg, now=hold["expires_at"])
+            self.assertEqual(later["hosts"][HOST]["holds"], 0)
+            self.assertEqual(json.loads(holds_file.read_bytes())["holds"], [])
+
     def test_corrupt_holds_file_fails_closed_for_mapped_placements(self) -> None:
         with _cfg(_limits(_host(total=2, heavy=2))) as cfg:
             slots.add_hold(HOST, kind="light", ref="manual-worker-1", ttl_s=60, config_dir=cfg)
@@ -274,6 +309,216 @@ class HostOccupancyTest(unittest.TestCase):
                 with self.assertRaises(SlotRefused) as heavy:
                     take("t:remote:1", placement=REMOTE, lane="lane-r1", config_dir=cfg)
                 self.assertEqual(heavy.exception.code, "host_heavy_full")
+
+
+class HostDispatchTest(CliFlowMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.ledger = Ledger(self.state)
+        self.model_fields = {
+            "agent": "codex", "model": "gpt-5.4", "family": "openai", "effort": "high",
+            "account": json.loads((self.config_dir / "routing.json").read_text())["group_members"]["openai"][0],
+        }
+
+    def _set_limits(self, hosts=None):
+        limits = _limits(hosts, include_hosts=hosts is not None)
+        (self.config_dir / "limits.json").write_text(json.dumps(limits), encoding="utf-8")
+
+    def _route(self, claim, placement=REMOTE, model_fields=None):
+        self.ledger.append(dict(
+            model_fields or self.model_fields, type="route", node=claim["node"], attempt=claim["attempt"],
+            fence=claim["fence"], lane="fixture-lane", placement=placement,
+        ))
+
+    def _review_claim(self):
+        common = {"risk": "small", "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {}}
+        writer = self.intake_plan_claim(item_ref="fixture-graph", draft_split=[
+            dict(common, id="fixture-writer", type="implement", hard_deps=[], owned_files=["src/app.py"]),
+            dict(common, id="fixture-review", type="review", hard_deps=["fixture-writer"],
+                 review_of="fixture-writer", owned_files=[]),
+        ])
+        binding = dict(node=writer["node"], graph="fixture-graph", attempt=writer["attempt"],
+                       fence=writer["fence"], sample_ref="ctx_fixture_writer", placement="local")
+        self.ledger.append_many([
+            dict(binding, type="submit", state="submitted", status="submitted", family="openai"),
+            dict(binding, type="receipt", state="completed", status="completed", exit_code=0, commit=self.base_sha),
+        ])
+        code, rows, err = self.invoke("next")
+        self.assertEqual((code, rows[0]["node"]), (0, "fixture-review"), err)
+        route_fields = json.loads((self.config_dir / "routing.json").read_text())
+        review_model = next(r for r in route_fields["ratings"] if r["task_type"] == "review")
+        model_fields = {k: review_model[k] for k in ("agent", "model", "family", "effort")}
+        model_fields["account"] = route_fields["group_members"][review_model["group"]][0]
+        self._route(rows[0], model_fields=model_fields)
+        return rows[0]["node"]
+
+    def _dispatch(self, node="impl-1"):
+        code, rows, err = self.invoke("dispatch", node, "--spec-file", str(self.spec_file))
+        self.assertTrue(rows, err)
+        return code, rows[0]
+
+    def _submit(self, record, *, placement, ledger, **_kwargs):
+        ledger.append(dispatch.remote_dispatch._event(
+            record, placement, 1700000000, "submit", state="submitted", status="submitted", sample_ref="ctx_fixture",
+        ))
+        return dispatch.exec_local._result_from_dispatch(
+            record, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id="ctx_fixture",
+        )
+
+    def test_remote_writer_refuses_host_total_before_submit(self):
+        self._set_limits(_host(total=1, heavy=1))
+        self._route(self.intake_plan_claim())
+        before = self.ledger.read_events()
+        with (
+            take("fixture-blocker", placement="local", lane="fixture-local", config_dir=self.config_dir),
+            patch.object(dispatch.remote_dispatch, "execute_remote", side_effect=self._submit) as execute,
+        ):
+            code, result = self._dispatch()
+            self.assertEqual((code, result.get("slot_reason")), (1, "host_full"))
+            execute.assert_not_called()
+            self.assertEqual(self.ledger.read_events(), before)
+            self.assertEqual(snapshot(config_dir=self.config_dir).keys, {"fixture-blocker"})
+
+    def test_remote_writer_refuses_heavy_cap_and_review_uses_light_seat(self):
+        self._set_limits(_host(total=3, heavy=1))
+        self._route(self.intake_plan_claim())
+        with take("fixture-blocker", placement="local", lane="fixture-local", config_dir=self.config_dir):
+            with patch.object(dispatch.remote_dispatch, "execute_remote", side_effect=self._submit) as execute:
+                code, result = self._dispatch()
+                self.assertEqual((code, result.get("slot_reason")), (1, "host_heavy_full"))
+                execute.assert_not_called()
+            self.assertEqual(self.invoke("release", "impl-1", "--reason", "fixture reset")[0], 0)
+            review = self._review_claim()
+
+            def submit_review(record, **kwargs):
+                used = occupancy(config_dir=self.config_dir)["hosts"][HOST]
+                self.assertEqual((used["engine_total"], used["heavy"]), (2, 1))
+                return self._submit(record, **kwargs)
+
+            with patch.object(dispatch.remote_dispatch, "execute_remote", side_effect=submit_review) as execute:
+                code, result = self._dispatch(review)
+                self.assertEqual((code, result["dispatched"]), (0, True), result)
+                execute.assert_called_once()
+            self.assertEqual(snapshot(config_dir=self.config_dir).keys, {"fixture-blocker"})
+
+    def test_cloud_dispatch_counts_toward_mapped_host(self):
+        placement = "cursor_cloud"
+        self._set_limits(_host(total=2, heavy=2, placements=("local", placement)))
+        path = self.config_dir / "routing.json"
+        routing = json.loads(path.read_text())
+        model_fields = dict(self.model_fields, agent="cursor", model="composer-2.5", family="cursor")
+        rating = dict(model_fields, id="fixture-cloud", source="synthetic", task_type="implement", group="cursor", priority=0)
+        del rating["account"]
+        routing["ratings"].append(rating)
+        path.write_text(json.dumps(routing), encoding="utf-8")
+        self._route(self.intake_plan_claim(), placement, model_fields)
+
+        def submit_cloud(record, **kwargs):
+            shown = occupancy(config_dir=self.config_dir)["hosts"][HOST]
+            self.assertEqual((shown["engine_total"], shown["heavy"]), (1, 1))
+            return self._submit(record, **kwargs)
+
+        with patch.object(dispatch.cursor_cloud, "execute_cursor_cloud", side_effect=submit_cloud) as execute:
+            code, result = self._dispatch()
+            self.assertEqual((code, result["dispatched"]), (0, True), result)
+            execute.assert_called_once()
+        self.assertEqual(snapshot(config_dir=self.config_dir).total, 0)
+
+    def test_remote_only_run_appears_in_host_registry_count(self):
+        self._set_limits(_host(total=2, heavy=2))
+        self._route(self.intake_plan_claim())
+        with patch.object(dispatch.remote_dispatch, "execute_remote", side_effect=self._submit):
+            code, result = self._dispatch()
+        self.assertEqual((code, result["dispatched"]), (0, True), result)
+        self.assertEqual(host_reservations.counts(config_dir=self.config_dir), {REMOTE: {"remote": 1}})
+        entry = json.loads(host_reservations.registry_path(self.config_dir).read_bytes())
+        self.assertEqual((entry["state_dirs"], entry["entries"]), ([self.state], {}))
+
+    def test_mapped_remote_dispatch_reuses_driver_seat_through_its_receipt(self):
+        self._set_limits(_host(total=1, heavy=1))
+        claim = self.intake_plan_claim()
+        self._route(claim)
+        node = claim["node"]
+        holders = slot_hold._DriverSlots(self.ledger, self.config_dir)
+        attempt = slot_hold.Attempt.from_event(node, claim)
+        key = slot_hold.slot_key(self.state, attempt.task, node, attempt.number, attempt.fence)
+
+        def submit_with_driver_seat(record, **kwargs):
+            self.assertEqual(snapshot(config_dir=self.config_dir).keys, {key})
+            return self._submit(record, **kwargs)
+
+        def invoke_cli(cmd, env):
+            with patch.dict(os.environ, env):
+                code, result = self._dispatch(node)
+            return subprocess.CompletedProcess(cmd, code, json.dumps(result), "")
+
+        invoke = holders.dispatch(invoke_cli, node, claim, {"placement": REMOTE, "lane": "fixture-lane"})
+        with patch.object(dispatch.remote_dispatch, "execute_remote", side_effect=submit_with_driver_seat) as execute:
+            result = invoke(["workro", "dispatch", node], {})
+            self.assertEqual(result.returncode, 0, result.stdout)
+            execute.assert_called_once()
+        self.assertEqual(snapshot(config_dir=self.config_dir).keys, {key})
+        submit = self.ledger.read_events()[-1]
+        self.assertEqual(submit["type"], "submit")
+        self.ledger.append(dict(submit, type="receipt", state="completed", status="completed", exit_code=0))
+        holders.settle(node, claim["attempt"])
+        self.assertEqual(snapshot(config_dir=self.config_dir).total, 0)
+
+    def test_registry_failure_releases_dispatch_owned_seat_before_submit(self):
+        self._set_limits(_host(total=1, heavy=1))
+        self._route(self.intake_plan_claim())
+        before = self.ledger.read_events()
+        host_reservations.registry_path(self.config_dir).write_text("{", encoding="utf-8")
+        with patch.object(dispatch.remote_dispatch, "execute_remote", side_effect=self._submit) as execute:
+            code, result = self._dispatch()
+            self.assertEqual((code, result.get("reason")), (1, "registry_unreadable"))
+            execute.assert_not_called()
+        self.assertEqual(snapshot(config_dir=self.config_dir).total, 0)
+        self.assertEqual(self.ledger.read_events(), before)
+
+    def test_remote_dispatch_without_hosts_map_keeps_dispatch_decision(self):
+        self._set_limits()
+        self._route(self.intake_plan_claim())
+
+        def submit_without_host(record, **kwargs):
+            self.assertEqual(snapshot(config_dir=self.config_dir).keys, {"fixture-blocker"})
+            return self._submit(record, **kwargs)
+
+        with (
+            take("fixture-blocker", placement="local", lane="fixture-local", config_dir=self.config_dir),
+            patch.object(dispatch.remote_dispatch, "execute_remote", side_effect=submit_without_host),
+        ):
+            code, result = self._dispatch()
+        self.assertEqual((code, result["dispatched"]), (0, True), result)
+
+
+class VMHostDispatchTest(VMAcceptFixtureMixin, unittest.TestCase):
+    def test_vm_accept_refuses_host_heavy_cap_before_lease(self):
+        self._claim_accept()
+        self._update("limits.json", hosts=_host(total=3, heavy=1, placements=("local", "vm_pro")))
+        before = self.ledger.read_events()
+        with take("fixture-blocker", placement="local", lane="fixture-local", config_dir=self.config_dir):
+            code, result = self._dispatch_accept()
+            self.assertEqual((code, result.get("slot_reason")), (1, "host_heavy_full"))
+            self.assertFalse(self.calls.exists())
+            self.assertEqual(self.ledger.read_events(), before)
+            self.assertEqual(snapshot(config_dir=self.config_dir).keys, {"fixture-blocker"})
+
+    def test_vm_accept_holds_heavy_seat_while_provider_runs(self):
+        self._claim_accept()
+        self._update("limits.json", hosts=_host(total=1, heavy=1, placements=("vm_pro",)))
+        run = dispatch.vm_adapter.run_vm_accept
+
+        def run_with_seat(*args, **kwargs):
+            used = occupancy(config_dir=self.config_dir)["hosts"][HOST]
+            self.assertEqual((used["engine_total"], used["heavy"]), (1, 1))
+            return run(*args, **kwargs)
+
+        with patch.object(dispatch.vm_adapter, "run_vm_accept", side_effect=run_with_seat) as execute:
+            code, result = self._dispatch_accept()
+            self.assertEqual((code, result["dispatched"]), (0, True), result)
+            execute.assert_called_once()
+        self.assertEqual(snapshot(config_dir=self.config_dir).total, 0)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,6 @@ from threading import Event, Lock, Thread
 from . import slots
 from .accept_policy import parse_driver_response
 from .ledger import LedgerError
-from .policy import resolve_config_dir
 from .scheduler import is_needs_human_receipt
 
 DRIVER_SLOT_ENV = "WORKRO_DRIVER_SLOT"
@@ -69,12 +68,6 @@ class _DriverSlots:
         return slots.take(slot_key(self.history.state_dir, attempt.task, attempt.node, attempt.number, attempt.fence),
                           placement=placement, lane=lane, kind=kind, config_dir=self.config_dir)
 
-    def _host_mapped(self, placement):
-        """Non-local placements hold a seat only when limits.json maps them to a host."""
-        if not (resolve_config_dir(self.config_dir) / "limits.json").is_file():
-            return False
-        return slots.host_of(slots.load_caps(config_dir=self.config_dir), placement) is not None
-
     def _remember(self, attempt, slot, since):
         # Called with _lock held. Keep even a failed batch task's unsettled slots until process exit.
         self._held[attempt] = (slot, since)
@@ -118,7 +111,7 @@ class _DriverSlots:
             slot = None
             placement = decision["placement"]
             try:
-                if placement == "local" or self._host_mapped(placement):
+                if placement == "local" or slots.placement_has_host(placement, config_dir=self.config_dir):
                     slot = self._take_for_dispatch(node, attempt, lane, kind, placement)
             except slots.SlotRefused as exc:
                 return _refusal(cmd, "workro_inflight_cap", exc.code)
@@ -166,7 +159,7 @@ class _DriverSlots:
         finished = Event()
         if attempt is not None and placement != "local":
             try:
-                if not self._host_mapped(placement):
+                if not slots.placement_has_host(placement, config_dir=self.config_dir):
                     attempt = None
             except slots.SlotError:
                 attempt = None

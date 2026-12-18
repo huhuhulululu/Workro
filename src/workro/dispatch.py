@@ -17,6 +17,7 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import accept, cursor_cloud, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, slots, vm_adapter
+from . import host_reservations
 from .ledger import Ledger
 from .scheduler import _resolve_claimed_and_model, classify_bound_receipt, is_unconfirmed_writer_receipt
 from .slot_hold import DRIVER_SLOT_ENV, NONLOCAL_DISPATCH, slot_key
@@ -609,6 +610,27 @@ def _refuse_dispatch(reason: str, **extra: Any) -> Tuple[int, Dict[str, Any]]:
     return 1, {"dispatched": False, "dispatch_outcome": "refused", "reason": reason, **extra}
 
 
+def _dispatch_seat(locks, ledger, key, *, placement, lane, kind, driver_slot):
+    """Acquire or verify a seat and make a non-local dispatch visible to host counts."""
+    local = placement == "local"
+    needs_seat = local or slots.placement_has_host(placement)
+    if needs_seat:
+        if driver_slot is None:
+            locks.enter_context(slots.take(key, placement=placement, lane=lane, kind=kind))
+        elif not slots.is_held(key, placement=placement, lane=lane, kind=kind):
+            raise slots.SlotError("the matching driver slot is absent", code="driver_slot_not_held")
+    if not local:
+        # Local execution registers the ledger through its launch reservation.
+        host_reservations.register_state_dir(ledger.state_dir)
+    return needs_seat and driver_slot is None
+
+
+def _refuse_dispatch_seat(exc):
+    if isinstance(exc, slots.SlotRefused):
+        return _refuse_dispatch("workro_inflight_cap", slot_reason=exc.code)
+    return _refuse_dispatch(exc.code)
+
+
 def route_after_dispatch_failures(
     router: Callable[..., Dict[str, Any]],
     node: Mapping[str, Any],
@@ -942,7 +964,7 @@ def _vm_accept_egress(ctx, record, lane):
     return reason
 
 
-def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_record, timeout_s, now, unlock):
+def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_record, timeout_s, now, unlock, seats, driver_slot):
     from . import plane_status
 
     node, handover, events = ctx["node"], ctx["handover"], ctx["events"]
@@ -1049,6 +1071,12 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
             breaker_ok = False
         if not breaker_ok:
             return _refuse_dispatch(_VM_BREAKER_OPEN)
+        key = slot_key(ledger.state_dir, ctx["task_id"], node["id"], state["attempt"], state["fence"])
+        try:
+            _dispatch_seat(seats, ledger, key, placement=lane_placement, lane=lane["id"],
+                           kind="heavy", driver_slot=driver_slot)
+        except (slots.SlotError, host_reservations.HostReservationError) as exc:
+            return _refuse_dispatch_seat(exc)
         ledger.append(event("claim", state="write_ahead", status="write_ahead", reason="vm_acquire"))
         # Never hold the global ledger lock while a VM is acquired or provisioned.
         unlock()
@@ -1180,8 +1208,10 @@ def dispatch_node(
                 return _refuse_dispatch("invalid_vm_sha")
             if branch is not None or diff_sha256 is not None:
                 return _refuse_dispatch("invalid_vm_accept_options")
-            return _execute_vm_accept(ledger, ctx, consumed, route_ev, spec_file=spec_file,
-                                      load_record=handover_record_loader, timeout_s=timeout_s, now=now, unlock=vm_lock.close)
+            with ExitStack() as vm_seats:
+                return _execute_vm_accept(ledger, ctx, consumed, route_ev, spec_file=spec_file,
+                                          load_record=handover_record_loader, timeout_s=timeout_s, now=now, unlock=vm_lock.close,
+                                          seats=vm_seats, driver_slot=driver_slot)
         if node_type not in _LOCAL_NODE_TYPES: return _refuse_dispatch("unsupported_local_node_type")
         if target_placement == "local" and node_type in ("implement", "review"):
             reason = exec_local.prepare_local_base(node.get("repo"), base_sha or node.get("base_sha"),
@@ -1268,31 +1298,28 @@ def dispatch_node(
         if reason: return _refuse_dispatch(reason)
         if exec_lane in failed_lanes(locked_events, node_id, initial_attempt, fence=initial_fence): return _refuse_dispatch("lane_already_failed", failure_class="pre_submit_failure")
         extra: Dict[str, Any] = {}
-        if target_placement == "local":
-            key = slot_key(ledger.state_dir, task_id, node_id, initial_attempt, initial_fence)
-            if driver_slot is not None and driver_slot != f"{key}:{exec_lane}":
-                return _refuse_dispatch("driver_slot_route_mismatch")
-
-            def launch_slot():
-                if driver_slot:
-                    if key not in slots.snapshot().keys:
-                        raise slots.SlotError("the driver slot is absent", code="driver_slot_not_held")
-                else:
-                    locks.enter_context(slots.take(key, placement=target_placement, lane=exec_lane))
-                    extra["slot_holder"] = "dispatch"
-
-            try:
-                if driver_slot:
-                    launch_slot()
-                result = exec_local.execute_local(validated, launch_slot=launch_slot, **exec_kwargs)
-            except slots.SlotRefused as exc:
-                return _refuse_dispatch("workro_inflight_cap", slot_reason=exc.code)
-            except slots.SlotError as exc:
-                return _refuse_dispatch(exc.code)
-        elif claude_cloud_review:
+        if claude_cloud_review:
             receipt_sha, branch_to_review, target_err = _resolve_claude_cloud_review_target(locked_events, ledger.state_dir, validated)
             if target_err or not receipt_sha or not branch_to_review:
                 return _refuse_dispatch(target_err or "missing_remote_writer_revision")
+        key = slot_key(ledger.state_dir, task_id, node_id, initial_attempt, initial_fence)
+        kind = "light" if node_type == "review" else "heavy"
+        if target_placement == "local" and driver_slot is not None and driver_slot != f"{key}:{exec_lane}":
+            return _refuse_dispatch("driver_slot_route_mismatch")
+
+        def launch_slot():
+            if _dispatch_seat(locks, ledger, key, placement=target_placement, lane=exec_lane,
+                              kind=kind, driver_slot=driver_slot):
+                extra["slot_holder"] = "dispatch"
+
+        try:
+            if target_placement != "local" or driver_slot is not None:
+                launch_slot()
+            if target_placement == "local":
+                result = exec_local.execute_local(validated, launch_slot=launch_slot, **exec_kwargs)
+        except (slots.SlotError, host_reservations.HostReservationError) as exc:
+            return _refuse_dispatch_seat(exc)
+        if claude_cloud_review:
             rev_res = cursor_cloud.execute_cursor_cloud_review(
                 validated,
                 receipt_sha=receipt_sha,
@@ -1321,7 +1348,7 @@ def dispatch_node(
                 ):
                     if val is not None:
                         extra[key] = val
-        else:
+        elif target_placement != "local":
             result = exec_fn(validated, placement=target_placement, ledger=ledger, handover=handover, node=remote_node, runner=cmd_runner, now=now, timeout_s=timeout_s, pre_submit_check=_recheck_under_lock)
         if result.status in ("before_submit_point", "unknown_submitted"):
             diagnostic: Dict[str, Any] = {
