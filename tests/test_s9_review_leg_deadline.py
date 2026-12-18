@@ -14,8 +14,9 @@ import unittest
 from unittest.mock import patch
 
 from tests._helpers_cli_run import write_exec as _write_exec
+from tests.synthetic_shapes import mail_address
 from tests.test_workro_run import PROJ_ID, REPO_KEY, TIP_SHA, _WorkroRunDriverBase
-from workro import accept_policy, cli, dispatch, ledger, orca_probe, route
+from workro import accept_policy, cli, dispatch, ledger, orca_probe, remote_dispatch, route
 
 
 TIP_SHA_2 = "d" * 40
@@ -24,7 +25,7 @@ DIFF_SHA_2 = "e" * 64
 
 
 _VIRTUAL_CLOCK_WRAPPER = """
-import json, runpy, sys, threading, time as _real_time
+import json, os, runpy, sys, threading, time as _real_time
 from pathlib import Path
 
 driver_path = sys.argv.pop(1)
@@ -57,6 +58,25 @@ vclock = _VirtualClock()
 ns["main"].__globals__["time"] = vclock
 import workro.accept_policy as _ap
 _ap.time = vclock
+delay_raw = os.environ.get("WORKRO_TEST_DISPATCH_ADVANCE_MAP")
+if delay_raw:
+    delay_map = json.loads(delay_raw)
+    orig_sh = ns["sh"]
+    seen_dispatch = {}
+    def _delayed_sh(cmd, env, cwd=None, timeout=None):
+        res = orig_sh(cmd, env, cwd=cwd, timeout=timeout)
+        if isinstance(cmd, (list, tuple)) and "dispatch" in cmd:
+            idx = cmd.index("dispatch")
+            if idx + 1 < len(cmd):
+                nid = cmd[idx + 1]
+                seen_dispatch[nid] = seen_dispatch.get(nid, 0) + 1
+                key = f"{nid}:a{seen_dispatch[nid]}"
+                dt = delay_map.get(key, delay_map.get(nid) if seen_dispatch[nid] == 1 else 0.0)
+                if dt:
+                    with lock:
+                        now[0] += float(dt)
+        return res
+    ns["main"].__globals__["sh"] = _delayed_sh
 ns["main"]()
 """
 
@@ -111,6 +131,14 @@ if args[:2] == ["orchestration", "worker-stop"]:
         print("stop failed", file=sys.stderr)
         raise SystemExit(2)
     print(json.dumps({{"ok": True, "result": {{"dispatchId": did, "stopped": True}}}}))
+    raise SystemExit(0)
+
+if args[:2] == ["orchestration", "worker-release"]:
+    did = args[args.index("--dispatch") + 1]
+    if cfg.get("release_fail_dids") and did in cfg["release_fail_dids"]:
+        print("release failed", file=sys.stderr)
+        raise SystemExit(2)
+    print(json.dumps({{"ok": True, "result": {{"dispatchId": did, "released": True}}}}))
     raise SystemExit(0)
 
 if args[:2] == ["orchestration", "inbox"]:
@@ -258,17 +286,21 @@ elif cmd == "route":
             print(json.dumps({{"routed": False, "reason": reason}}))
             raise SystemExit(1)
         lane, placement, family, model = chosen["lane"], chosen["placement"], chosen["family"], chosen["model"]
-    db["routed"][nid] = {{"lane": lane, "placement": placement, "family": family, "model": model}}
+        agent = chosen.get("agent", "agy")
+        sub_reason = chosen.get("submit_reason")
+    else_agent = "agy" if ho["kind"] != "review" else agent
+    else_reason = None if ho["kind"] != "review" else sub_reason
+    db["routed"][nid] = {{"lane": lane, "placement": placement, "family": family, "model": model, "agent": else_agent, "submit_reason": else_reason}}
     save_db()
     history.append({{
         "type": "route", "node": nid, "attempt": att, "fence": fence,
         "lane": lane, "placement": placement, "family": family,
-        "agent": "agy", "model": model, "effort": "high", "account": "acct-synth",
+        "agent": else_agent, "model": model, "effort": "high", "account": "acct-synth",
         "timestamp": 1_800_000_004.0,
     }})
     print(json.dumps({{
         "routed": True,
-        "decision": {{"placement": placement, "family": family, "agent": "agy", "model": model, "lane_id": lane}},
+        "decision": {{"placement": placement, "family": family, "agent": else_agent, "model": model, "lane_id": lane}},
     }}))
 elif cmd == "dispatch":
     nid = args[1]
@@ -280,21 +312,26 @@ elif cmd == "dispatch":
     fence = db["fences"][nid]
     is_rev = ho["kind"] == "review"
     role = ho.get("review_role") or ("rev" if is_rev else "impl")
-    did = f"ctx_synth_{{role}}_a{{att}}"
+    did = cfg.get("did_by_node_attempt", {{}}).get(f"{{nid}}:a{{att}}", f"ctx_synth_{{role}}_a{{att}}")
     wt = cfg["review_wt"] if is_rev else cfg["writer_wt"]
     db["dispatches"].setdefault(nid, []).append({{
         "attempt": att, "fence": fence, "did": did, "lane": rt["lane"],
         "placement": rt["placement"], "family": rt["family"],
     }})
     save_db()
-    history.append({{
+    sub_ts = cfg.get("submit_ts_by_did", {{}}).get(did, 1_800_000_005.0)
+    sub_ev_doc = {{
         "type": "submit", "node": nid, "node_type": ho["kind"], "attempt": att, "fence": fence,
         "status": "submitted", "state": "submitted", "placement": rt["placement"], "lane": rt["lane"],
-        "family": rt["family"], "model": rt["model"], "risk": ho["risk_tier"], "repo": ho["repo"],
+        "agent": rt.get("agent", "agy"), "family": rt["family"], "model": rt["model"],
+        "risk": ho["risk_tier"], "repo": ho["repo"],
         "sha": ho["base_sha"], "branch": "workro/" + nid, "sample_ref": did,
-        "timestamp": 1_800_000_005.0,
+        "timestamp": sub_ts,
         **({{}} if is_rev else {{"worktree_path": wt}}),
-    }})
+    }}
+    if rt.get("submit_reason"):
+        sub_ev_doc["reason"] = rt["submit_reason"]
+    history.append(sub_ev_doc)
     if is_rev:
         mode = cfg.get("worker_modes", {{}}).get(did, "succeeded")
         mutate_tip = cfg.get("mutate_impl_tip_on_did", {{}}).get(did)
@@ -304,19 +341,24 @@ elif cmd == "dispatch":
             if sub_w and rec_w:
                 new_rec = dict(rec_w, commit=mutate_tip, timestamp=1_800_000_006.0)
                 history.append(new_rec)
-        if mode == "succeeded":
+        prewrite = cfg.get("prewrite_verdict_dids", {{}}).get(did)
+        if mode == "succeeded" or prewrite in ("valid", "empty"):
             vp = exec_local.verdict_path_for(state_dir, nid, nid, att)
             Path(vp).parent.mkdir(parents=True, exist_ok=True)
-            tip_for_verdict = cfg.get("tip_by_did", {{}}).get(did, cfg.get("tip_sha", {default_tip!r}))
-            diff_for_verdict = cfg.get("diff_by_did", {{}}).get(did, cfg.get("diff_sha256", {default_diff!r}))
-            verdict_text = cfg.get("verdict_by_did", {{}}).get(did, "approve")
-            Path(vp).write_text(
-                json.dumps({{
-                    "repo": ho["repo"], "base": ho["base_sha"], "tip": tip_for_verdict,
-                    "diff_sha256": diff_for_verdict, "verdict": verdict_text,
-                }}),
-                encoding="utf-8",
-            )
+            if prewrite == "empty":
+                Path(vp).write_text("", encoding="utf-8")
+            else:
+                tip_for_verdict = cfg.get("tip_by_did", {{}}).get(did, cfg.get("tip_sha", {default_tip!r}))
+                diff_for_verdict = cfg.get("diff_by_did", {{}}).get(did, cfg.get("diff_sha256", {default_diff!r}))
+                verdict_text = cfg.get("verdict_by_did", {{}}).get(did, "approve")
+                Path(vp).write_text(
+                    json.dumps({{
+                        "repo": ho["repo"], "base": ho["base_sha"], "tip": tip_for_verdict,
+                        "diff_sha256": diff_for_verdict, "verdict": verdict_text,
+                    }}),
+                    encoding="utf-8",
+                )
+        if mode == "succeeded":
             def _add_done(oc):
                 oc.setdefault("inbox_payloads", {{}})[did] = {{
                     "taskId": f"task_{{did}}", "dispatchId": did, "outcome": "succeeded", "reportPath": vp,
@@ -369,6 +411,50 @@ elif cmd == "report":
         ev["report_path"] = rel_rp
     history.append(ev)
     print(json.dumps({{"reported": True, "status": "completed", "node_id": nid}}))
+elif cmd == "collect":
+    nid = args[1]
+    ho = db["handovers"][nid]
+    rt = db["routed"][nid]
+    att = db["attempts"][nid]
+    fence = db["fences"][nid]
+    disps = db["dispatches"].get(nid) or []
+    did = disps[-1]["did"] if disps else f"ctx_synth_rev_a{{att}}"
+    mode = cfg.get("worker_modes", {{}}).get(did, "succeeded")
+    if mode == "hang":
+        history.append({{
+            "type": "unknown_submitted", "node": nid, "attempt": att, "fence": fence,
+            "placement": rt["placement"], "lane": rt["lane"], "sample_ref": did,
+            "status": "needs_you", "state": "unknown_submitted", "reason": "collect_timeout",
+            "timestamp": 1_800_000_065.0,
+        }})
+        print(json.dumps({{"status": "needs_human", "outcome": "needs_human", "reason": "collect_timeout", "collected": False}}))
+        raise SystemExit(1)
+    if mode in ("stopped", "exited"):
+        history.append({{
+            "type": "receipt", "node": nid, "node_type": ho["kind"], "attempt": att, "fence": fence,
+            "status": "failed", "state": "failed", "reason": "orca_worker_stopped", "exit_code": 1,
+            "placement": rt["placement"], "lane": rt["lane"], "family": rt["family"], "model": rt["model"],
+            "sample_ref": did, "timestamp": 1_800_000_010.0,
+        }})
+        print(json.dumps({{"status": "failed", "outcome": "failed", "reason": "orca_worker_stopped", "collected": False}}))
+        raise SystemExit(1)
+    rel_rp = f"reports/{{nid}}/attempt-{{att}}.json"
+    dest_rp = Path(state_dir) / rel_rp
+    dest_rp.parent.mkdir(parents=True, exist_ok=True)
+    tip_for_verdict = cfg.get("tip_by_did", {{}}).get(did, cfg.get("tip_sha", {default_tip!r}))
+    diff_for_verdict = cfg.get("diff_by_did", {{}}).get(did, cfg.get("diff_sha256", {default_diff!r}))
+    verdict_text = cfg.get("verdict_by_did", {{}}).get(did, "approve")
+    dest_rp.write_text(json.dumps({{
+        "repo": ho["repo"], "base": ho["base_sha"], "tip": tip_for_verdict,
+        "diff_sha256": diff_for_verdict, "verdict": verdict_text,
+    }}), encoding="utf-8")
+    history.append({{
+        "type": "receipt", "node": nid, "node_type": ho["kind"], "attempt": att, "fence": fence,
+        "status": "completed", "state": "completed", "placement": rt["placement"], "lane": rt["lane"],
+        "family": rt["family"], "model": rt["model"], "sha": ho["base_sha"], "exit_code": 0,
+        "sample_ref": did, "report_path": rel_rp, "timestamp": 1_800_000_010.0,
+    }})
+    print(json.dumps({{"status": "completed", "outcome": "pushed", "reason": "pushed", "collected": True}}))
 elif cmd == "accept":
     nid = args[1]
     print(json.dumps({{"accepted": True, "ok": True, "node": nid}}))
@@ -450,6 +536,7 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         poll_interval: str = "1.0",
         timeout: str = "20",
         process_timeout: float = 60,
+        extra_env: dict[str, str] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
         sleep_log = self.tmp / f"sleeps-{run_id}.jsonl"
         sleep_log.unlink(missing_ok=True)
@@ -458,6 +545,8 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         env["HOME"] = str(self.home_dir)
         env["TMPDIR"] = str(self.scratch_tmp)
         env["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
+        if extra_env:
+            env.update(extra_env)
         cmd = [
             sys.executable, "-I", "-B", "-c", _VIRTUAL_CLOCK_WRAPPER,
             str(self.driver), str(sleep_log),
@@ -729,6 +818,189 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
                 self.assertEqual(verdict_doc["diff_sha256"], DIFF_SHA_2)
             calls = self._read_log(self.workro_log)
             self.assertEqual(calls[-1][:2], ["open-pr", writer])
+
+    def test_r6_remote_a_orca_review_leg_deadline_stops_releases_and_reroutes(self) -> None:
+        """R6 (finding 1): remote-a Orca review leg past review_leg_deadline_s stops/releases at 5s (not collect_s=60s), records review_leg_timeout, and reroutes."""
+        primary, secondary, writer = "t1-rev-blind_primary", "t1-rev-blind_secondary", "t1-impl"
+        # Prepare a real writer worktree commit so publish_writer_for_review publishes cleanly to remote.git.
+        wt = self.tmp / "wt-writer-real"
+        env = self._git_env()
+        subprocess.run(["git", "-C", str(self.repo_dir), "worktree", "add", "-q", "-b", "workro/t1-impl", str(wt), "HEAD"], env=env, check=True)
+        (wt / "note.txt").write_text("remote-a review change\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(wt), "add", "note.txt"], env=env, check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", "synth remote-a review change"], env=env, check=True)
+        real_tip = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], env=env, text=True).strip()
+        real_diff = accept_policy.review_diff_sha256(self.base_sha, real_tip, repo_path=str(self.repo_dir), writer_worktree=str(wt))
+        self.assertIsNotNone(real_diff)
+        self.writer_wt = wt
+
+        self._write_local_exec(extra={
+            "orca": {
+                "enabled": True,
+                "command": "orca",
+                "environment": "remote-a-env",
+                "repo_selector": f"id:{PROJ_ID}",
+                "agents": ["codex", "grok"],
+                "worker_identity": {"name": "Synth Bot", "email": mail_address("synth-bot", "example.invalid")},
+                "poll_interval_s": 1.0,
+                "timeouts": {"submit_s": 30, "poll_s": 10, "collect_s": 60, "release_s": 10},
+            },
+        })
+        self._write_limits({
+            "review_leg_deadline_s": {
+                "value": {"local": 5, "remote-a": 5},
+                "source": "synthetic-r6",
+            },
+        })
+        self._write_leg_stubs(workro_overrides={
+            "tip_sha": real_tip,
+            "diff_sha256": real_diff,
+            "did_by_node_attempt": {f"{secondary}:a1": "ctx_remsec001"},
+            "submit_ts_by_did": {"ctx_remsec001": 1_800_000_000.0},
+            "review_lanes": [
+                {"lane": "local_rev_anthropic_1", "placement": "local", "family": "anthropic", "model": "claude-opus-4-6"},
+                {
+                    "lane": "remote_rev_grok_1", "placement": "remote-a", "family": "xai",
+                    "agent": "grok", "model": "grok-4", "submit_reason": "orca_env:remote-a-env;attempt_task=0",
+                },
+                {"lane": "local_rev_google_1", "placement": "local", "family": "google", "model": "gemini-3-pro"},
+            ],
+            "worker_modes": {"ctx_remsec001": "hang"},
+        })
+
+        proc, sleeps = self._run_virtual_clock(["--risk", "high", "--no-rework"], poll_interval="1.0", timeout="120")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(sleeps, "expected virtual clock to advance to remote-a leg deadline")
+        self.assertEqual(sleeps[-1]["now"], 5.0, sleeps)
+
+        orca_calls = self._read_log(self.orca_log)
+        self.assertIn(
+            ["orchestration", "worker-stop", "--environment", "remote-a-env", "--dispatch", "ctx_remsec001"],
+            orca_calls,
+            orca_calls,
+        )
+        self.assertIn(
+            ["orchestration", "worker-release", "--environment", "remote-a-env", "--dispatch", "ctx_remsec001"],
+            orca_calls,
+            orca_calls,
+        )
+
+        workro_calls = self._read_log(self.workro_log)
+        self.assertFalse(
+            any(c[:2] == ["collect", secondary] for c in workro_calls),
+            f"overdue remote-a leg should not fall into collect_timeout: {workro_calls}",
+        )
+
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        self.assertFalse(any(ev.get("type") == "unknown_submitted" for ev in events), events)
+        failed_receipts = [
+            ev for ev in events
+            if ev.get("type") == "receipt"
+            and ev.get("node") == secondary
+            and ev.get("status") == "failed"
+            and ev.get("reason") == "review_leg_timeout"
+        ]
+        self.assertEqual(len(failed_receipts), 1, events)
+        self.assertEqual(failed_receipts[0].get("attempt"), 1)
+        self.assertEqual(failed_receipts[0].get("sample_ref"), "ctx_remsec001")
+        self.assertFalse(remote_dispatch.has_pending_orca_release(events, secondary))
+        self.assertEqual(dispatch.count_inflight_dispatches(events), 0)
+
+        db = self._read_db()
+        self.assertEqual(len(db["dispatches"][writer]), 1)
+        self.assertEqual(len(db["dispatches"][primary]), 1)
+        self.assertEqual(len(db["dispatches"][secondary]), 2)
+        self.assertEqual(db["dispatches"][secondary][0]["lane"], "remote_rev_grok_1")
+        self.assertEqual(db["dispatches"][secondary][1]["lane"], "local_rev_google_1")
+        self.assertEqual(workro_calls[-1][:2], ["open-pr", writer])
+
+    def test_r7_fresh_review_leg_deadline_measured_from_submit_timestamp(self) -> None:
+        """R7 (finding 2): a fresh review leg's deadline is measured from submit, not dispatch return."""
+        primary, secondary, writer = "t1-rev-blind_primary", "t1-rev-blind_secondary", "t1-impl"
+        self._write_limits({
+            "review_leg_deadline_s": {"value": {"local": 5}, "source": "synthetic-r7"},
+        })
+        self._write_leg_stubs(workro_overrides={
+            "worker_modes": {"ctx_synth_blind_secondary_a1": "hang"},
+            "submit_ts_by_did": {"ctx_synth_blind_secondary_a1": 1_800_000_000.0},
+        })
+
+        # Submit is recorded at virtual time 0; dispatch returns at virtual time 4.
+        # The 5-second leg deadline must fire at virtual time 5 (1s later), not 9.
+        proc, sleeps = self._run_virtual_clock(
+            ["--risk", "high", "--no-rework"],
+            poll_interval="1.0",
+            timeout="20",
+            extra_env={"WORKRO_TEST_DISPATCH_ADVANCE_MAP": json.dumps({f"{secondary}:a1": 4.0})},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(sleeps, "expected poll sleep until remaining leg deadline")
+        self.assertEqual(sleeps[-1]["now"], 5.0, sleeps)
+        self.assertEqual(sum(s["step"] for s in sleeps), 1.0, sleeps)
+
+        orca_calls = self._read_log(self.orca_log)
+        self.assertIn(
+            ["orchestration", "worker-stop", "--dispatch", "ctx_synth_blind_secondary_a1"],
+            orca_calls,
+            orca_calls,
+        )
+        db = self._read_db()
+        self.assertEqual(len(db["dispatches"][writer]), 1)
+        self.assertEqual(len(db["dispatches"][primary]), 1)
+        self.assertEqual(len(db["dispatches"][secondary]), 2)
+
+    def test_r8_stopped_or_exited_review_worker_with_valid_verdict_is_accepted_without_reroute(self) -> None:
+        """R8 (finding 3): a stopped or exited review worker with a valid assigned verdict file and no worker_done is accepted without rerouting."""
+        for worker_state in ("stopped", "exited"):
+            with self.subTest(worker_state=worker_state):
+                self.tearDown()
+                self.setUp()
+                primary, secondary, writer = "t1-rev-blind_primary", "t1-rev-blind_secondary", "t1-impl"
+                self._write_limits({
+                    "review_leg_deadline_s": {"value": {"local": 5}, "source": "synthetic-r8"},
+                })
+                self._write_leg_stubs(workro_overrides={
+                    "worker_modes": {"ctx_synth_blind_secondary_a1": worker_state},
+                    "prewrite_verdict_dids": {"ctx_synth_blind_secondary_a1": "valid"},
+                })
+
+                proc, sleeps = self._run_virtual_clock(["--risk", "high", "--no-rework"], poll_interval="1.0", timeout="20")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(sleeps, [])
+
+                events = ledger.Ledger(str(self.state_dir)).read_events()
+                self.assertFalse(
+                    any(ev.get("node") == secondary and ev.get("reason") == "orca_worker_stopped" for ev in events),
+                    events,
+                )
+                db = self._read_db()
+                self.assertEqual(len(db["dispatches"][writer]), 1)
+                self.assertEqual(len(db["dispatches"][primary]), 1)
+                self.assertEqual(len(db["dispatches"][secondary]), 1, "valid attempt-1 verdict must not dispatch attempt 2")
+                calls = self._read_log(self.workro_log)
+                self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, writer])
+                self.assertEqual(calls[-1][:2], ["open-pr", writer])
+
+        # Negative control: an empty assigned verdict file with a stopped worker and no worker_done still reroutes as orca_worker_stopped.
+        with self.subTest(worker_state="stopped_empty_verdict"):
+            self.tearDown()
+            self.setUp()
+            secondary = "t1-rev-blind_secondary"
+            self._write_limits({
+                "review_leg_deadline_s": {"value": {"local": 5}, "source": "synthetic-r8-neg"},
+            })
+            self._write_leg_stubs(workro_overrides={
+                "worker_modes": {"ctx_synth_blind_secondary_a1": "stopped"},
+                "prewrite_verdict_dids": {"ctx_synth_blind_secondary_a1": "empty"},
+            })
+            proc, _ = self._run_virtual_clock(["--risk", "high", "--no-rework"], poll_interval="1.0", timeout="20")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            events = ledger.Ledger(str(self.state_dir)).read_events()
+            self.assertTrue(
+                any(ev.get("node") == secondary and ev.get("reason") == "orca_worker_stopped" for ev in events),
+                events,
+            )
+            self.assertEqual(len(self._read_db()["dispatches"][secondary]), 2)
 
 
 class ReviewLegDeadlineUnitTests(unittest.TestCase):
@@ -1048,6 +1320,99 @@ class ReviewLegDeadlineUnitTests(unittest.TestCase):
                 any(item.get("cand") == "lane_agy_1" and "dispatch_failed" in str(item.get("reason")) for item in excluded),
                 excluded,
             )
+
+    def test_wait_remote_orca_review_leg_respects_collect_s_run_deadline_and_terminal_states(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(os.path.realpath(tmp))
+            (cfg_dir / "local-exec.json").write_text(json.dumps({
+                "orca": {
+                    "enabled": True,
+                    "command": "orca",
+                    "environment": "remote-a-env",
+                    "repo_selector": f"id:{PROJ_ID}",
+                    "agents": ["codex", "grok"],
+                    "worker_identity": {"name": "Synth Bot", "email": mail_address("synth-bot", "example.invalid")},
+                    "poll_interval_s": 1.0,
+                    "timeouts": {"submit_s": 30, "poll_s": 10, "collect_s": 60, "release_s": 10},
+                },
+            }), encoding="utf-8")
+            sub_ev = {
+                "placement": "remote-a",
+                "agent": "grok",
+                "sample_ref": "ctx_remunit01",
+                "reason": "orca_env:remote-a-env;attempt_task=0",
+            }
+            self.assertTrue(accept_policy.is_remote_orca_review_submit(sub_ev, "remote-a"))
+            self.assertFalse(accept_policy.is_remote_orca_review_submit({"placement": "agy_cloud", "agent": "agy"}, "agy_cloud"))
+            self.assertFalse(accept_policy.is_remote_orca_review_submit({"placement": "remote-a", "agent": "agy"}, "remote-a"))
+
+            # When leg_deadline_s >= collect_s, hand off immediately to workro collect without polling.
+            calls: list[list[str]] = []
+            reason, rel = accept_policy.wait_remote_orca_review_leg(
+                cfg_dir, sub_ev, "ctx_remunit01", 1.0, 120.0, {},
+                run_ok=lambda cmd, *a, **kw: calls.append(cmd) or "",
+                sh=lambda cmd, *a, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""),
+                fail=lambda r, *_: self.fail(r),
+                review_time_left=lambda: None,
+                leg_deadline_s=60.0,
+            )
+            self.assertEqual((reason, rel, calls), (None, False, []))
+
+            # When worker-show reports succeeded before deadline, hand off to workro collect without worker-stop.
+            calls.clear()
+            def _sh_done(cmd, env, cwd=None, timeout=None):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                    "ok": True, "result": {"dispatchId": "ctx_remunit01", "state": "succeeded", "waitingOnHuman": False},
+                }), "")
+            reason, rel = accept_policy.wait_remote_orca_review_leg(
+                cfg_dir, sub_ev, "ctx_remunit01", 1.0, 120.0, {},
+                run_ok=lambda cmd, *a, **kw: self.fail(f"unexpected run_ok {cmd}"),
+                sh=_sh_done,
+                fail=lambda r, *_: self.fail(r),
+                review_time_left=lambda: None,
+                leg_deadline_s=5.0,
+            )
+            self.assertEqual((reason, rel), (None, False))
+            self.assertEqual([c[2] for c in calls], ["worker-show"])
+
+            # When overall run deadline is shorter than leg deadline, overall timeout wins without worker-stop.
+            now = [0.0]
+            failures: list[str] = []
+            calls.clear()
+            def _sh_running(cmd, env, cwd=None, timeout=None):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                    "ok": True, "result": {"dispatchId": "ctx_remunit01", "state": "running", "waitingOnHuman": False},
+                }), "")
+            def _fail(r, *a):
+                failures.append(r)
+                raise RuntimeError(r)
+            with self.assertRaises(RuntimeError):
+                accept_policy.wait_remote_orca_review_leg(
+                    cfg_dir, sub_ev, "ctx_remunit01", 1.0, 3.0, {},
+                    run_ok=lambda cmd, *a, **kw: self.fail(f"unexpected run_ok {cmd}"),
+                    sh=_sh_running,
+                    fail=_fail,
+                    review_time_left=lambda: None,
+                    clock=lambda: now[0],
+                    sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                    leg_deadline_s=10.0,
+                )
+            self.assertEqual(failures, ["timed out waiting for ctx_remunit01 (state=running)"])
+            self.assertFalse(any(c[2] == "worker-stop" for c in calls), calls)
+
+    def test_review_leg_remaining_s_subtracts_submit_elapsed_for_fresh_submit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(os.path.realpath(tmp))
+            (cfg_dir / "limits.json").write_text(json.dumps({
+                "review_leg_deadline_s": {"value": {"local": 5}, "source": "synth"},
+            }), encoding="utf-8")
+            with patch.object(accept_policy.time, "time", return_value=1_800_000_004.0):
+                rem = accept_policy.review_leg_remaining_s(
+                    cfg_dir, "local", pending_sub=False, sub_ev={"timestamp": 1_800_000_000.0},
+                )
+            self.assertEqual(rem, 1.0)
 
 
 if __name__ == "__main__":

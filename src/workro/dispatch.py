@@ -1484,6 +1484,7 @@ def record_review_leg_failure(
     attempt: Optional[int] = None,
     dispatch_id: Optional[str] = None,
     now: Optional[float] = None,
+    worker_released: bool = False,
 ) -> Dict[str, Any]:
     """Append a bound failed receipt for a dead/timed-out review leg if not already receipted."""
     if reason not in _REVIEW_DEAD_REASONS:
@@ -1557,7 +1558,32 @@ def record_review_leg_failure(
         receipt["reason"] = reason
         receipt["exit_code"] = 1
         receipt["timestamp"] = ts
-        history.append(receipt)
+        if worker_released:
+            base_fields = {
+                k: v for k, v in receipt.items()
+                if k not in ("type", "state", "status", "reason", "exit_code", "timestamp")
+            }
+            history.append_many([
+                receipt,
+                {
+                    **base_fields,
+                    "type": "worker_release",
+                    "state": "stopped_and_released",
+                    "status": "stopped_and_released",
+                    "reason": reason,
+                    "exit_code": 0,
+                    "timestamp": ts,
+                },
+                {
+                    **base_fields,
+                    "type": "release",
+                    "status": "attempt_failed",
+                    "reason": reason,
+                    "timestamp": ts,
+                },
+            ])
+        else:
+            history.append(receipt)
         return receipt
 
 

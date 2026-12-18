@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+import dataclasses
 import math
 import signal
 from threading import Event, local
@@ -265,7 +266,7 @@ def review_leg_remaining_s(
         leg_deadline = review_leg_deadline_s(cfg_dir, placement)
     except (ValueError, policy.ConfigFileError) as exc:
         raise ReviewRejected(str(exc)) from exc
-    if leg_deadline is not None and pending_sub and isinstance(sub_ev, Mapping):
+    if leg_deadline is not None and isinstance(sub_ev, Mapping):
         sub_ts = sub_ev.get("timestamp")
         if type(sub_ts) in (int, float) and math.isfinite(sub_ts) and sub_ts > 0:
             leg_deadline = max(0.0, leg_deadline - max(0.0, time.time() - float(sub_ts)))
@@ -463,6 +464,204 @@ def run_review_bounded(cmd, env, cwd, timeout, review_time_left) -> subprocess.C
         return subprocess.CompletedProcess(cmd, 127, "", str(exc))
 
 
+def _has_valid_assigned_verdict(state_dir: str, vp: str) -> bool:
+    """True when vp is a regular file containing a strict 5-key review verdict JSON."""
+    from .accept_fs import _has_symlink_component, _read_regular_bytes_nofollow
+
+    if not vp or _has_symlink_component(vp) or not os.path.isfile(vp) or os.path.islink(vp):
+        return False
+    raw, err = _read_regular_bytes_nofollow(
+        Path(vp), anchor_dir=Path(os.path.realpath(state_dir)), max_bytes=1048576, reject_dir_symlinks=True,
+    )
+    if err or raw is None:
+        return False
+    try:
+        doc, detail = _loads_json_strict(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        return False
+    if detail or doc is None:
+        return False
+    verdict, v_err, _ = _validate_strict_verdict(doc, expected_binding=None)
+    return verdict is not None and v_err is None
+
+
+def is_remote_orca_review_submit(sub_ev: Optional[Mapping[str, Any]], placement: Optional[str] = None) -> bool:
+    """True when sub_ev belongs to the remote-a Orca supervised-worker path (not agy-dispatch.sh)."""
+    from . import orca_remote
+
+    if placement is not None and placement != orca_remote.PLACEMENT:
+        return False
+    return orca_remote.is_orca_submit_event(sub_ev)
+
+
+def wait_remote_orca_review_leg(
+    cfg_dir: str | Path,
+    sub_ev: Mapping[str, Any],
+    did: Optional[str],
+    poll_s: float,
+    timeout_s: float,
+    env: dict[str, str],
+    *,
+    run_ok,
+    sh,
+    fail,
+    review_time_left,
+    clock=None,
+    sleep=None,
+    leg_deadline_s: float,
+) -> tuple[Optional[str], bool]:
+    """Bound a remote-a Orca review leg by its per-leg deadline; stop and release on expiry.
+
+    Returns ``("review_leg_timeout", released)`` or ``("orca_worker_stopped", released)`` when
+    the leg is ended here, or ``(None, False)`` when ``workro collect`` should finish it.
+    """
+    from . import orca_remote, remote_dispatch
+
+    orca_cfg, orca_err = orca_remote.load_orca_remote_config(config_dir=cfg_dir, check_exec=False)
+    if orca_err or orca_cfg is None or not orca_cfg.enabled:
+        return None, False
+    recorded_env, _ = orca_remote.parse_environment_binding(sub_ev.get("reason"))
+    if recorded_env is None or recorded_env != orca_cfg.environment:
+        return None, False
+    eff_did = sub_ev.get("sample_ref") if isinstance(sub_ev.get("sample_ref"), str) and sub_ev.get("sample_ref") else did
+    if not orca_remote.is_valid_dispatch_id(eff_did):
+        return None, False
+    collect_s = float(orca_cfg.timeouts.collect_s)
+    if leg_deadline_s >= collect_s:
+        return None, False
+    eff_cfg = dataclasses.replace(orca_cfg, environment=recorded_env)
+    show_argv = orca_remote.build_worker_show_argv(eff_cfg, eff_did)
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    now0 = clock()
+    run_deadline = now0 + timeout_s
+    leg_deadline = now0 + leg_deadline_s
+    collect_deadline = now0 + collect_s
+    eff_poll_s = min(float(poll_s), float(eff_cfg.poll_interval_s)) if poll_s > 0 else float(eff_cfg.poll_interval_s)
+    state = ""
+
+    def run_left() -> float:
+        return max(0.0, run_deadline - clock())
+
+    def leg_left() -> float:
+        return max(0.0, leg_deadline - clock())
+
+    def collect_left() -> float:
+        return max(0.0, collect_deadline - clock())
+
+    def timed_out(cmd) -> None:
+        fail(f"timed out waiting for {eff_did} (state={state or 'unknown'})", shlex.join(cmd))
+
+    def gate_ok() -> bool:
+        cur_cfg, cur_err = orca_remote.load_orca_remote_config(config_dir=cfg_dir, check_exec=False)
+        return cur_err is None and cur_cfg is not None and cur_cfg.enabled and cur_cfg.environment == recorded_env
+
+    def bounded_run_ok(cmd, step: str, limit_s: float):
+        prior = getattr(_call_timeouts, "propagate", False)
+        _call_timeouts.propagate = True
+        try:
+            return run_ok(cmd, env, step, shlex.join(cmd), timeout=limit_s)
+        except subprocess.TimeoutExpired:
+            rl_after = run_left()
+            if rl_after <= 0.0:
+                timed_out(cmd)
+                return None
+            fail(f"{step} call timed out with {rl_after:.3g}s of the poll budget left", shlex.join(cmd))
+            return None
+        finally:
+            _call_timeouts.propagate = prior
+
+    def release_remote_worker() -> bool:
+        rl_rel = run_left()
+        if rl_rel <= 0.0 or not gate_ok():
+            return False
+        release_argv = orca_remote.build_worker_release_argv(eff_cfg, eff_did)
+        rel_p = sh(release_argv, env, timeout=min(rl_rel, float(eff_cfg.timeouts.release_s)))
+        return rel_p.returncode == 0
+
+    def stop_for_leg_timeout() -> tuple[Optional[str], bool]:
+        if not gate_ok():
+            return None, False
+        stop_argv = orca_remote._dispatch_verb_argv(eff_cfg, eff_did, "worker-stop", ())
+        rl_stop = run_left()
+        if rl_stop <= 0.0:
+            timed_out(stop_argv)
+            return None, False
+        if bounded_run_ok(stop_argv, f"worker-stop {eff_did}", min(rl_stop, float(eff_cfg.timeouts.release_s))) is None:
+            return None, False
+        return "review_leg_timeout", release_remote_worker()
+
+    polls = 0
+    while True:
+        if not gate_ok():
+            return None, False
+        rl = run_left()
+        if rl <= 0.0:
+            timed_out(show_argv)
+            return None, False
+        cl = collect_left()
+        if cl <= 0.0:
+            return None, False
+        ll = leg_left()
+        check_leg_before = polls > 0 or ll > 0.0
+        if check_leg_before and ll <= 0.0:
+            return stop_for_leg_timeout()
+        call_limit = min(rl, cl, float(eff_cfg.timeouts.poll_s))
+        if check_leg_before:
+            call_limit = min(call_limit, ll)
+        prior = getattr(_call_timeouts, "propagate", False)
+        _call_timeouts.propagate = True
+        try:
+            proc = sh(show_argv, env, timeout=call_limit)
+        except subprocess.TimeoutExpired:
+            if run_left() <= 0.0:
+                timed_out(show_argv)
+                return None, False
+            if collect_left() <= 0.0:
+                return None, False
+            if check_leg_before and leg_left() <= 0.0:
+                return stop_for_leg_timeout()
+            return None, False
+        finally:
+            _call_timeouts.propagate = prior
+        if proc.returncode != 0:
+            return None, False
+        polls += 1
+        poll = orca_remote.parse_worker_show_response(proc.stdout, expected_dispatch_id=eff_did)
+        state = poll.raw_state or poll.status or ""
+        dead_unknown = poll.status == "unknown" and poll.reason == "waiting_on_human_unknown"
+        if poll.raw_state in ("errored", "dead", "stopped") and (poll.status == "running" or dead_unknown):
+            return None, False
+        if poll.raw_state == "exited" and (poll.status == "running" or dead_unknown):
+            br = sub_ev.get("branch")
+            if isinstance(br, str) and br:
+                sha, sha_err = remote_dispatch._ls_remote_commit(
+                    sub_ev.get("repo"), br, config_dir=cfg_dir, git_runner=None,
+                    timeout_s=min(run_left(), float(DEFAULT_CMD_TIMEOUT_S)),
+                )
+                if sha_err == "remote_commit_not_found" and not sha:
+                    return "orca_worker_stopped", release_remote_worker()
+            return None, False
+        contradictory_waiting = poll.status == "needs_human" and poll.raw_state in orca_remote._FAILED_STATES
+        non_terminal_unknown = orca_remote.is_non_terminal_unknown_poll(poll)
+        if poll.status != "running" and not contradictory_waiting and not non_terminal_unknown:
+            return None, False
+        review_left = review_time_left()
+        rl = run_left()
+        if rl <= 0.0:
+            timed_out(show_argv)
+            return None, False
+        cl = collect_left()
+        if cl <= 0.0:
+            return None, False
+        ll = leg_left()
+        if ll <= 0.0:
+            return stop_for_leg_timeout()
+        nap = min(eff_poll_s, rl, ll, cl, review_left if review_left is not None else eff_poll_s)
+        if nap > 0.0:
+            sleep(nap)
+
+
 _LEG_EXPIRED = object()
 
 
@@ -569,9 +768,26 @@ def collect_local_review_aware(
         payload = dispatch.worker_done_from_inbox(doc, did, limit)
     except ValueError as exc:
         if stopped_or_exited and str(exc).startswith(f"worker_done for {did} not found"):
-            return "orca_worker_stopped"
-        fail(str(exc), shlex.join(inbox))
-        return None
+            try:
+                vp = exec_local.verdict_path_for(verdict_ref[0], verdict_ref[1], verdict_ref[1], verdict_ref[2])
+            except exec_local.ExecLocalError:
+                vp = ""
+            if vp and (_has_symlink_component(vp) or os.path.islink(vp) or (os.path.lexists(vp) and not os.path.isfile(vp))):
+                fail(f"review {verdict_ref[1]}: invalid_report_file at assigned verdict path")
+                return None
+            if _has_valid_assigned_verdict(verdict_ref[0], vp):
+                raw_tid = res.get("taskId")
+                task_id = (
+                    raw_tid.strip()
+                    if isinstance(raw_tid, str) and raw_tid.strip() and exec_local._is_canonical_str(raw_tid.strip())
+                    else verdict_ref[1]
+                )
+                payload = {"taskId": task_id, "dispatchId": did, "outcome": "succeeded", "reportPath": vp}
+            else:
+                return "orca_worker_stopped"
+        else:
+            fail(str(exc), shlex.join(inbox))
+            return None
     if verdict_ref:
         try:
             vp = exec_local.verdict_path_for(verdict_ref[0], verdict_ref[1], verdict_ref[1], verdict_ref[2])
