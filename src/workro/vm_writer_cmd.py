@@ -27,6 +27,9 @@ DEFAULT_TARBALL_TIMEOUT_S: float = 60.0
 MAX_TARBALL_TIMEOUT_S: float = 300.0
 WRITER_PROMPT_TAR_MEMBER: str = ".workro-writer-prompt.md"
 WRITER_PROMPT_REL_PATH: str = "../prompt.md"
+# PAX record that marks the prompt member this module adds. Members built from the committed tree
+# never carry it, so a tracked file that happens to share the member name stays in the work tree.
+WRITER_PROMPT_PAX_KEY: str = "WORKRO.writer_prompt"
 VM_WRITER_DEFAULT_MODEL: str = "codex/gpt-6.3-astra"
 VM_WRITER_DEFAULT_EFFORT: str = "high"
 VM_WRITER_ALLOWED_MODELS = frozenset({
@@ -646,6 +649,7 @@ def _write_tarball_from_tree(
                             pti.uname = "root"
                             pti.gname = "root"
                             pti.size = len(prompt_bytes)
+                            pti.pax_headers = {WRITER_PROMPT_PAX_KEY: "1"}
                             tf.addfile(pti, io.BytesIO(prompt_bytes))
 
         if proc is not None:

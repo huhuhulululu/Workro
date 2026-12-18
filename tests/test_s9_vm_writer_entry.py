@@ -170,6 +170,31 @@ class PromptTarballAndExtractionTests(unittest.TestCase):
             assert extracted is not None
             self.assertEqual(extracted.read().decode("utf-8"), prompt_body)
 
+    def test_tracked_file_named_like_the_prompt_member_stays_in_the_work_tree(self) -> None:
+        ke = _load_keyless_entry()
+        Path(self.repo, vm_writer_cmd.WRITER_PROMPT_TAR_MEMBER).write_text("tracked synthetic file\n", encoding="utf-8")
+        _git(self.repo, self.env, "add", "-A")
+        _git(self.repo, self.env, "commit", "-q", "-m", "tracked prompt-named file")
+        sha = _git(self.repo, self.env, "rev-parse", "HEAD")
+        tar_path = os.path.join(self.out_dir, "plain-tracked.tar.gz")
+        self.assertTrue(vm_writer_cmd.build_vm_writer_tarball(self.repo, sha, tar_path))
+        with tarfile.open(tar_path, "r:gz") as tf:
+            member = tf.getmember(vm_writer_cmd.WRITER_PROMPT_TAR_MEMBER)
+            self.assertNotIn(vm_writer_cmd.WRITER_PROMPT_PAX_KEY, member.pax_headers)
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", ke._REMOTE_WRITER_SETUP_PY, tar_path],
+            env=dict(self.env, TMPDIR=self.tmp), capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        remote_root = json.loads(proc.stdout)["root"]
+        try:
+            self.assertEqual(Path(remote_root, "work", vm_writer_cmd.WRITER_PROMPT_TAR_MEMBER).read_text(encoding="utf-8"),
+                             "tracked synthetic file\n")
+            self.assertFalse(Path(remote_root, "prompt.md").exists())
+        finally:
+            import shutil
+            shutil.rmtree(remote_root, ignore_errors=True)
+
     def test_invalid_prompt_and_member_collision_fail_closed(self) -> None:
         for bad_prompt in ("", "   ", "hello\x00world", 42, b"bytes"):
             dest = os.path.join(self.out_dir, f"bad-{abs(hash(str(bad_prompt)))}.tar.gz")
@@ -230,12 +255,13 @@ class PromptTarballAndExtractionTests(unittest.TestCase):
                 import shutil
                 shutil.rmtree(remote_root, ignore_errors=True)
 
-        # Negative test: a directory named .workro-writer-prompt.md is rejected fail-closed.
+        # Negative test: a directory carrying the prompt marker is rejected fail-closed.
         bad_tar = os.path.join(self.out_dir, "bad-dir-prompt.tar")
-        with tarfile.open(bad_tar, "w") as tf:
+        with tarfile.open(bad_tar, "w", format=tarfile.PAX_FORMAT) as tf:
             ti = tarfile.TarInfo(vm_writer_cmd.WRITER_PROMPT_TAR_MEMBER)
             ti.type = tarfile.DIRTYPE
             ti.mode = 0o755
+            ti.pax_headers = {vm_writer_cmd.WRITER_PROMPT_PAX_KEY: "1"}
             tf.addfile(ti)
         bad_proc = subprocess.run(
             [sys.executable, "-I", "-B", "-c", ke._REMOTE_WRITER_SETUP_PY, bad_tar],
@@ -339,8 +365,9 @@ class WriterTimeoutAndOutputTests(unittest.TestCase):
         self.assertEqual(run_argv[run_argv.index("--timeout") + 1], "1800")
         lease_adapter.release(lease)
 
-        # VMWriterAdapter forwards the dispatch timeout less the run overhead (>600s) when --writer-cmd is present,
-        # and keeps the 600s cap when --writer-cmd is absent.
+        # VMWriterAdapter forwards the whole remaining dispatch time (>600s) as the run timeout when
+        # --writer-cmd is present (no run overhead carved out of the writer's deadline), and keeps the
+        # 600s cap when --writer-cmd is absent.
         calls_file.unlink()
         writer = vm_adapter.VMWriterAdapter(lease_adapter=vm_adapter.VMLeaseAdapter(config_dir=cfg_dir))
         attempt_writer = Attempt("instabox-vm", "task-long", 1, self.base_sha, 1960.0, 100.0, "tok-long")
@@ -365,8 +392,24 @@ class WriterTimeoutAndOutputTests(unittest.TestCase):
         )
         calls2 = [json.loads(line) for line in calls_file.read_text(encoding="utf-8").splitlines()]
         run_calls = [c for c in calls2 if c[0] == "run"]
-        self.assertEqual(run_calls[0][run_calls[0].index("--timeout") + 1], "1800")
+        self.assertEqual(run_calls[0][run_calls[0].index("--timeout") + 1], "1860")
         self.assertEqual(run_calls[1][run_calls[1].index("--timeout") + 1], "600")
+
+        # A 650s dispatch: the writer run gets all 650s, so a writer needing 610s is not cut at 590s.
+        calls_file.unlink()
+        attempt_650 = Attempt("instabox-vm", "task-650", 1, self.base_sha, 750.0, 100.0, "tok-650")
+        writer.execute(
+            attempt_650,
+            task={"task_text": "Edit", "verify_commands": []},
+            branch_out="workro/task-650-a1",
+            base_repo=self.repo,
+            push_url=self.bare,
+            extra_run_args=["--tarball", "/tmp/a.tar", "--suite-cmd", "true", "--writer-cmd", "true"],
+            now_fn=lambda: 100.0,
+        )
+        calls3 = [json.loads(line) for line in calls_file.read_text(encoding="utf-8").splitlines()]
+        run_650 = next(c for c in calls3 if c[0] == "run")
+        self.assertEqual(run_650[run_650.index("--timeout") + 1], "650")
 
     def test_keyless_entry_budget_allows_gt_600s_only_in_writer_mode(self) -> None:
         ke = _load_keyless_entry()
@@ -405,7 +448,7 @@ class WriterTimeoutAndOutputTests(unittest.TestCase):
             )
         )
 
-        def _run_with_timeout(suite_timeout: int):
+        def _run_with_timeout(suite_timeout: int, writer_s: float = 720.0):
             fake_clock = [1000.0]
             wait_calls = [0]
             recorded_argvs = []
@@ -455,10 +498,12 @@ class WriterTimeoutAndOutputTests(unittest.TestCase):
                     wait_s = int(argv[5])
                     if writer_proc_holder.get("killed"):
                         return 0, json.dumps({"status": "killed", "signal": 15, "job_id": "job-long-1"}).encode("utf-8"), None
-                    fake_clock[0] += float(wait_s)
-                    # Writer completes after 720s of fake time (12 chunks of 60s).
-                    if fake_clock[0] - 1000.0 >= 720.0:
+                    # Writer completes after writer_s of fake time (720s: 12 chunks of 60s); a wait
+                    # returns as soon as the writer exits, so the clock stops at its exit.
+                    if fake_clock[0] + float(wait_s) - 1000.0 >= writer_s:
+                        fake_clock[0] = 1000.0 + writer_s
                         return 0, json.dumps({"status": "exited", "exit_code": writer_proc_holder["rc"], "job_id": "job-long-1"}).encode("utf-8"), None
+                    fake_clock[0] += float(wait_s)
                     return 124, json.dumps({"status": "running", "job_id": "job-long-1"}).encode("utf-8"), None
                 if act == "job-kill":
                     writer_proc_holder["killed"] = True
@@ -522,6 +567,13 @@ class WriterTimeoutAndOutputTests(unittest.TestCase):
         self.assertNotIn(b"prompt.md", patch_bytes)
         self.assertNotIn(b".workro-writer-prompt.md", patch_bytes)
 
+        # A 650s dispatch timeout: a writer that needs 610s of fake time completes within it.
+        rc_650, raw_650, argvs_650, _, _, _ = _run_with_timeout(650, writer_s=610.0)
+        self.assertEqual(rc_650, 0, raw_650)
+        doc_650 = json.loads(raw_650)
+        self.assertEqual((doc_650["status"], doc_650["exit_code"]), ("exited", 0), doc_650)
+        self.assertNotIn("job-kill", [a[2] for a in argvs_650])
+
         # Negative case: with a 600s cap, the same 720s fake-time writer times out and calls job-kill.
         rc_to, raw_to, argvs_to, _, _, cleared_to = _run_with_timeout(600)
         self.assertEqual(rc_to, 0, raw_to)
@@ -571,16 +623,26 @@ class PiWriterArgvTests(unittest.TestCase):
 _PROMPT_SENTINEL = "PROMPT_SENTINEL_S9VWC_4417"
 _ENTRY_SPEC = f"Bounded synthetic spec: make answer() return 42. {_PROMPT_SENTINEL}"
 
-# The pi stub committed in the throwaway repo: it checks its own argv shape, reads the task from the
-# prompt file named by @path, edits one file and prints the real git diff of the work tree.
+# The pi stub committed in the throwaway repo: like pi, it resolves the provider of --model from the
+# models.json in its agent dir (PI_CODING_AGENT_DIR, else ~/.pi/agent), checks its own argv shape,
+# reads the task from the prompt file named by @path, edits one file and prints the real git diff of
+# the work tree (against the run's base repository, the sibling ../base.git).
 _PI_STUB = """#!/usr/bin/env python3
-import json, subprocess, sys
+import json, os, subprocess, sys
 from pathlib import Path
-EXPECTED = ["-p", "--mode", "json", "--model", "synthprov/codex/gpt-6.3-astra", "--thinking", "high",
+agent_dir = os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(os.path.expanduser("~"), ".pi", "agent")
+try:
+    providers = json.loads(Path(agent_dir, "models.json").read_text(encoding="utf-8"))["providers"]
+except (OSError, ValueError, KeyError, TypeError):
+    sys.stderr.write("pi stub: no pi configuration\\n"); sys.exit(6)
+EXPECTED = ["-p", "--mode", "json", "--model", None, "--thinking", "high",
             "--tools", "read,grep,find,ls,edit,write", "-nc", "-ns", "--no-extensions", "--no-mcp", "--no-session"]
 args = sys.argv[1:]
-if args[:len(EXPECTED)] != EXPECTED or len(args) != len(EXPECTED) + 2:
+if len(args) != len(EXPECTED) + 2 or any(e is not None and a != e for a, e in zip(args, EXPECTED)):
     sys.stderr.write("pi stub: unexpected argv\\n"); sys.exit(3)
+provider, _, model = args[4].partition("/")
+if provider not in providers or model not in providers[provider].get("models", ()):
+    sys.stderr.write("pi stub: model not in pi configuration\\n"); sys.exit(7)
 prompt_ref, instruction = args[-2:]
 if not prompt_ref.startswith("@") or instruction != "\\u6309\\u6587\\u4ef6\\u4e2d\\u7684\\u4efb\\u52a1\\u4e66\\u5b8c\\u6210\\uff0c\\u6700\\u540e\\u4e00\\u6761\\u6d88\\u606f\\u53ea\\u5199\\u4e00\\u884c\\u7ed3\\u679c\\u8bf4\\u660e":
     sys.stderr.write("pi stub: unexpected prompt reference\\n"); sys.exit(4)
@@ -589,8 +651,11 @@ if "PROMPT_SENTINEL_S9VWC_4417" not in prompt:
     sys.exit(5)
 app = Path("src/app.py")
 app.write_text(app.read_text(encoding="utf-8").replace("return 41", "return 42"), encoding="utf-8")
-diff = subprocess.run(["git", "diff"], stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
-sys.stdout.write(json.dumps({"type": "result", "patch": diff}) + "\\n")
+res = subprocess.run(["git", "--git-dir=../base.git", "--work-tree=.", "diff"],
+                     stdin=subprocess.DEVNULL, capture_output=True, text=True)
+if res.returncode != 0 or not res.stdout:
+    sys.stderr.write("pi stub: git diff failed\\n"); sys.exit(8)
+sys.stdout.write(json.dumps({"type": "result", "patch": res.stdout}) + "\\n")
 """
 
 _CHECK_ANSWER = (
@@ -607,6 +672,9 @@ import os, sys
 real = {real!r}
 argv = sys.argv[1:]
 if len(argv) >= 2 and argv[1] == "job-start":
+    # The fake VM user's normal home, where the VM image keeps the pi configuration.
+    os.environ["HOME"] = {vm_home!r}
+    os.environ.pop("PI_CODING_AGENT_DIR", None)
     needle = "PATH=/usr/local/bin:"
     if not any(needle in a for a in argv[2:]):
         sys.exit(97)
@@ -720,7 +788,12 @@ class WriterDispatchEndToEndTests(_EntryDispatchBase):
         pcfg["exec_json"] = {"run_wrapper_locally": True}
         fake, _cfg_path, self.p_state = tke._write_fake_provider(self.root, pcfg)
         front = self.root / "provider-front"
-        front.write_text(_PROVIDER_FRONT.format(python=sys.executable, real=str(fake)), encoding="utf-8")
+        vm_home = self.root / "vm-user-home"
+        (vm_home / ".pi" / "agent").mkdir(parents=True, mode=0o700)
+        (vm_home / ".pi" / "agent" / "models.json").write_text(json.dumps({"providers": {shared.PI_PROVIDER: {
+            "models": sorted(vm_writer_cmd.VM_WRITER_ALLOWED_MODELS)}}}), encoding="utf-8")
+        front.write_text(_PROVIDER_FRONT.format(python=sys.executable, real=str(fake), vm_home=str(vm_home)),
+                         encoding="utf-8")
         front.chmod(0o700)
         cfg = json.loads((self.config_dir / "config.json").read_text(encoding="utf-8"))
         cfg.update({"vm_lease_entry": str(SHIM_PATH), "vm_provider_cmd": str(front)})
@@ -751,10 +824,31 @@ class WriterDispatchEndToEndTests(_EntryDispatchBase):
         path = self.p_state / "calls.jsonl"
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()] if path.exists() else []
 
+    def _spy_runs(self):
+        captured = []
+        real_run = vm_adapter.VMLeaseAdapter.run
+
+        def spy(adapter, lease, args=(), **kwargs):
+            res = real_run(adapter, lease, args, **kwargs)
+            captured.append(res)
+            return res
+
+        return captured, patch.object(vm_adapter.VMLeaseAdapter, "run", spy)
+
     def test_a1_real_entry_writer_stub_edit_lands_on_the_pushed_branch(self) -> None:
         ledger = self.new_ledger()
-        res = self.run_lane(shared.VM, self.entry_record(), ledger, timeout_s=900)
+        captured, spy = self._spy_runs()
+        with spy:
+            res = self.run_lane(shared.VM, self.entry_record(), ledger, timeout_s=900)
         self.assertEqual((res.status, res.submitted), ("completed", True), res)
+        # The stub resolved its provider from the VM user's pi configuration and printed the real
+        # git diff of its edit (its writer log reaches the run's stderr).
+        self.assertEqual(len(captured), 1)
+        stub_docs = [json.loads(line) for line in captured[0].stderr.splitlines()
+                     if line.startswith('{"type": "result"')]
+        self.assertEqual(len(stub_docs), 1, captured[0].stderr)
+        self.assertIn("-    return 41\n+    return 42", stub_docs[0]["patch"])
+        self.assertIn("a/src/app.py", stub_docs[0]["patch"])
         heads = subprocess.run(["git", "--git-dir", str(self.bare), "for-each-ref", "--format=%(refname:short)", "refs/heads/workro/"],
                                capture_output=True, text=True, check=True).stdout.split()
         self.assertEqual(len(heads), 1, heads)
@@ -782,6 +876,28 @@ class WriterDispatchEndToEndTests(_EntryDispatchBase):
         self.assertEqual(shlex.split(writer_value), vm_writer_cmd.build_vm_writer_pi_argv("synthprov"))
         self.assertNotIn(_PROMPT_SENTINEL, writer_value)
         self.assertFalse(exec_local._contains_secret_shape(writer_value))
+
+    def test_plain_tarball_keeps_a_tracked_prompt_named_file_in_the_work_tree(self) -> None:
+        # Real entry and local fake provider, plain pinned tarball (no prompt): an ordinary tracked
+        # file named like the prompt member is extracted into work/ as on the base entry.
+        (self.repo_dir / vm_writer_cmd.WRITER_PROMPT_TAR_MEMBER).write_text("tracked\n", encoding="utf-8")
+        self.git(self.repo_dir, "add", "-A")
+        self.git(self.repo_dir, "commit", "-q", "-m", "tracked prompt-named file")
+        sha = self.git(self.repo_dir, "rev-parse", "HEAD")
+        tar_path = self.root / "plain.tar.gz"
+        self.assertTrue(vm_writer_cmd.build_vm_writer_tarball(str(self.repo_dir), sha, str(tar_path)))
+        lease_adapter = vm_adapter.VMLeaseAdapter(config_dir=self.config_dir,
+                                                  env=dict(os.environ, PROVIDER_REPO=str(self.repo_dir)),
+                                                  env_allowlist=vm_adapter.KEYLESS_ENV_ALLOWLIST)
+        lease = lease_adapter.acquire(["--task-id", "plain-tracked", "--max-turns", "4", "--image", shared.VM_IMAGE])
+        self.assertEqual(lease.status, "leased", lease)
+        try:
+            run = lease_adapter.run(lease, ["--tarball", str(tar_path), "--writer-cmd", "true",
+                                            "--suite-cmd", f"test -f {vm_writer_cmd.WRITER_PROMPT_TAR_MEMBER}"],
+                                    suite_timeout=120)
+        finally:
+            lease_adapter.release(lease)
+        self.assertEqual((run.status, run.exit_code), ("exited", 0), run)
 
     def test_a5_verify_output_on_stderr_and_stdout_is_one_patch_object(self) -> None:
         captured = []

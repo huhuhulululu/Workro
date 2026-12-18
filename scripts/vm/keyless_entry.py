@@ -271,7 +271,10 @@ _REMOTE_WRITER_SETUP_PY = (
     "            total += m.size\n"
     "            if total > 1073741824:\n"
     "                sys.stderr.write('tar size limit exceeded\\n'); sys.exit(125)\n"
-    "            if m.name == '.workro-writer-prompt.md':\n"
+    # Only the prompt member that build_vm_writer_tarball added (marked by its own PAX record,
+    # which no committed file can carry) leaves the work tree; a tracked file of the same name
+    # is extracted like any other file.
+    "            if m.name == '.workro-writer-prompt.md' and m.pax_headers.get('WORKRO.writer_prompt') == '1':\n"
     "                if not m.isreg():\n"
     "                    unsafe_member()\n"
     "                try:\n"
@@ -369,6 +372,21 @@ _REMOTE_WRITER_RUN_PY = (
     "vm_tmp = os.path.join(root, 'tmp')\n"
     "log_path = os.path.join(root, 'writer.log')\n"
     "status_path = os.path.join(root, 'writer.status.json')\n"
+    # The writer keeps the run's empty HOME, but its agent configuration (the model providers the
+    # VM image set up) stays where the VM user keeps it: PI_CODING_AGENT_DIR when the job env sets
+    # an absolute one, else .pi/agent under the VM user's home (the job env's HOME, else the
+    # account's home directory). Only that path is passed, never file content.
+    "agent_dir = os.environ.get('PI_CODING_AGENT_DIR') or ''\n"
+    "if not os.path.isabs(agent_dir):\n"
+    "    user_home = os.environ.get('HOME') or ''\n"
+    "    if not os.path.isabs(user_home):\n"
+    "        try:\n"
+    "            import pwd\n"
+    "            user_home = pwd.getpwuid(os.getuid()).pw_dir\n"
+    "        except (ImportError, KeyError, OSError):\n"
+    "            user_home = ''\n"
+    "    agent_dir = os.path.join(user_home, '.pi', 'agent') if os.path.isabs(user_home) else ''\n"
+    "agent_env = ['PI_CODING_AGENT_DIR=' + agent_dir] if os.path.isabs(agent_dir) else []\n"
     # The exit sentinel (writer.status.json) is the proof that the writer ended: it is written
     # only after the writer exited AND its process group is proven empty (os.killpg(pgid, 0)
     # raises ProcessLookupError). The writer runs in its own process group, so the writer and
@@ -429,7 +447,7 @@ _REMOTE_WRITER_RUN_PY = (
     "    try:\n"
     "        proc = subprocess.Popen(\n"
     "            ['env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=' + empty_home,\n"
-    "             'LANG=C', 'TMPDIR=' + vm_tmp, 'PYTHONDONTWRITEBYTECODE=1', 'sh', '-c', writer_cmd],\n"
+    "             'LANG=C', 'TMPDIR=' + vm_tmp, 'PYTHONDONTWRITEBYTECODE=1'] + agent_env + ['sh', '-c', writer_cmd],\n"
     "            cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,\n"
     "            **_group_kw(pgid),\n"
     "        )\n"

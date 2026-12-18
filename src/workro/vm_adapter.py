@@ -2017,9 +2017,9 @@ class VMWriterAdapter:
 
             if _has_writer_cmd(extra_run_args):
                 # Writer mode: the writer's own deadline is the dispatch deadline (job-start/job-wait),
-                # not the exec-json suite cap; keep the run overhead inside the deadline when it fits.
-                writer_room = int(math.floor(rem - DEFAULT_RUN_OVERHEAD_S))
-                eff_suite_timeout = min(int(MAX_TIMEOUT_S), writer_room if writer_room >= MIN_SUITE_TIMEOUT_S else int(math.floor(rem)))
+                # not the exec-json suite cap. The whole remaining dispatch time is the run's work
+                # deadline (as on the suite path); the run overhead only fills what is left of it.
+                eff_suite_timeout = min(int(MAX_TIMEOUT_S), int(math.floor(rem)))
             else:
                 eff_suite_timeout = min(MAX_SUITE_TIMEOUT_S, int(math.floor(rem)))
             eff_overhead = max(0.0, min(DEFAULT_RUN_OVERHEAD_S, rem - float(eff_suite_timeout)))
