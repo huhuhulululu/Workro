@@ -24,8 +24,8 @@ def fail(reason: str, next_cmd: str | None = None, rc: int = 1) -> None:
 parse_json = accept.parse_driver_response
 def sh(cmd, env, cwd=None, timeout=None):
     return accept.run_review_bounded(cmd, env, cwd, timeout, review_time_left)
-def collect_local(*args):
-    return accept.collect_local_review_aware(*args, run_ok=run_ok, fail=fail, review_time_left=review_time_left)
+def collect_local(*args, **kwargs):
+    return accept.collect_local_review_aware(*args, run_ok=run_ok, fail=fail, review_time_left=review_time_left, **kwargs)
 def fmt_cmd(cmd: list[str], cfg_dir: str) -> str:
     return f"WORKRO_CONFIG_DIR={shlex.quote(cfg_dir)} {shlex.join(cmd)}"
 _git_err = dispatch.format_git_failure
@@ -206,7 +206,7 @@ def _run_task(a, raw_argv, batch):
         return dict(env, WORKRO_RUN_ACCEPT_POLICY_PATH=str(path), WORKRO_RUN_ACCEPT_POLICY_SHA256=policy_digest)
     node_ref: list[str | None] = [None]
     _task.hook = lambda: node_ref[0] and remote_dispatch.print_cloud_ask(sd, node_ref[0], git_cmd, push_url, push_cred, env, repo_path, dispatch.latest_node, plan_check.git_remote_opts)
-    def drive(nid: str, ho: dict, spec_fn, on_routed=None) -> str:
+    def drive(nid: str, ho: dict, spec_fn, on_routed=None, *, _run_deadline: float | None = None) -> str:
         review_time_left()
         is_review = ho["kind"] == "review"
         rewrite = not is_review and review_state.get("escalation") == "escalated"
@@ -267,7 +267,7 @@ def _run_task(a, raw_argv, batch):
             decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
             overrides = [*(["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if feedback and nid == impl_id else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
             batch_writer = batch and not is_review
-            lock, deadline = (_batch_route_lock if batch_writer else None), time.monotonic() + a.timeout
+            lock, deadline = (_batch_route_lock if batch_writer else None), (time.monotonic() + a.timeout if _run_deadline is None else _run_deadline)
             capacity_left = lambda: max(0.0, deadline - time.monotonic())
             while True:
                 if lock is not None: lock.acquire()
@@ -301,7 +301,7 @@ def _run_task(a, raw_argv, batch):
             collected_reason = col.get("reason")
             if is_review and col.get("status") == "failed" and isinstance(collected_reason, str):
                 accept.check_remote_review_binding(history, nid, collected_reason, cfg_dir, review_time_left)
-                if collected_reason in dispatch._REVIEW_DEAD_REASONS: return drive(nid, ho, spec_fn, on_routed)
+                if collected_reason in dispatch._REVIEW_DEAD_REASONS: return drive(nid, ho, spec_fn, on_routed, _run_deadline=_run_deadline)
                 if collected_reason in MALFORMED_VERDICT: raise MalformedVerdict(f"{nid}: {collected_reason}")
             detail = col.get("reason") or col.get("error") or col.get("status") or p.stderr.strip() or p.stdout.strip() or f"rc={p.returncode}"
             if col.get("status") == "needs_human" and col.get("exit_code") == 20 and (ask := remote_dispatch.latest_ask_lines(ledger.Ledger(sd).read_events(), nid)) is not None:
@@ -312,7 +312,12 @@ def _run_task(a, raw_argv, batch):
         if not isinstance(disp.get("dispatch_id"), str) or not disp["dispatch_id"].strip():
             fail(f"dispatch {nid} missing dispatch_id", fmt_cmd(st_cmd, cfg_dir))
         did = disp["dispatch_id"]
-        collect_local(orca_cmd, did, rf, a.poll_interval, a.timeout, env, (sd, nid, attempt) if is_review else None)
+        leg_deadline = accept.review_leg_remaining_s(cfg_dir, placement, pending_sub=pending_sub, sub_ev=sub_ev) if is_review else None
+        collect_timeout = a.timeout if _run_deadline is None else max(0.0, _run_deadline - time.monotonic())
+        next_run_deadline = (time.monotonic() + collect_timeout) if _run_deadline is None else _run_deadline
+        if isinstance(dead_reason := collect_local(orca_cmd, did, rf, a.poll_interval, collect_timeout, env, (sd, nid, attempt) if is_review else None, **({"leg_deadline_s": leg_deadline} if leg_deadline is not None else {})), str) and is_review and dead_reason in dispatch._REVIEW_DEAD_REASONS:
+            dispatch.record_review_leg_failure(history, nid, reason=dead_reason, attempt=attempt, dispatch_id=did)
+            return drive(nid, ho, spec_fn, on_routed, _run_deadline=next_run_deadline)
         if feedback and nid == impl_id: _task.review_deadline = accept.resume_review_clock(review_state_path, review_state, REVIEW_BUDGET_S)
         report_cmd = [*base, "report", nid, "--file", str(rf)]
         if run_json(report_cmd, env, cfg_dir, f"report {nid}", st_cmd, review=is_review).get("reason") == "report_artifact_empty" and is_review:
@@ -327,30 +332,24 @@ def _run_task(a, raw_argv, batch):
         impl_placement = drive(impl_id, {"item_ref": impl_id, "repo": a.repo, "acceptance": verify_cmds, "risk_tier": a.risk, "handed_at": now_iso, "kind": "implement", "data_level": a.data_level, "source": {"plan_sha256": plan_sha, "approval": f"workro-run:{rid}"}, "owned_files": list(a.allowed_file), "base_sha": base_sha}, lambda _att, pl: f"Goal: {goal}\nBase: {base_sha}{feedback}\n" + (f"Allowed files: {', '.join(a.allowed_file)}\nVerify commands: {'; '.join(verify_cmds)}\nDeadline: {accept.review_budget_text(cfg_dir, pl, a.timeout, cap=review_time_left())}\n" if pl in ("local", "cursor_cloud") else ""))
         remote_writer, _task.review_deadline = impl_placement != "local", accept.resume_review_clock(review_state_path, review_state, REVIEW_BUDGET_S)
         sub, rec, wbad = dispatch.latest_node(ledger.Ledger(sd).read_events(), impl_id)
-        tip, wbase, wt, branch, fam, wrisk = accept.writer_revision(
-            impl_id, sub, rec, wbad, remote_writer, a.repo, a.base_branch, a.risk,
-            lambda branch: plan_check.resolve_remote_tip(git_cmd, push_url, push_cred, branch, repo_path, sh=sh, fail=fail))
-        if upstream_tip is not None and wbase != base_sha:
-            fail(f"{impl_id} writer used a different base than the validated dependency revision")
-        wbase = original_base if feedback else wbase
-        attempt = sub.get("attempt", 1)
+        resolve_tip = lambda br: plan_check.resolve_remote_tip(git_cmd, push_url, push_cred, br, repo_path, sh=sh, fail=fail)
+        tip, wbase, wt, branch, fam, wrisk = accept.writer_revision(impl_id, sub, rec, wbad, remote_writer, a.repo, a.base_branch, a.risk, resolve_tip)
+        if upstream_tip is not None and wbase != base_sha: fail(f"{impl_id} writer used a different base than the validated dependency revision")
+        wbase, attempt = (original_base if feedback else wbase), sub.get("attempt", 1)
         review_time_left()
         accept.start_review(review_state_path, review_state, tip, submit=sub, events=history.read_events())
-        _task.review_deadline = None
-        stem = f"{rid}-rev-attempt-{attempt}" if attempt > 1 else first_review_id
-        target = (f"{a.repo} base {a.base_branch} ({wbase}) branch {branch} commit {tip} (fetch branch in own workspace)"
-                  if remote_writer else f"{a.repo} ({wbase}..{tip})")
+        _task.review_deadline, stem = None, (f"{rid}-rev-attempt-{attempt}" if attempt > 1 else first_review_id)
+        target = f"{a.repo} base {a.base_branch} ({wbase}) branch {branch} commit {tip} (fetch branch in own workspace)" if remote_writer else f"{a.repo} ({wbase}..{tip})"
         reviews, rejected = accept.review_revision(
             history, review_state_path, review_state, stem, (a.repo, wbase, tip), target,
             writer=(impl_id, wrisk, fam), writer_worktree=wt, handed_at=now_iso, data_level=a.data_level, goal=goal,
             allowed_files=a.allowed_file, verify_commands=verify_cmds, drive=drive,
-            budget=lambda placement: accept.review_budget_text(cfg_dir, placement, a.timeout))
+            budget=lambda pl: accept.review_budget_text(cfg_dir, pl, a.timeout, apply_leg_deadline=True),
+            expected_diff_sha256=accept.review_diff_sha256(wbase, tip, repo_path=repo_path, writer_worktree=wt, remote_writer=remote_writer),
+            resolve_binding=lambda: accept.current_review_binding(history, impl_id, remote_writer=remote_writer, repo=a.repo, base_branch=a.base_branch, risk=a.risk, original_base=original_base, feedback=feedback, repo_path=repo_path, resolve_tip=resolve_tip))
         _task.review_deadline = accept.resume_review(review_state, REVIEW_BUDGET_S)
-        if reviews is None:
-            continue
-        if not rejected:
-            write_json(review_state_path, {**review_state, "approved_tip": tip})
-            break
+        if reviews is None: continue
+        if not rejected: write_json(review_state_path, {**review_state, "approved_tip": tip}); break
         checked_policy()
         base_sha, feedback = accept.rework_revision(history, impl_id, sub, tip, branch, rejected, a.no_rework, state=review_state, state_path=review_state_path, family=fam)
     _task.review_deadline = None

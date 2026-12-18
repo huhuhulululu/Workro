@@ -218,13 +218,104 @@ def review_time_remaining(deadline):
     return remaining
 
 
-def review_budget_text(cfg_dir: str, placement: str, default: float, *, cap: float | None = None) -> str:
+REVIEW_LEG_DEADLINE_KEY = "review_leg_deadline_s"
+_REVIEW_LEG_DEADLINE_WRAPPER_KEYS = frozenset({"value", "source", "trial_until"})
+
+
+def parse_review_leg_deadlines(limits_doc: Any) -> dict[str, float]:
+    """Parse optional review_leg_deadline_s from limits.json; fail closed on malformed entries."""
+    if not isinstance(limits_doc, Mapping) or REVIEW_LEG_DEADLINE_KEY not in limits_doc:
+        return {}
+    raw = limits_doc[REVIEW_LEG_DEADLINE_KEY]
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"invalid {REVIEW_LEG_DEADLINE_KEY} in limits.json: expected object")
+    if not raw.keys() <= _REVIEW_LEG_DEADLINE_WRAPPER_KEYS:
+        raise ValueError(f"invalid {REVIEW_LEG_DEADLINE_KEY} in limits.json: unexpected wrapper keys")
+    values = raw.get("value")
+    source = raw.get("source")
+    if not isinstance(values, Mapping) or not _is_clean_str(source):
+        raise ValueError(f"invalid {REVIEW_LEG_DEADLINE_KEY} in limits.json: requires value object and source string")
+    if "trial_until" in raw and not _is_clean_str(raw["trial_until"]):
+        raise ValueError(f"invalid {REVIEW_LEG_DEADLINE_KEY} in limits.json: invalid trial_until")
+    parsed: dict[str, float] = {}
+    for placement, seconds in values.items():
+        if not _is_clean_str(placement) or any(ch.isspace() for ch in placement):
+            raise ValueError(f"invalid {REVIEW_LEG_DEADLINE_KEY} in limits.json: invalid placement key {placement!r}")
+        if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError(f"invalid {REVIEW_LEG_DEADLINE_KEY} in limits.json: {placement} must be a positive number")
+        parsed[placement] = float(seconds)
+    return parsed
+
+
+def review_leg_deadline_s(cfg_dir: str | Path, placement: str) -> Optional[float]:
+    """Return the configured per-leg review deadline in seconds for placement, or None when absent."""
+    from . import policy
+
+    limits_doc = policy.read_optional_config_object(Path(cfg_dir, "limits.json"))
+    return parse_review_leg_deadlines(limits_doc).get(placement)
+
+
+def review_leg_remaining_s(
+    cfg_dir: str | Path, placement: str, *, pending_sub: bool = False, sub_ev: Optional[Mapping[str, Any]] = None,
+) -> Optional[float]:
+    """Return the remaining per-leg review deadline in seconds, failing closed via ReviewRejected on bad config."""
+    from . import policy
+
+    try:
+        leg_deadline = review_leg_deadline_s(cfg_dir, placement)
+    except (ValueError, policy.ConfigFileError) as exc:
+        raise ReviewRejected(str(exc)) from exc
+    if leg_deadline is not None and pending_sub and isinstance(sub_ev, Mapping):
+        sub_ts = sub_ev.get("timestamp")
+        if type(sub_ts) in (int, float) and math.isfinite(sub_ts) and sub_ts > 0:
+            leg_deadline = max(0.0, leg_deadline - max(0.0, time.time() - float(sub_ts)))
+    return leg_deadline
+
+
+def review_diff_sha256(
+    base_sha: str, tip_sha: str, *, repo_path: Optional[str], writer_worktree: Optional[str] = None, remote_writer: bool = False,
+) -> Optional[str]:
+    """Compute git diff SHA-256 for base..tip when the revision is locally available, else None."""
+    from .accept_fs import compute_diff_sha256
+
+    diff_repo = (
+        writer_worktree
+        if (not remote_writer and writer_worktree and os.path.isdir(writer_worktree) and os.path.lexists(os.path.join(writer_worktree, ".git")))
+        else repo_path
+    )
+    if diff_repo and os.path.isdir(diff_repo):
+        val, _, err = compute_diff_sha256(diff_repo, base_sha, tip_sha)
+        if not err and val:
+            return val
+    return None
+
+
+def current_review_binding(
+    history, impl_id: str, *, remote_writer: bool, repo: str, base_branch: str, risk: str,
+    original_base: str, feedback: str, repo_path: Optional[str], resolve_tip,
+) -> Tuple[str, str, str, Optional[str]]:
+    """Re-read the writer's current (repo, base, tip, diff_sha256) binding from the ledger/repo."""
+    from . import dispatch
+
+    sub_now, rec_now, wbad_now = dispatch.latest_node(history.read_events(), impl_id)
+    cur_tip, cur_base, cur_wt, _, _, _ = writer_revision(
+        impl_id, sub_now, rec_now, wbad_now, remote_writer, repo, base_branch, risk, resolve_tip)
+    cur_base = original_base if feedback else cur_base
+    return repo, cur_base, cur_tip, review_diff_sha256(
+        cur_base, cur_tip, repo_path=repo_path, writer_worktree=cur_wt, remote_writer=remote_writer)
+
+
+def review_budget_text(cfg_dir: str, placement: str, default: float, *, cap: float | None = None, apply_leg_deadline: bool = False) -> str:
     from . import policy
 
     doc = policy.read_optional_config_object(Path(cfg_dir, "local-exec.json")) if placement != "local" else {}
     rd = doc.get("remote_dispatch") if isinstance(doc.get("remote_dispatch"), dict) else {}
     cand = rd.get("wait_timeout_s", doc.get("remote_wait_timeout_s"))
     val = float(cand) if type(cand) in (int, float) and 0 < cand <= 86400.0 else default
+    if apply_leg_deadline:
+        leg_cap = review_leg_remaining_s(cfg_dir, placement)
+        if leg_cap is not None:
+            val = min(val, leg_cap)
     if cap is not None: val = min(val, cap)
     return f"{int(val)}s" if float(val).is_integer() else f"{val:g}s"
 
@@ -372,72 +463,115 @@ def run_review_bounded(cmd, env, cwd, timeout, review_time_left) -> subprocess.C
         return subprocess.CompletedProcess(cmd, 127, "", str(exc))
 
 
-def collect_local_review_aware(orca_cmd: str, did: str, rfile: Path, poll_s: float, timeout_s: float, env: dict[str, str], verdict_ref: tuple[str, str, int] | None, *, run_ok, fail, review_time_left, clock=None, sleep=None) -> None:
-    """Poll a local dispatch to completion; the overall deadline bounds every external call and sleep."""
+_LEG_EXPIRED = object()
+
+
+def collect_local_review_aware(
+    orca_cmd: str, did: str, rfile: Path, poll_s: float, timeout_s: float, env: dict[str, str],
+    verdict_ref: tuple[str, str, int] | None, *, run_ok, fail, review_time_left,
+    clock=None, sleep=None, leg_deadline_s: float | None = None,
+) -> Optional[str]:
+    """Poll a local dispatch to completion; overall and per-leg review deadlines bound calls and sleeps."""
     from . import dispatch, exec_local
     from .accept_fs import _has_symlink_component
 
     clock = clock or time.monotonic
     sleep = sleep or time.sleep
     show_cmd = [orca_cmd, "orchestration", "worker-show", "--environment", "local", "--dispatch", did, "--json"]
-    deadline = clock() + timeout_s
+    now0 = clock()
+    deadline = now0 + timeout_s
+    leg_deadline = (now0 + leg_deadline_s) if (verdict_ref is not None and leg_deadline_s is not None) else None
     state = ""
 
-    def budget_left() -> float:
+    def run_left() -> float:
         return max(0.0, deadline - clock())
+
+    def leg_left() -> Optional[float]:
+        return max(0.0, leg_deadline - clock()) if leg_deadline is not None else None
 
     def timed_out(cmd) -> None:
         fail(f"timed out waiting for {did} (state={state or 'unknown'})", shlex.join(cmd))
 
-    def bounded_call(cmd, step: str):
+    def bounded_call(cmd, step: str, *, check_leg: bool = True):
         # The remaining budget is checked before the call and is the call's timeout.
-        limit_s = budget_left()
-        if limit_s <= 0.0:
+        rl = run_left()
+        if rl <= 0.0:
             timed_out(cmd)
             return None
+        ll = leg_left() if check_leg else None
+        if ll is not None and ll <= 0.0:
+            return _LEG_EXPIRED
+        limit_s = min(rl, ll) if ll is not None else rl
         prior = getattr(_call_timeouts, "propagate", False)
         _call_timeouts.propagate = True
         try:
             return run_ok(cmd, env, step, shlex.join(cmd), timeout=limit_s)
         except subprocess.TimeoutExpired:
-            left = budget_left()
-            if left <= 0.0:
+            rl_after = run_left()
+            if rl_after <= 0.0:
                 # The overall deadline ran out during the call: same report as an expiry between polls.
                 timed_out(cmd)
-            else:
-                fail(f"{step} call timed out with {left:.3g}s of the poll budget left", shlex.join(cmd))
+                return None
+            ll_after = leg_left() if check_leg else None
+            if ll_after is not None and ll_after <= 0.0:
+                return _LEG_EXPIRED
+            fail(f"{step} call timed out with {rl_after:.3g}s of the poll budget left", shlex.join(cmd))
             return None
         finally:
             _call_timeouts.propagate = prior
 
+    def stop_for_leg_timeout() -> Optional[str]:
+        stop_cmd = [orca_cmd, "orchestration", "worker-stop", "--dispatch", did]
+        if bounded_call(stop_cmd, f"worker-stop {did}", check_leg=False) is None:
+            return None
+        return "review_leg_timeout"
+
+    polls = 0
     while True:
-        out = bounded_call(show_cmd, f"worker-show {did}")
+        check_leg_before = polls > 0 or leg_deadline is None or (leg_left() or 0.0) > 0.0
+        out = bounded_call(show_cmd, f"worker-show {did}", check_leg=check_leg_before)
+        if out is _LEG_EXPIRED:
+            return stop_for_leg_timeout()
         if out is None:
-            return
+            return None
+        polls += 1
         res = parse_driver_response(out).get("result") or {}
         state = str(res.get("state") or "")
-        if state.startswith(("succeeded", "failed", "stopped", "cancel")):
+        norm_state = state.strip().lower()
+        terminal = (
+            norm_state.startswith(("succeeded", "failed", "stopped", "cancel", "exited"))
+            if verdict_ref is not None
+            else state.startswith(("succeeded", "failed", "stopped", "cancel"))
+        )
+        if terminal:
             break
         # The review callback may itself take time, so sample the overall budget after it.
         review_left = review_time_left()
-        limit_s = budget_left()
-        if limit_s <= 0.0:
+        rl = run_left()
+        if rl <= 0.0:
             timed_out(show_cmd)
-            return
+            return None
+        ll = leg_left()
+        if ll is not None and ll <= 0.0:
+            return stop_for_leg_timeout()
+        limit_s = min(rl, ll) if ll is not None else rl
         nap = min(poll_s, limit_s, review_left if review_left is not None else poll_s)
         if nap > 0.0:
             sleep(nap)
+    stopped_or_exited = verdict_ref is not None and norm_state.startswith(("stopped", "exited"))
     limit = 50
     inbox = [orca_cmd, "orchestration", "inbox", "--environment", "local", *(("--run", res["runId"]) if res.get("runId") else ()), "--limit", str(limit), "--full", "--json"]
-    out = bounded_call(inbox, f"inbox {did}")
+    out = bounded_call(inbox, f"inbox {did}", check_leg=False)
     if out is None:
-        return
+        return None
     doc = parse_driver_response(out)
     try:
         payload = dispatch.worker_done_from_inbox(doc, did, limit)
     except ValueError as exc:
+        if stopped_or_exited and str(exc).startswith(f"worker_done for {did} not found"):
+            return "orca_worker_stopped"
         fail(str(exc), shlex.join(inbox))
-        return
+        return None
     if verdict_ref:
         try:
             vp = exec_local.verdict_path_for(verdict_ref[0], verdict_ref[1], verdict_ref[1], verdict_ref[2])
@@ -447,10 +581,13 @@ def collect_local_review_aware(orca_cmd: str, did: str, rfile: Path, poll_s: flo
             if vp and os.path.isfile(vp) and not os.path.islink(vp):
                 payload["reportPath"] = vp
             elif vp and not _has_symlink_component(vp) and not os.path.lexists(vp):
+                if stopped_or_exited:
+                    return "orca_worker_stopped"
                 payload = verdictless_report(payload, did, fail)
             else:
                 fail(f"review {verdict_ref[1]}: invalid_report_file at assigned verdict path")
     write_json(rfile, payload)
+    return None
 
 
 def write_json(path: Path, doc: dict) -> None:
@@ -488,7 +625,8 @@ def load_review_state(path: Path) -> dict:
                    for key in ("started", "writer_expires"))
             or ("spent" in state and (type(state["spent"]) not in (int, float) or not 0 <= state["spent"] < math.inf))
             or ("writer_expiry_attempt" in state and (type(state["writer_expiry_attempt"]) is not int
-                                                      or state["writer_expiry_attempt"] < 1))):
+                                                      or state["writer_expiry_attempt"] < 1))
+            or ("stale_binding_retried" in state and type(state["stale_binding_retried"]) is not bool)):
         raise ReviewRejected("invalid review state")
     return state
 
@@ -613,6 +751,7 @@ def start_review(path: Path, state: dict, tip: str, *, submit, events) -> None:
                                   and event.get("attempt", 1) == previous for event in events):
         state.pop("approved_tip", None)
         state.pop("retry_slot", None)
+        state.pop("stale_binding_retried", None)
     state["writer_attempt"] = attempt
     state.setdefault("escalation", "same_writer")
     if state.get("approved_tip", tip) != tip:
@@ -689,10 +828,30 @@ def _reject_review(history, review, reason, *, now: Optional[float] = None, cloc
                             **{key: submit[key] for key in ("attempt", "fence") if key in submit}})
 
 
+def _verdict_stale_for_binding(
+    state_dir: str, report_path: Any, binding: Tuple[str, str, str], expected_diff_sha256: Optional[str] = None,
+) -> bool:
+    """True when a recorded verdict matches repo/base but has a stale tip or diff_sha256."""
+    verdict, _, error, _ = read_bound_review(state_dir, report_path, None)
+    if error or verdict is None:
+        return False
+    repo, base, tip = binding
+    norm_base, norm_tip = _normalize_git_sha(base), _normalize_git_sha(tip)
+    if verdict["repo"] != repo or (norm_base is not None and verdict["base"] != norm_base):
+        return False
+    if norm_tip is not None and verdict["tip"] != norm_tip:
+        return True
+    if expected_diff_sha256 is not None and verdict["diff_sha256"] != expected_diff_sha256:
+        return True
+    return False
+
+
 def review_revision(history, state_path, state, stem, binding, target, *, writer, writer_worktree,
                     handed_at, data_level,
                     goal, allowed_files, verify_commands, drive, budget,
-                    now: Optional[float] = None, clock: Optional[Callable[[], float]] = None):
+                    now: Optional[float] = None, clock: Optional[Callable[[], float]] = None,
+                    expected_diff_sha256: Optional[str] = None,
+                    resolve_binding: Optional[Callable[[], Tuple[str, str, str, Optional[str]]]] = None):
     """Drive and evaluate the current revision's review slots against a shared binding."""
     from . import dispatch, exec_local
 
@@ -705,6 +864,19 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
     if any(review == retry_slot for review, _ in slots):
         _reject_review(history, retry_slot, "invalid_verdict", now=now, clock=clock)
         slots = [(f"{review}-verdict-retry" if review == retry_slot else review, role) for review, role in slots]
+    if len(slots) == 2:
+        prior_events = history.read_events()
+        completed_prior = []
+        stale_prior = False
+        for review, _ in slots:
+            sub_p, rec_p, bad_p = dispatch.latest_node(prior_events, review)
+            if sub_p and dispatch.remote_writer_ok(rec_p, bad_p):
+                completed_prior.append(review)
+                if _verdict_stale_for_binding(state_dir, rec_p.get("report_path"), binding, expected_diff_sha256):
+                    stale_prior = True
+        if stale_prior:
+            for review in completed_prior:
+                _reject_review(history, review, "stale_review_binding", now=now, clock=clock)
     rubric = review_verdict_template(repo, base, tip)
     primary_routed = Event()
 
@@ -759,8 +931,28 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
     else:
         outcomes = [review_one(slots[0])]
     state.pop("reviewing", None)
+    if len(slots) == 2:
+        _, _, cur_tip, cur_diff = resolve_binding() if resolve_binding is not None else (repo, base, tip, expected_diff_sha256)
+        norm_tip, cur_tip_norm = _normalize_git_sha(tip), _normalize_git_sha(cur_tip)
+        tip_changed = cur_tip_norm is not None and norm_tip is not None and cur_tip_norm != norm_tip
+        valid_verdicts = [verdict for verdict, _, error, _ in outcomes if verdict is not None and not error]
+        diff_changed = (
+            (cur_diff is not None and any(verdict["diff_sha256"] != cur_diff for verdict in valid_verdicts))
+            or (len(valid_verdicts) == 2 and valid_verdicts[0]["diff_sha256"] != valid_verdicts[1]["diff_sha256"])
+        )
+        if tip_changed or diff_changed:
+            if state.get("stale_binding_retried"):
+                raise ReviewRejected("review verdicts do not agree on tip or diff_sha256 after rerun")
+            for review, _ in slots:
+                sub_s, _, retired_s = dispatch.latest_node(history.read_events(), review)
+                if sub_s and not retired_s:
+                    _reject_review(history, review, "stale_review_binding", now=now, clock=clock)
+            state["stale_binding_retried"] = True
+            write_json(state_path, state)
+            return None, []
     if outcomes and all(verdict and not error for verdict, _, error, _ in outcomes):
         # The coordination budget starts at the join, not at the first of two skewed slots.
+        state.pop("stale_binding_retried", None)
         join_review_clock(state)
         write_json(state_path, state)
     passed, rejected, malformed = [], [], []
