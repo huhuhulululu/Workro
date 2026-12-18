@@ -87,7 +87,11 @@ def _spawn_holder(
         "try:\n"
         "    with slots.take(p['key'], placement=p['placement'], lane=p['lane'], "
         "plane=p['plane'], caps=caps, config_dir=p['cfg']) as slot:\n"
-        "        print(json.dumps({'status': 'taken', 'path': str(slot.path), 'fd': slot.fd}), flush=True)\n"
+        "        fd = slot.dup_fd()\n"
+        "        try:\n"
+        "            print(json.dumps({'status': 'taken', 'path': str(slot.path), 'fd': fd}), flush=True)\n"
+        "        finally:\n"
+        "            os.close(fd)\n"
         "        sys.stdin.readline()\n"
         "except slots.SlotRefused as exc:\n"
         "    print(json.dumps({'status': 'refused', 'code': exc.code, 'cap_kind': exc.cap_kind, "
@@ -259,13 +263,17 @@ class TestSlotsAcceptance(unittest.TestCase):
                     finally:
                         os.close(lock_fd)
 
-                    child = subprocess.Popen(
-                        [sys.executable, "-B", "-c", "import sys, time; print('up', flush=True); time.sleep(30)"],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        pass_fds=slot.pass_fds,
-                    )
+                    fd = slot.dup_fd()
+                    try:
+                        child = subprocess.Popen(
+                            [sys.executable, "-B", "-c", "import sys, time; print('up', flush=True); time.sleep(30)"],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            pass_fds=(fd,),
+                        )
+                    finally:
+                        os.close(fd)
                     assert child.stdout is not None
                     self.assertEqual(child.stdout.readline().strip(), "up")
 
@@ -296,10 +304,14 @@ class TestSlotsAcceptance(unittest.TestCase):
                     caps=caps,
                     config_dir=cfg,
                 ) as slot2:
-                    res = default_runner(
-                        [sys.executable, "-B", "-c", launcher_code, str(slot2.fd)],
-                        pass_fds=slot2.pass_fds,
-                    )
+                    fd = slot2.dup_fd()
+                    try:
+                        res = default_runner(
+                            [sys.executable, "-B", "-c", launcher_code, str(fd)],
+                            pass_fds=(fd,),
+                        )
+                    finally:
+                        os.close(fd)
                     self.assertEqual(res.returncode, 0, res.stderr)
                     grandchild_pid = int(res.stdout.strip())
 
@@ -903,13 +915,13 @@ class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
                 take("k1", placement="local", lane="l1", caps=SlotCaps(total=1), limits_path=cfg / "limits.json", config_dir=cfg)
             self.assertEqual(both_err.exception.code, "invalid_slot_input")
 
-            # Slot.close() is idempotent and accessing fd / re-entering after close fails closed.
+            # Slot.close() is idempotent and duplicating the FD or re-entering after close fails closed.
             slot_obj = take("close-k1", placement="local", lane="l1", caps=SlotCaps(total=1), config_dir=cfg)
             slot_obj.close()
             slot_obj.close()
             self.assertTrue(slot_obj.closed)
             with self.assertRaises(SlotError) as closed_fd:
-                _ = slot_obj.fd
+                os.close(slot_obj.dup_fd())
             self.assertEqual(closed_fd.exception.code, "slot_closed")
             with self.assertRaises(SlotError) as closed_enter:
                 with slot_obj:
@@ -934,6 +946,48 @@ class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
                         pass
             self.assertEqual(blocked.exception.code, "reservation_lock_timeout")
             self.assertEqual(_attempt_take(cfg), "taken")
+
+    def test_incomplete_slot_metadata_is_not_counted(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            real_write = slots._write_all
+
+            def scan_partial_write(fd: int, payload: bytes) -> None:
+                middle = len(payload) // 2
+                real_write(fd, payload[:middle])
+                # The take already holds the host lock, so exercise its slot scanner directly.
+                cap_fd = os.open(capacity_dir(cfg), os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    try:
+                        observed = slots._scan_slots_locked(cap_fd, prune_stale=False)
+                    except SlotError as exc:
+                        self.fail(f"slot scan reached incomplete metadata: {exc.code}")
+                    self.assertEqual(observed.total, 0)
+                finally:
+                    os.close(cap_fd)
+                real_write(fd, payload[middle:])
+
+            with patch.object(slots, "_write_all", side_effect=scan_partial_write) as write:
+                with take("partial:1", placement="local", lane="lane-a", caps=SlotCaps(total=1), config_dir=cfg):
+                    self.assertEqual(snapshot(config_dir=cfg).keys, frozenset({"partial:1"}))
+            write.assert_called_once()
+
+    def test_snapshot_cannot_read_while_take_holds_host_lock(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            real_link = os.link
+
+            def snapshot_after_link(*args, **kwargs) -> None:
+                real_link(*args, **kwargs)
+                with patch.object(slots, "DEFAULT_LOCK_TIMEOUT_S", 0.0):
+                    with self.assertRaises(SlotError) as blocked:
+                        snapshot(config_dir=cfg)
+                self.assertEqual(blocked.exception.code, "reservation_lock_timeout")
+
+            with patch.object(os, "link", side_effect=snapshot_after_link) as publish:
+                with take("held:1", placement="local", lane="lane-a", caps=SlotCaps(total=1), config_dir=cfg):
+                    self.assertEqual(snapshot(config_dir=cfg).keys, frozenset({"held:1"}))
+            publish.assert_called_once()
 
     def test_oversized_metadata_rejected_and_exact_boundary_readable(self) -> None:
         with config_test_dir() as td:
@@ -1436,14 +1490,25 @@ class TestSlotsRoundFour(unittest.TestCase):
                     self.assertTrue((original_dir / slot.path.name).is_file())
                     self.assertFalse(slot.path.exists())
 
-    def test_refuses_non_private_config_directory_and_lock_files(self) -> None:
-        for kind, code in (("config", "config_dir_invalid"), ("host", "reservation_lock_invalid"),
-                           ("slot", "capacity_dir_invalid")):
+    def test_accepts_config_directory_with_group_or_other_permissions(self) -> None:
+        for mode in (0o755, 0o775):
+            with config_test_dir() as td:
+                cfg = Path(td) / "cfg"
+                cfg.mkdir()
+                cfg.chmod(mode)
+                with self.subTest(mode=oct(mode), operation="snapshot"):
+                    self.assertEqual(snapshot(config_dir=cfg).total, 0)
+                with self.subTest(mode=oct(mode), operation="take"):
+                    with self._take(cfg) as slot:
+                        self.assertEqual(snapshot(config_dir=cfg).keys, frozenset({slot.key}))
+
+    def test_refuses_non_private_lock_files(self) -> None:
+        for kind, code in (("host", "reservation_lock_invalid"), ("slot", "capacity_dir_invalid")):
             with self.subTest(kind=kind), config_test_dir() as td:
                 cfg = Path(os.path.realpath(td)) / "cfg"
                 with self._take(cfg) as slot:
-                    target = {"config": cfg, "host": host_reservations.lock_path(cfg), "slot": slot.path}[kind]
-                    target.chmod(0o755 if kind == "config" else 0o644)
+                    target = host_reservations.lock_path(cfg) if kind == "host" else slot.path
+                    target.chmod(0o644)
                     with self.assertRaises(SlotError) as refused:
                         snapshot(config_dir=cfg)
                     self.assertEqual(refused.exception.code, code)

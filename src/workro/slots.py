@@ -37,7 +37,13 @@ from threading import RLock
 import time
 from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Tuple, Union
 
-from .host_reservations import DEFAULT_LOCK_TIMEOUT_S, LOCK_FILENAME, _LOCK_POLL_INTERVAL_S
+from .host_reservations import (
+    DEFAULT_LOCK_TIMEOUT_S,
+    LOCK_FILENAME,
+    HostReservationError,
+    _LOCK_POLL_INTERVAL_S,
+    _resolve_validated_config_dir,
+)
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .readings import _extract_limit_number
 from .route import (
@@ -60,6 +66,8 @@ _SLOT_METADATA_KEYS = frozenset({"key", "placement", "lane", "plane"})
 _STAGING_PREFIX = ".tmp-"
 _STAGING_SUFFIX = ".slot.tmp"
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# Config is traversed by name, so opening it need not require listing access.
+_CONFIG_DIR_FLAGS = _DIR_FLAGS | getattr(os, "O_SEARCH", getattr(os, "O_PATH", 0))
 _FD_GUARD = RLock()
 
 
@@ -150,9 +158,9 @@ class Slot:
     """Handle for a live, exclusively flocked capacity slot.
 
     Use as a context manager (``with take(...) as slot:``) or call :meth:`close`.
-    Use ``slot.pass_fds`` with a live handle, or :meth:`dup_fd` to hand over an
-    independently owned descriptor. Closing the parent's handle leaves the
-    lock held while any holder of an inherited or duplicated FD remains alive.
+    Use :meth:`dup_fd` to hand over an independently owned descriptor. Closing
+    the parent's handle leaves the lock held while any holder of an inherited
+    or duplicated FD remains alive.
     """
 
     def __init__(
@@ -180,22 +188,13 @@ class Slot:
     def closed(self) -> bool:
         return self._owned_fd.fd is None
 
-    @property
-    def fd(self) -> int:
-        """Borrow the descriptor for as long as this handle stays open."""
-        return self._owned_fd.fileno()
-
-    @property
-    def pass_fds(self) -> Tuple[int, ...]:
-        return (self.fd,)
-
     def dup_fd(self) -> int:
         """Return a non-inheritable duplicate that the caller must close.
 
         It survives this handle closing and may be used with ``pass_fds``.
         """
         with _FD_GUARD:
-            return os.dup(self.fd)
+            return os.dup(self._owned_fd.fileno())
 
     def close(self) -> None:
         """Close this slot FD without unlocking; the next take prunes stale files."""
@@ -302,64 +301,56 @@ def _is_private(st: os.stat_result) -> bool:
     return st.st_uid == os.geteuid() and not st.st_mode & 0o077
 
 
-def _open_directory(
-    path: Union[str, Path],
-    *,
-    code: str,
-    create: bool,
-    dir_fd: Optional[int] = None,
-) -> Optional[_OwnedFD]:
+@contextmanager
+def _open_capacity_dir(cfg_fd: int, *, create: bool) -> Iterator[Optional[int]]:
+    code = "capacity_dir_invalid"
+    owned = None
     created = False
     try:
         try:
-            owned = _OwnedFD(path, _DIR_FLAGS, dir_fd=dir_fd)
+            owned = _OwnedFD(CAPACITY_DIRNAME, _DIR_FLAGS, dir_fd=cfg_fd)
         except FileNotFoundError:
             if create:
                 try:
                     with _private_creation_mask():
-                        if dir_fd is None:
-                            os.makedirs(path, mode=0o700)
-                        else:
-                            os.mkdir(path, 0o700, dir_fd=dir_fd)
+                        os.mkdir(CAPACITY_DIRNAME, 0o700, dir_fd=cfg_fd)
                     created = True
                 except FileExistsError:
                     pass
-                owned = _OwnedFD(path, _DIR_FLAGS, dir_fd=dir_fd)
-            else:
-                return None
+                owned = _OwnedFD(CAPACITY_DIRNAME, _DIR_FLAGS, dir_fd=cfg_fd)
     except OSError as exc:
         raise SlotError(f"cannot open directory: {exc}", code=code) from exc
 
-    try:
-        fd = owned.fileno()
-        st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode) or not _is_private(st):
-            raise SlotError("directory must be private and owned by the effective uid", code=code)
-        if created:
-            os.fchmod(fd, 0o700)
-        return owned
-    except BaseException as exc:
-        owned.close()
-        if isinstance(exc, OSError):
-            raise SlotError(f"cannot validate private directory: {exc}", code=code) from exc
-        raise
-
-
-@contextmanager
-def _open_capacity_dir(cfg_fd: int, *, create: bool) -> Iterator[Optional[int]]:
-    owned = _open_directory(CAPACITY_DIRNAME, code="capacity_dir_invalid", create=create, dir_fd=cfg_fd)
     if owned is None:
         yield None
     else:
         with owned:
-            yield owned.fileno()
+            fd = owned.fileno()
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISDIR(st.st_mode) or not _is_private(st):
+                    raise SlotError("directory must be private and owned by the effective uid", code=code)
+                if created:
+                    os.fchmod(fd, 0o700)
+            except OSError as exc:
+                raise SlotError(f"cannot validate private directory: {exc}", code=code) from exc
+            yield fd
 
 
 @contextmanager
-def _open_config_dir(path: Path, *, create: bool) -> Iterator[Optional[int]]:
-    """Pin the private config directory without following a final symlink."""
+def _open_config_dir(config_dir: Optional[Union[str, Path]], *, create: bool) -> Iterator[Optional[int]]:
+    """Pin the config directory without following a final symlink."""
 
-    owned = _open_directory(path, code="config_dir_invalid", create=create)
+    try:
+        path = _resolve_validated_config_dir(config_dir, create=create)
+        try:
+            owned = _OwnedFD(path, _CONFIG_DIR_FLAGS)
+        except FileNotFoundError:
+            if create:
+                raise
+            owned = None
+    except (HostReservationError, OSError) as exc:
+        raise SlotError(str(exc), code="config_dir_invalid") from exc
     if owned is None:
         yield None
     else:
@@ -766,8 +757,7 @@ def load_caps(
     limits_path: Optional[Union[str, Path]] = None,
 ) -> SlotCaps:
     """Load total, placement, lane, and plane caps from ``limits.json``."""
-    cfg_dir = _config_dir_path(config_dir)
-    with _open_config_dir(cfg_dir, create=False) as cfg_fd:
+    with _open_config_dir(config_dir, create=False) as cfg_fd:
         return _load_caps(cfg_fd, limits_path)
 
 
@@ -810,7 +800,7 @@ def _load_caps(cfg_fd: Optional[int], limits_path: Optional[Union[str, Path]]) -
 
 def snapshot(*, config_dir: Optional[Union[str, Path]] = None) -> SlotSnapshot:
     """Count only held slots, deriving the plane for canonical placements."""
-    with _open_config_dir(_config_dir_path(config_dir), create=False) as cfg_fd:
+    with _open_config_dir(config_dir, create=False) as cfg_fd:
         if cfg_fd is not None:
             with _host_lock(cfg_fd, DEFAULT_LOCK_TIMEOUT_S):
                 with _open_capacity_dir(cfg_fd, create=False) as cap_fd:
@@ -861,12 +851,12 @@ def take(
     eff_caps = _normalize_caps(caps) if caps is not None else None
     cfg_dir = _config_dir_path(config_dir)
     filename = _slot_filename(validated_key)
-    operator_only = from_limits and limits_path is None
+    from_default_limits = from_limits and limits_path is None
     if limits_path is not None:
         eff_caps = _load_caps(None, limits_path)
 
     with ExitStack() as rollback:
-        with _open_config_dir(cfg_dir, create=not operator_only) as cfg_fd:
+        with _open_config_dir(cfg_dir, create=not from_default_limits) as cfg_fd:
             if eff_caps is None:
                 eff_caps = _load_caps(cfg_fd, limits_path)
             assert cfg_fd is not None
