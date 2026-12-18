@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests._helpers_cli_run import git_identity_env
 from tests.test_workro_run import _WorkroRunDriverBase
@@ -147,6 +148,24 @@ class EngineStartRefusalTests(_TreeBase, unittest.TestCase):
 
 
 class EngineRecordTests(_TreeBase, unittest.TestCase):
+    def test_unenforced_copy_without_git_metadata_never_invokes_git(self):
+        (self.engine / ".git").rename(self.tmp / "git-metadata")
+        with patch("workro.engine_pin._git") as git:
+            first = self.start(environ={})
+            self.assertEqual((first["commit"], first["source"]), (None, "unenforced"))
+            self.assertEqual(self.start(environ={}), first)
+            git.assert_not_called()
+
+    def test_unenforced_linked_worktree_still_binds_resume_to_commit(self):
+        linked = self.tmp / "linked"
+        _git(self.engine, "worktree", "add", "-q", "--detach", str(linked), self.commit)
+        first = self.start(root=linked, environ={})
+        self.assertEqual((first["commit"], first["source"]), (self.commit, "unenforced"))
+        (linked / ".git").unlink()
+        with self.assertRaises(EngineStartRefused) as ctx:
+            self.start(root=linked, environ={})
+        self.assertEqual(ctx.exception.reason, "engine_resume_commit_changed")
+
     def test_resume_refuses_pin_for_another_commit_on_unchanged_tree(self):
         _write_pointer(self.deploy_root, self.commit)
         first = self.start()

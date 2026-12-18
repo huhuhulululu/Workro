@@ -230,7 +230,8 @@ def _check_start(root: Path, run_dir: Path, config_dir, pin, environ, now) -> di
         _refuse("engine_release_directory", "refusing to run from the deploy release directory; "
                 "start from a detached git checkout of the last-deployed commit")
     enforced = droot is not None or pin is not None
-    commit = tree_commit(root)
+    # A plain copy cannot be the checkout root. Linked worktrees have a .git file.
+    commit = tree_commit(root) if enforced or os.path.lexists(root / ".git") else None
     if enforced and commit is None:
         _refuse("engine_not_git_checkout", "engine tree is not the top of a git checkout")
     if enforced and (dirty := tree_dirty(root)):
