@@ -16,6 +16,12 @@ open file description:
   the same host lock file as :mod:`workro.host_reservations`, and releases it
   before returning.
 
+Optional per-host caps (``hosts`` in ``limits.json``) bound the seats of every
+placement served from one physical host, plus manual holds recorded in
+``<config_dir>/capacity/host-holds.json`` for workers started outside the
+engine. Each manual hold carries an expiry; expired holds stop counting and are
+pruned under the same host lock.
+
 NFS home directories are out of scope (``flock`` may degrade to ``fcntl``
 locks there). Fork without exec is unsupported. A child that forks without
 exec may keep a slot held until it exits.
@@ -59,10 +65,24 @@ CAPACITY_DIRNAME = "capacity"
 SLOT_SUFFIX = ".slot"
 PLACEMENT_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_placement"
 TOTAL_INFLIGHT_CAP_KEY = "max_inflight_dispatches"
+HOSTS_KEY = "hosts"
+HOLDS_FILENAME = "host-holds.json"
+SLOT_KINDS = ("heavy", "light")
+MAX_HOLD_TTL_S = 7 * 24 * 3600
+MAX_HOLDS = 256
+_MAX_HOLD_REF_LEN = 200
+_MAX_HOLDS_BYTES = 262144
+_HOLDS_TMP_PREFIX = ".host-holds-"
+_HOLDS_TMP_SUFFIX = ".json.tmp"
+_HOST_ENTRY_KEYS = frozenset({"placements", "max_total", "max_heavy"})
+_HOLD_KEYS = frozenset({"id", "host", "kind", "ref", "created_at", "expires_at"})
+_HOLD_ID_RE = re.compile(r"[0-9a-f]{16}")
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_SLOT_BYTES = 16384
 _SLOT_METADATA_KEYS = frozenset({"key", "placement", "lane", "plane"})
+# Slots written before host accounting carry no kind and count as heavy.
+_SLOT_METADATA_KEYS_WITH_KIND = _SLOT_METADATA_KEYS | {"kind"}
 _STAGING_PREFIX = ".tmp-"
 _STAGING_SUFFIX = ".slot.tmp"
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -102,6 +122,15 @@ class SlotRefused(SlotError):
 
 
 @dataclass(frozen=True)
+class HostCap:
+    """Caps for one physical host serving one or more placements."""
+
+    placements: Tuple[str, ...]
+    total: int
+    heavy: int
+
+
+@dataclass(frozen=True)
 class SlotCaps:
     """Capacity limits checked atomically during :func:`take`."""
 
@@ -109,6 +138,7 @@ class SlotCaps:
     placement: Mapping[str, int] = field(default_factory=dict)
     lane: Mapping[str, int] = field(default_factory=dict)
     plane: Mapping[str, int] = field(default_factory=dict)
+    hosts: Mapping[str, HostCap] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -120,6 +150,7 @@ class SlotSnapshot:
     lane: Dict[str, int]
     plane: Dict[str, int]
     keys: FrozenSet[str] = frozenset()
+    heavy_placement: Dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -172,6 +203,7 @@ class Slot:
         placement: str,
         lane: str,
         plane: str,
+        kind: str = "heavy",
     ) -> None:
         self._owned_fd = fd
         self._path = path
@@ -179,6 +211,7 @@ class Slot:
         self.placement = placement
         self.lane = lane
         self.plane = plane
+        self.kind = kind
 
     @property
     def path(self) -> Path:
@@ -266,12 +299,82 @@ def _normalize_caps(caps: SlotCaps) -> SlotCaps:
     total = caps.total
     if total is not None and (not _is_strict_int(total) or total < 0):
         raise SlotError("total cap must be a non-negative integer", code="invalid_caps")
+    hosts = caps.hosts
+    if not isinstance(hosts, Mapping):
+        raise SlotError("hosts caps must be a mapping", code="invalid_caps")
+    raw_hosts: Dict[str, Any] = {}
+    for label, host in hosts.items():
+        if not isinstance(host, HostCap):
+            raise SlotError("hosts caps must map labels to HostCap", code="invalid_caps")
+        raw_hosts[label] = {"placements": list(host.placements), "max_total": host.total, "max_heavy": host.heavy}
     return SlotCaps(
         total=total,
         placement=_validate_cap_map(caps.placement, "placement"),
         lane=_validate_cap_map(caps.lane, "lane"),
         plane=_validate_cap_map(caps.plane, "plane"),
+        hosts=parse_hosts(raw_hosts),
     )
+
+
+def _hosts_error(code: str, message: str) -> SlotError:
+    return SlotError(f"invalid {HOSTS_KEY} in limits.json: {message}", code=code)
+
+
+def parse_hosts(raw: Any) -> Dict[str, HostCap]:
+    """Validate a ``hosts`` map; each failure raises a :class:`SlotError` with a named code."""
+    if not isinstance(raw, Mapping):
+        raise _hosts_error("hosts_not_object", "must be an object of host label to entry")
+    parsed: Dict[str, HostCap] = {}
+    owner: Dict[str, str] = {}
+    for label in sorted(raw, key=str):
+        entry = raw[label]
+        if not _is_canonical_token(label) or any(ch.isspace() for ch in label) or len(label) > 64:
+            raise _hosts_error("host_label_invalid", f"label {label!r} must be a short non-empty token without whitespace")
+        if not isinstance(entry, Mapping):
+            raise _hosts_error("host_entry_not_object", f"{label}: entry must be an object")
+        unknown = sorted(set(entry) - _HOST_ENTRY_KEYS, key=str)
+        if unknown:
+            raise _hosts_error("host_key_unknown", f"{label}: unexpected key {unknown[0]!r}")
+        missing = sorted(_HOST_ENTRY_KEYS - set(entry))
+        if missing:
+            raise _hosts_error("host_key_missing", f"{label}: missing {missing[0]!r}")
+        placements = entry["placements"]
+        if (not isinstance(placements, (list, tuple)) or not placements
+                or not all(_is_canonical_token(p) and not any(ch.isspace() for ch in p) for p in placements)):
+            raise _hosts_error("host_placements_invalid", f"{label}: placements must be a non-empty list of placement names")
+        if len(set(placements)) != len(placements):
+            raise _hosts_error("host_placements_invalid", f"{label}: placements must not repeat")
+        for placement in placements:
+            if placement in owner:
+                raise _hosts_error(
+                    "host_placement_shared",
+                    f"placement {placement!r} is mapped to both {owner[placement]} and {label}",
+                )
+            owner[placement] = label
+        total = entry["max_total"]
+        if not _is_strict_int(total) or total < 1:
+            raise _hosts_error("host_total_invalid", f"{label}: max_total must be a positive integer")
+        heavy = entry["max_heavy"]
+        if not _is_strict_int(heavy) or heavy < 0:
+            raise _hosts_error("host_heavy_invalid", f"{label}: max_heavy must be a non-negative integer")
+        if heavy > total:
+            raise _hosts_error("host_heavy_exceeds_total", f"{label}: max_heavy must not exceed max_total")
+        parsed[label] = HostCap(placements=tuple(sorted(placements)), total=total, heavy=heavy)
+    return parsed
+
+
+def host_of(caps: SlotCaps, placement: str) -> Optional[str]:
+    """Return the host label a placement is mapped to, or ``None``."""
+    for label, host in caps.hosts.items():
+        if placement in host.placements:
+            return label
+    return None
+
+
+def _validate_kind(kind: Any) -> str:
+    if kind not in SLOT_KINDS:
+        raise SlotError("kind must be 'heavy' or 'light'", code="invalid_slot_input")
+    return kind
 
 
 def _slot_filename(key: str) -> str:
@@ -432,10 +535,10 @@ def _flock_nonblocking(fd: int) -> bool:
             return False
 
 
-def _encode_slot_metadata(*, key: str, placement: str, lane: str, plane: str) -> bytes:
+def _encode_slot_metadata(*, key: str, placement: str, lane: str, plane: str, kind: str = "heavy") -> bytes:
     payload = (
         json.dumps(
-            {"key": key, "placement": placement, "lane": lane, "plane": plane},
+            {"key": key, "placement": placement, "lane": lane, "plane": plane, "kind": kind},
             ensure_ascii=True,
             allow_nan=False,
             sort_keys=True,
@@ -457,7 +560,7 @@ def _parse_slot_metadata(raw: bytes) -> Dict[str, str]:
         doc = json.loads(text, object_pairs_hook=unique_object, parse_constant=_reject_json_constant)
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise SlotError(f"corrupt slot metadata: {exc}", code="slot_corrupt") from exc
-    if not isinstance(doc, dict) or set(doc.keys()) != _SLOT_METADATA_KEYS:
+    if not isinstance(doc, dict) or set(doc.keys()) not in (_SLOT_METADATA_KEYS, _SLOT_METADATA_KEYS_WITH_KIND):
         raise SlotError("slot metadata has invalid schema", code="slot_corrupt")
     parsed: Dict[str, str] = {}
     for field_name in ("key", "placement", "lane", "plane"):
@@ -465,6 +568,10 @@ def _parse_slot_metadata(raw: bytes) -> Dict[str, str]:
         if not _is_canonical_token(val):
             raise SlotError(f"invalid {field_name!r} in slot metadata", code="slot_corrupt")
         parsed[field_name] = val
+    kind = doc.get("kind", "heavy")
+    if kind not in SLOT_KINDS:
+        raise SlotError("invalid 'kind' in slot metadata", code="slot_corrupt")
+    parsed["kind"] = kind
     return parsed
 
 
@@ -584,6 +691,7 @@ def _scan_slots_locked(dir_fd: int, *, prune_stale: bool) -> SlotSnapshot:
     by_placement: Dict[str, int] = {}
     by_lane: Dict[str, int] = {}
     by_plane: Dict[str, int] = {}
+    heavy_by_placement: Dict[str, int] = {}
     held_keys = set()
     for _name, _dev, _ino, meta in held:
         key = meta["key"]
@@ -598,6 +706,8 @@ def _scan_slots_locked(dir_fd: int, *, prune_stale: bool) -> SlotSnapshot:
         by_placement[pl] = by_placement.get(pl, 0) + 1
         by_lane[ln] = by_lane.get(ln, 0) + 1
         by_plane[pn] = by_plane.get(pn, 0) + 1
+        if meta["kind"] == "heavy":
+            heavy_by_placement[pl] = heavy_by_placement.get(pl, 0) + 1
 
     return SlotSnapshot(
         total=len(held),
@@ -605,6 +715,7 @@ def _scan_slots_locked(dir_fd: int, *, prune_stale: bool) -> SlotSnapshot:
         lane=dict(sorted(by_lane.items())),
         plane=dict(sorted(by_plane.items())),
         keys=frozenset(held_keys),
+        heavy_placement=dict(sorted(heavy_by_placement.items())),
     )
 
 
@@ -617,6 +728,8 @@ def _check_duplicate_and_caps(
     plane: str,
     caps: SlotCaps,
     require_plane_cap: bool,
+    kind: str = "heavy",
+    holds: Tuple[Dict[str, Any], ...] = (),
 ) -> None:
     if key in snap.keys:
         raise SlotRefused(
@@ -672,6 +785,43 @@ def _check_duplicate_and_caps(
                 cap=caps.lane[lane],
                 current=cur_lane,
             )
+    label = host_of(caps, placement)
+    if label is not None:
+        usage = _host_usage(caps.hosts[label], snap, [h for h in holds if h["host"] == label])
+        host = caps.hosts[label]
+        if usage["total"] >= host.total:
+            raise SlotRefused(
+                f"host {label!r} is full ({usage['total']}/{host.total})",
+                code="host_full",
+                key=key,
+                cap_kind="host",
+                cap_target=label,
+                cap=host.total,
+                current=usage["total"],
+            )
+        if kind == "heavy" and usage["heavy"] >= host.heavy:
+            raise SlotRefused(
+                f"host {label!r} heavy seats are full ({usage['heavy']}/{host.heavy})",
+                code="host_heavy_full",
+                key=key,
+                cap_kind="host_heavy",
+                cap_target=label,
+                cap=host.heavy,
+                current=usage["heavy"],
+            )
+
+
+def _host_usage(host: HostCap, snap: SlotSnapshot, holds: List[Dict[str, Any]]) -> Dict[str, int]:
+    engine_total = sum(snap.placement.get(p, 0) for p in host.placements)
+    engine_heavy = sum(snap.heavy_placement.get(p, 0) for p in host.placements)
+    held_heavy = sum(1 for h in holds if h["kind"] == "heavy")
+    return {
+        "engine_total": engine_total,
+        "engine_heavy": engine_heavy,
+        "holds": len(holds),
+        "total": engine_total + len(holds),
+        "heavy": engine_heavy + held_heavy,
+    }
 
 
 def _create_and_lock_slot(
@@ -790,11 +940,14 @@ def _load_caps(cfg_fd: Optional[int], limits_path: Optional[Union[str, Path]]) -
     if not placement_ok or not lane_ok or not total_ok or placement_caps is None or lane_caps is None:
         raise SlotError("invalid inflight caps in limits.json", code="invalid_caps")
 
+    hosts = parse_hosts(limits_doc[HOSTS_KEY]) if HOSTS_KEY in limits_doc else {}
+
     return SlotCaps(
         total=total_cap,
         placement=dict(placement_caps),
         lane=dict(lane_caps),
         plane=dict(plane_caps),
+        hosts=hosts,
     )
 
 
@@ -818,6 +971,7 @@ def take(
     caps: Optional[SlotCaps] = None,
     config_dir: Optional[Union[str, Path]] = None,
     limits_path: Optional[Union[str, Path]] = None,
+    kind: str = "heavy",
 ) -> Slot:
     """Atomically read held slots, check all caps, and take one exclusive slot lock.
 
@@ -827,10 +981,16 @@ def take(
     errors.
 
     Placements must derive a known plane, and an explicit plane must match it.
+    ``kind`` is ``"heavy"`` (implement attempts, test-running gates; the
+    default) or ``"light"`` (review legs); only heavy seats count toward a
+    host's heavy cap. When the placement is mapped to a host, the host total
+    and heavy caps count engine seats of all its placements plus live manual
+    holds, refusing with ``host_full`` or ``host_heavy_full``.
     """
     validated_key = _validate_token(key, "key")
     validated_placement = _validate_token(placement, "placement")
     validated_lane = _validate_token(lane, "lane")
+    validated_kind = _validate_kind(kind)
     derived_plane = _plane_of(validated_placement)
     from_limits = caps is None
     if derived_plane not in PLANES:
@@ -844,6 +1004,7 @@ def take(
         placement=validated_placement,
         lane=validated_lane,
         plane=eff_plane,
+        kind=validated_kind,
     )
 
     if caps is not None and limits_path is not None:
@@ -864,6 +1025,9 @@ def take(
                 with _open_capacity_dir(cfg_fd, create=True) as cap_fd:
                     assert cap_fd is not None
                     snap = _scan_slots_locked(cap_fd, prune_stale=True)
+                    holds: Tuple[Dict[str, Any], ...] = ()
+                    if host_of(eff_caps, validated_placement) is not None:
+                        holds = tuple(_live_holds_locked(cap_fd, time.time(), prune=True))
                     _check_duplicate_and_caps(
                         snap,
                         key=validated_key,
@@ -872,6 +1036,8 @@ def take(
                         plane=eff_plane,
                         caps=eff_caps,
                         require_plane_cap=from_limits,
+                        kind=validated_kind,
+                        holds=holds,
                     )
                     try:
                         owned = _create_and_lock_slot(cap_fd, filename, payload, rollback)
@@ -885,13 +1051,187 @@ def take(
             placement=validated_placement,
             lane=validated_lane,
             plane=eff_plane,
+            kind=validated_kind,
         )
         rollback.pop_all()
         return slot
 
 
+# ---------- Manual Host Holds ----------
+
+
+def _parse_holds(raw: bytes) -> List[Dict[str, Any]]:
+    try:
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise SlotError(f"corrupt host holds: {exc}", code="holds_corrupt") from exc
+    if not isinstance(doc, dict) or set(doc) != {"version", "holds"} or doc["version"] != 1 or not isinstance(doc["holds"], list):
+        raise SlotError("host holds have invalid schema", code="holds_corrupt")
+    holds: List[Dict[str, Any]] = []
+    seen = set()
+    for item in doc["holds"]:
+        if not isinstance(item, dict) or set(item) != _HOLD_KEYS:
+            raise SlotError("host hold has invalid schema", code="holds_corrupt")
+        if (not isinstance(item["id"], str) or not _HOLD_ID_RE.fullmatch(item["id"]) or item["id"] in seen
+                or not _is_canonical_token(item["host"]) or item["kind"] not in SLOT_KINDS
+                or not _is_canonical_token(item["ref"]) or len(item["ref"]) > _MAX_HOLD_REF_LEN
+                or not all(_is_strict_int(item[k]) and item[k] >= 0 for k in ("created_at", "expires_at"))):
+            raise SlotError("host hold has invalid fields", code="holds_corrupt")
+        seen.add(item["id"])
+        holds.append(dict(item))
+    return holds
+
+
+def _read_holds_locked(cap_fd: int) -> List[Dict[str, Any]]:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        owned = _OwnedFD(HOLDS_FILENAME, flags, dir_fd=cap_fd)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise SlotError(f"cannot open host holds: {exc}", code="holds_corrupt") from exc
+    with owned:
+        fd = owned.fileno()
+        _validate_lock_file(fd, code="holds_corrupt")
+        try:
+            raw = _read_bounded(fd, _MAX_HOLDS_BYTES)
+        except SlotError as exc:
+            raise SlotError("host holds exceed maximum size", code="holds_corrupt") from exc
+    return _parse_holds(raw)
+
+
+def _write_holds_locked(cap_fd: int, holds: List[Dict[str, Any]]) -> None:
+    payload = (json.dumps({"version": 1, "holds": holds}, ensure_ascii=True, allow_nan=False,
+                          sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    for name in os.listdir(cap_fd):
+        if name.startswith(_HOLDS_TMP_PREFIX) and name.endswith(_HOLDS_TMP_SUFFIX):
+            try:
+                os.unlink(name, dir_fd=cap_fd)
+            except FileNotFoundError:
+                pass
+    tmp_name = f"{_HOLDS_TMP_PREFIX}{os.getpid()}-{os.urandom(8).hex()}{_HOLDS_TMP_SUFFIX}"
+    try:
+        with _OwnedFD(tmp_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=cap_fd) as owned:
+            fd = owned.fileno()
+            os.fchmod(fd, 0o600)
+            _write_all(fd, payload)
+            os.fsync(fd)
+        os.replace(tmp_name, HOLDS_FILENAME, src_dir_fd=cap_fd, dst_dir_fd=cap_fd)
+    except OSError as exc:
+        try:
+            os.unlink(tmp_name, dir_fd=cap_fd)
+        except OSError:
+            pass
+        raise SlotError(f"cannot write host holds: {exc}", code="holds_write_failed") from exc
+
+
+def _live_holds_locked(cap_fd: int, now: float, *, prune: bool) -> List[Dict[str, Any]]:
+    holds = _read_holds_locked(cap_fd)
+    live = [h for h in holds if h["expires_at"] > now]
+    if prune and len(live) != len(holds):
+        _write_holds_locked(cap_fd, live)
+    return live
+
+
+@contextmanager
+def _locked_capacity(config_dir: Optional[Union[str, Path]], *, create: bool) -> Iterator[Tuple[SlotCaps, Optional[int]]]:
+    with _open_config_dir(config_dir, create=False) as cfg_fd:
+        caps = _load_caps(cfg_fd, None)
+        assert cfg_fd is not None
+        with _host_lock(cfg_fd, DEFAULT_LOCK_TIMEOUT_S):
+            with _open_capacity_dir(cfg_fd, create=create) as cap_fd:
+                yield caps, cap_fd
+
+
+def _now_s(now: Optional[float]) -> int:
+    return int(time.time() if now is None else now)
+
+
+def occupancy(*, config_dir: Optional[Union[str, Path]] = None, now: Optional[float] = None) -> Dict[str, Any]:
+    """Return per-host occupancy (engine seats plus live holds) and prune expired holds."""
+    at = _now_s(now)
+    with _locked_capacity(config_dir, create=False) as (caps, cap_fd):
+        if cap_fd is None:
+            snap = SlotSnapshot(total=0, placement={}, lane={}, plane={})
+            holds: List[Dict[str, Any]] = []
+        else:
+            snap = _scan_slots_locked(cap_fd, prune_stale=False)
+            holds = _live_holds_locked(cap_fd, at, prune=True)
+    hosts: Dict[str, Any] = {}
+    for label, host in sorted(caps.hosts.items()):
+        mine = sorted((h for h in holds if h["host"] == label), key=lambda h: (h["expires_at"], h["id"]))
+        usage = _host_usage(host, snap, mine)
+        hosts[label] = {
+            "placements": list(host.placements),
+            "max_total": host.total,
+            "max_heavy": host.heavy,
+            **usage,
+            "full": usage["total"] >= host.total,
+            "heavy_full": usage["heavy"] >= host.heavy,
+            "hold_entries": [{k: h[k] for k in ("id", "kind", "ref", "expires_at")} for h in mine],
+        }
+    return {"now": at, "hosts": hosts}
+
+
+def add_hold(
+    host: str,
+    *,
+    kind: str,
+    ref: str,
+    ttl_s: int,
+    config_dir: Optional[Union[str, Path]] = None,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Record a manual hold on a mapped host that counts until it expires or is released."""
+    label = _validate_token(host, "host")
+    validated_kind = _validate_kind(kind)
+    if not _is_canonical_token(ref) or len(ref) > _MAX_HOLD_REF_LEN:
+        raise SlotError(f"ref must be a canonical string of at most {_MAX_HOLD_REF_LEN} characters", code="invalid_hold")
+    if not _is_strict_int(ttl_s) or not 0 < ttl_s <= MAX_HOLD_TTL_S:
+        raise SlotError(f"ttl must be between 1 and {MAX_HOLD_TTL_S} seconds", code="invalid_hold")
+    at = _now_s(now)
+    with _locked_capacity(config_dir, create=True) as (caps, cap_fd):
+        if label not in caps.hosts:
+            raise SlotError(f"host {label!r} is not in the limits.json hosts map", code="host_unknown")
+        assert cap_fd is not None
+        holds = _live_holds_locked(cap_fd, at, prune=False)
+        if len(holds) >= MAX_HOLDS:
+            raise SlotError("too many live host holds", code="holds_full")
+        ids = {h["id"] for h in holds}
+        hold_id = os.urandom(8).hex()
+        while hold_id in ids:
+            hold_id = os.urandom(8).hex()
+        hold = {"id": hold_id, "host": label, "kind": validated_kind, "ref": ref,
+                "created_at": at, "expires_at": at + ttl_s}
+        _write_holds_locked(cap_fd, [*holds, hold])
+    return dict(hold)
+
+
+def release_hold(hold_id: str, *, config_dir: Optional[Union[str, Path]] = None, now: Optional[float] = None) -> Dict[str, Any]:
+    """Remove one manual hold by id; expired holds are pruned at the same time."""
+    if not isinstance(hold_id, str) or not _HOLD_ID_RE.fullmatch(hold_id):
+        raise SlotError("hold id must be 16 lowercase hex characters", code="invalid_hold")
+    at = _now_s(now)
+    with _locked_capacity(config_dir, create=False) as (_caps, cap_fd):
+        holds = [] if cap_fd is None else _read_holds_locked(cap_fd)
+        match = [h for h in holds if h["id"] == hold_id]
+        if not match:
+            raise SlotError(f"no hold with id {hold_id}", code="hold_not_found")
+        assert cap_fd is not None
+        _write_holds_locked(cap_fd, [h for h in holds if h["id"] != hold_id and h["expires_at"] > at])
+    return dict(match[0])
+
+
 __all__ = [
     "CAPACITY_DIRNAME",
+    "HOSTS_KEY",
+    "HostCap",
+    "SLOT_KINDS",
+    "add_hold",
+    "host_of",
+    "occupancy",
+    "parse_hosts",
+    "release_hold",
     "PLACEMENT_INFLIGHT_CAP_KEY",
     "SLOT_SUFFIX",
     "TOTAL_INFLIGHT_CAP_KEY",

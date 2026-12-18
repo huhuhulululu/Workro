@@ -14,6 +14,7 @@ from threading import Event, Lock, Thread
 from . import slots
 from .accept_policy import parse_driver_response
 from .ledger import LedgerError
+from .policy import resolve_config_dir
 from .scheduler import is_needs_human_receipt
 
 DRIVER_SLOT_ENV = "WORKRO_DRIVER_SLOT"
@@ -64,9 +65,15 @@ class _DriverSlots:
         self._lock = Lock()
         self._exit_registered = False
 
-    def _take(self, attempt, lane):
+    def _take(self, attempt, lane, kind="heavy", placement="local"):
         return slots.take(slot_key(self.history.state_dir, attempt.task, attempt.node, attempt.number, attempt.fence),
-                          placement="local", lane=lane, config_dir=self.config_dir)
+                          placement=placement, lane=lane, kind=kind, config_dir=self.config_dir)
+
+    def _host_mapped(self, placement):
+        """Non-local placements hold a seat only when limits.json maps them to a host."""
+        if not (resolve_config_dir(self.config_dir) / "limits.json").is_file():
+            return False
+        return slots.host_of(slots.load_caps(config_dir=self.config_dir), placement) is not None
 
     def _remember(self, attempt, slot, since):
         # Called with _lock held. Keep even a failed batch task's unsettled slots until process exit.
@@ -97,23 +104,29 @@ class _DriverSlots:
                     slot.close()
                     del self._held[attempt]
 
-    def dispatch(self, sh, node, claim, decision):
-        """Acquire immediately before each dispatch call and observe its receipts on return."""
+    def dispatch(self, sh, node, claim, decision, kind="heavy"):
+        """Acquire immediately before each dispatch call and observe its receipts on return.
+
+        ``kind`` is "light" for review legs and "heavy" otherwise; it decides
+        whether the seat counts toward its host's heavy cap.
+        """
         attempt = Attempt.from_event(node, claim)
         lane = decision.get("lane_id") or decision.get("lane")
 
         def invoke(cmd, env):
             marker = NONLOCAL_DISPATCH
             slot = None
-            if decision["placement"] == "local":
-                try:
-                    slot = self._take_for_dispatch(node, attempt, lane)
-                except slots.SlotRefused as exc:
-                    return _refusal(cmd, "workro_inflight_cap", exc.code)
-                except slots.SlotError as exc:
-                    return _refusal(cmd, exc.code)
-                except (LedgerError, OSError):
-                    return _refusal(cmd, "workro_inflight_cap", "ledger_unreadable")
+            placement = decision["placement"]
+            try:
+                if placement == "local" or self._host_mapped(placement):
+                    slot = self._take_for_dispatch(node, attempt, lane, kind, placement)
+            except slots.SlotRefused as exc:
+                return _refusal(cmd, "workro_inflight_cap", exc.code)
+            except slots.SlotError as exc:
+                return _refusal(cmd, exc.code)
+            except (LedgerError, OSError):
+                return _refusal(cmd, "workro_inflight_cap", "ledger_unreadable")
+            if placement == "local":
                 # An incomplete claim can reach dispatch for its normal validation.
                 # The marker prevents it from taking the by-hand path.
                 marker = f"{slot.key}:{slot.lane}" if slot else "unbound"
@@ -129,7 +142,7 @@ class _DriverSlots:
 
         return invoke
 
-    def _take_for_dispatch(self, node, attempt, lane):
+    def _take_for_dispatch(self, node, attempt, lane, kind="heavy", placement="local"):
         if attempt is None or not lane:
             return None
         with ExitStack() as rollback:
@@ -137,20 +150,26 @@ class _DriverSlots:
                 events = self.history.read_events()
                 # Require the actual route to have been written for this claim before taking a slot.
                 if not any(ev.get("type") == "route" and ev.get("node") == node and ev.get("fence") == attempt.fence
-                           and ev.get("placement") == "local" and ev.get("lane") == lane for ev in events):
+                           and ev.get("placement") == placement and ev.get("lane") == lane for ev in events):
                     return None
-                slot = rollback.enter_context(self._take(attempt, lane))
+                slot = rollback.enter_context(self._take(attempt, lane, kind, placement))
             with self._lock:
                 self._remember(attempt, slot, len(events))
                 rollback.pop_all()
             return slot
 
     @contextmanager
-    def collecting(self, node, number, submit, route, since):
+    def collecting(self, node, number, submit, route, since, *, kind="heavy", placement="local"):
         """Retry a resumed acquisition independently of the result collection calls."""
         attempt = Attempt.from_event(node, submit)
         lane = submit.get("lane") or route.get("lane") or submit.get("placement")
         finished = Event()
+        if attempt is not None and placement != "local":
+            try:
+                if not self._host_mapped(placement):
+                    attempt = None
+            except slots.SlotError:
+                attempt = None
 
         def retry():
             with self._lock:
@@ -158,7 +177,7 @@ class _DriverSlots:
                     return
             while not finished.is_set():
                 try:
-                    slot = self._take(attempt, lane)
+                    slot = self._take(attempt, lane, kind, placement)
                 except slots.SlotError:
                     finished.wait(0.25)
                     continue
@@ -213,6 +232,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
         base_sha, feedback = writer_revision()
         reworking = bool(feedback and nid == impl_id)
         is_review = ho["kind"] == "review"
+        seat_kind = "light" if is_review else "heavy"
         rewrite = not is_review and review_state.get("escalation") == "escalated"
         if not is_review and a.est_lines is not None: ho["est_lines"] = a.est_lines
         if not is_review or not ho.get("review_role"): node_ref[0] = nid
@@ -295,7 +315,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                         pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd,
                         capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=batch_writer,
                         review=is_review, resume=resume_cmd if reworking else None, wait_lock=lock,
-                        invoke=holds.dispatch(sh, nid, claim, decision),
+                        invoke=holds.dispatch(sh, nid, claim, decision, seat_kind),
                     )
                 finally:
                     if lock is not None: lock.release()
@@ -312,11 +332,12 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
         if placement != "local":
             if disp.get("status") != "submitted":
                 fail(f"non-local placement {placement!r} did not complete during dispatch", fmt_cmd(st_cmd, cfg_dir))
-            if review_leg.wait_remote(a.poll_interval, env, run_ok=run_ok, sh=sh, fail=fail, review_time_left=review_time_left):
-                holds.settle(nid, attempt)
-                return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
-            p = sh([*base, "collect", nid], env)
+            with holds.collecting(nid, attempt, sub_ev if pending_sub else {}, rt_ev, len(evs), kind=seat_kind, placement=placement):
+                retry_leg = review_leg.wait_remote(a.poll_interval, env, run_ok=run_ok, sh=sh, fail=fail, review_time_left=review_time_left)
+                p = None if retry_leg else sh([*base, "collect", nid], env)
             holds.settle(nid, attempt)
+            if retry_leg:
+                return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
             col = parse_json(p.stdout)
             if (p.returncode == 0 and col.get("status") == "completed") or (not is_review and col.get("reason") == "already_collected" and cli.reusable_collected_receipt(history.read_events(), nid, disp.get("dispatch_id"))): return placement
             collected_reason = col.get("reason")
@@ -338,7 +359,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             finally:
                 holds.settle(nid, attempt)
 
-        with holds.collecting(nid, attempt, sub_ev if pending_sub else {}, rt_ev, len(evs)):
+        with holds.collecting(nid, attempt, sub_ev if pending_sub else {}, rt_ev, len(evs), kind=seat_kind):
             reroute_review = review_leg.collect_local(orca_cmd, did, rf, a.poll_interval, env, collect=collect_local)
             if not reroute_review:
                 if reworking:

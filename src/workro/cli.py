@@ -784,7 +784,46 @@ def _build_parser():
     ))
     _add_args(sub.add_parser("export", parents=[state_again]), ((("-o", "--output"), {"default": None}),))
     _add_args(sub.add_parser("bench-report", parents=[state_again]), ((("--json",), {"action": "store_true"}), "--config-dir"))
+    occupancy_cmd = sub.add_parser("occupancy", help="Show per-host occupancy, or hold and release a manual entry.")
+    occupancy_sub = occupancy_cmd.add_subparsers(dest="occupancy_action", required=True)
+    _add_args(occupancy_sub.add_parser("show"), ("--config-dir",))
+    _add_args(occupancy_sub.add_parser("hold"), (
+        (("--host",), {"required": True}),
+        (("--kind",), {"required": True, "choices": ("heavy", "light")}),
+        (("--ref",), {"required": True}),
+        (("--ttl-s",), {"required": True, "type": _parse_hold_ttl_s}),
+        "--config-dir",
+    ))
+    _add_args(occupancy_sub.add_parser("release"), ((("--id",), {"required": True, "dest": "hold_id"}), "--config-dir"))
     return parser
+
+
+def _parse_hold_ttl_s(raw):
+    from .slots import MAX_HOLD_TTL_S
+    try:
+        val = int(raw, 10)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError("ttl-s must be a whole number of seconds") from exc
+    if not 0 < val <= MAX_HOLD_TTL_S:
+        raise argparse.ArgumentTypeError(f"ttl-s must be > 0 and <= {MAX_HOLD_TTL_S}")
+    return val
+
+
+def _run_occupancy(args):
+    """Emit JSON only; a non-zero exit carries a named reason."""
+    from . import slots as workro_slots
+    try:
+        if args.occupancy_action == "show":
+            _emit({"ok": True, **workro_slots.occupancy(config_dir=args.config_dir)})
+        elif args.occupancy_action == "hold":
+            hold = workro_slots.add_hold(args.host, kind=args.kind, ref=args.ref, ttl_s=args.ttl_s, config_dir=args.config_dir)
+            _emit({"ok": True, "hold": hold})
+        else:
+            _emit({"ok": True, "released": workro_slots.release_hold(args.hold_id, config_dir=args.config_dir)})
+    except workro_slots.SlotError as exc:
+        _emit({"ok": False, "reason": exc.code, "error": str(exc)})
+        return 1
+    return 0
 
 
 def _emit_report(report):
@@ -1672,6 +1711,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 args.state_dir or _state_dir(), as_json=args.json, config_dir=explicit_cfg,
             ))
             return 0
+        if args.command == "occupancy":
+            return _run_occupancy(args)
         if args.command == "split":
             return _run_split(args, split_reply_source, split_route_fn, runner, gateway_runner)
         if args.command == "status" and args.accel:
