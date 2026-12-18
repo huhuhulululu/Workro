@@ -3254,10 +3254,10 @@ try:
             den = den or denied_names(rdoc.get("denied_actions"))
             raw_status = rdoc.get("status")
             raw_res = rdoc.get("result")
+            raw_resp = rdoc.get("response")
             status_valid = isinstance(raw_status, str) and re.fullmatch(r"[A-Za-z_]{1,32}", raw_status.strip())
             if status_valid or isinstance(raw_res, str):
                 res_valid = 1
-                raw_resp = rdoc.get("response")
 except (OSError, ValueError, RecursionError):
     pass
 if den:
@@ -3292,9 +3292,11 @@ elif os.path.isfile(mpath) and not os.path.islink(mpath):
 elif os.path.lexists(rpath) or os.path.lexists(os.path.join(task_dir, "headless-stderr.log")):
     check_marker = 1
     has_marker = 0
+def utf8_safe(text):
+    return re.sub("[\ud800-\udfff]", "\ufffd", text)
 def clean_bounded_lines(raw_text, max_lines, max_bytes=400, keep_tail=False):
     n = get_ns()
-    clean = re.sub("\r\n|[\r\v\f\x1c-\x1e\x85\u2028\u2029]", "\n", n["ANSI"].sub("", raw_text))
+    clean = re.sub("\r\n|[\r\v\f\x1c-\x1e\x85\u2028\u2029]", "\n", n["ANSI"].sub("", utf8_safe(raw_text)))
     clean = "".join(ch for ch in clean if ch in "\t\n" or unicodedata.category(ch) not in ("Cc", "Cf"))
     clean = n["scrub_cloud_secrets"](unicodedata.normalize("NFKC", clean))
     parts = clean[:-1].split("\n") if clean.endswith("\n") else ([] if not clean else clean.split("\n"))
@@ -3312,19 +3314,29 @@ def clean_bounded_lines(raw_text, max_lines, max_bytes=400, keep_tail=False):
         out.append(n["scrub_cloud_secrets"]("".join(kept)))
     return out
 if isinstance(raw_resp, str) and raw_resp.strip():
-    r_parts = clean_bounded_lines(raw_resp, 21, 400, keep_tail=False)
-    if any(p.strip() for p in r_parts):
-        os.umask(0o077)
-        with open(resp_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(r_parts) + "\n")
+    try:
+        r_parts = clean_bounded_lines(raw_resp, 21, 400, keep_tail=False)
+        if any(p.strip() for p in r_parts):
+            os.umask(0o077)
+            with open(resp_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(r_parts) + "\n")
+    except Exception:
+        try:
+            if os.path.lexists(resp_path):
+                os.unlink(resp_path)
+        except OSError:
+            pass
 if isinstance(raw_res, str):
-    n = get_ns()
-    os.umask(0o077)
-    with open(last_path, "w", encoding="utf-8") as f:
-        f.write(n["scrub_cloud_secrets"](n["ANSI"].sub("", raw_res)).rstrip("\n") + "\n")
-    l_parts = clean_bounded_lines(raw_res, 20, 400, keep_tail=True)
-    with open(tail_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(l_parts) + "\n")
+    try:
+        n = get_ns()
+        os.umask(0o077)
+        with open(last_path, "w", encoding="utf-8") as f:
+            f.write(n["scrub_cloud_secrets"](n["ANSI"].sub("", utf8_safe(raw_res))).rstrip("\n") + "\n")
+        l_parts = clean_bounded_lines(raw_res, 20, 400, keep_tail=True)
+        with open(tail_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(l_parts) + "\n")
+    except Exception:
+        pass
 print(st, rc, ",".join(den) or "-", check_marker, has_marker, res_valid)
 ' "${TASK_DIR}/headless-status.json" "${TASK_DIR}/headless-result.json" "${TMP_W}/last.txt" "${PY_WAIT}" "${TMP_W}/headless-response.txt" "${DONE_MARKER}" "${BRANCH}" "${TMP_W}/headless-tail.txt" 2>/dev/null)
 EOF_HL
