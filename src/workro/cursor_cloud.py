@@ -482,8 +482,7 @@ def _poll_until_stable(git_cmd: str, url: str, br: str, git_runner, timeout_s: f
         prev_sha = sha; slp(min(poll_s, rem))
 _CLAUDE_SESSION_ACTIVE = frozenset({"running", "queued", "pending", "in_progress", "starting"})
 _CLAUDE_SESSION_TERMINAL = frozenset({"ended", "finished", "stopped"})
-def _claude_session_phase(state_dir: str, dispatch_id: Optional[str]) -> Optional[str]:
-    """Return running or ended from the session receipt. Missing or unreadable keeps the two-poll rule."""
+def _claude_session_doc(state_dir: str, dispatch_id: Optional[str]) -> Optional[Mapping[str, Any]]:
     if not isinstance(dispatch_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", dispatch_id) or ".." in dispatch_id:
         return None
     try:
@@ -495,11 +494,24 @@ def _claude_session_phase(state_dir: str, dispatch_id: Optional[str]) -> Optiona
         return None
     if not isinstance(doc, Mapping) or doc.get("dispatch_id") != dispatch_id:
         return None
+    return doc
+def _claude_session_phase(state_dir: str, dispatch_id: Optional[str]) -> Optional[str]:
+    """Return running or ended from the session receipt. Missing or unreadable keeps the two-poll rule."""
+    doc = _claude_session_doc(state_dir, dispatch_id)
+    if doc is None:
+        return None
     status = doc.get("status")
     if not isinstance(status, str):
         return None
     return "running" if status in _CLAUDE_SESSION_ACTIVE else "ended" if status in _CLAUDE_SESSION_TERMINAL else None
-def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, stale_shas: Sequence[str], state_dir: str, git_runner, timeout_s: float, poll_s: float, repo_roots: Sequence[str], mono: Callable[[], float], slp: Callable[[float], None], *, push_credential=None, session_phase: Optional[Callable[[], Optional[str]]] = None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+def _claude_session_status(state_dir: str, dispatch_id: Optional[str]) -> Optional[str]:
+    """Return the raw terminal session status when the dispatch script reports one."""
+    doc = _claude_session_doc(state_dir, dispatch_id)
+    if doc is None:
+        return None
+    status = doc.get("status")
+    return status if isinstance(status, str) and status in _CLAUDE_SESSION_TERMINAL else None
+def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, stale_shas: Sequence[str], state_dir: str, git_runner, timeout_s: float, poll_s: float, repo_roots: Sequence[str], mono: Callable[[], float], slp: Callable[[float], None], *, push_credential=None, session_phase: Optional[Callable[[], Optional[str]]] = None, clean_stop_absent: bool = False) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Poll expected branch and claude/* branches; adopt the unique commit whose UUID trailer matches this attempt.
 
     A running session receipt blocks the lock so a later push in the same session is not review_tip_mismatch.
@@ -549,6 +561,11 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
         else:
             prev_matched = None
             rem = deadline - mono()
+        if len(matched) == 0 and phase == "ended":
+            if sha is not None and sha in stale_set:
+                return br, sha, "claude_cloud_no_delivery"
+            if clean_stop_absent and sha is None:
+                return br, None, "claude_cloud_no_delivery"
         if rem <= 0: return None, None, None
         slp(min(poll_s, rem))
 def _claude_pause_path(env: Optional[Mapping[str, str]] = None) -> str:
@@ -1017,9 +1034,14 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
             eff_timeout, float(cfg["poll_s"] if poll_s is None else poll_s), repo_roots, mono, slp,
             push_credential=lcfg.push_credential,
             session_phase=lambda: _claude_session_phase(state_dir, execution.dispatch_id),
+            clean_stop_absent=(raw_pre == "pre_head:absent"),
         )
+        clean_stop = False
+        clean_stop_branch_sha: Optional[str] = None
         fail_reason: Optional[str] = None
-        if poll_err == "claude_cloud_ambiguous_branch":
+        if poll_err == "claude_cloud_no_delivery":
+            clean_stop, clean_stop_branch_sha, poll_err = True, commit_sha, None
+        elif poll_err == "claude_cloud_ambiguous_branch":
             fail_reason, commit_sha = poll_err, None
         elif poll_err:
             return refuse(poll_err)
@@ -1053,7 +1075,7 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
         fin_ts = min(max(rec_ts, attempt_rec.started_at), attempt_rec.deadline) if held else rec_ts
         contract_receipt: Optional[lane_contract.Receipt] = None
         # Off-base head from a session the dispatch script reports as terminal cannot push again; anything else stays fail-closed.
-        writer_stopped = bool(fail_reason == "cursor_head_not_descendant" and commit_sha is not None and _claude_session_phase(state_dir, execution.dispatch_id) == "ended")
+        writer_stopped = clean_stop or bool(fail_reason == "cursor_head_not_descendant" and commit_sha is not None and _claude_session_phase(state_dir, execution.dispatch_id) == "ended")
         if asked:
             # Same receipt shape as the agy ask path; the pointer names the branch and commit, never the file content.
             # Not passed through the free-text scrub: branch and SHA come from git, and the branch already passed the
@@ -1074,6 +1096,17 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
                 _fence_claude_attempt(state_dir, tok)
                 return refuse("claude_cloud_stale_attempt")
             outcome, ev_kw, out_sha = "pushed", dict(state="completed", status="completed", reason="pushed", exit_code=0, branch=adopted_br, commit=commit_sha), commit_sha
+        elif clean_stop:
+            session_phase = _claude_session_status(state_dir, execution.dispatch_id) or "ended"
+            tip = clean_stop_branch_sha if isinstance(clean_stop_branch_sha, str) else None
+            tip_label = tip if tip else "absent"
+            reason = f"claude_cloud_no_delivery:session={session_phase}:branch_sha={tip_label}"
+            outcome, ev_kw, out_sha = "failed", dict(state="failed", status="failed", reason=reason, exit_code=1), None
+            if attempt_rec.started_at <= fin_ts <= attempt_rec.deadline:
+                contract_receipt = lane_contract.Receipt(
+                    attempt_token=tok, kind="write", outcome="failed", finished_at=fin_ts,
+                    base_sha=attempt_rec.base_sha, head_sha=(tip or attempt_rec.base_sha),
+                )
         else:
             outcome, ev_kw, out_sha = "timeout", dict(state="retryable_failed", status="backpressure", reason="claude_cloud_collect_timeout", exit_code=124), None
             if rec_ts >= attempt_rec.deadline and not held:
@@ -1081,7 +1114,8 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
         with ledger.exclusive_lock():
             if outcome in ("pushed", "needs_human") and _check_claude_attempt_fenced(state_dir, execution):
                 return refuse("claude_cloud_stale_attempt")
-            if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev, release_reason=(fail_reason if writer_stopped else None))): return refuse(re_err)
+            release_reason = (fail_reason or ev_kw.get("reason")) if writer_stopped else None
+            if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev, release_reason=release_reason if isinstance(release_reason, str) else None)): return refuse(re_err)
             if contract_receipt is not None:
                 _save_claude_receipt(state_dir, contract_receipt, attempt_rec)
         return remote_dispatch.CollectResult(outcome, aid, tid, adopted_br, ev_kw["exit_code"], ev_kw["reason"], out_sha)
