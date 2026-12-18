@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -996,7 +997,7 @@ class TestVmKeyscan(unittest.TestCase):
             self.assertNotIn(self.fake_key_bytes, line.encode("utf-8"))
             parsed = json.loads(line)
             self.assertEqual(parsed["run_id"], vm_keyscan.REDACTED_RUN_ID)
-            self.assertRegex(parsed["run_id_sha256"], r"^[0-9a-f]{64}$")
+            self.assertNotIn("run_id_sha256", parsed)
             self.assertEqual(parsed["result"], STATUS_ERROR)
             self.assertEqual(tuple(parsed["artifact_classes"]), DEFAULT_ARTIFACT_CLASSES)
             # Custom class names cannot be proven key-free without a key.
@@ -1064,6 +1065,103 @@ class TestVmKeyscan(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             format_zero_hit_record(f"run-{self.fake_key}", hit_res)
         self.assertNotIn(self.fake_key, str(ctx.exception))
+
+    # Round 2 review, R1 (F6): with no fingerprint the line carries no value
+    # derived from the run id (a digest of it could equal the key).
+    def test_r1_unfingerprinted_line_has_no_run_id_derived_value(self) -> None:
+        run_id = "run-r1-0001"
+        derived_key = hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:16]
+        derived_file = self._write_key_file(
+            "derived.key", derived_key.encode("utf-8") + b"\n", 0o600
+        )
+        os.chmod(derived_file, 0o200)  # owner may not read it
+        self._write_file(self.scan_root, "ok.txt", b"clean\n")
+
+        with contextlib.ExitStack() as stack:
+            if os.geteuid() == 0:
+                # Root ignores mode bits: refuse the key file open as the
+                # kernel would for a non-root owner.
+                derived_st = os.lstat(derived_file)
+                real_open = os.open
+
+                def _open(path, flags, *args, **kwargs):
+                    fd = real_open(path, flags, *args, **kwargs)
+                    if os.path.samestat(os.fstat(fd), derived_st):
+                        os.close(fd)
+                        raise PermissionError(13, "Permission denied")
+                    return fd
+
+                stack.enter_context(
+                    mock.patch("workro.vm_keyscan.os.open", side_effect=_open)
+                )
+            res = scan_for_key(derived_file, [self.scan_root])
+
+        self.assertEqual(res.status, STATUS_ERROR)
+        self.assertEqual(res.error, "key_file_unreadable")
+        line = format_zero_hit_record(run_id, res)
+        self.assertNotIn(derived_key, line)
+        parsed = json.loads(line)
+        self.assertEqual(
+            set(parsed), {"artifact_classes", "file_count", "result", "run_id"}
+        )
+        self.assertEqual(parsed["run_id"], vm_keyscan.REDACTED_RUN_ID)
+
+    # Round 2 review, R2 (F1/F4): a directly addressed file under a directory
+    # that permits search but not listing is still scanned.
+    def test_r2_search_only_intermediate_directory_is_scanned(self) -> None:
+        search_only = os.path.join(self.root, "r2-search-only")
+        artifact = self._write_file(
+            search_only, "artifact.log", b"k=" + self.fake_key_bytes + b"\n"
+        )
+        os.chmod(search_only, 0o100)
+        self.addCleanup(self._restore_mode, search_only, 0o700)
+
+        with contextlib.ExitStack() as stack:
+            if os.geteuid() == 0:
+                # Root ignores mode bits: refuse what a 0100 directory refuses
+                # a non-root owner, i.e. opening it for reading (listing).
+                dir_st = os.lstat(search_only)
+                real_open = os.open
+                o_path = getattr(os, "O_PATH", 0)
+
+                def _open(path, flags, *args, **kwargs):
+                    fd = real_open(path, flags, *args, **kwargs)
+                    if not (flags & o_path) and os.path.samestat(
+                        os.fstat(fd), dir_st
+                    ):
+                        os.close(fd)
+                        raise PermissionError(13, "Permission denied")
+                    return fd
+
+                stack.enter_context(
+                    mock.patch("workro.vm_keyscan.os.open", side_effect=_open)
+                )
+            res = scan_for_key(self.key_file, [artifact])
+
+        if not hasattr(os, "O_PATH"):
+            # Without a search-only open the step cannot be checked: fail closed.
+            self.assertEqual(res.status, STATUS_ERROR)
+            return
+        self.assertEqual(res.status, STATUS_HIT)
+        self.assertEqual(res.hits, ("artifact.log",))
+        self.assertEqual(res.file_count, 1)
+        self.assertIsNone(res.error)
+
+    # Round 2 review, R3 (K1): a printable name that renders verbatim and
+    # holds no key is reported, spaces included.
+    def test_r3_printable_name_with_space_reported(self) -> None:
+        tree = os.path.join(self.root, "r3-tree")
+        path = self._write_file(
+            tree, "build output.log", b"k=" + self.fake_key_bytes + b"\n"
+        )
+        for targets, expected in (
+            ([path], "build output.log"),
+            ([tree], "build output.log"),
+        ):
+            res = scan_for_key(self.key_file, targets)
+            self.assertEqual(res.status, STATUS_HIT)
+            self.assertEqual(res.hits, (expected,))
+            self.assertNotIn(self.fake_key, repr(res))
 
 
 if __name__ == "__main__":
