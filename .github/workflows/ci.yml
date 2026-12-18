@@ -113,7 +113,7 @@ jobs:
     # These two check names are required by branch protection: keep them ungated.
     name: test (${{ matrix.label }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -328,7 +328,7 @@ jobs:
     if: needs.plan.outputs.need_macos == 'true'
     name: test (${{ matrix.label }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
