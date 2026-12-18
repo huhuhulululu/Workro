@@ -110,7 +110,8 @@ class FakeProvider:
                     return None, b"", "exec_failed"
                 if self.mode == "retry" or (self.mode == "transient" and self.suite_calls == 1):
                     return None, b"", "spawn_failed"
-                if self.mode in ("verify_mutates", "exact_bytes", "oversize", "missing_patch", "empty_patch"):
+                if self.mode in ("verify_mutates", "exact_bytes", "oversize", "missing_patch", "empty_patch",
+                                 "suite_output", "managed_suite_child"):
                     return self._local(tokens[3], str(self.remote_tar), *tokens[5:])
                 return _exited({"writer_failure": 7, "verify_failure": 3}.get(self.mode, 0))
             code = tokens[5]
@@ -224,7 +225,7 @@ class FakeProvider:
         try:
             with os.fdopen(read_fd, 'rb') as stream:
                 processes = [SimpleNamespace(pid=4231, poll=lambda: 0, wait=lambda: 0),
-                             SimpleNamespace(stdout=stream, wait=lambda: 0, poll=lambda: 0)]
+                             SimpleNamespace(stdout=stream, stderr=None, wait=lambda: 0, poll=lambda: 0)]
                 if not hasattr(self.entry, "_REMOTE_CAPTURE_PY"):
                     processes[1].stdout = io.BytesIO()
                 clock = iter(range(10000))
@@ -415,6 +416,33 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual(doc.get("error"), "patch_too_large", doc)
                 self.assertFalse(doc.get("stdout"))
 
+    def test_l4_managed_suite_stdout_uses_run_output_budget(self):
+        for size in (800_000, vm_adapter.MAX_OUTPUT_LIMIT + 1):
+            with self.subTest(size=size):
+                provider = self.fake(str(size), mode="suite_output")
+                code = f"import sys; sys.stdout.write('x' * {size})"
+                _, doc = provider.run(writer=None, suite=f"python3 -c {shlex.quote(code)}")
+                if size > vm_adapter.MAX_OUTPUT_LIMIT:
+                    self.assertEqual(doc.get("error"), "output_overflow")
+                    self.assertTrue(doc.get("truncated"))
+                else:
+                    self.assertEqual((doc["status"], doc.get("exit_code")), ("exited", 0), doc.get("error"))
+                    self.assertEqual(len(doc["stdout"]), size)
+                    self.assertEqual(doc["stdout"].count("x"), size)
+                self.assert_deleted_before_clear(provider)
+
+    def test_l4_managed_suite_rejects_oversize_claimed_patch_within_output_budget(self):
+        provider = self.fake("claimed", mode="suite_output")
+        code = """
+import base64, json
+patch = b'x' * (512 * 1024 + 1)
+print(json.dumps({'patch_b64': base64.b64encode(patch).decode()}))
+"""
+        _, doc = provider.run(writer=None, suite=f"python3 -c {shlex.quote(code)}")
+        self.assertEqual(doc.get("error"), "patch_too_large")
+        self.assertFalse(doc.get("stdout"))
+        self.assert_deleted_before_clear(provider)
+
     def test_l5_missing_or_empty_writer_patch_cannot_succeed(self):
         bare, base, sha = _init_test_git_repos(self.root)
         for label, stdout, path in (("absent", "", "suite"), ("empty", '{"patch_b64":""}', "job"),
@@ -483,7 +511,7 @@ if os.fork() == 0:
 os.close(ready_fd)
 assert os.read(read_fd, 1) == b'1'
 """
-        for mode in ("setsid_child", "suite_child"):
+        for mode in ("setsid_child", "suite_child", "managed_suite_child"):
             with self.subTest(mode=mode):
                 provider = self.fake(mode, mode=mode)
                 marker = provider.root / "remaining-child"
@@ -492,7 +520,12 @@ assert os.read(read_fd, 1) == b'1'
                 writer = "printf 'candidate\\n' > value.txt"
                 if mode == "setsid_child":
                     writer += f"; {fork}"
-                _, doc = provider.run(writer=writer, suite=fork if mode == "suite_child" else "true")
+                if mode == "managed_suite_child":
+                    _, doc = provider.run(writer=None, suite=f"{fork} && printf 'suite ok' && printf 'suite diagnostic' >&2")
+                    self.assertEqual(doc.get("stdout"), "suite ok", doc)
+                    self.assertEqual(doc.get("stderr"), "suite diagnostic", doc)
+                else:
+                    _, doc = provider.run(writer=writer, suite=fork if mode == "suite_child" else "true")
                 self.assertEqual((doc["status"], doc.get("exit_code")), ("exited", 0), doc)
                 self.assertTrue(doc.get("stdout"))
                 self.assert_deleted_before_clear(provider)

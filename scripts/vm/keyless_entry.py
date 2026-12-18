@@ -193,49 +193,60 @@ def tree_patch(work, env):
 """
 
 _REMOTE_CAPTURE_PY = r"""
+from contextlib import ExitStack
 import os, selectors, subprocess
 
 def capture(proc, limit, *, tail=False, cancel_path=None):
-    # Drain while the command runs. A descendant retaining the pipe cannot delay return.
-    fd = proc.stdout.fileno()
-    os.set_blocking(fd, False)
-    data = b''
+    stdout, stderr = bytearray(), bytearray()
     over = False
-    with proc.stdout, selectors.DefaultSelector() as selector:
-        selector.register(fd, selectors.EVENT_READ)
+
+    with ExitStack() as stack:
+        selector = stack.enter_context(selectors.DefaultSelector())
+        for pipe, data in ((proc.stdout, stdout), (proc.stderr, stderr)):
+            if pipe is not None:
+                fd = stack.enter_context(pipe).fileno()
+                os.set_blocking(fd, False)
+                selector.register(fd, selectors.EVENT_READ, data)
+
+        def read(key):
+            nonlocal over
+            try:
+                chunk = os.read(key.fd, 4096)
+            except BlockingIOError:
+                return
+            if not chunk:
+                selector.unregister(key.fd)
+            elif tail:
+                key.data.extend(chunk)
+                del key.data[:-limit]
+            else:
+                remaining = limit - len(stdout) - len(stderr)
+                over = over or len(chunk) > remaining
+                key.data.extend(chunk[:remaining])
+
         while True:
             if cancel_path is not None and os.path.exists(cancel_path):
-                return 124, data, over
+                return 124, stdout, stderr, over
             rc = proc.poll()
-            if not selector.select(0.1 if rc is None else 0):
-                if rc is not None:
-                    return rc, data, over
-                continue
-            try:
-                chunk = os.read(fd, 4096)
-            except BlockingIOError:
-                continue
-            if chunk:
-                over = over or (not tail and len(data) + len(chunk) > limit)
-                data = (data + chunk)[-limit:] if tail else (data + chunk)[:limit]
-            else:
-                selector.unregister(fd)
             if rc is not None:
-                # Drain up to the pipe buffer after the child exits. The loop stays
-                # bounded even if a descendant continues writing.
-                for _ in range(64):
-                    try: chunk = os.read(fd, 4096)
-                    except BlockingIOError: break
-                    if not chunk:
-                        break
-                    over = over or (not tail and len(data) + len(chunk) > limit)
-                    data = (data + chunk)[-limit:] if tail else (data + chunk)[:limit]
-                return rc, data, over
+                break
+            for key, _ in selector.select(0.1):
+                read(key)
+
+        # Drain buffered output without waiting for a descendant to close either pipe.
+        for _ in range(64):
+            events = selector.select(0)
+            if not events:
+                break
+            for key, _ in events:
+                read(key)
+        return rc, stdout, stderr, over
 """
 
 # The comparison detects a patch that diverged from the captured tree and can be
 # defeated by a writer that controls the VM. Host-side checks remain the delivery gate.
 _REMOTE_EXTRACT_AND_RUN_PY = _REMOTE_PATCH_PY + _REMOTE_CAPTURE_PY + (
+    f"OUTPUT_LIMIT = {MAX_OUTPUT_LIMIT}\n"
     "import base64, json, os, shutil, signal, subprocess, sys, tarfile, tempfile\n"
     "tar_path, suite_cmd = sys.argv[1], sys.argv[2]\n"
     "cancel_path = sys.argv[3] if len(sys.argv) > 3 else None\n"
@@ -305,16 +316,20 @@ _REMOTE_EXTRACT_AND_RUN_PY = _REMOTE_PATCH_PY + _REMOTE_CAPTURE_PY + (
     "        env = git_environment(root)\n"
     "        os.mkdir(env['GIT_DIR'], 0o700)\n"
     "        record_base(work, env)\n"
-    "        proc = subprocess.Popen(command, cwd=work, start_new_session=True, stdout=subprocess.PIPE)\n"
+    "        proc = subprocess.Popen(command, cwd=work, start_new_session=True, stdin=subprocess.DEVNULL,\n"
+    "                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
     "        try:\n"
-    "            rc, stdout, over = capture(proc, PATCH_LIMIT * 4 // 3 + 1024, cancel_path=cancel_path)\n"
+    "            rc, stdout, stderr, over = capture(proc, OUTPUT_LIMIT, cancel_path=cancel_path)\n"
     "        finally:\n"
     "            try: os.killpg(proc.pid, signal.SIGKILL)\n"
     "            except ProcessLookupError: pass\n"
     "            proc.wait()\n"
+    "        if rc == 0 and over:\n"
+    "            print(json.dumps({'error': 'output_overflow'}))\n"
+    "            rc = 125\n"
+    "        else:\n"
+    "            sys.stderr.buffer.write(stderr)\n"
     "        if rc == 0:\n"
-    "            if over:\n"
-    "                raise PatchError('patch_too_large')\n"
     "            actual = tree_patch(work, env)\n"
     "            try: doc = json.loads(stdout)\n"
     "            except (ValueError, RecursionError): doc = None\n"
@@ -538,7 +553,7 @@ _REMOTE_WRITER_RUN_PY = _REMOTE_CAPTURE_PY + (
     "rc, tail = None, b''\n"
     "try:\n"
     "    if proc is not None:\n"
-    "        rc, tail, _ = capture(proc, 8192, tail=True)\n"
+    "        rc, tail, _, _ = capture(proc, 8192, tail=True)\n"
     "finally:\n"
     "    _kill_group()\n"
     "    watcher.wait()\n"
@@ -593,7 +608,7 @@ def run():
                'LANG=C', 'TMPDIR=' + tmp, 'PYTHONDONTWRITEBYTECODE=1', 'sh', '-c', suite_cmd]
     proc = subprocess.Popen(command, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, start_new_session=True)
-    rc, tail, _ = capture(proc, 8192, tail=True)
+    rc, tail, _, _ = capture(proc, 8192, tail=True)
     try: os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError: pass
     sys.stderr.write(tail.decode('utf-8', 'replace'))
@@ -1817,10 +1832,11 @@ def _classify_job_wait(w_rc: Optional[int], w_doc: Optional[Dict[str, Any]], job
     return "denied" if w_rc == 2 else "error"
 
 
-def _remote_patch_error(stdout: Any) -> Optional[str]:
+def _remote_result_error(stdout: Any) -> Optional[str]:
     doc = _decode_json_object(stdout.encode("utf-8")) if type(stdout) is str else None
     if doc and doc.get("error") in (
         "patch_too_large", "verified_patch_mismatch", "malformed_patch_output", "patch_capture_failed",
+        "output_overflow",
     ):
         return doc["error"]
     return None
@@ -2182,7 +2198,7 @@ def _run_writer_mode(
             if cd_rc is not None:
                 return cd_rc
         if f_st == "exited" and f_parsed.get("exit_code") == 125:
-            error = _remote_patch_error(f_parsed.get("stdout"))
+            error = _remote_result_error(f_parsed.get("stdout"))
             if error:
                 return run_error(error, 4)
         if writer_exit and f_st == "exited" and f_parsed.get("exit_code") != writer_exit:
@@ -2361,9 +2377,9 @@ def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connecti
                 return run_error("exec_provider_error", 4, http_status=top_http, ambiguous=True)
             suite_in_flight = managed and (st == "timeout" or parsed.get("timed_out") is True)
             if managed and st == "exited" and parsed.get("exit_code") == 125:
-                error = _remote_patch_error(parsed.get("stdout"))
+                error = _remote_result_error(parsed.get("stdout"))
                 if error:
-                    return run_error(error, 4)
+                    return run_error(error, 4, truncated=(error == "output_overflow"))
             return emit({
                 "status": st, "exit_code": parsed.get("exit_code"), "signal": parsed.get("signal"),
                 "timed_out": bool(parsed.get("timed_out", st == "timeout")), "oom_killed": bool(parsed.get("oom_killed", False)),
