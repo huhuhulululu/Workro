@@ -1,7 +1,11 @@
-"""In-process key leak scanner for VM writer artifacts.
+"""Detects accidental leaks of the scoped key in artifacts returned from the
+VM, provides no defense against a writer that deliberately encodes the key,
+and must never be relied on for that purpose.
+
+Base64, gzip and keys split across lines are out of scope.
 
 Standalone stdlib-only module (Python 3.9+ compatible, Linux and macOS).
-Reads the gateway key directly from a mode-0600-or-stricter regular file
+Reads the scoped key directly from a mode-0600-or-stricter regular file
 owned by the current user, scans target files and directory trees in 1 MiB
 chunks with ``len(key) - 1`` bytes of overlap without following symlinks,
 and reports only whether the artifacts contain the key.
@@ -20,12 +24,12 @@ accepted key occurs in the repr, str or audit text of a result, those render
 as :data:`WITHHELD_RENDERING` instead, shorter than any accepted key.
 
 Every path (key file and targets) is resolved one component at a time from
-directory descriptors with ``O_NOFOLLOW``; a symlink in any component is
-skipped, never traversed, and a step that cannot be checked is an error.
-Directory trees are walked the same way, each child opened relative to its
-parent's descriptor. Where the platform offers ``O_PATH`` the intermediate
-components are opened for search only, so a directory that permits search
-but not listing can still be passed through.
+directory descriptors with ``O_NOFOLLOW``. A symlink in a supplied path or a
+step that cannot be checked is an error. Directory trees are walked the same
+way, each child opened relative to its parent's descriptor. Symlinks inside
+the tree are scanned as link text. Where the platform offers ``O_PATH`` the
+intermediate components are opened for search only, so a directory that
+permits search but not listing can still be passed through.
 """
 
 from __future__ import annotations
@@ -33,14 +37,19 @@ from __future__ import annotations
 from collections.abc import Iterable
 import enum
 import json
+import math
 import os
 import stat
+import time
 from typing import List, Optional, Tuple, Union
 
 PathLikeStr = Union[str, os.PathLike]
 
 CHUNK_SIZE: int = 1024 * 1024
 MAX_KEY_BYTES: int = CHUNK_SIZE
+DEFAULT_TIMEOUT_SECONDS: float = 30.0
+DEFAULT_MAX_BYTES: int = 1024 * 1024 * 1024
+DEFAULT_MAX_ENTRIES: int = 100_000
 # Shortest key accepted for scanning. Every text a result can render is
 # either built from its fixed fields (and checked against the key) or the
 # withheld constant below, which is shorter than this and so can never
@@ -60,6 +69,7 @@ RESULT_FIELDS: Tuple[str, ...] = ("status", "hit_count", "file_count", "error_cl
 WITHHELD_RENDERING: str = "KeyScanResult(withheld)"
 
 _OWNER_RW_MASK: int = 0o600
+_ASCII_WHITESPACE = b" \t\n\r\v\f"
 
 
 class ErrorClass(str, enum.Enum):
@@ -79,9 +89,15 @@ class ErrorClass(str, enum.Enum):
     KEY_FILE_EMPTY = "key_file_empty"
     KEY_TOO_SHORT = "key_too_short"
     INVALID_PATHS = "invalid_paths"
+    INVALID_LIMITS = "invalid_limits"
+    TARGET_SYMLINK = "target_symlink"
     WALK_ERROR = "walk_error"
     UNREADABLE_FILE = "unreadable_file"
+    UNREADABLE_LINK = "unreadable_link"
     NON_REGULAR_ENTRY = "non_regular_entry"
+    DEADLINE_EXCEEDED = "deadline_exceeded"
+    BYTE_LIMIT_EXCEEDED = "byte_limit_exceeded"
+    ENTRY_LIMIT_EXCEEDED = "entry_limit_exceeded"
     INTERNAL_ERROR = "internal_error"
     INVALID_RESULT = "invalid_result"
 
@@ -290,6 +306,54 @@ def _wipe(buf: bytearray) -> None:
     buf[:] = bytes(len(buf))
 
 
+class _ScanBudget:
+    """Shared limits for the entire call."""
+
+    __slots__ = ("deadline", "bytes_left", "entries_left")
+
+    def __init__(self, timeout_seconds: float, max_bytes: int, max_entries: int) -> None:
+        if (
+            type(timeout_seconds) not in (int, float)
+            or timeout_seconds < 0
+            or type(max_bytes) is not int
+            or max_bytes < 0
+            or type(max_entries) is not int
+            or not 0 <= max_entries <= MAX_COUNT
+        ):
+            raise KeyScanError(ErrorClass.INVALID_LIMITS)
+        try:
+            deadline = time.monotonic() + timeout_seconds
+        except OverflowError:
+            raise KeyScanError(ErrorClass.INVALID_LIMITS) from None
+        if not math.isfinite(deadline):
+            raise KeyScanError(ErrorClass.INVALID_LIMITS)
+        self.deadline = deadline
+        self.bytes_left = max_bytes
+        self.entries_left = max_entries
+
+    def check_time(self) -> None:
+        if time.monotonic() >= self.deadline:
+            raise KeyScanError(ErrorClass.DEADLINE_EXCEEDED)
+
+    def visit_entry(self) -> None:
+        self.check_time()
+        if self.entries_left == 0:
+            raise KeyScanError(ErrorClass.ENTRY_LIMIT_EXCEEDED)
+        self.entries_left -= 1
+
+    def read_size(self, size: int) -> int:
+        self.check_time()
+        # Probe at most one byte beyond the budget to distinguish EOF from
+        # a file that exceeds the remaining allowance.
+        return min(size, self.bytes_left + 1)
+
+    def add_bytes(self, size: int) -> None:
+        self.check_time()
+        if size > self.bytes_left:
+            raise KeyScanError(ErrorClass.BYTE_LIMIT_EXCEEDED)
+        self.bytes_left -= size
+
+
 def _coerce_path_str(value: object) -> Optional[str]:
     if isinstance(value, str):
         raw = value
@@ -423,17 +487,19 @@ class _Resolved:
         return "<_Resolved>"
 
 
-def _resolve_nofollow(raw_path: str) -> Tuple[Optional[_Resolved], Optional[str]]:
+def _resolve_nofollow(
+    raw_path: str, budget: _ScanBudget
+) -> Tuple[Optional[_Resolved], Optional[str]]:
     """Resolve ``raw_path`` one component at a time without following symlinks.
 
     Every directory component is opened relative to its parent's descriptor
     with ``O_NOFOLLOW | O_DIRECTORY``, so no symlink anywhere in the path is
     ever traversed. A symlink component stops resolution and is reported as
-    ``symlink`` (the caller skips it). Every ``..`` step is checked against the
-    directory it leaves: the lookup of ``..`` must succeed there and must land
-    on the parent already held open, otherwise the result is an error. Any
-    component that cannot be checked is an error, never dropped.
+    ``symlink``. Every ``..`` step is checked against the directory it leaves.
+    The lookup of ``..`` must succeed there and land on the parent already
+    held open. Any component that cannot be checked is an error.
     """
+    budget.check_time()
     is_abs, raw_parts, had_dir_suffix = _split_path_parts(raw_path)
     parts = [part for part in raw_parts if part != "."]
 
@@ -446,6 +512,7 @@ def _resolve_nofollow(raw_path: str) -> Tuple[Optional[_Resolved], Optional[str]
     try:
         last_index = len(parts) - 1
         for index, part in enumerate(parts):
+            budget.check_time()
             top_fd = stack[-1][0]
             if part == "..":
                 try:
@@ -522,6 +589,7 @@ def _resolve_nofollow(raw_path: str) -> Tuple[Optional[_Resolved], Optional[str]
 
         # The final directory is walked, so it must be open for reading: reopen
         # it through its own entry "." and check it is the same directory.
+        budget.check_time()
         top_fd, dir_name = stack[-1]
         try:
             dir_fd = _open_dir_nofollow(".", dir_fd=top_fd)
@@ -543,10 +611,10 @@ def _resolve_nofollow(raw_path: str) -> Tuple[Optional[_Resolved], Optional[str]
             except OSError:
                 pass
 
-
-
-def _read_key_fd(fd: int) -> Tuple[Optional[bytearray], Optional[ErrorClass]]:
-    """Read the key file into a buffer that is wiped before returning."""
+def _read_key_fd(
+    fd: int, budget: _ScanBudget
+) -> Tuple[Optional[bytearray], Optional[ErrorClass]]:
+    """Read and validate the key, wiping the read buffer before returning."""
     try:
         fh = os.fdopen(fd, "rb", buffering=0)
     except OSError:
@@ -557,47 +625,46 @@ def _read_key_fd(fd: int) -> Tuple[Optional[bytearray], Optional[ErrorClass]]:
     try:
         with fh:
             total = 0
-            view = memoryview(buf)
-            try:
+            with memoryview(buf) as view:
                 while total < len(buf):
-                    count = fh.readinto(view[total:])
+                    size = budget.read_size(len(buf) - total)
+                    count = fh.readinto(view[total:total + size])
+                    budget.add_bytes(count or 0)
                     if not count:
                         break
                     total += count
-            finally:
-                view.release()
-    except OSError:
-        _wipe(buf)
-        return None, ErrorClass.KEY_FILE_UNREADABLE
 
-    try:
         if total > MAX_KEY_BYTES:
             return None, ErrorClass.KEY_FILE_TOO_LARGE
         end = total
-        if end > 0 and buf[end - 1] == ord("\n"):
+        while end > 0 and buf[end - 1] in _ASCII_WHITESPACE:
             end -= 1
-            if end > 0 and buf[end - 1] == ord("\r"):
-                end -= 1
         if end == 0:
             return None, ErrorClass.KEY_FILE_EMPTY
-        return bytearray(buf[:end]), None
+        with memoryview(buf)[:end] as key:
+            if any(byte <= 0x20 or byte == 0x7F or byte == ord("=") for byte in key):
+                return None, ErrorClass.KEY_FILE_INVALID
+            return bytearray(key), None
+    except OSError:
+        return None, ErrorClass.KEY_FILE_UNREADABLE
     finally:
         _wipe(buf)
 
 
 def _load_key_bytes(
-    key_file: PathLikeStr,
+    key_file: PathLikeStr, budget: _ScanBudget
 ) -> Tuple[Optional[bytearray], Optional[ErrorClass]]:
     """Read and validate the key file, failing closed on any policy violation."""
     raw_path = _coerce_path_str(key_file)
     if raw_path is None:
         return None, ErrorClass.KEY_FILE_INVALID
 
-    resolved, resolve_err = _resolve_nofollow(raw_path)
+    resolved, resolve_err = _resolve_nofollow(raw_path, budget)
     if resolve_err is not None or resolved is None:
         return None, ErrorClass.KEY_FILE_UNREADABLE
 
     try:
+        budget.check_time()
         lst = resolved.st
         if resolved.kind == _KIND_SYMLINK:
             return None, ErrorClass.KEY_FILE_SYMLINK
@@ -644,7 +711,7 @@ def _load_key_bytes(
     if check is not None:
         os.close(fd)
         return None, check
-    return _read_key_fd(fd)
+    return _read_key_fd(fd, budget)
 
 
 def _name_contains_key(name: str, key_bytes: bytearray) -> bool:
@@ -654,22 +721,24 @@ def _name_contains_key(name: str, key_bytes: bytearray) -> bool:
 def _scan_regular_file(
     path: str,
     key_bytes: bytearray,
+    budget: _ScanBudget,
     *,
     dir_fd: Optional[int] = None,
     expected: Optional[os.stat_result] = None,
 ) -> str:
     """Scan one regular file in 1 MiB overlapping chunks without following symlinks.
 
-    The whole file is always read, even after a hit, so a read error anywhere
-    in the file makes the outcome an error rather than a hit.
+    Reading continues after a hit, subject to the scan limits, so a later
+    read error still makes the outcome an error.
     """
+    budget.check_time()
     try:
         fd = _open_readonly_nofollow(path, dir_fd=dir_fd)
     except (OSError, ValueError):
         return STATUS_ERROR
 
     try:
-        fh = os.fdopen(fd, "rb")
+        fh = os.fdopen(fd, "rb", buffering=0)
     except OSError:
         os.close(fd)
         return STATUS_ERROR
@@ -687,7 +756,8 @@ def _scan_regular_file(
                 return STATUS_ERROR
             tail = b""
             while True:
-                chunk = fh.read(CHUNK_SIZE)
+                chunk = fh.read(budget.read_size(CHUNK_SIZE))
+                budget.add_bytes(len(chunk))
                 if not chunk:
                     return STATUS_HIT if found else STATUS_CLEAN
                 buf = tail + chunk
@@ -698,13 +768,16 @@ def _scan_regular_file(
         return STATUS_ERROR
 
 
-def _coerce_scan_paths(paths: Iterable[PathLikeStr]) -> Optional[List[str]]:
+def _coerce_scan_paths(
+    paths: Iterable[PathLikeStr], budget: _ScanBudget
+) -> Optional[List[str]]:
     if isinstance(paths, (str, bytes, bytearray, os.PathLike)) or not isinstance(
         paths, Iterable
     ):
         return None
     coerced: List[str] = []
     for item in paths:
+        budget.visit_entry()
         raw = _coerce_path_str(item)
         if raw is None:
             return None
@@ -743,7 +816,13 @@ class _Tally:
         return KeyScanResult(status=STATUS_CLEAN, file_count=self.file_count)
 
 
-def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally) -> None:
+def _walk(
+    root_fd: int,
+    root_has_key: bool,
+    key_bytes: bytearray,
+    tally: _Tally,
+    budget: _ScanBudget,
+) -> None:
     """Walk the tree under ``root_fd``; takes ownership of ``root_fd``.
 
     Each subdirectory is opened relative to its parent's descriptor with
@@ -752,25 +831,30 @@ def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally)
     kept only to detect a key that spans a path separator; they never leave
     this function.
     """
-    # Frame: [dir_fd, pending subdirectories]
-    frames: List[list] = []
+    frames: List[Tuple[int, List[Tuple[str, str, bool, os.stat_result]]]] = []
 
     def _enter(dir_fd: int, rel_dir: str, dir_has_key: bool) -> None:
+        subdirs: List[Tuple[str, str, bool, os.stat_result]] = []
+        frames.append((dir_fd, subdirs))
         try:
+            budget.check_time()
             dfst = os.fstat(dir_fd)
             if (
                 not stat.S_ISDIR(dfst.st_mode)
                 or (stat.S_IMODE(dfst.st_mode) & 0o444) == 0
             ):
                 raise OSError("not a readable directory")
-            names = sorted(os.listdir(dir_fd))
+            names = []
+            with os.scandir(dir_fd) as entries:
+                for entry in entries:
+                    budget.visit_entry()
+                    names.append(entry.name)
         except OSError:
             tally.error(ErrorClass.WALK_ERROR)
-            os.close(dir_fd)
             return
 
-        subdirs: List[Tuple[str, str, bool, os.stat_result]] = []
-        for name in names:
+        for name in sorted(names):
+            budget.check_time()
             rel_path = f"{rel_dir}/{name}" if rel_dir else name
             name_hit = _name_contains_key(name, key_bytes) or (
                 not dir_has_key and _name_contains_key(rel_path, key_bytes)
@@ -784,6 +868,14 @@ def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally)
                 continue
 
             if stat.S_ISLNK(est.st_mode):
+                budget.check_time()
+                try:
+                    link_text = os.readlink(os.fsencode(name), dir_fd=dir_fd)
+                except OSError:
+                    tally.error(ErrorClass.UNREADABLE_LINK)
+                else:
+                    budget.add_bytes(len(link_text))
+                    name_hit = name_hit or key_bytes in link_text
                 if name_hit:
                     tally.hit()
                 continue
@@ -796,7 +888,9 @@ def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally)
 
             if stat.S_ISREG(est.st_mode):
                 tally.file_count += 1
-                outcome = _scan_regular_file(name, key_bytes, dir_fd=dir_fd, expected=est)
+                outcome = _scan_regular_file(
+                    name, key_bytes, budget, dir_fd=dir_fd, expected=est
+                )
                 if name_hit or outcome == STATUS_HIT:
                     tally.hit()
                 if outcome == STATUS_ERROR:
@@ -808,11 +902,11 @@ def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally)
             tally.error(ErrorClass.NON_REGULAR_ENTRY)
 
         subdirs.reverse()
-        frames.append([dir_fd, subdirs])
 
-    _enter(root_fd, "", root_has_key)
     try:
+        _enter(root_fd, "", root_has_key)
         while frames:
+            budget.check_time()
             parent_fd, pending = frames[-1]
             if not pending:
                 frames.pop()
@@ -841,13 +935,16 @@ def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally)
                 pass
 
 
-def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
-    resolved, resolve_err = _resolve_nofollow(raw_target)
+def _scan_target(
+    raw_target: str, key_bytes: bytearray, tally: _Tally, budget: _ScanBudget
+) -> None:
+    resolved, resolve_err = _resolve_nofollow(raw_target, budget)
     if resolve_err is not None or resolved is None:
         tally.error(ErrorClass.WALK_ERROR)
         return
 
     try:
+        budget.check_time()
         st = resolved.st
         target_base = resolved.name
         base_hit = target_base not in ("", ".", "..") and _name_contains_key(
@@ -857,6 +954,7 @@ def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
         if resolved.kind == _KIND_SYMLINK:
             if base_hit:
                 tally.hit()
+            tally.error(ErrorClass.TARGET_SYMLINK)
             return
 
         if resolved.kind == _KIND_DIR:
@@ -865,7 +963,7 @@ def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
             root_fd = resolved.fd
             resolved.fd = None
             if root_fd is not None:
-                _walk(root_fd, base_hit, key_bytes, tally)
+                _walk(root_fd, base_hit, key_bytes, tally, budget)
             return
 
         if resolved.had_dir_suffix:
@@ -877,7 +975,7 @@ def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
         if stat.S_ISREG(st.st_mode):
             tally.file_count += 1
             outcome = _scan_regular_file(
-                target_base, key_bytes, dir_fd=resolved.fd, expected=st
+                target_base, key_bytes, budget, dir_fd=resolved.fd, expected=st
             )
             if base_hit or outcome == STATUS_HIT:
                 tally.hit()
@@ -892,9 +990,13 @@ def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
         resolved.close()
 
 
-def _scan(key_file: PathLikeStr, paths: Iterable[PathLikeStr]) -> KeyScanResult:
-    key_bytes, key_err = _load_key_bytes(key_file)
+def _scan(
+    key_file: PathLikeStr, paths: Iterable[PathLikeStr], budget: _ScanBudget
+) -> KeyScanResult:
+    budget.check_time()
+    key_bytes, key_err = _load_key_bytes(key_file, budget)
     if key_bytes is None:
+        budget.check_time()
         result = _error_result(key_err or ErrorClass.KEY_FILE_INVALID)
         if key_err is ErrorClass.KEY_FILE_EMPTY:
             # The key file holds no key bytes: there is no key.
@@ -904,16 +1006,22 @@ def _scan(key_file: PathLikeStr, paths: Iterable[PathLikeStr]) -> KeyScanResult:
         return _withheld(result)
 
     try:
+        budget.check_time()
         if len(key_bytes) < MIN_KEY_BYTES:
             return _error_result(ErrorClass.KEY_TOO_SHORT)
-        target_paths = _coerce_scan_paths(paths)
-        if target_paths is None:
-            result = _error_result(ErrorClass.INVALID_PATHS)
-        else:
-            tally = _Tally()
-            for raw_target in target_paths:
-                _scan_target(raw_target, key_bytes, tally)
-            result = tally.result()
+        tally = _Tally()
+        try:
+            target_paths = _coerce_scan_paths(paths, budget)
+            budget.check_time()
+            if target_paths is None:
+                result = _error_result(ErrorClass.INVALID_PATHS)
+            else:
+                for raw_target in target_paths:
+                    _scan_target(raw_target, key_bytes, tally, budget)
+                budget.check_time()
+                result = tally.result()
+        except KeyScanError as exc:
+            result = _error_result(exc.error_class, tally.hit_count, tally.file_count)
         return _withhold_if_rendered(result, key_bytes)
     finally:
         _wipe(key_bytes)
@@ -922,17 +1030,35 @@ def _scan(key_file: PathLikeStr, paths: Iterable[PathLikeStr]) -> KeyScanResult:
 def scan_for_key(
     key_file: PathLikeStr,
     paths: Iterable[PathLikeStr],
+    *,
+    timeout_seconds: Optional[float] = None,
+    max_bytes: Optional[int] = None,
+    max_entries: Optional[int] = None,
 ) -> KeyScanResult:
     """Scan ``paths`` in process for key material loaded from ``key_file``.
 
     Returns a :class:`KeyScanResult` holding only its fixed fields. The status
     is ``error`` on an unreadable, empty, too short or badly protected key
     file, a missing target, an unreadable file, an unverifiable path step or
-    a walk error, even when another file hits. No symlink is followed in any
-    component of the key file path, a target path, or a walked tree.
+    a walk error, even when another file hits. A symlink in any component of
+    a supplied key or target path is refused. Trailing ASCII whitespace is
+    removed from the key. The remaining key must be free of equals signs,
+    spaces and ASCII control bytes.
 
     A file, directory or symlink whose name holds the key counts as a hit, as
-    does a regular file whose contents hold it; each entry counts once.
+    does a regular file whose contents hold it or a symlink whose link text
+    holds it. Each entry counts as a hit at most once. Only regular files
+    contribute to the file count.
+
+    The monotonic timeout and byte and entry caps default to
+    :data:`DEFAULT_TIMEOUT_SECONDS`, :data:`DEFAULT_MAX_BYTES` and
+    :data:`DEFAULT_MAX_ENTRIES`. The byte cap covers the key file, regular
+    artifacts and link text. The entry cap covers supplied targets and
+    their descendants. Exceeding a limit stops the scan with its own error
+    class. A file read may probe one byte past the byte cap to confirm EOF,
+    and link text arrives in a single OS-bounded read. The timeout is
+    checked around scan operations and cannot interrupt a filesystem call
+    already in progress.
 
     A key shorter than :data:`MIN_KEY_BYTES` gives an ``error`` result with
     ``ErrorClass.KEY_TOO_SHORT`` before any target is scanned, rendered
@@ -943,7 +1069,14 @@ def scan_for_key(
     withheld. This function never raises.
     """
     try:
-        return _scan(key_file, paths)
+        budget = _ScanBudget(
+            DEFAULT_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds,
+            DEFAULT_MAX_BYTES if max_bytes is None else max_bytes,
+            DEFAULT_MAX_ENTRIES if max_entries is None else max_entries,
+        )
+        return _scan(key_file, paths, budget)
+    except KeyScanError as exc:
+        return _withheld(_error_result(exc.error_class))
     except Exception:  # noqa: BLE001 - fail closed; never let detail escape.
         # Leaving this block drops the exception and its traceback, whose
         # frames may reference paths or the key buffer.
