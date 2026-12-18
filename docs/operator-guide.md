@@ -42,8 +42,6 @@
 
 容量读数不再内置任何默认脚本路径，账号余量读数（`readings.snapshot` / `workro route`）必须通过环境变量 `WORKRO_CAPACITY_SCRIPT` 指定（或在调用 `readings.snapshot` 时显式传入 `capacity_script`）。若未设置该变量或目标路径不存在/不是普通文件，读数会在不调用任何子进程的前提下直接失败关闭并上报 `capacity_source_missing`；若脚本存在但不可执行，则上报 `capacity_source_not_executable`。本机派发前的饱和度检查（`exec_local.check_local_saturation`）仅采集本机 worker 与外部进程数，不读取账号余量，因此未配置容量脚本时仍保持原有本机饱和度判定行为。
 
-按量兜底的逐行读数（`route.partition_accounts`）：路由逐行校验容量读数，未通过校验的行（如未映射的余额行、窗口为空的 cursor 行、`group` 为 `"unknown"` 的行）单独丢弃并记录原因（`group_unmapped`、`lane_unmapped`、`windows_invalid` 等），其余行照常保留，因此"订阅优先、同组订阅全部耗尽才用按量"可以走到按量一步。失败关闭只限于按量账户所在的组：同组内任一行被丢弃或读数为 `unknown`，该组按量仍以 `subscription_not_exhausted` 拒绝，但该组其余有效行（包括按量账户行）仍保留在读数中，失败关闭只作用于按量选择；其他组的行不影响按量判定。`route.parse_accounts` 对外保持原约定：只单独丢弃未映射组的行，若被丢弃的行属于已配置的组则仍整体返回 `None`。
-
 > 说明：`stopped`/`forbidden` 通道把 `entry`/`submit_point`/`reject_codes`/`probe` 设为 `null` 已合法，不再影响出机；若 `lanes.json` 存在其他结构不合规（如活通道含 `null`、停用/禁用通道缺键或空串/空列表、非法 `stages` 约束等），`bin/workro-run` 预检会在 `intake` 前直接报 `invalid_lanes_config` 停止，`workro route` 亦直接报 `invalid_lanes_config` 失败关闭，不会静默降级为 `local_only`。
 
 ## 3. 系统钥匙串（OS Keychain）下的 `push_credential` 注意事项
