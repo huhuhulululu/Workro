@@ -19,7 +19,7 @@ from unittest.mock import patch
 import uuid
 
 from tests.cli_harness import CliFlowMixin
-from workro import cursor_cloud, exec_local, lane_contract
+from workro import accept, cursor_cloud, exec_local, lane_contract
 from workro.ledger import Ledger
 from workro.policy import policy_digest
 
@@ -50,6 +50,39 @@ def _parse_call_log(path: Path) -> List[Dict[str, Any]]:
         elif cur is not None and line.startswith("ARG="):
             cur["argv"].append(line[4:])
     return calls
+
+
+# Short collection and script budgets are test clocks. Real git gets its own wall clock.
+_GIT_WALL_FLOOR_S = 15.0
+_SHORT_LS_REMOTE_BUDGET_S = 1.0
+_LS_REMOTE_START_DELAY_S = 2.0
+_LS_REMOTE_DELAY_SCRIPT = (
+    "import os, sys, time\n"
+    "time.sleep(float(sys.argv[1]))\n"
+    "os.execvp(sys.argv[2], sys.argv[2:])\n"
+)
+
+
+def _ls_remote_command(argv: Sequence[str]) -> bool:
+    return "ls-remote" in argv
+
+
+def _argv_with_ls_remote_start_delay(argv: Sequence[str], delay_s: float) -> List[str]:
+    """Sleep inside the child so the delay shares subprocess.run's timeout."""
+    return [
+        sys.executable, "-I", "-B", "-c", _LS_REMOTE_DELAY_SCRIPT, str(delay_s),
+        *[str(arg) for arg in argv],
+    ]
+
+
+def _real_git_with_wall_floor(argv, cwd=None, env=None, timeout=None):
+    """Real local git. ls-remote budgets <= 1s sleep 2s first; the wall clock is max(given, floor)."""
+    given = None if timeout is None else float(timeout)
+    command = [str(arg) for arg in argv]
+    if _ls_remote_command(command) and given is not None and given <= _SHORT_LS_REMOTE_BUDGET_S:
+        command = _argv_with_ls_remote_start_delay(command, _LS_REMOTE_START_DELAY_S)
+    wall = None if given is None else max(given, _GIT_WALL_FLOOR_S)
+    return accept.default_runner(command, cwd=cwd, env=env, timeout=wall)
 
 
 class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
@@ -630,6 +663,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             config_dir=self.config_dir,
             now=1700000000.0,
             runner=self._spec_capturing_runner(captured),
+            git_runner=_real_git_with_wall_floor,
         )
         self.assertEqual(res.status, "submitted")
         self.assertEqual(len(captured), 1)
@@ -690,6 +724,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             self._record(node_id="adopt-vanish", task_id="adopt-vanish"),
             placement="claude_cloud", ledger=ledger_v, config_dir=self.config_dir,
             now=1700000000.0, runner=self._spec_capturing_runner(captured_v, dispatch_id="sess_synth_02"),
+            git_runner=_real_git_with_wall_floor,
         )
         vanish_uuid = captured_v[0]["attempt_uuid"]
         self._push_claude_branch(
@@ -730,11 +765,13 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             self._record(node_id="adopt-foreign", task_id="adopt-foreign"),
             placement="claude_cloud", ledger=ledger_f, config_dir=self.config_dir,
             now=1700000000.0, runner=self._spec_capturing_runner(captured_f, dispatch_id="sess_synth_03"),
+            git_runner=_real_git_with_wall_floor,
         )
         mono_f, slp_f = self._clock(100.0)
         cres_f = cursor_cloud.collect_cursor_cloud(
             res_f, ledger=ledger_f, placement="claude_cloud", config_dir=self.config_dir,
             timeout_s=1.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp_f, monotonic_fn=mono_f,
+            git_runner=_real_git_with_wall_floor,
         )
         self.assertEqual((cres_f.outcome, cres_f.commit, cres_f.reason), ("timeout", None, "claude_cloud_collect_timeout"))
 
@@ -745,6 +782,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             self._record(node_id="adopt-ambig", task_id="adopt-ambig"),
             placement="claude_cloud", ledger=ledger_a, config_dir=self.config_dir,
             now=1700000000.0, runner=self._spec_capturing_runner(captured_a, dispatch_id="sess_synth_04"),
+            git_runner=_real_git_with_wall_floor,
         )
         ambig_uuid = captured_a[0]["attempt_uuid"]
         self._push_claude_branch(
@@ -761,6 +799,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         cres_a = cursor_cloud.collect_cursor_cloud(
             res_a, ledger=ledger_a, placement="claude_cloud", config_dir=self.config_dir,
             timeout_s=10.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp_a, monotonic_fn=mono_a,
+            git_runner=_real_git_with_wall_floor,
         )
         self.assertEqual((cres_a.outcome, cres_a.commit, cres_a.reason), ("failed", None, "claude_cloud_ambiguous_branch"))
 
@@ -870,7 +909,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         res_bad = cursor_cloud.execute_cursor_cloud(
             self._record(node_id="bad-sig", task_id="bad-sig"),
             placement="claude_cloud", ledger=Ledger(str(self.root / "state_bad_sig")),
-            config_dir=bad_cfg_dir, now=1700000000.0,
+            config_dir=bad_cfg_dir, now=1700000000.0, git_runner=_real_git_with_wall_floor,
         )
         self.assertEqual((res_bad.status, res_bad.submitted, res_bad.reason), ("rejected", False, "invalid_claude_lane_contract"))
 
@@ -882,6 +921,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             self._record(node_id="lc-1", task_id="lc-1"),
             placement="claude_cloud", ledger=ledger_lc, config_dir=self.config_dir,
             now=1700000000.0, runner=self._spec_capturing_runner(captured),
+            git_runner=_real_git_with_wall_floor,
         )
         self.assertEqual(res_lc.status, "submitted")
         tok = captured[0]["attempt_uuid"]
@@ -899,6 +939,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         cres_lc = cursor_cloud.collect_cursor_cloud(
             res_lc, ledger=ledger_lc, placement="claude_cloud", config_dir=self.config_dir,
             timeout_s=20.0, poll_s=1.0, now=1700000020.0, sleep_fn=slp_lc, monotonic_fn=mono_lc,
+            git_runner=_real_git_with_wall_floor,
         )
         self.assertEqual((cres_lc.outcome, cres_lc.commit), ("pushed", sha_lc))
         receipt_doc = json.loads((Path(state_lc) / "claude_contracts" / "receipts" / f"{tok}.json").read_text(encoding="utf-8"))
@@ -936,6 +977,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             self._record(node_id="sig-to", task_id="sig-to"),
             placement="claude_cloud", ledger=Ledger(str(self.root / "state_sig_to")),
             config_dir=sig_cfg_dir, now=1700000000.0, timeout_s=0.4,
+            git_runner=_real_git_with_wall_floor,
         )
         self.assertEqual((res_to.status, res_to.reason), ("unknown_submitted", "claude_cloud_timeout"))
         self.assertTrue(sig_marker.is_file(), "child did not receive SIGTERM on deadline timeout")
@@ -988,6 +1030,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 self._record(node_id="sig-parent", task_id="sig-parent"),
                 placement="claude_cloud", ledger=Ledger(state_psig),
                 config_dir=sig_cfg_dir, now=1700000000.0, timeout_s=10.0,
+                git_runner=_real_git_with_wall_floor,
             )
         finally:
             stop_wait.set()
@@ -1079,6 +1122,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                     self._record(node_id=nid, task_id=nid),
                     placement="claude_cloud", ledger=ledger, config_dir=self.config_dir,
                     now=1700000000.0, runner=self._spec_capturing_runner(captured, dispatch_id=f"sess_ww_{idx}"),
+                    git_runner=_real_git_with_wall_floor,
                 )
                 self.assertEqual(res.status, "submitted")
                 attempt_uuid = captured[0]["attempt_uuid"]
@@ -1087,6 +1131,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 cres = cursor_cloud.collect_cursor_cloud(
                     res, ledger=ledger, placement="claude_cloud", config_dir=self.config_dir,
                     timeout_s=5.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono,
+                    git_runner=_real_git_with_wall_floor,
                 )
                 self.assertEqual((cres.outcome, cres.commit, cres.reason), ("timeout", None, "claude_cloud_collect_timeout"))
                 self.assertFalse(any(ev.get("type") == "receipt" and ev.get("status") == "completed" for ev in ledger.read_events()))
