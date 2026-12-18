@@ -7,10 +7,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -1183,6 +1185,158 @@ class SharedInflightAcceptanceTests(unittest.TestCase):
         rc_d, doc_d = _cli_json(["--state-dir", str(sd2), "dispatch", "r2-corrupt", "--spec-file", str(s2)], env=env)
         self.assertNotEqual(rc_d, 0)
         self.assertEqual(doc_d.get("reason"), "run_registry_unreadable")
+
+    def test_g1_pending_reservation_lives_with_dispatcher_pid(self) -> None:
+        """G1: pending reservation stays active past 120s while dispatcher PID is alive, drops once dead."""
+        tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-s9-g1-")))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+
+        started_marker = tmp / "slow_dispatch_started"
+        gate_file = tmp / "slow_dispatch_gate"
+        slow_script = tmp / "slow_agy_dispatch.sh"
+        write_exec(
+            slow_script,
+            "#!/bin/sh\n"
+            "set -eu\n"
+            'if [ "${1:-}" != "wait" ]; then\n'
+            '  case "$*" in\n'
+            "    *r1-slow*)\n"
+            f'      printf "%s\\n" "$$" > {str(started_marker)!r}\n'
+            f'      exec {sys.executable!r} -I -B -c "import os, sys, time\n'
+            'gate, ppid = sys.argv[1], os.getppid()\n'
+            'while not os.path.exists(gate) and os.getppid() == ppid:\n'
+            f'    time.sleep(0.05)" {str(gate_file)!r}\n'
+            "      ;;\n"
+            "  esac\n"
+            "fi\n"
+            f'exec {str(FAKE_AGY_DISPATCH)!r} "$@"\n',
+        )
+
+        cfg_dir, _, base_sha, env = _setup_cloud_fixture(
+            tmp, cloud_cap=1, total_cap=1, dispatch_script=slow_script,
+        )
+        state_1 = tmp / "state-1"
+        state_2 = tmp / "state-2"
+
+        s1 = _admit_and_claim(state_1, node_id="r1-slow", repo=REPO_KEY, base_sha=base_sha, env=env)
+        rc_r1, rt1 = _cli_json(["--state-dir", str(state_1), "route", "r1-slow"], env=env)
+        self.assertEqual(rc_r1, 0, rt1)
+
+        s2 = _admit_and_claim(state_2, node_id="r2-peer", repo=REPO_KEY, base_sha=base_sha, env=env, allowed_file="other.txt")
+        ledger.Ledger(str(state_2)).append({
+            "type": "route", "node": "r2-peer", "attempt": 1, "fence": 1, "timestamp": 1700000001.0,
+            "placement": "agy_cloud", "lane": "agy-cloud-codex", "agent": "codex",
+            "model": "gpt-6.2-astra", "effort": "xhigh", "account": "acct-a1",
+            "family": "openai", "single_legal_candidate": True, "reason": "routed",
+        })
+
+        child_script = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(SRC_DIR)!r})\n"
+            "from workro import cli, dispatch, ledger\n"
+            f"led = ledger.Ledger({str(state_1)!r})\n"
+            "dispatch.dispatch_node(\n"
+            "    ledger=led, node_id='r1-slow',\n"
+            f"    spec_file={str(s1)!r},\n"
+            "    find_node_context=cli._find_node_context,\n"
+            "    handover_record_loader=cli._handover_record,\n"
+            ")\n"
+        )
+        child_env = {**os.environ, **env, "FAKE_BRANCH": "workro/r1-slow", "PYTHONPATH": str(SRC_DIR)}
+        child = subprocess.Popen(
+            [sys.executable, "-B", "-c", child_script],
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 15.0
+            while not started_marker.is_file():
+                if child.poll() is not None:
+                    out_txt = child.stdout.read() if child.stdout else ""
+                    err_txt = child.stderr.read() if child.stderr else ""
+                    self.fail(f"slow dispatcher exited early (rc={child.returncode}): stdout={out_txt!r} stderr={err_txt!r}")
+                if time.monotonic() >= deadline:
+                    self.fail("timed out waiting for slow dispatch script to start")
+                time.sleep(0.02)
+
+            # Confirm first dispatcher PID is alive and ledger has write_ahead with no submit.
+            # Read ledger.jsonl directly without taking state_1's exclusive lock (held by child).
+            self.assertIsNone(child.poll())
+            s1_events = run_registry._read_ledger_events_readonly(str(state_1))
+            self.assertTrue(
+                any(ev.get("type") == "claim" and "write_ahead" in (ev.get("status"), ev.get("state")) for ev in s1_events),
+                s1_events,
+            )
+            self.assertFalse(any(ev.get("type") == "submit" for ev in s1_events), s1_events)
+
+            reg_doc = json.loads((cfg_dir / run_registry.REGISTRY_FILENAME).read_text(encoding="utf-8"))
+            self.assertTrue(
+                any(entry.get("dispatcher_pid") == child.pid for entry in reg_doc.get("pending", {}).values()),
+                reg_doc,
+            )
+
+            # Advance clock past the fixed 120s lifetime (150s) while first dispatcher PID is alive.
+            real_now = time.time()
+            with patch.object(run_registry.time, "time", return_value=real_now + 150.0):
+                rc_ref, ref_doc = _cli_json(
+                    ["--state-dir", str(state_2), "dispatch", "r2-peer", "--spec-file", str(s2)],
+                    env=dict(env, FAKE_BRANCH="workro/r2-peer", FAKE_TERMINAL="term_00000000-0000-4000-8000-0000000000g1"),
+                )
+                self.assertNotEqual(rc_ref, 0, ref_doc)
+                self.assertEqual(ref_doc.get("reason"), "workro_inflight_cap")
+                rc_rt, rt_doc = _cli_json(["--state-dir", str(state_2), "route", "r2-peer"], env=env)
+                self.assertNotEqual(rc_rt, 0, rt_doc)
+                self.assertTrue(
+                    any(item.get("reason") == "plane_inflight_cap" for item in (rt_doc.get("excluded") or ())),
+                    rt_doc,
+                )
+
+            # Even far past run liveness TTL, reservation still holds while dispatcher PID is alive.
+            with patch.object(
+                run_registry.time, "time", return_value=real_now + run_registry.DEFAULT_LIVENESS_TTL_S + 600.0
+            ):
+                rc_far, far_doc = _cli_json(
+                    ["--state-dir", str(state_2), "dispatch", "r2-peer", "--spec-file", str(s2)],
+                    env=dict(env, FAKE_BRANCH="workro/r2-peer", FAKE_TERMINAL="term_00000000-0000-4000-8000-0000000000g1"),
+                )
+                self.assertNotEqual(rc_far, 0, far_doc)
+                self.assertEqual(far_doc.get("reason"), "workro_inflight_cap")
+
+            # Kill the first dispatcher process group abruptly without writing submit or releasing pending.
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait(timeout=10.0)
+        finally:
+            try:
+                gate_file.write_text("done\n", encoding="utf-8")
+            except OSError:
+                pass
+            if child.poll() is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait(timeout=10.0)
+            for pipe in (child.stdout, child.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+        # No submit exists and dispatcher PID is dead -> second run is admitted immediately (before 120s).
+        self.assertFalse(any(ev.get("type") == "submit" for ev in ledger.Ledger(str(state_1)).read_events()))
+        rc_ok, ok_doc = _cli_json(
+            ["--state-dir", str(state_2), "dispatch", "r2-peer", "--spec-file", str(s2)],
+            env=dict(env, FAKE_BRANCH="workro/r2-peer", FAKE_TERMINAL="term_00000000-0000-4000-8000-0000000000g1"),
+        )
+        self.assertEqual(rc_ok, 0, ok_doc)
+        self.assertTrue(ok_doc.get("dispatched"))
+        reg_after = json.loads((cfg_dir / run_registry.REGISTRY_FILENAME).read_text(encoding="utf-8"))
+        self.assertFalse(
+            any(entry.get("dispatcher_pid") == child.pid for entry in reg_after.get("pending", {}).values()),
+            reg_after,
+        )
 
 
 if __name__ == "__main__":

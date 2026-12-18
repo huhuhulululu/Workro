@@ -2,8 +2,8 @@
 
 Each run registers its state directory under ``<config_dir>/run-registry.json`` the first
 time it dispatches, along with an owner-process liveness signal and TTL.  Concurrent
-dispatchers also record short-lived pending intents while submitting so two runs cannot
-race past a shared cap before writing their ``submit`` events.
+dispatchers also record pending intents tied to the live ``dispatcher_pid`` while submitting
+so two runs cannot race past a shared cap before writing their ``submit`` events.
 
 Ledgers are always read strictly read-only without taking ledger locks, avoiding any
 lock-order cycle with callers that hold their own ledger lock.
@@ -283,7 +283,7 @@ def _validate_pending_entry(pid_key: Any, raw: Any) -> Dict[str, Any]:
         raise RunRegistryError("malformed pending entry in run registry", code="run_registry_unreadable")
     for field in (
         "pending_id", "state_dir", "placement", "node_id",
-        "attempt", "fence", "dispatcher_pid", "created_at", "expires_at",
+        "attempt", "fence", "dispatcher_pid", "created_at",
     ):
         if field not in raw:
             raise RunRegistryError(f"pending entry missing {field!r}", code="run_registry_unreadable")
@@ -294,7 +294,8 @@ def _validate_pending_entry(pid_key: Any, raw: Any) -> Dict[str, Any]:
     fence = raw["fence"]
     dispatcher_pid = raw["dispatcher_pid"]
     created_at = raw["created_at"]
-    expires_at = raw["expires_at"]
+    has_expires = "expires_at" in raw
+    expires_at = raw.get("expires_at")
     if (
         raw["pending_id"] != pid_key
         or not isinstance(sd, str)
@@ -310,7 +311,7 @@ def _validate_pending_entry(pid_key: Any, raw: Any) -> Dict[str, Any]:
         or not _is_strict_int(dispatcher_pid)
         or dispatcher_pid < 1
         or not _is_finite_nonneg(created_at)
-        or not _is_finite_nonneg(expires_at)
+        or (has_expires and not _is_finite_nonneg(expires_at))
     ):
         raise RunRegistryError("invalid pending entry field value", code="run_registry_unreadable")
     entry: Dict[str, Any] = {
@@ -322,8 +323,9 @@ def _validate_pending_entry(pid_key: Any, raw: Any) -> Dict[str, Any]:
         "fence": fence,
         "dispatcher_pid": dispatcher_pid,
         "created_at": float(created_at),
-        "expires_at": float(expires_at),
     }
+    if has_expires:
+        entry["expires_at"] = float(expires_at)
     lane = raw.get("lane")
     if lane is not None:
         if not _is_canonical_token(lane):
@@ -461,11 +463,7 @@ def _reconcile_locked(doc: Mapping[str, Any], *, now: float) -> Tuple[Dict[str, 
 
     live_pending: Dict[str, Dict[str, Any]] = {}
     for pid_key, entry in doc["pending"].items():
-        if (
-            entry["state_dir"] not in live_runs
-            or now >= entry["expires_at"]
-            or is_pid_dead(entry["dispatcher_pid"])
-        ):
+        if not os.path.isdir(entry["state_dir"]) or is_pid_dead(entry["dispatcher_pid"]):
             dirty = True
             continue
         live_pending[pid_key] = dict(entry)
@@ -495,6 +493,18 @@ def _pending_already_in_ledger(pending_entry: Mapping[str, Any], events: Sequenc
         if etype == "unknown_submitted":
             return True
         if etype == "receipt" and ev.get("state") != "before_submit_point" and ev.get("status") not in ("before_submit_point", "backpressure"):
+            return True
+    return False
+
+
+def _pending_settled_in_ledger(pending_entry: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> bool:
+    node = pending_entry["node_id"]
+    attempt = pending_entry["attempt"]
+    fence = pending_entry["fence"]
+    for ev in events:
+        if ev.get("node") != node or ev.get("attempt") != attempt or ev.get("fence") != fence:
+            continue
+        if ev.get("type") == "receipt" and ev.get("state") != "before_submit_point" and ev.get("status") not in ("before_submit_point", "backpressure"):
             return True
     return False
 
@@ -540,12 +550,21 @@ def _compute_combined_totals_locked(
         for k, v in pln.items():
             lanes[k] = lanes.get(k, 0) + v
 
+    extra_events_by_dir: Dict[str, Sequence[Mapping[str, Any]]] = {}
     for pid_key, p in doc["pending"].items():
         if exclude_pending_id is not None and pid_key == exclude_pending_id:
             continue
-        p_events = events_by_dir.get(p["state_dir"], ())
-        if _pending_already_in_ledger(p, p_events):
-            continue
+        p_sd = p["state_dir"]
+        if p_sd in events_by_dir:
+            if _pending_already_in_ledger(p, events_by_dir[p_sd]):
+                continue
+        else:
+            p_events = extra_events_by_dir.get(p_sd)
+            if p_events is None:
+                p_events = _read_ledger_events_readonly(p_sd)
+                extra_events_by_dir[p_sd] = p_events
+            if _pending_settled_in_ledger(p, p_events):
+                continue
         total += 1
         pl = _normalize_placement(p["placement"])
         if pl is not None:
@@ -720,7 +739,6 @@ def admit_dispatch(
             "fence": fence,
             "dispatcher_pid": os.getpid(),
             "created_at": ts,
-            "expires_at": ts + eff_pending_ttl,
         }
         if lane is not None:
             pending_entry["lane"] = lane
