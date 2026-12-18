@@ -60,6 +60,12 @@ _ADVISORY_RE = re.compile(
     re.IGNORECASE,
 )
 _REFUSAL_RE = re.compile(r"workro-run:|preflight|error|refus", re.IGNORECASE)
+# F1: after the deadline only this many trailing bytes of the runner log are
+# read, so NO ROUTE is printed within the bound plus a small fixed margin.
+LOG_TAIL_BYTES = 65536
+# F2: refusal lines longer than this keep their start and end around "...".
+REFUSAL_MAX_CHARS = 240
+REFUSAL_HEAD_CHARS = 120
 _PS_BIN = next(
     (p for p in ("/bin/ps", "/usr/bin/ps") if os.path.isfile(p) and os.access(p, os.X_OK)),
     shutil.which("ps"),
@@ -160,6 +166,15 @@ def pid_alive(target_pid: int) -> bool:
     return not _process_state_dead(target_pid)
 
 
+def shorten_keep_end(text: str, limit: int = REFUSAL_MAX_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    marker = " ... "
+    head = text[:REFUSAL_HEAD_CHARS].rstrip()
+    tail_len = limit - len(head) - len(marker)
+    return f"{head}{marker}{text[-tail_len:].lstrip()}"
+
+
 def first_refusal_line(path: str) -> str:
     if not _is_regular_file(path):
         return "(no log output)"
@@ -173,25 +188,32 @@ def first_refusal_line(path: str) -> str:
                 if not fallback:
                     fallback = cleaned
                 if _REFUSAL_RE.search(cleaned):
-                    return cleaned[:240]
+                    return shorten_keep_end(cleaned)
     except OSError:
         return "(no log output)"
-    return fallback[:240] if fallback else "(no refusal line in log)"
+    return shorten_keep_end(fallback) if fallback else "(no refusal line in log)"
 
 
 def last_log_line(path: str) -> str:
     if not _is_regular_file(path):
         return ""
-    last = ""
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for raw in fh:
-                cleaned = " ".join(raw.split())
-                if cleaned:
-                    last = cleaned
+        with open(path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            start = max(0, size - LOG_TAIL_BYTES)
+            fh.seek(start)
+            data = fh.read(LOG_TAIL_BYTES)
     except OSError:
         return ""
-    return last[:200]
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if start > 0 and lines:
+        # The first line of a mid-file tail is likely partial; drop it.
+        lines = lines[1:]
+    for raw in reversed(lines):
+        cleaned = " ".join(raw.split())
+        if cleaned:
+            return cleaned[:200]
+    return ""
 
 
 deadline = time.monotonic() + bound_seconds

@@ -1103,6 +1103,73 @@ sys.exit(1)
         self.assertTrue(z_lines[0].startswith("RUNNER EXITED"), z_lines[0])
         self.assertIn(refusal_line, z_lines[0])
 
+    def test_o13_launch_wait_no_route_bounded_with_huge_log(self) -> None:
+        # F1: with a live runner, no route row and a 2,097,152-line log, NO ROUTE
+        # must be printed within the wait bound plus a small fixed margin.
+        import time
+
+        bound = 0.05
+        margin = 0.35
+        st_dir = self.root / "state-huge-log"
+        st_dir.mkdir()
+        log_file = self.root / "huge.log"
+        line = "runner progress: waiting for slot, synthetic padding text here\n"
+        with open(log_file, "w", encoding="utf-8") as fh:
+            for _ in range(64):
+                fh.write(line * 32768)
+            fh.write("runner final synthetic line\n")
+        live_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            started = time.monotonic()
+            res = subprocess.run(
+                ["bash", str(LAUNCH_WAIT), str(st_dir), str(live_proc.pid), str(log_file), str(bound)],
+                env=self._base_env(),
+                capture_output=True,
+                text=True,
+            )
+            elapsed = time.monotonic() - started
+        finally:
+            live_proc.terminate()
+            live_proc.wait(timeout=5)
+        self.assertEqual(res.returncode, 4, res.stdout + res.stderr)
+        lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1, res.stdout)
+        self.assertTrue(lines[0].startswith("NO ROUTE"), lines[0])
+        self.assertIn("runner final synthetic line", lines[0])
+        self.assertLess(elapsed, bound + margin, f"took {elapsed:.3f}s")
+
+    def test_o13_launch_wait_long_refusal_keeps_trailing_error(self) -> None:
+        # F2: a long refusal line keeps its start and its trailing error text.
+        prefix = "workro-run: preflight: invalid config in /"
+        suffix = ": invalid JSON"
+        middle_parts = []
+        while len(prefix) + len("/".join(middle_parts)) + len(suffix) < 340:
+            middle_parts.append("synthetic-long-path-component-%02d" % len(middle_parts))
+        body = prefix + "/".join(middle_parts)
+        refusal = body[: 340 - len(suffix)] + suffix
+        self.assertEqual(len(refusal), 340)
+
+        short_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_pid = short_proc.pid
+        short_proc.wait()
+        st_dir = self.root / "state-long-refusal"
+        st_dir.mkdir()
+        log_file = self.root / "long-refusal.log"
+        log_file.write_text("runner booted\n" + refusal + "\n", encoding="utf-8")
+        res = subprocess.run(
+            ["bash", str(LAUNCH_WAIT), str(st_dir), str(dead_pid), str(log_file)],
+            env=self._base_env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+        lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1, res.stdout)
+        self.assertTrue(lines[0].startswith("RUNNER EXITED: " + prefix), lines[0])
+        self.assertTrue(lines[0].endswith("invalid JSON"), lines[0])
+        self.assertIn("...", lines[0])
+        self.assertLessEqual(len(lines[0]) - len("RUNNER EXITED: "), 240)
+
 
 if __name__ == "__main__":
     unittest.main()
