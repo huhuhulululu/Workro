@@ -346,7 +346,7 @@ elif cmd == "dispatch":
     history.append(sub_ev_doc)
     if is_rev:
         mode = cfg.get("worker_modes", {{}}).get(did, "succeeded")
-        if mode == "succeeded":
+        if mode == "succeeded" or did in cfg.get("prewrite_verdict_dids", []):
             vp = exec_local.verdict_path_for(state_dir, nid, nid, att)
             Path(vp).parent.mkdir(parents=True, exist_ok=True)
             Path(vp).write_text(
@@ -356,6 +356,7 @@ elif cmd == "dispatch":
                 }}),
                 encoding="utf-8",
             )
+        if mode == "succeeded":
             def _add_done(oc):
                 oc.setdefault("inbox_payloads", {{}})[did] = {{
                     "taskId": f"task_{{did}}", "dispatchId": did, "outcome": "succeeded", "reportPath": vp,
@@ -1279,6 +1280,72 @@ class StopVerbTests(unittest.TestCase):
                 self.assertEqual((c_rows[0]["status"], c_rows[0]["reason"], c_rows[0]["collected"]), ("failed", expected_reason, False))
 
 
+class LocalReviewVerdictRestoreTests(unittest.TestCase):
+    def _check_collection(
+        self, worker_state: str, *, receipt_binding: dict | None = None, expected_reason: str | None = None,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = os.path.realpath(tmp)
+            node, did, attempt, fence = "review-1", "ctx_synth_restore1", 2, 3
+            binding = {"node": node, "attempt": attempt, "fence": fence, "sample_ref": did}
+            history = ledger.Ledger(state_dir)
+            history.append({
+                **binding, "type": "submit", "node_type": "review", "placement": "local",
+                "status": "submitted", "state": "submitted", "timestamp": 1700000000.0,
+            })
+            if receipt_binding is not None:
+                history.append({
+                    **binding, **receipt_binding, "type": "receipt", "node_type": "review", "placement": "local",
+                    "status": "failed", "state": "failed", "reason": "operator_stopped", "exit_code": 1,
+                    "timestamp": 1700000001.0,
+                })
+            vp = Path(exec_local.verdict_path_for(state_dir, node, node, attempt))
+            vp.parent.mkdir(parents=True)
+            vp.write_text(json.dumps({
+                "repo": REPO_KEY, "base": "b" * 40, "tip": TIP_SHA,
+                "diff_sha256": DIFF_SHA_1, "verdict": "approve",
+            }), encoding="utf-8")
+            report = Path(state_dir) / "report.json"
+            before = Path(history.path).read_bytes()
+
+            def run_ok(cmd, *_args, **_kwargs):
+                if cmd[2] == "worker-show":
+                    return json.dumps({"ok": True, "result": {"state": worker_state, "taskId": "task_synth_restore"}})
+                if cmd[2] == "inbox":
+                    return json.dumps({"ok": True, "result": {"messages": []}})
+                self.fail(f"unexpected Orca command {cmd[2]}")
+
+            reason = accept_policy.collect_local_review_aware(
+                "orca", did, report, 1, 10, {}, (state_dir, node, attempt),
+                run_ok=run_ok, fail=self.fail, review_time_left=lambda: None, clock=lambda: 0.0,
+                sleep=lambda _: self.fail("terminal worker should not need another poll"),
+            )
+            self.assertEqual(Path(history.path).read_bytes(), before)
+            self.assertEqual(reason, expected_reason)
+            if expected_reason is None:
+                self.assertEqual(json.loads(report.read_text(encoding="utf-8")), {
+                    "taskId": "task_synth_restore", "dispatchId": did, "outcome": "succeeded", "reportPath": str(vp),
+                })
+            else:
+                self.assertFalse(report.exists())
+
+    def test_bound_operator_stop_prevents_verdict_restore(self) -> None:
+        for worker_state in ("stopped", "exited"):
+            with self.subTest(worker_state=worker_state):
+                self._check_collection(worker_state, receipt_binding={}, expected_reason="operator_stopped")
+
+    def test_verdict_restored_without_operator_stop(self) -> None:
+        for worker_state in ("stopped", "exited"):
+            with self.subTest(worker_state=worker_state):
+                self._check_collection(worker_state)
+
+    def test_unbound_operator_stop_does_not_prevent_verdict_restore(self) -> None:
+        for worker_state in ("stopped", "exited"):
+            for field, other in (("node", "review-2"), ("attempt", 1), ("fence", 2), ("sample_ref", "ctx_synth_restore2")):
+                with self.subTest(worker_state=worker_state, field=field):
+                    self._check_collection(worker_state, receipt_binding={field: other})
+
+
 class StopVerbDriverTests(_WorkroRunDriverBase, unittest.TestCase):
     """Acceptance test S5: real bin/workro-run reassigns a review seat stopped by `workro stop` (local and remote-a)."""
 
@@ -1384,7 +1451,7 @@ class StopVerbDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         )
 
     def test_s5_local_review_leg_stopped_by_verb_is_reassigned_by_driver(self) -> None:
-        """S5 (local): real bin/workro-run sees operator_stopped from `workro stop` and reassigns the local review seat."""
+        """S5 (local): the driver reassigns an operator-stopped leg even with a valid verdict on disk."""
         primary, secondary, writer = "t1-rev-blind_primary", "t1-rev-blind_secondary", "t1-impl"
         self._write_limits({
             "freshness_s": {"value": 600, "source": "synthetic-s5-local"},
@@ -1399,6 +1466,7 @@ class StopVerbDriverTests(_WorkroRunDriverBase, unittest.TestCase):
                     {"lane": "local_rev_xai_1", "placement": "local", "family": "xai", "model": "grok-4"},
                 ],
                 "worker_modes": {"ctx_synth_blind_secondary_a1": "hang"},
+                "prewrite_verdict_dids": ["ctx_synth_blind_secondary_a1"],
             },
             orca_overrides={
                 "operator_stop_triggers": {
@@ -1432,6 +1500,12 @@ class StopVerbDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         ]
         self.assertEqual(len(op_stopped), 1, events)
         self.assertEqual((op_stopped[0].get("attempt"), op_stopped[0].get("sample_ref")), (1, "ctx_synth_blind_secondary_a1"))
+        written_verdict = exec_local.verdict_path_for(str(self.state_dir), secondary, secondary, 1)
+        self.assertTrue(accept_policy._has_valid_assigned_verdict(str(self.state_dir), written_verdict))
+        self.assertEqual(
+            [ev["attempt"] for ev in events if ev.get("type") == "receipt" and ev.get("node") == secondary and ev.get("status") == "completed"],
+            [2],
+        )
         self.assertFalse(
             any(ev.get("node") == secondary and ev.get("reason") == "orca_worker_stopped" for ev in events),
             events,
