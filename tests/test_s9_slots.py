@@ -1190,5 +1190,108 @@ class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
                 _cleanup_proc(proc_b)
 
 
+class TestSlotsRoundThree(unittest.TestCase):
+    def test_recovers_when_taker_dies_after_capacity_mkdir(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            with host_reservations._host_lock(cfg, host_reservations.DEFAULT_LOCK_TIMEOUT_S):
+                pass
+
+            script = (
+                "import os, signal, sys\n"
+                "from unittest.mock import patch\n"
+                "from workro import slots\n"
+                "real_mkdir = os.mkdir\n"
+                "def mkdir_then_kill(*args, **kwargs):\n"
+                "    real_mkdir(*args, **kwargs)\n"
+                "    os.kill(os.getpid(), signal.SIGKILL)\n"
+                "os.umask(0o777)\n"
+                "with patch.object(os, 'mkdir', mkdir_then_kill):\n"
+                "    slots.take('round3:mkdir:1:f1', placement='local', lane='lane-a',\n"
+                "               caps=slots.SlotCaps(total=1), config_dir=sys.argv[1])\n"
+            )
+            proc = subprocess.run([sys.executable, "-B", "-c", script, str(cfg)], env=_subproc_env(), timeout=5)
+            self.assertEqual(proc.returncode, -signal.SIGKILL)
+
+            try:
+                observed = snapshot(config_dir=cfg)
+            except SlotError as exc:
+                self.fail(f"snapshot blocked after capacity mkdir: {exc.code}")
+            self.assertEqual(observed, SlotSnapshot(0, {}, {}, {}))
+            cap_dir = capacity_dir(cfg)
+            key = "round3:recover:1:f1"
+            with take(key, placement="local", lane="lane-a", caps=SlotCaps(total=1), config_dir=cfg):
+                self.assertEqual(stat.S_IMODE(cap_dir.stat().st_mode), 0o700)
+                self.assertEqual(snapshot(config_dir=cfg).keys, frozenset({key}))
+
+    def test_explicit_plane_cannot_bypass_local_plane_cap(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            caps = SlotCaps(plane={"local": 1, "remote": 1})
+            with take("round3:first:1:f1", placement="local", lane="lane-a", caps=caps, config_dir=cfg):
+                for placement in ("local", "local_aux"):
+                    with self.subTest(placement=placement):
+                        with self.assertRaises(SlotError) as refused:
+                            with take(
+                                "round3:second:1:f1", placement=placement, lane="lane-b",
+                                plane="remote", caps=caps, config_dir=cfg,
+                            ):
+                                pass
+                        self.assertIn(refused.exception.code, {"invalid_slot_input", "plane_cap_reached"})
+                self.assertEqual(snapshot(config_dir=cfg).plane, {"local": 1})
+
+    def test_snapshot_uses_canonical_plane_for_existing_slot(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cap_dir = capacity_dir(cfg)
+            cap_dir.mkdir(parents=True)
+            key = "round3:legacy:1:f1"
+            with slot_path(key, config_dir=cfg).open("w", encoding="utf-8") as legacy:
+                json.dump({"key": key, "placement": "local_aux", "lane": "lane-a", "plane": "remote"}, legacy)
+                legacy.flush()
+                fcntl.flock(legacy.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(snapshot(config_dir=cfg).plane, {"local": 1})
+                with self.assertRaises(SlotRefused) as refused:
+                    take(
+                        "round3:second:1:f1", placement="local", lane="lane-b",
+                        caps=SlotCaps(plane={"local": 1}), config_dir=cfg,
+                    )
+                self.assertEqual(refused.exception.cap_kind, "plane")
+
+    def test_close_failure_after_publication_releases_slot_before_return(self) -> None:
+        for close_target in ("capacity_dir", "host_lock"):
+            with self.subTest(close_target=close_target), config_test_dir() as td:
+                cfg = Path(td) / "cfg"
+                caps = SlotCaps(total=2)
+                with take("round3:existing:1:f1", placement="local", lane="lane-a", caps=caps, config_dir=cfg):
+                    before = snapshot(config_dir=cfg)
+                    key = "round3:failed:1:f1"
+                    published_path = slot_path(key, config_dir=cfg)
+                    target = capacity_dir(cfg) if close_target == "capacity_dir" else host_reservations.lock_path(cfg)
+                    target_stat = target.stat()
+                    real_close = os.close
+                    injected = OSError("injected close failure after publication")
+
+                    def close_then_fail(fd: int) -> None:
+                        fail = os.path.samestat(os.fstat(fd), target_stat) and published_path.exists()
+                        real_close(fd)
+                        if fail:
+                            raise injected
+
+                    with patch.object(os, "close", close_then_fail):
+                        try:
+                            take(key, placement="local", lane="lane-b", caps=caps, config_dir=cfg)
+                        except OSError as exc:
+                            self.assertIs(exc, injected)
+                        else:
+                            self.fail("take did not raise the injected close failure")
+
+                    self.assertIsNotNone(injected.__traceback__)
+                    self.assertEqual(snapshot(config_dir=cfg), before)
+                    with take("round3:unrelated:1:f1", placement="local", lane="lane-b", caps=caps, config_dir=cfg):
+                        self.assertEqual(snapshot(config_dir=cfg).total, before.total + 1)
+
+
 if __name__ == "__main__":
     unittest.main()

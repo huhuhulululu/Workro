@@ -19,6 +19,7 @@ open file description:
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 import errno
 import fcntl
@@ -35,6 +36,7 @@ from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .readings import _extract_limit_number
 from .route import (
     LANE_INFLIGHT_CAP_KEY,
+    PLANES,
     _parse_inflight_cap_map,
     _parse_plane_caps,
     _plane_of,
@@ -299,26 +301,29 @@ def _resolve_validated_config_dir(config_dir: Optional[Union[str, Path]], *, cre
 
 
 def _resolve_validated_capacity_dir(cfg_dir: Path, *, create: bool) -> Path:
+    """Resolve under the host lock, repairing a private directory left by mkdir."""
     cap_dir = cfg_dir / CAPACITY_DIRNAME
-    if os.path.lexists(cap_dir):
-        if os.path.islink(cap_dir) or not os.path.isdir(cap_dir):
-            raise SlotError("capacity_dir must be a real directory", code="capacity_dir_invalid")
-    elif create:
-        created = False
+    try:
         try:
-            os.mkdir(cap_dir, 0o700)
-            created = True
-        except FileExistsError:
-            pass
-        except OSError as exc:
-            raise SlotError(f"cannot create capacity_dir: {exc}", code="capacity_dir_invalid") from exc
-        if os.path.islink(cap_dir) or not os.path.isdir(cap_dir):
-            raise SlotError("capacity_dir must be a real directory", code="capacity_dir_invalid")
-        if created:
+            mode = cap_dir.lstat().st_mode
+        except FileNotFoundError:
+            if not create:
+                return cap_dir
             try:
-                os.chmod(cap_dir, 0o700)
-            except OSError as exc:
-                raise SlotError(f"cannot set permissions on capacity_dir: {exc}", code="capacity_dir_invalid") from exc
+                os.mkdir(cap_dir, 0o700)
+            except FileExistsError:
+                pass
+            mode = cap_dir.lstat().st_mode
+    except OSError as exc:
+        raise SlotError(f"cannot prepare capacity_dir: {exc}", code="capacity_dir_invalid") from exc
+    if not stat.S_ISDIR(mode):
+        raise SlotError("capacity_dir must be a real directory", code="capacity_dir_invalid")
+    permissions = stat.S_IMODE(mode)
+    if permissions != 0o700 and (permissions & ~0o700) == 0:
+        try:
+            os.chmod(cap_dir, 0o700, follow_symlinks=False)
+        except (OSError, NotImplementedError) as exc:
+            raise SlotError(f"cannot repair capacity_dir permissions: {exc}", code="capacity_dir_invalid") from exc
     return cap_dir
 
 
@@ -551,7 +556,8 @@ def _scan_slots_locked(cap_dir: Path, *, prune_stale: bool) -> SlotSnapshot:
         held_keys.add(key)
         pl = meta["placement"]
         ln = meta["lane"]
-        pn = meta["plane"]
+        derived_plane = _plane_of(pl)
+        pn = derived_plane if derived_plane in PLANES else meta["plane"]
         by_placement[pl] = by_placement.get(pl, 0) + 1
         by_lane[ln] = by_lane.get(ln, 0) + 1
         by_plane[pn] = by_plane.get(pn, 0) + 1
@@ -632,26 +638,20 @@ def _check_duplicate_and_caps(
 
 
 def _create_and_lock_slot(
-    cfg_dir: Path,
     cap_dir: Path,
-    *,
-    key: str,
-    placement: str,
-    lane: str,
-    plane: str,
+    filename: str,
     payload: bytes,
-) -> Slot:
+    rollback: ExitStack,
+) -> Tuple[int, os.stat_result]:
+    """Publish a locked inode, with its FD owned by the caller's rollback stack."""
     if len(payload) > _MAX_SLOT_BYTES:
         raise SlotError(
             f"slot metadata exceeds maximum size ({len(payload)} > {_MAX_SLOT_BYTES} bytes)",
             code="invalid_slot_input",
         )
-    filename = _slot_filename(key)
-    path = cap_dir / filename
     tmp_name = f"{_STAGING_PREFIX}{os.getpid()}-{os.urandom(8).hex()}{_STAGING_SUFFIX}"
 
     dir_fd = _open_capacity_dir_fd(cap_dir)
-    fd = -1
     tmp_created = False
     published = False
     try:
@@ -659,6 +659,7 @@ def _create_and_lock_slot(
         try:
             fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
             tmp_created = True
+            rollback.callback(os.close, fd)
             os.fchmod(fd, 0o600)
         except OSError as exc:
             raise SlotError(f"cannot create slot file: {exc}", code="slot_create_failed") from exc
@@ -684,22 +685,8 @@ def _create_and_lock_slot(
         except OSError as exc:
             raise SlotError(f"cannot publish slot file: {exc}", code="slot_create_failed") from exc
 
-        slot = Slot(
-            fd=fd,
-            path=path,
-            cfg_dir=cfg_dir,
-            cap_dir=cap_dir,
-            filename=filename,
-            dev=st.st_dev,
-            ino=st.st_ino,
-            key=key,
-            placement=placement,
-            lane=lane,
-            plane=plane,
-        )
-        fd = -1
         published = False
-        return slot
+        return fd, st
     finally:
         if published:
             try:
@@ -711,8 +698,6 @@ def _create_and_lock_slot(
                 os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
                 pass
-        if fd >= 0:
-            os.close(fd)
         os.close(dir_fd)
 
 
@@ -761,7 +746,7 @@ def load_caps(
 
 
 def snapshot(*, config_dir: Optional[Union[str, Path]] = None) -> SlotSnapshot:
-    """Return counts per total, placement, lane, and plane from held slot locks only."""
+    """Count only held slots, deriving the plane for canonical placements."""
     cfg_dir = _resolve_validated_config_dir(config_dir, create=False)
     if not os.path.lexists(cfg_dir):
         return SlotSnapshot(total=0, placement={}, lane={}, plane={}, keys=frozenset())
@@ -792,11 +777,16 @@ def take(
     released. Raises :class:`SlotRefused` when the fenced dispatch key is
     already held or any cap is reached, and :class:`SlotError` on fail-closed
     errors.
+
+    An explicit plane must match the derived plane for canonical placements.
     """
     validated_key = _validate_token(key, "key")
     validated_placement = _validate_token(placement, "placement")
     validated_lane = _validate_token(lane, "lane")
-    eff_plane = _validate_token(_plane_of(validated_placement) if plane is None else plane, "plane")
+    derived_plane = _plane_of(validated_placement)
+    eff_plane = _validate_token(derived_plane if plane is None else plane, "plane")
+    if derived_plane in PLANES and eff_plane != derived_plane:
+        raise SlotError("plane does not match placement", code="invalid_slot_input")
     payload = _encode_slot_metadata(
         key=validated_key,
         placement=validated_placement,
@@ -809,29 +799,42 @@ def take(
     from_limits = caps is None
     eff_caps = load_caps(config_dir=config_dir, limits_path=limits_path) if from_limits else _normalize_caps(caps)
     cfg_dir = _resolve_validated_config_dir(config_dir, create=True)
+    filename = _slot_filename(validated_key)
 
     try:
-        with _host_lock(cfg_dir, DEFAULT_LOCK_TIMEOUT_S):
-            cap_dir = _resolve_validated_capacity_dir(cfg_dir, create=True)
-            snap = _scan_slots_locked(cap_dir, prune_stale=True)
-            _check_duplicate_and_caps(
-                snap,
+        with ExitStack() as rollback:
+            with _host_lock(cfg_dir, DEFAULT_LOCK_TIMEOUT_S):
+                cap_dir = _resolve_validated_capacity_dir(cfg_dir, create=True)
+                snap = _scan_slots_locked(cap_dir, prune_stale=True)
+                _check_duplicate_and_caps(
+                    snap,
+                    key=validated_key,
+                    placement=validated_placement,
+                    lane=validated_lane,
+                    plane=eff_plane,
+                    caps=eff_caps,
+                    require_plane_cap=from_limits,
+                )
+                try:
+                    fd, st = _create_and_lock_slot(cap_dir, filename, payload, rollback)
+                except BaseException:
+                    rollback.close()
+                    raise
+            slot = Slot(
+                fd=fd,
+                path=cap_dir / filename,
+                cfg_dir=cfg_dir,
+                cap_dir=cap_dir,
+                filename=filename,
+                dev=st.st_dev,
+                ino=st.st_ino,
                 key=validated_key,
                 placement=validated_placement,
                 lane=validated_lane,
                 plane=eff_plane,
-                caps=eff_caps,
-                require_plane_cap=from_limits,
             )
-            return _create_and_lock_slot(
-                cfg_dir,
-                cap_dir,
-                key=validated_key,
-                placement=validated_placement,
-                lane=validated_lane,
-                plane=eff_plane,
-                payload=payload,
-            )
+            rollback.pop_all()
+            return slot
     except HostReservationError as exc:
         raise SlotError(str(exc), code=exc.code) from exc
 
