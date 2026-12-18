@@ -821,6 +821,18 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
 
     def test_r6_remote_a_orca_review_leg_deadline_stops_releases_and_reroutes(self) -> None:
         """R6 (finding 1): remote-a Orca review leg past review_leg_deadline_s stops/releases at 5s (not collect_s=60s), records review_leg_timeout, and reroutes."""
+        sleeps = self._assert_remote_a_orca_review_leg_timeout(5)
+        self.assertEqual(sleeps[-1]["now"], 5.0, sleeps)
+
+    def test_remote_a_review_leg_deadline_outlasts_collect_timeout(self) -> None:
+        sleeps = self._assert_remote_a_orca_review_leg_timeout(65)
+        self.assertEqual(sleeps[-1]["now"], 65.0, sleeps)
+
+    def test_remote_a_review_leg_deadline_equals_collect_timeout(self) -> None:
+        sleeps = self._assert_remote_a_orca_review_leg_timeout(60)
+        self.assertEqual(sleeps[-1]["now"], 60.0, sleeps)
+
+    def _assert_remote_a_orca_review_leg_timeout(self, deadline_s: int) -> list[dict]:
         primary, secondary, writer = "t1-rev-blind_primary", "t1-rev-blind_secondary", "t1-impl"
         # Prepare a real writer worktree commit so publish_writer_for_review publishes cleanly to remote.git.
         wt = self.tmp / "wt-writer-real"
@@ -848,7 +860,7 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         })
         self._write_limits({
             "review_leg_deadline_s": {
-                "value": {"local": 5, "remote-a": 5},
+                "value": {"local": 5, "remote-a": deadline_s},
                 "source": "synthetic-r6",
             },
         })
@@ -871,7 +883,6 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         proc, sleeps = self._run_virtual_clock(["--risk", "high", "--no-rework"], poll_interval="1.0", timeout="120")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(sleeps, "expected virtual clock to advance to remote-a leg deadline")
-        self.assertEqual(sleeps[-1]["now"], 5.0, sleeps)
 
         orca_calls = self._read_log(self.orca_log)
         self.assertIn(
@@ -913,6 +924,7 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertEqual(db["dispatches"][secondary][0]["lane"], "remote_rev_grok_1")
         self.assertEqual(db["dispatches"][secondary][1]["lane"], "local_rev_google_1")
         self.assertEqual(workro_calls[-1][:2], ["open-pr", writer])
+        return sleeps
 
     def test_r7_fresh_review_leg_deadline_measured_from_submit_timestamp(self) -> None:
         """R7 (finding 2): a fresh review leg's deadline is measured from submit, not dispatch return."""
@@ -1321,7 +1333,7 @@ class ReviewLegDeadlineUnitTests(unittest.TestCase):
                 excluded,
             )
 
-    def test_wait_remote_orca_review_leg_respects_collect_s_run_deadline_and_terminal_states(self) -> None:
+    def test_wait_remote_orca_review_leg_respects_environment_run_deadline_and_terminal_states(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_dir = Path(os.path.realpath(tmp))
             (cfg_dir / "local-exec.json").write_text(json.dumps({
@@ -1346,10 +1358,9 @@ class ReviewLegDeadlineUnitTests(unittest.TestCase):
             self.assertFalse(accept_policy.is_remote_orca_review_submit({"placement": "agy_cloud", "agent": "agy"}, "agy_cloud"))
             self.assertFalse(accept_policy.is_remote_orca_review_submit({"placement": "remote-a", "agent": "agy"}, "remote-a"))
 
-            # When leg_deadline_s >= collect_s, hand off immediately to workro collect without polling.
             calls: list[list[str]] = []
             reason, rel = accept_policy.wait_remote_orca_review_leg(
-                cfg_dir, sub_ev, "ctx_remunit01", 1.0, 120.0, {},
+                cfg_dir, {**sub_ev, "reason": "orca_env:other-env;attempt_task=0"}, "ctx_remunit01", 1.0, 120.0, {},
                 run_ok=lambda cmd, *a, **kw: calls.append(cmd) or "",
                 sh=lambda cmd, *a, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""),
                 fail=lambda r, *_: self.fail(r),

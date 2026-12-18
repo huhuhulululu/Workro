@@ -526,9 +526,6 @@ def wait_remote_orca_review_leg(
     eff_did = sub_ev.get("sample_ref") if isinstance(sub_ev.get("sample_ref"), str) and sub_ev.get("sample_ref") else did
     if not orca_remote.is_valid_dispatch_id(eff_did):
         return None, False
-    collect_s = float(orca_cfg.timeouts.collect_s)
-    if leg_deadline_s >= collect_s:
-        return None, False
     eff_cfg = dataclasses.replace(orca_cfg, environment=recorded_env)
     show_argv = orca_remote.build_worker_show_argv(eff_cfg, eff_did)
     clock = clock or time.monotonic
@@ -536,7 +533,6 @@ def wait_remote_orca_review_leg(
     now0 = clock()
     run_deadline = now0 + timeout_s
     leg_deadline = now0 + leg_deadline_s
-    collect_deadline = now0 + collect_s
     eff_poll_s = min(float(poll_s), float(eff_cfg.poll_interval_s)) if poll_s > 0 else float(eff_cfg.poll_interval_s)
     state = ""
 
@@ -545,9 +541,6 @@ def wait_remote_orca_review_leg(
 
     def leg_left() -> float:
         return max(0.0, leg_deadline - clock())
-
-    def collect_left() -> float:
-        return max(0.0, collect_deadline - clock())
 
     def timed_out(cmd) -> None:
         fail(f"timed out waiting for {eff_did} (state={state or 'unknown'})", shlex.join(cmd))
@@ -599,14 +592,11 @@ def wait_remote_orca_review_leg(
         if rl <= 0.0:
             timed_out(show_argv)
             return None, False
-        cl = collect_left()
-        if cl <= 0.0:
-            return None, False
         ll = leg_left()
         check_leg_before = polls > 0 or ll > 0.0
         if check_leg_before and ll <= 0.0:
             return stop_for_leg_timeout()
-        call_limit = min(rl, cl, float(eff_cfg.timeouts.poll_s))
+        call_limit = min(rl, float(eff_cfg.timeouts.poll_s))
         if check_leg_before:
             call_limit = min(call_limit, ll)
         prior = getattr(_call_timeouts, "propagate", False)
@@ -616,8 +606,6 @@ def wait_remote_orca_review_leg(
         except subprocess.TimeoutExpired:
             if run_left() <= 0.0:
                 timed_out(show_argv)
-                return None, False
-            if collect_left() <= 0.0:
                 return None, False
             if check_leg_before and leg_left() <= 0.0:
                 return stop_for_leg_timeout()
@@ -651,13 +639,10 @@ def wait_remote_orca_review_leg(
         if rl <= 0.0:
             timed_out(show_argv)
             return None, False
-        cl = collect_left()
-        if cl <= 0.0:
-            return None, False
         ll = leg_left()
         if ll <= 0.0:
             return stop_for_leg_timeout()
-        nap = min(eff_poll_s, rl, ll, cl, review_left if review_left is not None else eff_poll_s)
+        nap = min(eff_poll_s, rl, ll, review_left if review_left is not None else eff_poll_s)
         if nap > 0.0:
             sleep(nap)
 
