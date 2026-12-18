@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import atexit
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -12,6 +12,7 @@ import sys
 from threading import Event, Lock, Thread
 
 from . import slots
+from .accept_policy import parse_driver_response
 from .ledger import LedgerError
 from .scheduler import is_needs_human_receipt
 
@@ -103,6 +104,7 @@ class _DriverSlots:
 
         def invoke(cmd, env):
             marker = NONLOCAL_DISPATCH
+            slot = None
             if decision["placement"] == "local":
                 try:
                     slot = self._take_for_dispatch(node, attempt, lane)
@@ -110,13 +112,18 @@ class _DriverSlots:
                     return _refusal(cmd, "workro_inflight_cap", exc.code)
                 except slots.SlotError as exc:
                     return _refusal(cmd, exc.code)
-                if slot is not None and slot.lane != lane:
-                    return _refusal(cmd, "workro_inflight_cap", "slot_already_held")
+                except (LedgerError, OSError):
+                    return _refusal(cmd, "workro_inflight_cap", "ledger_unreadable")
                 # An incomplete claim can reach dispatch for its normal validation.
                 # The marker prevents it from taking the by-hand path.
                 marker = f"{slot.key}:{slot.lane}" if slot else "unbound"
             try:
-                return sh(cmd, dict(env, **{DRIVER_SLOT_ENV: marker}))
+                result = sh(cmd, dict(env, **{DRIVER_SLOT_ENV: marker}))
+                if slot is not None and _launch_refused(parse_driver_response(result.stdout)):
+                    with self._lock:
+                        slot.close()
+                        del self._held[attempt]
+                return result
             finally:
                 self.settle(node, claim.get("attempt"), before_submit=True)
 
@@ -125,19 +132,18 @@ class _DriverSlots:
     def _take_for_dispatch(self, node, attempt, lane):
         if attempt is None or not lane:
             return None
-        with self.history.exclusive_lock():
-            events = self.history.read_events()
-            # Require the actual route to have been written for this claim before taking a slot.
-            if not any(ev.get("type") == "route" and ev.get("node") == node and ev.get("fence") == attempt.fence
-                       and ev.get("placement") == "local" and ev.get("lane") == lane for ev in events):
-                return None
+        with ExitStack() as rollback:
+            with self.history.exclusive_lock():
+                events = self.history.read_events()
+                # Require the actual route to have been written for this claim before taking a slot.
+                if not any(ev.get("type") == "route" and ev.get("node") == node and ev.get("fence") == attempt.fence
+                           and ev.get("placement") == "local" and ev.get("lane") == lane for ev in events):
+                    return None
+                slot = rollback.enter_context(self._take(attempt, lane))
             with self._lock:
-                entry = self._held.get(attempt)
-                if entry is not None:
-                    return entry[0]
-                slot = self._take(attempt, lane)
                 self._remember(attempt, slot, len(events))
-                return slot
+                rollback.pop_all()
+            return slot
 
     @contextmanager
     def collecting(self, node, number, submit, route, since):
@@ -170,6 +176,18 @@ class _DriverSlots:
         finally:
             finished.set()
             self.settle(node, number)
+
+
+def _launch_refused(doc):
+    """Release on explicit pre-launch results. An unknown submit can also report dispatched=False."""
+    if doc.get("dispatched") is not False or doc.get("dispatch_id"):
+        return False
+    if doc.get("status") == "unknown_submitted" or doc.get("terminal_reason") == "submission_unknown":
+        return False
+    if doc.get("dispatch_outcome") == "refused":
+        return doc.get("submitted", False) is False
+    return doc.get("submitted") is False and doc.get("status") in ("rejected", "before_submit_point", "backpressure")
+
 
 def _refusal(cmd, reason, slot_reason=None):
     doc = {"dispatched": False, "dispatch_outcome": "refused", "reason": reason}
