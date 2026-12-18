@@ -116,6 +116,15 @@ def _resolve_trusted_writer_actual_family(
 
     return trusted_family, trusted_model, None, None
 
+def _review_accept_event(*, repo, base_sha, tip_sha, diff_sha256, verdict_sha256, served_family, served_model, **metadata):
+    """Bind the ledger intake proof to the fields written by _store_accepted_review_record."""
+    return _build_whitelisted_event(
+        "accept", node_type="review", status="accepted", repo=repo, commit=base_sha, sha=tip_sha,
+        diff_sha256=diff_sha256, sample_ref=f"verdict:{verdict_sha256}", family=served_family,
+        model=served_model, **metadata,
+    )
+
+
 def _has_bound_reviewer_intake_proof(
     events: Sequence[Mapping[str, Any]],
     *,
@@ -646,6 +655,76 @@ def open_pr(
 
         return OpenPRResult(ok=True, branch=branch, base_branch=base_branch, tip_sha=norm_tip, pr_number=pr_number, pr_url=pr_url, ledger_event=ledger_ev)
 
+def _matching_remote_audit(ledger, node, verdict, session, requested, served):
+    """Only reuse a captured audit of this dispatch and its actual diff on a retry."""
+    audit, digest, _, _ = _load_trusted_audit_record(ledger, node)
+    if not audit or audit["session"] != session:
+        return None
+    if any(audit[key] != verdict[key] for key in ("repo", "base", "tip", "diff_sha256")):
+        return None
+    identity = audit["model_identity"]
+    if (identity["requested"], identity["served"], identity["swapped"]) != (requested, served, requested != served):
+        return None
+    command = audit["commands"][0]
+    if (command["command"] != f"git diff {verdict['base']}..{verdict['tip']}" or command["exit_code"] != 0
+            or hashlib.sha256(command["stdout"].encode("utf-8", "surrogatepass")).hexdigest() != verdict["diff_sha256"]):
+        return None
+    return digest
+
+
+def _stage_remote_reviews(ledger, events, reviews, *, bare, runner, timestamp):
+    """Store the proving reviews under the PR lock and return their pending ledger events."""
+    from .delivery import _first_canonical_str
+
+    if any(_has_symlink_component(Path(ledger.state_dir) / "evidence" / name) for name in ("audits", "accepted_reviews")):
+        return [], "store_write_failed"
+    pending = []
+    for family, review in sorted(reviews.items()):
+        node, verdict = review.node, review.verdict
+        submit, receipt = review.submit, review.receipt
+        session = _first_canonical_str(submit.get("sample_ref"), receipt.get("sample_ref"))
+        if not session:
+            session = f"{node}-attempt-{submit['attempt']}"
+        requested = _first_canonical_str(review.route_model, submit.get("model"), receipt.get("model"))
+        served = _first_canonical_str(receipt.get("model"), submit.get("model"), requested)
+        if infer_family_from_model(served) != family:
+            return [], "invalid_model_identity"
+        revision = dict(repo=verdict["repo"], base_sha=verdict["base"], tip_sha=verdict["tip"],
+                        diff_sha256=verdict["diff_sha256"])
+        binding = dict(**revision, verdict_sha256=_canonical_sha256(verdict), served_family=family, served_model=served)
+        event = _review_accept_event(
+            **binding, node=node, timestamp=timestamp, risk="high", graph=receipt.get("graph"), feature=receipt.get("feature"),
+            attempt=submit["attempt"], fence=submit.get("fence"), routing=receipt,
+            rules_digest=_normalize_sha256(receipt.get("rules_digest") or submit.get("rules_digest")),
+        )
+
+        # A previous attempt may have stored either file before the ledger append failed.
+        audit_sha = _matching_remote_audit(ledger, node, verdict, session, requested, served)
+        if not audit_sha:
+            capture = capture_review_audit(
+                ledger=ledger, node=node, session=session, **revision, repo_path=bare,
+                requested_model=requested, served_model=served, runner=runner,
+            )
+            if not capture.ok or not capture.audit_sha256:
+                return [], capture.reason or "missing_audit_record"
+            audit_sha = capture.audit_sha256
+
+        record, _, _ = _load_accepted_review_record(ledger, node)
+        if (not record or record["session"] != session or record["audit_sha256"] != audit_sha or record["verdict"] != verdict
+                or any(record[key] != binding[key] for key in ("verdict_sha256", "served_family", "served_model"))
+                or any(record[key] != verdict[key] for key in ("repo", "base", "tip", "diff_sha256"))):
+            store_error = _store_accepted_review_record(
+                ledger, node=node, **binding, session=session, verdict_doc=verdict, audit_sha256=audit_sha,
+            )
+            if store_error:
+                return [], "store_write_failed"
+        latest = next((e for e in reversed(events)
+                       if e.get("node") == node and e.get("type") in ("submit", "accept", "reject")), {})
+        if latest.get("status") != "accepted" or not _has_bound_reviewer_intake_proof([latest], review_node=node, **binding):
+            pending.append(event)
+    return pending, None
+
+
 def open_remote_pr(
     *,
     ledger: Ledger,
@@ -696,7 +775,7 @@ def _open_remote_pr_locked(
         return OpenPRResult(ok=False, reason="missing_accept_record", detail="no remote guard accept bound to this node, repo and tip")
     acc_idx = max(i for i, e in enumerate(events) if e is acc)
     diff = acc.get("diff_sha256")
-    _, review_error = remote_high_risk_review_proof(ledger, events, node=node, repo=repo, base=norm_base, tip=norm_tip, diff=diff)
+    reviews, review_error = _proving_remote_reviews(ledger, events, node=node, repo=repo, base=norm_base, tip=norm_tip, diff=diff)
     if review_error:
         return OpenPRResult(ok=False, reason=review_error, detail="missing distinct passing high-risk reviews")
     prior_pr = find_remote_pr_opened(events, after=acc_idx, node=node, repo=repo, tip_sha=norm_tip)
@@ -763,11 +842,31 @@ def _open_remote_pr_locked(
                     void_accept=reason == "pr_head_sha_mismatch",
                     exit_code=exit_code,
                 )
+        pending = []
+        if reviews:
+            from .cursor_cloud import _fetched_bare
+
+            # The writer guard has discarded its scratch repo. Capture a real audit of the same pinned diff.
+            try:
+                with _fetched_bare(git_cmd, push_url, branch, norm_tip, tmp, forbidden_roots, runner,
+                                   DEFAULT_CMD_TIMEOUT_S, push_credential=cred) as (bare, _, _, run, fetch_error):
+                    if fetch_error:
+                        return _fail("review_fetch_failed", "failed to fetch the accepted review revision", void_accept=False)
+                    pending, error = _stage_remote_reviews(
+                        ledger, events, reviews, bare=bare, runner=lambda argv, **_: run(*argv[1:])[0], timestamp=ts,
+                    )
+                    if error:
+                        return _fail(error, "failed to store accepted review evidence", void_accept=False)
+            except (LedgerError, OSError) as exc:
+                return _fail("store_write_failed", exc.__class__.__name__, void_accept=False)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     try:
         ev = _build_whitelisted_event("pr_opened", timestamp=ts, node=node, node_type="implement", repo=repo, commit=norm_base, sha=norm_tip, diff_sha256=diff, pr_number=pr_number, status="opened")
-        ledger.append(ev)
+        if pending:
+            ledger.append_many([*pending, ev])
+        else:
+            ledger.append(ev)
     except (LedgerError, OSError) as exc:
         return OpenPRResult(ok=False, reason="ledger_write_failed", detail=exc.__class__.__name__, branch=branch, base_branch=base_branch, tip_sha=norm_tip)
     return OpenPRResult(ok=True, branch=branch, base_branch=base_branch, tip_sha=norm_tip, pr_number=pr_number, pr_url=pr_url, ledger_event=ev)

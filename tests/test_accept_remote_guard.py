@@ -14,7 +14,7 @@ import unittest
 from typing import Any, Dict, List
 from unittest import mock
 
-from workro import accept, exec_local
+from workro import accept, exec_local, ship
 from workro.accept import accept_worker_result
 from workro.ledger import Ledger, validate_event
 from tests.test_accept import (
@@ -97,10 +97,10 @@ def _high_risk_evidence(ledger, writer, info, models, *, verdict_override=None, 
                             {"type": "receipt", "status": "completed", "exit_code": 0, **common, **receipt_fields}])
     if any(ev.get("type") == "submit" and ev.get("node") == writer for ev in ledger.read_events()):
         ledger.append({"type": "claim", "node": writer, "attempt": 1, "fence": 1})
-    complete(writer, writer_model, "openai", commit=info["tip"])
+    complete(writer, writer_model, "openai", node_type="implement", commit=info["tip"])
     for i, (model, family) in enumerate(models):
         nid = f"review-{i}"
-        role = ("blind_primary", secondary_role)[i]
+        role = secondary_role if i else "blind_primary"
         ledger.append_many([
             {"type": "handover", "node": nid, "node_type": "review", "repo": repo, "risk": risk,
              "graph": json.dumps({"item_ref": nid, "kind": "review", "review_role": role})},
@@ -109,10 +109,10 @@ def _high_risk_evidence(ledger, writer, info, models, *, verdict_override=None, 
         path = Path(exec_local.verdict_path_for(ledger.state_dir, nid, nid, 1))
         path.parent.mkdir(parents=True, exist_ok=True)
         verdict = {"repo": repo, "base": info["base"], "tip": info["tip"], "diff_sha256": review_diff or info["diff_sha"], "verdict": "approve"}
-        if i and verdict_override:
+        if i == len(models) - 1 and verdict_override:
             verdict.update(verdict_override)
         path.write_text(json.dumps(verdict))
-        complete(nid, model, family, report_path=os.path.relpath(path, ledger.state_dir))
+        complete(nid, model, family, node_type="review", report_path=os.path.relpath(path, ledger.state_dir))
 
 
 _ANTHROPIC = ("claude-sonnet-4-6", "anthropic")
@@ -514,6 +514,105 @@ class OpenRemotePRTests(unittest.TestCase):
         return accept.open_remote_pr(ledger=self.ledger, node="n-impl", repo="owner/demo-repo", branch=self.info["branch"], base_branch="main",
                                      base_sha=self.info["base"], tip_sha=self.info["tip"], title="t", body_file=self.body,
                                      push_url=self.info["bare_url"], runner=self._runner(head_oid or self.info["tip"]))
+
+    def _accept_reviewed_writer(self, *, extra_reject=False):
+        harness = _CloudReviewHarness(self.root / "env", push_url=self.info["bare_url"], reg_repo=self.info["reg_repo"])
+        self.ledger = Ledger(str(harness.env.state_dir))
+        models = [_ANTHROPIC, _GOOGLE]
+        if extra_reject:
+            models.append(("grok-4", "xai"))
+        _high_risk_evidence(self.ledger, "n-impl", self.info, models,
+                            verdict_override={"verdict": "reject"} if extra_reject else None)
+        result = exec_local.accept_remote_writer(
+            state_dir=self.ledger.state_dir, config_dir=harness.env.config_dir, repo_key="owner/demo-repo",
+            branch=self.info["branch"], expected_base=self.info["base"], tip_sha=self.info["tip"],
+            allowed_files=["app.txt"], verify_commands=[_py("pass")], timeout_s=30.0, ledger=self.ledger, node="n-impl")
+        self.assertTrue(result.accepted, result.decision)
+        events = self.ledger.read_events()
+        self.assertEqual(events[-1]["reason"], "remote_accept_ok")
+        reports = {e["node"]: e["report_path"] for e in events if e["type"] == "receipt" and e["node_type"] == "review"}
+        return ship.Task(7, self.info["tip"], self.info["base"], "high", ["app.txt"], self.ledger.state_dir,
+                         [reports["review-0"], reports["review-1"]])
+
+    def test_remote_review_accepts_are_bound_and_precede_pr_opened(self):
+        task = self._accept_reviewed_writer()
+        self.assertTrue(self._open().ok)
+        events = self.ledger.read_events()
+        self.assertEqual(events[-1]["type"], "pr_opened")
+        reviews = [e for e in events[:-1] if e["type"] == "accept" and e["node_type"] == "review"]
+        self.assertCountEqual([e["node"] for e in reviews], ["review-0", "review-1"])
+        store = Path(task.engine_state_dir) / "evidence" / "accepted_reviews"
+        self.assertEqual(len(list(store.glob("*.json"))), 2)
+        for i, (model, family) in enumerate((_ANTHROPIC, _GOOGLE)):
+            node = f"review-{i}"
+            verdict = json.loads((Path(task.engine_state_dir) / task.verdicts[i]).read_text())
+            digest = accept._canonical_sha256(verdict)
+            audit, audit_sha, error, _ = accept._load_trusted_audit_record(self.ledger, node)
+            self.assertIsNone(error)
+            self.assertEqual(audit["commands"][0]["stdout"], accept.compute_diff_sha256(
+                self.root / "seed", task.base_sha, task.head)[1])
+            record, error, _ = accept._load_accepted_review_record(self.ledger, node)
+            self.assertIsNone(error)
+            self.assertEqual(record, dict(node=node, session=f"ctx_{node}", repo=verdict["repo"], base=task.base_sha,
+                                          tip=task.head, diff_sha256=self.info["diff_sha"], verdict=verdict,
+                                          verdict_sha256=digest, audit_sha256=audit_sha, served_family=family, served_model=model))
+            self.assertTrue(accept._has_bound_reviewer_intake_proof(
+                events[:-1], review_node=node, repo=verdict["repo"], base_sha=task.base_sha, tip_sha=task.head,
+                diff_sha256=self.info["diff_sha"], verdict_sha256=digest, served_family=family, served_model=model))
+
+    def test_ship_coverage_uses_remote_review_verdict_paths(self):
+        task = self._accept_reviewed_writer()
+        self.assertTrue(self._open().ok)
+        diff = self.info["diff_sha"]
+        self.assertEqual(ship.coverage("owner/demo-repo", task, diff), [
+            f"family={family} range={task.base_sha}..{task.head} diff={diff} verdict={path} model={model}"
+            for (model, family), path in zip((_ANTHROPIC, _GOOGLE), task.verdicts)])
+
+    def test_remote_review_rejection_gets_no_record_or_accept(self):
+        self._accept_reviewed_writer(extra_reject=True)
+        self.assertTrue(self._open().ok)
+        reviews = [e["node"] for e in self.ledger.read_events() if e["type"] == "accept" and e["node_type"] == "review"]
+        self.assertCountEqual(reviews, ["review-0", "review-1"])
+        self.assertFalse(accept._store_file_path(self.ledger, "accepted_reviews", "review-2").exists())
+
+    def test_remote_review_resume_preserves_records_and_events(self):
+        self._accept_reviewed_writer()
+        self.assertTrue(self._open().ok)
+        events = self.ledger.read_events()
+        paths = [accept._store_file_path(self.ledger, "accepted_reviews", node) for node in ("review-0", "review-1")]
+        for path in paths:
+            os.utime(path, (1, 1))
+        self.assertEqual(self._open().reason, PR_RERUN_REASON)
+        self.assertEqual(self.ledger.read_events(), events)
+        self.assertEqual([path.stat().st_mtime for path in paths], [1, 1])
+
+    def test_remote_review_retry_after_ledger_failure_reuses_stored_evidence(self):
+        task = self._accept_reviewed_writer()
+        before = self.ledger.read_events()
+        with mock.patch.object(self.ledger, "append_many", side_effect=OSError):
+            self.assertEqual(self._open().reason, "ledger_write_failed")
+        self.assertEqual(self.ledger.read_events(), before)
+        paths = list((Path(task.engine_state_dir) / "evidence").glob("*/*.json"))
+        self.assertEqual(len(paths), 4)
+        for path in paths:
+            os.utime(path, (1, 1))
+        self.assertTrue(self._open().ok)
+        self.assertTrue(all(path.stat().st_mtime == 1 for path in paths))
+        new_events = self.ledger.read_events()[len(before):]
+        self.assertEqual([(e["type"], e["node"]) for e in new_events], [
+            ("accept", "review-0"), ("accept", "review-1"), ("pr_opened", "n-impl")])
+        self.assertEqual(len(ship.coverage("owner/demo-repo", task, self.info["diff_sha"])), 2)
+
+    def test_ship_refuses_remote_record_with_another_verdict_digest(self):
+        task = self._accept_reviewed_writer()
+        self.assertTrue(self._open().ok)
+        path = accept._store_file_path(self.ledger, "accepted_reviews", "review-0")
+        record = json.loads(path.read_text())
+        record["verdict"]["verdict"] = "pass"
+        record["verdict_sha256"] = accept._canonical_sha256(record["verdict"])
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ship.Refused, "^review_proof_mismatch$"):
+            ship.coverage("owner/demo-repo", task, self.info["diff_sha"])
 
     def test_high_risk_open_pr_rechecks_even_with_existing_accept(self):
         for case, models, options, reason in _HIGH_RISK_CASES:

@@ -95,7 +95,16 @@ def _review_diff_error(ledger, scheduler, lineage, *, node, repo, base, tip, dif
         return "diff_sha_mismatch"
     return None
 
-def remote_high_risk_review_proof(ledger, events, *, node, repo, base, tip, diff):
+@dataclass(frozen=True)
+class _RemoteReview:
+    node: str
+    verdict: Dict[str, str]
+    submit: Mapping[str, Any]
+    receipt: Mapping[str, Any]
+    route_model: Optional[str]
+
+
+def _proving_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
     """Verify the same review evidence at remote acceptance and before PR creation.
 
     For every risk tier the accepted diff_sha256 must equal the digest the bound review reports.
@@ -137,15 +146,23 @@ def remote_high_risk_review_proof(ledger, events, *, node, repo, base, tip, diff
         if verdict["verdict"].lower() in PASSING_VERDICTS:
             passing_nodes += 1
             if family != writer_family:
-                proof.setdefault(family, review)
+                proof.setdefault(family, _RemoteReview(review, verdict, state["submit"], receipt, state.get("route_model")))
     if passing_nodes < 2:
         return {}, "insufficient_high_risk_reviews"
     if len(proof) < 2:
         return {}, "duplicate_reviewer_family"
     if diff_err := _review_diff_error(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip, diff=diff):
         return {}, diff_err
+    return proof, None
+
+
+def remote_high_risk_review_proof(ledger, events, *, node, repo, base, tip, diff):
+    """Return only the public node and family lists for the remote writer decision."""
+    proof, error = _proving_remote_reviews(ledger, events, node=node, repo=repo, base=base, tip=tip, diff=diff)
+    if not proof:
+        return {}, error
     families = sorted(proof)
-    return {"review_nodes": [proof[family] for family in families], "review_families": families}, None
+    return {"review_nodes": [proof[family].node for family in families], "review_families": families}, None
 
 @dataclass(frozen=True)
 
