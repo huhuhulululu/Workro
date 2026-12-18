@@ -15,10 +15,9 @@ ints, so rendering never raises. Exceptions raised out of this module are
 is never placed in argv, the environment, a return value or an exception.
 
 A key shorter than :data:`MIN_KEY_BYTES` is refused before scanning
-(``key_too_short``); the key's content is otherwise irrelevant. Whenever the
-key bytes occur in the repr, str or audit text of a result, those renderings
-are the constant :data:`WITHHELD_RENDERING` instead, which is shorter than any
-accepted key and so can never contain one.
+(``key_too_short``) without inspecting its bytes for rendering. Whenever an
+accepted key occurs in the repr, str or audit text of a result, those render
+as :data:`WITHHELD_RENDERING` instead, shorter than any accepted key.
 
 Every path (key file and targets) is resolved one component at a time from
 directory descriptors with ``O_NOFOLLOW``; a symlink in any component is
@@ -61,8 +60,6 @@ RESULT_FIELDS: Tuple[str, ...] = ("status", "hit_count", "file_count", "error_cl
 WITHHELD_RENDERING: str = "KeyScanResult(withheld)"
 
 _OWNER_RW_MASK: int = 0o600
-# bytes.strip() whitespace set, applied to the key file contents.
-_KEY_WHITESPACE = frozenset(b" \t\n\r\x0b\x0c")
 
 
 class ErrorClass(str, enum.Enum):
@@ -576,14 +573,14 @@ def _read_key_fd(fd: int) -> Tuple[Optional[bytearray], Optional[ErrorClass]]:
     try:
         if total > MAX_KEY_BYTES:
             return None, ErrorClass.KEY_FILE_TOO_LARGE
-        start, end = 0, total
-        while start < end and buf[start] in _KEY_WHITESPACE:
-            start += 1
-        while end > start and buf[end - 1] in _KEY_WHITESPACE:
+        end = total
+        if end > 0 and buf[end - 1] == ord("\n"):
             end -= 1
-        if start == end:
+            if end > 0 and buf[end - 1] == ord("\r"):
+                end -= 1
+        if end == 0:
             return None, ErrorClass.KEY_FILE_EMPTY
-        return bytearray(buf[start:end]), None
+        return bytearray(buf[:end]), None
     finally:
         _wipe(buf)
 
@@ -900,7 +897,7 @@ def _scan(key_file: PathLikeStr, paths: Iterable[PathLikeStr]) -> KeyScanResult:
     if key_bytes is None:
         result = _error_result(key_err or ErrorClass.KEY_FILE_INVALID)
         if key_err is ErrorClass.KEY_FILE_EMPTY:
-            # The key file holds nothing but whitespace: there is no key.
+            # The key file holds no key bytes: there is no key.
             return result
         # The key was not read (or not fully), so its bytes cannot be checked
         # against the rendering: withhold it unconditionally.
@@ -908,16 +905,15 @@ def _scan(key_file: PathLikeStr, paths: Iterable[PathLikeStr]) -> KeyScanResult:
 
     try:
         if len(key_bytes) < MIN_KEY_BYTES:
-            result = _error_result(ErrorClass.KEY_TOO_SHORT)
+            return _error_result(ErrorClass.KEY_TOO_SHORT)
+        target_paths = _coerce_scan_paths(paths)
+        if target_paths is None:
+            result = _error_result(ErrorClass.INVALID_PATHS)
         else:
-            target_paths = _coerce_scan_paths(paths)
-            if target_paths is None:
-                result = _error_result(ErrorClass.INVALID_PATHS)
-            else:
-                tally = _Tally()
-                for raw_target in target_paths:
-                    _scan_target(raw_target, key_bytes, tally)
-                result = tally.result()
+            tally = _Tally()
+            for raw_target in target_paths:
+                _scan_target(raw_target, key_bytes, tally)
+            result = tally.result()
         return _withhold_if_rendered(result, key_bytes)
     finally:
         _wipe(key_bytes)
@@ -939,12 +935,12 @@ def scan_for_key(
     does a regular file whose contents hold it; each entry counts once.
 
     A key shorter than :data:`MIN_KEY_BYTES` gives an ``error`` result with
-    ``ErrorClass.KEY_TOO_SHORT`` before any target is scanned; its content is
-    otherwise irrelevant. When the key bytes occur in the repr, str or audit
-    text of the result, all three render as :data:`WITHHELD_RENDERING`; the
-    fields stay correct. Results for key files refused before their key was
-    read, and internal errors, are always withheld. This function never
-    raises.
+    ``ErrorClass.KEY_TOO_SHORT`` before any target is scanned, rendered
+    without reading the key bytes. When an accepted key occurs in the repr,
+    str or audit text of a result, all three render as
+    :data:`WITHHELD_RENDERING`; the fields stay correct. Results for key files
+    refused before their key was read, and internal errors, are always
+    withheld. This function never raises.
     """
     try:
         return _scan(key_file, paths)
