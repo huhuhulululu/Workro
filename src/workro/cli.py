@@ -858,14 +858,23 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
     )
     if sub_ev is None:
         return 1, {"released": False, "reason": "submission_live"}
-    stopped, _ = workro_dispatch.exec_local.verify_orca_worker_stopped(
-        sub_ev,
-        resolved_placement=entry.get("resolved_placement"),
-        runner=workro_dispatch.adapt_command_runner(runner),
-        config_dir=config_dir,
-    )
-    if not stopped:
-        return 1, {"released": False, "reason": "submission_live"}
+    placement = entry.get("resolved_placement")
+    command_runner = workro_dispatch.adapt_command_runner(runner)
+    if placement == "agy_cloud" or sub_ev.get("placement") == "agy_cloud":
+        if placement != "agy_cloud" or sub_ev.get("placement") != placement or sub_ev.get("agent") != "agy":
+            return 1, {"released": False, "reason": "invalid_remote_submit"}
+        stopped, proof = workro_dispatch.exec_local.verify_agy_cloud_terminal_stopped(
+            sub_ev, state_dir=ledger.state_dir, task_id=task_id, runner=command_runner, config_dir=config_dir,
+        )
+        if not stopped:
+            return 1, {"released": False, "reason": proof}
+    else:
+        stopped, _ = workro_dispatch.exec_local.verify_orca_worker_stopped(
+            sub_ev, resolved_placement=placement, runner=command_runner, config_dir=config_dir,
+        )
+        if not stopped:
+            return 1, {"released": False, "reason": "submission_live"}
+        proof = "orca_worker_show"
     if not reason_text:
         return 2, {"released": False, "reason": "release_reason_required"}
     ts = datetime.now(timezone.utc).timestamp()
@@ -879,7 +888,7 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
     base_fields["sample_ref"] = sub_ev["sample_ref"]
     ledger.append_many([
         {**base_fields, "type": "receipt", "state": "failed", "status": "failed", "reason": "operator_stopped", "exit_code": 1, "timestamp": ts},
-        {**base_fields, "type": "worker_release", "state": "stopped_and_released", "status": "stopped_and_released", "reason": reason_text, "timestamp": ts},
+        {**base_fields, "type": "worker_release", "state": "stopped_and_released", "status": "stopped_and_released", "reason": reason_text, "command": f"proof:{proof}", "timestamp": ts},
         {**base_fields, "type": "release", "status": "attempt_failed", "reason": reason_text, "timestamp": ts},
     ])
     return 0, {"released": True, "node": node_id, "dispatch_id": sub_ev["sample_ref"], "reason": "operator_stopped"}

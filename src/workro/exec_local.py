@@ -352,6 +352,81 @@ def _execute_local_locked(
 
 
 
+def verify_agy_cloud_terminal_stopped(submit_event, *, state_dir, task_id, runner=None, config_dir=None):
+    """Check the bound Agy terminal on its dispatch host and return a proof or refusal reason."""
+    from workro import accept, remote_dispatch
+
+    terminal = submit_event.get("sample_ref")
+    if not host_reservations.is_valid_terminal_handle(terminal) or _contains_sensitive_ledger_value(terminal):
+        return False, "invalid_remote_terminal"
+    cfg, error = remote_dispatch.load_remote_config(
+        config_dir=config_dir, lane=submit_event.get("lane"), repo=submit_event.get("repo"), require_worktree=False,
+    )
+    if error or cfg is None:
+        return False, error or "invalid_exec_config"
+    host = cfg["host"]
+    binding = submit_event.get("reason")
+    if not isinstance(binding, str) or not binding:
+        return False, "missing_remote_host_binding"
+    if binding.removesuffix(":attempt_task") != remote_dispatch._host_binding(host):
+        return False, "remote_host_changed"
+
+    rc, stdout, _, error = remote_dispatch._run_on_dispatch_host(
+        host, ["orca", "terminal", "show", "--terminal", terminal, "--json"], 15.0, runner,
+    )
+    doc, _ = accept._loads_json_strict(stdout)
+    unreadable = "remote_terminal_status_unreadable"
+    if error or doc is None:
+        return False, unreadable
+    if rc == 0 and doc.get("ok") is True and "error" not in doc:
+        result = doc.get("result")
+        observed = result.get("terminal") if isinstance(result, dict) else None
+        if not isinstance(observed, dict) or observed.get("handle") != terminal:
+            return False, unreadable
+        if observed.get("connected") is True or observed.get("writable") is True or observed.get("verdict") == "live":
+            return False, "remote_terminal_live"
+        cause = observed.get("exitCause")
+        # A disconnected terminal alone can reflect a failed transport or an unconfirmed stop.
+        if (observed.get("connected") is False and observed.get("writable") is False
+                and observed.get("verdict") in (None, "exited") and isinstance(cause, dict)
+                and cause.get("kind") in ("exited", "signaled", "operator_close")):
+            return True, "remote_terminal_closed"
+        return False, "remote_terminal_stop_unconfirmed"
+
+    failure = doc.get("error")
+    if (rc not in (0, 1) or "result" in doc or doc.get("ok") is not False
+            or not isinstance(failure, dict) or failure.get("code") != "terminal_handle_stale"):
+        return False, unreadable
+
+    # Orca can issue a replacement handle after a restart. Require a complete,
+    # empty inventory of the attempt's dedicated worktree in addition to the stale reply.
+    _, record = remote_dispatch._load_remote_worktree_record(
+        state_dir, task_id, submit_event["node"], submit_event["attempt"],
+    )
+    worktree = record.get("worktree") if record else None
+    if (not record or "host" not in record or record["host"] != host
+            or record.get("branch") != submit_event.get("branch")
+            or not remote_dispatch._valid_tok(worktree)
+            or not orca_probe.is_valid_repo_selector(worktree.split("::", 1)[0])
+            or "::" not in worktree or not orca_probe.parse_workspace_path(worktree)):
+        return False, "remote_terminal_stop_unconfirmed"
+    rc, stdout, _, error = remote_dispatch._run_on_dispatch_host(
+        host, ["orca", "terminal", "list", "--worktree", worktree, "--limit", "1", "--json"], 15.0, runner,
+    )
+    inventory, _ = accept._loads_json_strict(stdout)
+    if error or rc != 0 or not inventory or inventory.get("ok") is not True or "error" in inventory:
+        return False, unreadable
+    result = inventory.get("result")
+    scope = result.get("hostScope") if isinstance(result, dict) else None
+    if (isinstance(result, dict) and result.get("terminals") == []
+            and _is_strict_int(result.get("totalCount")) and result["totalCount"] == 0
+            and result.get("truncated") is False and isinstance(scope, dict)
+            and isinstance(scope.get("hostIds"), list) and len(scope["hostIds"]) == 1
+            and _is_canonical_str(scope["hostIds"][0]) and scope.get("omittedHostIds") == []):
+        return True, "remote_terminal_absent"
+    return False, "remote_terminal_stop_unconfirmed"
+
+
 def timed_out_worker_start(events, node_id, task_id, state):
     """Find the local worker-start timeout bound to the node's current scheduler claim."""
     from workro import dispatch as dispatch_module
