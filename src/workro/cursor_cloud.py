@@ -511,7 +511,7 @@ def _claude_session_status(state_dir: str, dispatch_id: Optional[str]) -> Option
         return None
     status = doc.get("status")
     return status if isinstance(status, str) and status in _CLAUDE_SESSION_TERMINAL else None
-def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, stale_shas: Sequence[str], state_dir: str, git_runner, timeout_s: float, poll_s: float, repo_roots: Sequence[str], mono: Callable[[], float], slp: Callable[[float], None], *, push_credential=None, session_phase: Optional[Callable[[], Optional[str]]] = None, clean_stop_absent: bool = False) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, stale_shas: Sequence[str], state_dir: str, git_runner, timeout_s: float, poll_s: float, repo_roots: Sequence[str], mono: Callable[[], float], slp: Callable[[float], None], *, push_credential=None, session_phase: Optional[Callable[[], Optional[str]]] = None, clean_stop_absent: bool = False, had_pre_head: bool = False) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Poll expected branch and claude/* branches; adopt the unique commit whose UUID trailer matches this attempt.
 
     A running session receipt blocks the lock so a later push in the same session is not review_tip_mismatch.
@@ -537,6 +537,7 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
                 continue
             candidates.append((cand_br, cand_sha))
         matched: List[Tuple[str, str]] = []
+        pending_inspection = False
         for cand_br, cand_sha in candidates:
             key = (cand_br, cand_sha)
             if key not in trailer_cache:
@@ -545,6 +546,7 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
                 if insp_err is None:
                     trailer_cache[key] = is_match
                 else:
+                    pending_inspection = True
                     continue
             if trailer_cache.get(key):
                 matched.append(key)
@@ -561,10 +563,10 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
         else:
             prev_matched = None
             rem = deadline - mono()
-        if len(matched) == 0 and phase == "ended":
+        if len(matched) == 0 and phase == "ended" and not pending_inspection:
             if sha is not None and sha in stale_set:
                 return br, sha, "claude_cloud_no_delivery"
-            if clean_stop_absent and sha is None:
+            if sha is None and (clean_stop_absent or had_pre_head):
                 return br, None, "claude_cloud_no_delivery"
         if rem <= 0: return None, None, None
         slp(min(poll_s, rem))
@@ -1035,12 +1037,14 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
             push_credential=lcfg.push_credential,
             session_phase=lambda: _claude_session_phase(state_dir, execution.dispatch_id),
             clean_stop_absent=(raw_pre == "pre_head:absent"),
+            had_pre_head=(pre_sha is not None),
         )
         clean_stop = False
         clean_stop_branch_sha: Optional[str] = None
         fail_reason: Optional[str] = None
         if poll_err == "claude_cloud_no_delivery":
             clean_stop, clean_stop_branch_sha, poll_err = True, commit_sha, None
+            commit_sha = None
         elif poll_err == "claude_cloud_ambiguous_branch":
             fail_reason, commit_sha = poll_err, None
         elif poll_err:

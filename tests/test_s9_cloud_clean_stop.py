@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional
 from tests import test_claude_cloud as cc
 from tests._helpers_cli_run import any_stages, git_identity_env, readings_without_valid, write_exec as _write_exec
 from tests.test_workro_run import FAKE_CAPACITY_SCRIPT, FAKE_ORCA_TEMPLATE, PROJ_ID, REPO_KEY, SRC_DIR, _init_git_repo
-from workro import cursor_cloud, exec_local, orca_probe
+from workro import cursor_cloud, exec_local, orca_probe, remote_dispatch
 from workro.ledger import Ledger
 from workro.policy import policy_digest
 
@@ -340,6 +340,19 @@ class S9CloudCleanStopAdapterTests(cc.ClaudeCloudAdapterTests):
 
     return runner
 
+  def _workro_branch(self, task_id: str, attempt_id: int = 1) -> str:
+    return f"workro/{remote_dispatch._cloud_task(task_id, attempt_id)}"
+
+  def _seed_branch_at_base(self, task_id: str, attempt_id: int = 1) -> str:
+    import subprocess
+
+    branch = self._workro_branch(task_id, attempt_id)
+    subprocess.run(
+      ["git", "-C", str(self.bare_remote), "update-ref", f"refs/heads/{branch}", self.base_sha],
+      check=True,
+    )
+    return branch
+
   def _dispatch(self, name: str) -> tuple[Ledger, exec_local.ExecutionResult, Dict[str, Any]]:
     captured: List[Dict[str, Any]] = []
     ledger = Ledger(str(self.root / f"state_{name}"))
@@ -427,6 +440,95 @@ class S9CloudCleanStopAdapterTests(cc.ClaudeCloudAdapterTests):
     )
     self.assertLessEqual(len(sleeps), 1)
     self.assertEqual([ev["type"] for ev in after], ["receipt"])
+    self.assertEqual(after[0]["status"], "completed")
+
+  def test_terminal_session_with_stale_head_branch_is_no_delivery_not_stale_head(self) -> None:
+    """Terminal session and workro branch still at base_sha -> no_delivery naming session and branch sha."""
+    name = "c1b-stale-tip"
+    self._seed_branch_at_base(name)
+    ledger, res, spec = self._dispatch(name)
+    branch = spec["branch_out"]
+
+    def runner(cmd, cwd=None, env=None, timeout=None):
+      argv = [str(part) for part in cmd]
+      if "ls-remote" in argv:
+        ref = argv[-1]
+        if ref == f"refs/heads/{branch}":
+          return exec_local.CommandResult(0, f"{self.base_sha}\t{ref}\n", "")
+        if ref.startswith("refs/heads/claude/"):
+          return exec_local.CommandResult(0, "", "")
+        return exec_local.CommandResult(0, "", "")
+      if "init" in argv or "fetch" in argv:
+        return exec_local.CommandResult(0, "", "")
+      return exec_local.CommandResult(1, "", f"unexpected git: {argv}")
+
+    self._write_session(ledger.state_dir, res.dispatch_id, "finished")
+    cres, sleeps, after = self._collect(ledger, res, runner, timeout_s=12.0, poll_s=3.0)
+    self.assertEqual(sleeps, [])
+    self.assertEqual(cres.outcome, "failed")
+    self.assertTrue(str(cres.reason).startswith("claude_cloud_no_delivery:"))
+    self.assertIn(f"branch_sha={self.base_sha}", cres.reason)
+    self.assertNotEqual(cres.reason, "cursor_stale_head")
+    self.assertEqual(after[0]["reason"], cres.reason)
+
+  def test_terminal_session_with_absent_branch_after_pre_head_collects_immediately(self) -> None:
+    """Terminal session and absent branch after pre_head:<base> -> no_delivery without waiting for timeout."""
+    import subprocess
+
+    name = "c1c-del-br"
+    self._seed_branch_at_base(name)
+    ledger, res, _spec = self._dispatch(name)
+    subprocess.run(
+      ["git", "-C", str(self.bare_remote), "update-ref", "-d", f"refs/heads/{res.branch}"],
+      check=True,
+    )
+
+    def runner(cmd, cwd=None, env=None, timeout=None):
+      argv = [str(part) for part in cmd]
+      if "ls-remote" in argv:
+        return exec_local.CommandResult(0, "", "")
+      if "init" in argv or "fetch" in argv:
+        return exec_local.CommandResult(0, "", "")
+      return exec_local.CommandResult(1, "", f"unexpected git: {argv}")
+
+    self._write_session(ledger.state_dir, res.dispatch_id, "ended")
+    cres, sleeps, after = self._collect(
+      ledger, res, runner, timeout_s=12.0, poll_s=3.0,
+    )
+    self.assertEqual(sleeps, [])
+    self.assertEqual(cres.outcome, "failed")
+    self.assertEqual(cres.reason, "claude_cloud_no_delivery:session=ended:branch_sha=absent")
+    self.assertNotEqual(after[0].get("reason"), "claude_cloud_collect_timeout")
+
+  def test_terminal_session_retries_transient_fetch_before_no_delivery(self) -> None:
+    """Terminal session with matching claude/* push retries trailer fetch errors instead of no_delivery."""
+    ledger, res, spec = self._dispatch("c3-transient-fetch")
+    fetch_count = [0]
+
+    def runner(cmd, cwd=None, env=None, timeout=None):
+      argv = [str(part) for part in cmd]
+      if "ls-remote" in argv:
+        ref = argv[-1]
+        if ref == f"refs/heads/{spec['branch_out']}":
+          return exec_local.CommandResult(0, "", "")
+        if ref in ("refs/heads/claude/*", "refs/heads/claude/worker-1"):
+          return exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/claude/worker-1\n", "")
+        return exec_local.CommandResult(0, "", "")
+      if "fetch" in argv:
+        fetch_count[0] += 1
+        if fetch_count[0] == 1:
+          return exec_local.CommandResult(128, "", "fatal: transient")
+        return exec_local.CommandResult(0, "", "")
+      inner = self._session_git(
+        branch=spec["branch_out"], trailer=spec["attempt_uuid"], current={"sha": _SHA_A},
+      )
+      return inner(cmd, cwd=cwd, env=env, timeout=timeout)
+
+    self._write_session(ledger.state_dir, res.dispatch_id, "ended")
+    cres, sleeps, after = self._collect(ledger, res, runner, timeout_s=12.0, poll_s=3.0)
+    self.assertGreaterEqual(fetch_count[0], 2)
+    self.assertGreaterEqual(len(sleeps), 1)
+    self.assertEqual((cres.outcome, cres.commit, cres.reason), ("pushed", _SHA_A, "pushed"))
     self.assertEqual(after[0]["status"], "completed")
 
   def test_c3_terminal_with_cloud_ask_still_needs_human(self) -> None:
