@@ -245,34 +245,90 @@ def _denylist_field_hit(text: str, patterns: list) -> int:
     return 0
 
 
+def _git_tree_bytes(*args: str) -> bytes:
+    try:
+        cp = subprocess.run(
+            ["git", "-C", engine, "-c", "core.quotepath=off", *args],
+            env=deploy_gate.clean_git_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        print("merge-pr: cannot scan merge tree for denylist")
+        sys.exit(9)
+    if cp.returncode != 0:
+        print("merge-pr: cannot scan merge tree for denylist")
+        sys.exit(9)
+    return cp.stdout
+
+
 def _tree_file_hits(tree_sha: str, patterns: list) -> int:
     if not patterns:
         return 0
-    try:
-        ls_cp = deploy_gate.run_git(engine, "ls-tree", "-r", "--name-only", tree_sha)
-    except SystemExit:
-        print("merge-pr: cannot scan merge tree for denylist")
-        sys.exit(9)
-    if ls_cp.returncode != 0:
-        print("merge-pr: cannot scan merge tree for denylist")
-        sys.exit(9)
+    ls_raw = _git_tree_bytes("ls-tree", "-r", "-z", tree_sha)
     file_hits = 0
-    for rel in ls_cp.stdout.splitlines():
-        rel = rel.strip()
-        if not rel:
+    for entry in ls_raw.split(b"\0"):
+        if not entry:
             continue
+        tab = entry.rfind(b"\t")
+        if tab < 0:
+            print("merge-pr: cannot scan merge tree for denylist")
+            sys.exit(9)
+        meta = entry[:tab]
+        parts = meta.split()
+        if len(parts) != 3 or parts[1] != b"blob":
+            continue
+        blob_sha = parts[2].decode("ascii")
         try:
-            show_cp = deploy_gate.run_git(engine, "show", f"{tree_sha}:{rel}")
-        except SystemExit:
+            blob_cp = subprocess.run(
+                ["git", "-C", engine, "cat-file", "-p", blob_sha],
+                env=deploy_gate.clean_git_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            print("merge-pr: cannot scan merge tree for denylist")
+            sys.exit(9)
+        if blob_cp.returncode != 0:
+            print("merge-pr: cannot scan merge tree for denylist")
+            sys.exit(9)
+        payload = blob_cp.stdout
+        if b"\x00" in payload:
             continue
-        if show_cp.returncode != 0:
-            continue
-        payload = show_cp.stdout
-        if "\x00" in payload:
-            continue
-        if _denylist_text_hits(payload, patterns) > 0:
+        if _denylist_text_hits(payload.decode("utf-8", errors="replace"), patterns) > 0:
             file_hits += 1
     return file_hits
+
+
+def _pr_commit_messages_for_denylist() -> list:
+    try:
+        rev_cp = deploy_gate.run_git(engine, "rev-list", "--reverse", f"{merge_base}..{head}")
+    except SystemExit:
+        print("merge-pr: cannot read PR commits for denylist")
+        sys.exit(9)
+    if rev_cp.returncode != 0:
+        print("merge-pr: cannot read PR commits for denylist")
+        sys.exit(9)
+    messages = []
+    for line in rev_cp.stdout.splitlines():
+        sha = line.strip()
+        if not deploy_gate.SHA_RE.fullmatch(sha):
+            print("merge-pr: cannot read PR commits for denylist")
+            sys.exit(9)
+        try:
+            log_cp = deploy_gate.run_git(engine, "log", "-1", "--format=%B", sha)
+        except SystemExit:
+            print("merge-pr: cannot read PR commits for denylist")
+            sys.exit(9)
+        if log_cp.returncode != 0:
+            print("merge-pr: cannot read PR commits for denylist")
+            sys.exit(9)
+        messages.append(log_cp.stdout)
+    return messages
 
 
 def _check_denylist_before_merge(gh_bin: str, tree_sha: str) -> None:
@@ -285,26 +341,9 @@ def _check_denylist_before_merge(gh_bin: str, tree_sha: str) -> None:
     body_hits = _denylist_text_hits(pr_body, patterns)
 
     commit_hits = 0
-    try:
-        commits_payload = deploy_gate.gh_api_json(
-            gh_bin,
-            f"repos/{repo}/pulls/{pr_num}/commits",
-            head,
-            f"PR #{pr_num} commits",
-        )
-    except SystemExit:
-        print("merge-pr: cannot read PR commits for denylist")
-        sys.exit(9)
-    if isinstance(commits_payload, list):
-        for item in commits_payload:
-            if not isinstance(item, dict):
-                continue
-            commit_obj = item.get("commit")
-            if not isinstance(commit_obj, dict):
-                continue
-            message = commit_obj.get("message")
-            if isinstance(message, str) and _denylist_field_hit(message, patterns):
-                commit_hits += 1
+    for message in _pr_commit_messages_for_denylist():
+        if _denylist_text_hits(message, patterns) > 0:
+            commit_hits += 1
 
     tree_hits = _tree_file_hits(tree_sha, patterns)
     if title_hits or body_hits or commit_hits or tree_hits:
@@ -820,7 +859,7 @@ if unresolved != 0:
 
 print(f"merge-pr: PR {pr_num} head {head}, threads {total}, unresolved 0")
 
-_check_denylist_before_merge(gh_bin, want)
+_check_denylist_before_merge(gh_bin, first_tree)
 
 
 def _read_squash_commit():
