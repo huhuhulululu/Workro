@@ -101,15 +101,15 @@ class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
         return ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", self.SSH_TARGET,
                 'PATH="$PATH:$HOME/.local/bin" ' + shlex.join(["orca", *args])]
 
-    def _terminal_reply(self, *, connected=False, cause=None, handle=None):
-        terminal = {"handle": handle or self.TERMINAL, "connected": connected, "writable": connected}
-        if cause is not None:
-            terminal["exitCause"] = {"kind": cause}
+    def _terminal_reply(self, *, connected=False, writable=False, verdict=None, handle=None):
+        terminal = {"handle": handle or self.TERMINAL, "connected": connected, "writable": writable}
+        if verdict is not None:
+            terminal["verdict"] = verdict
         return 0, {"ok": True, "result": {"terminal": terminal}}
 
     def test_agy_closed_terminal_releases_and_records_proof_once(self):
         self._open_submit()
-        result, calls = self._verify(self._terminal_reply(cause="operator_close"))
+        result, calls = self._verify(self._terminal_reply(verdict="exited"))
         self._assert_released(result, "remote_terminal_closed")
         self.assertEqual(calls, [self._remote_command("terminal", "show", "--terminal", self.TERMINAL, "--json")])
         before = self.ledger_bytes()
@@ -133,8 +133,16 @@ class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
 
     def test_agy_live_terminal_keeps_seat(self):
         self._open_submit()
-        calls = self._assert_refused([self._terminal_reply(connected=True)], "remote_terminal_live")
+        calls = self._assert_refused(
+            [self._terminal_reply(connected=True, writable=True, verdict="live")], "remote_terminal_live",
+        )
         self.assertEqual(len(calls), 1)
+
+    def test_agy_exited_verdict_with_live_flags_keeps_seat(self):
+        self._open_submit()
+        for flags in ({"connected": True}, {"writable": True}):
+            with self.subTest(**flags):
+                self._assert_refused([self._terminal_reply(verdict="exited", **flags)], "remote_terminal_live")
 
     def test_agy_remote_read_failure_keeps_seat(self):
         self._open_submit()
@@ -143,11 +151,13 @@ class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
 
     def test_agy_mismatched_terminal_cannot_prove_stop(self):
         self._open_submit()
-        self._assert_refused([self._terminal_reply(cause="exited", handle="term_other")], "remote_terminal_status_unreadable")
+        self._assert_refused([self._terminal_reply(verdict="exited", handle="term_other")], "remote_terminal_status_unreadable")
 
     def test_agy_disconnect_without_exit_proof_keeps_seat(self):
         self._open_submit()
-        self._assert_refused([self._terminal_reply(cause="unknown")], "remote_terminal_stop_unconfirmed")
+        for verdict in (None, "unknown"):
+            with self.subTest(verdict=verdict):
+                self._assert_refused([self._terminal_reply(verdict=verdict)], "remote_terminal_stop_unconfirmed")
 
     def test_agy_conflicting_remote_status_keeps_seat(self):
         self._open_submit()
