@@ -588,6 +588,207 @@ class TestVmKeyscan(unittest.TestCase):
         # Module itself must not even bind subprocess.
         self.assertFalse(hasattr(vm_keyscan, "subprocess"))
 
+    # Regression for review finding 1: formatted audit line must never contain
+    # key bytes even when run_id or artifact_classes pass regex validation.
+    def test_format_zero_hit_record_rejects_key_bytes_in_valid_fields(self) -> None:
+        self._write_file(self.scan_root, "clean.txt", b"safe content\n")
+        clean_res = scan_for_key(self.key_file, [self.scan_root])
+        self.assertEqual(clean_res.status, STATUS_CLEAN)
+        self.assertNotIn(self.fake_key, repr(clean_res))
+        self.assertNotIn(self.fake_key, repr(vars(clean_res)))
+
+        # Exact reproducer: valid run_id "run-" + synthetic key must be rejected
+        # without echoing key bytes in exception text.
+        with self.assertRaises(ValueError) as ctx:
+            format_zero_hit_record(f"run-{self.fake_key}", clean_res)
+        self.assertNotIn(self.fake_key, str(ctx.exception))
+        self.assertNotIn(self.fake_key, repr(ctx.exception))
+
+        # Valid artifact_classes entry containing the key must also be rejected.
+        with self.assertRaises(ValueError) as cls_ctx:
+            format_zero_hit_record(
+                "run-safe-001",
+                clean_res,
+                artifact_classes=[self.fake_key],
+            )
+        self.assertNotIn(self.fake_key, str(cls_ctx.exception))
+        self.assertNotIn(self.fake_key, repr(cls_ctx.exception))
+
+        # Key spanning JSON structure of the serialized record must be rejected.
+        json_span_key = 'patch","run_json'
+        json_key_file = self._write_key_file(
+            "json-span.key", json_span_key.encode("utf-8") + b"\n", 0o600
+        )
+        span_res = scan_for_key(json_key_file, [self.scan_root])
+        self.assertEqual(span_res.status, STATUS_CLEAN)
+        with self.assertRaises(ValueError) as span_ctx:
+            format_zero_hit_record("run-safe-002", span_res)
+        self.assertNotIn(json_span_key, str(span_ctx.exception))
+        self.assertNotIn(json_span_key, repr(span_ctx.exception))
+
+        # Hit and post-key-load error results must also guard run_id.
+        hit_dir = os.path.join(self.root, "f1-hit")
+        os.makedirs(hit_dir)
+        self._write_file(hit_dir, "leaked.log", b"k=" + self.fake_key_bytes + b"\n")
+        hit_res = scan_for_key(self.key_file, [hit_dir])
+        self.assertEqual(hit_res.status, STATUS_HIT)
+        with self.assertRaises(ValueError) as hit_ctx:
+            format_zero_hit_record(f"run-{self.fake_key}", hit_res)
+        self.assertNotIn(self.fake_key, str(hit_ctx.exception))
+
+        err_res = scan_for_key(
+            self.key_file, [os.path.join(self.root, "missing-dir")]
+        )
+        self.assertEqual(err_res.status, STATUS_ERROR)
+        with self.assertRaises(ValueError) as err_ctx:
+            format_zero_hit_record(f"run-{self.fake_key}", err_res)
+        self.assertNotIn(self.fake_key, str(err_ctx.exception))
+
+    # Regression for review finding 2: K4 requires scanning without following
+    # symlinks, including string paths like tree/link/. and .. traversals.
+    def test_k4_symlink_dot_and_dotdot_targets_not_followed(self) -> None:
+        self._write_file(
+            self.outside_dir,
+            "outside.log",
+            b"leaked=" + self.fake_key_bytes + b"\n",
+        )
+        os.makedirs(os.path.join(self.outside_dir, "sub"))
+
+        tree = os.path.join(self.root, "k4-tree")
+        os.makedirs(tree)
+        link_path = os.path.join(tree, "link")
+        os.symlink(self.outside_dir, link_path)
+
+        # Scanning tree skips the symlink.
+        tree_res = scan_for_key(self.key_file, [tree])
+        self.assertEqual(tree_res.status, STATUS_CLEAN)
+        self.assertEqual(tree_res.hits, ())
+        self.assertEqual(tree_res.file_count, 0)
+
+        # Exact reproducer and trailing-dot / dotdot variants must NOT follow link.
+        for sym_target in (
+            link_path + "/.",
+            link_path + "/./",
+            link_path + "/./.",
+            link_path + "///.///",
+            link_path + "/..",
+            link_path + "/sub/..",
+            os.path.join(tree, ".", "link", "."),
+        ):
+            res = scan_for_key(self.key_file, [sym_target])
+            self.assertEqual(
+                res.status,
+                STATUS_CLEAN,
+                msg=f"symlink target {sym_target!r} must not be followed",
+            )
+            self.assertEqual(res.hits, ())
+            self.assertEqual(res.file_count, 0)
+            self.assertIsNone(res.error)
+
+        # Directory-forcing suffix on a regular file is an error, not a regular scan.
+        regular_file = self._write_file(tree, "regular.txt", b"clean\n")
+        for bad_reg in (regular_file + "/", regular_file + "/."):
+            bad_res = scan_for_key(self.key_file, [bad_reg])
+            self.assertEqual(bad_res.status, STATUS_ERROR)
+            self.assertEqual(bad_res.error, "walk_error")
+
+        # Key file with trailing /. or symlink/. must also fail closed.
+        key_link = os.path.join(self.key_dir, "key-link")
+        os.symlink(self.key_file, key_link)
+        for bad_key in (self.key_file + "/.", self.key_file + "/", key_link + "/."):
+            kres = scan_for_key(bad_key, [tree])
+            self.assertEqual(kres.status, STATUS_ERROR)
+            self.assertEqual(kres.error, "key_file_not_regular")
+
+    # Regression for review finding 3: K5 requires error for an unreadable
+    # artifact even when a readable file in the same tree contains the key.
+    def test_k5_unreadable_artifact_error_not_masked_by_hit(self) -> None:
+        # Exact reproducer: tree with mode 000 file -> error(unreadable_file),
+        # then add a readable log with the planted fake key and rescan.
+        mixed_dir = os.path.join(self.root, "k5-mixed")
+        os.makedirs(mixed_dir)
+        locked = self._write_file(mixed_dir, "locked.txt", b"clean\n")
+        os.chmod(locked, 0o000)
+        self.addCleanup(self._restore_mode, locked, 0o600)
+
+        before = scan_for_key(self.key_file, [mixed_dir])
+        self.assertEqual(before.status, STATUS_ERROR)
+        self.assertEqual(before.error, "unreadable_file")
+        self.assertEqual(before.hits, ())
+
+        # Add a readable log with the key sorting after locked.txt.
+        self._write_file(
+            mixed_dir,
+            "z-leaked.log",
+            b"token=" + self.fake_key_bytes + b"\n",
+        )
+        after = scan_for_key(self.key_file, [mixed_dir])
+        self.assertEqual(after.status, STATUS_ERROR)
+        self.assertEqual(after.error, "unreadable_file")
+        self.assertEqual(after.file_count, 2)
+        self.assertEqual(after.hits, ("z-leaked.log",))
+        self._assert_no_key_in_outputs(
+            after,
+            format_zero_hit_record("run-k5-mixed-after", after),
+            self.fake_key,
+            self.fake_key_bytes,
+        )
+
+        # Also check reverse alphabetical order (hit before unreadable file).
+        rev_dir = os.path.join(self.root, "k5-mixed-rev")
+        os.makedirs(rev_dir)
+        self._write_file(
+            rev_dir,
+            "00-leaked.log",
+            b"token=" + self.fake_key_bytes + b"\n",
+        )
+        rev_locked = self._write_file(rev_dir, "zz-locked.txt", b"clean\n")
+        os.chmod(rev_locked, 0o000)
+        self.addCleanup(self._restore_mode, rev_locked, 0o600)
+
+        rev_res = scan_for_key(self.key_file, [rev_dir])
+        self.assertEqual(rev_res.status, STATUS_ERROR)
+        self.assertEqual(rev_res.error, "unreadable_file")
+        self.assertEqual(rev_res.file_count, 2)
+        self.assertEqual(rev_res.hits, ("00-leaked.log",))
+
+        # Unreadable file whose OWN filename contains the key must still report
+        # unreadable_file error and redact the hit name.
+        named_locked_dir = os.path.join(self.root, "k5-named-locked")
+        os.makedirs(named_locked_dir)
+        named_locked = self._write_file(
+            named_locked_dir,
+            f"locked-{self.fake_key}.log",
+            b"clean\n",
+        )
+        os.chmod(named_locked, 0o000)
+        self.addCleanup(self._restore_mode, named_locked, 0o600)
+
+        named_res = scan_for_key(self.key_file, [named_locked_dir])
+        self.assertEqual(named_res.status, STATUS_ERROR)
+        self.assertEqual(named_res.error, "unreadable_file")
+        self.assertEqual(named_res.hits, (REDACTED_PATH_PLACEHOLDER,))
+        self._assert_no_key_in_outputs(
+            named_res,
+            format_zero_hit_record("run-k5-named-locked", named_res),
+            self.fake_key,
+            self.fake_key_bytes,
+        )
+
+        # Non-regular FIFO + readable leaked file must also return error.
+        fifo_hit_dir = os.path.join(self.root, "k5-fifo-hit")
+        os.makedirs(fifo_hit_dir)
+        os.mkfifo(os.path.join(fifo_hit_dir, "pipe.fifo"), 0o600)
+        self._write_file(
+            fifo_hit_dir,
+            "leaked.log",
+            b"token=" + self.fake_key_bytes + b"\n",
+        )
+        fifo_hit_res = scan_for_key(self.key_file, [fifo_hit_dir])
+        self.assertEqual(fifo_hit_res.status, STATUS_ERROR)
+        self.assertEqual(fifo_hit_res.error, "non_regular_entry")
+        self.assertEqual(fifo_hit_res.hits, ("leaked.log",))
+
 
 if __name__ == "__main__":
     unittest.main()
