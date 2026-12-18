@@ -15,6 +15,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -1382,6 +1383,24 @@ class TestSlotsRoundThree(unittest.TestCase):
 class TestSlotsRoundFour(unittest.TestCase):
     def _take(self, cfg: Path):
         return take("holder:1", placement="local", lane="lane-a", caps=SlotCaps(total=1), config_dir=cfg)
+
+    def _assert_private_config_under(self, temp_dir: str) -> None:
+        with tempfile.TemporaryDirectory(dir=os.path.realpath(temp_dir)) as td:
+            root = Path(os.path.realpath(td))
+            (root / "cfg").mkdir(mode=0o700)
+            parent = Path(temp_dir) / root.name
+            if parent == root:  # Reproduce the macOS symlink on systems with a real temp root.
+                parent = root / "alias"
+                parent.symlink_to(root, target_is_directory=True)
+            cfg = parent / "cfg"
+            with self._take(cfg) as slot:
+                self.assertEqual(snapshot(config_dir=cfg).keys, frozenset({slot.key}))
+
+    def test_accepts_private_config_under_tmp(self) -> None:
+        self._assert_private_config_under("/tmp")
+
+    def test_accepts_private_config_under_system_temp_dir(self) -> None:
+        self._assert_private_config_under(tempfile.gettempdir())
 
     def _assert_capacity_dir_refused(self, cfg: Path) -> None:
         for operation in ("take", "snapshot"):
