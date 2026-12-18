@@ -271,7 +271,8 @@ def _run_task(a, raw_argv, batch):
                 if lock is not None: lock.acquire()
                 try:
                     decision = rework_writer.writer_decision(decision, base, nid, impl_pl, rewrite, env, cfg_dir, st_cmd,
-                                                            run_json=run_json, capacity_wait=capacity_left, wait_lock=lock)
+                                                            run_json=run_json, capacity_wait=capacity_left, wait_lock=lock, events=evs,
+                                                            step=rework_writer.review_route_step(evs, impl_id, nid) if is_review else f"route {nid}")
                     placement = decision.get("placement")
                     if not isinstance(placement, str) or not placement.strip():
                         fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
@@ -280,7 +281,7 @@ def _run_task(a, raw_argv, batch):
                         accept.publish_writer_for_review(sub, tip, wbase, wt, repo_path, sd, git_cmd, push_url, push_cred, review_time_left, repo=a.repo, data_level=a.data_level, base_branch=a.base_branch)
                     exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
                     reworking = bool(feedback and nid == impl_id)
-                    disp = run_json([*base, "dispatch", nid, "--spec-file", str(sf), *overrides, *(["--agent", "codex", "--model", decision["model"]] if rewrite else [])], pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd, capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=batch_writer, review=is_review, resume=resume_cmd if reworking else None, wait_lock=lock)
+                    disp = run_json([*base, "dispatch", nid, "--spec-file", str(sf), *overrides, *(["--agent", decision["agent"], "--model", decision["model"]] if rewrite else [])], pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd, capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=batch_writer, review=is_review, resume=resume_cmd if reworking else None, wait_lock=lock)
                 finally:
                     if lock is not None: lock.release()
                 # Dispatch atomically checks caps and submits. A capacity refusal lets us read fresh routing state.

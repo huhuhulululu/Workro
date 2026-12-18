@@ -2,7 +2,7 @@
 from pathlib import Path
 import sys
 
-from . import accept_policy, ledger, policy, readings, route
+from . import accept_policy, dispatch, ledger, policy, readings, route
 from .accept_policy import ReviewNeedsHuman
 
 
@@ -10,6 +10,8 @@ _CAPACITY_REASONS = frozenset({"plane_inflight_cap", "lane_inflight_cap", "workr
 _NO_LEGAL_WRITER = frozenset({"no_legal_candidate", "all_lanes_failed", "data_level_local_only"})
 _PLACEMENT_AT_STOP = "stronger_writer_placement"
 _REROUTE_REASON = "implement_placement_changed"
+EXCLUDE_WRITER_FAMILY = "--exclude-writer-family"
+_WRITER_FIELDS = ("family", "model", "effort")
 
 
 class StrongerWriterUnavailable(ReviewNeedsHuman):
@@ -19,6 +21,10 @@ class StrongerWriterUnavailable(ReviewNeedsHuman):
 
 
 class _ReplayWriterStop(ReviewNeedsHuman):
+    pass
+
+
+class _PeerRouteRefused(ReviewNeedsHuman):
     pass
 
 
@@ -90,6 +96,8 @@ def _unavailable(placement, config_dir, detail=None):
 
 
 def check_route_failure(cmd, config_dir, doc, detail):
+    if EXCLUDE_WRITER_FAMILY in cmd:
+        raise _PeerRouteRefused(f"no peer writer available: {detail}")
     if "--codex-rewrite" not in cmd:
         return
     reason = doc.get("reason")
@@ -99,21 +107,75 @@ def check_route_failure(cmd, config_dir, doc, detail):
     raise ReviewNeedsHuman(f"no stronger writer available: {detail}")
 
 
+def _last_rejected_writer(events, node):
+    rejection = dispatch.last_rework(events, node)
+    if rejection is None:
+        return None
+    previous = events[:events.index(rejection)]
+    completed = dispatch.replay_ledger_nodes(previous).get(node, {})
+    submitted, _, _ = dispatch.latest_node(previous, node)
+    if (completed.get("unknown_submitted") or not completed.get("completed_family")
+            or completed.get("completed_fence") != rejection.get("fence")
+            or submitted.get("fence") != rejection.get("fence")
+            or submitted.get("attempt") != rejection.get("attempt")):
+        return None
+    writer = dict(family=completed["completed_family"], model=completed.get("completed_model"),
+                  effort=submitted.get("effort"))
+    return writer if all(isinstance(value, str) and value.strip() for value in writer.values()) else None
+
+
+def peer_route_fields(events, node, result, exclusions):
+    """Describe a peer choice made under the same claim lock as the route event."""
+    rejected = _last_rejected_writer(events, node)
+    if rejected is None or rejected["family"] not in exclusions:
+        return {}
+    return {"step": "peer", "rejected_writer": rejected,
+            "chosen_writer": {field: result[field] for field in _WRITER_FIELDS}}
+
+
+def review_route_step(events, writer, node):
+    route_index, selection = dispatch.latest_route_event(events, writer)
+    submitted, _, _ = dispatch.latest_node(events, writer)
+    if (selection and selection.get("step") == "peer"
+            and selection.get("fence") == submitted.get("fence")):
+        round_number = 1 + sum(event.get("node") == writer and event.get("type") == "reject"
+                               and event.get("reason") == "review_rework" for event in events[:route_index])
+        return f"route {node} (peer round {round_number})"
+    return f"route {node}"
+
+
 def writer_decision(decision, base, node, placement, rewrite, env, config_dir, status_cmd, *,
-                    run_json, capacity_wait, wait_lock):
-    if not decision.get("placement"):
-        cmd = [*base, "route", node]
-        if placement is not None:
-            cmd.extend(("--placement", placement))
-        if rewrite:
-            cmd.append("--codex-rewrite")
-        response = run_json(cmd, env, config_dir, f"route {node}", status_cmd,
+                    run_json, capacity_wait, wait_lock, events, step):
+    cmd = [*base, "route", node]
+    if placement is not None:
+        cmd.extend(("--placement", placement))
+
+    def request(*flags):
+        response = run_json([*cmd, *flags], env, config_dir, step, status_cmd,
                             capacity_wait=capacity_wait(), wait_lock=wait_lock)
-        decision = response.get("decision") or {}
-    if rewrite and (accept_policy.normalize_family(decision.get("family")) != "openai"
-                    or decision.get("agent") != "codex"):
+        return response.get("decision") or {}
+
+    if not rewrite:
+        return decision if decision.get("placement") else request()
+    if decision.get("placement") and decision.get("step") == "peer":
+        return decision
+    try:
+        if not decision.get("placement"):
+            decision = request("--codex-rewrite")
+        if decision.get("family") == "openai" and decision.get("agent") == "codex":
+            return decision
         raise _unavailable(placement, config_dir)
-    return decision
+    except StrongerWriterUnavailable as stronger:
+        try:
+            rejected = _last_rejected_writer(events, node)
+            if rejected is None:
+                raise _PeerRouteRefused("no peer writer available: rejected writer identity unavailable")
+            decision = request(EXCLUDE_WRITER_FAMILY, rejected["family"])
+            if not decision.get("placement") or decision.get("family") == rejected["family"]:
+                raise _PeerRouteRefused("no peer writer available: invalid peer route")
+            return decision
+        except _PeerRouteRefused as peer:
+            raise StrongerWriterUnavailable(f"{stronger}. {peer}", placement) from peer
 
 
 def stop_review(path, state, error, status_cmd, fail):
@@ -137,7 +199,7 @@ def _writer_stop(state):
 
 
 def _changed_placement(state, placement):
-    return _writer_stop(state) and placement is not None and placement != state[_PLACEMENT_AT_STOP]
+    return _writer_stop(state) and placement != state[_PLACEMENT_AT_STOP]
 
 
 def _reroute(path, state, history, writer, placement):
@@ -151,7 +213,7 @@ def _reroute(path, state, history, writer, placement):
             # Store requested constraints separately from a route decision's actual placement.
             event = {"type": "route", "node": writer, "reason": _REROUTE_REASON,
                      "review_round": round_number, "previous_placement": previous or "(unset)",
-                     "new_placement": placement}
+                     "new_placement": placement or "(unset)"}
             last_reroute = next((row for row in reversed(events) if row.get("type") == "route"
                                  and row.get("reason") == _REROUTE_REASON), None)
             # Retry safely if the ledger append succeeded and the state write did not.

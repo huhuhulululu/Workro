@@ -20,7 +20,7 @@ from . import plan_check as workro_plan_check
 from . import route as workro_route
 from .bench_report import render_bench_report
 from . import keyallow
-from . import readings
+from . import readings, rework_writer
 from . import cursor_cloud, orca_remote, remote_dispatch
 from . import vm_adapter
 from . import intake_split
@@ -28,6 +28,7 @@ from .ledger import Ledger, LedgerError
 from .policy import ConfigFileError, read_optional_config_object, resolve_config_dir
 from .route import _valid_family, load_config, parse_repo_policy, parse_run_placement_constraint, route as route_node
 from .model_lineage import infer_family_from_model
+from .types import VALID_FAMILIES
 from .scheduler import HIGH_RISK_REVIEW_ROLES, GraphError, Scheduler, replay_lineage
 from .schema import BOOLEAN, INTEGER, NODE, NODE_DATA, NODE_STAGE, TASK_SIZE, TEXT, validate
 
@@ -751,7 +752,11 @@ def _build_parser():
     sub.add_parser("next")
     _add_args(sub.add_parser("release", parents=[node]), ((("--reason",), {"required": True}), (("--verify-stopped",), {"action": "store_true"})))
     _add_args(sub.add_parser("stop", parents=[node, state_again]), ((("--reason",), {"required": True}), "--config-dir"))
-    _add_args(sub.add_parser("route", parents=[node]), ("--placement", (("--codex-rewrite",), {"action": "store_true"})))
+    _add_args(sub.add_parser("route", parents=[node]), (
+        "--placement", (("--codex-rewrite",), {"action": "store_true"}),
+        ((rework_writer.EXCLUDE_WRITER_FAMILY,), {"action": "append", "choices": sorted(VALID_FAMILIES),
+                                                  "help": "Exclude this writer family for an implement node (repeatable)"}),
+    ))
     _add_args(sub.add_parser("dispatch", parents=[node]), (
         (("--spec-file",), {"required": True}),
         "--base-sha", "--tip-sha", "--diff-sha256", "--branch", "--lane", "--agent", "--account", "--model", "--placement",
@@ -1846,6 +1851,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 scheduler = _scheduler_for(events, ledger, target_handover.get("node"))
                 node = scheduler.nodes.get(args.node_id)
                 if node is None: return _route_excluded("unknown_node")
+                if args.exclude_writer_family and node.get("type") != "implement":
+                    return _route_excluded("writer_family_exclusion_requires_implement")
                 snap = scheduler._replay_locked()
                 state = snap["states"][args.node_id]
                 if not state["active"] or state["done"] or state["unknown_submitted"]: return _route_excluded("node_not_claimed")
@@ -1894,8 +1901,11 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 if route_input.get("type") == "implement" and "owned_files" in node:
                     route_input["owned_files"] = node["owned_files"]
                     if args.codex_rewrite:
-                        from .types import VALID_FAMILIES
                         route_input["excluded_writer_families"] = sorted(VALID_FAMILIES - {"openai"})
+                if args.exclude_writer_family:
+                    route_input["excluded_writer_families"] = sorted(
+                        set(route_input.get("excluded_writer_families", ())) | set(args.exclude_writer_family)
+                    )
                 snapshot = {}
                 if not model_free:
                     gateway_exec = gateway_runner if gateway_runner is not None else runner
@@ -1958,6 +1968,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 review_plan = _review_plan_from_route_result(result)
                 if review_plan is not None: event["review_plan"] = review_plan
                 if isinstance(result.get("excluded"), list): event["excluded"] = result["excluded"]
+                if args.exclude_writer_family:
+                    event.update(rework_writer.peer_route_fields(events, args.node_id, result, args.exclude_writer_family))
                 # A cap-wait poll that reaches the same decision must not append another identical route event.
                 if not _same_route_event(next((ev for ev in reversed(events) if ev.get("node") == args.node_id), None), event):
                     ledger.append(event)

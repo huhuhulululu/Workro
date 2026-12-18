@@ -9,7 +9,7 @@ import re
 import threading
 import time
 import unicodedata
-from .types import valid_launch_model
+from .types import VALID_FAMILIES, valid_launch_model
 
 EVENT_TYPES = frozenset(
     {
@@ -50,6 +50,12 @@ _VERDICT_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _REVIEW_DISPATCH_KEYS = frozenset({"review_nonce", "receipt_sha", "dispatched_agent_id", "review_verdict_file"})
 _REVIEW_RECEIPT_KEYS = frozenset({"review_verdict", "review_findings"})
 _ROUTE_ONLY_KEYS = frozenset({"group", "paid"})
+_WRITER_CHOICE_FIELDS = {"family": ("enum", VALID_FAMILIES), "model": ("str", None), "effort": ("str", None)}
+_PEER_ROUTE_FIELDS = {
+    "step": ("enum", frozenset({"peer"})),
+    "rejected_writer": ("dict", _WRITER_CHOICE_FIELDS),
+    "chosen_writer": ("dict", _WRITER_CHOICE_FIELDS),
+}
 _REROUTE_FIELDS = {
     "review_round": ("pos_int", None),
     "previous_placement": ("str", None),
@@ -483,6 +489,12 @@ def validate_event(event):
         if not _is_finite_number(exp) or exp < 0:
             raise LedgerError("review submit with review_nonce requires finite non-negative expires_at")
     schema = _FIELD_SCHEMAS
+    if _PEER_ROUTE_FIELDS.keys() & event.keys():
+        if event["type"] != "route" or _PEER_ROUTE_FIELDS.keys() - event.keys():
+            raise LedgerError("peer route fields require a route event with both writers")
+        for field in ("rejected_writer", "chosen_writer"):
+            _validate_dict_against_schema(event[field], _WRITER_CHOICE_FIELDS, path_prefix=field, require_all=True)
+        schema = {**schema, **_PEER_ROUTE_FIELDS}
     if event["type"] == "route" and event.get("reason") == "implement_placement_changed":
         if _REROUTE_FIELDS.keys() - event.keys():
             raise LedgerError("re-route requires its review round and both placement constraints")
