@@ -23,6 +23,7 @@ REMOTE_ACCEPT_DECISION_KEYS = (
 REMOTE_VERIFY_OUTPUT_CAP_BYTES = 256 * 1024
 REMOTE_VERIFY_FAILURE_MAX_LINES = 20
 REMOTE_VERIFY_FAILURE_MAX_BYTES = 4096
+REMOTE_VERIFY_FAILURE_TAIL_MAX_BYTES = 16 * 1024
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _VERIFY_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -30,6 +31,7 @@ _VERIFY_FAILURE_LINE_RE = re.compile(r"^(?:---\s+)?(?:FAIL|ERROR|FAILED)(?:\b|:)
 _VERIFY_FAILURE_SECRET_RE = re.compile(
     r"(?i)((?:^|[\s,;(\[{])(?:[A-Za-z0-9_-]*?(?:password|passwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key))\s*[=:]\s*['\"]?)(?!\[REDACTED\])[^\s\"',;)}\]]+"
 )
+_VERIFY_VERDICT_FIELD_RE = re.compile(r'(?i)"verdict"\s*:\s*"(?:[^"\\]|\\.)*"')
 
 # Command-prefix env overrides are allowed as on the local verify path, except keys that redirect HOME,
 # shell startup, the dynamic loader, git, or credentials.
@@ -198,6 +200,18 @@ def _summarize_verify_failure(command_index: int, output: bytes) -> Dict[str, An
     return {"command_index": command_index, "lines": kept}
 
 
+def _verify_failure_tail(output: bytes, capture_limit: int) -> str:
+    text = output.decode("utf-8", "replace")
+    if len(output) == capture_limit:
+        # A partial first line may be missing the key or prefix needed to redact a value.
+        text = text.partition("\n")[2]
+    scrubbed = "\n".join(
+        _VERIFY_VERDICT_FIELD_RE.sub("[REDACTED]", _scrub_verify_failure_line(line))
+        for line in text.split("\n")
+    )
+    return scrubbed.encode("utf-8")[-REMOTE_VERIFY_FAILURE_TAIL_MAX_BYTES:].decode("utf-8", "ignore")
+
+
 def _remote_decision(reason: str, **fields: Any) -> RemoteAcceptResult:
     assert reason in REMOTE_ACCEPT_REASONS
     out = fields.pop("verify_output", b"")
@@ -212,6 +226,7 @@ def run_isolated_capped(
 ) -> Tuple[Optional[int], bool, bytes]:
     """Run untrusted argv in its own process group; return (rc or None on launch failure, timed_out, capped output).
 
+    The capped output is the prefix on success or timeout and the suffix on failure.
     Output is read with non-blocking ``os.read`` in this thread, so a descendant that keeps the pipe open (even
     after ``setsid``) cannot stretch the call past ``timeout_s``: an open pipe at the deadline is a timeout, as with
     ``subprocess.run(timeout=...)`` on the local verify path.
@@ -226,7 +241,7 @@ def run_isolated_capped(
         return None, False, b""
     assert proc.stdout is not None
     deadline = time.monotonic() + max(0.0, timeout_s)
-    buf, timed_out, fd = bytearray(), False, proc.stdout.fileno()
+    buf, tail, timed_out, fd = bytearray(), bytearray(), False, proc.stdout.fileno()
     sel = selectors.DefaultSelector()
     try:
         os.set_blocking(fd, False)
@@ -245,8 +260,10 @@ def run_isolated_capped(
                 continue
             if not chunk:
                 eof = True
-            elif len(buf) < cap_bytes:
-                buf.extend(chunk[: cap_bytes - len(buf)])
+            elif cap_bytes > 0:
+                buf.extend(chunk[:max(0, cap_bytes - len(buf))])
+                tail.extend(chunk[-cap_bytes:])
+                del tail[:-cap_bytes]
         if not timed_out:
             try:
                 proc.wait(timeout=max(0.0, deadline - time.monotonic()))
@@ -262,7 +279,8 @@ def run_isolated_capped(
             proc.wait(timeout=10.0)
         with contextlib.suppress(OSError, ValueError):
             proc.stdout.close()
-    return (None if timed_out else proc.returncode), timed_out, bytes(buf)
+    rc = None if timed_out else proc.returncode
+    return rc, timed_out, bytes(tail if rc else buf)
 
 def guard_remote_snapshot(
     scratch_repo: str,
@@ -362,11 +380,15 @@ def guard_remote_snapshot(
                 **fields,
             )
         cmd_limit = min(rem, eff_verify_timeout_s)
+        remaining_output = max(0, output_cap_bytes - len(out))
+        # Keep enough context to scrub a failed command even after earlier commands fill the aggregate buffer.
+        capture_limit = max(remaining_output, 2 * REMOTE_VERIFY_FAILURE_TAIL_MAX_BYTES)
         t0 = time.monotonic()
         rc, timed_out, chunk = run_isolated_capped(argv, cwd=scratch_repo, env={**env, **env_ov}, timeout_s=cmd_limit,
-                                                   cap_bytes=max(0, output_cap_bytes - len(out)))
+                                                   cap_bytes=capture_limit)
         elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
-        out += chunk
+        retained = chunk[:remaining_output]
+        out += retained
         if timed_out:
             reported_limit = (
                 eff_verify_timeout_s
@@ -390,7 +412,8 @@ def guard_remote_snapshot(
                 verify_commands_run=idx,
                 verify_exit_code=rc,
                 verify_output=out,
-                verify_failure_summary=_summarize_verify_failure(idx, chunk),
+                verify_failure_summary=_summarize_verify_failure(idx, retained),
+                verify_output_tail=_verify_failure_tail(chunk, capture_limit),
                 **fields,
             )
     return _remote_decision("ok", verify_commands_run=len(parsed), verify_exit_code=0, verify_output=out, **fields)
