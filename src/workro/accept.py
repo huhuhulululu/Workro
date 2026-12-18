@@ -267,27 +267,13 @@ def accept_worker_result(
                 return _reject("diff_hash_mismatch", "recomputed review diff_sha256 mismatches intake diff_sha256", family=rres.served_family, model=rres.served_model)
 
             eff_review_rules_digest = _normalize_sha256(rules_digest)
+            binding = dict(node=clean_node, repo=norm_repo, base_sha=norm_base, tip_sha=pinned_tip,
+                           diff_sha256=intake.diff_sha256, verdict_sha256=vsha,
+                           served_family=rres.served_family, served_model=rres.served_model)
             try:
-                ev = _build_whitelisted_event(
-                    "accept",
-                    timestamp=ts,
-                    node=clean_node,
-                    graph=graph,
-                    repo=norm_repo,
-                    node_type="review",
-                    risk=risk,
-                    feature=feature,
-                    sample_ref=f"verdict:{vsha}",
-                    commit=norm_base,
-                    sha=pinned_tip,
-                    diff_sha256=intake.diff_sha256,
-                    status="accepted",
-                    attempt=attempt,
-                    fence=fence,
-                    family=rres.served_family,
-                    model=rres.served_model,
-                    rules_digest=eff_review_rules_digest,
-                    routing=routing,
+                ev = _review_accept_event(
+                    **binding, timestamp=ts, graph=graph, risk=risk, feature=feature,
+                    attempt=attempt, fence=fence, rules_digest=eff_review_rules_digest, routing=routing,
                 )
             except LedgerError as exc:
                 return _reject("invalid_ledger_metadata", str(exc), family=rres.served_family, model=rres.served_model)
@@ -297,18 +283,7 @@ def accept_worker_result(
                 if re_err is not None:
                     return _reject(re_err, re_detail, family=rres.served_family, model=rres.served_model)
                 store_err = _store_accepted_review_record(
-                    ledger,
-                    node=clean_node,
-                    session=rres.session,
-                    repo=norm_repo,
-                    base_sha=norm_base,
-                    tip_sha=pinned_tip,
-                    diff_sha256=intake.diff_sha256,
-                    verdict_doc=vdoc,
-                    verdict_sha256=vsha,
-                    audit_sha256=audit_sha,
-                    served_family=rres.served_family,
-                    served_model=rres.served_model,
+                    ledger, **binding, session=rres.session, verdict_doc=vdoc, audit_sha256=audit_sha,
                 )
                 if store_err is not None:
                     return _reject("store_write_failed", store_err, family=rres.served_family, model=rres.served_model)
