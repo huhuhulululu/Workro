@@ -4840,7 +4840,8 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         # 1b. Handover data_level flips to local_only during preflight git fetch.
         self._set_repo_policy(local_only=False, repo_class="normal")
         ledger_dl = Ledger(str(self.root / "state-h1-dl"))
-        handover: Dict[str, Any] = {"data_level": "normal"}
+        # A dispatched implement handover carries its verify commands (missing ones are refused first).
+        handover: Dict[str, Any] = {"data_level": "normal", "acceptance": ["python3 -m unittest"]}
         dl_calls: List[List[str]] = []
 
         def racing_dl_git(argv, **kwargs):
