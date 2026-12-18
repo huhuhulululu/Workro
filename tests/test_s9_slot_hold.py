@@ -69,6 +69,9 @@ def _workro_main() -> int:
         history = ledger.Ledger(fixture.state)
         route = next(ev for ev in reversed(history.read_events()) if ev["type"] == "route" and ev["node"] == node)
         _write_observation(root, f"dispatch-{node}-{route['lane']}")
+        if mode == "dispatch-result":
+            print((root / "dispatch-result.json").read_text())
+            return 1
         if mode == "invalid-spec" or (mode == "batch-fail" and node == "fixture-1-impl"):
             args[args.index("--spec-file") + 1] = str(root / "missing-spec")
         if mode in ("reroute", "missing-inbox") and route["lane"] == LOCAL_A:
@@ -489,6 +492,30 @@ class SlotHoldTests(TestCase):
         self.assertEqual(self._receipts(), [])
         self.assertEqual(self._keys("driver-exit"), set())
         self.assertNotIn("slot ended with the driver", stderr)
+
+    def _assert_dispatch_result_keeps_slot(self, **fields):
+        result = {"dispatch_outcome": "refused", "reason": "fixture_dispatch_result", **fields}
+        (self.root / "dispatch-result.json").write_text(json.dumps(result))
+        with self._start_driver("dispatch-result") as (proc, err):
+            self._result(proc, err, result["reason"])
+        key = self._claim_key()
+        self.assertEqual(self._keys("before-dispatch"), {key})
+        self.assertEqual(self._receipts(), [])
+        self.assertEqual(self._keys("driver-exit"), {key})
+        self.assertEqual(self._snapshot(), set())
+
+    def test_unknown_submission_result_keeps_slot(self):
+        for field, value in (("status", "unknown_submitted"), ("terminal_reason", "submission_unknown")):
+            with self.subTest(field=field):
+                self._assert_dispatch_result_keeps_slot(dispatched=False, **{field: value})
+
+    def test_dispatch_id_result_keeps_slot(self):
+        for fields in ({"dispatched": False}, {"dispatched": True}, {}):
+            with self.subTest(fields=fields):
+                self._assert_dispatch_result_keeps_slot(dispatch_id=self.fixture.DISPATCH_ID, **fields)
+
+    def test_refused_result_with_submitted_true_keeps_slot(self):
+        self._assert_dispatch_result_keeps_slot(dispatched=False, submitted=True)
 
     def test_r2_single_task_reroutes_to_a_different_local_lane(self):
         self._add_alternate()
