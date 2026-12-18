@@ -136,20 +136,14 @@ PY
 }
 
 SECONDS=0
-PARALLEL_XML="${REPORTS_DIR}/parallel.xml"
-SERIAL_XML="${REPORTS_DIR}/serial.xml"
+JUNIT_XML="${REPORTS_DIR}/full-suite.xml"
 
 run_phase parallel_pytest \
-  "$PYTEST_PYTHON" -m pytest -n "$JOBS" --dist loadfile -q tests \
-  --ignore=tests/test_workro_run.py \
-  --junitxml="$PARALLEL_XML"
-
-run_phase serial_pytest \
-  "$PYTEST_PYTHON" -m pytest -q tests/test_workro_run.py \
-  --junitxml="$SERIAL_XML"
+  "$PYTEST_PYTHON" -m pytest -n "$JOBS" --dist loadscope -q tests \
+  --junitxml="$JUNIT_XML"
 
 run_phase junit_skip_check \
-  check_junit_skips "$PARALLEL_XML" "$SERIAL_XML"
+  check_junit_skips "$JUNIT_XML"
 
 run_phase leak_scan \
   python3 -I -B scripts/leak_scan.py

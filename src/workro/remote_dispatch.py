@@ -2033,7 +2033,7 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
         if spec_err or spec_file is None:
             return _done(dispatch, "rejected", spec_err or "spec_setup_failed")
         try:
-            argv = orca_remote.build_worker_start_argv(orca_cfg, repo_key=dispatch.target_repo_key, agent=dispatch.agent, task_title=orca_remote.build_task_title(dispatch.task_id, dispatch.node_id, dispatch.attempt_id), spec_file=spec_file, model=dispatch.launch_model or dispatch.model, base_sha=eff_base)
+            argv = orca_remote.build_worker_start_argv(orca_cfg, repo_key=dispatch.target_repo_key, agent=dispatch.agent, task_title=orca_remote.build_task_title(dispatch.task_id, dispatch.node_id, dispatch.attempt_id), spec_file=spec_file, model=dispatch.launch_model or dispatch.model, base_sha=eff_base, effort=dispatch.effort)
         except (exec_local.ExecLocalError, _ledger.LedgerError, OSError, ValueError) as exc:
             return _reject_unlinking(dispatch, _spec_setup_reason(exc), spec_file)
         binding = orca_remote.format_environment_binding(orca_cfg.environment, attempt_id=dispatch.attempt_id)

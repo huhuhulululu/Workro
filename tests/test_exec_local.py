@@ -460,9 +460,10 @@ class TestLocalImplementLane(unittest.TestCase):
                     spec_file=res.spec_file,
                     base_sha=BASE_SHA,
                     worktree_mode="new-top-level",
+                    effort="high",
                 ),
             )
-            self.assertNotIn("--effort", ws_argv)
+            self.assertEqual(ws_argv[ws_argv.index("--model") + 1:ws_argv.index("--model") + 4], ["gpt-5.4", "--effort", "high"])
             self.assertNotIn("--json", ws_argv)
             self.assertNotIn("OPENAI_API_KEY", ws_calls[0]["env"] or {})
 
@@ -2116,8 +2117,10 @@ class TestLocalAuditAndNonRepoLanes(unittest.TestCase):
                     spec_file=res.spec_file,
                     base_sha=BASE_SHA,
                     worktree_mode="new-top-level",
+                    effort="high",
                 ),
             )
+            self.assertEqual(argv[argv.index("--model") + 1:argv.index("--model") + 4], ["grok-4", "--effort", "high"])
             self.assertNotIn("GITHUB_TOKEN", ws_calls[0]["env"] or {})
             git_calls = [c["argv"] for c in runner.calls if c["argv"][0] == "git"]  # type: ignore[attr-defined]
             self.assertFalse(any("clone" in g for g in git_calls))

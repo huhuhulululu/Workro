@@ -784,8 +784,14 @@ def _remote_writer_branch(sub_ev: Optional[Mapping[str, Any]], rec_ev: Optional[
 _STOPPED_WORKER_STATES: FrozenSet[str] = frozenset({
     "stopped", "dead", "failed", "errored", "cancelled", "canceled", "abandoned", "exited", "killed", "terminated",
 })
+_SETTLED_TERMINAL_WORKER_STATES: FrozenSet[str] = frozenset({
+    "succeeded", "completed",
+})
 _DEAD_WORKER_LIVENESS: FrozenSet[str] = frozenset({
     "exited", "dead", "stopped", "terminated", "not_running",
+})
+_RECLAIMABLE_TERMINAL_STATES: FrozenSet[str] = frozenset({
+    "reclaimable", "released",
 })
 
 
@@ -830,6 +836,30 @@ def _resolve_orca_worker_show_argv(
     ]
 
 
+def _is_settled_terminal_worker(
+    result: Mapping[str, Any],
+    worker: Optional[Mapping[str, Any]],
+    norm_state: str,
+    liveness: Optional[str],
+) -> bool:
+    """Return True when a settled succeeded/completed worker has non-live liveness or reclaimable/released terminal state."""
+    if norm_state not in _SETTLED_TERMINAL_WORKER_STATES:
+        return False
+    if worker is not None and worker.get("waitingOnHuman") is True:
+        return False
+    raw_stage = result.get("stage")
+    if raw_stage is None and worker is not None:
+        raw_stage = worker.get("stage")
+    if not (_is_canonical_str(raw_stage) and raw_stage.lower() == "settled"):
+        return False
+    if liveness != "live":
+        return True
+    raw_terminal = result.get("terminalState")
+    if raw_terminal is None and worker is not None:
+        raw_terminal = worker.get("terminalState")
+    return _is_canonical_str(raw_terminal) and raw_terminal.lower() in _RECLAIMABLE_TERMINAL_STATES
+
+
 def verify_orca_worker_stopped(
     submit_event: Mapping[str, Any],
     *,
@@ -838,7 +868,7 @@ def verify_orca_worker_stopped(
     config_dir: Optional[Union[str, Path]] = None,
     timeout_s: float = 15.0,
 ) -> Tuple[bool, str]:
-    """Return ``(True, state)`` only when Orca positively confirms the worker is stopped or dead."""
+    """Return ``(True, state)`` only when Orca positively confirms the worker is stopped, dead, or settled."""
     dispatch_id = submit_event.get("sample_ref")
     argv = _resolve_orca_worker_show_argv(submit_event, resolved_placement=resolved_placement, config_dir=config_dir)
     if argv is None or not isinstance(dispatch_id, str):
@@ -868,24 +898,31 @@ def verify_orca_worker_stopped(
         return False, "worker_status_unverified"
     if result.get("waitingOnHuman") is True:
         return False, "worker_still_live"
+    worker = result.get("worker") if isinstance(result.get("worker"), Mapping) else None
     raw_liveness = result.get("liveness")
-    if raw_liveness is None and isinstance(result.get("worker"), Mapping):
-        raw_liveness = result["worker"].get("liveness")
+    if raw_liveness is None and worker is not None:
+        raw_liveness = worker.get("liveness")
     liveness: Optional[str] = None
     if raw_liveness is not None:
         if not _is_canonical_str(raw_liveness):
             return False, "worker_status_unreadable"
         liveness = raw_liveness.lower()
-        if liveness not in _DEAD_WORKER_LIVENESS:
-            return False, "worker_still_live"
     raw_state = result.get("state")
-    if raw_state is None and isinstance(result.get("worker"), Mapping):
-        raw_state = result["worker"].get("state")
+    if raw_state is None and worker is not None:
+        raw_state = worker.get("state")
+    if liveness is not None and liveness not in _DEAD_WORKER_LIVENESS:
+        if _is_canonical_str(raw_state):
+            norm_state = raw_state.lower()
+            if _is_settled_terminal_worker(result, worker, norm_state, liveness):
+                return True, norm_state
+        return False, "worker_still_live"
     if raw_state is not None:
         if not _is_canonical_str(raw_state):
             return False, "worker_status_unreadable"
         norm_state = raw_state.lower()
         if norm_state in _STOPPED_WORKER_STATES:
+            return True, norm_state
+        if _is_settled_terminal_worker(result, worker, norm_state, liveness):
             return True, norm_state
         return False, "worker_still_live"
     if liveness is not None:
