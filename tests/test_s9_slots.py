@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
+import errno
 import fcntl
+import gc
 import inspect
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import stat
 import subprocess
@@ -131,6 +135,86 @@ def _cleanup_proc(proc: subprocess.Popen[Any]) -> None:
                 pass
 
 
+@contextmanager
+def _fork_holder(fd: int):
+    ready_read, ready_write = os.pipe()
+    exit_read, exit_write = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(ready_read)
+            os.close(exit_write)
+            try:
+                os.fstat(fd)
+                status = b"open"
+            except OSError as exc:
+                status = b"closed" if exc.errno == errno.EBADF else b"error"
+            os.write(ready_write, status)
+            os.read(exit_read, 1)
+        finally:
+            os._exit(0)
+    os.close(ready_write)
+    os.close(exit_read)
+    try:
+        if not select.select([ready_read], [], [], 5)[0]:
+            raise AssertionError("fork child did not report descriptor state")
+        yield os.read(ready_read, 16)
+    finally:
+        os.close(ready_read)
+        os.close(exit_write)
+        os.waitpid(pid, 0)
+
+
+def _attempt_take(cfg: Path) -> str:
+    script = (
+        "import sys\n"
+        "from workro import slots\n"
+        "slots.DEFAULT_LOCK_TIMEOUT_S = 0.0\n"
+        "try:\n"
+        "    with slots.take('contender:1', placement='local', lane='lane-a',\n"
+        "                    caps=slots.SlotCaps(total=1), config_dir=sys.argv[1]):\n"
+        "        print('taken')\n"
+        "except slots.SlotError as exc:\n"
+        "    print(exc.code)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(cfg)],
+        env=_subproc_env(), capture_output=True, text=True, timeout=5, check=True,
+    )
+    return proc.stdout.strip()
+
+
+@contextmanager
+def _fork_during_snapshot(cfg: Path, *, while_locked=None):
+    real_open = os.open
+    real_listdir = os.listdir
+    opened = []
+
+    def observe_open(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        if Path(path).name == host_reservations.LOCK_FILENAME:
+            opened.append(fd)
+        return fd
+
+    with ExitStack() as child:
+        def fork_while_locked(dir_fd):
+            nonlocal state
+            if while_locked is None:
+                state = child.enter_context(_fork_holder(opened[0]))
+            else:
+                with _fork_holder(opened[0]) as state:
+                    while_locked()
+                while_locked()
+            return real_listdir(dir_fd)
+
+        state = None
+        with patch.object(os, "open", side_effect=observe_open), patch.object(os, "listdir", side_effect=fork_while_locked):
+            snapshot(config_dir=cfg)
+        if state is None:
+            raise AssertionError("snapshot did not reach the critical section")
+        yield state
+
+
 def _run_concurrent_takers(
     cfg_dir: Path,
     specs: List[Dict[str, Any]],
@@ -216,7 +300,7 @@ class TestSlotsAcceptance(unittest.TestCase):
 
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             caps = SlotCaps(total=2, plane={"local": 2})
 
             child: Optional[subprocess.Popen[str]] = None
@@ -309,7 +393,7 @@ class TestSlotsAcceptance(unittest.TestCase):
     def test_a2_sigkill_holder_retake_counts_once_and_live_duplicate_refused(self) -> None:
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             caps = SlotCaps(total=4, placement={"remote-a": 4}, lane={"lane-r1": 4}, plane={"remote": 4})
             key = "task-a2:node-1:1:f7"
 
@@ -367,7 +451,7 @@ class TestSlotsAcceptance(unittest.TestCase):
     def test_a3_exception_and_sigkill_before_launch_leave_snapshot_unchanged(self) -> None:
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             caps = SlotCaps(total=2, plane={"local": 2})
 
             # Hold one baseline slot so we prove snapshot returns to the exact prior state.
@@ -443,7 +527,7 @@ class TestSlotsAcceptance(unittest.TestCase):
     def test_a4_killed_waiting_dispatcher_leaves_nothing_blocking_or_counted(self) -> None:
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             caps = SlotCaps(total=1, placement={"local": 1}, lane={"local_orca_worker": 1}, plane={"local": 1})
             old_key = "task-a4:waiter:1:f1"
 
@@ -511,11 +595,12 @@ class TestSlotsAcceptance(unittest.TestCase):
         # 1. Total cap = N (N=3, 4 concurrent processes across distinct placements/lanes/planes).
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             caps = {"total": 3, "placement": {}, "lane": {}, "plane": {}}
             specs = [
-                {"key": f"task-a5-tot:{i}:1:f1", "placement": f"place-{i}", "lane": f"lane-{i}", "plane": f"plane-{i}", "caps": caps}
-                for i in range(4)
+                {"key": f"task-a5-tot:{plane}:1:f1", "placement": plane, "lane": f"lane-{plane}", "plane": plane,
+                 "caps": caps}
+                for plane in ("local", "remote", "cloud", "vm")
             ]
             results, live_snap = _run_concurrent_takers(cfg, specs)
             taken = [r for r in results if r["status"] == "taken"]
@@ -531,7 +616,7 @@ class TestSlotsAcceptance(unittest.TestCase):
         # 2. Placement cap = N (N=2, 3 concurrent processes on one placement, higher total/plane/lane caps).
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             caps = {"total": 10, "placement": {"remote-a": 2}, "lane": {}, "plane": {"remote": 10}}
             specs = [
                 {"key": f"task-a5-pl:{i}:1:f1", "placement": "remote-a", "lane": f"lane-r-{i}", "plane": "remote", "caps": caps}
@@ -566,7 +651,7 @@ class TestSlotsAcceptance(unittest.TestCase):
         # 3. Lane cap = N (N=2, 3 concurrent processes on one lane, higher total/plane/placement caps).
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             caps = {"total": 10, "placement": {"remote-a": 10}, "lane": {"lane-alpha": 2}, "plane": {"remote": 10}}
             specs = [
                 {"key": f"task-a5-ln:{i}:1:f1", "placement": "remote-a", "lane": "lane-alpha", "plane": "remote", "caps": caps}
@@ -601,7 +686,7 @@ class TestSlotsAcceptance(unittest.TestCase):
         # 4. Plane cap = N (N=2, 3 concurrent processes across distinct placements/lanes on one plane).
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             caps = {"total": 10, "placement": {}, "lane": {}, "plane": {"cloud": 2}}
             specs = [
                 {"key": f"task-a5-pn:{i}:1:f1", "placement": f"cloud-p{i}", "lane": f"cloud-l{i}", "plane": "cloud", "caps": caps}
@@ -637,7 +722,8 @@ class TestSlotsAcceptance(unittest.TestCase):
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
             cap_dir = capacity_dir(cfg)
-            cap_dir.mkdir(parents=True)
+            cfg.mkdir(mode=0o700)
+            cap_dir.mkdir(mode=0o700)
 
             target_key = "task-a6:node-1:1:f1"
             other_key = "task-a6:node-2:1:f1"
@@ -654,6 +740,8 @@ class TestSlotsAcceptance(unittest.TestCase):
             )
             stale_corrupt = cap_dir / "corrupt-stale.slot"
             stale_corrupt.write_text("{truncated", encoding="utf-8")
+            for stale in (stale_same, stale_other, stale_corrupt):
+                stale.chmod(0o600)
 
             # Stale files with no lock holder must not be counted, and snapshot does not sweep them.
             self.assertEqual(snapshot(config_dir=cfg), SlotSnapshot(0, {}, {}, {}, frozenset()))
@@ -684,7 +772,7 @@ class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
         with config_test_dir() as td:
             root = Path(td)
             cfg = root / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             state_a = root / "state-run-a"
             state_b = root / "state-run-b"
             state_a.mkdir()
@@ -732,7 +820,7 @@ class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
     def test_resumed_run_retakes_multiple_inflight_dispatches_once_each(self) -> None:
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             caps = SlotCaps(total=2, plane={"remote": 2})
 
             p1 = _spawn_holder(cfg, key="resume:n1:1:f1", placement="remote-a", lane="lane-r1", plane="remote", caps=caps)
@@ -773,7 +861,7 @@ class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
     def test_limits_json_loading_and_plane_inference(self) -> None:
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             (cfg / "limits.json").write_text(
                 json.dumps({
                     "freshness_s": {"value": 600, "source": "synthetic"},
@@ -815,7 +903,7 @@ class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
         with config_test_dir() as td:
             root = Path(td)
             cfg = root / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
 
             # Non-existent config_dir returns empty snapshot without creating directories.
             missing_cfg = root / "does-not-exist"
@@ -845,7 +933,7 @@ class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
 
             # Symlinked .slot entry inside capacity_dir fails closed.
             cap_dir = capacity_dir(cfg)
-            cap_dir.mkdir()
+            cap_dir.mkdir(mode=0o700)
             decoy_file = root / "decoy.slot"
             decoy_file.write_text("{}", encoding="utf-8")
             os.symlink(str(decoy_file), str(cap_dir / "link.slot"))
@@ -897,27 +985,23 @@ class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
                     self.assertEqual(snapshot().total, 1)
                 self.assertEqual(snapshot().total, 0)
 
-    def test_reuses_host_reservations_host_lock(self) -> None:
+    def test_shares_host_reservations_host_lock(self) -> None:
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
-            calls: List[Path] = []
-            real_lock = host_reservations._host_lock
-
-            def spy_lock(lock_cfg: Path, timeout_s: float):
-                calls.append(lock_cfg)
-                return real_lock(lock_cfg, timeout_s)
-
-            with patch.object(slots, "_host_lock", side_effect=spy_lock):
-                with take("spy:k1:1:f1", placement="local", lane="l1", caps=SlotCaps(total=1), config_dir=cfg):
-                    self.assertEqual(len(calls), 1)
-                    self.assertEqual(snapshot(config_dir=cfg).total, 1)
-                    self.assertEqual(len(calls), 2)
+            cfg.mkdir(mode=0o700)
+            with host_reservations._host_lock(cfg, 0.0):
+                self.assertEqual(_attempt_take(cfg), "reservation_lock_timeout")
+            with self.assertRaises(host_reservations.HostReservationError) as blocked:
+                with slots._open_config_dir(cfg, create=False) as cfg_fd, slots._host_lock(cfg_fd, 0.0):
+                    with host_reservations._host_lock(cfg, 0.0):
+                        pass
+            self.assertEqual(blocked.exception.code, "reservation_lock_timeout")
+            self.assertEqual(_attempt_take(cfg), "taken")
 
     def test_oversized_metadata_rejected_and_exact_boundary_readable(self) -> None:
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             caps = SlotCaps(total=2)
 
             # Oversized lane (16384 ASCII chars -> > 16384-byte JSON payload) must fail before creating a slot.
@@ -997,7 +1081,7 @@ class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
             with self.subTest(umask=oct(mask)):
                 with config_test_dir() as td:
                     cfg = Path(td) / "cfg"
-                    cfg.mkdir()
+                    cfg.mkdir(mode=0o700)
                     caps = SlotCaps(total=2, plane={"local": 2})
 
                     # Initialize capacity directory and host lock with a normal take and close.
@@ -1041,7 +1125,7 @@ class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
         # and an orphan 0o000 staging file from a mid-create crash is ignored by snapshot and pruned by take.
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             caps = SlotCaps(total=2, plane={"local": 2})
             # Initialize host lock only (remove capacity dir if absent).
             with host_reservations._host_lock(cfg, host_reservations.DEFAULT_LOCK_TIMEOUT_S):
@@ -1084,7 +1168,7 @@ class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
         # Case 1: Held sets transition {A, B} -> {B} -> {}; {A} never existed.
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             caps = SlotCaps(total=4)
             proc_a = _spawn_holder(cfg, key=key_a, placement="local", lane="lane-a", plane="local", caps=caps)
             proc_b = _spawn_holder(cfg, key=key_b, placement="local", lane="lane-b", plane="local", caps=caps)
@@ -1117,7 +1201,7 @@ class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
         # Case 2: Held sets transition {A, B} -> {B} (only A dies after A is read); snapshot must return {B}.
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             caps = SlotCaps(total=4)
             proc_a = _spawn_holder(cfg, key=key_a, placement="local", lane="lane-a", plane="local", caps=caps)
             proc_b = _spawn_holder(cfg, key=key_b, placement="local", lane="lane-b", plane="local", caps=caps)
@@ -1150,7 +1234,7 @@ class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
         # Case 3: take() with total cap 1 when A and B both die mid-scan prunes both and succeeds.
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             caps_init = SlotCaps(total=2)
             proc_a = _spawn_holder(cfg, key=key_a, placement="local", lane="lane-a", plane="local", caps=caps_init)
             proc_b = _spawn_holder(cfg, key=key_b, placement="local", lane="lane-b", plane="local", caps=caps_init)
@@ -1194,7 +1278,7 @@ class TestSlotsRoundThree(unittest.TestCase):
     def test_recovers_when_taker_dies_after_capacity_mkdir(self) -> None:
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
-            cfg.mkdir()
+            cfg.mkdir(mode=0o700)
             with host_reservations._host_lock(cfg, host_reservations.DEFAULT_LOCK_TIMEOUT_S):
                 pass
 
@@ -1245,9 +1329,11 @@ class TestSlotsRoundThree(unittest.TestCase):
         with config_test_dir() as td:
             cfg = Path(td) / "cfg"
             cap_dir = capacity_dir(cfg)
-            cap_dir.mkdir(parents=True)
+            cfg.mkdir(mode=0o700)
+            cap_dir.mkdir(mode=0o700)
             key = "round3:legacy:1:f1"
             with slot_path(key, config_dir=cfg).open("w", encoding="utf-8") as legacy:
+                os.fchmod(legacy.fileno(), 0o600)
                 json.dump({"key": key, "placement": "local_aux", "lane": "lane-a", "plane": "remote"}, legacy)
                 legacy.flush()
                 fcntl.flock(legacy.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1291,6 +1377,173 @@ class TestSlotsRoundThree(unittest.TestCase):
                     self.assertEqual(snapshot(config_dir=cfg), before)
                     with take("round3:unrelated:1:f1", placement="local", lane="lane-b", caps=caps, config_dir=cfg):
                         self.assertEqual(snapshot(config_dir=cfg).total, before.total + 1)
+
+
+class TestSlotsRoundFour(unittest.TestCase):
+    def _take(self, cfg: Path):
+        return take("holder:1", placement="local", lane="lane-a", caps=SlotCaps(total=1), config_dir=cfg)
+
+    def _assert_capacity_dir_refused(self, cfg: Path) -> None:
+        for operation in ("take", "snapshot"):
+            with self.subTest(operation=operation):
+                with self.assertRaises(SlotError) as refused:
+                    if operation == "take":
+                        self._take(cfg).close()
+                    else:
+                        snapshot(config_dir=cfg)
+                self.assertEqual(refused.exception.code, "capacity_dir_invalid")
+
+    def test_refuses_non_private_capacity_directory(self) -> None:
+        for mode in (0o755, 0o777):
+            with self.subTest(mode=oct(mode)), config_test_dir() as td:
+                cfg = Path(os.path.realpath(td)) / "cfg"
+                cfg.mkdir(mode=0o700)
+                cap_dir = capacity_dir(cfg)
+                cap_dir.mkdir(mode=0o700)
+                cap_dir.chmod(mode)
+                self._assert_capacity_dir_refused(cfg)
+                self.assertEqual(stat.S_IMODE(cap_dir.stat().st_mode), mode)
+
+    def test_refuses_capacity_directory_symlink(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(os.path.realpath(td)) / "cfg"
+            cfg.mkdir(mode=0o700)
+            decoy_dir = cfg.with_name("decoy")
+            decoy_dir.mkdir(mode=0o700)
+            capacity_dir(cfg).symlink_to(decoy_dir, target_is_directory=True)
+            self._assert_capacity_dir_refused(cfg)
+            self.assertEqual(list(decoy_dir.iterdir()), [])
+
+    def test_refuses_capacity_directory_with_wrong_owner(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(os.path.realpath(td)) / "cfg"
+            cfg.mkdir(mode=0o700)
+            cap_dir = capacity_dir(cfg)
+            cap_dir.mkdir(mode=0o700)
+            cap_stat = cap_dir.stat()
+            owner = os.geteuid()
+            real_fstat = os.fstat
+            effective_uid = owner
+
+            def observe_fstat(fd):
+                nonlocal effective_uid
+                observed = real_fstat(fd)
+                effective_uid = owner + 1 if os.path.samestat(observed, cap_stat) else owner
+                return observed
+
+            with patch.object(os, "fstat", side_effect=observe_fstat):
+                with patch.object(os, "geteuid", side_effect=lambda: effective_uid):
+                    self._assert_capacity_dir_refused(cfg)
+
+    def test_refuses_unknown_placement_even_with_explicit_known_plane(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(os.path.realpath(td)) / "cfg"
+            caps = SlotCaps(plane={"local": 1, "cloud": 1})
+            with take("holder:1", placement="local", lane="lane-a", caps=caps, config_dir=cfg):
+                for placement in ("local-2", "localhost"):
+                    with self.subTest(placement=placement):
+                        with self.assertRaises(SlotError) as refused:
+                            with take("unknown:1", placement=placement, lane="lane-a", plane="cloud",
+                                      caps=caps, config_dir=cfg):
+                                pass
+                        self.assertEqual(refused.exception.code, "invalid_slot_input")
+
+    def test_fork_child_does_not_keep_slot_held(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(os.path.realpath(td)) / "cfg"
+            with self._take(cfg) as slot, _fork_holder(slot.fd):
+                slot.close()
+                self.assertEqual(snapshot(config_dir=cfg).total, 0)
+
+    def test_fork_child_does_not_keep_host_lock_held(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(os.path.realpath(td)) / "cfg"
+            cfg.mkdir(mode=0o700)
+            capacity_dir(cfg).mkdir(mode=0o700)
+            with _fork_during_snapshot(cfg):
+                self.assertEqual(_attempt_take(cfg), "taken")
+
+    def test_handover_fd_outlives_slot_object(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(os.path.realpath(td)) / "cfg"
+            self.assertTrue(hasattr(slots.Slot, "dup_fd"), "Slot does not offer an owned handover descriptor")
+            slot = self._take(cfg)
+            fd = slot.dup_fd()
+            try:
+                del slot
+                gc.collect()
+                self.assertEqual(snapshot(config_dir=cfg).total, 1)
+            finally:
+                os.close(fd)
+            self.assertEqual(snapshot(config_dir=cfg).total, 0)
+
+    def test_child_closes_slot_without_unlocking_parent(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(os.path.realpath(td)) / "cfg"
+            with self._take(cfg) as slot:
+                with _fork_holder(slot.fd) as state:
+                    self.assertEqual(_attempt_take(cfg), "total_cap_reached")
+                self.assertEqual(_attempt_take(cfg), "total_cap_reached")
+                self.assertEqual(state, b"closed")
+
+    def test_child_closes_host_lock_without_unlocking_parent(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(os.path.realpath(td)) / "cfg"
+            cfg.mkdir(mode=0o700)
+            capacity_dir(cfg).mkdir(mode=0o700)
+
+            def assert_excluded():
+                self.assertEqual(_attempt_take(cfg), "reservation_lock_timeout")
+
+            with _fork_during_snapshot(cfg, while_locked=assert_excluded) as state:
+                self.assertEqual(state, b"closed")
+
+    def test_take_uses_same_capacity_descriptor_for_scan_and_publish(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(os.path.realpath(td)) / "cfg"
+            cfg.mkdir(mode=0o700)
+            cap_dir = capacity_dir(cfg)
+            cap_dir.mkdir(mode=0o700)
+            original_dir = cfg / "original"
+            real_check = slots._check_duplicate_and_caps
+
+            def replace_dir_after_check(*args, **kwargs):
+                real_check(*args, **kwargs)
+                cap_dir.rename(original_dir)
+                cap_dir.mkdir(mode=0o700)
+
+            with patch.object(slots, "_check_duplicate_and_caps", side_effect=replace_dir_after_check):
+                with self._take(cfg) as slot:
+                    self.assertTrue((original_dir / slot.path.name).is_file())
+                    self.assertFalse(slot.path.exists())
+
+    def test_refuses_non_private_config_directory_and_lock_files(self) -> None:
+        for kind, code in (("config", "config_dir_invalid"), ("host", "reservation_lock_invalid"),
+                           ("slot", "capacity_dir_invalid")):
+            with self.subTest(kind=kind), config_test_dir() as td:
+                cfg = Path(os.path.realpath(td)) / "cfg"
+                with self._take(cfg) as slot:
+                    target = {"config": cfg, "host": host_reservations.lock_path(cfg), "slot": slot.path}[kind]
+                    target.chmod(0o755 if kind == "config" else 0o644)
+                    with self.assertRaises(SlotError) as refused:
+                        snapshot(config_dir=cfg)
+                    self.assertEqual(refused.exception.code, code)
+
+    def test_refuses_legacy_slot_with_unknown_placement(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(os.path.realpath(td)) / "cfg"
+            cfg.mkdir(mode=0o700)
+            capacity_dir(cfg).mkdir(mode=0o700)
+            key = "legacy:unknown:1"
+            fd = os.open(slot_path(key, config_dir=cfg), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            try:
+                os.write(fd, b'{"key":"legacy:unknown:1","placement":"local-2","lane":"lane-a","plane":"cloud"}')
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(SlotError) as refused:
+                    snapshot(config_dir=cfg)
+                self.assertEqual(refused.exception.code, "slot_corrupt")
+            finally:
+                os.close(fd)
 
 
 if __name__ == "__main__":
