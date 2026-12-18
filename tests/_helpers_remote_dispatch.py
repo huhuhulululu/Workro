@@ -22,7 +22,14 @@ SYNTH_SECRET = "sk" + "-synthsecret1234567890"
 EXPECTED_SAMPLE_LINE = "真实样本：无（仅合成夹具与桩，不含任何真实数据与凭据）"
 SYNTH_COMMIT = "1234567890abcdef1234567890abcdef12345678"
 
-FAKE_SSH = '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n'
+FAKE_SSH_LOADAVG_PROBE = "cat /proc/loadavg"
+FAKE_SSH_LOADAVG_LINE = "0.5 0.5 0.5"
+FAKE_SSH = (
+    "#!/bin/sh\n"
+    "for arg do command=$arg; done\n"
+    f'if [ "$command" = "{FAKE_SSH_LOADAVG_PROBE}" ]; then printf "{FAKE_SSH_LOADAVG_LINE}\\n"; exit 0; fi\n'
+    'exec /bin/sh -c "$command"\n'
+)
 AGY_DISPATCH_ENTRY = "scripts/cloud/agy-dispatch.sh"
 REMOTE_DISPATCH_SUBMIT = "remote_dispatch_invoked"
 ORCA_WORKER_ENTRY = "orca orchestration worker-start"
@@ -397,6 +404,8 @@ def make_ssh_sh_runner(calls: List[List[str]], on_script: Callable[[Sequence[str
             cmd = argv[2]
         else:
             return on_script(argv)
+        if cmd == FAKE_SSH_LOADAVG_PROBE:
+            return exec_local.CommandResult(0, f"{FAKE_SSH_LOADAVG_LINE}\n", "")
         return sh_c_result(cmd, cwd=cwd, env=env, timeout=timeout)
 
     return shell_runner

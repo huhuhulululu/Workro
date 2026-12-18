@@ -2008,6 +2008,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 "--title", "test: egress gate error",
                 "--run-id", "eg66",
                 "--state-dir", str(state_dir),
+                "--timeout", "30",
             ],
             env=env,
             stdin=subprocess.DEVNULL,
