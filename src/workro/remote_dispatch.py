@@ -1422,7 +1422,13 @@ def _unsettled_released_orca_failure(after_events: Sequence[Mapping[str, Any]], 
     return failed_rec, rel_ev
 
 
-def _collect_unsettled_released_orca_events(events: Sequence[Mapping[str, Any]], *, node_id: Optional[str] = None, now: Optional[float] = None) -> List[Dict[str, Any]]:
+def _collect_unsettled_released_orca_events(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    node_id: Optional[str] = None,
+    now: Optional[float] = None,
+    usage_windows: Optional[List[Tuple[Mapping[str, Any], Any]]] = None,
+) -> List[Dict[str, Any]]:
     target_nodes = [node_id] if isinstance(node_id, str) and node_id else sorted({ev["node"] for ev in events if isinstance(ev.get("node"), str) and ev["node"]})
     to_append: List[Dict[str, Any]] = []
     kept = ("node", "graph", "feature", "node_type", "placement", "lane", "agent", "model", "launch_model", "effort", "account", "family", "attempt", "fence", "sample_ref", "branch", "repo", "sha", "rules_digest")
@@ -1445,6 +1451,9 @@ def _collect_unsettled_released_orca_events(events: Sequence[Mapping[str, Any]],
             to_append.append({**base_fields, "type": "receipt", "state": "failed", "status": "failed", "reason": fail_reason, "exit_code": 1, "timestamp": ts_val})
         if not _has_attempt_failed_release(after, sub_ev.get("fence")):
             to_append.append({**base_fields, "type": "release", "status": "attempt_failed", "reason": fail_reason, "timestamp": ts_val})
+        if usage_windows is not None and sub_ev.get("agent") == "codex":
+            receipt_ts = failed_rec.get("timestamp") if failed_rec is not None else None
+            usage_windows.append((sub_ev, receipt_ts if receipt_ts is not None else ts_val))
     return to_append
 
 
@@ -1453,18 +1462,29 @@ def reconcile_released_orca_failures(
     *,
     node_id: Optional[str] = None,
     now: Optional[float] = None,
+    config_dir=None,
+    gateway_runner: Optional[gateway_usage.RunnerFn] = None,
 ) -> int:
     """Idempotently complete missing failed receipt / attempt_failed release after a durable Orca worker_release."""
     if not os.path.exists(ledger.path):
         return 0
     if not _collect_unsettled_released_orca_events(ledger.read_events(), node_id=node_id, now=now):
         return 0
+    usage_windows: List[Tuple[Mapping[str, Any], Any]] = []
     with ledger.exclusive_lock():
-        to_append = _collect_unsettled_released_orca_events(ledger.read_events(), node_id=node_id, now=now)
+        to_append = _collect_unsettled_released_orca_events(
+            ledger.read_events(), node_id=node_id, now=now, usage_windows=usage_windows,
+        )
         if not to_append:
             return 0
         ledger.append_many(to_append)
-        return len(to_append)
+    # Status and the run driver can settle these seats before collect gets a turn.
+    # Read only after persisting the recovery and releasing the reconciliation lock.
+    for submit, receipt_ts in usage_windows:
+        _record_remote_gateway_usage(
+            ledger, None, submit, receipt_ts, config_dir=config_dir, gateway_runner=gateway_runner, query_ts=now,
+        )
+    return len(to_append)
 
 
 def _submit_state(events: Sequence[Mapping[str, Any]], ex: exec_local.ExecutionResult) -> Tuple[Optional[Mapping[str, Any]], Optional[str]]:
@@ -2493,24 +2513,25 @@ def _read_orca_review_verdict(sub, branch, commit, state_dir, config_dir, git_ru
 
 def _record_remote_gateway_usage(
     ledger: _ledger.Ledger,
-    execution: exec_local.ExecutionResult,
+    execution: Optional[exec_local.ExecutionResult],
     sub_ev: Optional[Mapping[str, Any]],
-    rec_ts: float,
+    rec_ts: Any,
     *,
     config_dir: Any = None,
     gateway_runner: Optional[gateway_usage.RunnerFn] = None,
     query_ts: Optional[float] = None,
 ) -> None:
+    submit = sub_ev or {}
     gateway_usage.record_seat_usage(
         ledger,
-        node_id=execution.node_id,
-        attempt=execution.attempt_id,
-        fence=execution.fence,
-        agent=execution.agent or (sub_ev.get("agent") if isinstance(sub_ev, Mapping) else None),
-        lane=(sub_ev.get("lane") if isinstance(sub_ev, Mapping) and sub_ev.get("lane") else execution.lane),
-        model=(sub_ev.get("model") if isinstance(sub_ev, Mapping) and sub_ev.get("model") else execution.model),
-        launch_model=(sub_ev.get("launch_model") if isinstance(sub_ev, Mapping) and sub_ev.get("launch_model") else execution.launch_model),
-        submit_ts=sub_ev.get("timestamp") if isinstance(sub_ev, Mapping) else None,
+        node_id=execution.node_id if execution else submit.get("node"),
+        attempt=execution.attempt_id if execution else submit.get("attempt"),
+        fence=execution.fence if execution else submit.get("fence"),
+        agent=(execution.agent if execution else None) or submit.get("agent"),
+        lane=submit.get("lane") or (execution.lane if execution else None),
+        model=submit.get("model") or (execution.model if execution else None),
+        launch_model=submit.get("launch_model") or (execution.launch_model if execution else None),
+        submit_ts=submit.get("timestamp"),
         receipt_ts=rec_ts,
         query_ts=query_ts,
         config_dir=config_dir,
@@ -2586,9 +2607,9 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
         rec_ts = ts if now is not None else time.time()
         failed_rec, rel_ev_prev = unsettled_released
         fail_reason = str((failed_rec.get("reason") if failed_rec else None) or rel_ev_prev.get("reason") or "orca_worker_failed")
-        reconcile_released_orca_failures(ledger, node_id=execution.node_id, now=rec_ts)
-        eff_rec_ts = failed_rec.get("timestamp") if isinstance(failed_rec, Mapping) and failed_rec.get("timestamp") is not None else rec_ts
-        _record_remote_gateway_usage(ledger, execution, sub_ev, eff_rec_ts, config_dir=config_dir, gateway_runner=gateway_runner, query_ts=max(time.time(), rec_ts))
+        reconcile_released_orca_failures(
+            ledger, node_id=execution.node_id, now=rec_ts, config_dir=config_dir, gateway_runner=gateway_runner,
+        )
         return CollectResult("failed", did, tid, br, 1, fail_reason)
     # A verified failed receipt whose worker-release stayed release_pending: retry release and free the slot once confirmed.
     if pending_failed_rec is not None:

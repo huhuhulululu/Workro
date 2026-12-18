@@ -397,6 +397,16 @@ def record_worker_report(
         ledger.append_many(following)
 
     cleanup_elapsed = max(0.0, time.monotonic() - cleanup_t0)
+    if sub_ev is None and execution.agent == "codex" and execution.fence is not None:
+        # A late report may supply the dispatch ID for the first time. Reuse the CLI's
+        # timeout binding against the snapshot taken before this report settled the worker.
+        from . import dispatch, exec_local
+
+        state = dispatch.replay_ledger_nodes(ledger_events).get(execution.node_id)
+        if state and (state["attempt"], state["fence"]) == (execution.attempt_id, execution.fence):
+            timed_out = exec_local.timed_out_worker_start(ledger_events, execution.node_id, execution.task_id, state)
+            if timed_out is not None and timed_out[0].get("sample_ref") is None:
+                sub_ev = timed_out[0]
     gateway_usage.record_seat_usage(
         ledger,
         node_id=execution.node_id,

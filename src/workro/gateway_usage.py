@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime, timezone
+from decimal import Decimal
 import fcntl
 import hashlib
 import io
@@ -46,9 +47,11 @@ USAGE_UNAVAILABLE_STATUS: str = "usage_unavailable"
 
 _MIN_EPOCH_S: float = 946684800.0  # 2000-01-01T00:00:00Z
 _DURATION_RE = re.compile(r"^[1-9][0-9]*[smhd]$")
-_NUMERIC_TS_RE = re.compile(r"^\d+(?:\.\d+)?$")
+_NUMERIC_TS_RE = re.compile(r"^\d+(?:\.\d+)?$", re.ASCII)
 _ISO_TS_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$"
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?"
+    r"(Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?$",
+    re.ASCII,
 )
 _MAX_SERVED_MODELS = 256
 _MAX_STATUSES_PER_MODEL = 64
@@ -82,14 +85,14 @@ def _is_safe_field_token(value: Any) -> bool:
     return not any(pat.search(value) for _, pat in _ledger._SENSITIVE_PATTERNS)
 
 
-def parse_timestamp(value: Any) -> Optional[float]:
-    """Parse a finite epoch number or strict ISO-8601 UTC/offset string into epoch seconds."""
+def parse_timestamp(value: Any) -> Optional[Decimal]:
+    """Keep fractional seconds exact until the inclusive window comparison is done."""
     if not isinstance(value, bool) and isinstance(value, (int, float)):
         try:
             val = float(value)
         except (ValueError, OverflowError):
             return None
-        return val if (math.isfinite(val) and val >= 0.0) else None
+        return Decimal(str(val)) if math.isfinite(val) and val >= 0.0 else None
     if type(value) is not str:
         return None
     text = value.strip()
@@ -98,21 +101,19 @@ def parse_timestamp(value: Any) -> Optional[float]:
     match = _ISO_TS_RE.fullmatch(text)
     if match is not None:
         date_part, time_part, frac_part, tz_part = match.groups()
-        frac = f".{(frac_part + '000000')[:6]}" if frac_part else ""
         tz = tz_part or "Z"
         tz = "+00:00" if tz == "Z" else (tz if ":" in tz else f"{tz[:3]}:{tz[3:]}")
         try:
-            dt = datetime.fromisoformat(f"{date_part}T{time_part}{frac}{tz}").astimezone(timezone.utc)
-            ts = dt.timestamp()
+            dt = datetime.fromisoformat(f"{date_part}T{time_part}{tz}").astimezone(timezone.utc)
+            if dt.year < 2000:
+                return None
+            # datetime only retains microseconds. Apply the export's fraction to whole UTC seconds.
+            return Decimal(f"{int(dt.timestamp())}.{frac_part or '0'}")
         except (ValueError, OverflowError, OSError):
             return None
-        return ts if (dt.year >= 2000 and math.isfinite(ts) and ts >= 0.0) else None
     if _NUMERIC_TS_RE.fullmatch(text):
-        try:
-            val = float(text)
-        except (ValueError, OverflowError):
-            return None
-        return val if (math.isfinite(val) and val >= _MIN_EPOCH_S) else None
+        seconds = Decimal(text)
+        return seconds if math.isfinite(seconds) and seconds >= _MIN_EPOCH_S else None
     return None
 
 
@@ -222,13 +223,25 @@ def fetch_gateway_usage_csv(
     return stdout, None
 
 
+def _has_bare_quote(text: str) -> bool:
+    """csv.reader(strict=True) still treats a quote inside an unquoted field as data."""
+    in_quotes = False
+    for match in re.finditer('"', text):
+        pos = match.start()
+        # Doubled quotes within a quoted field toggle twice, leaving the field open.
+        if not in_quotes and pos and text[pos - 1] not in ',\r\n"':
+            return True
+        in_quotes = not in_quotes
+    return in_quotes
+
+
 def parse_usage_csv(
     csv_text: str,
     *,
     requested_model: str,
     own_provider: str,
-    window_start: float,
-    window_end: float,
+    window_start: Union[float, Decimal],
+    window_end: Union[float, Decimal],
     launch_model: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Dict[str, Dict[str, int]]]], Optional[str], Optional[str]]:
     """Parse gateway usage CSV strictly by header name and keep counts only (never rows).
@@ -236,7 +249,7 @@ def parse_usage_csv(
     Returns `(counts, derived_line, error_reason)`.
     Any malformed CSV yields `(None, None, reason)` and never returns partial counts.
     """
-    if type(csv_text) is not str or not csv_text or "\x00" in csv_text:
+    if type(csv_text) is not str or not csv_text or "\x00" in csv_text or _has_bare_quote(csv_text):
         return None, None, "malformed_csv"
     try:
         reader = csv.reader(io.StringIO(csv_text, newline=""), strict=True)
@@ -258,6 +271,7 @@ def parse_usage_csv(
 
     counts: Dict[str, Dict[str, Dict[str, int]]] = {}
     fallback_200: Dict[str, int] = {}
+    start, end = Decimal(str(window_start)), Decimal(str(window_end))
 
     try:
         for row in reader:
@@ -280,7 +294,7 @@ def parse_usage_csv(
                 served_val = "unknown"
             elif not _is_safe_field_token(served_val):
                 return None, None, "malformed_csv"
-            if row_ts < window_start or row_ts > window_end:
+            if row_ts < start or row_ts > end:
                 continue
             if not _matches_requested_model(req_val, requested_model, launch_model):
                 continue
@@ -511,7 +525,7 @@ def record_seat_usage(
 
             start_ts = parse_timestamp(submit_ts)
             end_ts = parse_timestamp(receipt_ts)
-            event_ts = end_ts if end_ts is not None else time.time()
+            event_ts = float(end_ts) if end_ts is not None else time.time()
 
             base: Dict[str, Any] = {
                 "type": "gateway_usage",
@@ -528,7 +542,7 @@ def record_seat_usage(
             if _is_safe_field_token(model):
                 base["model"] = model
             if start_ts is not None and end_ts is not None and 0.0 <= start_ts <= end_ts:
-                base["gateway_wide_window"] = {"start": start_ts, "end": end_ts}
+                base["gateway_wide_window"] = {"start": float(start_ts), "end": float(end_ts)}
 
             def _append_once(ev: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 with ledger.exclusive_lock():
@@ -550,7 +564,7 @@ def record_seat_usage(
             if start_ts is None or end_ts is None or start_ts < 0.0 or end_ts < start_ts:
                 return _append_unavailable("invalid_window")
 
-            duration = _window_duration_arg(start_ts, end_ts, query_ts=query_ts, timeout=timeout)
+            duration = _window_duration_arg(float(start_ts), float(end_ts), query_ts=query_ts, timeout=timeout)
             csv_text, fetch_err = fetch_gateway_usage_csv(
                 gateway_cmd,
                 duration,

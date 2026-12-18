@@ -17,6 +17,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import config_test_dir
+from tests.cli_harness import CliFlowMixin
 from tests.synthetic_shapes import mail_address
 from workro import accept_policy, cli, exec_local, exec_local_report, remote_dispatch
 from workro.ledger import Ledger
@@ -91,6 +92,35 @@ def _run_cli_status(state_dir: str) -> dict:
 
 def _ok_orca_local_runner(argv, **kwargs):
     return exec_local.CommandResult(0, "", "")
+
+
+class LateReportUsageTests(CliFlowMixin, unittest.TestCase):
+    def test_report_after_start_timeout_uses_fenced_submit_without_dispatch_id(self):
+        self.intake_plan_claim()
+        self.assertEqual(self.route_node()[0], 0)
+        runner, _ = self.make_runner(worker_start_exc=subprocess.TimeoutExpired(["worker-start"], 5))
+        _, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(rows[0]["reason"], "worker_start_timeout")
+        ledger = Ledger(self.state)
+        submit, = [e for e in ledger.read_events() if e["type"] == "submit"]
+        self.assertNotIn("sample_ref", submit)
+        _write_json(self.config_dir / "config.json", {"gateway_cmd": "/opt/workro-example/bin/gw"})
+        _write_json(self.config_dir / "keyallow-map.json", {"lanes": {"codex": "provider-a"}})
+        _write_json(self.report_file, {
+            "dispatch_id": self.DISPATCH_ID, "node_id": "impl-1", "task_id": "impl-1",
+            "attempt_id": 1, "fence": 1, "exit_code": 0,
+        })
+        csv_text = "time,requested_model,provider,served_model,status\n"
+        with patch("workro.gateway_usage._default_run_cmd", return_value=(0, csv_text)) as read:
+            code, rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file), runner=runner)
+        self.assertEqual(code, 0, rows)
+        events = ledger.read_events()
+        receipt, = [e for e in events if e["type"] == "receipt"]
+        self.assertEqual(receipt["status"], "completed")
+        self.assertEqual(read.call_count, 1)
+        usage, = [e for e in events if e["type"] == "gateway_usage"]
+        self.assertEqual(usage["status"], "ok")
+        self.assertEqual(usage["gateway_wide_window"], {"start": submit["timestamp"], "end": receipt["timestamp"]})
 
 
 class GatewayUsageAcceptanceTests(unittest.TestCase):
@@ -452,12 +482,14 @@ class GatewayUsageAcceptanceTests(unittest.TestCase):
             with self.subTest(case=label), config_test_dir() as tmp:
                 root = Path(tmp)
                 cfg_dir, ledger, execution = self._setup_local_codex_seat(root, node_id=f"n-u3-{label}")
-                counter_file = root / "invocations.log"
-                gw = _write_fake_gateway(root, counter_file=counter_file, **gw_opts)
+                gw = _write_fake_gateway(root, **gw_opts)
                 _write_json(cfg_dir / "config.json", {"gateway_cmd": str(gw)})
                 _write_json(cfg_dir / "keyallow-map.json", {"lanes": {"codex": "provider-a"}})
 
-                with _short_timeout_ctx(0.15):
+                # Count launches in the parent even when the timeout interrupts interpreter startup.
+                with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as spawn, _short_timeout_ctx(
+                    0.15 if label == "timeout" else 5.0
+                ):
                     res = exec_local_report.record_worker_report(
                         execution,
                         {"dispatch_id": execution.dispatch_id, "exit_code": 0},
@@ -479,7 +511,7 @@ class GatewayUsageAcceptanceTests(unittest.TestCase):
                 self.assertNotIn("gateway_wide_counts", ev)
                 self.assertNotIn("gateway_usage_line", ev)
                 # Invoked strictly once (no retry loop).
-                self.assertEqual(len(counter_file.read_text(encoding="utf-8").splitlines()), 1)
+                self.assertEqual(sum(call.args[0][0] == str(gw) for call in spawn.call_args_list), 1)
 
     def test_u4_rows_outside_window_or_other_model_not_counted(self) -> None:
         """U4: rows before submit, after receipt, or for another requested model are excluded."""
@@ -491,8 +523,11 @@ class GatewayUsageAcceptanceTests(unittest.TestCase):
                     "time,requested_model,provider,served_model,status",
                     # Before submit window (excluded)
                     f"{_iso(SUBMIT_TS - 1)},model-a,provider-b,model-b,200",
+                    "2023-11-14T22:14:59.999999999Z,model-a,provider-b,model-b,200",
                     # After receipt window (excluded)
                     f"{_iso(RECEIPT_TS + 1)},model-a,provider-b,model-b,200",
+                    "2023-11-14T22:16:40.000000900Z,model-a,provider-b,model-b,200",
+                    "1700000200.000000001,model-a,provider-b,model-b,200",
                     # Inside window, different requested model (excluded)
                     f"{_iso(SUBMIT_TS + 20)},model-other,provider-b,model-c,200",
                     # Exact boundary timestamps for requested model (included)
@@ -522,6 +557,10 @@ class GatewayUsageAcceptanceTests(unittest.TestCase):
 
     def test_u5_malformed_csv_missing_required_column_records_unavailable_no_partial_count(self) -> None:
         """U5: malformed CSV missing a required column or with a bad row yields usage_unavailable with no counts."""
+        valid_prefix = (
+            "time,requested_model,provider,served_model,status\n"
+            "1700000110,model-a,provider-a,model-a,200\n"
+        )
         malformed_cases = (
             (
                 "missing_served_model_column",
@@ -535,15 +574,10 @@ class GatewayUsageAcceptanceTests(unittest.TestCase):
             ),
             (
                 "truncated_second_row_no_partial_count",
-                "\n".join(
-                    [
-                        "time,requested_model,provider,served_model,status",
-                        f"{_iso(SUBMIT_TS + 10)},model-a,provider-a,model-a,200",
-                        f"{_iso(SUBMIT_TS + 20)},model-a,provider-b",
-                    ]
-                )
-                + "\n",
+                valid_prefix + "1700000120,model-a,provider-b\n",
             ),
+            ("invalid_offset", valid_prefix + "2023-11-14T23:15:10+00:60,model-a,provider-b,model-b,200\n"),
+            ("bare_quote", valid_prefix + '1700000120,model-a,provider-b,model-b",200\n'),
         )
         for label, csv_text in malformed_cases:
             with self.subTest(case=label), config_test_dir() as tmp:
@@ -733,7 +767,7 @@ class GatewayUsageAcceptanceTests(unittest.TestCase):
                 [
                     "extra_col,status,served_model,provider,requested_model,time,cost_usd",
                     f"ignored,503,model-a,provider-a,model-a,{_iso(SUBMIT_TS + 2)},0.0",
-                    f"ignored,200,model-b,provider-b,model-a,{_iso(SUBMIT_TS + 3)},0.01",
+                    f'"extra, ""quoted""\nfield",200,"model-b",provider-b,model-a,{_iso(SUBMIT_TS + 3)},0.01',
                 ]
             ) + "\n"
 
@@ -1080,6 +1114,38 @@ class GatewayUsageAcceptanceTests(unittest.TestCase):
             self.assertEqual(len(gw_events), 1)
             self.assertEqual(gw_events[0]["status"], "ok")
             self.assertEqual(gw_events[0]["gateway_usage_line"], "served by fallback as model-b")
+
+    def test_status_recovers_remote_usage_once_before_collect(self) -> None:
+        with config_test_dir() as tmp:
+            cfg_dir, ledger, execution, runner, git_runner = self._setup_remote_orca_codex_seat(
+                Path(tmp), attempt=2, fence=3,
+            )
+            ledger.append({
+                "type": "worker_release", "node": execution.node_id, "status": "released",
+                "attempt": 2, "fence": 3, "sample_ref": execution.dispatch_id, "timestamp": RECEIPT_TS,
+            })
+            _write_json(cfg_dir / "config.json", {"gateway_cmd": "/opt/workro-example/bin/gw"})
+            _write_json(cfg_dir / "keyallow-map.json", {"lanes": {"codex": "provider-a"}})
+            csv_text = (
+                "time,requested_model,provider,served_model,status\n"
+                "1700000120,model-a,provider-b,model-b,200\n"
+            )
+            with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(cfg_dir)}), patch(
+                "workro.gateway_usage._default_run_cmd", return_value=(0, csv_text),
+            ) as read:
+                status = _run_cli_status(ledger.state_dir)
+                result = remote_dispatch.collect_remote(
+                    execution, ledger=ledger, config_dir=cfg_dir, runner=runner, git_runner=git_runner,
+                )
+                self.assertEqual(result.reason, "already_collected")
+                self.assertEqual(read.call_count, 1)
+            events = ledger.read_events()
+            receipt, = [e for e in events if e["type"] == "receipt"]
+            self.assertEqual(receipt["status"], "failed")
+            usage, = [e for e in events if e["type"] == "gateway_usage"]
+            self.assertEqual((usage["node"], usage["attempt"], usage["fence"]), (execution.node_id, 2, 3))
+            self.assertEqual(usage["gateway_wide_window"], {"start": SUBMIT_TS, "end": RECEIPT_TS})
+            self.assertEqual(status["nodes"][execution.node_id]["gateway_usage"], "served by fallback as model-b")
 
     def test_concurrent_failed_review_collection_reads_and_records_once(self) -> None:
         """Concurrent failed review collection for one Codex dispatch reads the gateway and appends usage once."""
