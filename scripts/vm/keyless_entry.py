@@ -65,6 +65,7 @@ PUSH_TIMEOUT_CAP_S = 30.0
 JOB_KILL_TIMEOUT_CAP_S = 15.0
 REMOTE_CLEANUP_TIMEOUT_CAP_S = 15.0
 JOB_WAIT_CHUNK_S = 60
+JOB_KILL_CONFIRM_WAIT_S = 5
 EXEC_OVERHEAD_S = 30.0
 DEFAULT_MAX_RUNTIME_S = 1800
 MIN_MAX_RUNTIME_S = 60
@@ -323,40 +324,149 @@ _REMOTE_WRITER_SETUP_PY = (
 )
 
 
+_REMOTE_WRITER_WATCH_PY = (
+    # Member of the writer's process group that holds the only read end of a pipe whose write
+    # end only the wrapper holds. If the wrapper dies without ending the group (e.g. SIGKILL
+    # from job-kill), the read sees EOF and the watcher kills the whole group, itself included.
+    "import os, signal, sys\n"
+    "for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):\n"
+    "    try: signal.signal(s, signal.SIG_IGN)\n"
+    "    except (OSError, ValueError): pass\n"
+    "fd = int(sys.argv[1])\n"
+    "while True:\n"
+    "    try:\n"
+    "        if not os.read(fd, 1):\n"
+    "            break\n"
+    "    except InterruptedError:\n"
+    "        continue\n"
+    "    except OSError:\n"
+    "        break\n"
+    "os.killpg(os.getpgrp(), signal.SIGKILL)\n"
+)
+
+
 _REMOTE_WRITER_RUN_PY = (
-    "import json, os, signal, subprocess, sys\n"
+    "import json, os, signal, subprocess, sys, threading, time\n"
     "root, writer_cmd = sys.argv[1], sys.argv[2]\n"
-    "work = os.path.join(root, 'work')\n"
+    + "watch_py = " + repr(_REMOTE_WRITER_WATCH_PY) + "\n"
+    + "work = os.path.join(root, 'work')\n"
     "empty_home = os.path.join(root, 'home')\n"
     "vm_tmp = os.path.join(root, 'tmp')\n"
     "log_path = os.path.join(root, 'writer.log')\n"
     "status_path = os.path.join(root, 'writer.status.json')\n"
-    "proc = subprocess.Popen(\n"
-    "    ['env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=' + empty_home,\n"
-    "     'LANG=C', 'TMPDIR=' + vm_tmp, 'PYTHONDONTWRITEBYTECODE=1', 'sh', '-c', writer_cmd],\n"
-    "    cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,\n"
-    ")\n"
-    "def _on_term(sig, _frame):\n"
-    "    try: proc.kill()\n"
+    # The exit sentinel (writer.status.json) is the proof that the writer ended: it is written
+    # only after the writer exited AND its process group is proven empty (os.killpg(pgid, 0)
+    # raises ProcessLookupError). The writer runs in its own process group, so the writer and
+    # every descendant that stays in that group end with one os.killpg, on Linux and macOS
+    # alike, with no /proc or prctl. Anything not proven empty is ambiguous: no sentinel.
+    "def _group_kw(pgid):\n"
+    "    if sys.version_info >= (3, 11):\n"
+    "        return {'process_group': pgid}\n"
+    "    return {'preexec_fn': lambda: os.setpgid(0, pgid)}\n"
+    "terminated = []\n"
+    "pgid = None\n"
+    "children = []\n"
+    "def _kill_group():\n"
+    "    if pgid is None:\n"
+    "        return\n"
+    "    try: os.killpg(pgid, signal.SIGKILL)\n"
     "    except OSError: pass\n"
-    "    os._exit(128 + sig)\n"
+    "def _end_group(limit_s=10.0):\n"
+    # True only once the group is proven empty; False if it is still not empty at the bound;
+    # None if the probe cannot tell. Only True lets the sentinel be written.
+    "    if pgid is None:\n"
+    "        return None\n"
+    "    end = time.monotonic() + limit_s\n"
+    "    while True:\n"
+    "        _kill_group()\n"
+    "        for child in children:\n"
+    "            try: child.poll()\n"
+    "            except OSError: pass\n"
+    "        try:\n"
+    "            os.killpg(pgid, 0)\n"
+    "        except ProcessLookupError:\n"
+    "            return True\n"
+    "        except PermissionError:\n"
+    "            pass\n"
+    "        except OSError:\n"
+    "            return None\n"
+    "        if time.monotonic() >= end:\n"
+    "            return False\n"
+    "        time.sleep(0.01)\n"
+    "def _on_term(sig, _frame):\n"
+    "    terminated.append(sig)\n"
+    "    _kill_group()\n"
     "signal.signal(signal.SIGTERM, _on_term)\n"
-    "tail = b''\n"
-    "while True:\n"
-    "    chunk = proc.stdout.read(4096)\n"
-    "    if not chunk:\n"
-    "        break\n"
-    "    tail = (tail + chunk)[-8192:]\n"
-    "rc = proc.wait()\n"
+    "rfd, wfd = os.pipe()\n"
+    "watcher = subprocess.Popen(\n"
+    "    [sys.executable, '-I', '-B', '-c', watch_py, str(rfd)], pass_fds=(rfd,),\n"
+    "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+    "    **_group_kw(0),\n"
+    ")\n"
+    "os.close(rfd)\n"
+    "children.append(watcher)\n"
+    "pgid = watcher.pid\n"
+    "proc = None\n"
+    "start_err = None\n"
+    "if terminated:\n"
+    "    _kill_group()\n"
+    "else:\n"
+    "    try:\n"
+    "        proc = subprocess.Popen(\n"
+    "            ['env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=' + empty_home,\n"
+    "             'LANG=C', 'TMPDIR=' + vm_tmp, 'PYTHONDONTWRITEBYTECODE=1', 'sh', '-c', writer_cmd],\n"
+    "            cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,\n"
+    "            **_group_kw(pgid),\n"
+    "        )\n"
+    "        children.append(proc)\n"
+    "    except (OSError, subprocess.SubprocessError) as exc:\n"
+    "        start_err = exc\n"
+    "    if terminated:\n"
+    "        _kill_group()\n"
+    "tail = [b'']\n"
+    "def _read_out():\n"
+    "    while True:\n"
+    "        try:\n"
+    "            chunk = proc.stdout.read(4096)\n"
+    "        except (OSError, ValueError):\n"
+    "            return\n"
+    "        if not chunk:\n"
+    "            return\n"
+    "        tail[0] = (tail[0] + chunk)[-8192:]\n"
+    "reader = None\n"
+    "if proc is not None:\n"
+    "    reader = threading.Thread(target=_read_out, daemon=True)\n"
+    "    reader.start()\n"
+    "    rc = proc.wait()\n"
+    "else:\n"
+    "    rc = None\n"
+    # Every member of the writer's group (descendants included) is ended here, then the group
+    # must be proven empty before anything below can claim that the writer ended.
+    "group_gone = _end_group()\n"
+    "if reader is not None:\n"
+    "    reader.join(1.0)\n"
     "fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)\n"
     "with os.fdopen(fd, 'wb') as lfh:\n"
-    "    lfh.write(tail)\n"
-    "st = {'status': 'killed', 'signal': -rc} if rc < 0 else {'status': 'exited', 'exit_code': rc}\n"
+    "    lfh.write(tail[0])\n"
+    "    if start_err is not None:\n"
+    "        lfh.write(('writer start failed: %s\\n' % type(start_err).__name__).encode('ascii'))\n"
+    "if group_gone is not True:\n"
+    "    sys.exit(125)\n"
+    "if terminated:\n"
+    "    st = {'status': 'killed', 'signal': terminated[0]}\n"
+    "elif rc is None:\n"
+    "    sys.exit(125)\n"
+    "elif rc < 0:\n"
+    "    st = {'status': 'killed', 'signal': -rc}\n"
+    "else:\n"
+    "    st = {'status': 'exited', 'exit_code': rc}\n"
     "tmp_status = status_path + '.tmp'\n"
     "sfd = os.open(tmp_status, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)\n"
     "with os.fdopen(sfd, 'w', encoding='utf-8') as sfh:\n"
     "    json.dump(st, sfh)\n"
     "os.replace(tmp_status, status_path)\n"
+    "if terminated:\n"
+    "    sys.exit(128 + terminated[0])\n"
     "sys.exit(128 + (-rc) if rc < 0 else rc)\n"
 )
 
@@ -384,6 +494,7 @@ _REMOTE_WRITER_FINISH_PY = (
     "        sys.stderr.write(text)\n"
     "        if not text.endswith('\\n'):\n"
     "            sys.stderr.write('\\n')\n"
+    "status_read = []\n"
     "def run():\n"
     "    writer_tail = read_tail(log_path)\n"
     "    try:\n"
@@ -401,6 +512,7 @@ _REMOTE_WRITER_FINISH_PY = (
     "        write_err(writer_tail)\n"
     "        sig = wstat.get('signal')\n"
     "        if type(sig) is int and sig > 0:\n"
+    "            status_read.append(True)\n"
     "            return (None, sig)\n"
     "        return (126, None)\n"
     "    w_rc = wstat.get('exit_code')\n"
@@ -408,6 +520,7 @@ _REMOTE_WRITER_FINISH_PY = (
     "        write_err(writer_tail)\n"
     "        sys.stderr.write('writer status malformed\\n')\n"
     "        return (126, None)\n"
+    "    status_read.append(True)\n"
     "    if w_rc != 0:\n"
     "        write_err(writer_tail)\n"
     "        return (w_rc, None)\n"
@@ -478,6 +591,9 @@ _REMOTE_WRITER_FINISH_PY = (
     "    rc, kill_sig = run()\n"
     "finally:\n"
     "    shutil.rmtree(root, ignore_errors=True)\n"
+    "if status_read and (rc != 0 or kill_sig is not None):\n"
+    "    sys.stdout.write(json.dumps({'writer_status_read': True}) + '\\n')\n"
+    "    sys.stdout.flush()\n"
     "if kill_sig is not None:\n"
     "    sys.stderr.flush()\n"
     "    try: signal.signal(kill_sig, signal.SIG_DFL)\n"
@@ -490,9 +606,20 @@ _REMOTE_WRITER_FINISH_PY = (
 
 
 _REMOTE_WRITER_CLEANUP_PY = (
-    "import os, shutil, sys\n"
+    "import json, os, shutil, sys\n"
     "root, tar_path = sys.argv[1], sys.argv[2]\n"
     "if root:\n"
+    "    try:\n"
+    # The sentinel name is split so this cleanup command never looks like the finish command.
+    "        with open(os.path.join(root, 'writer.status' + '.json'), 'r', encoding='utf-8') as fh:\n"
+    "            st = json.load(fh)\n"
+    "    except (OSError, ValueError):\n"
+    "        st = None\n"
+    "    if isinstance(st, dict) and (\n"
+    "        (st.get('status') == 'exited' and type(st.get('exit_code')) is int)\n"
+    "        or (st.get('status') == 'killed' and type(st.get('signal')) is int and st.get('signal') > 0)\n"
+    "    ):\n"
+    "        sys.stdout.write(json.dumps({'writer_status_read': True}) + '\\n')\n"
     "    shutil.rmtree(root, ignore_errors=True)\n"
     "if tar_path:\n"
     "    try: os.unlink(tar_path)\n"
@@ -1645,6 +1772,48 @@ def _emit_run_result(
     }, 0)
 
 
+def _classify_job_wait(w_rc: Optional[int], w_doc: Optional[Dict[str, Any]], job_id: str) -> str:
+    """Classify one job-wait answer as "ended", "running", "denied" or "error".
+
+    A writer job counts as ended only on positive proof: job-wait answered for THIS job id
+    with a settled status (exited with a matching rc, or killed). rc 124 or a running/timeout
+    status means still running; anything else is a query error, never death. This is the
+    rule of scripts/legion/vmrun.sh run_writer/collect in the old repo and of the engine's
+    orca-remote poll (src/workro/orca_remote.py poll, remote_dispatch._release_orca_worker
+    release_pending): what is not proven settled stays unknown and the claim is kept.
+    """
+    is_doc = isinstance(w_doc, dict)
+    status = w_doc.get("status") if is_doc else None
+    explicit_err = is_doc and (
+        status == "error" or w_doc.get("ambiguous") is True or bool(w_doc.get("error"))
+    )
+    timed_out = is_doc and not explicit_err and (
+        w_doc.get("timed_out") is True or status in ("timeout", "running")
+    )
+    same_job = is_doc and w_doc.get("job_id") in (None, job_id) and w_doc.get("jobId") in (None, job_id)
+    ec = w_doc.get("exit_code") if is_doc else None
+    expected_rc = (ec if ec >= 0 else 128 + (-ec)) if type(ec) is int else None
+    completed = (
+        is_doc
+        and same_job
+        and not explicit_err
+        and not timed_out
+        and w_doc.get("egress_denied") is not True
+        and w_rc is not None
+        and (
+            (status == "exited" and expected_rc is not None and w_rc in (0, expected_rc))
+            or (status == "killed" and (w_rc == 0 or w_rc >= 128))
+        )
+    )
+    if completed:
+        return "ended"
+    if w_rc == 2:
+        return "denied"
+    if timed_out or (not explicit_err and w_rc == 124):
+        return "running"
+    return "error"
+
+
 def _run_writer_mode(
     *, args: argparse.Namespace, writer_cmd: str, provider_cmd: str,
     pid: str, vm_id: str, remote_tar: str, deadline: float, suite_timeout: int,
@@ -1656,12 +1825,47 @@ def _run_writer_mode(
     remote_cleaned = False
     active_job_id: Optional[str] = None
     quiet_stopped = False
+    # True while a writer job may exist without proof that it ended (see _classify_job_wait).
+    # While it holds, the run claim is kept and the outcome is reported ambiguous.
+    job_unsettled = False
+    kill_acked = False
+    # Proof that the writer ended, after the rule of scripts/legion/vmrun.sh in the old repo
+    # (run_writer: job-wait rc 0 for that job id; collect: the exit sentinel must be read) and
+    # of the engine's orca-remote poll (src/workro/orca_remote.py poll; remote_dispatch
+    # _release_orca_worker release_pending). When job-wait alone proved the end
+    # (ended_by_wait), the run claim is released only once the writer's exit sentinel
+    # (writer.status.json) was also read on the VM (status_read). A kill path instead needs
+    # job-wait to confirm the kill. Every other path keeps the claim for reconcile.
+    ended_by_wait = False
+    status_read = False
 
     def _elapsed_ms() -> int:
         return max(0, int((time.monotonic() - run_start) * 1000))
 
+    def _claim_releasable() -> bool:
+        return not job_unsettled and (status_read or not ended_by_wait)
+
+    def _release_claim_if_proven() -> bool:
+        if not _claim_releasable():
+            return False
+        clear_run_claim()
+        return True
+
+    def _note_status_read(stdout_text: Any) -> None:
+        nonlocal status_read
+        if type(stdout_text) is str and _decode_json_object(stdout_text.encode("utf-8")) == {"writer_status_read": True}:
+            status_read = True
+
+    def _quiet_stop(code: int, ra: Optional[int], reason: str, *, emit: bool = True) -> int:
+        # Cooldown and quiet_stop are persisted on every 429; the claim is cleared only when
+        # the writer job is proven ended (or never started), never by the cooldown itself.
+        nonlocal quiet_stopped
+        quiet_stopped = True
+        return record_cooldown_and_clear_claim(code, ra, reason, emit=emit, clear_claim=_claim_releasable())
+
     def _kill_active_job(*, emit_cooldown: bool = True) -> Tuple[bool, Optional[int], Optional[int], Optional[int]]:
-        nonlocal active_job_id, quiet_stopped
+        nonlocal active_job_id, job_unsettled, kill_acked
+        kill_acked = False
         if active_job_id is None:
             return True, None, None, None
         jid = active_job_id
@@ -1672,8 +1876,7 @@ def _run_writer_mode(
         jk_doc = _decode_json_object(jk_out)
         jk_http, jk_ra = _http_and_retry(jk_doc)
         if jk_http in QUIET_HTTP_CODES:
-            quiet_stopped = True
-            cd_rc = record_cooldown_and_clear_claim(jk_http, jk_ra, "job_kill_cooldown", emit=emit_cooldown)
+            cd_rc = _quiet_stop(jk_http, jk_ra, "job_kill_cooldown", emit=emit_cooldown)
             return False, cd_rc, jk_rc, jk_http
         jk_stripped = jk_out.strip()
         kill_confirmed = (
@@ -1691,13 +1894,28 @@ def _run_writer_mode(
                 )
             )
         )
-        if kill_confirmed:
+        if not kill_confirmed:
+            return False, None, jk_rc, jk_http
+        # A job-kill acknowledgement is not proof: confirm with job-wait that the job ended.
+        kill_acked = True
+        cw_s = int(JOB_KILL_CONFIRM_WAIT_S)
+        cw_rc, cw_out, _ = _run_provider(
+            [provider_cmd, pid, "job-wait", vm_id, jid, str(cw_s)],
+            deadline=deadline, cap_s=float(cw_s) + JOB_KILL_TIMEOUT_CAP_S,
+        )
+        cw_doc = _decode_json_object(cw_out)
+        cw_http, cw_ra = _http_and_retry(cw_doc)
+        if cw_http in QUIET_HTTP_CODES:
+            cd_rc = _quiet_stop(cw_http, cw_ra, "job_wait_cooldown", emit=emit_cooldown)
+            return False, cd_rc, cw_rc, cw_http
+        if _classify_job_wait(cw_rc, cw_doc, jid) == "ended":
             active_job_id = None
+            job_unsettled = False
             return True, None, jk_rc, jk_http
-        return False, None, jk_rc, jk_http
+        return False, None, cw_rc, cw_http
 
     def _cleanup_remote(*, emit_cooldown: bool = True) -> Optional[int]:
-        nonlocal remote_cleaned, quiet_stopped
+        nonlocal remote_cleaned
         if quiet_stopped or remote_cleaned or remote_root is None:
             return None
         cleanup_cmd = (
@@ -1711,17 +1929,23 @@ def _run_writer_mode(
         c_doc = _decode_json_object(c_out)
         c_http, c_ra = _http_and_retry(c_doc)
         if c_http in QUIET_HTTP_CODES:
-            quiet_stopped = True
-            return record_cooldown_and_clear_claim(c_http, c_ra, "cleanup_cooldown", emit=emit_cooldown)
+            return _quiet_stop(c_http, c_ra, "cleanup_cooldown", emit=emit_cooldown)
         if c_rc == 0 and isinstance(c_doc, dict) and c_doc.get("status") == "exited" and c_doc.get("exit_code") == 0:
             remote_cleaned = True
+            _note_status_read(c_doc.get("stdout"))
         return None
 
     def _finish_timeout(stderr_msg: str = "writer timed out\n") -> int:
         kill_ok, cd_rc, jk_rc, jk_http = _kill_active_job()
         if cd_rc is not None:
             return cd_rc
-        if not kill_ok:
+        if not kill_ok and kill_acked:
+            # job-kill was acknowledged: clean the work tree best effort, but without a
+            # job-wait proof the writer is not treated as stopped and the claim is kept.
+            cd_rc = _cleanup_remote()
+            if cd_rc is not None:
+                return cd_rc
+        if not kill_ok or job_unsettled:
             return _emit_run_err(
                 "job_kill_unconfirmed", 4,
                 timed_out=True, raw_rc=jk_rc, http_status=jk_http, ambiguous=True,
@@ -1729,7 +1953,8 @@ def _run_writer_mode(
         cd_rc = _cleanup_remote()
         if cd_rc is not None:
             return cd_rc
-        clear_run_claim()
+        if not _release_claim_if_proven():
+            return _emit_run_err("writer_status_unproven", 4, timed_out=True, ambiguous=True)
         return _emit_run_result(
             status="timeout", timed_out=True, stdout="", stderr=stderr_msg,
             duration_ms=_elapsed_ms(),
@@ -1746,6 +1971,18 @@ def _run_writer_mode(
         kill_ok, cd_rc, jk_rc, jk_http = _kill_active_job()
         if cd_rc is not None:
             return cd_rc
+        if not kill_ok and kill_acked:
+            # job-kill was acknowledged but job-wait cannot prove the job ended: clean the work
+            # tree best effort, keep the claim, and report the wait error as ambiguous.
+            cd_rc = _cleanup_remote()
+            if cd_rc is not None:
+                return cd_rc
+            return _emit_run_err(
+                err_code, rc,
+                truncated=truncated, raw_rc=raw_rc if raw_rc is not None else jk_rc,
+                http_status=http_status if http_status is not None else jk_http,
+                ambiguous=True,
+            )
         if not kill_ok:
             return _emit_run_err(
                 "job_kill_unconfirmed", 4,
@@ -1757,6 +1994,7 @@ def _run_writer_mode(
         cd_rc = _cleanup_remote()
         if cd_rc is not None:
             return cd_rc
+        # The wait error itself stays ambiguous; the claim is left for the reconcile path.
         return _emit_run_err(
             err_code, rc,
             truncated=truncated, raw_rc=raw_rc, http_status=http_status,
@@ -1780,8 +2018,7 @@ def _run_writer_mode(
         s_doc = _decode_json_object(s_out)
         s_http, s_ra = _http_and_retry(s_doc)
         if s_http in QUIET_HTTP_CODES:
-            quiet_stopped = True
-            return record_cooldown_and_clear_claim(s_http, s_ra, "exec_cooldown")
+            return _quiet_stop(s_http, s_ra, "exec_cooldown")
         if s_rc is None:
             if s_fail == "provider_timeout":
                 return _finish_timeout("setup timed out\n")
@@ -1827,6 +2064,8 @@ def _run_writer_mode(
             f"exec python3 -I -B -c {shlex.quote(_REMOTE_WRITER_RUN_PY)} "
             f"{shlex.quote(remote_root)} {shlex.quote(writer_cmd)}"
         )
+        # From here a writer job may exist until job-wait proves it ended.
+        job_unsettled = True
         js_rc, js_out, js_fail = _run_provider(
             [provider_cmd, pid, "job-start", vm_id, writer_wrapper],
             deadline=work_deadline,
@@ -1834,13 +2073,11 @@ def _run_writer_mode(
         js_doc = _decode_json_object(js_out)
         js_http, js_ra = _http_and_retry(js_doc)
         if js_http in QUIET_HTTP_CODES:
-            quiet_stopped = True
-            return record_cooldown_and_clear_claim(js_http, js_ra, "job_start_cooldown")
+            return _quiet_stop(js_http, js_ra, "job_start_cooldown")
         if js_rc is None:
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            clear_run_claim()
             return _emit_run_err(
                 js_fail or "job_start_failed", 4,
                 timed_out=(js_fail == "provider_timeout"),
@@ -1848,6 +2085,8 @@ def _run_writer_mode(
                 ambiguous=True,
             )
         if js_rc == 2:
+            # An explicit provider denial is positive proof that no writer job was started.
+            job_unsettled = False
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
@@ -1858,7 +2097,6 @@ def _run_writer_mode(
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            clear_run_claim()
             return _emit_run_err("job_start_failed", 4, raw_rc=js_rc, http_status=js_http, ambiguous=True)
         active_job_id = job_id
 
@@ -1876,9 +2114,8 @@ def _run_writer_mode(
             w_doc = _decode_json_object(w_out)
             w_http, w_ra = _http_and_retry(w_doc)
             if w_http in QUIET_HTTP_CODES:
-                quiet_stopped = True
-                active_job_id = None
-                return record_cooldown_and_clear_claim(w_http, w_ra, "job_wait_cooldown")
+                # No more provider calls under quiet_stop: the job stays unproven, the claim stays.
+                return _quiet_stop(w_http, w_ra, "job_wait_cooldown")
             if w_fail == "provider_timeout":
                 return _finish_timeout("writer timed out\n")
             if w_rc is None:
@@ -1886,37 +2123,20 @@ def _run_writer_mode(
                     w_fail or "job_wait_failed", 4,
                     truncated=(w_fail == "output_overflow"),
                 )
-            w_status = w_doc.get("status") if isinstance(w_doc, dict) else None
-            w_explicit_err = isinstance(w_doc, dict) and (
-                w_status == "error" or w_doc.get("ambiguous") is True or bool(w_doc.get("error"))
-            )
-            w_timed_out = isinstance(w_doc, dict) and not w_explicit_err and (
-                w_doc.get("timed_out") is True or w_status in ("timeout", "running")
-            )
-            w_ec = w_doc.get("exit_code") if isinstance(w_doc, dict) else None
-            w_expected_rc = (w_ec if w_ec >= 0 else 128 + (-w_ec)) if type(w_ec) is int else None
-            w_completed = (
-                isinstance(w_doc, dict)
-                and not w_explicit_err
-                and not w_timed_out
-                and w_doc.get("egress_denied") is not True
-                and (
-                    (w_status == "exited" and w_expected_rc is not None and w_rc in (0, w_expected_rc))
-                    or (w_status == "killed" and (w_rc == 0 or w_rc >= 128))
-                )
-            )
-            if w_rc == 2 and not w_completed:
+            w_state = _classify_job_wait(w_rc, w_doc, job_id)
+            if w_state == "denied":
                 err_code = "egress_denied" if (isinstance(w_doc, dict) and w_doc.get("egress_denied") is True) else "job_wait_denied"
                 return _finish_wait_error(err_code, 2, raw_rc=w_rc, http_status=w_http)
-            is_wait_timeout = w_timed_out or (not w_completed and not w_explicit_err and w_rc == 124)
-            if is_wait_timeout:
+            if w_state == "running":
                 if wait_s < total_rem_s and (work_deadline - time.monotonic()) > 0.05:
                     continue
                 return _finish_timeout("writer timed out\n")
-            if not w_completed:
+            if w_state != "ended":
                 return _finish_wait_error("job_wait_failed", 4, raw_rc=w_rc, http_status=w_http)
             wait_rc = w_rc
             active_job_id = None
+            job_unsettled = False
+            ended_by_wait = True
             break
 
         # Phase 3: Check writer status, run suite if writer exited 0, export the binary git diff, clean up root.
@@ -1936,45 +2156,49 @@ def _run_writer_mode(
         f_doc = _decode_json_object(f_out)
         f_http, f_ra = _http_and_retry(f_doc)
         if f_http in QUIET_HTTP_CODES:
-            quiet_stopped = True
-            return record_cooldown_and_clear_claim(f_http, f_ra, "exec_cooldown")
+            return _quiet_stop(f_http, f_ra, "exec_cooldown")
         if f_rc is None:
             if f_fail == "provider_timeout":
                 return _finish_timeout("suite timed out\n")
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            clear_run_claim()
+            _release_claim_if_proven()
             return _emit_run_err(f_fail or "exec_failed", 4, truncated=(f_fail == "output_overflow"), ambiguous=True)
         if f_rc == 2:
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            clear_run_claim()
-            return _emit_run_err("egress_denied" if (isinstance(f_doc, dict) and f_doc.get("egress_denied") is True) else "exec_denied", 2)
+            released = _release_claim_if_proven()
+            return _emit_run_err(
+                "egress_denied" if (isinstance(f_doc, dict) and f_doc.get("egress_denied") is True) else "exec_denied", 2,
+                ambiguous=not released,
+            )
         if f_rc != 0:
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            clear_run_claim()
+            _release_claim_if_proven()
             return _emit_run_err("exec_provider_error", 4, raw_rc=f_rc, http_status=f_http, ambiguous=True)
         f_parsed = _validate_run_output(f_doc)
         if f_parsed is None:
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            clear_run_claim()
+            _release_claim_if_proven()
             return _emit_run_err("malformed_exec_json", 4, ambiguous=True)
         f_st = f_parsed["status"]
         if f_st == "error" or f_parsed.get("ambiguous") is True:
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            clear_run_claim()
+            _release_claim_if_proven()
             return _emit_run_err("exec_provider_error", 4, http_status=f_http, ambiguous=True)
         if f_st == "timeout" or f_parsed.get("timed_out") is True:
             return _finish_timeout(f_parsed.get("stderr") or "suite timed out\n")
 
+        # The finish wrapper reports on stdout that it read the writer's exit sentinel.
+        _note_status_read(f_parsed.get("stdout"))
         # Phase 3 only guarantees its own finally block ran on normal exit; clean up defensively on signal/OOM termination.
         if f_st == "exited":
             remote_cleaned = True
@@ -1984,10 +2208,12 @@ def _run_writer_mode(
                 return cd_rc
         if (f_st == "exited" and f_parsed.get("exit_code") == 126 and allow_suite == "0"
                 and (f_parsed.get("stderr") or "").endswith("workro: job-wait failed\n")):
-            clear_run_claim()
+            # job-wait and the exit sentinel disagree: nothing is proven, the claim stays.
             return _emit_run_err("job_wait_failed", 4, raw_rc=wait_rc, ambiguous=True)
         if f_st != "exited" or f_parsed.get("exit_code") != 0:
-            clear_run_claim()
+            if not _release_claim_if_proven():
+                # No exit sentinel was read (e.g. "writer status missing"): the writer may still run.
+                return _emit_run_err("writer_status_unproven", 4, raw_rc=wait_rc, ambiguous=True)
             return _emit_run_result(
                 status=f_st, exit_code=f_parsed.get("exit_code"), signal_val=f_parsed.get("signal"),
                 oom_killed=bool(f_parsed.get("oom_killed", False)),
@@ -2002,8 +2228,9 @@ def _run_writer_mode(
         # The patch stays base64 end to end: validate it strictly, never decode it as text.
         if (patch_doc is None or set(patch_doc.keys()) != {"patch_b64"}
                 or decode_patch_b64(patch_doc["patch_b64"]) is None):
-            clear_run_claim()
             return _emit_run_err("malformed_patch_output", 4, ambiguous=True)
+        # A patch is exported only after the finish wrapper read exit_code 0 from the sentinel.
+        status_read = True
         clear_run_claim()
         return _emit_run_result(
             status="exited", exit_code=0,
@@ -2066,11 +2293,15 @@ def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connecti
         with _tx(conn, deadline):
             conn.execute("DELETE FROM run_claim WHERE id = 1 AND claim_token = ?", (run_token,))
 
-    def _record_cooldown_and_clear_claim(code: int, ra: Optional[int], reason: str, *, emit: bool = True) -> int:
+    def _record_cooldown_and_clear_claim(
+        code: int, ra: Optional[int], reason: str, *, emit: bool = True, clear_claim: bool = True,
+    ) -> int:
         # Single atomic tx: if persisting cooldown fails and rolls back, run_claim remains as a durable teardown blocker!
+        # With clear_claim=False (writer job not proven ended) the claim is kept for the reconcile path.
         with _tx(conn, deadline):
             _persist_cooldown_in_tx(conn, provider=pid, account=account, http_status=code, handle=args.handle, post_create=True, reason=reason, retry_after_s=ra)
-            conn.execute("DELETE FROM run_claim WHERE id = 1 AND claim_token = ?", (run_token,))
+            if clear_claim:
+                conn.execute("DELETE FROM run_claim WHERE id = 1 AND claim_token = ?", (run_token,))
         rc = 3 if code == 429 else 4
         if emit:
             return _emit_run_err("provider_cooldown_triggered", rc, http_status=code, ambiguous=True)
